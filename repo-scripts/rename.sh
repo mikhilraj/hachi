@@ -17,6 +17,13 @@
 # .code-generation-config/stack/{_blueprints,scripts,cli,skills}/, the product
 # ledger .code-generation-config/product/DECISIONS.md (it records the identity
 # values, L-01), and the repo-root CLAUDE.md, REASONIX.md and README.md (L-140).
+# A tracked file with a NUL byte in its first 8 KiB is binary: its content is left
+# out of the scan and counted in a warning on stderr, as in check_config.py. Every
+# other file is read as text, so grep's own binary guess never drops it silently;
+# the match folds ASCII case only, the same comparison the allowed positions use.
+# An XML position (app_name, the CFBundle values, the AppxManifest DisplayName) is
+# compared after XML unescaping, and app_name also after Android resource escapes,
+# so a display name with & or an apostrophe passes in its correctly escaped form.
 # HACHI_STACK_ROOT overrides .code-generation-config/stack for reading the stack
 # identity rules (relative paths are resolved against the caller's working
 # directory before switching to the repository root).
@@ -233,15 +240,43 @@ while IFS= read -r -d '' file; do
   printf '%s\0' "$file" >> "$TMP/files.z"
 done < <(git ls-files -z)
 
+# Leave binary files out of the content scan and count them for the warning below.
+BINARY_FILES="$(perl -e '
+  use strict;
+  use warnings;
+  my ($list, $text) = @ARGV;
+  local $/ = "\0";
+  open my $in, "<", $list or die "rename.sh: cannot read $list: $!\n";
+  open my $out, ">", $text or die "rename.sh: cannot write $text: $!\n";
+  my $binary = 0;
+  while (my $file = <$in>) {
+    chomp $file;
+    my $head = "";
+    if (open my $fh, "<:raw", $file) {
+      read $fh, $head, 8192;
+      close $fh;
+    }
+    if (index($head, "\0") >= 0) {
+      $binary++;
+    } else {
+      print $out "$file\0";
+    }
+  }
+  close $out or die "rename.sh: cannot write $text: $!\n";
+  print $binary;
+' "$TMP/files.z" "$TMP/text.z")"
+
 TOTAL=0
-if [ -s "$TMP/files.z" ]; then
+if [ -s "$TMP/text.z" ]; then
   index=0
   while IFS= read -r value; do
     [ -n "$value" ] || continue
     index=$((index + 1))
     : > "$TMP/hits.$index"
-    # One grep -HniF per value over every tracked file; xargs batches only to fit ARG_MAX.
-    xargs -0 grep -HniF -- "$value" < "$TMP/files.z" > "$TMP/hits.$index" 2>/dev/null || true
+    # One grep -aHniF per value over every text file; xargs batches only to fit ARG_MAX.
+    # The C locale folds ASCII case only, as the perl checks below do, and still reads a
+    # line with invalid UTF-8 (BSD grep -i skips such a line in a UTF-8 locale).
+    LC_ALL=C xargs -0 grep -aHniF -- "$value" < "$TMP/text.z" > "$TMP/hits.$index" 2>/dev/null || true
   done < "$TMP/values"
 
   # One perl pass over every hits file applies the old helpers in the same order:
@@ -430,6 +465,37 @@ if [ -s "$TMP/files.z" ]; then
       return 0;
     }
 
+    # One code point as UTF-8 bytes, the encoding of the config values.
+    sub utf8_char {
+      my ($code) = @_;
+      return "" if $code > 0x10FFFF;
+      my $char = chr($code);
+      utf8::encode($char);
+      return $char;
+    }
+
+    # The text of an XML element or attribute value: the five predefined entities
+    # and the numeric character references are decoded.
+    sub xml_text {
+      my ($s) = @_;
+      my %entity = (amp => "&", lt => "<", gt => ">", quot => "\"", apos => "\x27");
+      $s =~ s{&(?:#[xX]([0-9A-Fa-f]{1,6})|#([0-9]{1,7})|(amp|lt|gt|quot|apos));}
+             {defined $3 ? $entity{$3} : utf8_char(defined $1 ? hex($1) : $2)}ge;
+      return $s;
+    }
+
+    # An Android string resource as the resource compiler reads it: XML first, then
+    # the backslash escapes; an unescaped double quote only changes whitespace
+    # handling and is not part of the text.
+    sub android_text {
+      my ($s) = @_;
+      my %escape = (n => "\n", t => "\t");
+      $s = xml_text($s);
+      $s =~ s{\\u([0-9A-Fa-f]{4})|\\(.)|"}
+             {defined $1 ? utf8_char(hex($1)) : defined $2 ? ($escape{$2} // $2) : ""}gse;
+      return $s;
+    }
+
     # Whether a line is the CFBundleDisplayName or CFBundleName value of an Info.plist.
     # The value is the whole <string> element and the key is the line directly
     # above it; a display name anywhere else in the plist still fails.
@@ -438,7 +504,7 @@ if [ -s "$TMP/files.z" ]; then
       my $text = $line;
       $text =~ s/^\s+//;
       $text =~ s/\s+$//;
-      return 0 unless $text eq "<string>$value</string>";
+      return 0 unless $text =~ m{\A<string>([^<]*)</string>\z} && xml_text($1) eq $value;
       my $path = "$root/$file";
       open my $plist, "<", $path or return 0;
       my @lines = <$plist>;
@@ -514,13 +580,14 @@ if [ -s "$TMP/files.z" ]; then
       # {display_name} expands there.
       if ($file =~ m{^android/(?:.*/)?res/values(?:-[^/]+)?/[^/]+\.xml\z}) {
         my $attr = qr{\s+[\w:.-]+\s*=\s*(?:"[^"]*"|\x27[^\x27]*\x27)};
-        return 1 if $line =~ m{^\s*<string(?:$attr)*\s+name\s*=\s*"app_name"(?:$attr)*\s*>\Q$display_name\E</string>\s*\z};
+        return 1 if $line =~ m{^\s*<string(?:$attr)*\s+name\s*=\s*"app_name"(?:$attr)*\s*>([^<]*)</string>\s*\z}
+                    && android_text($1) eq $display_name;
       }
 
       # Position 9 on Apple platforms: the CFBundleDisplayName (iOS/watchOS/macOS)
       # or CFBundleName (macOS) value is allowed only as the <string> directly
-      # after its <key> in an Info.plist.
-      if (length($display_name) && contains_ci($line, $display_name)
+      # after its <key> in an Info.plist, compared after XML unescaping.
+      if (length($display_name)
           && $file =~ m{^(?:ios|macos|watchos)/(?:.*/)?Info\.plist\z}
           && $lineno =~ /^[0-9]+$/) {
         return 1 if is_cfbundle_display_name_value($file, $lineno, $line, $display_name);
@@ -540,20 +607,23 @@ if [ -s "$TMP/files.z" ]; then
       }
 
       # Position 14 on desktop: narrow {display_name} sites in Tauri.toml, AppxManifest.xml,
-      # NSIS scripts, and window.rs / tray.rs / notifications.rs labels.
+      # NSIS scripts, and window.rs / tray.rs / notifications.rs labels. The AppxManifest
+      # DisplayName is XML, so it is compared after XML unescaping.
+      if (length($display_name) && $file =~ m{^desktop/(?:.*/)?AppxManifest\.xml\z}) {
+        my $copy = $line;
+        my $matched = 0;
+        $copy =~ s{(<DisplayName>([^<]*)</DisplayName>)}
+                  {xml_text($2) eq $display_name ? do { $matched++; "" } : $1}ge;
+        $copy =~ s{((?<![A-Za-z0-9_])DisplayName="([^"]*)")}
+                  {xml_text($2) eq $display_name ? do { $matched++; "" } : $1}ge;
+        if ($matched) {
+          return 1 unless contains_ci($copy, $value);
+        }
+      }
       if (length($display_name) && contains_ci($line, $display_name)) {
         if ($file =~ m{^desktop/(?:.*/)?Tauri\.toml\z}
             && $line =~ /^[[:space:]]*(?:productName|title)[[:space:]]*=[[:space:]]*"\Q$display_name\E"[[:space:]]*$/) {
           return 1;
-        }
-        if ($file =~ m{^desktop/(?:.*/)?AppxManifest\.xml\z}) {
-          my $copy = $line;
-          my $matched = 0;
-          $matched += ($copy =~ s/<DisplayName>\Q$display_name\E<\/DisplayName>//g);
-          $matched += ($copy =~ s/(?<![A-Za-z0-9_])DisplayName="\Q$display_name\E"//g);
-          if ($matched) {
-            return 1 unless contains_ci($copy, $value);
-          }
         }
         if ($file =~ m{^desktop/.*\.ns[ih]\z}
             && ($line =~ /^[[:space:]]*!define[[:space:]]+APP_NAME[[:space:]]+"\Q$display_name\E"[[:space:]]*$/
@@ -623,6 +693,10 @@ if [ -s "$TMP/files.z" ]; then
   TOTAL="$(cat "$TMP/rejected.count")"
 fi
 
+if [ "$BINARY_FILES" -gt 0 ]; then
+  printf 'rename-check: warning: %d tracked file(s) with a NUL byte in the first 8 KiB left out of the content scan\n' \
+    "$BINARY_FILES" >&2
+fi
 if [ "$TOTAL" -gt 0 ]; then
   printf 'rename-check: %d occurrence(s) outside the derived-identifier positions\n' "$TOTAL"
   exit 1

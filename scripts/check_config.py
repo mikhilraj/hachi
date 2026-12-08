@@ -5485,7 +5485,11 @@ def _decl_rust_raw_open(text, i):
 
 
 def _decl_swift_raw_open(text, i):
-    """Return the opener end, closing delimiter and escape prefix for a Swift extended literal."""
+    """Return the opener end, closing delimiter and escape prefix for a Swift extended literal.
+
+    A regex literal has no interpolation, so it gets no escape prefix; the scanner skips
+    each of its backslash escapes instead.
+    """
     n = len(text)
     if text[i] != "#":
         return None
@@ -5536,6 +5540,9 @@ _DECL_TS_EXPRESSION_PREFIX = frozenset("=([,:?!~&|+*/%^<>-") | {
     "=>", "return", "throw", "void", "typeof", "delete", "await", "yield",
     "new", "in", "instanceof", "case", "...",
 }
+# After these, as and satisfies name a type instead of asserting a value.
+_DECL_TS_TYPE_OPERATORS = frozenset({"is-predicate", "keyof", "readonly", "extends", "infer", "unique",
+                                     "as", "satisfies"})
 
 
 class _DeclTsScope:
@@ -5669,7 +5676,9 @@ class _DeclTsScope:
             if stage == "assertion" and token not in {"]", ")", "}", ";"} and (token not in {",", ":"} or self.angles):
                 self.pattern_stage = "assertion"
                 return "key-expression" if nested else None
-            if kind == "in-object" and stage == "in-paren-end" and token == ":":
+            # A member named new can also take a return type before its body.
+            if (kind == "in-object" and token == ":"
+                    and (stage == "in-paren-end" or (stage == "in-constructor-end" and method_return))):
                 if method_return:
                     self.pattern_stage = "method-return"
                 else:
@@ -5695,7 +5704,8 @@ class _DeclTsScope:
                     self.pattern_stage = "key"
                     return "key-expression"
                 self.pattern_stage = "in-paren-end" if token == "(" else "in-operand"
-                if token == "{" and stage in {"in-paren-end", "in-arrow"}:
+                # A function or method body, including one of a method named new.
+                if token == "{" and stage in {"in-paren-end", "in-constructor-end", "in-arrow"}:
                     return "key-expression"
                 if token == "(" and stage == "in-new":
                     self.pattern_stage = "in-constructor-end"
@@ -5848,6 +5858,13 @@ def _decl_scan_strings_and_comments(text, lang, *, mask_strings=False, strip_com
                 blank(i, end_esc)
                 i = end_esc
                 continue
+            if raw_end[0] == "/" and text[i] == "\\":
+                # A Swift regex literal takes no interpolation, but a backslash still
+                # escapes the next character, an escaped closing delimiter included.
+                end_esc = min(i + 2, n)
+                blank(i, end_esc)
+                i = end_esc
+                continue
             if text.startswith(raw_end, i):
                 blank(i, i + len(raw_end))
                 i += len(raw_end)
@@ -5966,12 +5983,28 @@ def _decl_scan_strings_and_comments(text, lang, *, mask_strings=False, strip_com
             asserts_subject = (ts_previous == "asserts" and ts_predicate_subject_end == ts_token_end
                                and (scope.in_type or scope.bare_angles or scope.pending_decl or scope.body
                                     or scope.class_method_return))
+            # Only a complete operand takes an assertion. In an operand position,
+            # including the one after a type operator, as is a type or binding name.
+            as_word = (word is not None and word.group() in {"as", "satisfies"}
+                       and ts_previous not in {".", "#"} and not asserts_subject)
+            as_operator = (as_word and ts_previous not in _DECL_TS_REGEX_AFTER
+                           and ts_previous not in _DECL_TS_TYPE_OPERATORS)
+            as_name = as_word and not as_operator
             # A type/signature can continue on another line. Once a fresh
             # statement starts, its operands must get ordinary division rules.
             c = text[i]
             child_pattern = None
+            name = word.group() if word else None
+            # A void, await or yield type can end a member before a line break.
+            key_start = scope.type_group == "{" and not scope.angles and (
+                ts_previous in {"{", ",", ";"} or ts_member_key in {"get", "set", "readonly"}
+                or (newline and (ts_previous not in _DECL_TS_REGEX_AFTER or ts_previous in {"void", "await", "yield"})
+                    and name not in {"extends", "is"}
+                    and ts_previous not in {"typeof", "keyof", "readonly", "extends", "is-predicate", "infer", "unique", "abstract"})
+            )
+            # A parenthesis at the start of a member opens a call signature.
             member_signature = scope.type_group == "{" and not scope.angles and (
-                ts_method_key or ts_previous in {"{", ";", ","} or scope.type_suffix == "optional")
+                ts_method_key or key_start or scope.type_suffix == "optional")
             parameter_list = None
             if c == "(" and (scope.type_suffix == "member-head" or member_signature):
                 parameter_list = "member-parameters"
@@ -6054,13 +6087,7 @@ def _decl_scan_strings_and_comments(text, lang, *, mask_strings=False, strip_com
                 # An assignment at the candidate's outermost angle is a value operator.
                 outer_angle = scope.angles == 1 and scope.bare_angles != "nested"
                 assignment = c == "=" and not text.startswith("=>", i) and (not scope.angles or outer_angle)
-                name = word.group() if word else None
-                key_start = scope.type_group == "{" and not scope.angles and (
-                    ts_previous in {"{", ",", ";"} or ts_member_key in {"get", "set", "readonly"}
-                    or (newline and ts_previous not in _DECL_TS_REGEX_AFTER and name not in {"extends", "is"}
-                        and ts_previous not in {"typeof", "keyof", "readonly", "extends", "is-predicate", "infer", "unique", "abstract"})
-                )
-                call = c == "(" and not (scope.type_group == "{" and ts_method_key) and (
+                call = c == "(" and not (scope.type_group == "{" and (ts_method_key or key_start)) and (
                     ts_previous in {")", "]", "literal", "non-null"}
                     or (ts_previous == "type-arguments" and not parameter_list)
                     or (ts_name_end == ts_token_end and ts_previous not in
@@ -6087,17 +6114,21 @@ def _decl_scan_strings_and_comments(text, lang, *, mask_strings=False, strip_com
                                        and c not in ":?(<")
                                    or (ts_word_prefix == "new" and c not in "<("
                                        and not (scope.type_group == "[" and c in ":?"))
-                                   or (ts_word_prefix in {"await", "yield"} and c == "[")
+                                   or (not key_start and ts_word_prefix in {"await", "yield"} and c == "[")
                                    or (ts_word_prefix == "yield" and c == "*")
-                                   or (ts_word_prefix in {"void", "await", "yield"} and (c in "{(`'\"" or number
-                                       or (name and name not in {"extends", "is"}))))
+                                   or (not key_start and ts_word_prefix in {"void", "await", "yield"}
+                                       and (c in "{(`'\"" or number or (name and name not in {"extends", "is"})))
+                                   # An operand after a type named as shows that it was an assertion.
+                                   or (not key_start and ts_word_prefix == "as-name"
+                                       and (c in "{(`'\"" or number
+                                            or (name and name not in {"extends", "is", "in", "as", "satisfies"}))))
                 keyword = (not key_start and ts_previous not in {".", "#"} and (
                     name in {"delete", "class", "super", "debugger"}
-                    or (name in {"as", "satisfies"} and not asserts_subject and ts_previous not in _DECL_TS_REGEX_AFTER
-                        and scope.type_group != "mapped-key")))
+                    or (as_operator and scope.type_group != "mapped-key")))
                 generic_signature = ("member-head" if member_signature else
                                      "function-head" if type_prefix or ts_word_prefix == "new" else None)
-                ts_word_prefix = name if not asserts_subject and not key_start and ts_previous not in {".", "#"} else None
+                ts_word_prefix = (("as-name" if as_name else name)
+                                  if not asserts_subject and not key_start and ts_previous not in {".", "#"} else None)
                 ts_method_key = ((key_start and (word is not None or number is not None or c in "'\""))
                                  or (c == "]" and scope.type_group == "mapped-key"))
                 ts_member_key = (name or "") if key_start and ts_method_key else None
@@ -6151,8 +6182,12 @@ def _decl_scan_strings_and_comments(text, lang, *, mask_strings=False, strip_com
                     if c == ":" and scope.conditionals.get(0, [])[-1:] != [":"]:
                         duplicate_colon = scope.member_has_type
                         scope.member_has_type = True
+                # A member cannot start with a brace, and a complete member type cannot
+                # be followed by one: that brace is the body of an object literal method.
+                method_body = scope.type_group == "{" and not scope.angles and c == "{" and (
+                    key_start or (scope.member_has_type and not type_prefix))
                 invalid_member = scope.pattern_kind not in {"obj", "arr"} and (
-                    bad_member or adjacent_words or empty_member
+                    bad_member or adjacent_words or empty_member or method_body
                     or (scope.type_group == "{" and not newline and ts_previous == ")" and (word or number or c in "'\"`")))
                 if (assignment or call or access or spread or tagged or keyword_operand or keyword or invalid_member
                         or unbalanced or post_generic_operand or duplicate_colon
@@ -6228,6 +6263,8 @@ def _decl_scan_strings_and_comments(text, lang, *, mask_strings=False, strip_com
                     value = "export-as"
                 elif ts_previous == "export-as" and value == "namespace":
                     value = "export-namespace"
+                elif as_name:
+                    value = "as-name"
                 restricted_break = newline and ts_previous in {"return", "yield"}
                 ts_label = (ts_previous in {";", "else", "do"} or restricted_break
                             or (newline and ts_previous not in _DECL_TS_REGEX_AFTER))
@@ -9261,7 +9298,7 @@ def todo_report(ctx):
                     continue
                 if matched.group(1) in deleted_files:
                     continue
-            line = "%s: %s" % (name.replace("check_", "").replace("_", "-"), message)
+            line = "%s: %s" % (result.name, message)
             if name == "check_examples":
                 # Check 18 names the example's own app file; that file belongs to no step of
                 # this app's plan, so every check-18 failure goes under "other checks".
@@ -9292,7 +9329,8 @@ def todo_report(ctx):
             for line in other:
                 print("  " + line)
 
-    failed = [name for name, result in results if not result.passed]
+    # Every line names a check as its Result does (toml-parse, fill-markers).
+    failed = [result.name for _, result in results if not result.passed]
     passed = len(results) - len(failed)
     if items or failed:
         parts = []
@@ -9302,9 +9340,7 @@ def todo_report(ctx):
             parts.append("no fill left")
         summary = "%d of %d checks passed" % (passed, len(results))
         if failed:
-            summary += " (failed: %s)" % ", ".join(
-                name.replace("check_", "") for name in failed
-            )
+            summary += " (failed: %s)" % ", ".join(failed)
         parts.append(summary)
         print("todo: " + "; ".join(parts))
         return 1

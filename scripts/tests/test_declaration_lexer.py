@@ -1,5 +1,6 @@
 """Regression tests for declaration masking and boundary-checker lexing."""
 
+import io
 import os
 import re
 import shutil
@@ -7,8 +8,10 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from importlib.util import find_spec
 from pathlib import Path
+from unittest import mock
 
 scripts_dir = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(scripts_dir.parent))
@@ -24,6 +27,28 @@ scan = check_config._decl_scan_strings_and_comments
 
 OBJECT_SIGNATURES = ("type Fn = () => { a: number }", "type Fn = () => {}",
                      "type Fn = (x: number) => { a: number }")
+
+IMPORT_CALL = 'import("../../../../backend/src")'
+REGEX_IMPORT = r'import("..\/..\/..\/..\/backend\/src")'
+# Shapes both lexers must read the same way: each import stays runtime code, and each
+# regex stays a regex. The cases file carries the wider set for the self-test.
+PARITY_IMPORTS = tuple(f"{head}; {IMPORT_CALL}; {tail}" for head, tail in (
+    # A method body after an object literal method's return type makes the object a value.
+    ("const r = a < ({ m(x: any): x is T { } }) > /re/ / 1", "const z = 1 / 2;"),
+    ("const r = a < ({ m(): { a: 1 } { b: 2 } }) > /re/ / 1", "const z = 1 / 2;"),
+    # A type literal member can start on the next line after a void type or a signature.
+    ("const r = makeFn<{ m(): void\n n: 1 }> / 2", "const z = 1 / 2;"),
+    ("const r = makeFn<{ m(): T\n (x): T }> / 2", "const z = 1 / 2;"),
+    # A construct signature before a comma makes a computed key's object a type.
+    ("const r = a < ((): ({ [K in { new (): T, n: y }]: number }) => 0) > /re/ / 1", "const z = 1 / 2;"),
+    # A type can be named as after a type operator; an identifier named keyof still asserts.
+    ("const r = makeFn<(x: any) => x is as> / 2", "const z = 1 / 2;"),
+    ('const keyof = 1; const r = makeFn<keyof as T> /"/.test(s)', 'const q = "/";'),
+))
+PARITY_REGEXES = tuple(f"{head} /{REGEX_IMPORT}/.source;" for head in (
+    "const r = a < ({ m(): number { b: 2 } }) >",
+    "const keyof = 1; const r = a < (keyof as T) >",
+))
 
 
 def method_regex_cases():
@@ -111,12 +136,16 @@ class DeclarationLexerTests(unittest.TestCase):
                 self.assert_masked(lang, source)
 
     def test_swift_extended_regex_literals(self):
+        # A backslash escapes the next character, an escaped closing delimiter included.
         for literal in ('#/Fake.x()/#', '##/Fake.x()/# still inside/##', '#/"/#',
-                        r'#/\w+\#/#', r'#/a\#(\()/#', r'##/a\##/##'):
+                        r'#/\w+\#/#', r'#/a\#(\()/#', r'##/a\##/##',
+                        r'#/a\/#Fake()/#', r'##/a\/##Fake()/##', r'##/a\/#Fake()/##', r'#/a\\/#'):
             with self.subTest(literal=literal):
                 self.assert_masked("swift", literal)
                 code = f"let r = {literal}\nlet y: Undeclared = z"
                 self.assertEqual(check_config._decl_type_uses(code, "swift"), [("Undeclared", 1, "type")])
+        # An escaped backslash leaves the closing delimiter after it unescaped.
+        self.assertIn(("Fake", 0, "ctor"), check_config._decl_type_uses(r"let r = #/a\\/#Fake()", "swift"))
 
     def test_typescript_regex_literals(self):
         for regex in ('/"/g', "/'/", '/`/', r'/\/*/g', r'/[/*"`}\]]+\/x/gi'):
@@ -917,6 +946,25 @@ class BoundaryLexerTests(unittest.TestCase):
         self.assert_boundary_cases("web/apps/portal/src/a.ts", lexer_cases("ts-source"),
                                    "import specifier '../../../../backend/src'")
 
+    def test_check_19_and_boundary_lexers_agree(self):
+        for source in PARITY_IMPORTS:
+            with self.subTest(source=source):
+                code = source.replace(IMPORT_CALL, "1 as UndeclaredBogusType")
+                line = code[:code.index("UndeclaredBogusType")].count("\n")
+                self.assertIn(("UndeclaredBogusType", line, "cast"), check_config._decl_type_uses(code, "typescript"))
+        for source in PARITY_REGEXES:
+            with self.subTest(source=source):
+                code = source.replace(REGEX_IMPORT, "FakeRegexType.size()")
+                uses = check_config._decl_type_uses(code, "typescript")
+                self.assertNotIn("FakeRegexType", [name for name, _, _ in uses])
+        self.assert_boundary_cases("web/apps/portal/src/a.ts", PARITY_IMPORTS,
+                                   "import specifier '../../../../backend/src'")
+        self.assert_boundary_cases("web/apps/portal/src/a.ts", PARITY_REGEXES)
+        # A type alias named as type-checks, and its use keeps the alias argument at run time.
+        alias = ('type as = string;\nexport default { resolve: { alias: '
+                 'buildAliases<Record<as, string>>({ "@evil": "../../../backend/src" }) } };')
+        self.assert_boundary_cases("web/apps/portal/vite.config.ts", (alias,), "Vite alias '../../../backend/src'")
+
     def test_javascript_function_and_class_expression_division(self):
         statement = 'import { Secret } from "../../../../backend/src"'
         self.assert_boundary_cases("web/apps/portal/src/a.js",
@@ -998,14 +1046,55 @@ class RepositoryScriptTests(unittest.TestCase):
         self.root = Path(tmp.name)
         subprocess.run(["git", "init", "-q"], cwd=self.root, check=True)
 
-    def check_script(self, name, expected, *args):
+    def check_script(self, name, expected, *args, stage=True):
         stack = Path(check_config.__file__).resolve().parent.parent
-        subprocess.run(["git", "add", "."], cwd=self.root, check=True)
+        if stage:
+            subprocess.run(["git", "add", "."], cwd=self.root, check=True)
         result = subprocess.run(["bash", stack / "repo-scripts" / name, *args], cwd=self.root,
                                 env={**os.environ, "HACHI_STACK_ROOT": str(stack)}, text=True,
-                                capture_output=True)
+                                errors="replace", capture_output=True)
         self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
+        self.stderr = result.stderr
         return result.stdout.splitlines()
+
+    def test_module_files_read_verbatim_paths_and_skip_deleted_files(self):
+        directory = self.root / "android/app/src"
+        directory.mkdir(parents=True)
+        names = ("Dëux.kt", "a=b.kt", "-x.kt", "tab\there.kt", 'quote".kt', "back\\nslash.kt")
+        for name in names:
+            (directory / name).write_text("class A\nclass B\n", encoding="utf-8")
+        (directory / "new\nline.kt").write_text("class A\nclass B\n", encoding="utf-8")
+        gone = directory / "Gone.kt"
+        gone.write_text("class A\nclass B\n", encoding="utf-8")
+        subprocess.run(["git", "add", "."], cwd=self.root, check=True)
+        gone.unlink()
+        expected = [f"android/app/src/{name}:2: more than one top-level non-private type declaration"
+                    for name in names + ("new\\nline.kt",)]
+        self.assertCountEqual(self.check_script("check_module_files.sh", 1, stage=False), expected)
+        # With only a deleted tracked file left, the run still ends in its summary.
+        for name in names + ("new\nline.kt",):
+            (directory / name).unlink()
+        gone.write_text("class A\n", encoding="utf-8")
+        subprocess.run(["git", "add", "."], cwd=self.root, check=True)
+        gone.unlink()
+        self.assertEqual(self.check_script("check_module_files.sh", 0, stage=False),
+                         ["check_module_files: no violations"])
+
+    def test_boundaries_read_verbatim_paths(self):
+        public = self.root / "web/apps/portal/public"
+        public.mkdir(parents=True)
+        (public / "café.txt").write_text("text\n", encoding="utf-8")
+        self.assertEqual(self.check_script("check_boundaries.sh", 0), ["check-boundaries: OK"])
+        source = self.root / "web/apps/portal/src/café.ts"
+        source.parent.mkdir(parents=True)
+        source.write_text('import { Secret } from "../../../../backend/src"\n', encoding="utf-8")
+        lines = self.check_script("check_boundaries.sh", 1)
+        self.assertEqual(lines[-1], "check-boundaries: 1 violation(s)")
+        self.assertTrue(lines[0].startswith("VIOLATION: web/apps/portal/src/café.ts:1: "
+                                            "import specifier '../../../../backend/src'"), lines)
+        (public / "a\nb.txt").write_text("text\n", encoding="utf-8")
+        self.assertEqual(self.check_script("check_boundaries.sh", 2), [])
+        self.assertIn("a tracked path contains a newline", self.stderr)
 
     def test_kotlin_annotations_preserve_top_level_type_counts(self):
         directory = self.root / "android/app/src/main/kotlin"
@@ -1067,11 +1156,67 @@ class RepositoryScriptTests(unittest.TestCase):
         expected.append("Interpolation.kt:3: more than one top-level non-private type declaration")
         self.assertCountEqual(self.check_script("check_module_files.sh", 1), expected)
 
-    def write_project_identity(self):
+    def write_project_identity(self, display_name="Acme"):
         cfg = self.root / ".code-generation-config/config"
-        cfg.mkdir(parents=True)
-        (cfg / "project.toml").write_text('name = "acme"\ndisplay_name = "Acme"\nenv_prefix = "ACME"\n'
+        cfg.mkdir(parents=True, exist_ok=True)
+        (cfg / "project.toml").write_text(f'name = "acme"\ndisplay_name = "{display_name}"\nenv_prefix = "ACME"\n'
                                          'c_prefix = "acme"\n', encoding="utf-8")
+
+    def test_rename_display_names_in_their_escaped_forms(self):
+        resources = "android/app/src/main/res/values/strings.xml"
+        for display_name, allowed, rejected in (
+            ("Tom & Acme", {
+                resources: '<string name="app_name">Tom &amp; Acme</string>',
+                "ios/App/Info.plist": "<key>CFBundleDisplayName</key>\n<string>Tom &amp; Acme</string>",
+                "macos/App/Info.plist": "<key>CFBundleName</key>\n<string>Tom &#38; Acme</string>",
+                "desktop/packaging/AppxManifest.xml":
+                    '<DisplayName>Tom &amp; Acme</DisplayName>\n<uap:VisualElements DisplayName="Tom &amp; Acme"/>',
+            }, {
+                "docs/notes.md": "Tom &amp; Acme",
+                resources: '<string name="app_name">Tom &amp; Acme Pro</string>',
+                "ios/App/Info.plist": "<key>CFBundleName</key>\n<string>Tom &amp; Acme</string>",
+                "desktop/packaging/AppxManifest.xml": "<DisplayName>Tom &amp; Acme</DisplayName> Acme",
+            }),
+            ("Acme's", {
+                resources: "<string name=\"app_name\">Acme\\'s</string>",
+                "android/app/src/main/res/values-cy/strings.xml": '<string name="app_name">"Acme\'s"</string>',
+                "ios/App/Info.plist": "<key>CFBundleDisplayName</key>\n<string>Acme&apos;s</string>",
+            }, {
+                resources: "<string name=\"app_name\">Acme\\'s!</string>",
+            }),
+        ):
+            with self.subTest(display_name=display_name):
+                self.write_project_identity(display_name)
+                for name, source in allowed.items():
+                    path = self.root / name
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_text(source + "\n", encoding="utf-8")
+                self.assertEqual(self.check_script("rename.sh", 0, "--check"), ["rename-check: OK"])
+                for name in allowed:
+                    (self.root / name).unlink()
+                for name, source in rejected.items():
+                    path = self.root / name
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_text(source + "\n", encoding="utf-8")
+                    parts = source.splitlines()
+                    self.assertEqual(self.check_script("rename.sh", 1, "--check"),
+                                     [f"{name}:{len(parts)}:{parts[-1]}",
+                                      "rename-check: 1 occurrence(s) outside the derived-identifier positions"])
+                    path.unlink()
+
+    def test_rename_counts_binary_files_and_reads_other_bytes_as_text(self):
+        self.write_project_identity()
+        docs = self.root / "docs"
+        docs.mkdir()
+        (docs / "blob.dat").write_bytes(b"head\0The Acme release\n")
+        self.assertEqual(self.check_script("rename.sh", 0, "--check"), ["rename-check: OK"])
+        self.assertIn("warning: 1 tracked file(s) with a NUL byte in the first 8 KiB", self.stderr)
+        # Invalid UTF-8 and a NUL byte after the first 8 KiB still leave a file in the scan.
+        (docs / "latin1.txt").write_bytes(b"caf\xe9 Acme ships\n")
+        (docs / "late.txt").write_bytes(b"The Acme release\n" + b"x" * 9000 + b"\n\0tail\n")
+        lines = self.check_script("rename.sh", 1, "--check")
+        self.assertCountEqual(lines[:-1], ["docs/late.txt:1:The Acme release", "docs/latin1.txt:1:caf� Acme ships"])
+        self.assertEqual(lines[-1], "rename-check: 2 occurrence(s) outside the derived-identifier positions")
 
     def test_rename_skips_generated_swift_with_long_second_line(self):
         self.write_project_identity()
@@ -1181,6 +1326,25 @@ class RepositoryScriptTests(unittest.TestCase):
                                     "more than one top-level non-private type declaration")
             lines = self.check_script("check_module_files.sh", 0 if private else 1)
             self.assertCountEqual(lines, ["check_module_files: no violations"] if private else expected)
+
+
+class TodoReportTests(unittest.TestCase):
+    def test_todo_names_checks_as_the_report_does(self):
+        stack = Path(check_config.__file__).resolve().parent.parent
+        with tempfile.TemporaryDirectory() as tmp:
+            app = Path(tmp) / "app"
+            shutil.copytree(stack / "examples/library", app)
+            with (app / "config/mode.toml").open("a", encoding="utf-8") as handle:
+                handle.write('\nbroken = = "x"\n')
+            # Two checks keep the run short; the summary names come from their results.
+            checks = (check_config.check_toml_parse, check_config.check_fill_markers)
+            output = io.StringIO()
+            with mock.patch.object(check_config, "CHECKS", checks), redirect_stdout(output):
+                status = check_config.main(["--stack-root", str(stack), "--app-root", str(app), "--todo"])
+        lines = output.getvalue().splitlines()
+        self.assertEqual(status, 1)
+        self.assertIn("todo: no fill left; 1 of 2 checks passed (failed: toml-parse)", lines)
+        self.assertTrue(any(line.startswith("  toml-parse: config/mode.toml: ") for line in lines), lines)
 
 
 if __name__ == "__main__":

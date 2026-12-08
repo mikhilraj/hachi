@@ -31,15 +31,19 @@
 # - [forbidden_edges] web_source_edges, web_to_web and [forbidden_edges.core_testing_exception].
 #
 # Documented limits, left as review-only rather than checked here (N-1, N-4, N-5):
-# Gradle type-safe project accessors (projects.sdk.testing) are not read; workers/**/*.py
-# imports are not scanned; and bare web package specifiers, package.json exports entries
-# and tsconfig extends/references are not resolved, because a lexical scan cannot follow
-# node_modules or symlinks.
+# Gradle type-safe project accessors (projects.sdk.testing) are not read; a Gradle
+# configuration chosen by a value computed at run time is not followed, so a call through
+# one keeps the configuration of the enclosing call, as an invoked factory result does
+# (testImplementation((listOf("implementation")[0])(project(":sdk:testing"))) and
+# testImplementation(c(project(":sdk:testing"))) after val c = "implementation" both
+# pass); workers/**/*.py imports are not scanned; and bare web package specifiers,
+# package.json exports entries and tsconfig extends/references are not resolved, because
+# a lexical scan cannot follow node_modules or symlinks.
 #
 # --self-test builds throwaway fixture repositories in a mktemp -d tree and asserts that
 # each rule fails on a bad fixture and passes on a good one. It touches no repo file.
 #
-# Updated_on: 6th-Dec-2026
+# Updated_on: 8th-Dec-2026
 # Updated_by: Rusty
 set -euo pipefail
 
@@ -181,7 +185,15 @@ normalize_path() {
 }
 
 # ---------------------------------------------------------------- registry ----
-git ls-files > "$TMP/files"
+# Every scan reads this one list of tracked paths, verbatim and one per line.
+# Without -z, git quotes a path that holds a non-ASCII byte, a quote, a backslash
+# or a control character ("caf\303\251.ts"), and no rule matches the quoted form.
+git ls-files -z > "$TMP/files.z"
+if [ "$(LC_ALL=C tr -dc '\n' < "$TMP/files.z" | wc -c)" -ne 0 ]; then
+  printf 'check-boundaries: a tracked path contains a newline; the scans read one path per line\n' >&2
+  exit 2
+fi
+LC_ALL=C tr '\0' '\n' < "$TMP/files.z" > "$TMP/files"
 awk -F/ '{ print $1 }' "$TMP/files" | sort -u > "$TMP/tracked_root_entries"
 awk '/^\[targets\./ {
        line = $0
@@ -4437,6 +4449,21 @@ EOF
 EOF
   self_test_seal
   self_test_run "multiline workspace name resolves a multiline dependency" 0 "check-boundaries: OK"
+  # Paths are read verbatim: git quotes a non-ASCII name unless it lists them with -z.
+  local accented=$'caf\303\251'
+  self_test_one_file "web/apps/portal/public/$accented.txt" "a non-ASCII tracked path is attributed to its root" 0 \
+    "check-boundaries: OK" <<<"text"
+  self_test_one_file "web/apps/portal/src/$accented.ts" "an import in a non-ASCII path is named" 1 \
+    "web/apps/portal/src/$accented.ts:1: import specifier '../../../../backend/src'" <<'EOF'
+import { Secret } from "../../../../backend/src"
+EOF
+  self_test_one_file "android/app/$accented/build.gradle.kts" "a Gradle file in a non-ASCII path is scanned" 1 \
+    ":sdk:testing is a test-only sdk project" <<'EOF'
+dependencies { implementation(project(":sdk:testing")) }
+EOF
+  self_test_one_file "web/apps/portal/public/a"$'\n'"b.txt" "a tracked path with a newline stops the scan" 2 \
+    "a tracked path contains a newline" <<<"text"
+
   self_test_lexer_cases
 
   # Inject a fatal expansion at the first fixture setup in a child shell. Bash
@@ -4521,7 +4548,7 @@ while IFS= read -r manifest; do
   [ -f "$manifest" ] || continue
   CARGO_MANIFESTS+=("$manifest")
   printf '%s\n' "$manifest" >> "$TMP/cargo_manifests"
-done < <(git ls-files '*Cargo.toml')
+done < <(LC_ALL=C grep -E 'Cargo\.toml$' "$TMP/files" || true)
 
 if [ "${#CARGO_MANIFESTS[@]}" -gt 0 ]; then
   awk '
@@ -5522,7 +5549,7 @@ while IFS= read -r rs_file; do
   [ -n "$rs_file" ] || continue
   [ -f "$rs_file" ] || continue
   RS_EXTERN_FILES+=("$rs_file")
-done < <(git ls-files | grep -E '^(sdk|graphics|desktop)/.*\.rs$' || true)
+done < <(LC_ALL=C grep -E '^(sdk|graphics|desktop)/.*\.rs$' "$TMP/files" || true)
 
 if [ "${#RS_EXTERN_FILES[@]}" -gt 0 ]; then
   while IFS= read -r msg; do
@@ -7295,7 +7322,7 @@ while IFS= read -r build_file; do
   proj=":$(printf '%s' "${build_dir#android/}" | sed 's#/#:#g')"
   [ "$proj" = ":" ] && continue
   printf '%s\t%s\n' "$proj" "$build_file" >> "$TMP/gradle_projects"
-done < <(git ls-files | grep -E '^android/.*/build\.gradle(\.kts)?$' || true)
+done < <(LC_ALL=C grep -E '^android/.*/build\.gradle(\.kts)?$' "$TMP/files" || true)
 sort -u -o "$TMP/gradle_projects" "$TMP/gradle_projects"
 
 is_reserved_sdk_mod() {
@@ -7714,7 +7741,7 @@ while IFS= read -r file; do
         "[dependency_flow.edges]"
     fi
   done < <(grep -nE '^[[:space:]]*#[[:space:]]*include[[:space:]]*[<"]' "$file" || true)
-done < <(git ls-files | grep -E '\.(c|h|cc|hpp|cxx|cpp)$' || true)
+done < <(LC_ALL=C grep -E '\.(c|h|cc|hpp|cxx|cpp)$' "$TMP/files" || true)
 
 # ------------------------------------------------------------------- web ------
 # [forbidden_edges] web_source_edges and web_to_web. The scan runs only when web/ exists.
@@ -8007,7 +8034,7 @@ if [ -d web ]; then
     [ -n "$name" ] || continue
     printf '%s\n' "$name" >> "$TMP/web_pkg_names"
     printf '%s\t%s\n' "$name" "$(dirname "$file")" >> "$TMP/web_pkg_dirs"
-  done < <(git ls-files | grep -E '^web/.*package\.json$' || true)
+  done < <(LC_ALL=C grep -E '^web/.*package\.json$' "$TMP/files" || true)
   sort -u -o "$TMP/web_pkg_names" "$TMP/web_pkg_names"
   sort -u -o "$TMP/web_pkg_dirs" "$TMP/web_pkg_dirs"
 
@@ -8048,7 +8075,7 @@ if [ -d web ]; then
           ;;
       esac
     done < <(web_json_values deps "$file")
-  done < <(git ls-files | grep -E '^web/.*package\.json$' || true)
+  done < <(LC_ALL=C grep -E '^web/.*package\.json$' "$TMP/files" || true)
 
   # tsconfig[.base].json paths, resolved from compilerOptions.baseUrl when present.
   while IFS= read -r file; do
@@ -8082,7 +8109,7 @@ if [ -d web ]; then
       esac
       web_check_relative "$file" "$lineno" "$val_check" "$base_abs" "tsconfig path"
     done < <(web_json_values paths "$file")
-  done < <(git ls-files | grep -E '^web/.*tsconfig[^/]*\.json$' || true)
+  done < <(LC_ALL=C grep -E '^web/.*tsconfig[^/]*\.json$' "$TMP/files" || true)
 
   # Imports and Vite aliases share one JS/TS lexer. Comments and whitespace do
   # not produce tokens, so property keys can be separated from their colons.
@@ -8125,7 +8152,12 @@ if [ -d web ]; then
         if (key == "abstract" && kind == "word" && value == "new") return 1
         return punct ~ /^[,;}]$/
       }
+      # An identifier named as or satisfies can end a type. An operand after
+      # it shows that the word was the assertion operator of a value.
       function keyword_operand(prefix, kind, value, punct) {
+        if (prefix == "as-name")
+          return (kind ~ /^(number|string|regex|static_template|expression|interpolation)$/ ||
+                  punct ~ /^[{(]$/ || (kind == "word" && value !~ /^(extends|is|in|as|satisfies)$/))
         if (prefix !~ /^(void|await|yield)$/) return 0
         return (kind ~ /^(number|string|regex|static_template|expression|interpolation)$/ ||
                 punct ~ /^[{(]$/ || (prefix != "void" && punct == "[") ||
@@ -8232,7 +8264,9 @@ if [ -d web ]; then
             pat[d,"in-operand"] = "assertion"
             return
           }
-          if (group == "in-object" && p == ":" && operand == "group") {
+          # A member named new can also take a return type before its body.
+          if (group == "in-object" && p == ":" &&
+              (operand == "group" || (operand == "constructor-group" && method_return))) {
             if (!method_return) return pattern_fail(pat, d, heads)
             pat[d,"in-operand"] = "method-return"
             return
@@ -8248,8 +8282,8 @@ if [ -d web ]; then
           delete pat[d,"in-operand"]
           if (p ~ /^[(\[{]$/) {
             # Function and method bodies contain statements. Their semicolons
-            # do not delimit properties of a mapped operand.
-            if (!active || (p == "{" && operand ~ /^(group|arrow)$/)) child = "key-expr"
+            # do not delimit properties of a mapped operand. A method can be named new.
+            if (!active || (p == "{" && operand ~ /^(group|constructor-group|arrow)$/)) child = "key-expr"
             else if (p == "(") child = "in-paren"
             else if (p == "{") child = "in-object"
             else child = (after_value && operand != "unary" ? "in-index" : "in-array")
@@ -8358,9 +8392,11 @@ if [ -d web ]; then
         if (bare_angles[depth]) {
           # A method name may be followed by a parameter list. A property value
           # in the very same braces may instead be a call.
+          # A void, await or yield type can end a member before a line break.
           key_start = (!angles[depth] && type_group[depth] == "{" && (previous ~ /^[{,;]$/ || type_suffix[depth] == "readonly" ||
                        (expect_member_punct && member_word ~ /^(get|set|readonly)$/) ||
-                       (newline && !regex_ok && previous !~ /^(typeof|keyof|readonly|extends|is-predicate|infer|unique|abstract|:|statement-colon)$/ &&
+                       (newline && (!regex_ok || previous ~ /^(void|await|yield)$/) &&
+                        previous !~ /^(typeof|keyof|readonly|extends|is-predicate|infer|unique|abstract|:|statement-colon)$/ &&
                         !(kind == "word" && value ~ /^(extends|is)$/))))
           if (key_start) delete member_colon[depth]
           member_signature = (!angles[depth] && type_group[depth] == "{" &&
@@ -8379,8 +8415,11 @@ if [ -d web ]; then
             if (param_head[depth] == "invalid" && (requires_signature[depth] || punct == ","))
               value_expression()
           }
+          # A member cannot start with a brace, and a complete member type cannot
+          # be followed by one: that brace is the body of an object literal method.
           if ((type_group[depth] == "{" && binding[depth,"kind"] != "obj" &&
                ((!angles[depth] && invalid_member_token(previous, punct)) ||
+                (!angles[depth] && punct == "{" && (key_start || (member_colon[depth] && !type_value_prefix(previous)))) ||
                 (expect_member_punct && !member_follower(member_word, kind, value, punct)) ||
                 (statement_key(word_prefix) && punct !~ /^[:?(<]$/) ||
                 (!newline && previous == ")" && kind != "punct") ||
@@ -8388,14 +8427,15 @@ if [ -d web ]; then
               (previous == ">" && !key_start && operand_after_generic(kind, value)) ||
               (word_prefix == "typeof" && kind != "word") ||
               (word_prefix == "new" && punct !~ /^[<(]$/ && !(type_group[depth] == "[" && punct ~ /^[:?]$/)) ||
-              keyword_operand(word_prefix, kind, value, punct) ||
+              (!key_start && keyword_operand(word_prefix, kind, value, punct)) ||
               (kind == "word" && !key_start && previous !~ /^[.#]$/ &&
                (value ~ /^(delete|class|super|debugger)$/ ||
-                (value ~ /^(as|satisfies)$/ && !regex_ok && !asserts_subject && type_group[depth] != "mapped-key"))))
+                (as_operator && type_group[depth] != "mapped-key"))))
             value_expression()
           expect_member_punct = (key_start && kind ~ /^(word|string|number)$/)
           member_word = (kind == "word" ? value : "")
-          word_prefix = (kind == "word" && !asserts_subject && !key_start && previous !~ /^[.#]$/ ? value : "")
+          word_prefix = ""
+          if (kind == "word" && !asserts_subject && !key_start && previous !~ /^[.#]$/) word_prefix = (as_name ? "as-name" : value)
           call_in_value = !method_key
           method_key = (key_start && kind ~ /^(word|string|number)$/) ||
                        (punct == "]" && type_group[depth] == "mapped-key")
@@ -8482,6 +8522,14 @@ if [ -d web ]; then
         }
         return (vk[k] ~ /^(number|string|static_template|expression|regex)$/ || vp[k] ~ /^[])}!>]$/)
       }
+      # Inside a type candidate, as asserts only a complete operand. After an
+      # operator or a type prefix it is the name of a type or a binding. Like
+      # the streaming lexer, take asserts as a prefix only in a return type.
+      function vite_as_operator(at) {
+        return (vk[at-1] ~ /^(number|string|regex|static_template|expression)$/ || vp[at-1] ~ /^[])}>!]$/ ||
+                (vk[at-1] == "word" && vv[at-1] !~ /^(is|keyof|typeof|readonly|infer|unique|extends|in|as|satisfies)$/ &&
+                 !(vv[at-1] == "asserts" && vp[at-2] ~ /^(:|=>)$/)))
+      }
       function vite_member_start(at, previous_key) {
         return (vp[at-1] ~ /^[{;,]$/ || (previous_key == at-1 && vv[at-1] ~ /^(get|set|readonly)$/) ||
                 (vv[at] == "readonly" && vp[at-1] ~ /^[+-]$/ && vp[at-2] == "{") ||
@@ -8563,9 +8611,14 @@ if [ -d web ]; then
               j = import_end
               continue
             }
-            # A call is a value expression. Object type members can have method signatures.
+            # A member cannot start with a brace, and a complete member type
+            # cannot be followed by one: that brace is a method body.
+            if (p == "{" && opener[level] == "{" &&
+                (member_start || (member_colon[level] && !type_value_prefix(vp[j-1] ? vp[j-1] : vv[j-1])))) break
+            # A call is a value expression. Object type members can have method
+            # and call signatures, including one that starts a new line.
             if (p == "{" && vp[j-1] == ")") break
-            if (p == "(" && !method && (vp[j-1] ~ /^(\)|\]|\}|!)$/ ||
+            if (p == "(" && !method && !member_start && (vp[j-1] ~ /^(\)|\]|\}|!)$/ ||
                 ((vk[j-1] ~ /^(number|string|regex|static_template|expression)$/ ||
                   (vk[j-1] == "word" && vv[j-1] !~ /^(import|new|extends|keyof|typeof|readonly|is)$/)) &&
                  (opener[level] ~ /^[<(\[]$/ || vp[j-2] ~ /^[:=?|&.(\[]$/ || vv[j-2] ~ /^(new|yield)$/ ||
@@ -8617,13 +8670,14 @@ if [ -d web ]; then
                       (vp[j+1] == ":" || (vp[j+1] == "?" && vp[j+2] == ":"))) ||
                       (opener[level] == "{" && key_end[level] == j && vp[j+1] ~ /^[:?(<]$/))
             if (member || (opener[level] == "(" && head[level] == "name" && vp[j+1] ~ /^[:?]$/)) continue
-            if ((vv[j] ~ /^(as|satisfies)$/ && vv[j-1] != "asserts" && !mapped_key[level] &&
-                 !(vp[j-1] ~ /^(=>|:)$/ && vk[j+1] == "word" && vv[j+1] == "is" && vl[j] == vl[j+1])) ||
+            if ((vv[j] ~ /^(as|satisfies)$/ && !mapped_key[level] && vite_as_operator(j)) ||
                 vv[j] ~ /^(delete|instanceof|return|throw|function|class|super|let|var|const|try|catch|finally|do|while|for|switch|if|else|break|continue|debugger)$/ ||
                 (vv[j] == "new" && vp[j+1] != "<" &&
                  !(vp[j+1] == "(" && vp[vite_type_group(j+1)+1] ~ /^(=>|:)$/)) ||
                 (vv[j] == "import" && vp[j+1] == ".") ||
-                keyword_operand(vv[j], vk[j+1], vv[j+1], vp[j+1]) ||
+                (keyword_operand((vv[j] ~ /^(as|satisfies)$/ && !mapped_key[level] ? "as-name" : vv[j]),
+                                 vk[j+1], vv[j+1], vp[j+1]) &&
+                 !(opener[level] == "{" && vite_member_start(j+1, key_end[level]))) ||
                 (vv[j] == "in" && !(mapped_key[level] && vp[j-2] == "[" && vk[j-1] == "word")) ||
                 (vv[j] == "typeof" && vk[j+1] != "word")) break
             if (vv[j] == "extends") has_extends[level] = 1
@@ -8876,12 +8930,20 @@ if [ -d web ]; then
             module_attr = (asi_decl[depth] == "module" && word ~ /^(with|assert)$/)
             asserts_subject = (previous == "asserts" && predicate_name &&
                               (type_expr[depth] || bare_angles[depth] || pending_decl() || body[depth] || class_member_type[depth]))
+            # Only a complete operand takes an assertion. In an operand position,
+            # including the one after a type operator, as is a type or binding name.
+            as_name = as_operator = 0
+            if (word ~ /^(as|satisfies)$/ && previous !~ /^[.#]$/ && !asserts_subject) {
+              as_operator = (!regex_ok && previous !~ /^(is-predicate|keyof|readonly|extends|infer|unique|as|satisfies)$/)
+              as_name = !as_operator
+            }
             token("word", word)
             if (asserts_subject) word = "predicate-subject"
             asserts_subject = 0
             if (module_attr) word = "module-attr"
             else if (word == "as" && previous == "export") word = "export-as"
             else if (word == "namespace" && previous == "export-as") word = "export-namespace"
+            else if (as_name) word = "as-name"
             member = (previous == "." || previous == "#")
             restricted_break = (newline && previous ~ /^(return|yield)$/)
             label = (!member && (statement || restricted_break || (newline && !regex_ok)) &&
@@ -8973,7 +9035,8 @@ if [ -d web ]; then
                  (type_group[depth] == "{" && substr(s, i, 3) == "..."))) ||
                 (c == "=" && (!angles[depth] || (angles[depth] == 1 && bare_angles[depth] != "nested"))) ||
                 (c == "(" && previous == ">" && !parameter_list) ||
-                (c == "(" && (type_group[depth] != "{" || call_in_value) && (previous ~ /^(\)|\]|\}|!)$/ ||
+                (c == "(" && parameter_list != "member" && (type_group[depth] != "{" || call_in_value) &&
+                 (previous ~ /^(\)|\]|\}|!)$/ ||
                  (previous ~ /^[A-Za-z_$]/ && previous !~ /^(import|new|extends|keyof|typeof|readonly|is-predicate)$/ &&
                   !(type_group[depth] == "mapped-key" && previous ~ /^(in|as)$/)))) ||
                 (c == "{" && previous == ")") ||
@@ -8992,11 +9055,13 @@ if [ -d web ]; then
             sub(/\?$/, ":", conditional_type[depth,level])
           } else if (c == ":" && conditional_type[depth,level] ~ /:$/) {
             sub(/:$/, "", conditional_type[depth,level])
+          } else if (c == ":" && bare_angles[depth] && type_group[depth] == "{" && !level &&
+                     binding[depth,"kind"] !~ /^(obj|arr)$/) {
+            # Object braces inside a binding expression still take one colon per member.
+            if (member_colon[depth]) value_expression()
+            else member_colon[depth] = 1
           } else if ((c == "?" || c == ":") && !binding[depth,"kind"]) {
-            if (c == ":" && bare_angles[depth] && type_group[depth] == "{" && !level) {
-              if (member_colon[depth]) value_expression()
-              else member_colon[depth] = 1
-            } else if (!type_group[depth] && !angles[depth]) clear_expression(depth)
+            if (!type_group[depth] && !angles[depth]) clear_expression(depth)
             else if (c == "?" && bare_angles[depth]) type_suffix[depth] = (!call_in_value ? "optional-method" : "optional")
           } else if (c == ",") delete conditional_type[depth,level]
           if (c == "," && bare_angles[depth] && type_group[depth] == "(" && !level &&
@@ -9169,7 +9234,7 @@ if [ -d web ]; then
       printf -v value '%b' "$value"
       web_check_relative "$file" "$lineno" "$value" "$ROOT_ABS/$file_dir" "Vite alias"
     done < <(web_js_paths vite "$file")
-  done < <(git ls-files | grep -E '^web/.*vite\.config\.[A-Za-z]+$' || true)
+  done < <(LC_ALL=C grep -E '^web/.*vite\.config\.[A-Za-z]+$' "$TMP/files" || true)
 
   # Relative import/export-from/require specifiers; unified lexer tracking comments,
   # multi-line template `${...}` expressions, and regex literals `/.../`.
@@ -9185,7 +9250,7 @@ if [ -d web ]; then
       esac
       web_check_relative "$file" "$lineno" "$spec" "$ROOT_ABS/$file_dir" "import specifier"
     done < <(web_js_paths imports "$file")
-  done < <(git ls-files | grep -E '^web/.*\.(ts|tsx|js|jsx|mjs|cjs|mts|cts|vue|svelte)$' || true)
+  done < <(LC_ALL=C grep -E '^web/.*\.(ts|tsx|js|jsx|mjs|cjs|mts|cts|vue|svelte)$' "$TMP/files" || true)
 fi
 
 # ------------------------------------------------------------- iOS package ----
@@ -9210,7 +9275,7 @@ while IFS= read -r file; do
     violation "$file:$lineno: an ios file reaches another workspace" \
       "(the swift-sdk edge is artefact-only: [dependency_flow.edges])"
   done < <(grep -nE '\.\./backend|(^|[^A-Za-z0-9_])backend/|\.\./contracts|(^|[^A-Za-z0-9_])contracts/crates|\.\./sdk|(^|[^A-Za-z0-9_])sdk/crates' "$file" || true)
-done < <(git ls-files 'ios/*' | grep -E '\.(swift|c|h|toml|py|sh)$' || true)
+done < <(LC_ALL=C grep -E '^ios/.*\.(swift|c|h|toml|py|sh)$' "$TMP/files" || true)
 
 # --------------------------------------------------------------- verdict ----
 if [ "$VIOLATIONS" -gt 0 ]; then
