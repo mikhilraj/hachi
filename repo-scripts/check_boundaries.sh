@@ -6232,18 +6232,35 @@ gradle_project_decls() {
       cursor["tail"] = substr(s, end_at + 1)
       return substr(s, 1, end_at)
     }
-    function cfg_annotations(cursor, type_modifier,   s, ahead) {
+    function cfg_annotation_segment(cursor,   s) {
+      s = cfg_rest(cursor)
+      if (!match(s, /^([[:alpha:]_][[:alnum:]_]*|`[^`]+`)/)) return ""
+      cursor["tail"] = substr(s, RLENGTH + 1)
+      return substr(s, 1, RLENGTH)
+    }
+    function cfg_annotations(cursor, type_modifier,   s, segment, ahead) {
       s = cfg_rest(cursor)
       while (s ~ /^@/) {
-        if (s ~ /^@\[/) {
+        cursor["tail"] = substr(s, 2)
+        segment = cfg_annotation_segment(cursor)
+        s = cfg_rest(cursor)
+        if (segment ~ /^(file|property|field|get|set|receiver|param|setparam|delegate)$/ && s ~ /^:/) {
           cursor["tail"] = substr(s, 2)
+          segment = cfg_annotation_segment(cursor)
+          s = cfg_rest(cursor)
+        }
+        if (segment == "" && s ~ /^\[/) {
           if (!cfg_group(cursor)) return 0
           s = cfg_rest(cursor)
           continue
         }
-        if (!sub(/^@([[:alnum:]_]+|`[^`]+`)(\.([[:alnum:]_]+|`[^`]+`))*/, "", s)) return 0
-        cursor["tail"] = s
-        if (cfg_rest(cursor) ~ /^</ && !cfg_group(cursor)) return 0
+        if (segment == "") return 0
+        while (s ~ /^\./) {
+          cursor["tail"] = substr(s, 2)
+          if (cfg_annotation_segment(cursor) == "") return 0
+          s = cfg_rest(cursor)
+        }
+        if (s ~ /^</ && !cfg_group(cursor)) return 0
         s = cfg_rest(cursor)
         if (s ~ /^\(/) {
           ahead = cursor["ahead"]
@@ -8040,6 +8057,12 @@ if [ -d web ]; then
       # A candidate includes the types inside its nested delimiters. Evidence
       # of a value expression there also rules out the enclosing type arguments.
       function value_expression(   d) {
+        # Computed property names allow expressions in either interpretation.
+        # Other value expressions, such as defaults, require a binding signature.
+        if (binding[depth,"kind"]) {
+          if (binding[depth,"kind"] !~ /^(key|key-expr)$/) binding_required[binding[depth,"owner"]] = 1
+          return
+        }
         for (d = depth; bare_angles[d] == "nested"; d--) {
           delete type_group[d]
           clear_expression(d)
@@ -8081,6 +8104,9 @@ if [ -d web ]; then
         if (signature == "fn") return p == "=>"
         return p == ":" || (signature == "setter" && p ~ /^[;,}]$/)
       }
+      function non_parameter_word(value) {
+        return value ~ /^(break|case|catch|class|const|continue|debugger|default|delete|do|else|export|extends|false|finally|for|function|if|import|in|instanceof|new|null|return|super|switch|throw|true|try|typeof|var|void|while|with)$/
+      }
       # Parenthesized types and parameter lists share their opening token. A
       # comma, signature introducer or following arrow requires actual bindings.
       function parameter_head(state, kind, value, p) {
@@ -8090,7 +8116,7 @@ if [ -d web ]; then
         if (state == "start" && p == ")") return state
         if (state == "start" || state == "rest") {
           if (p == "{" || p == "[") return "pattern"
-          if (kind == "word" && value !~ /^(break|case|catch|class|const|continue|debugger|default|delete|do|else|export|extends|false|finally|for|function|if|import|in|instanceof|new|null|return|super|switch|throw|true|try|typeof|var|void|while|with)$/) return "name"
+          if (kind == "word" && !non_parameter_word(value)) return "name"
         } else if (state ~ /^(name|pattern|optional|type)$/) {
           if (p == ",") return "start"
           if (p == ")" || state == "type") return state
@@ -8098,6 +8124,93 @@ if [ -d web ]; then
           if (p == "?" && state ~ /^(name|pattern)$/) return "optional"
         }
         return "invalid"
+      }
+      function pattern_clear(pat, d) {
+        delete pat[d,"kind"]; delete pat[d,"owner"]; delete pat[d,"state"]
+        delete pat[d,"questions"]; delete pat[d,"angles"]; delete pat[d,"in-operand"]
+      }
+      function pattern_push(pat, d, owner, group) {
+        pat[d,"owner"] = owner
+        pat[d,"kind"] = group
+        pat[d,"state"] = "entry"
+      }
+      function pattern_fail(pat, d, heads,   owner) {
+        owner = pat[d,"owner"]
+        heads[owner] = "invalid"
+        while (d > owner) pattern_clear(pat, d--)
+        return owner
+      }
+      # Follow only the binding interpretation of a possible parameter. A bad
+      # binding can still be a valid parenthesized type, until an arrow or a
+      # signature requires parameters. Expression groups own their delimiters.
+      function pattern_step(pat, d, heads, kind, value, p, question,   group, state, close_p, owner, operand, after_value) {
+        group = pat[d,"kind"]; state = pat[d,"state"]; owner = pat[d,"owner"]
+        close_p = (group == "obj" ? "}" : "]")
+        if (group == "key" || group == "key-expr") {
+          # A mapped key starts with a name and the in operator. Its operand may be
+          # parenthesized or qualified. An assertion starts a separate type.
+          operand = pat[d,"in-operand"]
+          after_value = (operand != "" && operand !~ /^(key-name|in-start|member-name)$/)
+          if ((after_value && kind == "word" && value == "extends") ||
+              (operand ~ /^(keyof|readonly|unique|infer)$/ && (kind ~ /^(string|number)$/ || p == "{" ||
+               (kind == "word" && value !~ /^(as|satisfies|in|instanceof)$/))))
+            return pattern_fail(pat, d, heads)
+          if (p ~ /^[(\[{]$/) pattern_push(pat, d+1, owner, "key-expr")
+          delete pat[d,"in-operand"]
+          if (group == "key" && state == "entry" && kind == "word") pat[d,"in-operand"] = "key-name"
+          else if (operand == "key-name" && kind == "word" && value == "in") pat[d,"in-operand"] = "in-start"
+          else if (operand == "in-start" && kind == "word") pat[d,"in-operand"] = value
+          else if (operand == "in-start" && p == "(") {
+            pat[d+1,"in-operand"] = "in-start"
+            pat[d,"in-operand"] = "value"
+          } else if (after_value && p == ".") pat[d,"in-operand"] = "member-name"
+          else if (operand == "member-name" && kind == "word") pat[d,"in-operand"] = "value"
+          else if (after_value && p == "[" && operand !~ /^(await|yield|typeof|void|new|delete)$/) {
+            pat[d+1,"state"] = "index-start"
+            pat[d,"in-operand"] = "value"
+          }
+        } else if ((group == "expr" || state ~ /^default/) && p ~ /^[(\[{]$/)
+          pattern_push(pat, d+1, owner, "expr")
+        if (group == "expr" || group == "key-expr") {
+          if (state == "index-start" && p == "]") return pattern_fail(pat, d, heads)
+          pat[d,"state"] = "expression"
+          return
+        }
+        if (group == "key" || state ~ /^default/) {
+          if (group == "key" ? p == "]" : ((p == "," && !pat[d,"angles"]) || p == close_p)) {
+            if (state == "entry" || state == "default-start" || pat[d,"questions"])
+              return pattern_fail(pat, d, heads)
+            pat[d,"state"] = (p == "," ? "entry" : "after")
+          } else {
+            if (p == ":" && group == "key" && !pat[d,"questions"]) return pattern_fail(pat, d, heads)
+            if (p == ":" && pat[d,"questions"]) pat[d,"questions"]--
+            if (question) pat[d,"questions"]++
+            if (p == ";" || (group == "key" && p == "," && !pat[d,"angles"])) return pattern_fail(pat, d, heads)
+            if (p == "<") pat[d,"angles"]++
+            if (p == ">" && pat[d,"angles"]) pat[d,"angles"]--
+            pat[d,"state"] = (group == "key" ? "expression" : "default")
+          }
+          return
+        }
+        if (p == close_p && state ~ /^(entry|shorthand|after|after-rest)$/) return
+        if (p == "," && (state ~ /^(shorthand|after|after-rest)$/ || (state == "entry" && group == "arr")))
+          pat[d,"state"] = "entry"
+        else if (p == "=" && state ~ /^(shorthand|after)$/) pat[d,"state"] = "default-start"
+        else if (p == "." && state == "entry") pat[d,"state"] = "dot2"
+        else if (p == "." && state == "dot2") pat[d,"state"] = "dot3"
+        else if (p == "." && state == "dot3") pat[d,"state"] = "rest"
+        else if (group == "obj" && state == "entry" && p == "[") {
+          pat[d,"state"] = "key"
+          pattern_push(pat, d+1, owner, "key")
+        } else if (group == "obj" && state == "entry" && kind ~ /^(word|string|number)$/)
+          pat[d,"state"] = (kind == "word" ? "shorthand" : "key")
+        else if (group == "obj" && p == ":" && state ~ /^(key|shorthand)$/) pat[d,"state"] = "target"
+        else if (state == "target" || state == "rest" || (group == "arr" && state == "entry")) {
+          if (p ~ /^[[{]$/ && !(state == "rest" && group == "obj"))
+            pattern_push(pat, d+1, owner, (p == "{" ? "obj" : "arr"))
+          else if (kind != "word" || non_parameter_word(value)) return pattern_fail(pat, d, heads)
+          pat[d,"state"] = (state == "rest" ? "after-rest" : "after")
+        } else return pattern_fail(pat, d, heads)
       }
       # The optional second argument of an import type is { with: { ... } }.
       # Ordinary dynamic imports may instead receive arbitrary runtime expressions.
@@ -8113,12 +8226,18 @@ if [ -d web ]; then
         if (p == "}" && state ~ /^(after-attributes|close-options)$/) return "close"
         return ""
       }
-      function token(kind, value, line,   punct, expected, key_start) {
+      function token(kind, value, line,   punct, expected, key_start, question, owner) {
         if (!line) line = FNR
         last_kind = kind
         newline = (line > last_line)
         last_line = FNR
         punct = (kind == "punct" ? value : "")
+        question = (punct == "?" && two != "??" && substr(s, i-1, 1) != "?" &&
+                    (two != "?." || substr(s, i+2, 1) ~ /[0-9]/))
+        if (binding[depth,"kind"]) {
+          owner = pattern_step(binding, depth, param_head, kind, value, punct, question)
+          if (owner && binding_required[owner]) value_expression()
+        }
         parameter_list = member_signature = ""
         if (import_type_state == "attributes") {
           if (punct == "}" && depth == attributes_depth) import_type_state = "after-attributes"
@@ -8145,18 +8264,20 @@ if [ -d web ]; then
             else if (word_prefix == "import" && !import_type_state) import_type_state = "specifier"
           }
           if (type_group[depth] == "(" && punct == ";") value_expression()
-          if (type_group[depth] == "(" && !angles[depth] && !import_paren[depth]) {
+          if (type_group[depth] == "(" && !angles[depth] && !import_paren[depth] && !binding[depth,"kind"]) {
             param_head[depth] = parameter_head(param_head[depth], kind, value, punct)
+            if (param_head[depth] == "pattern" && punct ~ /^[[{]$/)
+              pattern_push(binding, depth+1, depth, (punct == "{" ? "obj" : "arr"))
             if (param_head[depth] == "invalid" && (requires_signature[depth] || punct == ","))
               value_expression()
           }
-          if ((type_group[depth] == "{" && !angles[depth] && invalid_member_token(previous, punct)) ||
+          if ((type_group[depth] == "{" && binding[depth,"kind"] != "obj" &&
+               ((!angles[depth] && invalid_member_token(previous, punct)) ||
+                (expect_member_punct && !member_follower(member_word, kind, value, punct)) ||
+                (statement_key(word_prefix) && punct !~ /^[:?(<]$/) ||
+                (!newline && previous == ")" && kind != "punct") ||
+                (!newline && word_prefix && kind == "word" && adjacent_type_words(word_prefix, value)))) ||
               (previous == ">" && !key_start && operand_after_generic(kind, value)) ||
-              (expect_member_punct && !member_follower(member_word, kind, value, punct)) ||
-              (type_group[depth] == "{" && statement_key(word_prefix) && punct !~ /^[:?(<]$/) ||
-              (type_group[depth] == "{" && !newline && previous == ")" && kind != "punct") ||
-              (type_group[depth] == "{" && !newline && word_prefix && kind == "word" &&
-               adjacent_type_words(word_prefix, value)) ||
               (word_prefix == "typeof" && kind != "word") ||
               (word_prefix == "new" && punct !~ /^[<(]$/) ||
               keyword_operand(word_prefix, kind, value, punct) ||
@@ -8228,6 +8349,7 @@ if [ -d web ]; then
         ++nt
         vk[nt] = (kind == "expression" && template_mode[sp] == "expr" ? "interpolation" : kind)
         vv[nt] = value; vp[nt] = punct; vl[nt] = line
+        if (question) vite_question[nt] = 1
         if (punct == "<" && template_mode[sp] == "expr") vite_enclosing_interpolation[nt] = interpolation_token[sp]
         embedded[nt] = (sp > (kind == "static_template" ? 1 : 0))
       }
@@ -8258,7 +8380,7 @@ if [ -d web ]; then
                 (vl[at-1] < vl[at] && (vk[at-1] ~ /^(word|string|number)$/ || vp[at-1] ~ /^[])}>]$/) &&
                  vv[at-1] !~ /^(typeof|keyof|extends|is|infer|unique|abstract)$/ && vv[at] !~ /^(extends|is)$/))
       }
-      function type_args_end(at, context,   j, p, level, opener, nested, has_extends, conditional, params, head, indexed, pattern, member, prefix, next_p, method, generic_params, key_end, setter, member_start, generic_end, generic_kind, interpolation_end, interp_level, interp_count, limit, member_colon, mapped_key, import_end) {
+      function type_args_end(at, context,   j, p, level, opener, nested, has_extends, conditional, params, head, paren_at, ta_pat, d, indexed, member, prefix, next_p, method, generic_params, key_end, setter, member_start, generic_end, generic_kind, interpolation_end, interp_level, interp_count, limit, member_colon, mapped_key, import_end) {
         prefix = (context == "cast")
         opener[level = 1] = "<"
         # A candidate beginning in a substitution must also end inside it.
@@ -8273,6 +8395,24 @@ if [ -d web ]; then
           if (opener[level] == "(") {
             head[level] = parameter_head(head[level], vk[j], vv[j], p)
             if (head[level] == "invalid" && (params[level] || p == "," || (p == ")" && vp[j+1] == "=>"))) break
+            if (head[level] == "pattern" && p ~ /^[[{]$/ &&
+                (params[level] || vp[vite_type_group(paren_at[level])+1] == "=>")) {
+              # The signature requires a binding. Consume its balanced pattern
+              # here so defaults and computed keys can contain value expressions.
+              d = level + 1
+              pattern_push(ta_pat, d, level, (p == "{" ? "obj" : "arr"))
+              while (++j <= limit) {
+                if (vite_template_end[j]) j = vite_template_end[j]
+                p = vp[j]
+                if (pattern_step(ta_pat, d, head, vk[j], vv[j], p, vite_question[j])) return 0
+                if (p ~ /^[(\[{]$/) d++
+                else if (p ~ /^[])}]$/) {
+                  pattern_clear(ta_pat, d)
+                  if (--d == level) break
+                }
+              }
+              continue
+            }
           }
           member_start = (opener[level] == "{" && vite_member_start(j, key_end[level]))
           if (vp[j-1] == ">" && !member_start && (operand_after_generic(vk[j], vv[j]) || vite_template_end[j])) break
@@ -8284,9 +8424,19 @@ if [ -d web ]; then
             if (member_start) {
               delete member_colon[level]
               if (vk[j] ~ /^(word|string|number)$/) {
-                if (!member_follower((vk[j] == "word" ? vv[j] : ""), vk[j+1], vv[j+1], vp[j+1])) break
                 key_end[level] = j
-              } else if (p == "[") key_end[level] = vite_type_group(j)
+                # A grouped object type can have an unannotated keyword property.
+                if (opener[level-1] == "(" && head[level-1] == "pattern" &&
+                    vk[j] == "word" && vp[j+1] ~ /^[,;}]$/) continue
+                if (!member_follower((vk[j] == "word" ? vv[j] : ""), vk[j+1], vv[j+1], vp[j+1])) break
+              } else if (p == "[") {
+                key_end[level] = vite_type_group(j)
+                # A computed property can have an expression before its type.
+                if (key_end[level] && vp[key_end[level]+1] == ":") {
+                  j = key_end[level]
+                  continue
+                }
+              }
               setter[level] = (vv[j-1] == "set")
             }
           }
@@ -8322,9 +8472,7 @@ if [ -d web ]; then
             if (generic_params[level] && vk[j+1] != "word") break
             indexed[level] = (p == "[" && (member_start || vp[j-1] ~ /^[])}>]$/ || vk[j-1] ~ /^(number|string|static_template|expression)$/ ||
                               (vk[j-1] == "word" && vv[j-1] !~ /^(readonly|keyof|extends|in|is|as)$/)))
-            pattern[level] = (p == "{" && opener[level-1] == "(" && head[level-1] == "pattern" &&
-                              vp[vite_type_group(j)+1] == ":")
-            if (p == "(") head[level] = "start"
+            if (p == "(") { head[level] = "start"; paren_at[level] = j }
             if (p != "<") nested++
           } else if (p == ">=" && level > 1 && opener[level] == "<" && opener[level-1] == "<") {
             # Array<T>=Default closes the constraint and starts the default.
@@ -8398,7 +8546,7 @@ if [ -d web ]; then
           else if (p == "=" && (opener[level] != "<" || (level == 1 && context != "parameters"))) break
           else if (p == "." && (vp[j-1] ~ /^(\]|\}|>)$/ || vk[j-1] ~ /^(number|string|regex|static_template|expression)$/ ||
                    (vp[j-1] == ")" && import_end != j-1))) break
-          else if (p == "." && vp[j+1] == "." && vp[j+2] == "." && opener[level] !~ /^[(\[]$/ && !pattern[level]) break
+          else if (p == "." && vp[j+1] == "." && vp[j+2] == "." && opener[level] !~ /^[(\[]$/) break
           else if (p == "-" && vk[j+1] == "number" &&
                    (vp[j-1] ~ /^[<(\[,|&?:=]$/ || vv[j-1] ~ /^(extends|typeof)$/)) continue
           else if (p ~ /^[+-]$/ && opener[level] == "{" &&
@@ -8549,6 +8697,8 @@ if [ -d web ]; then
               token("expression", ""); previous = "("; regex_ok = 1; statement = control = 0
               if (mode == "vite") interpolation_token[sp] = nt
               expr_depth[sp] = ++depth
+              if (binding[depth-1,"kind"])
+                pattern_push(binding, depth, binding[depth-1,"owner"], (binding[depth-1,"kind"] ~ /^(key|key-expr)$/ ? "key-expr" : "expr"))
               type_group[depth] = "interpolation"
               bare_angles[depth] = (bare_angles[depth-1] ? "nested" : "")
               delete member_body[depth]; delete block_body[depth]
@@ -8570,6 +8720,7 @@ if [ -d web ]; then
             if (mode == "vite") vite_interpolation_end[interpolation_token[sp]] = nt
             if (bare_angles[depth] == "nested" && angles[depth]) value_expression()
             clear_expression(depth)
+            if (binding[depth,"kind"]) pattern_clear(binding, depth)
             delete type_group[depth]; delete body[depth]; delete asi_decl[depth]; delete var_decl[depth]
             depth--; template_mode[sp] = "text"; continue
           }
@@ -8651,8 +8802,8 @@ if [ -d web ]; then
                       var_decl[depth] != "initializer" && previous !~ /^(let|var|const|as|satisfies)$/)
             regex_ok = (!member && (for_of || word ~ /^(return|case|throw|typeof|instanceof|void|delete|in|yield|await|else|do|export|default)$/))
             if (word ~ /^(void|await|yield)$/ && (type_expr[depth] || pending_decl()) &&
-                previous ~ /^(as|satisfies|=>|:|=|\||&|<|,|\(|\?|is-predicate)$/) regex_ok = 0
-            if (word ~ /^(void|await|yield)$/ && class_member_type[depth] && previous ~ /^(=>|:|statement-colon|\||&|is-predicate)$/) regex_ok = 0
+                previous ~ /^(as|satisfies|=>|:|=|\||&|<|,|\(|\?|is-predicate|keyof|typeof)$/) regex_ok = 0
+            if (word ~ /^(void|await|yield)$/ && class_member_type[depth] && previous ~ /^(=>|:|statement-colon|\||&|is-predicate|keyof|typeof)$/) regex_ok = 0
             predicate = (!member && word == "is" && !newline && predicate_name && previous ~ /^[A-Za-z_$]/)
             predicate_name = (!member && previous ~ /^(=>|:|statement-colon|asserts)$/)
             if (for_of && !member) {
@@ -8720,7 +8871,7 @@ if [ -d web ]; then
             sub(/\?$/, ":", conditional_type[depth,level])
           } else if (c == ":" && conditional_type[depth,level] ~ /:$/) {
             sub(/:$/, "", conditional_type[depth,level])
-          } else if (c == "?" || c == ":") {
+          } else if ((c == "?" || c == ":") && !binding[depth,"kind"]) {
             if (c == ":" && bare_angles[depth] && type_group[depth] == "{" && !level) {
               if (member_colon[depth]) value_expression()
               else member_colon[depth] = 1
@@ -8793,6 +8944,7 @@ if [ -d web ]; then
                 (previous ~ /^(\]|\)|>|\}|literal)$/ || (previous ~ /^[A-Za-z_$]/ &&
                  previous !~ /^(readonly|keyof|extends|in|is-predicate|as)$/)))
             requires_signature[depth+1] = parameter_list
+            delete binding_required[depth+1]
             param_head[depth+1] = "start"
             if (bare_angles[depth]) bare_angles[depth + 1] = "nested"
             if (type_expr[depth] || var_decl[depth] == "type") type_expr[depth + 1] = 1
@@ -8842,6 +8994,8 @@ if [ -d web ]; then
             if (c == "}" && export_list[depth]) asi_decl[depth - 1] = "module"
             closed_params = (c == ")" && method_params[depth])
             closed_bad_param = (c == ")" && param_head[depth] == "invalid")
+            if (c == ")" && binding_required[depth] && !requires_signature[depth]) requires_signature[depth] = "fn"
+            if (binding[depth,"kind"]) pattern_clear(binding, depth)
             closed_decorator = (c == ")" && decorator_args[depth])
             closed_import = (c == ")" && import_paren[depth])
             closed_switch = switch_header[depth]

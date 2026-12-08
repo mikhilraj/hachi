@@ -206,6 +206,59 @@ class DeclarationLexerTests(unittest.TestCase):
             with self.subTest(parameters=parameters):
                 self.assert_ts_division(f"const v = fn<({parameters}) => void>")
 
+    def test_object_and_tuple_return_types_are_not_parameter_patterns(self):
+        results = (
+            "{ readonly a: number }", "{ a?: number }", "{ a: number; b: string }",
+            "{ [k: string]: number }", "{ (): void }", "{ new (): Foo }",
+            "[a: number, b: string]", "[number, ...string[]]", "[number, string?]",
+            "{ x: void }", "{ x: null }", "{ x: true }", "[void]", "[null]",
+            "{ a: number | string }", "{ a: number[] }", "{ get a(): number }",
+            "{ set a(v: number) }", "{ -readonly [K in keyof T]: T[K] }", "{ [K in keyof T]: number }",
+            "{ [K in T[]]: number }", "{ [K in T extends U ? A : B]: number }",
+            "{ [K in (keyof T)]: number }", "{ [K in ns.T[]]: number }", "{ [K in T[I][]]: number }",
+        )
+        for result in results:
+            with self.subTest(result=result):
+                prefix = f"const r = a < ((): ({result}) => 0) > "
+                code = prefix + "/re/ / 1; const y = 1 as UndeclaredBogusType; const z = 1 / 2;"
+                self.assertIn(("UndeclaredBogusType", 0, "cast"), check_config._decl_type_uses(code, "typescript"))
+                uses = check_config._decl_type_uses(prefix + "/FakeRegexType.foo()/i;", "typescript")
+                self.assertNotIn("FakeRegexType", [name for name, _, _ in uses])
+
+    def test_binding_patterns_in_function_types_preserve_division(self):
+        for pattern in (
+            "{ x }", "{ x: alias, y }", "{ x: { y }, z: [w] }", "[, first, , second]",
+            "[head, ...tail]", "{ x, ...rest }", '{ "display-name": label, 7: count, default: fallback }',
+            "{ [key]: item }", "{ [flag ? left : right]: item }", "{ [obj?.key]: [first, { x: alias }] }",
+            "{ x = init(), y: [z = 2] }", "[a = flag ? f() : g(), ...[b]]",
+            "{ x: alias = fn<A, B>(), pattern = /re/ }", "{ [key ?? fallback]: value }",
+            "{ [flag?.5:.3]: value }", "{ [f<A, B>()]: value }", "{ [`item${key}`]: value }",
+            "{ [k in (obj[key])]: value }", "{ [k in ns.values[i]]: value }",
+            "{ [k in (obj as T[])]: value }", "{ [k in ns.values as T[]]: value }",
+            "{ [k in ((): number => 1)]: value }",
+        ):
+            with self.subTest(pattern=pattern):
+                self.assert_ts_division(f"const r = makeFn<({pattern}) => void>")
+
+    def test_parenthesized_types_and_values_with_possible_bindings(self):
+        for result in ("{ [k: string]: number }", "{ [f(k) + 1]: void }", "[number, string?]", "{ return }"):
+            with self.subTest(result=result):
+                self.assert_ts_division(f"const r = makeFn<({result})>")
+        for expr in ("{ ...obj }", "[x = f()]", '{ x: alias = 1 }'):
+            with self.subTest(expr=expr):
+                code = f"const r = a < ({expr}) > /FakeRegexType.foo()/i;"
+                self.assertNotIn("FakeRegexType", [name for name, _, _ in check_config._decl_type_uses(code, "typescript")])
+
+    def test_slash_after_keyof_and_typeof_operands(self):
+        for operand in ("keyof void", "keyof await", "keyof yield", "typeof await",
+                        "typeof yield", "keyof typeof await"):
+            with self.subTest(operand=operand):
+                code = f"const r = x as {operand} / 1; const y = 1 as UndeclaredBogusType; const z = 1 / 2;"
+                self.assertIn(("UndeclaredBogusType", 0, "cast"), check_config._decl_type_uses(code, "typescript"))
+                code = (f"class C {{ k: {operand}\n"
+                        "f(): void { lbl: { break lbl; } /FakeRegexType.foo()/i; } }")
+                self.assertNotIn("FakeRegexType", [name for name, _, _ in check_config._decl_type_uses(code, "typescript")])
+
     def test_predicate_return_types_preserve_slash_context(self):
         for keyword in ("void", "await", "yield"):
             for subject in ("a", "asserts a"):

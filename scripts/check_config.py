@@ -5515,6 +5515,7 @@ _DECL_TS_NUMBER = re.compile(
     r"|(?:\d(?:_?\d)*(?:\.(?:\d(?:_?\d)*)?)?|\.\d(?:_?\d)*)(?:[eE][+-]?\d(?:_?\d)*)?n?"
 )
 _DECL_TS_LINE_BREAK = re.compile(r"[\r\n\u2028\u2029]")
+_DECL_TS_QUESTION_OPERATOR = re.compile(r"\?(?:\?|\.(?![0-9]))")  # x?.5:y starts a conditional.
 _DECL_TS_REGEX_AFTER = frozenset("([,{;:!=?&|+-*%^~<>/") | {
     "return", "case", "throw", "typeof", "instanceof", "void", "delete", "in",
     "yield", "await", "else", "do", "export", "default", "=>", "...",
@@ -5542,7 +5543,8 @@ class _DeclTsScope:
                  "type_expr", "angles", "bare_angles", "type_group", "conditionals", "type_suffix",
                  "requires_signature", "generic_params", "statements", "switch_block", "case_clause",
                  "method_params", "param_head", "class_head", "member_body", "class_method_return",
-                 "computed_name", "generic_method", "decorator_generic", "member_has_type", "outer_classes")
+                 "computed_name", "generic_method", "decorator_generic", "member_has_type", "outer_classes",
+                 "pattern_kind", "pattern_owner", "pattern_stage", "pattern_questions")
 
     def __init__(self, after_close=";", parent=None, opener=None, *, in_for=False):
         self.after_close = after_close
@@ -5552,6 +5554,7 @@ class _DeclTsScope:
         self.conditionals = {}
         self.requires_signature = None
         self.param_head = "start"
+        self._pattern_clear()
         self.method_params = self.class_method_return = False
         self.class_head = self.member_body = self.computed_name = self.generic_method = False
         self.decorator_generic = self.member_has_type = False
@@ -5592,6 +5595,7 @@ class _DeclTsScope:
                 self.param_head = "name"
             elif token in {"{", "["}:
                 self.param_head = "pattern"
+                return "obj" if token == "{" else "arr"
             elif head == "start" and token == "...":
                 self.param_head = "rest"
             elif head != "start" or token != ")":
@@ -5604,6 +5608,110 @@ class _DeclTsScope:
             self.param_head = "type"
         elif head != "type" and token != ")":
             self.param_head = "invalid"
+
+    def pattern_init(self, kind, owner):
+        self.pattern_kind = kind
+        self.pattern_owner = owner
+        self.pattern_stage = "in" if kind == "in-group" else "start"
+        self.pattern_questions = 0
+
+    def _pattern_clear(self):
+        self.pattern_kind = self.pattern_owner = self.pattern_stage = None
+        self.pattern_questions = 0
+
+    def _pattern_fail(self):
+        # The contents can still be a parenthesized type, e.g. ({x: void}).
+        self.pattern_owner.param_head = "invalid"
+        self._pattern_clear()
+
+    def pattern_token(self, token, name, number):
+        """Consume a potential binding element and return the kind of a nested delimiter."""
+        if self.pattern_owner.param_head == "invalid":
+            self._pattern_clear()
+            return
+        kind, stage = self.pattern_kind, self.pattern_stage
+        nested = token in {"(", "[", "{"}
+        if kind == "key-index":
+            if token == "]":  # T[] is an array type. A value index needs an expression.
+                self._pattern_fail()
+                return
+            self.pattern_kind = kind = "key-expression"
+        if kind in {"expression", "key-expression"}:
+            return kind if nested else None
+        if kind in {"computed", "in-group"}:
+            # An index signature has a bare colon. A conditional key pairs it with '?'.
+            if token == ("]" if kind == "computed" else ")"):
+                if stage == "start" or self.pattern_questions:
+                    self._pattern_fail()
+            elif kind == "computed" and token == ":" and not self.pattern_questions:
+                self._pattern_fail()
+            elif stage in {"in-type-prefix", "in-operand"} and name == "extends":
+                self._pattern_fail()
+            elif stage == "in-type-prefix" and (name and name not in {"as", "satisfies", "in", "instanceof"}
+                                                or number or token in {"{", "'", '"'}):
+                self._pattern_fail()
+            else:
+                # Grouping and property access continue the operand of 'in'.
+                # Assertions start a type where a suffix such as T[] is valid.
+                if token == "(" and stage == "in":
+                    self.pattern_stage = "in-operand"
+                    return "in-group"
+                if stage in {"in-type-prefix", "in-operand"} and token == "[":
+                    self.pattern_stage = "in-operand"
+                    return "key-index"
+                if stage in {"in-type-prefix", "in-operand"} and token == ".":
+                    self.pattern_stage = "in-member"
+                elif stage == "in-member" and name:
+                    self.pattern_stage = "in-operand"
+                elif stage == "in" and name in {"keyof", "readonly", "unique", "infer"}:
+                    self.pattern_stage = "in-type-prefix"
+                elif stage == "in" and name and name not in {"await", "yield", "typeof", "void", "new", "delete"}:
+                    self.pattern_stage = "in-operand"
+                elif stage == "start" and name:
+                    self.pattern_stage = "first-name"
+                elif stage == "first-name" and name == "in":
+                    self.pattern_stage = "in"
+                else:
+                    self.pattern_stage = "key"
+                if kind == "computed" and token == "?":
+                    self.pattern_questions += 1
+                elif kind == "computed" and token == ":":
+                    self.pattern_questions -= 1
+                return "key-expression" if nested else None
+            return
+        close = "}" if kind == "obj" else "]"
+        if stage in {"initializer", "default"} and (token not in {",", close} or (token == "," and self.angles)):
+            self.pattern_stage = "default"
+            return "expression" if nested else None
+        if token == close and stage in {"start", "key", "bound", "rest-bound", "default"}:
+            return
+        if token == "," and (stage in {"key", "bound", "rest-bound", "default"}
+                             or (stage == "start" and kind == "arr")):
+            self.pattern_stage = "start"
+        elif token == "=" and stage in {"key", "bound"}:
+            self.pattern_stage = "initializer"
+        elif token == ":" and stage in {"key", "colon"}:
+            self.pattern_stage = "target"
+        elif stage == "start" and token == "...":
+            self.pattern_stage = "rest"
+        elif kind == "obj" and stage == "start":
+            if name:
+                self.pattern_stage = "key"
+            elif number or token in {"'", '"', "["}:
+                self.pattern_stage = "colon"
+                if token == "[":
+                    return "computed"
+            else:
+                self._pattern_fail()
+        elif stage in {"target", "rest"} or (kind == "arr" and stage == "start"):
+            self.pattern_stage = "rest-bound" if stage == "rest" else "bound"
+            if name and name not in _DECL_TS_NON_PARAMETER_WORDS:
+                return
+            if token in {"{", "["} and (stage != "rest" or kind == "arr"):
+                return "obj" if token == "{" else "arr"
+            self._pattern_fail()
+        else:
+            self._pattern_fail()
 
 
 def _decl_scan_strings_and_comments(text, lang, *, mask_strings=False, strip_comments=False):
@@ -5636,6 +5744,13 @@ def _decl_scan_strings_and_comments(text, lang, *, mask_strings=False, strip_com
     def value_expression():
         # A value inside a nested delimiter rules out its enclosing candidate.
         for frame in reversed(ts_stack):
+            if frame.pattern_owner and frame.pattern_owner.param_head == "pattern":
+                # Computed property names can contain expressions even in a grouped
+                # type. A binding-only form, such as a default, requires a signature.
+                if frame.pattern_kind not in {"computed", "in-group", "key-expression", "key-index"}:
+                    owner = frame.pattern_owner
+                    owner.requires_signature = owner.requires_signature or "parameters"
+                break
             nested = frame.bare_angles == "nested"
             frame.end_type()
             if not nested:
@@ -5791,6 +5906,7 @@ def _decl_scan_strings_and_comments(text, lang, *, mask_strings=False, strip_com
             # A type/signature can continue on another line. Once a fresh
             # statement starts, its operands must get ordinary division rules.
             c = text[i]
+            child_pattern = None
             member_signature = scope.type_group == "{" and not scope.angles and (
                 ts_method_key or ts_previous in {"{", ";", ","} or scope.type_suffix == "optional")
             parameter_list = None
@@ -5849,6 +5965,8 @@ def _decl_scan_strings_and_comments(text, lang, *, mask_strings=False, strip_com
             if text[i] == "/" and (ts_previous in _DECL_TS_REGEX_AFTER or asi_regex):
                 regex = _DECL_TS_REGEX.match(text, i)
                 if regex:
+                    if scope.pattern_kind:
+                        scope.pattern_token("regex", None, None)
                     if scope.asi_decl:
                         scope.asi_decl = False
                         scope.body = None
@@ -5861,7 +5979,8 @@ def _decl_scan_strings_and_comments(text, lang, *, mask_strings=False, strip_com
                     ts_token_end = i = regex.end()
                     continue
             statement_colon = False
-            if scope.case_clause and c == "?" and not text.startswith(("?.", "??"), i) and text[i-1:i] != "?":
+            ternary_question = c == "?" and text[i-1:i] != "?" and not _DECL_TS_QUESTION_OPERATOR.match(text, i)
+            if scope.case_clause and ternary_question:
                 scope.case_clause += 1
             if c == ":":
                 if scope.case_clause:
@@ -5940,8 +6059,15 @@ def _decl_scan_strings_and_comments(text, lang, *, mask_strings=False, strip_com
                             or (ts_previous == "import-attributes" and c in ",}")
                             or (ts_previous == "," and c == "}")):
                         value_expression()
+                elif scope.pattern_kind:
+                    token = c
+                    if text.startswith("...", i):
+                        token = "..."
+                    elif c == "?" and not ternary_question:
+                        token = "operator"
+                    child_pattern = scope.pattern_token(token, name, number)
                 elif scope.type_group == "(" and not scope.angles:
-                    scope.parameter_token("..." if text.startswith("...", i) else c, name)
+                    child_pattern = scope.parameter_token("..." if text.startswith("...", i) else c, name)
                     if c == ",":
                         scope.requires_signature = scope.requires_signature or "parameters"
                     if scope.param_head == "invalid" and scope.requires_signature:
@@ -5954,16 +6080,17 @@ def _decl_scan_strings_and_comments(text, lang, *, mask_strings=False, strip_com
                                         and name not in {"extends", "is", "in", "as"}
                                         and not (key_start and newline))
                 duplicate_colon = False
-                if scope.type_group == "{" and not scope.angles:
+                if scope.type_group == "{" and not scope.angles and scope.pattern_kind not in {"obj", "arr"}:
                     if c in ",;" or (key_start and (word or number or c in "'\"[(<")):
                         scope.member_has_type = False
                     if c == ":" and scope.conditionals.get(0, [])[-1:] != [":"]:
                         duplicate_colon = scope.member_has_type
                         scope.member_has_type = True
-                if (assignment or call or access or spread or tagged or keyword_operand or keyword or bad_member or adjacent_words
-                        or (scope.type_group == "{" and not newline and ts_previous == ")"
-                            and (word or number or c in "'\"`"))
-                        or empty_member or unbalanced or post_generic_operand or duplicate_colon
+                invalid_member = scope.pattern_kind not in {"obj", "arr"} and (
+                    bad_member or adjacent_words or empty_member
+                    or (scope.type_group == "{" and not newline and ts_previous == ")" and (word or number or c in "'\"`")))
+                if (assignment or call or access or spread or tagged or keyword_operand or keyword or invalid_member
+                        or unbalanced or post_generic_operand or duplicate_colon
                         or c in "!~#" or text.startswith("==", i)
                         or (text.startswith("=>", i) and (ts_previous != ")" or ts_bad_params_end == ts_token_end))
                         or (c == "," and scope.type_group in {"indexed", "mapped-key", "template-expr"}
@@ -5983,7 +6110,7 @@ def _decl_scan_strings_and_comments(text, lang, *, mask_strings=False, strip_com
                 conditional[-1] = ":"
             elif c == ":" and conditional and conditional[-1] == ":":
                 conditional.pop()
-            elif c in "?:":
+            elif c in "?:" and not scope.pattern_kind:
                 if not scope.type_group and not scope.angles:
                     scope.end_type()
                 elif c == "?" and scope.bare_angles:
@@ -6096,7 +6223,8 @@ def _decl_scan_strings_and_comments(text, lang, *, mask_strings=False, strip_com
                 elif predicate:
                     ts_previous = "is-predicate"
                 elif (value in {"void", "await", "yield"} and (scope.type_expr or pending_decl or scope.class_method_return)
-                      and ts_previous in {"as", "satisfies", "=>", ":", "=", "|", "&", "<", ",", "(", "?", "is-predicate"}):
+                      and ts_previous in {"as", "satisfies", "=>", ":", "=", "|", "&", "<", ",", "(", "?", "is-predicate",
+                                          "keyof", "typeof"}):
                     ts_previous = "literal"
                 elif (value == "of" and scope.in_for and not scope.type_expr and scope.var_decl != "initializer"
                       and ts_previous not in _DECL_TS_REGEX_AFTER
@@ -6267,6 +6395,8 @@ def _decl_scan_strings_and_comments(text, lang, *, mask_strings=False, strip_com
                 if type_close and value == ">" and not need_paren:
                     value = "decorator" if scope.decorator_generic and not scope.angles else "type-arguments"
                 ts_previous = value
+            if child_pattern:
+                ts_stack[-1].pattern_init(child_pattern, scope.pattern_owner or scope)
             ts_token_end = end
         if text[i] in quotes:
             quote = text[i]
