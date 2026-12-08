@@ -155,13 +155,13 @@ description = "The local-read shape: mint the read's correlation id at entry, en
 name = "get_loan"
 visibility = "pub"
 signature = "fn get_loan(&self, input: GetLoanInput) -> BoxFuture<'_, Result<LoanSummaryOutcome, CoreError>>"
-description = "The one-row local-read shape: mint the read's correlation id at entry, parse loan_id into {c_prefix}_id_t, call _core_get_task(handle, &task_id, &mut out) on spawn_blocking, NULL-check out.ptr, decode the out buffer and free it; the success shape carries no id, every failure carries the minted one"
+description = "The one-row local-read shape: mint the read's correlation id at entry, check admission (after shutdown SHUT_DOWN, before loan_id is parsed), parse loan_id into {c_prefix}_id_t, call _core_get_task(handle, &task_id, &mut out) on spawn_blocking, NULL-check out.ptr, decode the out buffer and free it; the success shape carries no id, every failure carries the minted one"
 
 [[methods.common]]
 name = "decide_approval"
 visibility = "pub"
 signature = "fn decide_approval(&self, input: DecideApprovalInput) -> BoxFuture<'_, Result<DecideApprovalOutcome, CoreError>>"
-description = "The network-backed verb shape: validate approval_id's shape, serialize DecideApprovalRecord {\"approval_id\":\"...\"} and pass it by value as a {c_prefix}_str_t whose bytes the dispatch closure owns through _core_approve_step/_core_deny_step(handle, record, &mut id); dispatch registers the id with CompletionKind::DecideApproval inside spawn_blocking and resolves on OPERATION_COMPLETED"
+description = "The network-backed verb shape: check admission first (after shutdown SHUT_DOWN, whatever the input), validate approval_id's shape, serialize DecideApprovalRecord {\"approval_id\":\"...\"} and pass it by value as a {c_prefix}_str_t whose bytes the dispatch closure owns through _core_approve_step/_core_deny_step(handle, record, &mut id); dispatch registers the id with CompletionKind::DecideApproval inside spawn_blocking and resolves on OPERATION_COMPLETED"
 
 [[methods.common]]
 name = "login"
@@ -227,12 +227,14 @@ description = "The stand-in the composition root runs when CabiCore::new refuses
 # DEPENDENCY INJECTION
 # ============================================================
 [dependency_injection]
-style = "constructor injection; CabiConfig carries the key, the data directory, the log level, the app's event sink and the platform's id source"
+style = "constructor injection; CabiConfig carries the key, the data directory, the log level, the app's event sink, the platform's id source and the packaged app version"
 note = """
 composition_root::run() builds CabiConfig from the keyring's 32-byte key, Paths, the app's event
-sink and platform::keyring::random_correlation_id (a plain fn pointer, so core names no platform
-type), then calls CabiCore::new. CabiCore owns the one CoreHandle and exposes Arc clones; commands
-never construct it. Tests drive a HandleAbi table or tests/support/FakeCore, never the real library.
+sink, platform::keyring::random_correlation_id (a plain fn pointer, so core names no platform type)
+and APP_VERSION, the binary's own CARGO_PKG_VERSION (shell-infrastructure never reads its own crate
+version for the SDK), then calls CabiCore::new. CabiCore owns the one CoreHandle and exposes Arc
+clones; commands never construct it. Tests drive a HandleAbi table or tests/support/FakeCore, never
+the real library.
 """
 
 # ============================================================
@@ -368,10 +370,11 @@ pub const DEFAULT_LANGUAGE_TAG: &str = "en";
 
 /*
 Purpose: CabiConfig is the one value CabiCore::new consumes. It carries the 32-byte database key,
-the data directory, the required BCP-47 language tag, the log level, the app's event sink and the
-platform's id source for local reads, so the adapter never reaches back into the app, the keyring
-or an OS crate. to_ffi is its one conversion to {c_prefix}_core_config_t; only device_token is
-optional and base_url is LOCAL-only (a NULL language_tag fails _core_new with INVALID_ARGUMENT).
+the data directory, the required BCP-47 language tag, the log level, the app's event sink, the
+platform's id source for local reads and the packaged app version the binary passes in (the SDK's
+host_app_version), so the adapter never reaches back into the app, the keyring or an OS crate.
+to_ffi is its one conversion to {c_prefix}_core_config_t; only device_token is optional and base_url
+is LOCAL-only (a NULL language_tag fails _core_new with INVALID_ARGUMENT).
 
 Ownership: The key is borrowed for the _core_new call only and zeroized by the keyring's KeyBytes
 after it; the event sink is cloned into the one CallbackSink.
@@ -407,16 +410,22 @@ pub struct CabiConfig {
     /// The 16 random bytes of each local read's correlation id; the composition root passes the
     /// platform randomness owner, so no id repeats across reads or restarts.
     mint_local_id: fn() -> Option<[u8; 16]>,
+
+    /// The packaged app's version, the binary's CARGO_PKG_VERSION the composition root passes in;
+    /// the SDK reads it as host_app_version, never this library crate's own version.
+    app_version: String,
 }
 
 impl CabiConfig {
-    /// Builds the one config from the keyring's KeyBytes, Paths, the app's event sink and the
-    /// platform's id source, defaulting language_tag to DEFAULT_LANGUAGE_TAG.
+    /// Builds the one config from the keyring's KeyBytes, Paths, the app's event sink, the
+    /// platform's id source and the packaged app version, defaulting language_tag to
+    /// DEFAULT_LANGUAGE_TAG.
     pub fn new(
         key: KeyBytes,
         data_dir: PathBuf,
         event_sink: Arc<dyn EventSink>,
         mint_local_id: fn() -> Option<[u8; 16]>,
+        app_version: String,
     ) -> Self {
         Self {
             key,
@@ -425,6 +434,7 @@ impl CabiConfig {
             log_level: LogLevel::Info,
             event_sink,
             mint_local_id,
+            app_version,
         }
     }
 
@@ -440,8 +450,8 @@ impl CabiConfig {
     }
 
     /// The one conversion to the C config; validates strict UTF-8 for `data_dir` (rejecting
-    /// non-UTF-8 OS paths with `CoreError::InvalidArgument`) and borrows key, path and language
-    /// tag.
+    /// non-UTF-8 OS paths with `CoreError::InvalidArgument`) and borrows key, path, language tag
+    /// and the packaged app version.
     pub fn to_ffi(&self) -> Result<{c_prefix}_core_config_t, CoreError> {
         let data_dir = self
             .data_dir
@@ -449,7 +459,7 @@ impl CabiConfig {
             .ok_or_else(|| CoreError::invalid_argument("data_dir"))?
             .as_bytes();
         let language_tag = self.language_tag.as_bytes();
-        let host_app_version = env!("CARGO_PKG_VERSION").as_bytes();
+        let host_app_version = self.app_version.as_bytes();
         let key_bytes = self.key.expose();
         Ok({c_prefix}_core_config_t {
             data_dir: {c_prefix}_str_t {
@@ -1094,9 +1104,11 @@ impl CabiCore {
     Purpose: dispatch is the one network-backed verb body. On spawn_blocking it arms
     PendingMap::begin_dispatch(), runs `call` with a zeroed correlation-id slot, maps the status and
     registers the returned id with `expected` before the worker returns, so an early
-    OPERATION_COMPLETED can never race the waiter. It then awaits the completion for
-    COMMAND_TIMEOUT_MS. Once shutdown has closed admission the verb answers SHUT_DOWN and `call`
-    never runs, so a refused operation never reaches the C ABI.
+    OPERATION_COMPLETED can never race the waiter; the registration never emits on the worker (the
+    events it releases leave through a blocking-pool worker), so a stalled EventSink never holds the
+    verb before its wait. It then awaits the completion for COMMAND_TIMEOUT_MS. Once shutdown has
+    closed admission the verb answers SHUT_DOWN and `call` never runs, so a refused operation never
+    reaches the C ABI.
 
     Returns: the operation's correlation id and the outcome decoded against `expected`; a failed
     completion keeps its registry code and every failure after acceptance carries the id.
@@ -1194,6 +1206,8 @@ impl CorePort for CabiCore {
         Box::pin(async move {
             let correlation_id = Self::mint_correlation_id(self.mint_local_id)?;
             let read = async {
+                // After shutdown every read answers SHUT_DOWN, before its input is touched.
+                self.pending.check_admission()?;
                 let request = shared_json_infrastructure::to_vec(&ListTasksRecord {
                     limit: input.limit,
                 })
@@ -1221,9 +1235,9 @@ impl CorePort for CabiCore {
 
     /*
     Purpose: get_loan is the one-row local-read shape. It mints the read's correlation id at entry,
-    parses loan_id into {c_prefix}_id_t, calls {c_prefix}_core_get_task(handle, &task_id, &mut out)
-    on spawn_blocking, NULL-checks out.ptr, decodes the out buffer into LoanSummaryOutcome and
-    releases it with _buf_free on the same thread.
+    checks admission, parses loan_id into {c_prefix}_id_t, calls {c_prefix}_core_get_task(handle,
+    &task_id, &mut out) on spawn_blocking, NULL-checks out.ptr, decodes the out buffer into
+    LoanSummaryOutcome and releases it with _buf_free on the same thread.
 
     Parameters:
     - `input: GetLoanInput`: the validated loan id input
@@ -1231,9 +1245,10 @@ impl CorePort for CabiCore {
     Returns: Ok(LoanSummaryOutcome), whose shape carries no id, or the mapped CoreError carrying
     the minted id.
 
-    Error Handling: An invalid id returns InvalidArgument; a NULL out, a malformed record or a
-    failure status is a CoreError; every failure carries the minted id and is logged once, and a
-    buffer is always freed, even when the decode fails.
+    Error Handling: Once shutdown closed admission the read answers SHUT_DOWN before loan_id is
+    parsed, whatever the input; otherwise an invalid id returns InvalidArgument; a NULL out, a
+    malformed record or a failure status is a CoreError; every failure carries the minted id and is
+    logged once, and a buffer is always freed, even when the decode fails.
 
     Created_on: 5th-Nov-2026
     Created_by: Rusty
@@ -1251,6 +1266,8 @@ impl CorePort for CabiCore {
         Box::pin(async move {
             let correlation_id = Self::mint_correlation_id(self.mint_local_id)?;
             let read = async {
+                // Admission first: after shutdown a malformed id answers SHUT_DOWN too.
+                self.pending.check_admission()?;
                 let task_id = Self::parse_ffi_id(&input.loan_id, "loan_id")?;
                 let handle = Arc::clone(&self.handle);
                 self.read_buffer(
@@ -1277,7 +1294,8 @@ impl CorePort for CabiCore {
     race the waiter and the completion is decoded once, as the approval record. It never decides
     policy: the core gates the decision and records the outcome.
 
-    Error Handling: An unknown decision or malformed approval id is rejected synchronously and
+    Error Handling: Once shutdown closed admission it answers SHUT_DOWN before the input is
+    checked; otherwise an unknown decision or malformed approval id is rejected synchronously and
     queues nothing. A failed OPERATION_COMPLETED propagates its registry error code intact, and a
     malformed approval record is INTERNAL for this call and for the UI event alike; a timeout
     removes the pending entry and returns CoreError::Unavailable.
@@ -1296,6 +1314,8 @@ impl CorePort for CabiCore {
         input: DecideApprovalInput,
     ) -> BoxFuture<'_, Result<DecideApprovalOutcome, CoreError>> {
         Box::pin(async move {
+            // Admission first: after shutdown a malformed id or decision answers SHUT_DOWN too.
+            self.pending.check_admission()?;
             let approval_id = Self::parse_ffi_id(&input.approval_id, "approval_id")?;
             let approve = match input.decision.as_str() {
                 FFI_DECISION_APPROVED => true,
@@ -1729,6 +1749,9 @@ check = """
 - Does every C ABI call run on spawn_blocking, with a oneshot under COMMAND_TIMEOUT_MS for the four network-backed verbs only, while the four bounded local reads block on their worker with no timer and the six unbound operations answer through the admission check?
 - Is every buffer released with _buf_free and every pending entry removed on completion, timeout or a dropped future (Registration), with SHUT_DOWN for the rest at shutdown?
 - Does shutdown close admission before it detaches the callbacks, so a verb or a local read refused with SHUT_DOWN never reaches the C ABI, and does every local read hold its admission guard across the C call?
+- Does every entry point that checks its input (list_loans, get_loan, decide_approval) check admission first, so after shutdown a malformed id answers SHUT_DOWN, never InvalidArgument?
+- Does a verb's registration hand the events it releases to a blocking-pool worker, so a stalled EventSink never holds it before its COMMAND_TIMEOUT_MS wait?
+- Does to_ffi pass the packaged app version CabiConfig received from the composition root as host_app_version, never this crate's CARGO_PKG_VERSION?
 - Do approve_step and deny_step take DecideApprovalRecord as a by-value {c_prefix}_str_t of JSON whose bytes live through the call?
 - Does a declared operation with no SDK verb answer CAPABILITY_UNSUPPORTED without a C call (never create_task with a non-loan kind)?
 - Is the registry code read once, on the same thread, before the status is mapped, and kept verbatim for INVALID_ARGUMENT?

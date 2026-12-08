@@ -48,7 +48,7 @@ handler_list = "the one generate_handler! list names every #[shared_tauri_presen
 setup_hook = "the setup hook attaches AppHandle to the UiChannel TauriEventSink emits through and fills the slot TauriTrayAdapter shares, configures Tauri.toml's tray and main window (or, without a tray host, the window's application menu), listens on the main window for the UI's LISTENER_READY_NAME report and DELIVERY_ACK_NAME acknowledgements, emits hello (update-required, while IncompatibleCore stands in, is retained and replayed on every report) and only then starts the notice worker and the single-instance and notification-activation listeners, so a notice that arrived before setup is shown once, a launch forwarded or a notification clicked during startup is read once the window can take focus and its route reaches the UI only after the current document listens and leaves only on that document's acknowledgement; it performs no business call"
 run_event = "RunEvent::ExitRequested { code: None, .. } hides the window to the tray while explicit app.exit(0) (code: Some(_)) proceeds; RunEvent::Exit takes ProcessGuards once, runs shutdown (the notice worker finishes the notices it accepted, bounded) and then detaches the UiChannel"
 single_instance = "a second launch forwards its arguments (args_os, lossless) over the single-instance channel and exits BEFORE opening the log, touching the keyring or creating CabiCore, returning the forward error; the first instance alone owns shell.log, and its listener, started by the setup hook, focuses the main window"
-shutdown_order = "state.shutdown_core() (closes admission for verbs and local reads, detaches callbacks, lets the pump hand on and flush its accepted lines, answers outstanding waiters with SHUT_DOWN at once while their events leave on a blocking-pool worker, then _core_shutdown, a non-OK status logged with its own flush), UiChannel::finish_native (native admission closes only when the pump drained, and the notice worker shows the queued notices, at most NOTICE_DRAIN_TIMEOUT), flush state.log() when the pump drained (a DeadlineExpired DrainOutcome is reported on stderr instead and the pump keeps its flush), remove tray icon, drop ProcessGuards, then detach the UiChannel (end its emits, stop the notice worker, clear the AppHandle slot; no lock is held across an IPC emit, so an emit in flight never delays it); the last CoreHandle drop calls _free once; asserted by the contract test"
+shutdown_order = "state.shutdown_core() (closes admission for verbs and local reads, detaches callbacks, lets the pump hand on and flush its accepted lines, answers outstanding waiters with SHUT_DOWN at once while their events leave on a blocking-pool worker, then _core_shutdown, a non-OK status logged with its own flush), UiChannel::finish_native (native admission closes at once when the pump drained and at the end of the bounded wait otherwise, always before the verdict, and the notice worker shows the queued notices, at most NOTICE_DRAIN_TIMEOUT), flush state.log() when both drained (on the blocking pool, behind the notice worker's stalled diagnostic write, when only the notice drain expired; a pump DeadlineExpired DrainOutcome is reported on stderr instead and the pump keeps its flush), remove tray icon, drop ProcessGuards, then detach the UiChannel (end its emits, stop the notice worker, clear the AppHandle slot; no lock is held across an IPC emit, so an emit in flight never delays it); the last CoreHandle drop calls _free once; asserted by the contract test"
 second_core = "a second CabiCore in one process is a startup error: CORE_ALREADY_CREATED from the core is shown and the process exits"
 thread_rule = "setup and run() run on the main thread; every C ABI verb is dispatched through core::adapter on spawn_blocking"
 
@@ -79,6 +79,7 @@ let state = AppState::new(
     startup,
     paths,
     log,
+    APP_VERSION.to_owned(),
 );
 let guards = ProcessGuards {
     _handle: core.handle,
@@ -86,12 +87,15 @@ let guards = ProcessGuards {
     listener_stop,
 };'''
 setup = '''
-ui.attach(app.handle().clone());
+// The body of setup(app, first_event, tray_host, listeners); the setup closure in run() attached
+// the AppHandle (ui.attach) before it called setup(), so the body names only its parameters.
 if !tray_host {
-    let _ = app.handle().remove_tray_by_id(tray::TRAY_ID);
+    let _ = app.handle().remove_tray_by_id(crate::app::tray::TRAY_ID);
 }
-let window = window::build(app.handle())?;
-tray::build(app.handle())?;
+let window = crate::app::window::build(app.handle())?;
+crate::app::tray::build(app.handle())?;
+crate::app::window::show_and_focus(&window);
+// Both UI -> shell signals come from the main window's document, so only its listeners run.
 let ready = Arc::clone(&listeners.ui);
 window.listen(LISTENER_READY_NAME, move |_| ready.listener_ready());
 let acknowledged = Arc::clone(&listeners.ui);
@@ -100,5 +104,23 @@ window.listen(DELIVERY_ACK_NAME, move |event| {
         acknowledged.acknowledge(delivery);
     }
 });
-spawn_notice_worker(Arc::clone(&listeners.ui))?;'''
+if matches!(first_event, Event::UpdateRequired { .. }) {
+    listeners.ui.require_update(first_event);
+} else {
+    app.emit(EVENT_NAME, first_event.envelope())?;
+}
+spawn_notice_worker(Arc::clone(&listeners.ui))?;
+spawn_single_instance_listener(
+    listeners.single_instance,
+    Arc::clone(&listeners.ui),
+    Arc::clone(&listeners.stop),
+    Arc::clone(&listeners.log),
+)?;
+spawn_activation_listener(
+    listeners.notifier,
+    listeners.ui,
+    listeners.stop,
+    listeners.log,
+)?;
+Ok(())'''
 rule = "design-rules/app/composition_root.toml"

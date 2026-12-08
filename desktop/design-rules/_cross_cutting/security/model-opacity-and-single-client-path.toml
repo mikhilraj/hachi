@@ -87,35 +87,90 @@ fetch = "❌ fetch() in the UI -> ✅ TauriTransport.listLoans"
 
 [example]
 code = '''
-// ✅ the UI maps an operation to one command (nesting the payload under the Rust `request` param)
-// and does not retry; implements react-web's ApiTransport. Events arrive only through the shell.
+// ✅ the UI maps an operation to one command (nesting the payload under the Rust `request` param),
+// sends it only after the cached hello handshake and does not retry; implements react-web's
+// ApiTransport. Events arrive only through the shell, over one page-lifetime subscription.
 
 // the { id, document } a kept notice or route carries; undefined for every other event
 const deliveryOf = (data) => (data.notice ?? data["notification-activated"])?.delivery;
 let handled = 0; // the highest delivery id this document handled; a replay repeats lower ones
+let handshake; // the page's one cached hello; a failed one is cleared so the next call retries
+let pageSubscription; // the page's one listener and ready report, shared by every onEvent
+const handlers = []; // the subscribed handlers each event fans out to, in subscription order
+const buffered = []; // events that arrived while no handler was subscribed, oldest first
 
-export const TauriTransport = {
-  listLoans: (request) => invoke(COMMANDS.listLoans, { request }),
-  onEvent: async (handler) => {
-    const unlisten = await listen(EVENTS.any, (event) => {
-      const envelope = parseEnvelope(event.payload);
-      if (envelope.v !== DESKTOP_IPC_VERSION) return showUpdateRequired();
-      const delivery = deliveryOf(envelope.data);
-      if (!delivery || delivery.id > handled) {
-        if (delivery) handled = delivery.id;
-        handler(envelope.data);
-      }
-      // acknowledge every copy, a replayed duplicate included; a lost ack only means a replay
-      if (delivery) emit(EVENTS.deliveryAck, delivery).catch(() => {});
-    });
-    try {
-      // the listener is installed: the shell may now deliver kept notices and routes
-      await emit(EVENTS.listenerReady);
-    } catch (error) {
-      unlisten();
+// the cached hello handshake: true once the shell speaks this UI's DESKTOP_IPC_VERSION
+function startHandshake() {
+  handshake ??= invoke(COMMANDS.hello).then(
+    (reply) => {
+      if (isCompatibleHello(reply)) return true;
+      showUpdateRequired();
+      return false;
+    },
+    (error) => {
+      handshake = undefined;
       throw error;
-    }
-    return unlisten;
+    },
+  );
+  return handshake;
+}
+
+// every command waits for the handshake; an incompatible shell never receives the command
+async function invokeChecked(command, args) {
+  if (!(await startHandshake())) throw UPDATE_REQUIRED;
+  return invoke(command, args);
+}
+
+// hands one event to every subscribed handler, or keeps it (bounded) until one subscribes
+function dispatch(data) {
+  if (handlers.length === 0) {
+    buffered.push(data);
+    if (buffered.length > MAX_BUFFERED_EVENTS) buffered.shift();
+    return;
+  }
+  for (const handler of handlers.slice()) handler(data);
+}
+
+// installs the page's one listener, then reports it ready; a failed report removes it again
+async function subscribePage() {
+  const unlisten = await listen(EVENTS.any, (event) => {
+    const envelope = parseEnvelope(event.payload);
+    if (envelope.v !== DESKTOP_IPC_VERSION) return showUpdateRequired();
+    const delivery = deliveryOf(envelope.data);
+    // acknowledge every copy, a replayed duplicate included; a lost ack only means a replay
+    if (delivery) emit(EVENTS.deliveryAck, delivery).catch(() => {});
+    // an event without a delivery (progress, a completion, a failure) is handed on every time,
+    // a replay included; a kept notice or route is handed on once per id
+    if (delivery && delivery.id <= handled) return;
+    if (delivery) handled = delivery.id;
+    dispatch(envelope.data);
+  });
+  try {
+    // the listener is installed: the shell may now deliver kept notices and routes
+    await emit(EVENTS.listenerReady);
+  } catch (error) {
+    unlisten();
+    throw error;
+  }
+}
+
+// implements react-web's ApiTransport contract: hello-gated invokes and one page subscription
+export const TauriTransport = {
+  listLoans: (request) => invokeChecked(COMMANDS.listLoans, { request }),
+  onEvent: async (handler) => {
+    if (!(await startHandshake())) return () => {};
+    pageSubscription ??= subscribePage().catch((error) => {
+      pageSubscription = undefined;
+      throw error;
+    });
+    await pageSubscription;
+    handlers.push(handler);
+    for (const data of buffered.splice(0)) handler(data);
+    // removes this handler only; the page keeps its one listener until it unloads
+    return () => {
+      const index = handlers.indexOf(handler);
+      if (index >= 0) handlers.splice(index, 1);
+    };
   },
 };
 

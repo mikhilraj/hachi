@@ -59,34 +59,43 @@ lifetime = "a test asserts no payload is read after the callback returns (the si
 
 [examples]
 event = '''
-unsafe extern "C" fn on_event(user_data: *mut c_void, event: *const {c_prefix}_agent_event_t) {
+/// # Safety
+///
+/// `user_data` must be null or the live `*const CallbackSink` installed via
+/// `{c_prefix}_core_set_callbacks`, and `event` must be null or a valid library-owned pointer for
+/// the duration of this call.
+pub unsafe extern "C" fn on_event(user_data: *mut c_void, event: *const {c_prefix}_agent_event_t) {
     if user_data.is_null() || event.is_null() {
         return;
     }
-    // SAFETY: the installed sink and the borrowed event are live throughout the callback.
+    // SAFETY: user_data is the CallbackSink pointer installed by _set_callbacks, and event is
+    // library-owned for the duration of this call.
     let sink = unsafe { &*(user_data as *const CallbackSink) };
-    if catch_unwind(AssertUnwindSafe(|| {
-        let record = unsafe { copy_agent_event(&*event) };
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: event was checked non-null above and is library-owned for this call.
+        let record = unsafe { crate::core::json::copy_agent_event(&*event) };
+        // Completions and failures always enqueue on the priority FIFO; only a full UI notice
+        // queue returns Dropped.
         let _ = sink.pump.submit(record);
-    }))
-    .is_err()
-    {
-        let _ = catch_unwind(AssertUnwindSafe(|| {
-            let _ = sink.pump.submit_log(ShellLogLine {
-                level: LogLevel::Error,
-                action_kind: Some("on_event".to_owned()),
-                status: Some("panic".to_owned()),
-                error_code: Some("INTERNAL_PANIC".to_owned()),
-                ..ShellLogLine::empty()
-            });
-        }));
+    }));
+    if result.is_err() {
+        log_callback_panic(sink, "on_event");
     }
 }'''
 unsupported = '''
+/// The one answer of the three request/response members. It is produced inside catch_unwind like
+/// every other trampoline body, so no unwind can cross the C ABI from any callback; the guarded
+/// body only returns the constant, and the fallback is the same UNSUPPORTED.
 fn unsupported() -> {c_prefix}_status_t {
     catch_unwind(|| {C_PREFIX}_STATUS_UNSUPPORTED).unwrap_or({C_PREFIX}_STATUS_UNSUPPORTED)
 }
-unsafe extern "C" fn read_screen(
+
+/// read_screen answers UNSUPPORTED: a desktop shell cannot read another application's screen.
+///
+/// # Safety
+///
+/// Called by the C ABI core per `{c_prefix}_core_callbacks_t`; neither pointer is dereferenced.
+pub unsafe extern "C" fn read_screen(
     _user_data: *mut c_void,
     _out: *mut {c_prefix}_bytes_t,
 ) -> {c_prefix}_status_t {

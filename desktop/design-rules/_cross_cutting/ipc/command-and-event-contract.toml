@@ -64,12 +64,12 @@ ui = "the UI maps code -> localized message; the shell sends no message"
 no_leak = "no message, stack, token, payload or user text in the payload"
 
 [transport]
-ui = "web/apps/desktop/src/transport/tauri.ts maps one ApiOperation to one shell command; it does not retry"
+ui = "web/apps/desktop/src/transport/tauri.ts maps one ApiOperation to one shell command; it does not retry, and every command first awaits the page's one cached hello handshake (a failed hello is cleared so the next call retries it; an incompatible shell shows the update-required view and the command is rejected without an invoke)"
 listen = "@tauri-apps/api/event listen reads Envelope<Event>; the UI's parser validates v and data"
-ready = "onEvent awaits listen, then emits LISTENER_READY_NAME (EVENTS.listenerReady, no payload) and returns the unlisten function; if the ready emit fails it calls unlisten() and rethrows, so the shell never delivers to a listener the UI gave up"
+ready = "the page's one subscription awaits listen, then emits LISTENER_READY_NAME (EVENTS.listenerReady, no payload); if the ready emit fails it calls unlisten() and rethrows, and the next onEvent subscribes again, so the shell never delivers to a listener the UI gave up. onEvent awaits the hello handshake and that shared subscription, adds its handler and returns a function that removes only that handler"
 ack = "a notice or a notification-activated event carries delivery { id, document }: onEvent hands each id to the handler once per document (an id at or below the highest it handled is a replayed duplicate) and emits DELIVERY_ACK_NAME (EVENTS.deliveryAck, \"desktop-delivery-ack\") with that delivery object unchanged for every copy it receives, a duplicate included; the shell keeps the event until the current document acknowledges it, so a reload or a lost emit never drops it"
 transient = "a progress, completion or failure event carries no delivery: onEvent hands every copy to the handler, a replay included, so the handler tolerates a repeat; the shell keeps such an event once emitted only until the next document starts loading, and because a stale ready report from a replaced document also counts as a send, one emitted after it is lost when another document starts loading before the genuine report (notices and routes never are, since only an acknowledgement releases them)"
-subscription = "the app calls onEvent once per document, at the transport's module scope, and fans events out to the mounted components, buffering what arrives while none is mounted; a component remount never unlistens, so a click cannot fall into an unsubscribe gap, and a reload or a navigation, the one gap left, is bridged by the shell, which keeps notices and routes until the new document reports"
+subscription = "every onEvent shares one page-lifetime subscription: one native listener and one LISTENER_READY_NAME report per document however many handlers subscribe; the transport fans each event out to the subscribed handlers and keeps what arrives while none is subscribed (bounded by MAX_BUFFERED_EVENTS) for the next one, so a component remount never unlistens and a click cannot fall into an unsubscribe gap, and a reload or a navigation, the one gap left, is bridged by the shell, which keeps notices and routes until the new document reports"
 no_http = "no fetch, WebSocket or EventSource in the UI; the shell is the only path to the core"
 fixtures = "the same fixtures/ipc/*.json are read by the Rust contract test and by the UI's Vitest test"
 
@@ -85,7 +85,7 @@ check = """
 - Does every command have one name, one request and one response type, and does the handler list equal ALL_COMMANDS as a set?
 - Does every event have one kebab-case name and the envelope?
 - Is an unknown event ignored by the UI, never typed by the shell?
-- Does onEvent await listen, emit LISTENER_READY_NAME, return unlisten and unlisten if the ready emit fails, once per document?
+- Does every command await the page's one cached hello handshake, and does every onEvent share one page-lifetime subscription (one listen and one LISTENER_READY_NAME report per document, unlistened if the report fails), returning a function that removes only its handler?
 - Does onEvent compare v with DESKTOP_IPC_VERSION, hand the handler envelope.data, handle each delivery id once and acknowledge every kept notice and route on DELIVERY_ACK_NAME?
 - Is the error payload exactly code, correlation_id and details?
 - Do the Rust and UI contract tests read the same fixtures?
@@ -108,32 +108,83 @@ import { emit, listen } from "@tauri-apps/api/event";
 // the { id, document } a kept notice or route carries; undefined for every other event
 const deliveryOf = (data) => (data.notice ?? data["notification-activated"])?.delivery;
 let handled = 0; // the highest delivery id this document handled; a replay repeats lower ones
+let handshake; // the page's one cached hello; a failed one is cleared so the next call retries
+let pageSubscription; // the page's one listener and ready report, shared by every onEvent
+const handlers = []; // the subscribed handlers each event fans out to, in subscription order
+const buffered = []; // events that arrived while no handler was subscribed, oldest first
 
-// implements react-web's ApiTransport contract; the app subscribes once per document
-export const TauriTransport = {
-  listLoans: (request) => invoke(COMMANDS.listLoans, { request }),
-  onEvent: async (handler) => {
-    const unlisten = await listen(EVENTS.any, (event) => {
-      const envelope = parseEnvelope(event.payload);
-      if (envelope.v !== DESKTOP_IPC_VERSION) return showUpdateRequired();
-      const delivery = deliveryOf(envelope.data);
-      // an event without a delivery (progress, a completion, a failure) reaches the handler
-      // every time, a replay included; a kept notice or route reaches it once per id
-      if (!delivery || delivery.id > handled) {
-        if (delivery) handled = delivery.id;
-        handler(envelope.data);
-      }
-      // acknowledge every copy, a replayed duplicate included; a lost ack only means a replay
-      if (delivery) emit(EVENTS.deliveryAck, delivery).catch(() => {});
-    });
-    try {
-      // the listener is installed: the shell may now deliver kept notices and routes
-      await emit(EVENTS.listenerReady);
-    } catch (error) {
-      unlisten();
+// the cached hello handshake: true once the shell speaks this UI's DESKTOP_IPC_VERSION
+function startHandshake() {
+  handshake ??= invoke(COMMANDS.hello).then(
+    (reply) => {
+      if (isCompatibleHello(reply)) return true;
+      showUpdateRequired();
+      return false;
+    },
+    (error) => {
+      handshake = undefined;
       throw error;
-    }
-    return unlisten;
+    },
+  );
+  return handshake;
+}
+
+// every command waits for the handshake; an incompatible shell never receives the command
+async function invokeChecked(command, args) {
+  if (!(await startHandshake())) throw UPDATE_REQUIRED;
+  return invoke(command, args);
+}
+
+// hands one event to every subscribed handler, or keeps it (bounded) until one subscribes
+function dispatch(data) {
+  if (handlers.length === 0) {
+    buffered.push(data);
+    if (buffered.length > MAX_BUFFERED_EVENTS) buffered.shift();
+    return;
+  }
+  for (const handler of handlers.slice()) handler(data);
+}
+
+// installs the page's one listener, then reports it ready; a failed report removes it again
+async function subscribePage() {
+  const unlisten = await listen(EVENTS.any, (event) => {
+    const envelope = parseEnvelope(event.payload);
+    if (envelope.v !== DESKTOP_IPC_VERSION) return showUpdateRequired();
+    const delivery = deliveryOf(envelope.data);
+    // acknowledge every copy, a replayed duplicate included; a lost ack only means a replay
+    if (delivery) emit(EVENTS.deliveryAck, delivery).catch(() => {});
+    // an event without a delivery (progress, a completion, a failure) is handed on every time,
+    // a replay included; a kept notice or route is handed on once per id
+    if (delivery && delivery.id <= handled) return;
+    if (delivery) handled = delivery.id;
+    dispatch(envelope.data);
+  });
+  try {
+    // the listener is installed: the shell may now deliver kept notices and routes
+    await emit(EVENTS.listenerReady);
+  } catch (error) {
+    unlisten();
+    throw error;
+  }
+}
+
+// implements react-web's ApiTransport contract: hello-gated invokes and one page subscription
+export const TauriTransport = {
+  listLoans: (request) => invokeChecked(COMMANDS.listLoans, { request }),
+  onEvent: async (handler) => {
+    if (!(await startHandshake())) return () => {};
+    pageSubscription ??= subscribePage().catch((error) => {
+      pageSubscription = undefined;
+      throw error;
+    });
+    await pageSubscription;
+    handlers.push(handler);
+    for (const data of buffered.splice(0)) handler(data);
+    // removes this handler only; the page keeps its one listener until it unloads
+    return () => {
+      const index = handlers.indexOf(handler);
+      if (index >= 0) handlers.splice(index, 1);
+    };
   },
 };
 '''

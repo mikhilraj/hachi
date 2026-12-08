@@ -12,25 +12,26 @@ category = "composition_root"
 layer = "app"
 description = """
 The composition root of the shell. It settles single-instance ownership before it opens the one
-rolling ShellLog (so only the first instance owns shell.log), constructs the one CabiCore over the
-C ABI (or IncompatibleCore when the ABI check refuses the library, keeping the window on the
+rolling ShellLog (so only the first instance owns shell.log), constructs the one CabiCore over the C
+ABI (or IncompatibleCore when the ABI check refuses the library, keeping the window on the
 update-required view), the CoreHandle, KeyStore, Notifier (for the detected package mode), Startup,
 SingleInstance and Paths, registers AppState and the generate_handler! list of all nineteen
 commands, configures Tauri.toml's tray and main window in the setup hook and only then starts the
-single-instance and notification-activation listeners (each logs a failed poll and retries),
-enters the RunEvent loop and owns the shutdown order: state.shutdown_core() -> finish_native (the
-notice worker shows the notices it accepted, bounded) -> state.log().flush() when the pump drained
-(a drain deadline expiry is reported on stderr instead, never through the stalled writer) -> remove
-tray -> drop ProcessGuards -> detach the UiChannel (clear the AppHandle slot, stop the notice
-worker) -> _free on the last CoreHandle drop. Its UiChannel keeps the latest update requirement and
-one FIFO order of every other event until the current document's UI reports its event listener
-installed (LISTENER_READY_NAME; a document that starts loading clears the report); a notice or a
-route carries Delivery { id, document } and leaves only on that document's DELIVERY_ACK_NAME
-acknowledgement; one thread emits at a time with no lock held across the IPC emit, and a failed
-emit is retried with backoff while later events wait behind it. Its TauriEventSink hands each core
-notice's notification-safe body to one ordered notice worker, which shows it once through
-AppState::notify off the pump. It holds no command body, calls no {c_prefix}_* symbol and decides
-no business rule.
+single-instance and notification-activation listeners (each logs a failed poll and retries), enters
+the RunEvent loop and owns the shutdown order: state.shutdown_core() -> finish_native (the notice
+worker shows the notices it accepted, bounded; native admission is closed before the verdict) ->
+state.log().flush() when both drained (behind the notice worker on the blocking pool when only its
+drain expired; a pump drain deadline expiry is reported on stderr instead, never through the stalled
+writer) -> remove tray -> drop ProcessGuards -> detach the UiChannel (clear the AppHandle slot, stop
+the notice worker) -> _free on the last CoreHandle drop. Its UiChannel keeps the latest update
+requirement and one FIFO order of every other event until the current document's UI reports its
+event listener installed (LISTENER_READY_NAME; a document that starts loading clears the report); a
+notice or a route carries Delivery { id, document } and leaves only on that document's
+DELIVERY_ACK_NAME acknowledgement; one thread emits at a time with no lock held across the IPC emit,
+and a failed emit is retried with backoff while later events wait behind it. Its TauriEventSink
+hands each core notice's notification-safe body to one ordered notice worker, which shows it once
+through AppState::notify off the pump. It holds no command body, calls no {c_prefix}_* symbol and
+decides no business rule.
 """
 rust_type = "struct"
 
@@ -111,7 +112,7 @@ constructor_returns = "Result<(), Box<dyn Error>>"
 name = "run"
 visibility = "pub"
 signature = "pub fn run() -> Result<(), Box<dyn Error>>"
-description = "Settles single-instance ownership before init_log, builds every adapter once (start_core falls back to IncompatibleCore on an ABI refusal; the notifier follows the detected package mode, and so does the tray-host answer setup uses), constructs shell_application::AppState::new(...) and ProcessGuards, registers AppState, the nineteen-command handler list and the page-load hook (a document that starts loading clears the UI's listener report), runs setup and enters the RunEvent loop"
+description = "Settles single-instance ownership before init_log, builds every adapter once (start_core falls back to IncompatibleCore on an ABI refusal; the notifier follows the detected package mode, and so does the tray-host answer setup uses; CabiConfig, AppState and the first hello all receive APP_VERSION, the binary's own CARGO_PKG_VERSION), constructs shell_application::AppState::new(...) and ProcessGuards, registers AppState, the nineteen-command handler list and the page-load hook (a document that starts loading clears the UI's listener report), runs setup and enters the RunEvent loop"
 
 [[methods.common]]
 name = "start_core"
@@ -171,7 +172,7 @@ description = "ExitRequested { code: None, .. } puts the window away through win
 name = "shutdown"
 visibility = "private"
 signature = "fn shutdown(app: &AppHandle, state: &AppState, guards: ProcessGuards, ui: &UiChannel)"
-description = "Calls state.shutdown_core() (later verbs and local reads are refused before the C ABI, the pump hands on every accepted record and line, the EventSink receives every mapped event, the pump flushes and outstanding waiters answer SHUT_DOWN), then UiChannel::finish_native, which closes native admission only after Drained (when every notice the pump accepted is queued; after DeadlineExpired admission stays open for the notices the pump still hands over) and waits at most NOTICE_DRAIN_TIMEOUT while the notice worker shows the queued notices (an expiry goes to stderr); on Drained it flushes state.log() through flush_log, and on DeadlineExpired, when the pump may still hold the log writer's lock inside a stalled write, it reports the expiry on stderr through report_drain_deadline_expired and leaves the flush behind the last line to the pump; then it removes the tray icon and drops ProcessGuards; the exit handler then detaches the UiChannel. The last CoreHandle owner calls _free"
+description = "Calls state.shutdown_core() (later verbs and local reads are refused before the C ABI, the pump hands on every accepted record and line, the EventSink receives every mapped event, the pump flushes and outstanding waiters answer SHUT_DOWN), then UiChannel::finish_native, which closes native admission at once after Drained (every notice the pump accepted is queued) and, after DeadlineExpired, at the end of its bounded wait, so a notice the pump still hands over within NOTICE_DRAIN_TIMEOUT is shown and none is accepted after the verdict; it waits at most NOTICE_DRAIN_TIMEOUT while the notice worker shows the queued notices (an expiry goes to stderr); when both drained it flushes state.log() through flush_log; when only the notice drain expired the worker may hold the log writer's lock inside a stalled diagnostic write, so that flush runs behind it on the blocking pool; and on the pump's DeadlineExpired, when the pump may still hold that lock, it reports the expiry on stderr through report_drain_deadline_expired and leaves the flush behind the last line to the pump; then it removes the tray icon and drops ProcessGuards; the exit handler then detaches the UiChannel. The last CoreHandle owner calls _free"
 
 [[methods.common]]
 name = "flush_log"
@@ -189,7 +190,7 @@ description = "Writes one allow-listed note (level, action_kind core_shutdown fo
 name = "UiChannel"
 visibility = "private"
 signature = "struct UiChannel { app: Arc<Mutex<Option<AppHandle>>>, pending: Mutex<PendingUi>, retry_wake: Condvar, native: Mutex<NativeNotices>, native_ready: Condvar }"
-description = "The one path to the UI, tracking each notice's two deliveries apart: attach()/detach() fill and clear the AppHandle slot (detach also ends every emit and any emit retry and stops the notice worker); show_natively() queues a notice's notification-safe body for the worker (next_native() hands it on in order) and finish_native() waits at exit, bounded, while the worker shows the queue, closing that admission first only when the pump drained; require_update() keeps the latest update requirement and emits it at once, ahead of the order and even before a report, retrying a failed emit while the document listens; deliver_notice(), deliver_route() and deliver() append to one FIFO order, a notice or a route stamped with the next Delivery id; listener_ready(), the current document's LISTENER_READY_NAME report, replays the update requirement and emits the order again; acknowledge() drops a notice or route when its Delivery names the current document; document_started(), called by the page-load hook, clears the report, drops the transient events emitted since it, ends the old document's retry and advances the document count. Transient events stay once emitted until the next page load, so every later report of the document replays them, but one a stale report sent leaves if another document starts loading before the genuine report; kept ones leave on acknowledgement; each lane has its own quota (NOTICE_RETAIN_CAPACITY notices, UI_RETAIN_CAPACITY (32) routes, TRANSIENT_RETAIN_CAPACITY other events), dropping its own oldest. flush() emits outside the lock, one thread at a time (the others queue behind it), so no lock is held across an IPC emit; a failed emit stops the order and is retried with backoff (EMIT_RETRY_DELAY doubling to EMIT_RETRY_MAX_DELAY) while the same document listens, one retry per document, and until it succeeds a new event waits behind it instead of emitting at once"
+description = "The one path to the UI, tracking each notice's two deliveries apart: attach()/detach() fill and clear the AppHandle slot (detach also ends every emit and any emit retry and stops the notice worker); show_natively() queues a notice's notification-safe body for the worker (next_native() hands it on in order) and finish_native() waits at exit, bounded, while the worker shows the queue, closing that admission at once when the pump drained and at the end of the bound otherwise, always before its verdict; require_update() keeps the latest update requirement and emits it at once, ahead of the order and even before a report, retrying a failed emit while the document listens; deliver_notice(), deliver_route() and deliver() append to one FIFO order, a notice or a route stamped with the next Delivery id; listener_ready(), the current document's LISTENER_READY_NAME report, replays the update requirement and emits the order again; acknowledge() drops a notice or route when its Delivery names the current document; document_started(), called by the page-load hook, clears the report, drops the transient events emitted since it, ends the old document's retry and advances the document count. Transient events stay once emitted until the next page load, so every later report of the document replays them, but one a stale report sent leaves if another document starts loading before the genuine report; kept ones leave on acknowledgement; each lane has its own quota (NOTICE_RETAIN_CAPACITY notices, UI_RETAIN_CAPACITY (32) routes, TRANSIENT_RETAIN_CAPACITY other events), dropping its own oldest. flush() emits outside the lock, one thread at a time (the others queue behind it), so no lock is held across an IPC emit; a failed emit stops the order and is retried with backoff (EMIT_RETRY_DELAY doubling to EMIT_RETRY_MAX_DELAY) while the same document listens, one retry per document, and until it succeeds a new event waits behind it instead of emitting at once"
 
 [[methods.common]]
 name = "TauriEventSink::emit"
@@ -652,15 +653,16 @@ struct NativeNotices {
     /// Notification-safe bodies not yet handed to AppState::notify, oldest first.
     queue: VecDeque<(CoreNoticeKind, String)>,
 
-    /// Set by finish_native() once the pump drained, when every notice the pump accepted is
-    /// queued: no further notice is accepted, and the worker shows what is queued and exits.
+    /// Set by finish_native(): at once when the pump drained (every notice it accepted is
+    /// queued), otherwise at the end of its bounded wait, and always before its verdict; no
+    /// further notice is accepted, and the worker shows what is queued and exits.
     closed: bool,
 
     /// Set by detach(): the worker exits at once and later notices are not shown.
     stopped: bool,
 
-    /// Set while the worker shows a notice it took from the queue; after an expired drain
-    /// finish_native() waits until it is clear and the queue is empty.
+    /// Set while the worker shows a notice it took from the queue, its diagnostic line included;
+    /// finish_native() reports DeadlineExpired while it is set or the queue holds a notice.
     showing: bool,
 
     /// Whether the notice worker runs; finish_native() waits until it has exited.
@@ -803,27 +805,30 @@ impl UiChannel {
     }
 
     /// The shutdown order's native drain, the AppHandle still set. Once the pump drained
-    /// (`pump_drained`) every notice it accepted is queued, so native admission closes and the
-    /// wait ends when the worker has shown the queue and exited; after an expired drain the pump
-    /// may still hand notices over, so admission stays open and the wait ends when the worker has
-    /// shown every queued notice, late ones included. Either wait lasts at most `limit`; detach()
-    /// then stops the worker. Drained when the wait ended in time; DeadlineExpired when a slow
-    /// notifier outlasted the bound.
+    /// (`pump_drained`) every notice it accepted is queued, so native admission closes at once and
+    /// the wait ends when the worker has shown the queue and exited; after an expired drain the
+    /// pump may still hand notices over, so admission stays open for the whole bound and the
+    /// worker shows each one that arrives. Either wait lasts at most `limit`, and admission is
+    /// closed before the verdict, so no notice is accepted after it and detach() never stops the
+    /// worker past an accepted notice the verdict did not report. Drained when every accepted
+    /// notice was shown; DeadlineExpired when one is still queued or showing, a slow notifier or a
+    /// stalled diagnostic write having outlasted the bound.
     fn finish_native(&self, limit: Duration, pump_drained: bool) -> DrainOutcome {
         let mut native = self.native.lock().unwrap_or_else(|e| e.into_inner());
         if pump_drained {
             native.closed = true;
             self.native_ready.notify_all();
         }
-        let busy = |native: &mut NativeNotices| {
-            native.running && (native.closed || native.showing || !native.queue.is_empty())
-        };
-        let waited = self.native_ready.wait_timeout_while(native, limit, busy);
+        // A closed queue ends the wait when the worker exits; an open one lasts the whole bound.
+        let running = |native: &mut NativeNotices| native.running;
+        let waited = self.native_ready.wait_timeout_while(native, limit, running);
         let mut native = match waited {
             Ok((native, _)) => native,
             Err(poisoned) => poisoned.into_inner().0,
         };
-        if busy(&mut native) {
+        native.closed = true;
+        self.native_ready.notify_all();
+        if native.showing || !native.queue.is_empty() {
             DrainOutcome::DeadlineExpired
         } else {
             DrainOutcome::Drained
@@ -1424,6 +1429,11 @@ fn report_drain_deadline_expired(action_kind: &str) {
     );
 }
 
+/// The packaged app's version: this binary's CARGO_PKG_VERSION, which Tauri.toml's version repeats.
+/// run() hands it to CabiConfig (the SDK's host_app_version), to AppState (hello reports it) and
+/// to the first hello, so no library crate's own version reaches the UI or the core.
+const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+
 /*
 Purpose: run() builds the process. It resolves Paths, settles single-instance ownership, and only
 in the first instance initialises ShellLog, so exactly one process ever owns the rolling
@@ -1499,11 +1509,13 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             paths.data_dir().to_path_buf(),
             event_sink,
             platform::keyring::random_correlation_id,
+            APP_VERSION.to_owned(),
         ),
         &log_sink,
     )?;
     let first_event = match core.port.compatibility() {
         Ok(()) => Event::Hello(shell_presentation::ipc::version::hello_payload(
+            APP_VERSION,
             EXPECTED_ABI_VERSION,
         )),
         Err(_) => Event::UpdateRequired {
@@ -1527,6 +1539,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         platform::startup::select(startup_mode)?,
         paths,
         log,
+        APP_VERSION.to_owned(),
     );
     let single_instance = Arc::new(single_instance);
     let listener_guard = Arc::downgrade(&single_instance);
@@ -1733,17 +1746,20 @@ detaching callbacks, letting the pump hand on every accepted record and line, wa
 EventSink has received every mapped event and letting the pump flush, resolving outstanding waiters
 with SHUT_DOWN and stopping the core through AppState, its shutdown diagnostic flushed right behind
 it), then UiChannel::finish_native. After a Drained outcome every notice the pump accepted has
-reached the EventSink, so each native copy is already queued and native admission closes; after
-DeadlineExpired the pump may still hand notices over, so admission stays open. The notice worker
-shows the queued notices while the AppHandle is still set, for at most NOTICE_DRAIN_TIMEOUT (an
-expiry is one stderr note). It then flushes state.log() through flush_log when the pump drained (a
-failed flush is recorded once), removes the tray icon and drops ProcessGuards. A DrainOutcome of
-DeadlineExpired means the pump may still be inside a stalled LogSink write that holds the log
-writer's lock: the expiry is reported on stderr, a path that never takes that lock, and the flush
-behind the last line stays with the pump, so the tray and the guards are released at once. The
-pump's own final flush goes through flush_log as well, so a failed flush it hit is recorded even
-when this flush succeeds or never runs. The exit handler then detaches the UiChannel. A panic during
-shutdown is logged once with its code and no payload.
+reached the EventSink, so each native copy is already queued and native admission closes at once;
+after DeadlineExpired the pump may still hand notices over, so admission stays open for the bounded
+wait and closes at its end, before the verdict, so an accepted notice is shown or reported as an
+expiry and none is accepted after it. The notice worker shows the queued notices while the AppHandle
+is still set, for at most NOTICE_DRAIN_TIMEOUT (an expiry is one stderr note). When both drains
+finished it flushes state.log() through flush_log (a failed flush is recorded once); when only the
+notice drain expired, the worker may be inside a stalled diagnostic write that holds the log
+writer's lock, so that flush is handed to the blocking pool behind it. A DrainOutcome of
+DeadlineExpired from the pump means the pump may still be inside a stalled LogSink write that holds
+the same lock: the expiry is reported on stderr, a path that never takes that lock, and the flush
+behind the last line stays with the pump. Either way it then removes the tray icon and drops
+ProcessGuards at once. The pump's own final flush goes through flush_log as well, so a failed flush
+it hit is recorded even when this flush succeeds or never runs. The exit handler then detaches the
+UiChannel. A panic during shutdown is logged once with its code and no payload.
 
 Ownership: ProcessGuards holds one Arc<CoreHandle> and SingleInstanceGuard; CabiCore inside managed
 AppState also owns the handle. The last owner to release it calls _free, even after the loop exits.
@@ -1754,14 +1770,21 @@ fn shutdown(app: &AppHandle, state: &AppState, guards: ProcessGuards, ui: &UiCha
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let drained = state.shutdown_core();
         // After Drained every native copy the pump accepted is queued, so native admission
-        // closes; after an expiry it stays open for the notices the pump still hands over.
+        // closes at once; after an expiry it stays open until the end of the bounded wait.
         let pump_drained = drained == DrainOutcome::Drained;
-        if ui.finish_native(NOTICE_DRAIN_TIMEOUT, pump_drained) == DrainOutcome::DeadlineExpired {
+        let notices = ui.finish_native(NOTICE_DRAIN_TIMEOUT, pump_drained);
+        if notices == DrainOutcome::DeadlineExpired {
             report_drain_deadline_expired("notify");
         }
-        match drained {
-            DrainOutcome::Drained => flush_log(state.log().as_ref()),
-            DrainOutcome::DeadlineExpired => report_drain_deadline_expired("core_shutdown"),
+        match (drained, notices) {
+            (DrainOutcome::Drained, DrainOutcome::Drained) => flush_log(state.log().as_ref()),
+            // The notice worker may hold the log writer's lock inside a stalled diagnostic
+            // write, so the flush waits behind it on the blocking pool, never on the exit.
+            (DrainOutcome::Drained, DrainOutcome::DeadlineExpired) => {
+                let log = Arc::clone(state.log());
+                let _ = async_runtime::spawn_blocking(move || flush_log(log.as_ref()));
+            }
+            (DrainOutcome::DeadlineExpired, _) => report_drain_deadline_expired("core_shutdown"),
         }
         let _ = app.remove_tray_by_id(crate::app::tray::TRAY_ID);
         drop(guards);
@@ -1797,7 +1820,8 @@ check = """
 - Do notices, routes and later progress leave in one FIFO order with independent quotas, emitted by one thread at a time with no lock held across the IPC emit, is a failed emit retried with backoff while the document listens, with every later arrival waiting behind it until the retry succeeds, and does only the current document's DELIVERY_ACK_NAME release a notice or a route?
 - Does a document that starts loading clear the listener report, so a notice or a route during a reload reaches the next document?
 - Do both listeners log a failed poll and retry it after the stop-aware wait, exiting only on shutdown or a closed adapter?
-- Is the shutdown order state.shutdown_core() -> finish_native (bounded; native admission closes only when the pump drained) -> state.log().flush() (when the pump drained) -> remove tray -> drop ProcessGuards -> detach the UiChannel (never waiting on an emit in flight) -> _free on the last CoreHandle drop?
+- Is the shutdown order state.shutdown_core() -> finish_native (bounded; native admission closes at once when the pump drained and at the end of the bound otherwise, always before the verdict) -> state.log().flush() (when both drained; behind the notice worker on the blocking pool when only its drain expired) -> remove tray -> drop ProcessGuards -> detach the UiChannel (never waiting on an emit in flight) -> _free on the last CoreHandle drop?
+- Does run() hand APP_VERSION, the binary's own CARGO_PKG_VERSION, to CabiConfig, AppState and the first hello, so no library crate's version reaches the UI or the SDK?
 - Is a second core refused with CORE_ALREADY_CREATED before a window exists?
 - Does a second launch forward args_os losslessly and return the forward error, never Ok(()) on a failed forward?
 - Is the single-instance listener started only by setup(), after the main window is ready?

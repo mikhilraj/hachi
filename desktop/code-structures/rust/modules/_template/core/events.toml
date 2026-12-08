@@ -22,7 +22,9 @@ PendingMap::complete and every other mapped event, a UI progress record or notic
 PendingMap::emit_in_order, so every event leaves in the order the pump took it. A completion
 resolves its waiter before the same result is emitted. An early completion is buffered unemitted
 in its place, holding every event behind it, progress and notices included, until its waiter
-registers on the blocking dispatch worker or the last dispatch ends without it.
+registers on the blocking dispatch worker or the last dispatch ends without it. A verb's
+registration, abort or cancellation never emits on its own thread: what it releases leaves through
+a Tauri blocking-pool worker, so a stalled EventSink never holds a command past its timeout.
 EVENT_QUEUE_CAPACITY counts each progress record and notice from submit until it leaves through the
 EventSink, so the ones held behind a buffered completion keep their places and a full bound refuses
 the next one. Registration hands the verb an
@@ -153,7 +155,7 @@ description = "Resolved: the waiter received the result decoded against its Comp
 name = "register"
 visibility = "pub"
 signature = "DispatchGuard::register(self, id: CoreCorrelationId, expected: CompletionKind, sender: oneshot::Sender<Result<CoreOutcome, CoreError>>) -> Registration"
-description = "Hands the waiter to the map and returns the owning Registration the verb's future holds; dropping it (completion, timeout or a cancelled caller) removes the entry, a buffered completion is resolved at once and leaves in its place, and a registration after close resolves at once with SHUT_DOWN"
+description = "Hands the waiter to the map and returns the owning Registration the verb's future holds; dropping it (completion, timeout or a cancelled caller) removes the entry, a buffered completion is resolved at once and leaves in its place, and a registration after close resolves at once with SHUT_DOWN. It never emits on the registering thread: what it releases leaves through a Tauri blocking-pool worker, so a stalled EventSink never holds the verb before its COMMAND_TIMEOUT_MS wait starts"
 
 [[methods.common]]
 name = "begin_dispatch"
@@ -311,19 +313,20 @@ const SHUT_DOWN_CODE: &str = "SHUT_DOWN";
 
 /// The adapter's race-safe correlation id -> completion waiter map, shared with the pump.
 ///
-/// Each waiter records the CompletionKind its verb expects, so a completion is decoded once and
-/// the same `Result<CoreOutcome, CoreError>` reaches the waiter first and then, through the
-/// EventSink, the UI. Every event the pump maps leaves through one outbound order, the order the
-/// pump took it in: a fast `OPERATION_COMPLETED` that arrives during an FFI dispatch, before the
-/// verb registers its `out_correlation_id`, is buffered unemitted in its place and holds every
-/// later event, queued progress and notices included, until `DispatchGuard::register`
-/// resolves it or the last dispatch ends without it. Duplicate completions for already completed
-/// or timed-out ids are rejected. The returned Registration removes its waiter when the verb's
-/// future ends or is dropped. The map also counts the progress records and notices the pump holds
-/// against EVENT_QUEUE_CAPACITY until the EventSink has received them, the ones a thread is still
-/// emitting included. At shutdown close_admission() refuses every later dispatch and local read
-/// before it reaches the C ABI and waits for the admitted ones to register or leave the C ABI, and
-/// close() resolves every outstanding waiter with SHUT_DOWN.
+/// Each waiter records the CompletionKind its verb expects, so a completion is decoded once and the
+/// same `Result<CoreOutcome, CoreError>` reaches the waiter first and then, through the EventSink,
+/// the UI. Every event the pump maps leaves through one outbound order, the order the pump took it
+/// in: a fast `OPERATION_COMPLETED` that arrives during an FFI dispatch, before the verb registers
+/// its `out_correlation_id`, is buffered unemitted in its place and holds every later event, queued
+/// progress and notices included, until `DispatchGuard::register` resolves it or the last dispatch
+/// ends without it. Duplicate completions for already completed or timed-out ids are rejected. The
+/// returned Registration removes its waiter when the verb's future ends or is dropped. A verb's
+/// registration, abort or cancellation never emits on its own thread; what it releases leaves
+/// through a blocking-pool worker (drain_on_worker). The map also counts the progress records and
+/// notices the pump holds against EVENT_QUEUE_CAPACITY until the EventSink has received them, the
+/// ones a thread is still emitting included. At shutdown close_admission() refuses every later
+/// dispatch and local read before it reaches the C ABI and waits for the admitted ones to register
+/// or leave the C ABI, and close() resolves every outstanding waiter with SHUT_DOWN.
 #[derive(Clone)]
 pub struct PendingMap {
     inner: Arc<Mutex<PendingState>>,
@@ -615,14 +618,19 @@ impl PendingMap {
         }
     }
 
+    /// Ends a dispatch whose call failed or panicked; the events its end releases leave through a
+    /// blocking-pool worker, so the failing verb never waits on the EventSink.
     fn abort_dispatch(&self) {
         self.inner
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .end_dispatch(&self.idle);
-        self.drain();
+        self.drain_on_worker();
     }
 
+    /// Registers one dispatched verb's waiter on its blocking dispatch worker. The events the
+    /// registration releases leave through drain_on_worker, never on this thread, so a stalled
+    /// EventSink cannot hold the verb before its COMMAND_TIMEOUT_MS wait starts.
     fn register_after_dispatch(&self, id: CoreCorrelationId, waiter: Waiter) -> Registration {
         let registration = Registration {
             pending: self.clone(),
@@ -634,7 +642,7 @@ impl PendingMap {
             state.waiters.insert(id, waiter);
             state.end_dispatch(&self.idle);
             drop(state);
-            self.drain();
+            self.drain_on_worker();
             return registration;
         }
         // A buffered completion is decoded and resolved only now, and a registration after close
@@ -649,7 +657,12 @@ impl PendingMap {
             Some(record) => resolve(waiter, record),
             None => refuse_shut_down(waiter, id.clone()),
         };
-        self.settle(&id, event);
+        // The waiter already holds its result; the event leaves in its place on a worker.
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .settle(&id, event);
+        self.drain_on_worker();
         registration
     }
 
@@ -742,7 +755,8 @@ impl PendingMap {
 
     /// Removes any pending waiter or buffered completion for `id` on timeout and records `id`
     /// so a late duplicate completion cannot enter the order during another dispatch; events
-    /// held behind a dropped completion leave now.
+    /// held behind a dropped completion leave now, through a blocking-pool worker, so a dropped
+    /// Registration never waits on the EventSink.
     pub fn cancel(&self, id: &CoreCorrelationId) {
         {
             let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -750,7 +764,7 @@ impl PendingMap {
             state.drop_early(Some(id));
             state.record_completed(id.clone());
         }
-        self.drain();
+        self.drain_on_worker();
     }
 
     /// Returns `true` when no waiter, buffered completion or held event remains.
@@ -767,10 +781,10 @@ impl PendingMap {
     COMMAND_TIMEOUT_MS.
 
     Thread Safety: the waiters are taken under the lock and each send runs after its release. The
-    refusals, and any event a dropped buffered completion held back, leave through drain() on a
-    Tauri blocking-pool worker, never on the calling shutdown thread, so an EventSink that stalls
-    cannot hold _core_shutdown past the drain deadline; when no worker can start, the events stay
-    queued and every waiter already holds its SHUT_DOWN answer.
+    refusals, and any event a dropped buffered completion held back, leave through
+    drain_on_worker() on a Tauri blocking-pool worker, never on the calling shutdown thread, so an
+    EventSink that stalls cannot hold _core_shutdown past the drain deadline; when no worker can
+    start, the events stay queued and every waiter already holds its SHUT_DOWN answer.
 
     Created_on: 7th-Dec-2026
     Created_by: Rusty
@@ -798,16 +812,14 @@ impl PendingMap {
             .filter_map(|(id, waiter)| refuse_shut_down(waiter, id))
             .map(Outbound::Ready)
             .collect();
-        let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        state.outbound.extend(refusals);
-        if state.outbound.is_empty() {
-            return;
-        }
-        drop(state);
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .outbound
+            .extend(refusals);
         // The shutdown thread never waits on the EventSink: a worker emits what is ready, and if
         // none starts it stays queued, each waiter already holding its SHUT_DOWN answer.
-        let pending = self.clone();
-        let _ = async_runtime::spawn_blocking(move || pending.drain());
+        self.drain_on_worker();
     }
 
     /// Fills the place `id` holds in the order with its event (or frees it) and emits what is
@@ -818,6 +830,26 @@ impl PendingMap {
             .unwrap_or_else(|e| e.into_inner())
             .settle(id, event);
         self.drain();
+    }
+
+    /// Hands the ready events at the front of the order to a Tauri blocking-pool worker, the one
+    /// way a verb's registration, abort or cancellation and the shutdown thread release events, so
+    /// none of them waits on the EventSink. Nothing starts while another thread emits, which takes
+    /// them too, or while nothing is ready; if no worker starts the events stay queued, and the
+    /// pump's next drain() or its final wait_delivered() emits them.
+    fn drain_on_worker(&self) {
+        {
+            let state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let ready = matches!(
+                state.outbound.front(),
+                Some(Outbound::Ready(_) | Outbound::Ui(_))
+            );
+            if state.emitting || !ready {
+                return;
+            }
+        }
+        let pending = self.clone();
+        let _ = async_runtime::spawn_blocking(move || pending.drain());
     }
 
     /// Emits the ready events at the front of the order outside the lock. One thread emits at a
@@ -849,8 +881,10 @@ impl PendingMap {
 
     /// Waits until the EventSink has received every event the order took: nothing is held or
     /// ready and no thread is emitting a batch. PumpTask::run calls it after its last record, so
-    /// close() reports Drained only once the events a dispatch worker is still emitting have left.
+    /// close() reports Drained only once the events a dispatch worker is still emitting have left;
+    /// it first emits what is ready itself, so an event no worker took still leaves.
     fn wait_delivered(&self) {
+        self.drain();
         let state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let undelivered = |state: &mut PendingState| state.emitting || !state.outbound.is_empty();
         drop(self.idle.wait_while(state, undelivered));
@@ -889,8 +923,9 @@ fn resolve(waiter: Waiter, record: AgentEventRecord) -> Option<CoreEvent> {
 impl DispatchGuard {
     /// Registers the returned `correlation_id` with the CompletionKind its verb expects; a
     /// completion the core already delivered during the call is decoded and resolved now, and its
-    /// event leaves in the order the pump took it. The returned Registration must live as long as
-    /// the verb's wait: dropping it removes the waiter.
+    /// event leaves in the order the pump took it, through a blocking-pool worker, so the verb
+    /// never waits on the EventSink. The returned Registration must live as long as the verb's
+    /// wait: dropping it removes the waiter.
     pub fn register(
         mut self,
         id: CoreCorrelationId,

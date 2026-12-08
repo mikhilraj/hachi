@@ -63,7 +63,7 @@ mod_rule = "mod.rs declares commands, events, errors and version and re-exports 
 standard = ["Debug", "Clone", "PartialEq"]
 serde = ["Serialize", "Deserialize"]
 custom = []
-note = "every request and response derives serde through shared_json_presentation; Envelope<T> derives the same and adds Eq only when T does"
+note = "every request and response derives serde through shared_json_presentation; Envelope<T> derives the same and adds Eq only when T does; LoginRequest and VerifyOtpRequest implement Debug by hand, printing [redacted] for the phone number and the one-time code; CorrelationId deserializes through TryFrom<String> (new()), so a blank id is refused on the wire"
 
 # ============================================================
 # FIELDS (for structs)
@@ -358,7 +358,7 @@ Business Implications:
 - The contract test can assert one versioned envelope shape for hello and every event
 
 Serde Shape:
-{"v":1,"data":{"ipc_version":1,"app_version":"1.0.0","abi_version":1}}; an absent Option is null or
+{"v":1,"data":{"ipc_version":1,"app_version":"1.0.0","abi_version":2}}; an absent Option is null or
 omitted per type and tested.
 
 IPC Contract:
@@ -484,15 +484,17 @@ pub struct LoanSummary {
     pub status: String,
 }
 
-/// The operation id the core mints and every completion event carries.
+/// The operation id the core mints and every completion event carries. Deserialization goes
+/// through new() (try_from), so an empty or blank id is refused on the wire as in code.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(crate = "shared_json_presentation::__serde")]
+#[serde(crate = "shared_json_presentation::__serde", try_from = "String")]
 pub struct CorrelationId(String);
 
 impl CorrelationId {
-    /// Builds a validated wire correlation id; rejects an empty string.
+    /// Builds a validated wire correlation id; rejects an empty or blank (all-whitespace) string,
+    /// as CoreCorrelationId::new does.
     pub fn new(value: String) -> Result<Self, ValidationError> {
-        if value.is_empty() {
+        if value.trim().is_empty() {
             return Err(ValidationError::new("correlation_id"));
         }
         Ok(Self(value))
@@ -509,6 +511,15 @@ impl CorrelationId {
     }
 }
 
+impl TryFrom<String> for CorrelationId {
+    type Error = ValidationError;
+
+    /// The deserializer's one way in: the same check as new().
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::new(value)
+    }
+}
+
 impl fmt::Display for CorrelationId {
     /// The same hyphenated text as `into_string`, so a log line and the wire agree.
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -516,8 +527,12 @@ impl fmt::Display for CorrelationId {
     }
 }
 
-/// The sign-in request; the account is the member's phone number, never a challenge id.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// What a request's Debug output shows in place of a phone number or a one-time code.
+const REDACTED: &str = "[redacted]";
+
+/// The sign-in request; the account is the member's phone number, never a challenge id. Its Debug
+/// output redacts the phone number.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(crate = "shared_json_presentation::__serde")]
 pub struct LoginRequest {
     /// The member's phone number, validated for shape only.
@@ -527,6 +542,17 @@ pub struct LoginRequest {
     /// version with IPC_VERSION_MISMATCH.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub v: Option<u32>,
+}
+
+impl fmt::Debug for LoginRequest {
+    /// Prints the declared version only; the phone number is [redacted].
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("LoginRequest")
+            .field("phone_number", &REDACTED)
+            .field("v", &self.v)
+            .finish()
+    }
 }
 
 impl LoginRequest {
@@ -554,8 +580,9 @@ pub struct LoginResponse {
     pub resend_after_ms: u32,
 }
 
-/// The verify_otp request, matching the core's method arguments field for field.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// The verify_otp request, matching the core's method arguments field for field. Its Debug output
+/// redacts the phone number and the one-time code.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(crate = "shared_json_presentation::__serde")]
 pub struct VerifyOtpRequest {
     /// The member's phone number, the same value login used.
@@ -568,6 +595,18 @@ pub struct VerifyOtpRequest {
     /// version with IPC_VERSION_MISMATCH.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub v: Option<u32>,
+}
+
+impl fmt::Debug for VerifyOtpRequest {
+    /// Prints the declared version only; the phone number and the one-time code are [redacted].
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("VerifyOtpRequest")
+            .field("phone_number", &REDACTED)
+            .field("otp", &REDACTED)
+            .field("v", &self.v)
+            .finish()
+    }
 }
 
 impl VerifyOtpRequest {
@@ -780,6 +819,24 @@ pub struct PayFineResponse {
     pub correlation_id: String,
 }
 
+/// The sign_out request: the member ends the session. Its one field is the optional declared
+/// version, so the UI's bare invoke with no argument is the same request declaring none.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(crate = "shared_json_presentation::__serde")]
+pub struct SignOutRequest {
+    /// The DESKTOP_IPC_VERSION the UI declares, if it sends one; validate() refuses any other
+    /// version with IPC_VERSION_MISMATCH.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub v: Option<u32>,
+}
+
+impl SignOutRequest {
+    /// Checks the declared version, the request's only field, before AppState sees the call.
+    pub fn validate(&self) -> Result<(), ValidationError> {
+        check_version(self.v)
+    }
+}
+
 /// The sign_out response: the operation's correlation id; the session ends in the core.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(crate = "shared_json_presentation::__serde")]
@@ -883,6 +940,24 @@ pub struct FineSummary {
     pub due_at_ms: i64,
 }
 
+/// The list_fines request: the member reads the outstanding fines. Its one field is the optional
+/// declared version, so the UI's bare invoke with no argument is the same request declaring none.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(crate = "shared_json_presentation::__serde")]
+pub struct FineListRequest {
+    /// The DESKTOP_IPC_VERSION the UI declares, if it sends one; validate() refuses any other
+    /// version with IPC_VERSION_MISMATCH.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub v: Option<u32>,
+}
+
+impl FineListRequest {
+    /// Checks the declared version, the request's only field, before AppState sees the call.
+    pub fn validate(&self) -> Result<(), ValidationError> {
+        check_version(self.v)
+    }
+}
+
 /// The list_fines response: the outstanding fines and the read's correlation id.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(crate = "shared_json_presentation::__serde")]
@@ -892,6 +967,24 @@ pub struct FineListResponse {
 
     /// The id minted for this read.
     pub correlation_id: String,
+}
+
+/// The get_profile request: the member reads the profile. Its one field is the optional declared
+/// version, so the UI's bare invoke with no argument is the same request declaring none.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(crate = "shared_json_presentation::__serde")]
+pub struct GetProfileRequest {
+    /// The DESKTOP_IPC_VERSION the UI declares, if it sends one; validate() refuses any other
+    /// version with IPC_VERSION_MISMATCH.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub v: Option<u32>,
+}
+
+impl GetProfileRequest {
+    /// Checks the declared version, the request's only field, before AppState sees the call.
+    pub fn validate(&self) -> Result<(), ValidationError> {
+        check_version(self.v)
+    }
 }
 
 /// The member's profile, as get_profile and update_profile return it.
@@ -928,6 +1021,24 @@ impl UpdateProfileRequest {
             return Err(ValidationError::new("display_name"));
         }
         Ok(())
+    }
+}
+
+/// The get_settings request: the UI reads the shell settings. Its one field is the optional
+/// declared version, so the UI's bare invoke with no argument is the same request declaring none.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(crate = "shared_json_presentation::__serde")]
+pub struct GetSettingsRequest {
+    /// The DESKTOP_IPC_VERSION the UI declares, if it sends one; validate() refuses any other
+    /// version with IPC_VERSION_MISMATCH.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub v: Option<u32>,
+}
+
+impl GetSettingsRequest {
+    /// Checks the declared version, the request's only field, before AppState sees the call.
+    pub fn validate(&self) -> Result<(), ValidationError> {
+        check_version(self.v)
     }
 }
 
@@ -982,6 +1093,24 @@ pub struct ExportedLog {
     pub fields: Vec<ExportedLogField>,
 }
 
+/// The export_logs request: the member exports the redacted logs. Its one field is the optional
+/// declared version, so the UI's bare invoke with no argument is the same request declaring none.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(crate = "shared_json_presentation::__serde")]
+pub struct ExportLogsRequest {
+    /// The DESKTOP_IPC_VERSION the UI declares, if it sends one; validate() refuses any other
+    /// version with IPC_VERSION_MISMATCH.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub v: Option<u32>,
+}
+
+impl ExportLogsRequest {
+    /// Checks the declared version, the request's only field, before AppState sees the call.
+    pub fn validate(&self) -> Result<(), ValidationError> {
+        check_version(self.v)
+    }
+}
+
 /// The export_logs response: the core's redacted records and the read's correlation id.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(crate = "shared_json_presentation::__serde")]
@@ -1034,6 +1163,43 @@ impl SetTrayLabelsRequest {
         Ok(())
     }
 }
+
+/// The hello request: the UI's handshake. Its one field is the optional declared version, so the
+/// UI's bare invoke with no argument is the same request declaring none.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(crate = "shared_json_presentation::__serde")]
+pub struct HelloRequest {
+    /// The DESKTOP_IPC_VERSION the UI declares, if it sends one; validate() refuses any other
+    /// version with IPC_VERSION_MISMATCH.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub v: Option<u32>,
+}
+
+impl HelloRequest {
+    /// Checks the declared version, the request's only field, before AppState sees the call.
+    pub fn validate(&self) -> Result<(), ValidationError> {
+        check_version(self.v)
+    }
+}
+
+/// The core_status request: the diagnostics view reads the core status. Its one field is the
+/// optional declared version, so the UI's bare invoke with no argument is the same request
+/// declaring none.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(crate = "shared_json_presentation::__serde")]
+pub struct CoreStatusRequest {
+    /// The DESKTOP_IPC_VERSION the UI declares, if it sends one; validate() refuses any other
+    /// version with IPC_VERSION_MISMATCH.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub v: Option<u32>,
+}
+
+impl CoreStatusRequest {
+    /// Checks the declared version, the request's only field, before AppState sees the call.
+    pub fn validate(&self) -> Result<(), ValidationError> {
+        check_version(self.v)
+    }
+}
 '''
 
 # ============================================================
@@ -1042,7 +1208,9 @@ impl SetTrayLabelsRequest {
 [quick_check]
 check = """
 - Is there one command constant per command, spelled as the snake_case function name, and does ALL_COMMANDS hold all nineteen?
-- Does every command have one request and one response type?
+- Does every command have one request and one response type, the seven commands without a field (hello, sign_out, list_fines, get_profile, get_settings, core_status, export_logs) included, each request carrying the optional declared version v?
+- Do LoginRequest and VerifyOtpRequest print [redacted] for the phone number and the one-time code in Debug output?
+- Does CorrelationId refuse an empty or blank id in new() and on deserialization alike?
 - Is every event and the hello handshake wrapped in Envelope<T> { v, data }, while operational commands return bare Response structs?
 - Does every Serialize/Deserialize derive carry #[serde(crate = "shared_json_presentation::__serde")]?
 - Does validate() check only the declared version v (IPC_VERSION_MISMATCH when it differs), a length, a range or an enum membership?

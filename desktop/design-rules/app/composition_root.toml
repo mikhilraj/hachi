@@ -21,10 +21,12 @@ list, runs the setup hook (which starts the single-instance listener once the wi
 enters the RunEvent loop. It is
 the only constructor of the six facades and of the core. A second CabiCore is a startup error. The
 shutdown order is fixed: state.shutdown_core() -> UiChannel::finish_native (native admission
-closes only when the pump drained, and the notice worker shows the queued notices, bounded by
-NOTICE_DRAIN_TIMEOUT) -> state.log().flush() (when the pump drained; a drain deadline expiry is
-reported on stderr instead) -> remove tray -> drop ProcessGuards -> detach the UiChannel (end its
-emits, stop the notice worker and clear the AppHandle slot) -> _free on the last CoreHandle drop.
+closes at once when the pump drained and at the end of the bounded wait otherwise, always before
+its verdict, and the notice worker shows the queued notices, bounded by NOTICE_DRAIN_TIMEOUT) ->
+state.log().flush() (when both drained; on the blocking pool when only the notice drain expired;
+a pump drain deadline expiry is reported on stderr instead) -> remove tray -> drop ProcessGuards
+-> detach the UiChannel (end its emits, stop the notice worker and clear the AppHandle slot) ->
+_free on the last CoreHandle drop.
 """
 
 [cross_cutting]
@@ -42,9 +44,9 @@ order = [
   "platform::logging::init_log(log_dir, level, LOG_MAX_FILES, LOG_MAX_BYTES), in the first instance only, so one process alone owns the rolling shell.log, its byte count, its rotation and LOG_MAX_BYTES",
   "platform::keyring::select() and platform::keyring::read_or_generate(key_store.as_ref(), &paths) -> KeyBytes",
   "shared_tauri_infrastructure::async_runtime::install_handle(shared_tauri_presentation::tauri::async_runtime::handle().inner().clone())",
-  "start_core(CabiConfig::new(key, data_dir, event_sink, platform::keyring::random_correlation_id), &log_sink): CabiCore::new checks the ABI version and the status, then adopts the handle through unsafe CoreHandle::new (KeyBytes drops and zeroizes) and builds its PendingMap over event_sink, EventPump::start(core.pending(), log_sink) and CabiCore::install_callbacks follow; a CoreError::Incompatible is logged and becomes IncompatibleCore with no handle, so the window opens on the update-required view with every operational command answering CORE_INCOMPATIBLE, while any other failure exits",
+  "start_core(CabiConfig::new(key, data_dir, event_sink, platform::keyring::random_correlation_id, APP_VERSION.to_owned()), &log_sink), APP_VERSION being the binary's own env!(\"CARGO_PKG_VERSION\"), the packaged app version the SDK receives as host_app_version (never a library crate's version): CabiCore::new checks the ABI version and the status, then adopts the handle through unsafe CoreHandle::new (KeyBytes drops and zeroizes) and builds its PendingMap over event_sink, EventPump::start(core.pending(), log_sink) and CabiCore::install_callbacks follow; a CoreError::Incompatible is logged and becomes IncompatibleCore with no handle, so the window opens on the update-required view with every operational command answering CORE_INCOMPATIBLE, while any other failure exits",
   "platform::startup::detect_mode() -> platform::notifications::select(startup_mode) (the packaged toast, the NSIS tray balloon or the Linux notification) and platform::startup::select(startup_mode)",
-  "AppState::new(core.port, tray, key_store, Arc::clone(&notifier), startup, paths, log) and ProcessGuards { _handle: core.handle, _single_instance: single_instance, listener_stop }, keeping a Weak guard, the notifier, a clone of the log and the stop signal for the setup hook",
+  "AppState::new(core.port, tray, key_store, Arc::clone(&notifier), startup, paths, log, APP_VERSION.to_owned()) (hello reports that version) and ProcessGuards { _handle: core.handle, _single_instance: single_instance, listener_stop }, keeping a Weak guard, the notifier, a clone of the log and the stop signal for the setup hook",
   "the generate_handler! list and generate_context!(\"Tauri.toml\", ::shared_tauri_presentation::tauri)",
   "Builder::on_page_load(...): a document that starts loading (shared_tauri_presentation::document_started) clears the UI's listener report and advances UiChannel's document count, so UiChannel keeps every event until the new document reports and only the new document's acknowledgements release a notice or a route",
   "the setup hook: attach AppHandle to UiChannel, configure Tauri.toml's tray (menu and primary click; without a tray host the icon is removed and the menu goes on the main window) and main window, listen on the main window for the UI's LISTENER_READY_NAME report and its DELIVERY_ACK_NAME acknowledgements (Delivery::from_ack -> UiChannel::acknowledge), emit hello on ipc::events::EVENT_NAME or hand update-required (while IncompatibleCore stands in) to UiChannel for replay, then spawn_notice_worker(...) (which shows the notices that arrived before setup), spawn_single_instance_listener(...) and spawn_activation_listener(...) so a launch forwarded or a notification clicked during startup is read only once the window can take focus",
@@ -69,14 +71,14 @@ notices = "TauriEventSink tracks each CoreEvent::Notice's two deliveries apart: 
 listener_errors = "both listeners run one loop (listen): a failed poll is one warn line per run of failures (status poll_failed, error_code PLATFORM_UNAVAILABLE) and is retried after the stop-aware LISTENER_POLL_INTERVAL wait; only shutdown, or the dropped SingleInstanceGuard, ends a listener"
 incompatible = "an ABI refusal keeps the process and the window: IncompatibleCore answers hello and every operational command with CORE_INCOMPATIBLE (the UI opens the update-required view) while tray labels, settings and core_status keep working"
 exit_requested = "RunEvent::ExitRequested { code: None, .. } hides the window to the tray and prevents exit; explicit app.exit(0) (code: Some(0)) proceeds to RunEvent::Exit"
-exit = "takes ProcessGuards once and runs shutdown, which closes native admission only once the pump drained (state.shutdown_core() returned Drained, so every notice it accepted is queued natively; after DeadlineExpired admission stays open, so a notice the pump still hands over is queued and shown) and waits at most NOTICE_DRAIN_TIMEOUT while the notice worker, the AppHandle still set, shows the queued notices (an expiry is one stderr note); a second RunEvent::Exit is a no-op; the exit handler then detaches the UiChannel, ending its emits, stopping the notice worker and clearing the shared AppHandle slot, never waiting on an emit still in flight"
+exit = "takes ProcessGuards once and runs shutdown, which closes native admission at once when the pump drained (state.shutdown_core() returned Drained, so every notice it accepted is queued natively) and, after DeadlineExpired, keeps it open for the bounded wait, so a notice the pump still hands over within NOTICE_DRAIN_TIMEOUT is queued and shown, then closes it; admission always closes before finish_native's verdict, so no notice is accepted after it and detach never stops the worker past an accepted notice the verdict did not report; it waits at most NOTICE_DRAIN_TIMEOUT while the notice worker, the AppHandle still set, shows the queued notices (an expiry is one stderr note); a second RunEvent::Exit is a no-op; the exit handler then detaches the UiChannel, ending its emits, stopping the notice worker and clearing the shared AppHandle slot, never waiting on an emit still in flight"
 close = "a window close hides; only Quit or the OS shutdown exits"
 second_instance = "run() acquires single-instance before opening the log, the keyring or CabiCore; a second launch forwards ForwardedLaunch (std::env::args_os(), lossless) and returns the forward result (a failed forward is an error exit) without ever opening shell.log, while the first instance's listener, started by the setup hook after the main window is ready, reads SingleInstanceGuard::next() and focuses the main window via app.run_on_main_thread(...), stopping cleanly when ProcessGuards drops"
 second_core = "CORE_ALREADY_CREATED is shown and the process exits; no second core is created"
 
 [shutdown]
-order = "state.shutdown_core() (closes admission and waits for the admitted dispatches to register and the admitted local reads to leave the C ABI, detaches callbacks, the pump hands on every accepted record and line, the EventSink receives every mapped event and the pump flushes, outstanding waiters answer SHUT_DOWN at once, their events leaving on a blocking-pool worker, then _core_shutdown, a non-OK status logged with its own flush) -> UiChannel::finish_native (native admission closes only when the pump drained; the notice worker shows the queued notices, bounded) -> state.log().flush() when the pump drained -> remove tray -> drop ProcessGuards -> detach the UiChannel (end its emits, stop the notice worker, clear the AppHandle slot) -> _free on the last CoreHandle drop"
-drain = "shutdown_core returns DeadlineExpired when the admitted dispatches and reads or the pump outlasted their bound; the pump may then still hold the log writer's lock inside a stalled write, so the expiry is reported on stderr, a path that never takes that lock, the flush behind the last line stays with the pump, and the tray and ProcessGuards are released at once"
+order = "state.shutdown_core() (closes admission and waits for the admitted dispatches to register and the admitted local reads to leave the C ABI, detaches callbacks, the pump hands on every accepted record and line, the EventSink receives every mapped event and the pump flushes, outstanding waiters answer SHUT_DOWN at once, their events leaving on a blocking-pool worker, then _core_shutdown, a non-OK status logged with its own flush) -> UiChannel::finish_native (native admission closes at once when the pump drained and at the end of the bounded wait otherwise, always before the verdict; the notice worker shows the queued notices, bounded) -> state.log().flush() when both drained (handed to the blocking pool, behind the notice worker, when only the notice drain expired) -> remove tray -> drop ProcessGuards -> detach the UiChannel (end its emits, stop the notice worker, clear the AppHandle slot) -> _free on the last CoreHandle drop"
+drain = "shutdown_core returns DeadlineExpired when the admitted dispatches and reads or the pump outlasted their bound; the pump may then still hold the log writer's lock inside a stalled write, so the expiry is reported on stderr, a path that never takes that lock, the flush behind the last line stays with the pump, and the tray and ProcessGuards are released at once. finish_native returns DeadlineExpired when a notice is still queued or showing at its bound; the notice worker may then hold the same lock inside a stalled diagnostic write (a failed notify's warn line), so after a drained pump the final flush is handed to the blocking pool behind it and Quit never waits on it"
 idempotent = "CabiCore::shutdown has one owner: an overlapping call waits for it and returns the same DrainOutcome, so only the owner answers waiters with SHUT_DOWN and never before its pump drained, and a later call returns that outcome again, so a drain that expired is never reported Drained; the order is asserted by the contract test"
 log = "the shutdown is logged with the code and no payload; a failed flush returns LogFlushError and flush_log records it once, after the writer lock is released, then flushes again; the pump's own final flush (ShellLogSink::flush) goes through flush_log too, so its failure is recorded even when the composition root's flush later succeeds or, after a drain deadline expiry, never runs"
 no_panic = "shutdown returns no error; a failure is logged"
@@ -85,13 +87,16 @@ no_panic = "shutdown returns no error; a failure is logged"
 contract = "tests/main.rs builds AppState with the fakes and asserts the handler list, the second-constructor refusal and the shutdown order"
 unit = "an inline test asserts the handler count and that shutdown is idempotent"
 smoke = "the nightly tauri-driver smoke starts the app, waits for the tray and quits through the menu"
+stalled_notice_log = "with the pump drained and the notice worker inside a stalled diagnostic write, shutdown returns within NOTICE_DRAIN_TIMEOUT plus a margin, and the flush runs once the writer is released"
+notice_admission = "after a pump drain expiry finish_native keeps admission open for its bound (a notice handed over inside it is shown) and closes it before the verdict: a notice handed over after finish_native returned is refused, and none is left queued when detach stops the worker"
+app_version = "a hello built from AppState::new(..., \"9.4.1\".to_owned()) reports 9.4.1 and CabiConfig::new(..., \"9.4.1\".to_owned()) hands 9.4.1 to the SDK as host_app_version, never a library crate's version"
 
 [quick_check]
 check = """
 - Is run() the only constructor of the six facades and the core?
 - Is AppState the only managed state?
 - Does the handler list name every command exactly once?
-- Is the shutdown order state.shutdown_core() -> finish_native (the accepted native notices shown, bounded; native admission closed only when the pump drained) -> state.log().flush() (when the pump drained) -> remove tray -> drop ProcessGuards -> detach the UiChannel -> _free on the last CoreHandle drop, with a drain deadline expiry reported on stderr instead of through the stalled log writer?
+- Is the shutdown order state.shutdown_core() -> finish_native (the accepted native notices shown, bounded; native admission closed at once when the pump drained and at the end of the bound otherwise, always before the verdict) -> state.log().flush() (when both drained; on the blocking pool behind the notice worker when only its drain expired) -> remove tray -> drop ProcessGuards -> detach the UiChannel -> _free on the last CoreHandle drop, with a drain deadline expiry reported on stderr instead of through the stalled log writer?
 - Are the latest update requirement and every other event kept in one FIFO order until the current document's LISTENER_READY_NAME report, does a notice or a route leave only on that document's DELIVERY_ACK_NAME acknowledgement, is no lock held across an IPC emit, and is a failed emit retried with backoff while the document listens, with every later arrival waiting behind it until that retry succeeds?
 - Is each core notice shown once through AppState::notify by the notice worker, off the pump, with a notification-safe body that never carries the summary or the question?
 - Does each listener log a failed poll and retry it, ending only on shutdown?
@@ -99,6 +104,7 @@ check = """
 - Does an ABI refusal keep the window on the update-required view through IncompatibleCore?
 - Is the single-instance listener started by the setup hook, after the main window is ready?
 - Is a second core refused with CORE_ALREADY_CREATED?
+- Do CabiConfig, AppState and the first hello all receive APP_VERSION, the binary's own CARGO_PKG_VERSION?
 - Does composition_root name no {c_prefix}_* symbol and no business rule?
 """
 
@@ -148,11 +154,12 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             paths.data_dir().to_path_buf(),
             event_sink,
             platform::keyring::random_correlation_id,
+            APP_VERSION.to_owned(),
         ),
         &log_sink,
     )?;
     let first_event = match core.port.compatibility() {
-        Ok(()) => Event::Hello(hello_payload(EXPECTED_ABI_VERSION)),
+        Ok(()) => Event::Hello(hello_payload(APP_VERSION, EXPECTED_ABI_VERSION)),
         Err(_) => Event::UpdateRequired {
             min_app_version: None,
         },
@@ -173,6 +180,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         platform::startup::select(startup_mode)?,
         paths,
         log,
+        APP_VERSION.to_owned(),
     );
     let single_instance = Arc::new(single_instance);
     let listener_guard = Arc::downgrade(&single_instance);
