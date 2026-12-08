@@ -10,13 +10,15 @@
 name = "session"
 layer = "app"
 description = """
-The one gate and the one sign-out flow. SessionGate subscribes to api-client's in-memory
-Session and renders the route's sign-in screen while signed out; its onExpired callback runs
-signOutNow, the one plain sign-out: the Session retires the token first, then signOutNow deletes a
-pending OIDC transaction, cancels and clears the query cache, aborts the streams and stops the
-redactor worker when the app has one, all before any listener runs. useSignOut is the React
-adapter that supplies the QueryClient to signOutNow. The
-folder reads no token: it reads the observable state and calls the Session's own methods.
+The one gate, the session query store and the one sign-out flow. SessionGate subscribes to
+api-client's in-memory Session and renders the route's sign-in screen while signed out; its
+optional onExpired only presents an expiry. signOutNow is the one plain sign-out: the Session
+retires the token first, then detachSession deletes a pending OIDC transaction, publishes a fresh
+session query client, cancels and clears only the detached one, aborts the streams and stops the
+redactor worker when the app has one, all before any listener runs; the Session's expiry drop runs
+the same detachSession through SessionOptions.onExpire. useSignOut is the React adapter of
+signOutNow. The folder reads no token: it reads the observable state and calls the Session's own
+methods.
 """
 
 [paths]
@@ -26,10 +28,11 @@ package_root = "apps/{app}/src"
 
 [files]
 main_file = "SessionGate.tsx (the gate component; primary export SessionGate)"
-sign_out_now = "signOutNow.ts (the one plain sign-out flow and its SignOutDependencies; primary export signOutNow)"
+sign_out_now = "signOutNow.ts (the one plain sign-out flow, its detachSession teardown step and its SignOutDependencies; primary export signOutNow)"
+session_query_client = "sessionQueryClient.ts (createSessionQueryClient and the SessionQueryClient store: one QueryClient per signed-in session, whose detach publishes a fresh client before it returns the outgoing one; primary export createSessionQueryClient)"
 sign_out = "useSignOut.ts (the React adapter hook; primary export useSignOut)"
 naming = "PascalCase component file and name; camelCase function file; use{Name}.ts for the hook; one primary export per file (L-148)"
-test_file = "SessionGate.test.tsx, signOutNow.test.ts and useSignOut.test.ts beside the files (signed-out fallback, one onExpired call, the sign-out order, a token retired before a rejecting redactor runs)"
+test_file = "SessionGate.test.tsx, signOutNow.test.ts, sessionQueryClient.test.ts and useSignOut.test.ts beside the files (signed-out fallback, one presentation-only onExpired call, the sign-out order, a fresh client published before the cancellation, a token retired before a rejecting redactor runs)"
 story_file = "none: the gate is exercised through the app shell and the sign-in route"
 
 [structure]
@@ -37,24 +40,24 @@ creates_directory = true
 nesting_level = 1
 file_per_entity = true
 declarations_per_file = "one component, hook or function and its props or dependencies type (allowed secondary)"
-visibility = "internal to the app; routes/_authenticated.tsx mounts SessionGate, main.tsx wires onUnauthorized, the gate calls signOutNow through onExpired, and the sign-out control calls useSignOut"
+visibility = "internal to the app; routes/_authenticated.tsx mounts SessionGate, main.tsx builds the session query store and wires onUnauthorized to signOutNow and SessionOptions.onExpire to detachSession, AppProviders renders the store's current client, and the sign-out control calls useSignOut"
 
 [session_contract]
-gate = "SessionGate({ session, signedOutFallback, children, onExpired }) subscribes with useSyncExternalStore; it renders signedOutFallback while state.kind is signedOut, otherwise children, and calls onExpired once when the state is signedOut with reason expired"
+gate = "SessionGate({ session, signedOutFallback, children, onExpired }) subscribes with useSyncExternalStore; it renders signedOutFallback while state.kind is signedOut, otherwise children, and calls the optional onExpired once when the state is signedOut with reason expired, for presentation only: the Session already ran the teardown inside the expiry transition"
 no_redirect = "The gate never navigates and never guesses a sign-in URL; the route tree owns the sign-in screen and the return path"
-sign_out_order = "signOutNow runs session.beginSignOut(detach): the Session retires the token, then the detach step runs clearPendingOidcValues -> cancelQueries -> queryClient.clear -> abortStreams -> redactor.signOut(), each in its own try/finally, and only then does the Session abort the outgoing generation and notify; all of it runs before the first await, so no listener sees the outgoing bearer, cache or PKCE transaction, and afterwards the flow only awaits the cancellations and the worker stop, so it never clears the cache, OIDC values or token of a sign-in a listener started; useSignOut, the gate's onExpired and main.tsx's onUnauthorized all call it, and a component never reorders it"
+sign_out_order = "signOutNow runs session.beginSignOut(detach): the Session retires the token, then the detach step (detachSession) runs clearPendingOidcValues -> queryClients.detach() (a fresh client published) -> the detached client's cancelQueries -> its clear -> abortStreams -> redactor.signOut(), each step guarded, and only then does the Session abort the outgoing generation and notify; all of it runs before the first await, so no listener sees the outgoing bearer, cache or PKCE transaction, and afterwards the flow only awaits the cancellations and the worker stop, so it never clears the cache, OIDC values or token of a sign-in a listener started; useSignOut and main.tsx's onUnauthorized call it, the Session's expiry drop runs the same detachSession, and a component never reorders it"
 streams = "abortStreams aborts the SSE fetch and every pending retry timer; the stream hook owns the controller and registers its abort here"
 redactor = "The user web app passes its RedactorClient; the staff console has none and omits the dependency"
 oidc = "The staff console passes pkceStorage.clear as clearPendingOidcValues; the user web app passes a no-op"
-cache = "signOutNow calls queryClient.cancelQueries then queryClient.clear inside beginSignOut's detach step, after the token is retired and before any listener runs, removing every server-state entry of the outgoing user while the cancellation it awaits settles only the outgoing queries; main.tsx wires ApiClientOptions.onUnauthorized to signOutNow and the gate wires onExpired to it, so a session 401, an expired token and a user sign-out clear identically"
-expiry = "Session.authorize drops a token whose expiresAtMs passed and publishes signedOut with reason expired; the gate calls onExpired, which runs signOutNow, so the expired path does not stop at the token drop"
+cache = "detachSession publishes a fresh session query client before it cancels and clears the detached outgoing one, after the token is retired and before any listener runs, so an abort listener that the cancellation runs, even one that starts the next sign-in at once, only reads or fills the fresh client, and the outgoing clear never removes the next user's entries; main.tsx wires ApiClientOptions.onUnauthorized to signOutNow and SessionOptions.onExpire to detachSession, so a session 401, an expired token and a user sign-out clear identically"
+expiry = "Session.authorize drops a token whose expiresAtMs passed and, inside that transition, runs SessionOptions.onExpire (detachSession) before it aborts the outgoing generation or notifies, then publishes signedOut with reason expired; the gate's onExpired only presents it, so the teardown runs even when an abort listener starts the next sign-in and no expiry notification reaches the gate"
 return_path = "A session 401 keeps the current in-app path in the sign-in return search param; an absolute URL is rejected"
 one_instance = "One Session per app instance, created in main.tsx; the gate, signOutNow and the hook receive it, never construct one"
 
 [package]
 name = "the app package (@{project}/staff-console or @{project}/web)"
 exports = "none: app code is not published"
-allowed_dependencies = "react, @tanstack/react-query (the hook), @{project}/api-client (the Session and SessionState types), the app's own sign-in screen and route constants"
+allowed_dependencies = "react, @tanstack/react-query (the QueryClient type only), @{project}/api-client (the Session and SessionState types), the app's own sign-in screen and route constants"
 
 [barrel]
 rule = "none: app/ has no index.ts (L-148 barrels exist only at a package, feature and entity root)."
@@ -66,21 +69,22 @@ no_second_session = "The hook and the gate receive the one Session; constructing
 single_order = "The sign-out order is the one above: the token is retired first, so no request started during the teardown carries the outgoing bearer, and the generation ends last, so no listener sees the outgoing cache; Session.clear drops only the token, never a stream or the cache."
 no_navigation = "The gate renders the route's fallback instead of assigning window.location, so a reload, an expired token and a session 401 land on the same screen."
 translated = "The sign-in screen and the sign-out control take their text from the catalogs; the gate and the flow render no text."
-cleanup = "Every subscription, stream and worker the session started is released before beginSignOut notifies the subscribers; signOutNow puts every step in its own try/finally, so a failing step cannot skip a later one, and the token is retired before any of them runs."
+cleanup = "Every subscription, stream and worker the session started is released before beginSignOut notifies the subscribers; detachSession guards every step, so a failing step cannot skip a later one, and the token is retired before any of them runs."
 
 [examples]
-path_examples = "web/apps/staff-console/src/app/session/{SessionGate.tsx,signOutNow.ts,useSignOut.ts} and web/apps/web/src/app/session/{signOutNow.ts,useSignOut.ts}"
+path_examples = "web/apps/staff-console/src/app/session/{SessionGate.tsx,signOutNow.ts,sessionQueryClient.ts,useSignOut.ts} and web/apps/web/src/app/session/{signOutNow.ts,sessionQueryClient.ts,useSignOut.ts}"
 
 [enforcement]
-test = "SessionGate.test.tsx asserts the signed-out fallback, the signed-in tree and one onExpired call for reason expired; signOutNow.test.ts asserts the order, a bearer retired and a cache, stream and OIDC state detached before any abort listener or subscriber runs, the aborted stream, the redactor signOut, a token gone after a rejection, and a listener's newer sign-in that keeps its cache, OIDC values and token; useSignOut.test.ts asserts it passes the context QueryClient to signOutNow."
+test = "SessionGate.test.tsx asserts the signed-out fallback, the signed-in tree and one presentation-only onExpired call for reason expired; sessionQueryClient.test.ts asserts that detach publishes a fresh client before it returns the outgoing one; signOutNow.test.ts asserts the order, a bearer retired and a cache, stream and OIDC state detached before any abort listener or subscriber runs, the aborted stream, the redactor signOut, a token gone after a rejection, and a listener's newer sign-in that keeps its cache, OIDC values and token; useSignOut.test.ts asserts it passes the composition root's dependencies to signOutNow; an expiry test asserts the teardown ran before the outgoing generation's abort listeners."
 eslint = "boundaries: app/session imports no feature, entity or route; a token read and a storage call fail the local rules."
 review = "a second Session, a token read, a navigation in the gate, a sign-out step outside signOutNow or a reordered sign-out is blocking."
 
 [quick_check]
 check = """
-- Does the gate render the sign-in screen while signed out, with no navigation, and call onExpired
-  once for reason expired?
-- Does signOutNow keep every step in a try/finally inside beginSignOut's detach step?
+- Does the gate render the sign-in screen while signed out, with no navigation, and call its
+  optional onExpired once for reason expired, for presentation only?
+- Does detachSession guard every step, inside beginSignOut's detach step and the Session's
+  onExpire, and publish a fresh query client before it cancels and clears the detached one?
 - Does beginSignOut retire the token before the step detaches the OIDC values, cache, streams and
   worker, and end the generation only after it, all before the first await?
 - Does useSignOut call signOutNow instead of repeating the cleanup?
@@ -109,7 +113,7 @@ export function SessionGate({
   useEffect(() => {
     if (expired && !expiryHandled.current) {
       expiryHandled.current = true;
-      onExpired();
+      onExpired?.();
     } else if (!expired) {
       expiryHandled.current = false;
     }
@@ -117,10 +121,11 @@ export function SessionGate({
   return state.kind === "signedOut" ? <>{signedOutFallback}</> : <>{children}</>;
 }
 
-// apps/staff-console/src/app/session/signOutNow.ts: the one plain flow, called by the gate's
-// onExpired, by main.tsx's onUnauthorized and by useSignOut. beginSignOut(detach) retires the
-// token, runs the detach step (OIDC values, cache, streams, worker; each in a try/finally) and
-// only then ends the generation and notifies; after that the flow changes no shared state.
+// apps/staff-console/src/app/session/signOutNow.ts: the one plain flow, called by main.tsx's
+// onUnauthorized and by useSignOut. beginSignOut(detach) retires the token, runs detachSession
+// (OIDC values, a fresh query client, the detached client's cancel and clear, streams, worker;
+// each step guarded) and only then ends the generation and notifies; an expiry drop runs the same
+// detachSession through SessionOptions.onExpire, and the gate's onExpired only presents it.
 '''
 
 [agent_instructions]
@@ -132,8 +137,8 @@ read_first = [
 ]
 do = [
   "read the Session's observable state only",
-  "call signOutNow from useSignOut, the gate's onExpired and main.tsx's onUnauthorized",
-  "keep every cleanup step in signOutNow's try/finally, inside beginSignOut's detach step",
+  "call signOutNow from useSignOut and main.tsx's onUnauthorized, and wire SessionOptions.onExpire to detachSession",
+  "keep every cleanup step guarded in detachSession, inside beginSignOut's detach step",
   "delete a pending OIDC transaction on sign-out",
   "render the route's sign-in screen instead of navigating",
 ]

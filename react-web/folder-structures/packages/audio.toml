@@ -16,8 +16,9 @@ suppression; an AudioWorklet (src/worklet/opus-frames.worklet.ts) that posts 20 
 samples to the recorder, which encodes them with a WebCodecs AudioEncoder (Opus, mono, 48 kHz)
 because the worklet scope has no encoder; and an Ogg page writer, one per capture, that wraps the
 encoded packets so the backend receives the same container the sdk uploads. Where AudioEncoder
-lacks Opus, MediaRecorder with audio/ogg;codecs=opus is the fallback; where neither exists, the
-recorder is hidden with an explanation.
+lacks Opus, MediaRecorder with audio/ogg;codecs=opus is the fallback, its pages read back into
+packets for the same writer; where neither exists, the recorder is hidden with an explanation. The
+path is chosen before the permission prompt.
 """
 
 [paths]
@@ -29,8 +30,8 @@ exports_entry = "packages/audio/src/index.ts"
 main_file = "src/index.ts (barrel)"
 capture = "src/capture/{requestMicrophone.ts,VoiceRecorder.ts}"
 worklet = "src/worklet/opus-frames.worklet.ts (the AudioWorklet processor; loaded by URL, not bundled into the page)"
-encoder = "src/encoder/{OpusEncoder.ts,MediaRecorderFallback.ts,isOpusCaptureSupported.ts}"
-ogg = "src/ogg/OggWriter.ts (includes private page framing and checksum helpers)"
+encoder = "src/encoder/isOpusCaptureSupported.ts (the capture-path choice: isOpusCaptureSupported, opusCapturePath, OpusCapturePath and OGG_OPUS_MIME_TYPE); the WebCodecs and MediaRecorder paths are private methods of VoiceRecorder"
+ogg = "src/ogg/OggWriter.ts (includes private page framing, granule and checksum helpers) and src/ogg/OggPacketReader.ts (reads the fallback's Ogg pages back into packets; readOpusPreSkip)"
 naming = "camelCase function files, PascalCase classes, kebab-case worklet file"
 
 [structure]
@@ -42,11 +43,11 @@ worker_boundary = "The worklet is its own module, imported as `../worklet/opus-f
 
 [capture_contract]
 constraints = "getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true } }); a denial is a translated state, never a crash."
-format = "Opus, mono, 48 kHz, 20 ms frames; the Ogg writer emits a valid Ogg stream whose pages carry the Opus head and tags."
-fallback = "MediaRecorder with audio/ogg;codecs=opus when AudioEncoder lacks Opus and MediaRecorder.isTypeSupported says so; otherwise the recorder is hidden with an explanation."
+format = "Opus, mono, 48 kHz, 20 ms frames; the Ogg writer emits a valid Ogg stream whose pages carry the Opus head, with the encoder's pre-skip, and the tags, each page's granule counted from its packets' TOC bytes and the last one ending at the pre-skip plus the captured samples."
+fallback = "MediaRecorder with audio/ogg;codecs=opus when AudioEncoder lacks Opus and MediaRecorder.isTypeSupported says so, chosen in start() before getUserMedia(); its chunks are read back into packets for the capture's own Ogg writer; otherwise the recorder is hidden with an explanation and start() rejects with a NotSupportedError without a prompt."
 size = "Before it accepts each packet the recorder asks OggWriter for the exact finished size (page headers, lacing values and payload included); when the packet would make the blob exceed MAX_AUDIO_CHUNK_BYTES it stops the capture, keeps the recording for stop() and calls onMaxSizeReached so the UI tells the user; the upload checks the same generated constant."
 duration = "The maxDurationMs timer stops the capture itself, releases every track and the AudioContext and keeps the finished recording for stop(); onMaxDurationReached is an optional notice, never the enforcement."
-cancellation = "stop() cancels a start that is still waiting for the permission prompt or the worklet: the start records the stream and the context it acquired before it awaits addModule(), stop() releases them before it resolves, and the start checks its generation after every setup await and rejects with an AbortError, its own cleanup finding them already released and closing nothing twice, so no track or context outlives a cancelled start or the stop() that cancelled it. A start reserves itself before getUserMedia() and listens for pagehide from then on, so an overlapping start() rejects with an InvalidStateError and a hidden page cancels the start or ends the capture; a start that fails on its own joins its AudioContext close into the shutdown promise before it gives up its reservation; a processorerror from the worklet ends the capture; and every concurrent stop() awaits the one shutdown promise that joins each pending AudioContext close and receives the capture's one recording promise, never a second finish of a reset writer."
+cancellation = "stop() cancels a start that is still waiting for the permission prompt or the worklet: the start records the stream and the context it acquired before it awaits addModule(), stop() releases them before it resolves, and the start checks its generation after every setup await and rejects with an AbortError, its own cleanup finding them already released and closing nothing twice, so no track or context outlives a cancelled start or the stop() that cancelled it. A start reserves itself before getUserMedia() and listens for pagehide from then on, so an overlapping start() rejects with an InvalidStateError and a hidden page cancels the start or ends the capture; a start records the release of each resource as it acquires it and a start that fails on its own runs every recorded release and joins them into the shutdown promise before it gives up its reservation; an encoder, worklet or recorder error ends only its own capture; a processorerror from the worklet ends the capture; ending a capture drains the worklet's last partial frame before the port is detached and the encoder flushed; and every concurrent stop() awaits the one shutdown promise that joins each pending AudioContext close and receives the capture's one recording promise, never a second finish of a reset writer."
 upload = "The finished Blob is uploaded through PATH_COVERS as multipart: the metadata part is UploadAudioRequest JSON, the audio part is audio/ogg."
 privacy = "The stream is stopped on unmount and on sign-out; no audio is written to browser storage or a cache."
 
@@ -63,7 +64,7 @@ public = "VoiceRecorder, VoiceRecorderOptions, RecorderState, isOpusCaptureSuppo
 
 [rules]
 browser_native = "The pipeline uses WebCodecs or MediaRecorder, never a wasm or a JS codec."
-capability_first = "The component checks isOpusCaptureSupported and the microphone permission state before showing the recorder."
+capability_first = "The component checks isOpusCaptureSupported (true for WebCodecs Opus or the Ogg MediaRecorder fallback) and the microphone permission state before showing the recorder."
 no_storage = "No audio is stored in IndexedDB, the Cache API or a FileSystem handle."
 stop_everywhere = "Every track is stopped on unmount, on sign-out and on an error; a live track after unmount is a leak."
 limits = "The recorder enforces MAX_AUDIO_CHUNK_BYTES from generated-types; a hard-coded limit is a finding."
@@ -72,7 +73,7 @@ limits = "The recorder enforces MAX_AUDIO_CHUNK_BYTES from generated-types; a ha
 path_examples = "packages/audio/src/capture/VoiceRecorder.ts and src/ogg/OggWriter.ts"
 
 [enforcement]
-test = "the Ogg writer test covers page headers, a one-page and a two-page stream and a 20 ms split; the capability test covers the three branches"
+test = "the Ogg writer test covers page headers, a one-page and a two-page stream, a 20 ms split, the pre-skip and the end-trimmed granule; the capability test covers the three branches; the recorder test covers the fallback, a failed setup releasing everything, an old encoder's error and the drained last frame"
 e2e = "voice-note.spec.ts records a fake device stream, uploads and asserts the recording row"
 review = "a wasm codec, a stored blob or a hard-coded limit is a finding"
 
@@ -90,6 +91,8 @@ code = '''
 // packages/audio/src/capture/VoiceRecorder.ts
 import { MAX_AUDIO_CHUNK_BYTES } from "@{project}/generated-types";
 
+import { OGG_OPUS_MIME_TYPE, opusCapturePath } from "../encoder/isOpusCaptureSupported";
+import { OggPacketReader, readOpusPreSkip } from "../ogg/OggPacketReader";
 import { OggWriter } from "../ogg/OggWriter";
 import opusFramesWorkletUrl from "../worklet/opus-frames.worklet.ts?worker&url";
 
@@ -101,19 +104,38 @@ const ALREADY_CAPTURING_MESSAGE = "The recorder is already starting or capturing
 
 const INVALID_STATE_ERROR_NAME = "InvalidStateError";
 
+const UNSUPPORTED_MESSAGE = "This browser can neither encode Opus nor record Ogg Opus";
+
+const NOT_SUPPORTED_ERROR_NAME = "NotSupportedError";
+
 const SAMPLE_RATE = 48_000;
 
 const MICROSECONDS_PER_SECOND = 1_000_000;
 
 const OPUS_FRAME_DURATION_US = 20_000;
 
+const DEFAULT_PRE_SKIP = 312;
+
+const PROCESSOR_NAME = "opus-frames";
+
+const DRAIN_MESSAGE = "drain";
+
+const DRAINED_MESSAGE = "drained";
+
+const DRAIN_TIMEOUT_MS = 1_000;
+
+const RECORDER_TIMESLICE_MS = 1_000;
+
 const PAGE_HIDE_EVENT = "pagehide";
 
 const PROCESSOR_ERROR_EVENT = "processorerror";
 
+const RECORDER_ERROR_EVENT = "error";
+
+const RECORDER_STOP_EVENT = "stop";
+
 type StartResources = {
-  stream: MediaStream | null;
-  context: AudioContext | null;
+  cleanups: (() => Promise<void> | void)[];
   closed: Promise<void>;
 };
 
@@ -122,14 +144,21 @@ type FrameMessage = {
   readonly samples: Float32Array<ArrayBuffer>;
 };
 
+type StreamTiming = {
+  readonly preSkip: number;
+  readonly sourceSamples: number | undefined;
+};
+
+type CaptureEncoder = {
+  readonly stop: () => void;
+  readonly finish: () => Promise<StreamTiming>;
+};
+
 type Capture = {
   readonly stream: MediaStream;
-  readonly context: AudioContext;
-  readonly node: AudioWorkletNode;
-  readonly encoder: AudioEncoder;
   readonly ogg: OggWriter;
   readonly timer: ReturnType<typeof setTimeout>;
-  timestampUs: number;
+  readonly encoder: CaptureEncoder;
 };
 
 export type RecorderState =
@@ -167,55 +196,28 @@ export class VoiceRecorder {
     }
     this.startGeneration += 1;
     const generation = this.startGeneration;
-    const starting: StartResources = { stream: null, context: null, closed: Promise.resolve() };
+    const starting: StartResources = { cleanups: [], closed: Promise.resolve() };
     this.starting = starting;
     this.recording = null;
     window.addEventListener(PAGE_HIDE_EVENT, this.abandon);
     try {
+      const path = await opusCapturePath();
+      this.ensureCurrent(generation);
+      if (path === undefined) {
+        throw new DOMException(UNSUPPORTED_MESSAGE, NOT_SUPPORTED_ERROR_NAME);
+      }
       const stream = await navigator.mediaDevices.getUserMedia({
         audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true },
       });
-      starting.stream = stream;
-      this.ensureCurrent(generation);
-      const context = new AudioContext({ sampleRate: SAMPLE_RATE });
-      starting.context = context;
-      const rawUrl = new URL(opusFramesWorkletUrl, import.meta.url);
-      const workletUrl = this.options.createScriptUrl?.(rawUrl) ?? rawUrl.toString();
-      await context.audioWorklet.addModule(workletUrl);
-      this.ensureCurrent(generation);
-      const source = context.createMediaStreamSource(stream);
-      const workletCtor = globalThis.AudioWorkletNode;
-      const node = new workletCtor(context, "opus-frames");
-      const ogg = new OggWriter();
-      let full = false;
-      const encoder = new AudioEncoder({
-        output: (chunk) => {
-          const packet = new Uint8Array(chunk.byteLength);
-          chunk.copyTo(packet);
-          full ||= ogg.byteLengthWith(packet) > MAX_AUDIO_CHUNK_BYTES;
-          if (full) {
-            this.reachLimit(ogg, this.options.onMaxSizeReached);
-            return;
-          }
-          ogg.pushPacket(packet);
-        },
-        error: this.abandon,
+      starting.cleanups.push(() => {
+        stream.getTracks().forEach((track) => track.stop());
       });
-      encoder.configure({
-        codec: "opus",
-        sampleRate: SAMPLE_RATE,
-        numberOfChannels: 1,
-        opus: { frameDuration: OPUS_FRAME_DURATION_US },
-      });
-      const timer = setTimeout(() => {
-        this.reachLimit(ogg, this.options.onMaxDurationReached);
-      }, this.options.maxDurationMs);
-      const capture: Capture = { stream, context, node, encoder, ogg, timer, timestampUs: 0 };
-      node.addEventListener(PROCESSOR_ERROR_EVENT, this.abandon);
-      node.port.onmessage = (event: MessageEvent<FrameMessage>) => {
-        this.acceptFrame(capture, event.data);
-      };
-      source.connect(node);
+      this.ensureCurrent(generation);
+      const capture =
+        path === "webcodecs"
+          ? await this.startWebCodecs(stream, starting, generation)
+          : this.startMediaRecorder(stream, starting);
+      starting.cleanups.length = 0;
       this.starting = null;
       this.capture = capture;
     } catch (error: unknown) {
@@ -257,13 +259,8 @@ export class VoiceRecorder {
   }
 
   private release(starting: StartResources): Promise<void> {
-    starting.stream?.getTracks().forEach((track) => track.stop());
-    starting.stream = null;
-    const context = starting.context;
-    starting.context = null;
-    if (context !== null) {
-      starting.closed = context.close().catch(() => undefined);
-    }
+    const released = starting.cleanups.splice(0).reverse().map((cleanup) => cleanup());
+    starting.closed = Promise.all([starting.closed, ...released]).then(() => undefined);
     return starting.closed;
   }
 
@@ -271,32 +268,221 @@ export class VoiceRecorder {
     this.closing = Promise.all([this.closing, closed]).then(() => undefined);
   }
 
-  private acceptFrame(capture: Capture, frame: FrameMessage): void {
-    if (this.capture !== capture) {
-      return;
-    }
-    this.options.onLevel?.(frame.level);
-    const audioDataCtor = globalThis.AudioData;
-    const data = new audioDataCtor({
-      format: "f32",
+  private startTimer(ogg: OggWriter, starting: StartResources): ReturnType<typeof setTimeout> {
+    const timer = setTimeout(() => {
+      this.reachLimit(ogg, this.options.onMaxDurationReached);
+    }, this.options.maxDurationMs);
+    starting.cleanups.push(() => {
+      clearTimeout(timer);
+    });
+    return timer;
+  }
+
+  private packetSink(ogg: OggWriter): (packet: Uint8Array) => void {
+    let full = false;
+    return (packet) => {
+      full ||= ogg.byteLengthWith(packet) > MAX_AUDIO_CHUNK_BYTES;
+      if (full) {
+        this.reachLimit(ogg, this.options.onMaxSizeReached);
+        return;
+      }
+      ogg.pushPacket(packet);
+    };
+  }
+
+  private async startWebCodecs(
+    stream: MediaStream,
+    starting: StartResources,
+    generation: number,
+  ): Promise<Capture> {
+    const context = new AudioContext({ sampleRate: SAMPLE_RATE });
+    starting.cleanups.push(() => context.close().catch(() => undefined));
+    const rawUrl = new URL(opusFramesWorkletUrl, import.meta.url);
+    const workletUrl = this.options.createScriptUrl?.(rawUrl) ?? rawUrl.toString();
+    await context.audioWorklet.addModule(workletUrl);
+    this.ensureCurrent(generation);
+    const source = context.createMediaStreamSource(stream);
+    const workletCtor = globalThis.AudioWorkletNode;
+    const node = new workletCtor(context, PROCESSOR_NAME);
+    starting.cleanups.push(() => {
+      node.port.onmessage = null;
+      node.disconnect();
+    });
+    const ogg = new OggWriter();
+    const sink = this.packetSink(ogg);
+    let preSkip = DEFAULT_PRE_SKIP;
+    const encoder = new AudioEncoder({
+      output: (chunk, metadata) => {
+        const description = metadata?.decoderConfig?.description;
+        if (description !== undefined) {
+          const head = ArrayBuffer.isView(description)
+            ? new Uint8Array(description.buffer, description.byteOffset, description.byteLength)
+            : new Uint8Array(description);
+          preSkip = readOpusPreSkip(head) ?? preSkip;
+        }
+        const packet = new Uint8Array(chunk.byteLength);
+        chunk.copyTo(packet);
+        sink(packet);
+      },
+      error: () => {
+        this.endCaptureOf(ogg);
+      },
+    });
+    starting.cleanups.push(() => {
+      if (encoder.state !== "closed") {
+        encoder.close();
+      }
+    });
+    encoder.configure({
+      codec: "opus",
       sampleRate: SAMPLE_RATE,
       numberOfChannels: 1,
-      numberOfFrames: frame.samples.length,
-      timestamp: capture.timestampUs,
-      data: frame.samples,
+      opus: { frameDuration: OPUS_FRAME_DURATION_US },
     });
-    const durationUs = (frame.samples.length * MICROSECONDS_PER_SECOND) / SAMPLE_RATE;
-    capture.timestampUs += Math.round(durationUs);
-    capture.encoder.encode(data);
-    data.close();
+    let drain = (): void => undefined;
+    const drained = new Promise<void>((resolve) => {
+      drain = resolve;
+    });
+    const onProcessorError = (): void => {
+      drain();
+      this.endCaptureOf(ogg);
+    };
+    node.addEventListener(PROCESSOR_ERROR_EVENT, onProcessorError);
+    starting.cleanups.push(() => {
+      node.removeEventListener(PROCESSOR_ERROR_EVENT, onProcessorError);
+    });
+    let open = true;
+    let timestampUs = 0;
+    let sourceSamples = 0;
+    node.port.onmessage = (event: MessageEvent<FrameMessage | typeof DRAINED_MESSAGE>) => {
+      if (event.data === DRAINED_MESSAGE) {
+        drain();
+        return;
+      }
+      if (!open) {
+        return;
+      }
+      const { level, samples } = event.data;
+      if (this.capture?.ogg === ogg) {
+        this.options.onLevel?.(level);
+      }
+      const audioDataCtor = globalThis.AudioData;
+      const data = new audioDataCtor({
+        format: "f32",
+        sampleRate: SAMPLE_RATE,
+        numberOfChannels: 1,
+        numberOfFrames: samples.length,
+        timestamp: timestampUs,
+        data: samples,
+      });
+      timestampUs += Math.round((samples.length * MICROSECONDS_PER_SECOND) / SAMPLE_RATE);
+      sourceSamples += samples.length;
+      encoder.encode(data);
+      data.close();
+    };
+    const timer = this.startTimer(ogg, starting);
+    source.connect(node);
+    starting.cleanups.push(() => {
+      source.disconnect();
+    });
+    return {
+      stream,
+      ogg,
+      timer,
+      encoder: {
+        stop: () => {
+          source.disconnect();
+          node.port.postMessage(DRAIN_MESSAGE);
+        },
+        finish: async () => {
+          await withDeadline(drained, DRAIN_TIMEOUT_MS);
+          open = false;
+          node.port.onmessage = null;
+          node.removeEventListener(PROCESSOR_ERROR_EVENT, onProcessorError);
+          node.disconnect();
+          const closed = context.close().catch(() => undefined);
+          try {
+            await encoder.flush();
+          } catch {
+          }
+          if (encoder.state !== "closed") {
+            encoder.close();
+          }
+          await closed;
+          return { preSkip, sourceSamples };
+        },
+      },
+    };
+  }
+
+  private startMediaRecorder(stream: MediaStream, starting: StartResources): Capture {
+    const recorderCtor = globalThis.MediaRecorder;
+    const recorder = new recorderCtor(stream, { mimeType: OGG_OPUS_MIME_TYPE });
+    starting.cleanups.push(() => {
+      if (recorder.state !== "inactive") {
+        recorder.stop();
+      }
+    });
+    const ogg = new OggWriter();
+    const sink = this.packetSink(ogg);
+    const reader = new OggPacketReader();
+    let reading: Promise<void> = Promise.resolve();
+    const stopped = new Promise<void>((resolve) => {
+      recorder.addEventListener(RECORDER_STOP_EVENT, () => resolve(), { once: true });
+    });
+    recorder.ondataavailable = (event) => {
+      reading = reading
+        .then(async () => {
+          reader.push(new Uint8Array(await event.data.arrayBuffer()), sink);
+        })
+        .catch(() => {
+          this.endCaptureOf(ogg);
+        });
+    };
+    const onRecorderError = (): void => {
+      this.endCaptureOf(ogg);
+    };
+    recorder.addEventListener(RECORDER_ERROR_EVENT, onRecorderError);
+    starting.cleanups.push(() => {
+      recorder.removeEventListener(RECORDER_ERROR_EVENT, onRecorderError);
+    });
+    const timer = this.startTimer(ogg, starting);
+    recorder.start(RECORDER_TIMESLICE_MS);
+    return {
+      stream,
+      ogg,
+      timer,
+      encoder: {
+        stop: () => {
+          if (recorder.state !== "inactive") {
+            recorder.stop();
+          }
+        },
+        finish: async () => {
+          await stopped;
+          await reading;
+          recorder.ondataavailable = null;
+          recorder.removeEventListener(RECORDER_ERROR_EVENT, onRecorderError);
+          const end = reader.endGranule;
+          const preSkip = reader.preSkip;
+          return { preSkip, sourceSamples: end === undefined ? undefined : end - preSkip };
+        },
+      },
+    };
   }
 
   private reachLimit(ogg: OggWriter, notify: (() => void) | undefined): void {
+    if (this.endCaptureOf(ogg)) {
+      notify?.();
+    }
+  }
+
+  private endCaptureOf(ogg: OggWriter): boolean {
     if (this.capture?.ogg !== ogg) {
-      return;
+      return false;
     }
     void this.endCapture();
-    notify?.();
+    return true;
   }
 
   private endCapture(): Promise<Blob> | undefined {
@@ -307,29 +493,38 @@ export class VoiceRecorder {
     this.capture = null;
     clearTimeout(capture.timer);
     window.removeEventListener(PAGE_HIDE_EVENT, this.abandon);
-    capture.node.removeEventListener(PROCESSOR_ERROR_EVENT, this.abandon);
-    capture.node.port.onmessage = null;
-    capture.node.disconnect();
+    capture.encoder.stop();
     capture.stream.getTracks().forEach((track) => track.stop());
-    this.joinShutdown(capture.context.close().catch(() => undefined));
-    this.recording = finishRecording(capture);
-    return this.recording;
+    const recording = finishRecording(capture);
+    this.recording = recording;
+    const finished = recording.then(
+      () => undefined,
+      () => undefined,
+    );
+    this.joinShutdown(finished);
+    return recording;
   }
 }
 
 async function finishRecording(capture: Capture): Promise<Blob> {
-  try {
-    await capture.encoder.flush();
-  } catch {
-  }
-  if (capture.encoder.state !== "closed") {
-    capture.encoder.close();
-  }
-  return capture.ogg.finish();
+  const { preSkip, sourceSamples } = await capture.encoder.finish();
+  return capture.ogg.finish(preSkip, sourceSamples);
 }
 
 function emptyRecording(): Promise<Blob> {
   return Promise.resolve(new OggWriter().finish());
+}
+
+async function withDeadline(settled: Promise<void>, ms: number): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const deadline = new Promise<void>((resolve) => {
+    timer = setTimeout(resolve, ms);
+  });
+  try {
+    await Promise.race([settled, deadline]);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 '''
 

@@ -1,9 +1,10 @@
 # ============================================================
 # App IPC Contract Code Structure
 # ============================================================
-# The desktop app's one IPC contract: the command names, the one event channel, the envelope parser
-# and the update-required boundary. It mirrors the shell's ipc/commands.rs, ipc/events.rs and
-# ipc/version.rs; it is the only place the desktop UI spells a command or event name.
+# The desktop app's one IPC contract: the command names, the event channel and its two UI -> shell
+# signals, the notification routes, the envelope and delivery parsers and the update-required
+# boundary. It mirrors the shell's ipc/commands.rs, ipc/events.rs and ipc/version.rs; it is the only
+# place the desktop UI spells a command or event name.
 # Source: stack/_blueprints/react-web.md section 4.1-4.2, section 6, section 7, section 8;
 # _cross_target design-rules and the comment structures of this folder.
 
@@ -11,16 +12,18 @@
 category = "ipc-contract"
 layer = "ipc"
 description = '''
-The desktop app's one IPC contract: COMMANDS (hello included), EVENTS, DESKTOP_IPC_VERSION,
-parseEnvelope, isCompatibleHello, showUpdateRequired, onUpdateRequired, ErrorPayload and
-parseErrorPayload. It is the only place the desktop UI spells a shell command or event name; the
-app shell starts the cached hello handshake on mount, the transport gates every operational command
-on it, maps a shell rejection to a typed ApiError and records one update-required verdict that
-every later command rethrows and every mount starts from.
+The desktop app's one IPC contract: COMMANDS (hello included), EVENTS (the event channel and the
+listener-ready and delivery-ack signals), DESKTOP_NOTIFICATION_ROUTES, DESKTOP_IPC_VERSION,
+parseEnvelope, parseDelivery, isCompatibleHello, showUpdateRequired, onUpdateRequired, ErrorPayload
+and parseErrorPayload. It is the only place the desktop UI spells a shell command or event name;
+the app shell starts the cached hello handshake on mount, the transport gates every operational
+command on it, maps a shell rejection to a typed ApiError, records one update-required verdict that
+every later command rethrows and every mount starts from, and keeps one page-lifetime event
+subscription that acknowledges every kept notice and route and hands each delivery id on once.
 '''
 typescript_type = "module with named constants and functions"
 file_pattern = "ipc/contract.ts"
-primary_export = "COMMANDS, EVENTS, DESKTOP_IPC_VERSION, parseEnvelope, isCompatibleHello, showUpdateRequired, onUpdateRequired, parseErrorPayload"
+primary_export = "COMMANDS, EVENTS, DESKTOP_NOTIFICATION_ROUTES, DESKTOP_IPC_VERSION, parseEnvelope, parseDelivery, isCompatibleHello, showUpdateRequired, onUpdateRequired, parseErrorPayload"
 owner = "web/apps/desktop/src/ipc"
 
 # ============================================================
@@ -57,6 +60,14 @@ export const COMMANDS = {
 
 export const EVENTS = {
   any: "desktop-event",
+  listenerReady: "desktop-listener-ready",
+  deliveryAck: "desktop-delivery-ack",
+} as const;
+
+export const DESKTOP_NOTIFICATION_ROUTES = {
+  holds: "/holds",
+  loans: "/loans",
+  fines: "/fines",
 } as const;
 
 export const DESKTOP_IPC_VERSION = 1 as const;
@@ -64,6 +75,11 @@ export const DESKTOP_IPC_VERSION = 1 as const;
 export type Envelope<T> = {
   readonly v: number;
   readonly data: T;
+};
+
+export type Delivery = {
+  readonly id: number;
+  readonly document: number;
 };
 
 export type HelloPayload = {
@@ -98,6 +114,7 @@ export type DecideApprovalResponse = {
 
 const UPDATE_REQUIRED_EVENT = "desktop:update-required";
 const MAX_ABI_VERSION = 4_294_967_295;
+const DELIVERY_EVENT_KINDS: ReadonlySet<string> = new Set(["notice", "notification-activated"]);
 
 export function parseEnvelope(payload: unknown): Envelope<unknown> {
   if (typeof payload !== "object" || payload === null) {
@@ -108,6 +125,31 @@ export function parseEnvelope(payload: unknown): Envelope<unknown> {
     throw new TypeError("Malformed desktop IPC envelope");
   }
   return { v: candidate.v, data: candidate.data };
+}
+
+export function parseDelivery(data: unknown): Delivery | undefined {
+  if (typeof data !== "object" || data === null) {
+    return undefined;
+  }
+  const kind = Object.keys(data).find((key) => DELIVERY_EVENT_KINDS.has(key));
+  if (kind === undefined) {
+    return undefined;
+  }
+  const event: unknown = (data as Readonly<Record<string, unknown>>)[kind];
+  const delivery: unknown =
+    typeof event === "object" && event !== null && "delivery" in event ? event.delivery : undefined;
+  if (typeof delivery !== "object" || delivery === null) {
+    throw new TypeError("Malformed desktop IPC delivery");
+  }
+  const { id, document } = delivery as Readonly<Partial<Record<keyof Delivery, unknown>>>;
+  if (!isDeliveryNumber(id) || !isDeliveryNumber(document)) {
+    throw new TypeError("Malformed desktop IPC delivery");
+  }
+  return { id, document };
+}
+
+function isDeliveryNumber(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
 }
 
 export function isCompatibleHello(payload: unknown): boolean {
@@ -204,14 +246,17 @@ style = "named"
 multi_export_exception = '''
 Documented L-148 contract-module exception: ipc/contract.ts mirrors Rust
 ipc/{commands,events,version,errors}.rs as one atomic contract surface (COMMANDS, EVENTS,
-DESKTOP_IPC_VERSION, DESKTOP_LOCAL_CODES, envelope/hello/handoff/error types, parseEnvelope,
-isCompatibleHello, showUpdateRequired, onUpdateRequired and parseErrorPayload) so
-transport/tauri.ts imports one file with zero @tauri-apps/api coupling.
+DESKTOP_NOTIFICATION_ROUTES, DESKTOP_IPC_VERSION, DESKTOP_LOCAL_CODES,
+envelope/delivery/hello/handoff/error types, parseEnvelope, parseDelivery, isCompatibleHello,
+showUpdateRequired, onUpdateRequired and parseErrorPayload) so transport/tauri.ts imports one
+file with zero @tauri-apps/api coupling.
 '''
 allowed_secondary = [
   "EVENTS",
+  "DESKTOP_NOTIFICATION_ROUTES",
   "DESKTOP_IPC_VERSION",
   "Envelope",
+  "Delivery",
   "HelloPayload",
   "MoneyAmount",
   "ApprovalHandoff",
@@ -219,6 +264,7 @@ allowed_secondary = [
   "DESKTOP_LOCAL_CODES",
   "ErrorPayload",
   "parseEnvelope",
+  "parseDelivery",
   "isCompatibleHello",
   "showUpdateRequired",
   "onUpdateRequired",
@@ -261,6 +307,7 @@ use_comment_structure = true
 elements = [
   "file",
   "inline-constant",
+  "union",
   "type",
   "function",
 ]
@@ -273,6 +320,9 @@ sections = [
   "Team",
   "Constant Meaning",
   "Used By",
+  "Variants",
+  "Unknown Handling",
+  "Rendering",
   "Properties",
   "Invariants",
   "Parameters",
@@ -287,11 +337,14 @@ sections = [
 # RULES
 # ============================================================
 [rules]
-one_channel = "Every shell event arrives on EVENTS.any; the envelope's v is checked against DESKTOP_IPC_VERSION before data is used."
+one_channel = "Every shell event arrives on EVENTS.any; the envelope's v is checked against DESKTOP_IPC_VERSION before data is used, inside the listen callback, which drops a malformed envelope or delivery instead of throwing."
+page_subscription = "TauriTransport.onEvent keeps one page-lifetime subscription: the first call awaits listen(EVENTS.any, ...), then emits the payload-free EVENTS.listenerReady (\"desktop-listener-ready\", Rust's LISTENER_READY_NAME) once per page and calls unlisten() and rethrows if that emit rejects; every later call joins the same subscription, its returned function only removes its handler, and events that arrive while no handler is subscribed wait for the next one (up to 256, the oldest dropped first)."
+delivery_ack = "A notice or notification-activated event carries delivery { id, document }, read by parseDelivery as safe non-negative integers; every received copy, a duplicate included, is echoed as { id, document } on EVENTS.deliveryAck (\"desktop-delivery-ack\", Rust's DELIVERY_ACK_NAME) with no envelope, and the event reaches the handlers only when its id exceeds the highest id this page handled; a malformed delivery is dropped unacknowledged."
+notification_routes = "DESKTOP_NOTIFICATION_ROUTES mirrors Rust's ROUTE_HOLDS, ROUTE_LOANS and ROUTE_FINES (/holds, /loans, /fines); a fine-recorded notice's text is a key the UI localizes, the alert kind with the currency and minor units when present (fine_due EUR 1250), never a due date."
 hello = "COMMANDS.hello is started once per app instance by the app shell's mount path (useUpdateRequired installs the update-required listener first, then calls startDesktopHandshake), before any operational command or event subscription, and every command and subscription awaits that same cached promise; isCompatibleHello accepts only a well-formed Envelope<HelloPayload> whose v and ipc_version both equal DESKTOP_IPC_VERSION, whose app_version is a string and whose abi_version is an integer from 0 through 4_294_967_295 (the Rust u32). On a mismatch or a malformed reply, and on a hello rejection whose ErrorPayload is an update-required code such as CORE_INCOMPATIBLE, the transport records the typed 426 verdict (with that local code and the shell's correlation id), only then calls showUpdateRequired, invokes no operational command and rejects each one with that recorded ApiError; any other hello rejection is its own typed ApiError and the next call retries hello (versioning-compatibility.toml [[seams]] desktop-ipc)."
 errors = "An operational invoke or listen rejection is validated by parseErrorPayload as the shell's ErrorPayload with exactly the keys code, correlation_id and details and only the five allow-listed details keys (field, expected, actual, retry_after_s, correlation_id), then mapped to the port's ApiError with the shell's correlation id kept (one is minted only when the shell sent null). The four shell-local codes are classified first and keep their identity in ApiError.localCode: IPC_VERSION_MISMATCH and CORE_INCOMPATIBLE record this app instance as incompatible before they show update-required and are the 426 PROTOCOL_UNSUPPORTED, and CORE_UNAVAILABLE and PLATFORM_UNAVAILABLE are the retryable 503 BACKEND_UNAVAILABLE with retry_after_s as retryAfterMs. A forwarded registry PROTOCOL_UNSUPPORTED or APP_UPDATE_REQUIRED is recorded as the update-required verdict before the view shows and is a 426 with that code. Every other code is kind api with status 0 because IPC has no HTTP status, the code kept when KNOWN_ERROR_CODES has it and UNKNOWN otherwise, and retry_after_s as retryAfterMs; a rejection without that shape is ApiError.parse(). A plain object never reaches a caller."
-incompatible = "Once a hello, an IPC_VERSION_MISMATCH or CORE_INCOMPATIBLE (answering hello or a command), a forwarded registry PROTOCOL_UNSUPPORTED or APP_UPDATE_REQUIRED, or an event envelope with another version has shown that this app instance needs an update, the transport records that typed ApiError as the verdict before it notifies the UI and consults it before every later invoke, subscription and event delivery: a later invoke rejects with that same ApiError, so its localCode and correlation_id survive, startDesktopHandshake resolves false at once, useUpdateRequired starts every mount from isUpdateRequired(), no command is sent and no event reaches a handler."
-no_literal = "A command or event name is read from COMMANDS or EVENTS, never written as a string at an invoke or listen site."
+incompatible = "Once a hello, an IPC_VERSION_MISMATCH or CORE_INCOMPATIBLE (answering hello or a command), a forwarded registry PROTOCOL_UNSUPPORTED or APP_UPDATE_REQUIRED, or an event envelope with another version has shown that this app instance needs an update, the transport records that typed ApiError as the verdict before it notifies the UI and consults it before every later invoke, subscription and event delivery: invokeChecked awaits the handshake and then reads the verdict and calls invoke with no await between them, so a later invoke rejects with that same ApiError, its localCode and correlation_id kept, startDesktopHandshake resolves false at once, useUpdateRequired starts every mount from isUpdateRequired(), no command is sent and no event reaches a handler."
+no_literal = "A command or event name is read from COMMANDS or EVENTS, never written as a string at an invoke, listen or emit site."
 no_transport = "This file imports no @tauri-apps/api and no FetchTransport; transport/tauri.ts owns the invoke and listen calls."
 handoff_fields = "ApprovalHandoff mirrors the Rust IPC type field for field: url, payment_uri, expected_origin, expected_package, task_id. Exactly one of url and payment_uri is non-null; no payment rail is named that product contract data does not name."
 
@@ -325,16 +378,21 @@ is incompatible: the UI shows the update-required state and sends no operational
 
 ## Provides
 - `COMMANDS`: the closed map of Tauri command names, `hello` included, read at every invoke site,
-- `EVENTS`: the single desktop event channel name every shell event arrives on, read by listen,
+- `EVENTS`: the closed map of event channel names: the one channel every shell event arrives on
+  and the two UI -> shell signals, the listener-ready report and the delivery acknowledgement,
+- `DESKTOP_NOTIFICATION_ROUTES`: the closed map of the three routes a desktop notification opens,
 - `DESKTOP_IPC_VERSION`: the expected IPC envelope version the hello and every event envelope must
   carry,
-- `Envelope`, `HelloPayload`, `MoneyAmount`, `ApprovalHandoff`, `DecideApprovalResponse`: the IPC
-  payload types that mirror the Rust shell's structs field for field,
+- `Envelope`, `Delivery`, `HelloPayload`, `MoneyAmount`, `ApprovalHandoff`,
+  `DecideApprovalResponse`: the IPC payload types that mirror the Rust shell's structs field for
+  field,
 - `DESKTOP_LOCAL_CODES`: the shell's four local codes, each with its update-required or retryable
   action,
 - `ErrorPayload`: the shell's serialized command error that a rejected operational invoke carries,
 - `parseEnvelope`: validates an untrusted IPC event payload as a versioned envelope before any data
   is read,
+- `parseDelivery`: reads the delivery stamp a notice or a notification route must carry before the
+  transport acknowledges it,
 - `isCompatibleHello`: validates the hello envelope and compares both of its versions,
 - `showUpdateRequired`: signals a protocol version mismatch to the shell UI, which shows the
   update-required view,
@@ -357,8 +415,33 @@ Related_tickets: N/A
 */
 
 /**
- * Closed Tauri command names mirroring Rust ipc/commands.rs - callers never spell literals.
- * Used by: TauriTransport (apps/desktop/src/transport/tauri.ts) and IPC fixture tests.
+ * Purpose:
+ * The closed set of Tauri command names mirroring Rust ipc/commands.rs, an `as const` object keyed
+ * by the operation, so every invoke site reads its name here and never spells a command literal
+ * the shell might not register.
+ *
+ * Variants:
+ * - `hello`: `hello`, the handshake that returns the shell's IPC, app and core ABI versions,
+ * - `listLoans`: `list_loans`, the loan list, sent only after the hello matched,
+ * - `decideApproval`: `decide_approval`, one approval decision, sent only after the hello matched,
+ * - `setTrayLabels`: `set_tray_labels`, the native tray menu's translated labels, sent after the
+ *   hello matched.
+ *
+ * Unknown Handling:
+ * No value comes from the wire: the names mirror Rust's command handlers, and a command the shell
+ * adds needs its own entry here before any invoke site may send it.
+ *
+ * Rendering:
+ * None - no command name is rendered; transport/tauri.ts passes each one to `invoke`.
+ *
+ * Created_on: 27th-Oct-2026
+ * Created_by: Rusty
+ * Updated_on: N/A
+ * Updated_by: N/A
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Tech Lead
+ * Related_tickets: N/A
  */
 export const COMMANDS = {
   /** The handshake command that returns the shell's IPC, app and core ABI versions on mount. */
@@ -372,12 +455,79 @@ export const COMMANDS = {
 } as const;
 
 /**
- * Single desktop event channel name mirroring Rust ipc/events.rs - every shell event arrives here.
- * Used by: TauriTransport (apps/desktop/src/transport/tauri.ts) and IPC fixture tests.
+ * Purpose:
+ * The closed set of desktop event channel names mirroring Rust ipc/events.rs, an `as const` object
+ * keyed by role: the one channel every shell event arrives on and the UI's two signals back to the
+ * shell, so no listen or emit site spells a channel name.
+ *
+ * Variants:
+ * - `any`: `desktop-event`, the one channel every shell event arrives on, in a versioned envelope,
+ * - `listenerReady`: `desktop-listener-ready`, the payload-free signal the page's one subscription
+ *   emits once its listener is installed, so the shell replays what it kept for this page,
+ * - `deliveryAck`: `desktop-delivery-ack`, the `{ id, document }` echo of every notice or route
+ *   copy the page received, a replayed duplicate included, so the shell stops keeping it.
+ *
+ * Unknown Handling:
+ * No value comes from the wire: the names mirror Rust's EVENT_NAME, LISTENER_READY_NAME and
+ * DELIVERY_ACK_NAME, and a channel the shell adds needs its own entry here before any listen.
+ *
+ * Rendering:
+ * None - no channel name is rendered; transport/tauri.ts passes each one to `listen` or `emit`.
+ *
+ * Created_on: 27th-Oct-2026
+ * Created_by: Rusty
+ * Updated_on: N/A
+ * Updated_by: N/A
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Tech Lead
+ * Related_tickets: N/A
  */
 export const EVENTS = {
   /** The one event channel every shell event arrives on, each wrapped in a versioned envelope. */
   any: "desktop-event",
+  /** The payload-free UI -> shell report the page's one subscription emits once it listens. */
+  listenerReady: "desktop-listener-ready",
+  /** The UI -> shell echo of one received notice or route's delivery, a duplicate included. */
+  deliveryAck: "desktop-delivery-ack",
+} as const;
+
+/**
+ * Purpose:
+ * The closed set of routes a desktop notification opens, mirroring Rust ipc/events.rs ROUTE_HOLDS,
+ * ROUTE_LOANS and ROUTE_FINES, an `as const` object keyed by the page, so a consumer opens a
+ * `notification-activated` route only when it is one of these three.
+ *
+ * Variants:
+ * - `holds`: `/holds`, the page a hold-available notification opens when the user clicks it,
+ * - `loans`: `/loans`, the page a due-soon notification opens when the user clicks it,
+ * - `fines`: `/fines`, the page a fine-recorded notification opens; that notice's text is a key the
+ *   UI localizes, the alert kind followed by the currency and minor units when the core sent an
+ *   amount (`fine_due EUR 1250`), and never a due date.
+ *
+ * Unknown Handling:
+ * A route outside these three opens nothing, so a newer shell's route never navigates to a page
+ * this build does not have; the notice is still acknowledged with its delivery.
+ *
+ * Rendering:
+ * The consumer navigates to the matching route once per delivery id; no route string is shown.
+ *
+ * Created_on: 8th-Dec-2026
+ * Created_by: Rusty
+ * Updated_on: N/A
+ * Updated_by: N/A
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Tech Lead
+ * Related_tickets: N/A
+ */
+export const DESKTOP_NOTIFICATION_ROUTES = {
+  /** The page a hold-available notification opens, mirroring Rust's ROUTE_HOLDS constant. */
+  holds: "/holds",
+  /** The page a due-soon notification opens, mirroring Rust's ROUTE_LOANS constant. */
+  loans: "/loans",
+  /** The page a fine-recorded notification opens, mirroring Rust's ROUTE_FINES constant. */
+  fines: "/fines",
 } as const;
 
 /**
@@ -415,6 +565,39 @@ export type Envelope<T> = {
   readonly v: number;
   /** The untrusted event payload, forwarded to the handler only after version verification. */
   readonly data: T;
+};
+
+/**
+ * Purpose:
+ * The stamp of one notice or notification route the shell keeps for the page, mirroring the Rust
+ * IPC `Delivery` struct field for field: the transport echoes it unchanged on `EVENTS.deliveryAck`
+ * for every copy it receives and hands an id on only once per page.
+ *
+ * Properties:
+ * - `id`: the kept event's id, one higher for each kept event and never reused while the shell
+ *   runs,
+ * - `document`: the shell's count of page loads when it emitted the event, echoed so an
+ *   acknowledgement from a replaced page releases nothing.
+ *
+ * Invariants:
+ * Both fields are safe non-negative integers, as `parseDelivery` checks; a notice or route without
+ * them is dropped unacknowledged, and an id at or below the highest one the page handled is a
+ * replay.
+ *
+ * Created_on: 8th-Dec-2026
+ * Created_by: Rusty
+ * Updated_on: N/A
+ * Updated_by: N/A
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Tech Lead
+ * Related_tickets: N/A
+ */
+export type Delivery = {
+  /** The kept event's id, one higher for each kept event and never reused while the shell runs. */
+  readonly id: number;
+  /** The shell's count of page loads when it emitted the event, echoed back unchanged. */
+  readonly document: number;
 };
 
 /**
@@ -575,8 +758,35 @@ export type DecideApprovalResponse = {
 };
 
 /**
- * The shell's four local codes and the UI action each needs - Rust's [local_codes], unregistered.
- * Used by: TauriTransport's toIpcError, which classifies them before the registry fallback
+ * Purpose:
+ * The shell's four local codes mirroring Rust's [local_codes], an `as const` object keyed by the
+ * code with the UI action each one needs; the registry never holds them, so the transport
+ * classifies them before its registry fallback.
+ *
+ * Variants:
+ * - `IPC_VERSION_MISMATCH`: `updateRequired`, the UI and the shell disagree on the IPC version,
+ * - `CORE_INCOMPATIBLE`: `updateRequired`, the core's ABI version check failed when the shell
+ *   started,
+ * - `CORE_UNAVAILABLE`: `retryable`, the core timed out, crashed or refused the call,
+ * - `PLATFORM_UNAVAILABLE`: `retryable`, the keyring, notifications, startup entry or
+ *   single-instance socket failed.
+ *
+ * Unknown Handling:
+ * A shell code outside these four is not a local code: the transport maps it as a registry code,
+ * kept when KNOWN_ERROR_CODES has it and UNKNOWN otherwise.
+ *
+ * Rendering:
+ * `updateRequired` shows the update-required view and `retryable` offers a retry after
+ * `retry_after_s`; neither action shows the code itself.
+ *
+ * Created_on: 7th-Dec-2026
+ * Created_by: Rusty
+ * Updated_on: N/A
+ * Updated_by: N/A
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Tech Lead
+ * Related_tickets: N/A
  */
 export const DESKTOP_LOCAL_CODES = {
   /** The UI and the shell disagree on the IPC version: show update-required, stop the bridge. */
@@ -720,6 +930,12 @@ const UPDATE_REQUIRED_EVENT = "desktop:update-required";
 const MAX_ABI_VERSION = 4_294_967_295;
 
 /**
+ * The event kinds that carry a delivery, notice and notification-activated - Rust keeps both.
+ * Used by: parseDelivery, which requires a well-formed delivery on exactly these kinds
+ */
+const DELIVERY_EVENT_KINDS: ReadonlySet<string> = new Set(["notice", "notification-activated"]);
+
+/**
  * Purpose:
  * Validates that an untrusted Tauri event payload is a versioned `{ v, data }` envelope before
  * `TauriTransport` checks `DESKTOP_IPC_VERSION`, so no event handler ever reads the data of a
@@ -762,6 +978,69 @@ export function parseEnvelope(payload: unknown): Envelope<unknown> {
     throw new TypeError("Malformed desktop IPC envelope");
   }
   return { v: candidate.v, data: candidate.data };
+}
+
+/**
+ * Purpose:
+ * Reads the delivery stamp of one event's data once its envelope version matched: a `notice` or a
+ * `notification-activated` event must carry `delivery` with a safe non-negative integer `id` and
+ * `document`, which the transport echoes on `EVENTS.deliveryAck` and compares with the highest id
+ * the page handled; every other event kind carries none.
+ *
+ * Parameters:
+ * - `data`: the untrusted `data` of a version-checked envelope, keyed by the kebab-case event kind
+ *   as the Rust enum serializes it.
+ *
+ * Returns:
+ * The validated `{ id, document }` of a notice or a notification route, or undefined for an event
+ * kind that carries no delivery.
+ *
+ * Errors:
+ * Throws `TypeError` when a notice or a notification route has no `delivery` object, or an `id` or
+ * `document` that is not a safe non-negative integer, so the transport drops it unacknowledged.
+ *
+ * Side Effects:
+ * None - pure structural validation.
+ *
+ * Type Parameters:
+ * None
+ *
+ * Execution Context:
+ * The main thread inside the desktop webview event callback, after the envelope version check.
+ *
+ * Created_on: 8th-Dec-2026
+ * Created_by: Rusty
+ * Updated_on: N/A
+ * Updated_by: N/A
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Tech Lead
+ * Related_tickets: N/A
+ */
+export function parseDelivery(data: unknown): Delivery | undefined {
+  if (typeof data !== "object" || data === null) {
+    return undefined;
+  }
+  const kind = Object.keys(data).find((key) => DELIVERY_EVENT_KINDS.has(key));
+  if (kind === undefined) {
+    return undefined;
+  }
+  const event: unknown = (data as Readonly<Record<string, unknown>>)[kind];
+  const delivery: unknown =
+    typeof event === "object" && event !== null && "delivery" in event ? event.delivery : undefined;
+  if (typeof delivery !== "object" || delivery === null) {
+    throw new TypeError("Malformed desktop IPC delivery");
+  }
+  const { id, document } = delivery as Readonly<Partial<Record<keyof Delivery, unknown>>>;
+  if (!isDeliveryNumber(id) || !isDeliveryNumber(document)) {
+    throw new TypeError("Malformed desktop IPC delivery");
+  }
+  return { id, document };
+}
+
+/** Accepts one delivery field: a safe non-negative integer, as the Rust u64 arrives in range. */
+function isDeliveryNumber(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
 }
 
 /**
@@ -915,14 +1194,22 @@ shell-local codes keep their identity in `localCode` with an update-required 426
 503, and a forwarded 426 registry code stays a 426. Every update-required outcome, a hello
 mismatch, a shell-local update code (`CORE_INCOMPATIBLE` answering `hello` included), a forwarded
 registry 426 and a future event envelope, is recorded as one typed verdict before the UI hears of
-it; every later invoke rethrows that `ApiError`, so its local code and correlation id survive,
-and every subscription, event delivery and app shell mount starts from it.
+it; every later invoke rethrows that `ApiError`, read with no await before the command is sent,
+so its local code and correlation id survive, and every subscription, event delivery and app
+shell mount starts from it. Events arrive on one page-lifetime subscription: the first `onEvent`
+awaits `listen` and only then emits the payload-free `EVENTS.listenerReady`, removing the listener
+again if that report fails, and every later `onEvent` joins it, its unsubscribe never unlistening.
+Inside the callback a malformed envelope or delivery is dropped; every copy of a notice or
+notification route is acknowledged on `EVENTS.deliveryAck` with its `{ id, document }`, and only an
+id above the highest one this page handled reaches the handlers, which events that arrive while
+none is subscribed wait for.
 
 ## Provides
 - `startDesktopHandshake`: the cached hello handshake the app shell starts on mount and every
   command awaits,
 - `isUpdateRequired`: the recorded update-required verdict every app shell mount starts from,
-- `TauriTransport`: the desktop `ApiTransport` implementation gated on that one hello handshake.
+- `TauriTransport`: the desktop `ApiTransport` implementation gated on that one hello handshake,
+  with its one page-lifetime event subscription.
 
 ## Architecture Layer: Transport (apps/desktop)
 ## Bounded Context: desktop-ipc
@@ -939,7 +1226,7 @@ Related_tickets: N/A
 */
 
 import { invoke } from "@tauri-apps/api/core";
-import { listen } from "@tauri-apps/api/event";
+import { emit, listen } from "@tauri-apps/api/event";
 import { ApiError, newCorrelationId } from "@{project}/api-client";
 import type { ApiTransport } from "@{project}/api-client";
 import { KNOWN_ERROR_CODES } from "@{project}/generated-types";
@@ -951,10 +1238,12 @@ import {
   DESKTOP_LOCAL_CODES,
   EVENTS,
   isCompatibleHello,
+  parseDelivery,
   parseEnvelope,
   parseErrorPayload,
   showUpdateRequired,
 } from "../ipc/contract";
+import type { Delivery, Envelope } from "../ipc/contract";
 
 /**
  * The update-required status, 426 - the port's status for a shell or server too old.
@@ -1023,6 +1312,12 @@ const DECIMAL_DIGITS = /^[0-9]+$/;
 const MS_PER_SECOND = 1_000;
 
 /**
+ * The events kept while no handler is subscribed, 256 - the size of the shell's own notice lane.
+ * Used by: dispatch, which drops the oldest kept event once the buffer is full
+ */
+const MAX_BUFFERED_EVENTS = 256;
+
+/**
  * The one cached hello handshake of this app instance - only a transient failure is retried.
  * Used by: startDesktopHandshake, awaited by every command and subscription
  */
@@ -1030,9 +1325,33 @@ let handshake: Promise<boolean> | undefined;
 
 /**
  * The first update-required ApiError of this app instance - recorded before the UI is told.
- * Used by: requireUpdate, isUpdateRequired, startDesktopHandshake, ensureCompatible and onEvent
+ * Used by: requireUpdate, isUpdateRequired, startDesktopHandshake, invokeChecked and receive
  */
 let updateRequired: ApiError | undefined;
+
+/**
+ * The page's one event subscription - installed once and never removed while the page lives.
+ * Used by: TauriTransport.onEvent, which starts it through subscribePage and awaits it
+ */
+let pageSubscription: Promise<void> | undefined;
+
+/**
+ * The handlers subscribed through onEvent - each delivered event reaches every one, in order.
+ * Used by: TauriTransport.onEvent, which adds and removes them, and dispatch, which calls them
+ */
+const handlers = new Set<(event: unknown) => void>();
+
+/**
+ * The events that arrived while no handler was subscribed - the next handler receives them.
+ * Used by: dispatch, which keeps them, and TauriTransport.onEvent, which hands them on
+ */
+const buffered: unknown[] = [];
+
+/**
+ * The highest delivery id this page handed on, -1 before any - a lower or equal id is a replay.
+ * Used by: receive, which acknowledges every copy but hands on only a higher id
+ */
+let lastDeliveryId = -1;
 
 /**
  * Purpose:
@@ -1206,17 +1525,12 @@ function toIpcError(error: unknown): ApiError {
   });
 }
 
-/** Resolves once `hello` matched; throws the recorded verdict or the handshake's typed error. */
-async function ensureCompatible(): Promise<void> {
+/** Awaits `hello`, then rethrows a recorded verdict or sends the command with no await between. */
+async function invokeChecked<T>(command: string, args: Record<string, unknown>): Promise<T> {
   await startDesktopHandshake();
   if (updateRequired !== undefined) {
     throw updateRequired;
   }
-}
-
-/** Invokes one operational command after `hello` matched; a rejection becomes an `ApiError`. */
-async function invokeChecked<T>(command: string, args: Record<string, unknown>): Promise<T> {
-  await ensureCompatible();
   try {
     return await invoke<T>(command, args);
   } catch (error: unknown) {
@@ -1224,8 +1538,74 @@ async function invokeChecked<T>(command: string, args: Record<string, unknown>):
   }
 }
 
+/** Installs the page's one listener, then reports it ready; a failed report removes it again. */
+async function subscribePage(): Promise<void> {
+  const unlisten = await listen(EVENTS.any, (event) => {
+    receive(event.payload);
+  });
+  try {
+    await emit(EVENTS.listenerReady);
+  } catch (error: unknown) {
+    unlisten();
+    throw error;
+  }
+}
+
+/** Reads one shell event: drops a malformed one, acknowledges a kept one, hands each id on once. */
+function receive(payload: unknown): void {
+  if (updateRequired !== undefined) {
+    return;
+  }
+  let envelope: Envelope<unknown>;
+  let delivery: Delivery | undefined;
+  try {
+    envelope = parseEnvelope(payload);
+    delivery = envelope.v === DESKTOP_IPC_VERSION ? parseDelivery(envelope.data) : undefined;
+  } catch {
+    return;
+  }
+  if (envelope.v !== DESKTOP_IPC_VERSION) {
+    requireUpdate(protocolUnsupported());
+    return;
+  }
+  if (delivery !== undefined) {
+    // A lost acknowledgement leaves the event kept; the next page's report replays it.
+    void emit(EVENTS.deliveryAck, { id: delivery.id, document: delivery.document }).catch(
+      () => undefined,
+    );
+    if (delivery.id <= lastDeliveryId) {
+      return;
+    }
+    lastDeliveryId = delivery.id;
+  }
+  dispatch(envelope.data);
+}
+
+/** Hands one event to every subscribed handler, or keeps it for the next one while none is. */
+function dispatch(event: unknown): void {
+  if (handlers.size === 0) {
+    buffered.push(event);
+    if (buffered.length > MAX_BUFFERED_EVENTS) {
+      buffered.shift();
+    }
+    return;
+  }
+  for (const handler of [...handlers]) {
+    deliver(handler, event);
+  }
+}
+
+/** Calls one handler; a handler that throws is reported and never stops the others. */
+function deliver(handler: (event: unknown) => void, event: unknown): void {
+  try {
+    handler(event);
+  } catch (error: unknown) {
+    reportError(error);
+  }
+}
+
 /**
- * Desktop ApiTransport over Tauri invoke/listen, gated on hello, with versioned event envelopes.
+ * Desktop ApiTransport over Tauri: hello-gated invokes and one page-lifetime event subscription.
  * Used by: apps/desktop/src/main.tsx (createApiClient({ transport: TauriTransport }))
  */
 export const TauriTransport: ApiTransport = {
@@ -1236,21 +1616,18 @@ export const TauriTransport: ApiTransport = {
     if (!(await startDesktopHandshake()) || updateRequired !== undefined) {
       return () => undefined;
     }
-    try {
-      return await listen(EVENTS.any, (event) => {
-        if (updateRequired !== undefined) {
-          return;
-        }
-        const envelope = parseEnvelope(event.payload);
-        if (envelope.v !== DESKTOP_IPC_VERSION) {
-          requireUpdate(protocolUnsupported());
-          return;
-        }
-        handler(envelope.data);
-      });
-    } catch (error: unknown) {
+    pageSubscription ??= subscribePage().catch((error: unknown) => {
+      pageSubscription = undefined;
       throw toIpcError(error);
+    });
+    await pageSubscription;
+    handlers.add(handler);
+    for (const event of buffered.splice(0)) {
+      deliver(handler, event);
     }
+    return () => {
+      handlers.delete(handler);
+    };
   },
 };
 '''
@@ -1340,11 +1717,19 @@ export function useUpdateRequired(): boolean {
 [quick_check]
 check = '''
 ✅ Are the command and event names declared once and read from COMMANDS/EVENTS?
-✅ Is every event on EVENTS.any and the envelope's v checked before data is used?
+✅ Is every event on EVENTS.any and the envelope's v checked before data is used, with a malformed
+   envelope or delivery dropped inside the listen callback?
+✅ Does onEvent keep one page-lifetime subscription that emits EVENTS.listenerReady once after
+   listen resolves and calls unlisten() when that emit rejects?
+✅ Is every copy of a notice or notification route acknowledged on EVENTS.deliveryAck with its
+   { id, document }, and handed on only when its id exceeds the highest one the page handled?
+✅ Do COMMANDS, EVENTS, DESKTOP_LOCAL_CODES and DESKTOP_NOTIFICATION_ROUTES carry the union
+   sections (Variants, Unknown Handling, Rendering)?
 ✅ Is hello in COMMANDS, started once on mount after the update-required listener is installed,
    and checked by isCompatibleHello before any operational command, with update-required and no
    operational invoke on a mismatch?
-✅ Do commands and subscriptions await the same cached handshake promise?
+✅ Do commands and subscriptions await the same cached handshake promise, and does invokeChecked
+   read the recorded verdict with no await before invoke?
 ✅ Is a hello CORE_INCOMPATIBLE recorded as the typed 426 verdict, rethrown by every gated command
    with its localCode and correlation_id, and is a transient hello failure retried instead?
 ✅ Is every update-required outcome, a forwarded registry 426 included, recorded before the event,

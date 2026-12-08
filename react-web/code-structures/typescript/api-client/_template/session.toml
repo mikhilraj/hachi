@@ -60,6 +60,7 @@ export type SessionTokenStore = {
 
 export type SessionOptions = {
   readonly tokenStore?: SessionTokenStore;
+  readonly onExpire?: () => void;
 };
 
 export class Session {
@@ -147,7 +148,11 @@ export class Session {
   }
 
   #dropExpiredToken(): void {
-    this.#transition({ kind: "signedOut", reason: "expired" }, () => this.#dropToken());
+    this.#transition(
+      { kind: "signedOut", reason: "expired" },
+      () => this.#dropToken(),
+      this.options.onExpire,
+    );
   }
 
   #dropToken(): void {
@@ -300,9 +305,10 @@ generation, its fields, its queued store write and its state before it aborts th
 notifies a subscriber, so no listener can interleave with it and the store's saves and clears run
 one at a time in call order. beginLogin and beginSignOut return the signal of the generation they
 started, so a flow checks the exact generation it owns. beginSignOut retires the bearer and runs
-the caller's teardown of the outgoing user's state before the old signal aborts, so no listener
-sees the outgoing bearer or cache. The staff console's one-time PKCE code_verifier, state and
-nonce are the only sessionStorage values, in their own redirect module.
+the caller's teardown of the outgoing user's state before the old signal aborts, and an expiry
+drop runs the composition root's `onExpire` teardown the same way, so no listener sees the
+outgoing bearer or cache, even when it starts the next sign-in. The staff console's one-time PKCE
+code_verifier, state and nonce are the only sessionStorage values, in their own redirect module.
 Components never read the token; they call authorize through api-client.
 
 ## Provides
@@ -350,7 +356,8 @@ const BEARER_SCHEME = "Bearer";
  *
  * Variants:
  * - `{ kind: "signedOut"; reason? }`: no bearer is held; `reason` is `expired` only when
- *   `authorize` dropped a token whose expiry had passed, so the gate runs the sign-out once,
+ *   `authorize` dropped a token whose expiry had passed, after its `onExpire` teardown ran, so the
+ *   gate can present the expiry once,
  * - `{ kind: "signedIn"; expiresAtMs? }`: a live bearer is held, with the backend's optional
  *   expiry in epoch milliseconds.
  *
@@ -360,7 +367,8 @@ const BEARER_SCHEME = "Bearer";
  *
  * Rendering:
  * `SessionGate` switches on `kind`: `signedOut` renders the route's sign-in fallback, and an
- * `expired` reason also runs `onExpired` once; `signedIn` renders the protected children.
+ * `expired` reason also runs its presentation-only `onExpired` once; `signedIn` renders the
+ * protected children.
  *
  * Created_on: 27th-Oct-2026
  * Created_by: Rusty
@@ -425,16 +433,20 @@ export type SessionTokenStore = {
 /**
  * Purpose:
  * The construction options: the optional token store the session uses to restore and persist the
- * bearer. An omitted store keeps the session in memory only, which is the web apps' default, so
- * a page reload signs the user out.
+ * bearer, and the composition root's expiry teardown. An omitted store keeps the session in memory
+ * only, which is the web apps' default, so a page reload signs the user out.
  *
  * Properties:
  * - `tokenStore`: the optional storage port that the extension background worker supplies for its
- *   storage.session adapter.
+ *   storage.session adapter,
+ * - `onExpire`: the composition root's synchronous teardown of the outgoing user's state (the
+ *   same step `signOutNow` hands `beginSignOut`), which an expiry drop runs after it retires the
+ *   bearer and before it ends the outgoing generation or notifies; it reports its own failures and
+ *   never throws.
  *
  * Invariants:
- * The options are readonly; a session is never given a second store, and the store it was given
- * is used for every write.
+ * The options are readonly; a session is never given a second store or teardown, the store it was
+ * given is used for every write, and the teardown runs once per expiry drop.
  *
  * Created_on: 27th-Oct-2026
  * Created_by: Rusty
@@ -448,6 +460,8 @@ export type SessionTokenStore = {
 export type SessionOptions = {
   /** The optional storage port the extension background worker supplies for its adapter. */
   readonly tokenStore?: SessionTokenStore;
+  /** The composition root's synchronous teardown, run inside an expiry drop before any listener. */
+  readonly onExpire?: () => void;
 };
 
 /**
@@ -469,14 +483,15 @@ export type SessionOptions = {
  *   change,
  * - `#listeners`: the session gate's subscribers, each called with every state change in the order
  *   they joined,
- * - `options`: the optional token-store port the constructor received and every queued write uses.
+ * - `options`: the optional token-store port every queued write uses and the expiry teardown,
+ *   both as the constructor received them.
  *
  * Invariants:
  * No component reads the token; clear leaves no token and no expiry and keeps the device id until
  * beginLogin mints the next one; authorize drops an expired token before building the headers;
  * a later store write never overtakes an earlier one; a transition is fully committed before an
- * abort listener or a subscriber runs, a sign-out's teardown runs before either, and a listener's
- * own transition supersedes it.
+ * abort listener or a subscriber runs, a sign-out's or an expiry's teardown runs before either,
+ * and a listener's own transition supersedes it.
  *
  * Created_on: 27th-Oct-2026
  * Created_by: Rusty
@@ -884,7 +899,8 @@ export class Session {
    *
    * Side Effects:
    * Mutates the passed header set only; when it drops an expired token it starts a new
-   * generation, queues a store clear and publishes a `signedOut` state with `reason: "expired"`.
+   * generation, queues a store clear, runs the `onExpire` teardown and only then aborts the
+   * outgoing generation and publishes a `signedOut` state with `reason: "expired"`.
    *
    * Type Parameters:
    * None
@@ -960,9 +976,13 @@ export class Session {
     return this.#expiresAtMs !== null && Date.now() >= this.#expiresAtMs;
   }
 
-  /** Drops the expired token, clears any stored copy, keeps the device id and notifies once. */
+  /** Drops the expired token and its stored copy, runs onExpire, then ends the generation once. */
   #dropExpiredToken(): void {
-    this.#transition({ kind: "signedOut", reason: "expired" }, () => this.#dropToken());
+    this.#transition(
+      { kind: "signedOut", reason: "expired" },
+      () => this.#dropToken(),
+      this.options.onExpire,
+    );
   }
 
   /** Empties the bearer and its expiry and queues the store clear; the device id stays. */
@@ -1035,7 +1055,8 @@ check = '''
 ✅ One primary export `Session`, named; the barrel re-exports `Session` and `SessionState` by name?
 ✅ The token and device id are private # fields; beginLogin mints the device id at login start?
 ✅ authorize returns the same Headers, drops expired tokens and sets Authorization when live?
-✅ Does the expired drop publish reason "expired" so the gate runs signOutNow once?
+✅ Does the expired drop run the onExpire teardown before it aborts the outgoing generation or
+   notifies, and publish reason "expired" for the gate's presentation?
 ✅ Does clear drop only the token and its expiry, leaving the device id for beginLogin?
 ✅ Does every credential change start a new generation whose generationSignal aborts the old one?
 ✅ Does each transition commit its generation, fields, queued write and state before it aborts the

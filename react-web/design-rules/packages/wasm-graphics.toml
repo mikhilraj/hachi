@@ -53,7 +53,10 @@ must_read = [
 adoption = "Adopt only on a profiled budget miss: 60 fps (16.7 ms) on the reference device or an INP budget breach; the profile is attached to the pull request."
 capability = "Check navigator.gpu and requestAdapter() before the dynamic import; without an adapter the TypeScript path renders and the renderer module is never fetched. GraphicsClient.create checks the capability again before it starts a worker."
 version = "On worker start the package compares graphics_api_version() with the version it was built against (the wasm-graphics seam, X5); a mismatch is a typed error and the feature keeps its TypeScript path."
-scene = "The worker builds scenes through scene() -> WebSceneBuilder with the typed-array setters; the web encodes no scene bytes and has no codec (W2, graphics.md §13.2). The surface passes one typed GraphicsScene (interleaved Float32Array points): GraphicsClient.create sends it after the handshake, setScene sends every later scene, and the TypeScript fallback draws the same points, never a stringified object."
+scene = "The worker builds scenes through the session's scene() -> WebSceneBuilder with the typed-array setters: it allocates its one Lines node with add() at init and passes that bigint handle to every set_points; the web encodes no scene bytes and has no codec (W2, graphics.md §13.2). The surface passes one typed GraphicsScene (interleaved Float32Array points): GraphicsClient.create sends it after the handshake, setScene sends every later scene as its points alone, so a callback or other field a feature model carries never reaches the structured clone, a post that throws disposes the client and restores the TypeScript path, and the TypeScript fallback draws the same points, never a stringified object."
+frame_status = "frame(time_ms) returns a GraphicsStatus in the low 16 bits and the idle flag in bit 16; the worker reads the low bits first, and a failure code stops the renderer with a typed error before any frame time is posted or another frame requested."
+device_loss = "The worker keeps the transferred canvas and the latest points; on the first DEVICE_LOST, from on_device_lost or a frame status, it recreates the session once on that canvas and draws the latest points again, and a failed recreation or a second loss posts DEVICE_LOST, which restores the TypeScript path."
+protocol_subpath = "The package exports ./protocol (src/protocol.ts), the protocol types alone, so a pure WebWorker program imports GraphicsRequest and GraphicsResponse from the package without lib.dom."
 one_gpu_path = "WebGPU only; no WebGL2 fallback, no wgpu, no cross-platform GPU layer."
 canvas = "The page transfers an OffscreenCanvas; the worker owns the wasm and posts back a frame-time sample or an error."
 lazy = "Dynamic import() from the adopting route only, after the capability check; never a static import and never a shared chunk."
@@ -73,6 +76,8 @@ check = """
 - Does a profiled budget miss justify the package?
 - Is the module imported dynamically after the capability check?
 - Does the worker compare graphics_api_version() and build scenes through WebSceneBuilder?
+- Does the worker read frame()'s low status bits first and recreate a lost device once?
+- Does the ./protocol subpath export the protocol types alone for a pure WebWorker consumer?
 - Does the TypeScript path still render without WebGPU?
 - Is there no wgpu and no WebGL2?
 - Is the worker disposed on route leave and the artefact size-gated?
@@ -81,9 +86,64 @@ check = """
 [example]
 code = '''
 // packages/wasm-graphics/src/client/GraphicsClient.ts
+import type { GraphicsRequest } from "../protocol/GraphicsRequest";
+import type { GraphicsResponse } from "../protocol/GraphicsResponse";
 import type { GraphicsScene } from "../protocol/GraphicsScene";
 import graphicsWorkerUrl from "../worker/graphics.worker.ts?worker&url";
 import { detectGraphicsCapability } from "./detectGraphicsCapability";
+
+export type GraphicsClientOptions = {
+  readonly expectedApiVersion: number;
+  readonly scene: GraphicsScene;
+  readonly createScriptUrl?: (url: URL) => string;
+  readonly signal?: AbortSignal;
+  readonly onFailure?: () => void;
+};
+
+type GraphicsInitResponse = Extract<GraphicsResponse, { readonly kind: "ready" | "error" }>;
+
+type GraphicsWorkerMessage = Extract<GraphicsResponse, { readonly kind: "frame" | "error" }>;
+
+type Handshake = {
+  readonly verdict: Promise<boolean>;
+  readonly cancel: () => void;
+};
+
+function awaitHandshake(
+  worker: Worker,
+  expectedApiVersion: number,
+  signal: AbortSignal | undefined,
+): Handshake {
+  let settle: (ok: boolean) => void = () => undefined;
+  const verdict = new Promise<boolean>((resolve) => {
+    settle = resolve;
+  });
+  const finish = (ok: boolean): void => {
+    worker.removeEventListener("message", onMessage);
+    worker.removeEventListener("error", onError);
+    worker.removeEventListener("messageerror", onError);
+    signal?.removeEventListener("abort", onAbort);
+    settle(ok);
+  };
+  const onMessage = (event: MessageEvent<GraphicsInitResponse>): void => {
+    finish(event.data.kind === "ready" && event.data.apiVersion === expectedApiVersion);
+  };
+  const onError = (): void => {
+    finish(false);
+  };
+  const onAbort = (): void => {
+    worker.terminate();
+    finish(false);
+  };
+  worker.addEventListener("message", onMessage);
+  worker.addEventListener("error", onError);
+  worker.addEventListener("messageerror", onError);
+  signal?.addEventListener("abort", onAbort, { once: true });
+  if (signal?.aborted === true) {
+    onAbort();
+  }
+  return { verdict, cancel: () => finish(false) };
+}
 
 export class GraphicsClient {
   private disposed = false;
@@ -111,37 +171,43 @@ export class GraphicsClient {
       return undefined;
     }
     let worker: Worker | undefined;
+    let handshake: Handshake | undefined;
     try {
       const rawUrl = new URL(graphicsWorkerUrl, import.meta.url);
       const workerUrl = options.createScriptUrl?.(rawUrl) ?? rawUrl.toString();
       worker = new Worker(workerUrl, { type: "module" });
-      const handshake = awaitHandshake(worker, options.expectedApiVersion, signal);
+      handshake = awaitHandshake(worker, options.expectedApiVersion, signal);
       const offscreen = canvas.transferControlToOffscreen();
-      worker.postMessage(
-        {
-          kind: "init",
-          expectedApiVersion: options.expectedApiVersion,
-          canvas: offscreen,
-        },
-        [offscreen],
-      );
-      const ok = await handshake;
+      const init: GraphicsRequest = {
+        kind: "init",
+        expectedApiVersion: options.expectedApiVersion,
+        canvas: offscreen,
+      };
+      worker.postMessage(init, [offscreen]);
+      const ok = await handshake.verdict;
       if (!ok || aborted()) {
         worker.terminate();
         return undefined;
       }
       const client = new GraphicsClient(worker, options.onFailure);
       client.setScene(options.scene);
-      return client;
+      return client.disposed ? undefined : client;
     } catch {
+      handshake?.cancel();
       worker?.terminate();
       return undefined;
     }
   }
 
   public setScene(scene: GraphicsScene): void {
-    if (!this.disposed) {
-      this.worker.postMessage({ kind: "scene", scene });
+    if (this.disposed) {
+      return;
+    }
+    const update: GraphicsRequest = { kind: "scene", scene: { points: scene.points } };
+    try {
+      this.worker.postMessage(update);
+    } catch {
+      this.fail();
     }
   }
 
@@ -170,7 +236,6 @@ export class GraphicsClient {
     }
   };
 }
-
 '''
 
 [agent_instructions]

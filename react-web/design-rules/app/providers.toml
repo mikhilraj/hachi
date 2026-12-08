@@ -53,14 +53,14 @@ must_read = [
 ]
 
 [provider_rules]
-one_instance = "The QueryClient, the router and the Session are created once per app instance; the ApiClient is created once in main.tsx and configured through configureApiClient. A provider does not create a second in render."
+one_instance = "The session query store (createSessionQueryClient), the router and the Session are created once per app instance; the store holds one QueryClient per signed-in session, replaced only by the sign-out or expiry teardown, and AppProviders renders its current client and passes it into the router context. The ApiClient is created once in main.tsx and configured through configureApiClient. A provider does not create a second in render."
 no_env = "import.meta.env is read in app/environment/environment.ts only; a provider takes its value through a prop or that module."
 no_fetch = "A provider never calls api-client, a query hook or a mutation; it wires."
 children = "A provider renders {children} and at most a loading shell; it renders no route and no feature."
 context_typed = "A context has a named type and a use{Name} hook that throws a clear message outside its provider; no default value that hides a missing provider."
-session_gate = "SessionProvider provides SessionContext above RouterProvider; app/session's SessionGate mounts inside the router's protected pathless layout route (routes/_authenticated.tsx) so public /sign-in and /auth/callback routes stay reachable while signed out. For protected routes, a signed-out state renders the sign-in screen, an expired-token state calls signOutNow through onExpired, a session 401 runs it through ApiClientOptions.onUnauthorized and the token is never exposed to children."
+session_gate = "SessionProvider provides SessionContext above RouterProvider; app/session's SessionGate mounts inside the router's protected pathless layout route (routes/_authenticated.tsx) so public /sign-in and /auth/callback routes stay reachable while signed out. For protected routes, a signed-out state renders the sign-in screen, an expired-token state has already run the teardown inside the Session (SessionOptions.onExpire, wired to detachSession) and the gate's optional onExpired only presents it, a session 401 runs signOutNow through ApiClientOptions.onUnauthorized and the token is never exposed to children."
 unauthorized = "ApiClientOptions.onUnauthorized is the one 401 path, wired in main.tsx to app/session's signOutNow and called only for a UNAUTHENTICATED or TOKEN_EXPIRED code; Session.clear drops only the token, and no provider subscribes to a second session callback and no hook catches a 401 to clear state."
-background_sign_out = "onUnauthorized and the gate's onExpired have no caller that awaits the sign-out, so main.tsx wires both to one runner that calls signOutNow and attaches a rejection handler, which reports a failed cleanup step to the app's development-only logger, logDevelopment exported by app/errors/logDevelopment.ts, as sign_out_failed with allow-listed fields (actionKind, errorCode); a background sign-out never leaves an unhandled rejection."
+background_sign_out = "onUnauthorized and the Session's onExpire have no caller that awaits the teardown, so main.tsx wires them to signOutNow and detachSession with one rejection handler, which reports a failed cleanup step to the app's development-only logger, logDevelopment exported by app/errors/logDevelopment.ts, as sign_out_failed with allow-listed fields (actionKind, errorCode); a background sign-out never leaves an unhandled rejection."
 order = "The order is the list in folder-structures/app/providers.toml [providers] order; a new provider adds its entry in the same change."
 no_business_rule = "No provider decides whether an action is allowed; it wires the client that asks."
 
@@ -75,8 +75,9 @@ check = """
 - Is the dependency created once, not per render?
 - Is the ApiClient configured once in main.tsx and the session 401 path onUnauthorized wired to
   signOutNow?
-- Does the gate's onExpired call signOutNow for an expired token?
-- Do onUnauthorized and onExpired attach a rejection handler that reports a failed sign-out?
+- Does the Session's onExpire run detachSession inside the expiry drop, with the gate's onExpired
+  only presenting it?
+- Do onUnauthorized and onExpire attach a rejection handler that reports a failed sign-out?
 - Does the provider read no env, fetch and URL?
 - Is the context typed with a use hook?
 - Is the provider in the tree order?
@@ -89,31 +90,39 @@ import { configureApiClient, createApiClient, isApiError, Session } from "@{proj
 
 import { logDevelopment } from "./app/errors/logDevelopment";
 import { pkceStorage } from "./app/oidc/pkceStorage";
-import { signOutNow } from "./app/session/signOutNow";
+import { createSessionQueryClient } from "./app/session/sessionQueryClient";
+import { detachSession, signOutNow } from "./app/session/signOutNow";
 import type { SignOutDependencies } from "./app/session/signOutNow";
 
-const session = new Session();
-const queryClient = createQueryClient();
-const signOutDependencies: SignOutDependencies = {
-  session,
-  queryClient,
+// The 401 hook and the expiry teardown have no caller to await them, so a failed cleanup step goes
+// to the app's development-only logger (app/errors/logDevelopment.ts), never to an unhandled
+// rejection.
+const reportSignOutFailure = (error: unknown): void => {
+  if (environment.isDevelopment) {
+    logDevelopment("sign_out_failed", {
+      actionKind: "sign_out",
+      errorCode: isApiError(error) ? error.code : "UNKNOWN",
+    });
+  }
+};
+const queryClients = createSessionQueryClient(createQueryClient);
+const teardown = {
+  queryClients,
   abortStreams: () => streamRegistry.abortAll(),
   clearPendingOidcValues: () => {
     pkceStorage.clear();
   },
 };
-// The 401 hook and the gate's expiry have no caller to await the sign-out, so a failed cleanup
-// step goes to the app's development-only logger (app/errors/logDevelopment.ts), never to an
-// unhandled rejection.
+// An expiry drop runs the same synchronous teardown inside the Session, before the outgoing
+// generation ends, so no abort listener or subscriber ever reads the expired user's cache.
+const session = new Session({
+  onExpire: () => {
+    detachSession(teardown).catch(reportSignOutFailure);
+  },
+});
+const signOutDependencies: SignOutDependencies = { session, ...teardown };
 const signOutInBackground = (): void => {
-  signOutNow(signOutDependencies).catch((error: unknown) => {
-    if (environment.isDevelopment) {
-      logDevelopment("sign_out_failed", {
-        actionKind: "sign_out",
-        errorCode: isApiError(error) ? error.code : "UNKNOWN",
-      });
-    }
-  });
+  signOutNow(signOutDependencies).catch(reportSignOutFailure);
 };
 const apiClient = createApiClient({
   baseUrl: environment.apiBaseUrl,
@@ -123,8 +132,7 @@ const apiClient = createApiClient({
   onUnauthorized: signOutInBackground,
 });
 configureApiClient(apiClient);
-
-const onExpired = signOutInBackground;
+// AppProviders renders queryClients' current client; the gate's onExpired only presents an expiry.
 
 // apps/staff-console/src/app/providers/SessionContext.ts
 import { createContext } from "react";
@@ -176,7 +184,7 @@ do = [
   "construct the dependency once",
   "expose a typed context and use hook",
   "expose SessionContext in SessionProvider and mount SessionGate in routes/_authenticated.tsx",
-  "wire onUnauthorized and the gate's onExpired to app/session's signOutNow",
+  "wire onUnauthorized to app/session's signOutNow and the Session's onExpire to detachSession",
   "attach a rejection handler that reports to the development-only logger at both callers",
 ]
 never = [

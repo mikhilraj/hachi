@@ -411,9 +411,10 @@ import type { OidcConfiguration } from "./startOidcRedirect";
  * call, refuses a provider `error=` redirect, exchanges the authorization code for the provider's
  * ID token, starts a fresh device identity and posts the ID token and the one-time nonce to the
  * backend's staff sign-in route; only a well-formed backend bearer is kept. It captures the session
- * generation on entry and the exact signal `beginLogin` returns, and checks that signal before the
- * staff sign-in and again before `setToken`, so a callback that a sign-out, a newer sign-in or a
- * listener of `beginLogin` overtook installs nothing.
+ * generation on entry and the exact signal `beginLogin` returns, checks the generation it holds
+ * after every awaited provider or staff answer, before that answer's status or body is read, and
+ * again before `setToken`, so a callback that a sign-out, a newer sign-in or a listener of
+ * `beginLogin` overtook installs nothing and always ends with `SUPERSEDED`.
  *
  * Parameters:
  * - `code`: the authorization code from the redirect, absent on a provider error,
@@ -430,11 +431,12 @@ import type { OidcConfiguration } from "./startOidcRedirect";
  *
  * Errors:
  * `OidcCallbackError` for a missing or mismatched transaction, which stays saved for the sign-in
- * it belongs to, a provider `error=` redirect
- * (`PROVIDER_REFUSED`), a missing code, a refused token response and a callback whose generation
- * ended (`SUPERSEDED`); the staff sign-in POST's `ApiError`, with `ApiError.parse()` for an answer
- * without a non-empty `staff_token` and a safe-integer `expires_at_ms`. The caller shows the
- * reference id and starts a new sign-in. The backend verifies the nonce.
+ * it belongs to, a provider `error=` redirect (`PROVIDER_REFUSED`), a missing code, a refused
+ * token response and a callback whose generation ended (`SUPERSEDED`, even when a refused or
+ * malformed answer settles after that end); the staff sign-in POST's `ApiError`, with
+ * `ApiError.parse()` for an answer without a non-empty `staff_token` and a safe-integer
+ * `expires_at_ms`. The caller shows the reference id and starts a new sign-in. The backend
+ * verifies the nonce.
  *
  * Side Effects:
  * Scrubs the code and state from the current history entry with `replaceState`, passing the
@@ -491,7 +493,7 @@ type TokenResponse = {
   readonly id_token: string;
 };
 
-/** Exchanges the code for the provider's ID token; the entry generation's signal aborts it. */
+/** Exchanges the code for the provider's ID token; an ended generation wins over any answer. */
 async function exchangeCode(
   configuration: OidcConfiguration,
   code: string,
@@ -512,18 +514,20 @@ async function exchangeCode(
       }),
       signal,
     });
+    ensureCurrent(signal);
     body = response.ok ? await response.json() : undefined;
   } catch {
     ensureCurrent(signal);
     throw new OidcCallbackError("TOKEN_EXCHANGE_FAILED");
   }
+  ensureCurrent(signal);
   if (!isTokenResponse(body)) {
     throw new OidcCallbackError("TOKEN_EXCHANGE_FAILED");
   }
   return body.id_token;
 }
 
-/** Posts the ID token and nonce to the staff sign-in route and checks the untrusted answer. */
+/** Posts the ID token and nonce to the staff sign-in route; an ended generation wins first. */
 async function signInStaff(
   apiClient: ApiClient,
   idToken: string,
@@ -542,6 +546,7 @@ async function signInStaff(
     ensureCurrent(signal);
     throw error;
   }
+  ensureCurrent(signal);
   if (!isStaffSignInResponse(body)) {
     throw ApiError.parse();
   }

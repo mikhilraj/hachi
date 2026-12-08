@@ -14,7 +14,7 @@ The web renderer's TypeScript side: the capability check, the OffscreenCanvas ha
 degrade path.
 '''
 typescript_type = "module with a capability function"
-file_pattern = "detectGraphicsCapability.ts, GraphicsClient.ts, GraphicsScene.ts, GraphicsRequest.ts, GraphicsResponse.ts, graphics.worker.ts; the adopting feature's TypeScriptScene.tsx and SceneSurface.tsx"
+file_pattern = "detectGraphicsCapability.ts, GraphicsClient.ts, GraphicsScene.ts, GraphicsRequest.ts, GraphicsResponse.ts, graphics.worker.ts, protocol.ts (the ./protocol subpath barrel); the adopting feature's TypeScriptScene.tsx and SceneSurface.tsx"
 primary_export = "detectGraphicsCapability"
 owner = "web/packages/wasm-graphics/src/client"
 
@@ -279,7 +279,8 @@ the canvas transfer and the typed scene messages, and it exposes no scene codec.
 is a Vite `?worker&url` import, so production ships a parseable JS bundle; the caller's abort
 signal ends a pending handshake and terminates its worker at once, a throwing canvas transfer or
 `postMessage` cancels the handshake so no listener stays on the worker or the signal, and a worker
-failure after readiness disposes the client and tells the surface to show its fallback again.
+failure after readiness, or a scene message the worker cannot receive, disposes the client and
+tells the surface to show its fallback again. A scene message carries the points alone.
 
 ## Provides
 - `GraphicsClientOptions`: the version, the initial scene, the script-URL hook, the abort signal
@@ -447,8 +448,8 @@ export class GraphicsClient {
    *   signal and the failure callback.
    *
    * Returns:
-   * A ready `GraphicsClient`, or `undefined` when WebGPU is absent, the handshake fails or the
-   * signal aborts first.
+   * A ready `GraphicsClient`, or `undefined` when WebGPU is absent, the handshake fails, the
+   * signal aborts first or the initial scene cannot be posted.
    *
    * Errors:
    * None - load, capability, version or abort failures terminate the worker and resolve
@@ -508,7 +509,7 @@ export class GraphicsClient {
       }
       const client = new GraphicsClient(worker, options.onFailure);
       client.setScene(options.scene);
-      return client;
+      return client.disposed ? undefined : client;
     } catch {
       handshake?.cancel();
       worker?.terminate();
@@ -520,19 +521,23 @@ export class GraphicsClient {
    * Purpose:
    * Sends one scene to the worker's scene builder, so the GPU surface draws the same points the
    * TypeScript fallback would; the surface calls it once after `create` and again whenever its
-   * scene prop changes.
+   * scene prop changes. The message is built from `points` alone, so a feature model that also
+   * carries a callback or another field the structured clone cannot copy never reaches the post.
    *
    * Parameters:
-   * - `scene`: the scene data to draw; its points array is cloned, never transferred.
+   * - `scene`: the scene data to draw; its points array is cloned, never transferred, and no other
+   *   property of the object is read.
    *
    * Returns:
    * Nothing; the worker applies the scene on its next frame.
    *
    * Errors:
-   * None - a call after `dispose()` is ignored.
+   * None - a call after `dispose()` is ignored, and a post that throws disposes the client and
+   * runs `onFailure`, so the surface shows its fallback instead of receiving the exception.
    *
    * Side Effects:
-   * Posts one `{ kind: "scene", scene }` message to the worker.
+   * Posts one `{ kind: "scene", scene: { points } }` message to the worker, or disposes the
+   * client when that post throws.
    *
    * Type Parameters:
    * None
@@ -550,9 +555,14 @@ export class GraphicsClient {
    * Related_tickets: N/A
    */
   public setScene(scene: GraphicsScene): void {
-    if (!this.disposed) {
-      const update: GraphicsRequest = { kind: "scene", scene };
+    if (this.disposed) {
+      return;
+    }
+    const update: GraphicsRequest = { kind: "scene", scene: { points: scene.points } };
+    try {
       this.worker.postMessage(update);
+    } catch {
+      this.fail();
     }
   }
 
@@ -617,6 +627,38 @@ export class GraphicsClient {
     }
   };
 }
+'''
+
+output_example_protocol_barrel = '''
+/*
+# Graphics Protocol Subpath Barrel
+The @{project}/wasm-graphics/protocol entry: a barrel that re-exports the three protocol types the
+client and the worker share, and nothing else. It names no client, no capability check and no
+`HTMLCanvasElement`, so a pure WebWorker program, the package's own worker or another one, can
+import the message types from the published package without loading the DOM library; the file
+holds `export type { Name } from` lines only and declares nothing.
+
+## Provides
+- `GraphicsRequest`, `GraphicsResponse` and `GraphicsScene`, one re-export line each, the whole
+  public surface of the subpath.
+
+## Architecture Layer: Graphics (package)
+## Bounded Context: graphics
+## Team: AI Developer
+
+Created_on: 8th-Dec-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Tech Lead
+Related_tickets: N/A
+*/
+
+export type { GraphicsRequest } from "./protocol/GraphicsRequest";
+export type { GraphicsResponse } from "./protocol/GraphicsResponse";
+export type { GraphicsScene } from "./protocol/GraphicsScene";
 '''
 
 output_example_scene_type = '''
@@ -713,7 +755,8 @@ import type { GraphicsScene } from "./GraphicsScene";
  * - `{ kind: "init"; expectedApiVersion; canvas }`: posted once and first, with the transferred
  *   `OffscreenCanvas` in the transfer list; the worker answers `ready` or one `error`,
  * - `{ kind: "scene"; scene }`: posted after readiness, never after the client disposed, each time
- *   the surface's data changes; the worker hands its points to the scene builder.
+ *   the surface's data changes, with a scene of the points alone; the worker keeps them for a
+ *   recreated session and hands them to its scene builder.
  *
  * Unknown Handling:
  * The worker's dispatch is total over `kind` and answers any other kind with the typed
@@ -741,7 +784,7 @@ export type GraphicsRequest =
       /** The transferred OffscreenCanvas, typed the same way in DOM and WebWorker programs. */
       readonly canvas: InstanceType<typeof globalThis.OffscreenCanvas>;
     }
-  /** A scene update, posted after readiness each time the surface's data changes. */
+  /** A scene update of the points alone, posted after readiness each time the data changes. */
   | {
       /** The discriminator of a scene update, which the worker applies to its scene builder. */
       readonly kind: "scene";
@@ -788,7 +831,8 @@ Related_tickets: N/A
  * - `{ kind: "frame"; frameMs }`: the milliseconds one rendered frame took inside the worker,
  *   posted after readiness and ignored by the client,
  * - `{ kind: "error"; code }`: a typed failure code, never a message, a stack or a shader log;
- *   before readiness it fails the handshake and after it the client disposes itself.
+ *   before readiness it fails the handshake and after it the client disposes itself; a first
+ *   device loss posts none, since the worker recreates its session once before it reports one.
  *
  * Unknown Handling:
  * The client reads only these kinds: during the handshake anything but a matching `ready` fails
@@ -835,11 +879,14 @@ output_example_worker = '''
 # Graphics Worker Entry
 The web renderer's one dedicated module worker. It owns the transferred OffscreenCanvas, the wasm
 instance and the WebGPU session: on `init` it awaits the built pkg/'s default initializer, compares
-graphics_api_version() with the client's expected version, creates the session on the canvas and
-only then answers `ready`, and any failure answers one typed `error` code instead of throwing. A
-`scene` update goes through scene() and WebSceneBuilder.set_points, never a codec, and the worker
-draws frames until the renderer reports idle, posting each frame's duration. It touches no DOM API,
-so a pure WebWorker program type checks it, and Vite emits it as its own JS bundle through
+graphics_api_version() with the client's expected version, creates the session on the canvas,
+takes the session's own scene builder and allocates the one Lines node the points go to, and only
+then answers `ready`; any failure answers one typed `error` code instead of throwing. A `scene`
+update hands its points to that builder with the node's bigint handle, never a codec. Each frame
+reads the status's low bits first: an error stops the renderer before any frame time is posted or
+another frame is requested, and a lost device is recreated once on the kept canvas with the latest
+scene, a failed recreation or a second loss degrading to the fallback. It touches no DOM API, so a
+pure WebWorker program type checks it, and Vite emits it as its own JS bundle through
 GraphicsClient's `?worker&url` import.
 
 ## Provides
@@ -865,10 +912,28 @@ import type { GraphicsResponse } from "../protocol/GraphicsResponse";
 import type { GraphicsScene } from "../protocol/GraphicsScene";
 
 /**
- * The scene node the points series lives in, 0 - the surface draws one series per canvas.
- * Used by: applyScene, which hands the points to WebSceneBuilder.set_points
+ * The NodeKind tag of a Lines node, 4 - one polyline, the shape the TypeScript fallback draws.
+ * Used by: startSession, which allocates the one node every scene's points go to
  */
-const POINTS_NODE = 0;
+const LINES_NODE_KIND = 4;
+
+/**
+ * The status bits of frame()'s result, the low 16 - a GraphicsStatus code, 0 when it is OK.
+ * Used by: drawFrame, which reads the code before it posts a frame time or requests a frame
+ */
+const STATUS_MASK = 0xffff;
+
+/**
+ * The GraphicsStatus of a rendered frame, OK = 0 - every other code is a failure of the frame.
+ * Used by: drawFrame, which posts timing and schedules the next frame only for this code
+ */
+const STATUS_OK = 0;
+
+/**
+ * The GraphicsStatus of a lost device, DEVICE_LOST = 2 - the session is recreated once for it.
+ * Used by: drawFrame, which hands it to deviceLost instead of stopping the renderer
+ */
+const STATUS_DEVICE_LOST = 2;
 
 /**
  * The idle bit of frame()'s status, bit 16 - the renderer sets it once nothing is left to draw.
@@ -876,11 +941,50 @@ const POINTS_NODE = 0;
  */
 const IDLE_FLAG = 0x1_0000;
 
+/** The transferred canvas, typed as the init request carries it in DOM and WebWorker programs. */
+type GraphicsCanvas = Extract<GraphicsRequest, { readonly kind: "init" }>["canvas"];
+
+/** One live renderer: the wasm session, its retained scene builder, its node and its generation. */
+type RendererSession = {
+  /** The WebGPU session the frames are drawn with, disposed and freed when it is replaced. */
+  readonly session: renderer.WebGpuSession;
+  /** The session's own scene builder, kept for its life and freed with it. */
+  readonly builder: renderer.WebSceneBuilder;
+  /** The bigint handle of the Lines node the builder allocated, passed to every set_points. */
+  readonly node: bigint;
+  /** The generation it was started in, so a loss report of a replaced session is ignored. */
+  readonly generation: number;
+};
+
 /**
- * The running WebGPU session, created on init - kept so its wasm-bindgen wrapper stays alive.
- * Used by: initialise, which sets it once the version matched, applyScene and drawFrame
+ * The canvas the client transferred on init - kept, so a lost device is recreated on it once.
+ * Used by: initialise, which keeps it, and deviceLost, which starts the replacement session on it
  */
-let session: Awaited<ReturnType<typeof renderer.WebGpuSession.create>> | undefined;
+let canvas: GraphicsCanvas | undefined;
+
+/**
+ * The latest scene's points - kept, so a recreated session draws what the lost one drew.
+ * Used by: applyScene, which records them, and recreate, which applies them again
+ */
+let latestPoints: GraphicsScene["points"] | undefined;
+
+/**
+ * The live renderer - undefined before init, while a session is recreated and after a failure.
+ * Used by: startSession, which sets it, and applyScene, drawFrame and deviceLost
+ */
+let current: RendererSession | undefined;
+
+/**
+ * The number of sessions started, 0 before init - each session's loss report names its own.
+ * Used by: startSession, which bumps it, and deviceLost, through the session it compares
+ */
+let sessionGeneration = 0;
+
+/**
+ * Whether the one recreation after a device loss was attempted - a second loss degrades at once.
+ * Used by: deviceLost, which recreates the session once and reports DEVICE_LOST after that
+ */
+let recreated = false;
 
 /**
  * Whether one animation frame is already requested - frame requests never stack up.
@@ -924,11 +1028,9 @@ async function initialise(
     fail("API_VERSION_MISMATCH");
     return;
   }
+  canvas = request.canvas;
   try {
-    session = await renderer.WebGpuSession.create(request.canvas, () => {
-      session = undefined;
-      fail("DEVICE_LOST");
-    });
+    await startSession(request.canvas);
   } catch {
     fail("SESSION_FAILED");
     return;
@@ -936,18 +1038,77 @@ async function initialise(
   reply({ kind: "ready", apiVersion });
 }
 
-/** Copies the scene's points into the renderer's builder and asks for the next frame. */
+/** Creates a session on the canvas, allocates its Lines node and makes it the live renderer. */
+async function startSession(target: GraphicsCanvas): Promise<void> {
+  sessionGeneration += 1;
+  const generation = sessionGeneration;
+  const session = await renderer.WebGpuSession.create(target, () => {
+    deviceLost(generation);
+  });
+  let builder: renderer.WebSceneBuilder | undefined;
+  try {
+    builder = session.scene();
+    current = { session, builder, node: builder.add(LINES_NODE_KIND), generation };
+  } catch (error: unknown) {
+    builder?.free();
+    session.dispose();
+    session.free();
+    throw error;
+  }
+}
+
+/** Drops a lost session's builder and GPU resources; a failing teardown never blocks recovery. */
+function releaseSession(lost: RendererSession): void {
+  try {
+    lost.builder.free();
+    lost.session.dispose();
+    lost.session.free();
+  } catch {
+    // A lost session has nothing left to draw; its replacement owns the canvas from here on.
+  }
+}
+
+/** Handles the live session's device loss once: recreates it the first time, degrades after. */
+function deviceLost(generation: number): void {
+  const lost = current;
+  if (lost === undefined || lost.generation !== generation) {
+    return;
+  }
+  current = undefined;
+  releaseSession(lost);
+  if (recreated || canvas === undefined) {
+    fail("DEVICE_LOST");
+    return;
+  }
+  recreated = true;
+  void recreate(canvas);
+}
+
+/** Recreates the session on the kept canvas and redraws the latest scene; a failure degrades. */
+async function recreate(target: GraphicsCanvas): Promise<void> {
+  try {
+    await startSession(target);
+  } catch {
+    fail("DEVICE_LOST");
+    return;
+  }
+  if (latestPoints !== undefined) {
+    applyScene(latestPoints);
+  }
+}
+
+/** Keeps the scene's points and hands them to the live builder's node, then asks for a frame. */
 function applyScene(points: GraphicsScene["points"]): void {
-  if (session === undefined) {
+  if (canvas === undefined) {
     fail("NOT_READY");
     return;
   }
-  const builder = renderer.scene();
-  try {
-    builder.set_points(POINTS_NODE, points);
-  } finally {
-    builder.free();
+  latestPoints = points;
+  const live = current;
+  if (live === undefined) {
+    return;
   }
+  live.builder.set_points(live.node, points);
   requestDraw();
 }
 
@@ -959,18 +1120,29 @@ function requestDraw(): void {
   }
 }
 
-/** Renders one frame, posts its duration and keeps drawing until the renderer reports idle. */
+/** Renders one frame and reads its status before it posts the frame time or asks for another. */
 function drawFrame(time: number): void {
   framePending = false;
-  if (session === undefined) {
+  const live = current;
+  if (live === undefined) {
     return;
   }
   const started = performance.now();
   let status: number;
   try {
-    status = renderer.frame(time);
+    status = live.session.frame(time);
   } catch {
-    session = undefined;
+    current = undefined;
+    fail("RENDER_FAILED");
+    return;
+  }
+  const code = status & STATUS_MASK;
+  if (code === STATUS_DEVICE_LOST) {
+    deviceLost(live.generation);
+    return;
+  }
+  if (code !== STATUS_OK) {
+    current = undefined;
     fail("RENDER_FAILED");
     return;
   }
@@ -988,7 +1160,7 @@ function unsupported(_request: never): void {
 /**
  * Purpose:
  * Handles one GraphicsRequest: `init` loads the renderer, checks its API version and starts the
- * session on the transferred canvas, and `scene` hands the new points to the scene builder and
+ * session on the transferred canvas, and `scene` hands the new points to the session's builder and
  * schedules a frame, so every request ends in a typed answer or a frame.
  *
  * Parameters:
@@ -998,12 +1170,14 @@ function unsupported(_request: never): void {
  * A promise that settles once the request was handled; the answer goes to the client.
  *
  * Errors:
- * None thrown - a failed load, a version mismatch, a failed session, a render trap, a scene before
- * readiness, an unknown kind and any unexpected throw each post one typed `error` code.
+ * None thrown - a failed load, a version mismatch, a failed session, a render trap or failure
+ * status, a scene before readiness, an unknown kind and any unexpected throw each post one typed
+ * `error` code; a first device loss posts none while the session is recreated.
  *
  * Side Effects:
- * Instantiates the wasm module and the WebGPU session once, writes the scene into the renderer and
- * requests animation frames until the renderer is idle.
+ * Instantiates the wasm module and the WebGPU session, allocates the scene's Lines node, keeps the
+ * canvas and the latest points for one recreation and requests animation frames until the
+ * renderer is idle.
  *
  * Type Parameters:
  * None
@@ -1350,7 +1524,15 @@ check = '''
 ✅ Do GraphicsCapability, GraphicsRequest and GraphicsResponse carry the union sections (Variants,
    Unknown Handling, Rendering), and does GraphicsRequest type check in a pure WebWorker program?
 ✅ Is src/worker/graphics.worker.ts the real worker entry: init, version check, session, typed
-   errors and the scene builder, with no DOM API?
+   errors and the session's own scene builder, with no DOM API?
+✅ Does the worker allocate its Lines node at init through session.scene().add and pass that
+   bigint handle to set_points, never a numeric literal id?
+✅ Does drawFrame read the low status bits before it posts a frame time or requests a frame, and
+   recreate a lost device once on the kept canvas with the latest scene before it degrades?
+✅ Does setScene post `{ points }` alone, and does a throwing post dispose the client and run
+   onFailure?
+✅ Does the ./protocol subpath re-export the three protocol types alone, so a pure WebWorker
+   program imports them from the package without lib.dom?
 ✅ Does a throwing canvas transfer or postMessage cancel the handshake, leaving no listener behind?
 ✅ Header: /* */ with bare lines, ## Architecture Layer, ## Bounded Context and ## Team?
 ✅ One primary export, named; a barrel only re-exports by name?

@@ -61,7 +61,7 @@ storage = "No cookie, localStorage, sessionStorage, IndexedDB or Cache API holds
 storage_exception = "The staff OIDC one-time code_verifier, state and nonce are the only sessionStorage values: namespaced to the console in app/oidc/pkceStorage.ts, written before the single redirect, read once on the callback and deleted before the exchange when their state matches; a new redirect and a sign-out delete a pending set before any listener runs, so an older callback can neither restore a session nor preempt the newer redirect. The flat config's named override oidc-pkce-session-storage is the only place the storage ban is lifted."
 url = "No token, code or ID token in a URL; the OIDC code arrives on the redirect and is exchanged immediately."
 reload = "A reload or a new tab starts signed out; this is L-149's accepted consequence, not a bug."
-sign_out = "app/session's signOutNow is the one plain sign-out, all of whose state changes happen before its first await: it calls beginSignOut(detach), so the Session retires the bearer, its expiry and its stored copy first; the detach step then deletes any pending one-time OIDC values, cancels and clears the query cache, aborts the streams and calls redactor.signOut() when the app has one, each in its own try/finally; and only then does the Session end the outgoing generation, so a pending callback, request or stream stops, and notify its subscribers. A listener that starts the next sign-in therefore never reads the outgoing cache, never sends the outgoing bearer and finds no outgoing PKCE transaction, and the sign-out changes no shared state after its generation ends, so it never clears the next user's cache, OIDC values or token; a rejecting redactor never retains the token. useSignOut calls it, the gate's onExpired calls it for an expired token and main.tsx's onUnauthorized calls it for a session 401; both background callers attach a rejection handler that reports a failed cleanup step to the development-only logger, so no background sign-out leaves an unhandled rejection. The Session's clear() drops only the token and its expiry and notifies subscribers; the device id stays until beginLogin mints the next one. A route leave does not sign out."
+sign_out = "app/session's signOutNow is the one plain sign-out, all of whose state changes happen before its first await: it calls beginSignOut(detach), so the Session retires the bearer, its expiry and its stored copy first; the detach step (detachSession) then deletes any pending one-time OIDC values, publishes a fresh session query client (createSessionQueryClient's detach) before anything can run an abort listener, cancels and clears only the detached outgoing client, aborts the streams and calls redactor.signOut() when the app has one, each step guarded; and only then does the Session end the outgoing generation, so a pending callback, request or stream stops, and notify its subscribers. A listener that starts the next sign-in therefore never reads the outgoing cache, never sends the outgoing bearer and finds no outgoing PKCE transaction, and the sign-out changes no shared state after its generation ends, so it never clears the next user's cache, OIDC values or token; a rejecting redactor never retains the token. useSignOut calls it and main.tsx's onUnauthorized calls it for a session 401; an expired token runs the same detachSession inside the Session's expiry drop through SessionOptions.onExpire, before the outgoing generation ends, and the gate's onExpired only presents the expiry; both background paths attach a rejection handler that reports a failed cleanup step to the development-only logger, so no background sign-out leaves an unhandled rejection. The Session's clear() drops only the token and its expiry and notifies subscribers; the device id stays until beginLogin mints the next one. A route leave does not sign out."
 gate = "app/session's SessionGate subscribes to Session.state and renders the route's sign-in screen while signed out; it never reads the token, never creates a second Session and never guesses a sign-in URL."
 
 [staff_oidc]
@@ -131,28 +131,34 @@ import { createApiClient, isApiError, Session } from "@{project}/api-client";
 
 import { logDevelopment } from "./app/errors/logDevelopment";
 import { pkceStorage } from "./app/oidc/pkceStorage";
-import { signOutNow } from "./app/session/signOutNow";
+import { createSessionQueryClient } from "./app/session/sessionQueryClient";
+import { detachSession, signOutNow } from "./app/session/signOutNow";
 
-const session = new Session();
-const signOut = (): Promise<void> =>
-  signOutNow({
-    session,
-    queryClient,
-    abortStreams,
-    clearPendingOidcValues: () => pkceStorage.clear(),
-  });
-// A 401 or an expiry has no caller to await the sign-out: a failed cleanup step goes to the
+// A 401 or an expiry has no caller to await its teardown: a failed cleanup step goes to the
 // app's development-only logger (app/errors/logDevelopment.ts) with allow-listed fields, never to
 // an unhandled rejection.
+const reportSignOutFailure = (error: unknown): void => {
+  if (environment.isDevelopment) {
+    logDevelopment("sign_out_failed", {
+      actionKind: "sign_out",
+      errorCode: isApiError(error) ? error.code : "UNKNOWN",
+    });
+  }
+};
+const teardown = {
+  queryClients: createSessionQueryClient(createQueryClient),
+  abortStreams,
+  clearPendingOidcValues: () => pkceStorage.clear(),
+};
+// An expiry drop runs the same teardown inside the Session, before any listener can start a login.
+const session = new Session({
+  onExpire: () => {
+    detachSession(teardown).catch(reportSignOutFailure);
+  },
+});
+const signOut = (): Promise<void> => signOutNow({ session, ...teardown });
 const signOutInBackground = (): void => {
-  signOut().catch((error: unknown) => {
-    if (environment.isDevelopment) {
-      logDevelopment("sign_out_failed", {
-        actionKind: "sign_out",
-        errorCode: isApiError(error) ? error.code : "UNKNOWN",
-      });
-    }
-  });
+  signOut().catch(reportSignOutFailure);
 };
 const apiClient = createApiClient({
   baseUrl: environment.apiBaseUrl,
