@@ -126,8 +126,8 @@ second_enum = "no second MediaSessionState: the state enum lives in application/
 [documentation]
 comment_structure_ref = "comment-structures/python/modules/_template/api/schemas/"
 use_comment_structure = true
-module_docstring = "the summary first: one sentence naming the resource and its direction (inbound control, outbound answer), at most 79 characters and ending in a period; then, after any body section, the eight stakeholder lines last, in the order of _cross_target/comment-structures/_stakeholder_metadata.toml (Created_on, Created_by, Updated_on, Updated_by, Reviewed_by, Review_date, Domain_expert, Related_tickets), with Related_tickets N/A or full tracker URLs, never a bare ledger id"
-class_docstring = "one summary line, then Attributes with one line per field (Google style)"
+module_docstring = "the summary first: one summary line at most 79 characters ending in a period, then every required section of the referenced module.toml in its declared order (the schema is the authority for the list), then the eight stakeholder lines last, in the order of _cross_target/comment-structures/_stakeholder_metadata.toml (Created_on, Created_by, Updated_on, Updated_by, Reviewed_by, Review_date, Domain_expert, Related_tickets), with Related_tickets N/A or full tracker URLs, never a bare ledger id"
+class_docstring = "one summary line at most 79 characters ending in a period; then Purpose, Attributes, Validation Rules, Wire Shape, Privacy Class, the optional Usage Example, Architecture Layer: API and Bounded Context: <context> in that order (Google style), with every required section at its word or item minimum and every body line at most 100 columns"
 field_comment = "none inline: Field(description=...) carries the reader-facing text, so the JSON schema and the source agree"
 
 # ============================================================
@@ -220,10 +220,37 @@ LanguageTag = Annotated[
 class StartMediaSessionRequest(BaseModel):
     """The backend's request to start one media session.
 
+    Purpose:
+        The model is the backend's start request: the call id, the transcription language and the
+        telephony stream URL. It travels from the signed control route into the app factory, where
+        it is validated before the service sees it. It carries no worker id, no timestamp and no
+        state, because those are the worker's to mint or observe.
+
     Attributes:
-        call_id: The backend's call session id; it is not the correlation id and not the session id.
-        language: The BCP-47 transcription language the speech calls use.
-        stream_url: The telephony media endpoint the worker attaches to.
+        - `call_id` (CallSessionId): the backend's call session id, not the correlation id and not
+            the worker's session id.
+        - `language` (LanguageTag): the BCP-47 transcription language the speech calls use.
+        - `stream_url` (str): the telephony media endpoint the worker attaches to.
+
+    Validation Rules:
+        - `call_id` must match SESSION_ID_PATTERN and stay within its length bounds.
+        - `language` must satisfy RFC 5646 syntax and keep the caller's spelling.
+        - `stream_url` must be https or wss, at least 8 characters and at most 2048.
+        - Every model is frozen and forbids extra fields, so an unknown key is a 422.
+
+    Wire Shape:
+        Camel-free snake_case on the wire, one JSON object, no envelope: the fields are the request
+        body the signed control route reads, and the response echoes the worker's session id after
+        the service has built it.
+
+    Privacy Class:
+        The request holds control metadata only: a call id, a language and a media URL. It never
+        carries audio, a transcript, a phone number or a secret, and the URL's userinfo is refused
+        before it reaches a log line.
+
+    Architecture Layer: API
+
+    Bounded Context: Media Session
     """
 
     model_config = _CONTROL_MODEL_CONFIG
@@ -264,15 +291,43 @@ class StartMediaSessionRequest(BaseModel):
 class StartMediaSessionResponse(BaseModel):
     """One media session as the start control API reports it.
 
+    Purpose:
+        The model is the start answer: the worker-minted session id, the echoed call id and
+        correlation id, the lifecycle state, the language, the protocol version and the two
+        epoch-millisecond timestamps. It is built from one application MediaSession by from_session
+        and returned by the start route; it never carries media or a transcript.
+
     Attributes:
-        session_id: The worker-minted media session id the backend keeps for the stop call.
-        call_id: The backend's call session id, echoed so the caller can match the answer.
-        correlation_id: The id the backend sent in HEADER_CORRELATION_ID.
-        state: The session's lifecycle state: starting, live, stopping, closed or failed.
-        language: The language the session runs in.
-        protocol_version: The worker contract version this answer speaks.
-        started_at_ms: When the session was registered, in epoch milliseconds.
-        ended_at_ms: When the session reached a terminal state, or None while it is live.
+        - `session_id` (MediaSessionId): the worker-minted id the stop call names.
+        - `call_id` (CallSessionId): the backend's call session id, echoed.
+        - `correlation_id` (CorrelationId): the id the backend sent in HEADER_CORRELATION_ID.
+        - `state` (MediaSessionState): starting, live, stopping, closed or failed.
+        - `language` (LanguageTag): the language the session runs in.
+        - `protocol_version` (str): the worker contract version this answer speaks.
+        - `started_at_ms` (int): when the session was registered, in epoch milliseconds.
+        - `ended_at_ms` (int | None): when it reached a terminal state, or None while live.
+
+    Validation Rules:
+        - `session_id` and `call_id` must match the shared id pattern and length bounds.
+        - `correlation_id` must match the token pattern the request guard uses.
+        - `language` must satisfy RFC 5646 syntax and keep its spelling.
+        - `protocol_version` is 1 to 8 characters, compared at health.
+        - `started_at_ms` and `ended_at_ms` are non-negative epoch milliseconds.
+        - Every model is frozen and forbids extra fields.
+
+    Wire Shape:
+        Snake_case JSON, one object, with the state serialized as its lower-case StrEnum value and
+        the timestamps as integers. The response is the start route's 200 body and the backend
+        matches it to the call by call_id and session_id.
+
+    Privacy Class:
+        The answer carries ids, a state, a language, a protocol version and timestamps only. Audio,
+        a transcript, a phone number and a secret never become a response field, an error message or
+        a log value.
+
+    Architecture Layer: API
+
+    Bounded Context: Media Session
     """
 
     model_config = _CONTROL_MODEL_CONFIG
@@ -317,15 +372,76 @@ class StartMediaSessionResponse(BaseModel):
 
 
 class StopMediaSessionResponse(StartMediaSessionResponse):
-    """The terminal view a stop answers; it carries the same worker-minted session_id."""
+    """The terminal view a stop answers; it carries the same worker-minted session_id.
+
+    Purpose:
+        The model is the stop answer and inherits every field of the start answer, because a stop
+        observes the same session record after its terminal transition. It adds no field of its own:
+        the worker-minted session id, the state and the terminal timestamp are the whole answer, and
+        a repeated stop returns the remembered view.
+
+    Attributes:
+        - `session_id` (MediaSessionId): the worker-minted id the stop call names.
+        - `call_id` (CallSessionId): the backend's call session id, echoed.
+        - `correlation_id` (CorrelationId): the id the backend sent in HEADER_CORRELATION_ID.
+        - `state` (MediaSessionState): stopped, closed, failed or still stopping.
+        - `language` (LanguageTag): the language the session ran in.
+        - `protocol_version` (str): the worker contract version this answer speaks.
+        - `started_at_ms` (int): when the session was registered, in epoch milliseconds.
+        - `ended_at_ms` (int | None): when it reached a terminal state, or None while stopping.
+
+    Validation Rules:
+        - The inherited id, language and timestamp rules apply unchanged.
+        - `state` is a member of MediaSessionState, serialized as its lower-case value.
+        - `protocol_version` is 1 to 8 characters and matches the health answer.
+        - Every model is frozen and forbids extra fields.
+
+    Wire Shape:
+        Snake_case JSON, one object, the same shape as the start answer. The stop route returns it
+        with 200 for a known id and 404 only for an id the registry no longer remembers.
+
+    Privacy Class:
+        The answer carries ids, a state, a language, a protocol version and timestamps only. Audio,
+        a transcript, a phone number and a secret never become a response field, an error message or
+        a log value.
+
+    Architecture Layer: API
+
+    Bounded Context: Media Session
+    """
 
 
 class ErrorResponse(BaseModel):
     """The body every failed control call answers.
 
+    Purpose:
+        The model is the body every failed control call answers: a stable worker error code and one
+        readable sentence. The app factory's exception handlers build it from the typed error tree,
+        so a caller can branch on the code and a human can read the message; no traceback, call data
+        or secret is ever part of it.
+
     Attributes:
-        error_code: The worker contract's stable error code.
-        message: One sentence a backend engineer can read; never a transcript or an id.
+        - `error_code` (str): the worker contract's stable code, 1 to 64 characters.
+        - `message` (str): one readable sentence with no call data, 1 to 200 characters.
+
+    Validation Rules:
+        - `error_code` must be one of the WORKER_* constants, never a free-form string.
+        - `message` is a constant per error class and never echoes the rejected input.
+        - The model is frozen and forbids extra fields.
+        - A 422 from request validation uses the same envelope.
+
+    Wire Shape:
+        Snake_case JSON, one object, returned with 401, 413, 422, 502, 503 or 504. The code is the
+        contract and the message is advisory; a backend branches on the code.
+
+    Privacy Class:
+        The body carries a code and a constant sentence only. Audio, a transcript, a phone number, a
+        secret and the rejected value never appear in it, and hide_input_in_errors keeps pydantic's
+        own error text out as well.
+
+    Architecture Layer: API
+
+    Bounded Context: Media Control
     """
 
     model_config = _CONTROL_MODEL_CONFIG
@@ -363,9 +479,32 @@ _HEALTH_MODEL_CONFIG: Final[ConfigDict] = ConfigDict(extra="forbid", frozen=True
 class HealthResponse(BaseModel):
     """The worker's health and protocol version.
 
+    Purpose:
+        The model is the health answer: a status and the worker's contract version. The backend
+        calls the signed health route at session start and compares the version with its own
+        constant, so a mismatch fails the session before any media leg is attached.
+
     Attributes:
-        status: Always ok while the process serves.
-        protocol_version: The worker contract version the backend compares with its own.
+        - `status` (str): always ok while the process serves.
+        - `protocol_version` (str): the worker contract version the backend compares.
+
+    Validation Rules:
+        - `status` is a constant, ok, and never a free-form value.
+        - `protocol_version` matches WORKER_PROTOCOL_VERSION exactly.
+        - The model is frozen and forbids extra fields.
+        - A route test asserts the two fields and no third.
+
+    Wire Shape:
+        Snake_case JSON, one object, the 200 body of the signed health route. It carries no uptime,
+        no dependency state and no environment, because none of those is a contract.
+
+    Privacy Class:
+        The answer carries a status and a protocol version only. No host, key, build path or call
+        identifier appears in it, and the route logs only the correlation id on failure.
+
+    Architecture Layer: API
+
+    Bounded Context: Worker Health
     """
 
     model_config = _HEALTH_MODEL_CONFIG

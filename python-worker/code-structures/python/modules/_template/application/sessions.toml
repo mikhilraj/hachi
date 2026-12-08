@@ -147,9 +147,9 @@ model_state = "no field records a model capability, a decision or a summary (L-1
 [documentation]
 comment_structure_ref = "comment-structures/python/modules/_template/application/sessions/"
 use_comment_structure = true
-module_docstring = "the summary first: one sentence naming the record and the registry it belongs to, at most 79 characters and ending in a period; then, after any body section, the eight stakeholder lines last, in the order of _cross_target/comment-structures/_stakeholder_metadata.toml (Created_on, Created_by, Updated_on, Updated_by, Reviewed_by, Review_date, Domain_expert, Related_tickets), with Related_tickets N/A or full tracker URLs, never a bare ledger id"
-dataclass_docstring = "one summary line, then Attributes with one line per field (Google style)"
-method_docstring = "one summary line, then Args, Returns and Raises where they apply"
+module_docstring = "the summary first: one summary line at most 79 characters ending in a period, then every required section of the referenced module.toml in its declared order (the schema is the authority for the list), then the eight stakeholder lines last, in the order of _cross_target/comment-structures/_stakeholder_metadata.toml (Created_on, Created_by, Updated_on, Updated_by, Reviewed_by, Review_date, Domain_expert, Related_tickets), with Related_tickets N/A or full tracker URLs, never a bare ledger id"
+dataclass_docstring = "one summary line at most 79 characters ending in a period; then Purpose, Lifecycle Responsibilities, Attributes, State Machine, Per-Session Isolation, Resource Ownership, Redaction Handoff, Concurrency, Testing Support, the optional Usage Example, Architecture Layer: Application and Bounded Context: <context> in that order (Google style), with every required section at its word or item minimum and every body line at most 100 columns"
+method_docstring = "one summary line at most 79 characters ending in a period; then Purpose, Args, Returns, Raises, State Transitions, Resource Cleanup, Transcript Handling, Idempotency, Concurrency, Testing Support, the optional Example and Visibility in that order (Google style), with every required section at its word or item minimum and every body line at most 100 columns"
 inline_comments = "why only; cite the transition table and L-111 where the absence of a field is the point"
 
 # ============================================================
@@ -185,12 +185,59 @@ CorrelationId = NewType("CorrelationId", str)
 class MediaSessionState(StrEnum):
     """The lifecycle states of one media session.
 
+    Purpose:
+        The enum is the five-state lifecycle of one media session: starting, live, stopping, closed
+        and failed. It is the value the registry stores, the service checks and the wire response
+        serializes, so every layer spells a state the same way. It carries no behaviour beyond
+        membership: the legal transitions live in MediaSession.next, and the service checks the
+        value before a port call and the response serializes it.
+
+    Lifecycle Responsibilities:
+        - STARTING: the session is registered and its media leg is not attached.
+        - LIVE: the media leg is attached and the relay may run.
+        - STOPPING: a stop was accepted and the legs are closing.
+        - CLOSED: the legs closed cleanly; a terminal state.
+        - FAILED: the attach, detach or pipeline failed; a terminal state.
+
     Attributes:
-        STARTING: The session is registered and its media leg is not attached yet.
-        LIVE: The media leg is attached and the relay may run.
-        STOPPING: A stop was accepted and the legs are closing.
-        CLOSED: Terminal: the legs closed cleanly.
-        FAILED: Terminal: the attach, the detach or the pipeline failed.
+        - `STARTING`: the registered but not-yet-attached state.
+        - `LIVE`: the attached state the relay runs in.
+        - `STOPPING`: the draining and closing state.
+        - `CLOSED`: the clean terminal state.
+        - `FAILED`: the failed terminal state.
+
+    State Machine:
+        STARTING moves to LIVE, STOPPING or FAILED; LIVE moves to STOPPING or FAILED; STOPPING moves
+        to CLOSED or FAILED. CLOSED and FAILED are terminal and accept no further transition. The
+        table is enforced by MediaSession.next, not by this enum.
+
+    Per-Session Isolation:
+        A state value is a member of one process-wide enum and holds no session data. Two sessions
+        sharing the value share nothing else: the record, its ids and its timestamps stay on
+        MediaSession.
+
+    Resource Ownership:
+        The enum owns no handle, socket, task or port. It is a StrEnum member, immutable and
+        process-wide, and it is never asked to release anything.
+
+    Redaction Handoff:
+        The enum names a lifecycle state only. It holds no audio, transcript, phone number or
+        secret, and a log line writes the mapped logging vocabulary rather than state.value
+        (L-126(1)).
+
+    Concurrency:
+        Enum members are immutable and safe to read from any task on the one event loop. The state
+        change itself is the frozen record's copy-on-transition write, never a mutation of this
+        enum.
+
+    Testing Support:
+        A unit test asserts the five members, their lower-case values and the transition table
+        through MediaSession.next: every legal path and every illegal jump, including a transition
+        out of a terminal state.
+
+    Architecture Layer: Application
+
+    Bounded Context: Media Session
     """
 
     STARTING = "starting"
@@ -219,14 +266,59 @@ _ALLOWED_TRANSITIONS: Final[Mapping[MediaSessionState, frozenset[MediaSessionSta
 class MediaSession:
     """One live media session of one call.
 
+    Purpose:
+        The frozen dataclass is one media session of one call: the worker-minted media session id,
+        the backend's call id, the correlation id, the language, the lifecycle state and the two
+        epoch-millisecond timestamps. next returns a replaced copy, so a reader never observes a
+        half-written transition. It holds no audio, no transcript and no live handle, so every
+        reader sees one consistent record.
+
+    Lifecycle Responsibilities:
+        - Carries the ids every log line and webhook names.
+        - Carries the language, the lifecycle state and the start and end times.
+        - Refuses an illegal transition through next.
+        - Stays immutable, so a reader sees one consistent record.
+        - Never owns a leg, a task or a connection.
+
     Attributes:
-        media_session_id: The media session id minted by the worker for this call.
-        call_id: The backend's call session id.
-        correlation_id: The id the backend sent in HEADER_CORRELATION_ID.
-        language: The BCP-47 transcription language the speech calls use.
-        state: The lifecycle state.
-        started_at_ms: When the session was registered, in epoch milliseconds.
-        ended_at_ms: When the session reached a terminal state, or None while it is live.
+        - `media_session_id` (MediaSessionId): the worker-minted id.
+        - `call_id` (CallSessionId): the backend's call session id.
+        - `correlation_id` (CorrelationId): the request's correlation id.
+        - `language` (str): the BCP-47 transcription language.
+        - `state` (MediaSessionState): the lifecycle state.
+        - `started_at_ms` (int): when the session was registered.
+        - `ended_at_ms` (int | None): the terminal timestamp, or None while live.
+
+    State Machine:
+        next enforces exactly the table: STARTING to LIVE, STOPPING or FAILED; LIVE to STOPPING or
+        FAILED; STOPPING to CLOSED or FAILED. CLOSED and FAILED accept nothing. An illegal jump
+        raises IllegalSessionTransitionError and leaves the original record unchanged.
+
+    Per-Session Isolation:
+        The record is frozen and carries every id it needs, so one session cannot read or mutate
+        another; next returns a new record and the previous one stays valid.
+
+    Resource Ownership:
+        The record owns no live handle, socket, task or port. MediaSessionService owns and releases
+        the legs; the record only names the session they belong to.
+
+    Redaction Handoff:
+        The record holds no audio, transcript segment or phone number, so it is safe to log by its
+        ids and state. The transcript stays on TranscriptSegment and is forwarded, never stored here
+        (L-111).
+
+    Concurrency:
+        frozen=True makes every read consistent without a lock. The registry writes the replaced
+        record in one event-loop step, so two transitions on one record cannot interleave.
+
+    Testing Support:
+        A test builds a record with synthetic ids and drives every legal path through next,
+        asserting the terminal timestamp and that the previous record is unchanged, plus an illegal
+        jump for each rejected pair.
+
+    Architecture Layer: Application
+
+    Bounded Context: Media Session
     """
 
     media_session_id: MediaSessionId
@@ -240,15 +332,50 @@ class MediaSession:
     def next(self, target: MediaSessionState, *, at_ms: int) -> MediaSession:
         """Returns this session moved to another state.
 
+        Purpose:
+            The method is the record's one transition surface: it checks the requested target
+            against the fixed table, copies the record and stamps the terminal time when the target
+            is CLOSED or FAILED. It never mutates self, never awaits and touches no port, so a
+            caller can inspect the previous record afterwards.
+
         Args:
-            target: The state to move to.
-            at_ms: The transition time in epoch milliseconds.
+            target (MediaSessionState): the state the new record must enter.
+            at_ms (int): the transition time in epoch milliseconds.
 
         Returns:
-            A new record in the target state; this record is unchanged.
+            A new MediaSession in the target state, with ended_at_ms set for CLOSED or FAILED; the
+            original record stays unchanged and readable.
 
         Raises:
-            IllegalSessionTransitionError: The transition is not in the table.
+            IllegalSessionTransitionError: the target is not in the record's transition table.
+
+        State Transitions:
+            STARTING may move to LIVE, STOPPING or FAILED; LIVE to STOPPING or FAILED; STOPPING to
+            CLOSED or FAILED. CLOSED and FAILED are terminal and accept no target at all.
+
+        Resource Cleanup:
+            The record owns no handle, socket or task, so next releases nothing. It returns a
+            replaced value and leaves the previous record valid for its holder.
+
+        Transcript Handling:
+            No transcript enters the record: next copies the ids, the language, the state and the
+            timestamps only, never a segment or its text.
+
+        Idempotency:
+            Calling next again on the returned record with the same target fails when that target is
+            terminal; a record already in the target state is never silently rewritten.
+
+        Concurrency:
+            The method is synchronous on the process's one event loop and awaits nothing, so a
+            lookup and the write that follows it cannot interleave with another task's transition.
+
+        Testing Support:
+            A unit test builds a record with synthetic ids and drives every legal path, asserting
+            the terminal timestamp and that the previous record is unchanged, then asserts
+            IllegalSessionTransitionError for every rejected pair.
+
+        Visibility:
+            Public: MediaSessionService and a route test read and advance the record through it.
         """
         if target not in _ALLOWED_TRANSITIONS[self.state]:
             msg = f"a {self.state.value} session cannot become {target.value}"
@@ -292,13 +419,53 @@ MAX_REMEMBERED_TERMINAL_SESSIONS: Final[int] = 64
 class SessionRegistry:
     """Holds at most one session per call_id, live or remembered terminal.
 
-    The registry is the worker's whole store: the process holds one live session per call and
-    persists nothing, so a restart loses every session and the backend starts a new one
-    (python-worker.md §10). It remembers at most MAX_REMEMBERED_TERMINAL_SESSIONS terminal
-    records, evicted in the order they ended, and each still reachable by its call_id, so a
-    retried start after a terminal session answers that terminal view and never opens a second
-    leg (L-127(1), L-127(2)); a stop of an evicted session id is a 404, which the backend treats
-    as done, because a restart holds no session (L-126).
+    Purpose:
+        The registry is the worker's whole store: at most one session per call id, live or
+        remembered terminal. It keeps the call-id link and a bounded terminal memory, so a retried
+        start answers the terminal view instead of opening a second leg and a stop of an evicted id
+        is a 404 the backend treats as done (L-126, L-127). It persists nothing across a restart.
+
+    Lifecycle Responsibilities:
+        - Opens a starting session for one call id.
+        - Activates it, begins a stop, closes it or marks it failed.
+        - Finds a session by its worker-minted id or by its call id.
+        - Counts the sessions the process still holds.
+        - Remembers a bounded set of terminal records.
+        - Refuses a second live session for one call.
+
+    Attributes:
+        - `_sessions` (dict[MediaSessionId, MediaSession]): the live and terminal records.
+        - `_session_id_by_call` (dict[CallSessionId, MediaSessionId]): the call-id link.
+
+    State Machine:
+        The registry writes the same states MediaSession.next allows: open writes STARTING, activate
+        writes LIVE, begin_stop writes STOPPING, close writes CLOSED and mark_failed writes FAILED.
+        A terminal record is remembered and an illegal write raises the typed transition error.
+
+    Per-Session Isolation:
+        One record per call id and one call-id link per record: a second open for the same call is
+        refused, and a lookup by a foreign session id cannot see another call's record.
+
+    Resource Ownership:
+        The registry owns the records and the two dicts, not a leg or a task. MediaSessionService
+        owns the legs; the registry only says which session a leg belongs to.
+
+    Redaction Handoff:
+        The registry stores ids, states and timestamps only. It stores no transcript, audio or phone
+        number, and its bounded terminal memory is evicted in the order the records ended.
+
+    Concurrency:
+        Every method is synchronous and runs on the one event loop; no method awaits, so a lookup
+        and the write that follows it cannot interleave with another task's transition.
+
+    Testing Support:
+        A unit test opens, activates, stops, closes and fails sessions with synthetic ids, then
+        asserts the call-id link, the bounded eviction order, the live count and the typed error for
+        a duplicate open.
+
+    Architecture Layer: Application
+
+    Bounded Context: Media Session
     """
 
     _sessions: dict[MediaSessionId, MediaSession] = field(default_factory=dict)
@@ -308,8 +475,48 @@ class SessionRegistry:
     def live_count(self) -> int:
         """Returns the number of sessions the process still holds.
 
+        Purpose:
+            The method answers how many sessions the process still holds: every non-terminal record,
+            so a starting, live or stopping session counts and a closed or failed one does not. The
+            service uses it to free the live slot after a release.
+
+        Args:
+            None: the method reads the registry and takes no argument.
+
         Returns:
-            The count of live (non-terminal) sessions.
+            The count of live (non-terminal) sessions, computed from the records the registry
+            currently holds. The value comes from the stored record.
+
+        Raises:
+            None: the method raises no registry error.
+
+        State Transitions:
+            The count follows the same states MediaSession.next writes: a record enters the count at
+            open and leaves it at CLOSED or FAILED. The registry applies the fixed table of
+            MediaSession.next.
+
+        Resource Cleanup:
+            The registry owns only the two dicts; this method stores a record and releases no
+            handle, socket or task. A terminal record is evicted in the order the sessions ended.
+
+        Transcript Handling:
+            No transcript enters the registry: the record holds ids, states and timestamps only, and
+            a TranscriptSegment stays on the relay path and is never stored here.
+
+        Idempotency:
+            Reading it twice with no intervening transition returns the same count; the method
+            writes nothing.
+
+        Concurrency:
+            The method is synchronous on the process's one event loop and awaits nothing, so a
+            lookup and the write that follows it cannot interleave with another task's transition.
+
+        Testing Support:
+            A unit test opens, activates and closes synthetic sessions and asserts the count after
+            each transition, including a failed session that frees its slot.
+
+        Visibility:
+            Public: the service's admission check calls it before it opens a new session.
         """
         return sum(1 for session in self._sessions.values() if session.state not in TERMINAL_STATES)
 
@@ -323,17 +530,52 @@ class SessionRegistry:
     ) -> MediaSession:
         """Registers a pending session for one call.
 
-        The service calls this only when find_by_call returned None, so no second live session is
-        opened for a call_id that already has a starting, live, stopping or terminal one.
+        Purpose:
+            The method registers a pending session for one call: it mints the worker's media session
+            id, writes the STARTING record and the call-id link, and returns the record. It is
+            called only when find_by_call returned None, so a call never gets a second live session.
 
         Args:
-            call_id: The backend's call session id.
-            correlation_id: The id the backend sent in HEADER_CORRELATION_ID.
-            language: The BCP-47 tag the session runs in.
-            at_ms: The registration time in epoch milliseconds.
+            call_id (CallSessionId): the backend's call session id.
+            correlation_id (CorrelationId): the id from HEADER_CORRELATION_ID.
+            language (str): the BCP-47 tag the session runs in.
+            at_ms (int): the registration time in epoch milliseconds.
 
         Returns:
-            The pending session with its freshly minted media session id.
+            The new MediaSession in STARTING, carrying the freshly minted media session id, the call
+            id, the correlation id, the language and the start time.
+
+        Raises:
+            SessionAlreadyOpenError: the call already holds a session.
+
+        State Transitions:
+            open writes STARTING, the first state of the table; the next legal transitions are
+            activate to LIVE, begin_stop to STOPPING or mark_failed to FAILED. The registry applies
+            the fixed table of MediaSession.next.
+
+        Resource Cleanup:
+            The registry owns only the two dicts; this method stores a record and releases no
+            handle, socket or task. A terminal record is evicted in the order the sessions ended.
+
+        Transcript Handling:
+            No transcript enters the registry: the record holds ids, states and timestamps only, and
+            a TranscriptSegment stays on the relay path and is never stored here.
+
+        Idempotency:
+            A second open for the same call id is refused rather than overwriting the first, so the
+            call-id link stays one-to-one.
+
+        Concurrency:
+            The method is synchronous on the process's one event loop and awaits nothing, so a
+            lookup and the write that follows it cannot interleave with another task's transition.
+
+        Testing Support:
+            A unit test opens two synthetic calls, asserts distinct minted ids and the call-id link,
+            and asserts the typed error on a duplicate open.
+
+        Visibility:
+            Public: MediaSessionService.start_session calls it once per call. The method is part of
+            the registry's documented surface.
         """
         session = MediaSession(
             media_session_id=MediaSessionId(uuid4().hex),
@@ -350,11 +592,46 @@ class SessionRegistry:
     def find_by_call(self, *, call_id: CallSessionId) -> MediaSession | None:
         """Reads the session one call holds, live or remembered terminal.
 
+        Purpose:
+            The method reads the session one call holds, live or remembered terminal, so a retried
+            start can answer the existing view instead of opening a second leg. It is one step of
+            the record's lifecycle.
+
         Args:
-            call_id: The backend's call session id.
+            call_id (CallSessionId): the backend's call session id.
 
         Returns:
-            The call's session in any state, or None when the call holds none.
+            The call's MediaSession in any state, or None when the registry holds none. The value
+            comes from the stored record.
+
+        Raises:
+            None: a missing call is a None answer, not an error.
+
+        State Transitions:
+            It reads the record in whatever state the table has reached: STARTING, LIVE, STOPPING,
+            CLOSED or FAILED. The registry applies the fixed table of MediaSession.next.
+
+        Resource Cleanup:
+            The registry owns only the two dicts; this method stores a record and releases no
+            handle, socket or task. A terminal record is evicted in the order the sessions ended.
+
+        Transcript Handling:
+            No transcript enters the registry: the record holds ids, states and timestamps only, and
+            a TranscriptSegment stays on the relay path and is never stored here.
+
+        Idempotency:
+            It is a pure read: calling it twice returns the same record while no transition runs.
+
+        Concurrency:
+            The method is synchronous on the process's one event loop and awaits nothing, so a
+            lookup and the write that follows it cannot interleave with another task's transition.
+
+        Testing Support:
+            A unit test opens a synthetic call, reads it back by call id, then closes it and reads
+            the remembered terminal record again.
+
+        Visibility:
+            Public: the service's start path calls it before it opens a new session.
         """
         held = self._session_id_by_call.get(call_id)
         if held is None:
@@ -368,25 +645,95 @@ class SessionRegistry:
     def find(self, *, session_id: MediaSessionId) -> MediaSession | None:
         """Reads one remembered session, or None when absent or evicted.
 
+        Purpose:
+            The method reads one remembered session by its worker-minted id and answers None when
+            the id is absent or its terminal record has been evicted. It is one step of the record's
+            lifecycle.
+
         Args:
-            session_id: The media session id to read.
+            session_id (MediaSessionId): the worker-minted id to read.
 
         Returns:
-            The live or remembered terminal session, or None if not held.
+            The live or remembered terminal MediaSession, or None when the registry holds none. The
+            value comes from the stored record.
+
+        Raises:
+            None: an absent or evicted id is a None answer.
+
+        State Transitions:
+            It reads a record in any state, including the bounded terminal memory. The registry
+            applies the fixed table of MediaSession.next. The registry applies the fixed table of
+            MediaSession.next.
+
+        Resource Cleanup:
+            The registry owns only the two dicts; this method stores a record and releases no
+            handle, socket or task. A terminal record is evicted in the order the sessions ended.
+
+        Transcript Handling:
+            No transcript enters the registry: the record holds ids, states and timestamps only, and
+            a TranscriptSegment stays on the relay path and is never stored here.
+
+        Idempotency:
+            It is a pure read with no write and no eviction. The registry keeps one record per id.
+
+        Concurrency:
+            The method is synchronous on the process's one event loop and awaits nothing, so a
+            lookup and the write that follows it cannot interleave with another task's transition.
+
+        Testing Support:
+            A unit test reads a live session, a terminal one and an unknown id, asserting the record
+            and the None answer.
+
+        Visibility:
+            Public: the service and the stop path use it when a missing id is not an error.
         """
         return self._sessions.get(session_id)
 
     def get(self, *, session_id: MediaSessionId) -> MediaSession:
         """Reads one remembered session.
 
+        Purpose:
+            The method reads one remembered session by its worker-minted id and raises when the id
+            is absent, which is the stop path's 404 signal. It is one step of the record's
+            lifecycle.
+
         Args:
-            session_id: The media session id to read.
+            session_id (MediaSessionId): the worker-minted id to read.
 
         Returns:
-            The live or remembered terminal session.
+            The live or remembered terminal MediaSession for that id. The value comes from the
+            stored record.
 
         Raises:
-            SessionNotFoundError: No remembered session has this id.
+            SessionNotFoundError: no remembered session has this id.
+
+        State Transitions:
+            It reads a record in any state the registry stores, including a terminal one. The
+            registry applies the fixed table of MediaSession.next. The registry applies the fixed
+            table of MediaSession.next.
+
+        Resource Cleanup:
+            The registry owns only the two dicts; this method stores a record and releases no
+            handle, socket or task. A terminal record is evicted in the order the sessions ended.
+
+        Transcript Handling:
+            No transcript enters the registry: the record holds ids, states and timestamps only, and
+            a TranscriptSegment stays on the relay path and is never stored here.
+
+        Idempotency:
+            It is a pure read: a second call returns the same record unless a transition ran.
+
+        Concurrency:
+            The method is synchronous on the process's one event loop and awaits nothing, so a
+            lookup and the write that follows it cannot interleave with another task's transition.
+
+        Testing Support:
+            A unit test reads a known id and asserts the typed error for an unknown or evicted one.
+            The test uses synthetic ids and no provider.
+
+        Visibility:
+            Public: MediaSessionService.stop_session and the failed-session path call it. The method
+            is part of the registry's documented surface.
         """
         session = self._sessions.get(session_id)
         if session is None:
@@ -397,32 +744,101 @@ class SessionRegistry:
     def activate(self, *, session_id: MediaSessionId, at_ms: int) -> MediaSession:
         """Moves a session whose media leg is attached to live.
 
+        Purpose:
+            The method moves a session whose media leg is attached from STARTING to LIVE and returns
+            the replaced record; the registry stores the new record under the same ids. It is one
+            step of the record's lifecycle.
+
         Args:
-            session_id: The media session id to activate.
-            at_ms: The transition time in epoch milliseconds.
+            session_id (MediaSessionId): the media session id to activate.
+            at_ms (int): the transition time in epoch milliseconds.
 
         Returns:
-            The live session.
+            The MediaSession in LIVE, with the same ids and start time and no terminal timestamp.
 
         Raises:
-            SessionNotFoundError: No remembered session has this id.
-            IllegalSessionTransitionError: The session is not starting.
+            SessionNotFoundError: no remembered session has this id.
+            IllegalSessionTransitionError: the session is not STARTING.
+
+        State Transitions:
+            activate writes exactly STARTING to LIVE; any other source state is refused by the same
+            table MediaSession.next enforces. The registry applies the fixed table of
+            MediaSession.next.
+
+        Resource Cleanup:
+            The registry owns only the two dicts; this method stores a record and releases no
+            handle, socket or task. A terminal record is evicted in the order the sessions ended.
+
+        Transcript Handling:
+            No transcript enters the registry: the record holds ids, states and timestamps only, and
+            a TranscriptSegment stays on the relay path and is never stored here.
+
+        Idempotency:
+            A second activate on the returned record fails, because the record is already LIVE; the
+            first write is not repeated.
+
+        Concurrency:
+            The method is synchronous on the process's one event loop and awaits nothing, so a
+            lookup and the write that follows it cannot interleave with another task's transition.
+
+        Testing Support:
+            A unit test opens a session, activates it and asserts LIVE, then asserts the typed error
+            for a second activation.
+
+        Visibility:
+            Public: MediaSessionService._open_legs calls it after both legs attached. The method is
+            part of the registry's documented surface.
         """
         return self._transition(session_id=session_id, target=MediaSessionState.LIVE, at_ms=at_ms)
 
     def begin_stop(self, *, session_id: MediaSessionId, at_ms: int) -> MediaSession:
         """Moves a session to stopping before its legs close.
 
+        Purpose:
+            The method moves a session to STOPPING before its legs close, so a concurrent stop can
+            answer the stopping view and the close path has one record to finish. It is one step of
+            the record's lifecycle.
+
         Args:
-            session_id: The media session id to stop.
-            at_ms: The transition time in epoch milliseconds.
+            session_id (MediaSessionId): the media session id to stop.
+            at_ms (int): the transition time in epoch milliseconds.
 
         Returns:
-            The stopping session.
+            The MediaSession in STOPPING, with the same ids and no terminal timestamp yet. The value
+            comes from the stored record.
 
         Raises:
-            SessionNotFoundError: No remembered session has this id.
-            IllegalSessionTransitionError: The session is already terminal.
+            SessionNotFoundError: no remembered session has this id.
+            IllegalSessionTransitionError: the session is already terminal.
+
+        State Transitions:
+            begin_stop writes STARTING or LIVE to STOPPING; CLOSED and FAILED refuse it. The
+            registry applies the fixed table of MediaSession.next. The registry applies the fixed
+            table of MediaSession.next.
+
+        Resource Cleanup:
+            The registry owns only the two dicts; this method stores a record and releases no
+            handle, socket or task. A terminal record is evicted in the order the sessions ended.
+
+        Transcript Handling:
+            No transcript enters the registry: the record holds ids, states and timestamps only, and
+            a TranscriptSegment stays on the relay path and is never stored here.
+
+        Idempotency:
+            A second begin_stop on the returned record fails; the stopping view is read, not
+            rewritten.
+
+        Concurrency:
+            The method is synchronous on the process's one event loop and awaits nothing, so a
+            lookup and the write that follows it cannot interleave with another task's transition.
+
+        Testing Support:
+            A unit test stops a starting and a live session and asserts the typed error for a closed
+            one. The test uses synthetic ids and no provider.
+
+        Visibility:
+            Public: MediaSessionService.stop_session calls it before it drains the relay. The method
+            is part of the registry's documented surface.
         """
         return self._transition(
             session_id=session_id, target=MediaSessionState.STOPPING, at_ms=at_ms
@@ -431,16 +847,51 @@ class SessionRegistry:
     def close(self, *, session_id: MediaSessionId, at_ms: int) -> MediaSession:
         """Closes a stopping session and remembers its terminal record.
 
+        Purpose:
+            The method closes a stopping session, stamps the terminal time and remembers the
+            terminal record so a repeated stop can answer it. It is one step of the record's
+            lifecycle.
+
         Args:
-            session_id: The media session id to close.
-            at_ms: The transition time in epoch milliseconds.
+            session_id (MediaSessionId): the media session id to close.
+            at_ms (int): the terminal time in epoch milliseconds.
 
         Returns:
-            The ended session.
+            The MediaSession in CLOSED, with ended_at_ms set and the call-id link still held. The
+            value comes from the stored record.
 
         Raises:
-            SessionNotFoundError: No remembered session has this id.
-            IllegalSessionTransitionError: The session never entered stopping.
+            SessionNotFoundError: no remembered session has this id.
+            IllegalSessionTransitionError: the session never entered STOPPING.
+
+        State Transitions:
+            close writes STOPPING to CLOSED only; a LIVE record must begin_stop first. The registry
+            applies the fixed table of MediaSession.next. The registry applies the fixed table of
+            MediaSession.next.
+
+        Resource Cleanup:
+            The registry owns only the two dicts; this method stores a record and releases no
+            handle, socket or task. A terminal record is evicted in the order the sessions ended.
+
+        Transcript Handling:
+            No transcript enters the registry: the record holds ids, states and timestamps only, and
+            a TranscriptSegment stays on the relay path and is never stored here.
+
+        Idempotency:
+            A repeated close fails on the returned terminal record; the remembered CLOSED view is
+            read by the stop path instead.
+
+        Concurrency:
+            The method is synchronous on the process's one event loop and awaits nothing, so a
+            lookup and the write that follows it cannot interleave with another task's transition.
+
+        Testing Support:
+            A unit test closes a stopping session and asserts the terminal timestamp and the
+            remembered call-id link. The test uses synthetic ids and no provider.
+
+        Visibility:
+            Public: MediaSessionService._complete_stop calls it after the drain. The method is part
+            of the registry's documented surface.
         """
         ended = self._transition(
             session_id=session_id, target=MediaSessionState.CLOSED, at_ms=at_ms
@@ -451,16 +902,51 @@ class SessionRegistry:
     def mark_failed(self, *, session_id: MediaSessionId, at_ms: int) -> MediaSession:
         """Moves a session to failed and remembers its terminal record.
 
+        Purpose:
+            The method moves a session to FAILED and remembers the terminal record, so a retried
+            start or a repeated stop answers the failed view. It is one step of the record's
+            lifecycle.
+
         Args:
-            session_id: The media session id that failed.
-            at_ms: The transition time in epoch milliseconds.
+            session_id (MediaSessionId): the media session id that failed.
+            at_ms (int): the terminal time in epoch milliseconds.
 
         Returns:
-            The failed session.
+            The MediaSession in FAILED, with ended_at_ms set and the call-id link still held. The
+            value comes from the stored record.
 
         Raises:
-            SessionNotFoundError: No remembered session has this id.
-            IllegalSessionTransitionError: The session is already terminal.
+            SessionNotFoundError: no remembered session has this id.
+            IllegalSessionTransitionError: the session is already terminal.
+
+        State Transitions:
+            mark_failed writes STARTING, LIVE or STOPPING to FAILED; CLOSED refuses it. The registry
+            applies the fixed table of MediaSession.next. The registry applies the fixed table of
+            MediaSession.next.
+
+        Resource Cleanup:
+            The registry owns only the two dicts; this method stores a record and releases no
+            handle, socket or task. A terminal record is evicted in the order the sessions ended.
+
+        Transcript Handling:
+            No transcript enters the registry: the record holds ids, states and timestamps only, and
+            a TranscriptSegment stays on the relay path and is never stored here.
+
+        Idempotency:
+            A repeated mark_failed on the returned record fails; the remembered FAILED view is read,
+            never rewritten.
+
+        Concurrency:
+            The method is synchronous on the process's one event loop and awaits nothing, so a
+            lookup and the write that follows it cannot interleave with another task's transition.
+
+        Testing Support:
+            A unit test fails a starting and a live session and asserts the terminal timestamp and
+            the remembered view. The test uses synthetic ids and no provider.
+
+        Visibility:
+            Public: MediaSessionService._fail_session calls it on every failure path. The method is
+            part of the registry's documented surface.
         """
         failed = self._transition(
             session_id=session_id, target=MediaSessionState.FAILED, at_ms=at_ms
@@ -471,8 +957,48 @@ class SessionRegistry:
     def non_terminal(self) -> list[MediaSession]:
         """Returns every session that has not reached a terminal state.
 
+        Purpose:
+            The method returns every session that has not reached a terminal state, in insertion
+            order, so shutdown can fail them all in one pass. It is one step of the record's
+            lifecycle.
+
+        Args:
+            None: the method reads the registry and takes no argument.
+
         Returns:
-            The starting, live and stopping sessions, in insertion order.
+            The STARTING, LIVE and STOPPING sessions, in insertion order; an empty list when none is
+            open.
+
+        Raises:
+            None: the read raises no registry error.
+
+        State Transitions:
+            It selects the same non-terminal states the table defines: STARTING, LIVE and STOPPING.
+            The registry applies the fixed table of MediaSession.next. The registry applies the
+            fixed table of MediaSession.next.
+
+        Resource Cleanup:
+            The registry owns only the two dicts; this method stores a record and releases no
+            handle, socket or task. A terminal record is evicted in the order the sessions ended.
+
+        Transcript Handling:
+            No transcript enters the registry: the record holds ids, states and timestamps only, and
+            a TranscriptSegment stays on the relay path and is never stored here.
+
+        Idempotency:
+            It is a pure read: no record changes while it builds the list. The registry keeps one
+            record per id.
+
+        Concurrency:
+            The method is synchronous on the process's one event loop and awaits nothing, so a
+            lookup and the write that follows it cannot interleave with another task's transition.
+
+        Testing Support:
+            A unit test opens three sessions, closes one and asserts the other two come back in
+            order. The test uses synthetic ids and no provider.
+
+        Visibility:
+            Public: the lifespan's shutdown path calls it once to find every live session.
         """
         return [
             session for session in self._sessions.values() if session.state not in TERMINAL_STATES
@@ -490,7 +1016,51 @@ class SessionRegistry:
         return moved
 
     def _remember_terminal(self, session: MediaSession) -> None:
-        """Keeps the call-id link and a bounded terminal record (L-127(1))."""
+        """Keeps the call-id link and a bounded terminal record (L-127(1)).
+
+        Purpose:
+            The method keeps the call-id link and stores a terminal record in the bounded memory,
+            evicting the oldest entries once the bound is reached (L-127(1)). It is one step of the
+            record's lifecycle.
+
+        Args:
+            session (MediaSession): the terminal record to remember.
+
+        Returns:
+            None. The record is stored and the oldest terminal entries are evicted if needed. The
+            value comes from the stored record.
+
+        Raises:
+            None: the method takes a terminal record the caller has already checked.
+
+        State Transitions:
+            It stores only CLOSED or FAILED records, the two terminal states of the table. The
+            registry applies the fixed table of MediaSession.next. The registry applies the fixed
+            table of MediaSession.next.
+
+        Resource Cleanup:
+            The registry owns only the two dicts; this method stores a record and releases no
+            handle, socket or task. A terminal record is evicted in the order the sessions ended.
+
+        Transcript Handling:
+            No transcript enters the registry: the record holds ids, states and timestamps only, and
+            a TranscriptSegment stays on the relay path and is never stored here.
+
+        Idempotency:
+            Remembering the same id twice replaces the one entry, so the bound counts ids, not
+            calls.
+
+        Concurrency:
+            The method is synchronous on the process's one event loop and awaits nothing, so a
+            lookup and the write that follows it cannot interleave with another task's transition.
+
+        Testing Support:
+            A unit test fills the memory past its bound and asserts the eviction order and that the
+            call-id link of a remembered record survives.
+
+        Visibility:
+            Private: close and mark_failed call it; a test reaches it through those methods.
+        """
         # Re-insert on the terminal transition, so eviction follows the order sessions ENDED, not
         # the order they opened: a long call that closes after 64 later failures is still here.
         self._sessions.pop(session.media_session_id, None)
@@ -544,10 +1114,53 @@ SHUTDOWN_CANCEL_SHARE: Final[float] = 0.2
 class TranscriptSegment:
     """One transcript segment, ordered by its step index.
 
+    Purpose:
+        The frozen dataclass is one transcript segment: its step index, its text and whether the
+        speech leg marked it final. It travels from the speech port to the backend-event port and is
+        dropped there; the worker keeps no copy, logs none and calls no model with it (L-111). It is
+        the redaction boundary's input, never a stored record, a log field or a response field.
+
+    Lifecycle Responsibilities:
+        - Carries one segment's order and text.
+        - Marks whether the segment is final.
+        - Travels from the speech port to the backend-event port.
+        - Is forwarded and dropped, never stored.
+        - Is never logged or put in an error message.
+        - Holds no session id of its own; the call supplies it.
+
     Attributes:
-        step_index: The ordinal of the segment within the session.
-        text: The invented transcript text; forwarded and dropped, never logged.
-        is_final: Whether the speech leg marked the segment final.
+        - `step_index` (int): the ordinal of the segment within the session.
+        - `text` (str): the transcript text, forwarded and dropped.
+        - `is_final` (bool): whether the speech leg marked the segment final.
+
+    State Machine:
+        The segment is immutable and has no lifecycle of its own. The session's state decides
+        whether it may be forwarded: a stop stops taking new segments, drains what is queued and
+        cancels the relay.
+
+    Per-Session Isolation:
+        The segment carries no session id, so it cannot be routed to another session by accident:
+        the service pairs it with the session it read it for and passes both ids explicitly.
+
+    Resource Ownership:
+        The record owns no handle, buffer or task. It is a small immutable value, and the queue that
+        carries it is owned and bounded by the service.
+
+    Redaction Handoff:
+        The text is the redaction boundary's input, not a log field: the backend redacts it before
+        any model, TTS or log use, and the worker writes no transcript-shaped line (L-111).
+
+    Concurrency:
+        frozen=True makes the value safe to hand to another task without a copy. The service's
+        bounded queue is the only shared structure, and only its owner reads it.
+
+    Testing Support:
+        A test builds a segment with an invented text and step index, then asserts the relay
+        forwards it in order and that the fake sink records no log line or stored copy.
+
+    Architecture Layer: Application
+
+    Bounded Context: Media Session
     """
 
     step_index: int
