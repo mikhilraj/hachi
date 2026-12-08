@@ -279,6 +279,12 @@ struct ReplyMembers {
     perform: Mutex<()>,
 }
 
+/// The largest read_screen reply copied from the host: the JSON of a tree capped at
+/// DEVICE_MAX_TREE_NODES nodes fits well inside it. A longer reply is refused before a byte of
+/// it is read. take_screenshot copies at most the RGBA bytes of a MAX_SCREENSHOT_LONG_EDGE_PX
+/// square, and perform's outcome view has its own small cap.
+const MAX_SCREEN_REPLY_BYTES: usize = 1_048_576;
+
 /// Calls read_screen and copies the host's reply into Rust-owned storage. It runs on the thread
 /// that calls the host; the device port waits for it under CALLBACK_TIMEOUT_MS, and a reply that
 /// arrives later is still copied here before the member and the guard are released, then
@@ -312,7 +318,7 @@ fn call_read_screen(
     let reply = if status == {C_PREFIX}_STATUS_OK {
         // SAFETY: on OK the host keeps the view valid until the next call into this member,
         // and the member lock holds that call off until this copy is complete.
-        unsafe { tree.to_owned_vec() }
+        unsafe { tree.to_owned_vec(MAX_SCREEN_REPLY_BYTES) }
     } else {
         Err(status)
     };
@@ -361,8 +367,9 @@ use shared_api_application::constants::{ERR_INTERNAL_PANIC, ERR_VALIDATION_FAILE
 
 use crate::cabi::buffers_cabi::{{c_prefix}_buf_t, {c_prefix}_error_detail_t};
 use crate::constants::status_constants::{
-    {C_PREFIX}_STATUS_INVALID_UTF8, {C_PREFIX}_STATUS_NULL_POINTER, {C_PREFIX}_STATUS_OK,
-    {C_PREFIX}_STATUS_PANIC, STATUS_MESSAGES, UNKNOWN_STATUS_MESSAGE, {c_prefix}_status_t,
+    {C_PREFIX}_STATUS_INVALID_ARGUMENT, {C_PREFIX}_STATUS_INVALID_UTF8,
+    {C_PREFIX}_STATUS_NULL_POINTER, {C_PREFIX}_STATUS_OK, {C_PREFIX}_STATUS_PANIC,
+    STATUS_MESSAGES, UNKNOWN_STATUS_MESSAGE, {c_prefix}_status_t,
 };
 
 /// The registry code and field of the last failing call on one thread.
@@ -410,6 +417,13 @@ pub(crate) fn invalid_utf8_status(field: &str) -> {c_prefix}_status_t {
     {C_PREFIX}_STATUS_INVALID_UTF8
 }
 
+/// A view whose length no Rust slice may describe (over isize::MAX): INVALID_ARGUMENT, with
+/// VALIDATION_FAILED and the parameter or config field name in this thread's detail.
+pub(crate) fn invalid_argument_status(field: &str) -> {c_prefix}_status_t {
+    set_last_error_detail(ERR_VALIDATION_FAILED.as_str(), Some(field));
+    {C_PREFIX}_STATUS_INVALID_ARGUMENT
+}
+
 /// Drops a caught panic's payload; a second panic from the payload's own Drop is contained too.
 pub(crate) fn discard_panic(payload: Box<dyn std::any::Any + Send>) {
     catch_unwind(AssertUnwindSafe(|| drop(payload))).unwrap_or_else(std::mem::forget);
@@ -447,7 +461,7 @@ validation failure, the field, each in its own Rust-owned buffer. Reading never 
 the next failing call on the thread overwrites it, like errno.
 
 Created_on: 7th-Dec-2026
-Created_by: Rusty
+Created_by: {developer.name}
 Updated_on: N/A
 Updated_by: N/A
 Reviewed_by: Tech Lead
@@ -498,7 +512,7 @@ status value, or UNKNOWN_STATUS_MESSAGE for any other value, negative ones inclu
 pointer-returning export has no status channel, so a caught panic returns the fallback text.
 
 Created_on: 7th-Dec-2026
-Created_by: Rusty
+Created_by: {developer.name}
 Updated_on: N/A
 Updated_by: N/A
 Reviewed_by: Tech Lead
@@ -536,7 +550,7 @@ invalid_utf8 = "A view refused as INVALID_UTF8 records the registry's VALIDATION
 
 [strings_and_buffers]
 str_t = "{c_prefix}_str_t { const uint8_t *ptr; size_t len; } - borrowed UTF-8, read only through to_str(field): a zero-length view is the empty text, a NULL ptr with len != 0 answers NULL_POINTER with an empty detail (null_pointer_status), and bytes that are not UTF-8 answer INVALID_UTF8 with VALIDATION_FAILED and the field in last_error_detail"
-bytes_t = "{c_prefix}_bytes_t - same layout, no UTF-8 guarantee (database key, audio frames, pixels); a request/response reply view is copied once, through to_owned_vec, while its member is still held ([callback_adapter].request_response)"
+bytes_t = "{c_prefix}_bytes_t - same layout, no UTF-8 guarantee (database key, audio frames, pixels); a request/response reply view is copied once, through to_owned_vec(max), while its member is still held ([callback_adapter].request_response): a len over the member's byte cap or over isize::MAX is refused before a byte is read, and the copy's storage is reserved with try_reserve_exact first"
 doc_lines = "Every pub item cbindgen renders (the opaque {c_prefix}_core_t, the four buffer and detail types, the status newtype and its 14 constants, {C_PREFIX}_ABI_VERSION and the five {C_PREFIX}_LOG_LEVEL_* constants) carries a /// @brief line and a /// @since <sdk-version> line, so each header declaration has both; a field keeps its one /// line"
 buf_t = "{c_prefix}_buf_t { uint8_t *ptr; size_t len; } - Rust-owned, released only by the zeroing {c_prefix}_buf_free"
 allocation = "from_vec turns the Vec into an exact-length Box<[u8]> (Vec::into_boxed_slice, then Box::into_raw) because { ptr, len } has no capacity field and cannot describe a Vec's spare capacity; an empty result is { NULL, 0 } and owns nothing"
@@ -554,8 +568,17 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use shared_secrets_application::Secret;
 
-use crate::cabi::status_cabi::{discard_panic, invalid_utf8_status, null_pointer_status};
-use crate::constants::status_constants::{{C_PREFIX}_STATUS_NULL_POINTER, {c_prefix}_status_t};
+use crate::cabi::status_cabi::{
+    discard_panic, invalid_argument_status, invalid_utf8_status, null_pointer_status,
+};
+use crate::constants::status_constants::{
+    {C_PREFIX}_STATUS_INTERNAL, {C_PREFIX}_STATUS_INVALID_ARGUMENT,
+    {C_PREFIX}_STATUS_NULL_POINTER, {c_prefix}_status_t,
+};
+
+/// The longest view any Rust slice may describe: std::slice::from_raw_parts requires
+/// len * size_of::<u8>() <= isize::MAX, so a longer host length is refused before it is read.
+const MAX_VIEW_LEN: usize = isize::MAX as usize;
 
 /// @brief A borrowed UTF-8 view, valid for one call; the length is authoritative and no NUL
 ///        is assumed.
@@ -618,12 +641,14 @@ const _: () = assert!(
 impl {c_prefix}_str_t {
     /// Borrows the view as UTF-8 text for the current call. A zero-length view is the empty
     /// text whatever ptr holds; a NULL ptr with a non-zero len answers NULL_POINTER with an
-    /// empty detail, and bytes that are not UTF-8 answer INVALID_UTF8 with VALIDATION_FAILED
-    /// and `field` in this thread's detail.
+    /// empty detail; a len over isize::MAX answers INVALID_ARGUMENT with VALIDATION_FAILED and
+    /// `field`, before a byte is read; and bytes that are not UTF-8 answer INVALID_UTF8 with
+    /// VALIDATION_FAILED and `field` in this thread's detail.
     ///
     /// # Safety
     ///
-    /// A non-NULL `ptr` points to `len` readable bytes that stay unchanged for the call.
+    /// A non-NULL `ptr` points to `len` readable bytes, one allocation of at most `isize::MAX`
+    /// bytes, that stay unchanged for the call.
     pub(crate) unsafe fn to_str(&self, field: &str) -> Result<&str, {c_prefix}_status_t> {
         if self.len == 0 {
             return Ok("");
@@ -631,7 +656,11 @@ impl {c_prefix}_str_t {
         if self.ptr.is_null() {
             return Err(null_pointer_status());
         }
-        // SAFETY: ptr is non-NULL, and the caller guarantees len readable bytes for the call.
+        if self.len > MAX_VIEW_LEN {
+            return Err(invalid_argument_status(field));
+        }
+        // SAFETY: ptr is non-NULL, len is at most isize::MAX (checked above), and the caller
+        // guarantees len readable bytes in one allocation for the call.
         let bytes = unsafe { std::slice::from_raw_parts(self.ptr, self.len) };
         std::str::from_utf8(bytes).map_err(|_| invalid_utf8_status(field))
     }
@@ -641,20 +670,34 @@ impl {c_prefix}_bytes_t {
     /// Copies a host-owned reply view of a request/response callback into Rust-owned storage
     /// before the next call into the same member may reuse it. A zero-length view is empty
     /// whatever ptr holds; a NULL ptr with a non-zero len is a malformed reply, NULL_POINTER.
-    /// No exported call is failing here, so this thread's error detail is left alone.
+    /// A len over `max` (the member's byte cap) or over isize::MAX is refused with
+    /// INVALID_ARGUMENT before a byte is read, and the copy's storage is reserved with
+    /// try_reserve_exact first, so a host length never forces an allocation: a failed
+    /// reservation is INTERNAL. No exported call is failing here, so this thread's error detail
+    /// is left alone.
     ///
     /// # Safety
     ///
-    /// A non-NULL `ptr` points to `len` readable bytes that stay unchanged until this returns.
-    pub unsafe fn to_owned_vec(&self) -> Result<Vec<u8>, {c_prefix}_status_t> {
+    /// A non-NULL `ptr` points to `len` readable bytes, one allocation of at most `isize::MAX`
+    /// bytes, that stay unchanged until this returns.
+    pub unsafe fn to_owned_vec(&self, max: usize) -> Result<Vec<u8>, {c_prefix}_status_t> {
         if self.len == 0 {
             return Ok(Vec::new());
         }
         if self.ptr.is_null() {
             return Err({C_PREFIX}_STATUS_NULL_POINTER);
         }
-        // SAFETY: ptr is non-NULL, and the caller guarantees len readable bytes until return.
-        Ok(unsafe { std::slice::from_raw_parts(self.ptr, self.len) }.to_vec())
+        if self.len > max || self.len > MAX_VIEW_LEN {
+            return Err({C_PREFIX}_STATUS_INVALID_ARGUMENT);
+        }
+        let mut owned = Vec::new();
+        owned
+            .try_reserve_exact(self.len)
+            .map_err(|_| {C_PREFIX}_STATUS_INTERNAL)?;
+        // SAFETY: ptr is non-NULL, len is within max and isize::MAX (checked above), and the
+        // caller guarantees len readable bytes in one allocation until return.
+        owned.extend_from_slice(unsafe { std::slice::from_raw_parts(self.ptr, self.len) });
+        Ok(owned)
     }
 }
 
@@ -699,7 +742,7 @@ transcript, a contact name or a token fragment does not survive in freed memory.
 rebuilds a Vec, whose capacity the struct cannot carry.
 
 Created_on: 7th-Dec-2026
-Created_by: Rusty
+Created_by: {developer.name}
 Updated_on: N/A
 Updated_by: N/A
 Reviewed_by: Tech Lead
@@ -861,7 +904,7 @@ Generics: None
 Lifetimes: None
 
 Created_on: 7th-Dec-2026
-Created_by: Rusty
+Created_by: {developer.name}
 Updated_on: N/A
 Updated_by: N/A
 Reviewed_by: Tech Lead
@@ -926,9 +969,9 @@ use crate::constants::status_constants::{
 Purpose: Defines the one C handle and the C core factory inversion. {c_prefix}_core_t is opaque:
 it is a zero-sized marker with no #[repr(C)] attribute, so cbindgen emits only the typedef and a
 C host only ever holds a pointer to it. The pointer is the address of the private CoreState
-inside the Arc that _new published in the live-handle slot LIVE_HANDLES, and no verb ever
-dereferences it: each acquires its own strong reference from that slot by address, and _free
-takes the state out of the slot before anything else, under the same lock. A verb that entered
+inside the Arc that _new published in the live-handle slots LIVE_HANDLES, and no verb ever
+dereferences it: each acquires its own strong reference from its slot by address, and the first
+_free marks the slot releasing before anything else, under the same lock. A verb that entered
 before _free keeps the state alive until it returns; one that arrives after answers SHUT_DOWN.
 Every verb takes the handle as its first parameter, named after the object (L-112): *core.
 The handle is created through the link-time hook {c_prefix}_cabi_core_factory, which the root
@@ -941,9 +984,10 @@ Handle Rules:
 - One live core per process: the root factory enforces it, and a second _new maps the
   CoreError::Conflict it returns to CONFLICT (CORE_ALREADY_CREATED)
 - Any thread may call any verb; the handle is internally synchronised
-- _free(NULL) is a no-op; _free takes the state out of the live-handle slot, closes callback
-  admission and, outside a callback, returns only after every admitted callback has returned;
-  from the delivering thread it marks the handle for release and returns at once
+- _free(NULL) is a no-op; _free marks the live-handle slot releasing, closes callback admission
+  and, outside a callback, returns only after every admitted callback has returned; an
+  overlapping _free waits for the same drain; from the delivering thread it marks the handle for
+  release and returns at once
 - A verb that acquires no live state, because _free has begun, answers SHUT_DOWN
 - _set_callbacks closes admission, drains and only then publishes the copied table; a drain
   timeout keeps the previous table; from the delivering thread it answers CONFLICT and changes
@@ -961,7 +1005,7 @@ Usage Context:
 - The c-lib tests and examples, and the sdk fuzz targets
 
 Created_on: 23rd-Oct-2026
-Created_by: Rusty
+Created_by: {developer.name}
 Updated_on: N/A
 Updated_by: N/A
 Reviewed_by: Tech Lead
@@ -1031,7 +1075,7 @@ or drops the state, so a callback can never deadlock the lock: a parked state is
 under the lock and dropped after it is given back, exactly once.
 
 Created_on: 23rd-Oct-2026
-Created_by: Rusty
+Created_by: {developer.name}
 Updated_on: N/A
 Updated_by: N/A
 Reviewed_by: Tech Lead
@@ -1118,7 +1162,8 @@ impl CallbackState {
     /// published only when every admitted call has returned. On expiry while draining, the
     /// previous table stays installed and its admission is restored; on expiry while still
     /// queued, this call has changed nothing and leaves the earlier replacement's draining
-    /// state alone. Either way the proposed copy is dropped unused.
+    /// state alone. Either way the proposed copy is dropped unused. The deadline is checked
+    /// again after the drain wait, so a drain that completes late never publishes.
     fn replace(
         &self,
         proposed: Option<{c_prefix}_core_callbacks_t>,
@@ -1157,7 +1202,10 @@ impl CallbackState {
             // _shutdown or _free closed admission while this call waited: nothing is published.
             return Replacement::Closing;
         }
-        let drained = registration.in_flight == 0;
+        // Publish only when the drain finished inside the deadline: a wait that ended at or
+        // after it is an expiry even if the last call has just returned.
+        let in_time = !remaining_grace(deadline, grace).is_zero();
+        let drained = registration.in_flight == 0 && in_time;
         if drained {
             registration.table = proposed;
         }
@@ -1182,11 +1230,11 @@ impl CallbackState {
         self.changed.notify_all();
     }
 
-    /// Closes admission for good and waits for quiescence, for _free, which has already taken
-    /// `state` out of the live-handle slot. It hands `state` back once every admitted call has
-    /// returned, for the caller to drop after this lock is given back. On the delivering thread
-    /// it cannot wait for its own callback: it parks `state` for the last returning call and
-    /// returns None at once. Anywhere else the wait has no timeout.
+    /// Closes admission for good and waits for quiescence, for the first _free, which has
+    /// already marked the live-handle slot releasing. It hands `state` back once every admitted
+    /// call has returned, for the caller to forget and drop after this lock is given back. On
+    /// the delivering thread it cannot wait for its own callback: it parks `state` for the last
+    /// returning call and returns None at once. Anywhere else the wait has no timeout.
     fn close(&self, state: Arc<CoreState>, on_delivering_thread: bool) -> Option<Arc<CoreState>> {
         let mut registration = self
             .registration
@@ -1207,6 +1255,26 @@ impl CallbackState {
         }
         Some(state)
     }
+
+    /// Waits for the drain a first _free started, for an overlapping _free of the same handle:
+    /// admission is already closed for good, so the in-flight count only falls, and the last
+    /// returning call signals the Condvar. On the delivering thread it cannot wait for its own
+    /// callback and returns at once, like the first _free there. The wait has no timeout.
+    fn await_release(&self, on_delivering_thread: bool) {
+        if on_delivering_thread {
+            return;
+        }
+        let mut registration = self
+            .registration
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        while registration.in_flight > 0 {
+            registration = self
+                .changed
+                .wait(registration)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+    }
 }
 
 /*
@@ -1215,15 +1283,16 @@ exported marker has no fields. It owns the module facades, the shut-down flag an
 Arc<CallbackState> that carries the callback table, the admission state and the in-flight count.
 
 Ownership: _new allocates one Arc<CoreState> and publishes it in LIVE_HANDLES; the pointer the
-host holds is its address. _free takes it out of the slot; the state is dropped by whichever
-holder lets go last: _free at quiescence, the last CallbackGuard after a deferred release, or a
-verb that acquired its own strong reference before _free began. The host owns only the pointer.
+host holds is its address. The first _free marks its slot releasing and forgets the slot at
+quiescence; the state is dropped by whichever holder lets go last: that _free, the last
+CallbackGuard after a deferred release, or a verb that acquired its own strong reference before
+_free began. The host owns only the pointer.
 
 Thread Safety: The facades are Send + Sync behind the Arc, the flag is an AtomicBool and
 everything a callback touches lives in CallbackState behind its one lock.
 
 Created_on: 23rd-Oct-2026
-Created_by: Rusty
+Created_by: {developer.name}
 Updated_on: N/A
 Updated_by: N/A
 Reviewed_by: Tech Lead
@@ -1253,25 +1322,44 @@ impl CoreState {
     }
 }
 
-/// The live-handle slot: the one strong reference to each live handle's state held outside a
-/// running call. _new publishes the state here; _free takes it out before anything else, under
-/// this lock, and every verb acquires its own strong reference under the same lock before it
-/// touches the state. The lock is held only for that lookup, never across a host or facade
-/// call.
-static LIVE_HANDLES: Mutex<Vec<Arc<CoreState>>> = Mutex::new(Vec::new());
+/// One live-handle slot: a handle's state and whether a _free is releasing it.
+struct Slot {
+    /// The state behind the handle; its address is the pointer the host holds
+    state: Arc<CoreState>,
+
+    /// Set by the first _free: no verb acquires the state again, and an overlapping _free waits
+    /// on the same drain instead of returning while a callback still runs
+    releasing: bool,
+}
+
+/// The live-handle slots: the one strong reference to each handle's state held outside a
+/// running call. _new publishes the state here; the first _free marks its slot releasing
+/// before anything else, under this lock, and forgets it at quiescence; every verb acquires its
+/// own strong reference under the same lock before it touches the state. The lock is held only
+/// for that lookup, never across a host or facade call or a drain.
+static LIVE_HANDLES: Mutex<Vec<Slot>> = Mutex::new(Vec::new());
+
+/// How a _free found its handle.
+enum Release {
+    /// This call is the first _free: it owns the drain and forgets the slot at quiescence
+    First(Arc<CoreState>),
+
+    /// Another _free is draining the handle: this call waits on the same drain
+    Overlapping(Arc<CallbackState>),
+}
 
 /// Whether `state` is the state behind `core`; the pointer is compared, never dereferenced.
 fn is_handle_of(state: &Arc<CoreState>, core: *mut {c_prefix}_core_t) -> bool {
     std::ptr::eq(Arc::as_ptr(state).cast::<{c_prefix}_core_t>(), core.cast_const())
 }
 
-/// Publishes a new state in the live-handle slot and returns the pointer the host holds.
+/// Publishes a new state in the live-handle slots and returns the pointer the host holds.
 fn publish(state: Arc<CoreState>) -> *mut {c_prefix}_core_t {
     let core = Arc::as_ptr(&state).cast_mut().cast::<{c_prefix}_core_t>();
     LIVE_HANDLES
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .push(state);
+        .push(Slot { state, releasing: false });
     core
 }
 
@@ -1281,18 +1369,37 @@ fn acquire(core: *mut {c_prefix}_core_t) -> Option<Arc<CoreState>> {
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .iter()
-        .find(|state| is_handle_of(state, core))
-        .cloned()
+        .find(|slot| !slot.releasing && is_handle_of(&slot.state, core))
+        .map(|slot| Arc::clone(&slot.state))
 }
 
-/// Takes the state behind `core` out of the live-handle slot, for _free; None when the handle
-/// is not live, because another _free took it first.
-fn retire(core: *mut {c_prefix}_core_t) -> Option<Arc<CoreState>> {
+/// Marks the slot of `core` releasing, for _free. The first call gets the state and owns the
+/// drain; a call that overlaps it gets the callback state to wait on. None when no slot holds
+/// `core`: no handle, or a _free that has already returned.
+fn retire(core: *mut {c_prefix}_core_t) -> Option<Release> {
     let mut live = LIVE_HANDLES
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let index = live.iter().position(|state| is_handle_of(state, core))?;
-    Some(live.swap_remove(index))
+    let slot = live.iter_mut().find(|slot| is_handle_of(&slot.state, core))?;
+    if slot.releasing {
+        return Some(Release::Overlapping(Arc::clone(&slot.state.callback_state)));
+    }
+    slot.releasing = true;
+    Some(Release::First(Arc::clone(&slot.state)))
+}
+
+/// Forgets the releasing slot of `state` once its drain is over. The removed reference is
+/// dropped after the lock is given back; the caller still holds `state`.
+fn forget(state: &Arc<CoreState>) {
+    let removed = {
+        let mut live = LIVE_HANDLES
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        live.iter()
+            .position(|slot| Arc::ptr_eq(&slot.state, state))
+            .map(|index| live.swap_remove(index))
+    };
+    drop(removed);
 }
 
 /// The handle-state step of every status-returning verb but _shutdown, after its pointer and
@@ -1321,7 +1428,7 @@ Panic Safety: The guard is dropped during unwinding too, so an unwind inside an 
 ends the call and cannot strand the handle or a waiting _free.
 
 Created_on: 23rd-Oct-2026
-Created_by: Rusty
+Created_by: {developer.name}
 Updated_on: N/A
 Updated_by: N/A
 Reviewed_by: Tech Lead
@@ -1356,9 +1463,11 @@ impl CallbackGuard {
 impl Drop for CallbackGuard {
     fn drop(&mut self) {
         // The host function has returned. finish() gives the registration lock back before a
-        // parked state is dropped, so a teardown that reports through a callback cannot
-        // deadlock.
-        drop(self.state.finish());
+        // parked state is forgotten and dropped, so a teardown that reports through a callback
+        // cannot deadlock.
+        if let Some(state) = self.state.finish() {
+            forget(&state);
+        }
     }
 }
 
@@ -1380,7 +1489,7 @@ handle, not by the factory.
 Thread Safety: _new may be called from any thread; the factory itself is thread-safe.
 
 Created_on: 23rd-Oct-2026
-Created_by: Rusty
+Created_by: {developer.name}
 Updated_on: N/A
 Updated_by: N/A
 Reviewed_by: Tech Lead
@@ -1598,7 +1707,7 @@ Panic Safety: catch_unwind maps a panic to PANIC.
 Since: 0.1.0
 
 Created_on: 23rd-Oct-2026
-Created_by: Rusty
+Created_by: {developer.name}
 Updated_on: N/A
 Updated_by: N/A
 Reviewed_by: Tech Lead
@@ -1652,7 +1761,8 @@ pub unsafe extern "C" fn {c_prefix}_core_new(
 /// @note Ownership: the host never touches the handle again; after a deferred release it keeps
 ///       user_data alive until the last admitted callback returns.
 /// @note Thread-safety: any thread; from the delivering callback thread it marks the handle for
-///       release and returns at once.
+///       release and returns at once. Overlapping calls on one handle all wait for the same
+///       drain: none returns before the last admitted callback has returned.
 /// @note Blocking: off the delivering thread it waits, with no timeout, until every admitted
 ///       callback has returned.
 /// @note Panic-safety: catch_unwind; a void export contains a panic and reports nothing.
@@ -1661,21 +1771,24 @@ pub unsafe extern "C" fn {c_prefix}_core_new(
 /// # Safety
 ///
 /// `core` is NULL or a handle from `{c_prefix}_core_new`. It is looked up in the live-handle
-/// slot and never dereferenced, so a handle another `{c_prefix}_core_free` already took is
-/// ignored; the host still never passes a handle again after its free has returned.
+/// slots and never dereferenced, so a handle whose release has already completed is ignored;
+/// the host still never passes a handle again after one of its frees has returned.
 /*
-Purpose: Releases the handle. NULL is a no-op. It first takes the state out of the live-handle
-slot, so no verb acquires it again: a verb already running keeps its own strong reference until
-it returns, and a later one answers SHUT_DOWN. It then closes callback admission, so no host
-call starts again. Called from any thread but the delivering one it keeps admission closed and
-waits, with no timeout, until every admitted callback has returned; only then does it drop the
-slot's reference and return, so the host may retire its user_data. Called from a callback on
-the delivering thread it cannot wait for itself: it closes admission, parks that reference and
-returns at once, and the CallbackGuard of the last admitted callback drops it when that
-callback returns.
+Purpose: Releases the handle. NULL is a no-op. The first _free marks the handle's live-handle
+slot releasing, so no verb acquires it again: a verb already running keeps its own strong
+reference until it returns, and a later one answers SHUT_DOWN. It then closes callback
+admission, so no host call starts again. Called from any thread but the delivering one it keeps
+admission closed and waits, with no timeout, until every admitted callback has returned; only
+then does it forget the slot and return, so the host may retire its user_data. A _free that
+overlaps it finds the slot releasing and waits for the same drain on the same Condvar, so it
+too returns only after every admitted callback has returned; a _free after the slot is gone
+returns at once, because the release has already completed. Called from a callback on the
+delivering thread a _free cannot wait for itself: it closes admission, parks the reference and
+returns at once, and the CallbackGuard of the last admitted callback forgets the slot and drops
+the reference when that callback returns.
 
-Ownership: The caller must not touch the handle after _free, either way. Exactly one of _free
-and the last CallbackGuard drops the slot's reference; the state itself goes when the last
+Ownership: The caller must not touch the handle after _free, either way. Exactly one of the
+first _free and the last CallbackGuard forgets the slot; the state itself goes when the last
 verb that acquired it returns. After a deferred release the host keeps user_data alive through
 the last callback return.
 
@@ -1687,7 +1800,7 @@ Panic Safety: A void export has no status channel: the body is still wrapped, an
 panic is dropped there, never unwinding across the FFI.
 
 Created_on: 23rd-Oct-2026
-Created_by: Rusty
+Created_by: {developer.name}
 Updated_on: N/A
 Updated_by: N/A
 Reviewed_by: Tech Lead
@@ -1703,13 +1816,23 @@ pub unsafe extern "C" fn {c_prefix}_core_free(core: *mut {c_prefix}_core_t) {
             return;
         }
         // The live-handle slot closes first, under the lock every verb acquires through.
-        let Some(state) = retire(core) else {
-            return; // not live: another _free took it first
-        };
-        let callback_state = Arc::clone(&state.callback_state);
-        // Admission closes here. Off the delivering thread close returns at quiescence and hands
-        // the slot's reference back, dropped here; on it, the last returning callback drops it.
-        drop(callback_state.close(state, on_delivering_thread()));
+        match retire(core) {
+            // No slot: no handle, or a release that has already completed.
+            None => {}
+            Some(Release::First(state)) => {
+                let callback_state = Arc::clone(&state.callback_state);
+                // Admission closes here. Off the delivering thread close returns at quiescence
+                // and hands the reference back, forgotten here; on it, the last returning
+                // callback forgets it.
+                if let Some(state) = callback_state.close(state, on_delivering_thread()) {
+                    forget(&state);
+                }
+            }
+            // Another _free is draining this handle: return only when its drain is over.
+            Some(Release::Overlapping(callback_state)) => {
+                callback_state.await_release(on_delivering_thread());
+            }
+        }
     }));
     if let Err(payload) = result {
         discard_panic(payload);
@@ -1769,7 +1892,7 @@ answers SHUT_DOWN.
 Panic Safety: catch_unwind maps a panic to PANIC.
 
 Created_on: 23rd-Oct-2026
-Created_by: Rusty
+Created_by: {developer.name}
 Updated_on: N/A
 Updated_by: N/A
 Reviewed_by: Tech Lead
@@ -1846,7 +1969,7 @@ SHUT_DOWN.
 Panic Safety: catch_unwind maps a panic to PANIC.
 
 Created_on: 23rd-Oct-2026
-Created_by: Rusty
+Created_by: {developer.name}
 Updated_on: N/A
 Updated_by: N/A
 Reviewed_by: Tech Lead
@@ -1942,7 +2065,7 @@ Network-backed: yes. The event carries correlation_id, status, code and result.
 Panic Safety: catch_unwind maps a panic to PANIC.
 
 Created_on: 23rd-Oct-2026
-Created_by: Rusty
+Created_by: {developer.name}
 Updated_on: N/A
 Updated_by: N/A
 Reviewed_by: Tech Lead
@@ -2031,7 +2154,7 @@ Network-backed: no. The host frees the result with {c_prefix}_buf_free.
 Panic Safety: catch_unwind maps a panic to PANIC.
 
 Created_on: 23rd-Oct-2026
-Created_by: Rusty
+Created_by: {developer.name}
 Updated_on: N/A
 Updated_by: N/A
 Reviewed_by: Tech Lead
@@ -2070,5 +2193,105 @@ pub unsafe extern "C" fn {c_prefix}_core_run_status(
         }
     }));
     result.unwrap_or_else(panic_status)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::mpsc;
+    use std::thread;
+
+    use super::*;
+
+    /// A handle whose verbs are never called: the release test drives only _free.
+    struct Idle;
+
+    impl CoreHandle for Idle {
+        fn circulation(
+            &self,
+        ) -> Arc<dyn circulation_application::orchestration::services::CirculationFacade> {
+            unreachable!("the release test calls no facade")
+        }
+
+        fn create_task(&self, _: &str) -> Result<{c_prefix}_id_t, SubmissionRefusal> {
+            Err(SubmissionRefusal::ShutDown)
+        }
+
+        fn run_status_json(&self, _: {c_prefix}_id_t) -> Result<Vec<u8>, CirculationError> {
+            Err(CirculationError::ShutDown)
+        }
+
+        fn shutdown(&self) -> Result<(), CoreError> {
+            Ok(())
+        }
+    }
+
+    struct IdleFactory;
+
+    impl CoreFactory for IdleFactory {
+        fn create(&self, _: CoreConfigDto, _: CabiPorts) -> Result<Arc<dyn CoreHandle>, CoreError> {
+            Ok(Arc::new(Idle))
+        }
+    }
+
+    /// The test binary's link-time hook; the root defines the real one.
+    #[unsafe(no_mangle)]
+    fn {c_prefix}_cabi_core_factory() -> &'static dyn CoreFactory {
+        &IdleFactory
+    }
+
+    /// Releases the handle at `address` on its own thread and counts the return.
+    fn free_on_thread(address: usize, returned: &Arc<AtomicUsize>) -> thread::JoinHandle<()> {
+        let returned = Arc::clone(returned);
+        thread::spawn(move || {
+            let core = std::ptr::with_exposed_provenance_mut::<{c_prefix}_core_t>(address);
+            // SAFETY: the handle came from publish and only these overlapping calls release it.
+            unsafe { {c_prefix}_core_free(core) };
+            returned.fetch_add(1, Ordering::SeqCst);
+        })
+    }
+
+    #[test]
+    fn overlapping_frees_return_only_after_the_admitted_callback() {
+        let callback_state = Arc::new(CallbackState::default());
+        // SAFETY: every member of the table is a nullable function pointer or the user_data
+        // pointer, so the all-zero table has NULL members and a NULL user_data.
+        let table = unsafe { std::mem::zeroed::<{c_prefix}_core_callbacks_t>() };
+        let installed = callback_state.replace(Some(table), Duration::from_secs(1));
+        assert!(matches!(installed, Replacement::Published));
+        let core = publish(Arc::new(CoreState::new(Arc::new(Idle), Arc::clone(&callback_state))));
+
+        // One admitted callback keeps the host's user_data in use until it is released.
+        let ports = CabiPorts::new(Arc::clone(&callback_state));
+        let (admitted, on_admitted) = mpsc::channel();
+        let (release, on_release) = mpsc::channel::<()>();
+        let callback = thread::spawn(move || {
+            let guard = ports.enter_callback();
+            let _ = admitted.send(guard.is_some());
+            let _ = on_release.recv();
+            drop(guard);
+        });
+        assert_eq!(on_admitted.recv(), Ok(true));
+
+        let returned = Arc::new(AtomicUsize::new(0));
+        let address = core.expose_provenance();
+        let first = free_on_thread(address, &returned);
+        // The first _free has marked the slot releasing once no verb can acquire it.
+        while acquire(core).is_some() {
+            thread::yield_now();
+        }
+        let second = free_on_thread(address, &returned);
+        thread::sleep(Duration::from_millis(100));
+        assert_eq!(returned.load(Ordering::SeqCst), 0, "a _free returned during a callback");
+
+        let _ = release.send(());
+        assert!(callback.join().is_ok());
+        assert!(first.join().is_ok());
+        assert!(second.join().is_ok());
+        assert_eq!(returned.load(Ordering::SeqCst), 2);
+        // The first _free forgot the slot exactly once; a later _free is a no-op.
+        let live = LIVE_HANDLES.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        assert!(live.iter().all(|slot| !is_handle_of(&slot.state, core)));
+    }
 }
 """

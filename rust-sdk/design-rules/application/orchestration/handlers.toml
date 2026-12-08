@@ -38,7 +38,7 @@ must_read = [
 [handler_rules]
 one_handler_per_message = "One {Message}Handler per command and per query, named after it: StartRunHandler handles StartRunCommand, ListMessagesHandler handles ListMessagesQuery; the rule has no exceptions"
 orchestrates_only = "Delegates to domain methods, stage contracts and gateway ports; it does not implement the rule itself"
-inject_dependencies = "Constructor injection with generics inside the application layer: R: RouteRepository, G: LoanGateway, F: IdFactory; no Arc<dyn> inside application"
+inject_dependencies = "Constructor injection with generics inside the application layer: R: ReceivedRouteRepository, G: LoanGateway, F: IdFactory; no Arc<dyn> inside application"
 module_error = "Return the module-level ApplicationError; a domain, port, gateway or validation error converts with #[from]"
 ids_via_factory = "Mint every new id through the kernel IdFactory and wrap it: RunId::from_bytes(self.ids.new_id())"
 idempotency_key = "A handler that issues a POST mints its IdempotencyKey through IdFactory once per logical operation, not once per retry; the offline queue keeps the same key across every retry (D14)"
@@ -136,23 +136,32 @@ where
             return Err(ApplicationError::Validation(vec![crate::errors::ValidationError::new(
                 "approval_id", "must match the pending approval")]));
         }
-        let key = shared_common_domain::IdempotencyKey::from_bytes(self.ids.new_id());
+        // The decision binds to the request the run parked on: id, kind, amount and expiry.
+        let Some(mut run) = self.runs.find_waiting_approval(command.approval_id()).await? else {
+            return Err(ApplicationError::Validation(vec![crate::errors::ValidationError::new(
+                "approval_id", "no run waits on this approval")]));
+        };
+        if run.approval() != Some(&request) {
+            return Err(ApplicationError::Validation(vec![crate::errors::ValidationError::new(
+                "approval", "must be the request the run parked on")]));
+        }
+        // One key per (run, approval, decision), saved before the POST and reused on a retry.
+        let key = run.decision_key(command.approval_id(), command.decision(), || {
+            shared_common_domain::IdempotencyKey::from_bytes(self.ids.new_id())
+        })?;
+        self.runs.save(&run).await?;
         let response = self
             .gateway
             .decide_approval(command.approval_id(), command.decision(), &key)
             .await?;
 
         let dto = ApprovalDto::decided(&request, command.decision(), response.handoff());
-
-        if let Some(mut run) = self.runs.find_waiting_approval(command.approval_id()).await? {
-            match command.decision() {
-                ApprovalDecision::Approved =>
-                    run.acknowledge_approval(command.approval_id(), self.clock.now())?,
-                ApprovalDecision::Denied => run.transition(RunStatus::Cancelled, self.clock.now())?,
-            }
-            self.runs.save(&run).await?;
+        match command.decision() {
+            ApprovalDecision::Approved =>
+                run.acknowledge_approval(command.approval_id(), self.clock.now())?,
+            ApprovalDecision::Denied => run.transition(RunStatus::Cancelled, self.clock.now())?,
         }
-
+        self.runs.save(&run).await?;
         Ok(dto)
     }
 }

@@ -49,7 +49,7 @@ blocking_access = "Every method body is shared_async_infrastructure::tokio::task
 one_connection = "One Connection per process, opened once by bootstrap/storage.rs through EncryptedDatabaseAdapter; no pool, no second connection and no per-call open"
 encrypted_store = "The database is opened by shared-common-infrastructure EncryptedDatabaseAdapter with the raw-key PRAGMA through the sqlite owner; there is no plain SQLite path, no platform preference and no second store"
 migrations = "Each module's migrations/{NNNN}_{name}.sql is include_str!'d into MIGRATION_{NNNN}_{NAME} and listed in MIGRATIONS; EncryptedDatabaseAdapter::migrate applies them in version order against schema_version (module, version)"
-not_found = "No row is Ok(None) for optional lookup methods such as find_by_key and find_for_step and RepositoryError::NotFound only where the trait documents a required row; UPDATE 0 rows is NotFound"
+not_found = "No row is Ok(None) for optional lookup methods such as find_for_step and RepositoryError::NotFound only where the trait documents a required row; UPDATE 0 rows is NotFound"
 token_secret = "SqliteDeviceTokenRepository holds the token as Secret<String> and the install's DeviceId; it is the only repository with a credential, and it never logs either value"
 language_preference = """
 SqliteLanguagePreferenceRepository implements LanguagePreferenceRepository over one row of the
@@ -89,83 +89,47 @@ check = """
 """
 [example]
 code = """
-// crates/catalogue/infrastructure/src/repositories/sqlite_route_repository.rs
+// crates/catalogue/infrastructure/src/repositories/sqlite_received_route_repository.rs
 //
 // One repository per file, re-exported from repositories/mod.rs:
-//     pub mod sqlite_route_repository;
-//     pub use sqlite_route_repository::SqliteRouteRepository;
-//
-// The domain trait is RouteRepository; this is its one implementation.
-
+//     pub mod sqlite_received_route_repository;
+//     pub use sqlite_received_route_repository::SqliteReceivedRouteRepository;
 use std::sync::Arc;
 
-use shared_common_infrastructure::adapters::encrypted_database_adapter::{
-    EncryptedDatabaseAdapter, SqliteError,
-};
-use shared_sqlite_infrastructure::rusqlite::{params, OptionalExtension};
-use shared_observability_infrastructure::tracing;
-
 use catalogue_domain::errors::RepositoryError;
-use catalogue_domain::interfaces::repositories::RouteRepository;
-use catalogue_domain::models::aggregates::Route;
-use shared_common_domain::models::value_objects::RouteKey;
+use catalogue_domain::interfaces::repositories::ReceivedRouteRepository;
+use catalogue_domain::models::aggregates::ReceivedRoute;
+use shared_common_infrastructure::adapters::encrypted_database_adapter::EncryptedDatabaseAdapter;
+use shared_kernel_domain::DeviceId;
+use shared_sqlite_infrastructure::rusqlite::{params, OptionalExtension};
+use shared_step_domain::models::value_objects::RouteScope;
 
-use crate::models::persistence::route_model::{RouteModel, route_key_from_columns};
+use crate::constants::{
+    DELETE_RECEIVED_ROUTE, INSERT_RECEIVED_ROUTE, SELECT_RECEIVED_ROUTE,
+    UPDATE_RECEIVED_ROUTE_VERDICT,
+};
+use crate::models::persistence::received_route_model::ReceivedRouteModel;
 use crate::adapters::route_storage_codec::RouteStorageCodec;
-use crate::models::persistence::route_step_model::RouteStepModel;
-
-/// Maps the adapter's open, migrate or lock failure onto this module's own port error. The
-/// adapter's SqliteError never crosses the repository trait. This is a local function, not an
-/// `impl From<SqliteError> for RepositoryError`: both types are foreign to the crate that would
-/// hold such an impl, so the conversion is passed to `with_connection` as its mapper.
-fn map_sqlite_error(error: SqliteError) -> RepositoryError {
-    match error {
-        SqliteError::NotADatabase => {
-            tracing::warn!(error_code = "STORE_LOCKED", "route store key did not open the store");
-            RepositoryError::Unavailable
-        }
-        SqliteError::SchemaTooNew => {
-            tracing::warn!(error_code = "STORE_SCHEMA_TOO_NEW", "route store schema too new");
-            RepositoryError::Unavailable
-        }
-        SqliteError::Engine(_) => RepositoryError::Unavailable,
-    }
-}
 
 /*
-Purpose: SqliteRouteRepository is the routes module's one implementation of RouteRepository over
-the encrypted SQLite database: it loads a route and its steps by key, saves the aggregate and its
-steps in one transaction, deletes a route and lists recent keys. Every method body runs on a
-blocking thread through EncryptedDatabaseAdapter::with_connection, so the runtime worker never
-waits on SQLite, and every rusqlite error is mapped to RepositoryError with the technical cause
-logged redacted.
+Purpose: SqliteReceivedRouteRepository implements ReceivedRouteRepository over the encrypted
+store. An insert never replaces a row: INSERT ... ON CONFLICT DO NOTHING changes zero rows when
+the scope already holds a route, and that is Conflict. A verdict update runs UPDATE ... WHERE
+route_id = ? AND version = ? and bumps the version, so a copy read before a newer write or a
+delete changes zero rows and is Conflict: it never overwrites the newer route and never
+recreates the deleted row. Every read rehydrates through ReceivedRoute::rehydrate with this
+install's DeviceId, so a corrupt or misbound row is refused.
 
-Mapping:
-- RouteKey: (app_package, app_version_code, fingerprint) is the primary key
-- RouteStepModel rows are loaded in index order; a missing step means a corrupt route, reported
-  as Unavailable
-- The aggregate's version is the optimistic check on save
+Fields:
+- database: the shared encrypted adapter
+- codec: the required route storage codec
+- device: this install's DeviceId, which every stored route must be bound to
 
-Business Implications:
-- A save is atomic: a crash never leaves half a route
-- A read never blocks the UI's runtime worker
-- A technical error is visible in the log, not in the host's error
-
-Usage Context:
-- ReplayRouteApplicationService and RecordRouteApplicationService
-- The routes wiring, which builds one instance over the shared adapter
-
-Methods Overview:
-`find_by_key()`: loads one route and its steps, or None
-`save()`: upserts the route and its steps in one transaction
-`delete()`: removes the route and its steps
-`list_recent()`: returns the newest keys up to the caller's limit
-
-Generics: C is the required checked RouteStorageCodec supplied by product wiring.
-Lifetimes: The returned futures borrow self and their arguments.
+Generics: C is the route storage codec.
+Lifetimes: None
 
 Created_on: 23rd-Oct-2026
-Created_by: Rusty
+Created_by: {developer.name}
 Updated_on: N/A
 Updated_by: N/A
 Reviewed_by: Tech Lead
@@ -173,283 +137,77 @@ Review_date: N/A
 Domain_expert: Platform Engineer
 Related_tickets: N/A
 */
-pub struct SqliteRouteRepository<C> {
-    /// The one encrypted-database adapter
+pub struct SqliteReceivedRouteRepository<C> {
     database: EncryptedDatabaseAdapter,
-
-    /// Checked storage spelling of contract leaves, supplied once by product wiring
     codec: Arc<C>,
+    device: DeviceId,
 }
 
-impl<C> Clone for SqliteRouteRepository<C> {
+impl<C> Clone for SqliteReceivedRouteRepository<C> {
     fn clone(&self) -> Self {
-        Self { database: self.database.clone(), codec: Arc::clone(&self.codec) }
-    }
-}
-
-impl<C> SqliteRouteRepository<C> {
-    /// Creates the repository over the shared adapter and the actual product vocabulary codec;
-    /// no default enum spellings or raw-leaf constructors are assumed. Construction does no I/O.
-    pub fn new(database: EncryptedDatabaseAdapter, codec: Arc<C>) -> Self {
-        Self { database, codec }
-    }
-}
-
-impl<C: RouteStorageCodec + 'static> RouteRepository for SqliteRouteRepository<C> {
-    /*
-    Purpose: Loads one route and its steps by key. The row is read by key, the steps by the same
-    key in index order, and the aggregate is rebuilt; a missing route is Ok(None). It runs inside
-    with_connection, so the query is on a blocking thread.
-
-    Parameters:
-    - `key: &RouteKey`: the route's key
-
-    Returns: Ok(Some(Route)), Ok(None) when no row exists, or Err(RepositoryError::Unavailable).
-
-    Error Handling: A rusqlite error is logged with its SQLSTATE only and mapped to Unavailable.
-
-    Side Effects: None - two reads
-
-    Performance: One indexed route lookup plus one indexed step lookup, both bounded.
-
-    Thread Safety: Takes &self; the adapter serializes the connection.
-
-    Testing Support: An in-memory database with one route asserts the hit and the miss.
-
-    Visibility: pub - the trait impl is the public path.
-
-    Panics: None
-
-    Generics: None
-    Lifetimes: The future borrows self and key.
-
-    Created_on: 23rd-Oct-2026
-    Created_by: Rusty
-    Updated_on: N/A
-    Updated_by: N/A
-    Reviewed_by: Tech Lead
-    Review_date: N/A
-    Domain_expert: Platform Engineer
-    Related_tickets: N/A
-    */
-    async fn find_by_key(&self, key: &RouteKey) -> Result<Option<Route>, RepositoryError> {
-        let app_package = key.app_package().as_str().to_owned();
-        let app_version_code = i64::from(key.app_version_code().get());
-        let fingerprint = key.fingerprint().to_hex();
-
-        let model = self
-            .database
-            .with_connection(move |connection| {
-                let route = connection
-                    .query_row(
-                        "SELECT app_package, app_version_code, fingerprint,
-                                recorded_at_ms, last_used_at_ms, version
-                         FROM route
-                         WHERE app_package = ?1 AND app_version_code = ?2
-                           AND fingerprint = ?3",
-                        params![app_package, app_version_code, fingerprint],
-                        RouteModel::try_from_row,
-                    )
-                    .optional()
-                    .map_err(|error| {
-                        tracing::warn!(
-                            error_code = ?error.sqlite_error_code(),
-                            "route load failed"
-                        );
-                        RepositoryError::Unavailable
-                    })?;
-
-                let Some(mut route) = route else {
-                    return Ok(None);
-                };
-
-                let mut statement = connection
-                    .prepare_cached(
-                        "SELECT app_package, app_version_code, fingerprint,
-                                step_index, element_id, role, field_class, bounds
-                         FROM route_step
-                         WHERE app_package = ?1 AND app_version_code = ?2
-                           AND fingerprint = ?3
-                         ORDER BY step_index ASC",
-                    )
-                    .map_err(|_| RepositoryError::Unavailable)?;
-                let steps = statement
-                    .query_map(
-                        params![
-                            route.app_package.clone(),
-                            route.app_version_code,
-                            route.fingerprint.clone()
-                        ],
-                        RouteStepModel::try_from_row,
-                    )
-                    .map_err(|_| RepositoryError::Unavailable)?
-                    .collect::<Result<Vec<_>, _>>()
-                    .map_err(|_| RepositoryError::Unavailable)?;
-                route.steps = steps;
-                Ok(Some(route))
-            }, map_sqlite_error)
-            .await?;
-
-        match model {
-            Some(model) => Ok(Some(model.try_into_domain(self.codec.as_ref())?)),
-            None => Ok(None),
+        Self {
+            database: self.database.clone(),
+            codec: Arc::clone(&self.codec),
+            device: self.device,
         }
     }
+}
 
-    /*
-    Purpose: Saves the route and its steps in one transaction: delete the old steps, upsert the
-    route row, insert every step. The transaction rolls back on the first failure, so a crash
-    never leaves half a route. The aggregate's version is written as the optimistic value.
+impl<C> SqliteReceivedRouteRepository<C> {
+    pub fn new(database: EncryptedDatabaseAdapter, codec: Arc<C>, device: DeviceId) -> Self {
+        Self { database, codec, device }
+    }
+}
 
-    Parameters:
-    - `route: &Route`: the aggregate to save
-
-    Returns: Ok(()) when the transaction committed, or Err(RepositoryError).
-
-    Error Handling: A version miss on the upsert (zero affected rows) is Conflict; any other
-    failure is Unavailable, logged. Local writes are upserts, so a duplicated key updates the row
-    rather than raising a unique-key violation.
-
-    Side Effects: Writes the route and its steps.
-
-    Performance: One transaction, bounded by DEVICE_MAX_STEPS_PER_RUN.
-
-    Thread Safety: Takes &self and &Route; the adapter serializes the write.
-
-    Testing Support: Save, reload and compare the aggregate value for value.
-
-    Visibility: pub - the trait impl is the public path.
-
-    Panics: None
-
-    Generics: None
-    Lifetimes: The future borrows self and route.
-
-    Created_on: 23rd-Oct-2026
-    Created_by: Rusty
-    Updated_on: N/A
-    Updated_by: N/A
-    Reviewed_by: Tech Lead
-    Review_date: N/A
-    Domain_expert: Platform Engineer
-    Related_tickets: N/A
-    */
-    async fn save(&self, route: &Route) -> Result<(), RepositoryError> {
-        let model = RouteModel::from_domain(route, self.codec.as_ref());
-        self.database
-            .with_connection(move |connection| {
-                let transaction = connection
-                    .unchecked_transaction()
-                    .map_err(|_| RepositoryError::Unavailable)?;
-                transaction
-                    .execute(
-                        "DELETE FROM route_step
-                         WHERE app_package = ?1 AND app_version_code = ?2 AND fingerprint = ?3",
-                        params![model.app_package, model.app_version_code, model.fingerprint],
-                    )
-                    .map_err(|_| RepositoryError::Unavailable)?;
-                let updated = transaction
-                    .execute(
-                        "INSERT INTO route
-                             (app_package, app_version_code, fingerprint,
-                              recorded_at_ms, last_used_at_ms, version)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-                         ON CONFLICT(app_package, app_version_code, fingerprint)
-                         DO UPDATE SET recorded_at_ms = excluded.recorded_at_ms,
-                                       last_used_at_ms = excluded.last_used_at_ms,
-                                       version = excluded.version
-                         WHERE route.version + 1 = excluded.version",
-                        params![
-                            model.app_package,
-                            model.app_version_code,
-                            model.fingerprint,
-                            model.recorded_at_ms,
-                            model.last_used_at_ms,
-                            model.version
-                        ],
-                    )
-                    .map_err(|_| RepositoryError::Unavailable)?;
-                if updated == 0 {
-                    return Err(RepositoryError::Conflict);
-                }
-                for step in model.steps {
-                    transaction
-                        .execute(
-                            "INSERT INTO route_step
-                                 (app_package, app_version_code, fingerprint,
-                                  step_index, element_id, role, field_class, bounds)
-                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-                            params![
-                                model.app_package,
-                                model.app_version_code,
-                                model.fingerprint,
-                                step.step_index,
-                                step.element_id,
-                                step.role,
-                                step.field_class,
-                                step.bounds
-                            ],
-                        )
-                        .map_err(|_| RepositoryError::Unavailable)?;
-                }
-                transaction.commit().map_err(|_| RepositoryError::Unavailable)
-            }, map_sqlite_error)
-            .await
+impl<C: RouteStorageCodec + 'static> ReceivedRouteRepository for SqliteReceivedRouteRepository<C> {
+    async fn insert(&self, route: &ReceivedRoute) -> Result<(), RepositoryError> {
+        let row = ReceivedRouteModel::from_domain(route, self.codec.as_ref());
+        let inserted = self.database.with_connection(move |connection| {
+            connection.execute(INSERT_RECEIVED_ROUTE, params![
+                row.loan_id, row.step_id, row.route_id, row.body, row.verdict,
+                row.received_at_ms,
+            ]).map_err(|_| RepositoryError::Unavailable)
+        }, |_| RepositoryError::Unavailable).await?;
+        // Zero rows: the scope already holds a route, which is never replaced.
+        if inserted == 0 { Err(RepositoryError::Conflict) } else { Ok(()) }
     }
 
-    /// Deletes the route and its steps; deleting a missing route is Ok(()).
-    async fn delete(&self, key: &RouteKey) -> Result<(), RepositoryError> {
-        let app_package = key.app_package().as_str().to_owned();
-        let app_version_code = i64::from(key.app_version_code().get());
-        let fingerprint = key.fingerprint().to_hex();
-        self.database
-            .with_connection(move |connection| {
-                connection
-                    .execute(
-                        "DELETE FROM route
-                         WHERE app_package = ?1 AND app_version_code = ?2 AND fingerprint = ?3",
-                        params![app_package, app_version_code, fingerprint],
-                    )
-                    .map(|_| ())
-                    .map_err(|_| RepositoryError::Unavailable)
-            }, map_sqlite_error)
-            .await
+    async fn update_verdict(&self, route: &ReceivedRoute) -> Result<(), RepositoryError> {
+        let row = ReceivedRouteModel::from_domain(route, self.codec.as_ref());
+        let updated = self.database.with_connection(move |connection| {
+            connection.execute(UPDATE_RECEIVED_ROUTE_VERDICT, params![
+                row.verdict, row.loan_id, row.step_id, row.route_id, row.version,
+            ]).map_err(|_| RepositoryError::Unavailable)
+        }, |_| RepositoryError::Unavailable).await?;
+        // Zero rows: a newer write moved the version or the row was deleted; nothing changed.
+        if updated == 0 { Err(RepositoryError::Conflict) } else { Ok(()) }
     }
 
-    /// Returns at most `limit` keys, newest first.
-    async fn list_recent(&self, limit: u32) -> Result<Vec<RouteKey>, RepositoryError> {
-        let limit = i64::from(limit);
-        let rows = self
-            .database
-            .with_connection(
-                move |connection| {
-                    let mut statement = connection
-                        .prepare_cached(
-                            "SELECT app_package, app_version_code, fingerprint
-                             FROM route ORDER BY last_used_at_ms DESC LIMIT ?1",
-                        )
-                        .map_err(|_| RepositoryError::Unavailable)?;
-                    statement
-                        .query_map(params![limit], |row| {
-                            Ok((
-                                row.get::<_, String>("app_package")?,
-                                row.get::<_, i64>("app_version_code")?,
-                                row.get::<_, String>("fingerprint")?,
-                            ))
-                        })
-                        .map_err(|_| RepositoryError::Unavailable)?
-                        .collect::<Result<Vec<_>, _>>()
-                        .map_err(|_| RepositoryError::Unavailable)
-                },
-                map_sqlite_error,
-            )
-            .await?;
+    async fn find_for_step(
+        &self,
+        scope: &RouteScope,
+    ) -> Result<Option<ReceivedRoute>, RepositoryError> {
+        let loan_id = scope.loan_id().to_hyphenated();
+        let step_id = scope.step_id().to_hyphenated();
+        let row = self.database.with_connection(move |connection| {
+            connection
+                .query_row(
+                    SELECT_RECEIVED_ROUTE,
+                    params![loan_id, step_id],
+                    ReceivedRouteModel::try_from_row,
+                )
+                .optional().map_err(|_| RepositoryError::Unavailable)
+        }, |_| RepositoryError::Unavailable).await?;
+        row.map(|row| row.try_into_domain(self.codec.as_ref(), self.device)).transpose()
+    }
 
-        rows.into_iter()
-            .map(|(app_package, app_version_code, fingerprint)| {
-                route_key_from_columns(&app_package, app_version_code, &fingerprint)
-            })
-            .collect()
+    async fn delete_for_step(&self, scope: &RouteScope) -> Result<(), RepositoryError> {
+        let loan_id = scope.loan_id().to_hyphenated();
+        let step_id = scope.step_id().to_hyphenated();
+        self.database.with_connection(move |connection| {
+            connection.execute(DELETE_RECEIVED_ROUTE, params![loan_id, step_id])
+                .map(|_| ()).map_err(|_| RepositoryError::Unavailable)
+        }, |_| RepositoryError::Unavailable).await
     }
 }
 """

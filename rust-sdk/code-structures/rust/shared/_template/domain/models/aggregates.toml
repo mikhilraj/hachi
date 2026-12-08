@@ -4,7 +4,7 @@
 [metadata]
 category = "aggregates"
 layer = "domain"
-description = "Aggregate roots that own their invariants: Route (a recorded replay sequence) and CirculationRun (the device portion of one task's run, holding the task's PlaceholderMap and StepBudget)"
+description = "Aggregate roots that own their invariants: ReceivedRoute (one verified signed route the device never builds or extends) and CirculationRun (the device portion of one task's run, holding the task's PlaceholderMap and StepBudget)"
 rust_type = "struct"
 
 # ============================================================
@@ -88,7 +88,7 @@ description = "Creates a new aggregate from validated values; the only construct
 name = "id"
 visibility = "pub"
 signature = "pub fn id(&self) -> {AggregateId}"
-description = "Returns the aggregate's identity (RouteKey or RunId), never a mutable reference to it"
+description = "Returns the aggregate's identity (RouteId or RunId), never a mutable reference to it"
 
 [[methods.common]]
 name = "updated_at"
@@ -139,63 +139,58 @@ use_comment_structure = true
 # ============================================================
 [examples]
 output_example = """
-// crates/catalogue/domain/src/models/aggregates/route.rs
-//
-// One aggregate per file, re-exported from models/aggregates/mod.rs:
-//     pub mod route;
-//     pub use route::Route;
-//
-// The fields are private. Every read goes through a getter; every change
-// goes through a method that enforces the invariant. The aggregate never
-// reads a clock, mints an id or touches the store.
-
-use shared_common_domain::models::value_objects::RouteKey;
-use shared_kernel_domain::Timestamp;
-use shared_screen_domain::constants::DEVICE_MAX_STEPS_PER_RUN;
+// crates/catalogue/domain/src/models/aggregates/received_route.rs
+use shared_api_domain::{
+    RouteBody, RouteId, RouteStep, RouteVerdict, ScreenFingerprint, MAX_ROUTE_PAYLOAD_BYTES,
+    MAX_ROUTE_STEPS,
+};
+use shared_kernel_domain::{DeviceId, Timestamp};
 use shared_step_domain::errors::RouteError;
-use shared_step_domain::models::entities::RouteStep;
-use shared_step_domain::models::types::collections::RouteSteps;
+use shared_step_domain::models::value_objects::RouteScope;
+
+use crate::specifications::route_within_limits_specification::RouteWithinLimitsSpecification;
 
 /*
-Purpose: Route is the routes module's aggregate root: a recorded, ordered sequence of steps for
-one app package, app version and screen fingerprint, kept so a later run can replay the sequence
-instead of asking the backend for a decision. It owns its invariants: a route has at least one
-step, at most DEVICE_MAX_STEPS_PER_RUN steps, and its steps are indexed 0, 1, 2, ... with no gap.
-A replayed step that no longer matches the screen is a normal miss at replay, not a route error,
-so the aggregate never has to know the current screen. The key bundling package, version and
-fingerprint makes a route valid only for the exact screen it was recorded on.
+Purpose: ReceivedRoute is the routes module's aggregate root for one verified signed route: the
+route the backend signed for one (loan_id, step_id) and this device, admitted after
+RouteVerifier checked its signature. The device never builds, extends, edits, re-signs or shares
+a route; the only change this aggregate allows is the replay verdict, and the route ends by
+deletion at step end, task end, expiry or wipe. Its id is the route_id inside the signed body,
+so construction and rehydration read it from the verified body.
 
 Aggregate Identity:
-- `RouteKey { app_package, app_version_code, screen_fingerprint }`: the route's identity and its
-  storage key; a new screen or app version is a distinct route
+- `RouteId`: the route_id the signature covers; the store keeps one row per RouteScope
 
 Invariants:
-- steps is never empty (Empty)
-- steps never exceeds DEVICE_MAX_STEPS_PER_RUN (TooManySteps)
-- the appended step's index equals the current length (NonContiguousStepIndex)
+- the body has at most MAX_ROUTE_STEPS steps and entry fingerprints, and its canonical bytes
+  are at most MAX_ROUTE_PAYLOAD_BYTES
+- the body's task, step and device equal the scope it was received for and this device
+- the body never changes after admission; the verdict only moves from Used to Diverged
+- `version` is the stored row's version, so a stale copy never overwrites a newer row
 
 Business Implications:
-- A replay can walk the route without re-checking each index
-- A route cannot grow without bound in the encrypted store
-- Recording an exact screen keeps a stale route from acting on a different one
+- A route replays only the steps the backend signed for this task, step and device
+- An oversized or misbound body never reaches replay, not even from a corrupted row
+- A replay that diverged once stays diverged
 
 Usage Context:
-- ReplayRouteApplicationService, which loads a route and walks its steps
-- RecordRouteApplicationService, which builds and appends steps
-- RouteRepository, which persists and restores the aggregate
+- The device-step executor, which admits a route after the signature check
+- ReceivedRouteRepository, which inserts, updates and rehydrates it
+- ReceivedRouteApplicationService, which replays it step by step
 
 Fields:
-- key: the route's identity
-- steps: the ordered RouteSteps collection
-- recorded_at: when the first step was recorded
-- last_used_at: when replay last reached the route, updated by touch
-- version: bumped on every change, the store's optimistic-lock value
+- id: the signed route id
+- scope: the task and step it was received for
+- body: the verified signed body
+- verdict: Used until the first mismatch, then Diverged
+- version: the stored version this copy was read with, 0 before the first insert
+- received_at: when it was admitted
 
 Generics: None
 Lifetimes: None
 
 Created_on: 23rd-Oct-2026
-Created_by: Rusty
+Created_by: {developer.name}
 Updated_on: N/A
 Updated_by: N/A
 Reviewed_by: Tech Lead
@@ -203,314 +198,123 @@ Review_date: N/A
 Domain_expert: Product Owner
 Related_tickets: N/A
 */
-#[derive(Debug, Clone, PartialEq)]
-pub struct Route {
-    /// The route's identity and storage key
-    key: RouteKey,
+pub struct ReceivedRoute {
+    /// The signed route id
+    id: RouteId,
 
-    /// The ordered steps, never empty
-    steps: RouteSteps,
+    /// The task and step the route was received for
+    scope: RouteScope,
 
-    /// When the first step was recorded
-    recorded_at: Timestamp,
+    /// The verified signed body; never changed after admission
+    body: RouteBody,
 
-    /// When replay last reached this route
-    last_used_at: Timestamp,
+    /// Used until the first mismatch, then Diverged
+    verdict: RouteVerdict,
 
-    /// The optimistic-lock version, bumped on every change
+    /// The stored version this copy was read with, 0 before the first insert
     version: u32,
+
+    /// When the route was admitted
+    received_at: Timestamp,
 }
 
-/*
-Purpose: Inherent impl of Route holding its validated constructor, the one append method, the
-read-only touch that records a use, and the getters the application and the persistence mapper
-need. Every mutation takes the current Timestamp from the caller, so the aggregate stays free of
-a clock; every failure is a RouteError, never a technical error.
-
-Construction Rules:
-- `new` refuses an empty first step (RouteError::Empty) and a count above the device limit
-- `append_step` refuses a step whose index is not the next one and a route at its limit
-- `touch` changes only last_used_at and version; it cannot fail
-
-Methods Overview:
-`new()`: builds a route from its key and first step, stamped with `now`
-`rehydrate()`: rebuilds a saved route from its stored parts, for the repository
-`append_step()`: appends the next indexed step, or refuses it
-`touch()`: records that replay used the route
-`key()`, `steps()`, `recorded_at()`, `last_used_at()`, `version()`: read-only access
-
-Generics: None
-Lifetimes: None
-
-Created_on: 23rd-Oct-2026
-Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
-Reviewed_by: Tech Lead
-Review_date: N/A
-Domain_expert: Product Owner
-Related_tickets: N/A
-*/
-impl Route {
-    /*
-    Purpose: Builds a route from its key and its first step. The first step must exist and must
-    be indexed zero; a route with no step can never be replayed, so it is refused at construction
-    rather than left empty in the store. The caller supplies the timestamp from its Clock.
-
-    Parameters:
-    - `key: RouteKey`: the route's identity
-    - `first_step: RouteStep`: the step at index 0
-    - `now: Timestamp`: the recording time, from the Clock contract
-
-    Returns:
-    Ok(Route) with one step, or Err(RouteError::Empty) when the step is absent (the caller built
-    a route without one) or Err(RouteError::NonContiguousStepIndex { index }) when it is not 0.
-
-    Error Handling: The two refusals are RouteError variants; nothing is logged here.
-
-    Side Effects: None
-
-    Pre/Post Conditions:
-    Pre: the key was computed from the recorded screen
-    Post: steps has exactly one entry at index 0
-
-    Performance: O(1) - one move into the collection
-
-    Thread Safety: Takes its arguments by value; the result is Send + Sync
-
-    Testing Support: Tests pass a fixed key and step and compare the aggregate value for value
-
-    Visibility: pub - the recorder and the repository mapper call it.
-
-    Panics: None
-
-    Generics: None
-    Lifetimes: None
-
-    Created_on: 23rd-Oct-2026
-    Created_by: Rusty
-    Updated_on: N/A
-    Updated_by: N/A
-    Reviewed_by: Tech Lead
-    Review_date: N/A
-    Domain_expert: Product Owner
-    Related_tickets: N/A
-    */
-    pub fn new(key: RouteKey, first_step: RouteStep, now: Timestamp) -> Result<Self, RouteError> {
-        if first_step.index() != 0 {
-            return Err(RouteError::NonContiguousStepIndex {
-                index: first_step.index(),
-            });
-        }
-
-        let steps = RouteSteps::new(vec![first_step])?;
-
-        Ok(Self {
-            key,
-            steps,
-            recorded_at: now,
-            last_used_at: now,
-            version: 0,
-        })
-    }
-
-    /*
-    Purpose: Rebuilds a saved route from its stored parts, for the repository mapper only. It
-    restores the version and the timestamps the store kept, and it re-checks the two invariants a
-    corrupted row could break: a route has at least one step and at most the device limit. It is
-    the one constructor that does not stamp `now`, because the times are the saved ones.
-
-    Parameters:
-    - `key: RouteKey`: the stored key
-    - `steps: RouteSteps`: the stored steps, in index order
-    - `recorded_at: Timestamp`: the stored recording time
-    - `last_used_at: Timestamp`: the stored last-use time
-    - `version: u32`: the stored optimistic-lock version
-
-    Returns:
-    Ok(Route), or Err(RouteError::Empty) when the row has no step, or
-    Err(RouteError::TooManySteps { max }) when it exceeds the device limit.
-
-    Error Handling: Both refusals leave nothing half-built; the repository maps them to
-    RepositoryError::Unavailable and logs the row.
-
-    Side Effects: None
-
-    Pre/Post Conditions:
-    Pre: the repository loaded every step of the route
-    Post: the aggregate equals the one that was saved
-
-    Performance: O(steps)
-
-    Thread Safety: Takes its arguments by value; the result is Send + Sync
-
-    Testing Support: The save/load round trip compares the rebuilt aggregate with the original
-
-    Visibility: pub - the repository mapper calls it.
-
-    Panics: None
-
-    Generics: None
-    Lifetimes: None
-
-    Created_on: 23rd-Oct-2026
-    Created_by: Rusty
-    Updated_on: N/A
-    Updated_by: N/A
-    Reviewed_by: Tech Lead
-    Review_date: N/A
-    Domain_expert: Product Owner
-    Related_tickets: N/A
-    */
-    pub fn rehydrate(
-        key: RouteKey,
-        steps: RouteSteps,
-        recorded_at: Timestamp,
-        last_used_at: Timestamp,
-        version: u32,
+impl ReceivedRoute {
+    /// Admits a verified body for one scope on this device, at version 0. It refuses a body over
+    /// MAX_ROUTE_STEPS or MAX_ROUTE_PAYLOAD_BYTES and one bound to another task, step or device.
+    pub fn verified(
+        body: RouteBody,
+        scope: RouteScope,
+        device: DeviceId,
+        received_at: Timestamp,
     ) -> Result<Self, RouteError> {
-        if steps.is_empty() {
-            return Err(RouteError::Empty);
+        Self::admit(body, scope, device, RouteVerdict::Used, 0, received_at)
+    }
+
+    /// Restores a stored row through the same limits and binding, with its stored verdict and
+    /// version; a row that fails them is refused, never repaired.
+    pub fn rehydrate(
+        body: RouteBody,
+        scope: RouteScope,
+        device: DeviceId,
+        verdict: RouteVerdict,
+        version: u32,
+        received_at: Timestamp,
+    ) -> Result<Self, RouteError> {
+        Self::admit(body, scope, device, verdict, version, received_at)
+    }
+
+    /// The one admission check shared by both constructors.
+    fn admit(
+        body: RouteBody,
+        scope: RouteScope,
+        device: DeviceId,
+        verdict: RouteVerdict,
+        version: u32,
+        received_at: Timestamp,
+    ) -> Result<Self, RouteError> {
+        let limits = RouteWithinLimitsSpecification;
+        if !limits.counts_satisfied_by(&body) {
+            return Err(RouteError::TooManySteps { max: MAX_ROUTE_STEPS });
         }
-        if steps.len() > DEVICE_MAX_STEPS_PER_RUN as usize {
-            return Err(RouteError::TooManySteps {
-                max: DEVICE_MAX_STEPS_PER_RUN,
-            });
+        if !limits.payload_satisfied_by(&body.canonical_bytes()) {
+            return Err(RouteError::PayloadTooLarge { max: MAX_ROUTE_PAYLOAD_BYTES });
+        }
+        // The signed [api] vocabulary calls this task_id; locally the same id is LoanId.
+        if body.task_id() != scope.loan_id()
+            || body.step_id() != scope.step_id()
+            || body.device_id() != device
+        {
+            return Err(RouteError::WrongBinding);
         }
         Ok(Self {
-            key,
-            steps,
-            recorded_at,
-            last_used_at,
+            // The id the signature covers: route_id inside the verified body.
+            id: body.route_id(),
+            scope,
+            body,
+            verdict,
             version,
+            received_at,
         })
     }
 
-    /*
-    Purpose: Appends the next step of the route. The step's index must equal the current step
-    count, so the replay loop can walk 0, 1, 2, ... without gaps; a route at
-    DEVICE_MAX_STEPS_PER_RUN refuses another step. It bumps the version, which the store uses for
-    its optimistic check.
+    pub fn id(&self) -> RouteId { self.id }
+    pub fn body(&self) -> &RouteBody { &self.body }
+    pub fn verdict(&self) -> &RouteVerdict { &self.verdict }
+    pub fn version(&self) -> u32 { self.version }
+    pub fn received_at(&self) -> Timestamp { self.received_at }
 
-    Parameters:
-    - `step: RouteStep`: the next step, already indexed by the recorder
-    - `now: Timestamp`: the change time, from the Clock contract
+    pub fn scope(&self) -> &RouteScope {
+        &self.scope
+    }
 
-    Returns:
-    Ok(()) when the step was appended, or Err(RouteError::TooManySteps { max }) at the limit or
-    Err(RouteError::NonContiguousStepIndex { index }) for a wrong index.
-
-    Error Handling: Both refusals leave the aggregate unchanged; the caller records nothing.
-
-    Side Effects: Appends one step and bumps version.
-
-    Pre/Post Conditions:
-    Pre: the step was recorded on this route's screen
-    Post: steps.len() grew by one and the last index is steps.len() - 1
-
-    Performance: O(1) amortized; the collection is capped
-
-    Thread Safety: Takes &mut self, so the caller serializes changes
-
-    Testing Support: Append a step and assert the index sequence; append past the cap and assert
-    TooManySteps
-
-    Visibility: pub - the recorder calls it.
-
-    Panics: None
-
-    Generics: None
-    Lifetimes: None
-
-    Created_on: 23rd-Oct-2026
-    Created_by: Rusty
-    Updated_on: N/A
-    Updated_by: N/A
-    Reviewed_by: Tech Lead
-    Review_date: N/A
-    Domain_expert: Product Owner
-    Related_tickets: N/A
-    */
-    pub fn append_step(&mut self, step: RouteStep, now: Timestamp) -> Result<(), RouteError> {
-        let next_index = self.steps.len() as u32;
-        if step.index() != next_index {
-            return Err(RouteError::NonContiguousStepIndex {
-                index: step.index(),
-            });
+    /// A mismatch ends replay for this signed route, even if a later fingerprint matches.
+    pub fn next_matching_step(
+        &mut self,
+        position: u32,
+        observed: &ScreenFingerprint,
+    ) -> Option<RouteStep> {
+        if !matches!(self.verdict, RouteVerdict::Used) {
+            return None;
         }
-        if next_index >= DEVICE_MAX_STEPS_PER_RUN {
-            return Err(RouteError::TooManySteps {
-                max: DEVICE_MAX_STEPS_PER_RUN,
-            });
+        let index = u16::try_from(position).ok()?;
+        let step = self.body.steps().get(usize::from(index))?;
+        if step.expect() == observed {
+            return Some(step.clone());
         }
-
-        self.steps.push(step)?;
-        self.last_used_at = now;
-        self.version = self.version.saturating_add(1);
-        Ok(())
+        self.mark_diverged(index);
+        None
     }
 
-    /*
-    Purpose: Records that replay reached this route, without changing its steps. The store uses
-    last_used_at to order routes for eviction; touch is the only write a successful replay makes.
-
-    Parameters:
-    - `now: Timestamp`: the use time, from the Clock contract
-
-    Side Effects: Sets last_used_at and bumps version.
-
-    Returns: Nothing; it cannot fail.
-
-    Panics: None
-
-    Generics: None
-    Lifetimes: None
-
-    Created_on: 23rd-Oct-2026
-    Created_by: Rusty
-    Updated_on: N/A
-    Updated_by: N/A
-    Reviewed_by: Tech Lead
-    Review_date: N/A
-    Domain_expert: Product Owner
-    Related_tickets: N/A
-    */
-    pub fn touch(&mut self, now: Timestamp) {
-        self.last_used_at = now;
-        self.version = self.version.saturating_add(1);
-    }
-
-    /// Returns the route's identity.
-    pub fn key(&self) -> &RouteKey {
-        &self.key
-    }
-
-    /// Returns the route's ordered steps.
-    pub fn steps(&self) -> &RouteSteps {
-        &self.steps
-    }
-
-    /// Returns when the route was first recorded.
-    pub fn recorded_at(&self) -> Timestamp {
-        self.recorded_at
-    }
-
-    /// Returns when replay last used the route.
-    pub fn last_used_at(&self) -> Timestamp {
-        self.last_used_at
-    }
-
-    /// Returns the optimistic-lock version.
-    pub fn version(&self) -> u32 {
-        self.version
+    pub fn mark_diverged(&mut self, index: u16) {
+        self.verdict = RouteVerdict::Diverged { diverged_at: index };
     }
 }
 
 // crates/circulation/domain/src/models/aggregates/circulation_run.rs
 
-use shared_api_domain::{ApprovalKind, StepIndex, StepOutcome};
-use shared_common_domain::{RunId, RunStatus};
-use shared_kernel_domain::{LoanId, Timestamp};
+use shared_api_domain::{Action, ApprovalDecision, ApprovalKind, StepIndex, StepOutcome};
+use shared_common_domain::{IdempotencyKey, RunId, RunStatus};
+use shared_kernel_domain::{ApprovalId, LoanId, Timestamp};
 use shared_step_domain::{PlaceholderMap, StepBudget};
 
 use crate::errors::CirculationRunError;
@@ -535,6 +339,8 @@ Invariants:
 - the remaining budget never increases and never goes below zero
 - a finished, failed or cancelled run accepts no further step
 - a step index advances by exactly one per recorded step
+- a grant covers only the step it was requested at and the exact action the user approved, and
+  the next recorded step consumes it
 
 Business Implications:
 - A looping screen cannot run a task's battery down: the budget ends the run
@@ -554,13 +360,16 @@ Fields:
 - placeholders: the task's placeholder map
 - current_step: the index of the step in flight, or None before the first
 - approval: the pending approval request while AwaitingApproval, cleared when the run leaves it
+- pending_action: the exact action the pending approval covers, kept beside the request
+- decision_key: the decision and IdempotencyKey sent for the pending approval, reused on a retry
+- grant: the acknowledged ApprovalGrant for one step and one exact action, consumed on use
 - started_at, updated_at: Clock-supplied times
 
 Generics: None
 Lifetimes: None
 
 Created_on: 23rd-Oct-2026
-Created_by: Rusty
+Created_by: {developer.name}
 Updated_on: N/A
 Updated_by: N/A
 Reviewed_by: Tech Lead
@@ -591,8 +400,14 @@ pub struct CirculationRun {
     /// The pending approval request while the run is AwaitingApproval, or None otherwise
     approval: Option<ApprovalRequest>,
 
-    /// Backend-acknowledged sign-off for the next step only.
-    grant: Option<ApprovalKind>,
+    /// The exact action the pending approval covers, or None when nothing is pending
+    pending_action: Option<Action>,
+
+    /// The decision being sent for the pending approval and its one idempotency key
+    decision_key: Option<(ApprovalDecision, IdempotencyKey)>,
+
+    /// Backend-acknowledged sign-off for one step and one exact action; single use
+    grant: Option<ApprovalGrant>,
 
     /// When the run started
     started_at: Timestamp,
@@ -616,16 +431,19 @@ Methods Overview:
 `new()`: creates a Running run
 `record_step()`: consumes budget and records the step's outcome
 `transition()`: moves to a new status when the graph allows it and clears the pending approval
-`park_on_approval()`: stores the pending request and enters AwaitingApproval
-`acknowledge_approval()`: resumes with the matching grant until the next recorded step
-`status()`, `budget()`, `placeholders()`, `loan_id()`, `current_step()`, `approval()`: read-only
-access
+`park_on_approval()`: stores the pending request and the exact action, and enters
+AwaitingApproval
+`decision_key()`: returns the one idempotency key of a decision on the pending approval
+`acknowledge_approval()`: resumes with a grant bound to the approved step and action
+`grant_for()`: the sign-off for one action at one step, only when both are the approved ones
+`status()`, `budget()`, `placeholders()`, `loan_id()`, `current_step()`, `approval()`, `grant()`:
+read-only access
 
 Generics: None
 Lifetimes: None
 
 Created_on: 23rd-Oct-2026
-Created_by: Rusty
+Created_by: {developer.name}
 Updated_on: N/A
 Updated_by: N/A
 Reviewed_by: Tech Lead
@@ -654,7 +472,7 @@ impl CirculationRun {
     Lifetimes: None
 
     Created_on: 23rd-Oct-2026
-    Created_by: Rusty
+    Created_by: {developer.name}
     Updated_on: N/A
     Updated_by: N/A
     Reviewed_by: Tech Lead
@@ -677,6 +495,8 @@ impl CirculationRun {
             placeholders,
             current_step: None,
             approval: None,
+            pending_action: None,
+            decision_key: None,
             grant: None,
             started_at: now,
             updated_at: now,
@@ -700,7 +520,8 @@ impl CirculationRun {
 
     Error Handling: Both refusals leave the run unchanged.
 
-    Side Effects: Consumes one budget unit and advances the step index.
+    Side Effects: Consumes one budget unit, advances the step index and consumes the grant: a
+    sign-off authorises one recorded step, whatever its outcome.
 
     Pre/Post Conditions:
     Pre: the run is Running and has budget left
@@ -721,7 +542,7 @@ impl CirculationRun {
     Lifetimes: None
 
     Created_on: 23rd-Oct-2026
-    Created_by: Rusty
+    Created_by: {developer.name}
     Updated_on: N/A
     Updated_by: N/A
     Reviewed_by: Tech Lead
@@ -766,7 +587,8 @@ impl CirculationRun {
 
     Error Handling: An illegal move leaves the status unchanged.
 
-    Side Effects: Sets status and updated_at, and clears the pending approval.
+    Side Effects: Sets status and updated_at, and clears the pending approval, its action, its
+    decision key and any grant.
 
     Pre/Post Conditions:
     Pre: the run exists
@@ -786,7 +608,7 @@ impl CirculationRun {
     Lifetimes: None
 
     Created_on: 23rd-Oct-2026
-    Created_by: Rusty
+    Created_by: {developer.name}
     Updated_on: N/A
     Updated_by: N/A
     Reviewed_by: Tech Lead
@@ -807,26 +629,31 @@ impl CirculationRun {
         }
         self.status = next;
         self.approval = None;
+        self.pending_action = None;
+        self.decision_key = None;
         self.grant = None;
         self.updated_at = now;
         Ok(())
     }
 
     /*
-    Purpose: Parks the run on one approval: only a Running run may enter AwaitingApproval, and the
-    request is kept so a decided view can carry its amount, summary and expiry after the wire
-    answer, which has no such fields. The run leaves the wait through transition(), which clears
-    the request.
+    Purpose: Parks the run on one approval for one exact action: only a Running run may enter
+    AwaitingApproval. The request is kept so a decided view can carry its amount, summary and
+    expiry after the wire answer, which has no such fields, and the action is kept so the grant
+    the backend acknowledges authorises that action and no other. The run leaves the wait
+    through transition(), which clears both.
 
     Parameters:
     - `approval: ApprovalRequest`: the pending approval the run waits on
+    - `action: Action`: the exact action policy asked the user to approve
     - `now: Timestamp`: the change time
 
     Returns: Ok(()) when the run was Running, or Err(CirculationRunError::NotRunning { status }).
 
     Error Handling: A refusal leaves the run unchanged.
 
-    Side Effects: Sets status to AwaitingApproval, stores the request and stamps updated_at.
+    Side Effects: Sets status to AwaitingApproval, stores the request and the action, drops any
+    earlier grant or decision key and stamps updated_at.
 
     Pre/Post Conditions:
     Pre: the run is Running
@@ -846,7 +673,7 @@ impl CirculationRun {
     Lifetimes: None
 
     Created_on: 23rd-Oct-2026
-    Created_by: Rusty
+    Created_by: {developer.name}
     Updated_on: N/A
     Updated_by: N/A
     Reviewed_by: Tech Lead
@@ -857,6 +684,7 @@ impl CirculationRun {
     pub fn park_on_approval(
         &mut self,
         approval: ApprovalRequest,
+        action: Action,
         now: Timestamp,
     ) -> Result<(), CirculationRunError> {
         if self.status != RunStatus::Running {
@@ -872,8 +700,32 @@ impl CirculationRun {
         self.status = RunStatus::AwaitingApproval;
         self.updated_at = now;
         self.grant = None;
+        self.decision_key = None;
         self.approval = Some(approval);
+        self.pending_action = Some(action);
         Ok(())
+    }
+
+    /// Returns the one idempotency key of `decision` on the pending approval: the stored key when
+    /// the same decision was attempted before, else `mint()`, kept for a retry. The caller saves
+    /// the run before it sends the decision, so a retry after a local failure sends the same key.
+    pub fn decision_key(
+        &mut self,
+        id: ApprovalId,
+        decision: ApprovalDecision,
+        mint: impl FnOnce() -> IdempotencyKey,
+    ) -> Result<IdempotencyKey, CirculationRunError> {
+        if !self.approval.as_ref().is_some_and(|request| request.approval_id() == id) {
+            return Err(CirculationRunError::InvalidApproval);
+        }
+        if let Some((stored, key)) = self.decision_key
+            && stored == decision
+        {
+            return Ok(key);
+        }
+        let key = mint();
+        self.decision_key = Some((decision, key));
+        Ok(key)
     }
 
     /// Returns the run's identity.
@@ -911,21 +763,30 @@ impl CirculationRun {
         self.current_step.map(|index| index.next()).unwrap_or_default()
     }
 
-    /// Returns the sign-off valid for this step.
-    pub fn grant(&self) -> Option<ApprovalKind> {
-        self.grant
+    /// Returns the acknowledged grant, if the run holds one.
+    pub fn grant(&self) -> Option<&ApprovalGrant> {
+        self.grant.as_ref()
     }
 
-    /// Applies the backend acknowledgement to the request this run actually parked on.
+    /// Returns the sign-off for `action` at `step`: the grant's kind only when both are exactly
+    /// the approved ones. Another action or amount of the same kind, or another step, gets none.
+    pub fn grant_for(&self, step: StepIndex, action: &Action) -> Option<ApprovalKind> {
+        self.grant.as_ref().filter(|grant| grant.covers(step, action)).map(ApprovalGrant::kind)
+    }
+
+    /// Applies the backend acknowledgement to the request this run actually parked on: the grant
+    /// binds that request, the next step's index and the parked action, and nothing else.
     pub fn acknowledge_approval(
         &mut self,
-        id: shared_kernel_domain::ApprovalId,
+        id: ApprovalId,
         now: Timestamp,
     ) -> Result<(), CirculationRunError> {
-        let kind = self.approval.as_ref().filter(|request| request.approval_id() == id)
-            .ok_or(CirculationRunError::InvalidApproval)?.kind();
+        let request = self.approval.clone().filter(|request| request.approval_id() == id)
+            .ok_or(CirculationRunError::InvalidApproval)?;
+        let action = self.pending_action.clone().ok_or(CirculationRunError::InvalidApproval)?;
+        let step = self.next_step_index();
         self.resume(now)?;
-        self.grant = Some(kind);
+        self.grant = Some(ApprovalGrant { request, step, action });
         Ok(())
     }
 
@@ -942,101 +803,173 @@ impl CirculationRun {
         self.transition(RunStatus::Running, now)
     }
 }
+
+/*
+Purpose: ApprovalGrant is the backend-acknowledged sign-off a CirculationRun holds after
+DecideApprovalHandler approved its pending request: the acknowledged ApprovalRequest (its id,
+kind and amount), the step index it was requested at and the exact Action the user approved -
+its kind, target and every parameter. It authorises that one action at that one step: a
+different target, text or amount of the same ApprovalKind, or the same action at a later step,
+needs its own approval. The run's next recorded step consumes it, whatever the outcome.
+
+Fields:
+- request: the acknowledged approval request
+- step: the step index the approval was requested at
+- action: the exact approved action
+
+Generics: None
+Lifetimes: None
+
+Created_on: 23rd-Oct-2026
+Created_by: {developer.name}
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+#[derive(Debug, Clone, PartialEq)]
+pub struct ApprovalGrant {
+    /// The acknowledged request: approval id, kind, amount, summary and expiry
+    request: ApprovalRequest,
+
+    /// The step index the approval was requested at
+    step: StepIndex,
+
+    /// The exact action the user approved
+    action: Action,
+}
+
+impl ApprovalGrant {
+    /// Returns the approved kind.
+    pub fn kind(&self) -> ApprovalKind {
+        self.request.kind()
+    }
+
+    /// Returns the acknowledged request, amount included.
+    pub fn request(&self) -> &ApprovalRequest {
+        &self.request
+    }
+
+    /// Returns the step index the approval was requested at.
+    pub fn step(&self) -> StepIndex {
+        self.step
+    }
+
+    /// Returns the exact action the user approved.
+    pub fn action(&self) -> &Action {
+        &self.action
+    }
+
+    /// Answers whether this grant authorises `action` at `step`: both must be the approved ones.
+    pub fn covers(&self, step: StepIndex, action: &Action) -> bool {
+        self.step == step && self.action == *action
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use shared_api_domain::{ActionKind, ElementId, Redacted, UntrustedText};
+
+    use super::*;
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    fn at(ms: i64) -> Timestamp {
+        Timestamp::from_unix_millis(ms)
+    }
+
+    fn run() -> Result<CirculationRun, Box<dyn std::error::Error>> {
+        Ok(CirculationRun::new(
+            RunId::from_bytes([2; 16]), LoanId::from_bytes([3; 16]), StepBudget::new(12)?,
+            PlaceholderMap::new(), at(0),
+        ))
+    }
+
+    fn request(run: &CirculationRun, kind: ApprovalKind) -> ApprovalRequest {
+        ApprovalRequest::new(
+            ApprovalId::from_bytes([9; 16]), run.run_id(), run.loan_id(), kind, None,
+            UntrustedText::new(String::from("review")), at(500),
+        )
+    }
+
+    fn pay(target: u16) -> Result<Action, Box<dyn std::error::Error>> {
+        let target = Some(ElementId::new(target));
+        Ok(Action::new(ActionKind::PayFine, target, None, None, None, None, None, None)?)
+    }
+
+    fn notice(text: &str) -> Result<Action, Box<dyn std::error::Error>> {
+        let text = Some(Redacted::new(String::from(text)));
+        Ok(Action::new(ActionKind::SendDueNotice, None, text, None, None, None, None, None)?)
+    }
+
+    /// Parks `run` on `approved`, then applies the backend's acknowledgement.
+    fn approve(run: &mut CirculationRun, kind: ApprovalKind, approved: &Action) -> TestResult {
+        let pending = request(run, kind);
+        run.park_on_approval(pending.clone(), approved.clone(), at(100))?;
+        run.acknowledge_approval(pending.approval_id(), at(110))?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_grant_covers_only_the_approved_action_at_its_step() -> TestResult {
+        let mut run = run()?;
+        let approved = pay(7)?;
+        approve(&mut run, ApprovalKind::MoneyMoving, &approved)?;
+        let step = run.next_step_index();
+        assert_eq!(run.grant_for(step, &approved), Some(ApprovalKind::MoneyMoving));
+        // Another target of the same kind inherits nothing, nor does the same action later.
+        assert_eq!(run.grant_for(step, &pay(8)?), None);
+        assert_eq!(run.grant_for(step.next(), &approved), None);
+        // The recorded step consumes the sign-off.
+        run.record_step(step, StepOutcome::Executed, at(120))?;
+        assert!(run.grant().is_none());
+        assert_eq!(run.grant_for(run.next_step_index(), &approved), None);
+        Ok(())
+    }
+
+    #[test]
+    fn a_message_grant_does_not_cover_another_text_or_amount() -> TestResult {
+        let mut run = run()?;
+        let approved = notice("Your loan of 4.00 is due")?;
+        approve(&mut run, ApprovalKind::OutboundMessage, &approved)?;
+        let step = run.next_step_index();
+        assert_eq!(run.grant_for(step, &notice("Your loan of 9.00 is due")?), None);
+        assert_eq!(run.grant_for(step, &approved), Some(ApprovalKind::OutboundMessage));
+        Ok(())
+    }
+
+    #[test]
+    fn a_retried_decision_reuses_its_one_idempotency_key() -> TestResult {
+        let mut run = run()?;
+        let pending = request(&run, ApprovalKind::MoneyMoving);
+        let id = pending.approval_id();
+        run.park_on_approval(pending, pay(7)?, at(100))?;
+        let first = run.decision_key(id, ApprovalDecision::Approved, || {
+            IdempotencyKey::from_bytes([1; 16])
+        })?;
+        let retry = run.decision_key(id, ApprovalDecision::Approved, || {
+            IdempotencyKey::from_bytes([2; 16])
+        })?;
+        assert_eq!(first, retry);
+        let other = ApprovalId::from_bytes([8; 16]);
+        let refused = run.decision_key(other, ApprovalDecision::Approved, || first);
+        assert!(refused.is_err());
+        Ok(())
+    }
+}
 """
 
 [received_route]
 note = """
-The agent-split replaces the learned Route aggregate with ReceivedRoute: one verified signed
-route for one (loan_id, step_id). It is never built, extended or shared by the device; it is
-stored after RouteVerifier admits it and deleted at step end, task end, expiry and wipe. Its id
-is the route_id inside the signed body, so construction and rehydration read it
-from the verified body, and the store keeps a copy in its own column beside the canonical bytes.
-"""
-example = """
-// crates/catalogue/domain/src/models/aggregates/received_route.rs
-use shared_api_domain::{
-    RouteBody, RouteId, RouteStep, RouteVerdict, ScreenFingerprint, MAX_ROUTE_STEPS,
-};
-use shared_kernel_domain::Timestamp;
-use shared_step_domain::errors::RouteError;
-use shared_step_domain::models::value_objects::RouteScope;
-
-pub struct ReceivedRoute {
-    id: RouteId,
-    scope: RouteScope,
-    body: RouteBody,
-    verdict: RouteVerdict,
-    received_at: Timestamp,
-}
-
-impl ReceivedRoute {
-    pub fn verified(
-        body: RouteBody,
-        scope: RouteScope,
-        received_at: Timestamp,
-    ) -> Result<Self, RouteError> {
-        if body.steps().len() > MAX_ROUTE_STEPS as usize {
-            return Err(RouteError::TooManySteps {
-                max: MAX_ROUTE_STEPS,
-            });
-        }
-        // The signed [api] vocabulary calls this task_id; locally the same id is LoanId.
-        if body.task_id() != scope.loan_id() || body.step_id() != scope.step_id() {
-            return Err(RouteError::WrongBinding);
-        }
-        Ok(Self {
-            // The id the signature covers: route_id inside the verified body.
-            id: body.route_id(),
-            scope,
-            body,
-            verdict: RouteVerdict::Used,
-            received_at,
-        })
-    }
-
-    /// Restores a stored route through the same binding and size validation.
-    pub fn rehydrate(
-        body: RouteBody,
-        scope: RouteScope,
-        verdict: RouteVerdict,
-        received_at: Timestamp,
-    ) -> Result<Self, RouteError> {
-        let mut route = Self::verified(body, scope, received_at)?;
-        route.verdict = verdict;
-        Ok(route)
-    }
-
-    pub fn id(&self) -> RouteId { self.id }
-    pub fn body(&self) -> &RouteBody { &self.body }
-    pub fn verdict(&self) -> &RouteVerdict { &self.verdict }
-    pub fn received_at(&self) -> Timestamp { self.received_at }
-
-    pub fn scope(&self) -> &RouteScope {
-        &self.scope
-    }
-
-    /// A mismatch ends replay for this signed route, even if a later fingerprint matches.
-    pub fn next_matching_step(
-        &mut self,
-        position: u32,
-        observed: &ScreenFingerprint,
-    ) -> Option<RouteStep> {
-        if !matches!(self.verdict, RouteVerdict::Used) {
-            return None;
-        }
-        let index = u16::try_from(position).ok()?;
-        let step = self.body.steps().get(usize::from(index))?;
-        if step.expect() == observed {
-            return Some(step.clone());
-        }
-        self.mark_diverged(index);
-        None
-    }
-
-    pub fn mark_diverged(&mut self, index: u16) {
-        self.verdict = RouteVerdict::Diverged { diverged_at: index };
-    }
-}
+ReceivedRoute is the only route aggregate and the primary example above: one verified signed
+route for one (loan_id, step_id) on this device. There is no learned Route, no RouteKey and no
+append, record or learn method: the device never builds, extends, edits or shares a route. It is
+stored after RouteVerifier admits it and deleted at step end, task end, expiry and wipe. Its id is
+the route_id inside the signed body, so construction and rehydration read it from the verified
+body, and the store keeps a copy in its own column beside the canonical bytes and a version that
+guards every verdict update.
 """
 
 # ============================================================
@@ -1085,7 +1018,7 @@ Generics: None
 Lifetimes: None
 
 Created_on: 23rd-Oct-2026
-Created_by: Rusty
+Created_by: {developer.name}
 Updated_on: N/A
 Updated_by: N/A
 Reviewed_by: Tech Lead
@@ -1192,7 +1125,7 @@ Generics: None
 Lifetimes: None
 
 Created_on: 23rd-Oct-2026
-Created_by: Rusty
+Created_by: {developer.name}
 Updated_on: N/A
 Updated_by: N/A
 Reviewed_by: Tech Lead
@@ -1243,7 +1176,7 @@ Generics: None
 Lifetimes: None
 
 Created_on: 23rd-Oct-2026
-Created_by: Rusty
+Created_by: {developer.name}
 Updated_on: N/A
 Updated_by: N/A
 Reviewed_by: Tech Lead
@@ -1353,7 +1286,7 @@ Generics: None
 Lifetimes: None
 
 Created_on: 23rd-Oct-2026
-Created_by: Rusty
+Created_by: {developer.name}
 Updated_on: N/A
 Updated_by: N/A
 Reviewed_by: Tech Lead
@@ -1461,7 +1394,7 @@ Generics: None
 Lifetimes: None
 
 Created_on: 23rd-Oct-2026
-Created_by: Rusty
+Created_by: {developer.name}
 Updated_on: N/A
 Updated_by: N/A
 Reviewed_by: Tech Lead

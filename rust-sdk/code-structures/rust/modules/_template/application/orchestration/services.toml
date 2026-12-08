@@ -169,7 +169,7 @@ note = "The trait uses the kernel's BoxFuture alias; no SDK-local alias is decla
 # DEPTH: DECISION ORDER AND BUDGET
 # ============================================================
 [service_rules]
-decision_order = "PolicyService -> RouteService -> DecisionService. A policy Block ends the step as PolicyBlocked; a RequireApproval parks the run in AwaitingApproval; a route match replays without the backend; only the decision tier may call PATH_STEPS_DECIDE, with the optional grid image."
+decision_order = "PolicyService -> RouteService -> DecisionService. The policy stage comes first: a grant acknowledged for this step replays exactly the approved action and asks neither the route nor the backend tier. Otherwise a route match replays without the backend and only the decision tier may call PATH_STEPS_DECIDE, with the optional grid image. PolicyService judges every candidate before it acts: a Block ends the step as PolicyBlocked and a RequireApproval parks the run in AwaitingApproval on that exact action."
 budget = "StepBudget is consumed once per finished step; the loop stops before an iteration when the budget is exhausted and ends the run as BudgetExhausted, so a looping screen cannot run the battery down."
 vision = "The vision step runs under spawn_blocking before the backend tier, and only when the screen needs the grid; the resulting GridImageDto is attached to DecisionRequestDto.grid_image."
 retries = "A retryable backend failure (DecisionError::Unavailable, GatewayError::Unavailable) is retried with the same correlation id; a terminal one ends the run."
@@ -285,7 +285,7 @@ D: DecisionService, O: RunObserver, C: Clock, T: ReplyTargetService, U: Circulat
 Lifetimes: None
 
 Created_on: 23rd-Oct-2026
-Created_by: Rusty
+Created_by: {developer.name}
 Updated_on: N/A
 Updated_by: N/A
 Reviewed_by: Tech Lead
@@ -339,7 +339,7 @@ Generics: Same parameters and bounds as the struct.
 Lifetimes: None
 
 Created_on: 23rd-Oct-2026
-Created_by: Rusty
+Created_by: {developer.name}
 Updated_on: N/A
 Updated_by: N/A
 Reviewed_by: Tech Lead
@@ -374,7 +374,7 @@ where
     Lifetimes: None
 
     Created_on: 23rd-Oct-2026
-    Created_by: Rusty
+    Created_by: {developer.name}
     Updated_on: N/A
     Updated_by: N/A
     Reviewed_by: Tech Lead
@@ -400,9 +400,13 @@ where
 
     /*
     Purpose: Runs the observe-decide-act loop for one run. It checks the budget before each
-    iteration, observes the screen, asks policy for a verdict, then route and decision, executes
-    an allowed action, records the step and reports it. A terminal status ends the loop; an
-    approval parks the run; an exhausted budget ends it as BudgetExhausted.
+    iteration and observes the screen, then follows PolicyService -> RouteService ->
+    DecisionService: a grant acknowledged for this step replays exactly the approved action
+    through policy and consults neither the route nor the backend tier; otherwise the verified
+    route's step, and only without one the decision tier, supplies the candidate. PolicyService
+    judges every candidate before anything acts on it: an allowed action executes, a
+    RequireApproval parks the run on that exact action, a Block ends the step as PolicyBlocked.
+    A terminal status ends the loop; an exhausted budget ends it as BudgetExhausted.
 
     Parameters:
     - `run: &mut CirculationRun`: the run to advance
@@ -435,7 +439,7 @@ where
     Lifetimes: None
 
     Created_on: 23rd-Oct-2026
-    Created_by: Rusty
+    Created_by: {developer.name}
     Updated_on: N/A
     Updated_by: N/A
     Reviewed_by: Tech Lead
@@ -470,24 +474,34 @@ where
 
             let snapshot = self.steps.read_screen()?;
             let step_index = run.next_step_index();
-            let context = StepContext::new(run.run_id(), step_index, snapshot, run.grant());
-            let route = self
-                .routes
-                .next_step(scope, step_index.as_u32(), &context.screen().fingerprint())
-                .await
-                .map_err(|_| ApplicationError::Unavailable)?;
-            let action = if let Some(step) = route {
-                Some(step.action().clone())
+            // Policy first: a grant acknowledged for this step names the one approved action.
+            let approved = run.grant().filter(|grant| grant.step() == step_index).cloned();
+            let context = StepContext::new(
+                run.run_id(), step_index, snapshot, approved.as_ref().map(|grant| grant.kind()),
+            );
+            let action = if let Some(grant) = approved {
+                // The approved action is replayed exactly; no route or backend tier is asked.
+                Some(grant.action().clone())
             } else {
-                let request = build_request(&context, run)?;
-                self.decisions.decide(&request).await?.action().cloned()
+                let route = self
+                    .routes
+                    .next_step(scope, step_index.as_u32(), &context.screen().fingerprint())
+                    .await
+                    .map_err(|_| ApplicationError::Unavailable)?;
+                if let Some(step) = route {
+                    Some(step.action().clone())
+                } else {
+                    let request = build_request(&context, run)?;
+                    self.decisions.decide(&request).await?.action().cloned()
+                }
             };
             let Some(action) = action else {
                 run.transition(RunStatus::Done, self.steps.now())?;
                 self.runs.save(run).await?;
                 return Ok(RunStatusDto::from_run(run));
             };
-            match self.steps.attempt(action, run.loan_id(), &context).await? {
+            // PolicyService judges the candidate before it is performed or parked.
+            match self.steps.attempt(action.clone(), run.loan_id(), &context).await? {
                 StepDisposition::Finished(outcome) => {
                     run.record_step(step_index, outcome, self.steps.now())?;
                     self.runs.save(run).await?;
@@ -500,7 +514,7 @@ where
                             .into());
                     }
                     let mut parked = run.clone();
-                    parked.park_on_approval(request, self.steps.now())?;
+                    parked.park_on_approval(request, action, self.steps.now())?;
                     self.runs.save(&parked).await?;
                     *run = parked;
                     return Ok(RunStatusDto::from_run(run));
@@ -511,8 +525,9 @@ where
 
     /*
     Purpose: Continues a run parked in AwaitingApproval after DecideApprovalHandler sent the
-    decision and transitioned the run back to Running. It re-enters the same loop; the approved
-    action is the next decision's, not a stored one.
+    decision and transitioned the run back to Running. It re-enters the same loop, whose policy
+    stage replays exactly the approved action the grant names at its step; a fresh decision is
+    asked for only after that step is recorded and the grant consumed.
 
     Parameters:
     - `run: &mut CirculationRun`: the resumed run
@@ -526,7 +541,7 @@ where
     Lifetimes: None
 
     Created_on: 23rd-Oct-2026
-    Created_by: Rusty
+    Created_by: {developer.name}
     Updated_on: N/A
     Updated_by: N/A
     Reviewed_by: Tech Lead
@@ -593,7 +608,7 @@ Generics: None on the trait; the blanket impl is generic over T: CirculationUseC
 Lifetimes: Every method borrows self for the returned BoxFuture.
 
 Created_on: 23rd-Oct-2026
-Created_by: Rusty
+Created_by: {developer.name}
 Updated_on: N/A
 Updated_by: N/A
 Reviewed_by: Tech Lead
@@ -854,22 +869,27 @@ pub type ReplayRouteApplicationService<R> =
     super::received_route_application_service::ReceivedRouteApplicationService<R>;
 
 // crates/replication/application/src/orchestration/services/flush_queue_application_service.rs
-use shared_kernel_domain::Clock;
+use shared_gateway_domain::errors::GatewayError;
+use shared_kernel_domain::{Clock, Timestamp};
 use shared_gateway_domain::interfaces::technical_contracts::ReportGateway;
 use replication_domain::interfaces::repositories::UploadQueueRepository;
+use replication_domain::models::value_objects::BackoffPolicy;
 use crate::errors::ApplicationError;
 
 /*
 Purpose: FlushQueueApplicationService is the flush use case the upload actor drives: it drains
 the offline queue by priority once, sends each row through its one gateway port and answers the
-highest stored attempt count after the flush. The actor owns only the timing; the use case owns
-the upload logic.
+queue's stored attempt count after the flush. A retryable failure (a transport failure or a
+429 with Retry-After) is written to the row through UploadQueueRepository::reschedule before
+the flush reports: the new attempt count and the next-due time, the larger of the backoff delay
+and the Retry-After. The actor owns only the timing; the use case owns the upload logic.
 
 Methods:
-- `flush_once`: flushes one eligible row and returns the delivered row's attempt count
+- `flush_once`: flushes one eligible row and returns the queue's stored attempt count
 
 Business Implications:
 - One flush sends one row per attempt, with the stored idempotency key
+- A failed attempt, its next-due time and its Retry-After survive a restart
 - A critical row is never skipped for a normal one
 
 Usage Context:
@@ -883,7 +903,7 @@ Generics: None
 Lifetimes: The returned future borrows self.
 
 Created_on: 23rd-Oct-2026
-Created_by: Rusty
+Created_by: {developer.name}
 Updated_on: N/A
 Updated_by: N/A
 Reviewed_by: Tech Lead
@@ -901,6 +921,9 @@ pub struct FlushQueueApplicationService<Q, G, C> {
 
     /// The kernel clock
     clock: C,
+
+    /// The schedule a failed row's next-due time follows
+    backoff: BackoffPolicy,
 }
 
 impl<Q, G, C> FlushQueueApplicationService<Q, G, C>
@@ -909,29 +932,140 @@ where
     G: ReportGateway,
     C: Clock,
 {
-    /// Creates the service from its injected ports.
-    pub fn new(queue: Q, gateway: G, clock: C) -> Self {
+    /// Creates the service from its injected ports and the queue's backoff policy.
+    pub fn new(queue: Q, gateway: G, clock: C, backoff: BackoffPolicy) -> Self {
         Self {
             queue,
             gateway,
             clock,
+            backoff,
         }
     }
 
-    /// Flushes one eligible row and returns the delivered row's attempt count, or None when empty.
+    /// Flushes one eligible row. Some(0) after a delivery, Some(attempts) after a retryable
+    /// failure that was stored on the row first, None when nothing is due; a pause error (401,
+    /// 426) or a terminal rejection is returned and the row's schedule is left as it was.
     pub async fn flush_once(&self) -> Result<Option<u32>, ApplicationError> {
-        let Some(row) = self.queue.next_due(self.clock.now()).await
+        let now = self.clock.now();
+        let Some(row) = self.queue.next_due(now).await
             .map_err(|_| ApplicationError::Unavailable)? else {
             return Ok(None);
         };
-        self.gateway.deliver(&row).await?;
-        self.queue.mark_sent(row.id(), self.clock.now()).await
+        let retry_after_s = match self.gateway.deliver(&row).await {
+            Ok(()) => {
+                self.queue.mark_sent(row.id(), self.clock.now()).await
+                    .map_err(|_| ApplicationError::Unavailable)?;
+                return Ok(Some(0));
+            }
+            Err(GatewayError::Unavailable) => None,
+            Err(GatewayError::Rejected { retry_after_s: Some(seconds), .. }) => Some(seconds),
+            Err(error) => return Err(error.into()),
+        };
+        // The failed attempt is durable before it is reported.
+        let attempts = row.attempts().saturating_add(1);
+        let next_due_at = self.next_due_at(now, attempts, retry_after_s);
+        self.queue.reschedule(row.id(), attempts, next_due_at).await
             .map_err(|_| ApplicationError::Unavailable)?;
-        Ok(Some(row.attempts()))
+        Ok(Some(attempts))
+    }
+
+    /// The row's next-due time: the larger of the backoff delay and the Retry-After, from now.
+    fn next_due_at(&self, now: Timestamp, attempts: u32, retry_after_s: Option<u32>) -> Timestamp {
+        let backoff = self.backoff.delay_for(attempts);
+        let retry_after = std::time::Duration::from_secs(u64::from(retry_after_s.unwrap_or(0)));
+        let wait_ms = i64::try_from(backoff.max(retry_after).as_millis()).unwrap_or(i64::MAX);
+        Timestamp::from_unix_millis(now.as_unix_millis().saturating_add(wait_ms))
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use std::future::Future;
+    use std::sync::Mutex;
+    use std::task::{Context, Poll, Waker};
 
+    use replication_domain::errors::RepositoryError;
+    use shared_common_domain::models::value_objects::QueuedUpload;
+    use shared_common_domain::models::types::enums::UploadKind;
+    use shared_common_domain::IdempotencyKey;
+
+    use super::*;
+
+    /// One row and the last schedule written for it.
+    #[derive(Default)]
+    struct Queue {
+        row: Mutex<Option<QueuedUpload>>,
+        scheduled: Mutex<Option<(u32, Timestamp)>>,
+    }
+
+    impl UploadQueueRepository for &Queue {
+        async fn next_due(&self, _: Timestamp) -> Result<Option<QueuedUpload>, RepositoryError> {
+            Ok(self.row.lock().map_err(|_| RepositoryError::Unavailable)?.clone())
+        }
+
+        async fn mark_sent(&self, _: [u8; 16], _: Timestamp) -> Result<(), RepositoryError> {
+            *self.row.lock().map_err(|_| RepositoryError::Unavailable)? = None;
+            Ok(())
+        }
+
+        async fn reschedule(
+            &self,
+            _: [u8; 16],
+            attempts: u32,
+            next_due_at: Timestamp,
+        ) -> Result<(), RepositoryError> {
+            *self.scheduled.lock().map_err(|_| RepositoryError::Unavailable)? =
+                Some((attempts, next_due_at));
+            Ok(())
+        }
+    }
+
+    /// A backend that answers 429 with a 30-second Retry-After.
+    struct Throttled;
+
+    impl ReportGateway for Throttled {
+        async fn deliver(&self, _: &QueuedUpload) -> Result<(), GatewayError> {
+            Err(GatewayError::Rejected {
+                code: shared_api_domain::ERR_RATE_LIMITED,
+                retry_after_s: Some(30),
+            })
+        }
+    }
+
+    struct Fixed;
+
+    impl Clock for Fixed {
+        fn now(&self) -> Timestamp {
+            Timestamp::from_unix_millis(1_000)
+        }
+    }
+
+    fn ready<F: Future>(future: F) -> F::Output {
+        let mut future = std::pin::pin!(future);
+        let mut context = Context::from_waker(Waker::noop());
+        loop {
+            if let Poll::Ready(output) = future.as_mut().poll(&mut context) {
+                return output;
+            }
+        }
+    }
+
+    #[test]
+    fn a_throttled_delivery_stores_the_attempt_and_retry_after() {
+        let queue = Queue::default();
+        let key = IdempotencyKey::from_bytes([2; 16]);
+        let row = QueuedUpload::new([1; 16], UploadKind::DeviceStepResult, Vec::new(), key, 2);
+        if let Ok(mut slot) = queue.row.lock() {
+            *slot = Some(row);
+        }
+        let service =
+            FlushQueueApplicationService::new(&queue, Throttled, Fixed, BackoffPolicy::new(10, 20));
+        assert_eq!(ready(service.flush_once()).ok(), Some(Some(3)));
+        let scheduled = queue.scheduled.lock().map(|slot| *slot).ok().flatten();
+        // 30 s of Retry-After outweigh the 20 ms backoff cap: due at 1 s + 30 s.
+        assert_eq!(scheduled, Some((3, Timestamp::from_unix_millis(31_000))));
+    }
+}
 """
 
 # ============================================================
@@ -989,7 +1123,7 @@ Generics: None
 Lifetimes: None
 
 Created_on: 23rd-Oct-2026
-Created_by: Rusty
+Created_by: {developer.name}
 Updated_on: N/A
 Updated_by: N/A
 Reviewed_by: Tech Lead
@@ -1143,7 +1277,7 @@ Fields:
 
 Business Implications:
 - The route tier is the only reader of the received route store
-- The service persists a changed route verdict before returning
+- The service persists a changed route verdict before returning, under the row's version
 - A store failure is the port's RepositoryError
 
 Usage Context:
@@ -1157,7 +1291,7 @@ Methods Overview:
 Generics: R is the repository the service holds.
 
 Created_on: 23rd-Oct-2026
-Created_by: Rusty
+Created_by: {developer.name}
 Updated_on: N/A
 Updated_by: N/A
 Reviewed_by: Tech Lead
@@ -1187,7 +1321,9 @@ impl<R: ReceivedRouteRepository> RouteService for ReceivedRouteApplicationServic
         let previous = route.verdict().clone();
         let step = route.next_matching_step(position, observed);
         if route.verdict() != &previous {
-            self.routes.save(&route).await.map_err(repository_error)?;
+            // Guarded by the version this copy was read with: a newer row or a deleted one is
+            // Conflict, never overwritten or recreated.
+            self.routes.update_verdict(&route).await.map_err(repository_error)?;
         }
         Ok(step)
     }

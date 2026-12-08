@@ -110,26 +110,38 @@ rules = """
 # ============================================================
 [repository_interface]
 trait = """
-// crates/catalogue/domain/src/interfaces/repositories/route_repository.rs
+// crates/catalogue/domain/src/interfaces/repositories/received_route_repository.rs
 use std::future::Future;
 
-use shared_common_domain::models::value_objects::RouteKey;
+use shared_step_domain::models::value_objects::RouteScope;
 
 use crate::errors::RepositoryError;
-use crate::models::aggregates::Route;
+use crate::models::aggregates::ReceivedRoute;
 
-pub trait RouteRepository: Send + Sync {
-    /// Saves a new route or replaces the existing one (one transaction).
-    fn save(&self, route: &Route) -> impl Future<Output = Result<(), RepositoryError>> + Send;
-
-    /// Finds a route by its key; absence is not an error.
-    fn find_by_key(
+pub trait ReceivedRouteRepository: Send + Sync {
+    /// Finds the route bound to one scope; absence is not an error.
+    fn find_for_step(
         &self,
-        key: &RouteKey,
-    ) -> impl Future<Output = Result<Option<Route>, RepositoryError>> + Send;
+        scope: &RouteScope,
+    ) -> impl Future<Output = Result<Option<ReceivedRoute>, RepositoryError>> + Send;
 
-    /// Deletes a route; deleting an absent route is not an error.
-    fn delete(&self, key: &RouteKey) -> impl Future<Output = Result<(), RepositoryError>> + Send;
+    /// Stores a newly admitted route; a row already stored for its scope is Conflict.
+    fn insert(
+        &self,
+        route: &ReceivedRoute,
+    ) -> impl Future<Output = Result<(), RepositoryError>> + Send;
+
+    /// Writes the verdict only while the row still holds the version that was read.
+    fn update_verdict(
+        &self,
+        route: &ReceivedRoute,
+    ) -> impl Future<Output = Result<(), RepositoryError>> + Send;
+
+    /// Deletes the route bound to one scope; deleting an absent route is not an error.
+    fn delete_for_step(
+        &self,
+        scope: &RouteScope,
+    ) -> impl Future<Output = Result<(), RepositoryError>> + Send;
 }
 """
 
@@ -151,30 +163,25 @@ its table has a BEFORE UPDATE OR DELETE trigger that raises.
 # ============================================================
 [repository_implementation]
 shape = """
-// crates/catalogue/infrastructure/src/repositories/sqlite_route_repository.rs
-// The delete method of SqliteRouteRepository<C: RouteStorageCodec>. The SQL binds the complete
-// composite key, and the shared database adapter acquires its lock on a blocking thread.
-    async fn delete(&self, key: &RouteKey) -> Result<(), RepositoryError> {
-        let app_package = key.app_package().as_str().to_owned();
-        let app_version_code = i64::from(key.app_version_code().get());
-        let fingerprint = key.fingerprint().to_hex();
+// crates/catalogue/infrastructure/src/repositories/sqlite_received_route_repository.rs
+// The delete method of SqliteReceivedRouteRepository<C: RouteStorageCodec>. The SQL binds the
+// complete scope, and the shared database adapter acquires its lock on a blocking thread.
+    async fn delete_for_step(&self, scope: &RouteScope) -> Result<(), RepositoryError> {
+        let loan_id = scope.loan_id().to_hyphenated();
+        let step_id = scope.step_id().to_hyphenated();
         self.database
             .with_connection(move |connection| {
                 connection
-                    .execute(
-                        "DELETE FROM route
-                         WHERE app_package = ?1 AND app_version_code = ?2 AND fingerprint = ?3",
-                        params![app_package, app_version_code, fingerprint],
-                    )
+                    .execute(DELETE_RECEIVED_ROUTE, params![loan_id, step_id])
                     .map(|_| ())
                     .map_err(|_| RepositoryError::Unavailable)
-            }, map_sqlite_error)
+            }, |_| RepositoryError::Unavailable)
             .await
     }
 """
 
 naming = """
-✅ SqliteRouteRepository, SqliteCirculationRunRepository, SqliteOfflineQueueRepository
+✅ SqliteReceivedRouteRepository, SqliteCirculationRunRepository, SqliteOfflineQueueRepository
 ✅ one file per aggregate under infrastructure/repositories/
 ❌ RouteRepositoryImpl (the sdk names the adapter by its store: Sqlite{Name}Repository)
 ❌ a generic Repository<T> trait
@@ -212,7 +219,7 @@ migrate_section = """
 // src/bootstrap/storage.rs
 let database = EncryptedDatabaseAdapter::open(&config)?;
 // open applies pending migrations before this adapter can be passed to a repository.
-let routes = SqliteRouteRepository::new(database, route_codec);
+let routes = SqliteReceivedRouteRepository::new(database, route_codec, device_id);
 """
 
 # ============================================================
@@ -227,7 +234,7 @@ inside the same blocking call.
 """
 
 shape = """
-SqliteRouteRepository::save in the infrastructure repositories template obtains a single
+SqliteReceivedRouteRepository::save in the infrastructure repositories template obtains a single
 transaction through with_connection. It checks the persisted version, updates the root and
 replaces all steps. Returning Conflict or encountering any SQL error before commit rolls back
 both the root and its children.
@@ -293,7 +300,7 @@ rules = """
 per_entity = """
 ❌ pub trait RouteStepRepository { }   (RouteStep is an entity inside Route)
 
-✅ RouteRepository saves and loads the Route and its steps as one unit.
+✅ ReceivedRouteRepository inserts and loads the ReceivedRoute with its signed body as one row.
 """
 
 business_logic = """
@@ -303,7 +310,7 @@ business_logic = """
 """
 
 dto_return = """
-❌ fn find_by_key(..) -> impl Future<Output = Result<Option<RouteDto>, RepositoryError>>
+❌ fn find_for_step(..) -> impl Future<Output = Result<Option<RouteDto>, RepositoryError>>
 
 ✅ Returns Option<Route>; the application mapper builds RouteDto.
 """
@@ -345,15 +352,16 @@ check = """
 [examples]
 correct = """
 // sdk/src/wiring/
-let repository = SqliteRouteRepository::new(database, route_codec);
+let repository = SqliteReceivedRouteRepository::new(database, route_codec, device_id);
 
 // An application use case takes a domain port. Presence is optional; database failures stay
-// distinguishable from an empty result. find_by_key reads root and steps on the same connection.
-async fn find_route<R: RouteRepository>(
+// distinguishable from an empty result. find_for_step reads the one row of the scope and
+// rehydrates it through the aggregate's own limits and device binding.
+async fn find_route<R: ReceivedRouteRepository>(
     repository: &R,
-    key: &RouteKey,
-) -> Result<Option<Route>, RepositoryError> {
-    repository.find_by_key(key).await
+    scope: &RouteScope,
+) -> Result<Option<ReceivedRoute>, RepositoryError> {
+    repository.find_for_step(scope).await
 }
 
 ✅ crates/catalogue/infrastructure/migrations/0001_routes.sql

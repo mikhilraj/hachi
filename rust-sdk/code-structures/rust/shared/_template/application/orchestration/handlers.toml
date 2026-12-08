@@ -192,7 +192,7 @@ Generics: S: ScreenSource, A: ActionExecutor, P: PolicyService, C: Clock
 Lifetimes: None
 
 Created_on: 23rd-Oct-2026
-Created_by: Rusty
+Created_by: {developer.name}
 Updated_on: N/A
 Updated_by: N/A
 Reviewed_by: Tech Lead
@@ -306,7 +306,7 @@ where
     Lifetimes: None
 
     Created_on: 23rd-Oct-2026
-    Created_by: Rusty
+    Created_by: {developer.name}
     Updated_on: N/A
     Updated_by: N/A
     Reviewed_by: Tech Lead
@@ -371,21 +371,27 @@ use crate::messages::commands::DecideApprovalCommand;
 /*
 Purpose: DecideApprovalHandler is the SDK's one approval path. approve_step and deny_step both
 build a DecideApprovalCommand with the [api] ApprovalDecision and pass the run's cached
-ApprovalRequest; the handler sends the decision through LoanGateway::decide_approval over
-PATH_APPROVALS with a fresh IdempotencyKey, waits for the backend's answer (with any checkout
-hand-off), completes the cached request into ApprovalDto and resumes the run that waits on that
-approval, if one does. It is online-only: offline it returns
-ApplicationError::Unavailable and the run stays AwaitingApproval, because an approval that might
-have reached the backend must never be replayed from a queue.
+ApprovalRequest; the handler decides only the request the waiting run parked on (same id, kind,
+amount, summary and expiry), sends the decision through LoanGateway::decide_approval over
+PATH_APPROVALS with the run's one IdempotencyKey for that (run, approval, decision), waits for
+the backend's answer (with any checkout hand-off), completes the request into ApprovalDto and
+resumes the run with a grant bound to the parked step and action. It is online-only: offline it
+returns ApplicationError::Unavailable and the run stays AwaitingApproval, because an approval
+that might have reached the backend must never be replayed from a queue.
 
 Workflow:
-1. Build the IdempotencyKey through IdFactory, once for this command
-2. Send decide_approval with the approval id, the decision and the key
-3. Complete the cached ApprovalRequest with the answer's decision and hand-off into ApprovalDto
-4. Find the run waiting on the approval, resume it and save it
+1. Load the run waiting on the approval and refuse any request but the one it parked on
+2. Take the decision's IdempotencyKey from the run, minting it through IdFactory only on the
+   first attempt, and save the run before the POST
+3. Send decide_approval with the approval id, the decision and the key
+4. Complete the parked ApprovalRequest with the decision and hand-off into ApprovalDto
+5. Acknowledge the approval (a grant for the parked action at the parked step) or cancel the
+   run, and save it
 
 Business Implications:
 - One handler decides every approval, so PATH_APPROVALS has one owner
+- A retry of the same decision after a local failure sends the same IdempotencyKey
+- A grant authorises the one approved action at its step, never another action or amount
 - An offline decision never leaves the device half-applied
 - The response's hand-off is the only payment path; the SDK types no instrument
 
@@ -400,7 +406,7 @@ Generics: T: LoanGateway, R: CirculationRunRepository, I: IdFactory, C: Clock
 Lifetimes: None
 
 Created_on: 23rd-Oct-2026
-Created_by: Rusty
+Created_by: {developer.name}
 Updated_on: N/A
 Updated_by: N/A
 Reviewed_by: Tech Lead
@@ -450,30 +456,32 @@ where
     Purpose: Sends the user's approval decision and resumes the run that waits on it. The command
     carries the approval id and the [api] ApprovalDecision, and the caller passes the run's cached
     ApprovalRequest so the decided DTO keeps the amount, summary and expiry the wire answer does
-    not carry. The handler mints one IdempotencyKey, sends it, completes the request into
-    ApprovalDto and then resumes the waiting run. Offline, it returns Unavailable before sending
-    anything.
+    not carry. The request must be exactly the one the waiting run parked on. The decision's one
+    IdempotencyKey is stored in the run and saved before the POST, so a retry of the same
+    decision after a local failure sends the same key. Offline, it returns Unavailable before
+    the backend saw anything, and the stored key is reused by the next attempt.
 
     Parameters:
     - `command: DecideApprovalCommand`: the approval id and the decision
     - `request: ApprovalRequest`: the run's cached approval request
 
     Returns:
-    Ok(ApprovalDto) with the backend's decision and any hand-off, or Err(ApplicationError):
-    Unavailable offline, Rejected with the backend code, or Validation for an id mismatch. If no
-    run is waiting, the handler still returns Ok(dto).
+    Ok(ApprovalDto) with the decision and any hand-off, or Err(ApplicationError): Validation when
+    the ids differ, no run waits on the approval or the request is not the parked one (nothing is
+    sent), Unavailable offline, or Rejected with the backend code.
 
     Error Handling: A 401 clears the token and becomes Unauthenticated; a 426 becomes
     UpdateRequired; any other registry code is Rejected with the code kept.
 
-    Side Effects: One HTTP POST and one run save.
+    Side Effects: One HTTP POST and two run saves: the key before the POST, the transition after.
 
     Performance: One request, bounded by HTTP_TIMEOUT_MS; never queued.
 
     Thread Safety: Takes &self; T, R, I and C are Send + Sync.
 
     Testing Support: A fake LoanGateway records the decision and the idempotency key; a fake
-    repository asserts the run transition.
+    repository fails the last save once and the retry asserts the same key; a request with
+    another amount is refused before the POST.
 
     Visibility: pub - CirculationApi::approve_step and deny_step call it.
 
@@ -484,7 +492,7 @@ where
     Lifetimes: None
 
     Created_on: 23rd-Oct-2026
-    Created_by: Rusty
+    Created_by: {developer.name}
     Updated_on: N/A
     Updated_by: N/A
     Reviewed_by: Tech Lead
@@ -501,23 +509,32 @@ where
             return Err(ApplicationError::Validation(vec![crate::errors::ValidationError::new(
                 "approval_id", "must match the pending approval")]));
         }
-        let key = shared_common_domain::IdempotencyKey::from_bytes(self.ids.new_id());
+        // The decision binds to the request the run parked on: id, kind, amount and expiry.
+        let Some(mut run) = self.runs.find_waiting_approval(command.approval_id()).await? else {
+            return Err(ApplicationError::Validation(vec![crate::errors::ValidationError::new(
+                "approval_id", "no run waits on this approval")]));
+        };
+        if run.approval() != Some(&request) {
+            return Err(ApplicationError::Validation(vec![crate::errors::ValidationError::new(
+                "approval", "must be the request the run parked on")]));
+        }
+        // One key per (run, approval, decision), saved before the POST and reused on a retry.
+        let key = run.decision_key(command.approval_id(), command.decision(), || {
+            shared_common_domain::IdempotencyKey::from_bytes(self.ids.new_id())
+        })?;
+        self.runs.save(&run).await?;
         let response = self
             .gateway
             .decide_approval(command.approval_id(), command.decision(), &key)
             .await?;
 
         let dto = ApprovalDto::decided(&request, command.decision(), response.handoff());
-
-        if let Some(mut run) = self.runs.find_waiting_approval(command.approval_id()).await? {
-            match command.decision() {
-                ApprovalDecision::Approved =>
-                    run.acknowledge_approval(command.approval_id(), self.clock.now())?,
-                ApprovalDecision::Denied => run.transition(RunStatus::Cancelled, self.clock.now())?,
-            }
-            self.runs.save(&run).await?;
+        match command.decision() {
+            ApprovalDecision::Approved =>
+                run.acknowledge_approval(command.approval_id(), self.clock.now())?,
+            ApprovalDecision::Denied => run.transition(RunStatus::Cancelled, self.clock.now())?,
         }
-
+        self.runs.save(&run).await?;
         Ok(dto)
     }
 }
@@ -528,6 +545,7 @@ where
 [examples.start_run_and_notification_handlers]
 example = """
 // crates/circulation/application/src/orchestration/handlers/start_run_handler.rs
+use shared_api_domain::SharingPurpose;
 use shared_kernel_domain::{Clock, IdFactory};
 use shared_step_domain::interfaces::services::ConsentService;
 use circulation_domain::interfaces::repositories::CirculationRunRepository;
@@ -536,21 +554,27 @@ use crate::dtos::RunStatusDto;
 use crate::errors::ApplicationError;
 use crate::messages::commands::StartRunCommand;
 
+/// Every purpose a run needs before it starts (product/contracts/rust-sdk-consent.toml [gates]):
+/// a run scans the member card and reads the member's loan history, so both must be granted.
+pub const START_RUN_PURPOSES: [SharingPurpose; 2] =
+    [SharingPurpose::MemberCardScan, SharingPurpose::LoanHistory];
+
 /*
-Purpose: StartRunHandler is the one handler for StartRunCommand: it checks the consent gate,
-mints the run id through IdFactory, loads or creates the CirculationRun, starts the run and
-returns the run id DTO. It is the only handler that begins a run, so dispatch stays one-to-one by
-message type.
+Purpose: StartRunHandler is the one handler for StartRunCommand: it validates the goal, checks
+that every purpose in START_RUN_PURPOSES is granted, mints the run id through IdFactory, creates
+and saves the CirculationRun and returns its status DTO. It is the only handler that begins a
+run, so dispatch stays one-to-one by message type. The purpose set is fixed here, not passed by
+the wiring, so no constructor argument can narrow the consent gate to one purpose.
 
 Fields:
-- gateway: the task port that owns the task routes
 - runs: the circulation run repository
 - ids: the kernel id factory
 - clock: the kernel clock
 - consents: the consent stage contract
 
 Business Implications:
-- A run never starts without the task and consent gates
+- A run never starts unless MemberCardScan and LoanHistory are both granted
+- A missing purpose refuses the run before an id is minted or a row is written
 - The run id is minted once, through the kernel
 
 Usage Context:
@@ -558,12 +582,12 @@ Usage Context:
 - InstructionDispatchApplicationService, when a run request arrives
 
 Methods Overview:
-`handle()`: checks the gates, mints the id and saves the run
+`handle()`: checks every purpose, mints the id and saves the run
 
-Generics: T, R, I, C and G are the ports the handler holds.
+Generics: R, I, C and G are the ports the handler holds.
 
 Created_on: 23rd-Oct-2026
-Created_by: Rusty
+Created_by: {developer.name}
 Updated_on: N/A
 Updated_by: N/A
 Reviewed_by: Tech Lead
@@ -576,7 +600,6 @@ pub struct StartRunHandler<R, I, C, G> {
     ids: I,
     clock: C,
     consents: G,
-    required_purpose: shared_api_domain::SharingPurpose,
 }
 
 impl<R, I, C, G> StartRunHandler<R, I, C, G>
@@ -586,21 +609,139 @@ where
     C: Clock,
     G: ConsentService,
 {
-    pub fn new(runs: R, ids: I, clock: C, consents: G,
-        required_purpose: shared_api_domain::SharingPurpose) -> Self {
-        Self { runs, ids, clock, consents, required_purpose }
+    /// Stores the four ports; the purpose set is START_RUN_PURPOSES, never an argument.
+    pub fn new(runs: R, ids: I, clock: C, consents: G) -> Self {
+        Self { runs, ids, clock, consents }
     }
 
+    /// Refuses with the first missing purpose before it mints an id or writes the store.
     pub async fn handle(&self, command: StartRunCommand) -> Result<RunStatusDto, ApplicationError> {
         crate::transformation::validators::GoalValidator::new().validate(&command)?;
-        if !self.consents.is_granted(self.required_purpose) {
-            return Err(ApplicationError::ConsentRequired { purpose: self.required_purpose });
+        if let Some(purpose) =
+            START_RUN_PURPOSES.into_iter().find(|purpose| !self.consents.is_granted(*purpose))
+        {
+            return Err(ApplicationError::ConsentRequired { purpose });
         }
         let run_id = shared_common_domain::RunId::from_bytes(self.ids.new_id());
         let run = CirculationRun::new(run_id, command.loan_id(), command.budget(),
             shared_step_domain::models::value_objects::PlaceholderMap::new(), self.clock.now());
         self.runs.save(&run).await?;
         Ok(RunStatusDto::from_run(&run))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::future::Future;
+    use std::sync::Mutex;
+    use std::task::{Context, Poll, Waker};
+
+    use circulation_domain::errors::RepositoryError;
+    use circulation_domain::models::entities::ApprovalRequest;
+    use shared_api_domain::{ApprovalKind, StepIndex};
+    use shared_common_domain::RunId;
+    use shared_kernel_domain::{ApprovalId, Timestamp};
+
+    use super::*;
+
+    struct Consents(Vec<SharingPurpose>);
+
+    impl ConsentService for Consents {
+        fn is_granted(&self, purpose: SharingPurpose) -> bool {
+            self.0.contains(&purpose)
+        }
+    }
+
+    #[derive(Default)]
+    struct Runs(Mutex<Vec<CirculationRun>>);
+
+    impl CirculationRunRepository for Runs {
+        async fn pending_approval(
+            &self,
+            _: &CirculationRun,
+            _: StepIndex,
+            _: ApprovalKind,
+        ) -> Result<ApprovalRequest, RepositoryError> {
+            Err(RepositoryError::NotFound)
+        }
+
+        async fn find_waiting_approval(
+            &self,
+            _: ApprovalId,
+        ) -> Result<Option<CirculationRun>, RepositoryError> {
+            Ok(None)
+        }
+
+        async fn find_by_id(&self, _: RunId) -> Result<Option<CirculationRun>, RepositoryError> {
+            Ok(None)
+        }
+
+        async fn save(&self, run: &CirculationRun) -> Result<(), RepositoryError> {
+            self.0.lock().map_err(|_| RepositoryError::Unavailable)?.push(run.clone());
+            Ok(())
+        }
+    }
+
+    struct Ids;
+
+    impl IdFactory for Ids {
+        fn new_id(&self) -> [u8; 16] {
+            [7; 16]
+        }
+    }
+
+    struct Fixed;
+
+    impl Clock for Fixed {
+        fn now(&self) -> Timestamp {
+            Timestamp::from_unix_millis(0)
+        }
+    }
+
+    /// Polls a future whose fakes never wait; it completes on the first poll.
+    fn ready<F: Future>(future: F) -> F::Output {
+        let mut future = std::pin::pin!(future);
+        let mut context = Context::from_waker(Waker::noop());
+        loop {
+            if let Poll::Ready(output) = future.as_mut().poll(&mut context) {
+                return output;
+            }
+        }
+    }
+
+    fn start(granted: &[SharingPurpose]) -> (Result<RunStatusDto, ApplicationError>, usize) {
+        let handler = StartRunHandler::new(Runs::default(), Ids, Fixed, Consents(granted.to_vec()));
+        let command = StartRunCommand::from_input(
+            "00000000-0000-4000-8000-000000000001", String::from("Renew my loans"), 12,
+        );
+        let result = match command {
+            Ok(command) => ready(handler.handle(command)),
+            Err(errors) => Err(ApplicationError::Validation(errors)),
+        };
+        let saved = handler.runs.0.lock().map_or(0, |runs| runs.len());
+        (result, saved)
+    }
+
+    #[test]
+    fn a_missing_purpose_refuses_the_run_before_it_is_saved() {
+        for (granted, missing) in [
+            (SharingPurpose::LoanHistory, SharingPurpose::MemberCardScan),
+            (SharingPurpose::MemberCardScan, SharingPurpose::LoanHistory),
+        ] {
+            let (result, saved) = start(&[granted]);
+            assert!(matches!(
+                result,
+                Err(ApplicationError::ConsentRequired { purpose }) if purpose == missing
+            ));
+            assert_eq!(saved, 0);
+        }
+    }
+
+    #[test]
+    fn every_purpose_granted_starts_and_saves_one_run() {
+        let (result, saved) = start(&START_RUN_PURPOSES);
+        assert!(result.is_ok());
+        assert_eq!(saved, 1);
     }
 }
 
@@ -641,7 +782,7 @@ Generics: None
 Lifetimes: None
 
 Created_on: 23rd-Oct-2026
-Created_by: Rusty
+Created_by: {developer.name}
 Updated_on: N/A
 Updated_by: N/A
 Reviewed_by: Tech Lead

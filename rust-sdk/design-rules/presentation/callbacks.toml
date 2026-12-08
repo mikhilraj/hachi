@@ -57,7 +57,7 @@ error_mapping = "In sdk/src/wiring/, KioskControllerAdapter maps KioskController
 calling_thread_device = "A KioskController call runs via shared_async_infrastructure::tokio::task::spawn_blocking (in sdk/src/wiring/) on a blocking thread with the 1 MiB stack of RUNTIME_THREAD_STACK_BYTES, never on a runtime worker and never the host's main thread"
 calling_thread_sink = "An AgentEventSink call runs on the runtime worker of the adapter's one ordered dispatch task, so events arrive in order"
 calling_thread_log = "A LogSink call runs synchronously on whichever sdk thread emits the record; the host returns at once and never logs back into the core"
-timeout = "Each KioskController call is bounded by CALLBACK_TIMEOUT_MS (5 000 ms, defined once in shared-api-domain, re-exported by shared_api_application::constants and through shared_common_application::constants for the root package {project}-core so sdk/Cargo.toml never names a contracts crate directly, never defined under sdk/); a late result is discarded as TimedOut"
+timeout = "Each KioskController call is bounded by CALLBACK_TIMEOUT_MS (5 000 ms, defined once in shared-api-domain, re-exported by shared_api_application::constants and through shared_common_application::constants for the root package {project}-core so sdk/Cargo.toml never names a contracts crate directly, never defined under sdk/); a late result is discarded as TimedOut. The waiter and the blocking task share one Arc<AtomicBool> claim: the task swaps it immediately before it calls the host, and the waiter sets it when the deadline passes, so a task scheduled after TimedOut returns without calling the host and a late perform has no side effect"
 one_directional = "A callback never calls an exported method on its own stack: the host posts to its own scope and calls after returning"
 reentrancy = "KioskControllerAdapter sets the IN_CALLBACK thread-local around every foreign call; a re-entrant exported method returns Reentrant { code: REENTRANT_CALL } and the C side answers CONFLICT"
 no_rust_owned_out = "A callback never takes a Rust-owned buffer out parameter and never returns a Rust-owned allocation; a report-only pointee is library-owned until return, a request/response out view is host-owned and copied at once"
@@ -125,6 +125,7 @@ pub trait KioskController: Send + Sync {
 // using local wiring helper functions (avoiding E0117 orphan impls and cross-layer
 // presentation <-> domain conversions) and applies spawn_blocking + CALLBACK_TIMEOUT_MS
 // + IN_CALLBACK around every foreign invocation.
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::Arc;
 
@@ -217,14 +218,23 @@ impl ActionExecutor for KioskControllerAdapter {
         let controller = Arc::clone(&self.controller);
         let deadline = self.timeout.as_duration();
         let (tx, rx) = mpsc::sync_channel(1);
+        // Claimed by whichever side moves first; a task that runs after TimedOut never acts.
+        let claimed = Arc::new(AtomicBool::new(false));
+        let task_claim = Arc::clone(&claimed);
         let _handle = self.runtime.spawn_blocking(move || {
+            if task_claim.swap(true, Ordering::AcqRel) {
+                return;
+            }
             let _in_callback = CallbackScope::enter();
             let _ = tx.send(controller.perform(record));
         });
         match tokio::task::block_in_place(|| rx.recv_timeout(deadline)) {
             Ok(Ok(outcome)) => Ok(outcome_record_to_domain(outcome)),
             Ok(Err(error)) => Err(map_controller_error(error)),
-            Err(RecvTimeoutError::Timeout) => Err(ActionExecutorError::TimedOut),
+            Err(RecvTimeoutError::Timeout) => {
+                claimed.store(true, Ordering::Release);
+                Err(ActionExecutorError::TimedOut)
+            }
             Err(RecvTimeoutError::Disconnected) => Err(ActionExecutorError::Unexpected),
         }
     }

@@ -47,14 +47,14 @@ benefits = [
 # ============================================================
 [rpitit]
 basic_syntax = """
-// crates/catalogue/domain/src/interfaces/repositories/route_repository.rs
+// crates/catalogue/domain/src/interfaces/repositories/received_route_repository.rs
 use std::future::Future;
 
-pub trait RouteRepository: Send + Sync {
-    fn find_by_key(
+pub trait ReceivedRouteRepository: Send + Sync {
+    fn find_for_step(
         &self,
-        key: &RouteKey,
-    ) -> impl Future<Output = Result<Option<Route>, RepositoryError>> + Send;
+        scope: &RouteScope,
+    ) -> impl Future<Output = Result<Option<ReceivedRoute>, RepositoryError>> + Send;
 }
 
 ❌ Never: #[async_trait] (the async-trait crate is not a dependency of any crate)
@@ -67,12 +67,12 @@ The future must cross await points on a multi-threaded runtime (the one tokio ru
 through shared_async_infrastructure). A trait method that returns a non-Send future cannot be spawned.
 
 // ✅ Correct - the future is Send
-fn find_by_key(&self, key: &RouteKey)
-    -> impl Future<Output = Result<Option<Route>, RepositoryError>> + Send;
+fn find_for_step(&self, scope: &RouteScope)
+    -> impl Future<Output = Result<Option<ReceivedRoute>, RepositoryError>> + Send;
 
 // ❌ Wrong - a future that may not be Send cannot be spawned
-fn find_by_key(&self, key: &RouteKey)
-    -> impl Future<Output = Result<Option<Route>, RepositoryError>>;
+fn find_for_step(&self, scope: &RouteScope)
+    -> impl Future<Output = Result<Option<ReceivedRoute>, RepositoryError>>;
 
 // A bare async fn in a trait cannot promise callers `+ Send` either, which is why trait
 // DEFINITIONS use the explicit RPITIT form. Implementations still write async fn.
@@ -81,27 +81,39 @@ The trait itself is Send + Sync so it can be shared across the runtime's workers
 """
 
 full_example = """
-// crates/catalogue/domain/src/interfaces/repositories/route_repository.rs
+// crates/catalogue/domain/src/interfaces/repositories/received_route_repository.rs
 use std::future::Future;
 
-use shared_common_domain::RouteKey;
+use shared_step_domain::models::value_objects::RouteScope;
 
 use crate::errors::RepositoryError;
-use crate::models::aggregates::Route;
+use crate::models::aggregates::ReceivedRoute;
 
-/// Repository for the Route aggregate.
-pub trait RouteRepository: Send + Sync {
-    /// Saves a new route or replaces the existing one.
-    fn save(&self, route: &Route) -> impl Future<Output = Result<(), RepositoryError>> + Send;
-
-    /// Finds a route by its key (app package + version + screen fingerprint).
-    fn find_by_key(
+/// Repository for the ReceivedRoute aggregate.
+pub trait ReceivedRouteRepository: Send + Sync {
+    /// Finds the route bound to one scope; absence is not an error.
+    fn find_for_step(
         &self,
-        key: &RouteKey,
-    ) -> impl Future<Output = Result<Option<Route>, RepositoryError>> + Send;
+        scope: &RouteScope,
+    ) -> impl Future<Output = Result<Option<ReceivedRoute>, RepositoryError>> + Send;
 
-    /// Deletes a route.
-    fn delete(&self, key: &RouteKey) -> impl Future<Output = Result<(), RepositoryError>> + Send;
+    /// Stores a newly admitted route; a row already stored for its scope is Conflict.
+    fn insert(
+        &self,
+        route: &ReceivedRoute,
+    ) -> impl Future<Output = Result<(), RepositoryError>> + Send;
+
+    /// Writes the verdict only while the row still holds the version that was read.
+    fn update_verdict(
+        &self,
+        route: &ReceivedRoute,
+    ) -> impl Future<Output = Result<(), RepositoryError>> + Send;
+
+    /// Deletes the route bound to one scope; deleting an absent route is not an error.
+    fn delete_for_step(
+        &self,
+        scope: &RouteScope,
+    ) -> impl Future<Output = Result<(), RepositoryError>> + Send;
 }
 """
 
@@ -110,23 +122,18 @@ pub trait RouteRepository: Send + Sync {
 # ============================================================
 [implementation]
 impl_with_async_fn = """
-// crates/catalogue/infrastructure/src/repositories/sqlite_route_repository.rs
+// crates/catalogue/infrastructure/src/repositories/sqlite_received_route_repository.rs
 // The impl uses async fn to satisfy the domain trait's Send future.
-    async fn delete(&self, key: &RouteKey) -> Result<(), RepositoryError> {
-        let app_package = key.app_package().as_str().to_owned();
-        let app_version_code = i64::from(key.app_version_code().get());
-        let fingerprint = key.fingerprint().to_hex();
+    async fn delete_for_step(&self, scope: &RouteScope) -> Result<(), RepositoryError> {
+        let loan_id = scope.loan_id().to_hyphenated();
+        let step_id = scope.step_id().to_hyphenated();
         self.database
             .with_connection(move |connection| {
                 connection
-                    .execute(
-                        "DELETE FROM route
-                         WHERE app_package = ?1 AND app_version_code = ?2 AND fingerprint = ?3",
-                        params![app_package, app_version_code, fingerprint],
-                    )
+                    .execute(DELETE_RECEIVED_ROUTE, params![loan_id, step_id])
                     .map(|_| ())
                     .map_err(|_| RepositoryError::Unavailable)
-            }, map_sqlite_error)
+            }, |_| RepositoryError::Unavailable)
             .await
     }
 """
@@ -283,7 +290,7 @@ and is never lowered.
 """
 
 sql = """
-SqliteRouteRepository calls EncryptedDatabaseAdapter::with_connection for each operation.
+SqliteReceivedRouteRepository calls EncryptedDatabaseAdapter::with_connection for each operation.
 The adapter acquires the connection inside spawn_blocking and releases it before the future
 returns. See the delete example above and the infrastructure repositories template for a
 transaction spanning the aggregate and its child rows.
@@ -377,10 +384,10 @@ C path reaches the same check through the core-factory hook.
 default_implementation = """
 A default method works with RPITIT; it must still return the explicit future type:
 
-fn exists(&self, key: &RouteKey)
+fn exists(&self, scope: &RouteScope)
     -> impl Future<Output = Result<bool, RepositoryError>> + Send
 {
-    async move { Ok(self.find_by_key(key).await?.is_some()) }
+    async move { Ok(self.find_for_step(scope).await?.is_some()) }
 }
 """
 
@@ -420,8 +427,9 @@ check = """
 wrong = """
 ❌ #[async_trait] on a domain port:
 #[async_trait]
-pub trait RouteRepository: Send + Sync {
-    async fn find_by_key(&self, key: &RouteKey) -> Result<Option<Route>, RepositoryError>;
+pub trait ReceivedRouteRepository: Send + Sync {
+    async fn find_for_step(&self, scope: &RouteScope)
+        -> Result<Option<ReceivedRoute>, RepositoryError>;
 }
 
 ❌ A presentation object holding a concrete service:

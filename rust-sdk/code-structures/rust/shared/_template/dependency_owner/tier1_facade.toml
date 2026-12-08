@@ -666,8 +666,9 @@ impl OggWriter {
 }
 
 /// One recording session's encoder: 20 ms frames of mono PCM in, Ogg/Opus bytes out. It keeps
-/// the libopus encoder and the Ogg writer of the current stream, and holds the newest packet
-/// back so finish() can put it on the final, end-of-stream page.
+/// the libopus encoder and the Ogg writer of the current stream, holds the newest packet back so
+/// finish() can put it on the final, end-of-stream page, and counts the real input samples so
+/// the end-of-stream granule trims exactly the silence finish() adds to flush the lookahead.
 pub struct OpusEncoder {
     /// libopus, behind a Mutex only so the facade is Sync; every method reaches it by get_mut
     encoder: Mutex<OpusEncoderState>,
@@ -683,6 +684,15 @@ pub struct OpusEncoder {
 
     /// The PCM samples of one 20 ms frame at the capture rate
     frame_samples: usize,
+
+    /// The encoder's lookahead at the capture rate, which finish() flushes with silence
+    lookahead: usize,
+
+    /// The decoder pre-skip in 48 kHz samples, recorded in OpusHead
+    pre_skip: u16,
+
+    /// The real input samples of the current stream at the capture rate, padding excluded
+    input_samples: u64,
 
     /// The newest packet and its granule position, written when the next packet or finish()
     /// arrives
@@ -703,6 +713,7 @@ impl OpusEncoder {
         let frame_samples = sample_rate
             .checked_div(FRAMES_PER_SECOND)
             .and_then(|samples| usize::try_from(samples).ok())
+            .filter(|samples| *samples > 0)
             .ok_or(CodecError::InvalidSampleRate)?;
         let mut session = Self {
             encoder: Mutex::new(new_encoder(sample_rate, bitrate_bps)?),
@@ -710,6 +721,9 @@ impl OpusEncoder {
             sample_rate,
             bitrate_bps,
             frame_samples,
+            lookahead: 0,
+            pre_skip: 0,
+            input_samples: 0,
             pending: None,
             granule: 0,
             packets: 0,
@@ -723,26 +737,45 @@ impl OpusEncoder {
     /// once it fills. A page still filling stays in the writer, so a call can return no bytes.
     pub fn encode(&mut self, samples: &[i16]) -> Result<Vec<u8>, CodecError> {
         self.encode_frame(samples)?;
+        let frame = u64::try_from(self.frame_samples).map_err(|_| CodecError::EncodeFailed)?;
+        self.input_samples = self
+            .input_samples
+            .checked_add(frame)
+            .ok_or(CodecError::EncodeFailed)?;
         Ok(self.writer.take_bytes())
     }
 
-    /// Finishes the stream: the held-back packet goes on the final page, flagged end of stream;
-    /// a stream with no audio gets one 20 ms packet of silence, so its final page carries one.
-    /// It returns the remaining bytes and starts a fresh stream for the next session.
+    /// Finishes the stream. libopus holds back its lookahead, so silence frames covering at
+    /// least that lookahead are encoded first and the last real sample becomes decodable; a
+    /// stream with no audio gets one such frame, so its final page carries a packet. The
+    /// held-back packet goes on the final page, flagged end of stream, with the exact granule
+    /// position pre_skip + the real input at 48 kHz (RFC 7845 section 4): a decoder trims the
+    /// padding and plays every input sample and no more. It returns the remaining bytes and
+    /// starts a fresh stream for the next session.
     pub fn finish(&mut self) -> Result<Vec<u8>, CodecError> {
-        if self.pending.is_none() {
-            let silence = vec![0_i16; self.frame_samples];
+        let silence = vec![0_i16; self.frame_samples];
+        let mut flushed = 0_usize;
+        loop {
             self.encode_frame(&silence)?;
+            flushed = flushed.saturating_add(self.frame_samples);
+            if flushed >= self.lookahead {
+                break;
+            }
         }
-        let (last, granule) = self.pending.take().ok_or(CodecError::EncodeFailed)?;
-        self.writer.finish(last, granule)?;
+        let (last, _) = self.pending.take().ok_or(CodecError::EncodeFailed)?;
+        let end_granule = OPUS_DECODE_RATE
+            .checked_div(self.sample_rate)
+            .and_then(|scale| self.input_samples.checked_mul(u64::from(scale)))
+            .and_then(|samples| samples.checked_add(u64::from(self.pre_skip)))
+            .ok_or(CodecError::EncodeFailed)?;
+        self.writer.finish(last, end_granule)?;
         let bytes = self.writer.take_bytes();
         self.reset()?;
         Ok(bytes)
     }
 
     /// Writes the two header pages of a new stream. Opus reports its lookahead at the capture
-    /// rate; the pre-skip counts 48 kHz samples.
+    /// rate; the pre-skip counts 48 kHz samples. Both are kept for finish().
     fn start_stream(&mut self) -> Result<(), CodecError> {
         let encoder = self
             .encoder
@@ -754,6 +787,8 @@ impl OpusEncoder {
             .and_then(|scale| lookahead.checked_mul(scale))
             .and_then(|samples| u16::try_from(samples).ok())
             .ok_or(CodecError::EncodeFailed)?;
+        self.lookahead = usize::try_from(lookahead).map_err(|_| CodecError::EncodeFailed)?;
+        self.pre_skip = pre_skip;
         self.writer.write_header(opus_head(pre_skip, self.sample_rate))?;
         self.writer.write_header(opus_tags()?)
     }
@@ -795,6 +830,7 @@ impl OpusEncoder {
         self.writer = OggWriter::new();
         self.granule = 0;
         self.packets = 0;
+        self.input_samples = 0;
         self.start_stream()
     }
 }
@@ -836,6 +872,56 @@ fn opus_tags() -> Result<Vec<u8>, CodecError> {
     tags.extend_from_slice(OPUS_VENDOR);
     tags.extend_from_slice(&NO_USER_COMMENTS.to_le_bytes());
     Ok(tags)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Each Ogg page of `stream`: its header-type flags, granule position and packet count.
+    fn pages(stream: &[u8]) -> Vec<(u8, u64, usize, Vec<u8>)> {
+        let mut pages = Vec::new();
+        let mut rest = stream;
+        while let Some(header) = rest.get(..27).filter(|header| header.starts_with(b"OggS")) {
+            let segments = header.get(26).map_or(0, |count| usize::from(*count));
+            let table = rest.get(27..27_usize.saturating_add(segments)).unwrap_or_default();
+            let body: usize = table.iter().map(|lacing| usize::from(*lacing)).sum();
+            let packets = table.iter().filter(|lacing| **lacing < 255).count();
+            let mut granule = [0_u8; 8];
+            granule.copy_from_slice(header.get(6..14).unwrap_or(&[0; 8]));
+            let start = 27_usize.saturating_add(segments);
+            let data = rest.get(start..start.saturating_add(body)).unwrap_or_default().to_vec();
+            let flags = header.get(5).copied().unwrap_or_default();
+            pages.push((flags, u64::from_le_bytes(granule), packets, data));
+            rest = rest.get(start.saturating_add(body)..).unwrap_or_default();
+        }
+        pages
+    }
+
+    #[test]
+    fn one_second_at_16_khz_ends_at_pre_skip_plus_48000() -> Result<(), CodecError> {
+        let mut encoder = OpusEncoder::new(16_000, 24_000)?;
+        let mut stream = Vec::new();
+        for _ in 0..FRAMES_PER_SECOND {
+            let samples: Vec<i16> = (0..320_i16).map(|i| i.wrapping_mul(97)).collect();
+            stream.extend(encoder.encode(&samples)?);
+        }
+        stream.extend(encoder.finish()?);
+        let pages = pages(&stream);
+        let head = pages.first().map(|page| page.3.clone()).unwrap_or_default();
+        let pre_skip = u64::from(u16::from_le_bytes([
+            head.get(10).copied().unwrap_or_default(),
+            head.get(11).copied().unwrap_or_default(),
+        ]));
+        let (flags, end_granule, _, _) = pages.last().cloned().unwrap_or_default();
+        let audio_packets: usize = pages.iter().skip(2).map(|page| page.2).sum();
+        let decodable =
+            u64::try_from(audio_packets).unwrap_or_default().saturating_mul(PACKET_GRANULES);
+        assert_eq!(flags & 0x04, 0x04, "the last page ends the stream");
+        assert_eq!(end_granule.saturating_sub(pre_skip), 48_000, "every input sample plays");
+        assert!(decodable >= end_granule, "the flushed packets cover the end granule");
+        Ok(())
+    }
 }
 '''
 

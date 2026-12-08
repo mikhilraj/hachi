@@ -26,11 +26,11 @@ type = "text"
 min_words = 30
 description = "What the function computes, why it is free rather than a method and who calls it. State the collection it serves and the cap check or transformation it supports. Minimum 30 words."
 example = """
-Counts the nodes of one subtree, so `UiNodeTree::add_root` can compare the incoming size with
-DEVICE_MAX_TREE_NODES before it pushes anything. It is free rather than a method because the
-count is needed for a subtree the tree does not own yet, and it is shared with the test that
-asserts the cached count equals a fresh walk. The function reads children recursively and never
-mutates or allocates beyond the call stack."""
+Measures one host subtree for `UiNodeTree::add_root`: it walks the subtree with an explicit
+stack, never recursion, and checks DEVICE_MAX_TREE_DEPTH and DEVICE_MAX_TREE_NODES while it walks,
+so an over-cap or over-deep tree is refused before any work entry for it is allocated. It is free
+rather than a method because the subtree is not owned by the tree yet, and it returns the count
+the tree caches only once both caps hold."""
 
 # Section 2: Business Rules
 [[sections]]
@@ -45,9 +45,9 @@ none_meaning = "No business rule - a technical measure."
 description = "The business rules the function supports, each with its rationale. A measure function usually supports a cap rule; say which one and why it is checked before a write."
 example = """
 - The total node count stays within DEVICE_MAX_TREE_NODES (one host cannot exhaust memory)
-- The count includes the node itself, so a leaf is one node (a zero-count leaf would let the tree
-  grow past the cap)
-- The count is taken before the root is pushed (a failed check must change nothing)
+- No path is deeper than DEVICE_MAX_TREE_DEPTH (one host cannot exhaust the stack)
+- A wide node is refused before its children are queued (the check runs before the work grows)
+- The measure runs before the root is pushed (a failed check must change nothing)
 """
 
 # Section 3: Parameters
@@ -60,8 +60,9 @@ min_words = 3
 item_format = "`{name}`: {description}"
 description = "Every parameter with its meaning, the constraint it must satisfy and whether it is borrowed or consumed."
 example = """
-`node`: the root of the subtree to measure, borrowed read-only; it may be a leaf and it may be
-arbitrarily deep at the caller's risk, because the cap check is what stops the tree later.
+`root`: the root of the subtree to measure, borrowed read-only; it may be a leaf, and a deep or
+wide host tree is refused by the walk itself, not later.
+`existing_nodes`: the nodes the tree already holds, which count against the same cap.
 """
 
 # Section 4: Return Value
@@ -73,9 +74,9 @@ type = "text"
 min_words = 3
 description = "What is returned and what the caller can rely on: the count, its unit and its relation to the cap. Say whether the return saturates."
 example = """
-The number of nodes in the subtree, the node itself included, as a usize. The caller compares it
-with the remaining cap; the function does not saturate and does not stop at the cap, because the
-caller must see the real size to report it in the error.
+Ok(usize) with the number of nodes in the subtree, the root included, once both caps hold; the
+caller adds it to its cached count with saturating_add. Err(ScreenSnapshotError) names the cap
+that broke and the size or depth seen when it broke.
 """
 
 # Section 5: Validation
@@ -90,9 +91,9 @@ allow_none = true
 none_meaning = "No validation - the measure is total."
 description = "The checks the function performs, one line each, with the failure it returns. A total measure validates nothing; say so rather than inventing a check."
 example = """
-- No validation: every UiNode has a finite child list built by the mapper
-- The function does not check the cap; the caller compares the result
-- The function does not reject a deep subtree; the caller checks the depth with its own helper
+- Depth: a node deeper than DEVICE_MAX_TREE_DEPTH returns TooDeep before its children are queued
+- Size: existing nodes, nodes seen, pending siblings and the node's children over
+  DEVICE_MAX_TREE_NODES return TooManyNodes before those children are queued
 """
 
 # Section 6: Error Conditions
@@ -106,7 +107,10 @@ item_prefix = "- "
 allow_none = true
 none_meaning = "The function is infallible."
 description = "Every condition that returns an error, or the none form for a total function. State what the caller does when it refuses."
-example = "None - the function is infallible; it returns a count for every node the mapper built."
+example = """
+- ScreenSnapshotError::TooDeep { actual, max }: a path crosses DEVICE_MAX_TREE_DEPTH
+- ScreenSnapshotError::TooManyNodes { actual, max }: the tree would cross DEVICE_MAX_TREE_NODES
+"""
 
 # Section 7: Edge Cases
 [[sections]]
@@ -120,10 +124,10 @@ allow_none = true
 none_meaning = "No edge case beyond a leaf and a deep subtree."
 description = "The boundary and non-obvious cases: a leaf, a wide root, a deep chain and a tree that is already at the cap. Say what the function returns for each."
 example = """
-- A leaf returns 1, not 0
-- A root with three leaf children returns 4
-- A chain of 20 nodes returns 20, whatever the depth cap is; the depth is checked separately
-- The count is not capped here, so an over-cap tree still returns its real size for the error
+- A leaf returns Ok(1), not 0
+- A root with three leaf children returns Ok(4)
+- A chain one node deeper than DEVICE_MAX_TREE_DEPTH returns TooDeep at that node
+- A root whose child list alone crosses the cap returns TooManyNodes before any child is queued
 """
 
 # Section 8: Dependencies
@@ -139,8 +143,8 @@ none_meaning = "No dependency beyond the standard library."
 description = "The types and constants the function depends on, one line each, with what each provides. Say when the function reads no cap and no store."
 example = """
 - `UiNode`: the node type whose `children()` slice the function walks
-- No constant: the function does not read a cap, so it stays a pure measure
-- No store, clock or network: the count is computed from the tree alone
+- `DEVICE_MAX_TREE_NODES` and `DEVICE_MAX_TREE_DEPTH`: the two caps checked during the walk
+- No store, clock or network: the measure is computed from the tree alone
 """
 
 # Section 9: Usage Example
@@ -153,12 +157,9 @@ min_words = 5
 description = "A short, compiling-shaped example of the call, with the count compared with the cap. Synthetic data only."
 example = """
 let subtree = root_from_host;
-let incoming = count_nodes(&subtree);
-let total = tree.len().saturating_add(incoming);
-
-if total > DEVICE_MAX_TREE_NODES {
-    return Err(ScreenSnapshotError::TooManyNodes { max: DEVICE_MAX_TREE_NODES });
-}
+// Both caps are checked during the walk; nothing is pushed on a refusal.
+let incoming = measure_subtree(&subtree, tree.len())?;
+assert!(tree.len().saturating_add(incoming) <= DEVICE_MAX_TREE_NODES);
 
 tree.add_root(subtree)?;"""
 
@@ -174,9 +175,9 @@ allow_none = true
 none_meaning = "No related function in this folder."
 description = "The helpers that complement this one, one line each, with the relationship. Prefer the depth and walk helpers a cap check uses next."
 example = """
-- `depth_of`: measures the subtree's depth, the second cap check
-- `walk`: yields the subtree depth-first, the order the outline and the fingerprint use
-- `UiNodeTree::add_root`: the caller that compares this count with the cap
+- `walk`: yields an admitted subtree depth-first, the order the outline and the fingerprint use
+- `depth_of`: folds the depth of an admitted, already bounded tree for `UiNodeTree::depth`
+- `UiNodeTree::add_root`: the caller that caches this count and pushes the root
 """
 
 # Section 11: Tested Scenarios
@@ -189,11 +190,11 @@ min_words = 4
 item_prefix = "- "
 description = "The cases a test must cover: a leaf, a wide tree, a deep tree and the agreement with the cached count. Name the outcome."
 example = """
-- A leaf returns 1
-- A root with three children returns 4
-- A chain of n nodes returns n
+- A leaf returns Ok(1)
+- A root with three children returns Ok(4)
+- A chain one node over DEVICE_MAX_TREE_DEPTH returns TooDeep
 - The count equals UiNodeTree::len after the same subtree is added
-- A subtree one node over the cap returns the real count, so the error can name it
+- A subtree one node over DEVICE_MAX_TREE_NODES returns TooManyNodes and changes nothing
 """
 
 # The eight stakeholder lines, expanded by the generator from _cross_target. Never re-declare them.

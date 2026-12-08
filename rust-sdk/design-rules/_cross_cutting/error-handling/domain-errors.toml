@@ -170,10 +170,11 @@ pub enum CirculationRunError {
 
 per_aggregate_errors = """
 sdk/crates/catalogue/domain/src/errors/
-├── mod.rs               -> pub mod route_error; pub use route_error::RouteError;
-├── route_error.rs       -> RouteError       (Route aggregate)
-├── route_key_error.rs   -> RouteKeyError    (the RouteKey value object)
+├── mod.rs               -> pub mod repository_error; pub use repository_error::RepositoryError;
 └── repository_error.rs  -> RepositoryError  (the port error)
+
+sdk/crates/shared/step/domain/src/errors/
+└── route_error.rs       -> RouteError       (ReceivedRoute admission, beside RouteScope)
 
 sdk/crates/circulation/domain/src/errors/
 ├── mod.rs
@@ -445,21 +446,34 @@ arrives as shared_kernel_domain::Timestamp from a Clock; ids arrive already mint
 through IdFactory; the domain reads no clock and mints no id, so neither failure
 needs a variant.
 
-// sdk/crates/catalogue/domain/src/models/aggregates/route.rs
-impl Route {
-    pub fn new(key: RouteKey, first_step: RouteStep, now: Timestamp) -> Result<Self, RouteError> {
-        if first_step.index() != 0 {
-            return Err(RouteError::NonContiguousStepIndex {
-                index: first_step.index(),
-            });
+// sdk/crates/catalogue/domain/src/models/aggregates/received_route.rs
+impl ReceivedRoute {
+    pub fn verified(
+        body: RouteBody,
+        scope: RouteScope,
+        device: DeviceId,
+        received_at: Timestamp,
+    ) -> Result<Self, RouteError> {
+        let limits = RouteWithinLimitsSpecification;
+        if !limits.counts_satisfied_by(&body) {
+            return Err(RouteError::TooManySteps { max: MAX_ROUTE_STEPS });
         }
-        let steps = RouteSteps::new(vec![first_step])?;
+        if !limits.payload_satisfied_by(&body.canonical_bytes()) {
+            return Err(RouteError::PayloadTooLarge { max: MAX_ROUTE_PAYLOAD_BYTES });
+        }
+        if body.task_id() != scope.loan_id()
+            || body.step_id() != scope.step_id()
+            || body.device_id() != device
+        {
+            return Err(RouteError::WrongBinding);
+        }
         Ok(Self {
-            key,
-            steps,
-            recorded_at: now,
-            last_used_at: now,
+            id: body.route_id(),
+            scope,
+            body,
+            verdict: RouteVerdict::Used,
             version: 0,
+            received_at,
         })
     }
 }
@@ -519,39 +533,7 @@ error-propagation.toml owns the boundary tables.
 test_error_conditions = """
 #[cfg(test)]
 mod tests {
-    use shared_api_domain::{
-        AppPackage, AppVersionCode, Bounds, ElementId, ElementRole, FieldClass, ScreenFingerprint,
-    };
-    use shared_kernel_domain::Timestamp;
-
     use super::*;
-
-    fn route_key() -> Result<RouteKey, Box<dyn std::error::Error>> {
-        let app_package = AppPackage::new("library.example".to_owned())?;
-        Ok(RouteKey::from_parts(
-            app_package,
-            AppVersionCode::new(1),
-            ScreenFingerprint::from_bytes([0; 32]),
-        ))
-    }
-
-    fn first_step(index: u32) -> RouteStep {
-        RouteStep::rehydrate(
-            index,
-            ElementId::new(1),
-            ElementRole::Button,
-            FieldClass::Unknown,
-            Bounds { left: 0, top: 0, right: 1, bottom: 1 },
-        )
-    }
-
-    #[test]
-    fn a_route_starts_with_one_step() -> Result<(), Box<dyn std::error::Error>> {
-        let route = Route::new(route_key()?, first_step(0), Timestamp::from_unix_millis(0))?;
-
-        assert_eq!(route.steps().len(), 1);
-        Ok(())
-    }
 
     #[test]
     fn every_variant_has_a_registry_code() {
@@ -559,6 +541,8 @@ mod tests {
             RouteError::Empty,
             RouteError::TooManySteps { max: 40 },
             RouteError::NonContiguousStepIndex { index: 3 },
+            RouteError::PayloadTooLarge { max: 65_536 },
+            RouteError::WrongBinding,
         ];
 
         for error in errors {
@@ -587,16 +571,18 @@ mod tests {
 document_errors = """
 Document when and why each error occurs, on the method that returns it:
 
-impl Route {
-    /// Builds a route from its key and first step.
+impl ReceivedRoute {
+    /// Admits a verified body for one scope on this device.
     ///
     /// # Errors
     ///
-    /// Returns [`RouteError::NonContiguousStepIndex`] when the first step's index is not zero.
-    pub fn new(
-        key: RouteKey,
-        first_step: RouteStep,
-        now: Timestamp,
+    /// Returns [`RouteError::PayloadTooLarge`] when the canonical body is over the limit, and
+    /// [`RouteError::WrongBinding`] when its task, step or device is not the scope's.
+    pub fn verified(
+        body: RouteBody,
+        scope: RouteScope,
+        device: DeviceId,
+        received_at: Timestamp,
     ) -> Result<Self, RouteError> { /* ... */ }
 }
 
@@ -608,7 +594,10 @@ impl Route {
 
 specific_over_generic = """
 ✅ Specific enums:
-pub enum RouteError { Empty, TooManySteps { max }, NonContiguousStepIndex { index } }
+pub enum RouteError {
+    Empty, TooManySteps { max }, NonContiguousStepIndex { index }, PayloadTooLarge { max },
+    WrongBinding,
+}
 
 ❌ Generic enums:
 pub enum DomainError { ValidationFailed(String), NotFound }
@@ -672,16 +661,16 @@ if steps.is_empty() {
 
 string_errors = """
 ❌
-pub fn record(data: RouteData) -> Result<Route, String> {
-    if data.steps.is_empty() {
+pub fn admit(body: RouteBody) -> Result<ReceivedRoute, String> {
+    if body.steps().is_empty() {
         return Err("No steps".to_string());   // ❌ not type-safe, no code
     }
     // ...
 }
 
 ✅
-pub fn record(data: RouteData) -> Result<Route, RouteError> {
-    if data.steps.is_empty() {
+pub fn admit(body: RouteBody) -> Result<ReceivedRoute, RouteError> {
+    if body.steps().is_empty() {
         return Err(RouteError::Empty);
     }
     // ...
@@ -721,15 +710,15 @@ pub enum RouteError {
     Database(String),
 }
 
-impl RouteRepository for SqliteRouteRepository {
-    fn save(&self, route: &Route) -> Result<(), RouteError> {   // ❌ wrong error
+impl ReceivedRouteRepository for SqliteReceivedRouteRepository {
+    fn insert(&self, route: &ReceivedRoute) -> Result<(), RouteError> {   // ❌ wrong error
         // .map_err(|e| RouteError::Database(e.to_string()))
     }
 }
 
 ✅
-impl RouteRepository for SqliteRouteRepository {
-    fn save(&self, route: &Route) -> Result<(), RepositoryError> {
+impl ReceivedRouteRepository for SqliteReceivedRouteRepository {
+    fn insert(&self, route: &ReceivedRoute) -> Result<(), RepositoryError> {
         // .map_err(map_sqlite_error)   (error-propagation.toml owns the table)
     }
 }
@@ -852,7 +841,7 @@ pub enum RepositoryError { NotFound, Conflict, Unavailable }
 
 [failure_modes]
 string_type = """
-`Result<Route, String>` in domain -> replace with RouteError and add the variant the failure
+`Result<ReceivedRoute, String>` in domain -> replace with RouteError and add the variant the failure
 names.
 """
 technical_variant = """

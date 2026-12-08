@@ -339,7 +339,9 @@ Validation, a PolicyBlocked reason a PolicyBlocked).
 repository = """
 Repository(#[from] RepositoryError): NotFound becomes NotFound {
 code: the entity's code }, Conflict becomes Conflict { code }, Unavailable
-becomes Unavailable { code: "BACKEND_UNAVAILABLE" }.
+becomes Unavailable { code: "DEVICE_UNAVAILABLE" }: the encrypted store is local, so its outage is
+a device fault, never a backend one. The wrap is not transparent: the RepositoryError is the
+variant's source, so error.source() is Some for every repository failure.
 """
 validation = """
 Validation(Vec<ValidationError>) (with From<ValidationError> and From<Vec<ValidationError>>):
@@ -365,27 +367,34 @@ pub async fn handle(
         return Err(ApplicationError::Validation(vec![crate::errors::ValidationError::new(
             "approval_id", "must match the pending approval")]));
     }
-    let key = shared_common_domain::IdempotencyKey::from_bytes(self.ids.new_id());
+    let Some(mut run) = self.runs.find_waiting_approval(command.approval_id()).await? else {
+        return Err(ApplicationError::Validation(vec![crate::errors::ValidationError::new(
+            "approval_id", "no run waits on this approval")]));
+    };
+    if run.approval() != Some(&request) {
+        return Err(ApplicationError::Validation(vec![crate::errors::ValidationError::new(
+            "approval", "must be the request the run parked on")]));
+    }
+    let key = run.decision_key(command.approval_id(), command.decision(), || {
+        shared_common_domain::IdempotencyKey::from_bytes(self.ids.new_id())
+    })?; // CirculationRunError
+    self.runs.save(&run).await?; // RepositoryError
     let response = self
         .gateway
         .decide_approval(command.approval_id(), command.decision(), &key)
         .await?; // GatewayError
 
     let dto = ApprovalDto::decided(&request, command.decision(), response.handoff());
-
-    if let Some(mut run) = self.runs.find_waiting_approval(command.approval_id()).await? {
-        match command.decision() {
-            ApprovalDecision::Approved =>
-                run.acknowledge_approval(command.approval_id(), self.clock.now())?,
-            ApprovalDecision::Denied => run.transition(RunStatus::Cancelled, self.clock.now())?,
-        }
-        self.runs.save(&run).await?; // RepositoryError
+    match command.decision() {
+        ApprovalDecision::Approved =>
+            run.acknowledge_approval(command.approval_id(), self.clock.now())?,
+        ApprovalDecision::Denied => run.transition(RunStatus::Cancelled, self.clock.now())?,
     }
-
+    self.runs.save(&run).await?; // RepositoryError
     Ok(dto)
 }
 
-✅ Two wraps, no map_err, the source chain intact
+✅ Every wrap through #[from] or the hand-written From, no map_err, the source chain intact
 ❌ map_err(|e| ApplicationError::Internal(e.to_string()))
 """
 
@@ -629,9 +638,12 @@ mod tests {
     fn a_storage_failure_keeps_its_source() {
         use std::error::Error;
 
-        let error = service.save_failing().unwrap_err();
+        let service = RunCirculationApplicationService::with_failing_store();
 
-        assert!(matches!(error, ApplicationError::Repository(_)));
+        let error = service.start_run(command()).unwrap_err();
+
+        assert!(matches!(error, ApplicationError::Repository(RepositoryError::Unavailable)));
+        // The wrap is not transparent: the RepositoryError itself is the source.
         assert!(error.source().is_some());
     }
 }
@@ -653,8 +665,8 @@ internals to force a failure.
 
 map_err_is_the_exception = """
 ✅ #[from] and ? at the boundary:
-let route = Route::new(key, first_step, now)?;
-self.routes.save(&route)?;
+let route = ReceivedRoute::verified(body, scope, device, now)?;
+self.routes.insert(&route)?;
 
 ❌ map_err(|e| ApplicationError::Internal(e.to_string())) at every call
 """

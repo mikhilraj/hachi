@@ -77,15 +77,17 @@ check = """
 ✅ Does it reference other aggregates by id only?
 ✅ Are child ids minted by the caller through IdFactory?
 ✅ Does CirculationRun keep the PlaceholderMap and no UniFFI or wire type?
+✅ Is a grant bound to the approved request, its step and the exact action, and consumed by the
+   next recorded step?
 ✅ Is there no serde derive, no clock read and no model?
 """
 
 [example]
 code = """
 // crates/circulation/domain/src/models/aggregates/circulation_run.rs
-use shared_api_domain::{ApprovalKind, StepIndex, StepOutcome};
+use shared_api_domain::{Action, ApprovalKind, StepIndex, StepOutcome};
 use shared_common_domain::{RunId, RunStatus};
-use shared_kernel_domain::{LoanId, Timestamp};
+use shared_kernel_domain::{ApprovalId, LoanId, Timestamp};
 use shared_step_domain::{PlaceholderMap, StepBudget};
 
 use crate::errors::CirculationRunError;
@@ -99,9 +101,18 @@ pub struct CirculationRun {
     placeholders: PlaceholderMap,
     current_step: Option<StepIndex>,
     approval: Option<ApprovalRequest>,
-    grant: Option<ApprovalKind>,
+    pending_action: Option<Action>,
+    grant: Option<ApprovalGrant>,
     started_at: Timestamp,
     updated_at: Timestamp,
+}
+
+/// The acknowledged sign-off: the approved request, its step and the exact approved action.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ApprovalGrant {
+    request: ApprovalRequest,
+    step: StepIndex,
+    action: Action,
 }
 
 impl CirculationRun {
@@ -120,6 +131,7 @@ impl CirculationRun {
             placeholders,
             current_step: None,
             approval: None,
+            pending_action: None,
             grant: None,
             started_at: now,
             updated_at: now,
@@ -145,6 +157,7 @@ impl CirculationRun {
     pub fn park_on_approval(
         &mut self,
         approval: ApprovalRequest,
+        action: Action,
         now: Timestamp,
     ) -> Result<(), CirculationRunError> {
         if self.status != RunStatus::Running {
@@ -159,21 +172,32 @@ impl CirculationRun {
         self.updated_at = now;
         self.grant = None;
         self.approval = Some(approval);
+        self.pending_action = Some(action);
         Ok(())
     }
 
+    /// The grant binds the parked request, the next step's index and the parked action.
     pub fn acknowledge_approval(
         &mut self,
-        id: shared_kernel_domain::ApprovalId,
+        id: ApprovalId,
         now: Timestamp,
     ) -> Result<(), CirculationRunError> {
-        let kind = self.approval.as_ref().filter(|request| request.approval_id() == id)
-            .ok_or(CirculationRunError::InvalidApproval)?.kind();
-        self.approval = None;
+        let request = self.approval.take().filter(|request| request.approval_id() == id)
+            .ok_or(CirculationRunError::InvalidApproval)?;
+        let action = self.pending_action.take().ok_or(CirculationRunError::InvalidApproval)?;
+        let step = self.current_step.map(|index| index.next()).unwrap_or_default();
         self.status = RunStatus::Running;
-        self.grant = Some(kind);
+        self.grant = Some(ApprovalGrant { request, step, action });
         self.updated_at = now;
         Ok(())
+    }
+
+    /// The sign-off for `action` at `step`, only when both are exactly the approved ones.
+    pub fn grant_for(&self, step: StepIndex, action: &Action) -> Option<ApprovalKind> {
+        self.grant
+            .as_ref()
+            .filter(|grant| grant.step == step && grant.action == *action)
+            .map(|grant| grant.request.kind())
     }
 
     pub fn record_step(

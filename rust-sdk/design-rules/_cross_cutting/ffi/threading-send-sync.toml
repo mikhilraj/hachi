@@ -43,13 +43,13 @@ handles = "`{c_prefix}_core_t` is `Send + Sync` internally: the C handle is the 
 
 [mutability]
 across_await = "`shared_async_infrastructure::tokio::sync::Mutex` (in infrastructure adapters/actors and the composition root only; never in domain, application, or presentation) when the guard is held across an `.await` (the offline queue's flush state, the event-bus subscriber list)"
-short_section = "`std::sync::Mutex` only for a short, non-async section: the SQLite connection inside `blocking_access`, a counter snapshot, the `LogSink` swap inside the observability owner, and, in `shared-cabi-presentation`, the callback registration (the table, the admission state and the in-flight count behind one lock), the live-handle slot `LIVE_HANDLES` (held only to look a handle up, add it or take it out) and the per-member lock of each request/response callback adapter (held from before admission through the copy of the reply; it is always taken before the registration lock, never while that lock is held)"
+short_section = "`std::sync::Mutex` only for a short, non-async section: the SQLite connection inside `blocking_access`, a counter snapshot, the `LogSink` swap inside the observability owner, and, in `shared-cabi-presentation`, the callback registration (the table, the admission state and the in-flight count behind one lock), the live-handle slots `LIVE_HANDLES` (held only to look a handle up, add it, mark it releasing or forget it) and the dedicated per-member guard of each request/response callback adapter, which is not core state (see `no_lock_in_callback`)"
 condvar = "`std::sync::Condvar` only in `shared-cabi-presentation`'s `CallbackState`: `_free`, `_set_callbacks` and an adapter that arrives during a drain wait on it in the synchronous C seam, never inside async code. The registration lock is given back before every host call and before the handle is dropped, so no wait holds a lock a callback needs"
 atomics = "`AtomicU64`, `AtomicBool` and `AtomicUsize` for counters, health flags and sequence numbers; no lock for a counter"
 rwlock = "`std::sync::RwLock` only in an owner that documents it (`shared-observability-infrastructure`'s sink slot); a reader never holds it across an `.await`"
 no_lock_across_await = "A `std::sync::MutexGuard` held across an `.await` is a bug and clippy's `await_holding_lock` is denied; a tokio `Mutex` is used instead"
 lock_order = "Documented once in `src/wiring/core_state.rs`, in this order: state → store → queue → bus → observability. A task takes locks in that order and releases before taking the next; no path takes two locks of the same kind"
-no_lock_in_callback = "A foreign callback is never invoked while a lock is held (the product's callback-interfaces override under `product/overrides/<target>/` [threading] no_lock, see `stack/STACK.md`)"
+no_lock_in_callback = "No lock that guards core or shared state is ever held while a foreign callback runs: not the callback registration, not `LIVE_HANDLES`, not a store, queue, bus or observability lock and none of the `core_state.rs` order. The one guard a callback runs under is a request/response member's own serialisation guard (`ReplyMembers`), held from before admission through the host call and the copy of its reply because the host keeps a reply view valid only until the next call into that member; it guards nothing but that member's call order and reply lifetime, is taken before the registration lock is ever taken, is never held while that lock or any core-state lock is held, and is released before the call ends (the product's callback-interfaces override under `product/overrides/<target>/` [threading] no_lock, see `stack/STACK.md`)"
 
 # ============================================================
 # THREAD-LOCALS (two native + one single-threaded WASM Worker)
@@ -85,7 +85,9 @@ check = """
 ✅ Is shared ownership `Arc`, with no `Rc`, `RefCell` or `static mut`?
 ✅ Is a guard held across an `.await` a tokio `Mutex`, and a `std::sync::Mutex` used only for a short non-async section?
 ✅ Are the two native slots `IN_CALLBACK` and `{c_prefix}_last_error_detail`, with `REDACTOR` confined to the Web Worker?
-✅ Is the lock order still state → store → queue → bus → observability, and no callback invoked under a lock?
+✅ Is the lock order still state → store → queue → bus → observability, and is no core or
+   shared-state lock held while a foreign callback runs (only a request/response member's own
+   serialisation guard)?
 ✅ Is `std::thread::spawn` absent outside `shared-async-infrastructure`?
 ✅ Does a new `!Send` future fail to compile before it reaches a spawn?
 """
@@ -116,22 +118,18 @@ counts = "Two native production `thread_local!` declarations (`IN_CALLBACK` and 
 bad_shared = """
 ```rust
 // ❌ Not Send: the runtime cannot move this future between workers.
-pub struct RouteCache {
-    entries: Rc<RefCell<HashMap<RouteKey, RouteStep>>>,
+pub struct EncryptedDatabaseAdapter {
+    connection: Rc<RefCell<Connection>>,
 }
 ```
 """
 good_shared = """
 ```rust
-// ✅ Shared, lockable, and the guard never crosses an await in this read path.
-pub struct RouteCache {
-    entries: Arc<std::sync::Mutex<HashMap<RouteKey, RouteStep>>>,
-}
-
-impl RouteCache {
-    pub fn get(&self, key: &RouteKey) -> Option<RouteStep> {
-        self.entries.lock().ok()?.get(key).cloned()
-    }
+// ✅ Shared and lockable: every repository clones the adapter, and with_connection takes the
+//    lock inside its blocking closure only, so the guard never crosses an await.
+#[derive(Clone)]
+pub struct EncryptedDatabaseAdapter {
+    connection: Arc<std::sync::Mutex<Connection>>,
 }
 ```
 """

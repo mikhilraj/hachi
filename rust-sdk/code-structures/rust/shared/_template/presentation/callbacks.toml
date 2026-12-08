@@ -201,7 +201,7 @@ Generics: None
 Lifetimes: None
 
 Created_on: 23rd-Oct-2026
-Created_by: Rusty
+Created_by: {developer.name}
 Updated_on: N/A
 Updated_by: N/A
 Reviewed_by: Tech Lead
@@ -234,6 +234,7 @@ pub trait KioskController: Send + Sync {
 // via shared_async_infrastructure::tokio::task::spawn_blocking under CALLBACK_TIMEOUT_MS
 // with the IN_CALLBACK guard set around the foreign invocation.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::Arc;
 
@@ -310,12 +311,12 @@ Generics: None
 Lifetimes: None
 
 Created_on: 23rd-Oct-2026
-Created_by: Rusty
+Created_by: {developer.name}
 Updated_on: N/A
 Updated_by: N/A
 Reviewed_by: Tech Lead
 Review_date: N/A
-Domain_expert: Mobile Platform Lead
+Domain_expert: Platform Engineer
 Related_tickets: N/A
 */
 #[derive(Clone)]
@@ -358,6 +359,10 @@ impl KioskControllerAdapter {
 
     /// Runs one synchronous foreign callback on a blocking thread under `self.timeout`
     /// with the `IN_CALLBACK` reentrancy guard set; a late result is discarded as `TimedOut`.
+    /// One shared flag is claimed by whichever side moves first: the blocking task immediately
+    /// before it calls the host, or this waiter when the deadline passes. A task that runs
+    /// after `TimedOut` was reported finds the flag claimed and returns without calling the
+    /// host, so a queued `perform` never acts after its caller gave up on it.
     fn run_foreign<T, F>(&self, call: F) -> Result<T, ActionExecutorError>
     where
         T: Send + 'static,
@@ -366,14 +371,25 @@ impl KioskControllerAdapter {
         let controller = Arc::clone(&self.controller);
         let deadline = self.timeout.as_duration();
         let (tx, rx) = mpsc::sync_channel(1);
+        let claimed = Arc::new(AtomicBool::new(false));
+        let task_claim = Arc::clone(&claimed);
         let _handle = self.runtime.spawn_blocking(move || {
+            // The waiter timed out before this task ran: no host call, no side effect.
+            if task_claim.swap(true, Ordering::AcqRel) {
+                return;
+            }
             let _in_callback = CallbackScope::enter();
             let _ = tx.send(call(controller));
         });
         match tokio::task::block_in_place(|| rx.recv_timeout(deadline)) {
             Ok(Ok(value)) => Ok(value),
             Ok(Err(error)) => Err(map_controller_error(error)),
-            Err(RecvTimeoutError::Timeout) => Err(ActionExecutorError::TimedOut),
+            Err(RecvTimeoutError::Timeout) => {
+                // A task that has not started yet never will; one already running is
+                // discarded when it returns.
+                claimed.store(true, Ordering::Release);
+                Err(ActionExecutorError::TimedOut)
+            }
             Err(RecvTimeoutError::Disconnected) => Err(ActionExecutorError::Unexpected),
         }
     }
@@ -452,12 +468,12 @@ Thread Safety: The event dispatcher invokes this callback in delivery order.
 The host copies or queues the record before returning and makes no call back into the core.
 
 Created_on: 7th-Dec-2026
-Created_by: Rusty
+Created_by: {developer.name}
 Updated_on: N/A
 Updated_by: N/A
 Reviewed_by: Tech Lead
 Review_date: N/A
-Domain_expert: Platform Engineer
+Domain_expert: Mobile Platform Lead
 Related_tickets: N/A
 */
 #[uniffi::export(with_foreign)]
@@ -480,12 +496,12 @@ Thread Safety: The SDK invokes this callback synchronously on the emitting threa
 The host copies or queues the record before returning and makes no call back into the core.
 
 Created_on: 7th-Dec-2026
-Created_by: Rusty
+Created_by: {developer.name}
 Updated_on: N/A
 Updated_by: N/A
 Reviewed_by: Tech Lead
 Review_date: N/A
-Domain_expert: Platform Engineer
+Domain_expert: Mobile Platform Lead
 Related_tickets: N/A
 */
 #[uniffi::export(with_foreign)]

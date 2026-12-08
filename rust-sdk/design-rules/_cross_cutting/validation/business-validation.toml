@@ -66,34 +66,46 @@ SendDueNotice cannot be performed before the app's outbound-message approval is 
 # ============================================================
 [where_business_validation_lives]
 in_aggregate_constructor = """
-// crates/catalogue/domain/src/models/aggregates/route.rs
-use shared_common_domain::RouteKey;
-use shared_kernel_domain::Timestamp;
+// crates/catalogue/domain/src/models/aggregates/received_route.rs
+use shared_api_domain::{RouteBody, RouteVerdict, MAX_ROUTE_PAYLOAD_BYTES, MAX_ROUTE_STEPS};
+use shared_kernel_domain::{DeviceId, Timestamp};
+use shared_step_domain::errors::RouteError;
+use shared_step_domain::models::value_objects::RouteScope;
 
-use crate::errors::RouteError;
-use crate::models::entities::RouteStep;
-use crate::models::types::collections::RouteSteps;
+use crate::specifications::route_within_limits_specification::RouteWithinLimitsSpecification;
 
-impl Route {
-    /// Creates a route from its key and first step.
-    pub fn new(key: RouteKey, first_step: RouteStep, now: Timestamp) -> Result<Self, RouteError> {
-        if first_step.index() != 0 {
-            return Err(RouteError::NonContiguousStepIndex {
-                index: first_step.index(),
-            });
+impl ReceivedRoute {
+    pub fn verified(
+        body: RouteBody,
+        scope: RouteScope,
+        device: DeviceId,
+        received_at: Timestamp,
+    ) -> Result<Self, RouteError> {
+        let limits = RouteWithinLimitsSpecification;
+        if !limits.counts_satisfied_by(&body) {
+            return Err(RouteError::TooManySteps { max: MAX_ROUTE_STEPS });
         }
-        let steps = RouteSteps::new(vec![first_step])?; // the cap lives in the collection
+        if !limits.payload_satisfied_by(&body.canonical_bytes()) {
+            return Err(RouteError::PayloadTooLarge { max: MAX_ROUTE_PAYLOAD_BYTES });
+        }
+        if body.task_id() != scope.loan_id()
+            || body.step_id() != scope.step_id()
+            || body.device_id() != device
+        {
+            return Err(RouteError::WrongBinding);
+        }
         Ok(Self {
-            key,
-            steps,
-            recorded_at: now,
-            last_used_at: now,
+            id: body.route_id(),
+            scope,
+            body,
+            verdict: RouteVerdict::Used,
             version: 0,
+            received_at,
         })
     }
 }
 
-✅ Impossible to create an empty or over-cap Route.
+✅ Impossible to admit an oversized or misbound ReceivedRoute.
 ✅ Time is passed in; the domain never reads a clock.
 ✅ The constructor returns the aggregate's typed error.
 """
@@ -253,12 +265,12 @@ no_generic_error = """
 rules_in_application = """
 ❌ The handler checks the business rule:
 
-if cmd.steps.is_empty() {
-    return Err(ValidationError::new("steps", "at least one step").into());   // ❌
+if cmd.body.steps().len() > MAX_ROUTE_STEPS as usize {
+    return Err(ValidationError::new("steps", "too many steps").into());       // ❌
 }
-let route = Route::new_unchecked(cmd.key, cmd.steps, now);                    // ❌
+let route = ReceivedRoute::new_unchecked(cmd.body, cmd.scope, now);             // ❌
 
-✅ Route::new returns RouteError::Empty; the handler propagates it.
+✅ ReceivedRoute::verified returns RouteError::TooManySteps; the handler propagates it.
 """
 
 public_mutable_state = """
