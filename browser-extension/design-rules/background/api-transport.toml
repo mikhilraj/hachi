@@ -76,10 +76,12 @@ The platform fetch runs through api-client. On each attempt, including a retry, 
 the attempt signal, builds the headers and awaits deviceIdStore.getOrCreate(), so a rotation reaches
 the next attempt. It then awaits beforeFetch, wired as () => discardExpired(). The gate samples
 Date.now() inside serialize after reading the stored deadline unless an explicit time was supplied.
-Expiry, signal abort and storage failure during the device ID read or expiry gate all abort
-before dispatch. The wrapper preserves an existing AbortError and converts a storage failure to
-an AbortError, which api-client maps to ApiError.aborted() without retry. The wrapper logs device
-ID storage failures and the session owner logs gate storage failures.
+Expiry and signal abort abort before dispatch and remain ApiError.aborted(). A storage failure
+during the device ID read or expiry gate is recorded by correlation id and converted to an
+AbortError internally, which api-client maps to ApiError.aborted() without retry.
+GateAwareApiClient uses reportGateFailure to rethrow the recorded STORAGE_UNAVAILABLE error to that
+caller. The wrapper preserves an existing AbortError, logs device ID storage failures and leaves
+gate storage failures to the session owner.
 After the gate and signal checks pass, the wrapper calls fetch with no intervening awaits.
 A second fetch wrapper is a finding.
 '''
@@ -177,12 +179,14 @@ code = '''
 // src/background/api/createApiClient.ts: backgroundSession passes the one live Session, the
 // onUnauthorized hook that queues a 401's teardown behind its other session transitions, and the
 // serialized expiry gate that checks every attempt after the device ID read and before dispatch.
+const gateFailures = new Map<string, { error?: unknown }>();
+
 export function createApiClient(
   session: Session,
   onUnauthorized: () => void,
   beforeFetch: () => Promise<boolean>,
 ): ApiClient {
-  return new ApiClient({
+  return new GateAwareApiClient({
     baseUrl: import.meta.env.VITE_{PROJECT}_EXTENSION_API_BASE_URL,
     appVersion: APP_VERSION,
     appName: "extension",
@@ -207,6 +211,9 @@ export function createApiClient(
         expired = await beforeFetch();
       } catch (error: unknown) {
         if (error instanceof DOMException && error.name === "AbortError") throw error;
+        // The call that sent this attempt rejects with the storage failure, not as aborted.
+        const call = gateFailures.get(headers.get(HEADER_CORRELATION_ID) ?? "");
+        if (call !== undefined) call.error ??= error;
         throw new DOMException("Session gate unavailable", "AbortError");
       }
       if (expired || init?.signal?.aborted === true) {
@@ -218,6 +225,9 @@ export function createApiClient(
     onUnauthorized,
   });
 }
+
+// GateAwareApiClient wraps request and requestPage with reportGateFailure, which rethrows the
+// recorded storage error for this call's aborted rejection; expiry and caller abort stay aborted.
 '''
 
 [agent_instructions]
