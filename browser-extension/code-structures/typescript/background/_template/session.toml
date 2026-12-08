@@ -13,8 +13,8 @@ category = "session"
 layer = "background"
 description = '''
 One session file: the sessionStore adapter over storage.session, or the sign-in, verify and
-sign-out flow that uses it. It reads and writes the bearer, the persisted expiry marker and the
-reconcile cursor and never returns the token to another context.
+sign-out flow that uses it. It reads and writes the bearer, the persisted expiry marker, the
+reconcile cursor and the pending-capture mark and never returns the token to another context.
 '''
 typescript_type = "session store module"
 file_pattern = "sessionStore.ts, reconcileCursorStore.ts, sessionLifecycle.ts, {name}Session.ts"
@@ -57,18 +57,18 @@ import type { SessionStatusResponse } from "../../shared/protocol/types";
 /**
  * Purpose:
  * The background's one token adapter and the sole importer of shared/storage/sessionArea.ts. It
- * reads and writes the bearer, the local expiry bound, the persisted expiry marker and the
- * reconcile cursor in storage.session, and on sign-out clears storage.session, drops the redactor
- * placeholder map across Chromium
- * offscreen and Firefox/Safari background hosts and clears all three named alarms.
+ * reads and writes the bearer, the local expiry bound, the persisted expiry marker, the reconcile
+ * cursor and the pending-capture mark in storage.session, and on sign-out clears storage.session,
+ * drops the redactor placeholder map across Chromium offscreen and Firefox/Safari background hosts
+ * and clears all three named alarms.
  *
  * Parameters:
  * - `setExpired`: takes whether the teardown that just ran followed an expiry, not a sign-out
  * - Every other write takes only the one value it stores under its own storageKeys member
  *
  * Returns:
- * The stored value or undefined for a read; getExpired returns true only for a persisted expiry;
- * nothing for a write or clear.
+ * The stored value or undefined for a read; getExpired and getCapturePending return true only for
+ * a persisted true; nothing for a write or clear.
  *
  * Errors:
  * `STORAGE_UNAVAILABLE` from the adapter; a missing token or expiry is undefined, never a throw;
@@ -136,6 +136,14 @@ export const sessionStore = {
 
   async setReconcileCursor(cursor: string): Promise<void> {
     await sessionArea.set(storageKeys.SESSION_RECONCILE_CURSOR, cursor);
+  },
+
+  async getCapturePending(): Promise<boolean> {
+    return (await sessionArea.get<boolean>(storageKeys.SESSION_CAPTURE_PENDING)) === true;
+  },
+
+  async setCapturePending(pending: boolean): Promise<void> {
+    await sessionArea.set(storageKeys.SESSION_CAPTURE_PENDING, pending);
   },
 
   async clear(): Promise<void> {
@@ -313,13 +321,14 @@ output_example = '''
 /*
 # Background Session Store
 
-Declares the background's one store for the token, local expiry, expiry marker and reconcile cursor.
+Declares the background's one store for the token, local expiry, expiry marker, reconcile cursor and
+pending-capture mark.
 The bearer lives in storage.session; setToken stores it and clear drops the redactor map as well.
 The store never returns the token to the router. Its clear runs the full sign-out teardown, the
 session area, the redactor map and all three named alarms, and reports every failure together.
 
 ## Provides
-- `sessionStore`: the one token, deadline, expiry marker and cursor adapter over storage.session
+- `sessionStore`: the one token, deadline, expiry marker, cursor and pending-mark adapter
 - `SessionState`: the signed-in or signed-out value the router returns for session.status
 - `sessionStore.setToken`: the verify step that stores the bearer through the live Session only
 
@@ -358,18 +367,18 @@ import type { SessionStatusResponse } from "../../shared/protocol/types";
 /**
  * Purpose:
  * The background's one token adapter and the sole importer of shared/storage/sessionArea.ts. It
- * reads and writes the bearer, the local expiry bound, the persisted expiry marker and the
- * reconcile cursor in storage.session, and on sign-out clears storage.session, drops the redactor
- * placeholder map across Chromium
- * offscreen and Firefox/Safari background hosts and clears all three named alarms.
+ * reads and writes the bearer, the local expiry bound, the persisted expiry marker, the reconcile
+ * cursor and the pending-capture mark in storage.session, and on sign-out clears storage.session,
+ * drops the redactor placeholder map across Chromium offscreen and Firefox/Safari background hosts
+ * and clears all three named alarms.
  *
  * Parameters:
  * - `setExpired`: takes whether the teardown that just ran followed an expiry, not a sign-out
  * - Every other write takes only the one value it stores under its own storageKeys member
  *
  * Returns:
- * The stored value or undefined for a read; getExpired returns true only for a persisted expiry;
- * nothing for a write or clear.
+ * The stored value or undefined for a read; getExpired and getCapturePending return true only for
+ * a persisted true; nothing for a write or clear.
  *
  * Errors:
  * `STORAGE_UNAVAILABLE` from the adapter; a missing token or expiry is undefined, never a throw;
@@ -439,6 +448,14 @@ export const sessionStore = {
     await sessionArea.set(storageKeys.SESSION_RECONCILE_CURSOR, cursor);
   },
 
+  async getCapturePending(): Promise<boolean> {
+    return (await sessionArea.get<boolean>(storageKeys.SESSION_CAPTURE_PENDING)) === true;
+  },
+
+  async setCapturePending(pending: boolean): Promise<void> {
+    await sessionArea.set(storageKeys.SESSION_CAPTURE_PENDING, pending);
+  },
+
   async clear(): Promise<void> {
     const alarms = {Project}ExtensionApi.alarms;
     const outcomes = await Promise.allSettled([
@@ -488,15 +505,16 @@ reconcile_cursor_example = '''
 /*
 # Reconcile Cursor Store
 
-Declares the narrow cursor view of the session store that background alarms receive: it reads
-and saves the last capture-reconcile cursor in storage.session and nothing else. The bearer, its
-deadline and the expiry marker stay private to sessionStore, so alarm code resumes a bounded
-reconciliation after a wake without any path to the token. It keeps no copy of the cursor between
-calls and adds no storage key of its own.
+Declares the narrow capture-reconcile view of the session store that background alarms receive: it
+reads and saves the last capture-reconcile cursor and the pending-capture mark in storage.session
+and nothing else. The bearer, its deadline and the expiry marker stay private to sessionStore, so
+alarm code resumes a bounded reconciliation after a wake without any path to the token, and
+ensureScheduledAlarms picks the one-minute cadence from the stored mark even when the alarm itself
+was lost. It keeps no copy of either value between calls and adds no storage key of its own.
 
 ## Provides
-- `reconcileCursorStore`: getReconcileCursor and setReconcileCursor, which read and save only the
-  reconcile cursor through sessionStore
+- `reconcileCursorStore`: the reconcile cursor and pending-capture mark reads and writes, which
+  reach only those two values through sessionStore
 
 ## Architecture Layer: background
 
@@ -507,11 +525,13 @@ calls and adds no storage key of its own.
 ## Team: Browser Extension Team
 
 Lifecycle: The store holds no state of its own: every call reads or writes storage.session
-through sessionStore, so a cursor saved before the worker stopped is the one the next wake's alarm
-reads, and explicit sign-out clears it with the rest of the session area.
+through sessionStore, so a cursor or mark saved before the worker stopped is the one the next wake
+reads, and expiry or explicit sign-out clears both with the rest of the session area. The capture
+send marks a capture pending when its response is lost and the reconcile clears the mark once the
+capture is finished or dropped; each then runs ensureScheduledAlarms to set the cadence.
 
 Registrations:
-- None - the file registers no listener; captureReconcileAlarm calls it by name
+- None - the file registers no listener; captureReconcileAlarm and ensureScheduledAlarms call it
 
 Created_on: 5th-Nov-2026
 Created_by: Rusty
@@ -527,13 +547,15 @@ import { sessionStore } from "./sessionStore";
 
 /**
  * Purpose:
- * Provides the alarm handler with access to its last reconciliation cursor while keeping the
- * token operations private to sessionStore. The worker can resume a bounded reconciliation after
- * waking without exposing bearer storage to alarm code.
+ * Provides alarm code with its last reconciliation cursor and the pending-capture mark while
+ * keeping the token operations private to sessionStore. The worker can resume a bounded
+ * reconciliation after waking, and pick the capture-reconcile cadence, without bearer access.
  *
  * Properties:
  * - `getReconcileCursor` reads the last stored cursor or resolves to undefined.
  * - `setReconcileCursor` saves the cursor from the latest bounded reconciliation operation.
+ * - `isCapturePending` resolves true only while a stored mark says a capture awaits its outcome.
+ * - `setCapturePending` stores or lifts that mark before ensureScheduledAlarms sets the cadence.
  *
  * Invariants:
  * All reads and writes use sessionStore. The alarm module receives only cursor operations and
@@ -551,6 +573,8 @@ import { sessionStore } from "./sessionStore";
 export const reconcileCursorStore = {
   getReconcileCursor: (): Promise<string | undefined> => sessionStore.getReconcileCursor(),
   setReconcileCursor: (cursor: string): Promise<void> => sessionStore.setReconcileCursor(cursor),
+  isCapturePending: (): Promise<boolean> => sessionStore.getCapturePending(),
+  setCapturePending: (pending: boolean): Promise<void> => sessionStore.setCapturePending(pending),
 } as const;
 '''
 

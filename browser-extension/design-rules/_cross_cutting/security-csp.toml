@@ -119,42 +119,48 @@ export function createApiClient(
   onUnauthorized: () => void,
   beforeFetch: () => Promise<boolean>,
 ): ApiClient {
-  return new ApiClient({
-    baseUrl: import.meta.env.VITE_{PROJECT}_EXTENSION_API_BASE_URL,
+  const settings: ClientSettings = {
+    baseUrl: readBaseUrl(),
     appVersion: APP_VERSION,
     appName: "extension",
-    fetch: async (input, init) => {
-      const signal = init?.signal;
-      if (signal?.aborted === true) {
-        throw new DOMException("Session expired", "AbortError");
-      }
-      const headers = new Headers(
-        init?.headers ?? (input instanceof Request ? input.headers : undefined),
-      );
-      let expired: boolean;
-      try {
-        const deviceId = await deviceIdStore.getOrCreate().catch((error: unknown) => {
-          if (!(error instanceof DOMException && error.name === "AbortError")) {
-            logExtensionError(toExtensionError(error));
-          }
-          throw error;
-        });
-        headers.set(HEADER_DEVICE_ID, deviceId);
-        // The session owner logs storage failures from the gate.
-        expired = await beforeFetch();
-      } catch (error: unknown) {
-        if (error instanceof DOMException && error.name === "AbortError") throw error;
-        throw new DOMException("Session gate unavailable", "AbortError");
-      }
-      if (expired || init?.signal?.aborted === true) {
-        throw new DOMException("Session expired", "AbortError");
-      }
-      return fetch(input, { ...init, headers, credentials: "omit" });
-    },
     session,
     onUnauthorized,
-  });
+  };
+  return new GateAwareApiClient(settings, beforeFetch);
 }
+
+// Every attempt of every call reads the device ID and runs the expiry gate, then calls the
+// platform fetch on the call's own signal with credentials: 'omit', so the browser sends the
+// extension Origin and no cookie.
+async function gatedFetch(
+  scope: CallScope,
+  beforeFetch: () => Promise<boolean>,
+  input: Request | string | URL,
+  init: RequestInit | undefined,
+): Promise<Response> {
+  if (scope.signal.aborted) throw new DOMException("Call aborted", "AbortError");
+  const headers = new Headers(
+    init?.headers ?? (input instanceof Request ? input.headers : undefined),
+  );
+  let expired: boolean;
+  try {
+    const deviceId = await deviceIdStore.getOrCreate().catch((error: unknown) => {
+      if (!isAbortError(error)) logExtensionError(toExtensionError(error));
+      throw error;
+    });
+    headers.set(HEADER_DEVICE_ID, deviceId);
+    expired = await beforeFetch();
+  } catch (error: unknown) {
+    if (!isAbortError(error)) scope.failure = { error };
+    throw new DOMException("Session gate unavailable", "AbortError");
+  }
+  if (expired || scope.signal.aborted) throw new DOMException("Session expired", "AbortError");
+  return fetch(input, { ...init, headers, signal: scope.signal, credentials: "omit" });
+}
+
+// GateAwareApiClient, CallScope, isAbortError and readBaseUrl are the ones in
+// code-structures/typescript/background/_template/api.toml; readBaseUrl fails closed when the
+// build left VITE_{PROJECT}_EXTENSION_API_BASE_URL empty.
 '''
 
 [agent_instructions]

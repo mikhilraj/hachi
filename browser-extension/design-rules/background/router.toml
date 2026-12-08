@@ -73,7 +73,7 @@ one_validator = "The router and the handler use the same validated value; a seco
 no_token = "The router never returns the token; only background/session/, background/router/ and background/api/ may import sessionStore."
 allowlist_owner = "The allowlist is written in operations.ts once; a handler-local check is a finding."
 request_id = "The request id is echoed on the response and used for cancellation; it is not a correlation id."
-log = "A rejected call logs the allow-listed fields only (observability rule)."
+log = "Every call the router refuses (an untrusted sender, a malformed envelope, an unknown operation, a disallowed context or an invalid payload) logs the allow-listed fields once through logExtensionError, which writes only in a development build (observability rule)."
 
 [enforcement]
 test = "a router test covers each rejection step, every operation's valid and malformed payload and the scoped result"
@@ -92,7 +92,7 @@ must_read = [
 check = """
 - Does the router check sender.id, the context and the allowlist before the validator?
 - Does it dispatch to exactly one handler per operation?
-- Is an unknown operation or a malformed payload rejected with a typed error?
+- Is an unknown operation or a malformed payload rejected with a typed error and logged once?
 - Can a caller supply a URL, method or header? (it must not)
 - Does a response ever carry the token? (it must not)
 """
@@ -105,24 +105,24 @@ export async function messageRouter(
   sender: MessageSender,
 ): Promise<RouterResponse> {
   if (sender.id !== {Project}ExtensionApi.runtime.id) {
-    return failure("", untrustedSender());
+    return refuse("", untrustedSender());
   }
 
   const context = contextOf(sender);
   if (context === null) {
-    return failure("", untrustedSender());
+    return refuse("", untrustedSender());
   }
 
   const parsed = parseEnvelope(request);
-  if (parsed.kind === "invalid") return failure(parsed.requestId, parsed.error);
+  if (parsed.kind === "invalid") return refuse(parsed.requestId, parsed.error);
 
   if (!Object.hasOwn(operations, parsed.type)) {
-    return failure(parsed.requestId, unknownOperation(parsed.type));
+    return refuse(parsed.requestId, unknownOperation(parsed.type));
   }
   const operationName = parsed.type as OperationName;
   const operation = operations[operationName];
   if (!(operation.allowedContexts as readonly SenderContext[]).includes(context)) {
-    return failure(parsed.requestId, notAllowed(operationName));
+    return refuse(parsed.requestId, notAllowed(operationName));
   }
 
   await backgroundSession.discardExpiredSession();
@@ -130,8 +130,15 @@ export async function messageRouter(
   const result = await dispatchRoute(operationName, parsed.payload, context).finally(() =>
     backgroundSession.settled(),
   );
-  if (!result.ok) return failure(parsed.requestId, result.error);
+  if (!result.ok) return refuse(parsed.requestId, result.error);
   return { ok: true, requestId: parsed.requestId, data: result.data };
+}
+
+// Every refusal the router answers logs its allow-listed fields; logExtensionError writes only in a
+// development build.
+function refuse(requestId: string, error: ExtensionError): RouterResponse {
+  logExtensionError(error);
+  return failure(requestId, error);
 }
 '''
 

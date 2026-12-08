@@ -160,7 +160,11 @@ function releaseTargets(argv: readonly string[]): readonly BrowserTarget[] {
   });
 }
 
-if (process.argv[1] !== undefined && import.meta.url === pathToFileURL(process.argv[1]).href) {
+// Both sides resolve symlinks, so a /tmp alias and its /private/tmp target run the same CLI.
+if (
+  process.argv[1] !== undefined &&
+  realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url))
+) {
   await runPackageCli(process.argv.slice(2));
 }
 '''
@@ -199,8 +203,8 @@ sort_within_group = true
 type_imports = "separate (verbatimModuleSyntax)"
 
 node = """\
-  node:fs/promises, node:path, node:url, node:zlib and node:crypto only; every relative import \
-  names its .ts file so `node` runs the tool directly\
+  node:fs (realpathSync for the CLI guard), node:fs/promises, node:path, node:url, node:zlib and \
+  node:crypto only; every relative import names its .ts file so `node` runs the tool directly\
   """
 
 [imports.forbidden]
@@ -306,7 +310,8 @@ key; Safari's ZIP is what the App Store Connect packager converts. Run directly,
 
 ## Provides
 - `packageTarget`: the one packaging function every browser target goes through in the release job
-- the CLI: `node packaging/package.ts --target=chromium,firefox` packages the named release targets
+- the CLI: `node packaging/package.ts [--target=chromium,firefox,safari]` packs the named targets,
+  all three release targets by default
 
 ## Architecture Layer: packaging
 
@@ -326,8 +331,9 @@ Domain_expert: Tech Lead
 Related_tickets: N/A
 */
 
+import { realpathSync } from "node:fs";
 import { readFile, stat } from "node:fs/promises";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath } from "node:url";
 
 import { artifactName } from "./artifactName.ts";
 import { BUDGETS } from "./budgets.ts";
@@ -455,7 +461,11 @@ function releaseTargets(argv: readonly string[]): readonly BrowserTarget[] {
   });
 }
 
-if (process.argv[1] !== undefined && import.meta.url === pathToFileURL(process.argv[1]).href) {
+// Both sides resolve symlinks, so a /tmp alias and its /private/tmp target run the same CLI.
+if (
+  process.argv[1] !== undefined &&
+  realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url))
+) {
   await runPackageCli(process.argv.slice(2));
 }
 '''
@@ -629,10 +639,13 @@ output_example_check_budgets = '''
 /*
 # Package Budget Check
 
-The one budget gate over the real build outputs: for each built dist/{browser}/ it gzips the popup
-and background entry chunks with their static imports (from the Vite manifest), the injected
-classic content bundle, every CSS file and every .wasm, and it checks the raw size of each
-dist/packages/*.zip that exists, or requires them under --zip. A breach throws BudgetBreach.
+The one budget gate over the real build outputs: it requires every release browser output, and for
+each dist/{browser}/ it gzips the popup and background entry chunks with their static imports (from
+the Vite manifest), the injected classic content bundle, every CSS file and the redactor .wasm, and
+it checks the raw size of each dist/packages/*.zip that exists, or requires them under --zip. A
+missing browser output, Vite manifest, extension manifest or redactor .wasm fails the run, a
+script or HTML file that names a remote script or a URL import fails it, and a breach throws
+BudgetBreach.
 
 ## Provides
 - `checkBudgets`: measures every budget against BUDGETS and returns one line per check
@@ -656,9 +669,10 @@ Domain_expert: Tech Lead
 Related_tickets: N/A
 */
 
+import { realpathSync } from "node:fs";
 import { readdir, readFile, stat } from "node:fs/promises";
 import path from "node:path";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath } from "node:url";
 import { gzipSync } from "node:zlib";
 
 import { CONTENT_SCRIPT_PATH } from "../src/shared/constants/appConstants.ts";
@@ -666,8 +680,8 @@ import { BUDGETS } from "./budgets.ts";
 import { BudgetBreach } from "./types.ts";
 
 /**
- * The browser outputs the gate measures; Edge's output is byte-identical to Chrome's.
- * Used by: checkBudgets when it walks dist/{browser}/ for each browser that was built
+ * The browser outputs every release requires; Edge's output is byte-identical to Chrome's.
+ * Used by: checkBudgets, which fails when any one of them was not built
  */
 const BROWSER_OUTPUTS = ["chrome", "firefox", "safari"] as const;
 
@@ -678,6 +692,17 @@ const BROWSER_OUTPUTS = ["chrome", "firefox", "safari"] as const;
 const ENTRY_BUDGETS = [
   { budget: "popupInitialJs", entry: "popup/index.html" },
   { budget: "backgroundJs", entry: "background/index.ts" },
+] as const;
+
+/**
+ * A static, bare or dynamic import, an importScripts or Worker call or a script src naming a URL.
+ * Used by: rejectRemoteImports, which fails a built .js, .mjs or .html file one of them matches
+ */
+const REMOTE_IMPORTS = [
+  /\b(?:import|export)\b[^;"'`]*\bfrom\s*["'`](?:https?:)?\/\//,
+  /\bimport\s*\(?\s*["'`](?:https?:)?\/\//,
+  /\b(?:importScripts|(?:Shared)?Worker)\s*\(\s*["'`](?:https?:)?\/\//,
+  /<script\b[^>]*\bsrc\s*=\s*["']?(?:https?:)?\/\//i,
 ] as const;
 
 /**
@@ -711,9 +736,9 @@ type ViteChunk = {
 
 /**
  * Purpose:
- * Measures every budget of BUDGETS against the real build outputs under `root`: the entry closures,
- * the injected bundle, the CSS and the .wasm per built browser, then the raw size of each packaged
- * ZIP. It never measures a budget name as a path.
+ * Measures every budget of BUDGETS against the real build outputs under `root`: for each release
+ * browser, the entry closures, the injected bundle, the CSS and the redactor .wasm, then the raw
+ * size of each packaged ZIP. It never measures a budget name as a path.
  *
  * Parameters:
  * - `root`: the extension package directory holding the dist/ folder that is measured
@@ -723,9 +748,9 @@ type ViteChunk = {
  * One "name actual/limit" line per passing check, in the order the checks ran.
  *
  * Errors:
- * `BudgetBreach` naming the first breach, an Error when no browser output was built, an entry is
- * missing from a Vite manifest or --zip finds no archive, and any read failure other than a
- * missing optional output.
+ * `BudgetBreach` naming the first breach; an Error naming the missing browser output, Vite
+ * manifest, extension manifest, entry or redactor .wasm, the first built file that names a remote
+ * script or a URL import, or --zip finding no archive; and any read failure.
  *
  * Side Effects:
  * Reads dist/ and dist/packages/ only; it writes nothing and changes no build output.
@@ -750,8 +775,10 @@ export async function checkBudgets(root: string, requireZips: boolean): Promise<
   const lines: string[] = [];
   for (const browser of BROWSER_OUTPUTS) {
     const dir = path.join(root, "dist", browser);
-    const manifest = await readViteManifest(dir);
-    if (manifest === undefined) continue;
+    const viteManifest = await readRequired(dir, path.join(".vite", "manifest.json"), browser);
+    const manifest = JSON.parse(viteManifest) as Readonly<Record<string, ViteChunk>>;
+    await readRequired(dir, "manifest.json", browser);
+    await rejectRemoteImports(dir, browser);
     for (const { budget, entry } of ENTRY_BUDGETS) {
       const files = staticClosure(manifest, entry);
       const bytes = await gzipBytes(dir, files);
@@ -761,12 +788,13 @@ export async function checkBudgets(root: string, requireZips: boolean): Promise<
     lines.push(verdict(`${browser} injectedJs`, content, BUDGETS.injectedJs));
     const css = [...new Set(Object.values(manifest).flatMap((chunk) => chunk.css ?? []))];
     lines.push(verdict(`${browser} css`, await gzipBytes(dir, css), BUDGETS.css));
-    for (const wasm of await filesEndingWith(dir, ".wasm")) {
+    const wasms = await filesEndingWith(dir, ".wasm");
+    if (wasms.length === 0) throw new Error(`dist/${browser}/ has no redactor .wasm`);
+    for (const wasm of wasms) {
       const bytes = await gzipBytes(dir, [wasm]);
       lines.push(verdict(`${browser} redactorWasm ${wasm}`, bytes, BUDGETS.redactorWasm));
     }
   }
-  if (lines.length === 0) throw new Error("No dist/{browser}/ output to measure; run build:all");
   const packages = path.join(root, "dist", "packages");
   const zips = await filesEndingWith(packages, ".zip");
   if (requireZips && zips.length === 0) throw new Error("--zip found no dist/packages/*.zip");
@@ -777,16 +805,24 @@ export async function checkBudgets(root: string, requireZips: boolean): Promise<
   return lines;
 }
 
-/** Reads dist/{browser}/.vite/manifest.json, or undefined when that browser was not built. */
-async function readViteManifest(
-  dir: string,
-): Promise<Readonly<Record<string, ViteChunk>> | undefined> {
+/** Reads one required file of a browser output; a browser or file that was not built fails. */
+async function readRequired(dir: string, file: string, browser: string): Promise<string> {
   try {
-    const text = await readFile(path.join(dir, ".vite", "manifest.json"), "utf8");
-    return JSON.parse(text) as Readonly<Record<string, ViteChunk>>;
+    return await readFile(path.join(dir, file), "utf8");
   } catch (error: unknown) {
-    if ((error as { readonly code?: unknown }).code === "ENOENT") return undefined;
-    throw error;
+    if ((error as { readonly code?: unknown }).code !== "ENOENT") throw error;
+    throw new Error(`dist/${browser}/${file} is missing; run build:all`);
+  }
+}
+
+/** Fails the first built script or page that names a remote script or a URL import. */
+async function rejectRemoteImports(dir: string, browser: string): Promise<void> {
+  const entries = await readdir(dir, { recursive: true });
+  for (const file of entries.filter((entry) => /\.(?:m?js|html)$/.test(entry)).sort()) {
+    const text = await readFile(path.join(dir, file), "utf8");
+    if (REMOTE_IMPORTS.some((pattern) => pattern.test(text))) {
+      throw new Error(`dist/${browser}/${file} names a remote script or a URL import`);
+    }
   }
 }
 
@@ -831,7 +867,11 @@ function verdict(name: string, actual: number, limit: number): string {
   return `${name} ${actual}/${limit}`;
 }
 
-if (process.argv[1] !== undefined && import.meta.url === pathToFileURL(process.argv[1]).href) {
+// Both sides resolve symlinks, so a /tmp alias and its /private/tmp target run the same CLI.
+if (
+  process.argv[1] !== undefined &&
+  realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url))
+) {
   for (const line of await checkBudgets(process.cwd(), process.argv.includes("--zip"))) {
     process.stdout.write(`${line}\n`);
   }

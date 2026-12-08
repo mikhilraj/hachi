@@ -49,16 +49,13 @@ bracket_spacing = true
 # ============================================================
 [template]
 body = '''
-/** Gate storage failures by the abort reason that settled the call whose attempt met them. */
-const gateFailures = new WeakMap<object, unknown>();
-
 /**
  * Purpose:
  * Builds the extension's one ApiClient around the live Session that backgroundSession owns, with
- * the environment base URL and the build version. Each attempt checks its signal and reads the
- * per-install DeviceId from deviceIdStore, so a rotation reaches the next call. With the headers
- * ready, it runs the serialized expiry gate and checks the signal again before calling fetch
- * immediately with credentials: omit. The same order applies to every retry.
+ * the environment base URL and the build version. Each attempt checks its call's signal and reads
+ * the per-install DeviceId from deviceIdStore, so a rotation reaches the next call. With the
+ * headers ready, it runs the serialized expiry gate and checks the signal again before calling
+ * fetch immediately with credentials: omit. The same order applies to every retry.
  *
  * Parameters:
  * - `session`: the one live Session backgroundSession restored from storage.session for this wake
@@ -80,8 +77,8 @@ const gateFailures = new WeakMap<object, unknown>();
  * Runs the expiry gate per attempt, which tears the session down and persists the expiry marker
  * once the deadline passed; reads (or mints once, serialized) the DeviceId in storage.local per
  * request; a 401 of the current session generation calls onUnauthorized, which queues the full
- * sign-out teardown in backgroundSession's transition order. It registers no listener and opens
- * no stream.
+ * sign-out teardown in backgroundSession's transition order. It registers no extension listener
+ * and opens no stream; a call's abort listeners are removed when that call settles.
  *
  * Type Parameters:
  * None
@@ -104,58 +101,33 @@ export function createApiClient(
   onUnauthorized: () => void,
   beforeFetch: () => Promise<boolean>,
 ): ApiClient {
-  return new GateAwareApiClient({
+  const settings: ClientSettings = {
     baseUrl: readBaseUrl(),
     appVersion: APP_VERSION,
     appName: "extension",
-    fetch: async (input, init) => {
-      const signal = init?.signal;
-      if (signal?.aborted === true) {
-        throw new DOMException("Session expired", "AbortError");
-      }
-      // Use the Request headers for multipart and init headers for JSON.
-      const headers = new Headers(
-        init?.headers ?? (input instanceof Request ? input.headers : undefined),
-      );
-      let expired: boolean;
-      try {
-        const deviceId = await deviceIdStore.getOrCreate().catch((error: unknown) => {
-          if (!(error instanceof DOMException && error.name === "AbortError")) {
-            logExtensionError(toExtensionError(error));
-          }
-          throw error;
-        });
-        headers.set(HEADER_DEVICE_ID, deviceId);
-        // The session owner logs storage failures from the gate.
-        expired = await beforeFetch();
-      } catch (error: unknown) {
-        if (error instanceof DOMException && error.name === "AbortError") throw error;
-        // Parked on this attempt's signal for the reason its own call settles it with.
-        signal?.addEventListener(
-          "abort",
-          () => {
-            if (signal.reason instanceof DOMException) gateFailures.set(signal.reason, error);
-          },
-          { once: true },
-        );
-        throw new DOMException("Session gate unavailable", "AbortError");
-      }
-      if (expired || init?.signal?.aborted === true) {
-        throw new DOMException("Session expired", "AbortError");
-      }
-      return fetch(input, { ...init, headers, credentials: "omit" });
-    },
     session,
     onUnauthorized,
-  });
+  };
+  return new GateAwareApiClient(settings, beforeFetch);
 }
+
+/** The api-client options every call shares; each call's client adds a fetch bound to its scope. */
+type ClientSettings = Omit<ApiClientOptions, "fetch">;
+
+/** One call's own signal, which its caller and the session generation abort, and its failure. */
+type CallScope = {
+  /** The signal every attempt of the call checks and sends on. */
+  readonly signal: AbortSignal;
+  /** The storage error the call's own device ID read or expiry gate met, once one did. */
+  failure: { readonly error: unknown } | undefined;
+};
 
 /**
  * Purpose:
  * The one ApiClient createApiClient builds: api-client's ApiClient whose request and requestPage
- * calls each run on a signal of their own, so a storage failure in an attempt's device ID read or
- * expiry gate reaches that caller as its typed storage error instead of the aborted error
- * api-client maps the gate's AbortError to.
+ * calls each run on a scope and a short-lived client of their own, whose fetch carries that scope,
+ * so a storage failure in an attempt's device ID read or expiry gate reaches that caller as its
+ * typed storage error instead of the aborted error api-client maps the gate's AbortError to.
  *
  * Properties:
  * - `request`: api-client's request; a storage failure in its own gate rejects it with that error
@@ -163,9 +135,13 @@ export function createApiClient(
  *
  * Invariants:
  * The gate still aborts the attempt, so a storage failure sends nothing and is never retried. Only
- * the call whose own attempt met the failure reports it, even when another call shares its
- * correlation id; a caller abort, an ended session generation and an expired session stay
- * `aborted`. The background opens no stream, so openStream keeps api-client's behavior.
+ * the call whose own attempt met the failure reports it, even beside a call that shares its
+ * correlation id and after the gate's own teardown ended the session generation. A caller abort
+ * wins at once, also during a Retry-After wait; an ended generation and an expired session stay
+ * `aborted`. No client receives a caller signal, so api-client never composes one with
+ * AbortSignal.any, which Firefox 115 and Safari 16.4 lack: each call links its caller and the
+ * generation by hand and removes both listeners when it settles. The background opens no stream
+ * (D39), so openStream refuses before any read or send.
  *
  * Created_on: 5th-Nov-2026
  * Created_by: Rusty
@@ -177,37 +153,116 @@ export function createApiClient(
  * Related_tickets: N/A
  */
 class GateAwareApiClient extends ApiClient {
-  /** Sends one request on its own signal; a gate storage failure rejects it as itself. */
-  public override request<T>(request: Parameters<ApiClient["request"]>[0]): Promise<T> {
-    return reportGateFailure(request.signal, (signal) => super.request<T>({ ...request, signal }));
+  /** Builds the short-lived client one call runs on, its fetch bound to that call's scope. */
+  readonly #clientFor: (scope: CallScope) => ApiClient;
+
+  /** Keeps the shared settings and gate; this client's own fetch serves only openStream. */
+  public constructor(settings: ClientSettings, beforeFetch: () => Promise<boolean>) {
+    super({ ...settings, fetch: refuseStream });
+    this.#clientFor = (scope) =>
+      new ApiClient({
+        ...settings,
+        fetch: (input, init) => gatedFetch(scope, beforeFetch, input, init),
+      });
   }
 
-  /** Fetches one page on its own signal; the page type is api-client's, inferred. */
+  /** Sends one request on its own scope and client; a gate storage failure rejects it as itself. */
+  public override request<T>(request: Parameters<ApiClient["request"]>[0]): Promise<T> {
+    const { signal, ...unsignalled } = request;
+    return this.#call(signal, (client) => client.request<T>(unsignalled));
+  }
+
+  /** Fetches one page on its own scope and client; the page type is api-client's, inferred. */
   public override requestPage<T>(request: Parameters<ApiClient["requestPage"]>[0]) {
-    return reportGateFailure(request.signal, (signal) =>
-      super.requestPage<T>({ ...request, signal }),
-    );
+    const { signal, ...unsignalled } = request;
+    return this.#call(signal, (client) => client.requestPage<T>(unsignalled));
+  }
+
+  /** Runs one call: its caller's abort wins at once, then a gate failure its own attempt met. */
+  async #call<T>(
+    callerSignal: AbortSignal | undefined,
+    send: (client: ApiClient) => Promise<T>,
+  ): Promise<T> {
+    const own = new AbortController();
+    const scope: CallScope = { signal: own.signal, failure: undefined };
+    const generation = this.generationSignal;
+    let rejectCall: (error: unknown) => void = () => undefined;
+    const callerAbort = new Promise<never>((_resolve, reject) => {
+      rejectCall = reject;
+    });
+    // Linked by hand, never with AbortSignal.any: Firefox 115 and Safari 16.4 lack it.
+    const unlinks = [
+      onAbort(generation, () => {
+        own.abort(generation.reason);
+      }),
+      onAbort(callerSignal, () => {
+        own.abort(callerSignal?.reason);
+        rejectCall(ApiError.aborted());
+      }),
+    ];
+    try {
+      return await Promise.race([send(this.#clientFor(scope)), callerAbort]);
+    } catch (error: unknown) {
+      if (callerSignal?.aborted === true) throw ApiError.aborted();
+      if (scope.failure !== undefined) throw scope.failure.error;
+      throw error;
+    } finally {
+      for (const unlink of unlinks) unlink();
+    }
   }
 }
 
-/** Runs one call on its own signal and rethrows the gate storage failure its attempt met. */
-async function reportGateFailure<T>(
-  callerSignal: AbortSignal | undefined,
-  call: (signal: AbortSignal) => Promise<T>,
-): Promise<T> {
-  const own = new AbortController();
-  const signal =
-    callerSignal === undefined ? own.signal : AbortSignal.any([callerSignal, own.signal]);
+/** Runs one attempt on its call's signal: the device ID, the gate, then fetch with no await. */
+async function gatedFetch(
+  scope: CallScope,
+  beforeFetch: () => Promise<boolean>,
+  input: Request | string | URL,
+  init: RequestInit | undefined,
+): Promise<Response> {
+  if (scope.signal.aborted) throw new DOMException("Call aborted", "AbortError");
+  // Use the Request headers for multipart and init headers for JSON.
+  const headers = new Headers(
+    init?.headers ?? (input instanceof Request ? input.headers : undefined),
+  );
+  let expired: boolean;
   try {
-    return await call(signal);
+    const deviceId = await deviceIdStore.getOrCreate().catch((error: unknown) => {
+      if (!isAbortError(error)) logExtensionError(toExtensionError(error));
+      throw error;
+    });
+    headers.set(HEADER_DEVICE_ID, deviceId);
+    // The session owner logs storage failures from the gate.
+    expired = await beforeFetch();
   } catch (error: unknown) {
-    if (!(error instanceof ApiError && error.kind === "aborted")) throw error;
-    // Settling its own signal takes a failure parked by this call's attempts, never a sibling's.
-    const settled = new DOMException("Call settled", "AbortError");
-    own.abort(settled);
-    if (gateFailures.has(settled)) throw gateFailures.get(settled);
-    throw error;
+    // Kept on the call's own scope, so a teardown that already ended the generation keeps it.
+    if (!isAbortError(error)) scope.failure = { error };
+    throw new DOMException("Session gate unavailable", "AbortError");
   }
+  if (expired || scope.signal.aborted) throw new DOMException("Session expired", "AbortError");
+  return fetch(input, { ...init, headers, signal: scope.signal, credentials: "omit" });
+}
+
+/** Runs `abort` once when the signal aborts, at once when it already has; returns the unlink. */
+function onAbort(signal: AbortSignal | undefined, abort: () => void): () => void {
+  if (signal === undefined) return () => undefined;
+  if (signal.aborted) {
+    abort();
+    return () => undefined;
+  }
+  signal.addEventListener("abort", abort, { once: true });
+  return () => {
+    signal.removeEventListener("abort", abort);
+  };
+}
+
+/** Tells an AbortError, which keeps the attempt aborted, from a storage failure to report. */
+function isAbortError(error: unknown): boolean {
+  return error instanceof DOMException && error.name === "AbortError";
+}
+
+/** The background opens no stream (D39), so the fetch only openStream reaches always refuses. */
+function refuseStream(): Promise<Response> {
+  return Promise.reject(new DOMException("The background opens no stream", "AbortError"));
 }
 
 /** Reads the environment base URL and fails closed when the build did not set it. */
@@ -287,7 +342,7 @@ may_import = [
   "background/session",
 ]
 must_never = [
-  "a second ApiClient or a second Session",
+  "a second Session, or an ApiClient built outside createApiClient.ts",
   "a bearer write behind the live Session",
   "a literal URL, path or header",
   "a cookie or a stream",
@@ -372,11 +427,12 @@ envelope and the idempotency key; no other file constructs it. A 401 calls onUna
 backgroundSession passes in so the sign-out teardown joins its queue of session transitions instead
 of racing them; an attempt past the deadline aborts unsent once the gate expired the session, and
 an attempt whose device ID read or gate met a storage failure aborts unsent and rejects its call
-with that storage error.
+with that storage error. Each call links its caller's signal by hand and hands api-client none,
+because Firefox 115 and Safari 16.4 lack the AbortSignal.any that api-client would compose it with.
 
 ## Provides
 - `createApiClient`: the one ApiClient construction backgroundSession calls once per wake
-- `GateAwareApiClient`: the ApiClient whose calls reject with a gate storage failure itself
+- `GateAwareApiClient`: the ApiClient whose calls each run on a scope and client of their own
 - `readBaseUrl`: the environment read that fails closed when the value is missing
 
 ## Architecture Layer: background
@@ -388,9 +444,11 @@ with that storage error.
 ## Team: Browser Extension Team
 
 Lifecycle: The client is built once per wake by backgroundSession and discarded with the worker; it
-holds no token in a field that outlives the worker. The Session is the one token holder;
-onUnauthorized is backgroundSession's hook, so an HTTP 401 queues the clear of the live Session and,
-through its token store, of storage.session, the redactor map and the alarms.
+holds no token in a field that outlives the worker. Each request or requestPage call runs on a
+short-lived api-client client over the same settings and Session, dropped when the call settles.
+The Session is the one token holder; onUnauthorized is backgroundSession's hook, so an HTTP 401
+queues the clear of the live Session and, through its token store, of storage.session, the redactor
+map and the alarms.
 
 Registrations:
 - None - the file registers no listener; backgroundSession builds it once per wake
@@ -413,18 +471,15 @@ import { logExtensionError } from "../../shared/errors/logExtensionError";
 import { toExtensionError } from "../../shared/errors/toExtensionError";
 import { deviceIdStore } from "../../shared/storage/deviceIdStore";
 
-import type { Session } from "@{project}/api-client";
-
-/** Gate storage failures by the abort reason that settled the call whose attempt met them. */
-const gateFailures = new WeakMap<object, unknown>();
+import type { ApiClientOptions, Session } from "@{project}/api-client";
 
 /**
  * Purpose:
  * Builds the extension's one ApiClient around the live Session that backgroundSession owns, with
- * the environment base URL and the build version. Each attempt checks its signal and reads the
- * per-install DeviceId from deviceIdStore, so a rotation reaches the next call. With the headers
- * ready, it runs the serialized expiry gate and checks the signal again before calling fetch
- * immediately with credentials: omit. The same order applies to every retry.
+ * the environment base URL and the build version. Each attempt checks its call's signal and reads
+ * the per-install DeviceId from deviceIdStore, so a rotation reaches the next call. With the
+ * headers ready, it runs the serialized expiry gate and checks the signal again before calling
+ * fetch immediately with credentials: omit. The same order applies to every retry.
  *
  * Parameters:
  * - `session`: the one live Session backgroundSession restored from storage.session for this wake
@@ -446,8 +501,8 @@ const gateFailures = new WeakMap<object, unknown>();
  * Runs the expiry gate per attempt, which tears the session down and persists the expiry marker
  * once the deadline passed; reads (or mints once, serialized) the DeviceId in storage.local per
  * request; a 401 of the current session generation calls onUnauthorized, which queues the full
- * sign-out teardown in backgroundSession's transition order. It registers no listener and opens
- * no stream.
+ * sign-out teardown in backgroundSession's transition order. It registers no extension listener
+ * and opens no stream; a call's abort listeners are removed when that call settles.
  *
  * Type Parameters:
  * None
@@ -470,58 +525,33 @@ export function createApiClient(
   onUnauthorized: () => void,
   beforeFetch: () => Promise<boolean>,
 ): ApiClient {
-  return new GateAwareApiClient({
+  const settings: ClientSettings = {
     baseUrl: readBaseUrl(),
     appVersion: APP_VERSION,
     appName: "extension",
-    fetch: async (input, init) => {
-      const signal = init?.signal;
-      if (signal?.aborted === true) {
-        throw new DOMException("Session expired", "AbortError");
-      }
-      // Use the Request headers for multipart and init headers for JSON.
-      const headers = new Headers(
-        init?.headers ?? (input instanceof Request ? input.headers : undefined),
-      );
-      let expired: boolean;
-      try {
-        const deviceId = await deviceIdStore.getOrCreate().catch((error: unknown) => {
-          if (!(error instanceof DOMException && error.name === "AbortError")) {
-            logExtensionError(toExtensionError(error));
-          }
-          throw error;
-        });
-        headers.set(HEADER_DEVICE_ID, deviceId);
-        // The session owner logs storage failures from the gate.
-        expired = await beforeFetch();
-      } catch (error: unknown) {
-        if (error instanceof DOMException && error.name === "AbortError") throw error;
-        // Parked on this attempt's signal for the reason its own call settles it with.
-        signal?.addEventListener(
-          "abort",
-          () => {
-            if (signal.reason instanceof DOMException) gateFailures.set(signal.reason, error);
-          },
-          { once: true },
-        );
-        throw new DOMException("Session gate unavailable", "AbortError");
-      }
-      if (expired || init?.signal?.aborted === true) {
-        throw new DOMException("Session expired", "AbortError");
-      }
-      return fetch(input, { ...init, headers, credentials: "omit" });
-    },
     session,
     onUnauthorized,
-  });
+  };
+  return new GateAwareApiClient(settings, beforeFetch);
 }
+
+/** The api-client options every call shares; each call's client adds a fetch bound to its scope. */
+type ClientSettings = Omit<ApiClientOptions, "fetch">;
+
+/** One call's own signal, which its caller and the session generation abort, and its failure. */
+type CallScope = {
+  /** The signal every attempt of the call checks and sends on. */
+  readonly signal: AbortSignal;
+  /** The storage error the call's own device ID read or expiry gate met, once one did. */
+  failure: { readonly error: unknown } | undefined;
+};
 
 /**
  * Purpose:
  * The one ApiClient createApiClient builds: api-client's ApiClient whose request and requestPage
- * calls each run on a signal of their own, so a storage failure in an attempt's device ID read or
- * expiry gate reaches that caller as its typed storage error instead of the aborted error
- * api-client maps the gate's AbortError to.
+ * calls each run on a scope and a short-lived client of their own, whose fetch carries that scope,
+ * so a storage failure in an attempt's device ID read or expiry gate reaches that caller as its
+ * typed storage error instead of the aborted error api-client maps the gate's AbortError to.
  *
  * Properties:
  * - `request`: api-client's request; a storage failure in its own gate rejects it with that error
@@ -529,9 +559,13 @@ export function createApiClient(
  *
  * Invariants:
  * The gate still aborts the attempt, so a storage failure sends nothing and is never retried. Only
- * the call whose own attempt met the failure reports it, even when another call shares its
- * correlation id; a caller abort, an ended session generation and an expired session stay
- * `aborted`. The background opens no stream, so openStream keeps api-client's behavior.
+ * the call whose own attempt met the failure reports it, even beside a call that shares its
+ * correlation id and after the gate's own teardown ended the session generation. A caller abort
+ * wins at once, also during a Retry-After wait; an ended generation and an expired session stay
+ * `aborted`. No client receives a caller signal, so api-client never composes one with
+ * AbortSignal.any, which Firefox 115 and Safari 16.4 lack: each call links its caller and the
+ * generation by hand and removes both listeners when it settles. The background opens no stream
+ * (D39), so openStream refuses before any read or send.
  *
  * Created_on: 5th-Nov-2026
  * Created_by: Rusty
@@ -543,37 +577,116 @@ export function createApiClient(
  * Related_tickets: N/A
  */
 class GateAwareApiClient extends ApiClient {
-  /** Sends one request on its own signal; a gate storage failure rejects it as itself. */
-  public override request<T>(request: Parameters<ApiClient["request"]>[0]): Promise<T> {
-    return reportGateFailure(request.signal, (signal) => super.request<T>({ ...request, signal }));
+  /** Builds the short-lived client one call runs on, its fetch bound to that call's scope. */
+  readonly #clientFor: (scope: CallScope) => ApiClient;
+
+  /** Keeps the shared settings and gate; this client's own fetch serves only openStream. */
+  public constructor(settings: ClientSettings, beforeFetch: () => Promise<boolean>) {
+    super({ ...settings, fetch: refuseStream });
+    this.#clientFor = (scope) =>
+      new ApiClient({
+        ...settings,
+        fetch: (input, init) => gatedFetch(scope, beforeFetch, input, init),
+      });
   }
 
-  /** Fetches one page on its own signal; the page type is api-client's, inferred. */
+  /** Sends one request on its own scope and client; a gate storage failure rejects it as itself. */
+  public override request<T>(request: Parameters<ApiClient["request"]>[0]): Promise<T> {
+    const { signal, ...unsignalled } = request;
+    return this.#call(signal, (client) => client.request<T>(unsignalled));
+  }
+
+  /** Fetches one page on its own scope and client; the page type is api-client's, inferred. */
   public override requestPage<T>(request: Parameters<ApiClient["requestPage"]>[0]) {
-    return reportGateFailure(request.signal, (signal) =>
-      super.requestPage<T>({ ...request, signal }),
-    );
+    const { signal, ...unsignalled } = request;
+    return this.#call(signal, (client) => client.requestPage<T>(unsignalled));
+  }
+
+  /** Runs one call: its caller's abort wins at once, then a gate failure its own attempt met. */
+  async #call<T>(
+    callerSignal: AbortSignal | undefined,
+    send: (client: ApiClient) => Promise<T>,
+  ): Promise<T> {
+    const own = new AbortController();
+    const scope: CallScope = { signal: own.signal, failure: undefined };
+    const generation = this.generationSignal;
+    let rejectCall: (error: unknown) => void = () => undefined;
+    const callerAbort = new Promise<never>((_resolve, reject) => {
+      rejectCall = reject;
+    });
+    // Linked by hand, never with AbortSignal.any: Firefox 115 and Safari 16.4 lack it.
+    const unlinks = [
+      onAbort(generation, () => {
+        own.abort(generation.reason);
+      }),
+      onAbort(callerSignal, () => {
+        own.abort(callerSignal?.reason);
+        rejectCall(ApiError.aborted());
+      }),
+    ];
+    try {
+      return await Promise.race([send(this.#clientFor(scope)), callerAbort]);
+    } catch (error: unknown) {
+      if (callerSignal?.aborted === true) throw ApiError.aborted();
+      if (scope.failure !== undefined) throw scope.failure.error;
+      throw error;
+    } finally {
+      for (const unlink of unlinks) unlink();
+    }
   }
 }
 
-/** Runs one call on its own signal and rethrows the gate storage failure its attempt met. */
-async function reportGateFailure<T>(
-  callerSignal: AbortSignal | undefined,
-  call: (signal: AbortSignal) => Promise<T>,
-): Promise<T> {
-  const own = new AbortController();
-  const signal =
-    callerSignal === undefined ? own.signal : AbortSignal.any([callerSignal, own.signal]);
+/** Runs one attempt on its call's signal: the device ID, the gate, then fetch with no await. */
+async function gatedFetch(
+  scope: CallScope,
+  beforeFetch: () => Promise<boolean>,
+  input: Request | string | URL,
+  init: RequestInit | undefined,
+): Promise<Response> {
+  if (scope.signal.aborted) throw new DOMException("Call aborted", "AbortError");
+  // Use the Request headers for multipart and init headers for JSON.
+  const headers = new Headers(
+    init?.headers ?? (input instanceof Request ? input.headers : undefined),
+  );
+  let expired: boolean;
   try {
-    return await call(signal);
+    const deviceId = await deviceIdStore.getOrCreate().catch((error: unknown) => {
+      if (!isAbortError(error)) logExtensionError(toExtensionError(error));
+      throw error;
+    });
+    headers.set(HEADER_DEVICE_ID, deviceId);
+    // The session owner logs storage failures from the gate.
+    expired = await beforeFetch();
   } catch (error: unknown) {
-    if (!(error instanceof ApiError && error.kind === "aborted")) throw error;
-    // Settling its own signal takes a failure parked by this call's attempts, never a sibling's.
-    const settled = new DOMException("Call settled", "AbortError");
-    own.abort(settled);
-    if (gateFailures.has(settled)) throw gateFailures.get(settled);
-    throw error;
+    // Kept on the call's own scope, so a teardown that already ended the generation keeps it.
+    if (!isAbortError(error)) scope.failure = { error };
+    throw new DOMException("Session gate unavailable", "AbortError");
   }
+  if (expired || scope.signal.aborted) throw new DOMException("Session expired", "AbortError");
+  return fetch(input, { ...init, headers, signal: scope.signal, credentials: "omit" });
+}
+
+/** Runs `abort` once when the signal aborts, at once when it already has; returns the unlink. */
+function onAbort(signal: AbortSignal | undefined, abort: () => void): () => void {
+  if (signal === undefined) return () => undefined;
+  if (signal.aborted) {
+    abort();
+    return () => undefined;
+  }
+  signal.addEventListener("abort", abort, { once: true });
+  return () => {
+    signal.removeEventListener("abort", abort);
+  };
+}
+
+/** Tells an AbortError, which keeps the attempt aborted, from a storage failure to report. */
+function isAbortError(error: unknown): boolean {
+  return error instanceof DOMException && error.name === "AbortError";
+}
+
+/** The background opens no stream (D39), so the fetch only openStream reaches always refuses. */
+function refuseStream(): Promise<Response> {
+  return Promise.reject(new DOMException("The background opens no stream", "AbortError"));
 }
 
 /** Reads the environment base URL and fails closed when the build did not set it. */
@@ -866,7 +979,10 @@ function discardExpired(nowMs?: number): Promise<boolean> {
 /** Runs one session transition after every earlier one settles, so no two of them interleave. */
 function serialize<T>(transition: () => Promise<T>): Promise<T> {
   const run = transitions.then(transition);
-  transitions = run.then(() => undefined, () => undefined);
+  transitions = run.then(
+    () => undefined,
+    () => undefined,
+  );
   return run;
 }
 
@@ -969,11 +1085,13 @@ stopped sign-in can leave behind. A wrong one-time code's 401 to a signed-out re
 nothing, while a signed-in 401 does. Another holds the 401 teardown in storage before the router's
 reply wait resolves. Deadline cases cover a held client, a queued expiry check, pending storage
 reads and a 429 retry crossing the deadline. Other cases cover marker write failure, a single log
-from the expiry alarm, an alarm expiry without the API base URL, an unexpected alarm failure, a
-gate storage failure reaching only its own caller as STORAGE_UNAVAILABLE even beside a call that
-shares its correlation id, an AbortError from a preflight read and a caller abort during a failing
-gate read staying aborted, a cold status read, a bearer without a deadline, an empty session area,
-fresh sign-in and explicit sign-out.
+from the expiry alarm and from verify, an alarm expiry without the API base URL, an unexpected alarm
+failure, a gate storage failure reaching only its own caller as STORAGE_UNAVAILABLE even beside a
+call that shares its correlation id and after expiry's own clear or marker write failed, an
+AbortError from a preflight read and a caller abort during a failing preflight read staying aborted,
+per-call signals linked by hand with AbortSignal.any absent, a caller abort during a Retry-After
+wait, a cold status read, a bearer without a deadline, an empty session area, fresh sign-in and
+explicit sign-out.
 
 ## Provides
 - The 401 ordering cases for the session owner's queue, its settled hook and its expiry gate
@@ -981,6 +1099,7 @@ fresh sign-in and explicit sign-out.
 - The persisted expiry marker cases for deadline, cold-wake, sign-in and explicit sign-out behavior
 - The per-attempt gate cases: a held client and a retry past the deadline abort before the network
 - The gate failure cases: a storage failure rejects only its own call; an AbortError stays aborted
+- The signal cases: each call links its caller by hand, without AbortSignal.any, leaving no listener
 - The transport-free expiry cases: the alarm expires a session with no API base URL and logs once
 
 ## Architecture Layer: tests
@@ -998,6 +1117,8 @@ interleaving is fixed by the test rather than by timing.
 Registrations:
 - None - the test registers no listener; it calls the owner and its ApiClient directly
 */
+
+import { getEventListeners } from "node:events";
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -1040,6 +1161,7 @@ let clearGate: Gate | undefined;
 let responseGate: Gate | undefined;
 let markerError: Error | undefined;
 let reply: () => Response = tokenExpired;
+let afterLog: (() => void) | undefined;
 
 /** The typed error the storage facade rejects with when storage.session is unavailable. */
 const storageUnavailable: ExtensionError = {
@@ -1099,6 +1221,7 @@ vi.mock("../../shared/browser/{Project}ExtensionApi", () => ({
 vi.mock("../../shared/errors/logExtensionError", () => ({
   logExtensionError(error: ExtensionError): void {
     logged.push(error);
+    afterLog?.();
   },
 }));
 
@@ -1186,6 +1309,7 @@ describe("backgroundSession and a 401", () => {
     responseGate = undefined;
     markerError = undefined;
     reply = tokenExpired;
+    afterLog = undefined;
   });
 
   afterEach(() => {
@@ -1509,6 +1633,26 @@ describe("backgroundSession and a 401", () => {
     }
   });
 
+  it("logs a failed deadline read once when verify meets it at the expiry gate", async () => {
+    stored = {};
+    vi.resetModules();
+    const { verifySession } = await import("../session/verifySession");
+    const { backgroundSession } = await import("./backgroundSession");
+    const deadlineRead = vi.spyOn(sessionStore, "getExpiresAtMs");
+    deadlineRead.mockRejectedValueOnce(storageUnavailable);
+
+    try {
+      const verify = verifySession(backgroundSession, "+15550000000", "000000");
+
+      await expect(verify).rejects.toMatchObject({ code: "STORAGE_UNAVAILABLE" });
+      expect(deadlineRead).toHaveBeenCalledTimes(1);
+      expect(logged).toEqual([storageUnavailable]);
+      expect(sent).toEqual([]);
+    } finally {
+      deadlineRead.mockRestore();
+    }
+  });
+
   it("rejects a GET as STORAGE_UNAVAILABLE when its gate cannot read the deadline", async () => {
     vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
     vi.setSystemTime(NOW_MS);
@@ -1644,6 +1788,176 @@ describe("backgroundSession and a 401", () => {
     }
   });
 
+  it("rejects a held call as STORAGE_UNAVAILABLE when expiry's clear fails", async () => {
+    stored = { token: OLD_TOKEN, expiresAtMs: NOW_MS + 1 };
+    const owner = await openOwner();
+    const client = await owner.apiClient();
+    vi.setSystemTime(NOW_MS + 1);
+    reply = success;
+    const clear = vi.spyOn(sessionStore, "clear");
+    clear.mockRejectedValueOnce(storageUnavailable);
+
+    try {
+      const request = client.request({ path: PATH_LOANS, method: "GET" });
+
+      await expect(request).rejects.toBe(storageUnavailable);
+      await owner.settled();
+      expect(clear).toHaveBeenCalledTimes(1);
+      expect(sent).toEqual([]);
+      expect(logged).toEqual([storageUnavailable]);
+      expect(stored.expired).toBeUndefined();
+    } finally {
+      clear.mockRestore();
+    }
+  });
+
+  it("rejects a held call as STORAGE_UNAVAILABLE when expiry's marker write fails", async () => {
+    stored = { token: OLD_TOKEN, expiresAtMs: NOW_MS + 1 };
+    const owner = await openOwner();
+    const client = await owner.apiClient();
+    vi.setSystemTime(NOW_MS + 1);
+    reply = success;
+    const marker = vi.spyOn(sessionStore, "setExpired");
+    marker.mockRejectedValueOnce(storageUnavailable);
+
+    try {
+      const request = client.request({ path: PATH_LOANS, method: "GET" });
+
+      await expect(request).rejects.toBe(storageUnavailable);
+      await owner.settled();
+      expect(events).toEqual(["cleared"]);
+      expect(stored).toEqual({});
+      expect(sent).toEqual([]);
+      expect(logged).toEqual([storageUnavailable]);
+    } finally {
+      marker.mockRestore();
+    }
+  });
+
+  it("isolates each call's signal by hand when AbortSignal.any is absent", async () => {
+    const any = Object.getOwnPropertyDescriptor(AbortSignal, "any");
+    Reflect.deleteProperty(AbortSignal, "any");
+    const held = gate();
+    const attempts: { readonly id: string | null; readonly signal: AbortSignal | null }[] = [];
+    vi.stubGlobal("fetch", async (_input: Request | string | URL, init?: RequestInit) => {
+      const id = new Headers(init?.headers).get(HEADER_CORRELATION_ID);
+      attempts.push({ id, signal: init?.signal ?? null });
+      await held.pass();
+      return success();
+    });
+
+    try {
+      expect(Reflect.has(AbortSignal, "any")).toBe(false);
+      const owner = await openOwner();
+      const client = await owner.apiClient();
+      const caller = new AbortController();
+      const cancelled = client.request({
+        path: PATH_LOANS,
+        method: "GET",
+        correlationId: "test-cancelled-id",
+        signal: caller.signal,
+      });
+      const sibling = client.request({ path: PATH_LOANS, method: "GET" });
+      await vi.waitFor(() => expect(attempts).toHaveLength(2));
+      caller.abort();
+
+      await expect(cancelled).rejects.toMatchObject({ kind: "aborted" });
+      const aborted = attempts.filter((attempt) => attempt.signal?.aborted === true);
+      expect(aborted.map((attempt) => attempt.id)).toEqual(["test-cancelled-id"]);
+      held.open();
+      await expect(sibling).resolves.toEqual([]);
+      expect(getEventListeners(caller.signal, "abort")).toHaveLength(0);
+      expect(getEventListeners(client.generationSignal, "abort")).toHaveLength(0);
+
+      const live = gate();
+      vi.stubGlobal("fetch", async (_input: Request | string | URL, init?: RequestInit) => {
+        attempts.push({ id: null, signal: init?.signal ?? null });
+        await live.pass();
+        return success();
+      });
+      const pending = client.request({ path: PATH_LOANS, method: "GET" });
+      await live.entered;
+      await owner.signOut();
+
+      expect(attempts.at(-1)?.signal?.aborted).toBe(true);
+      live.open();
+      await expect(pending).rejects.toMatchObject({ kind: "aborted" });
+    } finally {
+      if (any !== undefined) Object.defineProperty(AbortSignal, "any", any);
+    }
+  });
+
+  it("rejects at once when its caller aborts a Retry-After wait, leaving no listener", async () => {
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+    vi.setSystemTime(NOW_MS);
+    const any = Object.getOwnPropertyDescriptor(AbortSignal, "any");
+    Reflect.deleteProperty(AbortSignal, "any");
+
+    try {
+      const owner = await openOwner();
+      const client = await owner.apiClient();
+      reply = rateLimited;
+      const caller = new AbortController();
+      const waiting = client.request({
+        path: PATH_LOANS,
+        method: "POST",
+        body: {},
+        signal: caller.signal,
+      });
+      const outcome = waiting.then(
+        () => undefined,
+        (error: unknown) => error,
+      );
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(sent).toEqual([`Bearer ${OLD_TOKEN}`]);
+      caller.abort();
+
+      await expect(outcome).resolves.toMatchObject({ kind: "aborted" });
+      expect(getEventListeners(caller.signal, "abort")).toHaveLength(0);
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(sent).toEqual([`Bearer ${OLD_TOKEN}`]);
+
+      const replies = [rateLimited, success];
+      reply = () => (replies.shift() ?? success)();
+      const kept = new AbortController();
+      const retried = client.request({
+        path: PATH_LOANS,
+        method: "POST",
+        body: {},
+        signal: kept.signal,
+      });
+      const settled = expect(retried).resolves.toEqual([]);
+      await vi.advanceTimersByTimeAsync(2_000);
+      await settled;
+      expect(sent).toHaveLength(3);
+      expect(getEventListeners(kept.signal, "abort")).toHaveLength(0);
+      expect(getEventListeners(client.generationSignal, "abort")).toHaveLength(0);
+    } finally {
+      if (any !== undefined) Object.defineProperty(AbortSignal, "any", any);
+    }
+  });
+
+  it("keeps a call aborted when its caller aborts as its device ID failure is logged", async () => {
+    const owner = await openOwner();
+    const client = await owner.apiClient();
+    const caller = new AbortController();
+    const deviceRead = vi.spyOn(deviceIdStore, "getOrCreate");
+    deviceRead.mockRejectedValueOnce(storageUnavailable);
+    afterLog = () => {
+      caller.abort();
+    };
+
+    try {
+      const request = client.request({ path: PATH_LOANS, method: "GET", signal: caller.signal });
+
+      await expect(request).rejects.toMatchObject({ kind: "aborted" });
+      expect(logged).toEqual([storageUnavailable]);
+      expect(sent).toEqual([]);
+    } finally {
+      deviceRead.mockRestore();
+    }
+  });
+
   it("aborts a 429 retry whose Retry-After wait crosses the deadline", async () => {
     vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
     vi.setSystemTime(NOW_MS);
@@ -1770,6 +2084,7 @@ check = '''
 ✅ Header: /* */ with bare lines, ## Architecture Layer, ## Extension Context, ## Team?
 ✅ Is there one ApiClient, built only in background/api/?
 ✅ Is the base URL read from VITE_{PROJECT}_EXTENSION_API_BASE_URL?
+✅ Does each call link its caller signal by hand, with no AbortSignal.any and no leftover listener?
 ✅ Does every request send credentials: omit and the wire headers?
 ✅ Is a POST left to api-client's one Idempotency-Key owner?
 ✅ Is there no stream, no cookie and no second fetch?

@@ -51,7 +51,7 @@ no_second_root = "No package.json, pnpm-workspace.yaml or tsconfig.base.json at 
 package_json = "package.json: private, name @{project}/extension, the release version manifest/build.ts and package.ts read, the eleven scripts below, no publishConfig"
 tsconfig = "tsconfig.json: the DOM-bearing program; extends ../../tsconfig.base.json and ../../tooling/tsconfig/dom.json, lists the [workspace.tsconfig] types, sets allowImportingTsExtensions (tool_imports), keeps the default include and excludes src/shared/vite-env.d.ts; it narrows no compiler option"
 tsconfig_worker = "tsconfig.worker.json: the worker program; extends ../../tsconfig.base.json and ../../tooling/tsconfig/worker.json, sets types to [] and allowImportingTsExtensions (tool_imports), and includes src/shared/vite-env.d.ts, src/background/ and src/shared/ without their test and fixture files; it narrows no compiler option"
-vite_config = "vite.config.ts: the multi-entry build of section 2.1"
+vite_config = "vite.config.ts: the multi-entry build of section 2.1 ([examples].vite_config): the src/ root for builds, the ES and content passes, the build:all browser outputs and the Vitest exclusion of e2e/"
 eslint_config = "eslint.config.js: re-exports @{project}/eslint-config and adds the extension rules of section 5.5"
 manifest_source = "manifest/{base.ts,overlays/{chrome,edge,firefox,safari}.ts,build.ts}"
 source = "src/: background, content, injected, popup, options, offscreen and shared"
@@ -65,10 +65,10 @@ tests = "tests/ beside the Vitest suites and e2e/ for Playwright"
 [workspace.scripts]
 typecheck = "tsc --noEmit -p tsconfig.json && tsc --noEmit -p tsconfig.worker.json (the DOM-bearing program, then the worker program; either one failing fails the script)"
 lint = "eslint . && prettier --check ."
-test = "vitest run"
-build = "vite build && vite build --mode content (the ES entries, then the classic content bundle)"
-build_all = "vite build --mode all && vite build --mode content-all (the four browser outputs, each with its classic content bundle)"
-package = "node packaging/package.ts --target=chromium,firefox (deterministic per-browser ZIPs, each checked against BUDGETS.packageZip; Node runs the .ts tool directly)"
+test = "vitest run (vite.config.ts excludes e2e/, which Playwright owns, so the suite never collects a Playwright spec)"
+build = "vite build && vite build --mode content (the ES entries into an emptied dist/chrome/, then the classic content bundle beside them)"
+build_all = "vite build --mode all && vite build --mode content-all (the four browser outputs, each with its manifest.json, _locales and classic content bundle)"
+package = "node packaging/package.ts (the Chromium, Firefox, Firefox source and Safari ZIPs by default, or the --target=chromium,firefox,safari subset a caller passes; deterministic per-browser ZIPs, each checked against BUDGETS.packageZip; Node runs the .ts tool directly)"
 manifest_check = "the manifest schema validation, permission allowlist, shared locale parity and overlay snapshot tests"
 i18n_check = "vitest run tests/i18n: checkLocaleParity from @{project}/i18n/extension checks keys and ICU arguments across product/contracts/market.toml [market] locales"
 i18n_build = "node --import tsx manifest/writeLocales.ts: writes src/_locales/{toExtensionLocale(locale)}/messages.json for every locale; just export-extension-locales runs it"
@@ -91,13 +91,14 @@ tool_imports = "a Node-run tool file (manifest/writeLocales.ts, packaging/packag
 paths = "none: @{project}/* resolves through the workspace package exports entries, never a tsconfig path"
 
 [workspace.vite]
+root = "src/ for vite build, so the Vite manifest keys are background/index.ts, popup/index.html, options/index.html and offscreen/index.html, the keys check-budgets reads; Vitest keeps the package root"
 entries = ["background", "popup", "options", "offscreen"]
 format = "es for the four page and worker entries"
 worker_format = "es"
-content_pass = "a second pass of the same config (vite build --mode content) builds src/content/index.ts alone with output.format iife and output.codeSplitting false (Rolldown's replacement for the deprecated inlineDynamicImports, so every dynamic import is inlined) into content/index.js (CONTENT_SCRIPT_PATH): one self-contained classic script with no import statement, no shared chunk and no export, because scripting.executeScript({ files }) runs a classic script; its locale catalogs are inlined"
+content_pass = "a second pass of the same config (vite build --mode content, emptyOutDir false so the ES output stays) builds src/content/index.ts alone with output.format iife and output.codeSplitting false (Rolldown's replacement for the deprecated inlineDynamicImports, so every dynamic import is inlined) into content/index.js (CONTENT_SCRIPT_PATH): one self-contained classic script with no import statement, no shared chunk and no export, because scripting.executeScript({ files }) runs a classic script; its locale catalogs are inlined"
 manifest = "build.manifest is true for the ES pass, so check-budgets reads .vite/manifest.json"
-rollup_input = "one input per entry plus the manifest build step; no remote input and no CDN import"
-output = "dist/{browser}/** with content-hashed assets and no source map in a packaged build"
+rollup_input = "build.rolldownOptions.input: one input per entry, plus the manifest build step after the ES pass, which loads manifest/build.ts through Vite's module runner because the shared i18n package's TypeScript re-exports are extensionless; no remote input and no CDN import"
+output = "dist/chrome/ for build; build:all copies the Chrome output to dist/{edge,firefox,safari}/ and writes each browser's manifest.json, with content-hashed assets and no source map in a packaged build"
 env = "VITE_{PROJECT}_EXTENSION_API_BASE_URL is the only build-time variable; it carries {base_url_production} or {base_url_staging} and is never a literal"
 no_remote = "No remote URL is an input, an import or a dynamic import target; the build fails a bundle that names one (section 5.3)."
 
@@ -147,6 +148,115 @@ declare module "*?worker&url" {
   export default workerUrl;
 }
 '''
+vite_config = '''
+// web/extensions/browser-extension/vite.config.ts
+import { copyFile, cp, mkdir, rm } from "node:fs/promises";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+import { runnerImport } from "vite";
+import { configDefaults, defineConfig } from "vitest/config";
+
+import packageJson from "./package.json";
+import { CONTENT_SCRIPT_PATH } from "./src/shared/constants/appConstants.ts";
+
+import type { BrowserTarget } from "./manifest/types.ts";
+import type { Plugin } from "vite";
+
+/** The build root: .vite/manifest.json names background/index.ts and popup/index.html under it. */
+const sourceRoot = fileURLToPath(new URL("./src/", import.meta.url));
+/** The browser outputs build:all writes; build writes the Chrome output alone. */
+const allBrowsers: readonly BrowserTarget[] = ["chrome", "edge", "firefox", "safari"];
+
+export default defineConfig(({ command, mode }) => {
+  const contentPass = mode === "content" || mode === "content-all";
+  const browsers: readonly BrowserTarget[] =
+    mode === "all" || mode === "content-all" ? allBrowsers : ["chrome"];
+  return {
+    // Only builds use src/ as the root; Vitest keeps the package root, so tests/ is found too.
+    ...(command === "build" ? { root: sourceRoot } : {}),
+    envDir: packagePath("."),
+    publicDir: contentPass ? false : packagePath("public"),
+    build: {
+      outDir: outputDir("chrome"),
+      // The ES pass empties dist/chrome; the content pass only adds content/index.js beside it.
+      emptyOutDir: !contentPass,
+      manifest: !contentPass,
+      sourcemap: false,
+      rolldownOptions: contentPass
+        ? {
+            input: { "content/index": path.join(sourceRoot, "content/index.ts") },
+            // One classic script with every dynamic import inlined, for scripting.executeScript.
+            output: { format: "iife", entryFileNames: CONTENT_SCRIPT_PATH, codeSplitting: false },
+          }
+        : {
+            input: {
+              "background/index": path.join(sourceRoot, "background/index.ts"),
+              "popup/index": path.join(sourceRoot, "popup/index.html"),
+              "options/index": path.join(sourceRoot, "options/index.html"),
+              "offscreen/index": path.join(sourceRoot, "offscreen/index.html"),
+            },
+            output: { format: "es", entryFileNames: "[name].js" },
+          },
+    },
+    plugins: [contentPass ? contentCopies(browsers) : browserOutputs(browsers)],
+    // Playwright owns e2e/; the unit and component suites are every other *.test.ts(x).
+    test: { exclude: [...configDefaults.exclude, "e2e/**"] },
+  };
+});
+
+/** After the ES pass: the committed _locales, a Chrome copy per browser and each manifest.json. */
+function browserOutputs(browsers: readonly BrowserTarget[]): Plugin {
+  return {
+    name: "browser-outputs",
+    apply: "build",
+    async closeBundle() {
+      const chrome = outputDir("chrome");
+      await cp(path.join(sourceRoot, "_locales"), path.join(chrome, "_locales"), {
+        recursive: true,
+      });
+      // manifest/ reaches the shared i18n package's extensionless TypeScript, which Node cannot
+      // load on its own, so Vite's module runner loads the one manifest builder.
+      const { module } = await runnerImport<typeof import("./manifest/build.ts")>(
+        packagePath("manifest/build.ts"),
+      );
+      for (const browser of browsers) {
+        if (browser !== "chrome") {
+          await rm(outputDir(browser), { recursive: true, force: true });
+          await cp(chrome, outputDir(browser), { recursive: true });
+        }
+        await module.buildManifest(browser, packageJson.version);
+      }
+    },
+  };
+}
+
+/** After the content pass: the classic content bundle in every other browser output. */
+function contentCopies(browsers: readonly BrowserTarget[]): Plugin {
+  return {
+    name: "content-copies",
+    apply: "build",
+    async closeBundle() {
+      const bundle = path.join(outputDir("chrome"), CONTENT_SCRIPT_PATH);
+      for (const browser of browsers.filter((name) => name !== "chrome")) {
+        const target = path.join(outputDir(browser), CONTENT_SCRIPT_PATH);
+        await mkdir(path.dirname(target), { recursive: true });
+        await copyFile(bundle, target);
+      }
+    },
+  };
+}
+
+/** Resolves a path under the package directory, whatever the working directory. */
+function packagePath(relative: string): string {
+  return fileURLToPath(new URL(relative, import.meta.url));
+}
+
+/** The dist/ output directory of one browser. */
+function outputDir(browser: BrowserTarget): string {
+  return packagePath(`dist/${browser}/`);
+}
+'''
 tsconfig_programs = '''
 // web/extensions/browser-extension/tsconfig.json
 {
@@ -179,7 +289,9 @@ check = """
 - Do tsconfig.json and tsconfig.worker.json extend the one tsconfig base, does only the worker
   program include src/shared/vite-env.d.ts, and does typecheck run both programs?
 - Does eslint.config.js re-export the one ESLint config?
-- Does the Vite config build the four ES entries and the classic content IIFE, with no remote input?
+- Does the Vite config build the four ES entries from the src/ root and then the classic content IIFE
+  without emptying them, with no remote input?
+- Does vitest run exclude e2e/ so a Playwright spec is never collected?
 - Does package.json carry the version and all eleven scripts?
 - Does the extension hold no Cargo, Gradle or Rust file?
 """
@@ -198,7 +310,7 @@ code = '''
     "test": "vitest run",
     "build": "vite build && vite build --mode content",
     "build:all": "vite build --mode all && vite build --mode content-all",
-    "package": "node packaging/package.ts --target=chromium,firefox",
+    "package": "node packaging/package.ts",
     "manifest:check": "vitest run tests/manifest tests/i18n/catalogParity.test.ts",
     "i18n:check": "vitest run tests/i18n",
     "i18n:build": "node --import tsx manifest/writeLocales.ts",
@@ -206,7 +318,9 @@ code = '''
     "check-budgets": "node packaging/check-budgets.ts"
   },
   "devDependencies": {
-    "tsx": "<exact pin, owned by this package>"
+    "tsx": "<exact pin, owned by this package>",
+    "vite": "<exact pin, owned by this package>",
+    "vitest": "<exact pin, owned by this package>"
   },
   "dependencies": {
     "@{project}/api-client": "workspace:*",

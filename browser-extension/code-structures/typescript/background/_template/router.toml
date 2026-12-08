@@ -47,6 +47,7 @@ bracket_spacing = true
 [template]
 body = '''
 import { {Project}ExtensionApi } from "../../shared/browser/{Project}ExtensionApi";
+import { logExtensionError } from "../../shared/errors/logExtensionError";
 import { operations } from "../../shared/protocol/operations";
 import { parseEnvelope } from "../../shared/protocol/parseEnvelope";
 import {
@@ -58,6 +59,7 @@ import {
 import { backgroundSession } from "../api/backgroundSession";
 import { dispatchRoute } from "./dispatchRoute";
 
+import type { ExtensionError } from "../../shared/errors/ExtensionError";
 import type { OperationName } from "../../shared/protocol/operations";
 import type { MessageSender, RouterResponse } from "../../shared/protocol/types";
 
@@ -112,24 +114,24 @@ export async function messageRouter(
   sender: MessageSender,
 ): Promise<RouterResponse> {
   if (sender.id !== {Project}ExtensionApi.runtime.id) {
-    return failure("", untrustedSender());
+    return refuse("", untrustedSender());
   }
 
   const context = contextOf(sender);
   if (context === null) {
-    return failure("", untrustedSender());
+    return refuse("", untrustedSender());
   }
 
   const parsed = parseEnvelope(request);
-  if (parsed.kind === "invalid") return failure(parsed.requestId, parsed.error);
+  if (parsed.kind === "invalid") return refuse(parsed.requestId, parsed.error);
 
   if (!Object.hasOwn(operations, parsed.type)) {
-    return failure(parsed.requestId, unknownOperation(parsed.type));
+    return refuse(parsed.requestId, unknownOperation(parsed.type));
   }
   const operationName = parsed.type as OperationName;
   const operation = operations[operationName];
   if (!(operation.allowedContexts as readonly SenderContext[]).includes(context)) {
-    return failure(parsed.requestId, notAllowed(operationName));
+    return refuse(parsed.requestId, notAllowed(operationName));
   }
 
   await backgroundSession.discardExpiredSession();
@@ -137,8 +139,14 @@ export async function messageRouter(
   const result = await dispatchRoute(operationName, parsed.payload, context).finally(() =>
     backgroundSession.settled(),
   );
-  if (!result.ok) return failure(parsed.requestId, result.error);
+  if (!result.ok) return refuse(parsed.requestId, result.error);
   return { ok: true, requestId: parsed.requestId, data: result.data };
+}
+
+/** Logs a refusal's allow-listed fields, in a development build only, and answers it. */
+function refuse(requestId: string, error: ExtensionError): RouterResponse {
+  logExtensionError(error);
+  return failure(requestId, error);
 }
 
 /** Classifies the sender by exact extension URL before tab checks; fails closed with null. */
@@ -274,6 +282,7 @@ may_import = [
   "@{project}/generated-types",
   "background/session",
   "background/api",
+  "background/alarms (ensureScheduledAlarms, the one serialized alarm reconcile)",
 ]
 must_never = [
   "a caller-supplied URL or method",
@@ -396,6 +405,7 @@ Related_tickets: N/A
 */
 
 import { {Project}ExtensionApi } from "../../shared/browser/{Project}ExtensionApi";
+import { logExtensionError } from "../../shared/errors/logExtensionError";
 import { operations } from "../../shared/protocol/operations";
 import { parseEnvelope } from "../../shared/protocol/parseEnvelope";
 import {
@@ -407,6 +417,7 @@ import {
 import { backgroundSession } from "../api/backgroundSession";
 import { dispatchRoute } from "./dispatchRoute";
 
+import type { ExtensionError } from "../../shared/errors/ExtensionError";
 import type { OperationName } from "../../shared/protocol/operations";
 import type { MessageSender, RouterResponse } from "../../shared/protocol/types";
 
@@ -461,24 +472,24 @@ export async function messageRouter(
   sender: MessageSender,
 ): Promise<RouterResponse> {
   if (sender.id !== {Project}ExtensionApi.runtime.id) {
-    return failure("", untrustedSender());
+    return refuse("", untrustedSender());
   }
 
   const context = contextOf(sender);
   if (context === null) {
-    return failure("", untrustedSender());
+    return refuse("", untrustedSender());
   }
 
   const parsed = parseEnvelope(request);
-  if (parsed.kind === "invalid") return failure(parsed.requestId, parsed.error);
+  if (parsed.kind === "invalid") return refuse(parsed.requestId, parsed.error);
 
   if (!Object.hasOwn(operations, parsed.type)) {
-    return failure(parsed.requestId, unknownOperation(parsed.type));
+    return refuse(parsed.requestId, unknownOperation(parsed.type));
   }
   const operationName = parsed.type as OperationName;
   const operation = operations[operationName];
   if (!(operation.allowedContexts as readonly SenderContext[]).includes(context)) {
-    return failure(parsed.requestId, notAllowed(operationName));
+    return refuse(parsed.requestId, notAllowed(operationName));
   }
 
   await backgroundSession.discardExpiredSession();
@@ -486,8 +497,14 @@ export async function messageRouter(
   const result = await dispatchRoute(operationName, parsed.payload, context).finally(() =>
     backgroundSession.settled(),
   );
-  if (!result.ok) return failure(parsed.requestId, result.error);
+  if (!result.ok) return refuse(parsed.requestId, result.error);
   return { ok: true, requestId: parsed.requestId, data: result.data };
+}
+
+/** Logs a refusal's allow-listed fields, in a development build only, and answers it. */
+function refuse(requestId: string, error: ExtensionError): RouterResponse {
+  logExtensionError(error);
+  return failure(requestId, error);
 }
 
 /** Classifies the sender by exact extension URL before tab checks; fails closed with null. */
@@ -1192,38 +1209,40 @@ export function reconcileHostPermissions(
   patterns: readonly HostPattern[],
   action: "read" | "request" | "remove",
 ): Promise<PermissionsRequestResponse> {
-  const result = permissionQueue.then(async () => {
-    const { permissions } = {Project}ExtensionApi;
-    if (permissions === undefined) {
-      if (action === "read") return { granted: [], denied: [] };
-      throw toExtensionError({ code: "PERMISSION_UNSUPPORTED" });
-    }
+  const result = permissionQueue
+    .then(async () => {
+      const { permissions } = {Project}ExtensionApi;
+      if (permissions === undefined) {
+        if (action === "read") return { granted: [], denied: [] };
+        throw toExtensionError({ code: "PERMISSION_UNSUPPORTED" });
+      }
 
-    if (action === "remove") await permissions.remove({ origins: patterns });
-    const results = await Promise.all(
-      patterns.map(async (origin) => ({
-        origin,
-        granted: await permissions.contains({ origins: [origin] }),
-      })),
-    );
+      if (action === "remove") await permissions.remove({ origins: patterns });
+      const results = await Promise.all(
+        patterns.map(async (origin) => ({
+          origin,
+          granted: await permissions.contains({ origins: [origin] }),
+        })),
+      );
 
-    const previous = await preferenceStore.deniedHostPatterns();
-    const denied = new Set(previous);
-    const granted: HostPattern[] = [];
-    for (const result of results) {
-      if (result.granted) granted.push(result.origin);
-      if (result.granted || action === "remove") denied.delete(result.origin);
-      else if (action === "request") denied.add(result.origin);
-    }
+      const previous = await preferenceStore.deniedHostPatterns();
+      const denied = new Set(previous);
+      const granted: HostPattern[] = [];
+      for (const result of results) {
+        if (result.granted) granted.push(result.origin);
+        if (result.granted || action === "remove") denied.delete(result.origin);
+        else if (action === "request") denied.add(result.origin);
+      }
 
-    if (denied.size !== previous.length || previous.some((origin) => !denied.has(origin))) {
-      await preferenceStore.setDeniedHostPatterns([...denied]);
-    }
+      if (denied.size !== previous.length || previous.some((origin) => !denied.has(origin))) {
+        await preferenceStore.setDeniedHostPatterns([...denied]);
+      }
 
-    return { granted, denied: patterns.filter((origin) => denied.has(origin)) };
-  }).catch((error: unknown) => {
-    throw toExtensionError(error);
-  });
+      return { granted, denied: patterns.filter((origin) => denied.has(origin)) };
+    })
+    .catch((error: unknown) => {
+      throw toExtensionError(error);
+    });
   permissionQueue = result.then(
     () => undefined,
     () => undefined,
@@ -1419,7 +1438,7 @@ together, and reports the opt-in as enabled only while the browser still grants 
 A browser without the notifications API reports the opt-in as unavailable.
 
 ## Provides
-- `routePreferencesGet`: the options-only preference read route behind the preferences.get message
+- `routePreferencesGet`: the options and popup preference read route behind preferences.get
 
 ## Architecture Layer: background
 
@@ -1429,12 +1448,13 @@ A browser without the notifications API reports the opt-in as unavailable.
 
 ## Team: Browser Extension Team
 
-Lifecycle: Runs in the background worker or event page on a validated options message. Each call
-reads the stored locale, theme and notification opt-in and checks current browser grants, so the
-options page reflects any revocation on its next read.
+Lifecycle: Runs in the background worker or event page on a validated options or popup message.
+Each call reads the stored locale, theme and notification opt-in and checks current browser grants,
+so the options page reflects any revocation on its next read and the popup opens in the saved UI
+locale.
 
 Registrations:
-- None - dispatchRoute calls it for preferences.get from the options page only
+- None - dispatchRoute calls it for preferences.get from the options page and the popup only
 
 Created_on: 5th-Nov-2026
 Created_by: Rusty
@@ -1467,7 +1487,7 @@ import type { SenderContext } from "./messageRouter";
  * Parameters:
  * - `_payload`: the validated empty preferences.get payload, unused because the request carries no
  *   field
- * - `_context`: the classified options sender, unused because only options may call this operation
+ * - `_context`: the classified options or popup sender, unused because both read the same values
  *
  * Returns:
  * The verified host patterns, remembered denials, locale, theme and notification state.
@@ -1482,8 +1502,8 @@ import type { SenderContext } from "./messageRouter";
  * None
  *
  * Execution Context:
- * Runs in the service worker or event page on wake for a validated options preference message.
- * Reads current preferences and uses the serialized permission queue to reconcile host access
+ * Runs in the service worker or event page on wake for a validated options or popup preference
+ * read. Reads current preferences and uses the serialized permission queue to reconcile host access
  * without retained route state or DOM access.
  *
  * Created_on: 5th-Nov-2026
@@ -1532,9 +1552,10 @@ preferences_set_route_example = '''
 
 The options-only preferences.set handler: it stores a validated locale and theme and handles
 notification consent, storing an opt-in only while the notifications permission the options page
-requested is granted and keeping the due-date alarm in step with the opt-in. A refused opt-in stores
-nothing and returns PERMISSION_DENIED or PERMISSION_UNSUPPORTED, and the options page refetches
-preferences.get after every successful save to show the stored values.
+requested is granted and then letting ensureScheduledAlarms, the one serialized alarm reconcile,
+bring the due-date alarm in step with the stored opt-in. A refused opt-in stores nothing and returns
+PERMISSION_DENIED or PERMISSION_UNSUPPORTED, and the options page refetches preferences.get after
+every successful save to show the stored values.
 
 ## Provides
 - `routePreferencesSet`: the one preferences.set handler for the locale, the theme and the
@@ -1549,8 +1570,9 @@ preferences.get after every successful save to show the stored values.
 ## Team: Browser Extension Team
 
 Lifecycle: One bounded write per options action. The handler checks the browser permission before
-storing an opt-in in storage.sync. An opt-out clears the due-date alarm, and a later wake reads
-the persisted values.
+storing an opt-in in storage.sync, then awaits ensureScheduledAlarms, which re-reads the stored
+opt-in inside its queue; a concurrent opt-in and opt-out therefore leave the due-date alarm matching
+the last stored value, and a later wake reads the persisted values.
 
 Registrations:
 - None - dispatchRoute calls it for preferences.set from the options page only
@@ -1566,10 +1588,10 @@ Related_tickets: N/A
 */
 
 import { {Project}ExtensionApi } from "../../shared/browser/{Project}ExtensionApi";
-import { alarmNames, alarmPeriodsMinutes } from "../../shared/constants/alarmConstants";
 import { NOTIFICATIONS_PERMISSION } from "../../shared/constants/permissionConstants";
 import { toExtensionError } from "../../shared/errors/toExtensionError";
 import { preferenceStore } from "../../shared/storage/preferenceStore";
+import { ensureScheduledAlarms } from "../alarms/ensureScheduledAlarms";
 
 import type { PreferencesSetRequest, PreferencesSetResponse } from "../../shared/protocol/types";
 import type { SenderContext } from "./messageRouter";
@@ -1577,8 +1599,8 @@ import type { SenderContext } from "./messageRouter";
 /**
  * Purpose:
  * Applies one validated options write: the notification opt-in first, behind the permission check,
- * then the locale and the theme, so a refused opt-in stores nothing. An opt-out clears the due-date
- * alarm, and an opt-in creates it with the daily period.
+ * then the locale and the theme, so a refused opt-in stores nothing. A stored opt-in or opt-out is
+ * followed by ensureScheduledAlarms, which creates or clears the due-date alarm from that value.
  *
  * Parameters:
  * - `payload`: the validated locale, theme and notification opt-in, at least one of them present
@@ -1592,7 +1614,8 @@ import type { SenderContext } from "./messageRouter";
  * `PERMISSION_DENIED` when an opt-in arrives without the granted notifications permission.
  *
  * Side Effects:
- * Writes storage.sync and creates or clears the due-date alarm with the opt-in.
+ * Writes storage.sync; a consent change then awaits the serialized alarm reconcile, which creates
+ * or clears the due-date alarm from the stored opt-in.
  *
  * Type Parameters:
  * None
@@ -1622,23 +1645,20 @@ export async function routePreferencesSet(
   return { saved: true };
 }
 
-/** Stores the opt-in only behind a granted permission and keeps the due-date alarm in step. */
+/** Stores the opt-in only behind a granted permission, then reconciles from the stored value. */
 async function setNotificationConsent(enabled: boolean): Promise<void> {
-  const { alarms, notifications, permissions } = {Project}ExtensionApi;
-  if (alarms === undefined) throw new Error("Required alarms API unavailable");
-  if (!enabled) {
-    await preferenceStore.setNotificationsEnabled(false);
-    await alarms.clear(alarmNames.dueDate);
-    return;
+  if (enabled) {
+    const { notifications, permissions } = {Project}ExtensionApi;
+    if (notifications === undefined || permissions === undefined) {
+      throw toExtensionError({ code: "PERMISSION_UNSUPPORTED" });
+    }
+    if (!(await permissions.contains(NOTIFICATIONS_PERMISSION))) {
+      throw toExtensionError({ code: "PERMISSION_DENIED" });
+    }
   }
-  if (notifications === undefined || permissions === undefined) {
-    throw toExtensionError({ code: "PERMISSION_UNSUPPORTED" });
-  }
-  if (!(await permissions.contains(NOTIFICATIONS_PERMISSION))) {
-    throw toExtensionError({ code: "PERMISSION_DENIED" });
-  }
-  await preferenceStore.setNotificationsEnabled(true);
-  await alarms.create(alarmNames.dueDate, { periodInMinutes: alarmPeriodsMinutes.dueDateDaily });
+  await preferenceStore.setNotificationsEnabled(enabled);
+  // The serialized reconcile re-reads the stored opt-in, so the last stored value always wins.
+  await ensureScheduledAlarms();
 }
 '''
 
