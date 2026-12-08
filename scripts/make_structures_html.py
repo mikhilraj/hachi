@@ -46,7 +46,6 @@ def active_targets():
     return found or FALLBACK_TARGETS
 
 
-TARGETS = active_targets()
 PARTS = ["folder-structures", "design-rules", "code-structures", "comment-structures",
          "compliance-test-prompts-for-llm-agent"]
 
@@ -91,15 +90,17 @@ def render(node, depth=0):
     return "".join(out)
 
 
-rows, sections = [], []
-for target in TARGETS:
-    base = CFG / target
-    tree = build(base)
-    total = sum(1 for p in base.rglob("*") if p.is_file())
-    counts = {p: (sum(1 for _ in (base / p).rglob("*") if _.is_file()) if (base / p).exists() else 0) for p in PARTS}
-    rows.append((target, total, counts))
-    target_esc = html_lib.escape(target, quote=True)
-    sections.append(f"""
+def structures_html(targets):
+    """The structure-map page for these target ids, read from the tree on disk."""
+    rows, sections = [], []
+    for target in targets:
+        base = CFG / target
+        tree = build(base)
+        total = sum(1 for p in base.rglob("*") if p.is_file())
+        counts = {p: (sum(1 for _ in (base / p).rglob("*") if _.is_file()) if (base / p).exists() else 0) for p in PARTS}
+        rows.append((target, total, counts))
+        target_esc = html_lib.escape(target, quote=True)
+        sections.append(f"""
     <section id="{target_esc}">
       <h2>{target_esc} <span class="badge big">{total}</span></h2>
       <div class="cards">
@@ -108,16 +109,16 @@ for target in TARGETS:
       <ul class="tree">{render(tree)}</ul>
     </section>""")
 
-grand = sum(r[1] for r in rows)
-sample_md = (CFG / "_blueprints" / "structures" / "sample-project.md").read_text(encoding="utf-8")
-m = re.search(r"```text\n(.*?)```", sample_md, re.S)
-sample_tree = m.group(1).rstrip() if m else "(sample tree missing)"
-table = "".join(
-    f"<tr><td><a href='#{html_lib.escape(t, quote=True)}'>{html_lib.escape(t)}</a></td><td class='num'>{tot}</td>"
-    + "".join(f"<td class='num'>{c[p]}</td>" for p in PARTS) + "</tr>"
-    for t, tot, c in rows)
+    grand = sum(r[1] for r in rows)
+    sample_md = (CFG / "_blueprints" / "structures" / "sample-project.md").read_text(encoding="utf-8")
+    m = re.search(r"```text\n(.*?)```", sample_md, re.S)
+    sample_tree = m.group(1).rstrip() if m else "(sample tree missing)"
+    table = "".join(
+        f"<tr><td><a href='#{html_lib.escape(t, quote=True)}'>{html_lib.escape(t)}</a></td><td class='num'>{tot}</td>"
+        + "".join(f"<td class='num'>{c[p]}</td>" for p in PARTS) + "</tr>"
+        for t, tot, c in rows)
 
-html = f"""<!doctype html>
+    return f"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Stack config structure maps</title>
@@ -207,6 +208,12 @@ html = f"""<!doctype html>
 </main>
 </body></html>"""
 
-out = CFG / "_blueprints" / "structures" / "index.html"
-out.write_text(html, encoding="utf-8")
-print("wrote", out, len(html), "bytes")
+
+def main(out=CFG / "_blueprints" / "structures" / "index.html"):
+    data = structures_html(active_targets()).encode("utf-8")
+    out.write_bytes(data)
+    print("wrote", out, len(data), "bytes")
+
+
+if __name__ == "__main__":
+    main()

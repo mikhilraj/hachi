@@ -7,13 +7,15 @@
 #          facade layer crates at `<workspace>/crates/shared/<capability>/<layer>/src/lib.rs`
 #          (strict 4-layer DDD, S-65) stay single-file facades and are exempt.
 # Python:  `__init__.py` holds imports, `__all__ = [...]`, a module docstring and comments.
-# Kotlin:  a `.kt` file declares at most one top-level non-private class/interface/object/enum.
-#          A typealias and a private helper may share the file. Generated UniFFI banners and
-#          files under a `generated/` folder are excluded.
+# Kotlin:  a `.kt` file declares at most one top-level non-private class/interface/object/enum,
+#          whatever letters its name starts with. A typealias and a private helper may share
+#          the file. Generated UniFFI banners and files under a `generated/` folder, the
+#          repository-root one included, are excluded.
 #
 # Runs over `git ls-files -z`, so a path is read verbatim (plain output quotes a non-ASCII
 # name, which then matched no rule), skips a tracked file missing from the working tree and
-# reports `file:line`. Plain bash/awk only: no Python.
+# reports `file:line`. A git failure, such as an unreadable index, exits 2. Plain bash/awk
+# only: no Python.
 # Self-contained (reads no stack files; accepts HACHI_STACK_ROOT when invoked by `hachi module-files`, S-67).
 set -euo pipefail
 
@@ -391,7 +393,7 @@ check_kotlin() {
     local file=$1
     # Generated artefacts: the UniFFI banner files and any generated/ folder.
     case "$file" in
-        */generated/*) return 0 ;;
+        generated/*|*/generated/*) return 0 ;;
     esac
     local header
     header=$(head -n 12 "./$file")
@@ -401,7 +403,9 @@ check_kotlin() {
     fi
 
     local out
-    out=$(MODULE_FILE="$file" awk '
+    # Byte mode: a name can start with a non-ASCII letter (class \316\232...), which
+    # [\200-\377] matches in every awk only under the C locale.
+    out=$(MODULE_FILE="$file" LC_ALL=C awk '
         BEGIN { file = ENVIRON["MODULE_FILE"]; gsub(/\n/, "\\n", file); depth = 0; inblock = 0; pending_priv = 0; count = 0; sp = 0 }
 
         function scan(line,    i, c, two, three, out, mode) {
@@ -520,7 +524,7 @@ check_kotlin() {
                 return
             }
             pending_priv = 0
-            if (!is_priv && seg ~ /^(class|interface|object)[ \t]+[A-Za-z_`]/) {
+            if (!is_priv && seg ~ /^(class|interface|object)[ \t]+[A-Za-z_`\200-\377]/) {
                 count++
                 if (count == 2) {
                     print file ":" ln ": more than one top-level non-private type declaration"
@@ -544,7 +548,7 @@ check_kotlin() {
                         continue
                     }
                     if ((ann_head || ann_next) && c ~ /[ \t]/) continue
-                    if (ann_head && match(substr(code, i), /^([A-Za-z_][A-Za-z0-9_]*|`[^`]+`)/)) {
+                    if (ann_head && match(substr(code, i), /^([A-Za-z_\200-\377][A-Za-z0-9_\200-\377]*|`[^`]+`)/)) {
                         # Only the first segment after @ can be a use-site target.
                         ann_next = (ann_head == "@" ? ":.<(" : ".<(")
                         ann_head = ""
@@ -604,6 +608,15 @@ check_kotlin() {
     fi
 }
 
+# Read the list from a file, so a git failure stops the check instead of passing an
+# empty scan.
+tracked=$(mktemp "${TMPDIR:-/tmp}/check-module-files.XXXXXX")
+trap 'rm -f "$tracked"' EXIT HUP INT TERM
+if ! git ls-files -z > "$tracked"; then
+    printf 'check_module_files: git ls-files failed\n' >&2
+    exit 2
+fi
+
 while IFS= read -r -d '' file; do
     # A tracked file deleted from the working tree has no content to check. The readers
     # take ./$file, so a name such as a=b.kt or -x.kt stays a file operand.
@@ -630,7 +643,7 @@ while IFS= read -r -d '' file; do
             check_kotlin "$file"
             ;;
     esac
-done < <(git ls-files -z)
+done < "$tracked"
 
 if ((violations > 0)); then
     printf 'check_module_files: %d violation(s); a module file only names its children (L-148)\n' "$violations" >&2

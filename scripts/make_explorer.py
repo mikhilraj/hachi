@@ -36,18 +36,21 @@ def active_targets():
     return found or FALLBACK_TARGETS
 
 
-TARGETS = active_targets()
+def target_paths(targets):
+    """Every file of the target folders, as config-relative POSIX paths."""
+    paths = []
+    for target in targets:
+        for p in sorted((CFG / target).rglob("*")):
+            if p.is_file():
+                paths.append(p.relative_to(CFG).as_posix())
+    return paths
 
-paths = []
-for target in TARGETS:
-    base = CFG / target
-    for p in sorted(base.rglob("*")):
-        if p.is_file():
-            paths.append(p.relative_to(CFG).as_posix())
 
-manifest = json.dumps(paths, indent=2).replace("<", "\\u003c")
-targets_json = json.dumps(TARGETS).replace("<", "\\u003c")
-html = f"""<!doctype html>
+def explorer_html(paths, targets):
+    """The explorer page for these file paths and target ids."""
+    manifest = json.dumps(paths, indent=2).replace("<", "\\u003c")
+    targets_json = json.dumps(targets).replace("<", "\\u003c")
+    return f"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>The reusable stack — config explorer</title>
@@ -152,7 +155,16 @@ function render(node, base, open) {{
   return ul;
 }}
 
+// Each click starts a new request and aborts the previous one; only the newest
+// request may write the viewer, so a slow older response never replaces it.
+let loadRequest = 0;
+let loadAbort = null;
+
 async function load(path, el) {{
+  const request = ++loadRequest;
+  if (loadAbort) loadAbort.abort();
+  const controller = new AbortController();
+  loadAbort = controller;
   document.querySelectorAll('li.file.active').forEach(n => n.classList.remove('active'));
   el.classList.add('active');
   document.getElementById('path').textContent = path;
@@ -160,11 +172,14 @@ async function load(path, el) {{
   pre.className = '';
   pre.textContent = 'loading…';
   try {{
-    const r = await fetch('../../' + path.split('/').map(encodeURIComponent).join('/'));
+    const r = await fetch('../../' + path.split('/').map(encodeURIComponent).join('/'), {{ signal: controller.signal }});
     if (!r.ok) throw new Error('HTTP ' + r.status);
-    pre.textContent = await r.text();
+    const text = await r.text();
+    if (request === loadRequest) pre.textContent = text;
   }} catch (e) {{
-    pre.textContent = 'could not load ' + path + '\\n' + e + '\\n\\nServe the config folder over HTTP (stack/scripts/serve_config.py) — file:// blocks fetch.';
+    if (request === loadRequest) {{
+      pre.textContent = 'could not load ' + path + '\\n' + e + '\\n\\nServe the config folder over HTTP (stack/scripts/serve_config.py) — file:// blocks fetch.';
+    }}
   }}
 }}
 
@@ -189,6 +204,15 @@ q.oninput = () => {{
 }};
 </script>
 </body></html>"""
-out = CFG / "_blueprints" / "structures" / "explorer.html"
-out.write_text(html, encoding="utf-8")
-print("wrote", out, len(html), "bytes,", len(paths), "paths")
+
+
+def main(out=CFG / "_blueprints" / "structures" / "explorer.html"):
+    targets = active_targets()
+    paths = target_paths(targets)
+    data = explorer_html(paths, targets).encode("utf-8")
+    out.write_bytes(data)
+    print("wrote", out, len(data), "bytes,", len(paths), "paths")
+
+
+if __name__ == "__main__":
+    main()

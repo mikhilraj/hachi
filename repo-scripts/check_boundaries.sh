@@ -1057,6 +1057,21 @@ EOF
   self_test_seal
   self_test_run "sdk/crates/orders/presentation [dependencies.shared-api-presentation] fails (S-66)" 1 "wire_crate_importers"
 
+  # A dependency row names its manifest by number, so a tab in a crate directory keeps every field.
+  local tab_crate=$'sdk/crates/or\tders/domain'
+  self_test_new_case sdk-domain-tab-directory-api-pres-fails
+  self_test_add_file "$tab_crate/Cargo.toml" <<'EOF'
+[package]
+name = "orders-domain"
+version = "0.1.0"
+
+[dependencies]
+shared-api-presentation = { path = "../../../../contracts/crates/shared/api/presentation" }
+EOF
+  self_test_seal
+  self_test_run "a crate directory holding a tab keeps its shared-api-presentation dependency (S-66)" 1 \
+    "$tab_crate/Cargo.toml:6: sdk manifest references shared-api-presentation"
+
   self_test_new_case sdk-pres-workspace-alias-api-pres-fails
   self_test_add_file sdk/Cargo.toml <<'EOF'
 [workspace]
@@ -4551,7 +4566,10 @@ while IFS= read -r manifest; do
 done < <(LC_ALL=C grep -E 'Cargo\.toml$' "$TMP/files" || true)
 
 if [ "${#CARGO_MANIFESTS[@]}" -gt 0 ]; then
-  awk '
+  # A row names its manifest by number in $TMP/cargo_manifests, because a tracked path
+  # can hold a tab. A ./ prefix keeps awk from reading a path such as a=b/Cargo.toml
+  # as a variable assignment.
+  awk -v manifests_file="$TMP/cargo_manifests" '
     function trim(s) {
       sub(/^[[:space:]]+/, "", s)
       sub(/[[:space:]]+$/, "", s)
@@ -5082,6 +5100,8 @@ if [ "${#CARGO_MANIFESTS[@]}" -gt 0 ]; then
     }
 
     BEGIN {
+      while ((getline manifest < manifests_file) > 0) if (manifest != "") manifest_no["./" manifest] = ++n_manifest_no
+      close(manifests_file)
       cur_file = ""
       in_ml = ""
       ml_buf = ""
@@ -5110,7 +5130,7 @@ if [ "${#CARGO_MANIFESTS[@]}" -gt 0 ]; then
         }
         flush_section()
       }
-      cur_file = FILENAME
+      cur_file = manifest_no[FILENAME]
       in_ml = ""
       ml_buf = ""
       ml_prefix = ""
@@ -5183,7 +5203,7 @@ if [ "${#CARGO_MANIFESTS[@]}" -gt 0 ]; then
         flush_section()
       }
     }
-  ' "${CARGO_MANIFESTS[@]}" > "$TMP/cargo_raw"
+  ' "${CARGO_MANIFESTS[@]/#/./}" > "$TMP/cargo_raw"
 
   while IFS= read -r msg; do
     [ -n "$msg" ] || continue
@@ -5327,7 +5347,7 @@ if [ "${#CARGO_MANIFESTS[@]}" -gt 0 ]; then
       while ((getline line < raw_file) > 0) {
         if (line == "") continue
         split(line, f, "\t")
-        m = f[1]; kind = f[2]; ln = f[3]
+        m = manifest_list[f[1]]; kind = f[2]; ln = f[3]
         key = (f[4] == "-" ? "" : f[4])
         pkg = (f[5] == "-" ? "" : f[5])
         pv  = (f[6] == "-" ? "" : f[6])
@@ -8173,8 +8193,9 @@ if [ -d web ]; then
       function invalid_member_token(prev, p) {
         return ((prev ~ /^[{,;]$/ && p ~ /^[{;]$/) || (prev ~ /^(:|statement-colon)$/ && p ~ /^[;,}]$/))
       }
+      # A predicate is is an operator; a type named is completes its operand.
       function type_value_prefix(prev) {
-        return prev ~ /^(=>|extends|is|is-predicate|keyof|readonly|[:|&=?(\[<,])$/
+        return prev ~ /^(=>|extends|is-predicate|keyof|readonly|[:|&=?(\[<,])$/
       }
       function signature_tail(p, signature) {
         if (signature == "fn") return p == "=>"
@@ -8366,12 +8387,15 @@ if [ -d web ]; then
         if (p == "}" && state ~ /^(after-attributes|close-options)$/) return "close"
         return ""
       }
-      function token(kind, value, line,   punct, expected, key_start, question, owner, method_return) {
+      function token(kind, value, line,   punct, expected, key_start, question, owner, method_return, after_infer_name) {
         if (!line) line = FNR
         last_kind = kind
         newline = (line > last_line)
         last_line = FNR
         punct = (kind == "punct" ? value : "")
+        after_infer_name = infer_name
+        infer_name = (kind == "word" && previous == "infer")
+        word_key_start = 0
         method_return = (punct == ":" && previous == ")" && closed_params)
         question = (punct == "?" && two != "??" && (i == 1 || substr(s, i-1, 1) != "?") &&
                     (two != "?." || substr(s, i+2, 1) ~ /[0-9]/))
@@ -8392,12 +8416,17 @@ if [ -d web ]; then
         if (bare_angles[depth]) {
           # A method name may be followed by a parameter list. A property value
           # in the very same braces may instead be a call.
-          # A void, await or yield type can end a member before a line break.
+          # A void, await or yield type can end a member before a line break. A
+          # conditional extends and a predicate is must stay on the line of their operand,
+          # so either word starts the next member there, unless it continues an
+          # infer constraint or an asserts predicate, which may span lines.
           key_start = (!angles[depth] && type_group[depth] == "{" && (previous ~ /^[{,;]$/ || type_suffix[depth] == "readonly" ||
                        (expect_member_punct && member_word ~ /^(get|set|readonly)$/) ||
                        (newline && (!regex_ok || previous ~ /^(void|await|yield)$/) &&
                         previous !~ /^(typeof|keyof|readonly|extends|is-predicate|infer|unique|abstract|:|statement-colon)$/ &&
-                        !(kind == "word" && value ~ /^(extends|is)$/))))
+                        !(kind == "word" && ((value == "is" && previous == "predicate-subject") ||
+                                             (value == "extends" && after_infer_name))))))
+          word_key_start = key_start
           if (key_start) delete member_colon[depth]
           member_signature = (!angles[depth] && type_group[depth] == "{" &&
                               (key_start || method_key || type_suffix[depth] == "optional-method"))
@@ -8527,14 +8556,29 @@ if [ -d web ]; then
       # the streaming lexer, take asserts as a prefix only in a return type.
       function vite_as_operator(at) {
         return (vk[at-1] ~ /^(number|string|regex|static_template|expression)$/ || vp[at-1] ~ /^[])}>!]$/ ||
-                (vk[at-1] == "word" && vv[at-1] !~ /^(is|keyof|typeof|readonly|infer|unique|extends|in|as|satisfies)$/ &&
-                 !(vv[at-1] == "asserts" && vp[at-2] ~ /^(:|=>)$/)))
+                (vk[at-1] == "word" && vv[at-1] !~ /^(keyof|typeof|readonly|infer|unique|extends|in|as|satisfies)$/ &&
+                 !vite_predicate(at-1) && !(vv[at-1] == "asserts" && vp[at-2] ~ /^(:|=>)$/)))
       }
+      # The is of a type predicate follows its subject on the same line, or on any
+      # line after asserts and the subject. Any other is names a type or a member.
+      function vite_predicate(at) {
+        return (vk[at] == "word" && vv[at] == "is" && vk[at-1] == "word" &&
+                ((vl[at-1] == vl[at] && vp[at-2] ~ /^(:|=>)$/) ||
+                 (vk[at-2] == "word" && vv[at-2] == "asserts" && vp[at-3] ~ /^(:|=>)$/)))
+      }
+      # The previous token as the type grammar reads it.
+      function vite_previous(at) {
+        return (vp[at-1] ? vp[at-1] : (vite_predicate(at-1) ? "is-predicate" : vv[at-1]))
+      }
+      # A conditional extends and a predicate is must stay on the line of their operand,
+      # so either word starts the next member there, unless it continues an
+      # infer constraint or an asserts predicate, which may span lines.
       function vite_member_start(at, previous_key) {
         return (vp[at-1] ~ /^[{;,]$/ || (previous_key == at-1 && vv[at-1] ~ /^(get|set|readonly)$/) ||
                 (vv[at] == "readonly" && vp[at-1] ~ /^[+-]$/ && vp[at-2] == "{") ||
                 (vl[at-1] < vl[at] && (vk[at-1] ~ /^(word|string|number)$/ || vp[at-1] ~ /^[])}>]$/) &&
-                 vv[at-1] !~ /^(typeof|keyof|extends|is|infer|unique|abstract)$/ && vv[at] !~ /^(extends|is)$/))
+                 vv[at-1] !~ /^(typeof|keyof|extends|infer|unique|abstract)$/ && !vite_predicate(at-1) &&
+                 !vite_predicate(at) && !(vv[at] == "extends" && vk[at-1] == "word" && vv[at-2] == "infer")))
       }
       function type_args_end(at, context,   j, p, level, opener, nested, has_extends, conditional, params, head, paren_at, ta_pat, ta_interp, d, indexed, member, prefix, next_p, method, generic_params, key_end, member_start, generic_end, generic_kind, interpolation_end, interp_level, interp_count, limit, member_colon, mapped_key, import_end) {
         prefix = (context == "cast")
@@ -8569,7 +8613,7 @@ if [ -d web ]; then
                 }
                 p = vp[j]
                 if (pattern_step(ta_pat, d, head, vk[j], vv[j], p, vite_question[j], vite_method_return[j],
-                                 (vp[j-1] ? vp[j-1] : vv[j-1]), vl[j] > vl[j-1])) return 0
+                                 vite_previous(j), vl[j] > vl[j-1])) return 0
                 if (p ~ /^[(\[{]$/) d++
                 else if (p ~ /^[])}]$/) {
                   pattern_clear(ta_pat, d)
@@ -8583,7 +8627,7 @@ if [ -d web ]; then
           if (vp[j-1] == ">" && !member_start && (operand_after_generic(vk[j], vv[j]) || vite_template_end[j])) break
           if (opener[level] == "{") {
             if (invalid_member_token(vp[j-1], p) ||
-                (vite_template_end[j] && (member_start || !type_value_prefix(vp[j-1] ? vp[j-1] : vv[j-1])))) break
+                (vite_template_end[j] && (member_start || !type_value_prefix(vite_previous(j))))) break
             if (vk[j-1] == "word" && vk[j] == "word" && vl[j-1] == vl[j] &&
                 adjacent_type_words(vv[j-1], vv[j])) break
             if (member_start) {
@@ -8614,13 +8658,13 @@ if [ -d web ]; then
             # A member cannot start with a brace, and a complete member type
             # cannot be followed by one: that brace is a method body.
             if (p == "{" && opener[level] == "{" &&
-                (member_start || (member_colon[level] && !type_value_prefix(vp[j-1] ? vp[j-1] : vv[j-1])))) break
+                (member_start || (member_colon[level] && !type_value_prefix(vite_previous(j))))) break
             # A call is a value expression. Object type members can have method
             # and call signatures, including one that starts a new line.
             if (p == "{" && vp[j-1] == ")") break
             if (p == "(" && !method && !member_start && (vp[j-1] ~ /^(\)|\]|\}|!)$/ ||
                 ((vk[j-1] ~ /^(number|string|regex|static_template|expression)$/ ||
-                  (vk[j-1] == "word" && vv[j-1] !~ /^(import|new|extends|keyof|typeof|readonly|is)$/)) &&
+                  (vk[j-1] == "word" && vv[j-1] !~ /^(import|new|extends|keyof|typeof|readonly)$/ && !vite_predicate(j-1))) &&
                  (opener[level] ~ /^[<(\[]$/ || vp[j-2] ~ /^[:=?|&.(\[]$/ || vv[j-2] ~ /^(new|yield)$/ ||
                   (vp[j-2] == "," && opener[level] != "{"))))) break
             if (p == "(") {
@@ -8636,11 +8680,11 @@ if [ -d web ]; then
             generic_params[level] = ""
             if (p == "<") {
               if (member_start || method) generic_params[level] = "member"
-              else if (vv[j-1] == "new" || type_value_prefix(vp[j-1] ? vp[j-1] : vv[j-1])) generic_params[level] = "fn"
+              else if (vv[j-1] == "new" || type_value_prefix(vite_previous(j))) generic_params[level] = "fn"
             }
             if (generic_params[level] && vk[j+1] != "word") break
             indexed[level] = (p == "[" && (member_start || vp[j-1] ~ /^[])}>]$/ || vk[j-1] ~ /^(number|string|static_template|expression)$/ ||
-                              (vk[j-1] == "word" && vv[j-1] !~ /^(readonly|keyof|extends|in|is|as)$/)))
+                              (vk[j-1] == "word" && vv[j-1] !~ /^(readonly|keyof|extends|in|as)$/ && !vite_predicate(j-1))))
             if (p == "(") { head[level] = "start"; paren_at[level] = j }
             if (p != "<") nested++
           } else if (p == ">=" && level > 1 && opener[level] == "<" && opener[level-1] == "<") {
@@ -8684,7 +8728,7 @@ if [ -d web ]; then
           }
           else if (p == "#" || (p == "=>" && vp[j-1] != ")")) break
           else if (vite_template_end[j] && (vk[j-1] ~ /^(number|string|regex|static_template|expression)$/ ||
-                   (vk[j-1] == "word" && vv[j-1] !~ /^(keyof|readonly|extends|is)$/ &&
+                   (vk[j-1] == "word" && vv[j-1] !~ /^(keyof|readonly|extends)$/ && !vite_predicate(j-1) &&
                     !(mapped_key[level] && vv[j-1] ~ /^(in|as)$/)) ||
                    vp[j-1] ~ /^(\)|\]|\})$/)) break
           else if (vk[j] == "interpolation") {
@@ -8719,7 +8763,7 @@ if [ -d web ]; then
                    (vp[j-1] == ")" && import_end != j-1))) break
           else if (p == "." && vp[j+1] == "." && vp[j+2] == "." && opener[level] !~ /^[(\[]$/) break
           else if (p == "-" && vk[j+1] == "number" &&
-                   (vp[j-1] ~ /^[<(\[,|&?:=]$/ || vp[j-1] == "=>" || vv[j-1] ~ /^(extends|typeof|is)$/ ||
+                   (vp[j-1] ~ /^[<(\[,|&?:=]$/ || vp[j-1] == "=>" || vv[j-1] ~ /^(extends|typeof)$/ || vite_predicate(j-1) ||
                     (mapped_key[level] && vv[j-1] ~ /^(in|as)$/))) continue
           else if (p ~ /^[+-]$/ && opener[level] == "{" &&
                    ((vv[j+1] == "readonly" && vp[j+2] == "[") || (vp[j-1] == "]" && vp[j+1] == "?"))) continue
@@ -8960,7 +9004,8 @@ if [ -d web ]; then
                 !angles[depth] && previous !~ /^(as|satisfies|keyof|readonly|typeof|infer|extends)$/)
               clear_expression(depth)
             if (!member && word ~ /^(as|satisfies)$/ && !regex_ok) type_expr[depth] = 1
-            if (!member && word == "extends" && (type_expr[depth] || angles[depth] || bare_angles[depth] || class_member_type[depth]))
+            if (!member && !word_key_start && word == "extends" &&
+                (type_expr[depth] || angles[depth] || bare_angles[depth] || class_member_type[depth]))
               conditional_type[depth,angles[depth]+0] = conditional_type[depth,angles[depth]+0] "?"
             if (!member && word ~ /^(debugger|break|continue)$/) asi_decl[depth] = "module"
             if (previous == "type" && type_start) asi_decl[depth] = "type"
@@ -8988,7 +9033,8 @@ if [ -d web ]; then
             if (word ~ /^(void|await|yield)$/ && (type_expr[depth] || pending_decl()) &&
                 previous ~ /^(as|satisfies|=>|:|=|\||&|<|,|\(|\?|is-predicate|keyof|typeof|asserts)$/) regex_ok = 0
             if (word ~ /^(void|await|yield)$/ && class_member_type[depth] && previous ~ /^(=>|:|statement-colon|\||&|is-predicate|keyof|typeof|asserts)$/) regex_ok = 0
-            predicate = (!member && word == "is" && !newline && predicate_name && previous ~ /^[A-Za-z_$]/)
+            predicate = (!member && word == "is" && (!newline || previous == "predicate-subject") &&
+                         predicate_name && previous ~ /^[A-Za-z_$]/)
             predicate_name = (!member && previous ~ /^(=>|:|statement-colon|asserts)$/)
             if (for_of && !member) {
               delete in_for[depth]

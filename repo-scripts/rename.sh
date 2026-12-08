@@ -22,8 +22,11 @@
 # other file is read as text, so grep's own binary guess never drops it silently;
 # the match folds ASCII case only, the same comparison the allowed positions use.
 # An XML position (app_name, the CFBundle values, the AppxManifest DisplayName) is
-# compared after XML unescaping, and app_name also after Android resource escapes,
-# so a display name with & or an apostrophe passes in its correctly escaped form.
+# compared after XML unescaping, and app_name also after the Android resource escapes
+# and whitespace rules, so a display name with & or an apostrophe passes in its
+# correctly escaped form. An attribute may use either quote and spaces around =; the
+# AppxManifest DisplayName is its element or a start-tag attribute, never element text
+# or a comment. A config value is decoded as TOML reads it, escapes included.
 # HACHI_STACK_ROOT overrides .code-generation-config/stack for reading the stack
 # identity rules (relative paths are resolved against the caller's working
 # directory before switching to the repository root).
@@ -72,20 +75,26 @@ usage() {
   printf 'usage: %s --check\n' "$0" >&2
 }
 
+# The first string value of a key, decoded as TOML reads it: a basic string takes
+# its escapes (\" \\ \b \t \n \f \r \e \uXXXX \UXXXXXXXX), a literal string none.
 toml_value() {
-  local file="$1" key="$2"
-  awk -v key="$key" '
-    $0 ~ ("^[[:space:]]*" key "[[:space:]]*=") {
-      line = $0
-      sub(/^[^=]*=[[:space:]]*/, "", line)
-      if (line ~ /^"/) {
-        sub(/^"/, "", line)
-        sub(/".*$/, "", line)
-        print line
-        exit
-      }
+  TOML_KEY="$2" perl -ne '
+    next unless /^\s*\Q$ENV{TOML_KEY}\E\s*=\s*(.*)$/;
+    my $rest = $1;
+    if ($rest =~ /^"((?:[^"\\]|\\.)*)"/) {
+      my $value = $1;
+      my %escape = (b => "\b", t => "\t", n => "\n", f => "\f", r => "\r", e => "\e", "\"" => "\"", "\\" => "\\");
+      $value =~ s{\\(?:u([0-9A-Fa-f]{4})|U([0-9A-Fa-f]{8})|(.))}{
+        defined $3 ? ($escape{$3} // "\\$3") : do { my $char = chr(hex($1 // $2)); utf8::encode($char); $char }
+      }ge;
+      print $value;
+      exit;
     }
-  ' "$file"
+    if ($rest =~ /^\x27([^\x27]*)\x27/) {
+      print $1;
+      exit;
+    }
+  ' "$1"
 }
 
 pascal_case() {
@@ -200,6 +209,12 @@ add_value "$BASE_URL_STAGING_HOST"
 awk 'length($0) > 0 && !seen[tolower($0)]++' "$TMP/values.raw" > "$TMP/values"
 
 # Build the filtered tracked-file list once, NUL-separated so xargs keeps paths intact.
+# The list is read from a file, so a git failure (an unreadable index) stops the
+# check instead of passing an empty scan.
+if ! git ls-files -z > "$TMP/tracked.z"; then
+  printf 'rename.sh: git ls-files failed\n' >&2
+  exit 2
+fi
 : > "$TMP/files.z"
 while IFS= read -r -d '' file; do
   case "$file" in
@@ -238,7 +253,7 @@ while IFS= read -r -d '' file; do
       ;;
   esac
   printf '%s\0' "$file" >> "$TMP/files.z"
-done < <(git ls-files -z)
+done < "$TMP/tracked.z"
 
 # Leave binary files out of the content scan and count them for the warning below.
 BINARY_FILES="$(perl -e '
@@ -259,7 +274,8 @@ BINARY_FILES="$(perl -e '
     if (index($head, "\0") >= 0) {
       $binary++;
     } else {
-      print $out "$file\0";
+      # A ./ prefix keeps grep from reading a file named - as standard input.
+      print $out "./$file\0";
     }
   }
   close $out or die "rename.sh: cannot write $text: $!\n";
@@ -276,7 +292,8 @@ if [ -s "$TMP/text.z" ]; then
     # One grep -aHniF per value over every text file; xargs batches only to fit ARG_MAX.
     # The C locale folds ASCII case only, as the perl checks below do, and still reads a
     # line with invalid UTF-8 (BSD grep -i skips such a line in a UTF-8 locale).
-    LC_ALL=C xargs -0 grep -aHniF -- "$value" < "$TMP/text.z" > "$TMP/hits.$index" 2>/dev/null || true
+    # --null ends each file name with a NUL, so a colon in a name cannot split a hit.
+    LC_ALL=C xargs -0 grep -aHniF --null -- "$value" < "$TMP/text.z" > "$TMP/hits.$index" 2>/dev/null || true
   done < "$TMP/values"
 
   # One perl pass over every hits file applies the old helpers in the same order:
@@ -484,16 +501,80 @@ if [ -s "$TMP/text.z" ]; then
       return $s;
     }
 
-    # An Android string resource as the resource compiler reads it: XML first, then
-    # the backslash escapes; an unescaped double quote only changes whitespace
-    # handling and is not part of the text.
+    # An Android string resource as the resource compiler (aapt2) reads it: XML first,
+    # then \uXXXX. The ends of the text are trimmed and each unquoted whitespace run is
+    # one space; a double quote only toggles that and is not part of the text, and a
+    # backslash escape stands for its character, a space included.
     sub android_text {
       my ($s) = @_;
       my %escape = (n => "\n", t => "\t");
+      my ($out, $quoted, $space) = ("", 0, 0);
       $s = xml_text($s);
-      $s =~ s{\\u([0-9A-Fa-f]{4})|\\(.)|"}
-             {defined $1 ? utf8_char(hex($1)) : defined $2 ? ($escape{$2} // $2) : ""}gse;
-      return $s;
+      $s =~ s/\\u([0-9A-Fa-f]{4})/utf8_char(hex($1))/ge;
+      $s =~ s/\A[ \t\n\r\f\x0b]+|[ \t\n\r\f\x0b]+\z//g;
+      for (my $i = 0; $i < length $s; $i++) {
+        my $c = substr($s, $i, 1);
+        if (!$quoted && $c =~ /[ \t\n\r\f\x0b]/) {
+          $out .= " " unless $space;
+          $space = 1;
+          next;
+        }
+        $space = 0;
+        if ($c eq "\\") {
+          my $next = substr($s, ++$i, 1);
+          $out .= $escape{$next} // $next;
+        } elsif ($c eq "\"") {
+          $quoted = !$quoted;
+        } else {
+          $out .= $c;
+        }
+      }
+      return $out;
+    }
+
+    # The AppxManifest DisplayName sites that hold the display name, by line: a
+    # <DisplayName> element on one line and a DisplayName attribute of a start tag,
+    # in either quote style and with spaces around =. A start tag can span lines;
+    # comments, CDATA and element text are not positions. Each site is [start, end)
+    # in its line.
+    my %appx_sites;
+    sub appx_display_name_sites {
+      my ($file) = @_;
+      return $appx_sites{$file} if $appx_sites{$file};
+      my %sites;
+      $appx_sites{$file} = \%sites;
+      open my $fh, "<", "$root/$file" or return \%sites;
+      my $xml = do { local $/; <$fh> };
+      close $fh;
+      my $name = qr/[A-Za-z_][\w.-]*(?::[A-Za-z_][\w.-]*)?/;
+      my $site = sub {
+        my ($start, $end) = @_;
+        my $before = substr($xml, 0, $start);
+        my $line_start = rindex($before, "\n") + 1;
+        my $line = 1 + ($before =~ tr/\n//);
+        push @{$sites{$line}}, [$start - $line_start, $end - $line_start];
+      };
+      pos($xml) = 0;
+      while (pos($xml) < length $xml) {
+        next if $xml =~ /\G<!--.*?(?:-->|\z)/gcs || $xml =~ /\G<!\[CDATA\[.*?(?:\]\]>|\z)/gcs
+             || $xml =~ /\G<[?!][^>]*>?/gc;
+        if ($xml =~ /\G<DisplayName\s*>([^<]*)<\/DisplayName\s*>/gc) {
+          my ($start, $end, $text) = ($-[0], $+[0], $1);
+          $site->($start, $end) if xml_text($text) eq $display_name;
+          next;
+        }
+        if ($xml =~ /\G<\/?$name/gc) {
+          while ($xml =~ /\G\s+($name)\s*=\s*("[^"]*"|\x27[^\x27]*\x27)/gc) {
+            my ($start, $end, $attribute, $quoted) = ($-[1], $+[0], $1, $2);
+            $site->($start, $end)
+              if $attribute =~ /(?:\A|:)DisplayName\z/ && xml_text(substr($quoted, 1, -1)) eq $display_name;
+          }
+          $xml =~ /\G\s*\/?>/gc;
+          next;
+        }
+        $xml =~ /\G(?:[^<]+|<)/gc;
+      }
+      return \%sites;
     }
 
     # Whether a line is the CFBundleDisplayName or CFBundleName value of an Info.plist.
@@ -580,7 +661,8 @@ if [ -s "$TMP/text.z" ]; then
       # {display_name} expands there.
       if ($file =~ m{^android/(?:.*/)?res/values(?:-[^/]+)?/[^/]+\.xml\z}) {
         my $attr = qr{\s+[\w:.-]+\s*=\s*(?:"[^"]*"|\x27[^\x27]*\x27)};
-        return 1 if $line =~ m{^\s*<string(?:$attr)*\s+name\s*=\s*"app_name"(?:$attr)*\s*>([^<]*)</string>\s*\z}
+        my $app_name = qr{\s+name\s*=\s*(?:"app_name"|\x27app_name\x27)};
+        return 1 if $line =~ m{^\s*<string(?:$attr)*$app_name(?:$attr)*\s*>([^<]*)</string\s*>\s*\z}
                     && android_text($1) eq $display_name;
       }
 
@@ -610,13 +692,9 @@ if [ -s "$TMP/text.z" ]; then
       # NSIS scripts, and window.rs / tray.rs / notifications.rs labels. The AppxManifest
       # DisplayName is XML, so it is compared after XML unescaping.
       if (length($display_name) && $file =~ m{^desktop/(?:.*/)?AppxManifest\.xml\z}) {
-        my $copy = $line;
-        my $matched = 0;
-        $copy =~ s{(<DisplayName>([^<]*)</DisplayName>)}
-                  {xml_text($2) eq $display_name ? do { $matched++; "" } : $1}ge;
-        $copy =~ s{((?<![A-Za-z0-9_])DisplayName="([^"]*)")}
-                  {xml_text($2) eq $display_name ? do { $matched++; "" } : $1}ge;
-        if ($matched) {
+        if (my $sites = appx_display_name_sites($file)->{$lineno}) {
+          my $copy = $line;
+          substr($copy, $_->[0], $_->[1] - $_->[0]) = "" for sort { $b->[0] <=> $a->[0] } @$sites;
           return 1 unless contains_ci($copy, $value);
         }
       }
@@ -668,11 +746,11 @@ if [ -s "$TMP/text.z" ]; then
         or die "rename.sh: cannot read $tmp/hits.$index: $!\n";
       while (my $hit = <$hits>) {
         chomp $hit;
-        my ($file, $lineno, $text) = split /:/, $hit, 3;
-        $file = "" unless defined $file;
-        $lineno = "" unless defined $lineno;
-        $text = "" unless defined $text;
-        next unless length $lineno;
+        # Each hit is ./file NUL line:text.
+        my ($file, $rest) = split /\0/, $hit, 2;
+        next unless defined $rest && $rest =~ /\A([0-9]+):(.*)\z/s;
+        my ($lineno, $text) = ($1, $2);
+        $file =~ s{\A\./}{};
         if (match_is_allowed($file, $lineno, $text, $value)) {
           print STDERR "allowed $file:$lineno\n" if $debug;
         } else {

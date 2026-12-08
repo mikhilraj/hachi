@@ -5799,6 +5799,7 @@ def _decl_scan_strings_and_comments(text, lang, *, mask_strings=False, strip_com
     ts_method_name_end = ts_method_params_end = -1
     ts_bad_params_end = -1
     ts_predicate_subject_end = -1
+    ts_infer_name_end = -1
 
     def value_expression():
         # A value inside a nested delimiter rules out its enclosing candidate.
@@ -5995,11 +5996,15 @@ def _decl_scan_strings_and_comments(text, lang, *, mask_strings=False, strip_com
             c = text[i]
             child_pattern = None
             name = word.group() if word else None
-            # A void, await or yield type can end a member before a line break.
+            # A void, await or yield type can end a member before a line break. A
+            # conditional extends and a predicate is must stay on the line of their operand,
+            # so either word starts the next member there, unless it continues an
+            # infer constraint or an asserts predicate, which may span lines.
             key_start = scope.type_group == "{" and not scope.angles and (
                 ts_previous in {"{", ",", ";"} or ts_member_key in {"get", "set", "readonly"}
                 or (newline and (ts_previous not in _DECL_TS_REGEX_AFTER or ts_previous in {"void", "await", "yield"})
-                    and name not in {"extends", "is"}
+                    and not (name == "is" and ts_previous == "predicate-subject")
+                    and not (name == "extends" and ts_infer_name_end == ts_token_end)
                     and ts_previous not in {"typeof", "keyof", "readonly", "extends", "is-predicate", "infer", "unique", "abstract"})
             )
             # A parenthesis at the start of a member opens a call signature.
@@ -6251,9 +6256,12 @@ def _decl_scan_strings_and_comments(text, lang, *, mask_strings=False, strip_com
             elif word:
                 end = word.end()
                 value = "predicate-subject" if asserts_subject else word.group()
-                predicate = value == "is" and not newline and ts_predicate_subject_end == ts_token_end
+                predicate = (value == "is" and (not newline or ts_previous == "predicate-subject")
+                             and ts_predicate_subject_end == ts_token_end)
                 if ts_previous in {":", "=>", "asserts"}:
                     ts_predicate_subject_end = end
+                if ts_previous == "infer":
+                    ts_infer_name_end = end
                 ts_name_end = end
                 if method_start:
                     ts_method_name_end = end
@@ -6286,7 +6294,8 @@ def _decl_scan_strings_and_comments(text, lang, *, mask_strings=False, strip_com
                         and ts_previous not in _DECL_TS_REGEX_AFTER
                         and ts_previous not in {"as", "satisfies", "keyof", "readonly", "typeof", "infer", "extends"}):
                     scope.end_type()
-                if not member and value == "extends" and (scope.type_expr or scope.angles or scope.bare_angles):
+                if (not member and not key_start and value == "extends"
+                        and (scope.type_expr or scope.angles or scope.bare_angles)):
                     scope.conditionals.setdefault(scope.angles, []).append("?")
                 if not member and value in {"as", "satisfies"} and ts_previous not in _DECL_TS_REGEX_AFTER:
                     scope.type_expr = True
@@ -9153,8 +9162,10 @@ def inventory(ctx, target):
     return "%s %s (%s)" % (target, plural(len(files), "file"), ", ".join(counts))
 
 
+# An app path starts with config/ or product/; the same folder name inside another path
+# (examples/library/config/, templates/product/) is a stack file, not an app file.
 APP_FILE_NAME = re.compile(
-    r"(?<![A-Za-z0-9_.-])((?:%s|%s)/[A-Za-z0-9_./-]+\.(?:toml|json|md|txt|ya?ml|kts?|rs|swift|py|sh))"
+    r"(?<![A-Za-z0-9_./-])((?:%s|%s)/[A-Za-z0-9_./-]+\.(?:toml|json|md|txt|ya?ml|kts?|rs|swift|py|sh))"
     % (CONFIG_DIR, PRODUCT_DIR)
 )
 
@@ -9163,8 +9174,8 @@ def failure_app_file(message):
     """The first app file a failure message names, or None.
 
     Check 14 prefixes a failure with the stack rule but names the product data file in the
-    body, so prefer a config/ or product/ path anywhere in the message; a plan or stack path
-    does not map to a step."""
+    body, so prefer a config/ or product/ path anywhere in the message; a plan or stack path,
+    such as a template or the worked example, does not map to a step."""
     for match in APP_FILE_NAME.finditer(message):
         value = match.group(1)
         if value.split("/", 1)[0] in (CONFIG_DIR, PRODUCT_DIR):

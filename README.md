@@ -12,7 +12,7 @@ Consumer repositories pin a release via `.code-generation-config/hachi.toml` (ba
 
 ## Target Coverage
 
-**16 generated target folders** (`_cross_target` arbiter + 15 target platforms) totaling **4,596** files across the stack targets and **4,639** TOML files repository-wide:
+**16 generated target folders** (`_cross_target` arbiter + 15 target platforms) totaling **4,602** files across the stack targets and **4,645** TOML files repository-wide:
 
 | Target | Files | Generated Workspace | Scope |
 |---|---:|---|---|
@@ -23,11 +23,11 @@ Consumer repositories pin a release via `.code-generation-config/hachi.toml` (ba
 | [`kotlin-app`](kotlin-app/) | 254 | `android/app/`, `android/feature/`, `android/core/`, `android/baselineprofile/` | Jetpack Compose Android application |
 | [`c-lib`](c-lib/) | 175 | `c/` | C header (`#include`), C/C++ ABI verification suites, and examples |
 | [`python-worker`](python-worker/) | 72 | `workers/` | Backend-owned Python media worker behind the internal worker contract |
-| [`react-web`](react-web/) | 294 | `web/` | React + TypeScript web workspace |
+| [`react-web`](react-web/) | 296 | `web/` | React + TypeScript web workspace |
 | [`graphics`](graphics/) | 141 | `graphics/`, `android/graphics/` | Optional heavy-graphics native runtime, shaders, and Android graphics bridge |
 | [`swift-sdk`](swift-sdk/) | 451 | `ios/swift-sdk/` | Swift package wrapping the Rust core for Apple platforms |
-| [`swift-app`](swift-app/) | 300 | `ios/swift-app/` | SwiftUI iOS application |
-| [`browser-extension`](browser-extension/) | 147 | `web/extensions/browser-extension/` | Manifest V3 browser extension |
+| [`swift-app`](swift-app/) | 302 | `ios/swift-app/` | SwiftUI iOS application |
+| [`browser-extension`](browser-extension/) | 149 | `web/extensions/browser-extension/` | Manifest V3 browser extension |
 | [`desktop`](desktop/) | 137 | `desktop/` | Tauri 2 desktop shell |
 | [`macos-app`](macos-app/) | 287 | `macos/macos-app/` | SwiftUI macOS application |
 | [`watchos-app`](watchos-app/) | 198 | `ios/watchos-app/` | SwiftUI watchOS companion application |
@@ -135,8 +135,9 @@ When working inside a clone of this repository:
 # 1. Run all 19 stack, template, cross-reference, mirror, and declaration checks
 PYTHONDONTWRITEBYTECODE=1 python3 scripts/check_config.py --stack-root . --app-root examples/library
 
-# 2. Run the boundary-checker self-test suite and module-file check
-bash repo-scripts/check_boundaries.sh --self-test
+# 2. Run the boundary-checker self-test suite (HACHI_STACK_ROOT=. points it at this clone's
+#    stack tables) and the module-file check
+HACHI_STACK_ROOT=. bash repo-scripts/check_boundaries.sh --self-test
 bash repo-scripts/check_module_files.sh
 
 # 3. Run the hachi CLI & scoped MCP server unit/integration test suite

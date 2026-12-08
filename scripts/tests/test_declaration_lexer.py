@@ -965,6 +965,14 @@ class BoundaryLexerTests(unittest.TestCase):
                  'buildAliases<Record<as, string>>({ "@evil": "../../../backend/src" }) } };')
         self.assert_boundary_cases("web/apps/portal/vite.config.ts", (alias,), "Vite alias '../../../backend/src'")
 
+    def test_asserts_predicate_continues_after_a_line_break(self):
+        # tsc reads is on the line after asserts and its subject as the predicate operator. esbuild
+        # and SWC reject that form, so it stays out of the shared lexer cases.
+        source = f"const r = makeFn<{{ f(x): asserts x\n is T }}> / 2; {IMPORT_CALL}; const z = 1 / 2;"
+        code = source.replace(IMPORT_CALL, "1 as UndeclaredBogusType")
+        self.assertIn(("UndeclaredBogusType", 1, "cast"), check_config._decl_type_uses(code, "typescript"))
+        self.assert_boundary_cases("web/apps/portal/src/a.ts", (source,), "import specifier '../../../../backend/src'")
+
     def test_javascript_function_and_class_expression_division(self):
         statement = 'import { Secret } from "../../../../backend/src"'
         self.assert_boundary_cases("web/apps/portal/src/a.js",
@@ -1327,6 +1335,120 @@ class RepositoryScriptTests(unittest.TestCase):
             lines = self.check_script("check_module_files.sh", 0 if private else 1)
             self.assertCountEqual(lines, ["check_module_files: no violations"] if private else expected)
 
+    def test_kotlin_non_ascii_names_and_root_generated_folder(self):
+        directory = self.root / "android/app/src"
+        directory.mkdir(parents=True)
+        (directory / "Greek.kt").write_text("class Καλημέρα\nclass 世界\n", encoding="utf-8")
+        (directory / "Annotated.kt").write_text("@Ünïcode class A\nobject B\n", encoding="utf-8")
+        (directory / "Single.kt").write_text("class Ñu\ntypealias Ω = Int\nprivate class Π\n", encoding="utf-8")
+        for folder in ("generated", "src/generated"):
+            (self.root / folder).mkdir(parents=True)
+            (self.root / folder / "Bindings.kt").write_text("class A\nclass B\n", encoding="utf-8")
+        expected = [f"android/app/src/{name}.kt:2: more than one top-level non-private type declaration"
+                    for name in ("Greek", "Annotated")]
+        for locale in ("C", "en_US.UTF-8"):
+            with self.subTest(locale=locale), mock.patch.dict(os.environ, {"LC_ALL": locale}):
+                self.assertCountEqual(self.check_script("check_module_files.sh", 1), expected)
+
+    def test_gates_fail_when_git_cannot_read_the_index(self):
+        self.write_project_identity()
+        (self.root / "Two.kt").write_text("class A\nclass B\n", encoding="utf-8")
+        (self.root / "notes.md").write_text("The Acme release\n", encoding="utf-8")
+        subprocess.run(["git", "add", "."], cwd=self.root, check=True)
+        self.check_script("check_module_files.sh", 1, stage=False)
+        self.check_script("rename.sh", 1, "--check", stage=False)
+        (self.root / ".git/index").write_bytes(b"not an index")
+        for name, args in (("check_module_files.sh", ()), ("rename.sh", ("--check",))):
+            with self.subTest(name=name):
+                self.assertEqual(self.check_script(name, 2, *args, stage=False), [])
+                self.assertIn("git ls-files failed", self.stderr)
+
+    def test_cargo_rows_keep_manifests_named_with_tabs_or_assignments(self):
+        manifest = ('[package]\nname = "orders-domain"\nversion = "0.1.0"\n\n[dependencies]\n'
+                    'shared-api-presentation = { path = "../../../../contracts/crates/shared/api/presentation" }\n')
+        tab = self.root / "sdk/crates/or\tders/domain/Cargo.toml"
+        tab.parent.mkdir(parents=True)
+        tab.write_text(manifest, encoding="utf-8")
+        assigned = self.root / "w=x/Cargo.toml"
+        assigned.parent.mkdir(parents=True)
+        assigned.write_text(manifest.replace("../../../../contracts/crates/shared/api/presentation",
+                                             "../sdk/crates/core/domain"), encoding="utf-8")
+        lines = self.check_script("check_boundaries.sh", 1)
+        self.assertIn("VIOLATION: sdk/crates/or\tders/domain/Cargo.toml:6: sdk manifest references "
+                      "shared-api-presentation (via 'shared-api-presentation') (forbidden everywhere in sdk/ under "
+                      "S-66; use shared-api-infrastructure in shared-gateway-infrastructure only) "
+                      "([forbidden_edges] wire_crate_importers)", lines)
+        self.assertTrue(any(line.startswith("VIOLATION: w=x/Cargo.toml:6: cross-workspace path") for line in lines),
+                        lines)
+
+    def test_rename_reads_toml_strings_and_any_file_name(self):
+        cfg = self.root / ".code-generation-config/config"
+        cfg.mkdir(parents=True)
+        resources = self.root / "android/app/src/main/res/values/strings.xml"
+        resources.parent.mkdir(parents=True)
+        plist = self.root / "ios/App/Info.plist"
+        plist.parent.mkdir(parents=True)
+        for display_name, android, apple in (
+            (r'"Acme \"Plus\""', r'Acme \"Plus\"', "Acme &quot;Plus&quot;"),
+            (r'"Acme É"', "Acme É", "Acme &#201;"),
+            ("'Acme Labs'", "Acme Labs", "Acme Labs"),
+        ):
+            with self.subTest(display_name=display_name):
+                (cfg / "project.toml").write_text(f'name = "acme"\ndisplay_name = {display_name}\n'
+                                                  'env_prefix = "ACME"\nc_prefix = "acme"\n', encoding="utf-8")
+                resources.write_text(f'<string name="app_name">{android}</string>\n', encoding="utf-8")
+                plist.write_text(f"<key>CFBundleDisplayName</key>\n<string>{apple}</string>\n", encoding="utf-8")
+                self.assertEqual(self.check_script("rename.sh", 0, "--check"), ["rename-check: OK"])
+        resources.unlink()
+        plist.unlink()
+        self.write_project_identity()
+        for name in ("notes::draft.txt", "-", "a=b.txt"):
+            with self.subTest(name=name):
+                (self.root / name).write_text("acme\n", encoding="utf-8")
+                self.assertEqual(self.check_script("rename.sh", 1, "--check"),
+                                 [f"{name}:1:acme",
+                                  "rename-check: 1 occurrence(s) outside the derived-identifier positions"])
+                (self.root / name).unlink()
+
+    def test_rename_reads_android_and_appx_positions_as_xml(self):
+        self.write_project_identity("Acme Labs")
+        resources = "android/app/src/main/res"
+        appx = "desktop/packaging/AppxManifest.xml"
+        allowed = {
+            f"{resources}/values/strings.xml": "<string name='app_name'>Acme    Labs</string>",
+            f"{resources}/values-cy/strings.xml": '<string name = "app_name" >  Acme\tLabs  </string >',
+            f"{resources}/values-de/strings.xml": r'<string name="app_name">Acme  Labs\ </string>',
+            appx: ("<uap:VisualElements DisplayName='Acme Labs'/>\n<Application DisplayName = \"Acme Labs\">\n"
+                   '<uap:VisualElements\n    DisplayName="Acme Labs"\n    Description="x"/>\n'
+                   "<DisplayName >Acme Labs</DisplayName >"),
+        }
+        for name, source in allowed.items():
+            path = self.root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(source + "\n", encoding="utf-8")
+        self.assertEqual(self.check_script("rename.sh", 0, "--check"), ["rename-check: OK"])
+        for name in allowed:
+            (self.root / name).unlink()
+        rejected = {
+            appx: ['<Description>DisplayName="Acme Labs"</Description>', '<!-- DisplayName="Acme Labs" -->',
+                   "<![CDATA[ DisplayName='Acme Labs' ]]>", "<uap:VisualElements Name='Acme Labs'/>",
+                   '<uap:VisualElements DisplayName="x" Description="Acme Labs"/>'],
+            f"{resources}/values/strings.xml": ['<string name="app_name">"Acme    Labs"</string>',
+                                                '<string name="app_name">Acme\\nLabs</string>'],
+        }
+        for name, sources in rejected.items():
+            for source in sources:
+                with self.subTest(source=source):
+                    path = self.root / name
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_text(source + "\n", encoding="utf-8")
+                    # The name and the display name are scanned as separate values.
+                    hits = sum(value in source.lower() for value in ("acme", "acme labs"))
+                    self.assertEqual(self.check_script("rename.sh", 1, "--check"),
+                                     [f"{name}:1:{source}"] * hits +
+                                     [f"rename-check: {hits} occurrence(s) outside the derived-identifier positions"])
+                    path.unlink()
+
 
 class TodoReportTests(unittest.TestCase):
     def test_todo_names_checks_as_the_report_does(self):
@@ -1345,6 +1467,39 @@ class TodoReportTests(unittest.TestCase):
         self.assertEqual(status, 1)
         self.assertIn("todo: no fill left; 1 of 2 checks passed (failed: toml-parse)", lines)
         self.assertTrue(any(line.startswith("  toml-parse: config/mode.toml: ") for line in lines), lines)
+
+    def test_todo_maps_only_app_paths_to_steps(self):
+        for message, expected in (
+            ("config/project.toml: broken", "config/project.toml"),
+            ("rust-sdk/design-rules/a.toml: needs product/contracts/kotlin-app-modules.toml",
+             "product/contracts/kotlin-app-modules.toml"),
+            ("examples/library/config/project.toml: broken", None),
+            ("templates/product/contracts/kotlin-app-modules.toml: broken", None),
+        ):
+            with self.subTest(message=message):
+                self.assertEqual(check_config.failure_app_file(message), expected)
+
+        def stack_and_app_files(ctx):
+            result = check_config.Result("stack-and-app")
+            result.failures.extend(("examples/library/config/project.toml: stack example",
+                                    "templates/product/contracts/kotlin-app-modules.toml: stack template",
+                                    "config/project.toml: app file"))
+            return result
+
+        stack = Path(check_config.__file__).resolve().parent.parent
+        output = io.StringIO()
+        with mock.patch.object(check_config, "CHECKS", (stack_and_app_files,)), redirect_stdout(output):
+            status = check_config.main(["--stack-root", str(stack), "--app-root", str(stack / "examples/library"),
+                                        "--todo"])
+        lines = output.getvalue().splitlines()
+        self.assertEqual(status, 1)
+        other = lines.index("other checks:")
+        self.assertEqual(lines[other + 1:], ["  stack-and-app: examples/library/config/project.toml: stack example",
+                                             "  stack-and-app: templates/product/contracts/kotlin-app-modules.toml: "
+                                             "stack template",
+                                             "todo: no fill left; 0 of 1 checks passed (failed: stack-and-app)"])
+        app = lines.index("  stack-and-app: config/project.toml: app file")
+        self.assertTrue(lines[app - 1].startswith("step "), lines)
 
 
 if __name__ == "__main__":

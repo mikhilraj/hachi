@@ -123,11 +123,27 @@ def tracked_files(root):
 
 
 def eligible(relative):
-    """False for the history files, the other agent's files and generated/ignored paths."""
+    """False for the history files, the excluded tool files and generated or ignored paths."""
     parts = Path(relative).parts
     if not parts or any(part in SKIP_DIRS for part in parts):
         return False
     return relative not in SKIP_FILES
+
+
+def contained_file(root, relative):
+    """The resolved path of a tracked file, or None when it would leave the worktree.
+
+    A tracked symbolic link names a path, not text to rewrite, and a path whose parent was
+    replaced by a link can resolve outside the root; reading or writing either would touch
+    a file the repository does not own. `root` must already be resolved.
+    """
+    path = root / relative
+    if path.is_symlink():
+        return None
+    resolved = path.resolve()
+    if resolved == root or not resolved.is_relative_to(root):
+        return None
+    return resolved
 
 
 def patterns():
@@ -190,18 +206,23 @@ def main(argv=None):
         help="write the changes",
     )
     args = parser.parse_args(argv)
-    root = repository_root(args.root)
+    root = repository_root(args.root).resolve()
+    script = Path(__file__).resolve()
     compiled = patterns()
     changed_files = 0
     changed_lines = 0
     replacements = 0
     per_folder = {}
     outgoing = []
+    skipped = []
     for relative in tracked_files(root):
         if not eligible(relative):
             continue
-        path = root / relative
-        if path.resolve() == Path(__file__).resolve():
+        path = contained_file(root, relative)
+        if path is None:
+            skipped.append(relative)
+            continue
+        if path == script:
             continue
         try:
             data = path.read_bytes()
@@ -244,6 +265,8 @@ def main(argv=None):
         print("%s:%d: %s" % (relative, number, labels))
         print("  - %s" % old.rstrip("\n"))
         print("  + %s" % new.rstrip("\n"))
+    for relative in skipped:
+        print("skipped %s: a symbolic link or a path outside the worktree root" % relative)
     print()
     print(
         "summary: %d file(s), %d line(s), %d replacement(s)"
