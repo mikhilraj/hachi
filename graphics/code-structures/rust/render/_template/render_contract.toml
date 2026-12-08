@@ -64,7 +64,10 @@ type, so the borrowing heatmap of the borrow-and-return feature renders from the
 both.
 
 Contract:
-- resize is called before the first render and after every surface size or rotation change
+- resize is called before the first render and after every surface size change
+- surface_size is the target's own size and pre-rotation, which a resize or a render that
+  recreated the target may change: the binding lays each frame out on it, so the projection and
+  the scissor turn by the rotation the target was created with
 - render never blocks longer than one acquire timeout; a lost surface or device is a FrameStatus
 - upload receives every resource change queued since the last submitted frame: a frame the
   renderer did not submit is delivered again with the same changes first
@@ -93,8 +96,13 @@ pub trait Renderer {
     type Error: std::error::Error + 'static;
     /// The limits the core splits work against.
     fn capabilities(&self) -> RendererCaps;
-    /// Resizes the presentation target to the host's physical pixels and rotation.
+    /// Resizes the presentation target to the host's physical pixels; the host reports no turn
+    /// (SurfaceRotation::Identity), the target's own comes back through surface_size.
     fn resize(&mut self, size: SurfaceSize) -> Result<(), Self::Error>;
+    /// The surface the next frame is laid out for: the target's physical pixels as the user sees
+    /// them and the clockwise turn its content is pre-rotated by (Vulkan's swapchain preTransform,
+    /// SurfaceRotation::Identity on WebGPU); None while no target can be drawn.
+    fn surface_size(&self) -> Option<SurfaceSize>;
     /// Uploads the buffers, textures and pipelines changed since the last submitted frame; after a
     /// frame it did not submit, the same changes come first again, then any queued since.
     fn upload(&mut self, delta: &ResourceDelta<'_>) -> Result<(), Self::Error>;
@@ -133,7 +141,8 @@ shader type, so every backend maps a PipelineKind to its own API and the core st
 platform-neutral.
 
 Properties:
-- `SurfaceSize`: physical pixels and the surface's rotation
+- `SurfaceSize`: physical pixels as the user sees them, the pre-rotation and the clip transform
+- `SurfaceRotation`: the clockwise quarter turn a target's content is pre-rotated by
 - `RendererCaps`: the limits a backend reports and the core splits a job against
 - `ResourceDelta`: the borrowed buffer, texture and pipeline changes since the last submitted frame
 - `ResourceChanges`: the owned change records queued until a submitted frame uploaded them
@@ -144,13 +153,15 @@ Properties:
   sampler, the five resources a declared binding can be
 - `DrawCommand` / `VertexSource`: one draw's pipeline, vertex source (a DrawList index range or a
   compute job's vertex buffer), clip, uniform block and Composite texture
-- `Rect`: a clip in physical pixels and the whole-pixel scissor both backends set from it
+- `Rect`: a clip in physical pixels and the whole-pixel scissor, turned onto a pre-rotated target,
+  both backends set from it
 
 Invariants:
 A BufferId is an index the core assigns, never a GPU handle; one PipelineKind has one WGSL source
 whose reflected entry points, bindings and workgroup size equal its declaration, and one pipeline
 per backend; an unchanged frame's delta is three empty slices and the first frame's carries every
-change queued before it; a draw list a backend records has passed DrawList::check.
+change queued before it; a draw list a backend records has passed DrawList::check; a surface's
+clip transform and every scissor on it turn by its one rotation.
 
 Thread Safety:
 Send (plain owned data), not shared across threads: the binding calls every renderer method from
@@ -165,15 +176,62 @@ Review_date: N/A
 Domain_expert: Product Owner
 Related_tickets: N/A
 */
-/// Physical pixels and the surface's rotation, as the host reports them.
+/// The surface a frame is laid out for: its physical pixels as the user sees them and the clockwise
+/// turn its presentation target's content is pre-rotated by.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SurfaceSize {
-    /// The width in physical pixels.
+    /// The width in physical pixels, as the user sees the surface.
     pub width: u32,
-    /// The height in physical pixels.
+    /// The height in physical pixels, as the user sees the surface.
     pub height: u32,
-    /// The surface's rotation, as the host reports it.
-    pub rotation: u32,
+    /// The clockwise turn the presentation target's content is pre-rotated by.
+    pub rotation: SurfaceRotation,
+}
+
+impl SurfaceSize {
+    /// The projection from the surface's physical pixels (origin top left, y down) to its target's
+    /// clip space (y up), turned clockwise by `rotation` so the content lands upright on a
+    /// pre-rotated target: the three columns of the WGSL `mat3x3<f32>` each render kind's
+    /// uniforms start with. A zero width or height has none and is GeometryError::Degenerate.
+    pub fn clip_transform(self) -> Result<[[f32; 3]; 3], CoreError> {
+        if self.width == 0 || self.height == 0 {
+            let kind = GeometryError::Degenerate;
+            return Err(CoreError::Geometry { at: "SurfaceSize::clip_transform", kind });
+        }
+        let (x, y) = (2.0 / self.width as f32, 2.0 / self.height as f32);
+        // Upright, a pixel (px, py) lands at (u, v) = (x * px - 1, 1 - y * py); a clockwise turn
+        // takes (u, v) to (v, -u), (-u, -v) or (-v, u), so (0, 0) reaches the target's top-right,
+        // bottom-right or bottom-left corner, as its pre-transform expects.
+        Ok(match self.rotation {
+            SurfaceRotation::Identity => [[x, 0.0, 0.0], [0.0, -y, 0.0], [-1.0, 1.0, 1.0]],
+            SurfaceRotation::Rotate90 => [[0.0, -x, 0.0], [-y, 0.0, 0.0], [1.0, 1.0, 1.0]],
+            SurfaceRotation::Rotate180 => [[-x, 0.0, 0.0], [0.0, y, 0.0], [1.0, -1.0, 1.0]],
+            SurfaceRotation::Rotate270 => [[0.0, x, 0.0], [y, 0.0, 0.0], [-1.0, -1.0, 1.0]],
+        })
+    }
+}
+
+/// The clockwise quarter turn a presentation target's content is pre-rotated by, so the compositor
+/// shows it upright with no rotation pass of its own: Vulkan's swapchain preTransform (the
+/// surface's currentTransform), and Identity on WebGPU, whose canvas is never pre-rotated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SurfaceRotation {
+    /// No turn (VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR).
+    Identity,
+    /// A quarter turn clockwise (VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR).
+    Rotate90,
+    /// A half turn (VK_SURFACE_TRANSFORM_ROTATE_180_BIT_KHR).
+    Rotate180,
+    /// Three quarter turns clockwise (VK_SURFACE_TRANSFORM_ROTATE_270_BIT_KHR).
+    Rotate270,
+}
+
+impl SurfaceRotation {
+    /// Whether the turn is a quarter or three quarters, which swaps the target's width and height
+    /// with the surface's.
+    pub const fn is_sideways(self) -> bool {
+        matches!(self, Self::Rotate90 | Self::Rotate270)
+    }
 }
 
 /// The limits a backend reports; the core splits a job that exceeds them before dispatch.
@@ -556,18 +614,22 @@ pub struct Rect {
 }
 
 impl Rect {
-    /// The clip intersected with a `width` by `height` target, in whole pixels (x, y, width,
-    /// height): the near edges round down and the far edges up, and every edge is clamped into the
-    /// target, so a clip partly outside keeps only its inside part, one wholly outside (or a NaN)
+    /// The clip, in the physical pixels of the `surface` it was laid out on, as its target's
+    /// scissor in whole pixels (x, y, width, height). It is intersected with the surface first:
+    /// the near edges round down and the far edges up, and every edge is clamped into the
+    /// surface, so a clip partly outside keeps only its inside part, one wholly outside (or a NaN)
     /// is empty, and neither backend sets a scissor past the target. A clip with no area (a zero,
     /// negative or NaN width or height) is empty before any edge is rounded, so it never widens
     /// into a pixel. A far edge is the exact sum of its origin and its extent rounded up
-    /// (far_edge), so no narrow clip's far edge rounds back onto its near one.
-    pub fn scissor(&self, width: u32, height: u32) -> [u32; 4] {
+    /// (far_edge), so no narrow clip's far edge rounds back onto its near one. The whole-pixel
+    /// rect is then turned clockwise by the surface's rotation, as SurfaceSize::clip_transform
+    /// turns the draws, so a pre-rotated target clips the pixels the draws landed on.
+    pub fn scissor(&self, surface: SurfaceSize) -> [u32; 4] {
         let has_area = self.width > 0.0 && self.height > 0.0;
         if !has_area {
             return [0; 4];
         }
+        let (width, height) = (surface.width, surface.height);
         let edge = |value: f64, limit: u32| value.clamp(0.0, f64::from(limit));
         let (x, y) = (f64::from(self.x), f64::from(self.y));
         let left = edge(x, width).floor();
@@ -578,7 +640,17 @@ impl Rect {
         // cast is exact.
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         let [left, top, right, bottom] = [left, top, right, bottom].map(|edge| edge as u32);
-        [left, top, right.saturating_sub(left), bottom.saturating_sub(top)]
+        let (clip_width, clip_height) = (right.saturating_sub(left), bottom.saturating_sub(top));
+        // Both far edges stay inside the surface, so no subtraction below wraps: a quarter turn
+        // takes the surface's (x, y) to the target's (height - y, x), a half turn to
+        // (width - x, height - y) and three quarters to (y, width - x).
+        let (far_x, far_y) = (left + clip_width, top + clip_height);
+        match surface.rotation {
+            SurfaceRotation::Identity => [left, top, clip_width, clip_height],
+            SurfaceRotation::Rotate90 => [height - far_y, left, clip_height, clip_width],
+            SurfaceRotation::Rotate180 => [width - far_x, height - far_y, clip_width, clip_height],
+            SurfaceRotation::Rotate270 => [top, width - far_x, clip_height, clip_width],
+        }
     }
 }
 
@@ -592,6 +664,107 @@ fn far_edge(origin: f64, extent: f64) -> f64 {
     let residual = (origin - (sum - kept)) + (extent - kept);
     if sum == sum.floor() && residual > 0.0 { sum + 1.0 } else { sum.ceil() }
 }
+
+#[cfg(test)]
+mod surface_tests {
+    use super::*;
+
+    /// Every clockwise turn a target can declare.
+    const ROTATIONS: [SurfaceRotation; 4] = [
+        SurfaceRotation::Identity,
+        SurfaceRotation::Rotate90,
+        SurfaceRotation::Rotate180,
+        SurfaceRotation::Rotate270,
+    ];
+
+    /// Where `transform` takes a physical-pixel point: the clip x and y a vertex stage writes.
+    fn project(transform: [[f32; 3]; 3], [x, y]: [f32; 2]) -> [f32; 2] {
+        let [a, b, t] = transform;
+        [a[0] * x + b[0] * y + t[0], a[1] * x + b[1] * y + t[1]]
+    }
+
+    #[test]
+    fn each_turn_carries_the_surface_corners_to_the_pre_rotated_target_corners() {
+        // A 512 by 256 surface's top-left, top-right, bottom-right and bottom-left, and the
+        // clip-space corners (y up) each turn lands them on: a quarter turn clockwise takes the
+        // top-left to the target's top-right.
+        let corners = [[0.0, 0.0], [512.0, 0.0], [512.0, 256.0], [0.0, 256.0]];
+        let (top_left, top_right) = ([-1.0, 1.0], [1.0, 1.0]);
+        let (bottom_right, bottom_left) = ([1.0, -1.0], [-1.0, -1.0]);
+        let landed = [
+            [top_left, top_right, bottom_right, bottom_left],
+            [top_right, bottom_right, bottom_left, top_left],
+            [bottom_right, bottom_left, top_left, top_right],
+            [bottom_left, top_left, top_right, bottom_right],
+        ];
+        for (rotation, landed) in ROTATIONS.into_iter().zip(landed) {
+            let surface = SurfaceSize { width: 512, height: 256, rotation };
+            let transform = surface.clip_transform().expect("a surface with pixels");
+            for (corner, expected) in corners.into_iter().zip(landed) {
+                assert_eq!(project(transform, corner), expected, "{rotation:?} {corner:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_surface_with_no_pixels_has_no_clip_transform() {
+        for rotation in ROTATIONS {
+            for (width, height) in [(0, 256), (512, 0)] {
+                let refused = SurfaceSize { width, height, rotation }.clip_transform();
+                let Err(CoreError::Geometry { kind, .. }) = refused else {
+                    panic!("{rotation:?} {width}x{height} has a clip transform");
+                };
+                assert_eq!(kind, GeometryError::Degenerate, "{rotation:?} {width}x{height}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_scissor_turns_with_its_surface_and_keeps_only_the_inside_part() {
+        // On a 400 by 200 surface: a clip inside it, and one past its left and bottom edges
+        // whose inside part is (0, 190) to (40, 200).
+        let inside = Rect { x: 100.0, y: 20.0, width: 30.0, height: 10.0 };
+        let past = Rect { x: -10.0, y: 190.0, width: 50.0, height: 30.0 };
+        let expected = [
+            ([100, 20, 30, 10], [0, 190, 40, 10]),
+            ([170, 100, 10, 30], [0, 0, 10, 40]),
+            ([270, 170, 30, 10], [360, 0, 40, 10]),
+            ([20, 270, 10, 30], [190, 360, 10, 40]),
+        ];
+        for (rotation, (inside_rect, past_rect)) in ROTATIONS.into_iter().zip(expected) {
+            let surface = SurfaceSize { width: 400, height: 200, rotation };
+            assert_eq!(inside.scissor(surface), inside_rect, "{rotation:?}");
+            assert_eq!(past.scissor(surface), past_rect, "{rotation:?}");
+            let whole = Rect { x: 0.0, y: 0.0, width: 400.0, height: 200.0 }.scissor(surface);
+            let image = if rotation.is_sideways() { [200, 400] } else { [400, 200] };
+            assert_eq!(whole, [0, 0, image[0], image[1]], "{rotation:?}");
+        }
+    }
+
+    #[test]
+    fn a_turned_scissor_keeps_exactly_the_pixels_the_turned_projection_put_in_the_clip() {
+        // Every pixel centre of an 8 by 4 surface, projected onto its pre-rotated target (clip y
+        // 1 is the target's top row on both backends), lands inside the clip's scissor exactly
+        // when it lies inside the clip.
+        let clip = Rect { x: 2.0, y: 1.0, width: 3.0, height: 2.0 };
+        for rotation in ROTATIONS {
+            let surface = SurfaceSize { width: 8, height: 4, rotation };
+            let transform = surface.clip_transform().expect("a surface with pixels");
+            let [x, y, width, height] = clip.scissor(surface).map(|edge| edge as f32);
+            let (across, down) = if rotation.is_sideways() { (4.0, 8.0) } else { (8.0, 4.0) };
+            for row in 0..4_u8 {
+                for column in 0..8_u8 {
+                    let centre = [f32::from(column) + 0.5, f32::from(row) + 0.5];
+                    let [u, v] = project(transform, centre);
+                    let (px, py) = ((u + 1.0) / 2.0 * across, (1.0 - v) / 2.0 * down);
+                    let scissored = px > x && px < x + width && py > y && py < y + height;
+                    let clipped = (2..5).contains(&column) && (1..3).contains(&row);
+                    assert_eq!(scissored, clipped, "{rotation:?} ({column}, {row})");
+                }
+            }
+        }
+    }
+}
 '''
 
 [quick_check]
@@ -599,6 +772,7 @@ check = """
 Does the trait name no GPU handle, format, queue, buffer object or shader type?
 Are SurfaceLost and DeviceLost FrameStatus states?
 Does poll_readback never block?
+Do the clip transform and every scissor turn by the rotation surface_size reports for the target?
 """
 
 [agent_instructions]

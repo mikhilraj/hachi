@@ -415,11 +415,14 @@ impl FrameBuffers {
     }
 }
 
-/// The acquired image's render target: its render pass, framebuffer and extent.
+/// The acquired image's render target: its render pass, framebuffer and extent, and the surface
+/// the frame was laid out for on it (Swapchain::surface of the image's swapchain), whose rotation
+/// turns every draw's scissor onto the pre-rotated image.
 pub(crate) struct PassTarget {
     pub(crate) render_pass: vk::RenderPass,
     pub(crate) framebuffer: vk::Framebuffer,
     pub(crate) extent: vk::Extent2D,
+    pub(crate) surface: SurfaceSize,
 }
 
 /// The checked work and this submission's private copies. Each nonempty readback owns a fresh
@@ -732,6 +735,8 @@ impl CommandRecorder {
         draw: &DrawList,
         first_draw_slot: usize,
     ) -> Result<(), VulkanError> {
+        // The viewport is the whole image in the display's natural orientation: each draw's clip
+        // transform already turned it onto the image, and scissor turns its clip the same way.
         let viewport: vk::Viewport = Default::default();
         #[allow(clippy::cast_precision_loss)]
         let viewport = viewport
@@ -842,11 +847,12 @@ fn uniform_slot(slot: usize) -> Result<u32, VulkanError> {
         .ok_or(VulkanError::OutOfMemory)
 }
 
-/// The draw's clip intersected with the target (Rect::scissor, the rule WebGPU shares), or the
-/// whole target, as vkCmdSetScissor's one rect.
+/// The draw's clip, intersected with the surface the frame was laid out for and turned onto the
+/// pre-rotated image (Rect::scissor, the rule WebGPU shares, with the turn the projection made), or
+/// the whole target, as vkCmdSetScissor's one rect.
 fn scissor(clip: Option<Rect>, target: &PassTarget) -> [vk::Rect2D; 1] {
-    let (width, height) = (target.extent.width, target.extent.height);
-    let [x, y, w, h] = clip.map_or([0, 0, width, height], |rect| rect.scissor(width, height));
+    let whole = [0, 0, target.extent.width, target.extent.height];
+    let [x, y, w, h] = clip.map_or(whole, |rect| rect.scissor(target.surface));
     let offset: vk::Offset2D = Default::default();
     let offset = offset
         .x(i32::try_from(x).unwrap_or(i32::MAX))
@@ -1001,6 +1007,93 @@ fn record_barrier(
             &barriers,
             &[],
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every turn a swapchain's preTransform can declare.
+    const ROTATIONS: [SurfaceRotation; 4] = [
+        SurfaceRotation::Identity,
+        SurfaceRotation::Rotate90,
+        SurfaceRotation::Rotate180,
+        SurfaceRotation::Rotate270,
+    ];
+
+    /// The target of a 400 by 200 surface pre-rotated by `rotation`: its image keeps the
+    /// display's natural orientation, 200 by 400 after a sideways turn.
+    fn target(rotation: SurfaceRotation) -> PassTarget {
+        let surface = SurfaceSize { width: 400, height: 200, rotation };
+        let (width, height) = if rotation.is_sideways() { (200, 400) } else { (400, 200) };
+        let extent: vk::Extent2D = Default::default();
+        PassTarget {
+            render_pass: vk::RenderPass::null(),
+            framebuffer: vk::Framebuffer::null(),
+            extent: extent.width(width).height(height),
+            surface,
+        }
+    }
+
+    /// The scissor vkCmdSetScissor receives, as x, y, width and height.
+    fn set(clip: Option<Rect>, target: &PassTarget) -> [i64; 4] {
+        let [rect] = scissor(clip, target);
+        let (offset, extent) = (rect.offset, rect.extent);
+        [offset.x.into(), offset.y.into(), extent.width.into(), extent.height.into()]
+    }
+
+    #[test]
+    fn a_clip_is_scissored_where_the_turn_put_its_draws() {
+        // The surface's (100, 20) to (130, 30): a turn takes (x, y) to (200 - y, x), to
+        // (400 - x, 200 - y) or to (y, 400 - x).
+        let clip = Some(Rect { x: 100.0, y: 20.0, width: 30.0, height: 10.0 });
+        let expected =
+            [[100, 20, 30, 10], [170, 100, 10, 30], [270, 170, 30, 10], [20, 270, 10, 30]];
+        for (rotation, expected) in ROTATIONS.into_iter().zip(expected) {
+            assert_eq!(set(clip, &target(rotation)), expected, "{rotation:?}");
+        }
+    }
+
+    #[test]
+    fn a_clip_past_the_surface_keeps_its_inside_part_on_every_turn() {
+        // 10 pixels past the left edge and 20 past the bottom: (0, 190) to (40, 200) is left.
+        let clip = Some(Rect { x: -10.0, y: 190.0, width: 50.0, height: 30.0 });
+        let expected = [[0, 190, 40, 10], [0, 0, 10, 40], [360, 0, 40, 10], [190, 360, 10, 40]];
+        for (rotation, expected) in ROTATIONS.into_iter().zip(expected) {
+            assert_eq!(set(clip, &target(rotation)), expected, "{rotation:?}");
+        }
+    }
+
+    #[test]
+    fn no_clip_and_a_whole_surface_clip_scissor_the_whole_image() {
+        let surface = Some(Rect { x: 0.0, y: 0.0, width: 400.0, height: 200.0 });
+        for rotation in ROTATIONS {
+            let target = target(rotation);
+            let whole: [i64; 4] = [0, 0, target.extent.width.into(), target.extent.height.into()];
+            assert_eq!(set(None, &target), whole, "{rotation:?}");
+            assert_eq!(set(surface, &target), whole, "{rotation:?}");
+        }
+    }
+
+    #[test]
+    fn every_scissor_stays_inside_the_pre_rotated_image() {
+        let clips = [
+            Rect { x: 399.5, y: 199.5, width: 0.25, height: 0.25 },
+            Rect { x: 500.0, y: -80.0, width: 10.0, height: 10.0 },
+            Rect { x: f32::NAN, y: 10.0, width: 5.0, height: 5.0 },
+            Rect { x: 10.0, y: 10.0, width: 0.0, height: 5.0 },
+            Rect { x: -1.0e9, y: -1.0e9, width: 2.0e9, height: 2.0e9 },
+        ];
+        for rotation in ROTATIONS {
+            let target = target(rotation);
+            let (width, height): (i64, i64) =
+                (target.extent.width.into(), target.extent.height.into());
+            for clip in clips {
+                let [x, y, w, h] = set(Some(clip), &target);
+                assert!(x >= 0 && y >= 0 && x + w <= width && y + h <= height, "{rotation:?}");
+            }
+        }
     }
 }
 '''

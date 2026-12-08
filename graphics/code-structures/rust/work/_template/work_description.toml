@@ -373,10 +373,13 @@ Properties:
 - `data`: the UNIFORM_BLOCK_WORDS words the upload ring carries, each a u32 field's value or an
   f32 field's bit pattern
 - `bin_2d`: a Bin2d dispatch's rows, columns, first record and record count as WGSL u32 fields
+- `solid_fill`: a SolidFill draw's clip transform, its surface's pre-rotation included, and colour
+- `set_mat3x3`: one WGSL `mat3x3<f32>` field, three columns of three floats and a zero pad word
 
 Invariants:
 A UniformBlock carries only plain numbers the host or the core supplied; its size does not vary
-with a job; a u32 field is stored as the word itself, so the shader reads its exact bit pattern.
+with a job; a u32 field is stored as the word itself, so the shader reads its exact bit pattern; a
+mat3x3<f32> field spans MAT3X3_WORDS, each column padded to 16 bytes as WGSL lays it out.
 
 Thread Safety:
 Send (plain owned data), not shared across threads: the core builds the WorkList on the frame's
@@ -419,6 +422,84 @@ impl UniformBlock {
         block.data[2] = base;
         block.data[3] = count;
         block
+    }
+
+    /// A SolidFill draw's parameters in the WGSL Uniforms layout of solid_fill.wgsl: the clip
+    /// transform of the `surface` the draw is laid out on (SurfaceSize::clip_transform, its
+    /// pre-rotation included), then the one premultiplied linear `rgba` colour. A zero-sized
+    /// surface has no clip transform and is GeometryError::Degenerate.
+    pub fn solid_fill(rgba: [f32; 4], surface: SurfaceSize) -> Result<Self, CoreError> {
+        let mut block = Self::ZERO;
+        block.set_mat3x3(SOLID_FILL_TRANSFORM_WORD, surface.clip_transform()?);
+        for (channel, value) in rgba.iter().enumerate() {
+            block.data[SOLID_FILL_COLOUR_WORD + channel] = value.to_bits();
+        }
+        Ok(block)
+    }
+
+    /// Writes a WGSL `mat3x3<f32>` field starting at `word`, column by column: each column's three
+    /// floats as their bit patterns, then the zero pad word that aligns the next column to 16
+    /// bytes, MAT3X3_WORDS in all.
+    pub(crate) fn set_mat3x3(&mut self, word: usize, columns: [[f32; 3]; 3]) {
+        for (column, values) in columns.iter().enumerate() {
+            let start = word + column * MAT3X3_COLUMN_WORDS;
+            for (row, value) in values.iter().enumerate() {
+                self.data[start + row] = value.to_bits();
+            }
+            self.data[start + values.len()] = 0;
+        }
+    }
+}
+
+/// The words one column of a WGSL `mat3x3<f32>` uniform field spans: three floats, then the pad
+/// word that aligns the next column to 16 bytes.
+const MAT3X3_COLUMN_WORDS: usize = 4;
+/// The words a WGSL `mat3x3<f32>` uniform field spans: its three padded columns.
+pub(crate) const MAT3X3_WORDS: usize = 3 * MAT3X3_COLUMN_WORDS;
+/// The word of each WGSL Uniforms field of solid_fill.wgsl in a UniformBlock: the clip transform,
+/// then the colour, the first word after it.
+const SOLID_FILL_TRANSFORM_WORD: usize = 0;
+/// See SOLID_FILL_TRANSFORM_WORD.
+const SOLID_FILL_COLOUR_WORD: usize = SOLID_FILL_TRANSFORM_WORD + MAT3X3_WORDS;
+
+#[cfg(test)]
+mod uniform_block_tests {
+    use super::*;
+
+    #[test]
+    fn a_solid_fill_block_carries_the_turned_clip_transform_then_its_colour() {
+        let rgba = [0.25, 0.125, 0.0625, 0.5];
+        // A 512 by 256 surface's top-left and bottom-right corners in clip space (y up) after no
+        // turn, a quarter, a half and three quarters clockwise.
+        let landed = [
+            (SurfaceRotation::Identity, [-1.0, 1.0], [1.0, -1.0]),
+            (SurfaceRotation::Rotate90, [1.0, 1.0], [-1.0, -1.0]),
+            (SurfaceRotation::Rotate180, [1.0, -1.0], [-1.0, 1.0]),
+            (SurfaceRotation::Rotate270, [-1.0, -1.0], [1.0, 1.0]),
+        ];
+        for (rotation, top_left, bottom_right) in landed {
+            let surface = SurfaceSize { width: 512, height: 256, rotation };
+            let block = UniformBlock::solid_fill(rgba, surface).expect("a surface with pixels");
+            let float = |word: usize| f32::from_bits(block.data[word]);
+            // solid_fill.wgsl's Uniforms: the mat3x3 at byte 0 (column c at word 4c and its pad at
+            // 4c + 3), then the colour at byte 48.
+            let [a, b, t] = [0, 1, 2].map(|c| [float(4 * c), float(4 * c + 1), float(4 * c + 2)]);
+            let project =
+                |[x, y]: [f32; 2]| [a[0] * x + b[0] * y + t[0], a[1] * x + b[1] * y + t[1]];
+            assert_eq!(project([0.0, 0.0]), top_left, "{rotation:?}");
+            assert_eq!(project([512.0, 256.0]), bottom_right, "{rotation:?}");
+            assert_eq!([3, 7, 11].map(|pad| block.data[pad]), [0; 3], "{rotation:?}");
+            assert_eq!([12, 13, 14, 15].map(float), rgba, "{rotation:?}");
+            assert!(block.data[16..].iter().all(|word| *word == 0), "{rotation:?}");
+        }
+    }
+
+    #[test]
+    fn a_surface_with_no_pixels_has_no_solid_fill_block() {
+        let surface = SurfaceSize { width: 512, height: 0, rotation: SurfaceRotation::Identity };
+        let refused = UniformBlock::solid_fill([0.0, 0.0, 0.0, 1.0], surface);
+        let degenerate = GeometryError::Degenerate;
+        assert!(matches!(refused, Err(CoreError::Geometry { kind, .. }) if kind == degenerate));
     }
 }
 '''

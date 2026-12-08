@@ -59,17 +59,23 @@ output_example = '''
 Purpose:
 The swapchain and its image views: the presentation targets the render pass writes. It owns the
 VkSwapchainKHR, the images' views and the per-image render-finished semaphores, and it recreates
-itself with oldSwapchain on a resize or an out-of-date acquire.
+itself with oldSwapchain on a resize or an out-of-date acquire. It is pre-rotated: created at the
+display's natural-orientation extent with the surface's current transform as preTransform, it
+reports the surface every frame is laid out for, whose clip transform and scissors make that turn,
+so the compositor makes none.
 
 Properties:
 - handle: the VkSwapchainKHR the presentation engine reads.
 - images: the swapchain images the render pass writes.
 - views: one image view per image.
 - render_finished: one semaphore per image, signalled by the render and waited by present.
+- extent and rotation: the images' natural-orientation size and the turn preTransform declares.
 
 Invariants:
 The swapchain and its views are recreated together; an out-of-date acquire or a resize rebuilds
-them with oldSwapchain; no image is rendered before its render_finished semaphore is unsignalled.
+them with oldSwapchain; no image is rendered before its render_finished semaphore is unsignalled;
+preTransform and the extent come from one capabilities query, so the surface it reports matches
+both.
 
 Thread Safety:
 The swapchain is used only on the renderer's one render thread.
@@ -109,6 +115,7 @@ pub(crate) struct Swapchain {
     render_finished: Vec<vk::Semaphore>,
     format: vk::Format,
     extent: vk::Extent2D,
+    rotation: SurfaceRotation,
 }
 
 impl Swapchain {
@@ -130,15 +137,9 @@ impl Swapchain {
         if caps.max_image_count > 0 {
             image_count = image_count.min(caps.max_image_count);
         }
+        let (pre_transform, rotation) = pre_rotation(caps.current_transform);
         let mut extent: vk::Extent2D = Default::default();
-        if caps.current_extent.width != u32::MAX {
-            extent = caps.current_extent;
-        } else {
-            extent.width = wanted.width
-                .clamp(caps.min_image_extent.width, caps.max_image_extent.width);
-            extent.height = wanted.height
-                .clamp(caps.min_image_extent.height, caps.max_image_extent.height);
-        }
+        (extent.width, extent.height) = image_extent(caps, wanted, rotation);
         let info = vk::SwapchainCreateInfoKHR {
             surface: surface.handle(),
             min_image_count: image_count,
@@ -148,7 +149,7 @@ impl Swapchain {
             image_array_layers: 1,
             image_usage: vk::ImageUsageFlags::COLOR_ATTACHMENT,
             image_sharing_mode: vk::SharingMode::EXCLUSIVE,
-            pre_transform: surface.current_transform(),
+            pre_transform,
             composite_alpha: support.composite_alpha(),
             present_mode: vk::PresentModeKHR::FIFO,
             clipped: vk::TRUE,
@@ -169,6 +170,7 @@ impl Swapchain {
             render_finished: Vec::new(),
             format,
             extent,
+            rotation,
         };
         // SAFETY: handle was just created on this device and has not been presented.
         swapchain.images = unsafe { swapchain.loader.get_swapchain_images(swapchain.handle)? };
@@ -201,6 +203,57 @@ impl Swapchain {
         }
         Ok(swapchain)
     }
+
+    /// The surface frames on this swapchain are laid out for (Renderer::surface_size): the extent
+    /// turned back to the orientation the user sees, and the turn preTransform declares, which
+    /// SurfaceSize::clip_transform and Rect::scissor then apply.
+    pub(crate) fn surface(&self) -> SurfaceSize {
+        laid_out(self.extent, self.rotation)
+    }
+}
+
+/// The surface frames on images of `extent` pre-rotated by `rotation` are laid out for: the extent
+/// turned back to the user's view, with that turn.
+fn laid_out(extent: vk::Extent2D, rotation: SurfaceRotation) -> SurfaceSize {
+    let (width, height) = turned((extent.width, extent.height), rotation);
+    SurfaceSize { width, height, rotation }
+}
+
+/// The images' width and height in the display's natural orientation: the surface's current
+/// extent, or the wanted size clamped to the surface's limits where the swapchain sets it. Both
+/// are as the user sees the surface, so they are turned first.
+fn image_extent(
+    caps: &vk::SurfaceCapabilitiesKHR,
+    wanted: SurfaceSize,
+    rotation: SurfaceRotation,
+) -> (u32, u32) {
+    if caps.current_extent.width != u32::MAX {
+        return turned((caps.current_extent.width, caps.current_extent.height), rotation);
+    }
+    let (width, height) = turned((wanted.width, wanted.height), rotation);
+    let (min, max) = (caps.min_image_extent, caps.max_image_extent);
+    (width.clamp(min.width, max.width), height.clamp(min.height, max.height))
+}
+
+/// A width and height turned between the user's view and the display's natural orientation, either
+/// way: a sideways turn swaps them, a half turn or none keeps them.
+fn turned((width, height): (u32, u32), rotation: SurfaceRotation) -> (u32, u32) {
+    if rotation.is_sideways() { (height, width) } else { (width, height) }
+}
+
+/// The preTransform a swapchain is created with and the turn the projection then makes: the
+/// surface's current transform when it is a rotation, so the compositor rotates nothing. Any other
+/// current transform (a mirror, which no turn of the projection expresses) is presented with
+/// IDENTITY, which every Android surface supports, and left to the compositor.
+fn pre_rotation(
+    current: vk::SurfaceTransformFlagsKHR,
+) -> (vk::SurfaceTransformFlagsKHR, SurfaceRotation) {
+    match current {
+        vk::SurfaceTransformFlagsKHR::ROTATE_90 => (current, SurfaceRotation::Rotate90),
+        vk::SurfaceTransformFlagsKHR::ROTATE_180 => (current, SurfaceRotation::Rotate180),
+        vk::SurfaceTransformFlagsKHR::ROTATE_270 => (current, SurfaceRotation::Rotate270),
+        _ => (vk::SurfaceTransformFlagsKHR::IDENTITY, SurfaceRotation::Identity),
+    }
 }
 
 impl Drop for Swapchain {
@@ -213,6 +266,61 @@ impl Drop for Swapchain {
             &self.views,
             &self.render_finished,
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_rotation_is_pre_rotated_and_any_other_transform_left_to_the_compositor() {
+        let cases = [
+            (vk::SurfaceTransformFlagsKHR::IDENTITY, SurfaceRotation::Identity),
+            (vk::SurfaceTransformFlagsKHR::ROTATE_90, SurfaceRotation::Rotate90),
+            (vk::SurfaceTransformFlagsKHR::ROTATE_180, SurfaceRotation::Rotate180),
+            (vk::SurfaceTransformFlagsKHR::ROTATE_270, SurfaceRotation::Rotate270),
+        ];
+        for (current, rotation) in cases {
+            assert_eq!(pre_rotation(current), (current, rotation), "{current:?}");
+        }
+        let identity = (vk::SurfaceTransformFlagsKHR::IDENTITY, SurfaceRotation::Identity);
+        for other in [
+            vk::SurfaceTransformFlagsKHR::HORIZONTAL_MIRROR,
+            vk::SurfaceTransformFlagsKHR::HORIZONTAL_MIRROR_ROTATE_90,
+            vk::SurfaceTransformFlagsKHR::INHERIT,
+        ] {
+            assert_eq!(pre_rotation(other), identity, "{other:?}");
+        }
+    }
+
+    #[test]
+    fn the_images_keep_the_natural_orientation_and_the_surface_turns_back() {
+        // A display 1080 by 2400 in its natural orientation, held sideways: the surface reports
+        // 2400 by 1080, as the user sees it.
+        let mut caps: vk::SurfaceCapabilitiesKHR = Default::default();
+        (caps.current_extent.width, caps.current_extent.height) = (2400, 1080);
+        let wanted = SurfaceSize { width: 2400, height: 1080, rotation: SurfaceRotation::Identity };
+        let turns = [
+            (SurfaceRotation::Identity, (2400, 1080)),
+            (SurfaceRotation::Rotate90, (1080, 2400)),
+            (SurfaceRotation::Rotate180, (2400, 1080)),
+            (SurfaceRotation::Rotate270, (1080, 2400)),
+        ];
+        for (rotation, image) in turns {
+            assert_eq!(image_extent(&caps, wanted, rotation), image, "{rotation:?}");
+            // Swapchain::surface turns the images' extent back to the user's 2400 by 1080.
+            let mut extent: vk::Extent2D = Default::default();
+            (extent.width, extent.height) = image;
+            let surface = SurfaceSize { width: 2400, height: 1080, rotation };
+            assert_eq!(laid_out(extent, rotation), surface, "{rotation:?}");
+        }
+        // Where the swapchain sets the extent, the wanted size is turned, then clamped.
+        (caps.current_extent.width, caps.current_extent.height) = (u32::MAX, u32::MAX);
+        (caps.min_image_extent.width, caps.min_image_extent.height) = (1, 1);
+        (caps.max_image_extent.width, caps.max_image_extent.height) = (2048, 4096);
+        assert_eq!(image_extent(&caps, wanted, SurfaceRotation::Rotate90), (1080, 2400));
+        assert_eq!(image_extent(&caps, wanted, SurfaceRotation::Identity), (2048, 1080));
     }
 }
 

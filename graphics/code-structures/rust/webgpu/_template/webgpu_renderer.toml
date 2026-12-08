@@ -183,6 +183,10 @@ impl Renderer for WebGpuRenderer {
         canvas.resize(&self.device, size)
     }
 
+    fn surface_size(&self) -> Option<SurfaceSize> {
+        self.canvas.as_ref().and_then(Canvas::surface)
+    }
+
     fn upload(&mut self, delta: &ResourceDelta<'_>) -> Result<(), Self::Error> {
         let format = self.canvas.as_ref().map(Canvas::format);
         for kind in delta.pipelines {
@@ -318,7 +322,8 @@ impl Canvas {
         config.set_alpha_mode(web_sys::GpuCanvasAlphaMode::Premultiplied);
         config.set_view_formats(&[srgb_view]);
         context.configure(&config).map_err(|_| WebGpuError::Canvas)?;
-        let size = SurfaceSize { width: canvas.width(), height: canvas.height(), rotation: 0 };
+        let rotation = SurfaceRotation::Identity;
+        let size = SurfaceSize { width: canvas.width(), height: canvas.height(), rotation };
         let mut configured = Self { canvas, context, format, msaa: None };
         configured.resize(device, size)?;
         Ok(configured)
@@ -350,6 +355,15 @@ impl Canvas {
         descriptor.set_sample_count(MSAA_SAMPLES);
         self.msaa = Some(device.create_texture(&descriptor).map_err(|_| WebGpuError::Canvas)?);
         Ok(())
+    }
+
+    /// The surface frames are laid out for: the canvas's physical pixels, never pre-rotated (a
+    /// canvas has no surface transform, so its turn is SurfaceRotation::Identity); None while it
+    /// has no pixels.
+    pub fn surface(&self) -> Option<SurfaceSize> {
+        self.msaa.as_ref()?;
+        let (width, height) = (self.canvas.width(), self.canvas.height());
+        Some(SurfaceSize { width, height, rotation: SurfaceRotation::Identity })
     }
 
     /// This frame's target, or None while the canvas has no pixels.
@@ -563,10 +577,12 @@ impl Pipelines {
             pass.set_pipeline(pipeline);
             pass.set_bind_group(0, Some(&group));
             // Every draw sets its own scissor, the clip intersected with the target (Rect::scissor,
-            // the rule Vulkan shares) or the whole target, so no draw inherits an earlier clip.
+            // the rule Vulkan shares; a canvas is never pre-rotated) or the whole target, so no
+            // draw inherits an earlier clip.
             let (width, height) = (target.width, target.height);
             let whole = [0, 0, width, height];
-            let [x, y, w, h] = command.clip.map_or(whole, |clip| clip.scissor(width, height));
+            let surface = SurfaceSize { width, height, rotation: SurfaceRotation::Identity };
+            let [x, y, w, h] = command.clip.map_or(whole, |clip| clip.scissor(surface));
             pass.set_scissor_rect(x, y, w, h);
             // A source of no vertex (an empty range, or a count of 0) binds and draws nothing,
             // the rule the Vulkan recorder keeps, where no allocation holds a zero-byte buffer.

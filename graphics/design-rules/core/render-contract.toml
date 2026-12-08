@@ -2,8 +2,8 @@
 # DESIGN RULE: The renderer contract
 # ============================================================
 # Applies to: graphics-domain render/ and every renderer implementing it (graphics.md §4.1, §10.3;
-# D3). Renderer, RendererCaps, SurfaceSize, PipelineKind, FrameStatus, Vertex, VertexSource,
-# ResourceDelta and FrameStats: the one boundary between the core and a GPU API.
+# D3). Renderer, RendererCaps, SurfaceSize, SurfaceRotation, PipelineKind, FrameStatus, Vertex,
+# VertexSource, ResourceDelta and FrameStats: the one boundary between the core and a GPU API.
 # Source: graphics.md §10.3, §12.3, §13.1.
 
 [metadata]
@@ -30,8 +30,16 @@ capabilities = """\
   capabilities() -> RendererCaps: max texture size, MSAA samples, timestamp support, \
   max_storage_buffer_bytes, max_workgroup_invocations, max_workgroups_per_dimension"""
 resize = """\
-  resize(size: SurfaceSize) -> Result<(), Error>: physical pixels and rotation, called before the \
-  first render and after every change"""
+  resize(size: SurfaceSize) -> Result<(), Error>: the host's physical pixels (no host reports a \
+  turn, so its rotation is SurfaceRotation::Identity), called before the first render and after \
+  every change; the backend recreates its target at that size and its own transform"""
+surface_size = """\
+  surface_size() -> Option<SurfaceSize>: the surface the next frame is laid out for, the target's \
+  physical pixels as the user sees them and the clockwise turn its content is pre-rotated by \
+  (Vulkan: the swapchain's preTransform, its surface's currentTransform; WebGPU: Identity); None \
+  while no target can be drawn. A resize or a render that recreated the target (a suboptimal or \
+  out-of-date swapchain, which is how a half turn arrives) changes it, so the binding passes it to \
+  Engine::step for every frame, its last resize size while it is None"""
 upload = """\
   upload(delta: &ResourceDelta<'_>) -> Result<(), Error>: the resources changed since the last \
   submitted frame; after a frame it did not submit, the same changes come first again, so a \
@@ -75,13 +83,20 @@ draw_list = """\
   records it: a DrawList index range inside the indices whose every index names one of the \
   vertices, a Buffer source naming a VERTEX buffer of the frame's work large enough for its count, \
   and a texture on exactly the Composite draws"""
+projection = """\
+  SurfaceSize::clip_transform() is the one projection every render kind's uniforms start with (a \
+  WGSL mat3x3<f32> named transform): physical pixels, y down, to clip space, y up, turned \
+  clockwise by the surface's rotation, so a pre-rotated target receives its content already \
+  turned and the compositor makes no rotation pass; a layout never turns its own geometry"""
 scissor = """\
-  Rect::scissor(width, height) is the one clip rule both backends set: both edges intersected with \
-  the target in whole pixels, the near edge rounded down and the far edge (the exact sum of origin \
+  Rect::scissor(surface) is the one clip rule both backends set: both edges intersected with the \
+  surface in whole pixels, the near edge rounded down and the far edge (the exact sum of origin \
   and extent, a compensated f64 addition whose positive residual moves a sum that rounded onto a \
   whole number one pixel out, so a narrow clip keeps its pixel) rounded up; a clip with no area (a \
-  zero, negative or NaN width or height) is the empty scissor before any edge is rounded; every \
-  draw sets its own scissor, the whole target when it has no clip"""
+  zero, negative or NaN width or height) is the empty scissor before any edge is rounded; the \
+  whole-pixel rect is then turned by the surface's rotation, as the projection turned the draws, \
+  so a pre-rotated target clips the pixels they landed on; every draw sets its own scissor, the \
+  whole target when it has no clip"""
 bindings = """\
   PipelineKind::bindings() declares each binding's kind (Uniform, StorageRead, StorageReadWrite, \
   SampledTexture, Sampler); the xtask check reflects a texture and a sampler apart by their naga \
@@ -120,6 +135,8 @@ check = """
 - Are SurfaceLost and DeviceLost returned as FrameStatus, not errors?
 - Does render run the frame's compute jobs before its draws?
 - Does poll_readback never block?
+- Is every frame laid out on surface_size, so the projection and the scissor turn by the target's
+  own pre-rotation?
 - Is FrameStats optional where a backend cannot report a number?
 - Is every method called from the one render thread?
 """
@@ -141,8 +158,13 @@ pub trait Renderer {
     type Error: std::error::Error + 'static;
     /// The limits the core splits work against.
     fn capabilities(&self) -> RendererCaps;
-    /// Resizes the presentation target to the host's physical pixels and rotation.
+    /// Resizes the presentation target to the host's physical pixels; the host reports no turn
+    /// (SurfaceRotation::Identity), the target's own comes back through surface_size.
     fn resize(&mut self, size: SurfaceSize) -> Result<(), Self::Error>;
+    /// The surface the next frame is laid out for: the target's physical pixels as the user sees
+    /// them and the clockwise turn its content is pre-rotated by (Vulkan's swapchain preTransform,
+    /// SurfaceRotation::Identity on WebGPU); None while no target can be drawn.
+    fn surface_size(&self) -> Option<SurfaceSize>;
     /// Uploads the buffers, textures and pipelines changed since the last submitted frame; after a
     /// frame it did not submit, the same changes come first again, then any queued since.
     fn upload(&mut self, delta: &ResourceDelta<'_>) -> Result<(), Self::Error>;
