@@ -250,16 +250,26 @@ impl QueryRoot {
         self.dir.path()
     }
 
+    /// The directory holding the entry `rel`, opened, and the entry's name in it; `Ok(None)` when
+    /// `rel` names no entry below the root, or a directory on the way is missing or not a
+    /// directory. A symlink on the way is refused.
+    fn parent_of(&self, rel: &str) -> Result<Option<(Dir, String)>> {
+        let normalized = normalize_relative_input(rel)?;
+        let parts = path_components(&normalized);
+        let Some((name, dirs)) = parts.split_last() else {
+            return Ok(None);
+        };
+        Ok(self
+            .dir
+            .walk(dirs)?
+            .map(|parent| (parent, (*name).to_string())))
+    }
+
     /// The regular file at `rel` with its length; `Ok(None)` when nothing, or something other
     /// than a regular file, is there. A symlink anywhere on the path is refused.
     fn open_file(&self, rel: &str) -> Result<Option<(File, u64)>> {
-        let normalized = normalize_relative_input(rel)?;
-        let parts = path_components(&normalized);
-        let Some((file_name, dirs)) = parts.split_last() else {
-            return Ok(None);
-        };
-        match self.dir.walk(dirs)? {
-            Some(parent) => parent.open_file(file_name),
+        match self.parent_of(rel)? {
+            Some((parent, name)) => parent.open_file(&name),
             None => Ok(None),
         }
     }
@@ -917,10 +927,13 @@ fn read_applicable_override(
 /// Whether an applicable product override file exists for `rel_under_target`.
 ///
 /// Every regular file there counts, except a `_cross_target` override whose `[metadata] binds`
-/// names no active target. One that cannot be read as text (not UTF-8, over the per-file size
-/// cap, or a failed read) counts as applying, as an unparseable one does: what it binds is
-/// unknown, and one such file must not fail the whole listing. Reaching the file is checked as
-/// for every read: a symlink on its path, or the file itself being one, is still refused.
+/// names no active target. The file is found without being opened, so one that may not be read
+/// is found as well. A `_cross_target` override that cannot be read as text (it cannot be
+/// opened, is not UTF-8, is over the per-file size cap, or its read fails) counts as applying, as
+/// an unparseable one does: what it binds is unknown, and one such file must not fail the whole
+/// listing. Reaching the file is checked as for every read: a symlink on its path, or the file
+/// itself being one, is still refused, and a directory on its path that cannot be opened or
+/// searched still fails the listing.
 fn has_applicable_override(
     app: Option<&QueryRoot>,
     target: &str,
@@ -931,12 +944,24 @@ fn has_applicable_override(
         return Ok(false);
     };
     let rel = format!("product/overrides/{target}/{rel_under_target}");
-    let Some((file, len)) = app.open_file(&rel)? else {
+    let Some((parent, name)) = app.parent_of(&rel)? else {
         return Ok(false);
     };
+    if !parent.is_file(&name)? {
+        return Ok(false);
+    }
     if target != ARBITER {
         return Ok(true);
     }
+    let (file, len) = match parent.open_file(&name) {
+        Ok(Some(found)) => found,
+        // Replaced by something other than a regular file since it was found.
+        Ok(None) => return Ok(false),
+        // A regular file that cannot be opened, such as one whose read permission is withheld.
+        Err(HachiError::Io { .. }) => return Ok(true),
+        // A symlink swapped in since the file was found is refused all the same.
+        Err(err) => return Err(err),
+    };
     Ok(
         read_text_capped(file, len, &app.path().join(&rel), MAX_QUERY_FILE_BYTES)
             .ok()

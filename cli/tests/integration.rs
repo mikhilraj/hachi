@@ -1929,6 +1929,140 @@ fn an_unreadable_cross_target_override_still_marks_its_stack_rule_overridden() {
     session.finish();
 }
 
+#[cfg(unix)]
+#[test]
+fn an_override_this_user_may_not_read_still_marks_its_stack_rule_overridden() {
+    use std::collections::BTreeMap;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let tmp = TempDir::new("mode-000-override");
+    let stack = tmp.path().join("stack");
+    write_file(
+        &stack.join("_cross_target/folder-structures/repo.toml"),
+        "name = \"repo\"\n[targets.rust-backend]\nstatus = \"active\"\n",
+    );
+    for (target, id) in [
+        ("_cross_target", "cross-a"),
+        ("_cross_target", "cross-b"),
+        ("rust-backend", "backend-a"),
+        ("rust-backend", "backend-b"),
+    ] {
+        write_file(
+            &stack.join(format!("{target}/design-rules/security/{id}.toml")),
+            &format!(
+                "[metadata]\nrule_id = \"{id}\"\ncategory = \"security\"\nseverity = \"error\"\nversion = \"1.0.0\"\n\n[rule]\nname = \"Stack rule {id}\"\n"
+            ),
+        );
+    }
+    let app = tmp.path().join("app");
+    write_file(
+        &app.join(".code-generation-config/product/product.toml"),
+        "[targets]\nactive = [\"rust-backend\"]\n",
+    );
+    let overrides = app.join(".code-generation-config/product/overrides");
+    let cross = overrides.join("_cross_target/design-rules/security/cross-a.toml");
+    let backend = overrides.join("rust-backend/design-rules/security/backend-a.toml");
+    // Read, the `_cross_target` override would not apply: it binds no active target.
+    let write_overrides = || {
+        write_file(
+            &cross,
+            "[metadata]\nrule_id = \"cross-a\"\nbinds = [\"graphics\"]\n",
+        );
+        write_file(&backend, "[metadata]\nrule_id = \"backend-a\"\n");
+    };
+    write_overrides();
+    let repo_path = app.display().to_string();
+    let mut session = McpSession::spawn(|cmd| {
+        cmd.env("HACHI_LOCAL_PATH", &stack);
+    });
+    // `has_product_override` of every stack rule each listing holds, for every target argument.
+    let listed = |session: &mut McpSession| {
+        [None, Some("_cross_target"), Some("rust-backend")].map(|target| {
+            let mut args = json!({ "repo_path": repo_path });
+            if let Some(target) = target {
+                args["target"] = json!(target);
+            }
+            let list = tool_payload(&session.call("hachi_list_rules", args));
+            let overridden: BTreeMap<String, bool> = list["rules"]
+                .as_array()
+                .expect("rules")
+                .iter()
+                .filter(|rule| rule["source"] == "stack")
+                .map(|rule| {
+                    let id = rule["rule_id"].as_str().expect("rule_id").to_string();
+                    (id, rule["has_product_override"] == true)
+                })
+                .collect();
+            (target, overridden)
+        })
+    };
+    let expect = |cross_a: bool| {
+        let cross = [("cross-a", cross_a), ("cross-b", false)];
+        let backend = [("backend-a", true), ("backend-b", false)];
+        let map = |rules: &[(&str, bool)]| -> BTreeMap<String, bool> {
+            rules.iter().map(|(id, v)| (id.to_string(), *v)).collect()
+        };
+        [
+            (None, map(&[&cross[..], &backend[..]].concat())),
+            (Some("_cross_target"), map(&cross)),
+            (Some("rust-backend"), map(&backend)),
+        ]
+    };
+    assert_eq!(listed(&mut session), expect(false), "readable overrides");
+
+    // A symlink in an override's place, or on the way to it, is refused outright.
+    let outside = tmp.path().join("outside");
+    write_file(&outside.join("cross-a.toml"), "[metadata]\n");
+    write_file(&outside.join("backend-a.toml"), "[metadata]\n");
+    let security = backend.parent().expect("parent").to_path_buf();
+    let parked = tmp.path().join("parked-security");
+    let refused = |session: &mut McpSession, target: &str, what: &str| {
+        let resp = session.call(
+            "hachi_list_rules",
+            json!({ "repo_path": repo_path, "target": target }),
+        );
+        assert_eq!(resp["result"]["isError"], true, "{what}: {resp}");
+        assert!(
+            tool_text(&resp).contains("path escapes allowed root: symlink refused"),
+            "{what}: {resp}"
+        );
+    };
+    for (path, target) in [(&cross, "_cross_target"), (&backend, "rust-backend")] {
+        fs::remove_file(path).expect("remove override");
+        symlink(outside.join(path.file_name().expect("name")), path).expect("symlink");
+        refused(&mut session, target, "a symlinked override");
+        fs::remove_file(path).expect("remove symlink");
+    }
+    fs::rename(&security, &parked).expect("park the directory");
+    symlink(&outside, &security).expect("symlink the directory");
+    refused(&mut session, "rust-backend", "a symlinked directory");
+    fs::remove_file(&security).expect("remove symlink");
+    fs::rename(&parked, &security).expect("restore the directory");
+    write_overrides();
+
+    // SAFETY: reads the effective user ID only.
+    if unsafe { libc::geteuid() } == 0 {
+        session.finish();
+        return; // root reads a file whatever its mode
+    }
+    // Neither override can be opened now. Both are still found as regular files, and the
+    // `_cross_target` one, whose bindings are unknown, counts as applying.
+    for path in [&cross, &backend] {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o000)).expect("chmod 000");
+        assert!(
+            fs::read(path).is_err(),
+            "{} is still readable",
+            path.display()
+        );
+    }
+    let unreadable = listed(&mut session);
+    for path in [&cross, &backend] {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o644)).expect("restore mode");
+    }
+    assert_eq!(unreadable, expect(true), "overrides that may not be read");
+    session.finish();
+}
+
 #[test]
 fn principles_array_exclusions_and_cross_target_product_overrides() {
     let tmp = TempDir::new("principle-exclusions");

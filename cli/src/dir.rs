@@ -93,6 +93,18 @@ impl Dir {
         imp::open_file(self, name)
     }
 
+    /// Whether the entry `name` is a regular file, looked at without following a symlink and
+    /// without opening it, so whether it may be read does not matter; `Ok(false)` when nothing,
+    /// or something other than a regular file, is there. A symlink is refused, as by
+    /// [`Dir::open_file`].
+    pub(crate) fn is_file(&self, name: &str) -> Result<bool> {
+        match self.kind(name)? {
+            Some(EntryKind::File) => Ok(true),
+            Some(EntryKind::Symlink) => Err(symlink_refused(&self.path.join(name))),
+            None | Some(EntryKind::Dir | EntryKind::Other) => Ok(false),
+        }
+    }
+
     /// Hand the name of every entry (without `.` and `..`) to `visit` as soon as it is read, in no
     /// particular order. An error from `visit` ends the listing at once and is returned, so a
     /// caller that charges every name against a limit never holds more than that limit.
