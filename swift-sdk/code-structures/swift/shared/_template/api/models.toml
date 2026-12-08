@@ -863,15 +863,147 @@ public struct SdkVersion: Sendable, Hashable, CustomStringConvertible {
 // Sources/{swift_module_prefix}CommonApi/Models/CheckoutHandoff.swift
 import Foundation
 
-/// The host's hand-off for a completed checkout: it opens the URL, the SDK never does.
-public struct CheckoutHandoff: Sendable, Equatable {
-    /// The URL the host opens to finish the checkout.
-    public let url: URL
+import {swift_module_prefix}Kernel
 
-    /// Wraps the one URL the core produced.
+/// The host's hand-off for a payment or purchase the user completes outside the SDK.
+///
+/// Purpose:
+/// Carries exactly one destination: a web checkout `url` with the `expectedOrigin` it must
+/// match, or the product's payment-app rail `paymentUri` with the `expectedPackage` that must
+/// handle it. The host verifies the destination against the expected value before it opens it;
+/// the SDK never opens it, and the open result is never proof of payment.
+///
+/// Since: 1.0.0
+public struct CheckoutHandoff: Sendable, Equatable {
+    /// The web checkout URL, or `nil` when the destination is the payment-app rail URI.
+    public let url: URL?
+
+    /// The product's payment-app rail URI, or `nil` when the destination is the web URL.
+    public let paymentUri: String?
+
+    /// The https origin `url` must match; present exactly when `url` is.
+    public let expectedOrigin: String?
+
+    /// The payment app's package `paymentUri` must resolve to; present exactly when it is.
+    public let expectedPackage: String?
+
+    /// The task the hand-off fulfils, or `nil` for a top-up outside a task.
+    public let taskId: String?
+
+    /// Checks the exactly-one-destination invariant, then assigns the fields.
+    ///
+    /// Throws:
+    /// `SdkError.invalidInput(code: ErrorCodes.validationFailed)` when neither or both
+    /// destinations are set, when the destination's expected value is absent or empty, or when
+    /// the other destination's expected value is present.
+    ///
     /// Since: 1.0.0
-    public init(url: URL) {
+    public init(
+        url: URL?,
+        paymentUri: String?,
+        expectedOrigin: String?,
+        expectedPackage: String?,
+        taskId: String?
+    ) throws {
+        let hasOrigin = !(expectedOrigin ?? "").isEmpty
+        let hasPackage = !(expectedPackage ?? "").isEmpty
+        switch (url, paymentUri) {
+        case (.some, nil) where hasOrigin && expectedPackage == nil:
+            break
+        case (nil, .some(let uri)) where !uri.isEmpty && hasPackage && expectedOrigin == nil:
+            break
+        default:
+            throw SdkError.invalidInput(code: ErrorCodes.validationFailed)
+        }
         self.url = url
+        self.paymentUri = paymentUri
+        self.expectedOrigin = expectedOrigin
+        self.expectedPackage = expectedPackage
+        self.taskId = taskId
+    }
+}
+
+// Tests/{swift_module_prefix}CommonApiTests/CheckoutHandoffTests.swift
+import Foundation
+import Testing
+
+import {swift_module_prefix}CommonApi
+import {swift_module_prefix}Kernel
+
+@Suite("CheckoutHandoff keeps exactly one destination")
+struct CheckoutHandoffTests {
+    private let refused = SdkError.invalidInput(code: ErrorCodes.validationFailed)
+    private let web = URL(string: "https://pay.example.org/checkout/FN-1042")
+
+    /// A web destination keeps its expected origin and the task id.
+    @Test
+    func aWebDestinationKeepsItsOrigin() throws {
+        let handoff = try CheckoutHandoff(
+            url: web, paymentUri: nil, expectedOrigin: "https://pay.example.org",
+            expectedPackage: nil, taskId: "task-7"
+        )
+        #expect(handoff.url == web)
+        #expect(handoff.expectedOrigin == "https://pay.example.org")
+        #expect(handoff.taskId == "task-7")
+    }
+
+    /// A rail destination keeps its expected package and no origin.
+    @Test
+    func aRailDestinationKeepsItsPackage() throws {
+        let handoff = try CheckoutHandoff(
+            url: nil, paymentUri: "pay://checkout/FN-1042", expectedOrigin: nil,
+            expectedPackage: "org.example.pay", taskId: nil
+        )
+        #expect(handoff.paymentUri == "pay://checkout/FN-1042")
+        #expect(handoff.expectedPackage == "org.example.pay")
+        #expect(handoff.expectedOrigin == nil)
+    }
+
+    /// Neither destination, or both, is refused.
+    @Test
+    func neitherOrBothDestinationsAreRefused() {
+        #expect(throws: refused) {
+            try CheckoutHandoff(
+                url: nil, paymentUri: nil, expectedOrigin: "https://pay.example.org",
+                expectedPackage: nil, taskId: nil
+            )
+        }
+        #expect(throws: refused) {
+            try CheckoutHandoff(
+                url: web, paymentUri: "pay://checkout/FN-1042",
+                expectedOrigin: "https://pay.example.org", expectedPackage: "org.example.pay",
+                taskId: nil
+            )
+        }
+    }
+
+    /// A destination without its expected value, or with the other one's, is refused.
+    @Test
+    func aMismatchedExpectedValueIsRefused() {
+        #expect(throws: refused) {
+            try CheckoutHandoff(
+                url: web, paymentUri: nil, expectedOrigin: nil, expectedPackage: nil, taskId: nil
+            )
+        }
+        #expect(throws: refused) {
+            try CheckoutHandoff(
+                url: web, paymentUri: nil, expectedOrigin: "https://pay.example.org",
+                expectedPackage: "org.example.pay", taskId: nil
+            )
+        }
+        #expect(throws: refused) {
+            try CheckoutHandoff(
+                url: nil, paymentUri: "pay://checkout/FN-1042", expectedOrigin: nil,
+                expectedPackage: "", taskId: nil
+            )
+        }
+        #expect(throws: refused) {
+            try CheckoutHandoff(
+                url: nil, paymentUri: "pay://checkout/FN-1042",
+                expectedOrigin: "https://pay.example.org", expectedPackage: "org.example.pay",
+                taskId: nil
+            )
+        }
     }
 }
 

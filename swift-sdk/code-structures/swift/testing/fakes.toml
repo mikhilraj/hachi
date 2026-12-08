@@ -186,15 +186,17 @@ signature. The fake itself, its `init()` and the members whose types are public 
 A contract with a synchronous requirement cannot be an actor: `Clock.now()`,
 `KeyProvider.databaseKey()`, `AgentEventSinkContract.onEvent` and the two gate predicates must answer
 without suspending, and an actor cannot read its isolated state from a synchronous member. That fake
-is a `final class: Sendable` over one `NSLock`, every read and write of its state under the lock, and
-the file carries the one-line audit comment the `@unchecked Sendable` rule requires.
+is an immutable `struct: Sendable`, or an immutable `final class: Sendable` with `let` state only:
+it answers from the values its `init` was given, and a fake that reports what it received yields to
+an `AsyncStream` continuation it holds as a `let`. It is never `@unchecked Sendable` over an
+`NSLock`; a test target adds no `@unchecked Sendable` exception to the seven audited types.
 
 The actor owns four mutable things and exposes two of them read-only. `calls` is the ordered log,
 `nextFailure` is the one-shot error slot, `scripted` is a first-in-first-out queue per answering
 member, and a stream continuation is kept only by a surface that publishes updates. A fake with no
-mutable state after `init` may be a `final class: Sendable` instead; an actor is the default
-because most fakes hold a queue. A fake is never `@MainActor`: a view-model test may call it from
-any task, and the actor's own isolation orders the calls.
+mutable state after `init` may be an immutable `struct: Sendable` or `final class: Sendable`
+instead; an actor is the default because most fakes hold a queue. A fake is never `@MainActor`: a
+view-model test may call it from any task, and the actor's own isolation orders the calls.
 
 The member records before it awaits. `calls.append` happens first, then the failure slot is read
 and cleared, then the queue is popped. That order matters: a test that arms `failNext` still sees
@@ -203,17 +205,19 @@ not the order the test's `Task` happened to start. A member has no suspension po
 record and the answer, so it cannot interleave with another call in the middle.
 
 An unscripted call answers the documented default, never a crash or a trap. A contract fake answers
-`.failure(.unavailable)`; a surface fake answers `.failure(.notFound(...))` with the surface's own
-registry code, such as `.deskItemNotFound` or `.loanNotFound`, or `.failure(.unavailable(...))` with
-`ErrorCodes.backendUnavailable` for a surface with no row-specific code. A test that needs a specific value
-scripts it; a test that only checks a screen's empty state leaves the queue empty.
+`.failure(.unavailable)`; a surface member is `async throws`, so a surface fake throws
+`SdkError.notFound(code: ErrorCodes.loanRecordNotFound)` for a row the core can name, or
+`SdkError.unavailable(code: ErrorCodes.backendUnavailable)` for a surface with no row-specific code.
+A test that needs a specific value scripts it; a test that only checks a screen's empty state leaves
+the queue empty.
 
 `failNext(with:)` is one-shot. The slot is read once and set to nil before the answer is built, so a
 second call in the same test answers from the script or the default. `FakeLoans` adds
 `failNextWithConflict(code:)` and `failNextWithNotFound(code:)`; both construct `SdkError` inside
 the testing target, and a host test passes `ErrorCodes.renewalTimeBoxEnded` rather than building the
-error. `FakeMembers.failNextVerifyWithCodeRefused()` arms the one refused-code error; it does not
-change `signIn`.
+error. `FakeMembers.failNextVerifyWithCodeRefused()` arms the one refused-code error in its own
+`nextVerifyFailure` slot, which only `verifyOtp` reads; it does not change `signIn` or
+`setLanguage`.
 
 Two Kotlin constructs have no Swift twin, noted once here: a `companion object` (a caseless enum or
 a static member replaces it) and a sealed interface (an enum with associated values replaces it).
@@ -228,12 +232,12 @@ compare the whole log with `==` and print a readable failure.
 [conformances]
 required = ["Sendable"]
 notes = '''
-A fake is an `actor`, which is `Sendable` by construction, or a `final class: Sendable` when it has
-no mutable state after `init`. A class that keeps a queue behind an `NSLock` is
-`@unchecked Sendable` only when every access is under that lock; the actor is preferred because the
-compiler checks the isolation. A fake conforms to exactly one contract or one surface and to
-nothing else. It does not subclass a real adapter, add a second protocol for a convenience method,
-or inherit from a shared base fake.
+A fake is an `actor`, which is `Sendable` by construction, or an immutable `struct: Sendable` or
+`final class: Sendable` with `let` state only when it has no mutable state after `init`. A fake is
+never `@unchecked Sendable`: a fake that would need a queue behind an `NSLock` is an actor instead,
+so the compiler checks the isolation, and a test target adds no unchecked exception. A fake
+conforms to exactly one contract or one surface and to nothing else. It does not subclass a real
+adapter, add a second protocol for a convenience method, or inherit from a shared base fake.
 
 A fake's stored `Call` enum and its model values are `Sendable` too, because a test reads them
 across the actor boundary. `Equatable` is not required by the protocol, but every `Call` enum adds
@@ -771,6 +775,8 @@ public actor FakeMembers: Members {
     /// The tag the sign-in screen shows; `en` until a setter succeeds.
     private var currentLanguage: LanguageTag
     private var nextFailure: SdkError?
+    /// The refused-code slot; only `verifyOtp` reads it, so `signIn` and `setLanguage` ignore it.
+    private var nextVerifyFailure: SdkError?
     private var nextChallenge: OtpChallenge?
 
     public init() {
@@ -790,9 +796,9 @@ public actor FakeMembers: Members {
         nextFailure = error
     }
 
-    /// Arms the next verifyOtp to throw the refused-code error.
+    /// Arms the next verifyOtp to throw the refused-code error; other members ignore it.
     public func failNextVerifyWithCodeRefused() {
-        nextFailure = .codeRefused(code: ErrorCodes.unauthenticated)
+        nextVerifyFailure = .codeRefused(code: ErrorCodes.unauthenticated)
     }
 
     /// Sets the challenge the next signIn returns.
@@ -820,6 +826,10 @@ public actor FakeMembers: Members {
     public func verifyOtp(challenge: OtpChallenge, code: OtpCode) async throws {
         calls.append(.verifyOtp(challenge: challenge, code: code))
         verifyOtpCalls.append(Verify(challenge: challenge, code: code))
+        if let error = nextVerifyFailure {
+            nextVerifyFailure = nil
+            throw error
+        }
         if let error = nextFailure {
             nextFailure = nil
             throw error
@@ -836,6 +846,34 @@ public actor FakeMembers: Members {
         }
         currentLanguage = tag
     }
+}
+
+// Tests/{swift_module_prefix}TestingTests/FakeMembersTests.swift
+import Testing
+
+import {swift_module_prefix}CommonApi
+import {swift_module_prefix}Kernel
+import {swift_module_prefix}TestingSurfaces
+
+@Test("A refused code fails the next verifyOtp only; signIn and setLanguage still answer")
+func refusedCodeFailsOnlyTheNextVerify() async throws {
+    let fake = FakeMembers()
+    let phone = try PhoneNumber(e164: "+447700900123")
+    let welsh = try LanguageTag(validating: "cy")
+    let code = OtpCode(value: "123456")
+    await fake.failNextVerifyWithCodeRefused()
+
+    let challenge = try await fake.signIn(phone: phone)
+    try await fake.setLanguage(tag: welsh)
+    await #expect(throws: SdkError.codeRefused(code: ErrorCodes.unauthenticated)) {
+        try await fake.verifyOtp(challenge: challenge, code: code)
+    }
+    try await fake.verifyOtp(challenge: challenge, code: code)
+
+    #expect(challenge.phone == phone)
+    #expect(await fake.language() == welsh)
+    #expect(await fake.signInCalls == [phone])
+    #expect(await fake.verifyOtpCalls.count == 2)
 }
 '''
 
@@ -1171,7 +1209,9 @@ public actor FakeLoans: Loans {
             nextFailure = nil
             throw error
         }
-        guard !replies.isEmpty else { throw SdkError.unavailable(code: ErrorCodes.notInitialised) }
+        guard !replies.isEmpty else {
+            throw SdkError.notFound(code: ErrorCodes.loanRecordNotFound)
+        }
         return replies.removeFirst()
     }
 }
