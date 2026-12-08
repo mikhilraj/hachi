@@ -72,7 +72,7 @@ fixture_style = "a plain @pytest.fixture for a synchronous fixture; a @pytest_as
 return_types = "every fixture is annotated: `-> Settings`, `-> FrozenClock`, `-> AsyncIterator[httpx.AsyncClient]`, `-> Iterator[None]`"
 names = "project_env, settings, frozen_clock, fake_transport, fake_speech, recording_sink, session_registry, media_sessions, app, client, backend_contract, backend_constant, product_log_fields, worker_protocol_version, plus the signed_headers and json_body helpers"
 env_keys = "_ENV is one Final dict of exactly the nine {PROJECT}_ keys with local-run values; project_env sets them with monkeypatch.setenv and clears get_settings.cache_clear() before and after"
-no_network = "no fixture binds a socket: the control API is exercised through httpx.ASGITransport, and a test that needs an outbound answer builds httpx.MockTransport"
+no_network = "no fixture binds a listener: use httpx.ASGITransport for control requests, httpx.MockTransport for outbound answers and a local socket pair for HTTP shutdown races"
 no_sleep = "no time.sleep and no asyncio.sleep in a fixture; time moves through FrozenClock.advance"
 
 # ============================================================
@@ -90,6 +90,7 @@ session_registry = "scope=function: a fresh SessionRegistry, so no state crosses
 media_sessions = "scope=function: MediaSessionService wired to the fakes; the unit suites use this and never the app"
 app = "scope=function: create_app(settings=settings, session_service=media_sessions), so the route suite exercises the real factory over fake ports"
 client = "scope=function, async: httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=\"http://worker.test\")"
+local_socket_pair = "scope=function: a connected, nonblocking socket pair for the HTTP owner's shutdown tests, with no listener, DNS or remote peer"
 backend_contract = "scope=session: every active `const NAME: &str = \"value\";` of the backend's worker-contract constants file named by --backend-constant (WORKER_PROTOCOL_VERSION and the three CONTROL_PATH_TOOL_* paths), by name, read by backend_string_constants: the file is tokenized first, so a line comment, a block comment (nested ones included), a string, a raw string, a byte string and a char literal are each skipped or kept as one token, and a declaration inside any of them is never read; a raw identifier (r#cfg) is one token read as its name wherever a name is matched (so #[r#cfg(...)] gates like #[cfg(...)]) and is never a keyword; a cfg gates only as the attribute itself or as one a cfg_attr emits after its predicate, so the constant under #[cfg_attr(docsrs, doc(cfg(feature = \"one\")))] is read; a name declared twice fails; a missing path fails rather than skips"
 backend_constant = "scope=session: the backend's WORKER_PROTOCOL_VERSION from backend_contract; a missing constant fails rather than skips"
 product_log_fields = "scope=session: the product's [log_field_allowlist] fields, read with tomllib from the --product-observability path (pyproject addopts: ../../.code-generation-config/product/contracts/observability.toml); a missing path or list fails rather than skips"
@@ -101,6 +102,7 @@ worker_protocol_version = "scope=session: the worker's WORKER_PROTOCOL_VERSION, 
 [imports]
 stdlib = [
     "from __future__ import annotations",
+    "import socket",
     "from collections.abc import AsyncIterator, Iterator",
     "from typing import Final",
 ]
@@ -138,7 +140,7 @@ secondary_sort = "path_length"
 # FORBIDDEN IN THIS CATEGORY
 # ============================================================
 [forbidden]
-network = "no real socket, no live host and no recorded cassette: httpx.ASGITransport and httpx.MockTransport only"
+network = "no external network, live host or recorded cassette; the HTTP shutdown fixture uses an unnamed local socket pair"
 secrets = "no credential-shaped literal and no secret committed; the two test secrets are obvious placeholders, each at least 32 characters, and must differ"
 sleep = "no sleep in a fixture and no wait-loop: the clock is frozen and advanced by the test"
 shared_state = "no session-scoped fixture that holds application state; only the protocol version is session-scoped"
@@ -177,6 +179,7 @@ import asyncio
 import json
 import os
 import re
+import socket
 import time
 import tomllib
 from collections.abc import AsyncIterator, Iterator
@@ -772,6 +775,16 @@ async def client(app: FastAPI) -> AsyncIterator[httpx.AsyncClient]:
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://worker.test") as http:
         yield http
+
+
+@pytest.fixture
+def local_socket_pair() -> Iterator[tuple[socket.socket, socket.socket]]:
+    """Yields a connected pair for real HTTP I/O without binding a listener."""
+    client_socket, peer = socket.socketpair()
+    with client_socket, peer:
+        for endpoint in (client_socket, peer):
+            endpoint.setblocking(False)  # noqa: FBT003  # the socket flag is positional
+        yield client_socket, peer
 
 
 def json_body(payload: dict[str, object]) -> bytes:

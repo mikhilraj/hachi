@@ -119,6 +119,8 @@ check = """
 ✅ post_bytes(url_or_path, *, headers, content, timeout=None) is the one call shape; a None
   timeout keeps HTTP_TIMEOUT_SECONDS through httpx.USE_CLIENT_DEFAULT and never disables it
 ✅ post_bytes maps a timeout/rejected/unavailable answer to its typed port error
+✅ aclose stops new attempts before snapshotting streams and closes late arrivals at the trace step
+✅ stream cleanup runs after the pool wait with or without a deadline and before caller cancellation propagates
 ✅ the speech long poll passes SPEECH_POLL_TIMEOUT_SECONDS, its own read timeout (L-131(2))
 ✅ a 5xx, a 429, a timeout and a transport error are retried up to MAX_ATTEMPTS with the same body and delivery id, re-signing a webhook with a fresh timestamp on every attempt (L-135)
 ✅ any other 4xx is refused at once and is never retried (L-126(5))
@@ -201,12 +203,19 @@ def _retrieve(close: asyncio.Task[None]) -> None:
         close.exception()
 
 
-async def _join_for_passes(closes: list[asyncio.Task[None]]) -> None:
-    """Waits for closes to end, for at most one event-loop pass per connection the pool can hold."""
+async def _join_for_passes(
+    closes: list[asyncio.Task[None]], cancelled: asyncio.CancelledError | None
+) -> asyncio.CancelledError | None:
+    """Waits bounded passes for closes and saves the first caller cancellation for afterward."""
     for _ in range(_HTTP_MAX_CONNECTIONS):
         if all(close.done() for close in closes):
-            return
-        await asyncio.sleep(0)
+            break
+        try:
+            await asyncio.sleep(0)
+        except asyncio.CancelledError as error:
+            if cancelled is None:
+                cancelled = error
+    return cancelled
 
 
 class _AttemptStreams:
@@ -217,11 +226,11 @@ class _AttemptStreams:
     attempt closes what it opened itself. Each stream also joins the client's owned set.
 
     Args:
-        owned: The client's set of every stream its requests opened.
+        own: The client's callback for each stream its requests open.
     """
 
-    def __init__(self, owned: weakref.WeakSet[_NetworkStream]) -> None:
-        self._owned = owned
+    def __init__(self, own: Callable[[_NetworkStream], None]) -> None:
+        self._own = own
         self._opened: list[_NetworkStream] = []
 
     async def record(self, step: str, info: Mapping[str, object]) -> None:
@@ -233,8 +242,8 @@ class _AttemptStreams:
         """
         stream = info.get(_RETURN_VALUE)
         if step in _STREAM_OPENED and isinstance(stream, _NetworkStream):
+            self._own(stream)
             self._opened.append(stream)
-            self._owned.add(stream)
 
     def answered(self) -> None:
         """Hands the streams over once the answer arrived: its own close owns them from here."""
@@ -310,6 +319,7 @@ class HttpClient:
         # Every network stream a request opened, owned until the pool drops it, so a close past
         # the shutdown deadline still reaches each one (L-127(4)).
         self._owned_streams: weakref.WeakSet[_NetworkStream] = weakref.WeakSet()
+        self._closing = False
         # A close cut short at the deadline, kept until it ends, so its outcome is read then.
         self._unwinding: set[asyncio.Task[None]] = set()
 
@@ -341,14 +351,14 @@ class HttpClient:
             PortRejectedError: The peer answered a 4xx other than 429, a content-encoded answer,
                 an answer longer than HTTP_MAX_RESPONSE_BYTES, or exhausted its retries.
             PortTimeoutError: The peer timed out on every attempt.
-            PortUnavailableError: The peer could not be reached on every attempt.
+            PortUnavailableError: The peer could not be reached or the client is closing.
         """
         url = self._absolute(url_or_path)
         last_transport_error: httpx.TransportError | None = None
         last_status_error: httpx.HTTPStatusError | None = None
         for attempt in range(MAX_ATTEMPTS):
+            opened = self._begin_attempt()
             attempt_headers = headers() if callable(headers) else headers
-            opened = _AttemptStreams(self._owned_streams)
             try:
                 async with self._client.stream(
                     "POST",
@@ -384,6 +394,23 @@ class HttpClient:
                 await self._backoff(attempt)
         _raise_exhausted(last_status_error, last_transport_error)
 
+    def _begin_attempt(self) -> _AttemptStreams:
+        """Starts tracking an attempt while the owner is open."""
+        if self._closing:
+            raise PortUnavailableError()
+        return _AttemptStreams(self._own_stream)
+
+    def _own_stream(self, stream: _NetworkStream) -> None:
+        """Tracks an open stream or closes it at once if shutdown already began.
+
+        Raising inside the awaited trace callback stops the connection before its next I/O
+        step. Its close runs on its own task so request cancellation cannot interrupt it.
+        """
+        if self._closing:
+            self._keep_until_done(asyncio.ensure_future(stream.aclose()))
+            raise PortUnavailableError()
+        self._owned_streams.add(stream)
+
     async def aclose(self, *, deadline: float | None = None) -> None:
         """Closes the process-wide client on shutdown, by the shutdown deadline when one is given.
 
@@ -392,10 +419,11 @@ class HttpClient:
         is still opening, in a TLS negotiation say. The network streams the client owns are
         therefore held strongly before the pool's close begins, and once that close has ended or
         the deadline has passed, each is closed on its own task, each close aborting its socket at
-        once (closing a stream already closed does nothing). Those closes and the pool's own get
-        one event-loop pass per connection the pool can hold; any still running is then cancelled
-        and gets as many passes again to unwind, and one that has not ended by then is left to end
-        on its own, its outcome read when it does, so the close never waits past those passes
+        once (closing a stream already closed does nothing). A caller cancellation interrupts the
+        pool wait but the bounded cleanup still runs before cancellation propagates. Those closes
+        and the pool's own get one event-loop pass per connection the pool can hold. Any still
+        running is cancelled and gets as many passes again to unwind. A close that outlasts
+        those passes is left to end on its own, and its outcome is read when it ends
         (L-127(4)).
 
         Args:
@@ -405,25 +433,30 @@ class HttpClient:
             Exception: Whatever the client's own close raised by then, unchanged, once every owned
                 stream's close has had its passes.
         """
-        if deadline is None:
-            await self._client.aclose()
-            return
+        self._closing = True
         # Held before the pool drops its connections, so no stream it has not closed yet leaves
         # the weak set, its socket still open, before its own close below.
         owned = list(self._owned_streams)
         closing = asyncio.ensure_future(self._client.aclose())
-        remaining = deadline - asyncio.get_running_loop().time()
-        await asyncio.wait({closing}, timeout=max(0.0, remaining))
+        timeout = (
+            None if deadline is None else max(0.0, deadline - asyncio.get_running_loop().time())
+        )
+        cancelled: asyncio.CancelledError | None = None
+        try:
+            await asyncio.wait({closing}, timeout=timeout)
+        except asyncio.CancelledError as error:
+            cancelled = error
         closes = [closing, *(asyncio.ensure_future(stream.aclose()) for stream in owned)]
-        await _join_for_passes(closes)
+        cancelled = await _join_for_passes(closes, cancelled)
         for close in closes:
             close.cancel()
-        await _join_for_passes(closes)
+        cancelled = await _join_for_passes(closes, cancelled)
         for close in closes:
             self._keep_until_done(close)
-        error = None if not closing.done() or closing.cancelled() else closing.exception()
-        if error is not None:
-            raise error
+        if cancelled is not None:
+            raise cancelled
+        if closing.done() and not closing.cancelled():
+            closing.result()
 
     def _keep_until_done(self, close: asyncio.Task[None]) -> None:
         """Holds a close that is still unwinding until it ends, and reads its outcome then."""

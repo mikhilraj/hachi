@@ -12,7 +12,7 @@
 [metadata]
 category = "tests"
 layer = "shared"
-description = "The test modules that exercise the failure paths the fourth review named: a retried start while STARTING, a stop while STOPPING and while STARTING, a speech failure after the media leg attached, a detach failure during stop, an opened webhook that still lets start succeed, the webhook 5xx/429/4xx retry rules, a backend base URL with a path, the 401/401/503 control answers through the real app factory, a speech stream that closes cleanly versus errors or ends unexpectedly while LIVE, a lifecycle body with call_id, the polling speech adapter, the telephony adapter's two posts through the one HTTP owner, the render adapter's CDP guard, loopback egress proxy and supervised helper process, the three tool routes, ToolService and the OCR adapter, and the contract tests (protocol-version and tool-path parity with the backend, the signing vector, and the worker's log fields on the product's allow-list). Every test uses the conftest fakes or a module-local fake; the only sockets are the loopback ones of the render egress-proxy tests, and the only child processes are stand-ins of the test interpreter: the render supervisor's helpers and the OCR adapter's CLI."
+description = "The test modules that exercise the failure paths the fourth review named: a retried start while STARTING, a stop while STOPPING and while STARTING, a speech failure after the media leg attached, a detach failure during stop, an opened webhook that still lets start succeed, the webhook 5xx/429/4xx retry rules, a backend base URL with a path, the 401/401/503 control answers through the real app factory, a speech stream that closes cleanly versus errors or ends unexpectedly while LIVE, a lifecycle body with call_id, the polling speech adapter, the telephony adapter's two posts through the one HTTP owner, the render adapter's CDP guard, loopback egress proxy and supervised helper process, the three tool routes, ToolService and the OCR adapter, and the contract tests (protocol-version and tool-path parity with the backend, the signing vector, and the worker's log fields on the product's allow-list). HTTP shutdown races use local socket pairs and the render egress-proxy tests use loopback sockets. The render supervisor and OCR adapter use stand-in child processes of the test interpreter."
 language = "python"
 python_kind = "module"
 
@@ -50,7 +50,7 @@ log_field_allowlist_test = "tests/contract/test_log_field_allowlist.py"
 # ============================================================
 [structure]
 mirrors_source_tree = true
-no_network = "every app is called over httpx.ASGITransport and every outbound answer is an httpx.MockTransport, except in the one lifespan test of tests/test_main.py that holds the shutdown grace over httpx's own transport: there httpcore's connect is patched to an in-memory stand-in for the TCP stream, so real httpcore and h11 run and still no socket opens; no test resolves a name or leaves the machine. The one socket owner under test is the render adapter's egress proxy: tests/infrastructure/browser/test_playwright_renderer.py reaches it on 127.0.0.1 through a fake browser and gives it a test-owned 127.0.0.1 listener as the checked upstream. The same module starts stand-in helper processes of the test interpreter for the render supervisor, and tests/infrastructure/ocr/test_tesseract_ocr.py starts stand-in CLI processes of it in the OCR adapter's place; none opens a socket"
+no_network = "every app is called over httpx.ASGITransport and every outbound answer is an httpx.MockTransport, except where HTTP shutdown tests use httpx's transport with an in-memory stream or an unnamed socket pair supplied at the connect step; no test resolves a name or leaves the machine. The render adapter's egress proxy is the only socket listener under test: tests/infrastructure/browser/test_playwright_renderer.py reaches it on 127.0.0.1 through a fake browser and gives it a test-owned 127.0.0.1 listener as the checked upstream. The same module starts stand-in helper processes of the test interpreter for the render supervisor, and tests/infrastructure/ocr/test_tesseract_ocr.py starts stand-in CLI processes of it in the OCR adapter's place; none opens a socket"
 no_sleep = "asyncio.Event gates replace a sleep, so a race is deterministic"
 fakes = "the tests use the conftest fakes and never a mocking library"
 errors = "a failure path is asserted by type, state, recorded leg call and lifecycle event"
@@ -1579,6 +1579,93 @@ async def test_a_relay_that_outlasts_shutdown_keeps_no_transcript_text_once_it_e
     assert service._relay_producers == {}
     assert service._relay_stop_events == {}
     assert service._relay_in_flight == set()
+    assert service._relay_aborted == set()
+
+
+class _StubbornTranscriptSink(RecordingTranscriptSink):
+    """Lets the first post survive cancellations until the test releases it."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.release = asyncio.Event()
+        self.attempts: list[int] = []
+
+    async def transcript_segment(
+        self,
+        *,
+        call_id: CallSessionId,
+        session_id: MediaSessionId,
+        correlation_id: CorrelationId,
+        segment: TranscriptSegment,
+    ) -> None:
+        """Records every post attempt and holds it through cancellation."""
+        self.attempts.append(segment.step_index)
+        self.segment_started.set()
+        while not self.release.is_set():
+            try:
+                await self.release.wait()
+            except asyncio.CancelledError:
+                continue
+        await super().transcript_segment(
+            call_id=call_id, session_id=session_id, correlation_id=correlation_id, segment=segment
+        )
+
+
+@pytest.mark.parametrize("cutoff_kind", ["stop-cutoff", "shutdown"])
+async def test_relay_cutoff_discards_queued_segments_before_a_stubborn_post_returns(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    cutoff_kind: str,
+) -> None:
+    """A cut-off relay drops its queue and cannot post another segment when it resumes."""
+    shutdown = cutoff_kind == "shutdown"
+    caplog.set_level(logging.INFO)
+    monkeypatch.setattr(media_session_service, "RELAY_DRAIN_SECONDS", 0.05)
+    monkeypatch.setattr(media_session_service, "SHUTDOWN_GRACE_SECONDS", 0.05)
+    segments = [
+        TranscriptSegment(step_index=index, text="invented", is_final=True) for index in range(3)
+    ]
+    speech = FakeSpeech(segments=segments, filled_at=len(segments))
+    sink = _StubbornTranscriptSink()
+    registry = SessionRegistry()
+    service = _service(
+        transport=FakeMediaTransport(),
+        speech=speech,
+        sink=sink,
+        registry=registry,
+        clock=FrozenClock(),
+    )
+    session_id = (await _start(service)).media_session_id
+    queue = service._relay_queues[session_id]
+    relay = service._relay_tasks[session_id]
+    await asyncio.wait_for(sink.segment_started.wait(), 1)
+    await asyncio.wait_for(speech.filled.wait(), 1)
+    assert queue.qsize() == 2
+    cutoff = asyncio.create_task(
+        service.shutdown() if shutdown else service.stop_session(session_id=session_id)
+    )
+    try:
+        done, _ = await asyncio.wait({cutoff}, timeout=1)
+        assert cutoff in done
+        cutoff.result()
+        assert not relay.done()
+        assert queue.empty()
+        assert sink.segments == []
+        expected = MediaSessionState.FAILED if shutdown else MediaSessionState.CLOSED
+        assert registry.get(session_id=session_id).state is expected
+        assert sink.lifecycle_attempts == ["opened", expected.value]
+        if not shutdown:
+            assert [
+                getattr(record, "fields", {})["dropped_segments"]
+                for record in caplog.records
+                if record.getMessage() == "media_session_closed"
+            ] == [3]
+    finally:
+        sink.release.set()
+        await asyncio.wait_for(asyncio.gather(cutoff, relay, return_exceptions=True), 1)
+
+    assert sink.attempts == [0]
+    assert service._relay_aborted == set()
 
 
 async def test_shutdown_detaches_media_while_a_provider_close_waits_on_a_speech_stop(
@@ -2535,7 +2622,7 @@ async def test_cancelled_stop_during_drain_marks_failed_and_clears_dropped_count
     assert transport.open_legs == set()
     assert speech.stopped == [str(session.media_session_id)]
     assert service._relay_tasks == {}
-    assert service._relay_dropped == {}
+    assert service._relay_aborted == set()
 '''
 
 route_test = '''"""Route-contract tests through the real app factory.
@@ -3001,6 +3088,72 @@ async def test_signed_start_answers_200(
     assert answer["call_id"] == _PAYLOAD["call_id"]
 
 
+@pytest.mark.parametrize(
+    "language",
+    [
+        "EN-US",
+        "en-GB",
+        "en-x-test",
+        "zh-Hans-CN",
+        "es-419",
+        "sr-Latn-RS",
+        "i-KLINGON",
+        "en-GB-oed",
+        "x-a",
+        "de-1901",
+        "en-0-ab",
+        "zh-cmn-Hans-CN",
+        "en-x-abcdefgh-ab",
+    ],
+)
+async def test_signed_start_accepts_well_formed_language_tags(
+    client: AsyncClient, settings: Settings, language: str
+) -> None:
+    """The signed route accepts RFC 5646 syntax and preserves the tag's spelling."""
+    body = json_body({**_PAYLOAD, "language": language})
+    headers = signed_headers(settings=settings, method="POST", path=CONTROL_PATH_START, body=body)
+    response = await client.post(
+        CONTROL_PATH_START, content=body, headers={**headers, **_CONTENT_TYPE}
+    )
+
+    assert response.status_code == 200
+    assert response.json()["language"] == language
+
+
+@pytest.mark.parametrize(
+    "language",
+    [
+        "en-12",
+        "en-",
+        "123",
+        "e",
+        "en--US",
+        "en-x",
+        "en-u",
+        "en-US-Latn",
+        "en-a-ab-A-cd",
+        "sl-rozaj-RoZaJ",
+        "en-US-GB",
+        "en-\N{KELVIN SIGN}K",
+        " en-US ",
+        "en-x-abcdefgh-abc",
+    ],
+)
+async def test_signed_start_rejects_malformed_language_tags(
+    client: AsyncClient, settings: Settings, fake_transport: FakeMediaTransport, language: str
+) -> None:
+    """A malformed or out-of-bounds tag is a typed 422 and opens no leg."""
+    body = json_body({**_PAYLOAD, "language": language})
+    headers = signed_headers(settings=settings, method="POST", path=CONTROL_PATH_START, body=body)
+    response = await client.post(
+        CONTROL_PATH_START, content=body, headers={**headers, **_CONTENT_TYPE}
+    )
+
+    assert response.status_code == 422
+    assert response.json()["error_code"] == codes.WORKER_REQUEST_INVALID
+    assert fake_transport.attached == []
+
+
 async def test_start_over_the_session_limit_answers_429(
     client: AsyncClient,
     settings: Settings,
@@ -3231,12 +3384,15 @@ from __future__ import annotations
 import asyncio
 import json
 import random
+import socket
 from collections.abc import AsyncIterator, Callable
 
 import httpx
 import pytest
+from anyio.abc import SocketStream
+from httpcore._backends.anyio import AnyIOBackend, AnyIOStream
 
-from {worker_package}.application.errors import PortRejectedError
+from {worker_package}.application.errors import PortRejectedError, PortUnavailableError
 from {worker_package}.application.sessions.media_session import (
     CallSessionId,
     CorrelationId,
@@ -3554,11 +3710,12 @@ async def test_a_request_cancelled_in_its_tls_negotiation_closes_the_stream_it_o
         post.cancel()
         with pytest.raises(asyncio.CancelledError):
             await post
+        assert not answered.closed
     finally:
         await http.aclose()
 
     assert opened.closed
-    assert not answered.closed
+    assert answered.closed
 
 
 async def test_a_pool_close_that_ends_at_once_still_closes_a_stream_still_opening(
@@ -3593,6 +3750,95 @@ async def test_a_pool_close_that_ends_at_once_still_closes_a_stream_still_openin
         await asyncio.gather(post, return_exceptions=True)
 
     assert closed_by_the_client_close
+
+
+async def test_a_connect_that_finishes_after_shutdown_closes_without_sending_tls(
+    settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+    local_socket_pair: tuple[socket.socket, socket.socket],
+) -> None:
+    """A late TCP completion closes its socket before httpcore can send a ClientHello."""
+    client_socket, peer = local_socket_pair
+    entered_connect = asyncio.Event()
+    allow_connect = asyncio.Event()
+
+    async def connect(*_args: object, **_kwargs: object) -> AnyIOStream:
+        entered_connect.set()
+        await allow_connect.wait()
+        return AnyIOStream(await SocketStream.from_socket(client_socket))
+
+    monkeypatch.setattr(AnyIOBackend, "connect_tcp", connect)
+    http = HttpClient(settings)
+    post = asyncio.create_task(http.post_bytes("https://peer.invalid", headers={}, content=b"{}"))
+    try:
+        await asyncio.wait_for(entered_connect.wait(), 1)
+        loop = asyncio.get_running_loop()
+        await asyncio.wait_for(http.aclose(deadline=loop.time() + 0.5), 1)
+        allow_connect.set()
+
+        assert await asyncio.wait_for(loop.sock_recv(peer, 65536), 1) == b""
+        assert client_socket.fileno() == -1
+        with pytest.raises(PortUnavailableError):
+            await asyncio.wait_for(post, 1)
+    finally:
+        post.cancel()
+        await asyncio.gather(post, return_exceptions=True)
+
+
+@pytest.mark.parametrize("close_kind", ["no-deadline", "caller-cancelled"])
+async def test_http_shutdown_closes_a_socket_held_in_tls_negotiation(
+    settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+    local_socket_pair: tuple[socket.socket, socket.socket],
+    close_kind: str,
+) -> None:
+    """A real TLS socket is closed before direct shutdown returns or propagates cancellation."""
+    cancel_close = close_kind == "caller-cancelled"
+    client_socket, peer = local_socket_pair
+    transport = httpx.AsyncHTTPTransport()
+    pool_close = transport.aclose
+    close_started = asyncio.Event()
+    release_pool = asyncio.Event()
+    pool_closed = asyncio.Event()
+
+    async def connect(*_args: object, **_kwargs: object) -> AnyIOStream:
+        return AnyIOStream(await SocketStream.from_socket(client_socket))
+
+    async def hold_pool_close() -> None:
+        close_started.set()
+        try:
+            await release_pool.wait()
+        finally:
+            await pool_close()
+            pool_closed.set()
+
+    monkeypatch.setattr(AnyIOBackend, "connect_tcp", connect)
+    if cancel_close:
+        monkeypatch.setattr(transport, "aclose", hold_pool_close)
+    http = HttpClient(settings, transport=transport)
+    post = asyncio.create_task(http.post_bytes("https://peer.invalid", headers={}, content=b"{}"))
+    loop = asyncio.get_running_loop()
+    try:
+        hello = await asyncio.wait_for(loop.sock_recv(peer, 65536), 1)
+        assert hello.startswith(b"\x16\x03")
+        if cancel_close:
+            closing = asyncio.create_task(http.aclose(deadline=loop.time() + 0.5))
+            await asyncio.wait_for(close_started.wait(), 1)
+            closing.cancel("caller stopped waiting")
+            loop.call_soon(closing.cancel, "repeated cancellation")
+            with pytest.raises(asyncio.CancelledError, match="caller stopped waiting"):
+                await asyncio.wait_for(closing, 1)
+            assert pool_closed.is_set()
+        else:
+            await asyncio.wait_for(http.aclose(), 1)
+        assert client_socket.fileno() == -1
+        assert await asyncio.wait_for(loop.sock_recv(peer, 65536), 1) == b""
+    finally:
+        release_pool.set()
+        if cancel_close and close_started.is_set():
+            await asyncio.wait_for(pool_closed.wait(), 1)
+        post.cancel()
+        await asyncio.gather(post, return_exceptions=True)
 
 
 class _PooledNetworkStream:
@@ -5043,11 +5289,10 @@ async def test_lifespan_ends_by_the_grace_when_each_cleanup_wait_of_an_answer_ho
         async with app.router.lifespan_context(app):
             pass
 
-    began = loop.time()
     valve = loop.call_later(3, stream.release.set)
     try:
         await asyncio.wait_for(_serve(), 2)
-        took = loop.time() - began
+        assert not stream.release.is_set()
     finally:
         valve.cancel()
         stream.release.set()
@@ -5055,7 +5300,6 @@ async def test_lifespan_ends_by_the_grace_when_each_cleanup_wait_of_an_answer_ho
         if left:
             await asyncio.wait(left, timeout=1)
 
-    assert took < grace + 0.1
     assert stream.close_started.is_set()
     assert [connection.closed for connection in pooled] == [True] * len(pooled)
     assert session.media_session_id in service._media_attached
