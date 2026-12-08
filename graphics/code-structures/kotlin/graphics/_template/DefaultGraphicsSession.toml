@@ -137,6 +137,10 @@ internal class DefaultGraphicsSession(
     private var started: Boolean = false
     private var frameArmed: Boolean = false
     private var surfaceAttached: Boolean = false
+    // The surface generation the render thread acquired natively and has not released yet, 0 for
+    // none. A release posted for an outgoing surface names its generation, so one that runs after
+    // a newer surface was acquired (a detach racing the next attach) leaves that surface alone.
+    private var attachedGeneration: Int = 0
     // Attached and resized without error: the only state a frame may run in, cleared on any loss.
     private var renderReady: Boolean = false
     private var surfaceWidth: Int = 0
@@ -172,7 +176,10 @@ internal class DefaultGraphicsSession(
                 surfaceRebuilt = false
                 if (handle == 0L) return@post
                 val status = acquireSurface(holder, generation) ?: return@post
-                if (handleStatus(status)) surfaceAttached = true
+                if (handleStatus(status)) {
+                    surfaceAttached = true
+                    attachedGeneration = generation
+                }
             }
         }
 
@@ -193,13 +200,14 @@ internal class DefaultGraphicsSession(
         // Transient: the platform took the surface away; the session, its device and its render
         // thread stay alive until the next surfaceCreated or close(). The generation turns invalid
         // under surfaceLock, so an acquisition either finished before it (and the release below
-        // undoes it) or never starts; the release is waited for outside the lock.
+        // undoes it) or never starts; the release, of that generation only, is waited for outside
+        // the lock, and none is posted when no surface was created.
         override fun surfaceDestroyed(holder: SurfaceHolder) {
-            synchronized(surfaceLock) {
+            val releasedGeneration = synchronized(surfaceLock) {
                 if (!current(holder)) return
-                liveSurface = 0
+                liveSurface.also { liveSurface = 0 }
             }
-            postAndWait { releaseSurface() }
+            if (releasedGeneration != 0) postAndWait { releaseSurface(releasedGeneration) }
         }
     }
 
@@ -311,15 +319,18 @@ internal class DefaultGraphicsSession(
         }
     }
 
+    // Releases only the detached holder's own surface generation: once surfaceLock is released a
+    // next holder may attach and acquire its surface before this release runs, and that surface is
+    // then left alone (releaseSurface). A holder that never created a surface posts nothing.
     override fun detach(holder: SurfaceHolder) {
-        synchronized(surfaceLock) {
+        val releasedGeneration = synchronized(surfaceLock) {
             if (surface !== holder) return
             registered?.let { holder.removeCallback(it) }
             surface = null
             registered = null
-            liveSurface = 0
+            liveSurface.also { liveSurface = 0 }
         }
-        postAndWait { releaseSurface() }
+        if (releasedGeneration != 0) postAndWait { releaseSurface(releasedGeneration) }
     }
 
     override fun start() {
@@ -387,8 +398,10 @@ internal class DefaultGraphicsSession(
             started = false
             frameArmed = false
             surfaceAttached = false
+            attachedGeneration = 0
             renderReady = false
             Choreographer.getInstance().removeFrameCallback(frameCallback)
+            // nativeDestroy drops the attached surface with the session, so no separate release.
             if (handle != 0L) {
                 NativeGraphics.nativeDestroy(handle)
                 handle = 0L
@@ -459,7 +472,12 @@ internal class DefaultGraphicsSession(
         }
     }
 
-    private fun releaseSurface() {
+    // Releases the outgoing surface `generation` and the render state it carried, and returns at
+    // once unless that generation is the one acquired: a newer surface acquired first, or none,
+    // is left exactly as it is.
+    private fun releaseSurface(generation: Int) {
+        if (attachedGeneration != generation) return
+        attachedGeneration = 0
         frameArmed = false
         renderReady = false
         Choreographer.getInstance().removeFrameCallback(frameCallback)
@@ -503,6 +521,7 @@ internal class DefaultGraphicsSession(
         if (closed.get()) return
         recreated = true
         surfaceAttached = false
+        attachedGeneration = 0
         renderReady = false
         if (handle != 0L) {
             NativeGraphics.nativeDestroy(handle)
@@ -531,6 +550,7 @@ internal class DefaultGraphicsSession(
         if (closed.get() || handle == 0L) return
         if (surfaceAttached) {
             surfaceAttached = false
+            attachedGeneration = 0
             renderReady = false
             if (!handleStatus(NativeGraphics.nativeSurfaceDestroyed(handle))) return
         }
@@ -549,6 +569,7 @@ internal class DefaultGraphicsSession(
         val status = acquireSurface(holder, generation) ?: return
         if (!handleStatus(status)) return
         surfaceAttached = true
+        attachedGeneration = generation
         resizeSurface()
     }
 

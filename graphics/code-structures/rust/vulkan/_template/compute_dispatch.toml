@@ -470,9 +470,10 @@ impl CommandRecorder {
     /// wait), after WorkList::check and DrawList::check: every declared buffer against the one
     /// held for it (FrameBuffers::check_declared), the slot's descriptor sets
     /// (SlotDescriptors::prepare, which resolves every bound BufferId and TextureId and each
-    /// kind's layout), then each running job's and each draw's pipeline and each draw's
-    /// VertexSource::Buffer. A frame its recording would reject returns that error here, with
-    /// nothing acquired.
+    /// kind's layout), then each running job's and each draw's pipeline and the buffer of each
+    /// draw's VertexSource::Buffer that reads a vertex (a count of 0 binds and draws nothing, so
+    /// its zero-byte buffer, which no allocation holds, is not looked up). A frame its recording
+    /// would reject returns that error here, with nothing acquired.
     pub(crate) fn prepare<'a>(
         &self,
         allocator: &mut Allocator,
@@ -491,7 +492,8 @@ impl CommandRecorder {
                 return Err(VulkanError::Pipeline);
             };
             self.pipelines.graphics(kind)?;
-            if let VertexSource::Buffer { id, .. } = command.source {
+            // A draw of one vertex or more reads its buffer; one of none never looks it up.
+            if let VertexSource::Buffer { id, count: 1.. } = command.source {
                 buffers.buffer(id)?;
             }
         }
@@ -731,7 +733,9 @@ impl CommandRecorder {
     }
 
     /// Binds and draws one draw's vertex source: the frame's vertex and index buffers through its
-    /// index range, or a job's VERTEX buffer as `count` unindexed vertices.
+    /// index range, or a job's VERTEX buffer as `count` unindexed vertices. A source of no vertex
+    /// (an empty range, or a count of 0 whose zero-byte buffer no allocation holds) binds and
+    /// draws nothing.
     fn record_vertices(
         &self,
         command: vk::CommandBuffer,
@@ -741,6 +745,9 @@ impl CommandRecorder {
         match source {
             VertexSource::DrawList(range) => {
                 let count = range.end.checked_sub(range.start).ok_or(VulkanError::Pipeline)?;
+                if count == 0 {
+                    return Ok(());
+                }
                 // SAFETY: the vertex buffer holds this frame's DrawList vertices.
                 unsafe {
                     self.device.cmd_bind_vertex_buffers(command, 0, &[buffers.vertices], &[0])
@@ -754,6 +761,9 @@ impl CommandRecorder {
                 unsafe { self.device.cmd_draw_indexed(command, count, 1, range.start, 0, 0) };
             }
             VertexSource::Buffer { id, count } => {
+                if *count == 0 {
+                    return Ok(());
+                }
                 let vertices = buffers.buffer(*id)?;
                 // SAFETY: the buffer is a VERTEX buffer of the frame's work, and the job that
                 // wrote it is ordered before this vertex input by its derived barrier.

@@ -42,7 +42,7 @@ loop = "Choreographer.postFrameCallback drives nativeFrame; the callback is re-a
 idle = "on an idle status the callback is not re-armed; applyScene or play re-arms it (D8)"
 latch = "surfaceDestroyed waits on a CountDownLatch, and every close() caller off the render thread (a second, concurrent one included) waits on the one teardown latch, so the caller returns only after the native call finished; on the render thread close() tears down inline and never waits on itself, and the teardown is claimed apart from the close request, so a render-thread close() runs a teardown an off-thread close() queued but has not run, returns only after nativeDestroy, and leaves the queued one a no-op"
 readiness = "a frame runs, and play() or a re-arm schedules one, only on an attached surface that nativeSurfaceChanged resized without error; any surface loss, release or device recreation clears that readiness until the surface is attached and resized again"
-generation = "each surfaceCreated starts a new surface generation and surfaceDestroyed, detach or close clears it before the release is posted; the clearing and every native acquisition's generation check plus nativeSurfaceCreated hold one lock, so a generation being torn down is never acquired, and the release is posted and waited for outside that lock; a queued surface or device recovery reattaches only the generation it was queued for, and only while it is still live"
+generation = "each surfaceCreated starts a new surface generation and surfaceDestroyed, detach or close clears it before the release is posted; the clearing and every native acquisition's generation check plus nativeSurfaceCreated hold one lock, so a generation being torn down is never acquired, and the release, of that generation only, is posted and waited for outside that lock (none when no surface was created); a release runs only while its generation is the one the render thread acquired, so a detach that a next holder's attach and acquisition overtook never releases that holder's surface; a queued surface or device recovery reattaches only the generation it was queued for, and only while it is still live"
 no_rust_thread = "The Rust side spawns no thread and starts no runtime; it asserts the calling thread in a debug build"
 
 [ordering]
@@ -91,7 +91,10 @@ private fun callbackFor(owner: SurfaceHolder, number: Int) = object : SurfaceHol
         post {
             if (handle == 0L) return@post
             val status = acquireSurface(holder, generation) ?: return@post
-            if (handleStatus(status)) surfaceAttached = true
+            if (handleStatus(status)) {
+                surfaceAttached = true
+                attachedGeneration = generation // the generation a release must name
+            }
         }
     }
 
@@ -111,11 +114,15 @@ private fun callbackFor(owner: SurfaceHolder, number: Int) = object : SurfaceHol
     override fun surfaceDestroyed(holder: SurfaceHolder) {
         // Invalidated under the lock every acquisition holds, before the release is posted: one
         // already holding it finishes first and the release undoes it; no later one starts.
-        synchronized(surfaceLock) {
+        val releasedGeneration = synchronized(surfaceLock) {
             if (!current(holder)) return
-            liveSurface = 0
+            liveSurface.also { liveSurface = 0 }
         }
+        if (releasedGeneration == 0) return // no surface was created, so none to release
         postAndWait { // waited for outside the lock, so the render thread can take it meanwhile
+            // A newer surface acquired first (a next holder's) is never released for this one.
+            if (attachedGeneration != releasedGeneration) return@postAndWait
+            attachedGeneration = 0
             frameArmed = false
             renderReady = false
             Choreographer.getInstance().removeFrameCallback(frameCallback)

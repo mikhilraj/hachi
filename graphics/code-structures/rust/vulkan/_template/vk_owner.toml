@@ -337,7 +337,8 @@ pub enum ResourceClass {
 }
 
 /// A live allocation's slot in the allocator's table and that slot's generation. Generations start
-/// at 1, so no issued id is zero, and a released id never names a later allocation of its slot.
+/// at 1, so no issued id is zero, and never wrap: a slot whose generation reached u32::MAX is
+/// retired once released, so a released id never names a later allocation of its slot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ResourceId {
     slot: u32,
@@ -359,7 +360,9 @@ struct AllocationSlot {
 }
 
 impl AllocationTable {
-    /// Accounts `range` of a `class` block under a fresh id from a free slot.
+    /// Accounts `range` of a `class` block under a fresh id from a free slot whose generation can
+    /// still rise; a slot that issued u32::MAX is retired, and a new slot is pushed instead (an
+    /// index past u32 is VulkanError::OutOfMemory).
     pub fn account(
         &mut self,
         class: ResourceClass,
@@ -367,16 +370,14 @@ impl AllocationTable {
     ) -> Result<ResourceId, VulkanError> {
         let bytes = range.end.checked_sub(range.start).ok_or(VulkanError::OutOfMemory)?;
         let live_bytes = self.live_bytes.checked_add(bytes).ok_or(VulkanError::OutOfMemory)?;
-        let index = match self.slots.iter().position(|slot| slot.live.is_none()) {
-            Some(free) => free,
-            None => {
-                self.slots.push(AllocationSlot { generation: 0, live: None });
-                self.slots.len() - 1
-            }
-        };
+        let reusable = |slot: &AllocationSlot| slot.live.is_none() && slot.generation < u32::MAX;
+        let index = self.slots.iter().position(reusable).unwrap_or(self.slots.len());
         let slot = u32::try_from(index).map_err(|_| VulkanError::OutOfMemory)?;
-        let entry = &mut self.slots[index];
-        entry.generation = entry.generation.wrapping_add(1).max(1);
+        if index == self.slots.len() {
+            self.slots.push(AllocationSlot { generation: 0, live: None });
+        }
+        let entry = self.slots.get_mut(index).ok_or(VulkanError::OutOfMemory)?;
+        entry.generation = entry.generation.checked_add(1).ok_or(VulkanError::OutOfMemory)?;
         entry.live = Some((class, range));
         let id = ResourceId { slot, generation: entry.generation };
         self.live_bytes = live_bytes;
