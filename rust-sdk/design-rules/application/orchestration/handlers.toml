@@ -86,32 +86,45 @@ check = """
 [example]
 code = """
 // crates/circulation/application/src/orchestration/handlers/decide_approval_handler.rs
-use shared_common_domain::models::types::primitives::IdempotencyKey;
-use shared_gateway_domain::interfaces::technical_contracts::LoanGateway;
-use shared_kernel_domain::IdFactory;
-
+use shared_api_domain::ApprovalDecision;
+use shared_common_domain::RunStatus;
+use shared_kernel_domain::{Clock, IdFactory};
+use circulation_domain::interfaces::repositories::CirculationRunRepository;
 use circulation_domain::models::entities::ApprovalRequest;
+use shared_gateway_domain::interfaces::technical_contracts::LoanGateway;
 
 use crate::dtos::ApprovalDto;
 use crate::errors::ApplicationError;
 use crate::messages::commands::DecideApprovalCommand;
 
-pub struct DecideApprovalHandler<G, F>
+#[derive(Clone)]
+pub struct DecideApprovalHandler<T, R, I, C>
 where
-    G: LoanGateway,
-    F: IdFactory,
+    T: LoanGateway,
+    R: CirculationRunRepository,
+    I: IdFactory,
+    C: Clock,
 {
-    gateway: G,
-    ids: F,
+    gateway: T,
+    runs: R,
+    ids: I,
+    clock: C,
 }
 
-impl<G, F> DecideApprovalHandler<G, F>
+impl<T, R, I, C> DecideApprovalHandler<T, R, I, C>
 where
-    G: LoanGateway,
-    F: IdFactory,
+    T: LoanGateway,
+    R: CirculationRunRepository,
+    I: IdFactory,
+    C: Clock,
 {
-    pub fn new(gateway: G, ids: F) -> Self {
-        Self { gateway, ids }
+    pub fn new(gateway: T, runs: R, ids: I, clock: C) -> Self {
+        Self {
+            gateway,
+            runs,
+            ids,
+            clock,
+        }
     }
 
     pub async fn handle(
@@ -119,14 +132,28 @@ where
         command: DecideApprovalCommand,
         request: ApprovalRequest,
     ) -> Result<ApprovalDto, ApplicationError> {
-        // Online-only: the gateway answers, or the run stays AwaitingApproval.
-        let key = IdempotencyKey::from_bytes(self.ids.new_id());
-        let answer = self
+        if request.approval_id() != command.approval_id() {
+            return Err(ApplicationError::Validation(vec![crate::errors::ValidationError::new(
+                "approval_id", "must match the pending approval")]));
+        }
+        let key = shared_common_domain::IdempotencyKey::from_bytes(self.ids.new_id());
+        let response = self
             .gateway
             .decide_approval(command.approval_id(), command.decision(), &key)
             .await?;
-        // The cached request supplies the amount, summary and expiry the wire answer omits.
-        Ok(ApprovalDto::decided(&request, command.decision(), answer.handoff()))
+
+        let dto = ApprovalDto::decided(&request, command.decision(), response.handoff());
+
+        if let Some(mut run) = self.runs.find_waiting_approval(command.approval_id()).await? {
+            match command.decision() {
+                ApprovalDecision::Approved =>
+                    run.acknowledge_approval(command.approval_id(), self.clock.now())?,
+                ApprovalDecision::Denied => run.transition(RunStatus::Cancelled, self.clock.now())?,
+            }
+            self.runs.save(&run).await?;
+        }
+
+        Ok(dto)
     }
 }
 """
