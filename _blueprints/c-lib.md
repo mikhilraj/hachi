@@ -404,7 +404,7 @@ The rust-backend set unchanged, plus two this target needs: `// ABI:` (why a dec
 
 ## 7. File inventory
 
-Every path below is relative to `.code-generation-config/stack/c-lib/`. Counts per sub-folder: folder-structures **20**, design-rules **61**, code-structures **30**, comment-structures **62**, compliance-test-prompts-for-llm-agent **1**. Total **174**: the original 110 plus the 64 config files of 7.8 (7 / 11 / 12 / 34 / 0), all generated now (L-82 as amended on 5th-Nov-2026). The native code waits for the first hot-path admission. The granularity is decided (L-67): each of the eight ABI declaration kinds keeps its own rule, template and comment files, because the per-kind `[header_contract]` is what the abi compliance scan reads; no abi category is collapsed.
+Every path below is relative to `.code-generation-config/stack/c-lib/`. Counts per sub-folder: folder-structures **20**, design-rules **61**, code-structures **30**, comment-structures **64**, compliance-test-prompts-for-llm-agent **1**. Total **176**: 112 files plus the 64 config files of 7.8 (7 / 11 / 12 / 34 / 0), all generated now (L-82 as amended on 5th-Nov-2026). The native code waits for the first hot-path admission. The granularity is decided (L-67): each of the eight ABI declaration kinds keeps its own rule, template and comment files, because the per-kind `[header_contract]` is what the abi compliance scan reads; no abi category is collapsed.
 
 ### 7.1 folder-structures/ (20 files: 13 + the 7 of 7.8)
 
@@ -544,7 +544,7 @@ code-structures/c/shared/_template/toolchain/versions.toml                      
 code-structures/c/shared/_template/toolchain/clang_format.toml                   (.clang-format keys of D14)   (12)
 ```
 
-### 7.4 comment-structures/ (62 files: 28 + the 34 of 7.8)
+### 7.4 comment-structures/ (64 files: 30 + the 34 of 7.8)
 
 Same `[metadata]` + `[[sections]]` shape as rust-backend (`order`, `name`, `required`, `type`, `description`, `validation = "min_length:N"` in words, `example`, `allow_none`, `none_meaning`, `common_values`); every template whose rendered block carries stakeholder lines (the `doxygen_block` templates of hand-written C and the `hash_comment` templates) includes the eight stakeholder sections with one `[[sections]] type = "include" path = ".code-generation-config/stack/_cross_target/comment-structures/_stakeholder_metadata.toml"` entry where the source puts order 9, never re-declared (`_cross_target` §6.3); the abi templates and the `doxygen_inline` templates carry no include entry, because no stakeholder line reaches the generated header or an inline block (6.3). Additions: `comment_format = "doxygen_block"` | `"doxygen_inline"` | `"hash_comment"`; each rendered section carries `tag` (e.g. `tag = "@param[in]"`, `tag = "@retval"`, `tag = "@note Thread-safety:"`); abi templates carry `exported_via_cbindgen = true`, `authored_in = "rust_doc_comment"` and `stakeholder_block = "none"` (citing the generated-header row of `_rendering.toml [exemptions]`). `_fallback/module.toml` reuses composition_root/module.toml's `[roles]` + `[role_requirements]` device for file roles (`toolchain`, `check_script`, `test_cpp`); it never applies inside `c/include/` and there is no item-level fallback.
 
@@ -554,13 +554,14 @@ comment-structures/modules/_template/abi/functions/{method}.toml                
 comment-structures/modules/_template/abi/callbacks/{typedef,struct,inline-field,method}.toml              4   (typedef = the five callback typedefs, with @note Deadline:)
 comment-structures/modules/_template/abi/vocabulary/{struct,inline-field,enum,inline-variant,typedef}.toml 5   (struct includes the five callback payloads and core_config_t)
 comment-structures/modules/_template/verification/abi_tests/{module}.toml                                 1
-comment-structures/modules/_template/examples/hosts/{module,function}.toml                                2   (15)
+comment-structures/modules/_template/examples/hosts/{module,function,struct}.toml                         3   (16)  (struct = the host-owned record struct, host_state_t)
 
 comment-structures/shared/_template/abi/header/{module}.toml                                              1   (the cbindgen banner; no stakeholder lines)
 comment-structures/shared/_template/abi/status/{enum,inline-variant,function}.toml                        3   (function = status_message, last_error_detail)
 comment-structures/shared/_template/abi/buffers/{struct,inline-field,function}.toml                       3   (struct = str_t, bytes_t, buf_t, error_detail_t; function = buf_free, id_to_string)
 comment-structures/shared/_template/abi/version/{function,inline-constant}.toml                           2
-comment-structures/shared/_template/verification/support/{module,macro,function}.toml                     3   (12)
+comment-structures/shared/_template/verification/support/{module,macro,function}.toml                     3
+comment-structures/shared/_template/verification/abi_test_cpp/{module}.toml                               1   (13)  (the @file block of test_header_cpp.cpp)
 
 comment-structures/_fallback/module.toml                                                                  1
 ```

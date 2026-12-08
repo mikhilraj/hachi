@@ -1,9 +1,9 @@
 # `c-lib/` — file structure
 
-Generated from the tree on disk. **175 files**: folder-structures 20, design-rules 61, code-structures 30, comment-structures 63, compliance 1.
+Generated from the tree on disk. **176 files**: folder-structures 20, design-rules 61, code-structures 30, comment-structures 64, compliance 1.
 
 ```text
-c-lib/ (175 files)
+c-lib/ (176 files)
 ├── code-structures/ (30 files)
 │   └── c/ (30 files)
 │       ├── modules/ (12 files)
@@ -49,11 +49,11 @@ c-lib/ (175 files)
 │                   ├── abi_test_cpp.toml
 │                   ├── check_exports.toml
 │                   └── support.toml
-├── comment-structures/ (63 files)
+├── comment-structures/ (64 files)
 │   ├── _fallback/ (1 files)
 │   │   └── module.toml
-│   ├── modules/ (35 files)
-│   │   └── _template/ (35 files)
+│   ├── modules/ (36 files)
+│   │   └── _template/ (36 files)
 │   │       ├── abi/ (12 files)
 │   │       │   ├── callbacks/ (4 files)
 │   │       │   │   ├── inline-field.toml
@@ -71,10 +71,11 @@ c-lib/ (175 files)
 │   │       │       ├── inline-variant.toml
 │   │       │       ├── struct.toml
 │   │       │       └── typedef.toml
-│   │       ├── examples/ (2 files)
-│   │       │   └── hosts/ (2 files)
+│   │       ├── examples/ (3 files)
+│   │       │   └── hosts/ (3 files)
 │   │       │       ├── function.toml
-│   │       │       └── module.toml
+│   │       │       ├── module.toml
+│   │       │       └── struct.toml
 │   │       ├── native/ (18 files)
 │   │       │   ├── constants/ (4 files)
 │   │       │   │   ├── enum.toml

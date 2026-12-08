@@ -1,12 +1,15 @@
 """Regression tests for declaration masking and boundary-checker lexing."""
 
+import codecs
 import io
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from contextlib import redirect_stdout
 from importlib.util import find_spec
@@ -1350,6 +1353,68 @@ class RepositoryScriptTests(unittest.TestCase):
             with self.subTest(locale=locale), mock.patch.dict(os.environ, {"LC_ALL": locale}):
                 self.assertCountEqual(self.check_script("check_module_files.sh", 1), expected)
 
+    def test_module_files_byte_order_marks_multi_dollar_strings_and_root_files(self):
+        sources = {
+            "android/app/src/Bom.kt": codecs.BOM_UTF8 + b"class A\nclass B\n",
+            # After n dollar signs, a string interpolates only after n of them: its ${ is text.
+            "android/app/src/Multi.kt": b'class A\nval s = $$"cost: ${"\nclass B\nclass C\n',
+            "android/app/src/MultiRaw.kt": b'class A\nval s = $$"""x ${ y"""\nclass B\n',
+            "android/app/src/MultiInterpolation.kt": b'class A\nval s = $$"a $${f("}")} b"\nclass B\n',
+            "android/app/src/Interpolation.kt": b'class A\nval s = "a ${"}"}"\n',
+            "sdk/src/a/mod.rs": "mod é;\npub use é::Y;\n".encode(),
+            "sdk/src/b/mod.rs": codecs.BOM_UTF8 + b"mod x;\nmod r#type;\n",
+            "workers/w/src/w/__init__.py": codecs.BOM_UTF8 + b'"""Doc."""\n',
+            "mod.rs": b"pub fn f() {}\n",
+            "lib.rs": b"pub fn g() {}\n",
+            "__init__.py": b"x = 1\n",
+        }
+        for name, data in sources.items():
+            path = self.root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+        expected = [f"android/app/src/{name}: more than one top-level non-private type declaration"
+                    for name in ("Bom.kt:2", "Multi.kt:3", "MultiRaw.kt:3", "MultiInterpolation.kt:3")]
+        expected += ["mod.rs:1: pub fn f() {}", "lib.rs:1: pub fn g() {}", "__init__.py:1: x = 1"]
+        for locale in ("C", "en_US.UTF-8"):
+            with self.subTest(locale=locale), mock.patch.dict(os.environ, {"LC_ALL": locale}):
+                self.assertCountEqual(self.check_script("check_module_files.sh", 1), expected)
+                # In a UTF-8 locale, awk used to stop at a non-ASCII byte (towc: multibyte conversion failure).
+                self.assertNotIn("awk:", self.stderr)
+                self.assertIn("check_module_files: 7 violation(s); a module file only names its children (L-148)",
+                              self.stderr)
+
+    def test_module_files_stop_at_once_on_a_signal(self):
+        directory = self.root / "android/app/src"
+        directory.mkdir(parents=True)
+        for n in range(600):
+            (directory / f"F{n}.kt").write_text(f"class F{n}\n", encoding="utf-8")
+        subprocess.run(["git", "add", "."], cwd=self.root, check=True)
+        script = Path(check_config.__file__).resolve().parent.parent / "repo-scripts/check_module_files.sh"
+
+        def default_signals():
+            # A background job can inherit an ignored signal, which bash then cannot trap.
+            for number in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
+                signal.signal(number, signal.SIG_DFL)
+
+        for number, group in ((signal.SIGTERM, False), (signal.SIGHUP, False), (signal.SIGINT, True)):
+            with self.subTest(signal=number.name), tempfile.TemporaryDirectory() as tmp:
+                process = subprocess.Popen(["bash", script], cwd=self.root, env={**os.environ, "TMPDIR": tmp},
+                                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                           start_new_session=True, preexec_fn=default_signals)
+                # The file list appears just before the scan, which takes seconds for 600 files.
+                deadline = time.monotonic() + 60
+                while not os.listdir(tmp) and process.poll() is None and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                time.sleep(0.2)
+                if group:
+                    os.killpg(process.pid, number)
+                else:
+                    process.send_signal(number)
+                out, _ = process.communicate(timeout=60)
+                self.assertEqual(process.returncode, -number, out)
+                self.assertEqual(out, "")
+                self.assertEqual(os.listdir(tmp), [])
+
     def test_gates_fail_when_git_cannot_read_the_index(self):
         self.write_project_identity()
         (self.root / "Two.kt").write_text("class A\nclass B\n", encoding="utf-8")
@@ -1449,6 +1514,127 @@ class RepositoryScriptTests(unittest.TestCase):
                                      [f"rename-check: {hits} occurrence(s) outside the derived-identifier positions"])
                     path.unlink()
 
+
+    def test_rename_reads_unicode_escapes_as_aapt2_does(self):
+        # aapt2 reads a \uXXXX escape as one escaped character: a space, a newline or a
+        # quote it yields is kept, never folded, trimmed or read as a quote mark.
+        u = "\\u"
+        cfg = self.root / ".code-generation-config/config"
+        cfg.mkdir(parents=True)
+        resources = self.root / "android/app/src/main/res/values/strings.xml"
+        resources.parent.mkdir(parents=True)
+        for display_name, text, allowed in (
+            ("Acme Labs", f"Acme{u}0020{u}0020Labs", False),
+            ("Acme Labs", f"Acme{u}000aLabs", False),
+            ("Acme Labs", f"Acme{u}0022 Labs", False),
+            ("Acme Labs", f"Acme Labs{u}0020", False),
+            ("AcmeA", f"Acme\\{u}0041", False),
+            ("Acme Labs", f"Acme{u}0020Labs", True),
+            ('Acme "Plus"', f"Acme {u}0022Plus{u}0022", True),
+            ("AcmeA", "Acme&#92;u0041", True),
+        ):
+            with self.subTest(display_name=display_name, text=text):
+                (cfg / "project.toml").write_text(f"name = 'acme'\ndisplay_name = '{display_name}'\n"
+                                                  "env_prefix = 'ACME'\nc_prefix = 'acme'\n", encoding="utf-8")
+                source = f'<string name="app_name">{text}</string>'
+                resources.write_text(source + "\n", encoding="utf-8")
+                if allowed:
+                    self.assertEqual(self.check_script("rename.sh", 0, "--check"), ["rename-check: OK"])
+                    continue
+                hits = sum(value in source.lower() for value in {"acme", display_name.lower()})
+                self.assertEqual(self.check_script("rename.sh", 1, "--check"),
+                                 [f"android/app/src/main/res/values/strings.xml:1:{source}"] * hits +
+                                 [f"rename-check: {hits} occurrence(s) outside the derived-identifier positions"])
+
+    def test_rename_accepts_a_base_url_that_rustfmt_moves_below_its_constant(self):
+        cfg = self.root / ".code-generation-config/config"
+        cfg.mkdir(parents=True)
+        (cfg / "project.toml").write_text(
+            'name = "acme"\ndisplay_name = "Acme"\nenv_prefix = "ACME"\nc_prefix = "acme"\n'
+            'base_url_production = "https://api.acme-cloud.example.com/v1"\n'
+            'base_url_staging = "https://staging.acme-cloud.example.com/v1"\n', encoding="utf-8")
+        constants = self.root / "sdk/crates/shared/common/domain/src/constants/environment_constants.rs"
+        constants.parent.mkdir(parents=True)
+        constants.write_text('pub const BASE_URL_PRODUCTION: &str =\n    "https://api.acme-cloud.example.com/v1";\n'
+                             'pub const BASE_URL_STAGING: &str =\n    "https://staging.acme-cloud.example.com/v1";\n',
+                             encoding="utf-8")
+        defaults = self.root / "backend/crates/config/src/defaults.rs"
+        defaults.parent.mkdir(parents=True)
+        defaults.write_text('const DEFAULT_DEVICE_LINK_URL: &str =\n    "https://api.acme-cloud.example.com/link";\n',
+                            encoding="utf-8")
+        self.assertEqual(self.check_script("rename.sh", 0, "--check"), ["rename-check: OK"])
+        # The host passes only as the lone literal directly below a line that names its key.
+        url = '    "https://api.acme-cloud.example.com/v1";'
+        for name, source in (
+            ("sdk/src/other.rs", f"pub const OTHER: &str =\n{url}"),
+            ("sdk/src/gap.rs", f"pub const BASE_URL_PRODUCTION: &str =\n\n{url}"),
+            ("sdk/src/comment.rs", f"pub const BASE_URL_PRODUCTION: &str =\n{url} // acme"),
+            ("docs/config.md", f"BASE_URL_PRODUCTION =\n{url}"),
+        ):
+            with self.subTest(name=name):
+                path = self.root / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(source + "\n", encoding="utf-8")
+                lines = source.splitlines()
+                # The project name and the production host are scanned as separate values.
+                self.assertEqual(self.check_script("rename.sh", 1, "--check"),
+                                 [f"{name}:{len(lines)}:{lines[-1]}"] * 2 +
+                                 ["rename-check: 2 occurrence(s) outside the derived-identifier positions"])
+                path.unlink()
+
+    def test_rename_decodes_toml_hex_escapes(self):
+        cfg = self.root / ".code-generation-config/config"
+        cfg.mkdir(parents=True)
+        # TOML 1.1 reads \x41 as A, so the display name is AcmeA.
+        (cfg / "project.toml").write_text('name = "orbit"\ndisplay_name = "Acme\\x41"\nenv_prefix = "ORBIT"\n'
+                                          'c_prefix = "orbit"\n', encoding="utf-8")
+        (self.root / "notes.md").write_text("the AcmeA app\n", encoding="utf-8")
+        self.assertEqual(self.check_script("rename.sh", 1, "--check"),
+                         ["notes.md:1:the AcmeA app",
+                          "rename-check: 1 occurrence(s) outside the derived-identifier positions"])
+
+    def test_rename_fails_when_a_tracked_file_cannot_be_read(self):
+        if os.geteuid() == 0:
+            self.skipTest("root reads a file with mode 000")
+        self.write_project_identity("Acme Labs")
+        note = self.root / "docs/n.md"
+        note.parent.mkdir()
+        note.write_text("the Acme Labs app\n", encoding="utf-8")
+        subprocess.run(["git", "add", "."], cwd=self.root, check=True)
+        self.check_script("rename.sh", 1, "--check", stage=False)
+        note.chmod(0)
+        self.addCleanup(note.chmod, 0o644)
+        self.assertEqual(self.check_script("rename.sh", 2, "--check", stage=False), [])
+        self.assertIn("rename.sh: cannot read tracked file docs/n.md: Permission denied", self.stderr)
+
+    def test_rename_keeps_a_newline_in_a_file_name_inside_its_hit(self):
+        self.write_project_identity()
+        (self.root / "new\nline.txt").write_text("acme\n", encoding="utf-8")
+        self.assertEqual(self.check_script("rename.sh", 1, "--check"),
+                         ["new\\nline.txt:1:acme",
+                          "rename-check: 1 occurrence(s) outside the derived-identifier positions"])
+        (self.root / "new\nline.txt").unlink()
+        # A file whose name only ends in a resource path is not that resource.
+        resources = self.root / "notes\nandroid/app/src/main/res/values/strings.xml"
+        resources.parent.mkdir(parents=True)
+        resources.write_text('<string name="app_name">Acme</string>\n', encoding="utf-8")
+        self.assertEqual(self.check_script("rename.sh", 1, "--check"),
+                         ['notes\\nandroid/app/src/main/res/values/strings.xml:1:<string name="app_name">Acme</string>',
+                          "rename-check: 1 occurrence(s) outside the derived-identifier positions"])
+
+    def test_rename_reads_multiline_appx_attributes_and_instructions(self):
+        self.write_project_identity("Acme Labs")
+        appx = self.root / "desktop/packaging/AppxManifest.xml"
+        appx.parent.mkdir(parents=True)
+        # An attribute can span lines, and XML reads a newline in its value as a space.
+        appx.write_text('<uap:VisualElements DisplayName=\n    "Acme Labs"\n    Description="x"/>\n'
+                        '<Application DisplayName="Acme\nLabs"/>\n', encoding="utf-8")
+        self.assertEqual(self.check_script("rename.sh", 0, "--check"), ["rename-check: OK"])
+        # A processing instruction ends only at ?>, so an element inside it is no position.
+        appx.write_text('<?note a="x>"\n<DisplayName>Acme Labs</DisplayName>\n?>\n', encoding="utf-8")
+        self.assertEqual(self.check_script("rename.sh", 1, "--check"),
+                         ["desktop/packaging/AppxManifest.xml:2:<DisplayName>Acme Labs</DisplayName>"] * 2 +
+                         ["rename-check: 2 occurrence(s) outside the derived-identifier positions"])
 
 class TodoReportTests(unittest.TestCase):
     def test_todo_names_checks_as_the_report_does(self):

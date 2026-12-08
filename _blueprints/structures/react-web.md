@@ -1,9 +1,9 @@
 # `react-web/` — file structure
 
-Generated from the tree on disk. **294 files**: folder-structures 36, design-rules 52, code-structures 52, comment-structures 153, compliance 1.
+Generated from the tree on disk. **296 files**: folder-structures 36, design-rules 52, code-structures 52, comment-structures 155, compliance 1.
 
 ```text
-react-web/ (294 files)
+react-web/ (296 files)
 ├── code-structures/ (52 files)
 │   └── typescript/ (52 files)
 │       ├── api-client/ (8 files)
@@ -86,7 +86,7 @@ react-web/ (294 files)
 │       └── workers/ (1 files)
 │           └── _template/ (1 files)
 │               └── worker.toml
-├── comment-structures/ (153 files)
+├── comment-structures/ (155 files)
 │   ├── api-client/ (23 files)
 │   │   └── _template/ (23 files)
 │   │       ├── client/ (3 files)
@@ -120,8 +120,8 @@ react-web/ (294 files)
 │   │       └── testing/ (2 files)
 │   │           ├── file.toml
 │   │           └── function.toml
-│   ├── app/ (24 files)
-│   │   └── _template/ (24 files)
+│   ├── app/ (25 files)
+│   │   └── _template/ (25 files)
 │   │       ├── environment/ (3 files)
 │   │       │   ├── file.toml
 │   │       │   ├── function.toml
@@ -130,11 +130,12 @@ react-web/ (294 files)
 │   │       │   ├── component.toml
 │   │       │   ├── file.toml
 │   │       │   └── type.toml
-│   │       ├── ipc/ (4 files)
+│   │       ├── ipc/ (5 files)
 │   │       │   ├── file.toml
 │   │       │   ├── function.toml
 │   │       │   ├── inline-constant.toml
-│   │       │   └── type.toml
+│   │       │   ├── type.toml
+│   │       │   └── union.toml
 │   │       ├── oidc/ (3 files)
 │   │       │   ├── file.toml
 │   │       │   ├── function.toml
@@ -213,7 +214,7 @@ react-web/ (294 files)
 │   │       │   └── type.toml
 │   │       ├── constants/ (2 files)
 │   │       │   ├── file.toml
-│   │       │   └── inline-constant.toml
+│   │       │   └── union.toml
 │   │       ├── hooks/ (3 files)
 │   │       │   ├── file.toml
 │   │       │   ├── hook.toml
@@ -233,16 +234,17 @@ react-web/ (294 files)
 │   │           ├── function.toml
 │   │           ├── type.toml
 │   │           └── union.toml
-│   ├── i18n/ (16 files)
-│   │   └── _template/ (16 files)
+│   ├── i18n/ (17 files)
+│   │   └── _template/ (17 files)
 │   │       ├── errors/ (2 files)
 │   │       │   ├── file.toml
 │   │       │   └── function.toml
-│   │       ├── extension/ (4 files)
+│   │       ├── extension/ (5 files)
 │   │       │   ├── file.toml
 │   │       │   ├── function.toml
 │   │       │   ├── inline-constant.toml
-│   │       │   └── type.toml
+│   │       │   ├── type.toml
+│   │       │   └── union.toml
 │   │       ├── format/ (2 files)
 │   │       │   ├── file.toml
 │   │       │   └── function.toml
@@ -277,7 +279,7 @@ react-web/ (294 files)
 │   │       │   └── type.toml
 │   │       ├── constants/ (2 files)
 │   │       │   ├── file.toml
-│   │       │   └── inline-constant.toml
+│   │       │   └── union.toml
 │   │       └── hooks/ (2 files)
 │   │           ├── file.toml
 │   │           └── hook.toml
@@ -302,7 +304,7 @@ react-web/ (294 files)
 │   │       │   └── file.toml
 │   │       └── tokens/ (2 files)
 │   │           ├── file.toml
-│   │           └── inline-constant.toml
+│   │           └── union.toml
 │   ├── wasm/ (7 files)
 │   │   └── _template/ (7 files)
 │   │       ├── loader/ (3 files)

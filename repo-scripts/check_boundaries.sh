@@ -8165,12 +8165,17 @@ if [ -d web ]; then
       function statement_key(word) {
         return word ~ /^(return|throw|new|class|delete|super|try|catch|finally|while|do|for|switch|break|continue|debugger|let|var)$/
       }
-      function member_follower(key, kind, value, punct) {
+      function member_follower(key, kind, value, punct, line_break) {
         if (punct ~ /^[:?(<]$/) return 1
         if (statement_key(key)) return 0
         if (key ~ /^(readonly|get|set)$/ && (kind ~ /^(word|string|number)$/ || punct == "[")) return 1
         if (key == "abstract" && kind == "word" && value == "new") return 1
-        return punct ~ /^[,;}]$/
+        return punct ~ /^[,;}]$/ || next_member(kind, punct, line_break)
+      }
+      # A line break ends a member that has no type, like a separator does.
+      # A key or an index signature on the next line then starts another member.
+      function next_member(kind, punct, line_break) {
+        return line_break && (kind ~ /^(word|string|number)$/ || punct == "[")
       }
       # An identifier named as or satisfies can end a type. An operand after
       # it shows that the word was the assertion operator of a value.
@@ -8182,6 +8187,11 @@ if [ -d web ]; then
         return (kind ~ /^(number|string|regex|static_template|expression|interpolation)$/ ||
                 punct ~ /^[{(]$/ || (prefix != "void" && punct == "[") ||
                 (prefix == "yield" && punct == "*") || (kind == "word" && value !~ /^(extends|is)$/))
+      }
+      # A type operator takes the next word as its operand, so that word is
+      # never the subject of a predicate.
+      function type_operator(word) {
+        return word ~ /^(typeof|keyof|unique|readonly|infer)$/
       }
       function adjacent_type_words(left, right) {
         return (left !~ /^(abstract|get|set|readonly|keyof|typeof|unique|infer|asserts|extends|is|in|as)$/ &&
@@ -8197,9 +8207,11 @@ if [ -d web ]; then
       function type_value_prefix(prev) {
         return prev ~ /^(=>|extends|is-predicate|keyof|readonly|[:|&=?(\[<,])$/
       }
-      function signature_tail(p, signature) {
+      # A member signature without a return type can also end at a line break,
+      # before the next member or a call signature.
+      function signature_tail(p, signature, kind, line_break) {
         if (signature == "fn") return p == "=>"
-        return p == ":" || p ~ /^[;,}]$/
+        return p == ":" || p ~ /^[;,}]$/ || next_member(kind, p, line_break) || (line_break && p ~ /^[(<]$/)
       }
       function non_parameter_word(value) {
         return value ~ /^(break|case|catch|class|const|continue|debugger|default|delete|do|else|export|extends|false|finally|for|function|if|import|in|instanceof|new|null|return|super|switch|throw|true|try|typeof|var|void|while|with)$/
@@ -8422,6 +8434,7 @@ if [ -d web ]; then
           # infer constraint or an asserts predicate, which may span lines.
           key_start = (!angles[depth] && type_group[depth] == "{" && (previous ~ /^[{,;]$/ || type_suffix[depth] == "readonly" ||
                        (expect_member_punct && member_word ~ /^(get|set|readonly)$/) ||
+                       ((expect_member_punct || type_suffix[depth] == "optional-method") && next_member(kind, punct, newline)) ||
                        (newline && (!regex_ok || previous ~ /^(void|await|yield)$/) &&
                         previous !~ /^(typeof|keyof|readonly|extends|is-predicate|infer|unique|abstract|:|statement-colon)$/ &&
                         !(kind == "word" && ((value == "is" && previous == "predicate-subject") ||
@@ -8449,7 +8462,7 @@ if [ -d web ]; then
           if ((type_group[depth] == "{" && binding[depth,"kind"] != "obj" &&
                ((!angles[depth] && invalid_member_token(previous, punct)) ||
                 (!angles[depth] && punct == "{" && (key_start || (member_colon[depth] && !type_value_prefix(previous)))) ||
-                (expect_member_punct && !member_follower(member_word, kind, value, punct)) ||
+                (expect_member_punct && !member_follower(member_word, kind, value, punct, newline)) ||
                 (statement_key(word_prefix) && punct !~ /^[:?(<]$/) ||
                 (!newline && previous == ")" && kind != "punct") ||
                 (!newline && word_prefix && kind == "word" && adjacent_type_words(word_prefix, value)))) ||
@@ -8473,11 +8486,12 @@ if [ -d web ]; then
           expected = type_suffix[depth]
           delete type_suffix[depth]
           if (expected == "optional" || expected == "optional-method") {
-            if (punct !~ /^[],):;}]$/ && !(type_group[depth] == "{" && punct ~ /^[<(]$/)) value_expression()
+            if (punct !~ /^[],):;}]$/ && !(type_group[depth] == "{" && punct ~ /^[<(]$/) &&
+                !(expected == "optional-method" && next_member(kind, punct, newline))) value_expression()
           } else if (expected == "type-parameter") {
             if (kind != "word") value_expression()
           } else if (expected ~ /^(fn|member)$/) {
-            if (!signature_tail(punct, expected)) value_expression()
+            if (!signature_tail(punct, expected, kind, newline)) value_expression()
           } else if (expected == "number") {
             if (kind != "number") value_expression()
           } else if (value != expected) value_expression()
@@ -8560,10 +8574,11 @@ if [ -d web ]; then
                  !vite_predicate(at-1) && !(vv[at-1] == "asserts" && vp[at-2] ~ /^(:|=>)$/)))
       }
       # The is of a type predicate follows its subject on the same line, or on any
-      # line after asserts and the subject. Any other is names a type or a member.
+      # line after asserts and the subject. Any other is names a type or a member,
+      # including the operand of a type operator.
       function vite_predicate(at) {
         return (vk[at] == "word" && vv[at] == "is" && vk[at-1] == "word" &&
-                ((vl[at-1] == vl[at] && vp[at-2] ~ /^(:|=>)$/) ||
+                ((vl[at-1] == vl[at] && vp[at-2] ~ /^(:|=>)$/ && !type_operator(vv[at-1])) ||
                  (vk[at-2] == "word" && vv[at-2] == "asserts" && vp[at-3] ~ /^(:|=>)$/)))
       }
       # The previous token as the type grammar reads it.
@@ -8575,6 +8590,7 @@ if [ -d web ]; then
       # infer constraint or an asserts predicate, which may span lines.
       function vite_member_start(at, previous_key) {
         return (vp[at-1] ~ /^[{;,]$/ || (previous_key == at-1 && vv[at-1] ~ /^(get|set|readonly)$/) ||
+                (previous_key == at-1 && next_member(vk[at], vp[at], vl[at-1] < vl[at])) ||
                 (vv[at] == "readonly" && vp[at-1] ~ /^[+-]$/ && vp[at-2] == "{") ||
                 (vl[at-1] < vl[at] && (vk[at-1] ~ /^(word|string|number)$/ || vp[at-1] ~ /^[])}>]$/) &&
                  vv[at-1] !~ /^(typeof|keyof|extends|infer|unique|abstract)$/ && !vite_predicate(at-1) &&
@@ -8637,7 +8653,7 @@ if [ -d web ]; then
                 # A grouped object type can have an unannotated keyword property.
                 if (opener[level-1] == "(" && head[level-1] == "pattern" &&
                     vk[j] == "word" && vp[j+1] ~ /^[,;}]$/) continue
-                if (!member_follower((vk[j] == "word" ? vv[j] : ""), vk[j+1], vv[j+1], vp[j+1])) break
+                if (!member_follower((vk[j] == "word" ? vv[j] : ""), vk[j+1], vv[j+1], vp[j+1], vl[j+1] > vl[j])) break
               } else if (p == "[") {
                 key_end[level] = vite_type_group(j)
                 # A computed property can have an expression before its type.
@@ -8694,7 +8710,7 @@ if [ -d web ]; then
             if (opener[level] p !~ /^(<>|\(\)|\[\]|\{\})$/) break
             if (generic_params[level] && vp[j+1] != "(") break
             if (p == ">") { generic_end = j; generic_kind = generic_params[level] }
-            if (params[level] && !signature_tail(vp[j+1], params[level])) break
+            if (params[level] && !signature_tail(vp[j+1], params[level], vk[j+1], vl[j+1] > vl[j])) break
             delete params[level]
             if (p != ">") nested--
             delete has_extends[level]; delete conditional[level]
@@ -8710,9 +8726,10 @@ if [ -d web ]; then
               break
             }
           } else if (vk[j] == "word") {
+            # A member key has passed member_follower, so it is a name, not an operator.
             member = (vp[j-1] == "." || (opener[level] == "[" && vp[j-1] ~ /^[,\[]$/ &&
                       (vp[j+1] == ":" || (vp[j+1] == "?" && vp[j+2] == ":"))) ||
-                      (opener[level] == "{" && key_end[level] == j && vp[j+1] ~ /^[:?(<]$/))
+                      (opener[level] == "{" && key_end[level] == j))
             if (member || (opener[level] == "(" && head[level] == "name" && vp[j+1] ~ /^[:?]$/)) continue
             if ((vv[j] ~ /^(as|satisfies)$/ && !mapped_key[level] && vite_as_operator(j)) ||
                 vv[j] ~ /^(delete|instanceof|return|throw|function|class|super|let|var|const|try|catch|finally|do|while|for|switch|if|else|break|continue|debugger)$/ ||
@@ -8742,8 +8759,10 @@ if [ -d web ]; then
             if (method) key_end[level] = j
             if (has_extends[level]) { delete has_extends[level]; conditional[level]++ }
             # Optional members, parameters and tuple elements also use a question mark.
-            else if (opener[level] == "<" || length(vp[j+1]) != 1 || !index(":(<,)]};", vp[j+1]) ||
-                     (vp[j+1] ~ /^[(<]$/ && !method)) break
+            # An optional member without a type can end at a line break.
+            else if ((opener[level] == "<" || length(vp[j+1]) != 1 || !index(":(<,)]};", vp[j+1]) ||
+                      (vp[j+1] ~ /^[(<]$/ && !method)) &&
+                     !(method && next_member(vk[j+1], vp[j+1], vl[j+1] > vl[j]))) break
           } else if (p == ":" && conditional[level]) conditional[level]--
           else if (p == ":" && opener[level] == "{") {
             if (member_colon[level]) break
@@ -9035,7 +9054,7 @@ if [ -d web ]; then
             if (word ~ /^(void|await|yield)$/ && class_member_type[depth] && previous ~ /^(=>|:|statement-colon|\||&|is-predicate|keyof|typeof|asserts)$/) regex_ok = 0
             predicate = (!member && word == "is" && (!newline || previous == "predicate-subject") &&
                          predicate_name && previous ~ /^[A-Za-z_$]/)
-            predicate_name = (!member && previous ~ /^(=>|:|statement-colon|asserts)$/)
+            predicate_name = (!member && previous ~ /^(=>|:|statement-colon|asserts)$/ && !type_operator(word))
             if (for_of && !member) {
               delete in_for[depth]
               if (mode == "vite") vite_statement_end[nt] = 1

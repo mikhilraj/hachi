@@ -35,11 +35,14 @@ check_rust() {
     local kind=$2
     local out
     # The environment passes the path verbatim (awk -v would expand its backslashes); a
-    # newline in it is shown as \n, so each finding stays one report line.
-    out=$(MODULE_FILE="$file" awk -v kind="$kind" '
+    # newline in it is shown as \n, so each finding stays one report line. Byte mode: a
+    # module name can hold non-ASCII letters (mod \303\251;), which [\200-\377] matches in
+    # every awk only under the C locale; rustc also skips a leading UTF-8 byte order mark.
+    out=$(MODULE_FILE="$file" LC_ALL=C awk -v kind="$kind" '
         BEGIN { file = ENVIRON["MODULE_FILE"]; gsub(/\n/, "\\n", file); inblock = 0; instr = 0; inraw = 0; raw_end = ""; attr_depth = 0; inuse = 0; setup = 0; reported = 0 }
         {
             sub(/\r$/, "")
+            if (FNR == 1) { sub(/^\357\273\277/, "") }
             line = $0
             out = ""
             i = 1
@@ -168,7 +171,7 @@ check_rust() {
                     gsub(/^[ \t]+/, "", l)
                     continue
                 }
-                if (l ~ /^(pub(\([^)]*\))?[ \t]+)?mod[ \t]+[A-Za-z_][A-Za-z0-9_]*[ \t]*;/) {
+                if (l ~ /^(pub(\([^)]*\))?[ \t]+)?mod[ \t]+(r#)?[A-Za-z_\200-\377][A-Za-z0-9_\200-\377]*[ \t]*;/) {
                     semi = index(l, ";")
                     l = substr(l, semi + 1)
                     gsub(/^[ \t]+/, "", l)
@@ -215,11 +218,11 @@ check_rust() {
     fi
 }
 
-# Python __init__.py.
+# Python __init__.py. Byte mode, as for Rust; Python also skips a leading byte order mark.
 check_python() {
     local file=$1
     local out
-    out=$(MODULE_FILE="$file" awk '
+    out=$(MODULE_FILE="$file" LC_ALL=C awk '
         BEGIN { file = ENVIRON["MODULE_FILE"]; gsub(/\n/, "\\n", file); doc = ""; inimport = 0; inall = 0; reported = 0; seen = 0 }
 
         function trim(s) {
@@ -294,6 +297,7 @@ check_python() {
 
         {
             sub(/\r$/, "")
+            if (FNR == 1) { sub(/^\357\273\277/, "") }
             line = $0
             if (doc != "") {
                 cpos = find_close_delim(line, doc)
@@ -408,6 +412,16 @@ check_kotlin() {
     out=$(MODULE_FILE="$file" LC_ALL=C awk '
         BEGIN { file = ENVIRON["MODULE_FILE"]; gsub(/\n/, "\\n", file); depth = 0; inblock = 0; pending_priv = 0; count = 0; sp = 0 }
 
+        # A string after a run of n dollar signs ($$"..." or $$"""...""") interpolates only
+        # after n of them, so its ${ is text. Returns what opens an interpolation there.
+        function interpolation_open(line, i,    n, open) {
+            n = 0
+            while (i - n > 1 && substr(line, i - n - 1, 1) == "$") { n++ }
+            open = "{"
+            do { open = "$" open } while (--n > 0)
+            return open
+        }
+
         function scan(line,    i, c, two, three, out, mode) {
             out = ""
             i = 1
@@ -426,8 +440,8 @@ check_kotlin() {
                 } else if (sp > 0) {
                     mode = st_mode[sp]
                     if (mode == "raw") {
-                        if (two == "${") {
-                            sp++; st_mode[sp] = "expr"; st_brace[sp] = 1; i += 2
+                        if (substr(line, i, length(st_open[sp])) == st_open[sp]) {
+                            i += length(st_open[sp]); sp++; st_mode[sp] = "expr"; st_brace[sp] = 1
                         } else if (three == "\"\"\"") {
                             while (substr(line, i, 4) == "\"\"\"\"") { i++ }
                             sp--; i += 3
@@ -436,8 +450,8 @@ check_kotlin() {
                         }
                     } else if (mode == "str") {
                         if (c == "\\") { i += 2 }
-                        else if (two == "${") {
-                            sp++; st_mode[sp] = "expr"; st_brace[sp] = 1; i += 2
+                        else if (substr(line, i, length(st_open[sp])) == st_open[sp]) {
+                            i += length(st_open[sp]); sp++; st_mode[sp] = "expr"; st_brace[sp] = 1
                         } else if (c == "\"") {
                             sp--; i++
                         } else {
@@ -447,8 +461,8 @@ check_kotlin() {
                         # Inside ${...} interpolation expression inside a string literal.
                         if (two == "//") { break }
                         else if (two == "/*") { inblock++; i += 2 }
-                        else if (three == "\"\"\"") { sp++; st_mode[sp] = "raw"; i += 3 }
-                        else if (c == "\"") { sp++; st_mode[sp] = "str"; i++ }
+                        else if (three == "\"\"\"") { sp++; st_mode[sp] = "raw"; st_open[sp] = interpolation_open(line, i); i += 3 }
+                        else if (c == "\"") { sp++; st_mode[sp] = "str"; st_open[sp] = interpolation_open(line, i); i++ }
                         else if (c == "\047") {
                             i++
                             while (i <= length(line)) {
@@ -471,10 +485,10 @@ check_kotlin() {
                     inblock++
                     i += 2
                 } else if (three == "\"\"\"") {
-                    sp++; st_mode[sp] = "raw"
+                    sp++; st_mode[sp] = "raw"; st_open[sp] = interpolation_open(line, i)
                     i += 3
                 } else if (c == "\"") {
-                    sp++; st_mode[sp] = "str"
+                    sp++; st_mode[sp] = "str"; st_open[sp] = interpolation_open(line, i)
                     i++
                 } else if (c == "\047") {
                     i++
@@ -534,6 +548,8 @@ check_kotlin() {
 
         {
             sub(/\r$/, "")
+            # kotlinc skips a leading UTF-8 byte order mark.
+            if (FNR == 1) { sub(/^\357\273\277/, "") }
             code = scan($0)
             seg = ""
             for (i = 1; i <= length(code); i++) {
@@ -611,7 +627,12 @@ check_kotlin() {
 # Read the list from a file, so a git failure stops the check instead of passing an
 # empty scan.
 tracked=$(mktemp "${TMPDIR:-/tmp}/check-module-files.XXXXXX")
-trap 'rm -f "$tracked"' EXIT HUP INT TERM
+trap 'rm -f "$tracked"' EXIT
+# A trapped signal would only run the cleanup and let the scan go on, so remove the list,
+# then end with the same signal.
+for signal in HUP INT TERM; do
+    trap 'rm -f "$tracked"; trap - '"$signal"' EXIT; kill -'"$signal"' $$' "$signal"
+done
 if ! git ls-files -z > "$tracked"; then
     printf 'check_module_files: git ls-files failed\n' >&2
     exit 2
@@ -625,10 +646,10 @@ while IFS= read -r -d '' file; do
         .code-generation-config/*)
             continue
             ;;
-        */mod.rs)
+        mod.rs|*/mod.rs)
             check_rust "$file" mod
             ;;
-        */lib.rs)
+        lib.rs|*/lib.rs)
             # Thin single-file capability facade layer crates (strict 4-layer DDD, S-65)
             # may hold their facade re-exports/helpers directly in src/lib.rs (L-148).
             if [[ "$file" =~ ^[^/]+/crates/shared/(serialization|web|tauri|json|id|time|persistence|http|async|observability|crypto|cache|regex|supervision|oidc|errors|sqlite|websocket|image|codec|hash|secrets|signature|native|platform|logging|math|testing)/(domain|application|infrastructure|presentation)/src/lib\.rs$ ]]; then
@@ -636,7 +657,7 @@ while IFS= read -r -d '' file; do
             fi
             check_rust "$file" lib
             ;;
-        */__init__.py)
+        __init__.py|*/__init__.py)
             check_python "$file"
             ;;
         *.kt)

@@ -1,11 +1,11 @@
 # `swift-app/` — file structure
 
-Generated from the tree on disk. **300 files**: folder-structures 40, design-rules 83, code-structures 53, comment-structures 123, compliance 1.
+Generated from the tree on disk. **302 files**: folder-structures 40, design-rules 83, code-structures 55, comment-structures 123, compliance 1.
 
 ```text
-swift-app/ (300 files)
-├── code-structures/ (53 files)
-│   └── swift/ (53 files)
+swift-app/ (302 files)
+├── code-structures/ (55 files)
+│   └── swift/ (55 files)
 │       ├── composition_root/ (18 files)
 │       │   └── _template/ (18 files)
 │       │       ├── app_delegate.toml
@@ -47,6 +47,10 @@ swift-app/ (300 files)
 │       │           ├── fixtures.toml
 │       │           ├── rules.toml
 │       │           └── snapshots.toml
+│       ├── extensions/ (2 files)
+│       │   └── _template/ (2 files)
+│       │       ├── extension_product.toml
+│       │       └── extension_target.toml
 │       ├── features/ (15 files)
 │       │   └── _template/ (15 files)
 │       │       ├── presentation/ (12 files)

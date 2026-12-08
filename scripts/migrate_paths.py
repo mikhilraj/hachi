@@ -20,11 +20,16 @@ move. The config's own script files are mapped by exact file name.
 Usage, from the worktree root:
     python3 .code-generation-config/stack/scripts/migrate_paths.py --dry-run > _migrate_dry_run.txt
     python3 .code-generation-config/stack/scripts/migrate_paths.py --apply
+
+A tracked file that cannot be read, or with --apply written, is named on stderr; the other files
+are still processed, the summary still prints, and the exit status is 1.
 """
 
 from __future__ import annotations
 
 import argparse
+import errno
+import os
 import re
 import subprocess
 import sys
@@ -109,17 +114,26 @@ def repository_root(explicit=None):
 
 
 def tracked_files(root):
-    """Every tracked file, relative to the worktree root, as sorted POSIX strings."""
+    """Every tracked file, relative to the worktree root, as sorted POSIX strings.
+
+    A name that is not UTF-8 keeps its bytes as the file system encoding does, so the file
+    still opens; `shown()` writes such a name for the report.
+    """
     result = subprocess.run(
         ["git", "-C", str(root), "ls-files", "-z"],
         check=True,
         capture_output=True,
     )
     return sorted(
-        name.decode("utf-8")
+        os.fsdecode(name)
         for name in result.stdout.split(b"\x00")
         if name
     )
+
+
+def shown(relative):
+    """A tracked name for the report: a byte that is not UTF-8 appears as a \\x escape."""
+    return os.fsencode(relative).decode("utf-8", "backslashreplace")
 
 
 def eligible(relative):
@@ -135,12 +149,16 @@ def contained_file(root, relative):
 
     A tracked symbolic link names a path, not text to rewrite, and a path whose parent was
     replaced by a link can resolve outside the root; reading or writing either would touch
-    a file the repository does not own. `root` must already be resolved.
+    a file the repository does not own. A link loop cannot be resolved at all (Python 3.12
+    and older raise RuntimeError for it). `root` must already be resolved.
     """
     path = root / relative
-    if path.is_symlink():
+    try:
+        if path.is_symlink():
+            return None
+        resolved = path.resolve()
+    except (OSError, RuntimeError):
         return None
-    resolved = path.resolve()
     if resolved == root or not resolved.is_relative_to(root):
         return None
     return resolved
@@ -215,6 +233,7 @@ def main(argv=None):
     per_folder = {}
     outgoing = []
     skipped = []
+    failed = []
     for relative in tracked_files(root):
         if not eligible(relative):
             continue
@@ -226,13 +245,25 @@ def main(argv=None):
             continue
         try:
             data = path.read_bytes()
+        except (FileNotFoundError, NotADirectoryError, IsADirectoryError):
+            # Deleted from the working tree, or a submodule: no text to rewrite.
+            continue
+        except OSError as error:
+            if error.errno == errno.ELOOP:
+                # Python 3.13 and newer resolve through a link loop; reading then fails.
+                skipped.append(relative)
+            else:
+                failed.append("could not read %s: %s" % (shown(relative), error.strerror or error))
+            continue
+        try:
             text = data.decode("utf-8")
-        except (UnicodeDecodeError, OSError):
+        except UnicodeDecodeError:
             continue
         if "\x00" in text:
             continue
         lines = text.splitlines(keepends=True)
         new_lines = []
+        file_changes = []
         file_lines = 0
         file_replacements = 0
         # check_config.py's path constants are logical config-relative values: Context.path()
@@ -245,36 +276,44 @@ def main(argv=None):
             if count:
                 file_lines += 1
                 file_replacements += count
-                outgoing.append((relative, number, line, new_line, pairs))
+                file_changes.append((relative, number, line, new_line, pairs))
         if not file_lines:
             continue
         new_text = "".join(new_lines)
         if new_text == text:
             continue
+        if args.apply:
+            # A file that cannot be written is reported, and the run goes on with the rest.
+            try:
+                path.write_bytes(new_text.encode("utf-8"))
+            except OSError as error:
+                failed.append("could not write %s: %s" % (shown(relative), error.strerror or error))
+                continue
+        outgoing.extend(file_changes)
         changed_files += 1
         changed_lines += file_lines
         replacements += file_replacements
         top = relative.split("/", 1)[0] if "/" in relative else "(repo root)"
         per_folder[top] = per_folder.get(top, 0) + file_lines
-        if args.apply:
-            path.write_bytes(new_text.encode("utf-8"))
     mode = "apply" if args.apply else "dry run"
-    print("migrate_paths.py: %s at %s" % (mode, root))
+    print("migrate_paths.py: %s at %s" % (mode, shown(str(root))))
     for relative, number, old, new, pairs in outgoing:
         labels = ", ".join("%s -> %s" % pair for pair in pairs)
-        print("%s:%d: %s" % (relative, number, labels))
+        print("%s:%d: %s" % (shown(relative), number, labels))
         print("  - %s" % old.rstrip("\n"))
         print("  + %s" % new.rstrip("\n"))
     for relative in skipped:
-        print("skipped %s: a symbolic link or a path outside the worktree root" % relative)
+        print("skipped %s: a symbolic link or a path outside the worktree root" % shown(relative))
     print()
     print(
         "summary: %d file(s), %d line(s), %d replacement(s)"
         % (changed_files, changed_lines, replacements)
     )
     for name in sorted(per_folder):
-        print("  %-24s %d line(s)" % (name, per_folder[name]))
-    return 0
+        print("  %-24s %d line(s)" % (shown(name), per_folder[name]))
+    for message in failed:
+        print("migrate_paths.py: %s" % message, file=sys.stderr)
+    return 1 if failed else 0
 
 
 if __name__ == "__main__":

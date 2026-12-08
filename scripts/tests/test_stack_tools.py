@@ -2,12 +2,13 @@
 
 import io
 import json
+import os
 import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from importlib.util import find_spec
 from pathlib import Path
 
@@ -22,49 +23,74 @@ else:
     import make_structures_html
     import migrate_paths
 
-# Responses that arrive out of order: the newer response first, then the older one; and an
-# older request that fails while a newer one is still pending.
+# Five fetch races, each on a fresh page: an older response, an older late body and an
+# older HTTP error after the newer response; an older network failure while the newer
+# request is pending, then the newest request's own error; and the abort of each
+# superseded request.
 EXPLORER_RACE = r"""
 const vm = require('node:vm');
-const elements = {};
-function stub(id) {
-  return { id, textContent: '', className: '', style: {}, children: [],
-           appendChild(child) { this.children.push(child); }, classList: { add() {}, remove() {} } };
+const script = require('node:fs').readFileSync(process.argv[2], 'utf8');
+function page() {
+  const elements = {};
+  const stub = id => ({ id, textContent: '', className: '', style: {}, children: [],
+                        appendChild(child) { this.children.push(child); }, classList: { add() {}, remove() {} } });
+  const requests = [];
+  const context = vm.createContext({
+    AbortController, setTimeout, location: { hash: '' },
+    document: { getElementById: id => (elements[id] ||= stub(id)), createElement: () => stub(''),
+                querySelectorAll: () => [] },
+    fetch: (url, options) => new Promise((resolve, reject) => requests.push({ url, options, resolve, reject })),
+  });
+  vm.runInContext(script, context);
+  return { requests, load: path => context.load(path, stub('')),
+           view: () => [elements.path.textContent, elements.content.textContent] };
 }
-globalThis.document = {
-  getElementById: id => (elements[id] ||= stub(id)),
-  createElement: () => stub(''),
-  querySelectorAll: () => [],
-};
-globalThis.location = { hash: '' };
-const requests = [];
-globalThis.fetch = (url, options) => new Promise((resolve, reject) => requests.push({ url, options, resolve, reject }));
-vm.runInThisContext(require('node:fs').readFileSync(process.argv[2], 'utf8'));
 const tick = () => new Promise(done => setTimeout(done, 0));
-const response = text => ({ ok: true, status: 200, text: async () => text });
+const ok = text => ({ ok: true, status: 200, text: async () => text });
+const failed = status => ({ ok: false, status, text: async () => '' });
 (async () => {
-  const view = () => [elements.path.textContent, elements.content.textContent];
-  load('docs/b.txt', stub(''));
-  load('docs/c.md', stub(''));
-  requests[1].resolve(response('text of c.md'));
+  const races = {};
+  let p = page();
+  p.load('docs/b.txt'); p.load('docs/c.md');
+  p.requests[1].resolve(ok('text of c.md')); await tick();
+  p.requests[0].resolve(ok('text of b.txt')); await tick();
+  races.older_response = p.view();
+  p = page();
+  let finishBody;
+  p.load('docs/b.txt'); p.load('docs/c.md');
+  p.requests[0].resolve({ ok: true, status: 200, text: () => new Promise(done => { finishBody = done; }) });
   await tick();
-  const newer = view();
-  requests[0].resolve(response('text of b.txt'));
-  await tick();
-  const stale = view();
-  load('docs/d.md', stub(''));
-  load('docs/e.md', stub(''));
-  requests[2].reject(new Error('late failure'));
-  await tick();
-  const pending = view();
-  console.log(JSON.stringify({ newer, stale, pending, aborted: requests.map(r => r.options.signal.aborted) }));
+  p.requests[1].resolve(ok('text of c.md')); await tick();
+  finishBody('late text of b.txt'); await tick();
+  races.older_late_body = p.view();
+  p = page();
+  p.load('docs/b.txt'); p.load('docs/c.md');
+  p.requests[1].resolve(ok('text of c.md')); await tick();
+  p.requests[0].resolve(failed(500)); await tick();
+  races.older_http_error = p.view();
+  p = page();
+  p.load('docs/d.md'); p.load('docs/e.md');
+  p.requests[0].reject(new Error('late failure')); await tick();
+  const pending = p.view();
+  p.requests[1].resolve(failed(404)); await tick();
+  races.older_failure_then_newest_error = [pending, p.view()[1].split('\n').slice(0, 2)];
+  p = page();
+  p.load('docs/b.txt'); p.load('docs/c.md'); p.load('docs/d.md');
+  races.superseded_requests_abort = p.requests.map(r => Boolean(r.options && r.options.signal && r.options.signal.aborted));
+  console.log(JSON.stringify(races));
 })();
 """
+RACE_RESULTS = {
+    "older_response": ["docs/c.md", "text of c.md"],
+    "older_late_body": ["docs/c.md", "text of c.md"],
+    "older_http_error": ["docs/c.md", "text of c.md"],
+    "older_failure_then_newest_error": [["docs/e.md", "loading…"], ["could not load docs/e.md", "Error: HTTP 404"]],
+    "superseded_requests_abort": [True, True, False],
+}
 
 
 class ExplorerTests(unittest.TestCase):
-    def test_only_the_newest_request_writes_the_viewer(self):
-        page = make_explorer.explorer_html(["docs/b.txt", "docs/c.md", "docs/d.md", "docs/e.md"], ["docs"])
+    def assert_newest_request_wins(self, page):
         script = page.split("<script>", 1)[1].split("</script>", 1)[0]
         self.assertIn("new AbortController()", script)
         self.assertIn("{ signal: controller.signal }", script)
@@ -78,11 +104,19 @@ class ExplorerTests(unittest.TestCase):
             result = subprocess.run([node, "race.js", "page.js"], cwd=tmp, capture_output=True,
                                     encoding="utf-8")
         self.assertEqual(result.returncode, 0, result.stderr)
-        state = json.loads(result.stdout)
-        self.assertEqual(state["newer"], ["docs/c.md", "text of c.md"])
-        self.assertEqual(state["stale"], ["docs/c.md", "text of c.md"])
-        self.assertEqual(state["pending"], ["docs/e.md", "loading…"])
-        self.assertEqual(state["aborted"], [True, True, True, False])
+        races = json.loads(result.stdout)
+        for race, expected in RACE_RESULTS.items():
+            with self.subTest(race=race):
+                self.assertEqual(races[race], expected)
+
+    def test_only_the_newest_request_writes_the_viewer(self):
+        self.assert_newest_request_wins(
+            make_explorer.explorer_html(["docs/b.txt", "docs/c.md", "docs/d.md", "docs/e.md"], ["docs"]))
+
+    def test_committed_explorer_keeps_the_newest_request(self):
+        # README links the committed page, so it must carry the generator's guard too.
+        committed = scripts_dir.parent / "_blueprints" / "structures" / "explorer.html"
+        self.assert_newest_request_wins(committed.read_text(encoding="utf-8"))
 
 
 class GeneratorSizeTests(unittest.TestCase):
@@ -142,6 +176,57 @@ class MigratePathsTests(unittest.TestCase):
                     expected = self.NEW_LINE if mode == "--apply" else self.OLD_LINE
                     self.assertEqual((self.root / "inside.md").read_text(encoding="utf-8"), expected)
             self.assertIn("summary: 0 file(s), 0 line(s), 0 replacement(s)", self.run_migration("--dry-run"))
+
+    def test_link_loops_and_files_it_cannot_read_or_write_are_reported(self):
+        if os.geteuid() == 0:
+            self.skipTest("root reads and writes a file whatever its mode")
+        with tempfile.TemporaryDirectory() as tmp:
+            self.root = Path(tmp) / "repo"
+            (self.root / "loop").mkdir(parents=True)
+            for name in ("loop/inner.md", "locked.md", "plain.md", "read-only.md"):
+                (self.root / name).write_text(self.OLD_LINE, encoding="utf-8")
+            subprocess.run(["git", "init", "-q"], cwd=self.root, check=True)
+            subprocess.run(["git", "add", "."], cwd=self.root, check=True)
+            # The index still lists loop/inner.md after its folder becomes a link to itself.
+            shutil.rmtree(self.root / "loop")
+            (self.root / "loop").symlink_to("loop")
+            (self.root / "locked.md").chmod(0)
+            (self.root / "read-only.md").chmod(0o444)
+            printed, errors = io.StringIO(), io.StringIO()
+            try:
+                with redirect_stdout(printed), redirect_stderr(errors):
+                    status = migrate_paths.main(["--root", str(self.root), "--apply"])
+            finally:
+                (self.root / "locked.md").chmod(0o644)
+                (self.root / "read-only.md").chmod(0o644)
+            # The other files are still written, and the summary counts only them.
+            self.assertEqual(status, 1)
+            self.assertEqual(errors.getvalue().splitlines(),
+                             ["migrate_paths.py: could not read locked.md: Permission denied",
+                              "migrate_paths.py: could not write read-only.md: Permission denied"])
+            lines = printed.getvalue().splitlines()
+            self.assertIn("skipped loop/inner.md: a symbolic link or a path outside the worktree root", lines)
+            self.assertIn("summary: 1 file(s), 1 line(s), 1 replacement(s)", lines)
+            self.assertFalse(any(line.startswith(("locked.md:", "read-only.md:")) for line in lines), lines)
+            self.assertEqual((self.root / "plain.md").read_text(encoding="utf-8"), self.NEW_LINE)
+            for name in ("locked.md", "read-only.md"):
+                self.assertEqual((self.root / name).read_text(encoding="utf-8"), self.OLD_LINE)
+
+    def test_names_that_are_not_utf8_are_rewritten_and_shown_escaped(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.root = Path(tmp) / "repo"
+            self.root.mkdir()
+            name = os.fsdecode(b"caf\xe9.md")
+            try:
+                (self.root / name).write_text(self.OLD_LINE, encoding="utf-8")
+            except OSError:
+                self.skipTest("this file system refuses a file name that is not UTF-8")
+            subprocess.run(["git", "init", "-q"], cwd=self.root, check=True)
+            subprocess.run(["git", "add", "."], cwd=self.root, check=True)
+            report = self.run_migration("--apply")
+            self.assertIn("caf\\xe9.md:1: .code-generation-config/rust-sdk/ -> "
+                          ".code-generation-config/stack/rust-sdk/", report.splitlines())
+            self.assertEqual((self.root / name).read_text(encoding="utf-8"), self.NEW_LINE)
 
 
 if __name__ == "__main__":

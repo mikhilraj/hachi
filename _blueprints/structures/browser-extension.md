@@ -1,9 +1,9 @@
 # `browser-extension/` — file structure
 
-Generated from the tree on disk. **147 files**: folder-structures 20, design-rules 40, code-structures 31, comment-structures 55, compliance 1.
+Generated from the tree on disk. **149 files**: folder-structures 20, design-rules 40, code-structures 31, comment-structures 57, compliance 1.
 
 ```text
-browser-extension/ (147 files)
+browser-extension/ (149 files)
 ├── code-structures/ (31 files)
 │   └── typescript/ (31 files)
 │       ├── background/ (7 files)
@@ -55,7 +55,7 @@ browser-extension/ (147 files)
 │           └── _template/ (2 files)
 │               ├── e2e.toml
 │               └── unit.toml
-├── comment-structures/ (55 files)
+├── comment-structures/ (57 files)
 │   ├── background/ (8 files)
 │   │   ├── file.toml
 │   │   ├── function.toml
@@ -71,17 +71,19 @@ browser-extension/ (147 files)
 │   ├── composition_root/ (2 files)
 │   │   ├── file.toml
 │   │   └── function.toml
-│   ├── content/ (6 files)
+│   ├── content/ (7 files)
 │   │   ├── file.toml
 │   │   ├── function.toml
+│   │   ├── inline-constant.toml
 │   │   ├── inline-member.toml
 │   │   ├── inline-property.toml
 │   │   ├── type.toml
 │   │   └── union.toml
-│   ├── injected/ (6 files)
+│   ├── injected/ (7 files)
 │   │   ├── component.toml
 │   │   ├── file.toml
 │   │   ├── function.toml
+│   │   ├── inline-constant.toml
 │   │   ├── inline-member.toml
 │   │   ├── inline-property.toml
 │   │   └── type.toml

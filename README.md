@@ -12,7 +12,7 @@ Consumer repositories pin a release via `.code-generation-config/hachi.toml` (ba
 
 ## Target Coverage
 
-**16 generated target folders** (`_cross_target` arbiter + 15 target platforms) totaling **4,602** files across the stack targets and **4,645** TOML files repository-wide:
+**16 generated target folders** (`_cross_target` arbiter + 15 target platforms) totaling **4,606** files across the stack targets and **4,649** TOML files repository-wide:
 
 | Target | Files | Generated Workspace | Scope |
 |---|---:|---|---|
@@ -21,10 +21,10 @@ Consumer repositories pin a release via `.code-generation-config/hachi.toml` (ba
 | [`rust-sdk`](rust-sdk/) | 614 | `sdk/` | On-device Rust core library, UniFFI + C ABI + `wasm-bindgen` exports, SQLite/HTTP/crypto capabilities, `xtask` |
 | [`kotlin-sdk`](kotlin-sdk/) | 493 | `android/sdk/` | Android Kotlin library wrapping the Rust core (`runtime`, `kernel`, layered modules, FFI bridge, test fixtures) |
 | [`kotlin-app`](kotlin-app/) | 254 | `android/app/`, `android/feature/`, `android/core/`, `android/baselineprofile/` | Jetpack Compose Android application |
-| [`c-lib`](c-lib/) | 175 | `c/` | C header (`#include`), C/C++ ABI verification suites, and examples |
+| [`c-lib`](c-lib/) | 176 | `c/` | C header (`#include`), C/C++ ABI verification suites, and examples |
 | [`python-worker`](python-worker/) | 72 | `workers/` | Backend-owned Python media worker behind the internal worker contract |
 | [`react-web`](react-web/) | 296 | `web/` | React + TypeScript web workspace |
-| [`graphics`](graphics/) | 141 | `graphics/`, `android/graphics/` | Optional heavy-graphics native runtime, shaders, and Android graphics bridge |
+| [`graphics`](graphics/) | 144 | `graphics/`, `android/graphics/` | Optional heavy-graphics native runtime, shaders, and Android graphics bridge |
 | [`swift-sdk`](swift-sdk/) | 451 | `ios/swift-sdk/` | Swift package wrapping the Rust core for Apple platforms |
 | [`swift-app`](swift-app/) | 302 | `ios/swift-app/` | SwiftUI iOS application |
 | [`browser-extension`](browser-extension/) | 149 | `web/extensions/browser-extension/` | Manifest V3 browser extension |

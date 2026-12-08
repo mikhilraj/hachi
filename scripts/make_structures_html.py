@@ -201,7 +201,7 @@ def structures_html(targets):
   <p class="sub">Every target carries the same five parts: where code goes (folder-structures), how it must be
   written (design-rules), code and comment templates, and a compliance prompt. Collapse any tree below.</p>
 
-  {''.join(sections)}
+{''.join(sections)}
 
   <footer>Generated from the tree on disk by <code>stack/scripts/make_structures_html.py</code>; regenerate after any
   config change. Documentation only — not a generation input.</footer>

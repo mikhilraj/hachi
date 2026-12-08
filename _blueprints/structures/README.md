@@ -23,19 +23,19 @@ python3 stack/scripts/make_structures_html.py
 | [`rust-sdk`](rust-sdk.md) | 614 | 38 | 88 | 79 | 408 | 1 |
 | [`kotlin-sdk`](kotlin-sdk.md) | 493 | 34 | 87 | 81 | 290 | 1 |
 | [`kotlin-app`](kotlin-app.md) | 254 | 34 | 76 | 42 | 101 | 1 |
-| [`c-lib`](c-lib.md) | 175 | 20 | 61 | 30 | 63 | 1 |
+| [`c-lib`](c-lib.md) | 176 | 20 | 61 | 30 | 64 | 1 |
 | [`python-worker`](python-worker.md) | 72 | 25 | 16 | 17 | 13 | 1 |
-| [`react-web`](react-web.md) | 294 | 36 | 52 | 52 | 153 | 1 |
-| [`graphics`](graphics.md) | 141 | 16 | 37 | 26 | 61 | 1 |
+| [`react-web`](react-web.md) | 296 | 36 | 52 | 52 | 155 | 1 |
+| [`graphics`](graphics.md) | 144 | 16 | 37 | 26 | 64 | 1 |
 | [`swift-sdk`](swift-sdk.md) | 451 | 31 | 84 | 73 | 262 | 1 |
-| [`swift-app`](swift-app.md) | 300 | 40 | 83 | 53 | 123 | 1 |
-| [`browser-extension`](browser-extension.md) | 147 | 20 | 40 | 31 | 55 | 1 |
+| [`swift-app`](swift-app.md) | 302 | 40 | 83 | 55 | 123 | 1 |
+| [`browser-extension`](browser-extension.md) | 149 | 20 | 40 | 31 | 57 | 1 |
 | [`desktop`](desktop.md) | 137 | 15 | 46 | 34 | 41 | 1 |
 | [`macos-app`](macos-app.md) | 287 | 41 | 79 | 49 | 117 | 1 |
 | [`watchos-app`](watchos-app.md) | 198 | 27 | 67 | 35 | 68 | 1 |
 | [`wear-app`](wear-app.md) | 217 | 31 | 62 | 37 | 86 | 1 |
 
-**4596 files across the 16 generated target folders.**
+**4606 files across the 16 generated target folders.**
 
 ## Planned repository layout
 

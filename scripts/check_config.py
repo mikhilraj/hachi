@@ -423,7 +423,7 @@ VOCABULARY_PHRASES = "phrases"
 # line; a second occurrence elsewhere on the line still fails, and a row that covered no hit in a
 # run is printed as "unused exemption". There is no directory-wide exemption: only stack/examples/
 # (a different product by design) and stack/scripts/ (the checker and its own inputs) stay outside
-# the scan, as the brief says.
+# the scan.
 PRODUCT_WORD_EXEMPTIONS = (
     (
         "STACK.md",
@@ -5543,6 +5543,9 @@ _DECL_TS_EXPRESSION_PREFIX = frozenset("=([,:?!~&|+*/%^<>-") | {
 # After these, as and satisfies name a type instead of asserting a value.
 _DECL_TS_TYPE_OPERATORS = frozenset({"is-predicate", "keyof", "readonly", "extends", "infer", "unique",
                                      "as", "satisfies"})
+# A type operator takes the next word as its operand, so that word is never
+# the subject of a predicate.
+_DECL_TS_PREFIX_OPERATORS = frozenset({"typeof", "keyof", "unique", "readonly", "infer"})
 
 
 class _DeclTsScope:
@@ -5996,12 +5999,18 @@ def _decl_scan_strings_and_comments(text, lang, *, mask_strings=False, strip_com
             c = text[i]
             child_pattern = None
             name = word.group() if word else None
+            # Only the question mark right after a member key marks an optional member.
+            optional_member = False
+            # A line break ends a member that has no type, like a separator does.
+            # A key or an index signature on the next line then starts another member.
+            next_member = newline and (word is not None or number is not None or c in "['\"")
             # A void, await or yield type can end a member before a line break. A
             # conditional extends and a predicate is must stay on the line of their operand,
             # so either word starts the next member there, unless it continues an
             # infer constraint or an asserts predicate, which may span lines.
             key_start = scope.type_group == "{" and not scope.angles and (
                 ts_previous in {"{", ",", ";"} or ts_member_key in {"get", "set", "readonly"}
+                or (next_member and (ts_member_key is not None or scope.type_suffix == "optional-member"))
                 or (newline and (ts_previous not in _DECL_TS_REGEX_AFTER or ts_previous in {"void", "await", "yield"})
                     and not (name == "is" and ts_previous == "predicate-subject")
                     and not (name == "extends" and ts_infer_name_end == ts_token_end)
@@ -6009,7 +6018,7 @@ def _decl_scan_strings_and_comments(text, lang, *, mask_strings=False, strip_com
             )
             # A parenthesis at the start of a member opens a call signature.
             member_signature = scope.type_group == "{" and not scope.angles and (
-                ts_method_key or key_start or scope.type_suffix == "optional")
+                ts_method_key or key_start or scope.type_suffix in {"optional", "optional-member"})
             parameter_list = None
             if c == "(" and (scope.type_suffix == "member-head" or member_signature):
                 parameter_list = "member-parameters"
@@ -6017,8 +6026,9 @@ def _decl_scan_strings_and_comments(text, lang, *, mask_strings=False, strip_com
                 parameter_list = "parameters"
             if scope.type_suffix:
                 expected, scope.type_suffix = scope.type_suffix, None
-                if expected == "optional":
-                    if c not in ":,)]};" and not (scope.type_group == "{" and c in "(<"):
+                if expected in {"optional", "optional-member"}:
+                    if (c not in ":,)]};" and not (scope.type_group == "{" and c in "(<")
+                            and not (expected == "optional-member" and next_member)):
                         value_expression()
                 elif expected == "type-parameter":
                     if not word:
@@ -6027,8 +6037,11 @@ def _decl_scan_strings_and_comments(text, lang, *, mask_strings=False, strip_com
                     if c != "(":
                         value_expression()
                 elif expected in {"member-parameters", "parameters"}:
+                    # A member signature without a return type can also end at a line
+                    # break, before the next member or a call signature.
                     if not ((expected == "parameters" and text.startswith("=>", i))
-                            or (expected == "member-parameters" and c in ":;,}")):
+                            or (expected == "member-parameters"
+                                and (c in ":;,}" or next_member or (newline and c in "(<")))):
                         value_expression()
                 elif expected == "number":
                     if not number:
@@ -6106,7 +6119,7 @@ def _decl_scan_strings_and_comments(text, lang, *, mask_strings=False, strip_com
                 } or (scope.type_group == "mapped-key" and ts_previous in {"in", "as"})
                 tagged = c == "`" and (key_start or not type_prefix)
                 bad_member = ts_member_key is not None and not (
-                    c in ":?(<" or (ts_member_key not in _DECL_TS_STATEMENT_KEYS and c in ",;}")
+                    c in ":?(<" or (ts_member_key not in _DECL_TS_STATEMENT_KEYS and (c in ",;}" or next_member))
                     or (ts_member_key in {"get", "set", "readonly"} and (word or number or c in "['\""))
                     or (ts_member_key == "abstract" and name == "new")
                 )
@@ -6134,6 +6147,7 @@ def _decl_scan_strings_and_comments(text, lang, *, mask_strings=False, strip_com
                                      "function-head" if type_prefix or ts_word_prefix == "new" else None)
                 ts_word_prefix = (("as-name" if as_name else name)
                                   if not asserts_subject and not key_start and ts_previous not in {".", "#"} else None)
+                optional_member = c == "?" and ts_method_key
                 ts_method_key = ((key_start and (word is not None or number is not None or c in "'\""))
                                  or (c == "]" and scope.type_group == "mapped-key"))
                 ts_member_key = (name or "") if key_start and ts_method_key else None
@@ -6218,7 +6232,7 @@ def _decl_scan_strings_and_comments(text, lang, *, mask_strings=False, strip_com
                 if not scope.type_group and not scope.angles:
                     scope.end_type()
                 elif c == "?" and scope.bare_angles:
-                    scope.type_suffix = "optional"
+                    scope.type_suffix = "optional-member" if optional_member else "optional"
             elif c == ",":
                 scope.conditionals.pop(scope.angles, None)
             if text[i] == ";":
@@ -6258,7 +6272,7 @@ def _decl_scan_strings_and_comments(text, lang, *, mask_strings=False, strip_com
                 value = "predicate-subject" if asserts_subject else word.group()
                 predicate = (value == "is" and (not newline or ts_previous == "predicate-subject")
                              and ts_predicate_subject_end == ts_token_end)
-                if ts_previous in {":", "=>", "asserts"}:
+                if ts_previous in {":", "=>", "asserts"} and value not in _DECL_TS_PREFIX_OPERATORS:
                     ts_predicate_subject_end = end
                 if ts_previous == "infer":
                     ts_infer_name_end = end

@@ -11,16 +11,19 @@
 # identifier of a position is allowed wherever it appears, comments included
 # (L-140), while the bare product name in prose still fails. The whole line is
 # the position only for a Cargo manifest name = line, a User-Agent line, the
-# BASE_URL_PRODUCTION / BASE_URL_STAGING lines and the app_name resource line.
+# BASE_URL_PRODUCTION / BASE_URL_STAGING lines (in a Rust file also the lone string
+# literal rustfmt moves below such a line) and the app_name resource line.
 # Excluded: .code-generation-config/config/, .code-generation-config/hachi.toml,
 # the config-root _blueprints/ (the three history files), the stack subtrees
 # .code-generation-config/stack/{_blueprints,scripts,cli,skills}/, the product
 # ledger .code-generation-config/product/DECISIONS.md (it records the identity
 # values, L-01), and the repo-root CLAUDE.md, REASONIX.md and README.md (L-140).
-# A tracked file with a NUL byte in its first 8 KiB is binary: its content is left
-# out of the scan and counted in a warning on stderr, as in check_config.py. Every
-# other file is read as text, so grep's own binary guess never drops it silently;
-# the match folds ASCII case only, the same comparison the allowed positions use.
+# A tracked file that cannot be read stops the check with exit 2, since its
+# content was never scanned. A tracked file with a NUL byte in its first 8 KiB is
+# binary: its content is left out of the scan and counted in a warning on stderr,
+# as in check_config.py. Every other file is read as text, so grep's own binary
+# guess never drops it silently; the match folds ASCII case only, the same
+# comparison the allowed positions use.
 # An XML position (app_name, the CFBundle values, the AppxManifest DisplayName) is
 # compared after XML unescaping, and app_name also after the Android resource escapes
 # and whitespace rules, so a display name with & or an apostrophe passes in its
@@ -76,7 +79,7 @@ usage() {
 }
 
 # The first string value of a key, decoded as TOML reads it: a basic string takes
-# its escapes (\" \\ \b \t \n \f \r \e \uXXXX \UXXXXXXXX), a literal string none.
+# its escapes (\" \\ \b \t \n \f \r \e \xHH \uXXXX \UXXXXXXXX), a literal string none.
 toml_value() {
   TOML_KEY="$2" perl -ne '
     next unless /^\s*\Q$ENV{TOML_KEY}\E\s*=\s*(.*)$/;
@@ -84,8 +87,8 @@ toml_value() {
     if ($rest =~ /^"((?:[^"\\]|\\.)*)"/) {
       my $value = $1;
       my %escape = (b => "\b", t => "\t", n => "\n", f => "\f", r => "\r", e => "\e", "\"" => "\"", "\\" => "\\");
-      $value =~ s{\\(?:u([0-9A-Fa-f]{4})|U([0-9A-Fa-f]{8})|(.))}{
-        defined $3 ? ($escape{$3} // "\\$3") : do { my $char = chr(hex($1 // $2)); utf8::encode($char); $char }
+      $value =~ s{\\(?:x([0-9A-Fa-f]{2})|u([0-9A-Fa-f]{4})|U([0-9A-Fa-f]{8})|(.))}{
+        defined $4 ? ($escape{$4} // "\\$4") : do { my $char = chr(hex($1 // $2 // $3)); utf8::encode($char); $char }
       }ge;
       print $value;
       exit;
@@ -255,7 +258,8 @@ while IFS= read -r -d '' file; do
   printf '%s\0' "$file" >> "$TMP/files.z"
 done < "$TMP/tracked.z"
 
-# Leave binary files out of the content scan and count them for the warning below.
+# Leave binary files out of the content scan and count them for the warning below. A
+# tracked file that cannot be read stops the check (exit 2): its content was never scanned.
 BINARY_FILES="$(perl -e '
   use strict;
   use warnings;
@@ -263,14 +267,18 @@ BINARY_FILES="$(perl -e '
   local $/ = "\0";
   open my $in, "<", $list or die "rename.sh: cannot read $list: $!\n";
   open my $out, ">", $text or die "rename.sh: cannot write $text: $!\n";
-  my $binary = 0;
+  my ($binary, $unreadable) = (0, 0);
   while (my $file = <$in>) {
     chomp $file;
     my $head = "";
-    if (open my $fh, "<:raw", $file) {
-      read $fh, $head, 8192;
-      close $fh;
+    my $fh;
+    unless (open($fh, "<:raw", $file) && defined read($fh, $head, 8192)) {
+      (my $shown = $file) =~ s/\n/\\n/g;
+      print STDERR "rename.sh: cannot read tracked file $shown: $!\n";
+      $unreadable++;
+      next;
     }
+    close $fh;
     if (index($head, "\0") >= 0) {
       $binary++;
     } else {
@@ -279,6 +287,7 @@ BINARY_FILES="$(perl -e '
     }
   }
   close $out or die "rename.sh: cannot write $text: $!\n";
+  exit 2 if $unreadable;
   print $binary;
 ' "$TMP/files.z" "$TMP/text.z")"
 
@@ -293,7 +302,16 @@ if [ -s "$TMP/text.z" ]; then
     # The C locale folds ASCII case only, as the perl checks below do, and still reads a
     # line with invalid UTF-8 (BSD grep -i skips such a line in a UTF-8 locale).
     # --null ends each file name with a NUL, so a colon in a name cannot split a hit.
-    LC_ALL=C xargs -0 grep -aHniF --null -- "$value" < "$TMP/text.z" > "$TMP/hits.$index" 2>/dev/null || true
+    # grep exits 1 for a batch without a match, and xargs then exits 1 (BSD) or 123 (GNU);
+    # any message on stderr, or another status, is a read error and stops the check.
+    status=0
+    LC_ALL=C xargs -0 grep -aHniF --null -- "$value" < "$TMP/text.z" > "$TMP/hits.$index" 2> "$TMP/grep.err" ||
+      status=$?
+    if [ -s "$TMP/grep.err" ] || { [ "$status" -ne 0 ] && [ "$status" -ne 1 ] && [ "$status" -ne 123 ]; }; then
+      sed 's/^/rename.sh: /' "$TMP/grep.err" >&2
+      printf 'rename.sh: the content scan failed (status %s)\n' "$status" >&2
+      exit 2
+    fi
   done < "$TMP/values"
 
   # One perl pass over every hits file applies the old helpers in the same order:
@@ -459,6 +477,23 @@ if [ -s "$TMP/text.z" ]; then
       return $s;
     }
 
+    # The keys whose value may be a literal base-URL host (position 8).
+    my $url_keys = qr/BASE_URL_(?:PRODUCTION|STAGING)|base_url_(?:production|staging)|DEFAULT_DEVICE_LINK_URL|default_device_link_url|ENV_DEVICE_LINK_URL|env_device_link_url/;
+
+    # The line directly above a hit line, or "" when there is none.
+    sub previous_line {
+      my ($file, $lineno) = @_;
+      return "" if $lineno !~ /\A[0-9]+\z/ || $lineno < 2;
+      open my $fh, "<", "$root/$file" or return "";
+      while (my $line = <$fh>) {
+        next if $. < $lineno - 1;
+        close $fh;
+        return $line;
+      }
+      close $fh;
+      return "";
+    }
+
     # Whether a line belongs to an xcodebuild call in a build file.
     #
     # The file must be a build file, and the line must either name xcodebuild
@@ -502,15 +537,15 @@ if [ -s "$TMP/text.z" ]; then
     }
 
     # An Android string resource as the resource compiler (aapt2) reads it: XML first,
-    # then \uXXXX. The ends of the text are trimmed and each unquoted whitespace run is
-    # one space; a double quote only toggles that and is not part of the text, and a
-    # backslash escape stands for its character, a space included.
+    # then one pass over the text. The ends of the text are trimmed and each unquoted
+    # whitespace run is one space; a double quote only toggles that and is not part of
+    # the text, and a backslash escape stands for its character, a space included. A
+    # \uXXXX escape is one such character too, so a space or a quote it yields is kept.
     sub android_text {
       my ($s) = @_;
       my %escape = (n => "\n", t => "\t");
       my ($out, $quoted, $space) = ("", 0, 0);
       $s = xml_text($s);
-      $s =~ s/\\u([0-9A-Fa-f]{4})/utf8_char(hex($1))/ge;
       $s =~ s/\A[ \t\n\r\f\x0b]+|[ \t\n\r\f\x0b]+\z//g;
       for (my $i = 0; $i < length $s; $i++) {
         my $c = substr($s, $i, 1);
@@ -522,7 +557,12 @@ if [ -s "$TMP/text.z" ]; then
         $space = 0;
         if ($c eq "\\") {
           my $next = substr($s, ++$i, 1);
-          $out .= $escape{$next} // $next;
+          if ($next eq "u" && substr($s, $i + 1, 4) =~ /\A[0-9A-Fa-f]{4}\z/) {
+            $out .= utf8_char(hex(substr($s, $i + 1, 4)));
+            $i += 4;
+          } else {
+            $out .= $escape{$next} // $next;
+          }
         } elsif ($c eq "\"") {
           $quoted = !$quoted;
         } else {
@@ -534,9 +574,9 @@ if [ -s "$TMP/text.z" ]; then
 
     # The AppxManifest DisplayName sites that hold the display name, by line: a
     # <DisplayName> element on one line and a DisplayName attribute of a start tag,
-    # in either quote style and with spaces around =. A start tag can span lines;
-    # comments, CDATA and element text are not positions. Each site is [start, end)
-    # in its line.
+    # in either quote style and with spaces around =. A start tag, and an attribute
+    # with it, can span lines; comments, CDATA, processing instructions and element
+    # text are not positions. A site is [start, end) in each line it covers.
     my %appx_sites;
     sub appx_display_name_sites {
       my ($file) = @_;
@@ -552,12 +592,20 @@ if [ -s "$TMP/text.z" ]; then
         my $before = substr($xml, 0, $start);
         my $line_start = rindex($before, "\n") + 1;
         my $line = 1 + ($before =~ tr/\n//);
-        push @{$sites{$line}}, [$start - $line_start, $end - $line_start];
+        while (1) {
+          my $line_end = index($xml, "\n", $line_start);
+          $line_end = length $xml if $line_end < 0;
+          my $first = $start > $line_start ? $start : $line_start;
+          my $last = $end < $line_end ? $end : $line_end;
+          push @{$sites{$line}}, [$first - $line_start, $last - $line_start];
+          last if $end <= $line_end;
+          ($line_start, $line) = ($line_end + 1, $line + 1);
+        }
       };
       pos($xml) = 0;
       while (pos($xml) < length $xml) {
         next if $xml =~ /\G<!--.*?(?:-->|\z)/gcs || $xml =~ /\G<!\[CDATA\[.*?(?:\]\]>|\z)/gcs
-             || $xml =~ /\G<[?!][^>]*>?/gc;
+             || $xml =~ /\G<\?.*?(?:\?>|\z)/gcs || $xml =~ /\G<![^>\[]*(?:\[.*?\][^>]*)?>?/gcs;
         if ($xml =~ /\G<DisplayName\s*>([^<]*)<\/DisplayName\s*>/gc) {
           my ($start, $end, $text) = ($-[0], $+[0], $1);
           $site->($start, $end) if xml_text($text) eq $display_name;
@@ -566,8 +614,9 @@ if [ -s "$TMP/text.z" ]; then
         if ($xml =~ /\G<\/?$name/gc) {
           while ($xml =~ /\G\s+($name)\s*=\s*("[^"]*"|\x27[^\x27]*\x27)/gc) {
             my ($start, $end, $attribute, $quoted) = ($-[1], $+[0], $1, $2);
-            $site->($start, $end)
-              if $attribute =~ /(?:\A|:)DisplayName\z/ && xml_text(substr($quoted, 1, -1)) eq $display_name;
+            # An XML parser reads each tab, line end or newline in a value as a space.
+            (my $value = substr($quoted, 1, -1)) =~ s/\r\n?|[\t\n]/ /g;
+            $site->($start, $end) if $attribute =~ /(?:\A|:)DisplayName\z/ && xml_text($value) eq $display_name;
           }
           $xml =~ /\G\s*\/?>/gc;
           next;
@@ -645,16 +694,15 @@ if [ -s "$TMP/text.z" ]; then
 
       # Position 8: the literal hosts as the BASE_URL_PRODUCTION /
       # BASE_URL_STAGING values (and the backend deployment keys that read the
-      # same token).
-      if (length($base_url_production) && contains_ci($line, $base_url_production)) {
-        if ($line =~ /BASE_URL_(?:PRODUCTION|STAGING)|base_url_(?:production|staging)|DEFAULT_DEVICE_LINK_URL|default_device_link_url|ENV_DEVICE_LINK_URL|env_device_link_url/) {
-          return 1;
-        }
-      }
-      if (length($base_url_staging) && contains_ci($line, $base_url_staging)) {
-        if ($line =~ /BASE_URL_(?:PRODUCTION|STAGING)|base_url_(?:production|staging)|DEFAULT_DEVICE_LINK_URL|default_device_link_url|ENV_DEVICE_LINK_URL|env_device_link_url/) {
-          return 1;
-        }
+      # same token), on the line that names the key. rustfmt moves a value too long
+      # for its declaration line to the next line, so in a Rust file the host may
+      # also be a lone string literal directly below a line that names the key and
+      # ends with =.
+      for my $host ($base_url_production, $base_url_staging) {
+        next unless length($host) && contains_ci($line, $host);
+        return 1 if $line =~ $url_keys;
+        return 1 if $file =~ /\.rs\z/ && $line =~ /\A\s*"[^"\\]*"\s*[;,]?\s*\z/
+                    && previous_line($file, $lineno) =~ /$url_keys.*=\s*\z/s;
       }
 
       # Position 9: the app_name resource line on Android, the one place
@@ -744,22 +792,23 @@ if [ -s "$TMP/text.z" ]; then
       $index++;
       open my $hits, "<", "$tmp/hits.$index"
         or die "rename.sh: cannot read $tmp/hits.$index: $!\n";
-      while (my $hit = <$hits>) {
-        chomp $hit;
-        # Each hit is ./file NUL line:text.
-        my ($file, $rest) = split /\0/, $hit, 2;
-        next unless defined $rest && $rest =~ /\A([0-9]+):(.*)\z/s;
-        my ($lineno, $text) = ($1, $2);
-        $file =~ s{\A\./}{};
+      my $data = do { local $/; <$hits> } // "";
+      close $hits;
+      # Each hit is ./file NUL line:text NL. A file name holds no NUL and a line no
+      # newline, so a newline in a file name stays inside its own record.
+      while ($data =~ m{\G\./([^\0]*)\0([0-9]+):([^\n]*)\n}gc) {
+        my ($file, $lineno, $text) = ($1, $2, $3);
+        # A report stays one line: a newline in the file name is shown as \n.
+        (my $shown = $file) =~ s/\n/\\n/g;
         if (match_is_allowed($file, $lineno, $text, $value)) {
-          print STDERR "allowed $file:$lineno\n" if $debug;
+          print STDERR "allowed $shown:$lineno\n" if $debug;
         } else {
-          print STDERR "rejected $file:$lineno\n" if $debug;
-          print "$file:$lineno:$text\n";
+          print STDERR "rejected $shown:$lineno\n" if $debug;
+          print "$shown:$lineno:$text\n";
           $total++;
         }
       }
-      close $hits;
+      die "rename.sh: cannot parse the scan output $tmp/hits.$index\n" if (pos($data) // 0) != length $data;
     }
     close $values;
 

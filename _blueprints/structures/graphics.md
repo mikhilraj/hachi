@@ -1,9 +1,9 @@
 # `graphics/` — file structure
 
-Generated from the tree on disk. **141 files**: folder-structures 16, design-rules 37, code-structures 26, comment-structures 61, compliance 1.
+Generated from the tree on disk. **144 files**: folder-structures 16, design-rules 37, code-structures 26, comment-structures 64, compliance 1.
 
 ```text
-graphics/ (141 files)
+graphics/ (144 files)
 ├── code-structures/ (26 files)
 │   ├── kotlin/ (4 files)
 │   │   └── graphics/ (4 files)
@@ -64,7 +64,7 @@ graphics/ (141 files)
 │       └── render/ (1 files)
 │           └── _template/ (1 files)
 │               └── render_module.toml
-├── comment-structures/ (61 files)
+├── comment-structures/ (64 files)
 │   ├── binding/ (8 files)
 │   │   └── _template/ (8 files)
 │   │       ├── android/ (5 files)
@@ -88,16 +88,17 @@ graphics/ (141 files)
 │   │   ├── struct.toml
 │   │   ├── trait.toml
 │   │   └── trait_impl.toml
-│   ├── core/ (24 files)
-│   │   └── _template/ (24 files)
+│   ├── core/ (25 files)
+│   │   └── _template/ (25 files)
 │   │       ├── codec/ (3 files)
 │   │       │   ├── enum.toml
 │   │       │   ├── function.toml
 │   │       │   └── module.toml
-│   │       ├── compute/ (3 files)
+│   │       ├── compute/ (4 files)
 │   │       │   ├── function.toml
 │   │       │   ├── inline-constant.toml
-│   │       │   └── module.toml
+│   │       │   ├── module.toml
+│   │       │   └── struct.toml
 │   │       ├── frame/ (4 files)
 │   │       │   ├── impl.toml
 │   │       │   ├── method.toml
@@ -120,16 +121,18 @@ graphics/ (141 files)
 │   │           ├── enum.toml
 │   │           ├── module.toml
 │   │           └── struct.toml
-│   ├── kotlin/ (9 files)
-│   │   └── _template/ (9 files)
-│   │       ├── runtime/ (5 files)
+│   ├── kotlin/ (11 files)
+│   │   └── _template/ (11 files)
+│   │       ├── runtime/ (6 files)
 │   │       │   ├── class.toml
 │   │       │   ├── composable.toml
+│   │       │   ├── enum.toml
 │   │       │   ├── file.toml
 │   │       │   ├── interface.toml
 │   │       │   └── method.toml
-│   │       └── session/ (4 files)
+│   │       └── session/ (5 files)
 │   │           ├── class.toml
+│   │           ├── enum.toml
 │   │           ├── file.toml
 │   │           ├── interface.toml
 │   │           └── method.toml
