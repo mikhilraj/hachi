@@ -5496,6 +5496,8 @@ def _decl_swift_raw_open(text, i):
         j += 1
     if j >= n or text[j] not in {'"', "/"}:
         return None
+    if text[j] == "/":
+        return (j + 1, "/" + ("#" * hashes), None)
     if text.startswith('"""', j):
         return (j + 3, '"""' + ("#" * hashes), "\\" + ("#" * hashes))
     return (j + 1, text[j] + ("#" * hashes), "\\" + ("#" * hashes))
@@ -5626,7 +5628,7 @@ class _DeclTsScope:
         self.pattern_owner.param_head = "invalid"
         self._pattern_clear()
 
-    def pattern_token(self, token, name, number):
+    def pattern_token(self, token, name, number, *, method_return=False, type_prefix=False, newline=False):
         """Consume a potential binding element and return the kind of a nested delimiter."""
         if self.pattern_owner.param_head == "invalid":
             self._pattern_clear()
@@ -5640,11 +5642,39 @@ class _DeclTsScope:
             active = in_group or stage.startswith("in") or stage == "assertion"
             after_value = stage in {"in-type-prefix", "in-operand", "in-paren-end", "in-constructor-end", "in-unary"}
             starts_operand = stage in {"in", "index-start", "in-question", "in-unary", "in-new", "in-arrow"}
+            if stage == "method-end" and token not in {",", "}"}:
+                self._pattern_fail()
+                return
+            if stage == "method-return":
+                # A type literal can precede the method body. A bodyless member
+                # followed by a comma on the same line belongs to an object type.
+                if token == "{" and not type_prefix:
+                    self.pattern_stage = "method-end"
+                elif token == "," and not self.angles:
+                    if newline:
+                        self.pattern_stage = "in"
+                    else:
+                        self._pattern_fail()
+                elif token == ";":
+                    self.pattern_stage = "method-end"
+                elif token == "?":
+                    self.pattern_questions += 1
+                elif token == ":" and self.pattern_questions:
+                    self.pattern_questions -= 1
+                elif token == ":" or (token == "}" and self.pattern_questions):
+                    self._pattern_fail()
+                return "key-expression" if nested else None
             if after_value and name in {"as", "satisfies"}:
                 stage = "assertion"
             if stage == "assertion" and token not in {"]", ")", "}", ";"} and (token not in {",", ":"} or self.angles):
                 self.pattern_stage = "assertion"
                 return "key-expression" if nested else None
+            if kind == "in-object" and stage == "in-paren-end" and token == ":":
+                if method_return:
+                    self.pattern_stage = "method-return"
+                else:
+                    self._pattern_fail()
+                return
             if ((after_value and name == "extends")
                     or (stage == "in-type-prefix" and (number or token in {"{", "'", '"'}
                         or (name and name not in {"as", "satisfies", "in", "instanceof"})))
@@ -5653,8 +5683,7 @@ class _DeclTsScope:
                     or (kind == "computed" and stage == "start" and token == "]")
                     or (stage == "index-start" and token == "]")
                     or (kind in {"computed", "in-array", "in-index"} and token == ":"
-                        and (not self.pattern_questions or stage == "in-question"))
-                    or (kind == "in-object" and stage == "in-paren-end" and token == ":")):
+                        and (not self.pattern_questions or stage == "in-question"))):
                 self._pattern_fail()
                 return
             if token == "?":
@@ -5799,7 +5828,7 @@ def _decl_scan_strings_and_comments(text, lang, *, mask_strings=False, strip_com
                 parent = ts_stack[-1]
                 child = _DeclTsScope("literal", parent, "template-expr")
                 if parent.pattern_kind:
-                    if parent.pattern_stage == "assertion":
+                    if parent.pattern_stage in {"assertion", "method-return"}:
                         child.pattern_init("key-expression", parent.pattern_owner)
                     elif parent.pattern_kind.startswith("in-") or parent.pattern_stage.startswith("in"):
                         child.pattern_init("in-template", parent.pattern_owner)
@@ -6099,7 +6128,9 @@ def _decl_scan_strings_and_comments(text, lang, *, mask_strings=False, strip_com
                         token = "=>"
                     elif c == "?" and not ternary_question:
                         token = "operator"
-                    child_pattern = scope.pattern_token(token, name, number)
+                    child_pattern = scope.pattern_token(
+                        token, name, number, method_return=ts_method_params_end == ts_token_end,
+                        type_prefix=type_prefix, newline=newline)
                 elif scope.type_group == "(" and not scope.angles:
                     child_pattern = scope.parameter_token("..." if text.startswith("...", i) else c, name)
                     if c == ",":

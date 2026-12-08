@@ -4323,6 +4323,18 @@ EOF
     $receiver(project(\":sdk:testing\"))
   )"
   done
+  for receiver in '("implementation")' '(@Suppress("unused") ("implementation"))' \
+    '(if (true) "implementation" else "api")' '(run { "implementation" })' \
+    '(when (1) { else -> "implementation" })' '(@Suppress("unused") "implementation").let { it }'; do
+    self_test_gradle_rejection gradle.kts "implementation(project(\":sdk:kernel\"))
+  testImplementation($receiver(project(\":sdk:testing\")))"
+  done
+  self_test_one_file android/app/build.gradle.kts "a preceding dependency preserves direct test scope" 0 "check-boundaries: OK" <<'EOF'
+dependencies {
+  implementation(project(":sdk:kernel"))
+  testImplementation(project(":sdk:testing"))
+}
+EOF
   self_test_one_file android/app/build.gradle.kts "string chains and invoked factory results keep test scope" 0 "check-boundaries: OK" <<'EOF'
 dependencies {
   testImplementation(
@@ -6372,7 +6384,7 @@ gradle_project_decls() {
             if (kotlin_id(substr(s, pos+2, RLENGTH)) != label) continue
             pos += RLENGTH+1
           }
-          if (cfg_invoked(s, first, pos, label, substr(s, first, pos-first+1))) return 1
+          if (cfg_invoked(s, first, pos, 0, label, substr(s, first, pos-first+1))) return 1
         }
       }
       return 0
@@ -6628,11 +6640,10 @@ gradle_project_decls() {
     }
     # Walk outward from the token through value-producing blocks and grouping parens.
     # Check each frame independently so a factory call or an argument list stops the walk.
-    function cfg_invoked(s, first, last, result_label, receiver,   cursor, before, behind, open_at, group, frame, head, outside, rest, name, left, right, returned, wrapped, closed_block, root_frame, previous, is_result) {
+    function cfg_invoked(s, first, last, behind, result_label, receiver,   cursor, before, open_at, group, frame, head, outside, rest, name, left, right, returned, wrapped, closed_block, root_frame, previous, is_result) {
       cursor["tail"] = substr(s, last + 1)
       before = substr(s, 1, first - 1)
       cursor["ahead"] = (result_label ? 0 : following_line)
-      behind = (result_label ? 0 : current_line - 1)
       while (1) {
         rest = cfg_rest(cursor)
         if (sub(/^!!/, "", rest)) { cursor["tail"] = rest; continue }
@@ -6708,7 +6719,9 @@ gradle_project_decls() {
     # True if text contains a nested Gradle configuration call (identifier or string-invoked,
     # excluding dependency modifiers testFixtures/platform/enforcedPlatform), used to fail closed
     # on nested calls like implementation(api(...)) or testImplementation("implementation"(...)).
-    function has_nested_cfg(s,   i, n, c, q, j, start, tok, argument, quoted_command, end_at) {
+    # Only a continuation line has preceding source. An argument sliced from an
+    # outer call starts at its own expression boundary.
+    function has_nested_cfg(s, behind,   i, n, c, q, j, start, tok, argument, quoted_command, end_at) {
       n = length(s)
       for (i = 1; i <= n; i++) {
         c = substr(s, i, 1)
@@ -6731,7 +6744,7 @@ gradle_project_decls() {
         j = i + 1
         while (j <= n && substr(s, j, 1) ~ /[[:space:]]/) j++
         argument = (j <= n ? substr(s, j) : following)
-        if ((is_cfg_name(tok) || q == "\"" || q == "\047") && cfg_invoked(s, start - (q != ""), i)) return 1
+        if ((is_cfg_name(tok) || q == "\"" || q == "\047") && cfg_invoked(s, start - (q != ""), i, behind)) return 1
         # Groovy also permits a quoted command name before its argument.
         # In Kotlin a quoted receiver needs an actual invocation.
         quoted_command = (FILENAME ~ /\.gradle$/ && q ~ /^["\047]$/ && argument !~ /^(as|in|is|to)([^[:alnum:]_$]|$)/)
@@ -6897,7 +6910,7 @@ gradle_project_decls() {
             }
           }
         }
-        if (closed_at == 0 && has_nested_cfg(s)) {
+        if (closed_at == 0 && has_nested_cfg(s, current_line - 1)) {
           pending = "?"
         }
         if (closed_at > 0) {
@@ -6919,7 +6932,7 @@ gradle_project_decls() {
       if (d > 0) {
         if (pending != "" && pending_depth == -1 && tt !~ /[;{}]/) {
           # Continuation argument of a Groovy comma-terminated call (e.g. add api,\n wrapper().
-          if (has_nested_cfg(tt)) pending = "?"
+          if (has_nested_cfg(tt, current_line - 1)) pending = "?"
           pending_depth = d
           return
         }
@@ -6970,7 +6983,7 @@ gradle_project_decls() {
           }
         }
         if (closed_at == 0) {
-          if (has_nested_cfg(p)) return ""
+          if (has_nested_cfg(p, current_line - 1)) return ""
           if (!has_delim) return pend
         }
         if (closed_at > 0) {
@@ -6992,7 +7005,7 @@ gradle_project_decls() {
           }
         }
         if (!has_delim) {
-          if (has_nested_cfg(p)) return ""
+          if (has_nested_cfg(p, current_line - 1)) return ""
           return pend
         }
       }
@@ -8166,11 +8179,12 @@ if [ -d web ]; then
         pat[d,"state"] = "entry"
         if (group ~ /^in-/) pat[d,"in-operand"] = "in-start"
       }
-      function pattern_interpolation(pat, d,   group) {
+      function pattern_interpolation(pat, d,   group, operand) {
         group = pat[d,"kind"]
         if (!group) return
-        if (pat[d,"in-operand"] == "assertion") group = "key-expr"
-        else if (group ~ /^in-/ || pat[d,"in-operand"] ~ /^(in-start|unary|value|group|expression)$/) group = "in-template"
+        operand = pat[d,"in-operand"]
+        if (operand == "assertion" || operand == "method-return") group = "key-expr"
+        else if (group ~ /^in-/ || (operand != "" && operand != "key-name")) group = "in-template"
         else group = (group ~ /^key/ ? "key-expr" : "expr")
         pattern_push(pat, d+1, pat[d,"owner"], group)
       }
@@ -8183,7 +8197,7 @@ if [ -d web ]; then
       # Follow only the binding interpretation of a possible parameter. A bad
       # binding can still be a valid parenthesized type, until an arrow or a
       # signature requires parameters. Expression groups own their delimiters.
-      function pattern_step(pat, d, heads, kind, value, p, question,   group, state, close_p, owner, operand, after_value, starts_operand, active, child) {
+      function pattern_step(pat, d, heads, kind, value, p, question, method_return, prev, line_break,   group, state, close_p, owner, operand, after_value, starts_operand, active, child) {
         group = pat[d,"kind"]; state = pat[d,"state"]; owner = pat[d,"owner"]
         close_p = (group == "obj" ? "}" : "]")
         if (group == "key" || group == "key-expr" || group ~ /^in-/) {
@@ -8193,6 +8207,22 @@ if [ -d web ]; then
           active = (group ~ /^in-/ || (operand != "" && operand != "key-name"))
           after_value = (operand ~ /^(value|group|constructor-group|type-prefix|unary)$/)
           starts_operand = (operand ~ /^(in-start|unary|new|arrow)$/)
+          if (operand == "method-end" && p !~ /^[,}]$/) return pattern_fail(pat, d, heads)
+          if (operand == "method-return") {
+            # A type literal can precede the method body. A bodyless member
+            # followed by a comma on the same line belongs to an object type.
+            if ((p == "{" && !type_value_prefix(prev)) || p == ";") pat[d,"in-operand"] = "method-end"
+            else if (p == "," && !pat[d,"angles"]) {
+              if (!line_break) return pattern_fail(pat, d, heads)
+              pat[d,"in-operand"] = "in-start"
+            } else if (p == "<") pat[d,"angles"]++
+            else if (p == ">" && pat[d,"angles"]) pat[d,"angles"]--
+            else if (question) pat[d,"questions"]++
+            else if (p == ":" && pat[d,"questions"]) pat[d,"questions"]--
+            else if (p == ":" || (p == "}" && pat[d,"questions"])) return pattern_fail(pat, d, heads)
+            if (p ~ /^[(\[{]$/) pattern_push(pat, d+1, owner, "key-expr")
+            return
+          }
           if (active && kind == "word" && value ~ /^(as|satisfies)$/ && after_value)
             operand = "assertion"
           if (operand == "assertion" && p !~ /^[])};]$/ && (p !~ /^[,:]$/ || pat[d,"angles"])) {
@@ -8202,14 +8232,18 @@ if [ -d web ]; then
             pat[d,"in-operand"] = "assertion"
             return
           }
+          if (group == "in-object" && p == ":" && operand == "group") {
+            if (!method_return) return pattern_fail(pat, d, heads)
+            pat[d,"in-operand"] = "method-return"
+            return
+          }
           if ((after_value && kind == "word" && value == "extends") ||
               (operand == "type-prefix" && (kind ~ /^(string|number)$/ || p == "{" ||
                (kind == "word" && value !~ /^(as|satisfies|in|instanceof)$/))) ||
               (p == "=>" && (operand == "constructor-group" || (group == "key" && operand == "group"))) ||
               (group ~ /^in-/ && (p == ";" || (p ~ /^[])}]$/ && pat[d,"questions"]))) ||
               (group == "in-index" && state == "entry" && p == "]") ||
-              (group ~ /^in-(array|index)$/ && p == ":" && (!pat[d,"questions"] || state == "question")) ||
-              (group == "in-object" && p == ":" && operand == "group"))
+              (group ~ /^in-(array|index)$/ && p == ":" && (!pat[d,"questions"] || state == "question")))
             return pattern_fail(pat, d, heads)
           delete pat[d,"in-operand"]
           if (p ~ /^[(\[{]$/) {
@@ -8298,17 +8332,18 @@ if [ -d web ]; then
         if (p == "}" && state ~ /^(after-attributes|close-options)$/) return "close"
         return ""
       }
-      function token(kind, value, line,   punct, expected, key_start, question, owner) {
+      function token(kind, value, line,   punct, expected, key_start, question, owner, method_return) {
         if (!line) line = FNR
         last_kind = kind
         newline = (line > last_line)
         last_line = FNR
         punct = (kind == "punct" ? value : "")
+        method_return = (punct == ":" && previous == ")" && closed_params)
         question = (punct == "?" && two != "??" && (i == 1 || substr(s, i-1, 1) != "?") &&
                     (two != "?." || substr(s, i+2, 1) ~ /[0-9]/))
         if (question && case_clause[depth]) case_clause[depth]++
         if (binding[depth,"kind"] && !(kind == "expression" && template_mode[sp] == "expr")) {
-          owner = pattern_step(binding, depth, param_head, kind, value, punct, question)
+          owner = pattern_step(binding, depth, param_head, kind, value, punct, question, method_return, previous, newline)
           if (owner && binding_required[owner]) value_expression()
         }
         parameter_list = member_signature = ""
@@ -8422,6 +8457,7 @@ if [ -d web ]; then
         vk[nt] = (kind == "expression" && template_mode[sp] == "expr" ? "interpolation" : kind)
         vv[nt] = value; vp[nt] = punct; vl[nt] = line
         if (question) vite_question[nt] = 1
+        if (method_return) vite_method_return[nt] = 1
         if (punct == "<" && template_mode[sp] == "expr") vite_enclosing_interpolation[nt] = interpolation_token[sp]
         embedded[nt] = (sp > (kind == "static_template" ? 1 : 0))
       }
@@ -8484,7 +8520,8 @@ if [ -d web ]; then
                   continue
                 }
                 p = vp[j]
-                if (pattern_step(ta_pat, d, head, vk[j], vv[j], p, vite_question[j])) return 0
+                if (pattern_step(ta_pat, d, head, vk[j], vv[j], p, vite_question[j], vite_method_return[j],
+                                 (vp[j-1] ? vp[j-1] : vv[j-1]), vl[j] > vl[j-1])) return 0
                 if (p ~ /^[(\[{]$/) d++
                 else if (p ~ /^[])}]$/) {
                   pattern_clear(ta_pat, d)
@@ -8580,7 +8617,8 @@ if [ -d web ]; then
                       (vp[j+1] == ":" || (vp[j+1] == "?" && vp[j+2] == ":"))) ||
                       (opener[level] == "{" && key_end[level] == j && vp[j+1] ~ /^[:?(<]$/))
             if (member || (opener[level] == "(" && head[level] == "name" && vp[j+1] ~ /^[:?]$/)) continue
-            if ((vv[j] ~ /^(as|satisfies)$/ && vv[j-1] != "asserts" && !mapped_key[level]) ||
+            if ((vv[j] ~ /^(as|satisfies)$/ && vv[j-1] != "asserts" && !mapped_key[level] &&
+                 !(vp[j-1] ~ /^(=>|:)$/ && vk[j+1] == "word" && vv[j+1] == "is" && vl[j] == vl[j+1])) ||
                 vv[j] ~ /^(delete|instanceof|return|throw|function|class|super|let|var|const|try|catch|finally|do|while|for|switch|if|else|break|continue|debugger)$/ ||
                 (vv[j] == "new" && vp[j+1] != "<" &&
                  !(vp[j+1] == "(" && vp[vite_type_group(j+1)+1] ~ /^(=>|:)$/)) ||
