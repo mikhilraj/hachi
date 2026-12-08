@@ -27,7 +27,7 @@ status = "the template exists now (L-82 amended 5th-Nov-2026); the test is defer
 one_executable_per_file = true
 main = "int main(void) { {C_PREFIX}_RUN(...); return {C_PREFIX}_TEST_EXIT(); }"
 harness = "the feature's FFI header first (quote include from -I c/src), then any common/ support header the test itself uses, then \"{c_prefix}_test.h\", then the system headers"
-coverage = "every status path the unit can reach (OK, INVALID_ARGUMENT, UNSUPPORTED, OVERFLOW for a fixed-size result; plus BUFFER_TOO_SMALL via the two-call sizing protocol for functions taking a writable output span) and every bounds refusal: NULL params, NULL out, a short input frame, an enabled sample outside the normalised [-1, 1] or a NaN (with the result left untouched), an unsupported frame size and an overflowing byte count; NULL state is a no-op, not a status"
+coverage = "every status path the unit can reach (OK, INVALID_ARGUMENT, UNSUPPORTED, OVERFLOW for a fixed-size result; plus BUFFER_TOO_SMALL via the two-call sizing protocol for functions taking a writable output span) and every bounds refusal, each NULL in its own call beside valid arguments: NULL state, NULL params, NULL out, a NULL sample pointer with a positive count, a short input frame, an enabled sample outside the normalised [-1, 1] or a NaN, an unsupported frame size and an overflowing byte count, every refusal leaving each state byte and both result sentinels unchanged; state_reset after a processed frame must leave the block byte-equal to a fresh init and give the fresh result, so a no-op reset fails; state_init(NULL) and state_reset(NULL) are no-ops, not statuses"
 tolerance_rule = "_ASSERT_NEAR_F32 is added to the harness with this template; the tolerance is absolute, written at the call and justified in @par Performance or @par Algorithm; a bit-exact-safe data flow uses exact equality instead"
 synthetic = "every vector is synthetic or produced by a documented script: no recording, no device capture and no user content"
 state_storage = "a local _Alignas(max_align_t) uint8_t storage[TEST_STATE_BYTES] buffer, so the block is aligned without a VLA or union and one run never shares state"
@@ -47,9 +47,11 @@ not_applicable = "A test file has no fields; fixtures are local values and the s
 
 [functions]
 main = "Runs every static test once with {C_PREFIX}_RUN and returns {C_PREFIX}_TEST_EXIT()."
-tests = "One static function per concern: init, NULL refusals, a short span, an out-of-range or NaN sample, an unsupported size, an overflowing count and the near-float result."
+tests = "One static function per concern: init, reset after use, each NULL refusal alone, a short span, an out-of-range or NaN sample, an unsupported size, an overflowing count and the near-float result."
 fill_samples = "A static fixture helper that fills a float array with one constant value."
 init_state = "A static fixture helper that calls the void state_init on the local storage."
+set_frame = "A static fixture helper that fills one valid 160-sample frame at 8000 Hz and its params; a refusal test then changes one field."
+expect_refused_untouched = "A static check helper: the call returns the expected refusal, and every state byte and both result sentinels are unchanged."
 
 [includes]
 own_header = ['"{feature}/{c_prefix}_native_{feature}.h"']
@@ -83,12 +85,16 @@ output_example = '''/**
  *
  * @par Test Scope
  * - state init: NULL is a no-op; a live block is zeroed and carries the magic value
- * - process refusals: NULL params, NULL out and a short input frame with INVALID_ARGUMENT;
- *   an enabled frame of 2.0f samples, or one NaN sample, outside the normalised [-1, 1] with
- *   INVALID_ARGUMENT, every state byte and both result sentinels (frames 7, mean_energy 0.5f)
- *   unchanged; a frame size outside the table with UNSUPPORTED;
+ * - state reset: after one processed frame the block differs from a fresh one; reset makes it
+ *   byte-equal again, and the next frame gives the fresh block's result and state
+ * - process refusals: a NULL state, NULL params, a NULL out and a non-empty sample span with a
+ *   NULL pointer, each alone beside valid arguments, and a short input frame with
+ *   INVALID_ARGUMENT; an enabled frame of 2.0f samples, or one NaN sample, outside the
+ *   normalised [-1, 1] with INVALID_ARGUMENT; a frame size outside the table with UNSUPPORTED;
  *   a length whose byte count would overflow size_t with OVERFLOW (BUFFER_TOO_SMALL is tested
- *   via the two-call sizing protocol on functions taking a writable output span)
+ *   via the two-call sizing protocol on functions taking a writable output span). Every
+ *   refusal leaves each state byte and both result sentinels (frames 7, mean_energy 0.5f)
+ *   unchanged
  * - process success: one frame of 160 samples at 0.5f yields a mean energy of 0.25f
  *
  * The expected 0.25f is exact in binary. See @par Performance on
@@ -97,6 +103,8 @@ output_example = '''/**
  * @par Fixtures
  * - state: a local _Alignas(max_align_t) uint8_t storage[512] buffer, one block per test
  * - samples: a local float array filled by fill_samples with a synthetic constant
+ * - params: one valid 160-sample frame at 8000 Hz from set_frame, then one field changed
+ * - fresh: a second initialised block, the reference a reset block must equal
  * - before: a byte snapshot of the initialised state, compared after each refused call
  *
  * @note Test code: Only the file block is required; static tests and main carry no item block,
@@ -140,6 +148,34 @@ static void init_state(uint8_t *storage) {
     {c_prefix}_native_{feature}_state_init(storage);
 }
 
+static void set_frame(float *samples, {c_prefix}_native_{feature}_params_t *params) {
+    memset(params, 0, sizeof *params);
+    fill_samples(samples, (size_t)TEST_FRAME_SAMPLES, 0.5f);
+    params->samples = samples;
+    params->sample_count = (size_t)TEST_FRAME_SAMPLES;
+    params->sample_rate_hz = 8000U;
+    params->frame_size = (size_t)TEST_FRAME_SAMPLES;
+    params->enabled = true;
+}
+
+static void expect_refused_untouched(uint8_t *storage,
+                                     const {c_prefix}_native_{feature}_params_t *params,
+                                     {c_prefix}_native_status_t expected) {
+    uint8_t before[TEST_STATE_BYTES];
+    {c_prefix}_native_{feature}_result_t result;
+    const size_t state_bytes = {c_prefix}_native_{feature}_state_size();
+
+    result.frames = 7U;
+    result.mean_energy = 0.5f;
+    memcpy(before, storage, state_bytes);
+    {C_PREFIX}_ASSERT_STATUS(expected,
+                             {c_prefix}_native_{feature}_process(storage, params, &result));
+    // A refusal leaves every initialised state byte and both result sentinels as they were.
+    {C_PREFIX}_ASSERT_MEM_EQ(before, storage, state_bytes);
+    {C_PREFIX}_ASSERT_EQ_SIZE(7U, result.frames);
+    {C_PREFIX}_ASSERT_NEAR_F32(0.5f, result.mean_energy, 0.0f);
+}
+
 static void test_state_size_fits(void) {
     {C_PREFIX}_ASSERT_TRUE({c_prefix}_native_{feature}_state_size() <= (size_t)TEST_STATE_BYTES);
     {C_PREFIX}_ASSERT_TRUE({c_prefix}_native_{feature}_state_align() <= _Alignof(max_align_t));
@@ -149,60 +185,71 @@ static void test_state_init_null_noop(void) {
     {c_prefix}_native_{feature}_state_init(NULL);
 }
 
-static void test_state_init_and_reset(void) {
+static void test_state_reset_after_use(void) {
     _Alignas(max_align_t) uint8_t storage[TEST_STATE_BYTES];
+    _Alignas(max_align_t) uint8_t fresh[TEST_STATE_BYTES];
+    float samples[TEST_FRAME_SAMPLES] = {0.0f};
+    {c_prefix}_native_{feature}_params_t params;
+    {c_prefix}_native_{feature}_result_t reused;
+    {c_prefix}_native_{feature}_result_t first;
+    const size_t state_bytes = {c_prefix}_native_{feature}_state_size();
 
+    set_frame(samples, &params);
     init_state(storage);
+    init_state(fresh);
+    {C_PREFIX}_ASSERT_STATUS({C_PREFIX}_NATIVE_STATUS_OK,
+                             {c_prefix}_native_{feature}_process(storage, &params, &reused));
+    // Processing advanced the state, so a reset that does nothing fails the comparison below.
+    {C_PREFIX}_ASSERT_TRUE(memcmp(fresh, storage, state_bytes) != 0);
     {c_prefix}_native_{feature}_state_reset(storage);
+    {C_PREFIX}_ASSERT_MEM_EQ(fresh, storage, state_bytes);
+    // The reset block and a fresh one give the same result and end in the same state.
+    {C_PREFIX}_ASSERT_STATUS({C_PREFIX}_NATIVE_STATUS_OK,
+                             {c_prefix}_native_{feature}_process(storage, &params, &reused));
+    {C_PREFIX}_ASSERT_STATUS({C_PREFIX}_NATIVE_STATUS_OK,
+                             {c_prefix}_native_{feature}_process(fresh, &params, &first));
+    {C_PREFIX}_ASSERT_EQ_SIZE(first.frames, reused.frames);
+    {C_PREFIX}_ASSERT_NEAR_F32(first.mean_energy, reused.mean_energy, 0.0f);
+    {C_PREFIX}_ASSERT_MEM_EQ(fresh, storage, state_bytes);
     {c_prefix}_native_{feature}_state_reset(NULL);
 }
 
-static void test_process_null_params(void) {
+static void test_process_null_inputs(void) {
     _Alignas(max_align_t) uint8_t storage[TEST_STATE_BYTES];
+    uint8_t before[TEST_STATE_BYTES];
+    float samples[TEST_FRAME_SAMPLES] = {0.0f};
+    {c_prefix}_native_{feature}_params_t params;
     {c_prefix}_native_{feature}_result_t result;
+    const size_t state_bytes = {c_prefix}_native_{feature}_state_size();
 
-    memset(&result, 0, sizeof result);
+    set_frame(samples, &params);
     init_state(storage);
+    // Each required pointer is NULL on its own beside valid others, so each check runs alone.
+    expect_refused_untouched(storage, NULL, {C_PREFIX}_NATIVE_STATUS_INVALID_ARGUMENT);
+    memcpy(before, storage, state_bytes);
     {C_PREFIX}_ASSERT_STATUS({C_PREFIX}_NATIVE_STATUS_INVALID_ARGUMENT,
-                             {c_prefix}_native_{feature}_process(storage, NULL, &result));
+                             {c_prefix}_native_{feature}_process(storage, &params, NULL));
+    {C_PREFIX}_ASSERT_MEM_EQ(before, storage, state_bytes);
+    result.frames = 7U;
+    result.mean_energy = 0.5f;
     {C_PREFIX}_ASSERT_STATUS({C_PREFIX}_NATIVE_STATUS_INVALID_ARGUMENT,
-                             {c_prefix}_native_{feature}_process(storage, NULL, NULL));
+                             {c_prefix}_native_{feature}_process(NULL, &params, &result));
+    {C_PREFIX}_ASSERT_EQ_SIZE(7U, result.frames);
+    {C_PREFIX}_ASSERT_NEAR_F32(0.5f, result.mean_energy, 0.0f);
+    // A non-empty sample span with a NULL pointer is refused the same way.
+    params.samples = NULL;
+    expect_refused_untouched(storage, &params, {C_PREFIX}_NATIVE_STATUS_INVALID_ARGUMENT);
 }
 
 static void test_process_short_frame(void) {
     _Alignas(max_align_t) uint8_t storage[TEST_STATE_BYTES];
     float samples[TEST_FRAME_SAMPLES] = {0.0f};
-    {c_prefix}_native_{feature}_result_t result;
     {c_prefix}_native_{feature}_params_t params;
 
-    memset(&params, 0, sizeof params);
-    memset(&result, 0, sizeof result);
-    fill_samples(samples, 80U, 0.5f);
-    params.samples = samples;
+    set_frame(samples, &params);
     params.sample_count = 80U;
-    params.sample_rate_hz = 8000U;
-    params.frame_size = (size_t)TEST_FRAME_SAMPLES;
-    params.enabled = true;
     init_state(storage);
-    {C_PREFIX}_ASSERT_STATUS({C_PREFIX}_NATIVE_STATUS_INVALID_ARGUMENT,
-                             {c_prefix}_native_{feature}_process(storage, &params, &result));
-}
-
-static void expect_refused_untouched(uint8_t *storage,
-                                     const {c_prefix}_native_{feature}_params_t *params) {
-    uint8_t before[TEST_STATE_BYTES];
-    {c_prefix}_native_{feature}_result_t result;
-    const size_t state_bytes = {c_prefix}_native_{feature}_state_size();
-
-    result.frames = 7U;
-    result.mean_energy = 0.5f;
-    memcpy(before, storage, state_bytes);
-    {C_PREFIX}_ASSERT_STATUS({C_PREFIX}_NATIVE_STATUS_INVALID_ARGUMENT,
-                             {c_prefix}_native_{feature}_process(storage, params, &result));
-    // A refusal leaves every initialised state byte and both result sentinels as they were.
-    {C_PREFIX}_ASSERT_MEM_EQ(before, storage, state_bytes);
-    {C_PREFIX}_ASSERT_EQ_SIZE(7U, result.frames);
-    {C_PREFIX}_ASSERT_NEAR_F32(0.5f, result.mean_energy, 0.0f);
+    expect_refused_untouched(storage, &params, {C_PREFIX}_NATIVE_STATUS_INVALID_ARGUMENT);
 }
 
 static void test_process_out_of_range(void) {
@@ -210,56 +257,37 @@ static void test_process_out_of_range(void) {
     float samples[TEST_FRAME_SAMPLES] = {0.0f};
     {c_prefix}_native_{feature}_params_t params;
 
-    memset(&params, 0, sizeof params);
-    params.samples = samples;
-    params.sample_count = (size_t)TEST_FRAME_SAMPLES;
-    params.sample_rate_hz = 8000U;
-    params.frame_size = (size_t)TEST_FRAME_SAMPLES;
-    params.enabled = true;
+    set_frame(samples, &params);
     init_state(storage);
     // A 2.0f frame lies outside the normalised [-1, 1]; one NaN sample fails both comparisons.
     fill_samples(samples, (size_t)TEST_FRAME_SAMPLES, 2.0f);
-    expect_refused_untouched(storage, &params);
+    expect_refused_untouched(storage, &params, {C_PREFIX}_NATIVE_STATUS_INVALID_ARGUMENT);
     fill_samples(samples, (size_t)TEST_FRAME_SAMPLES, 0.5f);
     samples[TEST_FRAME_SAMPLES - 1] = NAN;
-    expect_refused_untouched(storage, &params);
+    expect_refused_untouched(storage, &params, {C_PREFIX}_NATIVE_STATUS_INVALID_ARGUMENT);
 }
 
 static void test_process_unsupported_frame(void) {
     _Alignas(max_align_t) uint8_t storage[TEST_STATE_BYTES];
     float samples[TEST_FRAME_SAMPLES] = {0.0f};
-    {c_prefix}_native_{feature}_result_t result;
     {c_prefix}_native_{feature}_params_t params;
 
-    memset(&params, 0, sizeof params);
-    memset(&result, 0, sizeof result);
-    fill_samples(samples, (size_t)TEST_FRAME_SAMPLES, 0.5f);
-    params.samples = samples;
-    params.sample_count = (size_t)TEST_FRAME_SAMPLES;
-    params.sample_rate_hz = 8000U;
+    set_frame(samples, &params);
     params.frame_size = 100U;
-    params.enabled = true;
     init_state(storage);
-    {C_PREFIX}_ASSERT_STATUS({C_PREFIX}_NATIVE_STATUS_UNSUPPORTED,
-                             {c_prefix}_native_{feature}_process(storage, &params, &result));
+    expect_refused_untouched(storage, &params, {C_PREFIX}_NATIVE_STATUS_UNSUPPORTED);
 }
 
 static void test_process_overflow(void) {
     _Alignas(max_align_t) uint8_t storage[TEST_STATE_BYTES];
-    float samples[1] = {0.0f};
-    {c_prefix}_native_{feature}_result_t result;
+    float samples[TEST_FRAME_SAMPLES] = {0.0f};
     {c_prefix}_native_{feature}_params_t params;
 
-    memset(&params, 0, sizeof params);
-    memset(&result, 0, sizeof result);
-    params.samples = samples;
+    set_frame(samples, &params);
     params.sample_count = SIZE_MAX;
-    params.sample_rate_hz = 8000U;
-    params.frame_size = (size_t)TEST_FRAME_SAMPLES;
-    params.enabled = true;
     init_state(storage);
-    {C_PREFIX}_ASSERT_STATUS({C_PREFIX}_NATIVE_STATUS_OVERFLOW,
-                             {c_prefix}_native_{feature}_process(storage, &params, &result));
+    // The byte count of SIZE_MAX samples overflows size_t: OVERFLOW, and nothing is written.
+    expect_refused_untouched(storage, &params, {C_PREFIX}_NATIVE_STATUS_OVERFLOW);
 }
 
 static void test_process_ok_near(void) {
@@ -268,14 +296,8 @@ static void test_process_ok_near(void) {
     {c_prefix}_native_{feature}_result_t result;
     {c_prefix}_native_{feature}_params_t params;
 
-    memset(&params, 0, sizeof params);
     memset(&result, 0, sizeof result);
-    fill_samples(samples, (size_t)TEST_FRAME_SAMPLES, 0.5f);
-    params.samples = samples;
-    params.sample_count = (size_t)TEST_FRAME_SAMPLES;
-    params.sample_rate_hz = 8000U;
-    params.frame_size = (size_t)TEST_FRAME_SAMPLES;
-    params.enabled = true;
+    set_frame(samples, &params);
     init_state(storage);
     {C_PREFIX}_ASSERT_STATUS({C_PREFIX}_NATIVE_STATUS_OK,
                              {c_prefix}_native_{feature}_process(storage, &params, &result));
@@ -287,8 +309,8 @@ static void test_process_ok_near(void) {
 int main(void) {
     {C_PREFIX}_RUN(test_state_size_fits);
     {C_PREFIX}_RUN(test_state_init_null_noop);
-    {C_PREFIX}_RUN(test_state_init_and_reset);
-    {C_PREFIX}_RUN(test_process_null_params);
+    {C_PREFIX}_RUN(test_state_reset_after_use);
+    {C_PREFIX}_RUN(test_process_null_inputs);
     {C_PREFIX}_RUN(test_process_short_frame);
     {C_PREFIX}_RUN(test_process_out_of_range);
     {C_PREFIX}_RUN(test_process_unsupported_frame);
