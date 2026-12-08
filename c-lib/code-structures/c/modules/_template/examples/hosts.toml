@@ -25,12 +25,14 @@ path = "c/examples/{example}/main.c"
 one_file = true
 version_check = "if ({c_prefix}_abi_version() != {C_PREFIX}_ABI_VERSION) { ...; return 1; }"
 config_keys = ["{PROJECT}_DATA_DIR", "{PROJECT}_DATABASE_KEY_HEX", "{PROJECT}_DEVICE_TOKEN", "{PROJECT}_LANGUAGE_TAG", "{PROJECT}_HOST_APP_VERSION", "{PROJECT}_ENVIRONMENT", "{PROJECT}_BASE_URL"]
+data_dir = "{PROJECT}_DATA_DIR is the absolute path to a writable, app-private directory."
 language_default = "language_tag is a required BCP-47 tag (CoreConfigRecord's LanguageTag), so an empty view is refused by core_new. When {PROJECT}_LANGUAGE_TAG is absent, main points the view at the static text \"<market.default_locale>\", which the generator expands to product/contracts/market.toml [market] default_locale, so the default environment creates the core. No locale tag is typed into this template (S-51)."
 create = "{c_prefix}_core_new(&config, &core)"
 callbacks = "a table with on_event and a read_screen stub and the host record as user_data; the other members NULL"
 host_record = "typedef struct host_state_t: a mutex, a condition variable and one completion slot (correlation id, status, result length, a has_completion flag). It is prepared before set_callbacks, touched only under its lock, and destroyed only after {c_prefix}_core_free has returned, because free waits for every admitted callback"
 loan = "create_task with a synthetic print-book loan request JSON (kind print_book, title Book loan, a GBP amount and the placeholder member card number <CARD_1>), then id_to_string on the returned correlation id, whose failure is reported and exits 1; on_event records the one OPERATION_COMPLETED in the host record and main prints its status and result length"
 wait = "the one completion event arrives on an sdk thread, possibly before create_task has returned; on_event records it under the lock and signals. main waits on the condition variable until a completion is recorded or HOST_WAIT_SECONDS have passed, never in a busy loop and never on stdin."
+sync_failure = "Immediately read last_error_detail on the failing thread. Report the numeric status, its static status text and the registry code when available, then release both detail buffers."
 success = "exit 0 needs all three: a completion arrived before the deadline, its correlation id equals the one create_task returned, and its status is {C_PREFIX}_STATUS_OK; every call main checks, id_to_string and shutdown included, must also answer OK. A timeout, another operation's id, a failed operation, a failed id conversion and a failed shutdown each exit 1."
 synchronisation = "<pthread.h> on a POSIX host and C11 <threads.h> on Windows, behind one #if defined(_WIN32); <time.h> gives timespec_get for the absolute deadline. The example creates no thread: the only second thread is the sdk's."
 cleanup_label = "cleanup: buf_free every buffer, check shutdown's status (a failure is reported and sets exit_code to 1, and the cleanup goes on), free the handle, then destroy the host record, return exit_code"
@@ -54,10 +56,11 @@ read_screen = "The request/response stub: answers UNSUPPORTED, which the core re
 hex_nibble = "A static helper that converts one hex digit to 0..15, or -1; it never reads past the string."
 parse_key = "A static helper that turns 64 hex characters into the 32-byte store key; exits 1 on a malformed value."
 environment_from = "A static helper that maps the optional environment text to LOCAL, STAGING or PRODUCTION."
+report_sync_failure = "A static helper that reads the calling thread's error detail, prints the numeric status, status text and available registry code to stderr, and releases both detail buffers."
 
 [includes]
 own_header = ["<{project}_core.h>"]
-system = ["<stdint.h>", "<stdio.h>", "<stdlib.h>", "<string.h>", "<time.h>"]
+system = ["<inttypes.h>", "<stdint.h>", "<stdio.h>", "<stdlib.h>", "<string.h>", "<time.h>"]
 platform = ["<pthread.h> (POSIX hosts)", "<threads.h> (Windows hosts)"]
 rules = "Only the public header, hosted libc and, for an example that waits for a completion, <time.h> and the platform's mutex and condition-variable header, selected by one #if defined(_WIN32) block after the system group. Never the test harness, never a native header, never a third-party library, and no thread creation."
 
@@ -111,7 +114,7 @@ output_example = '''/**
  *    on every path, and retire the host record only after free has returned; exit 0 on success.
  *
  * @par Configuration
- * - {PROJECT}_DATA_DIR: the writable sdk data directory (required; exit 1 when absent)
+ * - {PROJECT}_DATA_DIR: an absolute path to a writable, app-private directory (required)
  * - {PROJECT}_DATABASE_KEY_HEX: 64 hex characters for the 32-byte store key (required; synthetic)
  * - {PROJECT}_DEVICE_TOKEN: an optional device token; absent means unauthenticated
  * - {PROJECT}_LANGUAGE_TAG: an optional BCP-47 tag; absent means the product's default locale,
@@ -122,16 +125,16 @@ output_example = '''/**
  *
  * @par Output
  * Prints the correlation id, then the status text and the result byte count of the matching
- * completion, never the result bytes. Never prints a credential, a transcript, a phone number or
- * a member card number.
+ * completion. On synchronous failure, prints the numeric status, status text and any registry
+ * code to stderr. Never prints result bytes, credentials, transcripts, phone or card numbers.
  *
  * @par Usage
- * Built by c/CMakeLists.txt as target {example}. Run it with {PROJECT}_DATA_DIR set to a
- * writable directory and {PROJECT}_DATABASE_KEY_HEX set to 64 synthetic hex characters. It needs
- * a backend, so CI builds it and does not run it.
+ * Built by c/CMakeLists.txt as target {example}. Set {PROJECT}_DATA_DIR to an absolute path to a
+ * writable, app-private directory. Set {PROJECT}_DATABASE_KEY_HEX to 64 synthetic hex characters.
+ * It needs a backend, so CI builds it and does not run it.
  *
- * @note Privacy: prints status text, a correlation id and a result byte count; never the result
- * bytes, a token, a key, a phone number or a member card number.
+ * @note Privacy: prints statuses, registry codes, a correlation id and a result byte count;
+ * never the result bytes, a token, a key, a phone number or a member card number.
  * @note Layer: examples
  * @note Module: {example}
  * @note Team: {team_name}
@@ -148,6 +151,7 @@ output_example = '''/**
  */
 #include <{project}_core.h>
 
+#include <inttypes.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -594,6 +598,51 @@ static {c_prefix}_environment_t environment_from(const char *name) {
 }
 
 /**
+ * @brief Prints the diagnostic for a synchronous ABI call that failed.
+ *
+ * Reads the calling thread's last error detail before another SDK call can replace it. The
+ * diagnostic identifies the call and gives its numeric status and static status text. When
+ * available, the helper writes the length-delimited registry code, then frees both detail
+ * buffers. The offending field and any application data stay out of the diagnostic.
+ *
+ * @param[in] call  A static name identifying the failed ABI call.
+ * @param[in] status  The non-OK status returned by the failed call.
+ * @return None (void); prints the diagnostic and releases both copied detail buffers.
+ *
+ * @par Side Effects
+ * Writes one line to stderr and releases the code and field buffers before returning.
+ *
+ * @note Thread-safety: Reads the thread-local error slot on the thread that made the failed call.
+ *
+ * @par Usage
+ * Call immediately after a synchronous SDK call fails, on the same thread and before cleanup.
+ *
+ * Created_on: 8th-Dec-2026
+ * Created_by: Rusty
+ * Updated_on: N/A
+ * Updated_by: N/A
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Product Owner
+ * Related_tickets: N/A
+ */
+static void report_sync_failure(const char *call, {c_prefix}_status_t status) {
+    {c_prefix}_error_detail_t detail = {0};
+    const {c_prefix}_status_t detail_status = {c_prefix}_last_error_detail(&detail);
+
+    (void)fprintf(stderr, "%s failed (%" PRId32 "): %s", call, status,
+                  {c_prefix}_status_message(status));
+    if (detail_status == {C_PREFIX}_STATUS_OK && detail.code.ptr != NULL && detail.code.len != 0) {
+        (void)fprintf(stderr, " [");
+        (void)fwrite(detail.code.ptr, 1, detail.code.len, stderr);
+        (void)fprintf(stderr, "]");
+    }
+    (void)fprintf(stderr, "\n");
+    {c_prefix}_buf_free(&detail.code);
+    {c_prefix}_buf_free(&detail.field);
+}
+
+/**
  * @brief Runs the example end to end and returns 0 on success, 1 on failure.
  *
  * Checks the ABI version, builds a core config from {PROJECT}_* environment variables, creates
@@ -608,15 +657,15 @@ static {c_prefix}_environment_t environment_from(const char *name) {
  *            operation or did not arrive in time
  *
  * @par Side Effects
- * Creates and releases one core handle, one host record and one correlation-id buffer; prints
- * status text and the correlation id to stdout and one-line diagnostics to stderr.
+ * Creates and releases one core handle, one host record and every returned buffer. Prints the
+ * completion status and correlation id to stdout and one-line diagnostics to stderr.
  *
  * @note Thread-safety: main runs on the process thread; on_event runs on an sdk thread and shares
  * only the host record, under its lock. The record is retired after {c_prefix}_core_free returned.
  *
  * @par Usage
- * Built by c/CMakeLists.txt as target {example}; run with {PROJECT}_DATA_DIR and
- * {PROJECT}_DATABASE_KEY_HEX set. Needs a backend, so CI builds without running it.
+ * Built by c/CMakeLists.txt as target {example}. Use an absolute path to a writable, app-private
+ * directory for {PROJECT}_DATA_DIR and set {PROJECT}_DATABASE_KEY_HEX. This host needs a backend.
  *
  * Created_on: 23rd-Oct-2026
  * Created_by: Rusty
@@ -660,7 +709,9 @@ int main(void) {
         return 1;
     }
     if (data_dir == NULL || key_hex == NULL) {
-        (void)fprintf(stderr, "set {PROJECT}_DATA_DIR and {PROJECT}_DATABASE_KEY_HEX\n");
+        (void)fprintf(stderr,
+                      "Set {PROJECT}_DATA_DIR to an absolute path to a writable, app-private "
+                      "directory and set {PROJECT}_DATABASE_KEY_HEX.\n");
         return 1;
     }
     if (parse_key(key_hex, key) != 0) {
@@ -706,7 +757,7 @@ int main(void) {
 
     status = {c_prefix}_core_new(&config, &core);
     if (status != {C_PREFIX}_STATUS_OK) {
-        (void)fprintf(stderr, "core_new failed: %s\n", {c_prefix}_status_message(status));
+        report_sync_failure("core_new", status);
         goto cleanup;
     }
     callbacks.user_data = &state;               // host-owned; valid until free has returned
@@ -714,7 +765,7 @@ int main(void) {
     callbacks.read_screen = read_screen;
     status = {c_prefix}_core_set_callbacks(core, &callbacks);
     if (status != {C_PREFIX}_STATUS_OK) {
-        (void)fprintf(stderr, "set_callbacks: %s\n", {c_prefix}_status_message(status));
+        report_sync_failure("set_callbacks", status);
         goto cleanup;
     }
 
@@ -722,12 +773,12 @@ int main(void) {
     request.len = strlen(request_text);
     status = {c_prefix}_core_create_task(core, request, &correlation);
     if (status != {C_PREFIX}_STATUS_OK) {
-        (void)fprintf(stderr, "create_task: %s\n", {c_prefix}_status_message(status));
+        report_sync_failure("create_task", status);
         goto cleanup;
     }
     status = {c_prefix}_id_to_string(&correlation, &correlation_text);
     if (status != {C_PREFIX}_STATUS_OK) {
-        (void)fprintf(stderr, "id_to_string: %s\n", {c_prefix}_status_message(status));
+        report_sync_failure("id_to_string", status);
         goto cleanup;
     }
     (void)printf("correlation id: %.*s\n", (int)correlation_text.len,
@@ -742,7 +793,7 @@ cleanup:
     if (core != NULL) {
         {c_prefix}_status_t shutdown_status = {c_prefix}_core_shutdown(core);
         if (shutdown_status != {C_PREFIX}_STATUS_OK) {
-            (void)fprintf(stderr, "shutdown: %s\n", {c_prefix}_status_message(shutdown_status));
+            report_sync_failure("shutdown", shutdown_status);
             exit_code = 1;                      // a failed shutdown fails the run; free still runs
         }
         // free returns once every admitted callback has returned: user_data is safe after it.
@@ -760,6 +811,7 @@ check = """
 ✅ Reads only {PROJECT}_* environment variables, never a literal path, host or credential?
 ✅ Uses only <{project}_core.h>, hosted libc, <time.h> and the platform mutex/condition-variable header; creates no thread?
 ✅ Checks every status, and a non-OK one exits 1 (id_to_string and shutdown included); frees every buffer and the handle on every path?
+✅ On synchronous failure, reads this thread's error detail first, reports the numeric status, status text and available registry code, and releases both detail buffers?
 ✅ on_event records the completion in the host-owned record under its lock, with no volatile and no unsynchronised flag?
 ✅ main waits on its own thread with a deadline, never on stdin and never in a busy loop, and never blocks an sdk thread?
 ✅ Exit 0 only for the completion whose correlation id matches and whose status is OK; an early completion is not missed?

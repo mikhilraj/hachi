@@ -27,7 +27,7 @@ include_position = "order 10: after the file's own sections, the stakeholder blo
 path = "c/fuzz/{feature}/fuzz_{function}.c, one harness per public native function; linked with -fsanitize=fuzzer,address,undefined -fno-sanitize-recover=all against the library built with the C flags and -fsanitize=fuzzer-no-link,address,undefined."
 includes = '"{c_prefix}_fuzz.h" and the feature FFI header. The harness never includes a source .c file, the internal header, the public ABI header or a test other than the fuzz support header.'
 slicing = "The first bytes choose the frame length and the flags; the remaining bytes are the input span. The state block is a fixed caller-owned buffer sized by state_size and aligned by state_align, re-initialised on every run; no input byte reaches a pointer or a length without a check."
-invariants = "Every run must end without a sanitizer report, write only inside the supplied out buffer, keep the state magic valid, and return one of the five native statuses. A refusal is a valid outcome; the harness never asserts that the call succeeds."
+invariants = "The fuzz harness detects crashes, sanitizer reports and timeouts while exercising bounded input and output storage. Unit tests check expected native statuses and compare state and result after refused inputs. A refusal is a valid outcome."
 exemption = "Only this @file block is required. LLVMFuzzerTestOneInput is exempt from an item block, as rust-backend's [test_code] exempts test items; body comments still follow the // rules."
 [[sections]]
 order = 1
@@ -63,23 +63,23 @@ description = "How the input bytes become arguments: the first byte or bytes tha
 validation = "min_length:30"
 example = '''@par Input Slicing
  * The first two bytes choose the frame length in 160..960; the next byte chooses the flags
- * word; the rest is the input span, capped at the chosen length. A shorter input is padded with
- * zero bytes, so every run reaches the function. The state is a fixed buffer of state_size()
- * aligned to state_align() and re-initialised before the call.'''
+ * word; the rest is the input span, capped at the chosen length. A short header skips the
+ * call. The state is re-initialised in a fixed buffer after checking state_size() and
+ * state_align() against the buffer's capacity and alignment.'''
 [[sections]]
 order = 4
 name = "Invariants"
 required = true
 type = "list"
 tag = "@par Invariants"
-description = "What must hold after every run, one line each: no sanitizer report, writes only inside the out buffer, a returned status from the native set, the state magic unchanged, and no read past the input span. A refused call is an invariant-preserving result, not a failure. Minimum 2 items."
+description = "Distinguish fuzz failure signals (crash, sanitizer report or timeout while exercising bounded buffers) from semantic invariants checked by unit tests. Name all five native statuses and their values, and state that processing keeps initialized state magic unchanged. A refusal is a valid outcome. Minimum 2 items."
 validation = "min_items:2"
 example = '''@par Invariants
- * - No address, undefined-behaviour or leak report from the sanitizers
- * - Every written byte lies inside the out buffer; a sentinel just past it is unchanged
- * - The return is one of OK, INVALID_ARGUMENT, BUFFER_TOO_SMALL, UNSUPPORTED or OVERFLOW
- * - The state magic still matches after the call, whatever the status
- * - The harness never reads past the input span and never asserts that the call succeeds'''
+ * - Fuzzing fails on crashes, sanitizer reports or timeouts while exercising bounded buffers.
+ * - The native status is OK (0), INVALID_ARGUMENT (1), BUFFER_TOO_SMALL (2),
+ *   UNSUPPORTED (3) or OVERFLOW (4). Processing keeps initialized state magic unchanged.
+ * - Unit tests check expected statuses and compare initialized state and result after refused
+ *   inputs. The fuzz harness accepts refusals.'''
 [[sections]]
 order = 5
 name = "Seeds"
@@ -100,7 +100,7 @@ type = "text"
 tag = "@note Test code:"
 description = "The exemption: only this @file block is required; LLVMFuzzerTestOneInput is exempt from an item block, as rust-backend's [test_code] exempts test items. Body comments still follow the // rules, two lines at most. Minimum 15 words."
 validation = "min_length:15"
-example = "@note Test code: LLVMFuzzerTestOneInput is exempt from an item block (c-lib.md §6.3); body comments follow the // rules, and the harness returns 0 after checking its invariants."
+example = "@note Test code: LLVMFuzzerTestOneInput is exempt from an item block (c-lib.md §6.3); body comments follow the two-line limit, and the harness returns 0 after processing or skipping input."
 [[sections]]
 order = 7
 name = "Layer"
@@ -150,15 +150,16 @@ complete = '''/**
  *
  * @par Input Slicing
  * The first two bytes choose the frame length in 160..960; the next byte chooses the flags word;
- * the rest is the input span, capped at the chosen length. A shorter input is padded with zero
- * bytes. The state is a fixed buffer of state_size() aligned to state_align(), re-initialised per
- * run.
+ * the rest is the input span, capped at the chosen length. A short header skips the call.
+ * The state is re-initialised in a fixed buffer after checking state_size() and state_align()
+ * against the buffer's capacity and alignment.
  *
  * @par Invariants
- * - No address, undefined-behaviour or leak report from the sanitizers
- * - Every written byte lies inside the out buffer; a sentinel just past it is unchanged
- * - The return is one of OK, INVALID_ARGUMENT, BUFFER_TOO_SMALL, UNSUPPORTED or OVERFLOW
- * - The state magic still matches after the call, whatever the status
+ * - Fuzzing fails on crashes, sanitizer reports or timeouts while exercising bounded buffers.
+ * - The native status is OK (0), INVALID_ARGUMENT (1), BUFFER_TOO_SMALL (2),
+ *   UNSUPPORTED (3) or OVERFLOW (4). Processing keeps initialized state magic unchanged.
+ * - Unit tests check expected statuses and compare initialized state and result after refused
+ *   inputs. The fuzz harness accepts refusals.
  *
  * @par Seeds
  * c/fuzz/{feature}/seeds/{function}/ holds synthetic {case}.bin files for a 160-sample frame, a
@@ -166,7 +167,7 @@ complete = '''/**
  * generates them.
  *
  * @note Test code: LLVMFuzzerTestOneInput is exempt from an item block (c-lib.md §6.3); body
- * comments follow the // rules, and the harness returns 0 after checking its invariants.
+ * comments follow the two-line limit, and the harness returns 0 after processing or skipping input.
  * @note Layer: verification
  * @note Module: {feature}
  * @note Team: {team_name}
@@ -188,7 +189,7 @@ complete = '''/**
 #include <stdint.h>
 
 int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
-    // Slice header bytes, validate bounds, run the native target and check invariants.
+    // Slice the header, validate bounds and exercise the native target.
     (void)data;
     (void)size;
     return 0;
@@ -198,7 +199,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
 check = """
 ✅ @file names the exact harness; @brief paragraph at least 30 words?
 ✅ @par Input Slicing says how the length, flags and span come from the bytes?
-✅ @par Invariants list the sanitizer, write-bound and status rules?
+✅ @par Invariants separate fuzz failure signals from unit-tested statuses and state magic?
 ✅ @par Seeds names the corpus path and says every seed is synthetic?
 ✅ @note Test code states the exemption for LLVMFuzzerTestOneInput?
 ✅ Layer, Module and Team lines present, and ONE stakeholder include entry?
