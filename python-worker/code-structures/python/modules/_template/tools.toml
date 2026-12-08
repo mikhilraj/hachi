@@ -2722,8 +2722,16 @@ async def _reap(process: asyncio.subprocess.Process) -> None:
 
 
 def _kill(helper: asyncio.subprocess.Process) -> None:
-    """Kills a running helper's POSIX session, including descendants holding its stdout."""
-    if helper.returncode is not None:
+    """Kills the helper's POSIX session, descendants included, ahead of the helper's reap.
+
+    The session is killed even when the helper itself has exited, since a descendant can still
+    hold its stdout open, and the session's id stays reserved while any member of it lives. A
+    helper already reaped whose stdout has ended is never signalled, as its id may be reused,
+    and _end_helper kills each helper once, so a session that may have emptied is never
+    signalled twice. A double, a platform without process groups or a refused group kill falls
+    back to killing the helper alone, and only while it runs.
+    """
+    if helper.returncode is not None and (helper.stdout is None or helper.stdout.at_eof()):
         return
     if (
         os.name == "posix"
@@ -2739,8 +2747,9 @@ def _kill(helper: asyncio.subprocess.Process) -> None:
             pass
         else:
             return
-    with contextlib.suppress(ProcessLookupError):
-        helper.kill()
+    if helper.returncode is None:
+        with contextlib.suppress(ProcessLookupError):
+            helper.kill()
 
 
 async def _end_helper(helper: asyncio.subprocess.Process, *, answered: bool) -> None:
@@ -2748,7 +2757,8 @@ async def _end_helper(helper: asyncio.subprocess.Process, *, answered: bool) -> 
 
     The kill and the reap run in finally, and the reap holds back a cancellation until the
     helper has exited, so a render cancelled at any point still kills and reaps its helper before
-    the cancellation goes on. The session kill includes browser descendants holding its pipes.
+    the cancellation goes on. The session kill includes browser descendants holding its pipes,
+    even once the helper itself has exited.
     """
     try:
         if answered and helper.returncode is None:
@@ -3505,8 +3515,16 @@ async def _exchange(helper: asyncio.subprocess.Process, request: bytes) -> bytes
 
 
 def _kill(helper: asyncio.subprocess.Process) -> None:
-    """Kills a running helper's POSIX session, including descendants holding its stdout."""
-    if helper.returncode is not None:
+    """Kills the helper's POSIX session, descendants included, ahead of the helper's reap.
+
+    The session is killed even when the helper itself has exited, since a descendant can still
+    hold its stdout open, and the session's id stays reserved while any member of it lives. A
+    helper already reaped whose stdout has ended is never signalled, as its id may be reused,
+    and whichever of close() and the call's cleanup untracks a helper kills it, so a session
+    that may have emptied is never signalled twice. A double, a platform without process groups
+    or a refused group kill falls back to killing the helper alone, and only while it runs.
+    """
+    if helper.returncode is not None and (helper.stdout is None or helper.stdout.at_eof()):
         return
     if (
         os.name == "posix"
@@ -3522,8 +3540,9 @@ def _kill(helper: asyncio.subprocess.Process) -> None:
             pass
         else:
             return
-    with contextlib.suppress(ProcessLookupError):
-        helper.kill()
+    if helper.returncode is None:
+        with contextlib.suppress(ProcessLookupError):
+            helper.kill()
 
 
 async def _drop_output_and_wait(helper: asyncio.subprocess.Process) -> None:
@@ -3602,6 +3621,7 @@ class DoclingExtractor:
     """
 
     def __init__(self) -> None:
+        # The helpers whose session no cleanup has killed yet; whoever untracks one kills it.
         self._helpers: set[asyncio.subprocess.Process] = set()
         self._closed = False
 
@@ -3642,25 +3662,26 @@ class DoclingExtractor:
         except TimeoutError as error:
             raise ToolTimeoutError() from error
         finally:
-            _kill(helper)
-            try:
-                await _reap(helper)
-            finally:
-                # A cancellation _reap holds is raised once the helper exited; it is untracked even
-                # then, so a process-wide extractor keeps no ended helper.
+            # Unless close() already killed the session, this cleanup kills it, once, and stops
+            # tracking the helper before its reap, so no later close() signals a reaped helper.
+            if helper in self._helpers:
                 self._helpers.discard(helper)
+                _kill(helper)
+            await _reap(helper)
         return _extracted(reply)
 
     def close(self) -> None:
-        """Kills every helper still converting and refuses later conversions.
+        """Kills the session of every helper still converting and refuses later conversions.
 
         The lifespan calls it as the worker shuts down, so a hung conversion ends at once instead
-        of holding the process past its shutdown grace; each call still reaps its own helper and
-        answers ToolUnavailableError.
+        of holding the process past its shutdown grace, one whose helper exited while a
+        descendant holds its stdout included. Each helper is untracked as it is killed, so its
+        session is killed once; each call still reaps its own helper and answers
+        ToolUnavailableError.
         """
         self._closed = True
-        for helper in self._helpers:
-            _kill(helper)
+        while self._helpers:
+            _kill(self._helpers.pop())
 '''
 
 tesseract_ocr_example = '''"""The OCR adapter: the fixed Tesseract CLI, bounded in time and output.
@@ -3740,8 +3761,16 @@ async def _drop_output_and_wait(process: asyncio.subprocess.Process) -> None:
 
 
 def _kill(process: asyncio.subprocess.Process) -> None:
-    """Kills a running CLI's POSIX session, including descendants holding its stdout."""
-    if process.returncode is not None:
+    """Kills the CLI's POSIX session, descendants included, ahead of the CLI's reap.
+
+    The session is killed even when the CLI itself has exited, since a descendant can still
+    hold its stdout open, and the session's id stays reserved while any member of it lives. A
+    CLI already reaped whose stdout has ended is never signalled, as its id may be reused, and
+    recognize() kills each CLI once, so a session that may have emptied is never signalled
+    twice. A double, a platform without process groups or a refused group kill falls back to
+    killing the CLI alone, and only while it runs.
+    """
+    if process.returncode is not None and (process.stdout is None or process.stdout.at_eof()):
         return
     if (
         os.name == "posix"
@@ -3757,8 +3786,9 @@ def _kill(process: asyncio.subprocess.Process) -> None:
             pass
         else:
             return
-    with contextlib.suppress(ProcessLookupError):
-        process.kill()
+    if process.returncode is None:
+        with contextlib.suppress(ProcessLookupError):
+            process.kill()
 
 
 async def _reap(process: asyncio.subprocess.Process) -> None:
@@ -3855,7 +3885,7 @@ check = """
 ✅ a missing runtime, browser, proxy socket or OCR CLI that cannot start (any OSError) is ToolUnavailableError, a timeout ToolTimeoutError, a refusal ToolRefusedError
 ✅ every Docling step, from the stream to the page count, is inside one typed boundary, a lookup failure included
 ✅ the Markdown is written item by item and stops at MAX_TOOL_TEXT_CHARS: a text item is told by its label before its text is read, a numbered list item keeps its marker and indents its later lines to it, a list item's text starts at its first line that is not blank and a task box ([ ], [x] or [X]) opening it stays text, its gap a character reference no cut splits, a title or heading stays one line, code is fenced, a line-leading mark or ordinal (digits, one letter or a Roman numeral before a dot or a parenthesis) and every inline mark are escaped, every written character counts, an item's marks and closing fence are reserved before its text is cut and no cut parts an escape or leaves a line ending in a bare ordinal and delimiter (that delimiter escaped when the escape fits, else dropped), a cut code item keeps its longest prefix whose own fences fit, no item is read past the cap and each text is cut to the room its marks leave before it is copied; a row with no cell and a table with no row are dropped, and a cell whose text is not a string is ToolRefusedError
-✅ every helper and the OCR CLI starts in its own POSIX session; the render, Docling and OCR kills use a guarded process-group SIGKILL so no descendant holding inherited stdout delays reap or cancellation, with direct-kill fallback for doubles, non-POSIX and PermissionError
+✅ every helper and the OCR CLI starts in its own POSIX session; the render, Docling and OCR cleanups kill each session once, before its reap, with a guarded process-group SIGKILL, even after the helper itself exited, so no descendant holding inherited stdout delays reap or cancellation; a helper already reaped with its stdout ended is never signalled, and the direct-kill fallback (doubles, non-POSIX, PermissionError) kills only a helper still running
 ✅ the render, Docling and OCR reaps run as their own tasks and hold a cancellation back until the child has exited; Docling and OCR drop inherited stdout before waiting
 ✅ the helper wire escapes a lone surrogate, so it is valid UTF-8, and every public text field writes one as U+FFFD
 ✅ a host is percent-decoded, mapped by idna.uts46_remap (nontransitional, no STD3 rules) and written in punycode; a joiner outside the contexts IDNA's ContextJ rule allows, or a forbidden domain code point refuses it

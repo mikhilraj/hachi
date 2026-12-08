@@ -1489,7 +1489,14 @@ async def test_a_failed_release_holds_its_admission_slot_until_it_is_released() 
     assert service._media_attached == {}
 
     admitted = await start("call-0003")
-    assert admitted.state is MediaSessionState.LIVE
+    try:
+        assert admitted.state is MediaSessionState.LIVE
+    finally:
+        stopped = await asyncio.wait_for(
+            service.stop_session(session_id=admitted.media_session_id), 1
+        )
+    assert stopped.state is MediaSessionState.CLOSED
+    assert [task for task in asyncio.all_tasks() if task is not asyncio.current_task()] == []
 
 
 async def test_a_start_stopped_mid_attach_holds_its_slot_until_its_late_leg_is_released() -> None:
@@ -1528,7 +1535,14 @@ async def test_a_start_stopped_mid_attach_holds_its_slot_until_its_late_leg_is_r
     await asyncio.wait_for(service.shutdown(), 1)
     assert transport.open_legs == set()
     admitted = await _start_second(service)
-    assert admitted.state is MediaSessionState.LIVE
+    try:
+        assert admitted.state is MediaSessionState.LIVE
+    finally:
+        stopped = await asyncio.wait_for(
+            service.stop_session(session_id=admitted.media_session_id), 1
+        )
+    assert stopped.state is MediaSessionState.CLOSED
+    assert [task for task in asyncio.all_tasks() if task is not asyncio.current_task()] == []
 
 
 async def test_a_stopped_start_parked_in_speech_open_holds_capacity_until_finally() -> None:
@@ -6786,10 +6800,13 @@ import importlib
 import io
 import json
 import os
+import signal
 import socket
+import sys
 import threading
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import asdict
+from pathlib import Path
 from typing import Literal, cast
 
 import pytest
@@ -7349,6 +7366,64 @@ def _record_spawns(monkeypatch: pytest.MonkeyPatch) -> list[asyncio.subprocess.P
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", _recording_spawn)
     return spawned
+
+
+def _exiting_stand_in(pid_file: Path, *replies: Mapping[str, object]) -> str:
+    """Returns a stand-in helper that answers, leaves a child holding its stdout and exits 0.
+
+    The child inherits stdout and blocks forever on its own event; both pids are recorded before
+    the answer, so once the helper's exit is seen its child alone holds the pipe.
+    """
+    lines = "".join(json.dumps(reply) + "\n" for reply in replies)
+    tmp_file = pid_file.with_suffix(".tmp")
+    return (
+        "import os, pathlib, subprocess, sys\n"
+        "sys.stdin.buffer.read()\n"
+        "child_script = 'import threading; threading.Event().wait()'\n"
+        "child = subprocess.Popen(\n"
+        "    [sys.executable, '-c', child_script], stdin=subprocess.DEVNULL\n"
+        ")\n"
+        f"tmp = pathlib.Path({str(tmp_file)!r})\n"
+        f"tmp.write_text(f'{{os.getpid()}} {{child.pid}}')\n"
+        f"tmp.replace({str(pid_file)!r})\n"
+        f"sys.stdout.write({lines!r})\n"
+        "sys.stdout.flush()\n"
+    )
+
+
+def _recorded_pids(pid_file: Path) -> tuple[int, int]:
+    """Reads the pids the stand-in recorded for itself and its child before it answered."""
+    helper_pid, child = pid_file.read_text().split()
+    return int(helper_pid), int(child)
+
+
+async def _wait_until_exited(process: asyncio.subprocess.Process) -> None:
+    """Waits by event-loop turns until the helper's own exit is seen; its stdout may stay open."""
+    while process.returncode is None:  # noqa: ASYNC110  # asyncio exposes no exit event
+        await asyncio.sleep(0)
+
+
+async def _wait_until_gone(pid: int) -> None:
+    """Waits by event-loop turns until an orphaned child is reaped too."""
+    while True:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return
+        await asyncio.sleep(0)
+
+
+def _record_group_kills(monkeypatch: pytest.MonkeyPatch) -> list[tuple[int, int]]:
+    """Records each process-group kill and still sends it, so a test can count them."""
+    sent: list[tuple[int, int]] = []
+    killpg = os.killpg
+
+    def _recording(pgid: int, signal_number: int) -> None:
+        sent.append((pgid, signal_number))
+        killpg(pgid, signal_number)
+
+    monkeypatch.setattr(os, "killpg", _recording)
+    return sent
 
 
 def test_playwright_cdp_guard_blocks_cross_origin_assets_3xx_and_websockets(
@@ -9239,6 +9314,91 @@ async def test_a_cancellation_during_the_helper_reap_waits_for_the_helper_to_exi
     assert helper.returncode is not None
 
 
+@pytest.mark.skipif(os.name != "posix", reason="POSIX process-group regression")
+async def test_a_helper_that_exited_after_answering_has_its_session_killed_once(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """An answered helper that exited 0 while its child holds its stdout still loses that child.
+
+    _end_helper runs only once the helper's exit is seen, so the kill meets a helper that already
+    has a return code: it still kills the session once, or the child outlives the render.
+    """
+    pid_file = tmp_path / "helper.pids"
+    monkeypatch.setattr(
+        playwright_renderer,
+        "_HELPER_BOOTSTRAP",
+        _exiting_stand_in(pid_file, _NAVIGATING, {"rendered": _CONTENT}),
+    )
+    spawned = _record_spawns(monkeypatch)
+    group_kills = _record_group_kills(monkeypatch)
+    end_helper = playwright_renderer._end_helper
+
+    async def _end_once_exited(helper: asyncio.subprocess.Process, *, answered: bool) -> None:
+        try:
+            await asyncio.wait_for(_wait_until_exited(helper), _PROMPT_SECONDS)
+        finally:
+            await end_helper(helper, answered=answered)
+
+    monkeypatch.setattr(playwright_renderer, "_end_helper", _end_once_exited)
+    left_child: int | None = None
+    try:
+        rendered = await asyncio.wait_for(PlaywrightRenderer().render(_ALLOWED), _PROMPT_SECONDS)
+        [helper] = spawned
+        helper_pid, child = await asyncio.to_thread(_recorded_pids, pid_file)
+        left_child = child
+
+        assert rendered.title == "Rendered"
+        assert (helper.pid, helper.returncode) == (helper_pid, 0)
+        await asyncio.wait_for(_wait_until_gone(child), _PROMPT_SECONDS)
+        left_child = None
+        assert helper.stdout is not None
+        assert await asyncio.wait_for(helper.stdout.read(), _PROMPT_SECONDS) == b""
+        assert group_kills == [(helper_pid, signal.SIGKILL)]
+    finally:
+        if left_child is not None:
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(left_child, signal.SIGKILL)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX process-group regression")
+async def test_the_kill_never_signals_a_helper_reaped_with_its_stdout_ended(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A helper that exited and ended its stdout, then was reaped, is never signalled.
+
+    Its session may be empty by then, so its id may already belong to another process group.
+    """
+    helper = await asyncio.create_subprocess_exec(
+        sys.executable,
+        "-c",
+        "pass",
+        stdin=asyncio.subprocess.DEVNULL,
+        stdout=asyncio.subprocess.PIPE,
+        start_new_session=True,
+    )
+    assert helper.stdout is not None
+    assert await asyncio.wait_for(helper.stdout.read(), _PROMPT_SECONDS) == b""
+    assert await asyncio.wait_for(helper.wait(), _PROMPT_SECONDS) == 0
+    group_kills = _record_group_kills(monkeypatch)
+
+    playwright_renderer._kill(helper)
+
+    assert group_kills == []
+
+
+@pytest.mark.parametrize("state", ["running", "exited"])
+async def test_the_direct_kill_reaches_a_helper_double_only_while_it_runs(state: str) -> None:
+    """A double, which no group kill reaches, is killed directly only while it still runs."""
+    helper = GatedProcess()
+    if state == "exited":
+        helper.returncode = 0
+
+    playwright_renderer._kill(cast(asyncio.subprocess.Process, helper))
+
+    assert helper.kills == (0 if state == "exited" else 1)
+
+
 async def test_supervisor_refuses_a_request_past_its_byte_bound_before_starting(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -9376,10 +9536,14 @@ _ECHO_HELPER = (
 _HUNG_HELPER = "import threading\nthreading.Event().wait()\n"
 
 
-def _descendant_helper(pid_file: Path) -> str:
-    """Returns a helper whose child inherits stdout and blocks forever on its own event."""
+def _descendant_helper(pid_file: Path, *, helper_exits: bool = False) -> str:
+    """Returns a helper whose child inherits stdout and blocks forever on its own event.
+
+    The helper blocks the same way, unless helper_exits: then it exits 0 once both pids are
+    recorded, so its child alone holds its stdout open in the helper's session.
+    """
     tmp_file = pid_file.with_suffix(".tmp")
-    return (
+    recorded = (
         "import os, pathlib, subprocess, sys, threading\n"
         "child_script = 'import threading; threading.Event().wait()'\n"
         "child = subprocess.Popen(\n"
@@ -9388,8 +9552,8 @@ def _descendant_helper(pid_file: Path) -> str:
         f"tmp = pathlib.Path({str(tmp_file)!r})\n"
         f"tmp.write_text(f'{{os.getpid()}} {{child.pid}}')\n"
         f"tmp.replace({str(pid_file)!r})\n"
-        "threading.Event().wait()\n"
     )
+    return recorded if helper_exits else recorded + "threading.Event().wait()\n"
 
 
 def _read_recorded_pids(pid_file: Path) -> tuple[int, int] | None:
@@ -9418,6 +9582,34 @@ async def _wait_until_gone(pid: int) -> None:
         except ProcessLookupError:
             return
         await asyncio.sleep(0)
+
+
+async def _wait_until_exited(process: asyncio.subprocess.Process) -> None:
+    """Waits by event-loop turns until the helper's own exit is seen; its stdout may stay open."""
+    while process.returncode is None:  # noqa: ASYNC110  # asyncio exposes no exit event
+        await asyncio.sleep(0)
+
+
+def _record_group_kills(monkeypatch: pytest.MonkeyPatch) -> list[tuple[int, int]]:
+    """Records each process-group kill and still sends it, so a test can count them."""
+    sent: list[tuple[int, int]] = []
+    killpg = os.killpg
+
+    def _recording(pgid: int, signal_number: int) -> None:
+        sent.append((pgid, signal_number))
+        killpg(pgid, signal_number)
+
+    monkeypatch.setattr(os, "killpg", _recording)
+    return sent
+
+
+async def _end_left_child(call: asyncio.Task[object], child: int | None) -> None:
+    """Ends a child the cleanup left and waits for the call, so a failed test never hangs."""
+    call.cancel()
+    if child is not None:
+        with contextlib.suppress(ProcessLookupError):
+            os.kill(child, signal.SIGKILL)
+    await asyncio.wait((call,), timeout=_PROMPT_SECONDS)
 
 
 class _FakeDoclingBaseError(Exception):
@@ -10476,6 +10668,119 @@ async def test_cancellation_kills_a_descendant_holding_the_helpers_stdout(
                     os.kill(pid, signal.SIGKILL)
         with contextlib.suppress(TimeoutError):
             await asyncio.wait_for(asyncio.gather(extraction, return_exceptions=True), 2)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX process-group regression")
+async def test_a_helper_that_exited_has_the_child_holding_its_stdout_killed_once(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """A helper that exited 0 while its child holds its stdout still has its session killed.
+
+    Its exit is seen before the call is cancelled, so the cleanup meets a helper that already has
+    a return code: it kills the session once, or the reap reads the child's open pipe forever.
+    The outer wait is the test's watchdog, and the finally ends a child the cleanup left.
+    """
+    pid_file = tmp_path / "descendant.pids"
+    stand_in = _HelperStandIn(monkeypatch, _descendant_helper(pid_file, helper_exits=True))
+    group_kills = _record_group_kills(monkeypatch)
+    extractor = DoclingExtractor()
+    extraction = asyncio.create_task(extractor.extract(_DOCUMENT))
+    left_child: int | None = None
+    try:
+        helper_pid, child = await asyncio.wait_for(_recorded_pids(pid_file), _PROMPT_SECONDS)
+        left_child = child
+        [process] = stand_in.processes
+        await asyncio.wait_for(_wait_until_exited(process), _PROMPT_SECONDS)
+        assert (process.pid, process.returncode) == (helper_pid, 0)
+        assert not extraction.done()
+
+        extraction.cancel()
+        done, _ = await asyncio.wait((extraction,), timeout=_PROMPT_SECONDS)
+
+        assert done == {extraction}
+        assert extraction.cancelled()
+        await asyncio.wait_for(_wait_until_gone(child), _PROMPT_SECONDS)
+        left_child = None
+        assert group_kills == [(helper_pid, signal.SIGKILL)]
+        assert extractor._helpers == set()
+    finally:
+        await _end_left_child(extraction, left_child)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX process-group regression")
+@pytest.mark.parametrize("ending", ["closed", "closed and cancelled"])
+async def test_close_kills_an_exited_helpers_session_once_and_the_call_reaps_it(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    ending: str,
+) -> None:
+    """close() kills the session of a helper that exited 0 while its child holds its stdout.
+
+    close() untracks the helper as it kills it, so the call's own cleanup never signals the group
+    again, even when the call is cancelled in the same step, before the child's end is seen; the
+    call then reaps the helper and answers unavailable, or ends cancelled.
+    """
+    pid_file = tmp_path / "descendant.pids"
+    stand_in = _HelperStandIn(monkeypatch, _descendant_helper(pid_file, helper_exits=True))
+    group_kills = _record_group_kills(monkeypatch)
+    extractor = DoclingExtractor()
+    extraction = asyncio.create_task(extractor.extract(_DOCUMENT))
+    left_child: int | None = None
+    try:
+        helper_pid, child = await asyncio.wait_for(_recorded_pids(pid_file), _PROMPT_SECONDS)
+        left_child = child
+        [process] = stand_in.processes
+        await asyncio.wait_for(_wait_until_exited(process), _PROMPT_SECONDS)
+
+        extractor.close()
+        if ending == "closed and cancelled":
+            extraction.cancel()
+        done, _ = await asyncio.wait((extraction,), timeout=_PROMPT_SECONDS)
+
+        assert done == {extraction}
+        if ending == "closed":
+            assert isinstance(extraction.exception(), ToolUnavailableError)
+        else:
+            assert extraction.cancelled()
+        await asyncio.wait_for(_wait_until_gone(child), _PROMPT_SECONDS)
+        left_child = None
+        assert (process.pid, process.returncode) == (helper_pid, 0)
+        assert group_kills == [(helper_pid, signal.SIGKILL)]
+        assert extractor._helpers == set()
+    finally:
+        await _end_left_child(extraction, left_child)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX process-group regression")
+async def test_a_helper_reaped_with_its_stdout_ended_is_never_signalled(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A helper that answered, ended its stdout and was reaped is never signalled.
+
+    Its session may be empty by then, so its id may already belong to another process group.
+    """
+    stand_in = _HelperStandIn(monkeypatch, _ECHO_HELPER)
+    group_kills = _record_group_kills(monkeypatch)
+
+    extracted = await asyncio.wait_for(DoclingExtractor().extract(_DOCUMENT), _PROMPT_SECONDS)
+
+    assert extracted.pages == 2
+    [process] = stand_in.processes
+    _assert_reaped(process)
+    assert group_kills == []
+
+
+@pytest.mark.parametrize("state", ["running", "exited"])
+async def test_the_direct_kill_reaches_a_helper_double_only_while_it_runs(state: str) -> None:
+    """A double, which no group kill reaches, is killed directly only while it still runs."""
+    helper = GatedProcess()
+    if state == "exited":
+        helper.returncode = 0
+
+    docling_extractor._kill(cast(asyncio.subprocess.Process, helper))
+
+    assert helper.kills == (0 if state == "exited" else 1)
 
 
 async def test_close_ends_an_in_flight_conversion_and_refuses_later_ones(
@@ -11587,6 +11892,7 @@ import os
 import signal
 import sys
 from collections.abc import Mapping
+from pathlib import Path
 from typing import cast
 
 import pytest
@@ -11715,6 +12021,59 @@ def _assert_reaped(process: asyncio.subprocess.Process) -> None:
         os.kill(process.pid, 0)
 
 
+def _cli_leaving_a_child(pid_file: Path) -> str:
+    """Returns a CLI whose child inherits stdout and blocks forever; the CLI itself exits 0.
+
+    Both pids are recorded first, so once the CLI's exit is seen its child alone holds stdout.
+    """
+    tmp_file = pid_file.with_suffix(".tmp")
+    return (
+        "import os, pathlib, subprocess, sys\n"
+        "child_script = 'import threading; threading.Event().wait()'\n"
+        "child = subprocess.Popen(\n"
+        "    [sys.executable, '-c', child_script], stdin=subprocess.DEVNULL\n"
+        ")\n"
+        f"tmp = pathlib.Path({str(tmp_file)!r})\n"
+        f"tmp.write_text(f'{{os.getpid()}} {{child.pid}}')\n"
+        f"tmp.replace({str(pid_file)!r})\n"
+    )
+
+
+def _recorded_pids(pid_file: Path) -> tuple[int, int]:
+    """Reads the pids the CLI recorded for itself and its child before it exited."""
+    cli_pid, child = pid_file.read_text().split()
+    return int(cli_pid), int(child)
+
+
+async def _wait_until_exited(process: asyncio.subprocess.Process) -> None:
+    """Waits by event-loop turns until the CLI's own exit is seen; its stdout may stay open."""
+    while process.returncode is None:  # noqa: ASYNC110  # asyncio exposes no exit event
+        await asyncio.sleep(0)
+
+
+async def _wait_until_gone(pid: int) -> None:
+    """Waits by event-loop turns until an orphaned child is reaped too."""
+    while True:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return
+        await asyncio.sleep(0)
+
+
+def _record_group_kills(monkeypatch: pytest.MonkeyPatch) -> list[tuple[int, int]]:
+    """Records each process-group kill and still sends it, so a test can count them."""
+    sent: list[tuple[int, int]] = []
+    killpg = os.killpg
+
+    def _recording(pgid: int, signal_number: int) -> None:
+        sent.append((pgid, signal_number))
+        killpg(pgid, signal_number)
+
+    monkeypatch.setattr(os, "killpg", _recording)
+    return sent
+
+
 async def test_ocr_runs_the_fixed_argv_over_stdin_and_caps_the_text(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -11840,6 +12199,78 @@ async def test_a_cancelled_recognition_kills_and_reaps_its_cli(
     assert done == {recognition}
     assert recognition.cancelled()
     _assert_reaped(hung.processes[0])
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX process-group regression")
+async def test_a_cli_that_exited_has_the_child_holding_its_stdout_killed_once(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """A CLI that exited 0 while its child holds its stdout still has its session killed.
+
+    Its exit is seen before the call is cancelled, so the cleanup meets a CLI that already has a
+    return code: it kills the session once, or the reap reads the child's open pipe forever. The
+    outer wait is the test's watchdog, and the finally ends a child the cleanup left, so a reap
+    that hangs fails the test instead of hanging it.
+    """
+    pid_file = tmp_path / "cli.pids"
+    cli = _StandIn(monkeypatch, _cli_leaving_a_child(pid_file))
+    group_kills = _record_group_kills(monkeypatch)
+    recognition = asyncio.create_task(TesseractOcr().recognize(_IMAGE))
+    left_child: int | None = None
+    try:
+        await asyncio.wait_for(cli.started.wait(), _WATCHDOG_SECONDS)
+        [process] = cli.processes
+        await asyncio.wait_for(_wait_until_exited(process), _WATCHDOG_SECONDS)
+        cli_pid, child = await asyncio.to_thread(_recorded_pids, pid_file)
+        left_child = child
+        assert (process.pid, process.returncode) == (cli_pid, 0)
+        assert not recognition.done()
+
+        recognition.cancel()
+        done, _ = await asyncio.wait([recognition], timeout=_WATCHDOG_SECONDS)
+
+        assert done == {recognition}
+        assert recognition.cancelled()
+        await asyncio.wait_for(_wait_until_gone(child), _WATCHDOG_SECONDS)
+        left_child = None
+        assert group_kills == [(cli_pid, signal.SIGKILL)]
+    finally:
+        recognition.cancel()
+        if left_child is not None:
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(left_child, signal.SIGKILL)
+        await asyncio.wait([recognition], timeout=_WATCHDOG_SECONDS)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX process-group regression")
+async def test_a_cli_reaped_with_its_stdout_ended_is_never_signalled(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A CLI that answered, ended its stdout and was reaped is never signalled.
+
+    Its session may be empty by then, so its id may already belong to another process group.
+    """
+    cli = _StandIn(monkeypatch, "import sys; sys.stdin.buffer.read(); sys.stdout.write('text')")
+    group_kills = _record_group_kills(monkeypatch)
+
+    recognized = await asyncio.wait_for(TesseractOcr().recognize(_IMAGE), _WATCHDOG_SECONDS)
+
+    assert recognized.text == "text"
+    _assert_reaped(cli.processes[0])
+    assert group_kills == []
+
+
+@pytest.mark.parametrize("state", ["running", "exited"])
+async def test_the_direct_kill_reaches_a_cli_double_only_while_it_runs(state: str) -> None:
+    """A double, which no group kill reaches, is killed directly only while it still runs."""
+    cli = GatedProcess()
+    if state == "exited":
+        cli.returncode = 0
+
+    tesseract_ocr._kill(cast(asyncio.subprocess.Process, cli))
+
+    assert cli.kills == (0 if state == "exited" else 1)
 
 
 @pytest.mark.parametrize("ending", ["cancelled", "timed out"])
