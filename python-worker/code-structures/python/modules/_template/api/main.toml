@@ -52,7 +52,7 @@ wiring = "the real path builds build_http_client(settings), then TelephonyMediaT
 handlers = "one handler per error family, defined in this module; ControlBodyTooLargeError -> 413 WORKER_REQUEST_TOO_LARGE, ControlAuthenticationError -> 401 WORKER_CONTROL_UNAUTHENTICATED, ProtocolMismatchError -> 503 WORKER_PROTOCOL_MISMATCH and the five Tool*Error handlers (422/413/502/504/502) are registered explicitly, the specific Port* handlers come first, then the PortError -> 502 fallback with the exception's own port code, before the generic SigningError and WorkerError handlers"
 state = "app.state.session_service, app.state.tool_service and app.state.control_verifier are the wired application surfaces the dependency providers read"
 surface = "FastAPI(..., openapi_url=None, docs_url=None, redoc_url=None, redirect_slashes=False): the app registers the six signed contract routes and nothing else, so no unsigned /openapi.json, /docs, /docs/oauth2-redirect or /redoc route exists, and a contract path with a slash added or removed answers 404 rather than an unsigned 307 redirect"
-shutdown = "the app lifespan yields inside try/finally, so an exit that raises runs the same cleanup as a normal one: it takes one absolute deadline, SHUTDOWN_GRACE_SECONDS from the moment it begins, stops every non-terminal session through the service by it (FAILED and failed best-effort at once, then every release, relay and delivery ended by that deadline, L-127(4)), then closes the HttpClient once in an inner finally by the same deadline, so a failed shutdown still closes it and the close never outlasts the grace; a test-supplied service owns no client here but is still shut down"
+shutdown = "the app lifespan yields inside try/finally, so an exit that raises runs the same cleanup as a normal one: it takes one absolute deadline, SHUTDOWN_GRACE_SECONDS from the moment it begins, kills every Docling helper still converting at once through DoclingExtractor.close() (each extraction call then reaps its own helper and answers ToolUnavailableError, so no conversion outlives the grace), stops every non-terminal session through the service by it (FAILED and failed best-effort at once, then every release, relay and delivery ended by that deadline, L-127(4)), then closes the HttpClient once in an inner finally by the same deadline, so a failed shutdown still closes it and the close never outlasts the grace; a test-supplied service owns no client here but is still shut down"
 
 # ============================================================
 # ERRORS
@@ -137,13 +137,13 @@ cross_layer = "absolute imports from the {worker_package} package root"
 output_example = '''"""The media worker's app factory, its error handlers and its process entry point.
 
 Created_on: 25th-Oct-2026
-Created_by: Rusty (AI Developer)
+Created_by: Rusty
 Updated_on: 25th-Oct-2026
-Updated_by: Rusty (AI Developer)
-Reviewed_by: the project reviewer
-Review_date: 25th-Oct-2026
-Domain_expert: the voice-pipeline owner
-Related_tickets: L-92, L-111, L-120, L-121, L-126
+Updated_by: Rusty
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
 """
 
 from __future__ import annotations
@@ -673,15 +673,16 @@ def create_app(
     else:
         wired = session_service
 
-    wired_tools = (
-        tool_service
-        if tool_service is not None
-        else ToolService(
+    extractor: DoclingExtractor | None = None
+    if tool_service is None:
+        extractor = DoclingExtractor()
+        wired_tools = ToolService(
             renderer=PlaywrightRenderer(),
-            extractor=DoclingExtractor(),
+            extractor=extractor,
             ocr=TesseractOcr(),
         )
-    )
+    else:
+        wired_tools = tool_service
 
     wired_verifier: ControlCallVerifierPort = (
         control_verifier
@@ -695,7 +696,7 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
-        """Stops every session and closes the one HTTP client when the process stops.
+        """Ends every extraction, stops every session and closes the one HTTP client at exit.
 
         Args:
             _app: The app whose lifespan is running.
@@ -706,11 +707,14 @@ def create_app(
         # L-127(4): the cleanup runs in a finally, so a serving phase that ends in an exception
         # still stops every non-terminal session before the one HTTP owner closes; the close sits
         # in its own finally, so a failed shutdown never leaks the client either. One absolute
-        # deadline bounds both, so the client's close never outlasts the shutdown grace.
+        # deadline bounds both, so the client's close never outlasts the shutdown grace. Each
+        # Docling helper still converting is killed first, at once, so none outlives the grace.
         try:
             yield
         finally:
             deadline = asyncio.get_running_loop().time() + SHUTDOWN_GRACE_SECONDS
+            if extractor is not None:
+                extractor.close()
             try:
                 await wired.shutdown(deadline=deadline)
             finally:
@@ -778,7 +782,7 @@ check = """
 ✅ ProtocolMismatchError is registered and answers 503, and CorrelationIdInvalidError answers 422 before any session work?
 ✅ Every reachable error family has one handler and logs one allow-listed line; no route builds a status or a JSONResponse?
 ✅ The handlers live in main.py, and no api/handlers module exists in folder-structures or the templates?
-✅ The real path builds one HttpClient and passes it to every adapter; the lifespan yields inside try/finally, so even an exit that raises stops every non-terminal session and then closes the owner once, both by one absolute deadline SHUTDOWN_GRACE_SECONDS after it begins (L-127(4))?
+✅ The real path builds one HttpClient and passes it to every adapter; the lifespan yields inside try/finally, so even an exit that raises kills every in-flight Docling helper, stops every non-terminal session and then closes the owner once, both by one absolute deadline SHUTDOWN_GRACE_SECONDS after it begins (L-127(4))?
 ✅ ControlBodyTooLargeError answers 413 WORKER_REQUEST_TOO_LARGE before any parse or signature check?
 ✅ A test-supplied MediaSessionService skips adapter construction, so route tests use fakes?
 ✅ build_app() is the uvicorn --factory entry point, so no Settings is built at import time?

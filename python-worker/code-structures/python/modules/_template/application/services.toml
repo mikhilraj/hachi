@@ -82,7 +82,7 @@ async_rule = "every use case is `async def`, including the reads, and returns an
 return_types = "application models and `None` only; never a tuple, never a bool flag, never a dict"
 arguments = "keyword-only NewTypes and scalars; a port never accepts a pydantic model"
 errors = "raise the layer's typed errors (SessionNotFoundError, SessionLimitReachedError, PortError); never a bare Exception and never a provider exception. Any failure after a leg attached marks the session failed, frees its slot, starts the failed delivery once at that transition and releases every attached leg before the failure is re-raised or answered (L-126(3)). A retried start after a terminal session, and a start that loses a race with a stop, answer the remembered terminal view instead of raising (L-127(1)(2))."
-ports = "a port is a typing.Protocol with `async def` methods and no implementation; the protocol lives in application/ports and the only implementations live in infrastructure"
+ports = "a port is a typing.Protocol with no implementation; its I/O methods are `async def` and its methods that answer at once with no I/O are plain `def` (ClockPort.now_ms, ControlCallVerifierPort.verify, and SpeechPort.segments, which returns the leg's AsyncIterator), so the service awaits the former and calls the latter directly; the protocol lives in application/ports and the only implementations live in infrastructure"
 clock = "time comes from ClockPort (`now_ms() -> int`), never from time.time(), so a test freezes it"
 lifecycle = "start emits opened with status LIVE, stop emits closed with status CLOSED, the provider's explicit close also emits closed with status CLOSED, and a failure emits failed with status FAILED through BackendEventPort.session_lifecycle. A start and a stop each wait for their opened or closed/failed delivery only up to LIFECYCLE_ANSWER_WAIT_SECONDS, [confirm] (L-134), then answer the session's real view while the tracked delivery continues in the background; the backend's control-call timeout is longer than that bound for both answers. Every transcript-segment and lifecycle body carries the backend call_id and the worker session_id, so the backend can link an early event or segment that arrives before the start answer (L-130(3), L-131(1)). Each event is emitted once. A lifecycle webhook that exhausts its retries is logged and dropped by _emit_lifecycle and never fails the start or the stop (L-126(4), L-133(1))."
 idempotency = "start_session on a call that has a starting, live, stopping or terminal session returns that session and its view (L-124, L-127(1)), so a retry after a lost answer learns the media session id and never opens a second leg; a start that loses a race with a stop returns the terminal view (L-127(2)). stop_session on a session already in a terminal state (CLOSED or FAILED) returns its remembered view without detaching again or re-emitting an event. A stop of a STOPPING session returns its stopping view, and the backend re-sends the same idempotent stop with the L-135 backoff until it sees a terminal answer; a stop of a STARTING session marks it failed, releases whatever attached and answers the failed view (L-126(2))."
@@ -182,7 +182,7 @@ audio = "no audio buffer, no frame and no sample rate ever enters the layer"
 [documentation]
 comment_structure_ref = "comment-structures/python/modules/_template/application/services/"
 use_comment_structure = true
-module_docstring = "the eight stakeholder lines, then one sentence naming the use-case group"
+module_docstring = "the summary first: one sentence naming the use-case group, at most 79 characters and ending in a period; then, after any body section, the eight stakeholder lines last, in the order of _cross_target/comment-structures/_stakeholder_metadata.toml (Created_on, Created_by, Updated_on, Updated_by, Reviewed_by, Review_date, Domain_expert, Related_tickets), with Related_tickets N/A or full tracker URLs, never a bare ledger id"
 class_docstring = "one summary line, then Args for the constructor's collaborators"
 method_docstring = "one summary line, then Args, Returns and Raises where they apply (Google style)"
 inline_comments = "why only; cite L-92 where a reader would otherwise reach for the transport and L-111 where a reader would otherwise log or store a transcript"
@@ -194,13 +194,13 @@ inline_comments = "why only; cite L-92 where a reader would otherwise reach for 
 output_example = '''"""Orchestrates the lifecycle of one live media session per call.
 
 Created_on: 24th-Oct-2026
-Created_by: Rusty (AI Developer)
+Created_by: Rusty
 Updated_on: 25th-Oct-2026
-Updated_by: Rusty (AI Developer)
-Reviewed_by: the project reviewer
-Review_date: 25th-Oct-2026
-Domain_expert: the voice-pipeline owner
-Related_tickets: L-92, L-111, L-124, L-126, L-127, D15
+Updated_by: Rusty
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
 """
 
 from __future__ import annotations
@@ -383,14 +383,15 @@ class MediaSessionService:
             call's existing or terminal session, carrying the worker-minted MediaSessionId.
 
         Raises:
-            SessionLimitReachedError: The process already holds its session limit.
+            SessionLimitReachedError: The live sessions and the sessions still holding an
+                unreleased leg already fill the session limit.
             PortError: A port failed while a leg was being opened; the session is failed first.
         """
         existing = self._registry.find_by_call(call_id=call_id)
         if existing is not None:
             # L-124/L-127(1): a retried start learns the id; a terminal view opens no second leg.
             return existing
-        if self._registry.live_count >= self._session_limit:
+        if self._held_count() >= self._session_limit:
             raise SessionLimitReachedError()
         now_ms = self._clock.now_ms()
         session = self._registry.open(
@@ -448,7 +449,8 @@ class MediaSessionService:
         idempotent stop with the L-135 backoff until it sees a terminal answer, and any stop 404 is
         done because a restart holds no session. A stop of a starting session marks it failed,
         releases whatever attached and answers the failed view (L-126(2)). A release failure still
-        leaves the session FAILED and frees its slot (L-126(3)). A stop waits for its closed or
+        leaves the session FAILED, but its unreleased leg holds an admission slot until a release
+        succeeds (L-126(3)). A stop waits for its closed or
         failed delivery only up to LIFECYCLE_ANSWER_WAIT_SECONDS, [confirm] (L-134), then answers
         its terminal view while the tracked delivery continues. A live stop stops taking new
         segments, drains what is already queued for at most RELAY_DRAIN_SECONDS, then cancels the
@@ -655,6 +657,21 @@ class MediaSessionService:
         with contextlib.suppress(PortError):
             await self._release_legs(terminal)
         return terminal
+
+    def _held_count(self) -> int:
+        """Counts the sessions holding capacity: each live one and each with an unreleased leg.
+
+        A leg whose release failed stays tracked, its session included after registry eviction,
+        until a release succeeds (L-126(3), L-127(4)); counting it keeps failed releases from
+        piling up past the session limit while new sessions start.
+
+        Returns:
+            The number of distinct sessions the admission check counts against the limit.
+        """
+        held = {session.media_session_id for session in self._registry.non_terminal()}
+        held.update(self._media_attached)
+        held.update(self._speech_started)
+        return len(held)
 
     def _terminal_view(self, session: MediaSession) -> MediaSession | None:
         """Returns the session when a concurrent stop has made it terminal or evicted it.
@@ -1266,6 +1283,7 @@ check = """
 ✅ A repeated stop returns the remembered terminal view (closed or failed), a stop of STOPPING returns its view, and a stop of STARTING fails it (L-126(2))?
 ✅ A retried start after a terminal session returns that terminal view and opens no second leg (L-127(1))?
 ✅ Any failure after a leg attached marks FAILED, frees the slot, starts the failed delivery once at that transition (so a stalled release never suppresses it) and releases every attached leg (L-126(3))?
+✅ Admission counts every live session plus every session still holding an unreleased leg (evicted ones included), so failed releases hold capacity until a release succeeds and never pile up past the session limit?
 ✅ A leg is untracked only after its release succeeds, each leg has one release in flight that concurrent callers await, shutdown starts every tracked leg's release as it cancels the relays so a stalled speech stop (a provider close's included) never blocks a media detach, marks every session FAILED and starts failed before its first await, one SHUTDOWN_GRACE_SECONDS deadline bounds the releases, the relay joins, each leg's own retry and the deliveries, what still runs once SHUTDOWN_CANCEL_SHARE of it is left is cancelled and each wait still made from the deadline on aborted, every outcome is read, a stop whose shared release shutdown cancels answers its terminal view without a second release, a second shutdown joins a leg's task still running instead of starting another, so overlapping shutdowns never detach a leg a third time, and shutdown releases an evicted leg from the tracked session without re-reading the registry (L-127(4))?
 ✅ A start that raises after a stop won answers the terminal view instead of the exception (L-127(2))?
 ✅ A start or stop answer waits only up to LIFECYCLE_ANSWER_WAIT_SECONDS for its lifecycle delivery, answers the session's real view and leaves a slower delivery tracked for shutdown (L-134)?

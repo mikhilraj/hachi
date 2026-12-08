@@ -64,13 +64,13 @@ backend_parity = "test_protocol_version_parity.py and test_tool_paths_parity.py 
 service_test = '''"""Failure-path tests for the media-session service.
 
 Created_on: 25th-Oct-2026
-Created_by: Rusty (AI Developer)
+Created_by: Rusty
 Updated_on: 25th-Oct-2026
-Updated_by: Rusty (AI Developer)
-Reviewed_by: the project reviewer
-Review_date: 25th-Oct-2026
-Domain_expert: the voice-pipeline owner
-Related_tickets: L-92, L-111, L-124, L-126, L-127, L-133, L-136
+Updated_by: Rusty
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
 """
 
 from __future__ import annotations
@@ -86,6 +86,7 @@ from {worker_package}.application.errors import (
     IllegalSessionTransitionError,
     MediaLegFailedError,
     PortUnavailableError,
+    SessionLimitReachedError,
     SpeechUnavailableError,
 )
 from {worker_package}.application.ports.backend_event_port import LifecycleEvent
@@ -1395,6 +1396,49 @@ async def test_shutdown_releases_a_tracked_leg_evicted_from_the_registry() -> No
     assert service._speech_started == {}
 
 
+async def test_a_failed_release_holds_its_admission_slot_until_it_is_released() -> None:
+    """L-126(3): a leg whose release failed holds capacity, so no start can pass the limit."""
+    transport = FakeMediaTransport(fail_detach=True)
+    registry = SessionRegistry()
+    service = _service(
+        transport=transport,
+        speech=FakeSpeech(),
+        sink=RecordingTranscriptSink(),
+        registry=registry,
+        clock=FrozenClock(),
+        session_limit=2,
+    )
+
+    async def start(call: str) -> MediaSession:
+        return await service.start_session(
+            call_id=CallSessionId(call),
+            correlation_id=_CORRELATION,
+            language="en-GB",
+            stream_url=_STREAM_URL,
+        )
+
+    retained = []
+    for call in ("call-0001", "call-0002"):
+        session = await start(call)
+        failed = await service.stop_session(session_id=session.media_session_id)
+        assert failed.state is MediaSessionState.FAILED
+        retained.append(session.media_session_id)
+    assert registry.live_count == 0
+    assert set(service._media_attached) == set(retained)
+
+    with pytest.raises(SessionLimitReachedError):
+        await start("call-0003")
+    assert registry.find_by_call(call_id=CallSessionId("call-0003")) is None
+    assert transport.open_legs == set(retained)
+
+    transport._fail_detach = False
+    await asyncio.wait_for(service.shutdown(), 1)
+    assert service._media_attached == {}
+
+    admitted = await start("call-0003")
+    assert admitted.state is MediaSessionState.LIVE
+
+
 async def test_shutdown_detaches_the_media_leg_at_once_while_a_speech_stop_stalls(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -2687,25 +2731,29 @@ async def test_cancelled_stop_during_drain_marks_failed_and_clears_dropped_count
 route_test = '''"""Route-contract tests through the real app factory.
 
 Created_on: 25th-Oct-2026
-Created_by: Rusty (AI Developer)
+Created_by: Rusty
 Updated_on: 25th-Oct-2026
-Updated_by: Rusty (AI Developer)
-Reviewed_by: the project reviewer
-Review_date: 25th-Oct-2026
-Domain_expert: the voice-pipeline owner
-Related_tickets: L-92, L-120, L-121, L-124, L-126, L-127
+Updated_by: Rusty
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
 """
 
 from __future__ import annotations
 
 import logging
 import time
+from collections.abc import Callable
 
 import httpx
 import pytest
+from fastapi import Request
 from httpx import AsyncClient
 
+from {worker_package}.api import dependencies
 from {worker_package}.api.routes import media_session_routes
+from {worker_package}.api.schemas.media_session_schemas import CORRELATION_ID_PATTERN
 from {worker_package}.application.errors import (
     ControlAuthenticationError,
     ProtocolMismatchError,
@@ -2721,12 +2769,17 @@ from {worker_package}.constants.worker_contract import (
     HEADER_DELIVERY_ID,
     HEADER_PROTOCOL_VERSION,
     HEADER_SIGNATURE,
+    HEADER_SIGNATURE_TIMESTAMP,
     WORKER_PROTOCOL_VERSION,
 )
 from {worker_package}.infrastructure.config.constants import MAX_ATTEMPTS
 from {worker_package}.infrastructure.config.settings import Settings
 from {worker_package}.infrastructure.http.http_client import HttpClient
+from {worker_package}.infrastructure.signing.control_call_verifier import (
+    HmacControlCallVerifier,
+)
 from {worker_package}.infrastructure.signing.webhook_client import BackendWebhookClient
+from {worker_package}.infrastructure.signing.webhook_signer import sign_request
 from {worker_package}.main import create_app
 
 from tests.conftest import (
@@ -2743,6 +2796,8 @@ _PAYLOAD: dict[str, object] = {
     "stream_url": "https://telephony.invalid/stream",
 }
 _CONTENT_TYPE = {"Content-Type": "application/json"}
+# The health route spelled with a percent-encoded "h": Starlette routes it as the plain path.
+_ENCODED_HEALTH_PATH = CONTROL_PATH_HEALTH.replace("/health", "/%68ealth")
 
 
 class _Capture(logging.Handler):
@@ -3056,6 +3111,232 @@ async def test_non_ascii_control_signature_answers_401(
 
     assert response.status_code == 401
     assert response.json()["error_code"] == ControlAuthenticationError.CODE
+
+
+async def test_a_percent_encoded_wire_path_verifies_only_as_sent(
+    client: AsyncClient,
+    settings: Settings,
+) -> None:
+    """The signed path is the wire path: its decoded form fails, its exact spelling verifies."""
+    decoded = signed_headers(settings=settings, method="GET", path=CONTROL_PATH_HEALTH)
+    as_sent = signed_headers(settings=settings, method="GET", path=_ENCODED_HEALTH_PATH)
+
+    refused = await client.get(_ENCODED_HEALTH_PATH, headers=decoded)
+    accepted = await client.get(_ENCODED_HEALTH_PATH, headers=as_sent)
+
+    assert refused.status_code == 401
+    assert refused.json()["error_code"] == ControlAuthenticationError.CODE
+    assert accepted.status_code == 200
+    assert accepted.json()["protocol_version"] == WORKER_PROTOCOL_VERSION
+
+
+async def test_a_query_is_not_part_of_the_signed_wire_path(
+    client: AsyncClient,
+    settings: Settings,
+) -> None:
+    """A query string is cut from the wire path, so the path alone is what was signed."""
+    headers = signed_headers(settings=settings, method="GET", path=CONTROL_PATH_HEALTH)
+
+    response = await client.get(CONTROL_PATH_HEALTH, params={"probe": "1"}, headers=headers)
+
+    assert response.status_code == 200
+
+
+class _PathRecordingVerifier:
+    """A ControlCallVerifierPort that records the path it was asked to verify."""
+
+    def __init__(self) -> None:
+        self.paths: list[str] = []
+
+    def verify(
+        self,
+        *,
+        method: str,
+        path: str,
+        body: bytes,
+        signature: str | None,
+        timestamp: str | None,
+        delivery_id: str | None,
+        protocol_version: str | None,
+        correlation_id: str | None,
+    ) -> None:
+        """Records the path; every other field is the guard's concern, not this test's.
+
+        Args:
+            method: The request method.
+            path: The wire path the guard passed.
+            body: The received body.
+            signature: The signature header, if any.
+            timestamp: The timestamp header, if any.
+            delivery_id: The delivery id header, if any.
+            protocol_version: The protocol version header, if any.
+            correlation_id: The correlation id header, if any.
+        """
+        del method, body, signature, timestamp, delivery_id, protocol_version, correlation_id
+        self.paths.append(path)
+
+
+def _control_request(*, path: str, raw_path: bytes | None) -> Request:
+    """Builds a bodiless GET control request whose scope carries the given paths.
+
+    Args:
+        path: The decoded scope path.
+        raw_path: The wire bytes the server received, or None for a server that omits them.
+
+    Returns:
+        The request verify_control_call receives.
+    """
+    scope: dict[str, object] = {
+        "type": "http",
+        "method": "GET",
+        "path": path,
+        "query_string": b"",
+        "headers": [],
+    }
+    if raw_path is not None:
+        scope["raw_path"] = raw_path
+
+    async def receive() -> dict[str, object]:
+        # No more_body key: ASGI reads its absence as the last body chunk.
+        return {"type": "http.request", "body": b""}
+
+    return Request(scope, receive)
+
+
+@pytest.mark.parametrize(
+    ("raw_path", "signed_path"),
+    [
+        (_ENCODED_HEALTH_PATH.encode("ascii"), _ENCODED_HEALTH_PATH),
+        (f"{CONTROL_PATH_HEALTH}?probe=1".encode("ascii"), CONTROL_PATH_HEALTH),
+        (None, CONTROL_PATH_HEALTH),
+        (b"", CONTROL_PATH_HEALTH),
+    ],
+)
+async def test_the_guard_passes_the_wire_path_without_its_query(
+    raw_path: bytes | None, signed_path: str
+) -> None:
+    """raw_path is kept as sent and its query cut; a server that omits it falls back to the path."""
+    verifier = _PathRecordingVerifier()
+
+    await dependencies.verify_control_call(
+        _control_request(path=CONTROL_PATH_HEALTH, raw_path=raw_path), verifier
+    )
+
+    assert verifier.paths == [signed_path]
+
+
+@pytest.mark.parametrize(
+    "raw_path",
+    [f"{CONTROL_PATH_HEALTH}\u00e9".encode(), b"\xff" + CONTROL_PATH_HEALTH.encode("ascii"), None],
+)
+async def test_a_non_ascii_wire_path_is_refused_before_the_verifier(
+    raw_path: bytes | None,
+) -> None:
+    """A path byte outside ASCII is 401, never normalised; the verifier is never asked."""
+    verifier = _PathRecordingVerifier()
+    request = _control_request(path=f"{CONTROL_PATH_HEALTH}\u00e9", raw_path=raw_path)
+
+    with pytest.raises(ControlAuthenticationError):
+        await dependencies.verify_control_call(request, verifier)
+
+    assert verifier.paths == []
+
+
+@pytest.mark.parametrize(
+    "spell",
+    [
+        lambda seconds: f"0{seconds}",
+        lambda seconds: f"+{seconds}",
+        lambda seconds: f"{seconds[:4]}_{seconds[4:]}",
+        lambda seconds: f" {seconds}",
+        lambda seconds: f"{seconds} ",
+    ],
+    ids=["leading-zero", "plus-sign", "underscore", "leading-space", "trailing-space"],
+)
+async def test_a_non_canonical_timestamp_spelling_answers_401(
+    client: AsyncClient,
+    settings: Settings,
+    spell: Callable[[str], str],
+) -> None:
+    """A timestamp is signed as canonical digits; another spelling of the same second is 401."""
+    headers = signed_headers(settings=settings, method="GET", path=CONTROL_PATH_HEALTH)
+    headers[HEADER_SIGNATURE_TIMESTAMP] = spell(headers[HEADER_SIGNATURE_TIMESTAMP])
+
+    response = await client.get(CONTROL_PATH_HEALTH, headers=headers)
+
+    assert response.status_code == 401
+    assert response.json()["error_code"] == ControlAuthenticationError.CODE
+
+
+@pytest.mark.parametrize(
+    "spelling",
+    [
+        "01700000000",
+        "+1700000000",
+        "1700_000_000",
+        " 1700000000",
+        "1700000000\n",
+        "\u0661\u0667\u0660\u0660\u0660\u0660\u0660\u0660\u0660\u0660",
+        "\uff11\uff17\uff10\uff10\uff10\uff10\uff10\uff10\uff10\uff10",
+    ],
+)
+def test_the_verifier_parses_only_the_canonical_timestamp(
+    settings: Settings, spelling: str
+) -> None:
+    """Each spelling int() accepts for 1700000000 is refused; the canonical digits verify."""
+    seconds = 1_700_000_000
+    secret = settings.worker_control_secret.get_secret_value()
+    verifier = HmacControlCallVerifier(
+        control_secret=secret,
+        clock=FrozenClock(start_ms=seconds * 1000),
+        correlation_id_pattern=CORRELATION_ID_PATTERN,
+    )
+    signature = sign_request(
+        secret,
+        method="GET",
+        path=CONTROL_PATH_HEALTH,
+        timestamp=seconds,
+        delivery_id="delivery-0001",
+        body=b"",
+    )
+
+    def verify(timestamp: str) -> None:
+        verifier.verify(
+            method="GET",
+            path=CONTROL_PATH_HEALTH,
+            body=b"",
+            signature=signature,
+            timestamp=timestamp,
+            delivery_id="delivery-0001",
+            protocol_version=WORKER_PROTOCOL_VERSION,
+            correlation_id="corr-0001",
+        )
+
+    assert int(spelling) == seconds
+    verify(str(seconds))
+    with pytest.raises(ControlAuthenticationError):
+        verify(spelling)
+
+
+def test_canonical_digits_past_the_int_conversion_limit_are_refused(settings: Settings) -> None:
+    """Digits too many for int() to convert are the same 401, never a ValueError or a 500."""
+    verifier = HmacControlCallVerifier(
+        control_secret=settings.worker_control_secret.get_secret_value(),
+        clock=FrozenClock(),
+        correlation_id_pattern=CORRELATION_ID_PATTERN,
+    )
+
+    with pytest.raises(ControlAuthenticationError):
+        verifier.verify(
+            method="GET",
+            path=CONTROL_PATH_HEALTH,
+            body=b"",
+            signature="0" * 64,
+            timestamp="1" * 5_000,
+            delivery_id="delivery-0001",
+            protocol_version=WORKER_PROTOCOL_VERSION,
+            correlation_id="corr-0001",
+        )
 
 
 async def test_wrong_protocol_version_answers_503(
@@ -3429,13 +3710,13 @@ async def test_unknown_stop_answers_404(
 webhook_test = '''"""Webhook retry tests against the one HTTP owner.
 
 Created_on: 25th-Oct-2026
-Created_by: Rusty (AI Developer)
+Created_by: Rusty
 Updated_on: 25th-Oct-2026
-Updated_by: Rusty (AI Developer)
-Reviewed_by: the project reviewer
-Review_date: 25th-Oct-2026
-Domain_expert: the voice-pipeline owner
-Related_tickets: L-121, L-126, L-131, L-135
+Updated_by: Rusty
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
 """
 
 from __future__ import annotations
@@ -3446,12 +3727,17 @@ import random
 import socket
 from collections.abc import AsyncIterator, Callable
 
+import anyio
 import httpx
 import pytest
 from anyio.abc import SocketStream
 from httpcore._backends.anyio import AnyIOBackend, AnyIOStream
 
-from {worker_package}.application.errors import PortRejectedError, PortUnavailableError
+from {worker_package}.application.errors import (
+    PortError,
+    PortRejectedError,
+    PortUnavailableError,
+)
 from {worker_package}.application.sessions.media_session import (
     CallSessionId,
     CorrelationId,
@@ -3927,6 +4213,60 @@ async def test_post_after_close_refuses_without_opening_a_connection(
             listener.accept()
 
 
+class _ClosedBody(httpx.AsyncByteStream):
+    """An answer whose stream is closed under its reader after the first chunk."""
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        """Yields one chunk, then fails as a stream closed under the read does."""
+        yield b"{"
+        raise anyio.ClosedResourceError
+
+
+class _ClosedUnderTransport(httpx.AsyncBaseTransport):
+    """An in-memory transport whose stream is closed under the attempt, not by shutdown."""
+
+    def __init__(self, *, in_answer: bool) -> None:
+        self.calls = 0
+        self._in_answer = in_answer
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        """Fails the request, or answers with a body whose stream then closes.
+
+        Args:
+            request: The outbound request.
+
+        Returns:
+            A 200 answer whose body stream closes after its first chunk.
+
+        Raises:
+            anyio.ClosedResourceError: The request's own stream closed before it was answered.
+        """
+        del request
+        self.calls += 1
+        if not self._in_answer:
+            raise anyio.ClosedResourceError
+        return httpx.Response(200, stream=_ClosedBody())
+
+
+@pytest.mark.parametrize("closed_in", ["request", "answer"])
+async def test_a_stream_closed_outside_shutdown_is_a_port_error(
+    settings: Settings,
+    closed_in: str,
+) -> None:
+    """A ClosedResourceError from anyio never escapes the port, shutdown or not, nor is retried."""
+    transport = _ClosedUnderTransport(in_answer=closed_in == "answer")
+    http = HttpClient(settings, transport=transport)
+    try:
+        with pytest.raises(PortError) as raised:
+            await http.post_bytes("/closed", headers={}, content=b"{}")
+    finally:
+        await asyncio.wait_for(http.aclose(), 1)
+
+    assert isinstance(raised.value, PortUnavailableError)
+    assert isinstance(raised.value.__cause__, anyio.ClosedResourceError)
+    assert transport.calls == 1
+
+
 class _PooledNetworkStream:
     """A pooled connection's network stream, held by its pool alone; its close is recorded."""
 
@@ -4325,16 +4665,16 @@ async def test_http_client_maps_decoding_and_invalid_url_errors_without_retry(
     assert attempts == 1
 '''
 
-speech_test = '''"""The speech adapter: segments for the life of the leg, with decode errors mapped.
+speech_test = '''"""The speech adapter: segments for the leg's life, decode errors mapped.
 
 Created_on: 25th-Oct-2026
-Created_by: Rusty (AI Developer)
+Created_by: Rusty
 Updated_on: 25th-Oct-2026
-Updated_by: Rusty (AI Developer)
-Reviewed_by: the project reviewer
-Review_date: 25th-Oct-2026
-Domain_expert: the voice-pipeline owner
-Related_tickets: L-111, L-130, L-131, L-133
+Updated_by: Rusty
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
 """
 
 from __future__ import annotations
@@ -4626,13 +4966,13 @@ async def test_undecodable_or_mistyped_line_raises_speech_refused(
 telephony_test = '''"""The telephony adapter: attach and detach post through the one HTTP owner.
 
 Created_on: 8th-Dec-2026
-Created_by: Rusty (AI Developer)
+Created_by: Rusty
 Updated_on: 8th-Dec-2026
-Updated_by: Rusty (AI Developer)
-Reviewed_by: the project reviewer
-Review_date: 8th-Dec-2026
-Domain_expert: the voice-pipeline owner
-Related_tickets: L-92, L-111
+Updated_by: Rusty
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
 """
 
 from __future__ import annotations
@@ -4686,13 +5026,13 @@ async def test_attach_and_detach_post_through_http_client(settings: Settings) ->
 signing_vector_test = '''"""The fixed HMAC signing vector: the backend must accept these exact bytes.
 
 Created_on: 25th-Oct-2026
-Created_by: Rusty (AI Developer)
+Created_by: Rusty
 Updated_on: 25th-Oct-2026
-Updated_by: Rusty (AI Developer)
-Reviewed_by: the project reviewer
-Review_date: 25th-Oct-2026
-Domain_expert: the voice-pipeline owner
-Related_tickets: L-120, L-121
+Updated_by: Rusty
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
 """
 
 from __future__ import annotations
@@ -4731,13 +5071,13 @@ def test_sign_request_matches_the_fixed_vector() -> None:
 logging_test = '''"""The capture-logger test the testing strategy requires.
 
 Created_on: 25th-Oct-2026
-Created_by: Rusty (AI Developer)
+Created_by: Rusty
 Updated_on: 25th-Oct-2026
-Updated_by: Rusty (AI Developer)
-Reviewed_by: the project reviewer
-Review_date: 25th-Oct-2026
-Domain_expert: the voice-pipeline owner
-Related_tickets: L-111
+Updated_by: Rusty
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
 """
 
 from __future__ import annotations
@@ -4956,28 +5296,30 @@ def test_log_event_refuses_trailing_newline_in_event_name() -> None:
 main_test = '''"""The lifespan test: shutdown stops every non-terminal session (L-127(4)).
 
 Created_on: 25th-Oct-2026
-Created_by: Rusty (AI Developer)
+Created_by: Rusty
 Updated_on: 25th-Oct-2026
-Updated_by: Rusty (AI Developer)
-Reviewed_by: the project reviewer
-Review_date: 25th-Oct-2026
-Domain_expert: the voice-pipeline owner
-Related_tickets: L-126, L-127
+Updated_by: Rusty
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
 """
 
 from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncIterator
+from typing import cast
 
 import httpcore
 import httpx
 import pytest
 
 from {worker_package} import main as main_module
-from {worker_package}.application.errors import WorkerError
+from {worker_package}.application.errors import ToolUnavailableError, WorkerError
 from {worker_package}.application.services import media_session_service
 from {worker_package}.application.services.media_session_service import MediaSessionService
+from {worker_package}.application.services.tool_service import ToolService
 from {worker_package}.application.sessions.media_session import (
     CallSessionId,
     CorrelationId,
@@ -4999,6 +5341,7 @@ from tests.conftest import (
     FakeMediaTransport,
     FakeSpeech,
     FrozenClock,
+    GatedProcess,
     RecordingTranscriptSink,
 )
 
@@ -5475,18 +5818,56 @@ async def test_lifespan_closes_the_client_when_shutdown_raises(
             pass
 
     assert http_client.closed is True
+
+
+async def test_lifespan_kills_an_in_flight_extraction_as_shutdown_begins(
+    settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A hung Docling helper is killed when the lifespan ends; the extraction answers unavailable.
+
+    The helper double exits only once the test opens its gate, after the lifespan has ended, so
+    the kill can only have come from the lifespan itself; the waits are the test's watchdogs.
+    """
+    helper = GatedProcess()
+    started = asyncio.Event()
+
+    async def _spawn(*_argv: str, **_options: object) -> asyncio.subprocess.Process:
+        started.set()
+        return cast(asyncio.subprocess.Process, helper)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", _spawn)
+    app = create_app(settings=settings)
+    tools: ToolService = app.state.tool_service
+
+    try:
+        async with app.router.lifespan_context(app):
+            extraction = asyncio.create_task(
+                tools.extract(
+                    content_type="application/pdf", content_base64="JVBERg==", max_pages=1
+                )
+            )
+            await asyncio.wait_for(started.wait(), 1)
+            assert helper.kills == 0
+
+        assert helper.kills == 1
+    finally:
+        helper.exit_gate.set()
+    with pytest.raises(ToolUnavailableError):
+        await asyncio.wait_for(extraction, 1)
+    assert helper.returncode is not None
 '''
 
 settings_test = '''"""Settings validation tests.
 
 Created_on: 25th-Oct-2026
-Created_by: Rusty (AI Developer)
+Created_by: Rusty
 Updated_on: 25th-Oct-2026
-Updated_by: Rusty (AI Developer)
-Reviewed_by: the project reviewer
-Review_date: 25th-Oct-2026
-Domain_expert: the voice-pipeline owner
-Related_tickets: L-120, L-121, L-126, D15
+Updated_by: Rusty
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
 """
 
 from __future__ import annotations
@@ -5731,13 +6112,13 @@ async def test_uppercase_https_scheme_is_normalized_and_kept_absolute(
 parity_test = '''"""Backend-paired protocol-version parity, emitted only with rust-backend.
 
 Created_on: 25th-Oct-2026
-Created_by: Rusty (AI Developer)
+Created_by: Rusty
 Updated_on: 25th-Oct-2026
-Updated_by: Rusty (AI Developer)
-Reviewed_by: the project reviewer
-Review_date: 25th-Oct-2026
-Domain_expert: the voice-pipeline owner
-Related_tickets: L-92
+Updated_by: Rusty
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
 """
 
 from __future__ import annotations
@@ -5755,13 +6136,13 @@ def test_worker_protocol_version_matches_backend(backend_constant: str) -> None:
 backend_string_constants_test = '''"""Worker-only unit tests for the inline-source Rust constant parser.
 
 Created_on: 25th-Oct-2026
-Created_by: Rusty (AI Developer)
+Created_by: Rusty
 Updated_on: 25th-Oct-2026
-Updated_by: Rusty (AI Developer)
-Reviewed_by: the project reviewer
-Review_date: 25th-Oct-2026
-Domain_expert: the voice-pipeline owner
-Related_tickets: L-92
+Updated_by: Rusty
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
 """
 
 from __future__ import annotations
@@ -5882,16 +6263,16 @@ def test_backend_constants_read_a_cfg_nested_in_another_attribute_as_documentati
     }
 '''
 
-playwright_renderer_test = '''"""Unit tests for PlaywrightRenderer: the supervised helper, the guards and the egress proxy.
+playwright_renderer_test = '''"""PlaywrightRenderer tests: the supervised helper, guards and egress proxy.
 
 Created_on: 25th-Oct-2026
-Created_by: Rusty (AI Developer)
+Created_by: Rusty
 Updated_on: 25th-Oct-2026
-Updated_by: Rusty (AI Developer)
-Reviewed_by: the project reviewer
-Review_date: 25th-Oct-2026
-Domain_expert: the voice-pipeline owner
-Related_tickets: L-92, L-111, L-120
+Updated_by: Rusty
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
 """
 
 from __future__ import annotations
@@ -5904,7 +6285,7 @@ import json
 import os
 import socket
 import threading
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import asdict
 from typing import Literal, cast
 
@@ -5952,6 +6333,8 @@ _FIXED_EGRESS_ARGS = [
     "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1",
 ]
 _REFUSAL = b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+# A request for a foreign origin: the proxy answers it 403 without dialling.
+_FOREIGN_REQUEST = b"GET http://elsewhere.invalid/page HTTP/1.1\r\n\r\n"
 _TUNNEL_REPLY = b"HTTP/1.1 200 Connection Established\r\n\r\n"
 _PROXY_THREAD_NAME = "render-egress-proxy"
 _SOCKET_TIMEOUT_SECONDS = 5.0
@@ -7370,6 +7753,72 @@ def test_egress_proxy_ends_its_open_connections_with_its_render(
         _connect(proxy_port)
 
 
+@contextlib.contextmanager
+def _running_proxy() -> Iterator[playwright_renderer._EgressProxy]:
+    """Runs one egress proxy for a checked loopback origin that a refused request never dials."""
+    target = playwright_renderer._egress_target(
+        RenderInput(
+            url=f"http://{_LOOPBACK}:{_UNUSED_PROXY_PORT}/page",
+            wait_ms=0,
+            script_time_ms=1000,
+            checked_address=_LOOPBACK,
+        )
+    )
+    proxy = playwright_renderer._EgressProxy(target, playwright_renderer._bind_listener())
+    proxy.start()
+    try:
+        yield proxy
+    finally:
+        proxy.close()
+
+
+def _join_handlers(proxy: playwright_renderer._EgressProxy) -> None:
+    """Waits for every proxy handler thread to end; the acceptor keeps running."""
+    for thread in _proxy_threads():
+        if thread is not proxy._acceptor:
+            thread.join(_SOCKET_TIMEOUT_SECONDS)
+
+
+def test_egress_proxy_untracks_each_handler_as_its_connection_ends() -> None:
+    """A finished connection's thread is dropped at once, not kept until the render ends."""
+    with _running_proxy() as proxy:
+        for _ in range(3):
+            assert _exchange(proxy.port, _FOREIGN_REQUEST) == _REFUSAL
+            _join_handlers(proxy)
+            assert proxy._handlers == set()
+
+
+def test_egress_proxy_closes_a_connection_past_its_running_handler_cap(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """While the cap of handlers runs, another connection is closed unanswered with no thread."""
+    monkeypatch.setattr(playwright_renderer, "RENDER_PROXY_MAX_ACTIVE_CONNECTIONS", 1)
+    monkeypatch.setattr(playwright_renderer, "RENDER_PROXY_HEADER_TIMEOUT_SECONDS", _NEVER_SECONDS)
+    with _running_proxy() as proxy, _connect(proxy.port) as held:
+        held.sendall(f"GET http://{_LOOPBACK}:{_UNUSED_PROXY_PORT}/page HTTP/1.1\r\n".encode())
+        with _connect(proxy.port) as excess:
+            excess.settimeout(_TEARDOWN_SECONDS)
+            assert _ended(excess) == b""
+        assert len(proxy._handlers) == 1
+        assert len(_proxy_threads()) == 2
+    assert _proxy_threads() == []
+
+
+def test_egress_proxy_closes_every_connection_past_its_per_render_cap(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A render's proxy serves at most its cap of connections; each later one is closed unread."""
+    monkeypatch.setattr(playwright_renderer, "RENDER_PROXY_MAX_CONNECTIONS", 2)
+    with _running_proxy() as proxy:
+        answers = [_exchange(proxy.port, _FOREIGN_REQUEST) for _ in range(2)]
+        with _connect(proxy.port) as excess:
+            excess.settimeout(_TEARDOWN_SECONDS)
+            answers.append(_ended(excess))
+        _join_handlers(proxy)
+        assert proxy._handlers == set()
+    assert answers == [_REFUSAL, _REFUSAL, b""]
+
+
 def test_egress_proxy_stops_with_its_render(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -8304,43 +8753,71 @@ async def test_the_real_helper_bootstrap_imports_this_module_with_its_own_enviro
     assert helper.returncode == 0
 '''
 
-docling_extractor_test = '''"""Unit tests for DoclingExtractor: every Docling step typed, the text cap and the table budget.
+docling_extractor_test = '''"""DoclingExtractor tests: each Docling step typed, the caps and the helper.
 
 Created_on: 25th-Oct-2026
-Created_by: Rusty (AI Developer)
+Created_by: Rusty
 Updated_on: 25th-Oct-2026
-Updated_by: Rusty (AI Developer)
-Reviewed_by: the project reviewer
-Review_date: 25th-Oct-2026
-Domain_expert: the voice-pipeline owner
-Related_tickets: L-92, L-111, L-120
+Updated_by: Rusty
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
 """
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import importlib
 import io
+import json
 import math
-from collections.abc import Iterator, Sequence
+import os
+import sys
+from collections.abc import Iterator, Mapping, Sequence
 from enum import StrEnum
-from typing import Self, SupportsIndex
+from typing import Self, SupportsIndex, cast
 
 import pytest
 
-from {worker_package}.application.errors import ToolRefusedError, ToolUnavailableError
-from {worker_package}.application.models.tool_models import DocumentInput, ExtractedTable
+from {worker_package}.application.errors import (
+    ToolRefusedError,
+    ToolTimeoutError,
+    ToolUnavailableError,
+)
+from {worker_package}.application.models.tool_models import (
+    DocumentInput,
+    ExtractedContent,
+    ExtractedTable,
+)
 from {worker_package}.constants.tools import (
+    MAX_TOOL_DOCUMENT_BYTES,
     MAX_TOOL_TABLE_CELLS,
     MAX_TOOL_TABLE_COLUMNS,
     MAX_TOOL_TABLE_ROWS,
     MAX_TOOL_TABLE_TEXT_CHARS,
     MAX_TOOL_TEXT_CHARS,
 )
+from {worker_package}.infrastructure.extraction import docling_extractor
 from {worker_package}.infrastructure.extraction.docling_extractor import DoclingExtractor
+
+from tests.conftest import GatedProcess
 
 _DOCUMENT = DocumentInput(content_type="application/pdf", data=b"%PDF-1.7", max_pages=2)
 # The blank line between two paragraphs of the written Markdown.
 _ITEM_SEPARATOR = "\n\n"
+_PROMPT_SECONDS = 5.0
+_WATCHDOG_SECONDS = 10.0
+# A helper stand-in that echoes what it was sent: the head line as the text, the body as a cell.
+_ECHO_HELPER = (
+    "import json, sys\n"
+    "head, _, body = sys.stdin.buffer.read().partition(b'\\n')\n"
+    "content = {'text': head.decode(), 'tables': [{'rows': [[body.decode()]]}], 'pages': 2}\n"
+    "sys.stdout.write(json.dumps({'extracted': content}))\n"
+)
+# A helper stand-in whose conversion never ends, as a hung Docling call would.
+_HUNG_HELPER = "import time\ntime.sleep(3600)\n"
 
 
 class _FakeDoclingBaseError(Exception):
@@ -8599,7 +9076,7 @@ def _install(
         ("pages", OSError("page store gone")),
     ],
 )
-async def test_every_docling_step_fails_as_tool_refused(
+def test_every_docling_step_fails_as_tool_refused(
     monkeypatch: pytest.MonkeyPatch,
     failing: str,
     error: Exception,
@@ -8612,10 +9089,10 @@ async def test_every_docling_step_fails_as_tool_refused(
     _install(monkeypatch, _Script(failing=failing, error=error))
 
     with pytest.raises(ToolRefusedError):
-        await DoclingExtractor().extract(_DOCUMENT)
+        docling_extractor._extract_blocking(_DOCUMENT)
 
 
-async def test_a_table_cell_whose_text_is_not_a_string_is_tool_refused(
+def test_a_table_cell_whose_text_is_not_a_string_is_tool_refused(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A cell holding bytes is refused at the adapter's boundary, never handed to the wire.
@@ -8626,7 +9103,7 @@ async def test_a_table_cell_whose_text_is_not_a_string_is_tool_refused(
     _install(monkeypatch, _Script(), tables=[_FakeTable(rows=1, columns=2, text=b"cell")])
 
     with pytest.raises(ToolRefusedError):
-        await DoclingExtractor().extract(_DOCUMENT)
+        docling_extractor._extract_blocking(_DOCUMENT)
 
 
 @pytest.mark.parametrize(
@@ -8636,7 +9113,7 @@ async def test_a_table_cell_whose_text_is_not_a_string_is_tool_refused(
         OSError("a native library under docling could not be loaded"),
     ],
 )
-async def test_a_missing_docling_runtime_is_tool_unavailable(
+def test_a_missing_docling_runtime_is_tool_unavailable(
     monkeypatch: pytest.MonkeyPatch,
     error: Exception,
 ) -> None:
@@ -8652,10 +9129,10 @@ async def test_a_missing_docling_runtime_is_tool_unavailable(
     monkeypatch.setattr(importlib, "import_module", _raise_missing)
 
     with pytest.raises(ToolUnavailableError):
-        await DoclingExtractor().extract(_DOCUMENT)
+        docling_extractor._extract_blocking(_DOCUMENT)
 
 
-async def test_tables_are_copied_within_one_shared_budget(
+def test_tables_are_copied_within_one_shared_budget(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Each grid keeps its row and column caps, and every table shares one cell and text budget."""
@@ -8665,9 +9142,9 @@ async def test_tables_are_copied_within_one_shared_budget(
     )
 
     _install(monkeypatch, _Script(), tables=[full, full])
-    by_cells = await DoclingExtractor().extract(_DOCUMENT)
+    by_cells = docling_extractor._extract_blocking(_DOCUMENT)
     _install(monkeypatch, _Script(), tables=[long_cells, full])
-    by_text = await DoclingExtractor().extract(_DOCUMENT)
+    by_text = docling_extractor._extract_blocking(_DOCUMENT)
 
     assert (by_cells.text, by_cells.pages) == (_MARKDOWN, 1)
     [first] = by_cells.tables
@@ -8680,7 +9157,7 @@ async def test_tables_are_copied_within_one_shared_budget(
     assert sum(len(cell) for cell in cells) == MAX_TOOL_TABLE_TEXT_CHARS
 
 
-async def test_empty_rows_and_tables_are_dropped_without_spending_the_budget(
+def test_empty_rows_and_tables_are_dropped_without_spending_the_budget(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A table with no row and a row with no cell are dropped, so neither is kept for free."""
@@ -8689,12 +9166,12 @@ async def test_empty_rows_and_tables_are_dropped_without_spending_the_budget(
     one_row = _FakeTable(rows=1, columns=2, text="c")
     _install(monkeypatch, _Script(), tables=[empty_table, cell_less_rows] * 500 + [one_row])
 
-    extracted = await DoclingExtractor().extract(_DOCUMENT)
+    extracted = docling_extractor._extract_blocking(_DOCUMENT)
 
     assert extracted.tables == (ExtractedTable(rows=(("c", "c"),)),)
 
 
-async def test_a_long_item_stream_is_read_only_until_the_text_cap(
+def test_a_long_item_stream_is_read_only_until_the_text_cap(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A 10,000-item document is read only until MAX_TOOL_TEXT_CHARS is reached.
@@ -8705,7 +9182,7 @@ async def test_a_long_item_stream_is_read_only_until_the_text_cap(
     texts = [_MeteredText(f"item {index:04d} " + "x" * 90) for index in range(10_000)]
     document = _install(monkeypatch, _Script(), items=[_FakeItem(text) for text in texts])
 
-    extracted = await DoclingExtractor().extract(_DOCUMENT)
+    extracted = docling_extractor._extract_blocking(_DOCUMENT)
 
     step = len(texts[0]) + len(_ITEM_SEPARATOR)
     read = math.ceil((MAX_TOOL_TEXT_CHARS + len(_ITEM_SEPARATOR)) / step)
@@ -8717,7 +9194,7 @@ async def test_a_long_item_stream_is_read_only_until_the_text_cap(
     assert all(not text.copied for text in texts[read:])
 
 
-async def test_one_paragraph_longer_than_the_cap_is_cut_before_it_is_copied(
+def test_one_paragraph_longer_than_the_cap_is_cut_before_it_is_copied(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A single 50,000-character paragraph yields 20,000 characters and copies no more.
@@ -8729,7 +9206,7 @@ async def test_one_paragraph_longer_than_the_cap_is_cut_before_it_is_copied(
     later = _MeteredText("never read")
     document = _install(monkeypatch, _Script(), items=[_FakeItem(paragraph), _FakeItem(later)])
 
-    extracted = await DoclingExtractor().extract(_DOCUMENT)
+    extracted = docling_extractor._extract_blocking(_DOCUMENT)
 
     assert extracted.text == "p" * MAX_TOOL_TEXT_CHARS
     assert document.visited == 1
@@ -8737,7 +9214,7 @@ async def test_one_paragraph_longer_than_the_cap_is_cut_before_it_is_copied(
     assert later.copied == []
 
 
-async def test_markdown_marks_headings_and_list_items_and_skips_items_without_text(
+def test_markdown_marks_headings_and_list_items_and_skips_items_without_text(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Titles, section headers and list items keep their marks; textless items add nothing.
@@ -8757,14 +9234,14 @@ async def test_markdown_marks_headings_and_list_items_and_skips_items_without_te
     ]
     document = _install(monkeypatch, _Script(), items=items)
 
-    extracted = await DoclingExtractor().extract(_DOCUMENT)
+    extracted = docling_extractor._extract_blocking(_DOCUMENT)
 
     assert extracted.text == "# Report\n\n### Scope\n\n- first point\n\nClosing text."
     assert document.visited == len(items)
     assert document.walk == (False, False)
 
 
-async def test_a_text_item_whose_text_fails_to_read_is_tool_refused_never_dropped(
+def test_a_text_item_whose_text_fails_to_read_is_tool_refused_never_dropped(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A provider AttributeError on a text item's text fails the extraction as ToolRefusedError.
@@ -8775,12 +9252,12 @@ async def test_a_text_item_whose_text_fails_to_read_is_tool_refused_never_droppe
     _install(monkeypatch, _Script(), items=[_FakeItem("Kept"), _FailingTextItem()])
 
     with pytest.raises(ToolRefusedError) as refused:
-        await DoclingExtractor().extract(_DOCUMENT)
+        docling_extractor._extract_blocking(_DOCUMENT)
 
     assert isinstance(refused.value.__cause__, AttributeError)
 
 
-async def test_markdown_keeps_numbered_markers_fences_code_and_escapes_leading_marks(
+def test_markdown_keeps_numbered_markers_fences_code_and_escapes_leading_marks(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The written Markdown keeps each item's meaning: no text becomes a heading, quote or list.
@@ -8807,7 +9284,7 @@ async def test_markdown_keeps_numbered_markers_fences_code_and_escapes_leading_m
     ]
     _install(monkeypatch, _Script(), items=items)
 
-    extracted = await DoclingExtractor().extract(_DOCUMENT)
+    extracted = docling_extractor._extract_blocking(_DOCUMENT)
 
     assert extracted.text.split(_ITEM_SEPARATOR) == [
         "4. fourth point",
@@ -8825,7 +9302,7 @@ async def test_markdown_keeps_numbered_markers_fences_code_and_escapes_leading_m
     ]
 
 
-async def test_markdown_keeps_multiline_titles_headings_and_list_items_whole(
+def test_markdown_keeps_multiline_titles_headings_and_list_items_whole(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A title or heading stays one heading and a list item keeps its later paragraphs.
@@ -8847,7 +9324,7 @@ async def test_markdown_keeps_multiline_titles_headings_and_list_items_whole(
     ]
     _install(monkeypatch, _Script(), items=items)
 
-    extracted = await DoclingExtractor().extract(_DOCUMENT)
+    extracted = docling_extractor._extract_blocking(_DOCUMENT)
 
     assert extracted.text.split(_ITEM_SEPARATOR) == [
         "# Quarterly Report",
@@ -8859,7 +9336,7 @@ async def test_markdown_keeps_multiline_titles_headings_and_list_items_whole(
     ]
 
 
-async def test_markdown_escapes_every_inline_mark_in_literal_text(
+def test_markdown_escapes_every_inline_mark_in_literal_text(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Literal text gains no link, emphasis, code, HTML, math, citation or other inline markup.
@@ -8876,7 +9353,7 @@ async def test_markdown_escapes_every_inline_mark_in_literal_text(
     ]
     _install(monkeypatch, _Script(), items=items)
 
-    extracted = await DoclingExtractor().extract(_DOCUMENT)
+    extracted = docling_extractor._extract_blocking(_DOCUMENT)
 
     assert extracted.text.split(_ITEM_SEPARATOR) == [
         "The literal \\[Q1](report.pdf) and \\*draft\\* and \\_note\\_ and \\`code\\`",
@@ -8885,7 +9362,7 @@ async def test_markdown_escapes_every_inline_mark_in_literal_text(
     ]
 
 
-async def test_a_code_item_cut_at_the_cap_keeps_its_whole_closing_fence(
+def test_a_code_item_cut_at_the_cap_keeps_its_whole_closing_fence(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The closing fence and its line break are reserved before the code is cut.
@@ -8898,14 +9375,14 @@ async def test_a_code_item_cut_at_the_cap_keeps_its_whole_closing_fence(
     outcomes: list[str] = []
     for lead in ([], [_FakeItem("lead")]):
         _install(monkeypatch, _Script(), items=[*lead, _FakeItem(code, label=_Label.CODE)])
-        outcomes.append((await DoclingExtractor().extract(_DOCUMENT)).text)
+        outcomes.append(docling_extractor._extract_blocking(_DOCUMENT).text)
 
     alone, after = outcomes
     assert alone == "```\n" + "c" * (MAX_TOOL_TEXT_CHARS - 8) + "\n```"
     assert after == "lead\n\n```\n" + "c" * (MAX_TOOL_TEXT_CHARS - 14) + "\n```"
 
 
-async def test_text_cut_at_the_cap_never_splits_an_escape(
+def test_text_cut_at_the_cap_never_splits_an_escape(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A cut that would part a backslash from the mark it escapes drops that backslash too.
@@ -8915,7 +9392,7 @@ async def test_text_cut_at_the_cap_never_splits_an_escape(
     """
     _install(monkeypatch, _Script(), items=[_FakeItem("a" * (MAX_TOOL_TEXT_CHARS - 1) + "*")])
 
-    extracted = await DoclingExtractor().extract(_DOCUMENT)
+    extracted = docling_extractor._extract_blocking(_DOCUMENT)
 
     assert extracted.text == "a" * (MAX_TOOL_TEXT_CHARS - 1)
 
@@ -8930,7 +9407,7 @@ async def test_text_cut_at_the_cap_never_splits_an_escape(
         (11, _FakeItem("a\n\n1.2", label=_Label.LIST_ITEM), "- a\n\n  1"),
     ],
 )
-async def test_a_cut_never_leaves_a_line_holding_only_an_ordinal_and_its_delimiter(
+def test_a_cut_never_leaves_a_line_holding_only_an_ordinal_and_its_delimiter(
     monkeypatch: pytest.MonkeyPatch,
     room: int,
     item: _FakeItem,
@@ -8948,12 +9425,12 @@ async def test_a_cut_never_leaves_a_line_holding_only_an_ordinal_and_its_delimit
     lead = "p" * (MAX_TOOL_TEXT_CHARS - room)
     _install(monkeypatch, _Script(), items=[_FakeItem(lead), item])
 
-    extracted = await DoclingExtractor().extract(_DOCUMENT)
+    extracted = docling_extractor._extract_blocking(_DOCUMENT)
 
     assert extracted.text == lead + _ITEM_SEPARATOR + tail
 
 
-async def test_a_code_item_keeps_its_longest_prefix_that_fits_with_its_own_fences(
+def test_a_code_item_keeps_its_longest_prefix_that_fits_with_its_own_fences(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A code item cut at the cap keeps the longest prefix whose own fences fit the room left.
@@ -8966,13 +9443,13 @@ async def test_a_code_item_keeps_its_longest_prefix_that_fits_with_its_own_fence
     items = [_FakeItem(lead), _FakeItem("ok\n```", label=_Label.CODE), _FakeItem("never read")]
     document = _install(monkeypatch, _Script(), items=items)
 
-    extracted = await DoclingExtractor().extract(_DOCUMENT)
+    extracted = docling_extractor._extract_blocking(_DOCUMENT)
 
     assert extracted.text == lead + "\n\n```\nok\n```"
     assert document.visited == 2
 
 
-async def test_a_list_item_opening_with_blank_lines_keeps_its_paragraphs_inside_it(
+def test_a_list_item_opening_with_blank_lines_keeps_its_paragraphs_inside_it(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A list item's text starts at its first line that is not blank.
@@ -8986,7 +9463,7 @@ async def test_a_list_item_opening_with_blank_lines_keeps_its_paragraphs_inside_
     items = [_FakeItem("\n\nFirst paragraph\n\nSecond paragraph", label=_Label.LIST_ITEM), numbered]
     _install(monkeypatch, _Script(), items=items)
 
-    extracted = await DoclingExtractor().extract(_DOCUMENT)
+    extracted = docling_extractor._extract_blocking(_DOCUMENT)
 
     assert extracted.text.split(_ITEM_SEPARATOR) == [
         "- First paragraph",
@@ -8996,7 +9473,7 @@ async def test_a_list_item_opening_with_blank_lines_keeps_its_paragraphs_inside_
     ]
 
 
-async def test_a_line_opening_with_a_letter_or_roman_ordinal_never_becomes_a_list(
+def test_a_line_opening_with_a_letter_or_roman_ordinal_never_becomes_a_list(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """One letter or a Roman numeral before a dot or a parenthesis is escaped as a number is.
@@ -9013,10 +9490,10 @@ async def test_a_line_opening_with_a_letter_or_roman_ordinal_never_becomes_a_lis
         _FakeItem("lead\n\ni. inner", label=_Label.LIST_ITEM),
     ]
     _install(monkeypatch, _Script(), items=items)
-    listed = (await DoclingExtractor().extract(_DOCUMENT)).text
+    listed = docling_extractor._extract_blocking(_DOCUMENT).text
     lead = "p" * (MAX_TOOL_TEXT_CHARS - 6)
     _install(monkeypatch, _Script(), items=[_FakeItem(lead), _FakeItem("iv) revision")])
-    cut = (await DoclingExtractor().extract(_DOCUMENT)).text
+    cut = docling_extractor._extract_blocking(_DOCUMENT).text
 
     assert listed.split(_ITEM_SEPARATOR) == [
         "a\\. Explanation",
@@ -9029,7 +9506,7 @@ async def test_a_line_opening_with_a_letter_or_roman_ordinal_never_becomes_a_lis
     assert cut == lead + "\n\niv\\)"
 
 
-async def test_a_list_item_opening_with_a_task_box_keeps_it_as_text(
+def test_a_list_item_opening_with_a_task_box_keeps_it_as_text(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A literal [ ], [x] or [X] opening a list item stays text, never a pandoc task box.
@@ -9041,11 +9518,11 @@ async def test_a_list_item_opening_with_a_task_box_keeps_it_as_text(
     boxes = ["[x] done", "[ ] open", "[X]\tdone", "[  ] wide"]
     listed_items = [_FakeItem(box, label=_Label.LIST_ITEM) for box in boxes]
     _install(monkeypatch, _Script(), items=listed_items)
-    listed = (await DoclingExtractor().extract(_DOCUMENT)).text
+    listed = docling_extractor._extract_blocking(_DOCUMENT).text
     lead = "p" * (MAX_TOOL_TEXT_CHARS - 10)
     cut_items = [_FakeItem(lead), _FakeItem("[x] done", label=_Label.LIST_ITEM)]
     _install(monkeypatch, _Script(), items=cut_items)
-    cut = (await DoclingExtractor().extract(_DOCUMENT)).text
+    cut = docling_extractor._extract_blocking(_DOCUMENT).text
 
     assert listed.split(_ITEM_SEPARATOR) == [
         "- \\[x]&#32;done",
@@ -9056,7 +9533,7 @@ async def test_a_list_item_opening_with_a_task_box_keeps_it_as_text(
     assert cut == lead + "\n\n- \\[x]"
 
 
-async def test_marks_escapes_and_fences_count_against_the_text_cap(
+def test_marks_escapes_and_fences_count_against_the_text_cap(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Every written character counts against MAX_TOOL_TEXT_CHARS, and a cut item is the last.
@@ -9072,7 +9549,7 @@ async def test_marks_escapes_and_fences_count_against_the_text_cap(
     outcomes: list[tuple[str, int]] = []
     for first in (_FakeItem(escaped), _FakeItem(code, label=_Label.CODE), _FakeItem(indented)):
         document = _install(monkeypatch, _Script(), items=[first, _FakeItem("never read")])
-        extracted = await DoclingExtractor().extract(_DOCUMENT)
+        extracted = docling_extractor._extract_blocking(_DOCUMENT)
         outcomes.append((extracted.text, document.visited))
 
     assert outcomes == [
@@ -9081,18 +9558,336 @@ async def test_marks_escapes_and_fences_count_against_the_text_cap(
         ("y" * (MAX_TOOL_TEXT_CHARS - 4), 1),
     ]
     assert escaped.copied == code.copied == indented.copied == [MAX_TOOL_TEXT_CHARS]
+
+
+class _PrintingScript(_Script):
+    """A script that converts, printing to stdout while it does, as a library may."""
+
+    def step(self, name: str) -> None:
+        """Prints during the conversion step, then follows the script."""
+        if name == "convert":
+            library_output = sys.stdout
+            library_output.write("converting\n")
+        super().step(name)
+
+
+def _missing_runtime(name: str) -> object:
+    """Fails every lazy import as a deployment without Docling does."""
+    raise ModuleNotFoundError(name)
+
+
+class _HelperStandIn:
+    """Starts a scripted interpreter in the helper's place and records each process it starts."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch, script: str) -> None:
+        self.processes: list[asyncio.subprocess.Process] = []
+        self.started = asyncio.Event()
+        self._spawn = asyncio.create_subprocess_exec
+        self._script = script
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", self)
+
+    async def __call__(
+        self,
+        program: str,
+        *args: str,
+        stdin: int,
+        stdout: int,
+        stderr: int,
+        env: Mapping[str, str],
+    ) -> asyncio.subprocess.Process:
+        """Starts the stand-in script with the helper's stdio and environment."""
+        del program, args
+        process = await self._spawn(
+            sys.executable, "-c", self._script, stdin=stdin, stdout=stdout, stderr=stderr, env=env
+        )
+        # The test's own watchdog: a supervisor that never kills its helper fails the test at
+        # this bound instead of hanging its reap forever.
+        asyncio.get_running_loop().call_later(_WATCHDOG_SECONDS, _kill_if_running, process)
+        self.processes.append(process)
+        self.started.set()
+        return process
+
+
+def _kill_if_running(process: asyncio.subprocess.Process) -> None:
+    """Kills a stand-in still running when its watchdog fires."""
+    if process.returncode is None:
+        with contextlib.suppress(ProcessLookupError):
+            process.kill()
+
+
+class _CutOffMidWrite(GatedProcess):
+    """A gated double whose pipe still holds what it wrote just before its kill."""
+
+    def kill(self) -> None:
+        """Leaves part of an answer on stdout, then ends it as the kill does."""
+        self.stdout.feed_data(b'{"extracted":')
+        super().kill()
+
+
+class _GatedSpawn:
+    """Hands out one gated double in the helper's place, so a test decides when it exits."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.helper = _CutOffMidWrite()
+        self.started = asyncio.Event()
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", self)
+
+    async def __call__(self, *_argv: str, **_options: object) -> asyncio.subprocess.Process:
+        """Returns the gated double as the started helper."""
+        self.started.set()
+        return cast(asyncio.subprocess.Process, self.helper)
+
+
+def _assert_reaped(process: asyncio.subprocess.Process) -> None:
+    """The helper was killed and waited for, so no process of it is left running."""
+    assert process.returncode is not None
+    with pytest.raises(ProcessLookupError):
+        os.kill(process.pid, 0)
+
+
+def test_the_helper_answers_the_content_its_conversion_produced(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """The helper's one answer decodes to exactly what the in-process conversion returns.
+
+    The fake converter prints, as a library may; that output goes to stderr, never into the
+    answer on stdout.
+    """
+    _install(monkeypatch, _PrintingScript(), tables=[_FakeTable(rows=1, columns=2, text="a")])
+    expected = docling_extractor._extract_blocking(_DOCUMENT)
+    capsys.readouterr()
+    sink = io.BytesIO()
+
+    docling_extractor.run_extract_helper(
+        io.BytesIO(docling_extractor._request_bytes(_DOCUMENT)), sink
+    )
+
+    assert docling_extractor._extracted(sink.getvalue()) == expected
+    assert capsys.readouterr().err == "converting\n"
+
+
+@pytest.mark.parametrize(
+    ("script", "error"),
+    [
+        (_Script(failing="convert", error=_FakeDoclingConversionError("x")), ToolRefusedError),
+        (None, ToolUnavailableError),
+    ],
+)
+def test_the_helper_answers_each_failure_by_its_kind(
+    monkeypatch: pytest.MonkeyPatch,
+    script: _Script | None,
+    error: type[Exception],
+) -> None:
+    """A refused document answers refused; a missing runtime answers unavailable."""
+    if script is None:
+        monkeypatch.setattr(importlib, "import_module", _missing_runtime)
+    else:
+        _install(monkeypatch, script)
+    sink = io.BytesIO()
+
+    docling_extractor.run_extract_helper(
+        io.BytesIO(docling_extractor._request_bytes(_DOCUMENT)), sink
+    )
+
+    with pytest.raises(error):
+        docling_extractor._extracted(sink.getvalue())
+
+
+@pytest.mark.parametrize(
+    "request_bytes",
+    [
+        b"not json\n%PDF",
+        b"[]\n%PDF",
+        b'{"content_type":"application/pdf","max_pages":true}\n%PDF',
+        b'{"content_type":7,"max_pages":2}\n%PDF',
+        b" " * 1025 + b"\n%PDF",
+        b'{"content_type":"application/pdf","max_pages":2}\n'
+        + b"%" * (MAX_TOOL_DOCUMENT_BYTES + 1),
+    ],
+    ids=["not-json", "not-object", "bool-pages", "typed-wrong", "long-head", "long-document"],
+)
+def test_the_helper_refuses_any_request_but_the_supervisors(request_bytes: bytes) -> None:
+    """A request the supervisor never sends answers unavailable before Docling is imported."""
+    sink = io.BytesIO()
+
+    docling_extractor.run_extract_helper(io.BytesIO(request_bytes), sink)
+
+    assert json.loads(sink.getvalue()) == {"failed": "unavailable"}
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        b"",
+        b"not json",
+        b"[]",
+        b'{"extracted":[]}',
+        b'{"extracted":{"text":1,"tables":[],"pages":1}}',
+        b'{"extracted":{"text":"","tables":{},"pages":1}}',
+        b'{"extracted":{"text":"","tables":[],"pages":true}}',
+        b'{"extracted":{"text":"","tables":[[]],"pages":1}}',
+        b'{"extracted":{"text":"","tables":[{"rows":[[1]]}],"pages":1}}',
+        b'{"failed":"unavailable"}',
+    ],
+)
+def test_an_answer_that_is_not_well_formed_content_is_unavailable(answer: bytes) -> None:
+    """Only a well-typed answer becomes content; anything else, even no answer, is unavailable."""
+    with pytest.raises(ToolUnavailableError):
+        docling_extractor._extracted(answer)
+
+
+def test_an_answer_past_its_byte_bound_is_unavailable(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An answer longer than EXTRACT_HELPER_MAX_REPLY_BYTES is never decoded."""
+    answer = b'{"extracted":{"text":"","tables":[],"pages":1}}'
+    monkeypatch.setattr(docling_extractor, "EXTRACT_HELPER_MAX_REPLY_BYTES", len(answer) - 1)
+
+    with pytest.raises(ToolUnavailableError):
+        docling_extractor._extracted(answer)
+
+
+async def test_the_real_helper_boots_from_its_fixed_argv_and_environment() -> None:
+    """The helper starts from its own argv and import root and answers over its pipes."""
+    helper = await asyncio.create_subprocess_exec(
+        *docling_extractor._helper_command(),
+        stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.DEVNULL,
+        env=docling_extractor._helper_environment(),
+    )
+
+    answer, _ = await asyncio.wait_for(helper.communicate(b"not json\n"), _PROMPT_SECONDS)
+
+    assert json.loads(answer) == {"failed": "unavailable"}
+    assert helper.returncode == 0
+
+
+async def test_the_supervisor_sends_the_document_and_reads_the_answer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The request head and the exact document bytes reach the helper; its answer is the content."""
+    document = DocumentInput(content_type="text/plain", data=b"body", max_pages=5)
+    stand_in = _HelperStandIn(monkeypatch, _ECHO_HELPER)
+
+    extracted = await asyncio.wait_for(DoclingExtractor().extract(document), _PROMPT_SECONDS)
+
+    assert extracted == ExtractedContent(
+        text='{"content_type":"text/plain","max_pages":5}',
+        tables=(ExtractedTable(rows=(("body",),)),),
+        pages=2,
+    )
+    [process] = stand_in.processes
+    _assert_reaped(process)
+
+
+async def test_a_conversion_past_its_deadline_is_a_timeout_and_the_helper_is_reaped(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A hung conversion ends at EXTRACT_TIMEOUT_SECONDS: ToolTimeoutError, its helper gone."""
+    monkeypatch.setattr(docling_extractor, "EXTRACT_TIMEOUT_SECONDS", 0.2)
+    stand_in = _HelperStandIn(monkeypatch, _HUNG_HELPER)
+
+    with pytest.raises(ToolTimeoutError):
+        await asyncio.wait_for(DoclingExtractor().extract(_DOCUMENT), _PROMPT_SECONDS)
+
+    [process] = stand_in.processes
+    _assert_reaped(process)
+
+
+async def test_a_cancelled_extraction_kills_and_reaps_its_helper_before_it_ends(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A cancellation reaches the caller only once the hung helper was killed and has exited.
+
+    The second cancellation lands while the killed helper is reaped, after what it left on its
+    stdout was drained; it is held until the helper exits too.
+    """
+    spawn = _GatedSpawn(monkeypatch)
+    extraction = asyncio.create_task(DoclingExtractor().extract(_DOCUMENT))
+    await asyncio.wait_for(spawn.started.wait(), _PROMPT_SECONDS)
+
+    extraction.cancel()
+    try:
+        await asyncio.wait_for(spawn.helper.waiting.wait(), _PROMPT_SECONDS)
+        extraction.cancel()
+        for _ in range(5):
+            await asyncio.sleep(0)
+        assert spawn.helper.kills == 1
+        assert spawn.helper.stdout.at_eof()
+        assert not extraction.done()
+    finally:
+        spawn.helper.exit_gate.set()
+    done, _ = await asyncio.wait([extraction], timeout=_PROMPT_SECONDS)
+    assert done == {extraction}
+    assert extraction.cancelled()
+    assert spawn.helper.returncode is not None
+
+
+async def test_close_ends_an_in_flight_conversion_and_refuses_later_ones(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """close() kills a hung helper at once; the call reaps it and answers unavailable."""
+    stand_in = _HelperStandIn(monkeypatch, _HUNG_HELPER)
+    extractor = DoclingExtractor()
+    extraction = asyncio.create_task(extractor.extract(_DOCUMENT))
+    await asyncio.wait_for(stand_in.started.wait(), _PROMPT_SECONDS)
+
+    extractor.close()
+
+    with pytest.raises(ToolUnavailableError):
+        await asyncio.wait_for(extraction, _PROMPT_SECONDS)
+    [process] = stand_in.processes
+    _assert_reaped(process)
+    with pytest.raises(ToolUnavailableError):
+        await extractor.extract(_DOCUMENT)
+    assert len(stand_in.processes) == 1
+
+
+async def test_a_close_while_a_helper_starts_kills_that_helper(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A helper whose start raced close() is killed and reaped before it is sent anything."""
+    extractor = DoclingExtractor()
+    helper = GatedProcess()
+    helper.exit_gate.set()
+
+    async def _spawn_then_close(*_argv: str, **_options: object) -> asyncio.subprocess.Process:
+        extractor.close()
+        return cast(asyncio.subprocess.Process, helper)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", _spawn_then_close)
+
+    with pytest.raises(ToolUnavailableError):
+        await asyncio.wait_for(extractor.extract(_DOCUMENT), _PROMPT_SECONDS)
+
+    assert helper.kills == 1
+    assert helper.returncode is not None
+
+
+async def test_a_helper_that_cannot_start_is_unavailable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An interpreter the OS refuses to start is ToolUnavailableError, never an OSError."""
+
+    async def _refuse(*_argv: str, **_options: object) -> asyncio.subprocess.Process:
+        raise PermissionError
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", _refuse)
+
+    with pytest.raises(ToolUnavailableError):
+        await DoclingExtractor().extract(_DOCUMENT)
 '''
 
-tool_route_test = '''"""Signed control-route tests for the three server tools, through the real app factory.
+tool_route_test = '''"""Signed control-route tests for the three server tools via the app factory.
 
 Created_on: 25th-Oct-2026
-Created_by: Rusty (AI Developer)
+Created_by: Rusty
 Updated_on: 25th-Oct-2026
-Updated_by: Rusty (AI Developer)
-Reviewed_by: the project reviewer
-Review_date: 25th-Oct-2026
-Domain_expert: the voice-pipeline owner
-Related_tickets: L-92, L-111, L-120, L-121
+Updated_by: Rusty
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
 """
 
 from __future__ import annotations
@@ -9772,16 +10567,16 @@ async def test_unsigned_tool_call_answers_401_before_any_port(
     assert (renderer.calls, extractor.calls, ocr.calls) == ([], [], [])
 '''
 
-tool_service_test = '''"""ToolService tests: each bound, each media-type route and each cap, over recording fakes.
+tool_service_test = '''"""ToolService tests: each bound, media-type route and cap, over fakes.
 
 Created_on: 25th-Oct-2026
-Created_by: Rusty (AI Developer)
+Created_by: Rusty
 Updated_on: 25th-Oct-2026
-Updated_by: Rusty (AI Developer)
-Reviewed_by: the project reviewer
-Review_date: 25th-Oct-2026
-Domain_expert: the voice-pipeline owner
-Related_tickets: L-92, L-111, L-120
+Updated_by: Rusty
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
 """
 
 from __future__ import annotations
@@ -10112,16 +10907,16 @@ async def test_ocr_accepts_images_only_and_caps_the_text() -> None:
     assert len(ocr.calls) == 1
 '''
 
-tesseract_ocr_test = '''"""TesseractOcr tests: the fixed argv and its environment, each failure typed, output bounded.
+tesseract_ocr_test = '''"""TesseractOcr tests: the fixed argv and environment, typed failures, caps.
 
 Created_on: 25th-Oct-2026
-Created_by: Rusty (AI Developer)
+Created_by: Rusty
 Updated_on: 25th-Oct-2026
-Updated_by: Rusty (AI Developer)
-Reviewed_by: the project reviewer
-Review_date: 25th-Oct-2026
-Domain_expert: the voice-pipeline owner
-Related_tickets: L-92, L-111, L-120
+Updated_by: Rusty
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
 """
 
 from __future__ import annotations
@@ -10456,16 +11251,16 @@ async def test_a_cancellation_during_the_cli_reap_waits_for_the_cli_to_exit(
     assert cli.returncode is not None
 '''
 
-tool_paths_parity_test = '''"""The tool-path parity test: each server-tool path equals the backend's, or the suite fails.
+tool_paths_parity_test = '''"""The tool-path parity test: each server-tool path equals the backend's.
 
 Created_on: 25th-Oct-2026
-Created_by: Rusty (AI Developer)
+Created_by: Rusty
 Updated_on: 25th-Oct-2026
-Updated_by: Rusty (AI Developer)
-Reviewed_by: the project reviewer
-Review_date: 25th-Oct-2026
-Domain_expert: the voice-pipeline owner
-Related_tickets: L-92, L-120
+Updated_by: Rusty
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
 """
 
 from __future__ import annotations
@@ -10497,16 +11292,16 @@ def test_tool_path_matches_backend(
     assert backend_path == worker_path, f"worker {worker_path} != backend {backend_path}"
 '''
 
-log_field_allowlist_test = '''"""The log-field contract test: every field the worker may log is on the product's list.
+log_field_allowlist_test = '''"""The log-field contract test: every worker log field is on the product list.
 
 Created_on: 25th-Oct-2026
-Created_by: Rusty (AI Developer)
+Created_by: Rusty
 Updated_on: 25th-Oct-2026
-Updated_by: Rusty (AI Developer)
-Reviewed_by: the project reviewer
-Review_date: 25th-Oct-2026
-Domain_expert: the voice-pipeline owner
-Related_tickets: L-111, L-136
+Updated_by: Rusty
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
 """
 
 from __future__ import annotations

@@ -32,13 +32,13 @@ client), eval/exec, and any provider or model word.
 
 [allowed]
 control_api = "the ASGI control-API framework (FastAPI + Starlette) — owned by src/{worker_package}/api/routes/ and src/{worker_package}/api/dependencies.py (api/schemas/ imports only pydantic); imported in main.py for the app factory only"
-server = "the ASGI server (uvicorn) — owned by src/{worker_package}/main.py; the only place it is named, and only to serve build_app with --factory and --no-access-log"
+server = "the ASGI server (uvicorn) — imported by no module: the launch command `uvicorn --factory {worker_package}.main:build_app --no-access-log` (build/tooling.toml) loads the factory src/{worker_package}/main.py provides, and src/{worker_package}/observability/logging_setup.py names only its logger names, to route their records through the one JSON formatter"
 http_client = "the one HTTP client (httpx) — owned by src/{worker_package}/infrastructure/http/http_client.py; every outbound request (speech, telephony, backend webhooks) goes through that owner"
-async_streams = "the async stream primitives (anyio) — owned by src/{worker_package}/infrastructure/http/http_client.py, which translates its ClosedResourceError when shutdown closes an in-flight stream"
+async_streams = "the async stream primitives (anyio) — owned by src/{worker_package}/infrastructure/http/http_client.py, which translates its ClosedResourceError to PortUnavailableError whenever a stream closes under an in-flight attempt, during shutdown or not"
 idna = "the IDNA library (idna), which httpx already depends on — owned by src/{worker_package}/infrastructure/browser/playwright_renderer.py, the only module that imports it: its uts46_remap is the UTS 46 mapping table the render adapter writes a checked host with, nontransitional and without STD3 rules, exactly as WHATWG and the browser write it; the standard library's encodings.idna is IDNA 2003 and does not"
 schemas = "the validation library (pydantic) — owned by src/{worker_package}/api/schemas/ for request and response models, and used alongside pydantic-settings in src/{worker_package}/infrastructure/config/settings.py (Field, SecretStr, validators)"
 settings = "the settings library (pydantic-settings) — owned by src/{worker_package}/infrastructure/config/settings.py; the only reader of product configuration ({PROJECT}_ keys). The one other environment read is child_environment() in the same module, which copies the fixed CHILD_ENV_NAMES allow-list (no {PROJECT}_ key, no secret) for the worker's child processes"
-media_pipeline = "the media-pipeline library — owned by src/{worker_package}/infrastructure/telephony/; imported only there, and reached by the application through the media-transport port"
+media_pipeline = "the media-pipeline library — owned by src/{worker_package}/infrastructure/telephony/; imported only there when a provider needs it, and reached by the application through the media-transport port. The worked TelephonyMediaTransport reaches its provider over HTTP through the one HTTP owner and imports no media-pipeline module, while the manifest still declares the library for an adapter that does"
 provider_sdk = "a speech or telephony provider SDK — allowed only when that provider has no in-region HTTP API; then it is owned by its one module in infrastructure/speech/ or infrastructure/telephony/ and is named nowhere else"
 tool_runtimes = "the three server-tool runtimes (render, extract and OCR), each owned by its one adapter module and imported or executed only there and only lazily, so a deployment without one still boots; the chosen runtimes are product data, and an OCR executable is a system package, not a Python dependency."
 stdlib = "everything else: asyncio, json, hmac, hashlib, logging, dataclasses, enum, typing, datetime, collections, contextlib — no dependency, no owner needed"
@@ -114,8 +114,10 @@ check = """
 ✅ api/schemas/ imports the validation library — it is the schema owner
 ✅ infrastructure/http/http_client.py imports the HTTP client — it is the one HTTP owner
 ✅ infrastructure/config/settings.py imports the settings library — it is the environment owner
-✅ infrastructure/telephony/ imports the media-pipeline library — it is the media-transport owner
-✅ main.py imports the ASGI framework and the server to build and run the app
+✅ infrastructure/telephony/ is the only package that may import the media-pipeline library; the
+  worked adapter reaches the telephony provider over HTTP through the one HTTP owner and imports none
+✅ main.py imports the ASGI framework to build the app; no module imports the server: the launch
+  command `uvicorn --factory {worker_package}.main:build_app --no-access-log` loads the factory
 ✅ the AsyncClient uses httpx.AsyncHTTPTransport and the owner writes the bounded retry with backoff and jitter
 ✅ post_bytes(url_or_path, *, headers, content, timeout=None) is the one call shape; a None
   timeout keeps HTTP_TIMEOUT_SECONDS through httpx.USE_CLIENT_DEFAULT and never disables it
@@ -339,8 +341,9 @@ class HttpClient:
         caller ever holds more than that of one answer. An attempt cancelled before its answer
         arrives, in a TLS negotiation say, closes the network streams it opened before the
         cancellation goes on, so no socket of a connection cut off there is left open (L-127(4)).
-        A transport or stream-closure failure observed while the client is closing becomes
-        PortUnavailableError at once, without a retry.
+        A stream closed under an attempt (anyio's ClosedResourceError) becomes PortUnavailableError
+        at once, without a retry, whether or not shutdown began, so no anyio type escapes the port;
+        a transport failure observed while the client is closing does too.
 
         Args:
             url_or_path: An absolute URL or a path relative to the configured backend base URL.
@@ -379,8 +382,8 @@ class HttpClient:
                 await opened.aclose()
                 raise
             except anyio.ClosedResourceError as error:
-                self._raise_if_closing(error)
-                raise
+                # A stream closed under the attempt is unreachable, shutdown or not.
+                raise PortUnavailableError() from error
             except httpx.TransportError as error:
                 self._raise_if_closing(error)
                 last_transport_error = error

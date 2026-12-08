@@ -50,7 +50,7 @@ guard = "verify_control_call(request: Request, verifier: Annotated[ControlCallVe
 route_class = "ControlRoute(APIRoute) is the route_class of every control router (health, media session and tools): its handler receives the body from request.stream() before FastAPI parses JSON or solves a dependency, checks each chunk against the room left before it keeps it and raises ControlBodyTooLargeError as soon as one would pass MAX_CONTROL_BODY_BYTES (no more is read), maps a caller that disconnects before its body is complete to RequestValidationError (422 WORKER_REQUEST_INVALID, the answer FastAPI gives a body it cannot read), and hands the route a request that carries exactly the accepted bytes, so the JSON FastAPI parses and the bytes the verifier signs are one value; that request's json() keeps the parser's own JSONDecodeError and turns every other parser failure on bytes that are not readable JSON text (not UTF-8/16/32, nested past the parser's depth, or an integer past Python's digit limit) into the JSONDecodeError FastAPI maps to 422 WORKER_REQUEST_INVALID, never its 400"
 errors = "ControlRoute raises ControlBodyTooLargeError (413) before anything else; HmacControlCallVerifier (backing ControlCallVerifierPort) then raises ControlAuthenticationError (401), ProtocolMismatchError (503) and CorrelationIdInvalidError (422), all mapped once by the handlers in main.py"
 no_logic = "a provider never builds an adapter, imports infrastructure, reads settings or embeds HMAC/skew/protocol logic: main.py wires once at startup and stores the ports/services on app.state"
-full_path = "the signed path passed to the port is request.url.path, the FULL path including the control scope; the worker never signs a relative PATH_HOOK_* and never re-serialises the body"
+full_path = "the signed path passed to the port is the FULL URI path exactly as received on the wire, the control scope included: _wire_path reads the ASGI scope's raw_path (request.url.path, ASCII-encoded, only when a server omits it), cuts any `?query` suffix and decodes it strictly as ASCII, never percent-decoding it, so a percent-encoded spelling signs differently from its decoded form and a non-ASCII path is ControlAuthenticationError (401); the worker never signs a relative PATH_HOOK_* and never re-serialises the body"
 correlation = "after the signature and protocol checks, the verifier adapter checks correlation_id against the shared pattern and raises 422 CorrelationIdInvalidError before any session work (L-127(3))"
 
 # ============================================================
@@ -71,7 +71,10 @@ third_party = [
     "from fastapi.routing import APIRoute",
 ]
 first_party = [
-    "from {worker_package}.application.errors import ControlBodyTooLargeError",
+    "from {worker_package}.application.errors import (",
+    "    ControlAuthenticationError,",
+    "    ControlBodyTooLargeError,",
+    ")",
     "from {worker_package}.application.ports.control_call_verifier_port import ControlCallVerifierPort",
     "from {worker_package}.application.services.media_session_service import MediaSessionService",
     "from {worker_package}.application.services.tool_service import ToolService",
@@ -94,16 +97,16 @@ cross_layer = "absolute imports from the {worker_package} package root"
 # COMPLETE EXAMPLE
 # ============================================================
 [examples]
-output_example = '''"""The api layer's dependency providers, its control route class and its one control-call guard.
+output_example = '''"""The api layer's dependency providers, control route class and call guard.
 
 Created_on: 25th-Oct-2026
-Created_by: Rusty (AI Developer)
+Created_by: Rusty
 Updated_on: 25th-Oct-2026
-Updated_by: Rusty (AI Developer)
-Reviewed_by: the project reviewer
-Review_date: 25th-Oct-2026
-Domain_expert: the voice-pipeline owner
-Related_tickets: L-92, L-120, L-121, L-124, L-126
+Updated_by: Rusty
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
 """
 
 from __future__ import annotations
@@ -118,7 +121,10 @@ from fastapi import Depends, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.routing import APIRoute
 
-from {worker_package}.application.errors import ControlBodyTooLargeError
+from {worker_package}.application.errors import (
+    ControlAuthenticationError,
+    ControlBodyTooLargeError,
+)
 from {worker_package}.application.ports.control_call_verifier_port import (
     ControlCallVerifierPort,
 )
@@ -261,6 +267,33 @@ def provide_control_verifier(request: Request) -> ControlCallVerifierPort:
     return verifier
 
 
+def _wire_path(request: Request) -> str:
+    """Returns the request's URI path exactly as it arrived on the wire, query excluded.
+
+    The backend signs the path it sent. Starlette's request.url.path is percent-decoded, so two
+    wire spellings of one route would share a signature; the ASGI raw_path keeps each as sent.
+    A server that omits raw_path falls back to the decoded path, which must then be ASCII too.
+
+    Args:
+        request: The inbound control request.
+
+    Returns:
+        The ASCII wire path, without any query.
+
+    Raises:
+        ControlAuthenticationError: The path holds a byte outside ASCII, which no signed control
+            path does; it is refused rather than normalised.
+    """
+    raw_path: object = request.scope.get("raw_path")
+    try:
+        wire = raw_path if isinstance(raw_path, bytes) and raw_path else None
+        if wire is None:
+            wire = request.url.path.encode("ascii")
+        return wire.partition(b"?")[0].decode("ascii")
+    except UnicodeError as error:
+        raise ControlAuthenticationError() from error
+
+
 async def verify_control_call(
     request: Request,
     verifier: Annotated[ControlCallVerifierPort, Depends(provide_control_verifier)],
@@ -273,15 +306,16 @@ async def verify_control_call(
         verifier: The application-layer verifier port wired in main.py.
 
     Raises:
-        ControlAuthenticationError: A signature, timestamp, delivery id or correlation id is
-            missing or does not verify, or the timestamp is outside the allowed skew.
+        ControlAuthenticationError: The wire path is not ASCII, a signature, timestamp, delivery
+            id or correlation id is missing or does not verify, or the timestamp is outside the
+            allowed skew.
         ProtocolMismatchError: The presented protocol version differs from the worker's.
         CorrelationIdInvalidError: The correlation id is not the schema's 8-64 character token.
     """
     body = await request.body()
     verifier.verify(
         method=request.method,
-        path=request.url.path,  # the FULL path, never a relative PATH_HOOK_*
+        path=_wire_path(request),  # the FULL wire path, never a relative PATH_HOOK_*
         body=body,
         signature=request.headers.get(HEADER_SIGNATURE),
         timestamp=request.headers.get(HEADER_SIGNATURE_TIMESTAMP),
@@ -299,7 +333,7 @@ check = """
 ✅ provide_session_service, provide_tool_service and provide_control_verifier resolve wired instances from app.state with no logic?
 ✅ api/dependencies.py has ZERO imports from infrastructure (no webhook_signer, no Settings)?
 ✅ verify_control_call resolves ControlCallVerifierPort via FastAPI Depends and delegates without embedding HMAC/skew/protocol logic?
-✅ verify_control_call reads every header with .get() and passes request.url.path (full path) and exact raw body bytes?
+✅ verify_control_call reads every header with .get() and passes the FULL wire path (ASGI raw_path, query cut, never percent-decoded; a non-ASCII path is 401) and exact raw body bytes?
 ✅ ControlRoute is every control router's route_class, receives the body within MAX_CONTROL_BODY_BYTES before FastAPI parses it, and answers an over-long one 413 ControlBodyTooLargeError while it arrives?
 ✅ HmacControlCallVerifier (wired once in main.py) raises ControlAuthenticationError (401), ProtocolMismatchError (503) and CorrelationIdInvalidError (422) before any route body (L-127(3))?
 """

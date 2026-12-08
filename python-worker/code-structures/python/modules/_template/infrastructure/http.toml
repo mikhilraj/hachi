@@ -64,7 +64,7 @@ factory = "build_http_client(settings: Settings) -> HttpClient returns HttpClien
 retries = "post_bytes retries a 5xx, a 429, a timeout and a transport failure at most MAX_ATTEMPTS times with bounded exponential backoff and jitter, capped at MAX_BACKOFF_SECONDS; every other 4xx is refused at once and is not retried"
 timeout = "every request carries a timeout: None keeps the client's HTTP_TIMEOUT_SECONDS through httpx.USE_CLIENT_DEFAULT, never an unbounded request"
 region = "follow_redirects is false, because a redirect could leave the in-region host"
-mapping = "a timeout becomes PortTimeoutError, a refusal PortRejectedError and an unreachable peer PortUnavailableError; no adapter catches httpx to build its own error"
+mapping = "a timeout becomes PortTimeoutError, a refusal PortRejectedError and an unreachable peer PortUnavailableError; a stream closed under an attempt (anyio.ClosedResourceError) is PortUnavailableError without a retry, during shutdown or not, so neither an httpx nor an anyio type escapes the port; no adapter catches httpx to build its own error"
 bounded_answer = "every request asks for Accept-Encoding: identity and every answer is read through client.stream(...) and is never decompressed: an answer in another content encoding is refused before its body is read, so aiter_bytes yields each chunk as it arrived, and each chunk is checked against the room left before it is kept, so an answer past HTTP_MAX_RESPONSE_BYTES is refused with PortRejectedError, without a retry, and no caller holds more of an answer than that bound (a transcript batch included)"
 
 # ============================================================
@@ -86,13 +86,13 @@ private = "_absolute joins a path to the configured base URL; _backoff sleeps th
 http_client = '''"""The worker's one outbound HTTP owner.
 
 Created_on: 24th-Oct-2026
-Created_by: Rusty (AI Developer)
+Created_by: Rusty
 Updated_on: 23rd-Nov-2026
-Updated_by: Rusty (AI Developer)
-Reviewed_by: the project reviewer
-Review_date: 23rd-Nov-2026
-Domain_expert: the voice-pipeline owner
-Related_tickets: L-126, L-135, D15
+Updated_by: Rusty
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
 """
 
 from __future__ import annotations
@@ -294,8 +294,9 @@ class HttpClient:
         caller ever holds more than that of one answer. An attempt cancelled before its answer
         arrives, in a TLS negotiation say, closes the network streams it opened before the
         cancellation goes on, so no socket of a connection cut off there is left open (L-127(4)).
-        A transport or stream-closure failure observed while the client is closing becomes
-        PortUnavailableError at once, without a retry.
+        A stream closed under an attempt (anyio's ClosedResourceError) becomes PortUnavailableError
+        at once, without a retry, whether or not shutdown began, so no anyio type escapes the port;
+        a transport failure observed while the client is closing does too.
 
         Args:
             url_or_path: An absolute URL or a path relative to the configured backend base URL.
@@ -334,8 +335,8 @@ class HttpClient:
                 await opened.aclose()
                 raise
             except anyio.ClosedResourceError as error:
-                self._raise_if_closing(error)
-                raise
+                # A stream closed under the attempt is unreachable, shutdown or not.
+                raise PortUnavailableError() from error
             except httpx.TransportError as error:
                 self._raise_if_closing(error)
                 last_transport_error = error
