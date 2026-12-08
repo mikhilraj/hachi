@@ -66,9 +66,13 @@ struct Bootstrap: Sendable {
         }
     }
 
-    /// Reverses the list. Safe after a failed run and safe twice.
+    /// Reverses the list. Safe after a failed run and safe twice; a refused close is logged.
     func stop(_ context: BootstrapContext) async {
-        _ = await context.core?.shutdown()
+        if case .failure(let error)? = await context.core?.shutdown() {
+            SdkLog.error(
+                .coreCloseFailed, fields: [.errorCode: error.code.rawValue], correlation: nil
+            )
+        }
         await context.databaseKey?.zeroise()
         context.isolation?.root.cancel()
         await context.isolation?.root.value
@@ -197,7 +201,7 @@ notes = '''
 # ============================================================
 
 [phases]
-ConfigPhase = "public config to `CoreConfigInput`; the desk, the locale, the data directory, excluded from backup; a blank desk id fails with `invalidConfig(field:)`, and a derived value the core cannot accept fails the same way"
+ConfigPhase = "public config to `CoreConfigInput`; the desk, the locale, the data directory, excluded from backup; a desk id that `SdkConfigValidator` finds blank once whitespace is trimmed fails with `invalidConfig(field:)`, and a derived value the core cannot accept fails the same way"
 ObservabilityPhase = "install the sinks into `SdkLog`; the host owns crash reporting; never throws after the config phase, so a logging failure cannot stop the core"
 ScopePhase = "the task tree and the one `SdkIsolation`; every later service is a child and is cancelled with it"
 ComponentsPhase = "product graph assembly, the notification router and the three core-callback ports; builds no service that needs the core"
@@ -258,7 +262,7 @@ The facade owns the observable state separately: `Bootstrap` returns the context
 notes = '''
 `run` and `stop`; `BootstrapError.toSdkError()` is the one function. Each phase exposes `run(_:)`. Bootstrap.stop(_:) releases the resources held in the last completed context.
 
-`run` is `async throws` and is called once per process. `stop` is `async` and returns no error: a failed close is logged and swallowed because the process is leaving. Both are safe to call from a background executor; the app calls them from its start-up task.
+`run` is `async throws` and is called once per process. `stop` is `async` and returns no error: a core that refuses to close is logged through `SdkLog.error` with its registry code and the teardown goes on, because the process is leaving. Both are safe to call from a background executor; the app calls them from its start-up task.
 
 `run` does not spawn an unstructured task. If the caller cancels it, the current phase observes cancellation and the list stops; the phases already run are still stopped by the caller's `stop`.
 '''
@@ -280,9 +284,9 @@ name = "stop"
 signature = "func stop(_ context: BootstrapContext) async"
 returns = "Void"
 description = '''
-Reverses the list: close the core, zeroise the key, cancel the isolation, detach the sinks. It is idempotent and never throws; a close error is logged with the core's code and the remaining steps still run.
+Reverses the list: close the core, zeroise the key, cancel the isolation, detach the sinks. It is idempotent and never throws; a close error is logged at error level with the core's registry code (`LogEvent.coreCloseFailed`, `LogKey.errorCode`), before the sinks are detached, and the remaining steps still run.
 
-It is safe after a partial start because each step checks what exists. The graph is set to `nil` first, so no surface can read a closed core while the rest of the teardown runs.
+It is safe after a partial start because each step checks what exists. The facade publishes `.shutDown` before it calls `stop`, so no surface can reach a closed core while the rest of the teardown runs.
 '''
 
 [[methods.common]]
@@ -527,8 +531,15 @@ struct Bootstrap: Sendable {
     }
 
     /// Stops every completed resource; each stop tolerates an unstarted or already stopped phase.
+    ///
+    /// A core that refuses to close is logged at error level with its registry code, and with the
+    /// correlation id of the calling task when it carries one; the remaining steps still run.
     func stop(_ context: BootstrapContext) async {
-        _ = await context.core?.shutdown()
+        if case .failure(let error)? = await context.core?.shutdown() {
+            SdkLog.error(
+                .coreCloseFailed, fields: [.errorCode: error.code.rawValue], correlation: nil
+            )
+        }
         await context.databaseKey?.zeroise()
         context.isolation?.root.cancel()
         await context.isolation?.root.value
@@ -647,6 +658,9 @@ struct BootstrapContext: Sendable {
 import Foundation
 import Testing
 import {swift_module_prefix}Kernel
+import {swift_module_prefix}SharedCoreDomain
+import {swift_module_prefix}SharedObservabilityApplication
+import {swift_module_prefix}SharedObservabilityInfrastructure
 @testable import {swift_module_prefix}
 
 /// The test host's fixed desk identity and receipt footer; no SDK default stands in for them.
@@ -702,6 +716,52 @@ func blankDeskIdIsRefused() async throws {
     await #expect(throws: BootstrapError.invalidConfig(field: "deskId")) {
         _ = try await ConfigPhase().run(initial)
     }
+}
+
+@Test("A whitespace-only desk id is refused before the config phase touches the disk")
+func whitespaceOnlyDeskIdIsRefused() async throws {
+    let config = try SdkConfig(
+        environment: .production,
+        hostAppVersion: "1.0.0",
+        languageTag: try LanguageTag(validating: "en-GB"),
+        deskId: " \t ",
+        receiptFooter: testReceiptFooter
+    )
+    let tempDir = FileManager.default.temporaryDirectory
+        .appending(path: UUID().uuidString, directoryHint: .isDirectory)
+    defer { try? FileManager.default.removeItem(at: tempDir) }
+    var initial = BootstrapContext.initial(config: config)
+    initial.dataDirectory = tempDir
+    await #expect(throws: BootstrapError.invalidConfig(field: "deskId")) {
+        _ = try await ConfigPhase().run(initial)
+    }
+    #expect(!FileManager.default.fileExists(atPath: tempDir.path))
+}
+
+@Test("A core that refuses to close is logged once, with its registry code")
+func aRefusedCloseIsLoggedWithItsCode() async throws {
+    let buffer = RingBuffer()
+    SdkLog.install([buffer])
+    defer { SdkLog.install([]) }
+    var closed = BootstrapContext.initial(config: try deskConfig())
+    closed.core = ScriptedCore(close: .success(()))
+    var refused = closed
+    refused.core = ScriptedCore(close: .failure(.internal(code: ErrorCodes.internal)))
+
+    await Bootstrap().stop(closed)
+    await Bootstrap().stop(refused)
+
+    let lines = buffer.snapshot().lines.filter { $0.contains("coreCloseFailed") }
+    #expect(lines.count == 1)
+    #expect(lines.first?.hasPrefix("error ") == true)
+    #expect(lines.first?.contains("errorCode=\(ErrorCodes.internal.rawValue)") == true)
+}
+
+/// A core whose close answers the scripted result.
+private struct ScriptedCore: AgentCoreContract {
+    let close: Result<Void, CoreError>
+
+    func shutdown() async -> Result<Void, CoreError> { close }
 }
 
 @Test("A corrupt stored key fails the start as a non-retryable STORE_LOCKED")

@@ -203,7 +203,7 @@ public enum NotificationIdentifiers {
     public static let holdIdKey = "{project}_sdk_extra_hold_id"
 
     /// The key whose value is the receipt id a payment notification is about.
-    /// Used by: `ConfigPhase` and `FineNotificationFactory`; Since: 1.0.0.
+    /// Used by: `FineNotificationFactory` and `NotificationRouter`; Since: 1.0.0.
     public static let receiptIdKey = "{project}_sdk_extra_receipt_id"
 
     /// The key whose value is the run id a run notification is about.
@@ -247,13 +247,13 @@ import {swift_module_prefix}Kernel
 ///
 /// Since: 1.0.0
 public enum NotificationDestination: Sendable, Equatable {
-    /// Opens the fine identified by the payload; Since: 1.0.0.
+    /// Opens the unpaid fine identified by the payload; Since: 1.0.0.
     case fine(id: FineId)
     /// Opens the loan identified by the payload; Since: 1.0.0.
     case loan(id: LoanId)
     /// Opens the hold identified by the payload; Since: 1.0.0.
     case hold(id: HoldId)
-    /// Opens the receipt identified by the payload; Since: 1.0.0.
+    /// Opens the receipt of a paid fine, from a fines payload that names one; Since: 1.0.0.
     case receipt(id: ReceiptId)
     /// Opens the lending desk queue; Since: 1.0.0.
     case desk
@@ -278,6 +278,8 @@ public enum NotificationRoutingError: Error, Sendable, Equatable {
 /// The router trusts no payload: a missing surface is an error, not a default, and a known
 /// surface without its id is an error too. A notification queued on 31st-Oct-2026 may arrive
 /// after a surface is added, so an unknown value is rejected instead of opening a wrong screen.
+/// A fines payload always needs its fine id; when it also names a receipt, the fine was paid and
+/// the router opens that receipt.
 ///
 /// Since: 1.0.0
 public struct NotificationRouter: Sendable {
@@ -300,7 +302,13 @@ public struct NotificationRouter: Sendable {
         }
         switch surface {
         case NotificationIdentifiers.surfaceFines:
-            return .fine(id: try identifier(NotificationIdentifiers.fineIdKey, surface, userInfo))
+            let fine: FineId = try identifier(NotificationIdentifiers.fineIdKey, surface, userInfo)
+            guard userInfo[NotificationIdentifiers.receiptIdKey] != nil else {
+                return .fine(id: fine)
+            }
+            return .receipt(
+                id: try identifier(NotificationIdentifiers.receiptIdKey, surface, userInfo)
+            )
         case NotificationIdentifiers.surfaceLoans:
             return .loan(id: try identifier(NotificationIdentifiers.loanIdKey, surface, userInfo))
         case NotificationIdentifiers.surfaceHolds:
@@ -334,7 +342,8 @@ import {swift_module_prefix}Kernel
 ///
 /// The amount stays out of the payload: 125000 pence is read from the ledger by the fine screen,
 /// and the notification carries `fine-9001` only. The receipt id is present when the fine was
-/// paid and absent otherwise; both cases route to the same screen, which shows the receipt.
+/// paid and absent otherwise: `NotificationRouter` opens the receipt of a paid fine and the fine
+/// itself while it is unpaid.
 ///
 /// Since: 1.0.0
 public enum FineNotificationFactory {
@@ -355,8 +364,11 @@ public enum FineNotificationFactory {
 }
 
 // Tests/{swift_module_prefix}Tests/NotificationRouterTests.swift
+import Foundation
 import Testing
+import UserNotifications
 import {swift_module_prefix}Kernel
+import {swift_module_prefix}LendingInfrastructure
 @testable import {swift_module_prefix}
 
 @Suite("Notification routing")
@@ -368,6 +380,49 @@ struct NotificationRouterTests {
         let destination = try NotificationRouter().destination(from: userInfo)
 
         #expect(destination == .fine(id: fineId))
+    }
+
+    @Test func paidFineNotificationRoutesToItsReceipt() throws {
+        let fineId = try FineId(validating: "fine-9001")
+        let receiptId = try ReceiptId(validating: "receipt-9001")
+        let userInfo = FineNotificationFactory.userInfo(fineId: fineId, receiptId: receiptId)
+
+        let destination = try NotificationRouter().destination(from: userInfo)
+
+        #expect(destination == .receipt(id: receiptId))
+    }
+
+    @Test func receiptWithoutItsFineIdThrows() {
+        let userInfo: [AnyHashable: Any] = [
+            NotificationIdentifiers.surfaceKey: NotificationIdentifiers.surfaceFines,
+            NotificationIdentifiers.receiptIdKey: "receipt-9001",
+        ]
+
+        #expect(throws: NotificationRoutingError.missingIdentifier(
+            surface: NotificationIdentifiers.surfaceFines
+        )) {
+            _ = try NotificationRouter().destination(from: userInfo)
+        }
+    }
+
+    /// The SDK's own hold-ready request, built with the channels `ConfigPhase` derives, routes
+    /// back to the hold it names.
+    @Test func holdReadyRequestRoundTripsToItsHold() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appending(path: UUID().uuidString, directoryHint: .isDirectory)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        var initial = try BootstrapContext.initial(config: deskConfig())
+        initial.dataDirectory = directory
+        let channels = try #require(try await ConfigPhase().run(initial).configuredChannels)
+        let holdId = try HoldId(validating: "hold-42")
+
+        let request = try #require(
+            LoanNotificationFactory.makeHoldReady(holdId: holdId, count: 1, config: channels)
+        )
+        let destination = try NotificationRouter().destination(from: request.content.userInfo)
+
+        #expect(destination == .hold(id: holdId))
+        #expect(request.identifier == "hold-\(holdId.rawValue)")
     }
 
     @Test func holdNotificationRoutesToTheShelf() throws {

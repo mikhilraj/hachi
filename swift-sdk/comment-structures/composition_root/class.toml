@@ -238,7 +238,7 @@ package final class KeychainKeyProvider: KeyProvider, Sendable {
     }
 
     /// The add attributes: `itemQuery()`, the S-5 accessibility class and the value.
-    func addAttributes(value: Data) -> [String: Any] {
+    func addAttributes(value: NSData) -> [String: Any] {
         var attributes = itemQuery()
         attributes[kSecValueData as String] = value
         attributes[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
@@ -269,7 +269,8 @@ package final class KeychainKeyProvider: KeyProvider, Sendable {
     }
 
     /// Reads the item; `nil` only for a first run, `.unavailable` for a locked device and
-    /// `.corrupt` for an item that is not 32 bytes.
+    /// `.corrupt` for an item that is not 32 bytes. `as? NSData` checks the class of the system's
+    /// immutable `CFData` without bridging it, and its bytes are copied once, into `SecureBytes`.
     private func read() -> Result<SecureBytes?, PortError> {
         var query = itemQuery()
         query[kSecReturnData as String] = true
@@ -277,26 +278,23 @@ package final class KeychainKeyProvider: KeyProvider, Sendable {
         var item: CFTypeRef?
         let status = SecItemCopyMatching(query as CFDictionary, &item)
         if status == errSecItemNotFound { return .success(nil) }
-        guard status == errSecSuccess, var data = item as? Data else {
+        guard status == errSecSuccess, let data = item as? NSData else {
             return .failure(.unavailable)
         }
-        // Release the Keychain object's alias before wiping the local `Data` buffer.
-        item = nil
-        defer { data.resetBytes(in: 0..<data.count) }
-        guard data.count == Self.databaseKeyByteCount else {
+        guard data.length == Self.databaseKeyByteCount else {
             return .failure(.corrupt(code: ErrorCodes.storeLocked))
         }
-        return .success(SecureBytes(data))
+        return .success(SecureBytes(
+            copying: UnsafeRawBufferPointer(start: data.bytes, count: data.length)
+        ))
     }
 
-    /// Adds the item with the S-5 class and wipes the temporary `Data` copy before returning.
+    /// Adds the item with the S-5 class; the add reads an `NSMutableData` the provider owns, and
+    /// the deferred `memset_s` zeroes that very buffer once the add returns.
     private func write(_ bytes: [UInt8]) -> Result<SecureBytes, PortError> {
-        var data = Data(bytes)
-        defer { data.resetBytes(in: 0..<data.count) }
-        var attributes = addAttributes(value: data)
-        let status = SecItemAdd(attributes as CFDictionary, nil)
-        // Drop the dictionary's `Data` alias before the deferred in-place wipe.
-        attributes.removeValue(forKey: kSecValueData as String)
+        let value = NSMutableData(bytes: bytes, length: bytes.count)
+        defer { _ = memset_s(value.mutableBytes, value.length, 0, value.length) }
+        let status = SecItemAdd(addAttributes(value: value) as CFDictionary, nil)
         if status == errSecDuplicateItem {
             return read().flatMap { $0.map(Result.success) ?? .failure(.unavailable) }
         }

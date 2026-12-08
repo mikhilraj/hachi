@@ -66,8 +66,10 @@ notes = '''
 A service is constructed once by the module's wiring and lives as long as the SDK scope. It owns
 no dispatcher and no task tree of its own: work that must hop uses the caller's task or a port's
 `async` method. The only mutable state allowed is the buffered `BroadcastChannel` exposed as a
-read-only stream and, for an operation that must not run twice, a `[Key: Task]` map cleared in a
-`defer`. Every public method returns `Result` and names its `ApplicationError` case in the DocC.
+read-only stream and, for an operation that must not run twice, an in-flight map of the callers
+waiting on each key, cleared by the one task that runs the key's work. Every public method returns
+`Result` and names its `ApplicationError` case in the DocC; a method a caller may stop waiting on
+is also `throws`, and the only error it throws is the caller's own `CancellationError`.
 
 An `actor` is the default because most services own one of those two pieces of state. A service
 that owns neither is a `final class: Sendable` with its ports stored in `let`; the isolation is
@@ -99,7 +101,8 @@ notes = '''
 `private let` ports and buffers; no public stored property. A stream is returned by a method and
 is collector-scoped: closing the surface's subscription does not close the channel, and the
 channel drops nothing until its buffer is full. The in-flight map is the one `private var`, keyed
-by the domain id, and it is emptied in every exit path.
+by the domain id; the task that runs the key's work removes the entry when it finishes, and a
+cancelled caller removes only its own waiter.
 
 No `UIView`, no `UIViewController`, no window and no scene reference is stored; a service that
 needs one takes it as a call parameter from the api surface and drops it. No `Date()` and no
@@ -115,8 +118,11 @@ protocol member and adds only `Threading:` and `Cancellation:` when they differ.
 more than five public operations is a sign two capabilities were merged; split it and let the
 composition root hold both.
 
-A method that must not run twice starts by checking the in-flight map, stores the `Task` before
-it awaits, and clears it in a `defer` so a thrown cancellation cannot leave a stale entry. The
+A method that must not run twice starts by checking the in-flight map. The first caller for a key
+starts one task the service never cancels: it makes the core call, publishes what the core
+committed and answers every caller still waiting, then clears the entry. Each caller waits through
+a checked continuation it withdraws on cancellation, so a cancelled caller stops at once while the
+core call it started still completes and still publishes; a retry joins the running task. The
 mapping from a port error to `ApplicationError` happens once, at the boundary; the service never
 re-wraps an error it already mapped.
 '''
@@ -200,10 +206,8 @@ import {swift_module_prefix}LendingDomain
 ///
 /// Purpose:
 /// Reads eligibility through the core port, submits the approved due date and publishes its
-/// receipt. The core checks the current hold and renewal rules before committing the write.
-///
-/// Implements:
-/// `LendingService`, the module's application contract.
+/// receipt. The core checks the current hold and renewal rules before committing the write. It
+/// conforms to no protocol of its own; a caller holds the actor itself.
 ///
 /// Isolation:
 /// an actor, because the in-flight map is mutable. The ports are `Sendable` protocols, so the
@@ -211,18 +215,25 @@ import {swift_module_prefix}LendingDomain
 ///
 /// Guarantees:
 /// - A second renewal of the same loan joins the first instead of calling the core twice.
-/// - A refusal is an `ApplicationError`, never a thrown error.
+/// - A refusal is an `ApplicationError`; the only thrown error is the caller's cancellation.
+/// - A renewal the core committed is published once, even when every caller stopped waiting.
 /// - Money is integer pence; no `Double` crosses this boundary.
 ///
 /// Threading:
-/// every method starts on the caller's task and awaits the core; the actor's executor is the
-/// only place the in-flight map is touched.
+/// `renew` starts on the caller's task; the core calls and the publish run in one task per loan
+/// that the service starts and never cancels. The actor's executor is the only place the
+/// in-flight map is touched.
 package actor LoanRenewalService {
+    private typealias Waiter =
+        CheckedContinuation<Result<RenewalReceipt, ApplicationError>, any Error>
+
     private let core: LendingCoreContract
     private let channel: BroadcastChannel<RenewalReceipt>
 
-    /// Loans with a renewal in flight, keyed by loan id.
-    private var inFlight: [LoanId: Task<Result<RenewalReceipt, ApplicationError>, Never>] = [:]
+    /// The callers waiting on each loan's in-flight renewal, keyed by a token only that caller's
+    /// cancellation handler holds. A loan keeps its entry until its renewal finishes, even with no
+    /// caller left, so a retry joins the running renewal instead of calling the core again.
+    private var inFlight: [LoanId: [UUID: Waiter]] = [:]
 
     /// Creates the service with the ports the wiring chose.
     package init(
@@ -240,34 +251,36 @@ package actor LoanRenewalService {
     /// `requestedOn`: the desk's business date, `31st-Oct-2026` in the fixture.
     ///
     /// Returns:
-    /// `.success` with the receipt and the new due date, or `.failure` with `.validation`,
-    /// `.gateRefused` or `.core`.
+    /// `.success` with the receipt and the new due date, or `.failure(.port(_:))` with the port
+    /// error the eligibility read or the renewal write returned.
+    ///
+    /// Throws:
+    /// `CancellationError` when the caller is cancelled; nothing else is thrown.
     ///
     /// Cancellation:
-    /// a cancelled caller stops waiting; the core call already sent is run to completion, so a
-    /// retry must first read the loan back.
+    /// a cancelled caller stops waiting at once. The core call already sent runs to completion
+    /// in the service's own task, which still publishes a committed receipt to every subscriber,
+    /// so a retry joins it while it runs and reads the loan back after it ends.
     ///
     /// Since: 1.0.0
     package func renew(
         _ loanId: LoanId,
         requestedOn: CalendarDay
-    ) async -> Result<RenewalReceipt, ApplicationError> {
-        if let running = inFlight[loanId] { return await running.value }
-        let task = Task { () -> Result<RenewalReceipt, ApplicationError> in
-            switch await core.renewalEligibility(loanId, on: requestedOn) {
-            case .failure(let error):
-                return .failure(.port(error))
-            case .success(let dueOn):
-                return await core.renewLoan(loanId, until: dueOn)
-                    .map { RenewalReceipt(loanId: loanId, dueOn: dueOn, receipt: $0) }
-                    .mapError(ApplicationError.from)
+    ) async throws -> Result<RenewalReceipt, ApplicationError> {
+        try Task.checkCancellation()
+        let token = UUID()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { waiter in
+                if Task.isCancelled {
+                    waiter.resume(throwing: CancellationError())
+                    return
+                }
+                if inFlight[loanId] == nil { start(loanId, requestedOn: requestedOn) }
+                inFlight[loanId]?[token] = waiter
             }
+        } onCancel: {
+            Task { await self.release(token, of: loanId) }
         }
-        inFlight[loanId] = task
-        let result = await task.value
-        inFlight[loanId] = nil
-        if case .success(let receipt) = result { await publish(receipt) }
-        return result
     }
 
     /// Publishes one event to every surface subscribed to the lending channel.
@@ -275,6 +288,39 @@ package actor LoanRenewalService {
 
     /// The cold stream a surface observes; a late subscriber sees only later events.
     package func stream() async -> SdkEventStream<RenewalReceipt> { await channel.stream() }
+
+    /// Starts the one renewal of a loan in a task the service never cancels, so a committed
+    /// receipt is published whether or not a caller is still waiting.
+    private func start(_ loanId: LoanId, requestedOn: CalendarDay) {
+        inFlight[loanId] = [:]
+        Task {
+            let result = await commit(loanId, requestedOn: requestedOn)
+            if case .success(let receipt) = result { await publish(receipt) }
+            for waiter in (inFlight.removeValue(forKey: loanId) ?? [:]).values {
+                waiter.resume(returning: result)
+            }
+        }
+    }
+
+    /// Reads eligibility through the core port, then writes the approved due date.
+    private func commit(
+        _ loanId: LoanId,
+        requestedOn: CalendarDay
+    ) async -> Result<RenewalReceipt, ApplicationError> {
+        switch await core.renewalEligibility(loanId, on: requestedOn) {
+        case .failure(let error):
+            return .failure(.port(error))
+        case .success(let dueOn):
+            return await core.renewLoan(loanId, until: dueOn)
+                .map { RenewalReceipt(loanId: loanId, dueOn: dueOn, receipt: $0) }
+                .mapError(ApplicationError.from)
+        }
+    }
+
+    /// Answers one cancelled caller; the renewal it joined keeps running and still publishes.
+    private func release(_ token: UUID, of loanId: LoanId) {
+        inFlight[loanId]?.removeValue(forKey: token)?.resume(throwing: CancellationError())
+    }
 }
 
 // Sources/{swift_module_prefix}LendingApplication/Orchestration/Services/FineReceiptService.swift
@@ -340,8 +386,9 @@ import {swift_module_prefix}Kernel
         core: core,
         channel: BroadcastChannel(bufferSize: 8)
     )
-    let result = await service.renew(try LoanId(validating: "LN-4417"), requestedOn: CalendarDay(
-        2026, 10, 31))
+    let result = try await service.renew(
+        try LoanId(validating: "LN-4417"), requestedOn: CalendarDay(2026, 10, 31)
+    )
     guard case .success(let receipt) = result else {
         Issue.record("expected renewal success, got \(result)")
         return
@@ -357,13 +404,113 @@ import {swift_module_prefix}Kernel
         core: core,
         channel: BroadcastChannel(bufferSize: 8)
     )
-    let result = await service.renew(try LoanId(validating: "LN-4417"), requestedOn: CalendarDay(
-        2026, 10, 31))
+    let result = try await service.renew(
+        try LoanId(validating: "LN-4417"), requestedOn: CalendarDay(2026, 10, 31)
+    )
     guard case .failure(.port(.conflict(code: ErrorCodes.itemNotAvailable))) = result else {
         Issue.record("expected the hold refusal, got \(result)")
         return
     }
     #expect(await core.renewalWrites == 0)
+}
+
+// The cancellation path: a caller cancelled while a slow core decides stops waiting at once, and
+// the renewal the core then commits still reaches every subscriber.
+@Test(.timeLimit(.minutes(1)))
+func cancelledCallerStopsWaitingAndTheCommittedRenewalIsPublished() async throws {
+    let dueOn = CalendarDay(2026, 11, 30)
+    let gate = RenewalGate()
+    let (starts, started) = AsyncStream.makeStream(of: Void.self)
+    let core = SlowEligibilityCore(dueOn: dueOn, started: started, gate: gate)
+    let service = LoanRenewalService(core: core, channel: BroadcastChannel(bufferSize: 8))
+    var events = await service.stream().subscribe().makeAsyncIterator()
+    let loanId = try LoanId(validating: "LN-4417")
+    let caller = Task {
+        try await service.renew(loanId, requestedOn: CalendarDay(2026, 10, 31))
+    }
+    var eligibilityReads = starts.makeAsyncIterator()
+    _ = await eligibilityReads.next()
+
+    caller.cancel()
+
+    await #expect(throws: CancellationError.self) { _ = try await caller.value }
+    #expect(await core.renewalWrites == 0)
+    await gate.open()
+    let published = await events.next()
+    #expect(published?.loanId == loanId)
+    #expect(published?.dueOn == dueOn)
+    #expect(await core.renewalWrites == 1)
+}
+
+/// Holds an in-flight read open until the test releases it cleanly, without sleeping.
+private actor RenewalGate {
+    private var isOpen = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    func wait() async {
+        if isOpen { return }
+        await withCheckedContinuation { waiters.append($0) }
+    }
+
+    func open() {
+        isOpen = true
+        let pending = waiters
+        waiters.removeAll()
+        for waiter in pending { waiter.resume() }
+    }
+}
+
+/// A core whose eligibility read waits on `gate`, as a slow device does; it yields to `started`
+/// when the read begins and commits every renewal write it receives.
+private actor SlowEligibilityCore: LendingCoreContract {
+    private(set) var renewalWrites: Int = 0
+    private let dueOn: CalendarDay
+    private let started: AsyncStream<Void>.Continuation
+    private let gate: RenewalGate
+
+    init(dueOn: CalendarDay, started: AsyncStream<Void>.Continuation, gate: RenewalGate) {
+        self.dueOn = dueOn
+        self.started = started
+        self.gate = gate
+    }
+
+    func renewalEligibility(_ id: LoanId, on day: CalendarDay) async
+        -> Result<CalendarDay, PortError> {
+        started.yield()
+        await gate.wait()
+        return .success(dueOn)
+    }
+
+    func renewLoan(_ id: LoanId, until day: CalendarDay) async -> Result<ReceiptNumber, PortError> {
+        renewalWrites += 1
+        return .success(ReceiptNumber(rawValue: "RCPT-4417"))
+    }
+
+    func renewLoan(_ id: LoanId, days: Int) async -> Result<RenewalOutcome, PortError> {
+        .failure(.unavailable)
+    }
+
+    func overdueLoans(on day: CalendarDay, limit: Int) async -> Result<[OverdueLoan], PortError> {
+        .failure(.unavailable)
+    }
+
+    func fine(_ id: FineId) async -> Result<(loanId: LoanId, amount: Money), PortError> {
+        .failure(.unavailable)
+    }
+
+    func renew(_ reference: LoanReference) async -> Result<RenewalOutcome, PortError> {
+        .failure(.unavailable)
+    }
+
+    func payFine(fineId: FineId, amount: Money) async -> Result<Receipt, PortError> {
+        .failure(.unavailable)
+    }
+
+    func settleFine(
+        fineId: FineId, amount: Money, receiptId: ReceiptId?, correlationId: CorrelationId?
+    ) async -> Result<Receipt, PortError> {
+        .failure(.unavailable)
+    }
 }
 '''
 

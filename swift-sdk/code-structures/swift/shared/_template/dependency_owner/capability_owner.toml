@@ -46,7 +46,7 @@ package final class KeychainKeyProvider: KeyProvider, Sendable {
 
     func itemQuery() -> [String: Any] { ... }
 
-    func addAttributes(value: Data) -> [String: Any] { ... }
+    func addAttributes(value: NSData) -> [String: Any] { ... }
 
     private func read() -> Result<SecureBytes?, PortError> { ... }
 
@@ -58,7 +58,7 @@ One `final class: Sendable` with one public method, two internal query builders 
 
 `useDataProtectionKeychain` defaults to `true` and the app never passes it. An unsigned `swift test` host has no Keychain entitlement on macOS, so the data-protection Keychain refuses its add with `errSecMissingEntitlement`; a test passes `false` through this `package` seam and uses a `test.loans` item in the login Keychain. There is no fake key and no `#if DEBUG` branch: the test runs the same read, generation and add code. The two query builders are internal so the owner's test reads the built dictionary through `@testable import`.
 
-The key is generated into a local `[UInt8]`, copied into `Data` for the one add call, and the local buffer is zeroised before the method returns. The key is never logged, never written to a file and never placed in `UserDefaults`. One process-wide lock serialises first reads and creation. A duplicate add reads back the winning item.
+The key is generated into a local `[UInt8]` and copied once into an `NSMutableData` the provider owns for the one add call; both buffers are zeroised in place with `memset_s` before the method returns. A read checks the class of the immutable `CFData` the Keychain returns with `as? NSData`, never bridging it into a Swift `Data`, and copies its bytes straight into `SecureBytes`, with no `Data` or array copy between them. The key is never logged, never written to a file and never placed in `UserDefaults`. One process-wide lock serialises first reads and creation. A duplicate add reads back the winning item.
 '''
 
 [conformances]
@@ -130,7 +130,7 @@ groups = ["foundation", "apple_framework", "first_party"]
 no_wildcards = true
 forbidden = ["a third-party crypto or keychain wrapper", "a module or api target", "another dependency owner"]
 notes = '''
-`Foundation` supplies `Data` and `NSLock`, `Security` supplies the Keychain calls and the kernel supplies `KeyProvider`, `PortError` and `SecureBytes`. No module target, no api target and no other owner is imported, because a second first-party import would make the key path wider than this one file. `Security` is not re-exported: no type from it appears in a signature, so the wrapper stays the only place the platform is named.
+`Foundation` supplies `NSLock`, `NSData` and `NSMutableData`, `Security` supplies the Keychain calls and the kernel supplies `KeyProvider`, `PortError` and `SecureBytes`. No module target, no api target and no other owner is imported, because a second first-party import would make the key path wider than this one file. `Security` is not re-exported: no type from it appears in a signature, so the wrapper stays the only place the platform is named.
 '''
 
 [cross_cutting]
@@ -227,7 +227,7 @@ package final class KeychainKeyProvider: KeyProvider, Sendable {
     }
 
     /// The add attributes: `itemQuery()`, the S-5 accessibility class and the value.
-    func addAttributes(value: Data) -> [String: Any] {
+    func addAttributes(value: NSData) -> [String: Any] {
         var attributes = itemQuery()
         attributes[kSecValueData as String] = value
         attributes[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
@@ -259,6 +259,11 @@ package final class KeychainKeyProvider: KeyProvider, Sendable {
 
     /// Reads the item; `nil` only for a first run, `.unavailable` for a locked device and
     /// `.corrupt` for an item that is not 32 bytes.
+    ///
+    /// The Keychain answers with an immutable `CFData` the system owns. `as? NSData` checks its
+    /// class without bridging it into a Swift `Data`, its bytes are copied once, straight into the
+    /// `SecureBytes` buffer, and the object is released when `read()` returns; no `Data` or array
+    /// copy of the key is made on the way, so no extra copy needs a wipe.
     private func read() -> Result<SecureBytes?, PortError> {
         var query = itemQuery()
         query[kSecReturnData as String] = true
@@ -266,26 +271,27 @@ package final class KeychainKeyProvider: KeyProvider, Sendable {
         var item: CFTypeRef?
         let status = SecItemCopyMatching(query as CFDictionary, &item)
         if status == errSecItemNotFound { return .success(nil) }
-        guard status == errSecSuccess, var data = item as? Data else {
+        guard status == errSecSuccess, let data = item as? NSData else {
             return .failure(.unavailable)
         }
-        // Release the Keychain object's alias before wiping the local `Data` buffer.
-        item = nil
-        defer { data.resetBytes(in: 0..<data.count) }
-        guard data.count == Self.databaseKeyByteCount else {
+        guard data.length == Self.databaseKeyByteCount else {
             return .failure(.corrupt(code: ErrorCodes.storeLocked))
         }
-        return .success(SecureBytes(data))
+        return .success(SecureBytes(
+            copying: UnsafeRawBufferPointer(start: data.bytes, count: data.length)
+        ))
     }
 
-    /// Adds the item with the S-5 class and wipes the temporary `Data` copy before returning.
+    /// Adds the item with the S-5 class. The value `SecItemAdd` reads is an `NSMutableData` the
+    /// provider owns, so the deferred `memset_s` zeroes the very buffer the add saw; the Keychain
+    /// keeps its own protected copy.
     private func write(_ bytes: [UInt8]) -> Result<SecureBytes, PortError> {
-        var data = Data(bytes)
-        defer { data.resetBytes(in: 0..<data.count) }
-        var attributes = addAttributes(value: data)
-        let status = SecItemAdd(attributes as CFDictionary, nil)
-        // Drop the dictionary's `Data` alias before the deferred in-place wipe.
-        attributes.removeValue(forKey: kSecValueData as String)
+        let value = NSMutableData(bytes: bytes, length: bytes.count)
+        defer {
+            // Zeroise the add's own copy of the key in place.
+            _ = memset_s(value.mutableBytes, value.length, 0, value.length)
+        }
+        let status = SecItemAdd(addAttributes(value: value) as CFDictionary, nil)
         if status == errSecDuplicateItem {
             return read().flatMap { $0.map(Result.success) ?? .failure(.unavailable) }
         }
@@ -373,7 +379,7 @@ struct KeychainKeyProviderTests {
             useDataProtectionKeychain: false
         )
         _ = SecItemDelete(provider.itemQuery() as CFDictionary)
-        let planted = provider.addAttributes(value: Data(repeating: 7, count: 16))
+        let planted = provider.addAttributes(value: Data(repeating: 7, count: 16) as NSData)
         try #require(SecItemAdd(planted as CFDictionary, nil) == errSecSuccess)
         defer { _ = SecItemDelete(provider.itemQuery() as CFDictionary) }
 
@@ -396,7 +402,7 @@ struct KeychainKeyProviderTests {
     @Test func defaultQueryUsesTheDataProtectionKeychain() {
         let provider = KeychainKeyProvider(service: "test.loans", account: "desk")
         let query = provider.itemQuery()
-        let app = provider.addAttributes(value: Data())
+        let app = provider.addAttributes(value: NSData())
         #expect(query[kSecAttrSynchronizable as String] as? Bool == false)
         #expect(app[kSecAttrSynchronizable as String] as? Bool == false)
         #expect(app[kSecAttrAccessible as String] as? String
@@ -406,7 +412,7 @@ struct KeychainKeyProviderTests {
         #endif
         let unsigned = KeychainKeyProvider(
             service: "test.loans", account: "desk", useDataProtectionKeychain: false
-        ).addAttributes(value: Data())
+        ).addAttributes(value: NSData())
         #expect(unsigned[kSecUseDataProtectionKeychain as String] == nil)
         #expect(unsigned[kSecAttrAccessible as String] as? String
             == kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly as String)

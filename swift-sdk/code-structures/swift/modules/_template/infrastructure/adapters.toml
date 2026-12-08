@@ -144,9 +144,11 @@ signature = "package func scheduleRenewalReminder(for loanId: LoanId, dueOn: Cal
 returns = "Result<ReminderReceipt, PortError>"
 description = '''
 The notification adapter's one scheduling member. The body names no hardcoded English string and no
-fine amounts: localized keys and `userInfo` keys come from `LendingInfrastructureConstants`, and
-the identifier is `loanId.rawValue`, so a second call replaces the first reminder instead of
-posting two. `CancellationError` is rethrown untouched.
+fine amounts: the localized keys come from `LendingInfrastructureConstants`, the `userInfo` keys
+and the surface name from the injected `NotificationChannelConfig`, and the identifier is
+`loanId.rawValue`, so a second call replaces the first reminder instead of posting two. The `add`
+is bounded by the injected timeout even when the center ignores cancellation, and
+`CancellationError` is rethrown untouched.
 '''
 
 [[methods.common]]
@@ -307,11 +309,29 @@ package struct SystemNotificationCenter: NotificationCenterClient {
 
 private struct TimeoutError: Error {}
 
+/// Stops waiting for `operation` after `timeout`, even when it ignores cancellation: it runs in
+/// its own task and reports through a one-element stream that the group races against the
+/// deadline, so neither child waits for it, and a cancelled caller stops at once.
 private func withTimeout(
     _ timeout: Duration, operation: @escaping @Sendable () async throws -> Void
 ) async throws {
+    let (outcome, report) = AsyncStream.makeStream(
+        of: Result<Void, any Error>.self, bufferingPolicy: .bufferingOldest(1)
+    )
+    let work = Task {
+        do {
+            try await operation()
+            report.yield(.success(()))
+        } catch {
+            report.yield(.failure(error))
+        }
+    }
+    defer { work.cancel() }
     try await withThrowingTaskGroup(of: Void.self) { group in
-        group.addTask(operation: operation)
+        group.addTask {
+            for await result in outcome { return try result.get() }
+            throw CancellationError()
+        }
         group.addTask {
             try await Task.sleep(for: timeout)
             throw TimeoutError()
@@ -328,20 +348,21 @@ private func withTimeout(
 /// `RenewalReminderContract` inside `{swift_module_prefix}LendingInfrastructure` (zero
 /// cross-module imports), so the application layer never imports `UserNotifications`. A renewal
 /// reminder for loan `LN-1042` uses `loanId.rawValue` as its request identifier, so a second call
-/// replaces the first reminder instead of posting two. Localized keys and `userInfo` keys come
-/// strictly from `LendingInfrastructureConstants`; no English prose or fine amounts enter the
-/// notification payload.
+/// replaces the first reminder instead of posting two. Localized keys come from
+/// `LendingInfrastructureConstants`, and the `userInfo` keys and the surface name from the
+/// injected `NotificationChannelConfig`; no English prose or fine amounts enter the payload.
 ///
 /// Implements:
 /// `RenewalReminderContract`; propagates `CancellationError` and maps platform errors to
 /// `PortError`.
 ///
 /// Isolation:
-/// a `final class: Sendable`; the center is thread-safe and the class stores only it and the
-/// timeout.
+/// a `final class: Sendable`; it stores the center, the channel config and the timeout, all
+/// immutable `let`s, and the center is thread-safe.
 ///
 /// Threading:
-/// callable from any task; the framework request is constructed and submitted by the system client.
+/// callable from any task; the framework request is constructed and submitted by the system client
+/// in its own task, which the adapter abandons at the timeout if the center has not answered.
 ///
 /// Platform Constraint:
 /// Request authorization before scheduling. A declined request returns `.success(false)`.
@@ -403,8 +424,8 @@ package final class UnUserNotificationAdapter: RenewalReminderContract, Sendable
     /// `.failure(.timedOut)` when the callback did not answer within `timeout`.
     ///
     /// Cancellation:
-    /// Propagates `CancellationError` untouched; cancelling before `center.add` leaves any earlier
-    /// reminder in place.
+    /// Propagates `CancellationError` untouched, at once, even while the center has not answered;
+    /// cancelling before `center.add` leaves any earlier reminder in place.
     package func scheduleRenewalReminder(
         for loanId: LoanId,
         dueOn: CalendarDay
@@ -445,6 +466,7 @@ package final class UnUserNotificationAdapter: RenewalReminderContract, Sendable
 
 // Tests/{swift_module_prefix}LendingInfrastructureTests/UnUserNotificationAdapterTests.swift
 import Testing
+import UserNotifications
 
 import {swift_module_prefix}Kernel
 @testable import {swift_module_prefix}LendingInfrastructure
@@ -487,7 +509,92 @@ struct UnUserNotificationAdapterTests {
             return
         }
     }
+
+    /// A center held open at the gate and ignoring cancellation is cut off at the deadline: the
+    /// call reports `.timedOut` before the gate opens.
+    @Test(.timeLimit(.minutes(1)))
+    func reportsTimedOutWithoutWaitingForALateCenter() async throws {
+        let gate = NotificationGate()
+        let (_, added) = AsyncStream.makeStream(of: Void.self)
+        let center = LateNotificationCenter(added: added, gate: gate)
+        let adapter = UnUserNotificationAdapter(
+            center: center, config: notificationFixtureConfig(), timeout: .milliseconds(50)
+        )
+        let loanId = try LoanId(validating: "LN-1042")
+
+        let result = try await adapter.scheduleRenewalReminder(
+            for: loanId, dueOn: CalendarDay(2026, 10, 31)
+        )
+
+        guard case .failure(.timedOut) = result else {
+            await gate.open()
+            Issue.record("expected .timedOut, got \(result)")
+            return
+        }
+        await gate.open()
+    }
+
+    /// The cancellation path: a cancelled caller stops at once with `CancellationError` while
+    /// the center is still held at the gate.
+    @Test(.timeLimit(.minutes(1)))
+    func cancellationReachesTheCallerWhileTheCenterHangs() async throws {
+        let gate = NotificationGate()
+        let (adds, added) = AsyncStream.makeStream(of: Void.self)
+        let center = LateNotificationCenter(added: added, gate: gate)
+        let adapter = UnUserNotificationAdapter(
+            center: center, config: notificationFixtureConfig(), timeout: .seconds(60)
+        )
+        let loanId = try LoanId(validating: "LN-1042")
+        let caller = Task {
+            try await adapter.scheduleRenewalReminder(for: loanId, dueOn: CalendarDay(2026, 10, 31))
+        }
+        var started = adds.makeAsyncIterator()
+        _ = await started.next()
+
+        caller.cancel()
+
+        await #expect(throws: CancellationError.self) { _ = try await caller.value }
+        await gate.open()
+    }
 }
+
+/// Holds the fake framework callback open until the test releases it cleanly, without sleeping.
+private actor NotificationGate {
+    private var isOpen = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    func wait() async {
+        if isOpen { return }
+        await withCheckedContinuation { waiters.append($0) }
+    }
+
+    func open() {
+        isOpen = true
+        let pending = waiters
+        waiters.removeAll()
+        for waiter in pending { waiter.resume() }
+    }
+}
+
+/// A center whose `add` blocks on `gate` and ignores cancellation, as a framework callback can; it
+/// yields to `added` as each `add` begins.
+private struct LateNotificationCenter: NotificationCenterClient {
+    let added: AsyncStream<Void>.Continuation
+    let gate: NotificationGate
+
+    func requestAuthorization(options: UNAuthorizationOptions) async throws -> Bool { true }
+
+    func add(_ request: ReminderNotification) async throws {
+        added.yield()
+        await withCheckedContinuation { (answered: CheckedContinuation<Void, Never>) in
+            Task {
+                await gate.wait()
+                answered.resume()
+            }
+        }
+    }
+}
+
 private func notificationFixtureConfig() -> NotificationChannelConfig {
     NotificationChannelConfig(
         extraLoanId: "fixture.loan",

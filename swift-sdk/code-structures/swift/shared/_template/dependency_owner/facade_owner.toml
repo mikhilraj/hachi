@@ -304,13 +304,14 @@ package enum LogFormatter {
 }
 
 // Sources/{swift_module_prefix}SharedObservabilityDomain/Redactor.swift
-/// Free text is replaced in full. The worked desk admits a registered event, a coarse bucket
-/// and the printed four-digit loan reference. Unknown keys and their values are omitted.
+/// Free text is replaced in full. The worked desk admits a registered event, a coarse bucket,
+/// the printed four-digit loan reference and a registry error code. Unknown keys and their values
+/// are omitted.
 package struct Redactor: Sendable {
     package func redact(_ text: String) -> String { "<REDACTED>" }
 
     package func event(_ name: String) -> String {
-        name == "fineCharged" ? name : redact(name)
+        ["fineCharged", "coreCloseFailed"].contains(name) ? name : redact(name)
     }
 
     package func field(_ key: String, value: String) -> String? {
@@ -323,6 +324,11 @@ package struct Redactor: Sendable {
         case "amountBucket":
             let buckets = ["lt_100", "100_to_500", "500_to_2000", "2000_to_10000", "gte_10000"]
             return key + "=" + (buckets.contains(value) ? value : redact(value))
+        case "errorCode":
+            let valid = !value.isEmpty && value.utf8.allSatisfy {
+                (65...90).contains($0) || (48...57).contains($0) || $0 == 95
+            }
+            return key + "=" + (valid ? value : redact(value))
         default:
             return nil
         }
@@ -453,6 +459,23 @@ struct SdkLogTests {
         #expect(snapshot.dropped == 1)
         #expect(snapshot.lines.last?.contains("lt_100") == true)
     }
+
+    /// An error line keeps a registry code and redacts a value that is not one.
+    @Test
+    func errorCodeFieldKeepsOnlyARegistryCode() {
+        func line(_ code: String) -> String {
+            LogFormatter.format(
+                LogRecord(
+                    level: .error,
+                    event: LogEvent.coreCloseFailed.rawValue,
+                    correlation: nil,
+                    fields: [LogKey.errorCode.rawValue: code]
+                )
+            )
+        }
+        #expect(line("STORE_LOCKED") == "error coreCloseFailed errorCode=STORE_LOCKED")
+        #expect(line("store locked for Asha") == "error coreCloseFailed errorCode=<REDACTED>")
+    }
 }
 '''
 
@@ -462,6 +485,8 @@ log_vocabulary_example = '''
 package enum LogEvent: String, Sendable {
     /// A fine was charged on a loan.
     case fineCharged
+    /// The core refused to close while `Bootstrap.stop` tore the SDK down.
+    case coreCloseFailed
 }
 
 // Sources/{swift_module_prefix}SharedObservabilityApplication/LogKey.swift
@@ -471,6 +496,8 @@ package enum LogKey: String, Sendable, Hashable {
     case loanRef
     /// Coarse monetary amount bucket (`lt_100`, `100_to_500`, etc.; never exact minor units).
     case amountBucket
+    /// The registry code of a failure, for example `INTERNAL`; never a message.
+    case errorCode
 }
 
 // Sources/{swift_module_prefix}Kernel/Models/Types/Enums/LogLevel.swift
