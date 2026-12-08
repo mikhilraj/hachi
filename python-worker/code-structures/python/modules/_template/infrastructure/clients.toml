@@ -582,10 +582,11 @@ class SpeechToTextClient:
         out or answers empty is silent and starts another poll (L-131(2)).
 
     Error Mapping:
-        A poll the provider refuses becomes SpeechRefusedError with the cause attached, as does a
-        malformed line or a batch past SPEECH_BATCH_MAX_LINES, refused before any segment is queued.
-        Every other HttpClient failure, PortUnavailableError from a poll included, propagates
-        unchanged; this class defines no timeout or availability error of its own.
+        A poll the provider refuses becomes SpeechRefusedError with that PortRejectedError chained,
+        and a line that is not JSON with its decode error chained; a JSON line of the wrong shape
+        and a batch past SPEECH_BATCH_MAX_LINES, refused before any of its lines is decoded, raise
+        it with no cause. PortUnavailableError from the HTTP owner propagates unchanged; this class
+        defines no timeout or availability error of its own.
 
     Residency And Endpoints:
         The one endpoint is Settings.speech_endpoint, whose host passed the in-region check (D15); a
@@ -634,6 +635,9 @@ class SpeechToTextClient:
     async def stop(self, session: MediaSession) -> None:
         """Releases the speech leg attached to one media session.
 
+        A release of a leg the provider never started must answer success, [confirm] (L-134):
+        the service also releases a leg whose start answer was lost.
+
         Args:
             session: The session whose speech leg is released.
         """
@@ -661,12 +665,17 @@ class SpeechToTextClient:
             session: The live media session whose transcript is read.
 
         Yields:
-            One TranscriptSegment per decoded line, in step-index order.
+            One TranscriptSegment per decoded line, in the order the provider's lines arrive; each
+            carries its step_index, by which the backend orders them (worker-contract.toml
+            [outbound_events] ordering).
 
         Raises:
-            SpeechRefusedError: The speech endpoint refused the audio, answered a batch past
-                HTTP_MAX_RESPONSE_BYTES or SPEECH_BATCH_MAX_LINES, or returned a line that is not
-                a well-typed segment.
+            SpeechRefusedError: The endpoint refused a poll or answered past HTTP_MAX_RESPONSE_BYTES
+                (the PortRejectedError chained), or returned a line that is not JSON (its decode
+                error chained), a JSON line that is not a well-typed segment or a batch past
+                SPEECH_BATCH_MAX_LINES (both with no cause).
+            PortUnavailableError: The HTTP owner could not reach the endpoint within its retries,
+                or the stream closed under a poll; it propagates unchanged.
         """
         # [confirm] (L-134): the poll query is provider-dependent; from_step_index is the first
         # step the next answer includes, so a batch never skips a segment.
@@ -820,7 +829,8 @@ class TelephonyMediaTransport:
         """Detaches the media leg attached for a session.
 
         [confirm] (L-134): the provider's real hangup signal; this detach call is the current
-        default.
+        default. [confirm] (L-134): a detach of a leg the provider never opened answers success,
+        since the service also detaches a leg whose attach answer was lost.
 
         Args:
             session_id: The worker-minted media session id.

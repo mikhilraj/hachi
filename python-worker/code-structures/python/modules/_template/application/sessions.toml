@@ -338,8 +338,8 @@ class MediaSession:
             refusal a FAILED record raises never escapes the relay's close.
 
         Visibility:
-            Public: SessionRegistry's transition methods and the service's evicted-session view call
-            it, and it is the record's only way to change state.
+            Public: SessionRegistry's transition methods call it, and it is the record's only way
+            to change state.
         """
         if target not in _ALLOWED_TRANSITIONS[self.state]:
             msg = f"a {self.state.value} session cannot become {target.value}"
@@ -362,6 +362,8 @@ Related_tickets: N/A
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Final
 from uuid import uuid4
@@ -385,15 +387,18 @@ class SessionRegistry:
 
     The registry is the worker's whole store: it holds every session the process started and
     persists nothing, so a restart loses every session and the backend starts a new one
-    (python-worker.md §10). It remembers at most MAX_REMEMBERED_TERMINAL_SESSIONS terminal records,
-    evicted in the order they ended, each still reachable by its call_id, so a retried start after a
-    terminal session answers that terminal view and never opens a second leg (L-127(1), L-127(2)); a
-    stop of an evicted session id is a 404, which the backend treats as done, because a restart
-    holds no session (L-126).
+    (python-worker.md §10). It remembers at most MAX_REMEMBERED_TERMINAL_SESSIONS terminal records
+    that no call retains, evicted in the order they ended, each still reachable by its call_id, so a
+    retried start after a terminal session answers that terminal view and never opens a second leg
+    (L-127(1), L-127(2)). A record a start or stop still answers is retained past that bound until
+    the call leaves. A stop of an evicted session id is a 404, which the backend treats as done,
+    because a restart holds no session (L-126).
     """
 
     _sessions: dict[MediaSessionId, MediaSession] = field(default_factory=dict)
     _session_id_by_call: dict[CallSessionId, MediaSessionId] = field(default_factory=dict)
+    # How many calls still answer each session: eviction skips every record a call retains.
+    _retained: dict[MediaSessionId, int] = field(default_factory=dict)
 
     @property
     def live_count(self) -> int:
@@ -573,8 +578,8 @@ class SessionRegistry:
 
         Purpose:
             The method returns the stored record for a media session id, live or remembered
-            terminal, and None when the id is unknown or was evicted. The service re-reads a session
-            with it after each await, so a concurrent stop or shutdown is seen, not overwritten.
+            terminal, and None when the id is unknown or was evicted. The relay re-reads a session
+            with it before it fails or closes one, so a concurrent stop or shutdown is not undone.
 
         Args:
             session_id (MediaSessionId): the worker-minted id to read.
@@ -607,11 +612,11 @@ class SessionRegistry:
             service re-reads after every await instead of trusting an older view.
 
         Testing Support:
-            The race and eviction tests in the service suite run through it; one proves a session
-            evicted while its start still opened legs is answered and its late leg released.
+            The race and eviction tests in the service suite run through it; one proves a start
+            keeps its record through sixty-four evictions and that find answers None once it ends.
 
         Visibility:
-            Public: the service's start, stop, failure and relay paths call it to re-read a session.
+            Public: the service's relay paths call it to re-read a session, and the tests use it.
         """
         return self._sessions.get(session_id)
 
@@ -621,7 +626,8 @@ class SessionRegistry:
         Purpose:
             The method returns the stored record for a media session id, live or remembered
             terminal, and raises when the id is unknown or was evicted. stop_session and
-            relay_segment use it, so an unknown id becomes the route's 404.
+            relay_segment use it, so an unknown id becomes the route's 404, and a start or stop
+            re-reads the record it retains with it after each await.
 
         Args:
             session_id (MediaSessionId): the worker-minted id to read.
@@ -658,8 +664,8 @@ class SessionRegistry:
             tests stop known sessions through it in every state.
 
         Visibility:
-            Public: stop_session and relay_segment call it, and the transition methods use it
-            inside.
+            Public: the service's start, stop, failure and relay paths call it, and the transition
+            methods use it inside.
         """
         session = self._sessions.get(session_id)
         if session is None:
@@ -800,7 +806,7 @@ class SessionRegistry:
         Resource Cleanup:
             The method releases nothing: the service released both legs before calling it.
             Remembering the record may evict the oldest terminal one past
-            MAX_REMEMBERED_TERMINAL_SESSIONS.
+            MAX_REMEMBERED_TERMINAL_SESSIONS that no call retains.
 
         Transcript Handling:
             The remembered terminal record carries ids, state and times only, so closing it keeps no
@@ -850,8 +856,8 @@ class SessionRegistry:
 
         State Transitions:
             STARTING, LIVE or STOPPING to FAILED through MediaSession.next; a terminal state raises.
-            The record then moves to the end of the eviction order, so records are evicted as they
-            ended.
+            The record then moves to the end of the eviction order, so records no call retains are
+            evicted as they ended.
 
         Resource Cleanup:
             The method releases nothing: MediaSessionService releases the failed session's legs
@@ -931,6 +937,65 @@ class SessionRegistry:
             session for session in self._sessions.values() if session.state not in TERMINAL_STATES
         ]
 
+    @contextmanager
+    def retained(self, *, session_id: MediaSessionId) -> Iterator[None]:
+        """Keeps one session's record from eviction while a call still answers it.
+
+        Purpose:
+            The context manager pins one record while the start or stop that read it still runs,
+            so eviction never drops a record that call reads again. A pinned record outlives
+            MAX_REMEMBERED_TERMINAL_SESSIONS until its last call leaves; the oldest unpinned
+            terminal records past the bound are evicted then (L-127(1)).
+
+        Args:
+            session_id (MediaSessionId): a stored record's id, retained before the caller's first
+                await, so no transition or eviction comes between its read and the pin.
+
+        Returns:
+            Iterator[None]: the generator behind the context manager; the block runs while the
+            record is pinned, and nothing is bound by `as`.
+
+        Raises:
+            None: a pin is only counted, and an id with no stored record is pinned harmlessly.
+
+        State Transitions:
+            The context manager moves no record. A transition inside the block still runs, and a
+            record that turns terminal there is evicted only once no call retains it.
+
+        Resource Cleanup:
+            Leaving the block by return, error or cancellation drops its pin; the last pin's exit
+            evicts the oldest unpinned terminal records past the bound, so memory returns to it.
+
+        Transcript Handling:
+            A pin is an id and a count only, so no transcript or segment text is held or read by
+            it, and no record gains a field (L-111).
+
+        Idempotency:
+            Pins nest: two calls that retain one record each hold a pin, and the record stays until
+            both have left; leaving releases only the pin that block took.
+
+        Concurrency:
+            Synchronous on entry and on exit, with no await, so each pin is taken and dropped in one
+            event-loop step, and every await inside the block runs with the record pinned.
+
+        Testing Support:
+            test_a_retained_record_outlives_eviction_until_its_last_call_leaves pins a record past
+            sixty-four later failures; a service test proves a start held on opened then answers
+            the closed view.
+
+        Visibility:
+            Public: start_session and stop_session in the service retain the record they answer.
+        """
+        self._retained[session_id] = self._retained.get(session_id, 0) + 1
+        try:
+            yield
+        finally:
+            remaining = self._retained.pop(session_id) - 1
+            if remaining:
+                self._retained[session_id] = remaining
+            else:
+                self._evict_stale()
+
     def _transition(
         self,
         *,
@@ -938,21 +1003,47 @@ class SessionRegistry:
         target: MediaSessionState,
         at_ms: int,
     ) -> MediaSession:
+        """Moves one stored record to target and stores the moved record.
+
+        Args:
+            session_id: The id of a stored record.
+            target: The state the record moves to.
+            at_ms: The clock reading that stamps a terminal end.
+
+        Returns:
+            The moved record, now the stored one.
+
+        Raises:
+            SessionNotFoundError: no stored record has this id.
+            IllegalSessionTransitionError: the record's state cannot move to target.
+        """
         moved = self.get(session_id=session_id).next(target, at_ms=at_ms)
         self._sessions[session_id] = moved
         return moved
 
     def _remember_terminal(self, session: MediaSession) -> None:
-        """Keeps the call-id link and a bounded terminal record (L-127(1))."""
+        """Keeps the call-id link and a bounded terminal record (L-127(1)).
+
+        Args:
+            session: The record that has just turned terminal.
+        """
         # Re-insert on the terminal transition, so eviction follows the order sessions ENDED, not
         # the order they opened: a long call that closes after 64 later failures is still here.
         self._sessions.pop(session.media_session_id, None)
         self._sessions[session.media_session_id] = session
-        terminal = [key for key, held in self._sessions.items() if held.state in TERMINAL_STATES]
+        self._evict_stale()
+
+    def _evict_stale(self) -> None:
+        """Forgets the oldest unretained terminal records past the bound."""
+        terminal = [
+            key
+            for key, held in self._sessions.items()
+            if held.state in TERMINAL_STATES and key not in self._retained
+        ]
         for stale in terminal[:-MAX_REMEMBERED_TERMINAL_SESSIONS]:
-            evicted = self._sessions.pop(stale, None)
-            if evicted is not None and self._session_id_by_call.get(evicted.call_id) == stale:
-                self._session_id_by_call.pop(evicted.call_id, None)
+            evicted = self._sessions.pop(stale)
+            if self._session_id_by_call.get(evicted.call_id) == stale:
+                del self._session_id_by_call[evicted.call_id]
 '''
 
 transcript_example = '''"""One transcript segment and the constants bounding the relay and shutdown.
@@ -1016,7 +1107,8 @@ check = """
 ✅ The record is a frozen dataclass with slots; a transition returns `replace(...)` and mutates nothing?
 ✅ The five states are a StrEnum with snake_case values and the transitions are one Final mapping?
 ✅ An illegal transition raises IllegalSessionTransitionError; the service returns a remembered terminal view (closed or failed) on a repeated stop?
-✅ The registry keeps at most MAX_REMEMBERED_TERMINAL_SESSIONS = 64 terminal records, evicts them in the order they ended, and keeps each call_id link, so a retried start answers the terminal view and a stop of an evicted id is 404 (L-126, L-127)?
+✅ The registry keeps at most MAX_REMEMBERED_TERMINAL_SESSIONS = 64 terminal records that no call retains, evicts them in the order they ended, and keeps each call_id link, so a retried start answers the terminal view and a stop of an evicted id is 404 (L-126, L-127)?
+✅ A start or stop retains the record it answers until it returns, so no eviction can make it answer a view rebuilt from an older snapshot (L-127(1))?
 ✅ The registry keys ids and call ids, holds at most one session per call and raises the typed errors?
 ✅ The segment queue bound and the shutdown grace are named code constants, never literals at a call site?
 ✅ Timestamps are int epoch milliseconds; no datetime and no formatted string on the record?

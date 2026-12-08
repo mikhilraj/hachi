@@ -1330,6 +1330,33 @@ async def test_evicting_a_terminal_session_removes_its_call_id_link() -> None:
     assert registry.find_by_call(call_id=latest.call_id) is not None
 
 
+def test_a_retained_record_outlives_eviction_until_its_last_call_leaves() -> None:
+    """A record two calls retain survives the bound; the last call's exit evicts it."""
+    registry = SessionRegistry()
+    first = registry.open(
+        call_id=_CALL,
+        correlation_id=_CORRELATION,
+        language="en-GB",
+        at_ms=0,
+    )
+    with registry.retained(session_id=first.media_session_id):
+        with registry.retained(session_id=first.media_session_id):
+            failed = registry.mark_failed(session_id=first.media_session_id, at_ms=1)
+            for index in range(MAX_REMEMBERED_TERMINAL_SESSIONS):
+                later = registry.open(
+                    call_id=CallSessionId(f"call-later-{index:04d}"),
+                    correlation_id=CorrelationId(f"corr-later-{index:04d}"),
+                    language="en-GB",
+                    at_ms=2 + index,
+                )
+                registry.mark_failed(session_id=later.media_session_id, at_ms=2 + index)
+        assert registry.find(session_id=first.media_session_id) == failed
+        assert registry.find_by_call(call_id=_CALL) == failed
+
+    assert registry.find(session_id=first.media_session_id) is None
+    assert registry.find_by_call(call_id=_CALL) is None
+
+
 async def test_start_failure_after_stop_returns_the_terminal_view() -> None:
     """L-127(2): a start raising after a winning stop answers that view, not a 500."""
     transport = FakeMediaTransport()
@@ -1584,7 +1611,10 @@ async def test_a_stopped_start_parked_in_speech_open_holds_capacity_until_finall
 
 
 async def test_a_start_stopped_mid_attach_frees_its_slot_when_that_attach_fails() -> None:
-    """A stopped start whose attach then fails opened no leg; its slot frees at once."""
+    """A stopped start whose attach fails still detaches the leg, then frees its slot.
+
+    A refused attach may still have opened the leg, so the start releases it before answering.
+    """
     transport = FakeMediaTransport(fail_attach=True)
     transport.attach_gate = asyncio.Event()
     registry = SessionRegistry()
@@ -1610,6 +1640,7 @@ async def test_a_start_stopped_mid_attach_frees_its_slot_when_that_attach_fails(
     assert terminal.state is MediaSessionState.FAILED
     assert service._opening == set()
     assert transport.attached == []
+    assert transport.detached == [starting.media_session_id]
     transport._fail_attach = False
     admitted = await _start_second(service)
     assert admitted.state is MediaSessionState.LIVE
@@ -2842,8 +2873,12 @@ async def test_cancelled_stop_during_release_legs_marks_failed_and_frees_slot() 
     assert transport.open_legs == set()
 
 
-async def test_start_tolerates_eviction_during_open_legs_and_releases_late_leg() -> None:
-    """A terminal eviction mid-attach answers a terminal view and detaches late legs."""
+async def test_a_start_keeps_its_record_through_eviction_and_releases_its_late_leg() -> None:
+    """A stopped start keeps its record past 64 evictions and detaches its late leg.
+
+    The registry retains the record while the start runs, so the start answers the stop's own
+    FAILED view; the record is evicted once the start has answered.
+    """
     transport = FakeMediaTransport()
     transport.attach_gate = asyncio.Event()
     registry = SessionRegistry()
@@ -2868,14 +2903,262 @@ async def test_start_tolerates_eviction_during_open_legs_and_releases_late_leg()
             at_ms=10 + index,
         )
         registry.mark_failed(session_id=other.media_session_id, at_ms=10 + index)
-    assert registry.find(session_id=starting.media_session_id) is None
+    retained = registry.find(session_id=starting.media_session_id)
+    assert retained is not None
+    assert retained.state is MediaSessionState.FAILED
 
     transport.attach_gate.set()
     view = await asyncio.wait_for(start_task, 1)
 
-    assert view.state is MediaSessionState.FAILED
+    assert view == retained
     assert transport.open_legs == set()
     assert service._relay_tasks == {}
+    assert registry.find(session_id=starting.media_session_id) is None
+
+
+async def test_a_start_held_on_opened_answers_the_closed_view_after_eviction() -> None:
+    """A start whose opened delivery outlives a stop and 64 evictions answers CLOSED.
+
+    The opened webhook is held while a retried start learns the LIVE session, a stop closes it
+    and sixty-four later closes pass the eviction bound; the held start then answers the closed
+    record, never a failed one, and no failed event is sent.
+    """
+    gate = asyncio.Event()
+    sink = RecordingTranscriptSink(lifecycle_gate=gate)
+    registry = SessionRegistry()
+    service = _service(
+        transport=FakeMediaTransport(),
+        speech=FakeSpeech(),
+        sink=sink,
+        registry=registry,
+        clock=FrozenClock(),
+    )
+    start_task = asyncio.create_task(_start(service))
+    try:
+        await asyncio.wait_for(sink.lifecycle_started.wait(), 1)
+        live = await _start(service)
+        assert live.state is MediaSessionState.LIVE
+        closed = await asyncio.wait_for(service.stop_session(session_id=live.media_session_id), 1)
+        assert closed.state is MediaSessionState.CLOSED
+        for index in range(MAX_REMEMBERED_TERMINAL_SESSIONS):
+            other = registry.open(
+                call_id=CallSessionId(f"call-later-{index:04d}"),
+                correlation_id=CorrelationId(f"corr-later-{index:04d}"),
+                language="en-GB",
+                at_ms=10 + index,
+            )
+            registry.activate(session_id=other.media_session_id, at_ms=10 + index)
+            registry.begin_stop(session_id=other.media_session_id, at_ms=10 + index)
+            registry.close(session_id=other.media_session_id, at_ms=10 + index)
+    finally:
+        gate.set()
+    view = await asyncio.wait_for(start_task, 1)
+
+    assert view == closed
+    assert "failed" not in [event[2] for event in sink.lifecycle_events]
+    assert registry.find(session_id=live.media_session_id) is None
+
+
+class _LossyLegs:
+    """An idempotent provider double that can lose an answer or refuse a call.
+
+    A call named in lost is applied and then its answer is dropped, as when the provider acted
+    but the reply never arrived; a call named in unreachable is refused before it is applied.
+    Each name is consumed by the first such call.
+    """
+
+    def __init__(self) -> None:
+        self.media: set[MediaSessionId] = set()
+        self.speech: set[MediaSessionId] = set()
+        self.lost: set[str] = set()
+        self.unreachable: set[str] = set()
+        self.scripted: list[TranscriptSegment] = []
+
+    def _reach(self, call: str) -> None:
+        """Refuses a call scripted as unreachable before it changes anything.
+
+        Args:
+            call: The port call's name.
+
+        Raises:
+            PortUnavailableError: the call was scripted as unreachable.
+        """
+        if call in self.unreachable:
+            self.unreachable.discard(call)
+            raise PortUnavailableError()
+
+    def _answer(self, call: str) -> None:
+        """Drops the answer of an applied call scripted as lost.
+
+        Args:
+            call: The port call's name.
+
+        Raises:
+            PortUnavailableError: the call's answer was scripted as lost.
+        """
+        if call in self.lost:
+            self.lost.discard(call)
+            raise PortUnavailableError()
+
+    async def attach(self, *, session_id: MediaSessionId, stream_url: str) -> None:
+        """Opens the media leg once however often it is asked, then answers.
+
+        Args:
+            session_id: The worker-minted media session id.
+            stream_url: The media endpoint, unused by the double.
+        """
+        self._reach("attach")
+        self.media.add(session_id)
+        self._answer("attach")
+
+    async def detach(self, *, session_id: MediaSessionId) -> None:
+        """Closes the media leg if open, then answers.
+
+        Args:
+            session_id: The worker-minted media session id.
+        """
+        self._reach("detach")
+        self.media.discard(session_id)
+        self._answer("detach")
+
+    async def start(self, session: MediaSession) -> None:
+        """Opens the speech leg once however often it is asked, then answers.
+
+        Args:
+            session: The session whose speech leg opens.
+        """
+        self._reach("start")
+        self.speech.add(session.media_session_id)
+        self._answer("start")
+
+    async def stop(self, session: MediaSession) -> None:
+        """Closes the speech leg if open, then answers.
+
+        Args:
+            session: The session whose speech leg closes.
+        """
+        self._reach("stop")
+        self.speech.discard(session.media_session_id)
+        self._answer("stop")
+
+    async def segments(self, session: MediaSession) -> AsyncIterator[TranscriptSegment]:
+        """Yields the scripted segments; no session in these tests goes live.
+
+        Args:
+            session: The session whose segments are read.
+
+        Yields:
+            Each scripted segment, in order.
+        """
+        for segment in self.scripted:
+            yield segment
+
+
+def _lossy_service(provider: _LossyLegs, registry: SessionRegistry) -> MediaSessionService:
+    """Builds a one-slot service whose media and speech legs are the lossy double.
+
+    Args:
+        provider: The provider double serving both legs.
+        registry: The empty registry.
+
+    Returns:
+        The service under test.
+    """
+    return MediaSessionService(
+        registry=registry,
+        transport=provider,
+        speech=provider,
+        backend=RecordingTranscriptSink(),
+        clock=FrozenClock(),
+        session_limit=1,
+    )
+
+
+@pytest.mark.parametrize("open_call", ["attach", "start"])
+async def test_a_leg_whose_open_answer_is_lost_is_released_by_the_failed_start(
+    open_call: str,
+) -> None:
+    """L-126(3): a leg opened before its answer was lost is released on failure.
+
+    The provider applied the attach or the speech start, then its answer was lost; the failed
+    start still releases that leg, so nothing stays open at the provider and the slot frees.
+    """
+    provider = _LossyLegs()
+    provider.lost.add(open_call)
+    registry = SessionRegistry()
+    service = _lossy_service(provider, registry)
+
+    with pytest.raises(PortUnavailableError):
+        await asyncio.wait_for(_start(service), 1)
+
+    failed = registry.find_by_call(call_id=_CALL)
+    assert failed is not None
+    assert failed.state is MediaSessionState.FAILED
+    assert provider.media == set()
+    assert provider.speech == set()
+    assert service._held_count() == 0
+
+
+@pytest.mark.parametrize(("open_call", "release_call"), [("attach", "detach"), ("start", "stop")])
+async def test_shutdown_releases_a_leg_whose_open_answer_and_rollback_were_lost(
+    open_call: str,
+    release_call: str,
+) -> None:
+    """L-127(4): a lost open answer and a failed rollback leave the leg to shutdown.
+
+    The leg stays tracked and holds the only slot after the failed start, and shutdown's
+    release closes it at the provider.
+    """
+    provider = _LossyLegs()
+    provider.lost.add(open_call)
+    provider.unreachable.add(release_call)
+    registry = SessionRegistry()
+    service = _lossy_service(provider, registry)
+
+    with pytest.raises(PortUnavailableError):
+        await asyncio.wait_for(_start(service), 1)
+
+    failed = registry.find_by_call(call_id=_CALL)
+    assert failed is not None
+    assert provider.media | provider.speech == {failed.media_session_id}
+    assert service._held_count() == 1
+    with pytest.raises(SessionLimitReachedError):
+        await _start_second(service)
+    await asyncio.wait_for(service.shutdown(), 1)
+    assert provider.media == set()
+    assert provider.speech == set()
+    assert service._held_count() == 0
+
+
+async def test_shutdown_waits_for_an_attach_in_flight_then_detaches_its_leg() -> None:
+    """Shutdown during an attach waits for that call, then detaches the leg it opened.
+
+    The attach is still in flight when shutdown begins, so shutdown keeps running until the
+    call settles and the late leg is detached before shutdown returns.
+    """
+    transport = FakeMediaTransport()
+    transport.attach_gate = asyncio.Event()
+    service = _service(
+        transport=transport,
+        speech=FakeSpeech(),
+        sink=RecordingTranscriptSink(),
+        registry=SessionRegistry(),
+        clock=FrozenClock(),
+    )
+    start_task = asyncio.create_task(_start(service))
+    await asyncio.wait_for(transport.attach_started.wait(), 1)
+    shutdown_task = asyncio.create_task(service.shutdown())
+    try:
+        await asyncio.sleep(0.05)
+        assert not shutdown_task.done()
+    finally:
+        transport.attach_gate.set()
+
+    await asyncio.wait_for(shutdown_task, 1)
+    assert transport.open_legs == set()
+    assert len(transport.attached) == 1
+    terminal = await asyncio.wait_for(start_task, 1)
+    assert terminal.state is MediaSessionState.FAILED
 
 
 async def test_cancelled_stop_during_drain_marks_failed_and_clears_dropped_count(
@@ -2957,6 +3240,7 @@ from {worker_package}.constants.worker_contract import (
     HEADER_PROTOCOL_VERSION,
     HEADER_SIGNATURE,
     HEADER_SIGNATURE_TIMESTAMP,
+    SIGNATURE_TOLERANCE_SECONDS,
     WORKER_PROTOCOL_VERSION,
 )
 from {worker_package}.infrastructure.config.constants import MAX_ATTEMPTS
@@ -2985,6 +3269,9 @@ _PAYLOAD: dict[str, object] = {
 _CONTENT_TYPE = {"Content-Type": "application/json"}
 # The health route spelled with a percent-encoded "h": Starlette routes it as the plain path.
 _ENCODED_HEALTH_PATH = CONTROL_PATH_HEALTH.replace("/health", "/%68ealth")
+# How far past SIGNATURE_TOLERANCE_SECONDS a skew test signs: the verifier reads the wall clock
+# after signing, so one second of margin flips when the clock ticks over, and ten never does.
+_SKEW_MARGIN_SECONDS = 10
 
 
 class _Capture(logging.Handler):
@@ -3215,14 +3502,17 @@ async def test_stale_control_call_answers_401(
     client: AsyncClient,
     settings: Settings,
 ) -> None:
-    """A signature older than SIGNATURE_TOLERANCE_SECONDS gets the same 401."""
+    """A signature older than SIGNATURE_TOLERANCE_SECONDS gets the same 401.
+
+    The margin keeps the skew past the tolerance however long the call takes to be verified.
+    """
     body = json_body(_PAYLOAD)
     headers = signed_headers(
         settings=settings,
         method="POST",
         path=CONTROL_PATH_START,
         body=body,
-        timestamp=int(time.time()) - 301,
+        timestamp=int(time.time()) - SIGNATURE_TOLERANCE_SECONDS - _SKEW_MARGIN_SECONDS,
     )
     response = await client.post(
         CONTROL_PATH_START, content=body, headers={**headers, **_CONTENT_TYPE}
@@ -3236,14 +3526,18 @@ async def test_future_dated_control_call_answers_401(
     client: AsyncClient,
     settings: Settings,
 ) -> None:
-    """A signature over SIGNATURE_TOLERANCE_SECONDS in the future gets the same 401."""
+    """A signature over SIGNATURE_TOLERANCE_SECONDS in the future gets the same 401.
+
+    The verifier reads the clock after signing, so a timestamp one second past the tolerance
+    falls inside it whenever the wall clock ticks over; the margin keeps it outside.
+    """
     body = json_body(_PAYLOAD)
     headers = signed_headers(
         settings=settings,
         method="POST",
         path=CONTROL_PATH_START,
         body=body,
-        timestamp=int(time.time()) + 301,
+        timestamp=int(time.time()) + SIGNATURE_TOLERANCE_SECONDS + _SKEW_MARGIN_SECONDS,
     )
     response = await client.post(
         CONTROL_PATH_START, content=body, headers={**headers, **_CONTENT_TYPE}
@@ -5548,7 +5842,7 @@ def test_third_party_logger_is_redacted_to_library_log(
     secret_url = "wss://provider.invalid/stream?token=not-a-secret"  # noqa: S105
     transcript_text = "invented caller utterance"
     configure_logging(level="INFO")
-    logging.getLogger("pipecat").warning("stream %s said %s", secret_url, transcript_text)
+    logging.getLogger("media.pipeline").warning("stream %s said %s", secret_url, transcript_text)
     logging.getLogger("asyncio").error(
         "task failed for %s",
         transcript_text,
@@ -7297,7 +7591,7 @@ def _exchange(port: int, payload: bytes) -> bytes:
 
 
 def _assert_never_dialled(listener: socket.socket) -> None:
-    """A refusal opens no upstream socket, so the upstream's accept queue stays empty."""
+    """Asserts a refusal opened no upstream socket: the accept queue stays empty."""
     listener.settimeout(0)
     with pytest.raises(BlockingIOError):
         listener.accept()
@@ -7392,6 +7686,49 @@ def _exiting_stand_in(pid_file: Path, *replies: Mapping[str, object]) -> str:
         f"sys.stdout.write({lines!r})\n"
         "sys.stdout.flush()\n"
     )
+
+
+def _browser_tree_stand_in(pid_file: Path) -> str:
+    """Returns a stand-in whose driver child starts a browser in a session of its own.
+
+    The helper starts a driver in its own group, and the driver starts a browser grandchild with
+    start_new_session=True, as Playwright's driver starts Chromium. Every pid and the browser's
+    group are recorded before the helper reports navigating and hangs, so the page bound forces
+    the cleanup.
+    """
+    tmp_file = pid_file.with_suffix(".tmp")
+    driver = (
+        "import os, subprocess, sys, threading\n"
+        "browser = subprocess.Popen(\n"
+        "    [sys.executable, '-c', 'import threading; threading.Event().wait()'],\n"
+        "    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, start_new_session=True,\n"
+        ")\n"
+        "sys.stdout.write(f'{browser.pid} {os.getpgid(browser.pid)}\\n')\n"
+        "sys.stdout.flush()\n"
+        "threading.Event().wait()\n"
+    )
+    navigating = json.dumps(_NAVIGATING) + "\n"
+    return (
+        "import os, pathlib, subprocess, sys, threading\n"
+        "sys.stdin.buffer.read()\n"
+        "driver = subprocess.Popen(\n"
+        f"    [sys.executable, '-c', {driver!r}],\n"
+        "    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,\n"
+        ")\n"
+        "browser = driver.stdout.readline().decode().strip()\n"
+        f"tmp = pathlib.Path({str(tmp_file)!r})\n"
+        "tmp.write_text(f'{os.getpid()} {driver.pid} {browser}')\n"
+        f"tmp.replace({str(pid_file)!r})\n"
+        f"sys.stdout.write({navigating!r})\n"
+        "sys.stdout.flush()\n"
+        "threading.Event().wait()\n"
+    )
+
+
+def _recorded_tree(pid_file: Path) -> tuple[int, int, int, int]:
+    """Reads the recorded helper, driver and browser pids and the browser's group."""
+    helper_pid, driver, browser, browser_group = pid_file.read_text().split()
+    return int(helper_pid), int(driver), int(browser), int(browser_group)
 
 
 def _recorded_pids(pid_file: Path) -> tuple[int, int]:
@@ -9325,7 +9662,8 @@ async def test_a_helper_that_exited_after_answering_has_its_session_killed_once(
     """An answered helper that exited 0 while a child holds stdout still loses it.
 
     _end_helper runs only once the helper's exit is seen, so the kill meets a helper that already
-    has a return code: it still kills the session once, or the child outlives the render.
+    has a return code: it still stops and then kills the session once, or the child outlives the
+    render.
     """
     pid_file = tmp_path / "helper.pids"
     monkeypatch.setattr(
@@ -9357,11 +9695,105 @@ async def test_a_helper_that_exited_after_answering_has_its_session_killed_once(
         left_child = None
         assert helper.stdout is not None
         assert await asyncio.wait_for(helper.stdout.read(), _PROMPT_SECONDS) == b""
-        assert group_kills == [(helper_pid, signal.SIGKILL)]
+        assert group_kills == [(helper_pid, signal.SIGSTOP), (helper_pid, signal.SIGKILL)]
     finally:
         if left_child is not None:
             with contextlib.suppress(ProcessLookupError):
                 os.kill(left_child, signal.SIGKILL)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX process-group regression")
+async def test_a_forced_cleanup_kills_the_browser_group_its_driver_started(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """A hung render kills the helper's group and the browser's own group too.
+
+    The stand-in's driver starts its browser in a new session, as Playwright's driver starts
+    Chromium, so a kill of the helper's group alone leaves the browser running; the page bound's
+    forced cleanup must kill both groups.
+    """
+    pid_file = tmp_path / "tree.pids"
+    monkeypatch.setattr(playwright_renderer, "_HELPER_BOOTSTRAP", _browser_tree_stand_in(pid_file))
+    spawned = _record_spawns(monkeypatch)
+    left: list[int] = []
+    try:
+        with pytest.raises(ToolTimeoutError):
+            await asyncio.wait_for(PlaywrightRenderer().render(_ALLOWED), _PROMPT_SECONDS)
+        [helper] = spawned
+        helper_pid, driver, browser, browser_group = await asyncio.to_thread(
+            _recorded_tree, pid_file
+        )
+        left = [driver, browser]
+
+        assert helper.pid == helper_pid
+        assert helper.returncode is not None
+        assert browser_group == browser
+        assert browser_group != helper_pid
+        for pid in (driver, browser):
+            await asyncio.wait_for(_wait_until_gone(pid), _PROMPT_SECONDS)
+        left = []
+    finally:
+        for pid in left:
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(pid, signal.SIGKILL)
+
+
+def test_the_process_table_reads_proc_stat_rows(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """A /proc stat row gives pid, parent and group, past a name holding ") ".
+
+    A stat file that cannot be read, as for a process that ended mid-read, is skipped.
+    """
+    rows = {"10": b"10 (a b) c) S 1 10 10 0", "11": b"11 (driver) S 10 10 10 0"}
+    for pid, row in {"self": b"1 (self) S 0 1 1 0", **rows}.items():
+        (tmp_path / pid).mkdir()
+        (tmp_path / pid / "stat").write_bytes(row)
+    (tmp_path / "12" / "stat").mkdir(parents=True)
+    monkeypatch.setattr(playwright_renderer, "_PROC_ROOT", tmp_path)
+
+    assert sorted(playwright_renderer._process_table()) == [(10, 1, 10), (11, 10, 10)]
+
+
+@pytest.mark.parametrize(
+    ("script", "expected"),
+    [
+        ("print(' 7  1  7'); print('junk'); print('8 7 9')", [(7, 1, 7), (8, 7, 9)]),
+        ("raise SystemExit(1)", []),
+    ],
+)
+def test_the_process_table_falls_back_to_one_ps_listing(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    script: str,
+    expected: list[tuple[int, int, int]],
+) -> None:
+    """Without /proc the table is one ps listing; bad rows and a failed run add none."""
+    monkeypatch.setattr(playwright_renderer, "_PROC_ROOT", tmp_path / "absent")
+    monkeypatch.setattr(playwright_renderer, "_PS_COMMAND", (sys.executable, "-c", script))
+
+    assert playwright_renderer._process_table() == expected
+
+
+def test_started_groups_follow_each_child_group_but_never_the_workers_own(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Groups started from the helper's group are found transitively, and no others."""
+    own = os.getpgrp()
+    table = [
+        (100, 1, 100),
+        (101, 100, 100),
+        (200, 101, 200),
+        (201, 200, 200),
+        (300, 201, 300),
+        (400, 1, 400),
+        (500, 101, own),
+    ]
+    monkeypatch.setattr(playwright_renderer, "_process_table", lambda: table)
+
+    assert playwright_renderer._started_groups(100) == [200, 300]
 
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX process-group regression")
@@ -10442,7 +10874,7 @@ class _GatedSpawn:
 
 
 def _assert_reaped(process: asyncio.subprocess.Process) -> None:
-    """The helper was killed and waited for, so no process of it is left running."""
+    """Asserts the helper was killed and waited for, so none of it is left running."""
     assert process.returncode is not None
     with pytest.raises(ProcessLookupError):
         os.kill(process.pid, 0)
@@ -12021,7 +12453,7 @@ class _FloodingStandIn(_StandIn):
 
 
 def _assert_reaped(process: asyncio.subprocess.Process) -> None:
-    """The CLI was waited for, so no process of it is left running."""
+    """Asserts the CLI was waited for, so no process of it is left running."""
     assert process.returncode is not None
     with pytest.raises(ProcessLookupError):
         os.kill(process.pid, 0)

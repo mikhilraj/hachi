@@ -1,8 +1,8 @@
 # Application Service Method Comment Structure
 # The docstring of one public workflow method on a worker's application service - a coroutine such
 # as `start_session`, `stop_session`, `relay_segment` or `shutdown`. A private helper (a leading
-# underscore) is outside this template: it carries the summary line, then Args, Returns and Raises
-# where they apply (Google style). Source: python-worker.md §6, §7.4; depth
+# underscore) is outside this template: it carries the summary line, then Args, Returns, Yields and
+# Raises where they apply (Google style). Source: python-worker.md §6, §7.4; depth
 # reference stack/rust-sdk/comment-structures/modules/_template/application/orchestration/services/method.toml
 # (the method block), rendered in PEP 257 + Google style: Args, Returns and Raises replace the
 # source's Parameters and Return Value sections.
@@ -24,7 +24,7 @@ comment_style = '""" … """'
 placement = "first statement of the function body, below the def line"
 max_lines = 70
 line_count = "max_lines counts every line from the summary to the closing quotes, the blank line before each section included: Ruff's Google convention (D410, D411) needs that blank line, so the thirteen required sections at their word minimums already take about 59 lines"
-applies_to = "every public workflow method of the service (a name with no leading underscore); a private helper is called by one workflow and tested through it, so its docstring is the summary line, then Args, Returns and Raises where they apply (Google style), with no prose section"
+applies_to = "every public workflow method of the service (a name with no leading underscore); a private helper holds one step that one workflow or several delegate (code-structures services.toml [structure] private_methods) and is tested through the public methods that reach it, so its docstring is the summary line, then Args, Returns, Yields and Raises where they apply (Google style), with no prose section"
 prefer_single_line = false
 wrap_column = 100
 blank_line_after = true
@@ -64,8 +64,8 @@ example = '''Purpose:
     session; otherwise the method attaches media, starts speech, activates the entry and emits
     opened. It waits no longer than LIFECYCLE_ANSWER_WAIT_SECONDS for that delivery, then returns
     the current live or terminal view without starting a relay after a stop. It performs no speech
-    work, inspects no transcript and persists nothing. Any failure after attachment releases both
-    legs, marks the session failed, frees its slot and emits failed once before raising.'''
+    work, inspects no transcript and persists nothing. Any failure marks the session failed, emits
+    failed once and attempts the release of each tracked leg before raising.'''
 
 # Section 3: Args
 [[sections]]
@@ -94,9 +94,11 @@ name = "Returns"
 required = true
 type = "text"
 min_words = 15
-description = '''The returned value and its guarantee: the model, what it holds, and that it is built
-from the registry's state after the transitions, so a subsequent stop or retried start observes the
-same record. Say that no partial model is ever returned.'''
+description = '''The returned value and its guarantee. A workflow that answers a session names the
+model, what it holds, and that it is the registry's record after the transitions, so a subsequent
+stop or retried start observes the same record; say that no partial model is ever returned. A
+workflow that returns nothing (shutdown, relay_segment) writes `None:` and says what holds once it
+returns: what has ended or been handed on, and what may still be running.'''
 example = '''Returns:
     MediaSession, built from the registry entry after the leg attached and the speech leg started:
     the worker-minted MediaSessionId, the backend's CallSessionId, the CorrelationId, the state, the
@@ -118,8 +120,8 @@ transport failure. Name only what the method itself raises or lets through; a ba
 a review finding.'''
 example = '''Raises:
     SessionLimitReachedError: the process already holds its live-session limit.
-    PortError: a media or speech leg failed; every attached leg is released first. A start that
-        races a stop is not a failure: it returns the terminal view instead (L-127(2)).'''
+    PortError: a media or speech leg failed; each tracked leg's release is attempted first. A
+        start that races a stop is not a failure: it returns the terminal view instead (L-127(2)).'''
 
 # Section 6: Workflow Orchestration
 [[sections]]
@@ -139,8 +141,9 @@ example = '''Workflow Orchestration:
     (6) Activate the entry with the clock's time. (7) Emit opened through session_lifecycle and wait
     for it only up to LIFECYCLE_ANSWER_WAIT_SECONDS [confirm] (L-134). (8) Re-read the session:
     return its terminal view and start no relay when a stop won, otherwise start the relay and
-    return the LIVE view. Any failure after a leg attached releases every attached leg, marks the
-    session failed, frees its slot and emits failed before the error leaves the method (L-126(3)).'''
+    return the LIVE view. Any failure marks the session failed, emits failed and attempts the
+    release of each leg tracked before its open call before the error leaves the method; a leg
+    whose release fails keeps the slot (L-126(3)).'''
 
 # Section 7: Port And Domain Coordination
 [[sections]]
@@ -170,8 +173,8 @@ attached, the registry entry written, the log line written. Say what is not done
 transcript written, no webhook sent, no storage touched.'''
 example = '''Side Effects:
     A telephony media leg is open, a speech leg is started on it, one registry entry exists for the
-    call and one opened lifecycle event was sent. A failure after a leg attached releases every
-    attached leg, leaves one failed record and one failed event, and frees the call's slot. The
+    call and one opened lifecycle event was sent. A failure attempts each tracked leg's release,
+    leaves one failed record and one failed event, and frees the call's slot once released. The
     service emits only allow-listed lifecycle and failure events through log_event
     (media_session_opened, media_session_closed, session_failed, media_session_release_failed,
     media_session_lifecycle_failed) and writes no transcript-shaped log line, no audio, no
@@ -190,9 +193,10 @@ what is never retried. Say that a cancellation is re-raised after the cleanup ru
 example = '''Error Handling:
     The protocol version was checked by verify_control_call before this method ran, so it is not
     rechecked here. A retried start returns the existing starting, live, stopping or terminal
-    session and touches no port (L-127(1)). A transport or speech failure releases every attached
-    leg, marks the session failed, frees its slot, emits failed once and raises with the cause
-    attached (L-126(3)). A release failure is logged and never leaves the session non-terminal. The
+    session and touches no port (L-127(1)). A transport or speech failure marks the session failed,
+    emits failed once, attempts each tracked leg's release and raises with the cause attached
+    (L-126(3)). A release failure is logged, keeps its leg and slot, and never leaves the session
+    non-terminal. The
     HTTP owner may retry a media attach or speech.start on a transport failure, and the service
     itself never retries one; whether a speech.start is retried is provider-dependent,
     [confirm] (L-134). A cancellation runs the same cleanup and is then re-raised.'''
@@ -230,11 +234,12 @@ description = '''That the method is a coroutine, where it awaits, what it guards
 holds across an await: the per-call guard that makes two starts mutually exclusive, and the rule that
 the event loop is never blocked.'''
 example = '''Concurrency:
-    A coroutine on the process's event loop. It awaits the transport, the relay and the clock, and
-    holds no lock across those awaits: the per-call reservation in the registry is written and
-    released without awaiting, which is what makes two concurrent starts for one call mutually
-    exclusive. Two starts for different calls run in parallel. Nothing blocks the loop, because
-    every port call is async.'''
+    A coroutine on the process's event loop. It awaits the transport, the speech leg and the
+    lifecycle delivery and reads the clock with a plain call, ClockPort.now_ms answering at once
+    with no I/O; it holds no lock across an await: the per-call reservation in the registry is
+    written without awaiting, which makes two concurrent starts for one call mutually exclusive.
+    Two starts for different calls run in parallel. Nothing blocks the loop: every I/O port call
+    is awaited.'''
 
 # Section 12: Performance Characteristics
 [[sections]]
@@ -298,15 +303,15 @@ required = true
 type = "text"
 min_words = 12
 description = '''Who calls the public method and why it is public: a route, the lifespan or a relay
-task reaches it as a use case. Its private helpers (leading underscore) carry the short Google form,
-are called by one workflow and are tested through it.'''
+task reaches it as a use case. Its private helpers (leading underscore) carry the short Google form;
+each holds a step that one workflow or several delegate and is tested through the public methods.'''
 example = '''Visibility:
     Public: the router's start endpoint calls it, so it is part of the service's use-case surface.
-    The failure helper that marks the session failed and emits failed is private; only this workflow
-    calls it and a test reaches it through `start_session`.'''
+    The failure helper that marks the session failed and emits failed is private: start, stop, the
+    relay and shutdown share it, and a test reaches it through `start_session`.'''
 
 [notes]
 google_order = "Args, Returns and Raises sit together and in that order, before the prose sections: a caller reads the contract first and the orchestration second."
 raises_is_required = "Raises is a required section on this target: an undocumented exception is the failure a caller cannot handle."
 one_workflow_one_method = "One use case per public method; a second workflow in one method is a review finding."
-cleanup_before_raise = "A failure that leaves a media leg open is a defect; the Side Effects and Error Handling sections must say the cleanup happened."
+cleanup_before_raise = "A failure that forgets a media leg it may have opened is a defect: each leg is tracked before its open call. The Side Effects and Error Handling sections must say the release was attempted, and that a leg whose release fails stays tracked and keeps its slot until a later release succeeds."
