@@ -97,6 +97,33 @@ pub enum MotionPreference {
 }
 
 // graphics/crates/graphics/domain/src/timeline/timeline.rs
+/*
+# Timeline
+
+Purpose:
+The checked tracks one timeline plays together, built from the host's resolved motion numbers: a
+usage ring's sweep is one Track of SweepFraction keyframes, and Engine::play starts it at the host's
+frame time or, under Reduced motion, jumps it to its end state.
+
+Properties:
+- tracks: the tracks, each built through Track's checked constructor.
+- sweep: the one-sweep constructor, whose endpoints SweepFraction::new checks.
+
+Invariants:
+Every track is non-empty with strictly increasing keyframes and every sweep fraction is finite and
+in 0..=1; a timeline reads no clock.
+
+Thread Safety: Plain owned data, stepped by the engine on the binding's one render thread.
+
+Created_on: 28th-Oct-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
 /// The checked tracks one timeline plays together.
 pub struct Timeline {
     /// The tracks, each validated by its constructor.
@@ -109,12 +136,14 @@ impl Timeline {
         Self { tracks }
     }
 
-    /// One sweep from `from` to `to` over the host's `duration_ms`; a zero duration would put two
-    /// keyframes at 0 and is CoreError::Timeline.
+    /// One sweep from `from` to `to` over the host's `duration_ms`. An endpoint that is not a
+    /// finite fraction in 0..=1 (SweepFraction::new) and a zero duration, which would put two
+    /// keyframes at 0, are CoreError::Timeline, and nothing is built.
     pub fn sweep(from: f32, to: f32, duration_ms: u32, easing: Easing) -> Result<Self, CoreError> {
+        let (from, to) = (SweepFraction::new(from)?, SweepFraction::new(to)?);
         let track = Track::sweep_fraction(vec![
-            Keyframe { at_ms: 0, value: SweepFraction(from), easing },
-            Keyframe { at_ms: duration_ms, value: SweepFraction(to), easing: Easing::Linear },
+            Keyframe { at_ms: 0, value: from, easing },
+            Keyframe { at_ms: duration_ms, value: to, easing: Easing::Linear },
         ])?;
         Ok(Self { tracks: vec![track] })
     }
@@ -132,6 +161,42 @@ impl Engine {
         self.timeline = Some(Running { timeline, start });
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The host's sweep duration for these tests; a production sweep takes the host's token.
+    const SWEEP_MS: u32 = 400;
+
+    #[test]
+    fn a_sweep_between_finite_fractions_in_0_to_1_plays() {
+        assert!(Timeline::sweep(0.0, 1.0, SWEEP_MS, Easing::Linear).is_ok());
+        assert!(Timeline::sweep(1.0, 0.25, SWEEP_MS, Easing::Linear).is_ok());
+    }
+
+    #[test]
+    fn an_endpoint_outside_0_to_1_or_not_finite_is_refused() {
+        let refused = [
+            (0.0, 1.5),
+            (-0.1, 1.0),
+            (f32::NAN, 1.0),
+            (0.0, f32::NAN),
+            (0.0, f32::INFINITY),
+            (f32::NEG_INFINITY, 0.5),
+        ];
+        for (from, to) in refused {
+            let sweep = Timeline::sweep(from, to, SWEEP_MS, Easing::Linear);
+            assert!(matches!(sweep, Err(CoreError::Timeline)), "{from} -> {to}");
+        }
+    }
+
+    #[test]
+    fn a_zero_duration_is_refused() {
+        let sweep = Timeline::sweep(0.0, 1.0, 0, Easing::Linear);
+        assert!(matches!(sweep, Err(CoreError::Timeline)));
+    }
+}
 '''
 
 supporting_types_example = '''
@@ -146,13 +211,15 @@ and easing parameter comes from the host, so no motion literal lives here.
 Properties:
 - `Track<P>`: the private, strictly increasing keyframes of one property, built only through
   its checked constructor
-- `SweepFraction`: the ring's 0 to 1 sweep value
+- `SweepFraction`: the ring's sweep value, a finite fraction in 0..=1 built only by its checked
+  constructor
 - `Running`: a playing timeline and its host start time
 
 Invariants:
 A track has at least one keyframe and its keyframes are strictly increasing in at_ms (an equal or
-earlier at_ms is CoreError::Timeline); a reduced timeline jumps to its end state; the core reads
-no clock.
+earlier at_ms is CoreError::Timeline); a SweepFraction is finite and in 0..=1 (NaN, an infinity or
+a value outside the range is CoreError::Timeline); a reduced timeline jumps to its end state; the
+core reads no clock.
 
 Thread Safety:
 Send (plain owned data), not shared across threads: the engine steps the timeline on the binding's
@@ -196,8 +263,25 @@ impl Track<SweepFraction> {
     }
 }
 
-/// The ring's sweep value, in 0..=1, supplied by the host.
-pub struct SweepFraction(pub f32);
+/// The ring's sweep value, a finite fraction in 0..=1 the host supplied; only
+/// SweepFraction::new builds one.
+pub struct SweepFraction(f32);
+
+impl SweepFraction {
+    /// The host's `value` as a sweep fraction once it is finite and in 0..=1; NaN, an infinity
+    /// or a value outside the range is CoreError::Timeline.
+    pub fn new(value: f32) -> Result<Self, CoreError> {
+        if !(0.0..=1.0).contains(&value) {
+            return Err(CoreError::Timeline);
+        }
+        Ok(Self(value))
+    }
+
+    /// The fraction, finite and in 0..=1.
+    pub const fn get(&self) -> f32 {
+        self.0
+    }
+}
 
 /// A playing timeline and the host frame time it started at.
 pub struct Running {
@@ -212,6 +296,7 @@ pub struct Running {
 check = """
 Is every duration and easing parameter the host's, with no literal?
 Are keyframes strictly increasing with a defined start and end, checked by Track::new?
+Is every sweep fraction finite and in 0..=1, checked by SweepFraction::new?
 Does Reduced jump to the end state?
 """
 

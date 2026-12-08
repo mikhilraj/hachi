@@ -32,7 +32,10 @@ primary_export = "build_shaders"
 [documentation]
 comment_structure_ref = "comment-structures/composition_root/"
 use_comment_structure = true
-elements = ["module", "struct", "enum", "trait", "impl", "trait_impl", "method", "function", "inline-field", "inline-constant"]
+elements = [
+  "module", "struct", "enum", "trait", "impl", "trait_impl", "method", "function", "inline-field",
+  "inline-constant",
+]
 
 
 [references]
@@ -76,6 +79,37 @@ type Scalar = naga::Scalar;
 type ArraySize = naga::ArraySize;
 type ModuleInfo = naga::valid::ModuleInfo;
 
+/*
+# build_shaders::run
+
+Purpose:
+The build-shaders command main.rs dispatches: it validates every PipelineKind's WGSL source with
+naga and writes the committed SPIR-V and normalised WGSL trees in one run.
+
+Parameters: None
+
+Returns: Unit once every output is written.
+
+Errors:
+- Shader: a source fails naga's parse or validation; nothing is written.
+- Layout: a source's entry points differ from its kind's; nothing is written.
+- MissingShader or ExtraShader: a kind without its source, or a file no kind owns.
+
+Side Effects: Writes and renames the committed shader outputs under graphics/.
+
+Safety:
+No unsafe code: the command reads and writes files through std::fs and calls naga's safe API, so a
+caller upholds no memory invariant.
+
+Created_on: 28th-Oct-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
 /// Translates every kind's WGSL source into the committed trees; see ShaderTree::build.
 pub fn run() -> Result<(), XtaskError> {
     ShaderTree::under(Path::new(".")).build()
@@ -138,9 +172,9 @@ impl ShaderTree {
 
     /// Fails a missing or an extra source or output, and a source whose reflected entry points
     /// (exact name and stage pairs), bindings (every one of which an entry point must use, a
-    /// sampled texture and a sampler told apart by type), Bin2d storage elements or workgroup size
-    /// differ from its kind's declaration in graphics-domain, or whose uniform block is larger
-    /// than the UNIFORM_BLOCK_BYTES slot.
+    /// sampled texture and a sampler told apart by type), Bin2d record and parameter members
+    /// (names in order, u32 words) or workgroup size differ from its kind's declaration in
+    /// graphics-domain, or whose uniform block is larger than the UNIFORM_BLOCK_BYTES slot.
     pub fn check(&self) -> Result<(), XtaskError> {
         self.check_sources()?;
         let spirv: Vec<(PipelineKind, PathBuf)> = PipelineKind::ALL
@@ -322,54 +356,65 @@ fn reflected_bindings(
     Ok(bindings)
 }
 
-/// Fails a Bin2d source whose storage elements differ from the host's, the layout WorkList::check
-/// sizes its buffers by and compute::prepare packs: binding 0 a runtime-sized array of
-/// BIN_2D_RECORD_BYTES records, each that many bytes of u32 members at consecutive word offsets
-/// (BinInput's day, hour and value), and binding 1 one of atomic u32 bins of WORD_BYTES. naga
-/// validates any layout the kernel reads consistently, so a fourth record member would read
-/// 16-byte strides over the host's 12-byte records. Every other kind fixes no element: its kernel
-/// bounds each array by arrayLength.
+/// Fails a Bin2d source whose record or parameter layout differs from the host's, the layout
+/// WorkList::check sizes its buffers by, compute::prepare packs and UniformBlock::bin_2d fills:
+/// binding 0 a runtime-sized array of BIN_2D_RECORD_BYTES records, each exactly the u32 members
+/// BIN_2D_RECORD_FIELDS names, in that order, at consecutive word offsets; binding 1 one of
+/// atomic u32 bins of WORD_BYTES; binding 2 a uniform of exactly the u32 members
+/// BIN_2D_PARAM_FIELDS names, in that order. Names are compared besides types and offsets: two
+/// u32 members swapped (day and hour, base and count) keep every type, offset and stride and would
+/// read the host's words backwards. naga validates any layout the kernel reads consistently, so a
+/// fourth record member would read 16-byte strides over the host's 12-byte records. Every other
+/// kind fixes no element: its kernel bounds each array by arrayLength.
 fn check_elements(kind: PipelineKind, module: &naga::Module) -> Result<(), XtaskError> {
     if kind != PipelineKind::Compute(ComputeKind::Bin2d) {
         return Ok(());
     }
-    // The element type and stride of the runtime-sized array bound at group 0, `binding`.
-    let element = |binding: u32| {
+    // The type the global bound at group 0, `binding`, declares.
+    let bound = |binding: u32| {
         module.global_variables.iter().find_map(|(_, global)| {
             let slot = global.binding.as_ref()?;
-            if slot.group != 0 || slot.binding != binding {
-                return None;
-            }
-            match module.types[global.ty].inner {
-                TypeInner::Array { base, size: ArraySize::Dynamic, stride } => {
-                    Some((&module.types[base].inner, u64::from(stride)))
-                }
-                _ => None,
-            }
+            (slot.group == 0 && slot.binding == binding).then(|| &module.types[global.ty].inner)
         })
     };
-    let words: Vec<u64> = (0..BIN_2D_RECORD_BYTES / WORD_BYTES).map(|w| w * WORD_BYTES).collect();
-    let record = element(0).is_some_and(|(inner, stride)| match inner {
-        TypeInner::Struct { members, span } => {
-            let offsets: Vec<u64> = members.iter().map(|member| u64::from(member.offset)).collect();
-            let all_u32 = members
-                .iter()
-                .all(|member| module.types[member.ty].inner == TypeInner::Scalar(Scalar::U32));
-            stride == BIN_2D_RECORD_BYTES
-                && u64::from(*span) == BIN_2D_RECORD_BYTES
-                && offsets == words
-                && all_u32
+    // The element type and stride of a runtime-sized array.
+    let element = |inner: &TypeInner| match *inner {
+        TypeInner::Array { base, size: ArraySize::Dynamic, stride } => {
+            Some((&module.types[base].inner, u64::from(stride)))
         }
-        _ => false,
+        _ => None,
+    };
+    let record = bound(0).and_then(element).is_some_and(|(inner, stride)| {
+        stride == BIN_2D_RECORD_BYTES && named_words(module, inner, &BIN_2D_RECORD_FIELDS)
     });
-    let bins = element(1).is_some_and(|(inner, stride)| {
+    let bins = bound(1).and_then(element).is_some_and(|(inner, stride)| {
         stride == WORD_BYTES && *inner == TypeInner::Atomic(Scalar::U32)
     });
-    if record && bins {
-        Ok(())
-    } else {
-        Err(XtaskError::Layout { kind, detail: "storage elements" })
+    if !(record && bins) {
+        return Err(XtaskError::Layout { kind, detail: "storage elements" });
     }
+    if !bound(2).is_some_and(|inner| named_words(module, inner, &BIN_2D_PARAM_FIELDS)) {
+        return Err(XtaskError::Layout { kind, detail: "uniform members" });
+    }
+    Ok(())
+}
+
+/// Whether `inner` is a struct of exactly the u32 members `fields` names, in that order, each at
+/// the next WORD_BYTES offset with nothing after the last: the host packs these words by position,
+/// so a member named out of place would read another field's value.
+fn named_words(module: &naga::Module, inner: &TypeInner, fields: &[&str]) -> bool {
+    let TypeInner::Struct { members, span } = inner else {
+        return false;
+    };
+    let mut next = 0;
+    for (member, field) in members.iter().zip(fields) {
+        let word = module.types[member.ty].inner == TypeInner::Scalar(Scalar::U32);
+        if member.name.as_deref() != Some(*field) || !word || u64::from(member.offset) != next {
+            return false;
+        }
+        next += WORD_BYTES;
+    }
+    members.len() == fields.len() && u64::from(*span) == next
 }
 
 /// Fails the first expected file that is missing and the first file under `dir` no kind expects.
@@ -404,6 +449,54 @@ fn files_under(dir: &Path) -> Result<Vec<PathBuf>, XtaskError> {
     }
     files.sort();
     Ok(files)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The committed Bin2d source, read from graphics/shaders/ beside this crate.
+    fn bin_2d_source() -> String {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../shaders/compute/bin_2d.wgsl");
+        std::fs::read_to_string(path).expect("graphics/shaders/compute/bin_2d.wgsl")
+    }
+
+    /// check_elements over `text` parsed as the Bin2d source.
+    fn bin_2d_elements(text: &str) -> Result<(), XtaskError> {
+        let module = naga::front::wgsl::parse_str(text).expect("the source parses");
+        check_elements(PipelineKind::Compute(ComputeKind::Bin2d), &module)
+    }
+
+    #[test]
+    fn the_committed_bin_2d_layout_matches_the_host() {
+        assert!(bin_2d_elements(&bin_2d_source()).is_ok());
+    }
+
+    #[test]
+    fn swapped_record_members_fail_with_equal_types_and_offsets() {
+        let source = bin_2d_source();
+        let swapped = source.replacen(
+            "    day: u32,\n    hour: u32,",
+            "    hour: u32,\n    day: u32,",
+            1,
+        );
+        assert_ne!(swapped, source);
+        let result = bin_2d_elements(&swapped);
+        assert!(matches!(result, Err(XtaskError::Layout { detail: "storage elements", .. })));
+    }
+
+    #[test]
+    fn swapped_parameter_words_fail_with_equal_types_and_offsets() {
+        let source = bin_2d_source();
+        let swapped = source.replacen(
+            "    base: u32,\n    count: u32,",
+            "    count: u32,\n    base: u32,",
+            1,
+        );
+        assert_ne!(swapped, source);
+        let result = bin_2d_elements(&swapped);
+        assert!(matches!(result, Err(XtaskError::Layout { detail: "uniform members", .. })));
+    }
 }
 
 // graphics/xtask/src/commands/check.rs
@@ -481,8 +574,8 @@ pub enum XtaskError {
     Layout {
         /// The kind.
         kind: PipelineKind,
-        /// What differs: its entry points, bindings, uniform size, storage elements or workgroup
-        /// size.
+        /// What differs: its entry points, bindings, uniform size, storage elements, uniform
+        /// members or workgroup size.
         detail: &'static str,
     },
     /// An artefact file that is not valid TOML.

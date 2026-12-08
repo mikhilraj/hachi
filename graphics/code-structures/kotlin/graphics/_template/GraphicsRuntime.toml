@@ -52,6 +52,32 @@ cross_target = [
 [examples]
 output_example = '''
 // android/graphics/src/main/kotlin/{project_package_path}/graphics/GraphicsRuntime.kt
+/*
+# GraphicsRuntime.kt
+
+Purpose:
+Declares the public entry point feature code calls to check graphics support and open a session. It
+exposes the Android graphics presentation contract and leaves JNI loading to the internal runtime.
+
+Architecture Layer: presentation
+
+Contents:
+- GraphicsRuntime: the public runtime interface and its create(context) factory; its
+  implementation lives in DefaultGraphicsRuntime.kt.
+
+Threading:
+The availability check dispatches to Dispatchers.Default. Each open session has its own render
+thread.
+
+Created_on: 28th-Oct-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
 package {project_package}.graphics
 
 import android.content.Context
@@ -63,7 +89,8 @@ import android.content.Context
  * internal implementation.
  *
  * Properties:
- * - `availability()`: the process-wide, suspend capability answer every runtime instance shares,
+ * - `availability()`: the process-wide, suspend capability answer every runtime instance shares;
+ *   Available until a terminal session failure turns it Unsupported for good,
  * - `openSession()`: one session over the process-wide answer; it starts closed and Unsupported
  *   unless that answer is Available, so a terminal session failure closes every later session.
  *
@@ -74,8 +101,9 @@ import android.content.Context
  *   Unsupported, so every later session starts closed.
  *
  * Lifecycle:
- * `create(context)` takes the application context for the PackageManager Vulkan check and returns
- * the process's one runtime; a session is closed through GraphicsSession.close().
+ * `create(context)` takes the application context for the PackageManager Vulkan check and returns a
+ * new runtime; every instance shares the one process-wide state, so each gives the same answer, and
+ * a session is closed through GraphicsSession.close().
  *
  * Threading:
  * `availability()` runs on Dispatchers.Default; every session call is posted to its render thread.
@@ -94,22 +122,25 @@ public interface GraphicsRuntime {
 
     public fun openSession(): GraphicsSession
 
+    /** The factory: create(context) is the one public way to build a runtime. */
     public companion object {
         /**
          * Purpose:
-         * Creates the process's one runtime over the application context, reading the
-         * PackageManager Vulkan feature and loading the native library on the first availability().
+         * Creates a runtime over the application context. Every instance shares the process-wide
+         * state: the cached capability answer (the PackageManager Vulkan check and the native
+         * library load, run once on the first availability()), the availability the admitted
+         * sessions share and the live set, so two calls give two objects that answer alike.
          *
          * Parameters:
          * - context: the application context used for the capability check and cache location.
          *
-         * Returns: the process-wide GraphicsRuntime.
+         * Returns: a new GraphicsRuntime over the shared process state.
          *
          * Errors: None
          *
          * Lifecycle:
-         * Called once by the composition root; the returned runtime lives for the process and
-         * every session it opens is closed by its owner.
+         * The composition root calls it once and binds the result; the instance holds only the
+         * context and the debug flag, and every session it opens is closed by its owner.
          *
          * Threading:
          * Safe from any thread; availability() dispatches to Dispatchers.Default and sessions
@@ -146,12 +177,16 @@ supporting_types_example = '''
  *
  * Errors:
  * - Unsupported(MissingLibrary): the native library could not load or bind its natives.
- * - Unsupported(MissingVulkan): the device lacks the required Vulkan feature.
+ * - Unsupported(MissingVulkan): the device lacks the required Vulkan feature, or a native session
+ *   could not be created on it.
  * - Unsupported(VersionMismatch): the native ABI version differs from GraphicsAbi.API_VERSION.
+ * - Unsupported(DeviceLost) or Unsupported(NativePanic): a session's terminal failure replaced
+ *   Available for the process.
  *
  * Invariants:
  * Every value is immutable and the hierarchy is closed, so a when over it is exhaustive without
- * an else arm; the process never reports two different answers.
+ * an else arm. The process answer changes at most once, from Available to Unsupported with the
+ * first terminal failure's reason, and never back; every runtime instance reads that one answer.
  *
  * Threading:
  * The values are immutable and safe to share; availability() publishes the process answer from
@@ -167,15 +202,53 @@ supporting_types_example = '''
  * Related_tickets: N/A
  */
 public sealed interface GraphicsAvailability {
+    /** The stack can run on this device. */
     public object Available : GraphicsAvailability
 
+    /** The stack cannot run; `reason` says why and the caller keeps its fallback. */
     public data class Unsupported(public val reason: Reason) : GraphicsAvailability
 
+    /**
+     * Purpose:
+     * Why the stack is unavailable: the one cause an Unsupported answer carries, so the caller can
+     * log it under its own allow-list while it keeps the Compose fallback. It never carries a
+     * message, a device name or a native detail.
+     *
+     * Variants:
+     * - MissingLibrary: the native library failed to load or to bind its natives.
+     * - MissingVulkan: no Vulkan 1.1 feature, no Vulkan loader or a failed nativeCreate.
+     * - VersionMismatch: the library reports an API version other than GraphicsAbi.API_VERSION.
+     * - DeviceLost: a session lost its device after the one recreation, or that recreation failed.
+     * - NativePanic: a native call of a session contained a Rust panic.
+     *
+     * Errors: None
+     *
+     * Invariants:
+     * The set is closed and every Unsupported answer carries exactly one reason: the first terminal
+     * failure's, kept for the process once the answer turned Unsupported.
+     *
+     * Threading:
+     * Immutable enum constants, safe to share and to read from any thread.
+     *
+     * Created_on: 28th-Oct-2026
+     * Created_by: Rusty
+     * Updated_on: N/A
+     * Updated_by: N/A
+     * Reviewed_by: Tech Lead
+     * Review_date: N/A
+     * Domain_expert: Product Owner
+     * Related_tickets: N/A
+     */
     public enum class Reason {
+        /** The native library failed to load or to bind its natives. */
         MissingLibrary,
+        /** No Vulkan 1.1 feature, no loader, or a native session that could not be created. */
         MissingVulkan,
+        /** The library's API version differs from GraphicsAbi.API_VERSION. */
         VersionMismatch,
+        /** A second device loss, or a failed recreation after the first. */
         DeviceLost,
+        /** A contained Rust panic in a native call. */
         NativePanic,
     }
 }
@@ -197,9 +270,9 @@ public sealed interface GraphicsAvailability {
  * - live: every admitted session not yet closed or fallen back, guarded by lock.
  *
  * Lifecycle:
- * create(context) returns the process's one runtime; a session opened while the answer is
- * Available is admitted before its native start, and a terminal failure commits the process
- * answer for good.
+ * create(context) returns a new instance on each call, and every instance shares the companion's
+ * process state; a session opened while the answer is Available is admitted before its native
+ * start, and a terminal failure commits the process answer for good.
  *
  * Threading:
  * availability() runs on Dispatchers.Default; the answer is read volatile and written under one
@@ -257,9 +330,10 @@ internal class DefaultGraphicsRuntime(
         }
     }
 
-    // One answer per process, shared by every runtime instance and every session: the first check
-    // runs once under the lock, and a terminal session failure replaces Available for good and
-    // falls every admitted session back, not only the later ones.
+    /**
+     * The process state every runtime instance shares: one answer, checked once under the lock,
+     * that a terminal session failure replaces for good, falling every admitted session back.
+     */
     internal companion object {
         private const val VULKAN_API_1_1: Int = 0x00401000
         private val lock = Any()
@@ -337,6 +411,7 @@ first cancels that start?
 Do the admitted sessions share one availability that a terminal failure sets once, before any
 terminal status is reported or any teardown runs?
 Does the factory pass the application context and keep DefaultGraphicsRuntime internal?
+Does every runtime instance the factory returns share the one process state and its answer?
 """
 
 [agent_instructions]

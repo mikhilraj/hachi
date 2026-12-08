@@ -1,9 +1,10 @@
 # ============================================================
 # DESIGN RULE: Vulkan synchronisation and barriers
 # ============================================================
-# Applies to: vulkan-infrastructure vk/sync.rs and vk/commands.rs (graphics.md §4.2, §12.3). Two frames in
-# flight, one in_flight fence and one image_available semaphore per frame slot, one render_finished
-# semaphore per swapchain image, and every barrier derived from the jobs' reads and writes.
+# Applies to: vulkan-infrastructure vk/sync.rs and vk/commands.rs (graphics.md §4.2, §12.3). Two
+# frames in flight, one in_flight fence and one image_available semaphore per frame slot, one
+# render_finished semaphore per swapchain image, and every barrier derived from the jobs' reads and
+# writes.
 # Source: graphics.md §12.3, §15.2; design-rules/vulkan/compute.toml.
 
 [metadata]
@@ -32,20 +33,70 @@ barrier from the jobs' reads/writes lists.
 
 [frames]
 count = "MAX_FRAMES_IN_FLIGHT = 2 (a named constant, not a literal)"
-slot = "each slot owns a command pool, a primary command buffer, an image_available semaphore and an in_flight fence"
-wait = "at the start of a frame, wait on the slot's fence (ACQUIRE_TIMEOUT_NS) without resetting it; then check and resolve the frame before anything is acquired (WorkList::check with the device's caps, DrawList::check, then the slot's descriptor sets retired and CommandRecorder::prepare: every declared buffer against the one held for it, at its declared size with every declared usage, the slot's descriptor sets, which resolve every bound BufferId, TextureId and layout, then each running job's and each draw's pipeline and each draw's VertexSource::Buffer), so a rejected frame, such as a Composite draw whose texture was never uploaded, a missing pipeline or a missing vertex buffer, returns its error with the fence still signalled; then acquire; then reset and record the slot's command buffer and end it; and reset the fence only immediately before vkQueueSubmit, so every return before the submit leaves it signalled and the next wait never times out on a fence no submission will signal"
-aborted_acquire = "an acquire that fails acquires nothing and leaves the fence signalled: OUT_OF_DATE recreates the swapchain and returns Skipped, TIMEOUT and NOT_READY return Skipped, SURFACE_LOST returns SurfaceLost and DEVICE_LOST returns DeviceLost; there is nothing to undo"
-abandoned_frame = "a failure after a successful acquire and before a successful submit (recording, vkEndCommandBuffer or vkQueueSubmit itself) abandons the frame explicitly: the fence is reset if it is still signalled, an empty batch that waits image_available[slot] and signals in_flight[slot] is submitted, so the semaphore holds no pending signal and the fence signals again, the swapchain is recreated after vkDeviceWaitIdle before the next acquire (the acquired image was never presented), and the error is returned; a failed submit leaves the reset fence unsignalled and the semaphore signalled, which the same empty batch settles; if that batch cannot be submitted either, the renderer reports VulkanError::Device (FrameStatus::DeviceLost on DEVICE_LOST) and the binding tears it down after vkDeviceWaitIdle, so no fence or semaphore of the frame is waited on or reused"
+slot = """\
+  each slot owns a command pool, a primary command buffer, an image_available semaphore and an \
+  in_flight fence"""
+wait = """\
+  at the start of a frame, wait on the slot's fence (ACQUIRE_TIMEOUT_NS) without resetting it; \
+  then check and resolve the frame before anything is acquired (WorkList::check with the device's \
+  caps, DrawList::check, then the slot's descriptor sets retired and CommandRecorder::prepare: \
+  every declared buffer against the one held for it, at its declared size with every declared \
+  usage, the slot's descriptor sets, which resolve every bound BufferId, TextureId and layout, \
+  then each running job's and each draw's pipeline and each draw's VertexSource::Buffer), so a \
+  rejected frame, such as a Composite draw whose texture was never uploaded, a missing pipeline or \
+  a missing vertex buffer, returns its error with the fence still signalled; then acquire; then \
+  reset and record the slot's command buffer and end it; and reset the fence only immediately \
+  before vkQueueSubmit, so every return before the submit leaves it signalled and the next wait \
+  never times out on a fence no submission will signal"""
+aborted_acquire = """\
+  an acquire that fails acquires nothing and leaves the fence signalled: OUT_OF_DATE recreates the \
+  swapchain and returns Skipped, TIMEOUT and NOT_READY return Skipped, SURFACE_LOST returns \
+  SurfaceLost and DEVICE_LOST returns DeviceLost; there is nothing to undo"""
+abandoned_frame = """\
+  a failure after a successful acquire and before a successful submit (recording, \
+  vkEndCommandBuffer or vkQueueSubmit itself) abandons the frame explicitly: the fence is reset if \
+  it is still signalled, an empty batch that waits image_available[slot] and signals \
+  in_flight[slot] is submitted, so the semaphore holds no pending signal and the fence signals \
+  again, the swapchain is recreated after vkDeviceWaitIdle before the next acquire (the acquired \
+  image was never presented), and the error is returned; a failed submit leaves the reset fence \
+  unsignalled and the semaphore signalled, which the same empty batch settles; if that batch \
+  cannot be submitted either, the renderer reports VulkanError::Device (FrameStatus::DeviceLost on \
+  DEVICE_LOST) and the binding tears it down after vkDeviceWaitIdle, so no fence or semaphore of \
+  the frame is waited on or reused"""
 image_available = "signalled by acquire, waited by the submit; one per frame slot"
-render_finished = "one per swapchain image, so the same semaphore is never signalled again while a present may still wait on it"
-images_in_flight = "a fence list per swapchain image guards the image against reuse across frames; an image still in flight is waited or the frame is skipped"
+render_finished = """\
+  one per swapchain image, so the same semaphore is never signalled again while a present may \
+  still wait on it"""
+images_in_flight = """\
+  a fence list per swapchain image guards the image against reuse across frames; an image still in \
+  flight is waited or the frame is skipped"""
 
 [submission]
 one_submit = "upload, compute and draw are submitted together, then one vkQueuePresentKHR"
-order = "the frame's WorkList jobs run in order, before the render pass; the compute work is outside the render pass (Vulkan 1.1 has no dynamic rendering)"
-barriers = "each job is followed by its derived barrier: a buffer memory barrier from COMPUTE_SHADER write to the stage that next reads, writes or zero-fills the buffer (COMPUTE_SHADER, with SHADER_READ and SHADER_WRITE for a later job's read-write binding, TRANSFER for a readback or a fill, VERTEX_INPUT for a draw whose VertexSource::Buffer names it), and an execution dependency before a later job writes or zero-fills a buffer this one read; a job's own zero-fills are ordered before its dispatch by a TRANSFER-to-COMPUTE_SHADER barrier; a job of no workgroups (an empty Bin2d split, [0, 1, 1]) binds and dispatches nothing, so its zero-fills are its only writes, and its derived barrier runs from TRANSFER write to the stage that next reads or rewrites them"
-frame_entry = "a work list's buffers are retained across frames, and the previous submission runs in the other slot, whose fence this frame never waited: before the frame's first zero-fill, dispatch, readback copy or draw from a VertexSource::Buffer, one global memory barrier (frame_entry in vk/commands.rs) orders every earlier COMPUTE_SHADER, TRANSFER and VERTEX_INPUT access in submission order before the frame's COMPUTE_SHADER, TRANSFER and VERTEX_INPUT work and makes the earlier shader and transfer writes visible to it, so the next frame's zero-fill never races the last frame's final writer and a frame with no job never draws a vertex buffer whose writer had no reader in its own frame"
-render_pass = "one render pass with the colour attachment cleared on load; MSAA 4x through a transient lazily allocated attachment resolved in the same pass"
+order = """\
+  the frame's WorkList jobs run in order, before the render pass; the compute work is outside the \
+  render pass (Vulkan 1.1 has no dynamic rendering)"""
+barriers = """\
+  each job is followed by its derived barrier: a buffer memory barrier from COMPUTE_SHADER write \
+  to the stage that next reads, writes or zero-fills the buffer (COMPUTE_SHADER, with SHADER_READ \
+  and SHADER_WRITE for a later job's read-write binding, TRANSFER for a readback or a fill, \
+  VERTEX_INPUT for a draw whose VertexSource::Buffer names it), and an execution dependency before \
+  a later job writes or zero-fills a buffer this one read; a job's own zero-fills are ordered \
+  before its dispatch by a TRANSFER-to-COMPUTE_SHADER barrier; a job of no workgroups (an empty \
+  Bin2d split, [0, 1, 1]) binds and dispatches nothing, so its zero-fills are its only writes, and \
+  its derived barrier runs from TRANSFER write to the stage that next reads or rewrites them"""
+frame_entry = """\
+  a work list's buffers are retained across frames, and the previous submission runs in the other \
+  slot, whose fence this frame never waited: before the frame's first zero-fill, dispatch, \
+  readback copy or draw from a VertexSource::Buffer, one global memory barrier (frame_entry in \
+  vk/commands.rs) orders every earlier COMPUTE_SHADER, TRANSFER and VERTEX_INPUT access in \
+  submission order before the frame's COMPUTE_SHADER, TRANSFER and VERTEX_INPUT work and makes the \
+  earlier shader and transfer writes visible to it, so the next frame's zero-fill never races the \
+  last frame's final writer and a frame with no job never draws a vertex buffer whose writer had \
+  no reader in its own frame"""
+render_pass = """\
+  one render pass with the colour attachment cleared on load; MSAA 4x through a transient lazily \
+  allocated attachment resolved in the same pass"""
 readback = """
 Publish readback copies after successful submission with its fence. Before returning any result
 other than Presented for a submitted frame, withdraw its batch from poll_readback so redelivery
@@ -54,14 +105,33 @@ poll_readback skips withdrawn batches and checks the fence without blocking. Aft
 frame or headless fence, latch its copies as complete before its reset or destruction, including
 on swapchain recreation.
 """
-teardown = "vkDeviceWaitIdle before a swapchain recreate, before the session is destroyed and before any teardown step of vk/teardown.rs"
+teardown = """\
+  vkDeviceWaitIdle before a swapchain recreate, before the session is destroyed and before any \
+  teardown step of vk/teardown.rs"""
 
 [barrier_rules]
-derivation = "A barrier names the job's write access, the next read's access mask and the queue-family ownership only when it changes; the derivation is a pure function of reads and writes"
-no_manual = "No hand-written barrier outside vk/commands.rs; a new stage or access is added to the derivation and covered by a test"
-hazard = "The derivation reads both jobs' read, write and zero-fill sets: a write followed by a later read (read-after-write), a later write (write-after-write) or a later zero-fill gets a barrier from SHADER_WRITE to that stage's read, shader read-and-write or transfer-write access (a later job's write is a StorageReadWrite binding whose atomics read before they write, so it needs SHADER_READ as well as SHADER_WRITE), and a read followed by a later write or zero-fill (write-after-read) gets an execution dependency to that stage; a read after a write in the same job needs none; an access whose next conflicting access is in a later submission is ordered by that submission's frame-entry barrier"
-descriptors = "a descriptor set is keyed by the resolved buffer handles, the uniform ring and the texture it was written with, allocated from its frame slot's own pool, and retired (the pool reset) only after that slot's in_flight fence signalled"
-layout = "an image layout transition (undefined -> colour attachment, present) is recorded in the same command buffer before the pass"
+derivation = """\
+  A barrier names the job's write access, the next read's access mask and the queue-family \
+  ownership only when it changes; the derivation is a pure function of reads and writes"""
+no_manual = """\
+  No hand-written barrier outside vk/commands.rs; a new stage or access is added to the derivation \
+  and covered by a test"""
+hazard = """\
+  The derivation reads both jobs' read, write and zero-fill sets: a write followed by a later read \
+  (read-after-write), a later write (write-after-write) or a later zero-fill gets a barrier from \
+  SHADER_WRITE to that stage's read, shader read-and-write or transfer-write access (a later job's \
+  write is a StorageReadWrite binding whose atomics read before they write, so it needs \
+  SHADER_READ as well as SHADER_WRITE), and a read followed by a later write or zero-fill \
+  (write-after-read) gets an execution dependency to that stage; a read after a write in the same \
+  job needs none; an access whose next conflicting access is in a later submission is ordered by \
+  that submission's frame-entry barrier"""
+descriptors = """\
+  a descriptor set is keyed by the resolved buffer handles, the uniform ring and the texture it \
+  was written with, allocated from its frame slot's own pool, and retired (the pool reset) only \
+  after that slot's in_flight fence signalled"""
+layout = """\
+  an image layout transition (undefined -> colour attachment, present) is recorded in the same \
+  command buffer before the pass"""
 
 # ============================================================
 # WORKED EXAMPLE: the usage-rings frame
@@ -101,9 +171,12 @@ submission signals.
 """
 
 [enforcement]
-validation = "the validation layer and synchronisation validation flag a missing barrier, a semaphore reuse and an in-use image; a message fails the androidTest suite (§12.5)"
+validation = """\
+  the validation layer and synchronisation validation flag a missing barrier, a semaphore reuse \
+  and an in-use image; a message fails the androidTest suite (§12.5)"""
 tests = "a barrier-derivation unit test covers each read stage and a readback (§15.1)"
-goldens = "a render golden that draws from a compute output covers the barrier path end to end (§15.2)"
+goldens = """\
+  a render golden that draws from a compute output covers the barrier path end to end (§15.2)"""
 
 [quick_check]
 check = """

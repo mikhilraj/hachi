@@ -1,7 +1,8 @@
 # ============================================================
 # DefaultGraphicsSession Code Structure
 # ============================================================
-# The render-thread session: HandlerThread, Choreographer, lifecycle state machine and failures flow.
+# The render-thread session: HandlerThread, Choreographer, lifecycle state machine and failures
+# flow.
 # Source: stack/_blueprints/graphics.md section 11.4 and section 11.5;
 # the design rules and comment structures of .code-generation-config/stack/graphics/.
 
@@ -24,7 +25,8 @@ one_top_level_type = true
 
 [template]
 kotlin_type = "class"
-file_pattern = "android/graphics/src/main/kotlin/{project_package_path}/graphics/DefaultGraphicsSession.kt"
+file_pattern = """\
+  android/graphics/src/main/kotlin/{project_package_path}/graphics/DefaultGraphicsSession.kt"""
 primary_export = "DefaultGraphicsSession"
 
 
@@ -51,6 +53,37 @@ cross_target = [
 [examples]
 output_example = '''
 // android/graphics/src/main/kotlin/{project_package_path}/graphics/DefaultGraphicsSession.kt
+/*
+# DefaultGraphicsSession.kt
+
+Purpose:
+Declares the internal render-thread session behind GraphicsSession: one HandlerThread per session
+receives every native call, drives frames from Choreographer and queues every failure for the
+feature's view model.
+
+Architecture Layer: presentation
+
+Contents:
+- DefaultGraphicsSession: the internal session the runtime opens; GraphicsSession, GraphicsStatus
+  and FrameStats, the public contract and values it carries, live in their own files.
+
+Threading:
+Every native call runs on the session's render thread; surfaceDestroyed and every off-thread close()
+wait for it on a latch.
+
+Lifecycle:
+Opened by the runtime, started by the host's lifecycle and closed once, through close() or a
+terminal failure, which drives nativeDestroy and then closes the failure queue.
+
+Created_on: 28th-Oct-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
 /**
  * Purpose:
  * The one render-thread session: it owns a HandlerThread, posts every native call to it, drives
@@ -67,25 +100,25 @@ output_example = '''
  * A non-admitted session starts closed and never calls native code; an admitted one joins the live
  * set before its native start is scheduled, and the start runs only while no terminal failure has
  * committed since. `surfaceCreated` drives nativeSurfaceCreated, and a frame runs only on an
- * attached surface resized without error. One holder is attached at a time: attaching it again is
- * a no-op, another before detach() is an IllegalStateException, and each attach() registers a
- * callback that ignores earlier registrations. A lost surface is rebuilt and a lost device
- * recreated once in their own render-thread messages, each only on the platform surface that was
- * live when it was queued; every first-loss DEVICE_LOST is reported after its recreation is
- * queued. UNSUPPORTED (a missing Vulkan loader), a PANIC or a loss after the recreation (the
- * second, classified as it arrives) is terminal: its status is reserved, then the process and
- * every admitted session turn Unsupported in one assignment of their shared availability, with the
- * reason the process lock selected, before any collector hears of it and before any teardown
- * starts; whichever teardown runs (this session's own, or a close() an availability collector
- * makes) reports the reserved status once, before nativeDestroy and the failure queue's close.
- * `ON_STOP` removes the frame callback, `trimMemory` drives nativeTrimMemory, and `close()`
- * (idempotent, attach refused once it began) drives nativeDestroy and then closes the queue.
+ * attached surface resized without error. One holder is attached at a time: attaching it again is a
+ * no-op, another before detach() is an IllegalStateException, and each attach() registers a
+ * callback that never acts on a later registration's surface. A lost surface is rebuilt and a lost
+ * device recreated once in their own render-thread messages, each only on the platform surface live
+ * when it was queued; every first-loss DEVICE_LOST is reported after its recreation is queued.
+ * UNSUPPORTED (a missing Vulkan loader), a PANIC or a loss after the recreation (classified as it
+ * arrives) is terminal: its status is reserved, then the process and every admitted session turn
+ * Unsupported in one assignment of their shared availability, with the reason the process lock
+ * selected, before any collector hears of it or any teardown starts; whichever teardown runs (this
+ * session's own, or a close() an availability collector makes) reports it once, after nativeDestroy
+ * and before the failure queue's close. `ON_STOP` removes the frame callback, `trimMemory` drives
+ * nativeTrimMemory and `close()`, idempotent and refusing a later attach, drives nativeDestroy.
  *
  * Threading:
- * One HandlerThread per session; surfaceDestroyed invalidates its surface generation under the
- * lock every native acquisition holds, then posts the release and waits on a latch outside it;
- * every close() caller off the render thread waits for the one native teardown, and close() on
- * the render thread runs it inline, even one an off-thread close() queued and that has not run.
+ * One HandlerThread per session; surfaceDestroyed invalidates its generation under the lock each
+ * acquisition holds, then waits outside it until its registration's own generation is released,
+ * even after detach() or close() took the registration; close() waits for the one teardown off the
+ * render thread and runs it inline on it, so each close(), a re-entrant one too, ends after
+ * nativeDestroy.
  *
  * Created_on: 28th-Oct-2026
  * Created_by: Rusty
@@ -128,7 +161,7 @@ internal class DefaultGraphicsSession(
     // Counted down once the one native teardown finished; every off-render close() waits on it.
     private val tornDown = CountDownLatch(1)
     // The terminal status giveUp reserved before committing the fallback; whichever teardown runs
-    // reports it once, before nativeDestroy and the queue's close. Render-thread confined.
+    // reports it once, after nativeDestroy and before the queue's close. Render-thread confined.
     private var reservedStatus: GraphicsStatus? = null
     private var handle: Long = 0L
     private var recreated = false
@@ -164,6 +197,12 @@ internal class DefaultGraphicsSession(
     // an earlier registration (a detached holder's, or this holder's before a detach and reattach)
     // never takes, resizes or releases the surface of the registration that replaced it.
     private fun callbackFor(owner: SurfaceHolder, number: Int) = object : SurfaceHolder.Callback {
+        // The generation this registration's surfaceCreated started and its own surfaceDestroyed
+        // has not released, 0 for none; guarded by surfaceLock. It outlives the registration, so a
+        // surfaceDestroyed the platform dispatched before detach() or close() took the
+        // registration away still releases that generation and waits for it.
+        private var created: Int = 0
+
         // Called under surfaceLock: this registration is the attached one, and for its holder.
         private fun current(holder: SurfaceHolder): Boolean =
             holder === owner && surface === owner && registration == number
@@ -171,7 +210,10 @@ internal class DefaultGraphicsSession(
         override fun surfaceCreated(holder: SurfaceHolder) {
             val generation = synchronized(surfaceLock) {
                 if (!current(holder)) return
-                surfaceGenerations.incrementAndGet().also { liveSurface = it }
+                surfaceGenerations.incrementAndGet().also {
+                    liveSurface = it
+                    created = it
+                }
             }
             post {
                 if (handle == 0L || generation != liveSurface) return@post
@@ -205,11 +247,16 @@ internal class DefaultGraphicsSession(
         // thread stay alive until the next surfaceCreated or close(). The generation turns invalid
         // under surfaceLock, so an acquisition either finished before it (and the release below
         // undoes it) or never starts; the release, of that generation only, is waited for outside
-        // the lock, and none is posted when no surface was created.
+        // the lock, and none is posted when no surface was created. A callback the platform
+        // dispatched before detach() or close() took its registration away still releases its own
+        // generation and waits: run before the teardown close() queued, its release drops the
+        // window itself; run after it, nativeDestroy already dropped the window with the session;
+        // and a post refused because that teardown quit the render thread follows nativeDestroy.
         override fun surfaceDestroyed(holder: SurfaceHolder) {
             val releasedGeneration = synchronized(surfaceLock) {
-                if (!current(holder)) return
-                liveSurface.also { liveSurface = 0 }
+                if (holder !== owner) return
+                if (current(holder)) liveSurface = 0
+                created.also { created = 0 }
             }
             if (releasedGeneration != 0) postAndWait { releaseSurface(releasedGeneration) }
         }
@@ -356,7 +403,9 @@ internal class DefaultGraphicsSession(
     // a second concurrent one included, returns only once nativeDestroy has finished. On the
     // render thread the teardown runs inline, so it never waits on itself; a teardown an
     // off-thread close() queued but that has not run yet is claimed and run here, so this call too
-    // returns only after nativeDestroy, and the queued one finds it done.
+    // returns only after nativeDestroy, and the queued one finds it done. A close() re-entering
+    // the running teardown (from a collector it reports to, on this thread) returns at once, and
+    // after nativeDestroy too: the teardown reaches no collector before nativeDestroy finished.
     override fun close() {
         beginClose()
         if (Thread.currentThread() === thread) tearDown() else tornDown.await()
@@ -388,17 +437,10 @@ internal class DefaultGraphicsSession(
     }
 
     // Runs once, whoever claims it first: the inline close() on the render thread or the message
-    // an off-thread close() posted; a second call returns at once.
+    // an off-thread close() posted; a second call, a re-entrant one included, returns at once.
     private fun tearDown() {
         if (!teardownClaimed.compareAndSet(false, true)) return
         try {
-            // The status giveUp reserved, once and before anything is destroyed, with the queue
-            // still open: its fallback is already committed, as giveUp reserves it on this thread
-            // just before the commit and a teardown runs only on this thread.
-            reservedStatus?.let { status ->
-                reservedStatus = null
-                report(status)
-            }
             started = false
             frameArmed = false
             surfaceAttached = false
@@ -406,9 +448,18 @@ internal class DefaultGraphicsSession(
             renderReady = false
             Choreographer.getInstance().removeFrameCallback(frameCallback)
             // nativeDestroy drops the attached surface with the session, so no separate release.
+            // It runs before anything here can reach a collector, so a close() a collector makes
+            // on this thread, re-entering this teardown, returns after nativeDestroy.
             if (handle != 0L) {
                 NativeGraphics.nativeDestroy(handle)
                 handle = 0L
+            }
+            // The status giveUp reserved, once, with the queue still open: its fallback is
+            // already committed, as giveUp reserves it on this thread just before the commit and
+            // a teardown runs only on this thread.
+            reservedStatus?.let { status ->
+                reservedStatus = null
+                report(status)
             }
             onClosed(this)
             // quitSafely() lets the already-queued messages run; each finds the session closed.
@@ -646,8 +697,9 @@ supporting_types_example = '''
  *
  * Lifecycle:
  * The session is created by the runtime, starts on the first start(), and close() is idempotent:
- * every caller off the render thread returns after the one native teardown; GraphicsSurface calls
- * close() when its view is released for good, and attach() after close began registers nothing.
+ * every call, a re-entrant one on the render thread included, returns after the one nativeDestroy;
+ * GraphicsSurface calls close() when its view is released for good, and attach() after close began
+ * registers nothing.
  *
  * Threading:
  * Every call posts to the session's one HandlerThread; the flows are observed from the caller.
@@ -722,17 +774,27 @@ public interface GraphicsSession {
  * Related_tickets: N/A
  */
 public enum class GraphicsStatus(public val code: Int) {
+    /** The call succeeded. */
     OK(GraphicsAbi.STATUS_OK),
+    /** The surface is lost; the session rebuilds it. */
     SURFACE_LOST(GraphicsAbi.STATUS_SURFACE_LOST),
+    /** The device is lost; the session recreates it once. */
     DEVICE_LOST(GraphicsAbi.STATUS_DEVICE_LOST),
+    /** The device cannot run the stack. */
     UNSUPPORTED(GraphicsAbi.STATUS_UNSUPPORTED),
+    /** A stale, forged, destroyed or poisoned handle. */
     INVALID_HANDLE(GraphicsAbi.STATUS_INVALID_HANDLE),
+    /** A malformed scene update. */
     CODEC_MISMATCH(GraphicsAbi.STATUS_CODEC_MISMATCH),
+    /** A cap would be passed. */
     LIMIT_EXCEEDED(GraphicsAbi.STATUS_LIMIT_EXCEEDED),
+    /** A contained panic; the session is poisoned. */
     PANIC(GraphicsAbi.STATUS_PANIC),
     ;
 
+    /** The mapping from a native status code to its entry. */
     public companion object {
+        /** The entry whose code is `code`; an unknown code is PANIC, never an exception. */
         public fun fromCode(code: Int): GraphicsStatus =
             entries.firstOrNull { it.code == code } ?: PANIC
     }
@@ -775,7 +837,9 @@ public data class FrameStats(
     public val computeNs: Long?,
     public val dropped: Int,
 ) {
+    /** The value a session publishes before its first frame. */
     public companion object {
+        /** No time measured and no frame dropped. */
         public val ZERO: FrameStats = FrameStats(0L, null, null, 0)
     }
 }
@@ -790,7 +854,10 @@ Does UNSUPPORTED, a PANIC or a second device loss (classified as it arrives) set
 the reason the process lock selected, for the process and in one assignment of the admitted
 sessions' shared availability, before its status is reported and before any teardown starts?
 Is that status reserved first and reported once by whichever teardown runs, a close() from an
-availability collector included, before nativeDestroy?
+availability collector included, after nativeDestroy and before the failure queue closes?
+Does every close(), one a collector makes on the render thread included, return after
+nativeDestroy, and does surfaceDestroyed return only after its surface's release, also when
+detach() or close() took its registration away first?
 Is an admitted session live before its native start, and does a fallback cancel a start not run?
 Is one holder attached at a time, with a callback per attach(), and is a callback of an earlier
 registration (a detached holder's, or the same holder's before a reattach) ignored?
