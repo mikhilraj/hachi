@@ -90,7 +90,7 @@ One actor, one `static let shared`, one `nonisolated let` per surface and two li
 
 The surfaces are `nonisolated let` because they are `Sendable` values with their own locks. Reading `sdk.loans` does not hop to the actor; only `initialize` and `shutdown` are isolated; the five read-only members are `nonisolated` so a host can read them outside the actor.
 
-The five read-only members are computed over the actor's `nonisolated let` fields, so they need no lock. `version` is the package version, `coreVersion` is the native library's, and `capabilities` is the frozen set `CorePhase` reads once; all three are stable after `.ready` and return a neutral value before it.
+The five read-only members are computed over the actor's `nonisolated let` fields, so they need no lock. `version` is the package version and is the same in every state. `coreVersion` is the native library's and `capabilities` is the frozen set read once at start-up; both come from the `SdkGraph` the facade publishes at `.ready`, so they are stable while the state is `.ready` and return a neutral value (empty) before it and after `shutdown()`.
 '''
 
 # ============================================================
@@ -230,7 +230,7 @@ The facade imports `Foundation` for `URL` and `FileManager`, and the kernel and 
 
 No `UIKit`, no `SwiftUI` and no `Combine` in this file. A UI import would make the facade unusable in a test target that has no host app, and `Combine` would add a second observation path beside `SdkStateStream`.
 
-The umbrella root `{swift_module_prefix}` re-exports the six public contract targets (`{swift_module_prefix}Kernel`, `{swift_module_prefix}CommonApi`, and the module `*Api` targets) via `@_exported import` in its `Exports.swift` (matching `package_targets.toml` and `layer-dependencies.toml`), so a host importing `{swift_module_prefix}` sees the facade and every public surface without naming internal targets. `@_exported` is never used on any implementation or FFI target.
+The umbrella root `{swift_module_prefix}` re-exports the six public contract targets (`{swift_module_prefix}Kernel`, `{swift_module_prefix}CommonApi`, and the four module `*Api` targets) via `@_exported import` in its `Exports.swift` (`exports_example` below, matching `package_targets.toml` and `layer-dependencies.toml`), so a host importing `{swift_module_prefix}` sees the facade and every public surface without naming internal targets. `@_exported` appears in exactly two files: that `Exports.swift`, and the `Exports.swift` of the binary owner `{swift_module_prefix}SharedFFIInfrastructure`, which re-exports the 12 generated `{swift_module_prefix}FFI{Namespace}` targets to `{swift_module_prefix}SharedCoreInfrastructure` only (`dependency_owner/binary_owner.toml`). No other implementation target uses it, and `{Project}CoreFFI` is never re-exported.
 '''
 
 [imports.ordering]
@@ -349,6 +349,10 @@ public actor {swift_module_prefix} {
         }
     }
 
+    /// The SDK package version `version` reports; named once, never spelled at a use site.
+    private nonisolated let packageVersion = SdkVersion(major: 1, minor: 0, patch: 0)
+
+    /// The lifecycle; a new reader gets the current value first, then every change.
     public nonisolated var state: SdkStateStream<SdkState> {
         SdkStateStream(value: { self.snapshots.value.phase }, changes: SdkEventStream {
             let updates = await self.snapshots.stream.changes().subscribe()
@@ -361,6 +365,27 @@ public actor {swift_module_prefix} {
             }
         })
     }
+
+    /// True once `state` is `.ready`; a convenience over `state`, never a second flag.
+    public nonisolated var isInitialized: Bool {
+        snapshots.value.phase == .ready
+    }
+
+    /// The SDK package version; the same value in every state.
+    public nonisolated var version: SdkVersion {
+        packageVersion
+    }
+
+    /// The native core's version string; empty until `state` is `.ready`.
+    public nonisolated var coreVersion: String {
+        snapshots.value.graph?.coreVersion ?? ""
+    }
+
+    /// The capabilities read once at start-up; empty until `state` is `.ready`, frozen after.
+    public nonisolated var capabilities: Set<Capability> {
+        snapshots.value.graph?.capabilities ?? []
+    }
+
     private var startup: Task<BootstrapContext, Error>?
     private var isStopping = false
     private var startID: UUID?
@@ -488,24 +513,44 @@ struct FacadeTests {
             Issue.record("unexpected error: \(error)")
         }
     }
+
+    /// The read-only members are neutral before `.ready` and again after `shutdown()`.
+    @Test
+    func readOnlyMembersFollowTheLifecycle() async throws {
+        let sdk = {swift_module_prefix}()
+        #expect(!sdk.isInitialized)
+        #expect(sdk.coreVersion.isEmpty)
+        #expect(sdk.capabilities.isEmpty)
+        #expect(sdk.version.description == "1.0.0")
+
+        try await sdk.initialize(config: deskConfig())
+        #expect(sdk.isInitialized)
+        #expect(sdk.version.description == "1.0.0")
+
+        await sdk.shutdown()
+        #expect(!sdk.isInitialized)
+        #expect(sdk.coreVersion.isEmpty)
+        #expect(sdk.capabilities.isEmpty)
+    }
 }
 
 // A worked call once `state` is `.ready`:
 //
 // let sdk = {swift_module_prefix}.shared
-// let loan = try await sdk.loans.borrow(isbn: "978-0-00-000000-0", memberId: try MemberId(
-//     validating: "M-1042"))
-// let fine = try await sdk.fines.assess(loanId: loan.id, daysLate: 3)  // 3 x 500 minor units
-// #expect(fine.amount.minorUnits == 1_500)
-// #expect(fine.amount.currency.rawValue == "GBP")
-// let receipt = try await sdk.receipts.forLoan(loan.id)
-// #expect(receipt.total.minorUnits == loan.deposit.minorUnits + fine.amount.minorUnits)
+// let loanId = try LoanId(validating: "LN-1042")
+// let renewal = try await sdk.loans.renew(loanId, days: 14)
+// #expect(renewal.dueOn == CalendarDay(2026, 10, 31))
+// let owed = try await sdk.fines.outstanding(for: try MemberId(validating: "M-1042"))
+// #expect(owed.minorUnits == 4_500)
+// let receipt = try await sdk.fines.settle(fineID: try FineId(validating: "FN-1042"))
+// #expect(receipt.loanId == loanId)
+// #expect(receipt.amount == owed)
 //
 // Error path: a renewal on a loan that already has a hold behind it fails, and the hold
 // queue is unchanged:
 //
 // do {
-//     _ = try await sdk.loans.renew(loan.id, days: 14)
+//     _ = try await sdk.loans.renew(loanId, days: 14)
 // } catch let error as SdkError {
 //     guard case .conflict(let code) = error else {
 //         Issue.record("wrong error: \(error)")
@@ -513,4 +558,32 @@ struct FacadeTests {
 //     }
 //     #expect(code == ErrorCodes.itemNotAvailable)
 // }
+'''
+
+exports_example = '''
+// Sources/{swift_module_prefix}/Exports.swift
+//
+// ## Provides
+// The six public contract targets, re-exported so a host imports `{swift_module_prefix}` alone.
+//
+// ## Architecture Layer: composition root
+// ## SwiftPM Target: {swift_module_prefix}
+//
+// Created_on: 31st-Oct-2026
+// Created_by: Rusty
+// Updated_on: N/A
+// Updated_by: N/A
+// Reviewed_by: Tech Lead
+// Review_date: N/A
+// Domain_expert: Product Owner
+// Related_tickets: N/A
+
+// The kernel, the common api and one row per module api target. An implementation target, a
+// generated target and the two test-time targets are never re-exported from the facade.
+@_exported import {swift_module_prefix}Kernel
+@_exported import {swift_module_prefix}CommonApi
+@_exported import {swift_module_prefix}EntryApi
+@_exported import {swift_module_prefix}KioskApi
+@_exported import {swift_module_prefix}LendingApi
+@_exported import {swift_module_prefix}MembersApi
 '''

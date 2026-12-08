@@ -160,18 +160,20 @@ one_member_per_line = true
 # ============================================================
 
 [template]
-visibility = "public"
+visibility = "package for a contract fake (Testing), public for a surface fake (TestingSurfaces)"
 declaration = "actor"
-name_pattern = "Fake{Name}"
+name_pattern = "Fake{Name} for a contract fake, Fake{Surface} for a surface fake"
 body = '''
-public actor Fake{Name}: {Contract} {
-    public enum Call: Sendable, Equatable {
+// A contract fake (Fakes/Fake{Name}.swift in {swift_module_prefix}Testing): its contract and the
+// contract's models are package, so the type, the log, the initialiser and each member are package.
+package actor Fake{Name}: {Contract} {
+    package enum Call: Sendable, Equatable {
         case {member}({argument}: {Type})
     }
 
-    public private(set) var calls: [Call] = []
+    package private(set) var calls: [Call] = []
     private var nextFailure: {Error}?
-    private var scripted: [Response] = []
+    private var scripted: [{Return}] = []
 
     package init() {}
 
@@ -179,11 +181,11 @@ public actor Fake{Name}: {Contract} {
         nextFailure = error
     }
 
-    public func script(_ response: Response) {
+    package func script(_ response: {Return}) {
         scripted.append(response)
     }
 
-    public func {member}(_ {argument}: {Type}) async -> Result<{Return}, {Error}> {
+    package func {member}(_ {argument}: {Type}) async -> Result<{Return}, {Error}> {
         calls.append(.{member}({argument}: {argument}))
         if let error = nextFailure {
             nextFailure = nil
@@ -193,20 +195,58 @@ public actor Fake{Name}: {Contract} {
         return .success(scripted.removeFirst())
     }
 }
+
+// A surface fake (Surfaces/Fake{Surface}.swift in {swift_module_prefix}TestingSurfaces): its
+// surface is public, so the type, the log and every scripting member are public for a host test;
+// a model with a package initialiser is built here from public fields, never by the host.
+public actor Fake{Surface}: {Surface} {
+    public enum Call: Sendable, Equatable {
+        case {member}({argument}: {Type})
+    }
+
+    public private(set) var calls: [Call] = []
+    private var nextFailure: SdkError?
+    private var scripted: [{Model}] = []
+
+    public init() {}
+
+    public func failNext(with error: SdkError) {
+        nextFailure = error
+    }
+
+    public func script({field}: {FieldType}) {
+        scripted.append({Model}({field}: {field}))
+    }
+
+    public func {member}(_ {argument}: {Type}) async throws -> {Model} {
+        calls.append(.{member}({argument}: {argument}))
+        if let error = nextFailure {
+            nextFailure = nil
+            throw error
+        }
+        guard !scripted.isEmpty else {
+            throw SdkError.unavailable(code: ErrorCodes.backendUnavailable)
+        }
+        return scripted.removeFirst()
+    }
+}
 '''
 notes = '''
 One file per contract in `Fakes/` and per surface in `Surfaces/`. Contract fakes ship in
 `{swift_module_prefix}Testing` for the SDK's own test targets. Surface fakes ship in the host-facing
 `{swift_module_prefix}TestingSurfaces` test-time product that an external app's test target adds.
-Both are main-source test-time artefacts at the SDK's version and have no ABI dump. A fake is a real
-implementation: it conforms to the contract or surface, answers from a scripted queue, records each
-call and can fail the next call with the interface's error type.
+Both are main-source test-time artefacts at the SDK's version: they have no ABI dump and carry no
+`Since:` line. A fake is a real implementation: it conforms to the contract or surface, answers from
+a scripted queue, records each call and can fail the next call with the interface's error type.
 
-A contract protocol in this package is `package`, and most of its models are `package` too, so the
-conformance members and package-typed initialisers and calls are `package` as well: a `public`
-method may not name a `package` type in its signature. `{swift_module_prefix}Testing` is therefore
-in-package test support, not a host-facing product. The surface protocols are `public`, so every
-`Fake{Surface}` and all of its scripting and recording API are `public` for an external host test.
+A contract protocol in this package is `package`, and most of its models are `package` too, so a
+contract fake is `package` throughout: the type, its `Call` enum, `calls`, its initialiser,
+`failNext(with:)`, the script setters and every conformance member. A `public` method may not name a
+`package` type in its signature, and a `public` member of a `package` type is never visible outside
+the package, so a contract fake declares no `public` member. `{swift_module_prefix}Testing` is
+therefore in-package test support, not a host-facing product. The surface protocols are `public`, so
+every `Fake{Surface}` and all of its scripting and recording API are `public` for an external host
+test. The template body shows both forms.
 
 A contract with a synchronous requirement cannot be an actor: `Clock.now()`,
 `KeyProvider.databaseKey()`, `AgentEventSinkContract.onEvent` and the two gate predicates must answer
@@ -305,7 +345,7 @@ copy = "the call log a test reads is a copy; mutating the returned array cannot 
 # ============================================================
 
 [properties]
-default_visibility = "public"
+default_visibility = "package for a contract fake; public for a surface fake"
 val_only = "true"
 calls = "`package private(set) var calls` for a contract fake; `public private(set) var calls` for a surface fake"
 constructor_properties = false
@@ -316,12 +356,13 @@ mutable_state = [
     "the state source or broadcast channel a surface fake publishes through",
 ]
 notes = '''
-The public properties are read-only views: `calls`, the typed logs and a stream the fake returns.
-The mutable backing fields are `private`. A fake has no constructor dependencies and no
-dispatcher: `init()` takes nothing and the fake answers from its queue on the actor's executor.
+The exposed properties are read-only views, `package` on a contract fake and `public` on a surface
+fake: `calls`, the typed logs and a stream the fake returns. The mutable backing fields are
+`private`. A fake has no constructor dependencies and no dispatcher: `init()` takes nothing and the
+fake answers from its queue on the actor's executor.
 
-A contract fake's `calls` is `package private(set)` when its `Call` values are package-typed, so
-the SDK's own tests read it but only the fake appends. A surface fake's `calls` is
+A contract fake's `calls` is `package private(set)`, like every other member of the package-only
+contract fake, so the SDK's own tests read it but only the fake appends. A surface fake's `calls` is
 `public private(set)`, so an external host test can read it. A surface with two commands adds
 `approveCalls` and `denyCalls`, each a separate array of the id type, because a screen test usually
 asserts one command and should not filter the full log for it. `FakeMembers` adds `signInCalls`,
@@ -375,25 +416,28 @@ why no mocking library is a package dependency.
 
 [[methods.common]]
 name = "failNext"
-signature = "public func failNext(with error: {Error})"
+signature = "package func failNext(with error: {Error})"
 returns = "Void"
 description = '''
 Arms the next override call to answer this error instead of the scripted response. One-shot: the
 slot clears after it is consumed, so a second call answers from the queue or the default. The call
-that fails is still appended to `calls`, in order, before the error is returned.
+that fails is still appended to `calls`, in order, before the error is returned. A contract fake
+declares it `package` with the contract's error; a surface fake declares
+`public func failNext(with error: SdkError)` so a host test can arm it.
 '''
 
 [[methods.common]]
 name = "script"
-signature = "public func script(_ response: Response)"
+signature = "package func script(_ response: {Return})"
 returns = "Void"
 description = '''
 Queues one response for the next matching call. A member with several answering members has one
 queue each and a named setter, such as `scriptRenewal` or `scriptFinePayment`, so a queued renewal
 cannot be consumed by a fine payment. An unscripted call answers the fake's documented default,
-never a crash. A surface fake whose response model has a `package` initialiser adds a public
-overload of the setter that takes the model's fields, so a host test outside the package can
-script it.
+never a crash. A contract fake's setter is `package`, like the rest of the contract fake. A surface
+fake's setter is `public`, and a surface fake whose response model has a `package` initialiser adds
+a public overload of the setter that takes the model's fields, so a host test outside the package
+can script it.
 '''
 
 [[methods.common]]
@@ -459,8 +503,11 @@ notes = '''
 A fake uses the `infrastructure/adapters` element templates, because it implements a contract or a
 surface exactly as an adapter does, with an `Implements:` section. There is no separate testing
 element set. The file header uses bare `//` lines before the first `import` with the stakeholder
-lines (never `/* */` or `/** */`); the type and every public member carry a `///` DocC comment. The type comment states purpose, `Implements:`,
-guarantees and `Since:`; a member comment states what it records and what it answers.
+lines (never `/* */` or `/** */`); the type and every member it exposes carry a `///` DocC comment.
+The type comment states purpose, `Implements:` and guarantees; a member comment states what it
+records and what it answers. Neither testing target is API, so a fake drops the adapter templates'
+`Since:` section: no type and no member of a fake carries a `Since:` line (explicit-api.toml and
+api-evolution.toml give the test-time targets no `Since:` and no baseline).
 
 The `class` element is the actor or final class itself; `extension` covers a fake split across
 files by family, such as the plan members in a separate file; `property` covers `calls` and each
@@ -518,10 +565,8 @@ import {swift_module_prefix}LendingDomain
 ///
 /// Guarantees:
 /// - An unscripted call answers `.unavailable`, never a crash
-/// - `failNext` affects exactly one call
+/// - `failNext` affects exactly one call, whichever member receives it
 /// - `calls` is a copy; a test cannot mutate the log
-///
-/// Since: 1.0.0
 ///
 /// Created_on: 31st-Oct-2026
 /// Created_by: Rusty
@@ -531,7 +576,7 @@ import {swift_module_prefix}LendingDomain
 /// Review_date: N/A
 /// Domain_expert: Product Owner
 /// Related_tickets: N/A
-public actor FakeLoansCore: LoansCoreContract {
+package actor FakeLoansCore: LoansCoreContract {
     /// One recorded call, as a value a test can match.
     package enum Call: Sendable, Equatable {
         case renew(reference: LoanReference)
@@ -587,35 +632,53 @@ public actor FakeLoansCore: LoansCoreContract {
         return .success(fineReplies.removeFirst())
     }
 
+    /// Settles the fine through `payFine`, so the same call is recorded and the same slot read.
     package func settleFine(
         fineId: FineId, amount: Money, receiptId: ReceiptId?, correlationId: CorrelationId?
     ) async -> Result<Receipt, PortError> {
         await payFine(fineId: fineId, amount: amount)
     }
 
+    /// Renews through `renew`, so the same call is recorded and the same slot read.
     package func renewLoan(_ id: LoanId, days: Int) async -> Result<RenewalOutcome, PortError> {
         return await renew(LoanReference(id.rawValue))
     }
 
+    /// Records the day and the limit, then answers the armed error or `.unavailable`.
     package func overdueLoans(on day: CalendarDay, limit: Int) async
         -> Result<[OverdueLoan], PortError> {
         calls.append(.overdueLoans(day: day, limit: limit))
+        if let error = nextFailure {
+            nextFailure = nil
+            return .failure(error)
+        }
         return .failure(.unavailable)
     }
 
+    /// Records the loan and the day, then answers the armed error or `.unavailable`.
     package func renewalEligibility(_ id: LoanId, on day: CalendarDay) async
         -> Result<CalendarDay, PortError> {
         calls.append(.renewalEligibility(id: id, day: day))
+        if let error = nextFailure {
+            nextFailure = nil
+            return .failure(error)
+        }
         return .failure(.unavailable)
     }
 
+    /// Renews through `renew` and answers the receipt number of the scripted outcome.
     package func renewLoan(_ id: LoanId, until day: CalendarDay) async
         -> Result<ReceiptNumber, PortError> {
         return await renew(LoanReference(id.rawValue)).map { $0.receipt }
     }
 
+    /// Records the fine, then answers the armed error or `.unavailable`.
     package func fine(_ id: FineId) async -> Result<(loanId: LoanId, amount: Money), PortError> {
         calls.append(.fine(id: id))
+        if let error = nextFailure {
+            nextFailure = nil
+            return .failure(error)
+        }
         return .failure(.unavailable)
     }
 }
@@ -653,6 +716,62 @@ func refusedRenewalAnswersTheError() async {
 
     #expect(result == .failure(.conflict(code: ErrorCodes.idempotencyConflict)))
     #expect(await fake.calls.count == 1)
+}
+
+@Test("failNext fails exactly one read, then each read answers its default again")
+func failNextFailsOneReadAndClears() async throws {
+    let fake = FakeLoansCore()
+    let day = CalendarDay(2026, 10, 31)
+    let loanId = try LoanId(validating: "LN-1042")
+    let fineId = try FineId(validating: "FN-1042")
+    let refused = PortError.conflict(code: ErrorCodes.idempotencyConflict)
+
+    await fake.failNext(with: refused)
+    let failedOverdue = await fake.overdueLoans(on: day, limit: 20)
+    let nextOverdue = await fake.overdueLoans(on: day, limit: 20)
+    #expect(failure(of: failedOverdue) == refused)
+    #expect(failure(of: nextOverdue) == .unavailable)
+
+    await fake.failNext(with: refused)
+    let failedEligibility = await fake.renewalEligibility(loanId, on: day)
+    let nextEligibility = await fake.renewalEligibility(loanId, on: day)
+    #expect(failure(of: failedEligibility) == refused)
+    #expect(failure(of: nextEligibility) == .unavailable)
+
+    await fake.failNext(with: refused)
+    let failedFine = await fake.fine(fineId)
+    let nextFine = await fake.fine(fineId)
+    #expect(failure(of: failedFine) == refused)
+    #expect(failure(of: nextFine) == .unavailable)
+
+    #expect(await fake.calls == [
+        .overdueLoans(day: day, limit: 20), .overdueLoans(day: day, limit: 20),
+        .renewalEligibility(id: loanId, day: day), .renewalEligibility(id: loanId, day: day),
+        .fine(id: fineId), .fine(id: fineId),
+    ])
+}
+
+@Test("A failure armed before a read is consumed by that read, not by the next renewal")
+func readConsumesTheArmedFailure() async throws {
+    let fake = FakeLoansCore()
+    let gbp = try #require(CurrencyCode(alpha3: "GBP"))
+    await fake.scriptRenewal(RenewalOutcome(
+        reference: LoanReference("LN-1042"), dueOn: CalendarDay(2026, 10, 31),
+        receipt: ReceiptNumber(rawValue: "R-88"), fee: Money(minorUnits: 0, currency: gbp)
+    ))
+    let fineId = try FineId(validating: "FN-1042")
+    await fake.failNext(with: .unavailable)
+
+    _ = await fake.fine(fineId)
+    let renewal = await fake.renew(LoanReference("LN-1042"))
+
+    #expect(try renewal.get().receipt == ReceiptNumber(rawValue: "R-88"))
+}
+
+/// The error a call answered, or nil when it succeeded.
+private func failure<Value>(of result: Result<Value, PortError>) -> PortError? {
+    guard case .failure(let error) = result else { return nil }
+    return error
 }
 '''
 
@@ -1050,10 +1169,12 @@ import {swift_module_prefix}LendingDomain
 import {swift_module_prefix}Kernel
 
 /// The lending contract fake: records every call and answers the scripted eligibility.
-public actor FakeLendingCore: LoansCoreContract {
+package actor FakeLendingCore: LoansCoreContract {
     /// Every member name the subject called, in order.
-    public private(set) var calls: [String] = []
-    public private(set) var renewalWrites: Int = 0
+    package private(set) var calls: [String] = []
+
+    /// How many `renewLoan(_:until:)` writes the subject made.
+    package private(set) var renewalWrites: Int = 0
 
     private let renewal: Result<RenewalOutcome, PortError>
     private let payment: Result<Receipt, PortError>
@@ -1122,7 +1243,7 @@ import {swift_module_prefix}Kernel
 import {swift_module_prefix}LendingDomain
 
 /// The receipt-printer fake: answers the scripted result and keeps what it printed.
-public actor FakeReceiptPrinter: ReceiptPrinterContract {
+package actor FakeReceiptPrinter: ReceiptPrinterContract {
     /// Every receipt the subject asked to print.
     package private(set) var printed: [Receipt] = []
 
@@ -1145,14 +1266,14 @@ import {swift_module_prefix}Kernel
 import {swift_module_prefix}SharedGateDomain
 
 /// The consent-gate fake: answers one scripted decision for every purpose.
-public struct FakeConsentGate: ConsentGateContract {
+package struct FakeConsentGate: ConsentGateContract {
     /// The one answer every consent question receives.
-    public enum Answer: Sendable { case granted, refused }
+    package enum Answer: Sendable { case granted, refused }
 
     private let answer: Answer
 
     /// Creates the fake with the one answer it returns.
-    public init(_ answer: Answer) {
+    package init(_ answer: Answer) {
         self.answer = answer
     }
 
@@ -1176,7 +1297,7 @@ public struct FakeConsentGate: ConsentGateContract {
 import {swift_module_prefix}LendingDomain
 
 /// The desk-queue fake: answers the one hold a test scripts.
-public struct FakeDeskQueue: DeskQueueContract {
+package struct FakeDeskQueue: DeskQueueContract {
     /// The hold the desk answers with; nil means no hold waits.
     package let hold: Hold?
 
@@ -1187,13 +1308,14 @@ public struct FakeDeskQueue: DeskQueueContract {
 import {swift_module_prefix}SharedCoreDomain
 
 /// The root-contract fake: records the calls a test asserts and answers one scripted error.
-public actor FakeAgentCore: AgentCoreContract {
+package actor FakeAgentCore: AgentCoreContract {
     /// Every member name the subject called, in order.
-    public private(set) var calls: [String] = []
+    package private(set) var calls: [String] = []
 
     private var nextFailure: CoreError?
 
-    public init() {}
+    /// Creates the fake with no call recorded and no failure armed.
+    package init() {}
 
     /// Arms the next call to answer this error.
     package func failNext(with error: CoreError) {
@@ -1216,7 +1338,7 @@ import {swift_module_prefix}Kernel
 import {swift_module_prefix}SharedGateDomain
 
 /// The gate stub: answers one scripted decision without reading any state.
-public struct StubLendingGate: LendingGateContract {
+package struct StubLendingGate: LendingGateContract {
     /// The answer every question receives.
     package let answer: Result<RenewalDecision, PortError>
     private let fine: Result<Money, PortError>
@@ -1264,11 +1386,12 @@ import {swift_module_prefix}Kernel
 import {swift_module_prefix}LendingDomain
 
 /// The receipt-printer double the strategy example injects.
-public actor RecordingReceiptPrinter: ReceiptPrinterContract {
+package actor RecordingReceiptPrinter: ReceiptPrinterContract {
+    /// Every receipt the subject printed, in order.
     package private(set) var printed: [Receipt] = []
 
     /// Creates the printer with no result recorded yet.
-    public init() {}
+    package init() {}
 
     /// Records the receipt and answers the job id.
     package func print(_ receipt: Receipt) async -> Result<ReceiptId, PortError> {
@@ -1314,7 +1437,7 @@ import {swift_module_prefix}Kernel
 import {swift_module_prefix}LendingDomain
 
 /// A loan store with a fixed loan and a scripted renewal result.
-public struct FakeLoanStore: LoanStore {
+package struct FakeLoanStore: LoanStore {
     private let storedLoan: Loan?
     private let renewal: Result<Receipt, PortError>
 
