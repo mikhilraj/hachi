@@ -350,10 +350,10 @@ fn buffer_info(buffer: vk::Buffer, range: u64) -> [vk::DescriptorBufferInfo; 1] 
 }
 
 /// The frame's GPU resources: the work list's buffers by BufferId, each with the size and usage its
-/// upload declared (every STORAGE one created with TRANSFER_DST, so a job can zero-fill it, and
-/// VERTEX where declared), the draw list's vertex and index buffers, the uniform ring holding each
-/// job's then each draw's UniformBlock, one UNIFORM_SLOT_BYTES slot apiece, the uploaded textures'
-/// views and the Composite sampler.
+/// upload declared (TRANSFER_DST for STORAGE zero-fills, TRANSFER_SRC for READBACK and VERTEX
+/// where declared), the draw list's vertex and index buffers, the uniform ring holding each job's
+/// then each draw's UniformBlock, one UNIFORM_SLOT_BYTES slot apiece, the uploaded textures' views
+/// and the Composite sampler.
 pub(crate) struct FrameBuffers {
     pub(crate) by_id: Vec<HeldBuffer>,
     pub(crate) vertices: vk::Buffer,
@@ -422,6 +422,43 @@ pub(crate) struct PassTarget {
     pub(crate) extent: vk::Extent2D,
 }
 
+/// The checked work and this submission's private copies. Each nonempty readback owns a fresh
+/// host-visible TRANSFER_DST allocation from the allocator. Dropping unsubmitted work releases
+/// those allocations, including when preparation fails partway through.
+pub(crate) struct PreparedWork<'a> {
+    work: &'a WorkList,
+    pub(super) readbacks: Vec<StagedReadback>,
+}
+
+pub(crate) struct StagedReadback {
+    pub(super) id: BufferId,
+    // Zero bytes need neither a Vulkan buffer nor a copy region.
+    pub(super) copy: Option<(vk::Buffer, ReadbackBuffer)>,
+}
+
+impl PreparedWork<'_> {
+    fn record_readbacks(&self, device: &ash::Device, command: vk::CommandBuffer) {
+        let mut destinations = Vec::new();
+        for (source, staging) in self.readbacks.iter().filter_map(|entry| entry.copy.as_ref()) {
+            let region: vk::BufferCopy = Default::default();
+            let region = region.size(staging.size);
+            // SAFETY: outside the pass, the checked TRANSFER_SRC and private TRANSFER_DST buffers
+            // both cover the declared size. The job barriers made the source's writes available.
+            unsafe { device.cmd_copy_buffer(command, *source, staging.buffer, &[region]) };
+            destinations.push(staging.buffer);
+        }
+        if !destinations.is_empty() {
+            let host_read = Dependency {
+                src_stage: vk::PipelineStageFlags::TRANSFER,
+                src_access: vk::AccessFlags::TRANSFER_WRITE,
+                dst_stage: vk::PipelineStageFlags::HOST,
+                dst_access: vk::AccessFlags::HOST_READ,
+            };
+            record_barrier(device, command, host_read, &destinations);
+        }
+    }
+}
+
 pub(crate) struct CommandRecorder {
     device: std::sync::Arc<ash::Device>,
     pipelines: Pipelines,
@@ -436,13 +473,14 @@ impl CommandRecorder {
     /// kind's layout), then each running job's and each draw's pipeline and each draw's
     /// VertexSource::Buffer. A frame its recording would reject returns that error here, with
     /// nothing acquired.
-    pub(crate) fn prepare(
+    pub(crate) fn prepare<'a>(
         &self,
+        allocator: &mut Allocator,
         sets: &mut SlotDescriptors,
         buffers: &FrameBuffers,
-        work: &WorkList,
+        work: &'a WorkList,
         draw: &DrawList,
-    ) -> Result<(), VulkanError> {
+    ) -> Result<PreparedWork<'a>, VulkanError> {
         buffers.check_declared(work)?;
         sets.prepare(&self.device, &self.layouts, buffers, work, draw)?;
         for job in work.jobs.iter().filter(|job| job.runs()) {
@@ -457,7 +495,17 @@ impl CommandRecorder {
                 buffers.buffer(id)?;
             }
         }
-        Ok(())
+        let mut readbacks = Vec::with_capacity(work.readbacks.len());
+        for &id in &work.readbacks {
+            let desc = work.buffer_desc(id).ok_or(VulkanError::StaleResource)?;
+            let copy = if desc.size == 0 {
+                None
+            } else {
+                Some((buffers.buffer(id)?, allocator.readback(desc.size)?))
+            };
+            readbacks.push(StagedReadback { id, copy });
+        }
+        Ok(PreparedWork { work, readbacks })
     }
 
     /// Records one frame with the slot's prepared sets (prepare resolved everything it looks up):
@@ -471,12 +519,12 @@ impl CommandRecorder {
         target: &PassTarget,
         buffers: &FrameBuffers,
         sets: &SlotDescriptors,
-        work: &WorkList,
+        prepared: &PreparedWork<'_>,
         draw: &DrawList,
     ) -> Result<(), VulkanError> {
-        draw.check(work).map_err(|_| VulkanError::Pipeline)?;
-        self.record_jobs(command, buffers, sets, work, draw)?;
-        self.record_render_pass(command, target, buffers, sets, draw, work.jobs.len())
+        draw.check(prepared.work).map_err(|_| VulkanError::Pipeline)?;
+        self.record_jobs(command, buffers, sets, prepared, draw)?;
+        self.record_render_pass(command, target, buffers, sets, draw, prepared.work.jobs.len())
     }
 
     /// Records the jobs alone, with no surface and no render pass: the headless compute() path.
@@ -485,10 +533,10 @@ impl CommandRecorder {
         command: vk::CommandBuffer,
         buffers: &FrameBuffers,
         sets: &SlotDescriptors,
-        work: &WorkList,
+        prepared: &PreparedWork<'_>,
     ) -> Result<(), VulkanError> {
         let no_draws = DrawList { vertices: Vec::new(), indices: Vec::new(), commands: Vec::new() };
-        self.record_jobs(command, buffers, sets, work, &no_draws)
+        self.record_jobs(command, buffers, sets, prepared, &no_draws)
     }
 
     fn record_jobs(
@@ -496,9 +544,10 @@ impl CommandRecorder {
         command: vk::CommandBuffer,
         buffers: &FrameBuffers,
         sets: &SlotDescriptors,
-        work: &WorkList,
+        prepared: &PreparedWork<'_>,
         draw: &DrawList,
     ) -> Result<(), VulkanError> {
+        let work = prepared.work;
         // Before the frame's first zero-fill, dispatch, readback copy or vertex read of a job's
         // buffer: a retained buffer may still be in use by the previous submission, in a slot
         // whose fence this one never waited, or written by a job that had no reader there.
@@ -521,6 +570,7 @@ impl CommandRecorder {
                 .collect();
             record_barrier(&self.device, command, after, &written);
         }
+        prepared.record_readbacks(&self.device, command);
         Ok(())
     }
 

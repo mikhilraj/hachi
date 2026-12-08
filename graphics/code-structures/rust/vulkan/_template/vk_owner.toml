@@ -402,6 +402,40 @@ impl AllocationTable {
     }
 }
 
+// vk/memory.rs: the allocator's pending queue holds (Option<vk::Fence>, StagedReadback) in
+// submission order. ReadbackBuffer owns its allocation, buffer and declared size; bytes() reads
+// the mapped range after invalidating non-coherent memory, and Drop releases the allocation.
+impl Allocator {
+    pub(crate) fn publish(&mut self, prepared: PreparedWork<'_>, fence: vk::Fence) {
+        self.pending.extend(prepared.readbacks.into_iter().map(|entry| (Some(fence), entry)));
+    }
+
+    /// Called after a successful fence wait, before that frame or headless fence is reused.
+    pub(crate) fn complete_readbacks(&mut self, fence: vk::Fence) {
+        for (pending, _) in &mut self.pending {
+            if *pending == Some(fence) {
+                *pending = None;
+            }
+        }
+    }
+
+    pub(crate) fn poll(&mut self, id: BufferId) -> Result<Option<Vec<u8>>, VulkanError> {
+        let index = self.pending.iter().position(|(_, entry)| entry.id == id)
+            .ok_or(VulkanError::StaleResource)?;
+        if let Some(fence) = self.pending[index].0 {
+            // SAFETY: the submitting slot owns the fence until completion is latched.
+            if !unsafe { self.device.get_fence_status(fence) }? {
+                return Ok(None);
+            }
+        }
+        let (_, entry) = self.pending.remove(index);
+        match entry.copy {
+            Some((_, staging)) => staging.bytes().map(Some),
+            None => Ok(Some(Vec::new())),
+        }
+    }
+}
+
 // graphics/crates/vulkan/infrastructure/src/vk/pipeline.rs
 // ash's pipeline-state constants this file names.
 type ShaderStageFlags = vk::ShaderStageFlags;

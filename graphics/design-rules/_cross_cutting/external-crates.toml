@@ -88,8 +88,8 @@ shader_tools = "shaderc, glslc, spirv-val, or naga in a shipped crate or anywher
 shader_language = "GLSL, HLSL, hand-written MSL or SPIR-V assembly (the one source is WGSL, L-154)"
 why = """
 cargo xtask check scans the list over direct dependencies, all root [workspace.dependencies] pins
-and the shipped graph. The graph scan also blocks naga and android-logger and runs cargo tree
--e normal,build --target all from each shipped member present. The [banned] table in
+and the shipped graph. The graph scan also blocks naga, android-logger, glslc and spirv-val. It runs
+cargo tree -e normal,build --target all from each shipped member present. The [banned] table in
 folder-structures/dependency_owner.toml mirrors the list. The cross-target rule checks its own
 groups over graphics' roots and root pins.
 """
@@ -109,8 +109,8 @@ must leave debug-validation disabled. Every root [workspace.dependencies] pin is
 the banned list. Each crate under crates/ ends in /{domain,application,infrastructure,presentation}.
 The shipped graph scan uses cargo tree -e normal,build --target all from every shipped member
 cargo metadata lists (an Android-only adoption has no WebGPU crates). It checks the banned list
-transitively, plus naga and android-logger. Dev-only graphs such as criterion's serde are outside
-the shipped scan. A finding or failed cargo tree fails the check.
+transitively, plus naga, android-logger, glslc and spirv-val. Dev-only graphs such as criterion's serde are
+outside the shipped scan. A finding or failed cargo tree fails the check.
 """
 clippy = "the workspace lints of §5.4 apply to every crate; an unowned import is a compile error only when the facade hides it, so the owner check is the gate"
 compliance_scan = '''
@@ -131,10 +131,10 @@ compliance_scan = '''
 # 3. The banned packages as Rust code names them, in any source: a crate path (serde_json::...), a
 #    use alias (use serde_json as json;), a use of the crate or an extern crate, matched on tokens
 #    across lines, with comments, strings and character literals skipped.
-# 4. No banned package identity (including transitive serde), naga or android-logger in the
-#    shipped normal and build graphs: cargo tree from all members except xtask and the dev-only
-#    shared-testing-infrastructure, so an Android-only or a web-only workspace scans the members
-#    it has, and a failed cargo tree is a hit, never an empty graph. xtask's graph (naga, toml's
+# 4. No banned package identity (including transitive serde) or shipped exclusion (naga,
+#    android-logger, glslc, spirv-val) in the normal and build graphs: cargo tree from all members
+#    except xtask and the dev-only shared-testing-infrastructure. Each platform scans its members,
+#    and a failed cargo tree is a hit, never an empty graph. xtask's graph (naga, toml's
 #    serde) and the dev-only graphs (criterion's serde) are outside it; check 1 confines both.
 python3 - graphics <<'PY'
 import json, os, re, subprocess, sys, tomllib
@@ -152,9 +152,9 @@ OWNERS = {
     "criterion": ["graphics-domain", "graphics-application"],
     "proptest": ["graphics-domain", "graphics-application"],
 }
-BANNED = (r"wgpu(-[a-z-]+)?|gfx-hal|glow|glutin|winit|raw-window-handle|vulkano|tokio"
-          r"|async-std|reqwest|hyper|serde(-[a-z-]+)?|uniffi|cbindgen|shaderc")
-SHIPPED = BANNED + "|naga|android-logger"
+BANNED = (r"wgpu(-[a-z0-9-]+)?|gfx-hal|glow|glutin|winit|raw-window-handle|vulkano|tokio"
+          r"|async-std|reqwest|hyper|serde(-[a-z0-9-]+)?|uniffi|cbindgen|shaderc")
+SHIPPED = BANNED + "|naga|android-logger|glslc|spirv-val"
 NON_PATH_KW = {
     "as", "async", "break", "const", "continue", "dyn", "else", "enum", "extern", "fn", "for", "if",
     "impl", "in", "let", "loop", "match", "mod", "move", "mut", "pub", "ref", "return", "static",
@@ -162,7 +162,7 @@ NON_PATH_KW = {
 }
 TOKEN = re.compile(r"""(?P<line>//[^\n]*)|(?P<block>/\*)|(?P<raw>(?:br|cr|r)(?P<hashes>#*)")"""
                    r"""|(?P<text>[bc]?"(?:[^"\\]|\\.)*")|(?P<char>b?'(?:[^'\\\n]|\\[^\n]+?)')"""
-                   r"""|r#(?P<rawid>\w+)|(?P<id>[A-Za-z_]\w*)|(?P<path>::)|(?P<other>\S)""", re.S)
+                   r"""|(?P<prefix>'?(?:r#)|')|(?P<path>::|->|=>|&&)|(?P<other>\S)""", re.S)
 hits = set()
 
 
@@ -204,33 +204,136 @@ def tokens(text):
             end = text.find('"' + match.group("hashes"), at)
             at = len(text) if end < 0 else end + 1 + len(match.group("hashes"))
         elif kind not in ("line", "text", "char"):
-            yield match.group(kind), line
+            start = match.start()
+            first = at if kind == "prefix" else start
+            if first < len(text) and text[first].isidentifier():
+                at = first + 1
+                while at < len(text) and ("_" + text[at]).isidentifier():
+                    at += 1
+            yield text[start:at], line
         line += text.count("\n", match.start(), at)
 
 
-def scan_use(found, start, path):
-    root_brace = []
-    item_start = True
-    for at in range(start, len(found)):
-        word, line = found[at]
-        if word in (";", ")", "]"):
-            return at
+def scan_source(found, path):
+    words = [word for word, _ in found] + ["", "", ""]
+    # Item bindings are visible throughout their block, even above the declaration. Blocks
+    # inherit bindings, while a child module starts its own item scope.
+    scopes = [(set(), None)]
+    scopes_at_brace = []
+    scope, uses, aliases = 0, [], []
+
+    def candidate(at, absolute=False):
+        if banned(words[at].removeprefix("r#")):
+            uses.append((at, scope, absolute))
+
+    def bind(name):
+        scopes[scope][0].add(name.removeprefix("r#"))
+
+    def local(name, scope):
+        while scope is not None:
+            bindings, scope = scopes[scope]
+            if name in bindings:
+                return True
+        return False
+
+    def use_tree(at, root=None, parent="", absolute=False):
+        if words[at] == "::":
+            absolute = True
+            at += 1
+        if words[at] == "{":
+            at += 1
+            while at < len(found) and words[at] != "}":
+                at = use_tree(at, root, parent, absolute) if words[at] != "," else at + 1
+            return at + 1
+        name = words[at]
+        if root is None:
+            root = name.removeprefix("r#")
+            candidate(at, absolute)
+        if words[at + 1] == "::":
+            return use_tree(at + 2, root, name, absolute)
+        at += 1
+        if words[at] == "as":
+            name, at = words[at + 1], at + 2
+        elif name == "self":
+            name = parent
+        name = name.removeprefix("r#")
+        if banned(name):
+            if not banned(root):
+                bind(name)
+            elif not absolute:
+                aliases.append((scope, name, root))
+        return at
+
+    at = 0
+    while at < len(found):
+        word, after = words[at:at + 2]
+        if word == "use" and (after.removeprefix("r#").isidentifier() or after in ("::", "{", "*")):
+            at = use_tree(at + 1)
+            continue
+        if word == "extern" and after == "crate":
+            candidate(at + 2, True)
+            if words[at + 3] == "as":
+                bind(words[at + 4])
+            at += 3
+            continue
+        if word == "mod":
+            bind(after)
         if word == "{":
-            # Only an unqualified group at a root item start contains more crate roots.
-            root_brace.append(item_start and (not root_brace or root_brace[-1]))
-            item_start = True
-        elif word == "}":
-            if not root_brace:
-                return at
-            root_brace.pop()
-            item_start = False
-        elif word == ",":
-            item_start = True
-        elif word != "::":
-            if item_start and (not root_brace or root_brace[-1]) and banned(word):
-                hits.add(f"{path}:{line}: {word}")
-            item_start = False
-    return len(found)
+            module = at >= 2 and words[at - 2] == "mod"
+            scopes_at_brace.append(scope)
+            scopes.append((set(), None if module else scope))
+            scope = len(scopes) - 1
+        elif word == "}" and scopes_at_brace:
+            scope = scopes_at_brace.pop()
+        elif after == "::" and banned(word.removeprefix("r#")):
+            absolute = at > 0 and words[at - 1] == "::"
+            if not absolute or not path_qualifier(words, at - 2):
+                candidate(at, absolute)
+        at += 1
+
+    # An alias from a banned-looking root is local only if that root resolves locally.
+    # Resolve chains after all declarations, so an external import cannot vouch for itself.
+    while aliases:
+        pending = []
+        for scope, name, root in aliases:
+            if local(root, scope):
+                scopes[scope][0].add(name)
+            else:
+                pending.append((scope, name, root))
+        if len(pending) == len(aliases):
+            break
+        aliases = pending
+    for at, scope, absolute in uses:
+        word, line = found[at]
+        if absolute or not local(word.removeprefix("r#"), scope):
+            hits.add(f"{path}:{line}: {word}")
+
+
+def path_qualifier(words, at):
+    if at < 0:
+        return False
+    if words[at] != ">":
+        return words[at].removeprefix("r#").isidentifier() and words[at] not in NON_PATH_KW
+    # A type-qualified path (<T as Trait>::item) or generic path (Type<T>::item). An arrow
+    # or an unpaired comparison operator before an absolute path does not qualify it.
+    depth, groups = 1, []
+    while at > 0:
+        at -= 1
+        token = words[at]
+        if token in (")", "]", "}"):
+            groups.append({")": "(", "]": "[", "}": "{"}[token])
+        elif token in ("(", "[", "{"):
+            if not groups or groups.pop() != token:
+                break
+        elif not groups:
+            if token in (";", "=", "|"):
+                break
+            if token == "&&" and at and words[at - 1].removeprefix("r#").isidentifier():
+                break
+            depth += (token == ">") - (token == "<")
+            if not depth:
+                return True
+    return False
 
 
 meta = cargo("metadata", "--format-version", "1", "--no-deps")
@@ -281,25 +384,7 @@ for folder, dirs, files in os.walk(root):
         path = os.path.join(folder, file)
         with open(path, encoding="utf-8") as source:
             found = list(tokens(source.read()))
-        use_end = -1
-        for at, (word, line) in enumerate(found):
-            if at <= use_end:
-                continue
-            ahead = found[at + 1:at + 5] + [("", line)] * 4
-            if word == "use" and re.fullmatch(r"\w+|::|\{|\*", ahead[0][0]):
-                use_end = scan_use(found, at + 1, path)
-                continue
-            extern = word == "crate" and at > 0 and found[at - 1][0] == "extern"
-            if extern and banned(ahead[0][0]):
-                hits.add(f"{path}:{ahead[0][1]}: {ahead[0][0]}")
-            alias = ahead[0][0] == "as" and re.fullmatch(r"\w+", ahead[1][0])
-            alias = alias and ahead[2][0] in (";", ",", "}")
-            qualified = (
-                at >= 2 and found[at - 1][0] == "::" and re.fullmatch(r"\w+", found[at - 2][0])
-                and found[at - 2][0] not in NON_PATH_KW
-            )
-            if not qualified and banned(word) and (ahead[0][0] == "::" or alias):
-                hits.add(f"{path}:{line}: {word}")
+        scan_source(found, path)
 roots = [arg for p in packages if p["name"] not in ("xtask", "shared-testing-infrastructure")
          for arg in ("-p", p["id"])]
 graph = cargo("tree", "-e", "normal,build", "--target", "all", "--prefix", "none",
@@ -326,7 +411,7 @@ check = """
   webgpu-cdylib, and wasm-bindgen-futures only in webgpu-presentation and webgpu-infrastructure?
 - Are log and android_logger optional dependencies only debug-validation enables, off by default?
 - Do root pins exclude [banned] packages?
-- Does the shipped graph exclude [banned] packages, naga and android-logger?
+- Does the shipped graph exclude [banned] packages, naga, android-logger, glslc and spirv-val?
 """
 
 [example]
