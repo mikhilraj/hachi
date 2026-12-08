@@ -133,6 +133,7 @@ check = """
 ✅ the feature's FFI header first, then the harness; no _constants.h, no .c and no sdk path, and the feature's own _internal.h only to seed a state through state_load and state_store
 ✅ every status the unit can return is asserted, INVALID_ARGUMENT and OVERFLOW and BUFFER_TOO_SMALL included
 ✅ every bounds refusal asserted, with state bytes and the out buffer still matching their pre-call sentinels
+✅ state_reset after use compared byte for byte with a fresh init, and both blocks processed again
 ✅ the two-call protocol asserted on both calls, with the required and written lengths
 ✅ a platform-approximate function uses _ASSERT_NEAR_F32 with a documented absolute tolerance (a relative or ULP budget converted first)
 ✅ main checks the state storage first and returns {C_PREFIX}_TEST_EXIT() before any test when it does not fit
@@ -149,14 +150,15 @@ code = '''
 /**
  * @file test_frame.c
  *
- * @brief Unit tests of the frame unit: the two-call sizing, the refusals and the peak vector.
+ * @brief Unit tests of the frame unit: the two-call sizing, the refusals, the peaks and the reset.
  *
  * The test reaches the unit through its FFI header only and links {c_prefix}_native.
  *
  * @par Test Scope
- * Exercise both sizing calls, the short span and a frame with no peak, check the refusal statuses
- * and compare the peaks bit for bit. A peak is an input sample copied unchanged, so the comparison
- * needs no tolerance.
+ * Exercise both sizing calls, the short span and a frame with no peak; check that every refusal
+ * leaves the state bytes, out.len and the output as they were; compare the peaks bit for bit; and
+ * check that a reset after use matches a fresh init. A peak is an input sample copied unchanged,
+ * so the comparison needs no tolerance.
  *
  * @par Fixtures
  * Synthetic vectors from tools/generate_frame_vectors.py (seed 7).
@@ -253,6 +255,7 @@ static void test_protocol_refusals_and_peaks(void) {
     memset(output, 0xAA, sizeof output);
     {C_PREFIX}_ASSERT_STATUS({C_PREFIX}_NATIVE_STATUS_INVALID_ARGUMENT,
                              {c_prefix}_native_{feature}_peaks(NULL, frame_in, 6U, &out));
+    {C_PREFIX}_ASSERT_EQ_SIZE(6U, out.len);
     {C_PREFIX}_ASSERT_MEM_EQ(sentinel, output, sizeof output);
     memcpy(state_snapshot, state, sizeof state_snapshot);
     out.ptr = NULL;
@@ -262,15 +265,47 @@ static void test_protocol_refusals_and_peaks(void) {
     {C_PREFIX}_ASSERT_EQ_SIZE(3U, out.len);
     {C_PREFIX}_ASSERT_MEM_EQ(state_snapshot, state, sizeof state_snapshot);
 
+    // A NULL frame with a positive length, then a NULL out: each leaves every byte as it was.
     out.ptr = output;
     out.len = 6U;
+    memcpy(state_snapshot, state, sizeof state_snapshot);
     {C_PREFIX}_ASSERT_STATUS({C_PREFIX}_NATIVE_STATUS_INVALID_ARGUMENT,
                              {c_prefix}_native_{feature}_peaks(state, NULL, 1U, &out));
+    {C_PREFIX}_ASSERT_EQ_SIZE(6U, out.len);
+    {C_PREFIX}_ASSERT_MEM_EQ(state_snapshot, state, sizeof state_snapshot);
+    {C_PREFIX}_ASSERT_MEM_EQ(sentinel, output, sizeof output);
+    memcpy(state_snapshot, state, sizeof state_snapshot);
     {C_PREFIX}_ASSERT_STATUS({C_PREFIX}_NATIVE_STATUS_INVALID_ARGUMENT,
                              {c_prefix}_native_{feature}_peaks(state, frame_in, 6U, NULL));
+    {C_PREFIX}_ASSERT_MEM_EQ(state_snapshot, state, sizeof state_snapshot);
     {C_PREFIX}_ASSERT_MEM_EQ(sentinel, output, sizeof output);
+}
 
+static void test_state_reset_after_use(void) {
+    _Alignas(max_align_t) uint8_t state[{C_PREFIX}_TEST_STATE_BYTES];
+    _Alignas(max_align_t) uint8_t fresh[{C_PREFIX}_TEST_STATE_BYTES];
+    float reused_peaks[2] = {0.0f, 0.0f};
+    float fresh_peaks[2] = {0.0f, 0.0f};
+    {c_prefix}_native_f32_span_t reused_out = {reused_peaks, 2U};
+    {c_prefix}_native_f32_span_t fresh_out = {fresh_peaks, 2U};
+    const size_t state_bytes = {c_prefix}_native_{feature}_state_size();
+
+    {c_prefix}_native_{feature}_state_init(state);
+    {c_prefix}_native_{feature}_state_init(fresh);
+    {C_PREFIX}_ASSERT_STATUS({C_PREFIX}_NATIVE_STATUS_OK,
+                             {c_prefix}_native_{feature}_peaks(state, frame_in, 6U, &reused_out));
+    // Processing advanced the state, so a reset that does nothing fails the comparison below.
+    {C_PREFIX}_ASSERT_TRUE(memcmp(fresh, state, state_bytes) != 0);
     {c_prefix}_native_{feature}_state_reset(state);
+    {C_PREFIX}_ASSERT_MEM_EQ(fresh, state, state_bytes);
+    // The reset block and a fresh one give the same peaks and end in the same state.
+    {C_PREFIX}_ASSERT_STATUS({C_PREFIX}_NATIVE_STATUS_OK,
+                             {c_prefix}_native_{feature}_peaks(state, frame_in, 6U, &reused_out));
+    {C_PREFIX}_ASSERT_STATUS({C_PREFIX}_NATIVE_STATUS_OK,
+                             {c_prefix}_native_{feature}_peaks(fresh, frame_in, 6U, &fresh_out));
+    {C_PREFIX}_ASSERT_EQ_SIZE(fresh_out.len, reused_out.len);
+    {C_PREFIX}_ASSERT_MEM_EQ(fresh_peaks, reused_peaks, sizeof fresh_peaks);
+    {C_PREFIX}_ASSERT_MEM_EQ(fresh, state, state_bytes);
 }
 
 static void test_softness_tolerance(void) {
@@ -286,12 +321,13 @@ static void test_softness_tolerance(void) {
 }
 
 int main(void) {
-    // Both tests copy state_size() bytes into a {C_PREFIX}_TEST_STATE_BYTES stack block, so a block
-    // that does not fit ends the run before either test can overrun it.
+    // Every test copies state_size() bytes into a {C_PREFIX}_TEST_STATE_BYTES stack block, so a
+    // block that does not fit ends the run before any test can overrun it.
     if (!expect_state_storage_fits()) {
         return {C_PREFIX}_TEST_EXIT();
     }
     {C_PREFIX}_RUN(test_protocol_refusals_and_peaks);
+    {C_PREFIX}_RUN(test_state_reset_after_use);
     {C_PREFIX}_RUN(test_softness_tolerance);
     return {C_PREFIX}_TEST_EXIT();
 }

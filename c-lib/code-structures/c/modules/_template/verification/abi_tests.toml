@@ -27,6 +27,7 @@ one_executable_per_file = true
 bodies = "Every file CMake compiles from this category has one complete, renderable body in [examples]: output_example is c/tests/abi/test_{object}.c (test_core.c), and the keys test_status, test_buffers, test_version and test_layout are the four singleton files of the same name. The set and c/CMakeLists.txt's {C_PREFIX}_ABI_TESTS list are the same five names."
 data_dir = "Only test_core.c creates a live core, so only it reads {PROJECT}_DATA_DIR; CTest provides it a fresh, writable directory through the ENVIRONMENT property (toolchain/cmakelists.toml). A missing variable fails the test; nothing is skipped. The four singleton files need no core and no directory."
 fixtures = "The config fixture (fill_config, init_core) and the detail check (expect_detail) are test_core.c's own: the one file that needs them keeps them. The singleton files build no live core: where they need a refusal they pass a zero-initialised config, which the validator refuses."
+handle_sentinel = "Every refused {c_prefix}_core_new starts its out handle at unwritten_core, a non-NULL pointer to a file-scope max_align_t object that no core can occupy, and asserts the handle unchanged afterwards, so a refusal that writes NULL or any handle to *out fails. test_core.c and test_status.c each keep this value of their own: it is a fixture value, not a helper (shared-vs-modules.toml test_helper)."
 error_detail = "After a refusal that promises a detail, the test reads {c_prefix}_last_error_detail at once, before a later call on the same thread can overwrite it (after shutdown each refused call is checked, not only the last), and compares the registry code and the field exactly: VALIDATION_FAILED with the parameter or config field name after INVALID_UTF8, INVALID_CONFIG with the field after a refused config, RUN_NOT_FOUND, CORE_ALREADY_CREATED and SHUT_DOWN with an empty field."
 status_sentences = "test_status.c pins the 14 sentences of {c_prefix}_status_message and its fallback verbatim. They are rust-sdk's: the generated test copies them from shared-cabi-presentation's status_message, and the sentences in the example stand for that copy. c-lib never rewords one."
 main = "int main(void) { {C_PREFIX}_RUN(...); return {C_PREFIX}_TEST_EXIT(); }"
@@ -95,6 +96,7 @@ output_example = '''/**
  *
  * @par Test Scope
  * - Lifecycle: new, a second new while one handle is live (CONFLICT), shutdown, free, free(NULL)
+ * - Refused new: *out keeps its non-NULL sentinel, and after CONFLICT the first handle stays live
  * - Callbacks: set_callbacks with all five members, with NULL members, with an empty table and
  *   with NULL to clear; a NULL core; the setter after shutdown
  * - Log levels: the five {C_PREFIX}_LOG_LEVEL_* values of an on_log record's level, pinned 0..4
@@ -115,6 +117,7 @@ output_example = '''/**
  *   host version, never a real credential
  * - callbacks: five stub members; no callback is delivered on a CI host, so they only prove
  *   that each table shape installs and clears
+ * - unwritten_core: a non-NULL handle no core can have; each refused new starts *out there
  * - records: synthetic JSON only; a fake <PHONE_1> or <CARD_1>, never a real value
  *
  * @note Test code: Static test functions and main are exempt from item blocks (c-lib.md §6.3);
@@ -144,6 +147,11 @@ enum {
     TEST_KEY_BYTES = 32,
     TEST_CONFIG_VIEWS = 4
 };
+
+// No core can occupy this storage, so a refused core_new that writes NULL or any handle to *out
+// changes a handle that starts at unwritten_core.
+static max_align_t unwritten_storage;
+static {c_prefix}_core_t *const unwritten_core = ({c_prefix}_core_t *)&unwritten_storage;
 
 static void fill_config({c_prefix}_core_config_t *config, const char *data_dir,
                         const uint8_t key[TEST_KEY_BYTES]) {
@@ -244,11 +252,11 @@ static void test_new_null_pointers(void) {
     const char *dir = getenv("{PROJECT}_DATA_DIR");
     const uint8_t key[TEST_KEY_BYTES] = {0};
     {c_prefix}_core_config_t config;
-    {c_prefix}_core_t *core = NULL;
+    {c_prefix}_core_t *core = unwritten_core;
 
-    // config is NULL; *out must stay unwritten.
+    // config is NULL; *out must stay unwritten, so core keeps its non-NULL sentinel.
     {C_PREFIX}_ASSERT_STATUS({C_PREFIX}_STATUS_NULL_POINTER, {c_prefix}_core_new(NULL, &core));
-    {C_PREFIX}_ASSERT_NULL(core);
+    {C_PREFIX}_ASSERT_TRUE(core == unwritten_core);
     {C_PREFIX}_ASSERT_NOT_NULL(dir);
     if (dir == NULL) {
         return;
@@ -270,7 +278,7 @@ static void test_second_core_conflict(void) {
     const uint8_t key[TEST_KEY_BYTES] = {0};
     {c_prefix}_core_config_t config;
     {c_prefix}_core_t *core = init_core();
-    {c_prefix}_core_t *second = NULL;
+    {c_prefix}_core_t *second = unwritten_core;
 
     if (core == NULL || dir == NULL) {
         return;
@@ -278,7 +286,13 @@ static void test_second_core_conflict(void) {
     fill_config(&config, dir, key);
     // One live handle per process: the second creation is refused and writes no handle.
     {C_PREFIX}_ASSERT_STATUS({C_PREFIX}_STATUS_CONFLICT, {c_prefix}_core_new(&config, &second));
-    {C_PREFIX}_ASSERT_NULL(second);
+    {C_PREFIX}_ASSERT_TRUE(second == unwritten_core);
+    expect_detail("CORE_ALREADY_CREATED", "");
+    // The refusal leaves the first handle live: its setter still answers OK, and it still holds
+    // the one live slot, so a third creation is refused the same way.
+    {C_PREFIX}_ASSERT_STATUS({C_PREFIX}_STATUS_OK, {c_prefix}_core_set_callbacks(core, NULL));
+    {C_PREFIX}_ASSERT_STATUS({C_PREFIX}_STATUS_CONFLICT, {c_prefix}_core_new(&config, &second));
+    {C_PREFIX}_ASSERT_TRUE(second == unwritten_core);
     expect_detail("CORE_ALREADY_CREATED", "");
     {c_prefix}_core_free(core);
 }
@@ -290,7 +304,7 @@ static void test_config_invalid_utf8(void) {
     const char *dir = getenv("{PROJECT}_DATA_DIR");
     const uint8_t key[TEST_KEY_BYTES] = {0};
     {c_prefix}_core_config_t config;
-    {c_prefix}_core_t *core = NULL;
+    {c_prefix}_core_t *core = unwritten_core;
     {c_prefix}_str_t *views[TEST_CONFIG_VIEWS];
     size_t i;
 
@@ -306,10 +320,10 @@ static void test_config_invalid_utf8(void) {
         views[3] = &config.host_app_version;
         views[i]->ptr = bad;
         views[i]->len = 1U;
-        core = NULL;
+        core = unwritten_core;
         {C_PREFIX}_ASSERT_STATUS({C_PREFIX}_STATUS_INVALID_UTF8,
                                  {c_prefix}_core_new(&config, &core));
-        {C_PREFIX}_ASSERT_NULL(core);
+        {C_PREFIX}_ASSERT_TRUE(core == unwritten_core);
         expect_detail("VALIDATION_FAILED", field_names[i]);
     }
     // base_url is read only for LOCAL, which a release build refuses; it is not exercised here.
@@ -526,12 +540,14 @@ test_status = '''/**
  * - Messages: one fixed sentence per code, the same pointer on every call, a fallback otherwise
  * - Statuses without a core: OK, NULL_POINTER, INVALID_UTF8 and INVALID_ARGUMENT
  * - Error detail: the registry code and the field after a refusal; a NULL out answers NULL_POINTER
+ * - Refused new: each refused core_new leaves *out at its non-NULL sentinel
  *
  * @par Fixtures
  * - expected_message: the sentences of shared-cabi-presentation's status_message, copied verbatim
  *   at generation time; c-lib pins them and never rewords one
  * - config: a zero-initialised {c_prefix}_core_config_t the validator refuses, so no core, no
  *   data directory and no credential is needed
+ * - unwritten_core: a non-NULL handle no core can have; a refused core_new must leave it
  *
  * @note Test code: Static test functions and main are exempt from item blocks (c-lib.md §6.3);
  * body comments follow the // rules.
@@ -579,6 +595,11 @@ static const char *const expected_message[TEST_STATUS_COUNT] = {
 };
 static const char fallback_message[] = "unknown status";
 
+// No core can occupy this storage, so a refused core_new that writes NULL or any handle to *out
+// changes a handle that starts at unwritten_core.
+static max_align_t unwritten_storage;
+static {c_prefix}_core_t *const unwritten_core = ({c_prefix}_core_t *)&unwritten_storage;
+
 static void test_status_numbers(void) {
     {C_PREFIX}_ASSERT_EQ_I32(0, {C_PREFIX}_STATUS_OK);
     {C_PREFIX}_ASSERT_EQ_I32(1, {C_PREFIX}_STATUS_INVALID_ARGUMENT);
@@ -622,7 +643,7 @@ static void test_status_message_fallback(void) {
 
 static void test_ok_and_null_pointer(void) {
     {c_prefix}_error_detail_t detail;
-    {c_prefix}_core_t *core = NULL;
+    {c_prefix}_core_t *core = unwritten_core;
 
     memset(&detail, 0, sizeof detail);
     // OK from a handle-free call; NULL_POINTER from each NULL required pointer.
@@ -631,7 +652,7 @@ static void test_ok_and_null_pointer(void) {
     {c_prefix}_buf_free(&detail.field);
     {C_PREFIX}_ASSERT_STATUS({C_PREFIX}_STATUS_NULL_POINTER, {c_prefix}_last_error_detail(NULL));
     {C_PREFIX}_ASSERT_STATUS({C_PREFIX}_STATUS_NULL_POINTER, {c_prefix}_core_new(NULL, &core));
-    {C_PREFIX}_ASSERT_NULL(core);
+    {C_PREFIX}_ASSERT_TRUE(core == unwritten_core);
 }
 
 static void test_invalid_argument_leaves_a_detail(void) {
@@ -639,7 +660,7 @@ static void test_invalid_argument_leaves_a_detail(void) {
     static const char expected_field[] = "data_dir";
     {c_prefix}_error_detail_t detail;
     {c_prefix}_core_config_t config;
-    {c_prefix}_core_t *core = NULL;
+    {c_prefix}_core_t *core = unwritten_core;
 
     // Every view empty: valid UTF-8, but the validator refuses a config with no data directory.
     memset(&config, 0, sizeof config);
@@ -647,7 +668,7 @@ static void test_invalid_argument_leaves_a_detail(void) {
     config.environment = {C_PREFIX}_ENVIRONMENT_PRODUCTION;
     {C_PREFIX}_ASSERT_STATUS({C_PREFIX}_STATUS_INVALID_ARGUMENT,
                              {c_prefix}_core_new(&config, &core));
-    {C_PREFIX}_ASSERT_NULL(core);
+    {C_PREFIX}_ASSERT_TRUE(core == unwritten_core);
     {C_PREFIX}_ASSERT_STATUS({C_PREFIX}_STATUS_OK, {c_prefix}_last_error_detail(&detail));
     {C_PREFIX}_ASSERT_TRUE(detail.code.len == sizeof(expected_code) - 1U &&
                            detail.code.ptr != NULL &&
@@ -665,7 +686,7 @@ static void test_invalid_utf8_overwrites_the_detail(void) {
     static const uint8_t bad[] = {0xFFU};
     {c_prefix}_error_detail_t detail;
     {c_prefix}_core_config_t config;
-    {c_prefix}_core_t *core = NULL;
+    {c_prefix}_core_t *core = unwritten_core;
 
     // The UTF-8 check precedes the config validator, and the newer failure replaces the detail.
     memset(&config, 0, sizeof config);
@@ -674,7 +695,7 @@ static void test_invalid_utf8_overwrites_the_detail(void) {
     config.data_dir.len = 1U;
     config.environment = {C_PREFIX}_ENVIRONMENT_PRODUCTION;
     {C_PREFIX}_ASSERT_STATUS({C_PREFIX}_STATUS_INVALID_UTF8, {c_prefix}_core_new(&config, &core));
-    {C_PREFIX}_ASSERT_NULL(core);
+    {C_PREFIX}_ASSERT_TRUE(core == unwritten_core);
     {C_PREFIX}_ASSERT_STATUS({C_PREFIX}_STATUS_OK, {c_prefix}_last_error_detail(&detail));
     {C_PREFIX}_ASSERT_TRUE(detail.code.len == sizeof(expected_code) - 1U &&
                            detail.code.ptr != NULL &&
