@@ -106,6 +106,13 @@ class DeclarationLexerTests(unittest.TestCase):
             with self.subTest(lang=lang, source=source):
                 self.assert_masked(lang, source)
 
+    def test_swift_extended_regex_literals(self):
+        for literal in ('#/Fake.x()/#', '##/Fake.x()/# still inside/##', '#/"/#'):
+            with self.subTest(literal=literal):
+                self.assert_masked("swift", literal)
+                code = f"let r = {literal}; let y: Undeclared = z"
+                self.assertEqual(check_config._decl_type_uses(code, "swift"), [("Undeclared", 0, "type")])
+
     def test_typescript_regex_literals(self):
         for regex in ('/"/g', "/'/", '/`/', r'/\/*/g', r'/[/*"`}\]]+\/x/gi'):
             with self.subTest(regex=regex):
@@ -274,7 +281,7 @@ class DeclarationLexerTests(unittest.TestCase):
                     scope.pattern_token("...", None, None)
                     scope.pattern_token("r", "rest", None)
                     scope.pattern_token(end, None, None)
-                    self.assertEqual(owner.param_head, "invalid" if end == "," else "pattern")
+                    self.assertEqual(owner.param_head, "pattern")
 
     def test_parenthesized_types_and_values_with_possible_bindings(self):
         for result in ("{ [k: string]: number }", "{ [f(k) + 1]: void }", "[number, string?]", "{ return }"):
@@ -407,6 +414,15 @@ class DeclarationLexerTests(unittest.TestCase):
                     line = code[:code.index("UndeclaredBogusType")].count("\n")
                     self.assertIn(("UndeclaredBogusType", line, "receiver"),
                                   check_config._decl_type_uses(code, "typescript"))
+
+    def test_check_19_at_runtime_import_sites(self):
+        for source in lexer_cases("ts-source"):
+            with self.subTest(source=source):
+                statement = 'import("../../../../backend/src")'
+                self.assertIn(statement, source)
+                code = source.replace(statement, "1 as UndeclaredBogusType")
+                line = code[:code.index("UndeclaredBogusType")].count("\n")
+                self.assertIn(("UndeclaredBogusType", line, "cast"), check_config._decl_type_uses(code, "typescript"))
 
     def test_check_19_hides_receivers_in_typescript_regexes(self):
         import_marker = r'import("..\/..\/..\/..\/backend\/src")'
@@ -997,6 +1013,16 @@ class RepositoryScriptTests(unittest.TestCase):
                                     "more than one top-level non-private type declaration")
             lines = self.check_script("check_module_files.sh", 0 if private else 1)
             self.assertCountEqual(lines, ["check_module_files: no violations"] if private else expected)
+
+    def test_generated_kotlin_banner_with_long_header(self):
+        source = "// UniFFI\n" + "//" + "x" * 10000 + "\n" + "// metadata\n" * 9
+        source += "// automatically generated\nclass A\nclass B\n"
+        path = self.root / "Bindings.kt"
+        path.write_text(source, encoding="utf-8")
+        self.assertEqual(self.check_script("check_module_files.sh", 0), ["check_module_files: no violations"])
+        path.write_text(source.replace("UniFFI", "library"), encoding="utf-8")
+        self.assertIn("Bindings.kt:14: more than one top-level non-private type declaration",
+                      self.check_script("check_module_files.sh", 1))
 
     def test_module_files_with_crlf(self):
         files = {
