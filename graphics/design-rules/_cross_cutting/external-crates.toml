@@ -91,7 +91,8 @@ shader_language = "GLSL, HLSL, hand-written MSL or SPIR-V assembly (the one sour
 why = """
 cargo xtask check scans the list over direct dependencies, all root [workspace.dependencies] pins
 and the shipped graph. The graph scan also blocks naga, android-logger, glslc and spirv-val. It runs
-cargo tree -e normal,build --target all from each shipped member present. The [banned] table in
+cargo tree -e normal,build for the host and each applicable triple in
+folder-structures/workspace.toml [workspace.toolchain].targets. The [banned] table in
 folder-structures/dependency_owner.toml mirrors the list. The cross-target rule checks its own
 groups over graphics' roots and root pins.
 """
@@ -110,10 +111,13 @@ android_logger dependencies must be optional and enabled only by debug-validatio
 entries and other features must leave debug-validation disabled. Every root [workspace.dependencies]
 pin is checked against the banned list. Each crate under crates/ ends in
 /{domain,application,infrastructure,presentation}.
-The shipped graph scan uses cargo tree -e normal,build --target all from every shipped member
-cargo metadata lists (an Android-only adoption has no WebGPU crates). It checks the banned list
-transitively, plus naga, android-logger, glslc and spirv-val. Dev-only graphs such as criterion's serde are
-outside the shipped scan. A finding or failed cargo tree fails the check.
+The shipped graph scan uses cargo tree -e normal,build separately for each supported target.
+Scan the shared crates on the host and on each adopted platform. Scan Vulkan on the host and
+on the configured Android triples, Android bindings on those Android triples, and WebGPU
+members on wasm32-unknown-unknown. Cargo resolves each target's dependency conditions, including
+the host-side build graph, so an Emscripten-only edge is outside these graphs. Check the banned
+list transitively, plus naga, android-logger, glslc and spirv-val. Dev-only graphs such as
+criterion's serde are outside the shipped scan. A finding or failed cargo tree fails the check.
 """
 clippy = "the workspace lints of §5.4 apply to every crate; an unowned import is a compile error only when the facade hides it, so the owner check is the gate"
 fixtures = """
@@ -121,6 +125,8 @@ Accept wasm-bindgen-test as a dev-dependency of webgpu-infrastructure and webgpu
 Flag it as a normal or build dependency in either owner and as a dev-dependency in any other
 crate. Accept first-party method and function calls such as r.glow::<f32>() and glow::<f32>().
 Flag external crate paths such as glow::Context and r#glow::foo.
+Accept wasm-bindgen-futures with a tokio edge restricted to Emscripten. Flag banned transitive
+normal and build dependencies selected on the host or any configured Android or WebGPU target.
 """
 compliance_scan = '''
 # One program over graphics/, run from the repository root with cargo and python3 (3.11 or later,
@@ -142,8 +148,8 @@ compliance_scan = '''
 #    across lines, with comments, strings and character literals skipped.
 # 4. No banned package identity (including transitive serde) or shipped exclusion (naga,
 #    android-logger, glslc, spirv-val) in the normal and build graphs: cargo tree from all members
-#    except xtask and the dev-only shared-testing-infrastructure. Each platform scans its members,
-#    and a failed cargo tree is a hit, never an empty graph. xtask's graph (naga, toml's
+#    except xtask and the dev-only shared-testing-infrastructure. Scan the applicable members
+#    for each supported target. A failed cargo tree is a hit. xtask's graph (naga, toml's
 #    serde) and the dev-only graphs (criterion's serde) are outside it; check 1 confines both.
 python3 - graphics <<'PY'
 import json, os, re, subprocess, sys, tomllib
@@ -396,13 +402,31 @@ for folder, dirs, files in os.walk(root):
         with open(path, encoding="utf-8") as source:
             found = list(tokens(source.read()))
         scan_source(found, path)
-roots = [arg for p in packages if p["name"] not in ("xtask", "shared-testing-infrastructure")
-         for arg in ("-p", p["id"])]
-graph = cargo("tree", "-e", "normal,build", "--target", "all", "--prefix", "none",
-              "--format", "{p}", *roots) if roots else ""
-for node in set((graph or "").splitlines()):
-    if banned(node.split(" ")[0], SHIPPED):
-        hits.add(f"shipped graph: {node}")
+shipped = {p["name"]: p["id"] for p in packages
+           if p["name"] not in ("xtask", "shared-testing-infrastructure")}
+android = shipped.keys() & {"android-presentation", "android-cdylib"}
+webgpu = shipped.keys() & {"webgpu-infrastructure", "webgpu-presentation", "webgpu-cdylib"}
+vulkan = shipped.keys() & {"vulkan-infrastructure"}
+metal = shipped.keys() & {"metal-infrastructure"}
+shared = shipped.keys() - android - webgpu - vulkan - metal
+
+# Cross targets match folder-structures/workspace.toml [workspace.toolchain].targets.
+graphs = {"host-tuple": shared | vulkan | metal}
+if android or vulkan:
+    for target in ("aarch64-linux-android", "armv7-linux-androideabi", "x86_64-linux-android"):
+        graphs[target] = shared | vulkan | android
+if webgpu:
+    graphs["wasm32-unknown-unknown"] = shared | webgpu
+
+for target, names in graphs.items():
+    if not names:
+        continue
+    roots = [arg for name in sorted(names) for arg in ("-p", shipped[name])]
+    graph = cargo("tree", "-e", "normal,build", "--target", target, "--prefix", "none",
+                  "--format", "{p}", *roots)
+    for node in (graph or "").splitlines():
+        if banned(node.split(" ")[0], SHIPPED):
+            hits.add(f"shipped graph: {node}")
 if hits:
     print(*sorted(hits), sep="\n")
 sys.exit(1 if hits else 0)
