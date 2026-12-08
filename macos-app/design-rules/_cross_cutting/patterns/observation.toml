@@ -117,22 +117,23 @@ final class RenewalDetailViewModel {
         case .appeared, .retryClicked:
             await load()
         case .reviewAcknowledged:
-            guard case .review(let model, _) = state else { return }
-            state = .review(model, acknowledged: true)
+            state = state.reviewed()
         case .approveConfirmed:
-            guard case .review(_, true) = state else { return }
             await decide { try await renewal.approveStep(id) }
-        case .denyClicked:
-            guard case .review = state else { return }
+        case .denyConfirmed:
             await decide { try await renewal.denyStep(id) }
+        case .reportClicked:
+            return
         case .closeClicked:
+            guard case .decided = state else { return }
             continuation.yield(.dismiss)
         case .bannerShown(let message):
             banner = message
         }
     }
 
-    func load() async {
+    private func load() async {
+        guard !state.isSubmitting else { return }
         do {
             try Task.checkCancellation()
             let approvals = try await renewal.listApprovals()
@@ -141,23 +142,35 @@ final class RenewalDetailViewModel {
                 state = .empty
                 return
             }
-            state = .review(mapper.map(approval), acknowledged: false)
-        } catch is CancellationError {
-            return
+            let review = (
+                amount: approval.amount,
+                summary: approval.summary,
+                requestedAt: approval.requestedAt,
+            )
+            state = .review(mapper.map(review, id: id), acknowledged: false)
         } catch {
+            guard !Task.isCancelled, !(error is CancellationError) else { return }
             fail(error, event: .featureActionFailed)
         }
     }
 
     private func decide(_ call: () async throws -> ApprovalOutcome) async {
+        guard case .review(_, true) = state else { return }
         state = .submitting
         do {
-            state = .decided(try await call())
-            continuation.yield(.dismiss)
-        } catch is CancellationError {
-            return
+            let outcome = try await call()
+            state = .decided(mapper.status(for: outcome.decision))
+        } catch let error as SdkError where error.code == ErrorCodes.renewalTimeBoxEnded {
+            state = .expired
+        } catch let error as SdkError where error.code == ErrorCodes.renewalRequestAlreadyDecided {
+            state = .alreadyDecided
         } catch {
-            fail(error, event: .signOffSubmitted)
+            guard error is CancellationError || Task.isCancelled else {
+                fail(error, event: .signOffSubmitted)
+                return
+            }
+            state = .loading
+            await load()
         }
     }
 
@@ -167,6 +180,11 @@ final class RenewalDetailViewModel {
             return
         }
         logger.log(event, [.errorCode(sdkError.code)])
+        if sdkError.code == ErrorCodes.unauthenticated || sdkError.code == ErrorCodes.tokenExpired {
+            state = .loading
+            continuation.yield(.signInRequired)
+            return
+        }
         state = .failed(message: messages.map(sdkError), retryable: sdkError.retryable)
     }
 }

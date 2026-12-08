@@ -51,13 +51,44 @@ struct {Name}UiMapper: Sendable {
     let money: MoneyFormatter
     let dates: {Name}Formatter
 
+    static func live(
+        locale: Locale,
+        calendar: Calendar = .autoupdatingCurrent,
+        timeZone: TimeZone = .autoupdatingCurrent,
+    ) -> {Name}UiMapper {
+        {Name}UiMapper(
+            money: MoneyFormatter(locale: locale),
+            dates: {Name}Formatter(locale: locale, calendar: calendar, timeZone: timeZone),
+        )
+    }
+
     func map(_ model: {SdkModel}) -> {Name}UiModel {
         {Name}UiModel(
-            title: .resource("{feature}_{screen}_title", bundle: .module, arguments: []),
-            amount: money.format(model.amount),
-            dueDate: dates.format(model.dueDate),
+            title: UiText("{feature}_{screen}_title", bundle: .module),
+            summary: .plain(model.summary),
+            amount: model.amount.map { UiText.plain(money.format($0)) }
+                ?? UiText("{feature}_{screen}_unpriced", bundle: .module),
+            requestedAt: UiText(
+                "{feature}_{screen}_requested_at",
+                bundle: .module,
+                arguments: [.text(dates.format(model.requestedAt))],
+            ),
             status: Self.status(model.status),
             identifier: model.id.rawValue,
+        )
+    }
+
+    func status(for decision: ApprovalDecision) -> {Name}Display {
+        if decision == .approved { return .approved }
+        if decision == .denied { return .denied }
+        return .unknown
+    }
+
+    func history(_ loan: LoanSummary) -> UiText {
+        UiText(
+            "{feature}_history_count",
+            bundle: .module,
+            arguments: [.count(Int64(loan.renewedCount))],
         )
     }
 
@@ -83,7 +114,7 @@ struct {Feature}ErrorMessages: Sendable {
     func text(for code: ErrorCode) -> UiText {
         switch code {
         case ErrorCodes.renewalTimeBoxEnded:
-            return .resource("{feature}_error_renewal_time_box_ended", bundle: .module)
+            return UiText("{feature}_error_renewal_time_box_ended", bundle: .module)
         default:
             return shared.map(.codeRefused(code: code))
         }
@@ -93,7 +124,10 @@ struct {Feature}ErrorMessages: Sendable {
 notes = """
 One mapper per read model family and one feature error table, one file each. The mapper takes its
 formatters in `init` so a test can pass an `en` or `cy` locale. It never reads `Locale.current`,
-never builds a `DateFormatter` at a call site and never writes a format string. An SDK enum maps to
+never builds a `DateFormatter` at a call site and never writes a format string. It keeps each
+source field under its true meaning: a request timestamp is presented as requested, never as a due
+date, the source's summary stays its own field, and an unpriced amount is the explicit unpriced
+label, never the summary in the amount's place. An SDK enum maps to
 a display enum in a private static function; the `unknown` case is mandatory. The error table
 delegates every code it does not own to the shared `ErrorMessageMapper`, so there is one full table.
 The mapper logs nothing: the view model logs once.
@@ -130,14 +164,14 @@ name = "map"
 visibility = "internal"
 signature = "func map(_ model: {SdkModel}) -> {Name}UiModel"
 returns = "the display model"
-notes = "One read model to one UiModel; every formatted field comes from a formatter, never from string interpolation."
+notes = "One read model to one UiModel; every formatted field comes from a formatter, never from string interpolation, and a missing amount is the explicit unpriced label."
 
 [[methods.common]]
 name = "map"
 visibility = "internal"
-signature = "func map(_ error: SdkError) -> UiText"
+signature = "func map(_ error: SdkError, correlationId: CorrelationId? = nil) -> UiText"
 returns = "the user-facing text"
-notes = "The error table's entry: a registry code maps to error_{code_lower}, a feature override wins, an unknown code maps to the generic message with the short correlation reference."
+notes = "The error table's entry: a registry code maps to error_{code_lower}, a feature override wins, and an unknown code maps to a generic sentence; the short correlation reference travels in the caption ErrorMessageMapper.caption(for:) builds, never in the sentence."
 
 [[methods.common]]
 name = "status"
@@ -246,6 +280,8 @@ cases = [
     "an unknown error code shows the generic message and a short correlation reference",
     "a feature override exists for one code and the shared table covers the rest",
     "a zero amount formats as a zero value, not as an empty string",
+    "an unpriced amount maps to the unpriced label; the summary keeps its own field",
+    "a request timestamp maps to the requested-at label, never to a due date",
     "a date in another time zone is rendered in the injected time zone",
     "a very large amount keeps its grouping and its minor units",
 ]
@@ -292,19 +328,23 @@ import {Project}Sdk
 /// Maps one renewal read model to the review UiModel.
 ///
 /// Purpose: The only production constructor of `RenewalReviewUiModel`. It formats the fine through
-/// `MoneyFormatter`, the due date through the feature's date formatter, maps the SDK status to the
-/// display enum and keeps the approval id as a display string. It is pure and holds no surface.
+/// `MoneyFormatter`, presents the request time through the feature's date formatter as requested,
+/// keeps the source's summary separate, maps a recorded decision and a loan's renewal count to
+/// their display values and keeps the approval id as a display string. It is pure and holds no
+/// surface.
 ///
-/// Inputs: `PendingApproval`, the SDK's read model for one pending renewal.
+/// Inputs: `RenewalDetailSource.Review`, the public fields of one pending renewal
+/// (`PendingApproval` carries no due date); `ApprovalDecision`; the desk's `LoanSummary`.
 ///
 /// Outputs:
 /// - `title`: a catalog key
-/// - `amount`: `MoneyFormatter.format(_:)` output
-/// - `dueDate`: `RenewalDateFormatter.format(_:)` output
+/// - `summary`: the source's summary as plain text
+/// - `amount`: `MoneyFormatter.format(_:)` output, or `renewals_detail_unpriced` when unpriced
+/// - `requestedAt`: `renewals_detail_requested_at` with `RenewalDateFormatter.format(_:)` output
 /// - `status`: `RenewalStatusDisplay`
 /// - `identifier`: the approval id's raw value
 ///
-/// Errors: none; a status the build does not know maps to `.unknown`.
+/// Errors: none; a decision the build does not know maps to `.unknown`.
 ///
 /// Purity: no state, no I/O, no `Locale.current`.
 ///
@@ -337,14 +377,36 @@ struct RenewalReviewUiMapper: Sendable {
         )
     }
 
-    /// Maps one renewal to its display model.
-    func map(_ renewal: PendingApproval) -> RenewalReviewUiModel {
+    /// Maps one pending renewal to its display model.
+    func map(_ review: RenewalDetailSource.Review, id: ApprovalId) -> RenewalReviewUiModel {
         RenewalReviewUiModel(
-            title: .resource("renewals_detail_title", bundle: .module, arguments: []),
-            amount: renewal.amount.map(money.format) ?? renewal.summary,
-            dueDate: dates.format(renewal.requestedAt),
+            title: UiText("renewals_detail_title", bundle: .module),
+            summary: .plain(review.summary),
+            amount: review.amount.map { UiText.plain(money.format($0)) }
+                ?? UiText("renewals_detail_unpriced", bundle: .module),
+            requestedAt: UiText(
+                "renewals_detail_requested_at",
+                bundle: .module,
+                arguments: [.text(dates.format(review.requestedAt))],
+            ),
             status: .pending,
-            identifier: renewal.approvalId.rawValue,
+            identifier: id.rawValue,
+        )
+    }
+
+    /// Maps a recorded decision to the status the decided window shows.
+    func status(for decision: ApprovalDecision) -> RenewalStatusDisplay {
+        if decision == .approved { return .approved }
+        if decision == .denied { return .denied }
+        return .unknown
+    }
+
+    /// Maps one loan's desk summary to its renewal count, a plural catalog entry.
+    func history(_ loan: LoanSummary) -> UiText {
+        UiText(
+            "renewals_history_count",
+            bundle: .module,
+            arguments: [.count(Int64(loan.renewedCount))],
         )
     }
 }
@@ -382,7 +444,7 @@ struct RenewalsErrorMessages: Sendable {
     func text(for code: ErrorCode) -> UiText {
         switch code {
         case ErrorCodes.renewalTimeBoxEnded:
-            return .resource("renewals_error_renewal_time_box_ended", bundle: .module)
+            return UiText("renewals_error_renewal_time_box_ended", bundle: .module)
         default:
             return shared.map(.codeRefused(code: code))
         }
@@ -398,11 +460,12 @@ core_output_example = """
 //
 // ## Provides
 // - `ErrorMessageMapper`: the registry-code table
-// - `ErrorMessageMapper.map(_:)`: `SdkError` to `UiText`
+// - `ErrorMessageMapper.map(_:correlationId:)`: `SdkError` to `UiText`
+// - `ErrorMessageMapper.caption(for:)`: the short correlation reference caption
 //
 // ## Related Files
-// - `{Project}CoreUI`'s `UiText`: the text type it returns
-// - `{Project}CoreUI`'s `Localizable.xcstrings`: the `error_{code_lower}` keys
+// - `../UiModels/UiText.swift`: the text type it returns
+// - `../Resources/Localizable.xcstrings`: the `error_{code_lower}` keys
 //
 // ## Architecture Layer: Core UI
 // ## Bounded Context: error presentation
@@ -424,13 +487,15 @@ import {Project}Sdk
 /// The one registry-code-to-text table.
 ///
 /// Purpose: Turns an `SdkError` into the text a window shows. Every registry code has an
-/// `error_{code_lower}` entry; a feature override is consulted first; an unknown code maps to the
-/// generic message, the short correlation reference and a Report action. The backend's message is
-/// never used, logged or stored.
+/// `error_{code_lower}` entry; a feature override is consulted first; an unknown code maps to a
+/// generic sentence, while the short correlation reference is a separate caption beside the
+/// window's Report action. The backend's message is never used, logged or stored.
 ///
-/// Inputs: `SdkError`, with its code, retryable flag and correlation id.
+/// Inputs: `SdkError`, with its code and retryable flag, and the correlation id the failing call
+/// supplied, when it supplied one.
 ///
-/// Outputs: `UiText`, either a catalog key or the generic message with the reference argument.
+/// Outputs: `UiText`, a catalog key, and `caption(for:)`, the first six characters of the
+/// reference.
 ///
 /// Errors: none; an unmapped code is not a failure of the mapper.
 ///
@@ -452,29 +517,31 @@ public struct ErrorMessageMapper: Sendable {
         self.overrides = overrides
     }
 
-    /// Maps one error to the text the window shows, passing a short report
-    /// reference on unknown codes.
+    /// Maps one error to the text the window shows; an unknown code is a generic sentence, which
+    /// points at the reference caption when the failing call supplied a correlation id.
     public func map(_ error: SdkError, correlationId: CorrelationId? = nil) -> UiText {
         if let override = overrides[error.code] {
             return override
         }
         switch error.code {
         case ErrorCodes.renewalTimeBoxEnded:
-            return .resource("error_renewal_time_box_ended", bundle: CoreUIStrings.bundle)
+            return UiText("error_renewal_time_box_ended", bundle: CoreUIStrings.bundle)
         case ErrorCodes.backendUnavailable:
-            return .resource("error_backend_unavailable", bundle: CoreUIStrings.bundle)
+            return UiText("error_backend_unavailable", bundle: CoreUIStrings.bundle)
         default:
-            if let correlationId {
-                let shortRef = String(correlationId.rawValue.prefix(6))
-                return .resource(
-                    "error_unknown",
-                    bundle: CoreUIStrings.bundle,
-                    arguments: [shortRef],
-                )
-            }
-            return CoreUIStrings.genericError
+            return correlationId == nil
+                ? CoreUIStrings.genericError
+                : UiText("error_unknown", bundle: CoreUIStrings.bundle)
         }
     }
 
+    /// The caption beside an unknown error: the first six characters of its correlation id.
+    public static func caption(for reference: CorrelationId) -> UiText {
+        UiText(
+            "error_reference",
+            bundle: CoreUIStrings.bundle,
+            arguments: [.text(String(reference.rawValue.prefix(6)))],
+        )
+    }
 }
 """

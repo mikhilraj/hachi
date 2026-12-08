@@ -35,9 +35,10 @@ comment_style = "docc"
 comment_before_each_property = true
 comment_before_each_case = true
 notes = """
-Two cases, one accessor. The resource case carries the key and its positional arguments; the plain
-case carries a value the view shows verbatim. `string` is the one resolution point and nothing else
-is stored.
+Two cases, two initialisers and one accessor. The resource case carries a LocalizedStringResource
+(key, owning bundle, typed arguments); the plain case carries a value the view shows verbatim.
+`Text(_:)` resolves in the view's locale, `string` serves a non-view reader, and nothing else is
+stored.
 """
 
 [template]
@@ -46,25 +47,57 @@ name_pattern = "UiText"
 mutability = "immutable"
 body = """
 nonisolated public enum UiText: Equatable, Sendable {
-    case resource(String, bundle: Bundle, arguments: [String] = [])
+    case resource(LocalizedStringResource)
     case plain(String)
 
-    /// Builds a resource text from a catalog key, its owning target's `Bundle.module`, and its
-    /// positional arguments.
-    public init(_ key: String, bundle: Bundle, arguments: [String] = []) {
-        self = .resource(key, bundle: bundle, arguments: arguments)
+    /// One positional argument of a catalog entry, typed so its placeholder reads it correctly:
+    /// a count fills `%lld` and selects the plural variation, text fills `%@`, and a nested text
+    /// resolves in the same locale as the entry that holds it.
+    public enum Argument: Equatable, Sendable {
+        case count(Int64)
+        case text(String)
+        case nested(UiText)
     }
 
-    /// Resolves the text once, in the current locale, from the owning target's bundle.
+    /// Builds a catalog entry with no placeholder from its owning target's `Bundle.module`.
+    public init(_ key: String, bundle: Bundle) {
+        self = .resource(
+            LocalizedStringResource(String.LocalizationValue(key), bundle: .atURL(bundle.bundleURL))
+        )
+    }
+
+    /// Builds a catalog entry whose positional placeholders take `arguments` in order; a missing
+    /// key falls back to the key followed by its arguments.
+    public init(_ key: StaticString, bundle: Bundle, arguments: [Argument]) {
+        var value = String.LocalizationValue.StringInterpolation(
+            literalCapacity: key.utf8CodeUnitCount,
+            interpolationCount: arguments.count,
+        )
+        value.appendLiteral(key.description)
+        for argument in arguments {
+            value.appendLiteral(" ")
+            switch argument {
+            case .count(let count): value.appendInterpolation(count)
+            case .text(let text): value.appendInterpolation(text)
+            case .nested(.resource(let resource)): value.appendInterpolation(resource)
+            case .nested(.plain(let text)): value.appendInterpolation(text)
+            }
+        }
+        self = .resource(
+            LocalizedStringResource(
+                key,
+                defaultValue: String.LocalizationValue(stringInterpolation: value),
+                bundle: .atURL(bundle.bundleURL),
+            )
+        )
+    }
+
+    /// Resolves the text in the process locale for a non-view reader such as a test or a
+    /// window title; a view renders `Text(_:)`, so the rendering view's locale decides.
     public var string: String {
         switch self {
-        case .resource(let key, let bundle, let arguments):
-            let format = String(localized: String.LocalizationValue(key), bundle: bundle)
-            guard !arguments.isEmpty else { return format }
-            let resolved = arguments.map { $0 as NSString }
-            return String(format: format, arguments: resolved)
-        case .plain(let value):
-            return value
+        case .resource(let resource): String(localized: resource)
+        case .plain(let value): value
         }
     }
 }
@@ -76,23 +109,31 @@ public enum CoreUIStrings {
     public static let bundle: Bundle = .module
     public static let retry = UiText("core_ui_retry", bundle: .module)
     public static let close = UiText("core_ui_close", bundle: .module)
+    public static let report = UiText("core_ui_report", bundle: .module)
     public static let genericError = UiText("error_generic", bundle: .module)
 }
 
 extension Text {
-    /// Renders a resolved `UiText` once, so a view never concatenates two texts.
+    /// Renders a `UiText` in the rendering view's locale: SwiftUI resolves a resource against its
+    /// owning bundle with the environment's `\\.locale`, nested arguments included, and only a
+    /// `.plain` value renders verbatim.
     public init(_ text: UiText) {
-        self.init(verbatim: text.string)
+        switch text {
+        case .resource(let resource): self.init(resource)
+        case .plain(let value): self.init(verbatim: value)
+        }
     }
 }
 """
 notes = """
 One public enum in `{Project}CoreUI/UiModels/UiText.swift` plus `CoreUIStrings` for shared
 `core_ui_*` and `error_*` strings. Every SwiftPM library target compiles its `Localizable.xcstrings`
-into its own `Bundle.module`, so `.resource` carries `bundle: Bundle` and passes it to
-`String(localized:bundle:)`. A resource key is a catalog key, never an English sentence; a variable
-part is an argument, never a concatenated string. `Text(_ text: UiText)` uses `init(verbatim:)` so
-the already-resolved string is not re-looked up in `Bundle.main`.
+into its own `Bundle.module`, so `.resource` holds a `LocalizedStringResource` that names that
+bundle. A resource key is a catalog key, never an English sentence; a variable part is a typed
+`UiText.Argument`, never a concatenated or pre-formatted string: a count stays `Int64` so `%1$lld`
+and the plural variation read a number, and a nested text stays a resource. `Text(_ text: UiText)`
+hands the resource to SwiftUI, which resolves it with the rendering view's `\\.locale`; only `.plain`
+renders verbatim.
 """
 
 [attributes]
@@ -108,8 +149,8 @@ Sendable and resolves on any actor.
 
 [properties]
 visibility = "public"
-cases = "one resource case with a key and its arguments, one plain case with a verbatim value"
-resolution = "`string` is the one resolution point, in the current locale"
+cases = "one resource case holding a LocalizedStringResource (key, owning bundle, typed arguments), one plain case with a verbatim value"
+resolution = "`Text(_:)` resolves in the rendering view's locale; `string` resolves in the process locale for a non-view reader"
 notes = """
 A UiText holds no formatted sentence: a variable part is an argument so a locale change re-resolves
 the same value. A plain value is never used for a sentence a translator must see. A view resolves
@@ -117,7 +158,7 @@ once and never concatenates two UiText values.
 """
 
 [methods]
-constructor = "the cases are the constructors"
+constructor = "`init(_:bundle:)` and `init(_:bundle:arguments:)` build the resource case; `.plain` is built directly"
 constructor_pattern = "a mapper, a catalog key literal or an error table entry; a view never builds a resource from an interpolated String"
 
 [[methods.common]]
@@ -125,7 +166,7 @@ name = "string"
 visibility = "public"
 signature = "var string: String"
 returns = "the resolved display text"
-notes = "The one resolution point for UiText; a view resolves once and never concatenates two UiText values."
+notes = "The process-locale resolution for a non-view reader; a view renders `Text(_:)` instead, so the environment's locale decides, and never concatenates two UiText values."
 
 [dependency_injection]
 style = "none: a value the mapper returns"
@@ -143,7 +184,7 @@ the arguments; the view owns the one resolution.
 [concurrency]
 isolation = "nonisolated; the value is Sendable"
 cancellation = "not applicable"
-sendable = "the key and the argument strings are Sendable"
+sendable = "the resource and its typed arguments are Sendable"
 notes = """
 A UiText is an immutable value. There is no task, no stream and no cancellation. It crosses from
 the mapper to the Screen on the main actor and may be read from any actor.
@@ -152,16 +193,16 @@ the mapper to the Screen on the main actor and may be read from any actor.
 [imports]
 ordering = "Foundation then SwiftUI; alphabetical"
 notes = """
-The file imports Foundation for `String(localized:)` and the `String.LocalizationValue` key, and
-SwiftUI for the `Text` convenience initialiser. It names no SDK type and no feature.
+The file imports Foundation for `LocalizedStringResource` and `String.LocalizationValue`, and
+SwiftUI for the `Text` initialiser that resolves a resource in the view's locale. It names no SDK type and no feature.
 """
 
 [imports.rules]
 same_target = "no import: a declaration in the same target is visible if public"
 other_target = "import the module; only public declarations are reachable"
 sdk = "never: a display text names no SDK type"
-foundation = "Foundation for String(localized:)"
-swiftui = "SwiftUI for the Text convenience initialiser"
+foundation = "Foundation for LocalizedStringResource and String.LocalizationValue"
+swiftui = "SwiftUI for the Text initialiser that resolves a resource with the environment's locale"
 first_party = "none: {Project}CoreUI is the target that declares it"
 forbidden = "a feature, a product word and a hard-coded English sentence"
 
@@ -172,12 +213,13 @@ elements = ["file", "enum", "case", "property"]
 sections = [
     "Purpose (minimum 40 words)",
     "Cases (the resource case and the plain case)",
-    "Resolution (the one locale-aware accessor)",
+    "Resolution (Text(_:) in the view's locale; string for a non-view reader)",
     "Never (a concatenated sentence, a feature-local second text type)",
 ]
 notes = """
 The enum's DocC names the one type and the module that owns it. `Cases:` states the key and the
-argument contract. `Resolution:` states that `string` is the one resolution point. `Never:` keeps
+argument contract. `Resolution:` states that `Text(_:)` resolves in the view's locale and `string`
+serves a non-view reader. `Never:` keeps
 a second text type and a concatenated sentence out of the app.
 """
 
@@ -190,7 +232,7 @@ error_handling = "not applicable"
 test_double = "none: a test builds the value it asserts"
 
 [testing]
-unit = "the CoreUI text test asserts both cases and the locale resolution"
+unit = "the CoreUI text test asserts both cases, a typed count, a nested argument and a Welsh environment rendering"
 snapshot = "every rendered state carries its UiText through the snapshot matrix"
 architecture = "PlacementTests checks declaration placement"
 review = "a feature-local UiText or a concatenated sentence is a finding"
@@ -202,7 +244,8 @@ review = "a second text type is a blocking finding"
 
 [test_expectations]
 files = [
-    "the resource case resolves the key with its arguments",
+    "the resource case resolves the key with its typed arguments, a count selecting the plural form",
+    "a resource rendered under a cy environment shows the cy value, nested arguments included",
     "the plain case is returned verbatim",
     "a second UiText declaration fails the architecture test",
 ]
@@ -211,7 +254,7 @@ files = [
 cases = [
     "an empty argument list resolves the key with no placeholder",
     "a plain value that looks like a key is never translated",
-    "a locale change re-resolves the same value",
+    "a locale change re-resolves the same value, because the view resolves the resource",
     "a missing catalog key returns the key, never a crash",
     "two UiText values are never concatenated",
     "a feature imports CoreUI's UiText, never a local copy",
@@ -230,8 +273,9 @@ core_output_example = """
 //
 // ## Provides
 // - `UiText`: the one text a UiModel field and a validator message carry
-// - `CoreUIStrings`: the shared close, retry and generic-error catalog entries
-// - `Text.init(_:)`: the initializer that resolves a `UiText` for display
+// - `UiText.Argument`: the typed positional argument of a catalog entry
+// - `CoreUIStrings`: the shared close, report, retry and generic-error catalog entries
+// - `Text.init(_:)`: the initializer that resolves a `UiText` in the rendering view's locale
 //
 // ## Related Files
 // - `../Mappers/ErrorMessageMapper.swift`: the shared builder of a resource UiText
@@ -256,17 +300,20 @@ import SwiftUI
 
 /// The one display text.
 ///
-/// Purpose: A catalog key plus the positional arguments that resolve it, or a plain interpolated
-/// value that carries no translation. A mapper returns a UiText and never a formatted sentence,
-/// so a locale change re-resolves the same value without rebuilding the model.
+/// Purpose: A catalog key plus the typed positional arguments that fill it, or a plain value that
+/// carries no translation. A mapper returns a UiText and never a formatted sentence, so the view
+/// resolves the same value in its own locale without rebuilding the model.
 ///
 /// Cases:
-/// - `resource(String, bundle: Bundle, arguments: [String])`: a catalog entry, its owning target's
-///   `Bundle.module`, and its arguments
+/// - `resource(LocalizedStringResource)`: a catalog entry, its owning target's `Bundle.module` and
+///   its typed arguments
 /// - `plain(String)`: a value shown as-is and never translated
 ///
-/// Invariants: a UiText is never concatenated; a variable part is an argument; every library target
-/// passes `bundle: .module`.
+/// Resolution: `Text(_:)` resolves a resource with the rendering view's `\\.locale`, nested
+/// arguments in the same locale; `string` resolves in the process locale for a non-view reader.
+///
+/// Invariants: a UiText is never concatenated; a variable part is a typed argument; every library
+/// target passes `bundle: .module`.
 ///
 /// Created_on: 5th-Nov-2026
 /// Created_by: Rusty
@@ -277,42 +324,81 @@ import SwiftUI
 /// Domain_expert: Product Owner
 /// Related_tickets: N/A
 nonisolated public enum UiText: Equatable, Sendable {
-    case resource(String, bundle: Bundle, arguments: [String] = [])
+    case resource(LocalizedStringResource)
     case plain(String)
 
-    /// Builds a resource text from a catalog key, its owning target's `Bundle.module`, and its
-    /// positional arguments.
-    public init(_ key: String, bundle: Bundle, arguments: [String] = []) {
-        self = .resource(key, bundle: bundle, arguments: arguments)
+    /// One positional argument of a catalog entry, typed so its placeholder reads it correctly:
+    /// a count fills `%lld` and selects the plural variation, text fills `%@`, and a nested text
+    /// resolves in the same locale as the entry that holds it.
+    public enum Argument: Equatable, Sendable {
+        case count(Int64)
+        case text(String)
+        case nested(UiText)
     }
 
-    /// Resolves the text once, in the current locale, from the owning target's bundle.
+    /// Builds a catalog entry with no placeholder from its owning target's `Bundle.module`.
+    public init(_ key: String, bundle: Bundle) {
+        self = .resource(
+            LocalizedStringResource(String.LocalizationValue(key), bundle: .atURL(bundle.bundleURL))
+        )
+    }
+
+    /// Builds a catalog entry whose positional placeholders take `arguments` in order; a missing
+    /// key falls back to the key followed by its arguments.
+    public init(_ key: StaticString, bundle: Bundle, arguments: [Argument]) {
+        var value = String.LocalizationValue.StringInterpolation(
+            literalCapacity: key.utf8CodeUnitCount,
+            interpolationCount: arguments.count,
+        )
+        value.appendLiteral(key.description)
+        for argument in arguments {
+            value.appendLiteral(" ")
+            switch argument {
+            case .count(let count): value.appendInterpolation(count)
+            case .text(let text): value.appendInterpolation(text)
+            case .nested(.resource(let resource)): value.appendInterpolation(resource)
+            case .nested(.plain(let text)): value.appendInterpolation(text)
+            }
+        }
+        self = .resource(
+            LocalizedStringResource(
+                key,
+                defaultValue: String.LocalizationValue(stringInterpolation: value),
+                bundle: .atURL(bundle.bundleURL),
+            )
+        )
+    }
+
+    /// Resolves the text in the process locale for a non-view reader such as a test or a
+    /// window title; a view renders `Text(_:)`, so the rendering view's locale decides.
     public var string: String {
         switch self {
-        case .resource(let key, let bundle, let arguments):
-            let format = String(localized: String.LocalizationValue(key), bundle: bundle)
-            guard !arguments.isEmpty else { return format }
-            let resolved = arguments.map { $0 as NSString }
-            return String(format: format, arguments: resolved)
-        case .plain(let value):
-            return value
+        case .resource(let resource): String(localized: resource)
+        case .plain(let value): value
         }
     }
 }
 
-/// Shared catalog strings owned by `{Project}CoreUI`.
+/// Shared catalog strings owned by `{Project}CoreUI`, so feature targets never duplicate a
+/// `core_ui_*` key.
 @MainActor
 public enum CoreUIStrings {
     public static let bundle: Bundle = .module
     public static let retry = UiText("core_ui_retry", bundle: .module)
     public static let close = UiText("core_ui_close", bundle: .module)
+    public static let report = UiText("core_ui_report", bundle: .module)
     public static let genericError = UiText("error_generic", bundle: .module)
 }
 
 extension Text {
-    /// Renders a resolved `UiText` once, so a view never concatenates two texts.
+    /// Renders a `UiText` in the rendering view's locale: SwiftUI resolves a resource against its
+    /// owning bundle with the environment's `\\.locale`, nested arguments included, and only a
+    /// `.plain` value renders verbatim.
     public init(_ text: UiText) {
-        self.init(verbatim: text.string)
+        switch text {
+        case .resource(let resource): self.init(resource)
+        case .plain(let value): self.init(verbatim: value)
+        }
     }
 }
 """

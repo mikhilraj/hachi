@@ -53,9 +53,11 @@ nonisolated enum {Screen}UiState: Equatable, Sendable {
     case loading
     case review({Name}UiModel, acknowledged: Bool)
     case submitting
-    case decided({Outcome})
+    case decided({Name}Display)
+    case expired
+    case alreadyDecided
     case empty
-    case failed(message: UiText, retryable: Bool)
+    case failed(message: UiText, retryable: Bool, reference: CorrelationId? = nil)
 
     var isSubmitting: Bool {
         if case .submitting = self { return true }
@@ -68,7 +70,7 @@ nonisolated enum {Screen}UiState: Equatable, Sendable {
     }
 
     var isRetryable: Bool {
-        guard case .failed(_, let retryable) = self else { return false }
+        guard case .failed(_, let retryable, _) = self else { return false }
         return retryable
     }
 }
@@ -77,8 +79,9 @@ nonisolated enum {Screen}UiEvent: Equatable, Sendable {
     case appeared
     case reviewAcknowledged
     case approveConfirmed
-    case denyClicked
+    case denyConfirmed
     case retryClicked
+    case reportClicked
     case closeClicked
     case bannerShown(UiText)
 }
@@ -88,15 +91,19 @@ nonisolated enum {Screen}UiEffect: Equatable, Sendable {
     case openLoan(LoanId)
     case openLink(URL, expectedHost: String)
     case showMessage(UiText)
+    case signInRequired
+    case report(CorrelationId?)
 }
 """
 notes = """
 Three enums, three files, no protocol and no generic wrapper. The state enum's associated values are
-either a display model or two small fields; a five-field case gets a struct, because a case with
-five labels reads as a second model. An event carries no payload when the window's state already
-holds the value the intent refers to; a payload is added only when the control's value is not yet in
-state. An effect is a value the Route consumes once, so it carries the handoff or the message, never
-a closure; a closure would capture the model and defeat `Equatable`.
+a display model, a display status or a few small fields; a five-field case gets a struct, because a
+case with five labels reads as a second model. The two terminal codes have their own cases, so an
+expired or already-decided renewal never renders as a failure. An event carries no payload when the
+window's state already holds the value the intent refers to; a payload is added only when the
+control's value is not yet in state. An effect is a value the Route consumes once, so it carries the
+hand-off, the message or the reference, never a closure; a closure would capture the model and
+defeat `Equatable`.
 """
 
 [attributes]
@@ -225,7 +232,7 @@ responsibility = "the values one window's model publishes and consumes"
 collaborators = "the view model that constructs them and the Screen and Route that read them"
 forbidden = "a business rule, an inline literal, a surface obtained from the SDK object and a second source of truth"
 state = "the case is the state; no stored mutable field"
-error_handling = "a failure is a case carrying a UiText and a retryable flag; never a thrown error held in state"
+error_handling = "a failure is a case carrying a UiText, a retryable flag and the optional correlation reference; the two terminal codes are their own cases; never a thrown error held in state"
 test_double = "none: the cases are values"
 
 [testing]
@@ -250,7 +257,7 @@ files = [
 cases = [
     "a second event of the same kind while submitting is ignored, because the state is no longer review-ready",
     "an empty collection is the empty case, never review with zero rows",
-    "a stale renewal becomes expired, not failed",
+    "a stale renewal becomes expired, not failed, and an already-decided one becomes alreadyDecided",
     "an unknown id becomes empty, not a crash",
     "an effect that would open a link carries the expected host so the Route can validate it",
     "a state comparison in a test is by value, never by identity",
@@ -301,17 +308,20 @@ import {Project}Sdk
 /// The exclusive states of the renewal detail window.
 ///
 /// Purpose: One case per state the window can be in: loading, review with the acknowledgement flag,
-/// submitting, the decided outcome, empty when the renewal is gone
-/// and failed with a retryable flag.
+/// submitting, the decided outcome, the two terminal codes, empty when the renewal is gone and
+/// failed with a retryable flag and the failure's correlation reference.
 /// The acknowledgment is part of the review case, so "reviewed" cannot exist without the review.
 ///
 /// Cases:
-/// - `loading`: the first render, before the surface replies
+/// - `loading`: the first render, and the state after an interrupted write until a read resolves
 /// - `review(RenewalReviewUiModel, acknowledged: Bool)`: the renewal and the review gate
-/// - `submitting`: one decision is in flight; the controls are disabled
-/// - `decided(ApprovalOutcome)`: the terminal outcome, with its message
+/// - `submitting`: one decision is in flight; every decision input is ignored
+/// - `decided(RenewalStatusDisplay)`: the recorded outcome the window shows until Close
+/// - `expired`: `RENEWAL_TIME_BOX_ENDED`; the renewal is gone and no Retry is offered
+/// - `alreadyDecided`: `RENEWAL_REQUEST_ALREADY_DECIDED`; a decision made elsewhere, not an error
 /// - `empty`: the renewal is no longer listed; the action refreshes
-/// - `failed(message: UiText, retryable: Bool)`: the error text and whether Retry is shown
+/// - `failed(message: UiText, retryable: Bool, reference: CorrelationId?)`: the error text,
+///   whether Retry or Report is shown, and the correlation reference when the call supplied one
 ///
 /// Invariants: one case at a time; no case carries a surface, a view or a raw error.
 ///
@@ -329,9 +339,11 @@ nonisolated enum RenewalDetailUiState: Equatable, Sendable {
     case loading
     case review(RenewalReviewUiModel, acknowledged: Bool)
     case submitting
-    case decided(ApprovalOutcome)
+    case decided(RenewalStatusDisplay)
+    case expired
+    case alreadyDecided
     case empty
-    case failed(message: UiText, retryable: Bool)
+    case failed(message: UiText, retryable: Bool, reference: CorrelationId? = nil)
 
     /// Whether a decision is in flight and the controls should be disabled.
     /// Created_on: 5th-Nov-2026
@@ -374,7 +386,7 @@ nonisolated enum RenewalDetailUiState: Equatable, Sendable {
     /// Related_tickets: N/A
 
     var isRetryable: Bool {
-        guard case .failed(_, let retryable) = self else { return false }
+        guard case .failed(_, let retryable, _) = self else { return false }
         return retryable
     }
 }
@@ -388,9 +400,11 @@ nonisolated enum RenewalDetailUiState: Equatable, Sendable {
 /// Cases:
 /// - `appeared`: the window is on screen; load once
 /// - `reviewAcknowledged`: the review step is confirmed; local, no surface call
-/// - `approveConfirmed`: submit the approve decision
-/// - `denyClicked`: submit the deny decision
+/// - `approveConfirmed`: submit the approve decision once the hold, or its keyboard or assistive
+///   equivalent, completes
+/// - `denyConfirmed`: submit the deny decision through the same acknowledged hold
 /// - `retryClicked`: retry after a retryable failure
+/// - `reportClicked`: hand a non-retryable failure's reference to the support route
 /// - `closeClicked`: close after a terminal outcome
 /// - `bannerShown(UiText)`: show a non-blocking banner message routed through `onEvent`
 ///
@@ -408,28 +422,30 @@ nonisolated enum RenewalDetailUiEvent: Equatable, Sendable {
     case appeared
     case reviewAcknowledged
     case approveConfirmed
-    case denyClicked
+    case denyConfirmed
     case retryClicked
+    case reportClicked
     case closeClicked
     case bannerShown(UiText)
 }
 
 /// The one-shot actions the renewal detail Route performs.
 ///
-/// Purpose: The effects the model cannot perform itself: closing the
-/// window, opening a loan, opening
-/// a link and showing a message. The Route consumes the stream once
-/// and runs each effect through the
-/// launcher it names.
+/// Purpose: The effects the model cannot perform itself: closing the window, opening a loan,
+/// opening a hand-off link, showing a message, starting sign-in and opening the support route.
+/// The Route consumes the stream once and runs each effect through the launcher or callback it
+/// names.
 ///
 /// Delivery: one consumer, an `.unbounded` stream finished in `deinit`, an effect yielded after the
 /// state is assigned and never replayed.
 ///
 /// Cases:
-/// - `dismiss`: close the window or return to the list
+/// - `dismiss`: close the window or return to the list, after Close on a terminal outcome
 /// - `openLoan(LoanId)`: open the loan a decided renewal points at
-/// - `openLink(URL, expectedHost: String)`: open a backend-supplied https link through the launcher
+/// - `openLink(URL, expectedHost: String)`: open a decision's web hand-off through the launcher
 /// - `showMessage(UiText)`: show a non-blocking confirmation
+/// - `signInRequired`: an `UNAUTHENTICATED` or `TOKEN_EXPIRED` refusal; the shell starts sign-in
+/// - `report(CorrelationId?)`: Report on a non-retryable failure, with the full reference
 ///
 /// Invariants: an effect carries no closure and no Task; the URL is validated against its host by
 /// the Route before it is opened.
@@ -447,5 +463,7 @@ nonisolated enum RenewalDetailUiEffect: Equatable, Sendable {
     case openLoan(LoanId)
     case openLink(URL, expectedHost: String)
     case showMessage(UiText)
+    case signInRequired
+    case report(CorrelationId?)
 }
 """

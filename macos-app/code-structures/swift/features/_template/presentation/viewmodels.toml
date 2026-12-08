@@ -57,6 +57,7 @@ final class {Screen}ViewModel {
 
     private let id: {Arg}
     private let surface: {Surface}
+    private let mapper: {Name}UiMapper
     private let messages: ErrorMessageMapper
     private let logger: Logger
 
@@ -66,11 +67,13 @@ final class {Screen}ViewModel {
     init(
         id: {Arg},
         surface: {Surface},
+        mapper: {Name}UiMapper,
         messages: ErrorMessageMapper,
         logger: Logger,
     ) {
         self.id = id
         self.surface = surface
+        self.mapper = mapper
         self.messages = messages
         self.logger = logger
         let (stream, continuation) = AsyncStream.makeStream(
@@ -87,55 +90,62 @@ final class {Screen}ViewModel {
 
     func onEvent(_ event: {Screen}UiEvent) async {
         switch event {
-        case .appeared: await load()
-        case .reviewAcknowledged: apply(event)
-        case .approveConfirmed: await approve()
-        case .denyClicked: await deny()
-        case .retryClicked: await load()
-        case .closeClicked: effectContinuation.yield(.dismiss)
+        case .appeared, .retryClicked: await load()
+        case .reviewAcknowledged: state = state.reviewed()
+        case .approveConfirmed: await decide { try await surface.approveStep(id) }
+        case .denyConfirmed: await decide { try await surface.denyStep(id) }
+        case .reportClicked: report()
+        case .closeClicked: close()
         case .bannerShown(let message): banner = message
         }
     }
 
     func load() async {
+        guard !state.isSubmitting else { return }
         do {
             try Task.checkCancellation()
             let model = try await surface.load(id: id)
             try Task.checkCancellation()
-            state = .review(model, acknowledged: false)
-        } catch is CancellationError {
-            return
+            state = .review(mapper.map(model), acknowledged: false)
         } catch {
+            guard !Task.isCancelled, !(error is CancellationError) else { return }
             fail(error, event: .featureActionFailed)
         }
     }
 
-    private func approve() async {
-        guard case .review(_, let acknowledged) = state, acknowledged else { return }
-        await decide { try await surface.approveStep(id) }
-    }
-
-    private func deny() async {
-        guard case .review = state else { return }
-        await decide { try await surface.denyStep(id) }
-    }
-
     private func decide(_ call: () async throws -> {Outcome}) async {
+        guard case .review(_, true) = state else { return }
         state = .submitting
         do {
             let outcome = try await call()
-            state = .decided(outcome)
-            effectContinuation.yield(.dismiss)
-        } catch is CancellationError {
-            return
+            state = .decided(mapper.status(for: outcome.decision))
+        } catch let error as SdkError where error.code == ErrorCodes.renewalTimeBoxEnded {
+            state = .expired
+        } catch let error as SdkError where error.code == ErrorCodes.renewalRequestAlreadyDecided {
+            state = .alreadyDecided
         } catch {
-            fail(error, event: .signOffSubmitted)
+            guard error is CancellationError || Task.isCancelled else {
+                fail(error, event: .signOffSubmitted)
+                return
+            }
+            state = .loading
+            guard !Task.isCancelled else { return }
+            await load()
         }
     }
 
-    private func apply(_ event: {Screen}UiEvent) {
-        guard case .review(let model, _) = state, event == .reviewAcknowledged else { return }
-        state = .review(model, acknowledged: true)
+    private func report() {
+        guard case .failed(_, false, let reference) = state else { return }
+        effectContinuation.yield(.report(reference))
+    }
+
+    private func close() {
+        switch state {
+        case .decided, .expired, .alreadyDecided, .empty:
+            effectContinuation.yield(.dismiss)
+        case .loading, .review, .submitting, .failed:
+            return
+        }
     }
 
     private func fail(_ error: Error, event: LogEvents) {
@@ -144,6 +154,11 @@ final class {Screen}ViewModel {
             return
         }
         logger.log(event, [.errorCode(sdkError.code)])
+        if sdkError.code == ErrorCodes.unauthenticated || sdkError.code == ErrorCodes.tokenExpired {
+            state = .loading
+            effectContinuation.yield(.signInRequired)
+            return
+        }
         state = .failed(message: messages.map(sdkError), retryable: sdkError.retryable)
     }
 }
@@ -151,7 +166,10 @@ final class {Screen}ViewModel {
 notes = """
 One class per window, one file. `state` and `banner` are `private(set)`: the view reads them and
 only `onEvent` and its private helpers write them, so every state change has one mutating entry
-point. `effects` is a computed property over a stored stream, so a subscriber cannot replace it.
+point. A decision is sent only from an acknowledged review, and the state guard ignores a second
+decision, a reload or a Close while one is in flight. The two terminal codes become their own
+states, an authentication refusal raises the sign-in effect instead of a failure text, and an
+interrupted write re-reads the authoritative approval before another decision is enabled. `effects` is a computed property over a stored stream, so a subscriber cannot replace it.
 The stream is created in `init` with `.unbounded` buffering for one-shot effects; the `Sendable`
 `let` continuation is finished in `deinit` so an inactive observer terminates cleanly. The injected
 fields are `private let` and typed as the surface protocol, the error table and the logger; no field
@@ -188,8 +206,8 @@ calls `load()` and cancels it on disappear.
 """
 
 [methods]
-constructor = "init(id:surface:messages:logger:) with every dependency injected"
-constructor_pattern = "four required parameters, no defaults except in the feature's dependencies struct"
+constructor = "init(id:surface:mapper:messages:logger:) with every dependency injected; the renewals example takes the feature's RenewalDetailSource in the surface's place"
+constructor_pattern = "five required parameters, no defaults except in the feature's dependencies struct"
 
 [[methods.common]]
 name = "onEvent"
@@ -203,35 +221,35 @@ name = "load"
 visibility = "internal"
 signature = "func load() async"
 returns = "Void"
-notes = "Reads the surface once and moves state to review, empty or failed; a cancellation leaves the state untouched and emits no effect."
+notes = "Reads the surface once and moves state to review (unacknowledged), empty or failed; it does nothing while a decision is in flight, and a cancelled task leaves the state untouched, whichever error the cancelled read threw."
 
 [[methods.common]]
 name = "approve"
 visibility = "private"
 signature = "private func approve() async"
 returns = "Void"
-notes = "Sends the decision, then emits dismiss or a failure; a second approve before the first finishes is ignored because the state is no longer review-ready."
+notes = "Sends the approve decision through decide; it runs only from an acknowledged review, so a second approve before the first finishes is ignored."
 
 [[methods.common]]
 name = "deny"
 visibility = "private"
 signature = "private func deny() async"
 returns = "Void"
-notes = "Sends the deny decision through the same transition as approve; the state guard makes a second decision a no-op."
+notes = "Sends the deny decision through the same acknowledged transition as approve; the state guard makes a second decision a no-op."
 
 [[methods.common]]
 name = "decide"
 visibility = "private"
 signature = "private func decide(_ call: () async throws -> {Outcome}) async"
 returns = "Void"
-notes = "Moves the state to submitting, awaits the one decision call, then sets decided and emits dismiss; a failure goes through fail."
+notes = "Moves an acknowledged review to submitting, awaits the one decision call and keeps the outcome as decided until Close; the two terminal codes become expired or alreadyDecided, an interrupted call re-reads the approval before another decision is enabled, and any other failure goes through fail."
 
 [[methods.common]]
 name = "fail"
 visibility = "private"
 signature = "private func fail(_ error: Error, event: LogEvents)"
 returns = "Void"
-notes = "Maps an SdkError to UiText (or CoreUIStrings.genericError for unexpected errors), logs the originating LogEvents once with structured fields, and sets the failed case."
+notes = "Maps an SdkError to UiText (or CoreUIStrings.genericError for unexpected errors), logs the originating LogEvents once with structured fields and sets the failed case; an UNAUTHENTICATED or TOKEN_EXPIRED refusal raises signInRequired instead of a failure text."
 
 [[methods.common]]
 name = "apply"
@@ -253,19 +271,24 @@ The view model never constructs a dependency and never reads one from the enviro
 builds it with three fakes and no renderer, which is the point of keeping AppKit and SwiftUI out of
 this file. The feature's dependencies struct is the single factory, so a new dependency reaches one
 place. A callback the model must call (a cross-feature move) arrives as a closure in `init`, not
-through a global router.
+through a global router. The renewals window receives its surface calls as the feature's
+`RenewalDetailSource`, whose live value forwards each call to `Approvals` unchanged (D4); the value
+exists so a DEBUG UI-test fixture scripts the window without an SDK call.
 """
 
 [concurrency]
 isolation = "@MainActor; a background call is an explicit nonisolated decision"
-cancellation = "the Route's .task cancels the read; a cancelled call returns without reporting an error"
+cancellation = "the Route's .task cancels the read; a cancelled call returns without reporting an error, and an interrupted decision re-reads the approval before another decision is enabled"
 sendable = "the class is main-actor isolated; its state value is Sendable"
 notes = """
 Every method is main-actor isolated, and an SDK call is awaited from there; the SDK performs its own
 work off the actor, so awaiting does not block the UI. A long map is the only reason to leave the
 actor, and then the mapping type is `Sendable` and the result returns to the actor before `state` is
-assigned. `load()` calls `Task.checkCancellation()` before the surface call and after it returns; a
-cancelled task does not overwrite a newer state. The model never uses `Task.detached`: a detached
+assigned. `load()` calls `Task.checkCancellation()` before the surface call and after it returns, and
+checks the task's cancellation before it maps an error, so a cancelled read that threw does not
+overwrite a newer state. A decision interrupted by cancellation never leaves `.submitting`: the model
+moves to `.loading` and, unless its own task is cancelled, re-reads the authoritative approval
+before the decision controls come back. The model never uses `Task.detached`: a detached
 task would outlive the Route and could assign after disappear.
 """
 
@@ -332,8 +355,8 @@ review = "a public setter, a second mutating entry or an AppKit import is a bloc
 [test_expectations]
 files = [
     "one test per event transition with the next state and the one effect",
-    "every SdkError path, including retryable and unauthorised",
-    "the cancellation case leaves the state unchanged",
+    "every SdkError path, including retryable, unauthorised and the two terminal codes",
+    "the cancellation case leaves the state unchanged, and an interrupted decision re-reads",
 ]
 
 [edge_cases]
@@ -343,7 +366,8 @@ cases = [
     "a cancellation leaves the loading state unchanged and shows no banner",
     "an unauthorised error raises onSignInRequired and never shows the backend text",
     "a surface that returns an empty page becomes the empty state, not review with no rows",
-    "a stale renewal becomes expired rather than an error",
+    "a stale renewal becomes expired rather than an error, and an already-decided one is not an error",
+    "a decision before the review is acknowledged is ignored, so no single click decides",
 ]
 notes = """
 The most common defect is a model that catches every error into one failed case and loses the
@@ -366,7 +390,8 @@ output_example = """
 // - `../State/RenewalDetailUiState.swift`: the state this model assigns
 // - `../State/RenewalDetailUiEvent.swift`: the user intents this model handles
 // - `../State/RenewalDetailUiEffect.swift`: the effects the Route consumes
-// - `../Dependencies/RenewalsDependencies.swift`: the surfaces the initialiser takes
+// - `../Dependencies/RenewalDetailSource.swift`: the read and decision calls the model makes
+// - `../Dependencies/RenewalsDependencies.swift`: the factory that builds the model
 //
 // ## Architecture Layer: Presentation (feature)
 // ## Bounded Context: renewals
@@ -390,35 +415,43 @@ import {Project}Sdk
 
 /// The state machine of the renewal detail window.
 ///
-/// Purpose: Loads one approval from the approval surface, moves the window through review,
-/// submitting and decided, and emits one effect when the window should close. One event is one
-/// user intent and at most one surface call; a failed call becomes a UiText and never a raw
-/// SdkError.
+/// Purpose: Loads one approval through the feature's `RenewalDetailSource`, moves the window
+/// through review, submitting and a terminal outcome, and emits one effect per action the Route
+/// performs. A decision is sent only from an acknowledged review, after the Screen's hold or its
+/// accessible equivalent; one event is one user intent and at most one surface call, and a failed
+/// call becomes a UiText and never a raw SdkError.
 ///
 /// UI State: `RenewalDetailUiState`, starting at `.loading`, plus the non-blocking `banner`.
 ///
 /// Events Handled:
-/// - `appeared`: loads the renewal once
-/// - `reviewAcknowledged`: enables the approve control with no surface call
-/// - `approveConfirmed`: submits the approve decision
-/// - `denyClicked`: submits the deny decision
-/// - `retryClicked`: reloads after a retryable failure
-/// - `closeClicked`: emits `.dismiss`
+/// - `appeared`: loads the renewal; ignored while a decision is in flight
+/// - `reviewAcknowledged`: acknowledges the review with no surface call
+/// - `approveConfirmed`: submits the approve decision from an acknowledged review
+/// - `denyConfirmed`: submits the deny decision from an acknowledged review
+/// - `retryClicked`: re-reads after a failure, which reconciles an interrupted decision
+/// - `reportClicked`: emits `.report` with the failure's correlation reference
+/// - `closeClicked`: emits `.dismiss` from a terminal outcome
 /// - `bannerShown(UiText)`: sets the non-blocking confirmation banner through the one entry point
 ///
 /// Effects Emitted:
-/// - `dismiss`: after a decision; the Route closes the sheet or returns to the list
-/// - `showMessage(UiText)`: for a non-blocking confirmation
+/// - `dismiss`: after Close on a decided, expired, already-decided or empty window
+/// - `openLink(URL, expectedHost: String)`: a decision's web hand-off, opened by the Route
+/// - `signInRequired`: an `UNAUTHENTICATED` or `TOKEN_EXPIRED` refusal
+/// - `report(CorrelationId?)`: Report on a non-retryable failure
 ///
-/// Surfaces Used: `Approvals.approveStep(_:)` and `Approvals.denyStep(_:)`, one call per intent.
+/// Surfaces Used: `RenewalDetailSource.read`, `.approve` and `.deny`, whose live values call
+/// `Approvals.listApprovals()`, `Approvals.approveStep(_:)` and `Approvals.denyStep(_:)` once per
+/// intent.
 ///
 /// Isolation: `@MainActor`; the surface work is awaited from the main actor and never blocks it.
 ///
-/// Cancellation: the Route's `.task` cancels `load()`; a cancelled load leaves the state as it was
-/// and emits no effect.
+/// Cancellation: the Route's `.task` cancels `load()`; a cancelled read leaves the state as it was,
+/// whichever error it threw. An interrupted decision moves to `.loading` and re-reads the
+/// authoritative approval before any decision control is enabled again.
 ///
-/// Error Handling: `SdkError` maps through `ErrorMessageMapper`; `retryable` decides the retry
-/// affordance; the model logs once with the SDK error code.
+/// Error Handling: `RENEWAL_TIME_BOX_ENDED` is `.expired` and `RENEWAL_REQUEST_ALREADY_DECIDED` is
+/// `.alreadyDecided`, never a failure; every other `SdkError` maps through `ErrorMessageMapper`,
+/// `retryable` decides between Retry and Report, and the model logs once with the SDK error code.
 ///
 /// Created_on: 5th-Nov-2026
 /// Created_by: Rusty
@@ -434,38 +467,25 @@ final class RenewalDetailViewModel {
     private(set) var banner: UiText?
     var effects: AsyncStream<RenewalDetailUiEffect> { effectStream }
 
-    private let renewal: Approvals
-    private let loadReview: @MainActor () async throws -> RenewalReviewUiModel?
+    private let id: ApprovalId
+    private let source: RenewalDetailSource
+    private let mapper: RenewalReviewUiMapper
     private let messages: ErrorMessageMapper
     private let logger: Logger
-    private let id: ApprovalId
 
     @ObservationIgnored private let effectStream: AsyncStream<RenewalDetailUiEffect>
     @ObservationIgnored private let continuation: AsyncStream<RenewalDetailUiEffect>.Continuation
 
-    convenience init(
+    init(
         id: ApprovalId,
-        renewal: Approvals,
+        source: RenewalDetailSource,
         mapper: RenewalReviewUiMapper,
         messages: ErrorMessageMapper,
         logger: Logger,
     ) {
-        self.init(id: id, renewal: renewal, messages: messages, logger: logger) {
-            let approvals = try await renewal.listApprovals()
-            return approvals.first { $0.approvalId == id }.map(mapper.map)
-        }
-    }
-
-    init(
-        id: ApprovalId,
-        renewal: Approvals,
-        messages: ErrorMessageMapper,
-        logger: Logger,
-        loadReview: @escaping @MainActor () async throws -> RenewalReviewUiModel?,
-    ) {
         self.id = id
-        self.renewal = renewal
-        self.loadReview = loadReview
+        self.source = source
+        self.mapper = mapper
         self.messages = messages
         self.logger = logger
         let (stream, continuation) = AsyncStream.makeStream(
@@ -482,66 +502,83 @@ final class RenewalDetailViewModel {
 
     func onEvent(_ event: RenewalDetailUiEvent) async {
         switch event {
-        case .appeared:
+        case .appeared, .retryClicked:
             await load()
         case .reviewAcknowledged:
-            apply(event)
+            state = state.reviewed()
         case .approveConfirmed:
-            await approve()
-        case .denyClicked:
-            await deny()
-        case .retryClicked:
-            await load()
+            await decide(source.approve)
+        case .denyConfirmed:
+            await decide(source.deny)
+        case .reportClicked:
+            report()
         case .closeClicked:
-            continuation.yield(.dismiss)
+            close()
         case .bannerShown(let message):
             banner = message
         }
     }
 
     func load() async {
+        guard !state.isSubmitting else { return }
         do {
             try Task.checkCancellation()
-            let review = try await loadReview()
+            let review = try await source.read(id)
             try Task.checkCancellation()
             guard let review else {
                 state = .empty
                 return
             }
-            state = .review(review, acknowledged: false)
-        } catch is CancellationError {
-            return
+            state = .review(mapper.map(review, id: id), acknowledged: false)
         } catch {
+            guard !Task.isCancelled, !(error is CancellationError) else { return }
             fail(error, event: .featureActionFailed)
         }
     }
 
-    private func approve() async {
-        guard case .review(_, let acknowledged) = state, acknowledged else { return }
-        await decide { try await renewal.approveStep(id) }
-    }
-
-    private func deny() async {
-        guard case .review = state else { return }
-        await decide { try await renewal.denyStep(id) }
-    }
-
-    private func decide(_ call: () async throws -> ApprovalOutcome) async {
+    private func decide(
+        _ call: @Sendable (ApprovalId) async throws -> RenewalDetailSource.Receipt,
+    ) async {
+        guard case .review(_, true) = state else { return }
         state = .submitting
         do {
-            let outcome = try await call()
-            state = .decided(outcome)
-            continuation.yield(.dismiss)
-        } catch is CancellationError {
-            return
+            let receipt = try await call(id)
+            state = .decided(mapper.status(for: receipt.decision))
+            openHandoff(receipt.handoff)
+        } catch let error as SdkError where error.code == ErrorCodes.renewalTimeBoxEnded {
+            state = .expired
+        } catch let error as SdkError where error.code == ErrorCodes.renewalRequestAlreadyDecided {
+            state = .alreadyDecided
         } catch {
-            fail(error, event: .signOffSubmitted)
+            guard error is CancellationError || Task.isCancelled else {
+                fail(error, event: .signOffSubmitted)
+                return
+            }
+            state = .loading
+            guard !Task.isCancelled else { return }
+            await load()
         }
     }
 
-    private func apply(_ event: RenewalDetailUiEvent) {
-        guard case .review(let model, _) = state, event == .reviewAcknowledged else { return }
-        state = .review(model, acknowledged: true)
+    private func openHandoff(_ handoff: CheckoutHandoff?) {
+        guard let url = handoff?.url,
+            let host = handoff?.expectedOrigin.flatMap({ URL(string: $0)?.host() })
+        else { return }
+        continuation.yield(.openLink(url, expectedHost: host))
+    }
+
+    private func report() {
+        guard case .failed(_, false, let reference) = state else { return }
+        continuation.yield(.report(reference))
+    }
+
+    private func close() {
+        switch state {
+        case .decided, .expired, .alreadyDecided, .empty:
+            continuation.yield(.dismiss)
+        case .loading, .review, .submitting, .failed:
+            return
+        }
     }
 
     private func fail(_ error: Error, event: LogEvents) {
@@ -550,6 +587,11 @@ final class RenewalDetailViewModel {
             return
         }
         logger.log(event, [.errorCode(sdkError.code)])
+        if sdkError.code == ErrorCodes.unauthenticated || sdkError.code == ErrorCodes.tokenExpired {
+            state = .loading
+            continuation.yield(.signInRequired)
+            return
+        }
         state = .failed(message: messages.map(sdkError), retryable: sdkError.retryable)
     }
 }

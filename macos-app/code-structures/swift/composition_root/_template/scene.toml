@@ -75,12 +75,9 @@ public struct RootScene: Scene {
             if let dependencies = state.dependencies {
                 RootView(state: state, dependencies: dependencies, routeOverride: route)
                     .modifier({Project}Theme())
-                    .task { await observeSDK(dependencies) }
-            } else if case .startFailed(let message) = state.gate {
-                StartFailedGateView(message: message)
-                    .modifier({Project}Theme())
+                    .task { await state.observe(dependencies) }
             } else {
-                ProgressView()
+                BlockingGateView(state: state)
                     .modifier({Project}Theme())
             }
         }
@@ -96,11 +93,8 @@ public struct RootScene: Scene {
             if let dependencies = state.dependencies {
                 RootView(state: state, dependencies: dependencies, routeOverride: .settings)
                     .modifier({Project}Theme())
-            } else if case .startFailed(let message) = state.gate {
-                StartFailedGateView(message: message)
-                    .modifier({Project}Theme())
             } else {
-                ProgressView()
+                BlockingGateView(state: state)
                     .modifier({Project}Theme())
             }
         }
@@ -118,20 +112,39 @@ public struct RootScene: Scene {
         }
         .menuBarExtraStyle(.window)
     }
-
-    private func observeSDK(_ dependencies: AppDependencies) async {
-        await dependencies.sdkState.observe { state.resolveGate($0) }
-    }
 }
 
-private struct StartFailedGateView: View {
-    let message: UiText
+struct BlockingGateView: View {
+    let state: AppState
     @Environment(\\.theme) private var theme
 
     var body: some View {
-        Text(message)
-            .font(theme.typography.headline)
+        switch state.gate {
+        case .startFailed(let message):
+            Text(message)
+                .font(theme.typography.headline)
+                .padding(theme.spacing.lg)
+                .accessibilityIdentifier(AppTags.gateStartFailed)
+        case .updateRequired(let minimumVersion):
+            VStack(spacing: theme.spacing.sm) {
+                Text(state.gate.menuBarLabel)
+                    .font(theme.typography.headline)
+                Text(verbatim: minimumVersion)
+            }
             .padding(theme.spacing.lg)
+        case .coreIncompatible(let sdkVersion):
+            VStack(spacing: theme.spacing.sm) {
+                Text(state.gate.menuBarLabel)
+                    .font(theme.typography.headline)
+                if let sdkVersion {
+                    Text(verbatim: sdkVersion)
+                }
+            }
+            .padding(theme.spacing.lg)
+        case .loading, .firstRun, .offline, .ready:
+            ProgressView()
+                .accessibilityIdentifier(AppTags.gateLoading)
+        }
     }
 }
 """
@@ -139,8 +152,9 @@ notes = """
 One scene, one observable state. The live app hands in the delegate's non-optional `AppState` whose
 `dependencies` starts nil while `.loading` and attaches once the SDK succeeds; the convenience
 initialiser builds one for a test or a preview. The window content observes `state.dependencies` and
-`state.gate`, showing `ProgressView` while starting, `StartFailedGateView` (styled with theme tokens)
-if launch fails, and `RootView` wrapped in the theme and the one `.task` once attached. `Settings` hosts
+`state.gate`, showing `BlockingGateView` before attachment (progress while starting, and the
+failed-start, update-required or incompatible-core gate when launch fails), and `RootView` wrapped in
+the theme and the one `.task` running `state.observe(_:)` once attached. `Settings` hosts
 the preferences route via `routeOverride: .settings` without consuming main-window requests; the `MenuBarExtra` is inserted only while the
 preference is on.
 """
@@ -187,11 +201,11 @@ returns = "some Scene"
 notes = "The one window, the Settings and the conditional MenuBarExtra; the theme is applied once per root."
 
 [[methods.common]]
-name = "observeSDK"
-visibility = "private"
-signature = "private func observeSDK(_ dependencies: AppDependencies) async"
-returns = "Void"
-notes = "The one observation loop: reads the SDK state stream and resolves the gate; it ends when the task is cancelled."
+name = "BlockingGateView"
+visibility = "internal"
+signature = "struct BlockingGateView: View { let state: AppState }"
+returns = "the blocking gate's content"
+notes = "Renders a failed start, a required update and an incompatible core (with the SDK's own version, or none) the same before and after attachment; every other gate shows progress. The one observation loop is `state.observe(_:)`, run by the window's `.task`."
 
 [dependency_injection]
 style = "constructor parameter: the non-optional AppState owned by AppDelegate"
@@ -212,8 +226,8 @@ convenience `init(dependencies:arguments:)` to render every gate case without la
 windows = "one Window with id AppWindowID.main and RootView as its content"
 settings = "one Settings scene with the preferences route"
 menu_bar_extra = "one MenuBarExtra, inserted only while showMenuBarExtra is on, with .menuBarExtraStyle(.window)"
-gate = "before attachment the scene shows loading or startup failure; after attachment RootView switches on every gate"
-observation = "one .task on the window content reads the SDK state stream and resolves the gate"
+gate = "before attachment the scene renders BlockingGateView (loading, a failed start, a required update or an incompatible core); after attachment RootView switches on every gate"
+observation = "one .task on the window content runs state.observe(_:): the SDK state stream and the SDK-reported events"
 chrome = "the window's default size, resizability and toolbar style; a feature Route may set its own chrome"
 
 [concurrency]
@@ -268,7 +282,7 @@ responsibility = "the one scene set and the gate switch"
 collaborators = "AppState, AppDependencies, RootView and the theme"
 forbidden = "a business rule, an inline literal, a surface obtained from the SDK object and a second source of truth"
 state = "the one AppState, handed in by the delegate or built by the convenience initialiser"
-error_handling = "a start failure is the startFailed gate, rendered by RootView"
+error_handling = "a start failure is the startFailed, updateRequired or coreIncompatible gate, rendered by BlockingGateView"
 test_double = "AppDependencies.test"
 
 [testing]
@@ -313,7 +327,8 @@ output_example = """
 // ## Provides
 // - `AppWindowID`: the identifier of the app's one main window
 // - `RootScene`: the scene that declares the window and reads the delegate's state
-// - `StartFailedGateView`: the error content shown when SDK launch fails before the graph is ready
+// - `BlockingGateView`: the failed-start, update and incompatible-core gates, with or without a
+//   graph
 //
 // ## Related Files
 // - `AppState.swift`: the observable state `AppDelegate` creates and hands to `RootScene`
@@ -326,6 +341,10 @@ output_example = """
 // ## Bounded Context: app shell
 // ## Swift Package: {Project}AppShell
 // ## Team: AI Developer
+//
+// ## Scene Provides
+// The scene hands the window the one `AppState`, the theme and, once attached, the
+// `AppDependencies`; before that it renders the gate through `BlockingGateView`.
 //
 // Created_on: 5th-Nov-2026
 // Created_by: Rusty
@@ -351,8 +370,9 @@ public enum AppWindowID {
 ///
 /// Purpose: Receives the one `AppState` owned by `AppDelegate`, reacts to `state.dependencies` and
 /// `state.gate`, applies the theme and declares the window, Settings and the optional menu bar
-/// extra. It switches on the gate through RootView and starts the one observation task once
-/// dependencies attaches. It holds no business rule and opens no second window.
+/// extra. Before a graph exists it renders the gate through `BlockingGateView`, so an incompatible
+/// core or a required update blocks the window; once dependencies attaches it starts the one
+/// observation task, `state.observe(_:)`. It holds no business rule and opens no second window.
 ///
 /// Scene Provides: the state, the theme and the attached graph; RootView receives all three.
 ///
@@ -396,12 +416,9 @@ public struct RootScene: Scene {
             if let dependencies = state.dependencies {
                 RootView(state: state, dependencies: dependencies, routeOverride: route)
                     .modifier({Project}Theme())
-                    .task { await observeSDK(dependencies) }
-            } else if case .startFailed(let message) = state.gate {
-                StartFailedGateView(message: message)
-                    .modifier({Project}Theme())
+                    .task { await state.observe(dependencies) }
             } else {
-                ProgressView()
+                BlockingGateView(state: state)
                     .modifier({Project}Theme())
             }
         }
@@ -417,11 +434,8 @@ public struct RootScene: Scene {
             if let dependencies = state.dependencies {
                 RootView(state: state, dependencies: dependencies, routeOverride: .settings)
                     .modifier({Project}Theme())
-            } else if case .startFailed(let message) = state.gate {
-                StartFailedGateView(message: message)
-                    .modifier({Project}Theme())
             } else {
-                ProgressView()
+                BlockingGateView(state: state)
                     .modifier({Project}Theme())
             }
         }
@@ -439,22 +453,54 @@ public struct RootScene: Scene {
         }
         .menuBarExtraStyle(.window)
     }
-
-    /// The one observation loop: the SDK state stream resolves the gate.
-    private func observeSDK(_ dependencies: AppDependencies) async {
-        await dependencies.sdkState.observe { state.resolveGate($0) }
-    }
 }
 
-/// The launch-failure fallback rendered before a dependency graph exists.
-private struct StartFailedGateView: View {
-    let message: UiText
+/// The blocking gates, rendered before a graph exists and by RootView after one does.
+///
+/// Purpose: Shows a failed start with its message, a required update with the minimum version the
+/// SDK named, and an incompatible core with the SDK's own version, or no version line when none was
+/// supplied; every other gate shows progress. One view, so the gate renders the same before and
+/// after the graph is attached.
+///
+/// Created_on: 5th-Nov-2026
+/// Created_by: Rusty
+/// Updated_on: N/A
+/// Updated_by: N/A
+/// Reviewed_by: Tech Lead
+/// Review_date: N/A
+/// Domain_expert: macOS Platform Lead
+/// Related_tickets: N/A
+struct BlockingGateView: View {
+    let state: AppState
     @Environment(\\.theme) private var theme
 
     var body: some View {
-        Text(message)
-            .font(theme.typography.headline)
+        switch state.gate {
+        case .startFailed(let message):
+            Text(message)
+                .font(theme.typography.headline)
+                .padding(theme.spacing.lg)
+                .accessibilityIdentifier(AppTags.gateStartFailed)
+        case .updateRequired(let minimumVersion):
+            VStack(spacing: theme.spacing.sm) {
+                Text(state.gate.menuBarLabel)
+                    .font(theme.typography.headline)
+                Text(verbatim: minimumVersion)
+            }
             .padding(theme.spacing.lg)
+        case .coreIncompatible(let sdkVersion):
+            VStack(spacing: theme.spacing.sm) {
+                Text(state.gate.menuBarLabel)
+                    .font(theme.typography.headline)
+                if let sdkVersion {
+                    Text(verbatim: sdkVersion)
+                }
+            }
+            .padding(theme.spacing.lg)
+        case .loading, .firstRun, .offline, .ready:
+            ProgressView()
+                .accessibilityIdentifier(AppTags.gateLoading)
+        }
     }
 }
 """

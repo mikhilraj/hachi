@@ -63,7 +63,11 @@ public final class {Project}AppDelegate:
     public override init() {
         let arguments = LaunchArguments.parse()
         self.arguments = arguments
-        self.state = AppState(arguments: arguments)
+        self.state = AppState(
+            logger: AppDependencies.logger(sdk: {Project}Sdk.shared),
+            arguments: arguments,
+            sdkVersion: {Project}Sdk.shared.version.description,
+        )
         super.init()
     }
 
@@ -75,6 +79,12 @@ public final class {Project}AppDelegate:
     }
 
     private func startSDK() async {
+        #if DEBUG
+        if let name = arguments.fixture {
+            startFixture(named: name)
+            return
+        }
+        #endif
         do {
             let languageTag = try LanguageTag(validating: Locale.preferredLanguages.first ?? "en")
             try await {Project}Sdk.shared.initialize(
@@ -87,10 +97,25 @@ public final class {Project}AppDelegate:
                 )
             )
             state.attach(dependencies: AppDependencies.live(sdk: {Project}Sdk.shared))
+        } catch let error as SdkError {
+            state.markStartFailed(error)
         } catch {
-            state.markStartFailed()
+            state.markStartFailed(nil)
         }
     }
+
+    #if DEBUG
+    private func startFixture(named name: String) {
+        guard let fixture = AppLaunchFixture(rawValue: name),
+            let dependencies = AppDependencies.fixture(fixture, sdk: {Project}Sdk.shared)
+        else {
+            state.markStartFailed(nil)
+            return
+        }
+        state.attach(dependencies: dependencies)
+        state.open(fixture.route)
+    }
+    #endif
 
     public func applicationShouldHandleReopen(
         _ sender: NSApplication,
@@ -119,8 +144,10 @@ The delegate is the app's one NSApplicationDelegate. It constructs `state: AppSt
 `init()` in `.loading` so `RootScene` never reads an uninitialised state. `applicationDidFinishLaunching`
 registers the notification delegate and starts one tracked `@MainActor` task that awaits
 `{Project}Sdk.shared.initialize(config:)`. On success it calls `state.attach(dependencies:)` once; on
-failure it leaves `dependencies` nil and calls `state.markStartFailed()`, which logs once through the
-fallback logger and shows the failed gate without crashing or touching an uninitialised SDK.
+failure it leaves `dependencies` nil and calls `state.markStartFailed(_:)` with the typed `SdkError`,
+which logs once through the pre-start logger and resolves the blocking gate without crashing. A
+DEBUG `-uiTestFixture` launch selects the fixture before any SDK initialisation and attaches its
+graph instead; an ordinary launch never takes that path.
 """
 
 [attributes]
@@ -155,7 +182,7 @@ name = "applicationDidFinishLaunching"
 visibility = "public"
 signature = "func applicationDidFinishLaunching(_ notification: Notification)"
 returns = "Void"
-notes = "Registers the notification delegate synchronously and starts one tracked @MainActor task that awaits SDK initialisation, builds AppDependencies and calls state.attach(dependencies:); a failure logs once with the non-SDK logger and calls state.markStartFailed() without building a graph."
+notes = "Registers the notification delegate synchronously and starts one tracked @MainActor task. A DEBUG -uiTestFixture launch attaches the named fixture's graph and opens its route with no SDK call; otherwise the task awaits SDK initialisation, builds AppDependencies and calls state.attach(dependencies:), and a failure logs once through the pre-start logger and calls state.markStartFailed(_:) with the typed SdkError, without building a graph."
 
 [[methods.common]]
 name = "applicationShouldHandleReopen"
@@ -183,7 +210,7 @@ style = "the framework constructs the delegate; the delegate builds the graph"
 implementations = [
     "the live app: {Project}Sdk.shared.initialize, then AppDependencies.live",
     "a test: the delegate is constructed directly with a fake SDK and a fake graph",
-    "a UI test: the app launches with -uiTestFixture and the delegate reads it",
+    "a UI test: the app launches with -uiTestFixture and the delegate attaches that fixture's graph before any SDK initialisation",
 ]
 wiring = "the app's @main struct attaches the delegate; the delegate builds AppState; RootScene reads it"
 notes = """
@@ -267,7 +294,8 @@ files = [
 
 [edge_cases]
 cases = [
-    "the SDK initialisation throws and the gate shows startFailed",
+    "the SDK initialisation throws and the gate shows startFailed, or its blocking gate for an incompatible core or a required update",
+    "a DEBUG -uiTestFixture launch attaches the fixture graph and never initialises the production SDK",
     "the graph is built after a successful initialisation, never before",
     "a Dock click with a visible window only activates the app",
     "closing the last window leaves the app running",
@@ -291,13 +319,28 @@ output_example = """
 // - `{Project}AppDelegate.applicationDidFinishLaunching(_:)`: starts the SDK launch task
 //
 // ## Related Files
-// - `AppDependencies.swift`: the graph it builds
+// - `AppDependencies.swift`: the graph it builds and the pre-start logger
 // - `AppState.swift`: the state it hands the root and forwards notification responses to
+// - `AppLaunchFixture.swift`: the DEBUG UI-test graph it attaches instead of initialising
 //
 // ## Architecture Layer: Composition root
 // ## Bounded Context: app shell
 // ## Swift Package: {Project}AppShell
 // ## Team: AI Developer
+//
+// ## SDK Initialisation
+// `{Project}Sdk.shared.initialize(config:)` is awaited once in the launch task; a typed refusal
+// resolves its blocking gate, any other failure is `.startFailed`, and each logs once.
+//
+// ## Process Start-up
+// `init()` creates `AppState` with the pre-start logger and the SDK's version; the launch task
+// attaches the live graph, or a DEBUG `-uiTestFixture` graph before any SDK initialisation.
+//
+// ## Notification Delegate
+// A tap response goes to `AppState`, which reads ids only through `NotificationRouting`.
+//
+// ## Reopen and Terminate
+// A Dock click activates the one window; closing it leaves the app running.
 //
 // Created_on: 5th-Nov-2026
 // Created_by: Rusty
@@ -320,13 +363,15 @@ import {Project}Sdk
 /// Handles notification responses and requests to reopen the main window.
 ///
 /// SDK Initialisation: `try await {Project}Sdk.shared.initialize(config:)` in the one
-/// `applicationDidFinishLaunching` task; an initialisation failure is logged once and becomes the
-/// `startFailed` gate, never a crash.
+/// `applicationDidFinishLaunching` task; a typed `SdkError` goes to `state.markStartFailed(_:)`,
+/// which resolves `.coreIncompatible` or `.updateRequired` before any graph exists, any other
+/// failure is `.startFailed`, and each is logged once through the pre-start logger, never a crash.
 ///
-/// Process Start-up: construct `AppState` synchronously in `init()`, register the notification
-/// delegate in `applicationDidFinishLaunching`, await `{Project}Sdk.shared.initialize`, then attach
-/// `AppDependencies.live` once; on failure call `state.markStartFailed()` and leave `dependencies`
-/// nil.
+/// Process Start-up: construct `AppState` synchronously in `init()` with
+/// `AppDependencies.logger(sdk:)` and the SDK's version, register the notification delegate in
+/// `applicationDidFinishLaunching`, then, unless a DEBUG `-uiTestFixture` names a fixture whose
+/// graph is attached with no SDK call, await `{Project}Sdk.shared.initialize` and attach
+/// `AppDependencies.live` once; on failure `dependencies` stays nil.
 ///
 /// Notification Delegate: forwards a tap response to `AppState`, which maps ids to a route; a
 /// payload is untrusted and never carries a URL or a prompt.
@@ -360,7 +405,11 @@ public final class {Project}AppDelegate:
     public override init() {
         let arguments = LaunchArguments.parse()
         self.arguments = arguments
-        self.state = AppState(arguments: arguments)
+        self.state = AppState(
+            logger: AppDependencies.logger(sdk: {Project}Sdk.shared),
+            arguments: arguments,
+            sdkVersion: {Project}Sdk.shared.version.description,
+        )
         super.init()
     }
 
@@ -371,8 +420,15 @@ public final class {Project}AppDelegate:
         }
     }
 
-    /// The one SDK start-up task: await the instance initialiser, then attach the graph once.
+    /// The one SDK start-up task: a DEBUG UI-test fixture attaches its graph without an SDK call;
+    /// otherwise await the instance initialiser, then attach the graph once.
     private func startSDK() async {
+        #if DEBUG
+        if let name = arguments.fixture {
+            startFixture(named: name)
+            return
+        }
+        #endif
         do {
             let languageTag = try LanguageTag(validating: Locale.preferredLanguages.first ?? "en")
             try await {Project}Sdk.shared.initialize(
@@ -385,10 +441,27 @@ public final class {Project}AppDelegate:
                 )
             )
             state.attach(dependencies: AppDependencies.live(sdk: {Project}Sdk.shared))
+        } catch let error as SdkError {
+            state.markStartFailed(error)
         } catch {
-            state.markStartFailed()
+            state.markStartFailed(nil)
         }
     }
+
+    #if DEBUG
+    /// Attaches the named UI-test fixture's graph instead of initialising the SDK and opens the
+    /// route it seeds; an unknown name or an unusable isolated suite is a failed start.
+    private func startFixture(named name: String) {
+        guard let fixture = AppLaunchFixture(rawValue: name),
+            let dependencies = AppDependencies.fixture(fixture, sdk: {Project}Sdk.shared)
+        else {
+            state.markStartFailed(nil)
+            return
+        }
+        state.attach(dependencies: dependencies)
+        state.open(fixture.route)
+    }
+    #endif
 
     public func applicationShouldHandleReopen(
         _ sender: NSApplication,

@@ -65,8 +65,10 @@ public enum {Feature}Navigation {
             {Feature}ListRoute(dependencies: dependencies, callbacks: callbacks)
         case .detail(let id):
             {Screen}Route(argument: id, dependencies: dependencies, callbacks: callbacks)
+                .id(id)
         case .history(let loanId):
             {Feature}HistoryRoute(loanId: loanId, dependencies: dependencies, callbacks: callbacks)
+                .id(loanId)
         }
     }
 }
@@ -74,19 +76,23 @@ public enum {Feature}Navigation {
 public struct {Feature}Callbacks: Sendable {
     public typealias {Feature}Action = @MainActor () -> Void
     public typealias {Feature}LoanAction = @MainActor (LoanId) -> Void
+    public typealias {Feature}ReportAction = @MainActor (CorrelationId?) -> Void
 
     public let onBack: {Feature}Action
     public let onLoan: {Feature}LoanAction
     public let onSignInRequired: {Feature}Action
+    public let onReport: {Feature}ReportAction
 
     public init(
         onBack: @escaping {Feature}Action,
         onLoan: @escaping {Feature}LoanAction = { _ in },
         onSignInRequired: @escaping {Feature}Action = {},
+        onReport: @escaping {Feature}ReportAction = { _ in },
     ) {
         self.onBack = onBack
         self.onLoan = onLoan
         self.onSignInRequired = onSignInRequired
+        self.onReport = onReport
     }
 
     public static let noop = {Feature}Callbacks(onBack: {})
@@ -95,7 +101,8 @@ public struct {Feature}Callbacks: Sendable {
 notes = """
 One destination enum per feature, one builder, one callbacks struct. The destination carries typed
 kernel ids and nothing else; a case that needs a display value takes an id and the route reads the
-value from the surface. The builder is exhaustive with no `default`, so a new destination is a
+value from the surface. A Route built from an id is keyed with `.id(id)`, so SwiftUI gives another
+id a new Route and a new `@State` model instead of the previous id's. The builder is exhaustive with no `default`, so a new destination is a
 compile error. The callbacks are the only cross-feature edge: a feature never imports another
 feature's destination.
 """
@@ -306,9 +313,10 @@ public enum RenewalsDestination: Hashable, Sendable {
 ///
 /// Destinations: one branch per case, in declaration order.
 ///
-/// Callbacks: `onBack`, `onLoan` and `onSignInRequired`, wired by the shell.
+/// Callbacks: `onBack`, `onLoan`, `onSignInRequired` and `onReport`, wired by the shell.
 ///
-/// Presentation: the builder returns the view; it never opens a window itself.
+/// Presentation: the builder returns the view keyed by its id, so another approval or loan gets a
+/// new Route and model; it never opens a window itself.
 ///
 /// Persistence: none; `AppState` persists the route the builder renders.
 ///
@@ -331,8 +339,10 @@ public enum RenewalsNavigation {
         switch destination {
         case .detail(let id):
             RenewalDetailRoute(argument: id, dependencies: dependencies, callbacks: callbacks)
+                .id(id)
         case .history(let loanId):
             RenewalHistoryRoute(loanId: loanId, dependencies: dependencies, callbacks: callbacks)
+                .id(loanId)
         }
     }
 }
@@ -341,8 +351,9 @@ public enum RenewalsNavigation {
 ///
 /// Callbacks:
 /// - `onBack`: return to the current list
-/// - `onLoan(LoanId)`: open the loan a renewal points at
+/// - `onLoan(LoanId)`: open the loan a renewal points at, as the typed loans destination
 /// - `onSignInRequired`: start the sign-in route after an unauthorised error
+/// - `onReport(CorrelationId?)`: open the support route with a failure's full reference
 ///
 /// Invariants: every closure is `@MainActor`; a feature never calls another feature directly.
 ///
@@ -357,22 +368,31 @@ public enum RenewalsNavigation {
 public struct RenewalsCallbacks: Sendable {
     public typealias RenewalsAction = @MainActor () -> Void
     public typealias RenewalsLoanAction = @MainActor (LoanId) -> Void
+    public typealias RenewalsReportAction = @MainActor (CorrelationId?) -> Void
 
     public let onBack: RenewalsAction
     public let onLoan: RenewalsLoanAction
     public let onSignInRequired: RenewalsAction
+    public let onReport: RenewalsReportAction
 
     public init(
         onBack: @escaping RenewalsAction,
         onLoan: @escaping RenewalsLoanAction = { _ in },
         onSignInRequired: @escaping RenewalsAction = {},
+        onReport: @escaping RenewalsReportAction = { _ in },
     ) {
         self.onBack = onBack
         self.onLoan = onLoan
         self.onSignInRequired = onSignInRequired
+        self.onReport = onReport
     }
 
-    public static let noop = RenewalsCallbacks(onBack: {}, onLoan: { _ in }, onSignInRequired: {})
+    public static let noop = RenewalsCallbacks(
+        onBack: {},
+        onLoan: { _ in },
+        onSignInRequired: {},
+        onReport: { _ in },
+    )
 }
 """
 
@@ -393,6 +413,12 @@ core_output_example = """
 // ## Bounded Context: app shell
 // ## Swift Package: {Project}AppShell
 // ## Team: AI Developer
+//
+// ## Destinations
+// - `.loans`, `.renewals`, `.fines`: one feature destination each; `.settings`: the settings route
+//
+// ## Trust Boundary
+// A route carries kernel ids only; the stored token is payload-free and restored only as a list.
 //
 // Created_on: 5th-Nov-2026
 // Created_by: Rusty
@@ -421,7 +447,8 @@ import {Project}FeatureRenewals
 /// Trust Boundary: the persisted route names ids only; a route whose id no longer resolves falls
 /// back to the feature's list, never to a crash and never to a fetch from a string.
 ///
-/// Persistence: only the last route is persisted, as the payload-free `storageValue` token (D6).
+/// Persistence: only the last route is persisted, as the payload-free `storageValue` token (D6);
+/// `init?(storageValue:)` restores a payload-free route and refuses an id-bearing or unknown one.
 ///
 /// Created_on: 5th-Nov-2026
 /// Created_by: Rusty
@@ -446,6 +473,16 @@ enum AppRoute: Hashable, Sendable {
         case .settings: "settings"
         }
     }
+
+    /// Rebuilds a stored token as its payload-free route; nil for a token that names no such
+    /// route, including `renewals`, whose only destinations need an id the store never keeps.
+    init?(storageValue: String?) {
+        let restorable: [AppRoute] = [.loans(.list), .fines(.list), .settings]
+        guard let route = restorable.first(where: { $0.storageValue == storageValue }) else {
+            return nil
+        }
+        self = route
+    }
 }
 
 /// The shell's one wiring of every feature's cross-feature callbacks.
@@ -454,7 +491,8 @@ enum AppRoute: Hashable, Sendable {
 /// feature receives its callbacks through its navigation builder; it never constructs another
 /// feature's callbacks or opens another feature's route itself.
 ///
-/// Callbacks: one field per feature; each closure calls `state.open(_:)` with a typed route.
+/// Callbacks: one field per feature; each closure calls `state.open(_:)` with a typed route, and
+/// a renewal's Report hands its reference to `state.report(_:)`.
 ///
 /// Invariants: every closure is `@MainActor`; a callback carries a typed value, never a view.
 ///
@@ -479,8 +517,9 @@ struct AppCallbacks: Sendable {
         )
         renewals = RenewalsCallbacks(
             onBack: { state.open(.loans(.list)) },
-            onLoan: { _ in state.open(.loans(.list)) },
+            onLoan: { loanId in state.open(.loans(.detail(loanId))) },
             onSignInRequired: { state.open(.settings) },
+            onReport: { reference in state.report(reference) },
         )
         fines = FinesCallbacks(
             onBack: { state.open(.loans(.list)) },
@@ -497,11 +536,12 @@ remaining_navigation_example = """
 // # Phase-1 Feature Navigation: the remaining library-lending modules
 // The shell's other library-lending feature builders, each with the same public
 // `view(for:dependencies:callbacks:)` shape as RenewalsNavigation. A destination carries typed ids,
-// never a view or a formatted value. Each `.list` branch renders an empty group; the feature
-// replaces it with its own list Route.
+// never a view or a formatted value. Each branch renders an empty group; the feature replaces it
+// with its own list or loan Route, keyed by the loan's id.
 //
 // ## Provides
-// - `LoansDestination`, `LoansCallbacks` and `LoansNavigation`: the loans route vocabulary
+// - `LoansDestination`, `LoansCallbacks` and `LoansNavigation`: the loans route vocabulary, with
+//   the typed `.detail(LoanId)` destination a renewal opens
 // - `FinesDestination`, `FinesCallbacks` and `FinesNavigation`: the fines route vocabulary
 // - `PreferencesDestination`, `PreferencesCallbacks` and `PreferencesNavigation`: the preferences
 //   route vocabulary
@@ -524,8 +564,12 @@ remaining_navigation_example = """
 // Related_tickets: N/A
 //
 import SwiftUI
+import {Project}Sdk
 
-public enum LoansDestination: Hashable, Sendable { case list }
+public enum LoansDestination: Hashable, Sendable {
+    case list
+    case detail(LoanId)
+}
 public struct LoansCallbacks: Sendable {
     public let onBack: @MainActor () -> Void
     public init(onBack: @escaping @MainActor () -> Void = {}) { self.onBack = onBack }
@@ -540,6 +584,9 @@ public enum LoansNavigation {
         switch destination {
         case .list:
             Group {}
+        case .detail(let loanId):
+            Group {}
+                .id(loanId)
         }
     }
 }

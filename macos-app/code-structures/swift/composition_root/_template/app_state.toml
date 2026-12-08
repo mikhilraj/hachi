@@ -12,11 +12,13 @@
 category = "app_state"
 layer = "composition_root"
 description = """
-@Observable @MainActor final class AppState: the window id, the app route, the gate, the
-preferences, the capability snapshot and the pending notification route. It also owns AppGate, the
-exclusive gate enum, and its resolve order. It observes {Project}Sdk.shared.state, the event stream and the
-capability set (the third sanctioned use), never a poll. It holds no screen and no business rule;
-RootScene reads it and RootView renders it.
+@Observable @MainActor final class AppState: the app route, the gate, the preferences, the
+capability snapshot, the connectivity value and the pending notification route; the one window's
+id is AppWindowID.main, which RootScene owns. It also owns AppGate, the exclusive gate enum, and its
+resolve order. Through observe(_:), run by RootScene's window task, it observes the SDK state stream
+and the SDK-reported connectivity and permission events, and it reads the SDK capability set from
+the attached graph (the third sanctioned use), never a poll. It holds no screen and no business
+rule; AppDelegate creates it, AppState.attach installs the graph and RootView renders it.
 """
 swift_type = "final class with @Observable; enum for the gate and the connectivity value"
 file_pattern = "AppState.swift"
@@ -74,55 +76,93 @@ public final class AppState {
 
     @ObservationIgnored private var preferencesRepository: PreferencesRepository
     @ObservationIgnored private var logger: Logger?
+    @ObservationIgnored private let sdkVersion: String?
+    @ObservationIgnored private var sdkState: SdkState = .idle
+    @ObservationIgnored private var hasRestoredRoute = false
 
     init(
         preferencesRepository: PreferencesRepository = UserDefaultsPreferencesRepository(),
         logger: Logger? = nil,
         arguments: LaunchArguments? = nil,
+        sdkVersion: String? = nil,
     ) {
         self.preferencesRepository = preferencesRepository
         self.preferences = preferencesRepository.value
         self.capability = .initial
-        #if DEBUG
-        self.logger = logger ?? OSLogLogger(subsystem: AppInfo.bundleIdentifier)
-        #else
         self.logger = logger
-        #endif
+        self.sdkVersion = sdkVersion
         if let arguments { apply(arguments) }
     }
 
-    init(dependencies: AppDependencies, arguments: LaunchArguments? = nil) {
+    init(
+        dependencies: AppDependencies,
+        arguments: LaunchArguments? = nil,
+        sdkVersion: String? = nil,
+    ) {
         self.dependencies = dependencies
         self.preferencesRepository = dependencies.preferencesRepository
         self.preferences = dependencies.preferencesRepository.value
-        self.capability = .initial
+        self.capability = Self.snapshot(dependencies.capabilities, permission: nil)
         self.logger = dependencies.logger
+        self.sdkVersion = sdkVersion
         if let arguments { apply(arguments) }
     }
 
-    /// Attaches the live dependency graph once the SDK has initialised.
     func attach(dependencies: AppDependencies) {
         self.dependencies = dependencies
         self.preferencesRepository = dependencies.preferencesRepository
         self.preferences = dependencies.preferencesRepository.value
+        self.capability = Self.snapshot(
+            dependencies.capabilities,
+            permission: capability.permission,
+        )
         self.logger = dependencies.logger
     }
 
-    /// Marks launch failed when SDK initialisation throws, leaving `dependencies` nil.
-    func markStartFailed() {
-        logger?.log(.sdkInitialiseFailed, [])
-        gate = .startFailed(
-            message: .resource("app_gate_start_failed", bundle: .module, arguments: []),
-        )
+    func markStartFailed(_ error: SdkError?) {
+        guard let error else {
+            logger?.log(.sdkInitialiseFailed, [])
+            gate = .startFailed(message: UiText("app_gate_start_failed", bundle: .module))
+            return
+        }
+        logger?.log(.sdkInitialiseFailed, [.errorCode(error.code)])
+        resolveGate(.failed(error))
     }
 
     func resolveGate(_ sdkState: SdkState, connectivity: ConnectivityState? = nil) {
+        self.sdkState = sdkState
         if let connectivity { self.connectivity = connectivity }
         gate = AppGate.resolve(
             sdkState: sdkState,
             connectivity: self.connectivity,
             preferences: preferences,
+            sdkVersion: sdkVersion,
         )
+        if gate == .ready { restoreRouteOnce() }
+    }
+
+    func observe(_ dependencies: AppDependencies) async {
+        await withDiscardingTaskGroup { group in
+            group.addTask { await self.observeLifecycle(dependencies) }
+            group.addTask { await self.observeEvents(dependencies) }
+        }
+    }
+
+    private func observeLifecycle(_ dependencies: AppDependencies) async {
+        await dependencies.sdkState.observe { resolveGate($0) }
+    }
+
+    private func observeEvents(_ dependencies: AppDependencies) async {
+        await dependencies.events.observe { apply($0) }
+    }
+
+    func apply(_ event: AppEvent) {
+        switch event {
+        case .connectivityChanged(let connectivity):
+            resolveGate(sdkState, connectivity: connectivity)
+        case .permissionChanged(let permission):
+            capability = Self.snapshot(capability.sdkCapabilities, permission: permission)
+        }
     }
 
     func presentOpenPanel() {
@@ -150,7 +190,20 @@ public final class AppState {
         resolveGate(.ready)
     }
 
+    func openHelp() {
+        pendingPanel = .help
+    }
+
+    var canOpenFile: Bool { isReady }
+
+    private func apply(_ arguments: LaunchArguments) {
+        guard arguments.resetsPreferences, arguments.fixture == nil else { return }
+        preferencesRepository.set(.defaults)
+        preferences = .defaults
+    }
+
     func open(_ route: AppRoute) {
+        hasRestoredRoute = true
         self.route = route
         let updated = preferences.with(lastRoute: route.storageValue)
         preferences = updated
@@ -158,8 +211,22 @@ public final class AppState {
         logger?.log(.routeOpened, [.route(route.storageValue)])
     }
 
+    func report(_ reference: CorrelationId?) {
+        logger?.log(.supportRequested, reference.map { [.correlationId($0)] } ?? [])
+        open(.settings)
+    }
+
+    private func restoreRouteOnce() {
+        guard !hasRestoredRoute else { return }
+        hasRestoredRoute = true
+        route = AppRoute(storageValue: preferences.lastRoute) ?? .loans(.list)
+    }
+
     func handleNotification(_ response: UNNotificationResponse) async {
-        guard let route = NotificationRouting.route(for: response) else { return }
+        guard let route = NotificationRouting.route(for: response) else {
+            logger?.log(.notificationRejected, [])
+            return
+        }
         enqueueNotification(route)
     }
 
@@ -168,17 +235,15 @@ public final class AppState {
         logger?.log(.notificationRouted, [.notificationRoute(route.storageValue)])
     }
 
-    func openHelp() {
-        pendingPanel = .help
-    }
-
-    var canOpenFile: Bool { isReady }
-
-    private func apply(_ arguments: LaunchArguments) {
-        if arguments.resetsPreferences {
-            preferencesRepository.set(.defaults)
-            preferences = .defaults
-        }
+    private static func snapshot(
+        _ sdkCapabilities: Set<Capability>,
+        permission: PermissionState?,
+    ) -> {Project}CoreCommon.CapabilitySnapshot {
+        {Project}CoreCommon.CapabilitySnapshot(
+            buildEnabled: AppCapability.compiledIn,
+            sdkCapabilities: sdkCapabilities,
+            permission: permission,
+        )
     }
 }
 
@@ -213,10 +278,16 @@ nonisolated enum AppPanel: Equatable, Sendable {
 
 /// The latest connectivity value the SDK reports.
 ///
-/// Cases: `online` and `offline`; the gate reads it, and nothing else writes it.
+/// Cases: `online` and `offline`; the gate reads it, and only an `AppEvent` writes it.
 nonisolated enum ConnectivityState: Equatable, Sendable {
     case online
     case offline
+}
+
+/// One SDK-reported fact the gate or the capability snapshot reads besides the lifecycle.
+nonisolated enum AppEvent: Equatable, Sendable {
+    case connectivityChanged(ConnectivityState)
+    case permissionChanged(PermissionState)
 }
 
 @MainActor
@@ -227,12 +298,13 @@ enum AppGate: Equatable, Sendable {
     case offline
     case updateRequired(minimumVersion: String)
     case startFailed(message: UiText)
-    case coreIncompatible(sdkVersion: String)
+    case coreIncompatible(sdkVersion: String?)
 
     static func resolve(
         sdkState: SdkState,
         connectivity: ConnectivityState,
         preferences: AppPreferences,
+        sdkVersion: String?,
     ) -> AppGate {
         switch sdkState {
         case .idle, .starting:
@@ -244,27 +316,28 @@ enum AppGate: Equatable, Sendable {
         case .shutDown:
             return .startFailed(message: CoreUIStrings.genericError)
         case .failed(let error):
-            if case .updateRequired(_, let minimumVersion) = error {
+            switch error {
+            case .updateRequired(_, let minimumVersion):
                 return .updateRequired(minimumVersion: minimumVersion)
+            case .coreIncompatible:
+                return .coreIncompatible(sdkVersion: sdkVersion)
+            default:
+                return .startFailed(message: UiText("app_gate_start_failed", bundle: .module))
             }
-            if error.code == ErrorCodes.sdkApiMismatch {
-                return .coreIncompatible(sdkVersion: error.code.rawValue)
-            }
-            return .startFailed(
-                message: .resource("app_gate_start_failed", bundle: .module, arguments: []),
-            )
         }
     }
 }
 """
 notes = """
 One class and one gate enum. `AppState` is constructed synchronously at launch in `.loading` with
-non-SDK defaults and holds the observable optional `dependencies`, the gate, the route, the
-preferences, the capability snapshot and the pending notification route; `attach(dependencies:)`
-installs the live graph after SDK initialisation succeeds, and `markStartFailed()` transitions to
-`.startFailed` while keeping `dependencies` nil. An idle or starting SDK shows loading; failure and shutdown block the window.
-Only a ready SDK can show first run, offline or ready, in that order.
-The route is the one persisted value; the window stack is not.
+non-SDK defaults, the pre-start logger and the SDK's version, and holds the observable optional
+`dependencies`, the gate, the route, the preferences, the capability snapshot and the pending
+notification route; `attach(dependencies:)` installs the live graph after SDK initialisation
+succeeds, and `markStartFailed(_:)` resolves the typed SDK refusal through `AppGate.resolve` while
+keeping `dependencies` nil, so an incompatible core or a required update shows its blocking gate.
+An idle or starting SDK shows loading; failure and shutdown block the window. Only a ready SDK can
+show first run, offline or ready, in that order. The route is the one persisted value; the first
+ready gate restores a payload-free saved route once, and the window stack is never restored.
 """
 
 [attributes]
@@ -298,42 +371,63 @@ RootView consumes; it is not persisted.
 """
 
 [methods]
-constructor = "init(preferencesRepository:logger:arguments:) for launch and init(dependencies:arguments:) for tests/previews"
+constructor = "init(preferencesRepository:logger:arguments:sdkVersion:) for launch and init(dependencies:arguments:sdkVersion:) for tests/previews"
 
 [[methods.common]]
 name = "init"
 visibility = "internal"
-signature = "init(preferencesRepository: PreferencesRepository = UserDefaultsPreferencesRepository(), logger: Logger? = nil, arguments: LaunchArguments? = nil)"
+signature = "init(preferencesRepository: PreferencesRepository = UserDefaultsPreferencesRepository(), logger: Logger? = nil, arguments: LaunchArguments? = nil, sdkVersion: String? = nil)"
 returns = "AppState"
-notes = "Constructs the observable launch state synchronously in `.loading` with non-SDK defaults and applies DEBUG launch switches; it starts no task."
+notes = "Constructs the observable launch state synchronously in `.loading` with non-SDK defaults, the delegate's pre-start logger and the SDK's version, and applies DEBUG launch switches; it starts no task."
 
 [[methods.common]]
 name = "attach"
 visibility = "internal"
 signature = "func attach(dependencies: AppDependencies)"
 returns = "Void"
-notes = "Installs the live dependency graph and its logger once SDK initialisation succeeds, triggering RootScene to present RootView."
+notes = "Installs the live dependency graph, its logger and the SDK capability set it read after initialisation, triggering RootScene to present RootView."
 
 [[methods.common]]
 name = "markStartFailed"
 visibility = "internal"
-signature = "func markStartFailed()"
+signature = "func markStartFailed(_ error: SdkError?)"
 returns = "Void"
-notes = "Logs `.sdkInitialiseFailed` once through the non-SDK fallback logger when available and sets `.startFailed`, leaving `dependencies` nil."
+notes = "Logs `.sdkInitialiseFailed` once through the pre-start logger and resolves the typed SDK refusal through `AppGate.resolve`, so `.coreIncompatible` and `.updateRequired` render before any graph exists; a nil error is the generic `.startFailed`. `dependencies` stays nil."
 
 [[methods.common]]
 name = "resolveGate"
 visibility = "internal"
 signature = "func resolveGate(_ sdkState: SdkState, connectivity: ConnectivityState? = nil)"
 returns = "Void"
-notes = "Calls AppGate.resolve with the SDK state and the latest connectivity and assigns the gate; the only writer."
+notes = "Calls AppGate.resolve with the SDK state, the latest connectivity and the SDK version and assigns the gate; the only writer. The first ready gate restores the saved payload-free route once."
+
+[[methods.common]]
+name = "observe"
+visibility = "internal"
+signature = "func observe(_ dependencies: AppDependencies) async"
+returns = "Void"
+notes = "The one observation loop RootScene's window task awaits: the SDK state stream resolves the gate and the SDK-reported events replace connectivity or the permission, both until the task is cancelled."
+
+[[methods.common]]
+name = "apply(_ event:)"
+visibility = "internal"
+signature = "func apply(_ event: AppEvent)"
+returns = "Void"
+notes = "A connectivity event re-resolves the gate from the last SDK state; a permission event replaces the capability snapshot whole."
+
+[[methods.common]]
+name = "report"
+visibility = "internal"
+signature = "func report(_ reference: CorrelationId?)"
+returns = "Void"
+notes = "Logs `.supportRequested` with the full correlation reference into the redacted diagnostics the support export carries, then opens Settings."
 
 [[methods.common]]
 name = "apply"
 visibility = "private"
 signature = "private func apply(_ arguments: LaunchArguments)"
 returns = "Void"
-notes = "Applies the DEBUG launch switches the delegate parsed; a Release build passes the empty value, so no branch runs."
+notes = "Applies the DEBUG launch switches the delegate parsed; a fixture launch's reset is the emptied, isolated store its graph brings, so the user's own store is never reset. A Release build passes the empty value, so no branch runs."
 
 [[methods.common]]
 name = "presentOpenPanel"
@@ -354,14 +448,14 @@ name = "open"
 visibility = "internal"
 signature = "func open(_ route: AppRoute)"
 returns = "Void"
-notes = "Sets the route and persists it through the preference repository; it never opens a second window."
+notes = "Sets the route and persists it through the preference repository; an explicit route supersedes the saved one, and it never opens a second window."
 
 [[methods.common]]
 name = "handleNotification"
 visibility = "internal"
 signature = "func handleNotification(_ response: UNNotificationResponse) async"
 returns = "Void"
-notes = "Maps the response's ids to an AppRoute and stores it as pending; an unknown route is ignored, not crashed on."
+notes = "Maps the response's ids to an AppRoute and stores it as pending; an unknown route is logged once as the payload-free `notificationRejected` event and ignored, not crashed on."
 
 [dependency_injection]
 style = "launch state first; attach the live graph after SDK startup"
@@ -399,7 +493,7 @@ are initialise, provide, observe and log.
 [imports.rules]
 same_target = "no import: a declaration in the same target is visible if internal"
 other_target = "import the module; only public declarations are reachable"
-sdk = "import {Project}Sdk for SdkState and the event stream; never a surface call"
+sdk = "import {Project}Sdk for SdkState, the SDK-reported events and the capability and permission values; never a surface call"
 foundation = "import Foundation for the value types the state stores; import Observation for @Observable and @ObservationIgnored"
 notifications = "import UserNotifications for UNNotificationResponse"
 first_party = "{Project}CoreCommon for Logger, {Project}CorePreferences for AppPreferences, {Project}CoreUI for UiText, the shell's own types"
@@ -447,7 +541,8 @@ review = "a view-owned gate or a second route source is a blocking finding"
 files = [
     "AppGate.resolve covers every case in order",
     "a notification routes to the pending route and is consumed once",
-    "the route is persisted and restored",
+    "the route is persisted and restored once, with a fallback for an unavailable destination",
+    "an SDK-reported connectivity and permission event reaches the gate and the capability snapshot",
 ]
 
 [edge_cases]
@@ -455,7 +550,9 @@ cases = [
     "an SDK state that is not ready keeps the loading gate",
     "an update requirement wins over offline",
     "a first run wins over ready but not over a blocking gate",
-    "a notification route for an unknown id is ignored",
+    "a notification route for an unknown id is ignored after one payload-free rejection log line",
+    "a saved route is restored once on the first ready gate; renewals, an unknown token or none falls back to the list",
+    "an incompatible core shows its gate with the SDK's own version, or no version line, never an error code",
     "the pending notification is cleared after RootView consumes it",
     "a reopen keeps the current route instead of resetting it",
 ]
@@ -475,6 +572,7 @@ output_example = """
 // - `AppTags`: the app shell's accessibility identifiers
 // - `AppPanel`: the one-shot open and help panel requests
 // - `ConnectivityState`: the online or offline input to the gate
+// - `AppEvent`: the SDK-reported connectivity and permission facts the state applies
 // - `AppGate`: the exclusive gate enum and its resolve order
 //
 // ## Related Files
@@ -486,6 +584,19 @@ output_example = """
 // ## Bounded Context: app shell
 // ## Swift Package: {Project}AppShell
 // ## Team: AI Developer
+//
+// ## Gates
+// - `.loading`, `.startFailed`, `.updateRequired`, `.coreIncompatible`: from the SDK state
+// - `.firstRun`, `.offline`, `.ready`: a ready SDK, in that order
+//
+// ## Window State
+// The one window is `AppWindowID.main`; the route is persisted and restored once when ready.
+//
+// ## Capability Snapshot
+// The build flag, the SDK's capability set and the reported permission, replaced whole.
+//
+// ## Observation
+// RootScene's window task runs `observe(_:)`: the SDK state and the SDK-reported events.
 //
 // Created_on: 5th-Nov-2026
 // Created_by: Rusty
@@ -509,20 +620,19 @@ import {Project}Sdk
 /// Purpose: Holds the optional dependency graph, the gate the root switches on, the one route, the
 /// preferences, the capability snapshot and a pending notification route. Constructed synchronously
 /// at launch in `.loading` so `RootScene` never unwraps an uninitialised state;
-/// `attach(dependencies:)`
-/// installs the live graph once the SDK succeeds, and `markStartFailed()` moves to `.startFailed`
-/// without building a graph.
+/// `attach(dependencies:)` installs the live graph once the SDK succeeds, and
+/// `markStartFailed(_:)` resolves the typed refusal to its blocking gate without building a graph.
 ///
 /// Gates: `AppGate` cases, resolved in `AppGate.resolve`.
 ///
-/// Window State: one route, persisted through the preference repository; the window stack is not
-/// persisted (D6).
+/// Window State: the one window is `AppWindowID.main`; one route, persisted through the preference
+/// repository and restored once on the first ready gate; the window stack is not persisted (D6).
 ///
-/// Capability Snapshot: the build flag set, the SDK's capability set and the TCC state; replaced by
-/// the shell, never mutated.
+/// Capability Snapshot: the build flag set, the SDK's capability set read after initialisation and
+/// the permission state the SDK reports; replaced whole, never mutated.
 ///
-/// Observation: one task in RootScene observes the SDK state and the event stream; this class
-/// starts none.
+/// Observation: RootScene's one window task runs `observe(_:)`, which observes the SDK state stream
+/// and the SDK-reported connectivity and permission events; this class starts no unstructured task.
 ///
 /// Created_on: 5th-Nov-2026
 /// Created_by: Rusty
@@ -562,56 +672,104 @@ public final class AppState {
 
     @ObservationIgnored private var preferencesRepository: PreferencesRepository
     @ObservationIgnored private var logger: Logger?
+    @ObservationIgnored private let sdkVersion: String?
+    @ObservationIgnored private var sdkState: SdkState = .idle
+    @ObservationIgnored private var hasRestoredRoute = false
 
     init(
         preferencesRepository: PreferencesRepository = UserDefaultsPreferencesRepository(),
         logger: Logger? = nil,
         arguments: LaunchArguments? = nil,
+        sdkVersion: String? = nil,
     ) {
         self.preferencesRepository = preferencesRepository
         self.preferences = preferencesRepository.value
         self.capability = .initial
-        #if DEBUG
-        self.logger = logger ?? OSLogLogger(subsystem: AppInfo.bundleIdentifier)
-        #else
         self.logger = logger
-        #endif
+        self.sdkVersion = sdkVersion
         if let arguments { apply(arguments) }
     }
 
-    init(dependencies: AppDependencies, arguments: LaunchArguments? = nil) {
+    init(
+        dependencies: AppDependencies,
+        arguments: LaunchArguments? = nil,
+        sdkVersion: String? = nil,
+    ) {
         self.dependencies = dependencies
         self.preferencesRepository = dependencies.preferencesRepository
         self.preferences = dependencies.preferencesRepository.value
-        self.capability = .initial
+        self.capability = Self.snapshot(dependencies.capabilities, permission: nil)
         self.logger = dependencies.logger
+        self.sdkVersion = sdkVersion
         if let arguments { apply(arguments) }
     }
 
-    /// Attaches the live dependency graph after SDK initialisation succeeds.
+    /// Attaches the graph after SDK initialisation succeeds, with the SDK's capability set.
     func attach(dependencies: AppDependencies) {
         self.dependencies = dependencies
         self.preferencesRepository = dependencies.preferencesRepository
         self.preferences = dependencies.preferencesRepository.value
+        self.capability = Self.snapshot(
+            dependencies.capabilities,
+            permission: capability.permission,
+        )
         self.logger = dependencies.logger
     }
 
-    /// Transitions to the failed-launch gate without building a dependency graph.
-    func markStartFailed() {
-        logger?.log(.sdkInitialiseFailed, [])
-        gate = .startFailed(
-            message: .resource("app_gate_start_failed", bundle: .module, arguments: []),
-        )
+    /// Resolves a launch failure without a dependency graph: an SDK refusal goes through the
+    /// gate resolver, so an incompatible core or a required update renders its blocking gate.
+    func markStartFailed(_ error: SdkError?) {
+        guard let error else {
+            logger?.log(.sdkInitialiseFailed, [])
+            gate = .startFailed(message: UiText("app_gate_start_failed", bundle: .module))
+            return
+        }
+        logger?.log(.sdkInitialiseFailed, [.errorCode(error.code)])
+        resolveGate(.failed(error))
     }
 
-    /// Resolves the gate from the SDK state and the latest connectivity.
+    /// Resolves the gate from the SDK state and the latest connectivity; the first ready gate
+    /// restores the saved route once.
     func resolveGate(_ sdkState: SdkState, connectivity: ConnectivityState? = nil) {
+        self.sdkState = sdkState
         if let connectivity { self.connectivity = connectivity }
         gate = AppGate.resolve(
             sdkState: sdkState,
             connectivity: self.connectivity,
             preferences: preferences,
+            sdkVersion: sdkVersion,
         )
+        if gate == .ready { restoreRouteOnce() }
+    }
+
+    /// The one observation loop RootScene's window task runs: the SDK lifecycle resolves the gate
+    /// and each SDK-reported event replaces connectivity or the permission, until cancelled.
+    func observe(_ dependencies: AppDependencies) async {
+        await withDiscardingTaskGroup { group in
+            group.addTask { await self.observeLifecycle(dependencies) }
+            group.addTask { await self.observeEvents(dependencies) }
+        }
+    }
+
+    /// Resolves the gate for each SDK state until the stream ends or the task is cancelled.
+    private func observeLifecycle(_ dependencies: AppDependencies) async {
+        await dependencies.sdkState.observe { resolveGate($0) }
+    }
+
+    /// Applies each SDK-reported event until the source ends or the task is cancelled.
+    private func observeEvents(_ dependencies: AppDependencies) async {
+        await dependencies.events.observe { apply($0) }
+    }
+
+    /// Applies one SDK-reported event: connectivity re-resolves the gate, a permission replaces
+    /// the capability snapshot whole.
+    func apply(_ event: AppEvent) {
+        switch event {
+        case .connectivityChanged(let connectivity):
+            resolveGate(sdkState, connectivity: connectivity)
+        case .permissionChanged(let permission):
+            capability = Self.snapshot(capability.sdkCapabilities, permission: permission)
+        }
     }
 
     /// Asks the shell to present the file panel the Open command named.
@@ -648,16 +806,17 @@ public final class AppState {
     /// Whether the Open command can run; enabled once the live graph is ready.
     var canOpenFile: Bool { isReady }
 
-    /// Applies the DEBUG launch switches; at launch only a preference reset exists here.
+    /// Applies the DEBUG launch switches. A fixture launch gets an emptied, isolated preference
+    /// store from its graph, so the reset never touches the user's own store then.
     private func apply(_ arguments: LaunchArguments) {
-        if arguments.resetsPreferences {
-            preferencesRepository.set(.defaults)
-            preferences = .defaults
-        }
+        guard arguments.resetsPreferences, arguments.fixture == nil else { return }
+        preferencesRepository.set(.defaults)
+        preferences = .defaults
     }
 
-    /// Opens one route and persists it.
+    /// Opens one route and persists it; an explicit route supersedes the saved one.
     func open(_ route: AppRoute) {
+        hasRestoredRoute = true
         self.route = route
         let updated = preferences.with(lastRoute: route.storageValue)
         preferences = updated
@@ -665,15 +824,45 @@ public final class AppState {
         logger?.log(.routeOpened, [.route(route.storageValue)])
     }
 
-    /// Maps a notification response to a pending route.
+    /// Hands a failure's full correlation reference to the support route: it is logged into the
+    /// redacted diagnostics the Settings support export carries, then Settings opens.
+    func report(_ reference: CorrelationId?) {
+        logger?.log(.supportRequested, reference.map { [.correlationId($0)] } ?? [])
+        open(.settings)
+    }
+
+    /// Restores the saved route once: a payload-free route reopens, and an unknown, id-bearing
+    /// or missing token falls back to the loans list.
+    private func restoreRouteOnce() {
+        guard !hasRestoredRoute else { return }
+        hasRestoredRoute = true
+        route = AppRoute(storageValue: preferences.lastRoute) ?? .loans(.list)
+    }
+
+    /// Maps a notification response to a pending route; an unknown one is rejected and logged.
     func handleNotification(_ response: UNNotificationResponse) async {
-        guard let route = NotificationRouting.route(for: response) else { return }
+        guard let route = NotificationRouting.route(for: response) else {
+            logger?.log(.notificationRejected, [])
+            return
+        }
         enqueueNotification(route)
     }
 
     func enqueueNotification(_ route: AppRoute) {
         pendingNotification = route
         logger?.log(.notificationRouted, [.notificationRoute(route.storageValue)])
+    }
+
+    /// The capability snapshot from the build flag, the SDK's set and the reported permission.
+    private static func snapshot(
+        _ sdkCapabilities: Set<Capability>,
+        permission: PermissionState?,
+    ) -> {Project}CoreCommon.CapabilitySnapshot {
+        {Project}CoreCommon.CapabilitySnapshot(
+            buildEnabled: AppCapability.compiledIn,
+            sdkCapabilities: sdkCapabilities,
+            permission: permission,
+        )
     }
 }
 
@@ -712,6 +901,28 @@ nonisolated enum ConnectivityState: Equatable, Sendable {
     case offline
 }
 
+/// One SDK-reported fact the gate or the capability snapshot reads besides the lifecycle.
+///
+/// Cases:
+/// - `connectivityChanged(ConnectivityState)`: a loaded read is online, an `OFFLINE` refusal is
+///   offline
+/// - `permissionChanged(PermissionState)`: the permission state the SDK reported
+///
+/// Invariants: an event replaces one input whole; it never mutates the snapshot in place.
+///
+/// Created_on: 5th-Nov-2026
+/// Created_by: Rusty
+/// Updated_on: N/A
+/// Updated_by: N/A
+/// Reviewed_by: Tech Lead
+/// Review_date: N/A
+/// Domain_expert: macOS Platform Lead
+/// Related_tickets: N/A
+nonisolated enum AppEvent: Equatable, Sendable {
+    case connectivityChanged(ConnectivityState)
+    case permissionChanged(PermissionState)
+}
+
 /// The app's exclusive gate.
 ///
 /// Gates:
@@ -721,7 +932,8 @@ nonisolated enum ConnectivityState: Equatable, Sendable {
 /// - `offline`: the SDK reports no network
 /// - `updateRequired(minimumVersion:)`: the SDK requires a newer app
 /// - `startFailed(message:)`: the SDK failed to start
-/// - `coreIncompatible(sdkVersion:)`: the SDK API does not match
+/// - `coreIncompatible(sdkVersion:)`: the SDK API does not match; the version is the SDK's own, or
+///   nil when none was supplied, never an error code
 ///
 /// Precedence: idle and starting show loading. Failure and shutdown block the window.
 /// A ready SDK checks first run before offline. Only ready shows the routed feature.
@@ -742,13 +954,14 @@ enum AppGate: Equatable, Sendable {
     case offline
     case updateRequired(minimumVersion: String)
     case startFailed(message: UiText)
-    case coreIncompatible(sdkVersion: String)
+    case coreIncompatible(sdkVersion: String?)
 
     /// The one resolve order.
     static func resolve(
         sdkState: SdkState,
         connectivity: ConnectivityState,
         preferences: AppPreferences,
+        sdkVersion: String?,
     ) -> AppGate {
         switch sdkState {
         case .idle, .starting:
@@ -760,15 +973,14 @@ enum AppGate: Equatable, Sendable {
         case .shutDown:
             return .startFailed(message: CoreUIStrings.genericError)
         case .failed(let error):
-            if case .updateRequired(_, let minimumVersion) = error {
+            switch error {
+            case .updateRequired(_, let minimumVersion):
                 return .updateRequired(minimumVersion: minimumVersion)
+            case .coreIncompatible:
+                return .coreIncompatible(sdkVersion: sdkVersion)
+            default:
+                return .startFailed(message: UiText("app_gate_start_failed", bundle: .module))
             }
-            if error.code == ErrorCodes.sdkApiMismatch {
-                return .coreIncompatible(sdkVersion: error.code.rawValue)
-            }
-            return .startFailed(
-                message: .resource("app_gate_start_failed", bundle: .module, arguments: []),
-            )
         }
     }
 }

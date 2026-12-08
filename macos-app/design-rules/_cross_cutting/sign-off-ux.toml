@@ -41,7 +41,8 @@ two_step = "the review is acknowledged first, then the hold completes the decisi
 hold = "600 ms, a {Feature}PresentationConstants constant; the control shows progress while it is held and cancels on release"
 never_preselected = "no control is pre-selected or auto-approved; the initial state has no chosen decision"
 disabled_while_busy = "the decision controls are disabled while a call is in flight or the item is not pending"
-no_second_click = "after the hold completes the window shows the result; a second confirm click is a finding"
+no_second_click = "after the hold completes the window keeps the result on screen until Close; a second confirm click is a finding"
+interrupted = "a decision interrupted by cancellation never leaves the window submitting: the model re-reads the authoritative approval before any decision control is enabled again"
 history = "the history is read-only across kinds; it never offers the decision control"
 
 [idempotency]
@@ -51,7 +52,7 @@ replay = "a retried call carries the SDK's key; the app never retries a committe
 
 [terminal_codes]
 expired = "the app's expired-approval code renders the expired state with no Retry; the renewal is gone from the SDK's list"
-already_decided = "the app's already-decided-approval code renders already decided with the existing outcome; it is not an error banner"
+already_decided = "the app's already-decided-approval code renders the already-decided state with the existing outcome where the SDK supplies one (its refusal carries none, so the window says it was decided elsewhere and offers Close); it is not an error banner"
 retryable = "a retryable: true SdkError keeps the Retry affordance; a non-retryable one offers Report"
 unknown = "an unrecognised code shows the generic message and the short correlation reference (error-messages.toml)"
 
@@ -63,7 +64,7 @@ site = "the sign-off feature's Components/DeviceCredentialGate.swift is the only
 
 [accessibility]
 keyboard = "Space held for 600 ms is the keyboard equivalent; the control's accessibilityValue reports the progress"
-voiceover = "VoiceOver gets the two-tap equivalent: a double-tap starts the hold's announced countdown, a second double-tap completes it"
+voiceover = "VoiceOver gets the two-tap equivalent: the first activation arms the control and its value announces the second step, and a second activation completes it"
 switch_control = "the same two-tap equivalent works with Switch Control; a hold-only control is a finding"
 announcement = "the result and the terminal code are announced once"
 
@@ -104,23 +105,22 @@ import {Project}Sdk
 @Observable @MainActor
 final class RenewalDetailViewModel {
     private(set) var state: RenewalDetailUiState = .loading
-    private(set) var banner: UiText?
 
     private let id: ApprovalId
-    private let renewal: Approvals
+    private let source: RenewalDetailSource
     private let mapper: RenewalReviewUiMapper
     private let messages: ErrorMessageMapper
     private let logger: Logger
 
     init(
         id: ApprovalId,
-        renewal: Approvals,
+        source: RenewalDetailSource,
         mapper: RenewalReviewUiMapper,
         messages: ErrorMessageMapper,
         logger: Logger,
     ) {
         self.id = id
-        self.renewal = renewal
+        self.source = source
         self.mapper = mapper
         self.messages = messages
         self.logger = logger
@@ -131,48 +131,48 @@ final class RenewalDetailViewModel {
         case .appeared, .retryClicked:
             await load()
         case .reviewAcknowledged:
-            guard case .review(let model, _) = state else { return }
-            state = .review(model, acknowledged: true)
+            state = state.reviewed()
         case .approveConfirmed:
-            guard case .review(_, true) = state else { return }
-            await decide { try await renewal.approveStep(id) }
-        case .denyClicked:
-            guard case .review = state else { return }
-            await decide { try await renewal.denyStep(id) }
-        case .closeClicked:
+            await decide(source.approve)
+        case .denyConfirmed:
+            await decide(source.deny)
+        case .reportClicked, .closeClicked, .bannerShown:
             return
-        case .bannerShown(let message):
-            banner = message
         }
     }
 
     private func load() async {
+        guard !state.isSubmitting else { return }
         do {
-            try Task.checkCancellation()
-            let approvals = try await renewal.listApprovals()
-            try Task.checkCancellation()
-            guard let approval = approvals.first(where: { $0.approvalId == id }) else {
+            guard let review = try await source.read(id) else {
                 state = .empty
                 return
             }
-            state = .review(mapper.map(approval), acknowledged: false)
-        } catch is CancellationError {
-            return
+            state = .review(mapper.map(review, id: id), acknowledged: false)
         } catch {
+            guard !Task.isCancelled, !(error is CancellationError) else { return }
             fail(error, event: .featureActionFailed)
         }
     }
 
-    private func decide(_ call: () async throws -> ApprovalOutcome) async {
+    private func decide(
+        _ call: @Sendable (ApprovalId) async throws -> RenewalDetailSource.Receipt,
+    ) async {
+        guard case .review(_, true) = state else { return }
         state = .submitting
         do {
-            state = .decided(try await call())
-        } catch is CancellationError {
-            return
+            state = .decided(mapper.status(for: try await call(id).decision))
         } catch let error as SdkError where error.code == ErrorCodes.renewalTimeBoxEnded {
-            state = .empty
+            state = .expired
+        } catch let error as SdkError where error.code == ErrorCodes.renewalRequestAlreadyDecided {
+            state = .alreadyDecided
         } catch {
-            fail(error, event: .signOffSubmitted)
+            guard error is CancellationError || Task.isCancelled else {
+                fail(error, event: .signOffSubmitted)
+                return
+            }
+            state = .loading
+            await load()
         }
     }
 

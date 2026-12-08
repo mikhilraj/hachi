@@ -56,23 +56,31 @@ public struct AppDependencies: Sendable {
     let loginItem: LoginItemPort
     let logger: Logger
     let sdkState: AppSdkState
+    let events: AppEventSource
+    let capabilities: Set<Capability>
 
     @MainActor
     static func live(sdk: {Project}Sdk) -> AppDependencies {
         let preferencesRepository = UserDefaultsPreferencesRepository()
         let bookmarkStore = UserDefaultsBookmarkStore()
-        #if DEBUG
-        let logger: Logger = OSLogLogger(subsystem: AppInfo.bundleIdentifier)
-        #else
-        let logger: Logger = SDKForwardingLogger(diagnostics: sdk.diagnostics)
-        #endif
+        let logger = Self.logger(sdk: sdk)
         let loginItem: LoginItemPort = LoginItemController(logger: logger)
         return assemble(
             loans: sdk.loans, holds: sdk.holds, approvals: sdk.approvals, fines: sdk.fines,
             receipts: sdk.receipts, diagnostics: sdk.diagnostics, sdkState: .live(sdk.state),
+            events: .live(sdk.approvals), capabilities: sdk.capabilities,
             preferencesRepository: preferencesRepository, bookmarkStore: bookmarkStore,
             loginItem: loginItem, logger: logger,
         )
+    }
+
+    @MainActor
+    static func logger(sdk: {Project}Sdk) -> Logger {
+        #if DEBUG
+        OSLogLogger(subsystem: AppInfo.bundleIdentifier)
+        #else
+        SDKForwardingLogger(diagnostics: sdk.diagnostics)
+        #endif
     }
 
     /// Narrows the same injected ports and state to each feature.
@@ -80,8 +88,9 @@ public struct AppDependencies: Sendable {
     static func assemble(
         loans: Loans, holds: Holds, approvals: Approvals, fines: Fines,
         receipts: Receipts, diagnostics: Diagnostics, sdkState: AppSdkState,
+        events: AppEventSource, capabilities: Set<Capability>,
         preferencesRepository: PreferencesRepository, bookmarkStore: BookmarkStore,
-        loginItem: LoginItemPort, logger: Logger,
+        loginItem: LoginItemPort, logger: Logger, renewalDetail: RenewalDetailSource? = nil,
     ) -> AppDependencies {
         let messages = ErrorMessageMapper()
         return AppDependencies(
@@ -97,6 +106,7 @@ public struct AppDependencies: Sendable {
             renewals: RenewalsDependencies(
                 renewal: approvals,
                 loans: loans,
+                detail: renewalDetail,
                 locale: Locale.autoupdatingCurrent,
                 calendar: Calendar.autoupdatingCurrent,
                 timeZone: TimeZone.autoupdatingCurrent,
@@ -129,7 +139,43 @@ public struct AppDependencies: Sendable {
             loginItem: loginItem,
             logger: logger,
             sdkState: sdkState,
+            events: events,
+            capabilities: capabilities,
         )
+    }
+}
+
+nonisolated enum AppEventSource: Sendable {
+    case live(Approvals)
+    case fixed([AppEvent])
+
+    @MainActor
+    func observe(_ apply: (AppEvent) -> Void) async {
+        switch self {
+        case .fixed(let events):
+            for event in events {
+                guard !Task.isCancelled else { return }
+                apply(event)
+            }
+        case .live(let approvals):
+            for await read in approvals.pendingApprovals().changes() {
+                guard !Task.isCancelled else { return }
+                if let event = Self.event(for: read) { apply(event) }
+            }
+        }
+    }
+
+    static func event(for read: Loadable<[PendingApproval]>) -> AppEvent? {
+        switch read {
+        case .loaded:
+            return .connectivityChanged(.online)
+        case .failed(let error) where error.code == ErrorCodes.offline:
+            return .connectivityChanged(.offline)
+        case .failed(let error) where error.code == ErrorCodes.permissionRequired:
+            return .permissionChanged(.denied)
+        case .loading, .failed:
+            return nil
+        }
     }
 }
 """
@@ -178,9 +224,16 @@ notes = "The only place the shell reads a surface off the SDK object; it builds 
 [[methods.common]]
 name = "assemble"
 visibility = "internal"
-signature = "@MainActor static func assemble(loans:holds:approvals:fines:receipts:diagnostics:sdkState:preferencesRepository:bookmarkStore:loginItem:logger:)"
+signature = "@MainActor static func assemble(loans:holds:approvals:fines:receipts:diagnostics:sdkState:events:capabilities:preferencesRepository:bookmarkStore:loginItem:logger:renewalDetail:)"
 returns = "the same graph for live or test inputs"
-notes = "Distributes the injected state source and ports to the four features."
+notes = "Distributes the injected state source, the event source, the capability set and the ports to the four features; a DEBUG fixture passes its scripted renewal detail source."
+
+[[methods.common]]
+name = "logger"
+visibility = "internal"
+signature = "@MainActor static func logger(sdk: {Project}Sdk) -> Logger"
+returns = "the configuration's logger"
+notes = "OSLogLogger in DEBUG and SDKForwardingLogger in release; the delegate passes it to AppState before the graph exists, so a pre-graph start failure emits sdkInitialiseFailed in release too."
 
 [dependency_injection]
 style = "one value built once and passed by value; no container"
@@ -289,9 +342,13 @@ output_example = """
 // ## Provides
 // - `AppDependencies`: the app's graph value
 // - `AppDependencies.live(sdk:)`: the live factory
+// - `AppDependencies.logger(sdk:)`: the configuration's logger, also used before the graph exists
+// - `AppDependencies.assemble(...)`: the one narrowing of the inputs to each feature
+// - `AppEventSource`: the SDK-reported connectivity and permission events
 //
 // ## Related Files
 // - `AppDelegate.swift`: the builder of the live value
+// - `AppLaunchFixture.swift`: the DEBUG UI-test graph built through `assemble`
 // - `AppState.swift`: holds the graph after SDK initialisation
 // - `RootScene.swift`: mounts the root view once the graph is available
 //
@@ -299,6 +356,16 @@ output_example = """
 // ## Bounded Context: app shell
 // ## Swift Package: {Project}AppShell
 // ## Team: AI Developer
+//
+// ## Bindings Provided
+// - `loans`, `renewals`, `fines`, `preferences`: one feature dependencies value each
+// - `preferencesRepository`, `bookmarkStore`: the UserDefaults stores, or fakes
+// - `loginItem`: `LoginItemController`, or an inert or fake port
+// - `logger`: `OSLogLogger` in DEBUG, `SDKForwardingLogger` in release, or `RecordingLogger`
+// - `sdkState`, `events`, `capabilities`: the lifecycle, the reported events, the capability set
+//
+// ## Lifetime
+// One value per launch, built after the SDK initialises and held by `AppState.attach`.
 //
 // Created_on: 5th-Nov-2026
 // Created_by: Rusty
@@ -334,8 +401,11 @@ import {Project}Sdk
 /// - `loginItem`: the shell's `LoginItemController` behind `LoginItemPort`, or a fake
 /// - `logger`: the configuration's logger adapter
 /// - `sdkState`: the live, fixed or scripted state source the shell observes for the gate
+/// - `events`: the SDK-reported connectivity and permission events, or a scripted list
+/// - `capabilities`: the SDK's capability set, read once after initialisation, or a test's set
 ///
-/// Lifetime: one value per launch, built after the SDK initialises and passed down the graph.
+/// Lifetime: one value per launch, built after the SDK initialises and handed to
+/// `AppState.attach(dependencies:)`, which RootView reads.
 ///
 /// Forbidden: the `{Project}Sdk` object as a field, a closure that builds a surface and an
 /// optional required dependency.
@@ -359,24 +429,34 @@ public struct AppDependencies: Sendable {
     let loginItem: LoginItemPort
     let logger: Logger
     let sdkState: AppSdkState
+    let events: AppEventSource
+    let capabilities: Set<Capability>
 
     /// Builds the live graph from the SDK object.
     @MainActor
     static func live(sdk: {Project}Sdk) -> AppDependencies {
         let preferencesRepository = UserDefaultsPreferencesRepository()
         let bookmarkStore = UserDefaultsBookmarkStore()
-        #if DEBUG
-        let logger: Logger = OSLogLogger(subsystem: AppInfo.bundleIdentifier)
-        #else
-        let logger: Logger = SDKForwardingLogger(diagnostics: sdk.diagnostics)
-        #endif
+        let logger = Self.logger(sdk: sdk)
         let loginItem: LoginItemPort = LoginItemController(logger: logger)
         return assemble(
             loans: sdk.loans, holds: sdk.holds, approvals: sdk.approvals, fines: sdk.fines,
             receipts: sdk.receipts, diagnostics: sdk.diagnostics, sdkState: .live(sdk.state),
+            events: .live(sdk.approvals), capabilities: sdk.capabilities,
             preferencesRepository: preferencesRepository, bookmarkStore: bookmarkStore,
             loginItem: loginItem, logger: logger,
         )
+    }
+
+    /// The configuration's logger: `OSLogLogger` in DEBUG and the SDK-forwarding logger in
+    /// release. The delegate takes it before the graph exists, so a start failure is logged too.
+    @MainActor
+    static func logger(sdk: {Project}Sdk) -> Logger {
+        #if DEBUG
+        OSLogLogger(subsystem: AppInfo.bundleIdentifier)
+        #else
+        SDKForwardingLogger(diagnostics: sdk.diagnostics)
+        #endif
     }
 
     /// Narrows the same injected ports and state to each feature.
@@ -384,8 +464,9 @@ public struct AppDependencies: Sendable {
     static func assemble(
         loans: Loans, holds: Holds, approvals: Approvals, fines: Fines,
         receipts: Receipts, diagnostics: Diagnostics, sdkState: AppSdkState,
+        events: AppEventSource, capabilities: Set<Capability>,
         preferencesRepository: PreferencesRepository, bookmarkStore: BookmarkStore,
-        loginItem: LoginItemPort, logger: Logger,
+        loginItem: LoginItemPort, logger: Logger, renewalDetail: RenewalDetailSource? = nil,
     ) -> AppDependencies {
         let messages = ErrorMessageMapper()
         return AppDependencies(
@@ -401,6 +482,7 @@ public struct AppDependencies: Sendable {
             renewals: RenewalsDependencies(
                 renewal: approvals,
                 loans: loans,
+                detail: renewalDetail,
                 locale: Locale.autoupdatingCurrent,
                 calendar: Calendar.autoupdatingCurrent,
                 timeZone: TimeZone.autoupdatingCurrent,
@@ -433,7 +515,61 @@ public struct AppDependencies: Sendable {
             loginItem: loginItem,
             logger: logger,
             sdkState: sdkState,
+            events: events,
+            capabilities: capabilities,
         )
+    }
+}
+
+/// The shell's SDK-reported connectivity and permission events.
+///
+/// Purpose: The live source the offline gate and the capability snapshot need. The SDK publishes
+/// no separate connectivity or permission stream, so the shell reads the approvals surface it
+/// already holds: a loaded read is online, a read refused with `OFFLINE` is offline, and a read
+/// refused with `PERMISSION_REQUIRED` reports the permission denied. A test or a DEBUG UI-test
+/// fixture scripts the events instead.
+///
+/// Created_on: 5th-Nov-2026
+/// Created_by: Rusty
+/// Updated_on: N/A
+/// Updated_by: N/A
+/// Reviewed_by: Tech Lead
+/// Review_date: N/A
+/// Domain_expert: macOS Platform Lead
+/// Related_tickets: N/A
+nonisolated enum AppEventSource: Sendable {
+    case live(Approvals)
+    case fixed([AppEvent])
+
+    /// Forwards every event to `apply` until the source ends or the observing task is cancelled.
+    @MainActor
+    func observe(_ apply: (AppEvent) -> Void) async {
+        switch self {
+        case .fixed(let events):
+            for event in events {
+                guard !Task.isCancelled else { return }
+                apply(event)
+            }
+        case .live(let approvals):
+            for await read in approvals.pendingApprovals().changes() {
+                guard !Task.isCancelled else { return }
+                if let event = Self.event(for: read) { apply(event) }
+            }
+        }
+    }
+
+    /// The event one pending-approvals read reports, or nil when it reports neither input.
+    static func event(for read: Loadable<[PendingApproval]>) -> AppEvent? {
+        switch read {
+        case .loaded:
+            return .connectivityChanged(.online)
+        case .failed(let error) where error.code == ErrorCodes.offline:
+            return .connectivityChanged(.offline)
+        case .failed(let error) where error.code == ErrorCodes.permissionRequired:
+            return .permissionChanged(.denied)
+        case .loading, .failed:
+            return nil
+        }
     }
 }
 """
@@ -449,11 +585,13 @@ extension AppDependencies {
     static func test(
         holds: Holds, fines: Fines, receipts: Receipts, diagnostics: Diagnostics,
         loginItem: LoginItemPort, sdkState: AppSdkState = .fixed(.ready),
+        events: AppEventSource = .fixed([]), capabilities: Set<Capability> = [],
         preferences: FakePreferencesRepository = FakePreferencesRepository(),
     ) -> AppDependencies {
         assemble(
             loans: FakeLoans(), holds: holds, approvals: FakeApprovals(), fines: fines,
             receipts: receipts, diagnostics: diagnostics, sdkState: sdkState,
+            events: events, capabilities: capabilities,
             preferencesRepository: preferences, bookmarkStore: FakeBookmarkStore(),
             loginItem: loginItem, logger: RecordingLogger(),
         )
@@ -482,11 +620,17 @@ struct ShellLifecycleTests {
         func log(_ entry: HostLogEntry) {}
     }
 
-    private func graph(_ sdkState: AppSdkState, firstRun: Bool = false) -> AppDependencies {
+    private func graph(
+        _ sdkState: AppSdkState,
+        firstRun: Bool = false,
+        events: AppEventSource = .fixed([]),
+        capabilities: Set<Capability> = [],
+    ) -> AppDependencies {
         let ports = TestPorts()
         return .test(
             holds: ports, fines: FinesStub(outstanding: MoneyFixtures.zero),
             receipts: ports, diagnostics: ports, loginItem: ports, sdkState: sdkState,
+            events: events, capabilities: capabilities,
             preferences: FakePreferencesRepository(value: .defaults.with(firstRun: firstRun)),
         )
     }
@@ -504,7 +648,7 @@ struct ShellLifecycleTests {
             await input.observe { seen.append($0) }
             #expect(seen == sequence)
         }
-        let state = AppState(dependencies: dependencies)
+        let state = AppState(dependencies: dependencies, sdkVersion: "1.0.0")
         var gates: [AppGate] = []
         await dependencies.sdkState.observe {
             state.resolveGate($0)
@@ -512,21 +656,60 @@ struct ShellLifecycleTests {
         }
         try #require(gates.count == sequence.count)
         #expect(gates.prefix(3) == [.loading, .loading, .ready])
-        #expect(gates[3] == .coreIncompatible(sdkVersion: ErrorCodes.sdkApiMismatch.rawValue))
+        #expect(gates[3] == .coreIncompatible(sdkVersion: "1.0.0"))
         if case .startFailed = gates[4] {} else { Issue.record("shutdown must block the route") }
+        let unversioned = AppState(dependencies: dependencies)
+        unversioned.markStartFailed(.coreIncompatible)
+        #expect(unversioned.gate == .coreIncompatible(sdkVersion: nil))
+        unversioned.markStartFailed(
+            .updateRequired(code: ErrorCodes.appUpdateRequired, minAppVersion: "2.0"),
+        )
+        #expect(unversioned.gate == .updateRequired(minimumVersion: "2.0"))
     }
 
-    @Test("a fixed ready SDK waits for first run and connectivity")
-    func fixedGates() async {
-        let dependencies = graph(.fixed(.ready), firstRun: true)
+    @Test("SDK-reported connectivity reaches the gate through the one observation loop")
+    func reportedConnectivity() async {
+        let offline = AppEventSource.fixed([.connectivityChanged(.offline)])
+        let dependencies = graph(.fixed(.ready), firstRun: true, events: offline)
         let state = AppState(dependencies: dependencies)
-        await dependencies.sdkState.observe { state.resolveGate($0, connectivity: .offline) }
+        await state.observe(dependencies)
         #expect(state.gate == .firstRun)
         state.completeFirstRun()
         #expect(!dependencies.preferencesRepository.value.firstRun)
         #expect(state.gate == .offline)
-        state.resolveGate(.ready, connectivity: .online)
+        state.apply(.connectivityChanged(.online))
         #expect(state.isReady)
+        #expect(AppEventSource.event(for: .loaded([])) == .connectivityChanged(.online))
+        let refused = SdkError.unavailable(code: ErrorCodes.offline)
+        #expect(AppEventSource.event(for: .failed(refused)) == .connectivityChanged(.offline))
+    }
+
+    @Test("the SDK capability set and a reported permission reach the device-control gate")
+    func reportedCapability() async {
+        let granted = AppEventSource.fixed([.permissionChanged(.granted)])
+        let dependencies = graph(.fixed(.ready), events: granted, capabilities: [.appControl])
+        let state = AppState(dependencies: dependencies)
+        #expect(state.capability.sdkCapabilities == [.appControl])
+        await state.observe(dependencies)
+        #expect(state.capability.permission == .granted)
+        let compiledIn = AppCapability.compiledIn.contains(.deviceControl)
+        #expect(DeviceControlGate.isEnabled(state.capability) == compiledIn)
+        #expect(DeviceControlGate.reason(state.capability) == (compiledIn ? nil : .buildDisabled))
+    }
+
+    @Test("the first ready gate restores a saved payload-free route once and falls back otherwise")
+    func restoredRoute() {
+        let dependencies = graph(.fixed(.ready))
+        let first = AppState(dependencies: dependencies)
+        first.resolveGate(.ready)
+        first.open(.fines(.list))
+        let relaunched = AppState(dependencies: dependencies)
+        relaunched.resolveGate(.ready)
+        #expect(relaunched.route == .fines(.list))
+        relaunched.open(.renewals(.detail(RenewalFixtures.approvalId)))
+        let unavailable = AppState(dependencies: dependencies)
+        unavailable.resolveGate(.ready)
+        #expect(unavailable.route == .loans(.list))
     }
 
     @Test("a panel is cleared before presentation, preserving a reentrant command")
@@ -573,3 +756,136 @@ struct ShellLifecycleTests {
     }
 }
 '''
+
+fixture_output_example = """
+//
+// # App Launch Fixture
+// The DEBUG UI-test launch: the named fixture's graph, attached instead of the SDK's live graph.
+//
+// ## Provides
+// - `AppLaunchFixture`: the fixtures a `-uiTestFixture <name>` argument selects
+// - `AppDependencies.fixture(_:sdk:)`: the scripted graph a fixture launch attaches
+// - `UITestLoginItem`: the inert login-item port a fixture launch injects
+//
+// ## Related Files
+// - `AppDelegate.swift`: selects the fixture before any SDK initialisation
+// - `AppDependencies.swift`: the `assemble` narrowing the fixture graph goes through
+// - `../{Project}FeatureRenewals/Dependencies/RenewalDetailSource.swift`: the scripted calls
+// - `../../UITests/RenewalDetailUITests.swift`: the UI test that launches the fixture
+//
+// ## Architecture Layer: Composition root
+// ## Bounded Context: app shell
+// ## Swift Package: {Project}AppShell
+// ## Team: AI Developer
+//
+// Created_on: 5th-Nov-2026
+// Created_by: Rusty
+// Updated_on: N/A
+// Updated_by: N/A
+// Reviewed_by: Tech Lead
+// Review_date: N/A
+// Domain_expert: macOS Platform Lead
+// Related_tickets: N/A
+//
+import Foundation
+import {Project}CoreCommon
+import {Project}CorePreferences
+import {Project}FeatureRenewals
+import {Project}Sdk
+
+#if DEBUG
+/// The UI-test fixtures a DEBUG launch selects with `-uiTestFixture <name>`.
+///
+/// Purpose: Seeds a deterministic state without an SDK call. The delegate reads the name before
+/// any SDK initialisation and attaches the fixture's graph instead; a Release build holds none of
+/// this file, so an ordinary launch always takes the production path.
+///
+/// Cases:
+/// - `renewalPending`: one pending, unpriced renewal, opened in its detail window
+///
+/// Created_on: 5th-Nov-2026
+/// Created_by: Rusty
+/// Updated_on: N/A
+/// Updated_by: N/A
+/// Reviewed_by: Tech Lead
+/// Review_date: N/A
+/// Domain_expert: macOS Platform Lead
+/// Related_tickets: N/A
+nonisolated enum AppLaunchFixture: String, Sendable {
+    case renewalPending = "renewal-pending"
+
+    private static let approvalId = "00000000-0000-4000-8000-000000000001"
+    private static let summary = "LN-1042"
+    private static let requestedAt = Timestamp(unixMillis: 1_793_404_800_000)
+    private static let suiteSuffix = ".ui-test"
+
+    /// The route the fixture opens once its graph is attached.
+    var route: AppRoute {
+        ApprovalId(rawValue: Self.approvalId).map { .renewals(.detail($0)) } ?? .loans(.list)
+    }
+
+    /// The scripted renewal calls: the seeded approval is pending and either decision records
+    /// without a hand-off.
+    var renewalDetail: RenewalDetailSource {
+        RenewalDetailSource(
+            read: { id in
+                guard id.rawValue == Self.approvalId else { return nil }
+                return (amount: nil, summary: Self.summary, requestedAt: Self.requestedAt)
+            },
+            approve: { _ in (decision: .approved, handoff: nil) },
+            deny: { _ in (decision: .denied, handoff: nil) },
+        )
+    }
+
+    /// An emptied preference suite of its own, so the launch never reads or writes the user's.
+    func suite() -> UserDefaults? {
+        let name = AppInfo.bundleIdentifier + Self.suiteSuffix
+        guard let suite = UserDefaults(suiteName: name) else { return nil }
+        suite.removePersistentDomain(forName: name)
+        return suite
+    }
+}
+
+extension AppDependencies {
+    /// The fixture's graph: the scripted renewal calls, stores over the emptied suite, the inert
+    /// login item, a ready lifecycle and no SDK-reported event. The other surfaces are the SDK
+    /// object's, never initialised, so no SDK call is made; nil when the suite cannot be opened.
+    @MainActor
+    static func fixture(_ fixture: AppLaunchFixture, sdk: {Project}Sdk) -> AppDependencies? {
+        guard let suite = fixture.suite() else { return nil }
+        return assemble(
+            loans: sdk.loans, holds: sdk.holds, approvals: sdk.approvals, fines: sdk.fines,
+            receipts: sdk.receipts, diagnostics: sdk.diagnostics, sdkState: .fixed(.ready),
+            events: .fixed([]), capabilities: [],
+            preferencesRepository: UserDefaultsPreferencesRepository(suite: suite),
+            bookmarkStore: UserDefaultsBookmarkStore(suite: suite),
+            loginItem: UITestLoginItem(), logger: logger(sdk: sdk),
+            renewalDetail: fixture.renewalDetail,
+        )
+    }
+}
+
+/// The inert login-item port a fixture launch injects.
+///
+/// Implements: `LoginItemPort`; it reports not registered and never reaches `SMAppService`, so a
+/// UI test asserts the toggle without a system registration.
+///
+/// Created_on: 5th-Nov-2026
+/// Created_by: Rusty
+/// Updated_on: N/A
+/// Updated_by: N/A
+/// Reviewed_by: Tech Lead
+/// Review_date: N/A
+/// Domain_expert: macOS Platform Lead
+/// Related_tickets: N/A
+nonisolated struct UITestLoginItem: LoginItemPort {
+    var status: LoginItemStatus { .notRegistered }
+
+    func register() -> LoginItemOutcome { .updated(.notRegistered) }
+
+    func unregister() -> LoginItemOutcome { .updated(.notRegistered) }
+
+    func openSystemSettingsLoginItems() {}
+}
+#endif
+"""

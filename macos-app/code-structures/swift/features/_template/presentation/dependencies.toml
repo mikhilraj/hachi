@@ -47,6 +47,7 @@ mutability = "immutable"
 body = """
 public struct {Feature}Dependencies: Sendable {
     {SurfaceFields}
+    let mapper: {Name}UiMapper
     public let sdkState: AppSdkState
     public let preferences: PreferencesRepository
     public let bookmarks: BookmarkStore
@@ -55,6 +56,9 @@ public struct {Feature}Dependencies: Sendable {
 
     public init(
         {SurfaceInitParams}
+        locale: Locale,
+        calendar: Calendar = .autoupdatingCurrent,
+        timeZone: TimeZone = .autoupdatingCurrent,
         sdkState: AppSdkState,
         preferences: PreferencesRepository,
         bookmarks: BookmarkStore,
@@ -62,6 +66,7 @@ public struct {Feature}Dependencies: Sendable {
         logger: Logger,
     ) {
         {SurfaceInitAssignments}
+        self.mapper = {Name}UiMapper.live(locale: locale, calendar: calendar, timeZone: timeZone)
         self.sdkState = sdkState
         self.preferences = preferences
         self.bookmarks = bookmarks
@@ -74,9 +79,25 @@ public struct {Feature}Dependencies: Sendable {
         {Screen}ViewModel(
             id: id,
             surface: {PrimarySurface},
+            mapper: mapper,
             messages: messages,
             logger: logger,
         )
+    }
+
+    @MainActor
+    func history(for loanId: LoanId) async throws -> UiText? {
+        for await snapshot in loans.desk.changes() {
+            switch snapshot {
+            case .loading:
+                continue
+            case .failed(let error):
+                throw error
+            case .loaded(let summaries):
+                return summaries.first { $0.loanId == loanId }.map(mapper.history)
+            }
+        }
+        throw CancellationError()
     }
 }
 """
@@ -103,7 +124,7 @@ is a value, and the two app ports, the error table and the logger are Sendable. 
 [properties]
 visibility = "public for the struct, its stored surface/port fields and its init; internal for makeViewModel and feature-private mappers"
 form = "every field is a let; one explicit public initialiser"
-allowed = "an SDK public surface, an SDK state value, one of the app ports (PreferencesRepository, BookmarkStore, LoginItemPort), the shared ErrorMessageMapper, Logger, or Locale/Calendar/TimeZone inputs for internal mappers"
+allowed = "an SDK public surface, an SDK state value, one of the app ports (PreferencesRepository, BookmarkStore, LoginItemPort), the shared ErrorMessageMapper, Logger, Locale/Calendar/TimeZone inputs for internal mappers, or a window's source of surface calls (RenewalDetailSource, live over the surface or scripted by a DEBUG fixture)"
 forbidden = "the {Project}Sdk object, a factory closure, a singleton, an optional required dependency"
 minimal = "only the fields the feature reads; an unused field is a review finding"
 notes = """
@@ -252,10 +273,12 @@ output_example = """
 // ## Provides
 // - `RenewalsDependencies`: the feature's dependency value
 // - `RenewalsDependencies.makeViewModel(id:)`: the one model factory
+// - `RenewalsDependencies.history(for:)`: one loan's read-only renewal count
 //
 // ## Related Files
 // - `../Navigation/RenewalsNavigation.swift`: the builder that receives it
 // - `../ViewModels/RenewalDetailViewModel.swift`: the model the factory builds
+// - `RenewalDetailSource.swift`: the read and decision calls the model makes
 //
 // ## Architecture Layer: Presentation (feature)
 // ## Bounded Context: renewals
@@ -287,7 +310,9 @@ import {Project}Sdk
 ///
 /// Bindings Provided:
 /// - `renewal`: the renewal surface, read from the `{Project}Sdk` object by the shell
-/// - `loans`: the loans surface, for the open-loan callback
+/// - `detail`: the detail window's read and decision calls; live over `renewal` unless a DEBUG
+///   UI-test fixture passes its scripted pair
+/// - `loans`: the loans surface, whose desk snapshot the read-only history reads
 /// - `mapper`: the internal display mapper, built from the shell's locale, calendar and time zone
 /// - `sdkState`: the shared `AppSdkState` source (`.live`, `.fixed`, or `.scripted`)
 /// - `preferences`: the UI-preference port
@@ -311,6 +336,7 @@ import {Project}Sdk
 public struct RenewalsDependencies: Sendable {
     public let renewal: Approvals
     public let loans: Loans
+    let detail: RenewalDetailSource
     let mapper: RenewalReviewUiMapper
     public let sdkState: AppSdkState
     public let preferences: PreferencesRepository
@@ -321,6 +347,7 @@ public struct RenewalsDependencies: Sendable {
     public init(
         renewal: Approvals,
         loans: Loans,
+        detail: RenewalDetailSource? = nil,
         locale: Locale,
         calendar: Calendar = .autoupdatingCurrent,
         timeZone: TimeZone = .autoupdatingCurrent,
@@ -332,6 +359,7 @@ public struct RenewalsDependencies: Sendable {
     ) {
         self.renewal = renewal
         self.loans = loans
+        self.detail = detail ?? RenewalDetailSource(approvals: renewal)
         self.mapper = RenewalReviewUiMapper.live(
             locale: locale,
             calendar: calendar,
@@ -349,11 +377,126 @@ public struct RenewalsDependencies: Sendable {
     func makeViewModel(id: ApprovalId) -> RenewalDetailViewModel {
         RenewalDetailViewModel(
             id: id,
-            renewal: renewal,
+            source: detail,
             mapper: mapper,
             messages: messages,
             logger: logger,
         )
+    }
+
+    /// Reads one loan's renewal count from the first loaded desk snapshot; nil when the desk does
+    /// not list the loan, so the history window shows its empty state only after a loaded read.
+    @MainActor
+    func history(for loanId: LoanId) async throws -> UiText? {
+        for await snapshot in loans.desk.changes() {
+            switch snapshot {
+            case .loading:
+                continue
+            case .failed(let error):
+                throw error
+            case .loaded(let summaries):
+                return summaries.first { $0.loanId == loanId }.map(mapper.history)
+            }
+        }
+        throw CancellationError()
+    }
+}
+"""
+
+source_output_example = """
+//
+// # Renewal Detail Source
+// The renewal detail window's read and decision calls, as values the window's model receives.
+//
+// ## Provides
+// - `RenewalDetailSource`: the read, approve and deny calls the detail model makes
+// - `RenewalDetailSource.Review`: the public fields of one pending renewal the mapper formats
+// - `RenewalDetailSource.Receipt`: the recorded decision and its optional hand-off
+//
+// ## Related Files
+// - `RenewalsDependencies.swift`: builds the live source over the approvals surface
+// - `../ViewModels/RenewalDetailViewModel.swift`: the model that calls the three closures
+// - `../../{Project}AppShell/AppLaunchFixture.swift`: the DEBUG UI-test fixture that scripts them
+//
+// ## Architecture Layer: Presentation (feature)
+// ## Bounded Context: renewals
+// ## Swift Package: {Project}Feature{Feature}
+// ## Team: AI Developer
+//
+// Created_on: 5th-Nov-2026
+// Created_by: Rusty
+// Updated_on: N/A
+// Updated_by: N/A
+// Reviewed_by: Tech Lead
+// Review_date: N/A
+// Domain_expert: Product Owner
+// Related_tickets: N/A
+//
+import {Project}Sdk
+
+/// The renewal detail window's read and decision calls.
+///
+/// Purpose: Carries the three calls the detail model makes. The live value forwards each call to
+/// the SDK's `Approvals` surface unchanged, one surface call per intent, so the window still calls
+/// the SDK directly (D4). A DEBUG `-uiTestFixture` launch scripts the three calls, because
+/// `PendingApproval` and `ApprovalOutcome` have no public initialiser and a fixture seeds its state
+/// without an SDK call. The calls carry public values only: the read returns the fields the mapper
+/// formats and a decision returns the recorded decision with its optional hand-off.
+///
+/// Bindings Provided:
+/// - `read`: the pending renewal's public fields, or nil once it is no longer listed
+/// - `approve`: records the approve decision and returns its receipt
+/// - `deny`: records the deny decision and returns its receipt
+///
+/// Lifetime: one value per feature dependencies value; it holds no state, cache or retry.
+///
+/// Forbidden: a second surface, a cached read and a retried decision.
+///
+/// Created_on: 5th-Nov-2026
+/// Created_by: Rusty
+/// Updated_on: N/A
+/// Updated_by: N/A
+/// Reviewed_by: Tech Lead
+/// Review_date: N/A
+/// Domain_expert: Product Owner
+/// Related_tickets: N/A
+nonisolated public struct RenewalDetailSource: Sendable {
+    /// The public fields of one pending renewal the review mapper formats.
+    public typealias Review = (amount: Money?, summary: String, requestedAt: Timestamp)
+
+    /// The decision the core recorded and the optional hand-off it returned.
+    public typealias Receipt = (decision: ApprovalDecision, handoff: CheckoutHandoff?)
+
+    let read: @Sendable (ApprovalId) async throws -> Review?
+    let approve: @Sendable (ApprovalId) async throws -> Receipt
+    let deny: @Sendable (ApprovalId) async throws -> Receipt
+
+    /// Builds a scripted source; a DEBUG UI-test fixture or a test supplies the three calls.
+    public init(
+        read: @escaping @Sendable (ApprovalId) async throws -> Review?,
+        approve: @escaping @Sendable (ApprovalId) async throws -> Receipt,
+        deny: @escaping @Sendable (ApprovalId) async throws -> Receipt,
+    ) {
+        self.read = read
+        self.approve = approve
+        self.deny = deny
+    }
+
+    /// Builds the live source over the SDK's approval surface.
+    public init(approvals: Approvals) {
+        read = { id in
+            try await approvals.listApprovals().first { $0.approvalId == id }.map {
+                (amount: $0.amount, summary: $0.summary, requestedAt: $0.requestedAt)
+            }
+        }
+        approve = { id in
+            let outcome = try await approvals.approveStep(id)
+            return (decision: outcome.decision, handoff: outcome.handoff)
+        }
+        deny = { id in
+            let outcome = try await approvals.denyStep(id)
+            return (decision: outcome.decision, handoff: outcome.handoff)
+        }
     }
 }
 """
