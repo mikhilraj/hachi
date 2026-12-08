@@ -66,13 +66,22 @@ mod imp {
         }
     }
 
-    /// The ACL an `acl_get_*` call returned; `None` when the file has none (`ENOENT`).
-    fn owned(raw: *mut c_void) -> io::Result<Option<Acl>> {
-        if !raw.is_null() {
-            return Ok(Some(Acl(raw)));
+    /// The ACL an ACL library call returned, or its error when it returned null.
+    fn owned(raw: *mut c_void) -> io::Result<Acl> {
+        if raw.is_null() {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(Acl(raw))
         }
-        let err = io::Error::last_os_error();
-        if err.raw_os_error() == Some(libc::ENOENT) {
+    }
+
+    /// A failed ACL read means no ACL only when the file has none or its file system has no
+    /// extended ACLs; every other error is preserved.
+    fn read_failed(err: io::Error) -> io::Result<Option<Acl>> {
+        if matches!(
+            err.raw_os_error(),
+            Some(libc::ENOENT | libc::ENOTSUP | libc::EOPNOTSUPP)
+        ) {
             Ok(None)
         } else {
             Err(err)
@@ -106,6 +115,8 @@ mod imp {
     fn of_fd(fd: c_int) -> io::Result<Option<Acl>> {
         // SAFETY: `fd` is an open descriptor.
         owned(unsafe { acl_get_fd_np(fd, ACL_TYPE_EXTENDED) })
+            .map(Some)
+            .or_else(read_failed)
     }
 
     /// Give the open file or directory `fd` exactly the entries of `wanted` (none for `None`).
@@ -113,8 +124,7 @@ mod imp {
         let acl = match wanted {
             Some(acl) => acl,
             // SAFETY: `acl_init` has no preconditions; a null result is checked.
-            None => owned(unsafe { acl_init(0) })?
-                .ok_or_else(|| io::Error::other("cannot create an empty ACL"))?,
+            None => owned(unsafe { acl_init(0) })?,
         };
         // SAFETY: `fd` is an open descriptor and `acl.0` a valid ACL.
         if unsafe { acl_set_fd_np(fd, acl.0, ACL_TYPE_EXTENDED) } != 0 {
@@ -147,16 +157,11 @@ mod imp {
 
     /// Whether an entry of the ACL of the open file or directory `fd` allows anyone one of the
     /// [`WRITE_PERMISSIONS`]. An entry only the children of a directory inherit does not apply
-    /// to the directory itself and is not counted; a `deny` entry never grants anything.
+    /// to the directory itself and is not counted; a `deny` entry never grants anything. No ACL,
+    /// or a file system without extended ACLs, grants nothing beyond the permission bits.
     pub(crate) fn grants_write(fd: c_int) -> io::Result<bool> {
-        let acl = match of_fd(fd) {
-            Ok(Some(acl)) => acl,
-            Ok(None) => return Ok(false),
-            // A file system without extended ACLs grants nothing beyond the permission bits.
-            Err(err) if matches!(err.raw_os_error(), Some(libc::ENOTSUP | libc::EOPNOTSUPP)) => {
-                return Ok(false);
-            }
-            Err(err) => return Err(err),
+        let Some(acl) = of_fd(fd)? else {
+            return Ok(false);
         };
         let failed = |what: &str| {
             let err = io::Error::last_os_error();
@@ -206,6 +211,29 @@ mod imp {
                     0 => {}
                     1 => return Ok(true),
                     _ => return Err(failed("entry permissions")),
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use std::io;
+
+        use super::read_failed;
+
+        #[test]
+        fn failed_reads_ignore_only_absent_or_unsupported() {
+            for code in [libc::ENOENT, libc::ENOTSUP, libc::EOPNOTSUPP] {
+                assert!(matches!(
+                    read_failed(io::Error::from_raw_os_error(code)),
+                    Ok(None)
+                ));
+            }
+            for code in [libc::EACCES, libc::EBADF] {
+                match read_failed(io::Error::from_raw_os_error(code)) {
+                    Err(err) => assert_eq!(err.raw_os_error(), Some(code)),
+                    Ok(_) => panic!("errno {code} was ignored"),
                 }
             }
         }

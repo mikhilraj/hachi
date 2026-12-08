@@ -1619,7 +1619,12 @@ mod imp {
 
     pub(super) fn make_read_only(dir: &Dir) -> Result<bool> {
         let io_err = |e| HachiError::io(&dir.path, e);
-        let access = READ_CONTROL | WRITE_DAC | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES;
+        let read_only =
+            info(&dir.handle).map_err(io_err)?.attributes & FILE_ATTRIBUTE_READONLY != 0;
+        let access = READ_CONTROL
+            | WRITE_DAC
+            | FILE_READ_ATTRIBUTES
+            | if read_only { 0 } else { FILE_WRITE_ATTRIBUTES };
         let handle = nt_open(
             &dir.handle,
             "",
@@ -1632,7 +1637,9 @@ mod imp {
         .map_err(io_err)?;
         // The attribute first: the DACL set next leaves nobody the right to change it, while
         // this handle keeps the access it was opened with.
-        set_read_only_attribute(&handle, true).map_err(io_err)?;
+        if !read_only {
+            set_read_only_attribute(&handle, true).map_err(io_err)?;
+        }
         match remove_write_from_dacl(&handle) {
             Ok(()) => Ok(!directory_is_writable(&handle).map_err(io_err)?),
             // A file system without access control (FAT, exFAT): the directory stays writable.
@@ -1641,14 +1648,14 @@ mod imp {
         }
     }
 
-    /// The regular file `name` of `dir`, opened with `FILE_READ_ATTRIBUTES` and
-    /// `FILE_WRITE_ATTRIBUTES`, never through a reparse point.
-    fn open_file_attributes(dir: &Dir, name: &str) -> Result<(File, Info)> {
+    /// The regular file `name` of `dir`, opened with `access` (including `FILE_READ_ATTRIBUTES`),
+    /// never through a reparse point.
+    fn open_file_attributes(dir: &Dir, name: &str, access: u32) -> Result<(File, Info)> {
         let path = dir.path.join(name);
         let file = nt_open(
             &dir.handle,
             name,
-            FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES,
+            access,
             FILE_OPEN,
             FILE_NON_DIRECTORY_FILE,
             0,
@@ -1668,7 +1675,12 @@ mod imp {
 
     pub(super) fn make_file_read_only(dir: &Dir, name: &str) -> Result<bool> {
         let path = dir.path.join(name);
-        let (file, _) = open_file_attributes(dir, name)?;
+        let (_, found) = open_file_attributes(dir, name, FILE_READ_ATTRIBUTES)?;
+        if found.attributes & FILE_ATTRIBUTE_READONLY != 0 {
+            return Ok(true);
+        }
+        let (file, _) =
+            open_file_attributes(dir, name, FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES)?;
         set_read_only_attribute(&file, true).map_err(|e| HachiError::io(&path, e))?;
         let attributes = info(&file)
             .map_err(|e| HachiError::io(&path, e))?
@@ -1721,7 +1733,8 @@ mod imp {
     }
 
     pub(super) fn make_file_writable(dir: &Dir, name: &str) -> Result<()> {
-        let (file, found) = open_file_attributes(dir, name)?;
+        let (file, found) =
+            open_file_attributes(dir, name, FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES)?;
         if found.links > 1 || found.attributes & FILE_ATTRIBUTE_READONLY == 0 {
             return Ok(());
         }
