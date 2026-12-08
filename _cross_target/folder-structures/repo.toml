@@ -909,8 +909,10 @@ serves = ["kotlin-sdk", "c-lib", "swift-sdk", "desktop"]
 # that sets something else, and a Cargo.toml override that a config file sets back all refuse
 # too. The Justfile declares the recipe as `check-release-cfg $dir $triples $assertions="off":`:
 # $dir is sdk or desktop, $triples a space-separated list of target triples and $assertions off
-# or on (any other value fails).
+# or on (any other value fails). Empty or whitespace-only $triples fails before any Cargo call.
 run = '''
+set -- $triples; if [ "$#" -eq 0 ]; then \
+    echo 'check-release-cfg: no target triples supplied' >&2; exit 2; fi; \
 case "$assertions" in off) a=debug_assertions; e=false ;; on) a='not(debug_assertions)'; \
     e=true ;; *) echo "check-release-cfg: assertions must be off or on, got '$assertions'" \
     >&2; exit 1 ;; esac; \
@@ -1400,12 +1402,15 @@ workspace = "desktop"
 owner = "desktop"
 # S-18: build on Ubuntu 24.04 x64 in a private Cargo target directory so only this run's bundle can
 # pass, with debug assertions pinned off, RUSTFLAGS and CARGO_ENCODED_RUSTFLAGS unset and
-# check-release-cfg run first for the host triple, as in build-desktop. Extract without FUSE, check
-# the AppDir's desktop entry and icons, and scan the AppDir for bundled WebKitGTK: a file or
-# directory whose name holds webkit2gtk (the GTK 3 libwebkit2gtk-4.0 and -4.1 and their folders),
+# check-release-cfg run first for a resolved, non-empty host triple, as in build-desktop. Extract
+# without FUSE, check the AppDir's desktop entry and icons, and scan the AppDir for bundled
+# WebKitGTK: a file or directory whose name holds webkit2gtk (the GTK 3 libwebkit2gtk-4.0 and -4.1
+# and their folders),
 # webkitgtk (the GTK 4 libwebkitgtk-6.0 and its folder) or javascriptcoregtk, in any case, fails.
-# The entry must be UTF-8 without a NUL byte and is parsed as g_key_file_load_from_data parses it.
-# Lines split at \n. A line that a \n ends loses the one \r right before that \n, as GLib drops it;
+# The entry is decoded with surrogateescape and parsed as g_key_file_load_from_data parses it.
+# Invalid UTF-8 in a comment or an unused key or value is accepted as GLib accepts it; the consumed
+# Name, Exec and Icon values must be valid UTF-8. A NUL byte fails. Lines split at \n. A line that
+# a \n ends loses the one \r right before that \n, as GLib drops it;
 # a \r with no \n after it, a lone \r at the end of the file included, stays in the line, so a last
 # line [More]\r is no group and fails, as GLib fails it. Each line then loses the whitespace GLib
 # skips at its start (the ASCII space, tab, newline, form feed and carriage return, never a vertical
@@ -1450,7 +1455,9 @@ cfg="$PWD/.code-generation-config/config/project.toml" && \
     cd desktop && out="$PWD/packaging/out" && icon_png="$PWD/src-tauri/icons/icon.png" && \
     mkdir -p "$out" && stage=$(mktemp -d "$out/appimage-stage.XXXXXX") && \
     trap 'rm -rf "$stage"' EXIT && trap 'exit 1' HUP INT TERM && \
-    just check-release-cfg desktop "$(rustc -vV | sed -n 's|host: ||p')" && \
+    host=$(rustc -vV | sed -n 's|host: ||p') && \
+    if [ -z "$host" ]; then echo 'pack-appimage: empty Rust host triple' >&2; exit 1; fi && \
+    just check-release-cfg desktop "$host" && \
     env -u RUSTFLAGS -u CARGO_ENCODED_RUSTFLAGS CARGO_TARGET_DIR="$stage/target" \
     CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=false cargo tauri build --bundles appimage && \
     set -- "$stage"/target/release/bundle/appimage/*.AppImage && \
@@ -1565,6 +1572,10 @@ cfg="$PWD/.code-generation-config/config/project.toml" && \
     "ESCAPES[chr(92)] = chr(92)", \
     "SPACE = \" \" + chr(9) + chr(10) + chr(12) + chr(13)", \
     "def decode(key, value):", \
+    "    try:", \
+    "        value.encode(\"utf-8\")", \
+    "    except UnicodeEncodeError:", \
+    "        fail(f\"the .desktop {key} value is not valid UTF-8\")", \
     "    def unescape(match):", \
     "        if match.group(1) not in ESCAPES:", \
     "            fail(f\"invalid escape {match.group(0)!r} in the .desktop {key}\")", \
@@ -1636,7 +1647,7 @@ cfg="$PWD/.code-generation-config/config/project.toml" && \
     "if not isinstance(expected_name, str) or not expected_name:", \
     "    fail(\"project.toml display_name must be a non-empty string\")", \
     "try:", \
-    "    text = Path(sys.argv[1]).read_bytes().decode(\"utf-8\")", \
+    "    text = Path(sys.argv[1]).read_bytes().decode(\"utf-8\", \"surrogateescape\")", \
     "except (OSError, ValueError) as error:", \
     "    fail(f\"invalid .desktop entry ({error})\")", \
     "if chr(0) in text:", \
