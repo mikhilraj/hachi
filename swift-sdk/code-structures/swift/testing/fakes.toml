@@ -32,15 +32,19 @@ A fake is a real implementation, not a stub library: it implements the contract 
 answers from a scripted queue, records the calls it received and can fail the next call with the
 interface's error type. A contract fake returns its contract's own error: the kernel's `PortError`
 for a port, `CoreError` for `AgentCoreContract`, which is a shared/core/domain type. A surface fake
-returns the public `SdkError`. State a test observes is an `AsyncStream` the fake yields to, so a test
-collects it with `for await` in a `Task`; there is no `StateFlow` and no Turbine. The call log is a
-copy a test reads, so a test cannot mutate the fake's history.
+returns the public `SdkError`. Stateful streams use an `SdkStateSource` exposed as an
+`SdkStateStream`; event streams use a `BroadcastChannel` exposed as an `SdkEventStream`. A test
+collects either with `for await` in a `Task`, and each event reaches every collector; there is no
+`StateFlow` and no Turbine. The call log is a copy a test reads, so a test cannot mutate the fake's
+history.
 
-The S-1 cases the fakes are shaped by. `FakeLoans` scripts a renewal of `LN-1042` to
-31st-Oct-2026 and a 4,500-pence fine receipt, and records the loan reference and the money.
-`FakeDesk` scripts a hold shelf and an `HLD-3302` collection, so a screen test can show a hold
-ready before the borrower arrives. `FakeReceipts` scripts a transcript for the 4,500-pence fine
-and records the one receipt command it sent. An unscripted call answers the documented default,
+The S-1 cases the fakes are shaped by. `FakeLoans` seeds the desk, scripts a renewal of `LN-1042`
+to 31st-Oct-2026, emits `LoanEvent` values and records each renewal as `Call(loanId:days:)`.
+`FakeLoansCore` scripts a 4,500-pence fine receipt and records the loan reference and the money.
+`FakeHolds` scripts a hold shelf and an `HLD-3302` collection, so a screen test can show a hold
+ready before the borrower arrives. `FakeDesk` emits digest counts, drafts a notice and dismisses
+`DSK-5504`. `FakeReceipts` scripts a transcript for the 4,500-pence fine and records the one
+receipt command it sent. An unscripted call answers the documented default,
 never a crash: an empty queue is `.unavailable` for a contract fake and `.notFound` for a surface
 fake with a row-specific code, or `.unavailable(code: ErrorCodes.backendUnavailable)` for a
 surface the core has no not-found code for.
@@ -110,8 +114,8 @@ desk = '''
 FakeDesk implements Desk: digest() returns an SdkEventStream<DeskDigest> a test collects,
 emit(needsYou:canWait:) builds and yields a fresh DeskDigest to that stream, and
 draftNotice(itemId) and dismiss(itemId) record the desk item and answer from the scripted queue.
-A test emits a digest with a hold ready and a 4,500-pence fine, dismisses DSK-5504, and asserts
-the dismissed id
+A test emits the two integer counts `needsYou = 1` and `canWait = 1`, dismisses DSK-5504, and
+asserts the dismissed id
 '''
 receipts = '''
 FakeReceipts implements Receipts: list() answers the scripted receipts, transcript(receiptId)
@@ -169,9 +173,9 @@ public actor Fake{Name}: {Contract} {
     private var nextFailure: {Error}?
     private var scripted: [Response] = []
 
-    public init() {}
+    package init() {}
 
-    public func failNext(with error: {Error}) {
+    package func failNext(with error: {Error}) {
         nextFailure = error
     }
 
@@ -191,16 +195,18 @@ public actor Fake{Name}: {Contract} {
 }
 '''
 notes = '''
-One file per contract in `Fakes/` and per surface in `Surfaces/`. The type is `public` because a
-host's test target names it; it ships in the test-time artefact at the SDK's version and has no ABI
-dump. A fake is a real implementation: it conforms to the contract or surface, answers from a
-scripted queue, records each call and can fail the next call with the interface's error type.
+One file per contract in `Fakes/` and per surface in `Surfaces/`. Contract fakes ship in
+`{swift_module_prefix}Testing` for the SDK's own test targets. Surface fakes ship in the host-facing
+`{swift_module_prefix}TestingSurfaces` test-time product that an external app's test target adds.
+Both are main-source test-time artefacts at the SDK's version and have no ABI dump. A fake is a real
+implementation: it conforms to the contract or surface, answers from a scripted queue, records each
+call and can fail the next call with the interface's error type.
 
 A contract protocol in this package is `package`, and most of its models are `package` too, so the
-conformance members are `package` as well: a `public` method may not name a `package` type in its
-signature. The fake itself, its `init()` and the members whose types are public stay `public`; a
-`Call` enum that carries a package model is `package`. The surface protocols are `public`, so a
-`Fake{Surface}` and every one of its members is `public`.
+conformance members and package-typed initialisers and calls are `package` as well: a `public`
+method may not name a `package` type in its signature. `{swift_module_prefix}Testing` is therefore
+in-package test support, not a host-facing product. The surface protocols are `public`, so every
+`Fake{Surface}` and all of its scripting and recording API are `public` for an external host test.
 
 A contract with a synchronous requirement cannot be an actor: `Clock.now()`,
 `KeyProvider.databaseKey()`, `AgentEventSinkContract.onEvent` and the two gate predicates must answer
@@ -212,7 +218,8 @@ an `AsyncStream` continuation it holds as a `let`. It is never `@unchecked Senda
 
 The actor owns four mutable things and exposes two of them read-only. `calls` is the ordered log,
 `nextFailure` is the one-shot error slot, `scripted` is a first-in-first-out queue per answering
-member, and a stream continuation is kept only by a surface that publishes updates. A fake with no
+member, and a surface that publishes updates keeps an `SdkStateSource` or `BroadcastChannel`. A
+fake with no
 mutable state after `init` may be an immutable `struct: Sendable` or `final class: Sendable`
 instead; an actor is the default because most fakes hold a queue. A fake is never `@MainActor`: a
 view-model test may call it from any task, and the actor's own isolation orders the calls.
@@ -300,31 +307,32 @@ copy = "the call log a test reads is a copy; mutating the returned array cannot 
 [properties]
 default_visibility = "public"
 val_only = "true"
-calls = "`public private(set) var calls`"
+calls = "`package private(set) var calls` for a contract fake; `public private(set) var calls` for a surface fake"
 constructor_properties = false
 mutable_state = [
     "the scripted reply queue, one per member that answers a value",
     "the next-failure slot, cleared when it is consumed",
     "the call log and the typed logs of a surface with two commands",
-    "the stream continuation a surface fake yields through",
+    "the state source or broadcast channel a surface fake publishes through",
 ]
 notes = '''
 The public properties are read-only views: `calls`, the typed logs and a stream the fake returns.
 The mutable backing fields are `private`. A fake has no constructor dependencies and no
 dispatcher: `init()` takes nothing and the fake answers from its queue on the actor's executor.
 
-`calls` is `public private(set)`, so a test reads it from outside the module but only the fake
-appends. A surface with two commands adds `approveCalls` and `denyCalls`, each a separate array of
-the id type, because a screen test usually asserts one command and should not filter the full log
-for it. `FakeMembers` adds `signInCalls`, `verifyOtpCalls` and `setLanguageCalls` for the same
-reason; `verifyOtpCalls` is an array of a small `Verify` value rather than a tuple, so the array is
-`Equatable`.
+A contract fake's `calls` is `package private(set)` when its `Call` values are package-typed, so
+the SDK's own tests read it but only the fake appends. A surface fake's `calls` is
+`public private(set)`, so an external host test can read it. A surface with two commands adds
+`approveCalls` and `denyCalls`, each a separate array of the id type, because a screen test usually
+asserts one command and should not filter the full log for it. `FakeMembers` adds `signInCalls`,
+`verifyOtpCalls` and `setLanguageCalls` for the same reason; `verifyOtpCalls` is an array of a small
+`Verify` value rather than a tuple, so the array is `Equatable`.
 
-A fake that publishes state keeps a continuation, not a `StateFlow`. `digest()` and the approval
-stream `pendingApprovals()` return an `AsyncStream`; the fake stores the continuation and yields
-every scripted value to it. A second call to the stream method replaces the continuation, which is
-deliberate: one screen test collects one stream. A test that never calls the stream method leaves
-the continuation nil and the fake still records calls.
+A stateful surface fake keeps an `SdkStateSource` and returns its `SdkStateStream`;
+`pendingApprovals()` has this shape. An event surface fake keeps a `BroadcastChannel` and returns
+an `SdkEventStream`; `digest()` and `events()` have this shape. Each source or channel broadcasts
+every published value to every collector instead of replacing a continuation. A test that never
+collects the stream creates no collector, and the fake still records calls.
 '''
 
 # ============================================================
@@ -353,11 +361,12 @@ member has a public counterpart that takes the model's fields and builds the mod
 member, so the two forms share one queue and one order.
 
 A helper that takes a code takes the typed `ErrorCode`; there is no `String` overload because a
-Swift string literal is not an `ErrorCode`, and a test writes `ErrorCodes.renewalTimeBoxEnded`. A
-surface fake with a stream exposes `func renewals() async -> AsyncStream<...>`; the fake keeps the
-continuation and yields every scripted value, so a test collects with `for await`. No member
-delays: an `async` member returns the scripted value or error immediately, because a test that
-needs timing uses the scripted clock in `Support/`.
+Swift string literal is not an `ErrorCode`, and a test writes `ErrorCodes.renewalTimeBoxEnded`.
+`FakeApprovals.pendingApprovals()` returns an `SdkStateStream<...>` backed by `SdkStateSource`;
+`digest()` and `events()` return an `SdkEventStream<...>` backed by `BroadcastChannel`. Every
+collector receives each published value, so a test can collect with `for await`. No member delays:
+an `async` member returns the scripted value or error immediately, because a test that needs timing
+uses the scripted clock in `Support/`.
 
 A test never calls a verification method such as `verify()` or `expectCalled`. It reads `calls`,
 `approveCalls` or `dismissed` and asserts on the values. That is why no such method exists here and
@@ -527,6 +536,9 @@ public actor FakeLoansCore: LoansCoreContract {
     package enum Call: Sendable, Equatable {
         case renew(reference: LoanReference)
         case payFine(fineId: FineId, amount: Money)
+        case overdueLoans(day: CalendarDay, limit: Int)
+        case renewalEligibility(id: LoanId, day: CalendarDay)
+        case fine(id: FineId)
     }
 
     /// Every call this fake received, in order.
@@ -587,11 +599,13 @@ public actor FakeLoansCore: LoansCoreContract {
 
     package func overdueLoans(on day: CalendarDay, limit: Int) async
         -> Result<[OverdueLoan], PortError> {
+        calls.append(.overdueLoans(day: day, limit: limit))
         return .failure(.unavailable)
     }
 
     package func renewalEligibility(_ id: LoanId, on day: CalendarDay) async
         -> Result<CalendarDay, PortError> {
+        calls.append(.renewalEligibility(id: id, day: day))
         return .failure(.unavailable)
     }
 
@@ -601,6 +615,7 @@ public actor FakeLoansCore: LoansCoreContract {
     }
 
     package func fine(_ id: FineId) async -> Result<(loanId: LoanId, amount: Money), PortError> {
+        calls.append(.fine(id: id))
         return .failure(.unavailable)
     }
 }
@@ -1036,12 +1051,13 @@ import {swift_module_prefix}Kernel
 
 /// The lending contract fake: records every call and answers the scripted eligibility.
 public actor FakeLendingCore: LoansCoreContract {
-    /// The two answers one test can script for the eligibility read.
+    /// Every member name the subject called, in order.
     public private(set) var calls: [String] = []
     public private(set) var renewalWrites: Int = 0
 
     private let renewal: Result<RenewalOutcome, PortError>
     private let payment: Result<Receipt, PortError>
+    /// The two answers one test can script for the eligibility read.
     private let eligibility: Result<CalendarDay, PortError>
 
     package init(
@@ -1055,12 +1071,14 @@ public actor FakeLendingCore: LoansCoreContract {
     }
 
     package func renew(_ reference: LoanReference) async -> Result<RenewalOutcome, PortError> {
-        renewal
+        calls.append("renew")
+        return renewal
     }
 
     /// Answers the scripted receipt and records the call.
     package func payFine(fineId: FineId, amount: Money) async -> Result<Receipt, PortError> {
-        payment
+        calls.append("payFine")
+        return payment
     }
 
     package func settleFine(
@@ -1076,21 +1094,25 @@ public actor FakeLendingCore: LoansCoreContract {
 
     package func overdueLoans(on day: CalendarDay, limit: Int) async
         -> Result<[OverdueLoan], PortError> {
+        calls.append("overdueLoans")
         return .failure(.unavailable)
     }
 
     package func renewalEligibility(_ id: LoanId, on day: CalendarDay) async
         -> Result<CalendarDay, PortError> {
+        calls.append("renewalEligibility")
         return eligibility
     }
 
     package func renewLoan(_ id: LoanId, until day: CalendarDay) async
         -> Result<ReceiptNumber, PortError> {
+        calls.append("renewLoan")
         renewalWrites += 1
         return renewal.map { $0.receipt }
     }
 
     package func fine(_ id: FineId) async -> Result<(loanId: LoanId, amount: Money), PortError> {
+        calls.append("fine")
         return .failure(.unavailable)
     }
 }
@@ -1104,9 +1126,9 @@ public actor FakeReceiptPrinter: ReceiptPrinterContract {
     /// Every receipt the subject asked to print.
     package private(set) var printed: [Receipt] = []
 
-    /// Creates the fake with the answer `print` returns.
     private let result: Result<ReceiptId, PortError>
 
+    /// Creates the fake with the answer `print` returns.
     package init(result: Result<ReceiptId, PortError>) {
         self.result = result
     }
