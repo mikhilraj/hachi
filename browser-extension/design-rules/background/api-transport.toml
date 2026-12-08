@@ -44,17 +44,18 @@ Session that background/api/backgroundSession.ts owns per wake. The base URL is
 VITE_{PROJECT}_EXTENSION_API_BASE_URL, which carries {base_url_production} or {base_url_staging};
 the Session is api-client's and receives the background's storage.session SessionTokenStore, then
 `restore()` loads the stored bearer; verify, sign-out, expiry and every request use that same
-Session; fetch uses credentials: 'omit' and reads the DeviceId per request; every call carries the
-wire headers. No other file imports api-client at run time and no context opens a stream: the background
-reconciles by cursor (D39).
+Session; the fetch wrapper runs backgroundSession's serialized expiry gate before every attempt and
+aborts unsent once it expired the session; fetch uses credentials: 'omit' and reads the DeviceId per
+request; every call carries the wire headers. No other file imports api-client at run time and no
+context opens a stream: the background reconciles by cursor (D39).
 """
 
 [transport]
 file = "src/background/api/createApiClient.ts"
 base_url = "import.meta.env.VITE_{PROJECT}_EXTENSION_API_BASE_URL, set to {base_url_production} or {base_url_staging}; never a literal"
-session = "one Session per wake, owned by backgroundSession, with a SessionTokenStore over sessionStore's storage.session values, then restore() (RE-2); startSession clears any prior expiry marker before it writes the deadline and bearer, signOut clears that marker with storage.session, discardExpiredSession (which apiClient() also runs before it returns the client) and a 401's teardown persist the marker after teardown, the Session is given the bearer without an expiry of its own, and every transition awaits persistence; a restored bearer without its persisted deadline expires through the same path; no cookie and no localStorage"
+session = "one Session per wake, owned by backgroundSession, with a SessionTokenStore over sessionStore's storage.session values, then restore() (RE-2); startSession clears any prior expiry marker before it writes the deadline and bearer, signOut clears that marker with storage.session, discardExpiredSession (which apiClient() runs before it returns the client and createApiClient's fetch wrapper runs before every attempt, a withRetry retry included) and a 401's teardown persist the marker after teardown, the Session is given the bearer without an expiry of its own, and every transition awaits persistence; a restored bearer without its persisted deadline expires through the same path; no cookie and no localStorage"
 credentials = "credentials: 'omit' in the fetch implementation passed to ApiClient"
-fetch = "the platform fetch through api-client; the one wrapper reads the DeviceId through the serialized deviceIdStore on every request so a rotation reaches the next call; a second fetch wrapper is a finding"
+fetch = "the platform fetch through api-client; the one wrapper first awaits the beforeFetch expiry gate (discardExpired(Date.now())) and throws an AbortError, which api-client maps to ApiError.aborted() and never retries, when it expired the session or the attempt's generation ended, so no expired bearer reaches the network; it then reads the DeviceId through the serialized deviceIdStore on every request so a rotation reaches the next call; a second fetch wrapper is a finding"
 paths = "the generated PATH_* constants; a path is never spelled by hand"
 protocol = "the generated X-Protocol-Version constant; a mismatch on the wire is a 426 PROTOCOL_UNSUPPORTED (or APP_UPDATE_REQUIRED) handshake outcome, rendered as the update-required state and not retried (versioning-compatibility.toml). SDK_API_MISMATCH is only the WASM/UniFFI load check, never a wire result"
 stream = "no SSE stream, no WebSocket and no EventSource; the popup holds none either"
@@ -72,7 +73,7 @@ envelope = "the generated envelope; details only for VALIDATION_FAILED"
 426 = "a 426 renders the update-required state and does not retry"
 429 = "a 429 waits Retry-After and retries the same logical operation with the same Idempotency-Key and correlation id"
 401 = "a 401 with UNAUTHENTICATED or TOKEN_EXPIRED from the current session generation invokes the onUnauthorized hook backgroundSession passes to createApiClient; the hook queues session.clear() and its storage.session, redactor map and alarm teardown behind every earlier sign-in, sign-out or expiry transition, then sets SESSION_EXPIRED after teardown succeeds; it skips a replaced generation, and the router awaits backgroundSession.settled() before replying; routeSessionStatus reads sessionStore.getToken() and, when signed out, awaits sessionStore.getExpired() to return { kind: \"signedOut\", reason: \"expired\" } rather than { kind: \"signedOut\" }; an unserialized void session.clear() is a finding"
-retry = "api-client owns retries; a query and a mutation set retry: false"
+retry = "api-client owns retries; a query and a mutation set retry: false; each retry runs the per-attempt expiry gate, so a wait that crosses the deadline ends aborted and unsent"
 error = "every failure is an ExtensionError with a message id and the reference id"
 
 [rules]
@@ -85,7 +86,7 @@ no_stream = "The background holds no long-lived stream; the cursor is the recove
 cors = "A preflight is expected and tested; a host permission never bypasses it."
 
 [enforcement]
-test = "a transport test asserts the base URL from the environment, the headers, the idempotency key, the 426/429/401 paths and the absence of a stream; session-owner tests let a 401 race a sign-in, require the reply wait to observe finished teardown, and cover persisted expiry after a 401 or local deadline, cold-wake status, restored bearer without a deadline, fresh sign-in and explicit sign-out"
+test = "a transport test asserts the base URL from the environment, the headers, the idempotency key, the 426/429/401 paths and the absence of a stream; session-owner tests let a 401 race a sign-in, require the reply wait to observe finished teardown, and cover persisted expiry after a 401 or local deadline, a held client and a 429 retry crossing the deadline that abort with nothing sent, cold-wake status, restored bearer without a deadline, fresh sign-in and explicit sign-out"
 scan = "check_boundaries and a grep reject a second fetch, a literal URL and a second api-client import"
 review = "a second client, a literal path or URL, a WebSocket/SSE, a missing Idempotency-Key or a cookie is blocking"
 
@@ -108,15 +109,26 @@ check = """
 
 [example]
 code = '''
-// src/background/api/createApiClient.ts: backgroundSession passes the one live Session and the
-// onUnauthorized hook that queues a 401's teardown behind its other session transitions.
-export function createApiClient(session: Session, onUnauthorized: () => void): ApiClient {
+// src/background/api/createApiClient.ts: backgroundSession passes the one live Session, the
+// onUnauthorized hook that queues a 401's teardown behind its other session transitions, and the
+// serialized expiry gate every attempt runs first, so a held client or a retry past the deadline
+// aborts unsent.
+export function createApiClient(
+  session: Session,
+  onUnauthorized: () => void,
+  beforeFetch: () => Promise<boolean>,
+): ApiClient {
   return new ApiClient({
     baseUrl: import.meta.env.VITE_{PROJECT}_EXTENSION_API_BASE_URL,
     appVersion: APP_VERSION,
     appName: "extension",
     fetch: async (input, init) => {
-      const headers = new Headers(init?.headers);
+      if ((await beforeFetch()) || init?.signal?.aborted === true) {
+        throw new DOMException("Session expired", "AbortError");
+      }
+      const headers = new Headers(
+        init?.headers ?? (input instanceof Request ? input.headers : undefined),
+      );
       headers.set(HEADER_DEVICE_ID, await deviceIdStore.getOrCreate());
       return fetch(input, { ...init, headers, credentials: "omit" });
     },
