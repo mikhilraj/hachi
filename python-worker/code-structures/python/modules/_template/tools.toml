@@ -151,6 +151,7 @@ class PlaywrightRenderer:
                 stderr=asyncio.subprocess.DEVNULL,
                 env=_helper_environment(),
                 limit=RENDER_HELPER_MAX_REPLY_BYTES,
+                start_new_session=os.name == "posix",
             )
         except OSError as error:
             raise ToolUnavailableError() from error
@@ -200,8 +201,10 @@ stdlib = [
   "import ipaddress",
   "import itertools",
   "import json",
+  "import os",
   "import re",
   "import selectors",
+  "import signal",
   "import socket",
   "import string",
   "import sys",
@@ -1204,8 +1207,10 @@ import contextlib
 import importlib
 import ipaddress
 import json
+import os
 import re
 import selectors
+import signal
 import socket
 import sys
 import threading
@@ -2716,13 +2721,34 @@ async def _reap(process: asyncio.subprocess.Process) -> None:
     await reaping
 
 
+def _kill(helper: asyncio.subprocess.Process) -> None:
+    """Kills a running helper's POSIX session, including descendants holding its stdout."""
+    if helper.returncode is not None:
+        return
+    if (
+        os.name == "posix"
+        and isinstance(helper, asyncio.subprocess.Process)  # type: ignore[redundant-expr]
+        and helper.pid > 0
+        and hasattr(os, "killpg")
+    ):
+        try:
+            os.killpg(helper.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            return
+        except PermissionError:
+            pass
+        else:
+            return
+    with contextlib.suppress(ProcessLookupError):
+        helper.kill()
+
+
 async def _end_helper(helper: asyncio.subprocess.Process, *, answered: bool) -> None:
     """Reaps the helper; one that answered gets a bounded wait to exit before it is killed.
 
     The kill and the reap run in finally, and the reap holds back a cancellation until the
     helper has exited, so a render cancelled at any point still kills and reaps its helper before
-    the cancellation goes on. Killing the helper closes its browser driver's pipe, and the
-    driver then closes the browser.
+    the cancellation goes on. The session kill includes browser descendants holding its pipes.
     """
     try:
         if answered and helper.returncode is None:
@@ -2730,9 +2756,7 @@ async def _end_helper(helper: asyncio.subprocess.Process, *, answered: bool) -> 
                 async with asyncio.timeout(RENDER_HELPER_EXIT_SECONDS):
                     await helper.wait()
     finally:
-        if helper.returncode is None:
-            with contextlib.suppress(ProcessLookupError):
-                helper.kill()
+        _kill(helper)
         await _reap(helper)
 
 
@@ -2798,6 +2822,7 @@ class PlaywrightRenderer:
                 stderr=asyncio.subprocess.DEVNULL,
                 env=_helper_environment(),
                 limit=RENDER_HELPER_MAX_REPLY_BYTES,
+                start_new_session=os.name == "posix",
             )
         except OSError as error:
             raise ToolUnavailableError() from error
@@ -2831,7 +2856,9 @@ import importlib
 import io
 import itertools
 import json
+import os
 import re
+import signal
 import string
 import sys
 from collections.abc import Iterable, Sequence
@@ -3478,10 +3505,25 @@ async def _exchange(helper: asyncio.subprocess.Process, request: bytes) -> bytes
 
 
 def _kill(helper: asyncio.subprocess.Process) -> None:
-    """Kills a helper that is still running; one that already exited is left alone."""
-    if helper.returncode is None:
-        with contextlib.suppress(ProcessLookupError):
-            helper.kill()
+    """Kills a running helper's POSIX session, including descendants holding its stdout."""
+    if helper.returncode is not None:
+        return
+    if (
+        os.name == "posix"
+        and isinstance(helper, asyncio.subprocess.Process)  # type: ignore[redundant-expr]
+        and helper.pid > 0
+        and hasattr(os, "killpg")
+    ):
+        try:
+            os.killpg(helper.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            return
+        except PermissionError:
+            pass
+        else:
+            return
+    with contextlib.suppress(ProcessLookupError):
+        helper.kill()
 
 
 async def _drop_output_and_wait(helper: asyncio.subprocess.Process) -> None:
@@ -3586,6 +3628,7 @@ class DoclingExtractor:
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.DEVNULL,
                 env=_helper_environment(),
+                start_new_session=os.name == "posix",
             )
         except OSError as error:
             raise ToolUnavailableError() from error
@@ -3636,6 +3679,8 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import os
+import signal
 
 from {worker_package}.application.errors import (
     ToolRefusedError,
@@ -3694,6 +3739,28 @@ async def _drop_output_and_wait(process: asyncio.subprocess.Process) -> None:
     await process.wait()
 
 
+def _kill(process: asyncio.subprocess.Process) -> None:
+    """Kills a running CLI's POSIX session, including descendants holding its stdout."""
+    if process.returncode is not None:
+        return
+    if (
+        os.name == "posix"
+        and isinstance(process, asyncio.subprocess.Process)  # type: ignore[redundant-expr]
+        and process.pid > 0
+        and hasattr(os, "killpg")
+    ):
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            return
+        except PermissionError:
+            pass
+        else:
+            return
+    with contextlib.suppress(ProcessLookupError):
+        process.kill()
+
+
 async def _reap(process: asyncio.subprocess.Process) -> None:
     """Waits until the killed child is reaped; a cancellation meanwhile waits for it too.
 
@@ -3743,6 +3810,7 @@ class TesseractOcr:
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.DEVNULL,
                 env=child_environment(),
+                start_new_session=os.name == "posix",
             )
         except OSError as error:
             raise ToolUnavailableError() from error
@@ -3753,9 +3821,7 @@ class TesseractOcr:
         except TimeoutError as error:
             raise ToolTimeoutError() from error
         finally:
-            if process.returncode is None:
-                with contextlib.suppress(ProcessLookupError):
-                    process.kill()
+            _kill(process)
             await _reap(process)
         if returncode != 0:
             raise ToolRefusedError()
@@ -3770,7 +3836,7 @@ check = """
 ✅ ports are Protocols named for the capability; models are frozen dataclasses
 ✅ each adapter lazy-imports its one heavy library or runs its one fixed CLI
 ✅ every render runs in a fresh helper process whose environment holds no {PROJECT}_ key or secret, and so does the OCR CLI
-✅ the worker bounds the helper's launch and then its page time (script plus wait), then kills and reaps it, in finally, so a cancelled render reaps it too
+✅ the worker bounds the helper's launch and then its page time (script plus wait), then kills and reaps its whole POSIX session in finally, so descendants cannot hold stdout open and a cancelled render reaps it too
 ✅ helper messages are ensure_ascii=False UTF-8 JSON, and RENDER_HELPER_MAX_REQUEST_BYTES/REPLY_BYTES hold the worst case of every capped field
 ✅ the page's title, text and outline are capped in an isolated world before transfer; the final URL is read once, checked and answered
 ✅ OCR stdout is read within TESSERACT_MAX_OUTPUT_BYTES and stderr discarded; a document's tables share one cell and text budget
@@ -3789,7 +3855,8 @@ check = """
 ✅ a missing runtime, browser, proxy socket or OCR CLI that cannot start (any OSError) is ToolUnavailableError, a timeout ToolTimeoutError, a refusal ToolRefusedError
 ✅ every Docling step, from the stream to the page count, is inside one typed boundary, a lookup failure included
 ✅ the Markdown is written item by item and stops at MAX_TOOL_TEXT_CHARS: a text item is told by its label before its text is read, a numbered list item keeps its marker and indents its later lines to it, a list item's text starts at its first line that is not blank and a task box ([ ], [x] or [X]) opening it stays text, its gap a character reference no cut splits, a title or heading stays one line, code is fenced, a line-leading mark or ordinal (digits, one letter or a Roman numeral before a dot or a parenthesis) and every inline mark are escaped, every written character counts, an item's marks and closing fence are reserved before its text is cut and no cut parts an escape or leaves a line ending in a bare ordinal and delimiter (that delimiter escaped when the escape fits, else dropped), a cut code item keeps its longest prefix whose own fences fit, no item is read past the cap and each text is cut to the room its marks leave before it is copied; a row with no cell and a table with no row are dropped, and a cell whose text is not a string is ToolRefusedError
-✅ the render and OCR reaps run as their own tasks and hold a cancellation back until the child has exited, and the OCR reap reads and drops what the killed CLI left on stdout before it waits
+✅ every helper and the OCR CLI starts in its own POSIX session; the render, Docling and OCR kills use a guarded process-group SIGKILL so no descendant holding inherited stdout delays reap or cancellation, with direct-kill fallback for doubles, non-POSIX and PermissionError
+✅ the render, Docling and OCR reaps run as their own tasks and hold a cancellation back until the child has exited; Docling and OCR drop inherited stdout before waiting
 ✅ the helper wire escapes a lone surrogate, so it is valid UTF-8, and every public text field writes one as U+FFFD
 ✅ a host is percent-decoded, mapped by idna.uts46_remap (nontransitional, no STD3 rules) and written in punycode; a joiner outside the contexts IDNA's ContextJ rule allows, or a forbidden domain code point refuses it
 ✅ the final URL comparison keeps the ? and # markers, while network request matching ignores the fragment

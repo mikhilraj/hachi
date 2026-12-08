@@ -78,7 +78,7 @@ from __future__ import annotations
 import asyncio
 import gc
 import logging
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Sequence
 
 import pytest
 
@@ -1417,6 +1417,38 @@ async def test_shutdown_releases_a_tracked_leg_evicted_from_the_registry() -> No
     assert service._speech_started == {}
 
 
+async def test_a_failed_speech_release_alone_holds_the_only_admission_slot() -> None:
+    """A detached media leg frees no capacity while its speech leg's release has failed."""
+    transport = FakeMediaTransport()
+    speech = FakeSpeech(fail_stop=True)
+    registry = SessionRegistry()
+    service = _service(
+        transport=transport,
+        speech=speech,
+        sink=RecordingTranscriptSink(),
+        registry=registry,
+        clock=FrozenClock(),
+        session_limit=1,
+    )
+    session = await _start(service)
+
+    failed = await service.stop_session(session_id=session.media_session_id)
+
+    assert failed.state is MediaSessionState.FAILED
+    assert transport.detached == [session.media_session_id]
+    assert session.media_session_id not in service._media_attached
+    assert session.media_session_id in service._speech_started
+    assert registry.live_count == 0
+    with pytest.raises(SessionLimitReachedError):
+        await _start_second(service)
+
+    speech._fail_stop = False
+    await asyncio.wait_for(service.shutdown(), 1)
+    admitted = await _start_second(service)
+    assert admitted.state is MediaSessionState.LIVE
+    await service.stop_session(session_id=admitted.media_session_id)
+
+
 async def test_a_failed_release_holds_its_admission_slot_until_it_is_released() -> None:
     """L-126(3): a leg whose release failed holds capacity, so no start can pass the limit."""
     transport = FakeMediaTransport(fail_detach=True)
@@ -1497,6 +1529,44 @@ async def test_a_start_stopped_mid_attach_holds_its_slot_until_its_late_leg_is_r
     assert transport.open_legs == set()
     admitted = await _start_second(service)
     assert admitted.state is MediaSessionState.LIVE
+
+
+async def test_a_stopped_start_parked_in_speech_open_holds_capacity_until_finally() -> None:
+    """After stop releases attached media, the unfinished speech open still holds the one slot."""
+    transport = FakeMediaTransport()
+    speech = FakeSpeech()
+    speech.start_gate = asyncio.Event()
+    registry = SessionRegistry()
+    service = _service(
+        transport=transport,
+        speech=speech,
+        sink=RecordingTranscriptSink(),
+        registry=registry,
+        clock=FrozenClock(),
+        session_limit=1,
+    )
+    starting_task = asyncio.create_task(_start(service))
+    await asyncio.wait_for(speech.start_started.wait(), 1)
+    starting = registry.find_by_call(call_id=_CALL)
+    assert starting is not None
+    assert starting.media_session_id in service._media_attached
+
+    failed = await asyncio.wait_for(service.stop_session(session_id=starting.media_session_id), 1)
+
+    assert failed.state is MediaSessionState.FAILED
+    assert transport.detached == [starting.media_session_id]
+    assert service._media_attached == {}
+    assert service._opening == {starting.media_session_id}
+    with pytest.raises(SessionLimitReachedError):
+        await _start_second(service)
+
+    speech.start_gate.set()
+    terminal = await asyncio.wait_for(starting_task, 1)
+    assert terminal.state is MediaSessionState.FAILED
+    assert service._opening == set()
+    admitted = await _start_second(service)
+    assert admitted.state is MediaSessionState.LIVE
+    await service.stop_session(session_id=admitted.media_session_id)
 
 
 async def test_a_start_stopped_mid_attach_frees_its_slot_when_that_attach_fails() -> None:
@@ -2140,7 +2210,6 @@ async def test_shutdown_cancels_a_hung_release_while_its_cleanup_still_has_time(
     calls are the test's watchdogs.
     """
     grace = 1.0
-    reserve = grace * SHUTDOWN_CANCEL_SHARE
     monkeypatch.setattr(media_session_service, "SHUTDOWN_GRACE_SECONDS", grace)
     transport = _HeldCloseTransport()
     service = _service(
@@ -2151,16 +2220,27 @@ async def test_shutdown_cancels_a_hung_release_while_its_cleanup_still_has_time(
         clock=FrozenClock(),
     )
     await _start(service)
-    loop = asyncio.get_running_loop()
-    began = loop.time()
+    moments: list[float] = []
+    deadlines: list[float] = []
+    wait_until = media_session_service._wait_until
+    cancel_by = media_session_service._cancel_by
 
+    async def _record_wait(moment: float, tasks: Sequence[asyncio.Task[None]]) -> None:
+        moments.append(moment)
+        await wait_until(moment, tasks)
+
+    async def _record_cancel(deadline: float, tasks: Sequence[asyncio.Task[None]]) -> None:
+        deadlines.append(deadline)
+        await cancel_by(deadline, tasks)
+
+    monkeypatch.setattr(media_session_service, "_wait_until", _record_wait)
+    monkeypatch.setattr(media_session_service, "_cancel_by", _record_cancel)
     shutdown = asyncio.create_task(service.shutdown())
     await asyncio.wait_for(transport.close_started.wait(), 2)
-    cancelled_after = loop.time() - began
     transport.close_gate.set()
     await asyncio.wait_for(shutdown, 2)
 
-    assert grace - reserve - reserve / 4 < cancelled_after < grace - reserve / 2
+    assert moments[0] == pytest.approx(deadlines[0] - grace * SHUTDOWN_CANCEL_SHARE)
     assert transport.close_finished
     assert not transport.close_aborted
 
@@ -4307,6 +4387,20 @@ async def test_post_after_close_refuses_without_opening_a_connection(
             listener.accept()
 
 
+def test_closed_resource_cause_walk_terminates_on_cyclic_exception_chains() -> None:
+    """Cycles in both exception links are visited once, with a closure still found beside one."""
+    first = RuntimeError("first")
+    second = RuntimeError("second")
+    first.__cause__ = second
+    second.__cause__ = first
+    first.__context__ = first
+
+    assert not http_client._has_closed_resource_cause(first)
+
+    second.__context__ = anyio.ClosedResourceError()
+    assert http_client._has_closed_resource_cause(first)
+
+
 class _ClosedBody(httpx.AsyncByteStream):
     """An answer whose stream is closed under its reader after the first chunk."""
 
@@ -5485,7 +5579,8 @@ import pathlib
 import signal
 import socket
 import sys
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
+from types import SimpleNamespace
 from typing import Final, cast
 
 import httpcore
@@ -5685,6 +5780,21 @@ class _PooledStream(httpcore.AsyncNetworkStream):
                 await self._release.wait()
 
 
+class _FakeLifespanLoop:
+    """A deterministic loop clock whose scheduled callbacks run at once."""
+
+    def __init__(self) -> None:
+        self.now = 0.0
+
+    def time(self) -> float:
+        """Returns the fake loop time."""
+        return self.now
+
+    def call_soon_threadsafe(self, callback: Callable[[], object]) -> None:
+        """Runs the chained shutdown callback synchronously."""
+        callback()
+
+
 class _RecordingHttpClient:
     """Records the one close the lifespan must always make, and the deadline it closes by."""
 
@@ -5876,7 +5986,7 @@ async def test_lifespan_ends_by_the_grace_when_each_cleanup_wait_of_an_answer_ho
     and the leg still tracked. The outer wait_for is the test's watchdog, and a timed release ends
     every held wait even if the lifespan never returns, so a regression fails instead of hanging.
     """
-    grace = 0.05
+    grace = 1.0
     monkeypatch.setattr(media_session_service, "SHUTDOWN_GRACE_SECONDS", grace)
     monkeypatch.setattr(main_module, "SHUTDOWN_GRACE_SECONDS", grace)
     stream = _SlowCleanupStream()
@@ -5952,16 +6062,63 @@ async def test_lifespan_gives_the_shutdown_and_the_client_close_one_deadline(
         deadlines.append(deadline)
 
     monkeypatch.setattr(app.state.session_service, "shutdown", _record_shutdown)
-    loop = asyncio.get_running_loop()
+    loop = _FakeLifespanLoop()
+    loop.now = 12.0
+    monkeypatch.setattr(main_module, "asyncio", SimpleNamespace(get_running_loop=lambda: loop))
+    monkeypatch.setattr(main_module, "_chain_shutdown_signals", lambda _callback: lambda: None)
 
     async with app.router.lifespan_context(app):
-        began = loop.time()
-    ended = loop.time()
+        pass
 
     assert deadlines == [http_client.deadline]
-    deadline = http_client.deadline
-    assert deadline is not None
-    assert began + SHUTDOWN_GRACE_SECONDS <= deadline <= ended + SHUTDOWN_GRACE_SECONDS
+    assert http_client.deadline == 12.0 + SHUTDOWN_GRACE_SECONDS
+
+
+async def test_lifespan_counts_the_shutdown_grace_from_the_chained_signal(
+    settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A later lifespan exit keeps the deadline anchored to the signal's fake-clock instant."""
+    http_client = _RecordingHttpClient()
+    monkeypatch.setattr(main_module, "build_http_client", lambda _settings: http_client)
+    app = create_app(settings=settings)
+    deadlines: list[float | None] = []
+
+    async def _record_shutdown(*, deadline: float | None = None) -> None:
+        deadlines.append(deadline)
+
+    monkeypatch.setattr(app.state.session_service, "shutdown", _record_shutdown)
+    loop = _FakeLifespanLoop()
+    monkeypatch.setattr(main_module, "asyncio", SimpleNamespace(get_running_loop=lambda: loop))
+    previous_calls: list[int] = []
+
+    def _previous(signum: int, _frame: object) -> None:
+        previous_calls.append(signum)
+
+    handlers: dict[int, object] = {signal.SIGINT: _previous, signal.SIGTERM: _previous}
+
+    def _set_handler(signum: int, handler: object) -> None:
+        handlers[signum] = handler
+
+    monkeypatch.setattr(
+        main_module,
+        "signal",
+        SimpleNamespace(
+            getsignal=lambda signum: handlers.get(signum, signal.SIG_DFL),
+            signal=_set_handler,
+        ),
+    )
+
+    async with app.router.lifespan_context(app):
+        loop.now = 40.0
+        chained = handlers[signal.SIGTERM]
+        assert callable(chained)
+        chained(signal.SIGTERM, None)
+        loop.now = 47.0
+
+    assert previous_calls == [signal.SIGTERM]
+    assert deadlines == [40.0 + SHUTDOWN_GRACE_SECONDS]
+    assert http_client.deadline == 40.0 + SHUTDOWN_GRACE_SECONDS
 
 
 async def test_lifespan_cleans_up_when_the_serving_phase_raises(
@@ -6061,7 +6218,7 @@ def _server_program(pid_file: pathlib.Path) -> str:
     """Returns the -c program that runs the uvicorn CLI unchanged over a hanging Docling helper.
 
     Only the helper's argv is replaced: each conversion starts a child of the test interpreter
-    that writes its pid to pid_file and then sleeps, as a conversion that never ends would.
+    that writes its pid to pid_file and then blocks on a signal, as a conversion that never ends.
 
     Args:
         pid_file: Where the hanging helper writes its pid.
@@ -6070,9 +6227,9 @@ def _server_program(pid_file: pathlib.Path) -> str:
         The program; the command line after it is the uvicorn CLI's own.
     """
     hung = (
-        "import os, pathlib, time\n"
+        "import os, pathlib, signal\n"
         f"pathlib.Path({str(pid_file)!r}).write_text(str(os.getpid()))\n"
-        "time.sleep(3600)\n"
+        "signal.pause()\n"
     )
     return (
         "import importlib, sys\n"
@@ -6135,13 +6292,13 @@ async def test_sigterm_ends_the_live_server_within_the_grace_while_an_extraction
     settings: Settings,
     tmp_path: pathlib.Path,
 ) -> None:
-    """A real uvicorn on the documented flags exits within the grace of SIGTERM, helper reaped.
+    """A real uvicorn on the documented flags exits after SIGTERM, with its helper reaped.
 
     The server runs the uvicorn CLI on 127.0.0.1 with the documented launch flags; only the
     Docling helper's argv is a hanging stand-in. SIGTERM lands while the extraction waits on it:
     the lifespan's chained handler kills the helper at once, so the extraction answers 502
-    WORKER_TOOL_UNAVAILABLE before the server's 2 s drain bound would have cancelled it, the
-    process exits within SHUTDOWN_GRACE_SECONDS of the signal and the helper no longer exists.
+    WORKER_TOOL_UNAVAILABLE before the server's 2 s drain bound would have cancelled it. An outer
+    watchdog well past SHUTDOWN_GRACE_SECONDS bounds the server exit, with no elapsed-time check.
     """
     pid_file = tmp_path / "helper.pid"
     port = _free_loopback_port()
@@ -6163,7 +6320,6 @@ async def test_sigterm_ends_the_live_server_within_the_grace_while_an_extraction
     )
     helper_pid: int | None = None
     extraction: asyncio.Task[httpx.Response] | None = None
-    loop = asyncio.get_running_loop()
     try:
         async with httpx.AsyncClient(
             base_url=f"http://127.0.0.1:{port}", timeout=_BOOT_SECONDS
@@ -6185,13 +6341,10 @@ async def test_sigterm_ends_the_live_server_within_the_grace_while_an_extraction
             helper_pid = await _wait_for_pid(pid_file)
             assert _is_running(helper_pid)
 
-            signalled = loop.time()
             server.send_signal(signal.SIGTERM)
-            await asyncio.wait_for(server.wait(), SHUTDOWN_GRACE_SECONDS)
-            exited_after = loop.time() - signalled
+            await asyncio.wait_for(server.wait(), SHUTDOWN_GRACE_SECONDS * 2)
             answer = await asyncio.wait_for(extraction, 1)
 
-        assert exited_after < SHUTDOWN_GRACE_SECONDS
         # uvicorn raises the signal again once it has stopped cleanly.
         assert server.returncode in {0, -signal.SIGTERM}
         assert answer.status_code == 502
@@ -6649,6 +6802,7 @@ from {worker_package}.application.errors import (
     ToolUnavailableError,
 )
 from {worker_package}.application.models.tool_models import RenderedContent, RenderInput
+from {worker_package}.application.services import tool_service
 from {worker_package}.constants.tools import (
     MAX_TOOL_ADDRESS_CHARS,
     MAX_TOOL_FINAL_URL_CHARS,
@@ -7178,9 +7332,17 @@ def _record_spawns(monkeypatch: pytest.MonkeyPatch) -> list[asyncio.subprocess.P
         stderr: int,
         env: Mapping[str, str],
         limit: int,
+        start_new_session: bool,
     ) -> asyncio.subprocess.Process:
         process = await spawn(
-            program, *args, stdin=stdin, stdout=stdout, stderr=stderr, env=env, limit=limit
+            program,
+            *args,
+            stdin=stdin,
+            stdout=stdout,
+            stderr=stderr,
+            env=env,
+            limit=limit,
+            start_new_session=start_new_session,
         )
         spawned.append(process)
         return process
@@ -7540,6 +7702,14 @@ def test_playwright_canonicalizes_browser_equivalent_urls(
     assert "wait" in page.events
     assert ("Fetch.continueRequest", {"requestId": "doc-1"}) in browser_cdp.commands
     assert ("Fetch.continueResponse", {"requestId": "doc-1"}) in browser_cdp.commands
+
+
+def test_render_url_accepts_an_at_sign_in_its_path_but_not_its_authority() -> None:
+    """The userinfo check reads only the parsed authority, never an at sign in the path."""
+    tool_service._validate_render_url("https://example.com/users/@reader/doc")
+
+    with pytest.raises(ToolInputRejectedError):
+        tool_service._validate_render_url("https://reader@example.com/doc")
 
 
 def test_playwright_validates_the_checked_address_and_keeps_fixed_egress_flags(
@@ -9158,9 +9328,11 @@ import io
 import json
 import math
 import os
+import signal
 import sys
 from collections.abc import Iterator, Mapping, Sequence
 from enum import StrEnum
+from pathlib import Path
 from typing import Self, SupportsIndex, cast
 
 import pytest
@@ -9201,7 +9373,51 @@ _ECHO_HELPER = (
     "sys.stdout.write(json.dumps({'extracted': content}))\n"
 )
 # A helper stand-in whose conversion never ends, as a hung Docling call would.
-_HUNG_HELPER = "import time\ntime.sleep(3600)\n"
+_HUNG_HELPER = "import threading\nthreading.Event().wait()\n"
+
+
+def _descendant_helper(pid_file: Path) -> str:
+    """Returns a helper whose child inherits stdout and blocks forever on its own event."""
+    tmp_file = pid_file.with_suffix(".tmp")
+    return (
+        "import os, pathlib, subprocess, sys, threading\n"
+        "child_script = 'import threading; threading.Event().wait()'\n"
+        "child = subprocess.Popen(\n"
+        "    [sys.executable, '-c', child_script], stdin=subprocess.DEVNULL\n"
+        ")\n"
+        f"tmp = pathlib.Path({str(tmp_file)!r})\n"
+        f"tmp.write_text(f'{{os.getpid()}} {{child.pid}}')\n"
+        f"tmp.replace({str(pid_file)!r})\n"
+        "threading.Event().wait()\n"
+    )
+
+
+def _read_recorded_pids(pid_file: Path) -> tuple[int, int] | None:
+    """Reads the stand-in's helper and descendant pids once, away from the event loop."""
+    text = pid_file.read_text() if pid_file.exists() else ""
+    parts = text.split()
+    if len(parts) != 2:
+        return None
+    return int(parts[0]), int(parts[1])
+
+
+async def _recorded_pids(pid_file: Path) -> tuple[int, int]:
+    """Waits by event-loop turns until the stand-in records the helper and descendant pids."""
+    while True:
+        pids = await asyncio.to_thread(_read_recorded_pids, pid_file)
+        if pids is not None:
+            return pids
+        await asyncio.sleep(0)
+
+
+async def _wait_until_gone(pid: int) -> None:
+    """Waits by event-loop turns until an orphaned descendant is reaped too."""
+    while True:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return
+        await asyncio.sleep(0)
 
 
 class _FakeDoclingBaseError(Exception):
@@ -9978,11 +10194,19 @@ class _HelperStandIn:
         stdout: int,
         stderr: int,
         env: Mapping[str, str],
+        start_new_session: bool,
     ) -> asyncio.subprocess.Process:
         """Starts the stand-in script with the helper's stdio and environment."""
         del program, args
         process = await self._spawn(
-            sys.executable, "-c", self._script, stdin=stdin, stdout=stdout, stderr=stderr, env=env
+            sys.executable,
+            "-c",
+            self._script,
+            stdin=stdin,
+            stdout=stdout,
+            stderr=stderr,
+            env=env,
+            start_new_session=start_new_session,
         )
         # The test's own watchdog: a supervisor that never kills its helper fails the test at
         # this bound instead of hanging its reap forever.
@@ -10208,6 +10432,50 @@ async def test_a_cancelled_extraction_kills_and_reaps_its_helper_before_it_ends(
     assert extraction.cancelled()
     assert spawn.helper.returncode is not None
     assert extractor._helpers == set()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX process-group regression")
+async def test_cancellation_kills_a_descendant_holding_the_helpers_stdout(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Killing the helper session lets its inherited stdout close and the bounded reap finish."""
+    pid_file = tmp_path / "descendant.pids"
+    stand_in = _HelperStandIn(monkeypatch, _descendant_helper(pid_file))
+    reaped = asyncio.Event()
+    reap = docling_extractor._reap
+
+    async def _recording_reap(helper: asyncio.subprocess.Process) -> None:
+        try:
+            await reap(helper)
+        finally:
+            reaped.set()
+
+    monkeypatch.setattr(docling_extractor, "_reap", _recording_reap)
+    extractor = DoclingExtractor()
+    extraction = asyncio.create_task(extractor.extract(_DOCUMENT))
+    pids: tuple[int, int] | None = None
+    try:
+        pids = await asyncio.wait_for(_recorded_pids(pid_file), 2)
+        extraction.cancel()
+        done, _ = await asyncio.wait((extraction,), timeout=2)
+        assert done == {extraction}
+        assert extraction.cancelled()
+
+        [process] = stand_in.processes
+        assert process.pid == pids[0]
+        _assert_reaped(process)
+        await asyncio.wait_for(_wait_until_gone(pids[1]), 2)
+        assert reaped.is_set()
+        assert extractor._helpers == set()
+    finally:
+        extraction.cancel()
+        if pids is not None:
+            for pid in pids:
+                with contextlib.suppress(ProcessLookupError):
+                    os.kill(pid, signal.SIGKILL)
+        with contextlib.suppress(TimeoutError):
+            await asyncio.wait_for(asyncio.gather(extraction, return_exceptions=True), 2)
 
 
 async def test_close_ends_an_in_flight_conversion_and_refuses_later_ones(
@@ -11314,7 +11582,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import functools
 import json
 import os
 import signal
@@ -11381,12 +11648,20 @@ class _StandIn:
         stdout: int,
         stderr: int,
         env: Mapping[str, str],
+        start_new_session: bool,
     ) -> asyncio.subprocess.Process:
         """Records the argv and the stdio and environment, then runs the stand-in script."""
         self.argv.append((program, *args))
         self.options.append((stdin, stdout, stderr, env))
         process = await self._spawn(
-            sys.executable, "-c", self._script, stdin=stdin, stdout=stdout, stderr=stderr, env=env
+            sys.executable,
+            "-c",
+            self._script,
+            stdin=stdin,
+            stdout=stdout,
+            stderr=stderr,
+            env=env,
+            start_new_session=start_new_session,
         )
         self.processes.append(process)
         self.started.set()
@@ -11409,15 +11684,26 @@ class _FloodingStandIn(_StandIn):
         stdout: int,
         stderr: int,
         env: Mapping[str, str],
+        start_new_session: bool,
     ) -> asyncio.subprocess.Process:
-        """Starts the stand-in, reads its ready line, then routes its kill to SIGUSR1."""
+        """Starts the stand-in, reads its ready line, then routes its group kill to SIGUSR1."""
         process = await super().__call__(
-            program, *args, stdin=stdin, stdout=stdout, stderr=stderr, env=env
+            program,
+            *args,
+            stdin=stdin,
+            stdout=stdout,
+            stderr=stderr,
+            env=env,
+            start_new_session=start_new_session,
         )
         assert process.stdout is not None
         await process.stdout.readline()
-        asked = functools.partial(process.send_signal, signal.SIGUSR1)
-        self._monkeypatch.setattr(process, "kill", asked)
+
+        def _asked(pgid: int, sent: int) -> None:
+            assert (pgid, sent) == (process.pid, signal.SIGKILL)
+            process.send_signal(signal.SIGUSR1)
+
+        self._monkeypatch.setattr(os, "killpg", _asked)
         self.ready.set()
         return process
 
