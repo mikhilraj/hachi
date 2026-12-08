@@ -5,7 +5,7 @@
 [metadata]
 category = "handles"
 layer = "abi"
-description = "The lifetime unit of the C ABI: one opaque typedef per object with the struct tag equal to the typedef name, plus the lifecycle three new, shutdown and free. A host creates the handle with new, installs callbacks, uses the object verbs, calls shutdown and finally free. After shutdown every other status-returning call answers SHUT_DOWN (shutdown itself is idempotent and answers OK). free is void and NULL-safe: called outside a callback it closes admission and returns only when every admitted callback has returned, so the host's user_data is safe to retire; called from a callback on the delivering thread it is deferred."
+description = "The lifetime unit of the C ABI: one opaque typedef per object with the struct tag equal to the typedef name, plus the lifecycle three new, shutdown and free. A host creates the handle with new, installs callbacks, uses the object verbs, calls shutdown and finally free. After shutdown every other status-returning call that passes its re-entry, NULL and UTF-8 checks (argument-validation.toml [validation_order] Steps 0-2) answers SHUT_DOWN; shutdown itself is idempotent and answers OK. free is void and NULL-safe: called outside a callback it closes admission and returns only when every admitted callback has returned, so the host's user_data is safe to retire; called from a callback on the delivering thread it is deferred."
 c_kind = "opaque_typedef"
 
 [formatting]
@@ -27,7 +27,7 @@ shutdown = "{C_PREFIX}_API {C_PREFIX}_MUST_USE {c_prefix}_status_t {C_PREFIX}_CA
 free = "{C_PREFIX}_API void {C_PREFIX}_CALL {c_prefix}_core_free({c_prefix}_core_t *core);"
 opaque_rule = "The struct is declared and never defined in the header: a host cannot size, copy or dereference it. The tag equals the typedef name, as cbindgen's style = \"both\" renders it with no rename table (CT-10)."
 one_live = "One live handle per process: a second new answers CONFLICT and creates no partial object."
-after_shutdown = "After shutdown every other status-returning call answers SHUT_DOWN (shutdown itself is idempotent and answers OK); free remains legal and required."
+after_shutdown = "After shutdown every other status-returning call answers SHUT_DOWN once Steps 0-2 of the validation order pass; until then a re-entrant call still answers CONFLICT, a NULL required pointer NULL_POINTER and a malformed view INVALID_UTF8. shutdown itself is idempotent and answers OK; free remains legal and required."
 free_null = "free(NULL) is a no-op; double free is undefined and documented."
 free_quiescence = "Called outside the delivering callback, free keeps admission closed and waits, with no timeout, for every admitted callback to return before it releases the handle and returns (c-abi-contract.toml [handles] free_external). CALLBACK_TIMEOUT_MS never bounds this wait: it expires one request's reply, and a late call is still in flight until it returns."
 registration_serialised = "Changes to the callback registration are serialised per handle; once free has started closing the handle, a concurrent set_callbacks cannot publish a table or reopen admission (c-abi-contract.toml [handles] drain)."
@@ -47,7 +47,7 @@ config = "The config struct is {c_prefix}_core_config_t, rendered by the vocabul
 
 [functions]
 new = "Creates the handle from a validated config; writes *out only on OK."
-shutdown = "Stops the sdk so no new callback starts; idempotent (a second call answers OK), while every other status-returning call answers SHUT_DOWN. It does not promise that an admitted callback has returned."
+shutdown = "Stops the sdk so no new callback starts; idempotent (a second call answers OK), while every other status-returning call that passes its re-entry, NULL and UTF-8 checks answers SHUT_DOWN. It does not promise that an admitted callback has returned."
 free = "Closes admission, waits for every admitted callback to return, then releases the handle; NULL-safe; from the delivering thread it marks the handle and returns at once."
 
 [includes]
@@ -111,8 +111,8 @@ output_example = """/* {c_prefix}_core_config_t is declared by the vocabulary gr
  *
  * @note Functions:
  * - {c_prefix}_core_new: creates the handle from a {c_prefix}_core_config_t
- * - {c_prefix}_core_shutdown: stops the sdk (idempotent); every other later call answers
- *   {C_PREFIX}_STATUS_SHUT_DOWN
+ * - {c_prefix}_core_shutdown: stops the sdk (idempotent); every other later call that passes
+ *   its re-entry, NULL-pointer and UTF-8 checks answers {C_PREFIX}_STATUS_SHUT_DOWN
  * - {c_prefix}_core_free: waits for admitted callbacks to return, then releases the handle; a
  *   no-op for NULL. Called from a callback on the delivering thread it returns at once and the
  *   release stays pending until the last admitted callback returns, so that return is not
@@ -174,13 +174,14 @@ typedef struct {c_prefix}_core_t {c_prefix}_core_t;
 {c_prefix}_core_new(const {c_prefix}_core_config_t *config, {c_prefix}_core_t **out);
 
 /**
- * @brief Stops the sdk and makes every other later call on the handle answer SHUT_DOWN.
+ * @brief Stops the sdk; later calls on the handle answer SHUT_DOWN unless an earlier check fails.
  *
  * Stops the internal worker threads and the callback delivery loop, so no new callback starts
  * after it returns, and leaves the allocation in place so the host can still call free. It is not
  * a drain: a host callback admitted earlier may still be returning, and only free waits for it.
  * Shutdown is idempotent (a second call answers {C_PREFIX}_STATUS_OK); every other
- * status-returning function on the handle answers {C_PREFIX}_STATUS_SHUT_DOWN.
+ * status-returning function on the handle answers {C_PREFIX}_STATUS_SHUT_DOWN once its re-entry,
+ * NULL-pointer and UTF-8 checks pass, because those checks come first and keep their statuses.
  *
  * @param[in]  core     The core handle.
  * @return {C_PREFIX}_STATUS_OK when the sdk stopped (or was already stopped); else the first
@@ -193,8 +194,9 @@ typedef struct {c_prefix}_core_t {c_prefix}_core_t;
  * @retval {C_PREFIX}_STATUS_INTERNAL     the core could not stop its work
  * @note Pre: core is a live or already-shut-down handle; the call is not made from a callback on
  *      the delivering thread.
- * @note Post: On {C_PREFIX}_STATUS_OK no new callback starts and every other status-returning
- *       call answers SHUT_DOWN; user_data stays valid until free completes.
+ * @note Post: On {C_PREFIX}_STATUS_OK no new callback starts, and every other status-returning
+ *       call that passes its re-entry, NULL-pointer and UTF-8 checks answers SHUT_DOWN; user_data
+ *       stays valid until free completes.
  * @note Side effects:
  * Stops the sdk's internal threads and releases their local resources; the handle stays allocated.
  * @note Ownership: shutdown does not release the handle; the host still owns it and must call free
@@ -255,7 +257,7 @@ check = """
 ✅ The tag equals the typedef name: typedef struct {c_prefix}_core_t {c_prefix}_core_t;?
 ✅ new takes const {c_prefix}_core_config_t * and {c_prefix}_core_t **out; *out only on OK?
 ✅ Every declaration carries {C_PREFIX}_API and {C_PREFIX}_CALL; shutdown returns a status with {C_PREFIX}_MUST_USE; free is void and NULL-safe?
-✅ After shutdown every other status-returning call answers SHUT_DOWN, a second shutdown is idempotent (OK), and free is still legal?
+✅ After shutdown every other status-returning call answers SHUT_DOWN once its re-entry, NULL and UTF-8 checks pass (those statuses come first), a second shutdown is idempotent (OK), and free is still legal?
 ✅ An external free returns only when every admitted callback has returned, with no timeout; the delivering-thread deferral is the one documented exception?
 ✅ No drain is described as bounded by CALLBACK_TIMEOUT_MS, and shutdown is not described as a drain?
 ✅ The handle parameter is named core (L-112), never `handle`; no function takes a handle by value?

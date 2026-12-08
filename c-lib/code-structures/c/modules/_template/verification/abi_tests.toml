@@ -98,10 +98,13 @@ output_example = '''/**
  * - Callbacks: set_callbacks with all five members, with NULL members, with an empty table and
  *   with NULL to clear; a NULL core; the setter after shutdown
  * - Log levels: the five {C_PREFIX}_LOG_LEVEL_* values of an on_log record's level, pinned 0..4
- * - Local command: set_language through its status-only prototype, valid and refused
+ * - Local command: set_language through its status-only prototype, valid and refused: a NULL
+ *   core, a non-empty view with a NULL pointer, invalid UTF-8 and an empty tag
  * - Local read: run_status with NULL pointers and with an unknown run id (NOT_FOUND); each
  *   refusal leaves a non-empty sentinel out exactly as it was
  * - Network-backed verb: a refused create_task leaves *out_correlation_id at its 0xAA fill
+ * - After shutdown: SHUT_DOWN from every other call made with valid pointers and views, while a
+ *   NULL out and a malformed view still answer NULL_POINTER and INVALID_UTF8, checked first
  * - Error detail: the exact registry code and field after each refusal that promises them,
  *   read at once, before a later call on the thread can overwrite it
  * - Config: every unconditional string view rejected when it is not valid UTF-8
@@ -359,6 +362,7 @@ static void test_local_command(void) {
     {c_prefix}_core_t *core = init_core();
     {c_prefix}_str_t tag = {tag_text, sizeof(tag_text) - 1U};
     {c_prefix}_str_t invalid = {bad, 1U};
+    {c_prefix}_str_t dangling = {NULL, 1U};
     {c_prefix}_str_t empty = {NULL, 0U};
 
     if (core == NULL) {
@@ -366,6 +370,8 @@ static void test_local_command(void) {
     }
     {C_PREFIX}_ASSERT_STATUS({C_PREFIX}_STATUS_OK, command(core, tag));
     {C_PREFIX}_ASSERT_STATUS({C_PREFIX}_STATUS_NULL_POINTER, command(NULL, tag));
+    // A live core with a non-empty view whose pointer is NULL: refused before any byte is read.
+    {C_PREFIX}_ASSERT_STATUS({C_PREFIX}_STATUS_NULL_POINTER, command(core, dangling));
     {C_PREFIX}_ASSERT_STATUS({C_PREFIX}_STATUS_INVALID_UTF8, command(core, invalid));
     expect_detail("VALIDATION_FAILED", "tag");
     {C_PREFIX}_ASSERT_STATUS({C_PREFIX}_STATUS_INVALID_ARGUMENT, command(core, empty));
@@ -439,9 +445,11 @@ static void test_create_task_refusals(void) {
 static void test_after_shutdown(void) {
     static const uint8_t request_text[] = "{}";
     static const uint8_t tag_text[] = "cy";
+    static const uint8_t bad[] = {0xFFU};
     {c_prefix}_core_t *core = init_core();
     {c_prefix}_str_t request = {request_text, sizeof(request_text) - 1U};
     {c_prefix}_str_t tag = {tag_text, sizeof(tag_text) - 1U};
+    {c_prefix}_str_t invalid = {bad, 1U};
     {c_prefix}_core_callbacks_t callbacks;
     {c_prefix}_id_t id;
     {c_prefix}_buf_t out;
@@ -458,8 +466,8 @@ static void test_after_shutdown(void) {
     {C_PREFIX}_ASSERT_STATUS({C_PREFIX}_STATUS_NULL_POINTER, {c_prefix}_core_shutdown(NULL));
     {C_PREFIX}_ASSERT_STATUS({C_PREFIX}_STATUS_OK, {c_prefix}_core_shutdown(core));
 
-    // Every other status-returning call answers SHUT_DOWN, the callback setter included. Each
-    // detail is read at once: the next refusal on this thread overwrites it.
+    // With valid pointers and views, every other call answers SHUT_DOWN, the callback setter
+    // included; each detail is read at once, before the next refusal on this thread replaces it.
     {C_PREFIX}_ASSERT_STATUS({C_PREFIX}_STATUS_SHUT_DOWN,
                              {c_prefix}_core_run_status(core, &id, &out));
     expect_detail("SHUT_DOWN", "");
@@ -474,6 +482,13 @@ static void test_after_shutdown(void) {
     {C_PREFIX}_ASSERT_STATUS({C_PREFIX}_STATUS_SHUT_DOWN,
                              {c_prefix}_core_set_callbacks(core, NULL));
     expect_detail("SHUT_DOWN", "");
+    // Shutdown does not reorder the earlier checks: a NULL out still answers NULL_POINTER and a
+    // malformed view INVALID_UTF8, because both come before the handle state.
+    {C_PREFIX}_ASSERT_STATUS({C_PREFIX}_STATUS_NULL_POINTER,
+                             {c_prefix}_core_run_status(core, &id, NULL));
+    {C_PREFIX}_ASSERT_STATUS({C_PREFIX}_STATUS_INVALID_UTF8,
+                             {c_prefix}_core_set_language(core, invalid));
+    expect_detail("VALIDATION_FAILED", "tag");
     // shutdown itself is idempotent, and free still releases the handle.
     {C_PREFIX}_ASSERT_STATUS({C_PREFIX}_STATUS_OK, {c_prefix}_core_shutdown(core));
     {c_prefix}_core_free(core);
@@ -877,19 +892,21 @@ test_layout = '''/**
  *
  * @brief Asserts the size, alignment and offsets of every struct the public header declares.
  *
- * The layout is part of the ABI, so it is asserted at compile time for the target being built:
- * the alignment of 8-byte integers first, because the fixed sizes rest on it, then the fixed
- * sizes of the pointer-free structs and the width-relative forms of the pointer-bearing ones. A
- * target ABI outside the supported set fails to compile: one whose int64_t type is 4-aligned at
- * the first assertion, and i386 System V, which 4-aligns only an int64_t member, at the money
- * assertions. rust-sdk asserts the same numbers for the same targets, so the two compilers cannot
- * disagree silently.
+ * The layout is part of the ABI, so it is asserted at compile time for the target being built: the
+ * alignment of 8-byte integers first, because the fixed sizes rest on it, then the fixed sizes of
+ * the pointer-free structs, the width-relative forms of the pointer-bearing ones and the offset of
+ * every named member of every struct with more than one member. A target ABI outside the supported
+ * set fails to compile: one whose int64_t type is 4-aligned at the first assertion, and i386
+ * System V, which 4-aligns only an int64_t member, at the money assertions. rust-sdk asserts the
+ * same numbers for the same targets, so the two compilers cannot disagree silently.
  *
  * @par Test Scope
  * - Target ABI: _Alignof(int64_t) == 8 and sizeof(void *) == sizeof(size_t)
  * - Pointer-free: the id (16), money (16, currency at 8), the timestamp and the status
  * - Pointer-bearing: the views and the buffer (2 words), the error detail (4 words)
- * - Fixed structs: largest-first with no interior padding, checked through offsetof
+ * - Member offsets: every named member of the views, the buffer, the detail, money, the event,
+ *   the log record, the screenshot, the action and the config, largest-first with no interior
+ *   padding, so swapping two members of one type (language and device_class) fails the build
  * - Callbacks table: six pointer-sized members, each offset pinned, so swapping two members
  *   fails the build although the size is unchanged
  * - Trailing padding: the whole sizes of the event, the log record, the action and the config,
@@ -929,36 +946,130 @@ _Static_assert(sizeof(void *) == sizeof(size_t), "a pointer and a length share o
 _Static_assert(sizeof({c_prefix}_id_t) == 16, "the id is 16 bytes");
 _Static_assert(sizeof({c_prefix}_money_t) == 16, "money is 16 bytes");
 _Static_assert(_Alignof({c_prefix}_money_t) == 8, "money is aligned like its amount");
-_Static_assert(offsetof({c_prefix}_money_t, currency) == 8, "the currency follows the amount");
 _Static_assert(sizeof({c_prefix}_timestamp_t) == 8, "a timestamp is 64 bits");
 _Static_assert(sizeof({c_prefix}_status_t) == 4, "a status is 32 bits");
 _Static_assert(sizeof({c_prefix}_action_outcome_t) == 4, "an outcome is one 32-bit status");
 
 // Pointer-bearing structs: width-relative, a pointer first and a length second.
 _Static_assert(sizeof({c_prefix}_str_t) == 2 * sizeof(size_t), "a view is two words");
-_Static_assert(offsetof({c_prefix}_str_t, len) == sizeof(size_t), "len follows ptr");
 _Static_assert(sizeof({c_prefix}_bytes_t) == 2 * sizeof(size_t), "a byte view is two words");
-_Static_assert(offsetof({c_prefix}_bytes_t, len) == sizeof(size_t), "len follows ptr");
 _Static_assert(sizeof({c_prefix}_buf_t) == 2 * sizeof(size_t), "a buffer is two words");
-_Static_assert(offsetof({c_prefix}_buf_t, len) == sizeof(size_t), "len follows ptr");
 _Static_assert(sizeof({c_prefix}_error_detail_t) == 4 * sizeof(size_t), "a detail is four words");
-_Static_assert(offsetof({c_prefix}_error_detail_t, field) == 2 * sizeof(size_t),
-               "field follows code");
-
-// The fixed structs: largest-first, so each group starts where the previous one ends.
-_Static_assert(offsetof({c_prefix}_agent_event_t, run_id) == 16, "ids are packed back to back");
-_Static_assert(offsetof({c_prefix}_agent_event_t, amount) == 128, "amount follows eight ids");
-_Static_assert(offsetof({c_prefix}_agent_event_t, code) == 144, "the views follow the amount");
-_Static_assert(offsetof({c_prefix}_agent_event_t, at_ms) == 144 + 14 * sizeof(size_t),
-               "the timestamps follow seven views");
-_Static_assert(offsetof({c_prefix}_log_record_t, app_package) == 48, "views follow three ids");
-_Static_assert(offsetof({c_prefix}_screenshot_t, pixels) == 16, "pixels follow four 32-bit fields");
 _Static_assert(sizeof({c_prefix}_screenshot_t) == 16 + 2 * sizeof(size_t),
                "a screenshot has no padding");
-_Static_assert(offsetof({c_prefix}_action_t, kind) == 8 * sizeof(size_t),
-               "kind follows four views");
+
+// Every named member of every multi-member struct is pinned at its published offset, so a swap
+// of two same-typed members (the log record's language and device_class) fails the build.
+_Static_assert(offsetof({c_prefix}_str_t, ptr) == 0, "view.ptr");
+_Static_assert(offsetof({c_prefix}_str_t, len) == sizeof(size_t), "view.len");
+_Static_assert(offsetof({c_prefix}_bytes_t, ptr) == 0, "byte view.ptr");
+_Static_assert(offsetof({c_prefix}_bytes_t, len) == sizeof(size_t), "byte view.len");
+_Static_assert(offsetof({c_prefix}_buf_t, ptr) == 0, "buffer.ptr");
+_Static_assert(offsetof({c_prefix}_buf_t, len) == sizeof(size_t), "buffer.len");
+_Static_assert(offsetof({c_prefix}_error_detail_t, code) == 0, "detail.code");
+_Static_assert(offsetof({c_prefix}_error_detail_t, field) == 2 * sizeof(size_t), "detail.field");
+_Static_assert(offsetof({c_prefix}_money_t, minor_units) == 0, "money.minor_units");
+_Static_assert(offsetof({c_prefix}_money_t, currency) == 8, "money.currency");
+_Static_assert(offsetof({c_prefix}_agent_event_t, correlation_id) == 0, "event.correlation_id");
+_Static_assert(offsetof({c_prefix}_agent_event_t, run_id) == 16, "event.run_id");
+_Static_assert(offsetof({c_prefix}_agent_event_t, approval_id) == 32, "event.approval_id");
+_Static_assert(offsetof({c_prefix}_agent_event_t, task_id) == 48, "event.task_id");
+_Static_assert(offsetof({c_prefix}_agent_event_t, message_id) == 64, "event.message_id");
+_Static_assert(offsetof({c_prefix}_agent_event_t, question_id) == 80, "event.question_id");
+_Static_assert(offsetof({c_prefix}_agent_event_t, recording_id) == 96, "event.recording_id");
+_Static_assert(offsetof({c_prefix}_agent_event_t, alert_id) == 112, "event.alert_id");
+_Static_assert(offsetof({c_prefix}_agent_event_t, amount) == 128, "event.amount");
+_Static_assert(offsetof({c_prefix}_agent_event_t, code) == 144, "event.code");
+_Static_assert(offsetof({c_prefix}_agent_event_t, result) == 144 + 2 * sizeof(size_t),
+               "event.result");
+_Static_assert(offsetof({c_prefix}_agent_event_t, summary) == 144 + 4 * sizeof(size_t),
+               "event.summary");
+_Static_assert(offsetof({c_prefix}_agent_event_t, question) == 144 + 6 * sizeof(size_t),
+               "event.question");
+_Static_assert(offsetof({c_prefix}_agent_event_t, reason) == 144 + 8 * sizeof(size_t),
+               "event.reason");
+_Static_assert(offsetof({c_prefix}_agent_event_t, text) == 144 + 10 * sizeof(size_t), "event.text");
+_Static_assert(offsetof({c_prefix}_agent_event_t, min_app_version) == 144 + 12 * sizeof(size_t),
+               "event.min_app_version");
+_Static_assert(offsetof({c_prefix}_agent_event_t, at_ms) == 144 + 14 * sizeof(size_t),
+               "event.at_ms");
+_Static_assert(offsetof({c_prefix}_agent_event_t, due_at_ms) == 152 + 14 * sizeof(size_t),
+               "event.due_at_ms");
+_Static_assert(offsetof({c_prefix}_agent_event_t, kind) == 160 + 14 * sizeof(size_t), "event.kind");
+_Static_assert(offsetof({c_prefix}_agent_event_t, status) == 164 + 14 * sizeof(size_t),
+               "event.status");
+_Static_assert(offsetof({c_prefix}_agent_event_t, run_status) == 168 + 14 * sizeof(size_t),
+               "event.run_status");
+_Static_assert(offsetof({c_prefix}_agent_event_t, loan_status) == 172 + 14 * sizeof(size_t),
+               "event.loan_status");
+_Static_assert(offsetof({c_prefix}_agent_event_t, approval_kind) == 176 + 14 * sizeof(size_t),
+               "event.approval_kind");
+_Static_assert(offsetof({c_prefix}_agent_event_t, author) == 180 + 14 * sizeof(size_t),
+               "event.author");
+_Static_assert(offsetof({c_prefix}_agent_event_t, state) == 184 + 14 * sizeof(size_t),
+               "event.state");
+_Static_assert(offsetof({c_prefix}_agent_event_t, purpose) == 188 + 14 * sizeof(size_t),
+               "event.purpose");
+_Static_assert(offsetof({c_prefix}_agent_event_t, alert_kind) == 192 + 14 * sizeof(size_t),
+               "event.alert_kind");
+_Static_assert(offsetof({c_prefix}_agent_event_t, outcome) == 196 + 14 * sizeof(size_t),
+               "event.outcome");
+_Static_assert(offsetof({c_prefix}_agent_event_t, needs_you) == 200 + 14 * sizeof(size_t),
+               "event.needs_you");
+_Static_assert(offsetof({c_prefix}_agent_event_t, can_wait) == 204 + 14 * sizeof(size_t),
+               "event.can_wait");
+_Static_assert(offsetof({c_prefix}_agent_event_t, step_index) == 208 + 14 * sizeof(size_t),
+               "event.step_index");
+_Static_assert(offsetof({c_prefix}_log_record_t, correlation_id) == 0, "log.correlation_id");
+_Static_assert(offsetof({c_prefix}_log_record_t, loan_id) == 16, "log.loan_id");
+_Static_assert(offsetof({c_prefix}_log_record_t, run_id) == 32, "log.run_id");
+_Static_assert(offsetof({c_prefix}_log_record_t, app_package) == 48, "log.app_package");
+_Static_assert(offsetof({c_prefix}_log_record_t, action_kind) == 48 + 2 * sizeof(size_t),
+               "log.action_kind");
+_Static_assert(offsetof({c_prefix}_log_record_t, status) == 48 + 4 * sizeof(size_t), "log.status");
+_Static_assert(offsetof({c_prefix}_log_record_t, error_code) == 48 + 6 * sizeof(size_t),
+               "log.error_code");
+_Static_assert(offsetof({c_prefix}_log_record_t, amount_bucket) == 48 + 8 * sizeof(size_t),
+               "log.amount_bucket");
+_Static_assert(offsetof({c_prefix}_log_record_t, language) == 48 + 10 * sizeof(size_t),
+               "log.language");
+_Static_assert(offsetof({c_prefix}_log_record_t, device_class) == 48 + 12 * sizeof(size_t),
+               "log.device_class");
+_Static_assert(offsetof({c_prefix}_log_record_t, duration_ms) == 48 + 14 * sizeof(size_t),
+               "log.duration_ms");
+_Static_assert(offsetof({c_prefix}_log_record_t, level) == 56 + 14 * sizeof(size_t), "log.level");
+_Static_assert(offsetof({c_prefix}_log_record_t, step_index) == 60 + 14 * sizeof(size_t),
+               "log.step_index");
+_Static_assert(offsetof({c_prefix}_screenshot_t, width) == 0, "screenshot.width");
+_Static_assert(offsetof({c_prefix}_screenshot_t, height) == 4, "screenshot.height");
+_Static_assert(offsetof({c_prefix}_screenshot_t, stride) == 8, "screenshot.stride");
+_Static_assert(offsetof({c_prefix}_screenshot_t, format) == 12, "screenshot.format");
+_Static_assert(offsetof({c_prefix}_screenshot_t, pixels) == 16, "screenshot.pixels");
+_Static_assert(offsetof({c_prefix}_action_t, text) == 0, "action.text");
+_Static_assert(offsetof({c_prefix}_action_t, package) == 2 * sizeof(size_t), "action.package");
+_Static_assert(offsetof({c_prefix}_action_t, question) == 4 * sizeof(size_t), "action.question");
+_Static_assert(offsetof({c_prefix}_action_t, notification_key) == 6 * sizeof(size_t),
+               "action.notification_key");
+_Static_assert(offsetof({c_prefix}_action_t, kind) == 8 * sizeof(size_t), "action.kind");
+_Static_assert(offsetof({c_prefix}_action_t, wait_ms) == 4 + 8 * sizeof(size_t), "action.wait_ms");
+_Static_assert(offsetof({c_prefix}_action_t, direction) == 8 + 8 * sizeof(size_t),
+               "action.direction");
+_Static_assert(offsetof({c_prefix}_action_t, approval) == 12 + 8 * sizeof(size_t),
+               "action.approval");
+_Static_assert(offsetof({c_prefix}_action_t, target) == 16 + 8 * sizeof(size_t), "action.target");
+_Static_assert(offsetof({c_prefix}_core_config_t, data_dir) == 0, "config.data_dir");
+_Static_assert(offsetof({c_prefix}_core_config_t, database_key) == 2 * sizeof(size_t),
+               "config.database_key");
+_Static_assert(offsetof({c_prefix}_core_config_t, device_token) == 4 * sizeof(size_t),
+               "config.device_token");
+_Static_assert(offsetof({c_prefix}_core_config_t, language_tag) == 6 * sizeof(size_t),
+               "config.language_tag");
+_Static_assert(offsetof({c_prefix}_core_config_t, host_app_version) == 8 * sizeof(size_t),
+               "config.host_app_version");
+_Static_assert(offsetof({c_prefix}_core_config_t, base_url) == 10 * sizeof(size_t),
+               "config.base_url");
 _Static_assert(offsetof({c_prefix}_core_config_t, environment) == 12 * sizeof(size_t),
-               "environment follows six views");
+               "config.environment");
 
 // The callbacks table: every member is one pointer wide, so the size alone cannot see a swap of
 // two members; each published offset is pinned as well.
@@ -1003,14 +1114,14 @@ check = """
 ✅ One executable per file, with main calling {C_PREFIX}_RUN and returning {C_PREFIX}_TEST_EXIT()?
 ✅ Only the @file block is present; static tests and main carry no item block?
 ✅ Includes: <{project}_core.h>, "{c_prefix}_test.h", then system headers; no <assert.h>, no <dlfcn.h>?
-✅ NULL_POINTER on every pointer parameter, INVALID_UTF8 on every view, SHUT_DOWN after shutdown (the callback setter included)?
+✅ NULL_POINTER on every pointer parameter (a non-empty view with a NULL pointer included), INVALID_UTF8 on every view, SHUT_DOWN after shutdown (the callback setter included), and NULL_POINTER and INVALID_UTF8 still first on a shut-down handle?
 ✅ The exact error detail (registry code and field) after INVALID_UTF8, the unknown run, the second live core and every SHUT_DOWN refusal, each read at once before the next call can overwrite it?
 ✅ A refused run_status leaves a non-empty sentinel _buf_t out exactly as it was, so a refusal that zeroes it to {NULL, 0} fails?
 ✅ Every callback-table shape installed: all five members, NULL members, an empty table, a NULL table?
 ✅ A local command called through its status-only prototype; NOT_FOUND from an unknown run id?
 ✅ test_core.c pins the five {C_PREFIX}_LOG_LEVEL_* values 0..4 and test_version.c pins {C_PREFIX}_ABI_VERSION at 2?
 ✅ All five files have a body: output_example, test_status, test_buffers, test_version, test_layout?
-✅ test_layout.c pins sizeof and all six member offsets of {c_prefix}_core_callbacks_t, so swapping on_event and on_log fails the build?
+✅ test_layout.c pins the sizes and the offset of every named member of every multi-member struct (all six of {c_prefix}_core_callbacks_t, all 13 of {c_prefix}_log_record_t, all 31 of {c_prefix}_agent_event_t), so swapping on_event and on_log, or language and device_class, fails the build?
 ✅ Only test_core.c needs {PROJECT}_DATA_DIR, and CTest provides it?
 ✅ A refused network-backed call leaves the whole 0xAA fill pattern of *out_correlation_id intact?
 ✅ Does the config test pass a full config, language tag and host app version included?
