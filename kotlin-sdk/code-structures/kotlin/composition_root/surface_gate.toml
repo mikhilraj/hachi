@@ -101,7 +101,11 @@ after shutdown observes the idle value once the replay expires. `Account.languag
 `Bootstrap` writes synchronously (flows.toml [api_surface].language_gate), so its value is the
 configured tag from the moment `initialize` returns. A loadable state surface (`Circulation.pendingApprovals`) needs no second loaded
 flag: its one `StateFlow<Loadable<T>>` starts `Loadable.Loading`, the gate delegates that flow as
-it is, and `Loadable.Loaded(value)` is the real answer, including an empty list. The approval detail screen maps `Loadable.Loading` to
+it is, and `Loadable.Loaded(value)` is the real answer, including an empty list. Its sharing is
+`CollectorArrivalSharing(WhileSubscribed(5_000, replayExpirationMillis = 0)) { ... }`, the same
+timing plus one callback per arriving host collector, which asks the real surface for another
+snapshot while it is still `Loading`; a retry that collects again inside the stop timeout would
+otherwise never reach the real surface's flow. The approval detail screen maps `Loadable.Loading` to
 `Loading` and only a `Loadable.Loaded` list without the approval to `Expired`, so the gate's idle
 value before `Ready` can never flash it. A non-flow, non-result member returns a declared safe
 value (for example `Overlay.visible = false`) or is turned into a `SdkResult`. There is no
@@ -114,11 +118,15 @@ created once.
 # ============================================================
 [annotations]
 standard = []
-opt_in = ["@OptIn(ExperimentalCoroutinesApi::class) on a gate whose flow uses flatMapLatest"]
+opt_in = [
+    "@OptIn(ExperimentalCoroutinesApi::class) on a gate whose flow uses flatMapLatest",
+    "@OptIn({Project}InternalApi::class) on CirculationGate, for CollectorArrivalSharing",
+]
 notes = """
 The gate is internal to `:sdk:runtime` and the host only ever sees its surface interface. The
-coroutines opt-in is the one compiler opt-in the gate needs for `flatMapLatest`; no public
-annotation is added.
+coroutines opt-in is the one compiler opt-in a gate needs for `flatMapLatest`; `CirculationGate`
+also opts in to the SDK's internal marker for `CollectorArrivalSharing`. No public annotation is
+added.
 """
 
 # ============================================================
@@ -196,6 +204,7 @@ kotlinx = [
     "kotlinx.coroutines.flow.flowOf",
     "kotlinx.coroutines.flow.map",
     "kotlinx.coroutines.flow.stateIn",
+    "kotlinx.coroutines.launch",
 ]
 android = [
     "android.content.Intent",
@@ -210,6 +219,7 @@ first_party = [
     "{project_package}.sdk.lending.api.models.AgentEvent",
     "{project_package}.sdk.lending.api.models.ApprovalOutcome",
     "{project_package}.sdk.lending.api.models.Loadable",
+    "{project_package}.sdk.lending.api.surface.CollectorArrivalSharing",
     "{project_package}.sdk.lending.api.models.PendingApproval",
     "{project_package}.sdk.lending.api.models.RunProgress",
     "{project_package}.sdk.lending.api.models.RunStarted",
@@ -337,8 +347,10 @@ internal fun graph(state: SdkState): SdkGraph? =
 /**
  * The graph a gate's suspend member delegates to.
  *
- * Purpose: Answers `null` at once when `initialize` was never called; otherwise waits,
- * cancellably, until `state` leaves `Starting` and answers the graph (`null` after `Failed`).
+ * Purpose: Answers `null` at once when `initialize` was never called; otherwise waits, cancellably,
+ * until `state` leaves `Starting` and answers the graph (`null` after `Failed`). A gate's suspend
+ * member calls it before delegating, so a call made while the SDK starts runs on the real surface
+ * once `Ready` instead of failing early, and a call after `shutdown` answers at once.
  */
 internal suspend fun awaitGraph(): SdkGraph? {
     if (!Bootstrap.hasStarted) return null
@@ -395,8 +407,10 @@ import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.launch
 
 import {project_package}.sdk.bootstrap.Bootstrap
+import {project_package}.sdk.kernel.annotations.{Project}InternalApi
 import {project_package}.sdk.kernel.models.types.identifiers.ApprovalId
 import {project_package}.sdk.kernel.models.types.identifiers.CorrelationId
 import {project_package}.sdk.kernel.models.types.identifiers.LoanId
@@ -412,6 +426,7 @@ import {project_package}.sdk.lending.api.models.RunProgress
 import {project_package}.sdk.lending.api.models.RunStarted
 import {project_package}.sdk.lending.api.params.RunGoal
 import {project_package}.sdk.lending.api.surface.Circulation
+import {project_package}.sdk.lending.api.surface.CollectorArrivalSharing
 import {project_package}.sdk.shared.common.api.errors.SdkError
 import {project_package}.sdk.shared.common.api.models.SdkResult
 import {project_package}.sdk.shared.common.api.models.SdkState
@@ -428,7 +443,10 @@ import {project_package}.sdk.shared.common.api.models.SdkState
  * receive the real values once the graph exists. The pending-approval flow materialises on the
  * process-lifetime `gateScope` with `Loadable.Loading` as its idle value and
  * `WhileSubscribed(5_000, replayExpirationMillis = 0)`, so no value from a released graph replays
- * to a later collector. The object is created once by `SurfaceGates` and is never replaced.
+ * to a later collector; its `CollectorArrivalSharing` wrapper asks the real surface for another
+ * snapshot whenever a host collector arrives while it is still `Loading`, because a quick
+ * re-collect inside the five-second window never reaches the real surface's own flow. The object
+ * is created once by `SurfaceGates` and is never replaced.
  *
  * Implements: `Circulation`
  *
@@ -441,7 +459,7 @@ import {project_package}.sdk.shared.common.api.models.SdkState
  * Domain_expert: Product Owner
  * Related_tickets: N/A
  */
-@OptIn(ExperimentalCoroutinesApi::class)
+@OptIn(ExperimentalCoroutinesApi::class, {Project}InternalApi::class)
 internal class CirculationGate : Circulation {
     private val real: Circulation? get() = graph(Bootstrap.state.value)?.lending?.circulation
 
@@ -464,9 +482,24 @@ internal class CirculationGate : Circulation {
             }
             .stateIn(
                 gateScope,
-                SharingStarted.WhileSubscribed(5_000, replayExpirationMillis = 0),
+                CollectorArrivalSharing(
+                    SharingStarted.WhileSubscribed(5_000, replayExpirationMillis = 0),
+                    ::requestSnapshot,
+                ),
                 Loadable.Loading,
             )
+
+    /**
+     * A host collector arrived. While the real surface still has no snapshot, it reads again, so
+     * a screen's retry, which collects again within the gate's five-second window, is not left
+     * on `Loading` after a failed read.
+     */
+    private fun requestSnapshot() {
+        val surface: Circulation = real ?: return
+        if (surface.pendingApprovals.value == Loadable.Loading) {
+            gateScope.launch { surface.listApprovals() }
+        }
+    }
 
     public override suspend fun startRun(
         goal: RunGoal,
@@ -548,9 +581,11 @@ import {project_package}.sdk.shared.common.api.models.SdkState
  *
  * Purpose: `log` is a safe no-op before `Ready` and after `shutdown`, `exportRedactedLogs` waits
  * while a started SDK is `Starting` and otherwise answers the matching `SdkError` through its
- * normal `SdkResult`, and `lastCrash` answers the
- * last crash report or null. While `Ready` every member delegates to the graph's real diagnostics
- * surface. The object is created once and never replaced.
+ * normal `SdkResult`, and `lastCrash` answers the last crash report or null. While `Ready` every
+ * member delegates to the graph's real diagnostics surface. The object is created once and never
+ * replaced. A host can therefore log from `Application.onCreate` before `initialize` without a
+ * crash, and a support screen can call the export at any time and show the mapped error instead of
+ * an exception.
  *
  * Implements: `Diagnostics`
  *

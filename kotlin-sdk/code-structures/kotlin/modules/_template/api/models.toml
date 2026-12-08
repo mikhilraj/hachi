@@ -188,6 +188,7 @@ import {project_package}.sdk.kernel.models.types.enums.FineAlertKind
 import {project_package}.sdk.kernel.models.types.enums.LoanStatus
 import {project_package}.sdk.kernel.models.types.enums.MessageAuthor
 import {project_package}.sdk.kernel.models.types.enums.SharingPurpose
+import {project_package}.sdk.kernel.models.types.enums.StepOutcome
 import {project_package}.sdk.kernel.models.types.identifiers.ApprovalId
 import {project_package}.sdk.kernel.models.types.identifiers.CorrelationId
 import {project_package}.sdk.kernel.models.types.identifiers.FineAlertId
@@ -260,7 +261,8 @@ public sealed interface AgentEvent {
     ) : AgentEvent
 
     /**
-     * The core finished step `stepIndex` of a device run with the recorded outcome.
+     * The core finished step `stepIndex` of a device run with its `StepOutcome`: the action was
+     * executed, its target was missing, or it failed.
      *
      * Since: 1.0.0
      *
@@ -276,7 +278,7 @@ public sealed interface AgentEvent {
     public data class StepCompleted(
         public val runId: RunId,
         public val stepIndex: Int,
-        public val outcome: DeviceStepOutcome,
+        public val outcome: StepOutcome,
         public override val correlationId: CorrelationId,
         public override val accountId: UserId? = null,
     ) : AgentEvent
@@ -352,7 +354,10 @@ public sealed interface AgentEvent {
      * The plan of one loan was replaced; progress only, never a route or a tool.
      *
      * Purpose: Carries the whole `PlanProgress` the core refreshed, so a host can replace its
-     * cached plan rather than merge a delta. The loan id is the one the plan belongs to.
+     * cached plan rather than merge a delta. The loan id is the one the plan belongs to. A host
+     * showing one loan's plan filters the stream by `loanId`, as `Circulation.planUpdates` does,
+     * and redraws the steps from `progress`, whose revision only grows. The event carries no route,
+     * instruction or tool, so a plan screen cannot reveal how the agent works.
      *
      * Since: 1.0.0
      *
@@ -376,7 +381,11 @@ public sealed interface AgentEvent {
      * The core started one device step.
      *
      * Purpose: Reports the step id and its user-facing label only; the instruction, route and
-     * budget stay in the executor.
+     * budget stay in the executor. A host uses it to show which step of the loan's plan is running,
+     * for example by highlighting the step with the same `stepId` in the plan it holds from
+     * `PlanUpdated`. The label is the server's user-facing text for the step and is safe to display
+     * as it is. The event never carries what the device will tap or read, so a host cannot replay
+     * or alter a device step; `DeviceStepFinished` with the same `stepId` closes it.
      *
      * Since: 1.0.0
      *
@@ -401,7 +410,10 @@ public sealed interface AgentEvent {
      * The core finished one device step.
      *
      * Purpose: Reports the step id and the outcome the core recorded; no instruction, route or
-     * extracted value crosses the stream.
+     * extracted value crosses the stream. The outcome is the kernel's `DeviceStepOutcome`, which
+     * keeps a route divergence (`DIVERGED`) apart from a failure and maps an outcome this SDK does
+     * not know to `UNKNOWN`, so a host can mark the plan step done, failed or waiting for the user
+     * without parsing text. The step id matches the `DeviceStepStarted` that opened the step.
      *
      * Since: 1.0.0
      *
@@ -664,7 +676,10 @@ import {project_package}.sdk.kernel.models.valueobjects.Money
  *
  * Purpose: The public shape of the application's `PendingApprovalDto`, mapped by the `Circulation`
  * surface. It is a plain data class so the host can show the list and remove an entry when its
- * decision returns; the surface owns the state flow.
+ * decision returns; the surface owns the state flow. Each entry carries the approval id a decision
+ * needs, the kind and optional amount the prompt shows, the summary and the instant the relay first
+ * saw the request; the surface publishes the list newest first by that instant, a snapshot
+ * included, so a host never sorts it again.
  *
  * Since: 1.0.0
  *
@@ -729,6 +744,13 @@ package {project_package}.sdk.lending.api.models
  * One promoted title the product's carrier publishes: the title, the body and the backend-supplied
  * target URL. The host renders the mandatory disclosure beside it (D17).
  *
+ * Purpose: The api projection of the wire's promoted-title record, generated only for a product
+ * whose contract inventory declares promoted titles; a product that does not generates no
+ * `PromotedTitle` at all. The SDK never fetches the target URL and never decides placement: the
+ * host shows the title and body, opens `targetUrl` only on the user's tap, and keeps the disclosure
+ * visible, because a promoted title is content the backend chose, not a recommendation of the
+ * agent.
+ *
  * Since: 1.0.0
  */
 public data class PromotedTitle(
@@ -771,10 +793,11 @@ import {project_package}.sdk.shared.common.api.models.CheckoutHandoff
 /**
  * The result of approving or denying one pending approval.
  *
- * Purpose: Carries the decision the user made, the optional typed `CheckoutHandoff` of a payment
- * or purchase the user completes in the payment or publisher app, and the correlation id the core
+ * Purpose: Carries the decision the user made, the optional typed `CheckoutHandoff` of a payment or
+ * purchase the user completes in the payment or publisher app, and the correlation id the core
  * used. A null handoff means the decision needed no outside app. It has no behaviour: the surface
- * builds it from the application DTO and the host renders it.
+ * builds it from the application DTO and the host renders it. A host that receives a non-null
+ * hand-off opens it once and then waits for the task stream, never for the launcher's result.
  *
  * Since: 1.0.0
  *
@@ -835,7 +858,9 @@ import {project_package}.sdk.kernel.models.types.identifiers.LoanId
  * Purpose: Tells the host exactly one target to open: an https URL in a Custom Tab or a
  * card-payment intent in the payment chooser. It is never fetched by the SDK or the app, and its
  * launcher result is never proof of payment; the backend confirms through the task stream. The
- * constructor is reachable only through the surface, and the type holds no payment instrument.
+ * constructor is reachable only through the surface, and the type holds no payment instrument. A
+ * host opens it once, after the user confirms, and treats a dismissed tab or chooser as no answer
+ * at all.
  *
  * Since: 1.0.0
  *
@@ -882,6 +907,13 @@ package {project_package}.sdk.shared.common.api.models
 
 /**
  * The exactly-one target of a checkout hand-off.
+ *
+ * Purpose: A checkout hand-off names exactly one place to send the user: `Url`, an https address
+ * the host opens in a Custom Tab after checking that it still belongs to `expectedOrigin`, or
+ * `PaymentIntent`, a payment URI the host opens in the system payment chooser restricted to
+ * `expectedPackage`. The sealed hierarchy keeps the host's `when` exhaustive, so a new kind of
+ * target is a MAJOR change the compiler reports, and neither variant carries a card number, a token
+ * or any other payment instrument.
  *
  * Since: 1.0.0
  */
@@ -1007,10 +1039,11 @@ import {project_package}.sdk.kernel.models.types.primitives.Timestamp
  * The progress of one device run.
  *
  * Purpose: The public shape of the internal `RunStatus`, mapped by the `Circulation` surface. It
- * carries the run id, the backend task it executes, the run state, the step in flight and the
- * steps left in the budget, so the host shows honest progress without reading an internal or
- * generated type. A null `stepIndex` means no step is in flight; the state is the `RunState`
- * projection of the core's run lifecycle, never a string.
+ * carries the run id, the backend task it executes, the run state, the step in flight and the steps
+ * left in the budget, so the host shows honest progress without reading an internal or generated
+ * type. A null `stepIndex` means no step is in flight; the state is the `RunState` projection of
+ * the core's run lifecycle, never a string. It is a snapshot: a host reads `Circulation.status`
+ * again or follows the events for the next value.
  *
  * Since: 1.0.0
  *
@@ -1075,9 +1108,12 @@ package {project_package}.sdk.lending.api.models
 /**
  * The device run lifecycle state.
  *
- * Purpose: The public projection of the core's internal `RunStatus`, carried by `RunProgress`
- * and by a finished-run event. It is closed within a MAJOR: the core cannot add a state without
- * a Kotlin release that maps it, so no `UNKNOWN` arm hides a new state.
+ * Purpose: The public projection of the core's internal `RunStatus`, carried by `RunProgress` and
+ * by a finished-run event. It is closed within a MAJOR: the core cannot add a state without a
+ * Kotlin release that maps it, so no `UNKNOWN` arm hides a new state. A host maps each entry to its
+ * own label and treats `DONE`, `FAILED` and `CANCELLED` as final, so a finished run never shows a
+ * spinner; the waiting entries say whether the user must act (`WAITING_APPROVAL`, `AWAITING_INPUT`)
+ * or the run waits on an outside app or the backend (`AWAITING_EXTERNAL`).
  *
  * Since: 1.0.0
  *
@@ -1144,10 +1180,12 @@ package {project_package}.sdk.lending.api.models
 /**
  * The two states of a surface read whose empty value could mean "not answered yet".
  *
- * Purpose: A `StateFlow` always has a value, so an empty list alone cannot say whether the SDK
- * has answered. `Loading` is the surface's idle value; `Loaded(value)` is a real answer, even
- * when `value` is empty. The type is covariant, so `Loading` fits every payload and a caller
- * reads one flow instead of combining the state, the value and a separate loaded flag.
+ * Purpose: A `StateFlow` always has a value, so an empty list alone cannot say whether the SDK has
+ * answered. `Loading` is the surface's idle value; `Loaded(value)` is a real answer, even when
+ * `value` is empty. The type is covariant, so `Loading` fits every payload and a caller reads one
+ * flow instead of combining the state, the value and a separate loaded flag.
+ * `Circulation.pendingApprovals` is the loadable state today, and its gate idles at `Loading` as
+ * well.
  *
  * Since: 1.0.0
  *
@@ -1272,9 +1310,11 @@ import {project_package}.sdk.shared.common.api.errors.SdkError
  *
  * Purpose: Tells a host whether a surface call can succeed. A caller reads the one
  * `StateFlow<SdkState>` on the entry object: `Starting` before the ordered start-up phases
- * complete, `Ready` once the graph exists and every surface may be called, and `Failed(error)`
- * with the mapped `SdkError` when a phase refused. `CoreIncompatible` is an `SdkError` payload,
- * not a fourth variant; a closed hierarchy keeps a host's `when` exhaustive.
+ * complete, `Ready` once the graph exists and every surface may be called, and `Failed(error)` with
+ * the mapped `SdkError` when a phase refused. `CoreIncompatible` is an `SdkError` payload, not a
+ * fourth variant; a closed hierarchy keeps a host's `when` exhaustive. The state is `Starting` from
+ * `initialize` on, so a host that collects it early shows a loading screen rather than an error,
+ * and `Failed(ShutDown)` is final for the process.
  *
  * Since: 1.0.0
  *
@@ -1403,11 +1443,12 @@ package {project_package}.sdk.shared.common.api.models
 /**
  * The SDK's own SemVer version.
  *
- * Purpose: Lets a host show or log the SDK version its build links, for example on an About
- * screen beside `coreVersion`. The runtime builds it from the `BuildConfig.SDK_VERSION` the
- * publication version generates, so it always names the coordinate the host depends on; a host
- * never constructs one. It is a typed value, so the SDK's version cannot be confused with the
- * host's own `hostAppVersion` string.
+ * Purpose: Lets a host show or log the SDK version its build links, for example on an About screen
+ * beside `coreVersion`. The runtime builds it from the `BuildConfig.SDK_VERSION` the publication
+ * version generates, so it always names the coordinate the host depends on; a host never constructs
+ * one. It is a typed value, so the SDK's version cannot be confused with the host's own
+ * `hostAppVersion` string. Support reads it with the core's version to reproduce a report, and the
+ * SDK never branches on its own version at run time.
  *
  * Since: 1.0.0
  *
@@ -1754,10 +1795,13 @@ import {project_package}.sdk.kernel.models.types.primitives.NoticeVersion
 /**
  * What the account surface knows of the core's start-up handshake.
  *
- * Purpose: The host reads the notice version of each consent purpose, the grievance contact and
- * the minimum app version here, never from a value it compiles in. `NotReceived` is the
- * documented initial state: the SDK is not `Ready`, or the core started offline and holds no
- * handshake yet, so no consent can be granted against a notice version.
+ * Purpose: The host reads the notice version of each consent purpose, the grievance contact and the
+ * minimum app version here, never from a value it compiles in. `NotReceived` is the documented
+ * initial state: the SDK is not `Ready`, or the core started offline and holds no handshake yet, so
+ * no consent can be granted against a notice version. `Account.handshake` publishes `Received` as
+ * soon as any session read succeeds, so a handshake recovered after an offline start reaches a
+ * screen that already collects it, and the language picker's list comes from the same value through
+ * `Account.supportedLanguages`.
  *
  * Since: 1.0.0
  */

@@ -390,7 +390,10 @@ internal object Bootstrap {
      * Starts the SDK.
      *
      * Purpose: Runs the synchronous phases and launches the asynchronous ones; a synchronous
-     * failure is returned, an asynchronous one is reported through `state`.
+     * failure is returned, an asynchronous one is reported through `state`. A second call is
+     * refused with `AlreadyInitialised`; the config, observability, scope and component phases run
+     * on the caller's thread, and the keystore, native-library and core phases run on the SDK
+     * scope, so `Ready` is published only once the whole graph exists.
      *
      * Created_on: 22nd-Oct-2026
      * Created_by: Rusty
@@ -438,7 +441,10 @@ internal object Bootstrap {
      * Shuts the SDK down.
      *
      * Purpose: Cancels the scope and closes the core; idempotent. After it, every surface answers
-     * `SdkError.ShutDown` and the graph is no longer readable.
+     * `SdkError.ShutDown` and the graph is no longer readable. It stops the event fan-out first,
+     * then cancels the scope, clears every component registry and closes the core last, each step
+     * in its own `finally`, so a failing step never skips the next and a late start-up answer
+     * cannot publish a released graph.
      *
      * Created_on: 22nd-Oct-2026
      * Created_by: Rusty
@@ -593,8 +599,16 @@ import {project_package}.sdk.kiosk.infrastructure.models.config.OverlayConfig
 import {project_package}.sdk.lending.infrastructure.models.config.NotificationChannelConfig
 import {project_package}.sdk.shared.core.domain.models.valueobjects.CoreConfig
 
-/** What `ConfigPhase` builds: the core, notification and overlay configuration for graph
- * creation. */
+/**
+ * What `ConfigPhase` builds: the core, notification and overlay configuration for graph creation.
+ *
+ * Purpose: The one value the synchronous `ConfigPhase` hands to the asynchronous phases, so
+ * `CorePhase` and the module wirings read a validated bundle instead of the host's `SdkConfig`. It
+ * holds the `CoreConfig` the core is created with, the notification channel configuration the
+ * components and the lending wiring use, the `OverlayConfig` `DeviceFactory` receives and the
+ * host's `isWear` flag. It is built once per `initialize`, never persisted, and never holds the
+ * database key, which `KeystorePhase` supplies on its own.
+ */
 @OptIn({Project}InternalApi::class)
 internal data class BootstrapConfig(
     val coreConfig: CoreConfig,
@@ -631,7 +645,15 @@ import kotlinx.coroutines.CoroutineScope
 
 import {project_package}.sdk.kernel.models.valueobjects.SdkDispatchers
 
-/** What `ScopePhase` builds: the one SDK scope every service is a child of. */
+/**
+ * What `ScopePhase` builds: the one SDK scope every service is a child of.
+ *
+ * Purpose: Carries the SDK's process-lifetime `CoroutineScope` and its `SdkDispatchers` from
+ * `ScopePhase` to `CorePhase` and the wirings, so every application service, relay and collector is
+ * a child of one scope that `shutdown` cancels once, and no module creates a second one. Keeping
+ * the pair in a value rather than in a global lets a test build the graph on a test scope with test
+ * dispatchers; the bundle is immutable and internal to `:sdk:runtime`.
+ */
 internal data class ScopeComponents(
     val scope: CoroutineScope,
     val dispatchers: SdkDispatchers,
@@ -668,10 +690,26 @@ import {project_package}.sdk.kernel.models.types.primitives.ErrorCode
 import {project_package}.sdk.kernel.models.types.results.Outcome
 import {project_package}.sdk.shared.common.api.errors.SdkError
 
-/** The typed result of one phase; every phase returns this alias of the kernel's `Outcome`. */
+/**
+ * The typed result of one phase; every phase returns this alias of the kernel's `Outcome`.
+ *
+ * Purpose: Every phase's `run` returns `BootstrapOutcome<T>`, the kernel's `Outcome` with the
+ * root's own `BootstrapError`, so `Bootstrap` handles a refusal the same way in each phase and maps
+ * it in one place with `toSdkError()`. The alias adds no type of its own: a phase result is still
+ * an `Outcome`, the kernel's `map`, `mapErr` and `getOrElse` apply to it, and no phase throws for
+ * an expected failure. It is internal to `:sdk:runtime`, like the error it carries.
+ */
 internal typealias BootstrapOutcome<T> = Outcome<T, BootstrapError>
 
-/** The root's own failure vocabulary, built only by a phase. */
+/**
+ * The root's own failure vocabulary, built only by a phase.
+ *
+ * Purpose: Names each way start-up can refuse: an invalid config field, a second `initialize`, an
+ * unusable Keystore, a core whose API version does not match, and a core that refused to start with
+ * its registry code. Only a phase builds one, and `toSdkError()` is the single mapping to the
+ * public `SdkError`, so `Bootstrap` never formats a message and the host sees the same codes the
+ * core and the registry use. It is internal to `:sdk:runtime` and never crosses the api boundary.
+ */
 internal sealed class BootstrapError {
     public data class InvalidConfig(public val field: String) : BootstrapError()
     public data object AlreadyInitialised : BootstrapError()
@@ -801,6 +839,7 @@ package {project_package}.sdk.bootstrap
 import android.content.Context
 
 import {project_package}.sdk.kernel.annotations.{Project}InternalApi
+import {project_package}.sdk.kiosk.infrastructure.services.factories.DeviceFactory
 import {project_package}.sdk.lending.infrastructure.models.config.NotificationChannelConfig
 
 @OptIn({Project}InternalApi::class)
@@ -812,7 +851,16 @@ internal object ComponentsPhase : BootstrapPhase {
         channels: NotificationChannelConfig,
     ): BootstrapOutcome<Unit> { ... }
 
-    public fun detachAll() { ... }
+    /**
+     * Clears every module's component registry; idempotent and safe before `run`.
+     *
+     * Purpose: `Bootstrap.release` calls it on shutdown and on a failed start, after the scope is
+     * cancelled and before the core closes. The kiosk registry drops its service, its scope and
+     * every live component together, so a listener the system binds later finds the empty slot.
+     */
+    public fun detachAll() {
+        DeviceFactory.detachComponents()
+    }
 }
 
 // android/sdk/runtime/src/main/kotlin/{project_package_path}/sdk/bootstrap/KeystorePhase.kt

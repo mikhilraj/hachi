@@ -259,7 +259,8 @@ public interface Tasks {
      * The current tasks, newest first.
      *
      * Purpose: The one read a task list collects; it never triggers a second core call on
-     * subscribe, because the application state flow is already fed by the core's task relay.
+     * subscribe, because the application state flow is already fed by the core's task relay. An
+     * empty list is a real answer: the relay publishes the core's tasks once it holds them.
      *
      * Cancellation: Collector-scoped; the upstream lives for the SDK's lifetime.
      * Since: 1.0.0
@@ -279,7 +280,9 @@ public interface Tasks {
      * Cancels one loan.
      *
      * Purpose: The user's one cancel action; the core decides whether the task may still be
-     * cancelled and the handler maps its answer.
+     * cancelled and the handler maps its answer. A cancel the core accepts is final for the loan's
+     * running work, and the next value of `tasks` shows the loan's new status, so the host never
+     * edits its own copy.
      *
      * Parameters:
      * - `loanId`: the loan the host showed
@@ -348,7 +351,9 @@ import {project_package}.sdk.shared.common.api.models.SdkResult
  * Purpose: Binds the interface to the application layer: the application state flow and the one
  * cancel handler. It maps `LoanSummaryDto` to `LoanSummary` and the application error to
  * `SdkError`, and it does nothing else. `{Module}SurfaceFactory` constructs it, so the runtime
- * never names it.
+ * never names it. The list a host collects is the application's state mapped on the SDK scope with
+ * `WhileSubscribed(STOP_TIMEOUT_MS)`, so every collector shares one upstream, and a cancelled
+ * `cancel` call abandons only its reply while the core keeps the cancellation it accepted.
  *
  * Implements: `Tasks`
  *
@@ -413,6 +418,12 @@ import {project_package}.sdk.kiosk.application.orchestration.services.OverlaySer
 /**
  * The kiosk module's one cross-project surface factory.
  *
+ * Purpose: `DeviceWiring` calls `create` once while the Ready graph is built, with the
+ * `OverlayService` that `DeviceFactory` returned, and keeps the public `Overlay` it gets back.
+ * Keeping construction behind this object lets the api project keep `DefaultOverlay` internal while
+ * the runtime still builds it, and the factory adds no behaviour of its own: it wraps the service
+ * and returns.
+ *
  * It constructs the internal `DefaultOverlay` in this project and returns only the public
  * `Overlay`, so `:sdk:runtime` names no internal surface implementation.
  */
@@ -475,9 +486,11 @@ import {project_package}.sdk.shared.common.api.models.SdkResult
  * task-language tag when no row exists. AccountWiring awaits `CirculationCoreContract.language()`
  * once while it builds at Ready and passes the result through `AccountSurfaceFactory.create`, so it
  * is never read from `SdkConfig` in the surface. `handshake` and `supportedLanguages` carry the
- * facts the core kept from its start-up handshake (`AccountApi.handshake()`, read once at Ready the
- * same way): the consent screen takes each purpose's notice version from `handshake`, and the
- * language picker lists `supportedLanguages`, so neither list is compiled into a host. The surface
+ * facts the core kept from its start-up handshake (`AccountApi.handshake()`, read at Ready and
+ * again by any later session read, so a handshake recovered after an offline start reaches a held
+ * flow): both derive from the session's one handshake state, the consent screen takes each
+ * purpose's notice version from `handshake`, and the language picker lists `supportedLanguages`,
+ * so neither list is compiled into a host. The surface
  * only converts, calls the one `SessionService` and maps the result, so the challenge id and the
  * resend delay are the values the core returned, never an app-side estimate. The interface states
  * every sign-in and language member; `DefaultAccount.kt` keeps the same interface-plus-Default
@@ -590,9 +603,13 @@ Related_tickets: N/A
 */
 package {project_package}.sdk.members.api.surface
 
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.stateIn
 
 import {project_package}.sdk.kernel.annotations.{Project}InternalApi
 import {project_package}.sdk.kernel.models.types.primitives.LanguageTag
@@ -624,26 +641,38 @@ internal class DefaultAccount(
     private val session: SessionService,
     private val toOtpChallenge: (LoginDto) -> OtpChallenge,
     storedLanguage: LanguageTag,
-    handshakeDto: HandshakeDto?,
+    scope: CoroutineScope,
 ) : Account {
     private val mutableLanguage = MutableStateFlow(storedLanguage)
 
     public override val language: StateFlow<LanguageTag> = mutableLanguage.asStateFlow()
 
-    /** The handshake AccountWiring read at Ready; `NotReceived` when the core held none. */
+    /**
+     * The session's latest handshake as the public model: `NotReceived` until a read succeeds,
+     * then each later successful read, one made after an offline start included.
+     */
     public override val handshake: StateFlow<Handshake> =
-        MutableStateFlow(handshakeDto?.toModel() ?: Handshake.NotReceived).asStateFlow()
+        session.handshake.map(::toModel)
+            .stateIn(scope, SharingStarted.Eagerly, toModel(session.handshake.value))
 
+    /** The same handshake's supported languages; empty until a read succeeds. */
     public override val supportedLanguages: StateFlow<List<LanguageTag>> =
-        MutableStateFlow(handshakeDto?.supportedLanguages.orEmpty()).asStateFlow()
+        session.handshake.map(::toLanguages)
+            .stateIn(scope, SharingStarted.Eagerly, toLanguages(session.handshake.value))
 
-    private fun HandshakeDto.toModel(): Handshake = Handshake.Received(
-        minAppVersion = minAppVersion,
-        supportedLanguages = supportedLanguages,
-        features = features,
-        grievanceContactUrl = grievanceContactUrl,
-        consentNoticeVersions = consentNoticeVersions,
-    )
+    private fun toModel(dto: HandshakeDto?): Handshake =
+        dto?.let {
+            Handshake.Received(
+                minAppVersion = it.minAppVersion,
+                supportedLanguages = it.supportedLanguages,
+                features = it.features,
+                grievanceContactUrl = it.grievanceContactUrl,
+                consentNoticeVersions = it.consentNoticeVersions,
+            )
+        } ?: Handshake.NotReceived
+
+    private fun toLanguages(dto: HandshakeDto?): List<LanguageTag> =
+        dto?.supportedLanguages.orEmpty()
 
     /** The session's one shared state of `flag`, so a held flow sees every later change. */
     public override fun isEnabled(flag: String): StateFlow<Boolean> = session.featureFlag(flag)
@@ -760,10 +789,11 @@ Related_tickets: N/A
 */
 package {project_package}.sdk.members.api.surface
 
+import kotlinx.coroutines.CoroutineScope
+
 import {project_package}.sdk.kernel.annotations.{Project}InternalApi
 import {project_package}.sdk.kernel.models.types.primitives.LanguageTag
 import {project_package}.sdk.members.api.models.OtpChallenge
-import {project_package}.sdk.members.application.dtos.HandshakeDto
 import {project_package}.sdk.members.application.dtos.LoginDto
 import {project_package}.sdk.members.application.orchestration.services.SessionService
 
@@ -771,20 +801,20 @@ import {project_package}.sdk.members.application.orchestration.services.SessionS
 @{Project}InternalApi
 public object AccountSurfaceFactory {
     /**
-     * Builds the internal DefaultAccount with the stored language and the handshake AccountWiring
-     * read at Ready (`null` when the core held none). The runtime only sees the returned Account,
-     * never the Default.
+     * Builds the internal DefaultAccount with the stored language. The handshake flows follow
+     * `session.handshake` on `scope`, the SDK scope, so a read that succeeds after an offline
+     * start reaches them. The runtime only sees the returned Account, never the Default.
      */
     public fun create(
         session: SessionService,
         toOtpChallenge: (LoginDto) -> OtpChallenge,
         storedLanguage: LanguageTag,
-        handshake: HandshakeDto?,
+        scope: CoroutineScope,
     ): Account = DefaultAccount(
         session = session,
         toOtpChallenge = toOtpChallenge,
         storedLanguage = storedLanguage,
-        handshakeDto = handshake,
+        scope = scope,
     )
 }
 """
@@ -932,9 +962,11 @@ import {project_package}.sdk.shared.common.api.models.SdkResult
 /**
  * The desk surface: the host's one read of the lending desk and its reply draft.
  *
- * Purpose: A host reads the desk digest, drafts a notice for one item and dismisses an item
- * without seeing a core record or an application DTO. The interface states the thread,
- * cancellation and error guarantees; DefaultDesk and the fake in :sdk:testing-android satisfy it.
+ * Purpose: A host reads the desk digest, drafts a notice for one item and dismisses an item without
+ * seeing a core record or an application DTO. The interface states the thread, cancellation and
+ * error guarantees; DefaultDesk and the fake in :sdk:testing-android satisfy it. Every call returns
+ * an `SdkResult`, so a refusal arrives as a mapped `SdkError` with its registry code and never as
+ * an exception, and the digest flow keeps its last value for a screen that subscribes later.
  *
  * Threading: The digest flow is collector-scoped; both suspend members are main-safe and
  * cancellable.
@@ -996,7 +1028,9 @@ import {project_package}.sdk.shared.common.api.models.SdkResult
  * Purpose: One host entry point for the message flow and its voice note. `send` records a typed
  * message; `startVoiceNote` starts the bounded capture and `stopVoiceNote` stops it, and the
  * transcript reaches the thread as messages. The interface states the thread and cancellation
- * guarantees; DefaultConversation and the fake in :sdk:testing-android satisfy it.
+ * guarantees; DefaultConversation and the fake in :sdk:testing-android satisfy it. Every result is
+ * an `SdkResult`, so a refused message or a busy microphone arrives as a mapped `SdkError`, and no
+ * member exposes a core record or a recording file.
  *
  * Threading: Every member is main-safe; send is cancellable and returns after the core records
  * the message; the voice-note pair is one operation and a cancellation stops capture first.
@@ -1058,9 +1092,11 @@ import {project_package}.sdk.shared.common.api.models.SdkResult
  * The diagnostics surface: the host's one redacted-log path.
  *
  * Purpose: A host logs an entry into the SDK's ring buffer and exports the redacted bundle for a
- * support report without naming an internal logger or a core type. The interface states the
- * thread, cancellation and redaction guarantees; DefaultDiagnostics and the fake in
- * :sdk:testing-android satisfy it.
+ * support report without naming an internal logger or a core type. The interface states the thread,
+ * cancellation and redaction guarantees; DefaultDiagnostics and the fake in :sdk:testing-android
+ * satisfy it. Nothing a host logs leaves the device unless the user shares the exported bundle,
+ * every value passes the SDK's redactor first, and `lastCrash` answers the last crash report the
+ * SDK kept, or null.
  *
  * Threading: Every member is main-safe; the export is cancellable and the log write never
  * blocks.
@@ -1168,7 +1204,10 @@ import {project_package}.sdk.shared.common.api.models.SdkResult
  * operation per handler call, the state flow the relay feeds and the one event flow. The class
  * maps event and pending-approval DTOs to public models. It reads the relay only through the
  * application-owned `CirculationEventsContract`, so this project compiles without the domain
- * project the relay's sink side implements (S-68).
+ * project the relay's sink side implements (S-68). It starts the first approval snapshot when the
+ * Ready graph builds it, and another whenever a collector arrives while no snapshot has succeeded
+ * (`CirculationEventsContract.requestApprovals`), so `pendingApprovals` leaves `Loading` without
+ * the host calling `listApprovals`, and a retry after a failed read reads again.
  *
  * Implements: `Circulation`
  */
@@ -1351,9 +1390,24 @@ internal class DefaultCirculation(
         requestedAt = dto.requestedAt,
     )
 
+    /**
+     * `Loading` until the relay publishes a successful snapshot, then the reconciled list. The
+     * readiness read starts below; each collector that arrives while no answer is published asks
+     * for another, so a host's retry after a failed read reads again.
+     */
     public override val pendingApprovals: StateFlow<Loadable<List<PendingApproval>>> =
-        relay.pendingApprovals.map(::toPendingState)
-            .stateIn(scope, SharingStarted.Eagerly, toPendingState(relay.pendingApprovals.value))
+        relay.pendingApprovals.map(::toPendingState).stateIn(
+            scope,
+            CollectorArrivalSharing(SharingStarted.Eagerly) {
+                relay.requestApprovals(onListApprovals)
+            },
+            toPendingState(relay.pendingApprovals.value),
+        )
+
+    init {
+        // Readiness: the surface exists only in a Ready graph, so its first snapshot starts here.
+        relay.requestApprovals(onListApprovals)
+    }
 
     public override suspend fun startRun(
         goal: RunGoal,
@@ -1404,6 +1458,73 @@ internal class DefaultCirculation(
 }
 """
 rule = "The read is one cache-only application call; the refresh is one async application call over the loan-terms route; the flow is filtered from the one events flow, carries the Cancellation: and Threading: sections and never starts a second core subscription or a poll. No member exposes a route, an instruction, an objective, a tool, a provider or a model."
+collector_arrival_sharing_example = """
+// android/sdk/lending/api/src/main/kotlin/{project_package_path}/sdk/lending/api/surface/CollectorArrivalSharing.kt
+/*
+# CollectorArrivalSharing
+The sharing strategy that reports every collector arrival (own file per L-148).
+
+## Provides
+- The inner strategy's start and stop commands, passed through unchanged
+- One callback per rise in the collector count, so a loadable state can ask for an answer again
+
+## Architecture Layer: api
+## Bounded Context: lending
+## Gradle Project: :sdk:lending:api
+## Team: {team}
+
+Created_on: 8th-Dec-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+package {project_package}.sdk.lending.api.surface
+
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.channelFlow
+import kotlinx.coroutines.launch
+
+import {project_package}.sdk.kernel.annotations.{Project}InternalApi
+
+/**
+ * A `SharingStarted` that starts and stops like `inner` and calls `onArrival` per new collector.
+ *
+ * Purpose: `Circulation.pendingApprovals` stays `Loading` until a snapshot read succeeds, and a
+ * host retries by cancelling its collector and collecting again. A `stateIn` flow hides that from
+ * its upstream, so this strategy watches the subscription count `stateIn` hands every strategy
+ * and calls `onArrival` whenever the count rises; `DefaultCirculation` and the runtime's
+ * `CirculationGate` pass a callback that starts another reconciled read while no answer is
+ * published. The count flow buffers every change, so a cancel followed at once by a new collector
+ * is still seen. The commands of `inner` pass through unchanged, so eager and while-subscribed
+ * sharing keep their timing.
+ *
+ * Threading: `onArrival` runs on the sharing coroutine's scope; it launches and never blocks.
+ */
+@{Project}InternalApi
+public class CollectorArrivalSharing(
+    private val inner: SharingStarted,
+    private val onArrival: () -> Unit,
+) : SharingStarted {
+    public override fun command(
+        subscriptionCount: StateFlow<Int>,
+    ): Flow<kotlinx.coroutines.flow.SharingCommand> = channelFlow {
+        launch {
+            var collectors = 0
+            subscriptionCount.collect { count: Int ->
+                if (count > collectors) onArrival()
+                collectors = count
+            }
+        }
+        inner.command(subscriptionCount).collect { command -> send(command) }
+    }
+}
+"""
 
 [surfaces]
 note = """

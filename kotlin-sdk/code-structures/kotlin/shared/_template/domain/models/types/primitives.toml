@@ -162,7 +162,8 @@ The goal a user starts a run with, trimmed and length-capped before it leaves th
 ## Provides
 - One value type for every goal path: typed, dictated and read from a voice note in the Latin-script
   variant
-- The cap and the non-blank rule, validated once at construction
+- The rust-sdk goal rule (trim, non-blank, scalar cap, control and bidi refusals) plus the
+  unpaired-surrogate refusal, validated once at construction
 - A `toString` that prints the text only when a caller deliberately asks for it
 
 ## Architecture Layer: domain
@@ -189,36 +190,47 @@ import {project_package}.sdk.lending.domain.errors.LendingError
 /**
  * The goal of a run, as the user stated it.
  *
- * Purpose: Wraps the goal string so a command cannot carry an empty, whitespace-padded or over-long
- * goal, and so the cap is read from `CirculationConstants` in exactly one place. A goal can arrive
- * typed in the assistant, dictated as a voice note in the Latin-script variant and transcribed, or
- * prefilled from a notification ("renew the loan before the 12th"); all three become a `GoalText`
- * through `of`, and the handler never re-checks the length. The wrapped value is the only user text
- * in the lending domain that reaches the core, and it is never logged.
+ * Purpose: Wraps the goal string so a command cannot carry an empty, whitespace-padded, over-long
+ * or unsafe goal, and keeps the rule in one place: `of` applies rust-sdk's `GoalText::new` check
+ * for check, and `StartRunCommand.validate` calls the same `of`, so the device and the core never
+ * disagree about a goal. A goal can arrive typed in the assistant, dictated as a voice note in the
+ * Latin-script variant and transcribed, or prefilled from a notification ("renew the loan before
+ * the 12th"); all three become a `GoalText` through `of`, and the handler never re-checks it. The
+ * wrapped value is the only user text in the lending domain that reaches the core, and it is
+ * never logged.
  *
  * Invariants:
+ * - The text holds no unpaired UTF-16 surrogate; one is refused before any conversion, because
+ *   the core's UTF-8 boundary would otherwise replace it silently
+ * - Its ends carry no Unicode White_Space, the set rust-sdk's `str::trim` removes, so a lone
+ *   U+0085 is a blank goal
  * - The trimmed text is not blank
  * - It holds at most `CirculationConstants.MAX_GOAL_CHARS` Unicode scalars (code points), the
  *   count rust-sdk's `GoalText::new` applies, so an emoji counts once and both sides agree
+ * - It carries no C0 or C1 control except a line feed, and no bidi embedding, override or
+ *   isolate (U+202A to U+202E, U+2066 to U+2069)
  *
  * Business Implications:
  * - An empty goal is refused on the device, before a network call
  * - A pasted paragraph cannot become a run; the user is asked to shorten it
+ * - A goal the core would refuse for a control or bidi character is refused here first, with the
+ *   same rule
  *
  * Recovery Guidance:
  * - Empty: ask the user to say what they want done
  * - Too long: show the cap and ask for a shorter goal
+ * - A control, bidi or broken character: ask the user to retype the goal instead of pasting it
  *
  * Usage Context:
  * - `StartRunCommand.goal` and `RunGoal.text` in params
- * - `GoalTextValidator`, which only trims for display
+ * - `StartRunCommand.validate` and `StartRunHandler`, which both call `of`
  *
  * Threading: Immutable and pure; safe from any thread.
  *
  * Created_on: 22nd-Oct-2026
  * Created_by: Rusty
- * Updated_on: N/A
- * Updated_by: N/A
+ * Updated_on: 8th-Dec-2026
+ * Updated_by: Rusty
  * Reviewed_by: Tech Lead
  * Review_date: N/A
  * Domain_expert: Product Owner
@@ -230,8 +242,8 @@ public value class GoalText private constructor(public val value: String) {
     /**
      * Whether the goal is short enough to show in one line.
      *
-     * Purpose: A pure derived read for the api layer's chip; it never changes the value and is
-     * not a second validation.
+     * Purpose: A pure derived read for the api layer's chip; it never changes the value and is not
+     * a second validation. It counts scalars, as the cap does, so an emoji counts once.
      *
      * Created_on: 22nd-Oct-2026
      * Created_by: Rusty
@@ -248,21 +260,23 @@ public value class GoalText private constructor(public val value: String) {
     /**
      * The validated construction path.
      *
-     * Purpose: Trims the user's text and enforces the two invariants, returning the module error
-     * that names the failure. Trimming here means every downstream comparison sees the same text
-     * and no handler needs to normalise it.
+     * Purpose: Applies the one goal rule and returns the module error that names the failure:
+     * unpaired surrogates first, then rust-sdk's order of trim, blank, scalar cap, control and
+     * bidi checks. Trimming here means every downstream comparison sees the same text and no
+     * handler needs to normalise it, and calling it from the command keeps one validator.
      *
      * Parameters:
      * - `value`: the goal exactly as the host or the transcriber produced it
      *
      * Returns:
-     * `Outcome.Ok(GoalText)` for a non-blank text within the cap; otherwise
-     * `Outcome.Err(LendingError.GoalBlank)` or `Outcome.Err(LendingError.GoalTooLong(limit))`.
+     * `Outcome.Ok(GoalText)` for a valid goal; otherwise `Outcome.Err` with
+     * `LendingError.GoalUnpairedSurrogate`, `GoalBlank`, `GoalTooLong(limit)`,
+     * `GoalControlCharacter` or `GoalBidiOverride`.
      *
      * Created_on: 22nd-Oct-2026
      * Created_by: Rusty
-     * Updated_on: N/A
-     * Updated_by: N/A
+     * Updated_on: 8th-Dec-2026
+     * Updated_by: Rusty
      * Reviewed_by: Tech Lead
      * Review_date: N/A
      * Domain_expert: Product Owner
@@ -270,13 +284,54 @@ public value class GoalText private constructor(public val value: String) {
      */
     public companion object {
         public fun of(value: String): Outcome<GoalText, LendingError> {
-            val text: String = value.trim()
+            // Edge case: a lone surrogate has no scalar value, so it is refused before the trim
+            // and the count read the text as code points.
+            if (hasUnpairedSurrogate(value)) return Outcome.Err(LendingError.GoalUnpairedSurrogate)
+            val text: String = value.trim(::isWhiteSpace)
             if (text.isEmpty()) return Outcome.Err(LendingError.GoalBlank)
             if (text.codePointCount(0, text.length) > CirculationConstants.MAX_GOAL_CHARS) {
                 return Outcome.Err(LendingError.GoalTooLong(CirculationConstants.MAX_GOAL_CHARS))
             }
+            if (text.codePoints().anyMatch(::isForbiddenControl)) {
+                return Outcome.Err(LendingError.GoalControlCharacter)
+            }
+            if (text.codePoints().anyMatch(::isBidiControl)) {
+                return Outcome.Err(LendingError.GoalBidiOverride)
+            }
             return Outcome.Ok(GoalText(text))
         }
+
+        /** True when a high surrogate lacks its low half or a low surrogate stands alone. */
+        private fun hasUnpairedSurrogate(value: String): Boolean {
+            var index = 0
+            while (index < value.length) {
+                val char: Char = value[index]
+                val paired: Boolean = char.isHighSurrogate() &&
+                    index + 1 < value.length && value[index + 1].isLowSurrogate()
+                if (!paired && char.isSurrogate()) return true
+                index += if (paired) 2 else 1
+            }
+            return false
+        }
+
+        /** Unicode White_Space, the set rust-sdk's `char::is_whitespace` and `str::trim` use. */
+        private fun isWhiteSpace(char: Char): Boolean =
+            java.lang.Character.isSpaceChar(char) ||
+                char.code == CirculationConstants.GOAL_NEXT_LINE ||
+                char.code in CirculationConstants.GOAL_TRIMMED_CONTROL_FIRST..
+                CirculationConstants.GOAL_TRIMMED_CONTROL_LAST
+
+        /** A C0 or C1 control other than the line feed rust-sdk keeps inside a goal. */
+        private fun isForbiddenControl(codePoint: Int): Boolean =
+            java.lang.Character.isISOControl(codePoint) &&
+                codePoint != CirculationConstants.GOAL_LINE_FEED
+
+        /** A bidi embedding, override or isolate, which rust-sdk refuses as `BidiOverride`. */
+        private fun isBidiControl(codePoint: Int): Boolean =
+            codePoint in CirculationConstants.GOAL_BIDI_EMBEDDING_FIRST..
+                CirculationConstants.GOAL_BIDI_EMBEDDING_LAST ||
+                codePoint in CirculationConstants.GOAL_BIDI_ISOLATE_FIRST..
+                CirculationConstants.GOAL_BIDI_ISOLATE_LAST
     }
 }
 """
@@ -318,7 +373,8 @@ import {project_package}.sdk.kernel.models.types.results.Outcome
  * Purpose: Wraps the code string so a command cannot carry an empty, over-long or non-digit code,
  * and so the length comes from `CoreConstants.OTP_CODE_LENGTH` in exactly one place. The value is
  * never logged, never copied into saved state and never formatted; a test asserts the boundaries
- * with the kernel constant as its only limit.
+ * with the kernel constant as its only limit. A refused code never reaches the core, so it never
+ * spends a verification attempt.
  *
  * Invariants:
  * - The text is exactly `CoreConstants.OTP_CODE_LENGTH` characters long
@@ -388,7 +444,17 @@ package {project_package}.sdk.kernel.models.types.primitives
 import {project_package}.sdk.kernel.errors.KernelError
 import {project_package}.sdk.kernel.models.types.results.Outcome
 
-/** The key of one accessibility node in a `ScreenTree`. Since: 1.0.0 */
+/**
+ * The key of one accessibility node in a `ScreenTree`.
+ *
+ * Purpose: Identifies one node of the copied accessibility tree, so a device action names its
+ * target by the index the core read rather than by a live platform node that may be recycled. `of`
+ * refuses a negative index, the key is meaningful only within the `ScreenTree` it came from, and a
+ * new screen read issues new keys, so an action against a stale key fails in the adapter instead of
+ * touching the wrong element.
+ *
+ * Since: 1.0.0
+ */
 @JvmInline
 public value class NodeId(public val value: Int) {
     public companion object {
@@ -621,6 +687,20 @@ import {project_package}.sdk.kernel.constants.KernelConstants
 import {project_package}.sdk.kernel.errors.KernelError
 import {project_package}.sdk.kernel.models.types.results.Outcome
 
+/**
+ * A BCP 47 language tag the core and the handshake exchange.
+ *
+ * Purpose: Carries the agent language a user picks and the tags the handshake lists, validated
+ * for RFC 5646 syntax only, as `shared-vocabularies.toml [values.language]` requires: the
+ * supported set is the server's handshake list, never a compiled table, so `parse` never asks
+ * whether a language exists. It parses the RFC 5646 grammar itself rather than through
+ * `Locale.Builder`, which refuses a digit extension singleton such as `en-0-abc`, and it adds the
+ * rule a well-formed tag needs and the platform skips: no variant and no extension singleton may
+ * repeat, ignoring case, before the private-use `x` subtag. The value keeps the caller's
+ * spelling, because the core compares tags case-insensitively.
+ *
+ * Since: 1.0.0
+ */
 @JvmInline
 public value class LanguageTag private constructor(public val value: String) {
     public companion object {
@@ -628,13 +708,7 @@ public value class LanguageTag private constructor(public val value: String) {
             if (raw.isBlank() || raw.length > KernelConstants.MAX_LANGUAGE_TAG_LEN) {
                 return Outcome.Err(KernelError.InvalidInput("languageTag"))
             }
-            val wellFormed: Boolean = try {
-                Locale.Builder().setLanguageTag(raw).build()
-                true
-            } catch (_: RuntimeException) {
-                false
-            }
-            return if (wellFormed && !repeatsSubtag(raw)) {
+            return if (isWellFormed(raw) && !repeatsSubtag(raw)) {
                 Outcome.Ok(LanguageTag(raw))
             } else {
                 Outcome.Err(KernelError.InvalidInput("languageTag"))
@@ -642,20 +716,74 @@ public value class LanguageTag private constructor(public val value: String) {
         }
 
         /**
+         * True when `raw` matches the RFC 5646 section 2.1 grammar, ignoring case: a `langtag`
+         * (language with up to three extlangs, script, region, variants, extensions whose
+         * singleton is any letter but `x` or any digit, and private use), a `privateuse` tag or
+         * one of the irregular grandfathered tags.
+         */
+        private fun isWellFormed(raw: String): Boolean {
+            if (!raw.all { it == '-' || isAsciiLetter(it) || it in '0'..'9' }) return false
+            val tag: String = raw.lowercase(Locale.ROOT)
+            if (tag in IRREGULAR_GRANDFATHERED) return true
+            val subtags: List<String> = tag.split('-')
+            if (subtags.any { it.isEmpty() || it.length > MAX_SUBTAG_LEN }) return false
+            if (subtags.first() == PRIVATE_USE) return isPrivateUse(subtags)
+            val language: String = subtags.first()
+            if (language.length < 2 || !language.all(::isAsciiLetter)) return false
+            var index = 1
+            if (language.length <= 3) {
+                var extlangs = 0
+                while (extlangs < 3 && index < subtags.size && isAlpha(subtags[index], 3)) {
+                    index += 1
+                    extlangs += 1
+                }
+            }
+            if (index < subtags.size && isAlpha(subtags[index], 4)) index += 1
+            if (index < subtags.size && isRegion(subtags[index])) index += 1
+            while (index < subtags.size && isVariant(subtags[index])) index += 1
+            while (index < subtags.size && isSingleton(subtags[index])) {
+                val first: Int = index + 1
+                index = first
+                while (index < subtags.size && subtags[index].length >= 2) index += 1
+                if (index == first) return false
+            }
+            if (index < subtags.size && subtags[index] == PRIVATE_USE) {
+                return isPrivateUse(subtags.drop(index))
+            }
+            return index == subtags.size
+        }
+
+        /** `x` followed by at least one subtag of one to eight letters or digits. */
+        private fun isPrivateUse(subtags: List<String>): Boolean = subtags.size > 1
+
+        /** An extension singleton: one letter other than `x`, or one digit (RFC 5646 2.2.6). */
+        private fun isSingleton(subtag: String): Boolean =
+            subtag.length == 1 && subtag != PRIVATE_USE
+
+        /** Two letters, or three digits. */
+        private fun isRegion(subtag: String): Boolean =
+            isAlpha(subtag, 2) || (subtag.length == 3 && subtag.all { it in '0'..'9' })
+
+        private fun isAlpha(subtag: String, length: Int): Boolean =
+            subtag.length == length && subtag.all(::isAsciiLetter)
+
+        private fun isAsciiLetter(char: Char): Boolean = char in 'a'..'z' || char in 'A'..'Z'
+
+        /**
          * True when a variant or an extension singleton repeats, ignoring case, before the
-         * private-use `x` subtag (RFC 5646 sections 2.2.5 and 2.2.6), a rule Locale.Builder does
-         * not apply. A private-use tag (`x-...`) and an irregular grandfathered tag (`i-...`) carry
-         * neither, and a regular grandfathered tag never repeats one.
+         * private-use `x` subtag (RFC 5646 sections 2.2.5 and 2.2.6). A private-use tag (`x-...`)
+         * and an irregular grandfathered tag (`i-...`) carry neither, and a regular grandfathered
+         * tag never repeats one.
          */
         private fun repeatsSubtag(raw: String): Boolean {
             val subtags: List<String> = raw.lowercase(Locale.ROOT).split('-')
-            if (subtags.first() == "x" || subtags.first() == "i") return false
+            if (subtags.first() == PRIVATE_USE || subtags.first() == "i") return false
             val variants: MutableSet<String> = HashSet()
             val singletons: MutableSet<String> = HashSet()
             var inExtension = false
             for (subtag in subtags.drop(1)) {
                 when {
-                    subtag == "x" -> return false
+                    subtag == PRIVATE_USE -> return false
                     subtag.length == 1 -> {
                         if (!singletons.add(subtag)) return true
                         inExtension = true
@@ -668,7 +796,20 @@ public value class LanguageTag private constructor(public val value: String) {
 
         /** A variant is five to eight characters, or four that start with a digit. */
         private fun isVariant(subtag: String): Boolean =
-            subtag.length in 5..8 || (subtag.length == 4 && subtag[0].isDigit())
+            subtag.length in 5..MAX_SUBTAG_LEN || (subtag.length == 4 && subtag[0].isDigit())
+
+        /** The private-use singleton. */
+        private const val PRIVATE_USE: String = "x"
+
+        /** The longest subtag RFC 5646 allows. */
+        private const val MAX_SUBTAG_LEN: Int = 8
+
+        /** RFC 5646 section 2.2.8's irregular grandfathered tags; no grammar rule spells them. */
+        private val IRREGULAR_GRANDFATHERED: Set<String> = setOf(
+            "en-gb-oed", "i-ami", "i-bnn", "i-default", "i-enochian", "i-hak", "i-klingon",
+            "i-lux", "i-mingo", "i-navajo", "i-pwn", "i-tao", "i-tay", "i-tsu", "sgn-be-fr",
+            "sgn-be-nl", "sgn-ch-de",
+        )
     }
 }
 """

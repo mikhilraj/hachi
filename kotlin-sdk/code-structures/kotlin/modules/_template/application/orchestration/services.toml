@@ -299,8 +299,9 @@ public class KioskControllerService(
     /**
      * Takes a screenshot and hands the raw pixels across.
      *
-     * Purpose: The core grids and encodes the image; Kotlin only captures, copies and downscales
-     * to the requested long edge (L-23). The method never encodes a JPEG and never writes a file.
+     * Purpose: The core grids and encodes the image; Kotlin only captures, copies and downscales to
+     * the requested long edge (L-23). The method never encodes a JPEG and never writes a file. Each
+     * call is a fresh capture.
      *
      * Parameters:
      * - `maxLongEdge`: the pixel cap the core asks for; the adapter downscales to it
@@ -430,12 +431,14 @@ import {project_package}.sdk.shared.core.domain.models.valueobjects.Handshake
 /**
  * The members session: sign-in, language, pairing, the handshake facts and the feature flags.
  *
- * Purpose: Owns the flags as observable state. `featureFlag` hands every reader of one flag the
- * same state, created on first read, and `publishFeatureFlags` (called whenever the session reads
- * the account's flags from the core, `readHandshake` included) updates every state at once, so a
- * collector that already holds a flag sees each later change; a flag the core never named reads
- * false. `readHandshake` is the one read of `AccountApi.handshake()`: `AccountWiring` awaits it at
- * Ready and hands the DTO to the account surface.
+ * Purpose: Owns the flags and the handshake as observable state. `featureFlag` hands every reader
+ * of one flag the same state, created on first read, and `publishFeatureFlags` (called whenever
+ * the session reads the account's flags from the core, `readHandshake` included) updates every
+ * state at once, so a collector that already holds a flag sees each later change; a flag the core
+ * never named reads false. `readHandshake` is the one read of `AccountApi.handshake()`:
+ * `AccountWiring` awaits it at Ready, and every successful read, an offline start's later one
+ * included, replaces `handshake`, the state both `Account.handshake` and
+ * `Account.supportedLanguages` derive from.
  */
 @OptIn({Project}InternalApi::class)
 @{Project}InternalApi
@@ -445,6 +448,14 @@ public class SessionService(
     private val flagLock: Any = Any()
     private var enabledFlags: Set<String> = emptySet()
     private val flagStates: MutableMap<String, MutableStateFlow<Boolean>> = HashMap()
+    private val handshakeState: MutableStateFlow<HandshakeDto?> = MutableStateFlow(null)
+
+    /**
+     * The latest handshake a read returned: `null` until `readHandshake` first succeeds, then
+     * replaced by every later successful read, so a handshake recovered after an offline start
+     * reaches each collector of the account surface.
+     */
+    public val handshake: StateFlow<HandshakeDto?> = handshakeState.asStateFlow()
 
     /** The one shared state of `flag`; it follows every later publish. */
     public fun featureFlag(flag: String): StateFlow<Boolean> = synchronized(flagLock) {
@@ -463,14 +474,16 @@ public class SessionService(
     }
 
     /**
-     * Reads the facts the core kept from its start-up handshake and publishes its feature flags.
-     * An offline start that holds no handshake yet answers the core's error and changes nothing.
+     * Reads the facts the core kept from its start-up handshake and publishes its feature flags
+     * and `handshake`. An offline start that holds no handshake yet answers the core's error and
+     * changes nothing; the first later read that succeeds publishes it.
      */
     public suspend fun readHandshake(): Outcome<HandshakeDto, ApplicationError> =
         when (val result = core.handshake()) {
             is Outcome.Ok -> {
                 val dto: HandshakeDto = result.value.toDto()
                 publishFeatureFlags(dto.features.toSet())
+                handshakeState.value = dto
                 Outcome.Ok(dto)
             }
             is Outcome.Err -> Outcome.Err(ApplicationError.from(result.error))
@@ -592,9 +605,11 @@ import {project_package}.sdk.lending.application.dtos.PendingApprovalDto
  * The event and approval face of the relay that `:sdk:lending:api` reads.
  *
  * Purpose: Names only application DTOs and kernel values, so `DefaultCirculation` compiles on
- * `implementation(project(":sdk:lending:application"))` alone: the relay class also implements
- * the domain `AgentEventSinkContract`, and an `:api` project never sees a domain project (S-68).
+ * `implementation(project(":sdk:lending:application"))` alone: the relay class also implements the
+ * domain `AgentEventSinkContract`, and an `:api` project never sees a domain project (S-68).
  * `CoreEventRelayService` is the one implementation; the runtime passes it as this contract.
+ * Besides the event flow and the approval state it offers `syncApprovals` for a host's own read and
+ * `requestApprovals` for the surface's background read at readiness and on each collector arrival.
  */
 @{Project}InternalApi
 public interface CirculationEventsContract {
@@ -605,13 +620,22 @@ public interface CirculationEventsContract {
     public val pendingApprovals: StateFlow<List<PendingApprovalDto>?>
 
     /**
-     * Reads the open approvals through `read` and publishes the answer, reconciled with every
-     * approval change the relay drained while the read was in flight; returns `read`'s answer.
-     * One read runs at a time: a later call waits until an earlier one has published.
+     * Reads the open approvals through `read` and publishes the answer, sorted newest first and
+     * reconciled with every approval change the relay drained while the read was in flight;
+     * returns `read`'s answer. One read runs at a time, and a call returns only after the drain
+     * has published its answer, so a later call's read starts after the earlier publication.
      */
     public suspend fun <E> syncApprovals(
         read: suspend () -> Outcome<List<PendingApprovalDto>, E>,
     ): Outcome<List<PendingApprovalDto>, E>
+
+    /**
+     * Starts one such read on the relay's scope and returns at once. The read runs only if no
+     * answer is published when its window opens, so a request made while another read is in
+     * flight costs nothing, and a failed read leaves `pendingApprovals` `null` for the next
+     * request to read again.
+     */
+    public fun requestApprovals(read: suspend () -> Outcome<List<PendingApprovalDto>, *>)
 
     /** Removes one decided approval, in order with the core's events. */
     public fun onApprovalResolved(id: ApprovalId)
@@ -676,9 +700,11 @@ import {project_package}.sdk.shared.core.domain.models.valueobjects.CoreEvent
  * later sees only later events (replay 0). An approval read runs between a start and an end
  * marker in the same inbox, so the approval changes drained while the read was in flight are
  * applied again over its answer and a late answer cannot resurrect or erase an approval. One
- * coroutine `Mutex` serialises the read windows, so an older read can never publish after a
- * newer one, while event delivery never waits for it. The state stays `null` until the first
- * successful answer, and the list is newest first.
+ * coroutine `Mutex` serialises the read windows, and a window closes only after the drain has
+ * acknowledged its end marker, so an older read can never publish after a newer one and a second
+ * read starts after the first has published, while event delivery never waits for the window. The
+ * state stays `null` until the first successful answer, and the list is newest first, a snapshot
+ * sorted by `requestedAt` before the drained changes are applied.
  */
 @OptIn({Project}InternalApi::class)
 @{Project}InternalApi
@@ -689,7 +715,11 @@ public class CoreEventRelayService(
     private sealed interface Input {
         data class Event(val value: CoreEvent) : Input
         class ReadStarted(val token: Any) : Input
-        class ReadFinished(val token: Any, val values: List<PendingApprovalDto>?) : Input
+        class ReadFinished(
+            val token: Any,
+            val values: List<PendingApprovalDto>?,
+            val published: CompletableDeferred<Unit>,
+        ) : Input
         data class Resolved(val id: ApprovalId) : Input
     }
 
@@ -698,7 +728,13 @@ public class CoreEventRelayService(
         data class Resolved(val id: ApprovalId) : Change
     }
 
-    private val inbox: Channel<Input> = Channel(Channel.UNLIMITED)
+    // Invariant: a read's end marker the drain never takes (it stopped) still releases the read.
+    private val inbox: Channel<Input> = Channel(
+        capacity = Channel.UNLIMITED,
+        onUndeliveredElement = { input: Input ->
+            (input as? Input.ReadFinished)?.published?.complete(Unit)
+        },
+    )
 
     private val delivery: CompletableDeferred<Unit> = CompletableDeferred()
 
@@ -740,8 +776,12 @@ public class CoreEventRelayService(
                     is Input.ReadFinished -> {
                         val missed: List<Change> = openReads.remove(input.token).orEmpty()
                         input.values?.let { answer: List<PendingApprovalDto> ->
-                            _pendingApprovals.value = missed.fold(answer, ::applyChange)
+                            // Business rule: a snapshot is newest first too, before the changes.
+                            val newestFirst: List<PendingApprovalDto> =
+                                answer.sortedByDescending { it.requestedAt.unixMillis }
+                            _pendingApprovals.value = missed.fold(newestFirst, ::applyChange)
                         }
+                        input.published.complete(Unit)
                     }
                     is Input.Resolved -> record(Change.Resolved(input.id))
                     is Input.Event -> {
@@ -770,20 +810,46 @@ public class CoreEventRelayService(
 
     public override suspend fun <E> syncApprovals(
         read: suspend () -> Outcome<List<PendingApprovalDto>, E>,
-    ): Outcome<List<PendingApprovalDto>, E> = readWindow.withLock {
-        // Invariant: one read window at a time, so the end markers reach the drain in the order
-        // the reads started and an older answer never replaces a newer one.
+    ): Outcome<List<PendingApprovalDto>, E> = readWindow.withLock { readInWindow(read) }
+
+    public override fun requestApprovals(
+        read: suspend () -> Outcome<List<PendingApprovalDto>, *>,
+    ) {
+        scope.launch {
+            readWindow.withLock {
+                // Checked inside the window: an earlier read that published ends this request.
+                if (_pendingApprovals.value == null) readInWindow(read)
+            }
+        }
+    }
+
+    /**
+     * One read window, run while `readWindow` is held: the start marker, `read`, the end marker,
+     * then the wait for the drain's acknowledgement that it applied the end marker.
+     *
+     * Purpose: Keeps the window open until the answer is published, so the next window's read
+     * cannot start while `pendingApprovals` still shows the older state. The markers go through
+     * the same inbox as the events, so the end marker reaches the drain after every approval
+     * change drained during the read, and the acknowledgement is completed by the drain or, when
+     * the drain has stopped, by the refused or undelivered marker, so the wait always ends.
+     */
+    private suspend fun <E> readInWindow(
+        read: suspend () -> Outcome<List<PendingApprovalDto>, E>,
+    ): Outcome<List<PendingApprovalDto>, E> {
         val token = Any()
+        val published: CompletableDeferred<Unit> = CompletableDeferred()
         inbox.trySend(Input.ReadStarted(token))
         var answer: List<PendingApprovalDto>? = null
-        try {
-            val result = read()
-            if (result is Outcome.Ok) answer = result.value.toList()
-            result
+        val result: Outcome<List<PendingApprovalDto>, E> = try {
+            read().also { outcome -> if (outcome is Outcome.Ok) answer = outcome.value.toList() }
         } finally {
             // Closes the read on every path, cancellation included, so no change log outlives it.
-            inbox.trySend(Input.ReadFinished(token, answer))
+            if (inbox.trySend(Input.ReadFinished(token, answer, published)).isFailure) {
+                published.complete(Unit)
+            }
         }
+        published.await()
+        return result
     }
 
     public override fun onApprovalResolved(id: ApprovalId) {

@@ -282,8 +282,9 @@ internal object LocalNotificationFactory {
     /**
      * Builds a desk-digest notification.
      *
-     * Purpose: Tells the user that the lending desk has new items without showing a sender's
-     * text; the surface name in the extras lets the host open the right list.
+     * Purpose: Tells the user that the lending desk has new items without showing a sender's text;
+     * the surface name in the extras lets the host open the right list. It never posts the
+     * notification itself. The poster decides when to show it.
      *
      * Parameters:
      * - `context`: the application context
@@ -380,7 +381,16 @@ import {project_package}.sdk.kernel.annotations.{Project}InternalApi
 import {project_package}.sdk.kiosk.application.orchestration.services.KioskControllerService
 import {project_package}.sdk.kiosk.application.orchestration.services.OverlayService
 
-/** The bundle the runtime holds; its properties are services, never adapters. */
+/**
+ * The bundle the runtime holds; its properties are services, never adapters.
+ *
+ * Purpose: What `DeviceFactory.create` returns to `:sdk:runtime`: the `KioskControllerService` the
+ * core's device callback drives and the `OverlayService` that `EventsWiring` forwards events to.
+ * Holding only application services keeps every adapter internal to `:sdk:kiosk:infrastructure`, so
+ * the runtime cannot reach a platform adapter directly, and the constructor is internal API, so a
+ * host can never build a second controller around adapters of its own. The bundle is immutable. It
+ * is built once per graph and dropped with it on shutdown.
+ */
 @OptIn({Project}InternalApi::class)
 @{Project}InternalApi
 public class DeviceComponents @{Project}InternalApi constructor(
@@ -396,9 +406,12 @@ The kiosk module's single cross-project factory for :sdk:runtime (own file per L
 
 ## Provides
 - Construction of all internal kiosk adapters and application services behind one boundary
-- The overlay strategy chosen once: the accessibility overlay, or the alert-window fallback when
-  the service is disabled and the host declared and was granted SYSTEM_ALERT_WINDOW
+- The overlay strategy chosen on every render: the accessibility overlay whenever the service is
+  connected, the alert-window fallback only while it is not and the host declared and was granted
+  SYSTEM_ALERT_WINDOW, and no overlay window at all on a watch
+- One effective watch flag (isWear or FEATURE_WATCH) for the controller and the overlay
 - Deferred text-input strategy selection on every entry so late accessibility attach is honoured
+- The component registry's install and reset, reached from the composition root
 
 ## Architecture Layer: infrastructure
 ## Bounded Context: kiosk
@@ -434,10 +447,12 @@ import {project_package}.sdk.kernel.annotations.{Project}InternalApi
 import {project_package}.sdk.kernel.errors.PortError
 import {project_package}.sdk.kernel.models.types.identifiers.RunId
 import {project_package}.sdk.kernel.models.types.results.Outcome
+import {project_package}.sdk.kiosk.application.orchestration.services.DeviceComponentService
 import {project_package}.sdk.kiosk.application.orchestration.services.KioskControllerService
 import {project_package}.sdk.kiosk.application.orchestration.services.OverlayService
 import {project_package}.sdk.kiosk.domain.interfaces.technicalcontracts.OverlayHostContract
 import {project_package}.sdk.kiosk.domain.interfaces.technicalcontracts.TextInputContract
+import {project_package}.sdk.kiosk.domain.models.valueobjects.OverlayState
 import {project_package}.sdk.kiosk.domain.models.valueobjects.TextEntry
 import {project_package}.sdk.kiosk.domain.specifications.TextEntryAllowedSpec
 import {project_package}.sdk.kiosk.infrastructure.adapters.AccessibilityInputMethodAdapter
@@ -454,7 +469,18 @@ import {project_package}.sdk.kiosk.infrastructure.constants.DeviceInfrastructure
 import {project_package}.sdk.kiosk.infrastructure.models.config.OverlayConfig
 import {project_package}.sdk.shared.core.domain.interfaces.technicalcontracts.CirculationCoreContract
 
-/** The kiosk module's one cross-project factory. */
+/**
+ * The kiosk module's one cross-project factory.
+ *
+ * Purpose: The only door from `:sdk:runtime` into `:sdk:kiosk:infrastructure`. `create` builds
+ * every internal adapter and the two application services behind the project boundary, so the
+ * runtime names no adapter. It decides once whether the device is a watch (`isWear` or the
+ * platform's `FEATURE_WATCH`) and hands that one flag to the controller and to the overlay
+ * wiring, so a watch answers `Unsupported` and never draws an overlay window. The phone overlay
+ * and the text input are chosen per call from the live accessibility service, because Android
+ * connects the service after `initialize`. `installComponents` and `detachComponents` fill and
+ * clear the component registry for `ComponentsPhase`.
+ */
 @OptIn({Project}InternalApi::class)
 @{Project}InternalApi
 public object DeviceFactory {
@@ -468,6 +494,32 @@ public object DeviceFactory {
      */
     public fun accessibilityService(): AccessibilityService? =
         DeviceComponentRegistry.attached() as? AccessibilityService
+
+    /**
+     * Fills the component registry when `initialize` runs.
+     *
+     * Purpose: `ComponentsPhase` calls it so the system-bound components find the service and
+     * the SDK scope; the registry also asks the system to bind the notification listener again,
+     * because a listener bound before `initialize` found the empty slot and unbound itself.
+     */
+    public fun installComponents(
+        service: DeviceComponentService,
+        scope: CoroutineScope,
+        context: Context,
+    ) {
+        DeviceComponentRegistry.install(service, scope, context)
+    }
+
+    /**
+     * Clears the component registry's service, scope and live components together; idempotent.
+     *
+     * Purpose: `ComponentsPhase.detachAll` calls it on shutdown, before the core closes, so a
+     * listener or service the system still binds finds the empty slot instead of a stopped SDK.
+     * Calling it twice is safe.
+     */
+    public fun detachComponents() {
+        DeviceComponentRegistry.reset()
+    }
 
     public fun create(
         scope: CoroutineScope,
@@ -483,24 +535,29 @@ public object DeviceFactory {
         )
         val screenshot = ScreenshotAdapter(context)
         val stopRun: (RunId) -> Unit = { runId -> scope.launch { core.cancelRun(runId) } }
-        // Business rule: the overlay is chosen once, here; the alert-window fallback only while
-        // the service is disabled and the host declared and was granted SYSTEM_ALERT_WINDOW.
-        val overlayHost: OverlayHostContract =
-            if (accessibility() == null && alertWindowAllowed(context)) {
-                AlertWindowOverlayAdapter(
-                    context = context,
-                    config = overlayConfig,
-                    main = mainDispatcher,
-                    stopRun = stopRun,
-                )
-            } else {
-                AccessibilityOverlayAdapter(
+        // Business rule: one watch flag, computed once, for the controller and the overlay (W2).
+        val watch: Boolean = isWear ||
+            context.packageManager.hasSystemFeature(PackageManager.FEATURE_WATCH)
+        val overlayHost: OverlayHostContract = if (watch) {
+            WatchOverlay
+        } else {
+            DeferredOverlayHost(
+                accessibility = accessibility,
+                serviceOverlay = AccessibilityOverlayAdapter(
                     accessibility = accessibility,
                     config = overlayConfig,
                     main = mainDispatcher,
                     stopRun = stopRun,
-                )
-            }
+                ),
+                alertWindow = AlertWindowOverlayAdapter(
+                    context = context,
+                    config = overlayConfig,
+                    main = mainDispatcher,
+                    stopRun = stopRun,
+                ),
+                alertWindowAllowed = { alertWindowAllowed(context) },
+            )
+        }
         val controller = KioskControllerService(
             screenReader = screenReader,
             screenshot = screenshot,
@@ -511,8 +568,7 @@ public object DeviceFactory {
                 timeoutMs = DeviceInfrastructureConstants.GESTURE_TIMEOUT_MS,
             ),
             textEntryAllowed = TextEntryAllowedSpec(),
-            isWear = isWear ||
-                context.packageManager.hasSystemFeature(PackageManager.FEATURE_WATCH),
+            isWear = watch,
         )
         return DeviceComponents(
             controller = controller,
@@ -551,6 +607,51 @@ public object DeviceFactory {
             return false
         }
         return info.requestedPermissions?.contains(permission) == true
+    }
+
+    /**
+     * Chooses the overlay on every render, so a service that connects after `create` is used.
+     *
+     * The service's own overlay whenever the accessibility service is connected; the
+     * alert-window fallback only while it is not and the host declared and was granted
+     * SYSTEM_ALERT_WINDOW (adapters.toml [platform_policy] overlay). Rendering through one
+     * dismisses the other, so a fallback window never stays up once the service connects.
+     */
+    private class DeferredOverlayHost(
+        private val accessibility: () -> AccessibilityService?,
+        private val serviceOverlay: OverlayHostContract,
+        private val alertWindow: OverlayHostContract,
+        private val alertWindowAllowed: () -> Boolean,
+    ) : OverlayHostContract {
+        override val visible: Boolean
+            get() = serviceOverlay.visible || alertWindow.visible
+
+        override suspend fun render(state: OverlayState): Outcome<Unit, PortError> {
+            if (accessibility() == null && alertWindowAllowed()) {
+                serviceOverlay.dismiss()
+                return alertWindow.render(state)
+            }
+            alertWindow.dismiss()
+            return serviceOverlay.render(state)
+        }
+
+        override suspend fun dismiss(): Outcome<Unit, PortError> {
+            alertWindow.dismiss()
+            return serviceOverlay.dismiss()
+        }
+    }
+
+    /**
+     * The overlay host of a watch: it draws no window (W2), so `render` answers
+     * `PortError.Unsupported` as the watch's controller does, and `dismiss` has nothing to do.
+     */
+    private object WatchOverlay : OverlayHostContract {
+        override val visible: Boolean = false
+
+        override suspend fun render(state: OverlayState): Outcome<Unit, PortError> =
+            Outcome.Err(PortError.Unsupported)
+
+        override suspend fun dismiss(): Outcome<Unit, PortError> = Outcome.Ok(Unit)
     }
 
     /**
@@ -847,6 +948,8 @@ internal class GestureAdapter(
 
 ## Provides
 - AccessibilityOverlayAdapter in :sdk:kiosk:infrastructure
+- On API 34+ a SurfaceControlViewHost overlay attached with attachAccessibilityOverlayToDisplay and
+  released on dismissal; on API 30-33 the service-owned TYPE_ACCESSIBILITY_OVERLAY dialog
 
 ## Architecture Layer: infrastructure
 ## Bounded Context: kiosk
@@ -855,8 +958,8 @@ internal class GestureAdapter(
 
 Created_on: 22nd-Oct-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 8th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tech Lead
 Review_date: N/A
 Domain_expert: Product Owner
@@ -871,7 +974,11 @@ import kotlinx.coroutines.withContext
 
 import android.accessibilityservice.AccessibilityService
 import android.app.AlertDialog
+import android.content.Context
 import android.content.res.Configuration
+import android.os.Build
+import android.view.Display
+import android.view.View
 import android.view.WindowManager
 
 import {project_package}.sdk.kernel.annotations.{Project}InternalApi
@@ -883,6 +990,26 @@ import {project_package}.sdk.kiosk.domain.models.valueobjects.OverlayState
 import {project_package}.sdk.kiosk.infrastructure.R
 import {project_package}.sdk.kiosk.infrastructure.models.config.OverlayConfig
 
+/**
+ * The overlay the accessibility service owns, used whenever the service is connected.
+ *
+ * Purpose: Shows the run's status, a pending approval's summary or the block title, with the stop
+ * control when the host enables it, in a window only the accessibility host may draw. On API 34
+ * and later the content is a view hosted in a `SurfaceControlViewHost`, built on a window context
+ * of the overlay type for the default display, and its `SurfaceControl` is attached with
+ * `attachAccessibilityOverlayToDisplay`; dismissal reparents that surface away from the display
+ * and releases the package and the host, so no surface outlives the overlay. On API 30 to 33 the
+ * service-owned `TYPE_ACCESSIBILITY_OVERLAY` dialog is kept, built on the service because only its
+ * window manager carries the accessibility token. Both paths read their strings from a
+ * configuration context in the configured locale.
+ *
+ * Implements: `OverlayHostContract`
+ *
+ * Api Level: 34+ attaches a `SurfaceControlViewHost` surface; 30-33 shows the service dialog.
+ *
+ * Threading: `render` and `dismiss` run on the injected main dispatcher, the one thread the view
+ * host, the dialog and the surface transaction are touched from.
+ */
 @OptIn({Project}InternalApi::class)
 internal class AccessibilityOverlayAdapter(
     private val accessibility: () -> AccessibilityService?,
@@ -896,6 +1023,10 @@ internal class AccessibilityOverlayAdapter(
 
     private var dialog: AlertDialog? = null
 
+    private var viewHost: android.view.SurfaceControlViewHost? = null
+
+    private var attachedSurface: android.view.SurfaceControlViewHost.SurfacePackage? = null
+
     public override suspend fun render(
         state: OverlayState,
     ): Outcome<Unit, PortError> = withContext(main) {
@@ -904,21 +1035,52 @@ internal class AccessibilityOverlayAdapter(
         val resources = Configuration(service.resources.configuration).apply {
             setLocale(Locale.forLanguageTag(config.locale.value))
         }
-        // The localized context is read for strings only: its WindowManager carries no
-        // accessibility token, so the dialog itself is built on the service (Android 15).
+        // The localized context is read for strings only; the window is never built on it.
         val strings = service.createConfigurationContext(resources)
         val message = if (config.blockScreenEnabled && state.block != null) {
             config.blockTitleOverride ?: strings.getString(R.string.{project}_sdk_block_title)
         } else {
             state.approval?.summary ?: state.statusText
         }
-        val builder = AlertDialog.Builder(service).setMessage(message).setCancelable(false)
         val runId = state.runId
-        if (config.showStopControl && runId != null) {
+        val stop: Pair<String, RunId>? = if (config.showStopControl && runId != null) {
             val label = config.stopLabelOverride
                 ?: strings.getString(R.string.{project}_sdk_overlay_stop)
-            builder.setNegativeButton(label) { _, _ -> stopRun(runId) }
+            label to runId
+        } else {
+            null
         }
+        val shown: Outcome<Unit, PortError> = try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                attachToDisplay(service, message, stop)
+            } else {
+                showDialog(service, message, stop)
+            }
+        } catch (_: WindowManager.BadTokenException) {
+            Outcome.Err(PortError.Unavailable)
+        } catch (_: SecurityException) {
+            Outcome.Err(PortError.Denied)
+        }
+        if (shown is Outcome.Ok) visible = true else dismissWindow()
+        shown
+    }
+
+    public override suspend fun dismiss(): Outcome<Unit, PortError> = withContext(main) {
+        dismissWindow()
+        Outcome.Ok(Unit)
+    }
+
+    /**
+     * API 30-33: the service-owned dialog; only the service's window manager has the token a
+     * `TYPE_ACCESSIBILITY_OVERLAY` window needs.
+     */
+    private fun showDialog(
+        service: AccessibilityService,
+        message: String,
+        stop: Pair<String, RunId>?,
+    ): Outcome<Unit, PortError> {
+        val builder = AlertDialog.Builder(service).setMessage(message).setCancelable(false)
+        if (stop != null) builder.setNegativeButton(stop.first) { _, _ -> stopRun(stop.second) }
         val next = builder.create()
         next.window?.apply {
             setType(WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY)
@@ -931,21 +1093,64 @@ internal class AccessibilityOverlayAdapter(
                 visible = false
             }
         }
-        try {
-            next.show()
-            dialog = next
-            visible = true
-            Outcome.Ok(Unit)
-        } catch (_: WindowManager.BadTokenException) {
-            Outcome.Err(PortError.Unavailable)
-        } catch (_: SecurityException) {
-            Outcome.Err(PortError.Denied)
-        }
+        next.show()
+        dialog = next
+        return Outcome.Ok(Unit)
     }
 
-    public override suspend fun dismiss(): Outcome<Unit, PortError> = withContext(main) {
-        dismissWindow()
-        Outcome.Ok(Unit)
+    /**
+     * API 34+: hosts the overlay view in a `SurfaceControlViewHost` and attaches its surface to
+     * the default display through the service; the view is built on a window context of the
+     * overlay type, the UI context Android 15's StrictMode requires. The window context is made
+     * straight from the service: its `createDisplayContext` reads the window service from a
+     * non-UI context, which StrictMode reports.
+     */
+    @androidx.annotation.RequiresApi(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
+    private fun attachToDisplay(
+        service: AccessibilityService,
+        message: String,
+        stop: Pair<String, RunId>?,
+    ): Outcome<Unit, PortError> {
+        val displays = service.getSystemService(Context.DISPLAY_SERVICE)
+            as? android.hardware.display.DisplayManager
+        val display: Display = displays?.getDisplay(Display.DEFAULT_DISPLAY)
+            ?: return Outcome.Err(PortError.Unavailable)
+        val ui: Context = service.createWindowContext(
+            display,
+            WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+            null,
+        )
+        val content: View = overlayContent(ui, message, stop)
+        val width: Int = ui.resources.displayMetrics.widthPixels
+        content.measure(
+            View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
+            View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED),
+        )
+        val hostToken: android.os.IBinder? = null
+        val host = android.view.SurfaceControlViewHost(ui, display, hostToken)
+        viewHost = host
+        host.setView(content, width, content.measuredHeight)
+        val surface = host.surfacePackage ?: return Outcome.Err(PortError.Unavailable)
+        attachedSurface = surface
+        service.attachAccessibilityOverlayToDisplay(display.displayId, surface.surfaceControl)
+        return Outcome.Ok(Unit)
+    }
+
+    /** The overlay's message and optional stop control, built in code on the UI context. */
+    private fun overlayContent(ui: Context, message: String, stop: Pair<String, RunId>?): View {
+        val layout = android.widget.LinearLayout(ui)
+        layout.orientation = android.widget.LinearLayout.VERTICAL
+        layout.alpha = config.overlayAlpha.coerceIn(0f, 1f)
+        val text = android.widget.TextView(ui)
+        text.text = message
+        layout.addView(text)
+        if (stop != null) {
+            val button = android.widget.Button(ui)
+            button.text = stop.first
+            button.setOnClickListener { stopRun(stop.second) }
+            layout.addView(button)
+        }
+        return layout
     }
 
     private fun dismissWindow() {
@@ -953,6 +1158,28 @@ internal class AccessibilityOverlayAdapter(
         dialog = null
         visible = false
         previous?.dismiss()
+        releaseSurface()
+    }
+
+    /**
+     * Detaches the API 34+ surface from the display and releases its package and host; a surface
+     * the platform already released is not reparented again.
+     */
+    private fun releaseSurface() {
+        val surface = attachedSurface
+        val host = viewHost
+        attachedSurface = null
+        viewHost = null
+        if (surface != null) {
+            val control = surface.surfaceControl
+            if (control.isValid) {
+                android.view.SurfaceControl.Transaction().use { transaction ->
+                    transaction.reparent(control, null).apply()
+                }
+            }
+            surface.release()
+        }
+        host?.release()
     }
 }
 
@@ -962,6 +1189,8 @@ internal class AccessibilityOverlayAdapter(
 
 ## Provides
 - AlertWindowOverlayAdapter in :sdk:kiosk:infrastructure
+- The fallback dialog on the default display's TYPE_APPLICATION_OVERLAY window context, with its
+  strings from a configuration context in the configured locale
 
 ## Architecture Layer: infrastructure
 ## Bounded Context: kiosk
@@ -988,6 +1217,7 @@ import android.app.AlertDialog
 import android.content.Context
 import android.content.res.Configuration
 import android.provider.Settings
+import android.view.Display
 import android.view.WindowManager
 
 import {project_package}.sdk.kernel.annotations.{Project}InternalApi
@@ -1002,9 +1232,13 @@ import {project_package}.sdk.kiosk.infrastructure.models.config.OverlayConfig
 /**
  * The overlay fallback while the accessibility service is disabled.
  *
- * Purpose: `DeviceFactory` selects it once, only when the host declared and was granted
- * SYSTEM_ALERT_WINDOW; it draws the dialog `AccessibilityOverlayAdapter` draws, in a
- * TYPE_APPLICATION_OVERLAY window of the application context. The grant is read again before
+ * Purpose: `DeviceFactory` renders through it only while the accessibility service is not
+ * connected and the host declared and was granted SYSTEM_ALERT_WINDOW, and dismisses it as soon as
+ * the service connects. It draws the dialog `AccessibilityOverlayAdapter` draws on API 30 to 33,
+ * in a `TYPE_APPLICATION_OVERLAY` window. Android 15's StrictMode reports a dialog built on the
+ * application context as an incorrect context use, so the dialog is built on a window context of
+ * that overlay type for the default display, created on the first render and reused; the strings
+ * still come from a configuration context in the configured locale. The grant is read again before
  * each render, because the user can revoke it in settings: a revoked grant answers
  * `PortError.Denied` and draws nothing.
  *
@@ -1025,6 +1259,9 @@ internal class AlertWindowOverlayAdapter(
 
     private var dialog: AlertDialog? = null
 
+    /** The default display's overlay window context, created on the first render. */
+    private var windowContext: Context? = null
+
     public override suspend fun render(
         state: OverlayState,
     ): Outcome<Unit, PortError> = withContext(main) {
@@ -1032,16 +1269,18 @@ internal class AlertWindowOverlayAdapter(
         if (!Settings.canDrawOverlays(context)) {
             return@withContext Outcome.Err(PortError.Denied)
         }
-        val resources = Configuration(context.resources.configuration).apply {
+        val ui: Context = overlayContext() ?: return@withContext Outcome.Err(PortError.Unavailable)
+        val resources = Configuration(ui.resources.configuration).apply {
             setLocale(Locale.forLanguageTag(config.locale.value))
         }
-        val strings = context.createConfigurationContext(resources)
+        // The localized context is read for strings only; the dialog is built on the window one.
+        val strings = ui.createConfigurationContext(resources)
         val message = if (config.blockScreenEnabled && state.block != null) {
             config.blockTitleOverride ?: strings.getString(R.string.{project}_sdk_block_title)
         } else {
             state.approval?.summary ?: state.statusText
         }
-        val builder = AlertDialog.Builder(context).setMessage(message).setCancelable(false)
+        val builder = AlertDialog.Builder(ui).setMessage(message).setCancelable(false)
         val runId = state.runId
         if (config.showStopControl && runId != null) {
             val label = config.stopLabelOverride
@@ -1075,6 +1314,22 @@ internal class AlertWindowOverlayAdapter(
     public override suspend fun dismiss(): Outcome<Unit, PortError> = withContext(main) {
         dismissWindow()
         Outcome.Ok(Unit)
+    }
+
+    /**
+     * The context the fallback dialog is built on: the default display's
+     * `TYPE_APPLICATION_OVERLAY` window context, so the dialog has a UI context and a window type
+     * that matches it; `null` when the display is gone.
+     */
+    private fun overlayContext(): Context? {
+        windowContext?.let { return it }
+        val displays = context.getSystemService(Context.DISPLAY_SERVICE)
+            as? android.hardware.display.DisplayManager
+        val display: Display = displays?.getDisplay(Display.DEFAULT_DISPLAY) ?: return null
+        val created: Context = context.createDisplayContext(display)
+            .createWindowContext(WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY, null)
+        windowContext = created
+        return created
     }
 
     private fun dismissWindow() {

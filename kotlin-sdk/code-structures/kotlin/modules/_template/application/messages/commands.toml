@@ -187,9 +187,10 @@ package {project_package}.sdk.lending.application.messages.commands
 import {project_package}.sdk.kernel.annotations.{Project}InternalApi
 import {project_package}.sdk.kernel.models.types.identifiers.CorrelationId
 import {project_package}.sdk.kernel.models.types.results.Outcome
-import {project_package}.sdk.lending.application.constants.CirculationApplicationConstants
 import {project_package}.sdk.lending.application.errors.ValidationError
 import {project_package}.sdk.lending.application.errors.ValidationReason
+import {project_package}.sdk.lending.domain.errors.LendingError
+import {project_package}.sdk.lending.domain.models.types.primitives.GoalText
 
 /**
  * A request to start one run.
@@ -198,17 +199,20 @@ import {project_package}.sdk.lending.application.errors.ValidationReason
  * correlation id a host may attach so its own logs and the SDK's lines share a reference. The
  * public command carries only kernel and stdlib types (`String`, `CorrelationId?`) so
  * `:sdk:lending:api` builds it from `RunGoal` with zero dependency on `:sdk:lending:domain`
- * (S-68). `validate` checks the blank/cap rules and non-blank `correlationId`, and
- * `StartRunHandler` constructs the domain `GoalText` via `GoalText.of(command.goal)` before
- * calling the core.
+ * (S-68). `validate` runs the one goal rule, `GoalText.of`, inside the application layer and
+ * checks a supplied `correlationId` is not blank; `StartRunHandler` constructs the domain
+ * `GoalText` through the same `GoalText.of(command.goal)` before calling the core, so the
+ * command and the domain value can never disagree about a goal.
  *
  * Fields:
  * - `goal`: what the user wants done, as supplied in `RunGoal.text`
  * - `correlationId`: an optional host reference; the core mints one when absent
  *
  * Validation: A blank goal is refused with `ValidationError("goal", ValidationReason.EMPTY)`, an
- * over-long goal with `ValidationError("goal", ValidationReason.TOO_LONG)`, and a supplied blank
- * correlation id with `ValidationError("correlationId", ValidationReason.EMPTY)`.
+ * over-long goal with `ValidationError("goal", ValidationReason.TOO_LONG)`, a goal with a refused
+ * control, bidi or unpaired surrogate character with
+ * `ValidationError("goal", ValidationReason.INVALID_FORMAT)`, and a supplied blank correlation id
+ * with `ValidationError("correlationId", ValidationReason.EMPTY)`.
  *
  * Usage Context:
  * - `Circulation.startRun` converts `RunGoal` into this command
@@ -248,8 +252,10 @@ public data class StartRunCommand(
     /**
      * Checks the command's input rules.
      *
-     * Purpose: Refuses a blank or over-long goal and a supplied but blank correlation id before
-     * any gate or core call runs.
+     * Purpose: Refuses a goal `GoalText.of` refuses and a supplied but blank correlation id before
+     * any gate or core call runs. The goal rule is the domain's, called rather than restated, so
+     * the trim, the scalar cap and the control, bidi and surrogate checks match rust-sdk's
+     * `GoalText::new` on both paths.
      *
      * Returns:
      * `Outcome.Ok(Unit)`; `Outcome.Err(ValidationError(...))` otherwise.
@@ -264,19 +270,25 @@ public data class StartRunCommand(
      * Related_tickets: N/A
      */
     public fun validate(): Outcome<Unit, ValidationError> {
-        val trimmed: String = goal.trim()
-        if (trimmed.isEmpty()) {
-            return Outcome.Err(ValidationError("goal", ValidationReason.EMPTY))
-        }
-        // Business rule: the cap counts Unicode scalars, as rust-sdk's GoalText does.
-        val goalScalars: Int = trimmed.codePointCount(0, trimmed.length)
-        if (goalScalars > CirculationApplicationConstants.MAX_GOAL_CHARS) {
-            return Outcome.Err(ValidationError("goal", ValidationReason.TOO_LONG))
+        // Business rule: one goal rule for the command and the domain value, so they agree.
+        val goalText: Outcome<GoalText, LendingError> = GoalText.of(goal)
+        if (goalText is Outcome.Err) {
+            return Outcome.Err(ValidationError("goal", goalText.error.toValidationReason()))
         }
         if (correlationId != null && correlationId.value.isBlank()) {
             return Outcome.Err(ValidationError("correlationId", ValidationReason.EMPTY))
         }
         return Outcome.Ok(Unit)
+    }
+
+    /** The field reason of each goal refusal `GoalText.of` names. */
+    private fun LendingError.toValidationReason(): ValidationReason = when (this) {
+        LendingError.GoalBlank -> ValidationReason.EMPTY
+        is LendingError.GoalTooLong -> ValidationReason.TOO_LONG
+        LendingError.GoalControlCharacter,
+        LendingError.GoalBidiOverride,
+        LendingError.GoalUnpairedSurrogate,
+        -> ValidationReason.INVALID_FORMAT
     }
 }
 """
@@ -319,7 +331,9 @@ import {project_package}.sdk.lending.application.errors.ValidationReason
  *
  * Purpose: Carries the approval the user tapped and nothing else; the handler validates the id
  * once, calls `AgentCoreContract.approveStep` once and maps the answer. DenyCommand is the same
- * shape with its own verb, so a deny can never be routed through an approve branch.
+ * shape with its own verb, so a deny can never be routed through an approve branch. The approval id
+ * is the kernel `ApprovalId` the event carried, so a stale or foreign id is refused by the core,
+ * never guessed on the device, and the command carries no amount or summary the user did not see.
  *
  * Created_on: 22nd-Oct-2026
  * Created_by: Rusty

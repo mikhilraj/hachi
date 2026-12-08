@@ -229,7 +229,8 @@ import {project_package}.sdk.shared.core.domain.interfaces.technicalcontracts.Ci
  * `DeviceFactory.create`, the `public @{Project}InternalApi` factory that
  * `:sdk:kiosk:infrastructure` exposes, which constructs the node-tree, screenshot, gesture,
  * text-input, notification and overlay adapters, defers the text-input strategy to each entry
- * and selects the overlay strategy, and builds `KioskControllerService` and `OverlayService`.
+ * and the overlay strategy to each render, and builds `KioskControllerService` and
+ * `OverlayService`.
  * It then calls `DeviceSurfaceFactory.create`, the factory `:sdk:kiosk:api` exposes, which
  * constructs the internal `DefaultOverlay` around that service. The runtime therefore names no
  * adapter and no `Default{Noun}`: both are internal to their Gradle projects. `ComponentsPhase`
@@ -337,12 +338,10 @@ import kotlinx.coroutines.CoroutineScope
 
 import {project_package}.sdk.kernel.annotations.{Project}InternalApi
 import {project_package}.sdk.kernel.models.types.primitives.LanguageTag
-import {project_package}.sdk.kernel.models.types.results.Outcome
 import {project_package}.sdk.kernel.models.types.results.getOrElse
 import {project_package}.sdk.members.api.models.OtpChallenge
 import {project_package}.sdk.members.api.surface.Account
 import {project_package}.sdk.members.api.surface.AccountSurfaceFactory
-import {project_package}.sdk.members.application.dtos.HandshakeDto
 import {project_package}.sdk.members.application.dtos.LoginDto
 import {project_package}.sdk.members.application.orchestration.services.SessionService
 import {project_package}.sdk.shared.core.domain.interfaces.technicalcontracts.CirculationCoreContract
@@ -359,9 +358,10 @@ import {project_package}.sdk.shared.core.domain.interfaces.technicalcontracts.Ci
  * `CoreConfigRecord.language_tag` when no row exists. The read happens once, inside `build()`,
  * while the graph is built at `Ready`, so the surface never reads `SdkConfig` and never starts
  * with a stale tag. `build()` also awaits `SessionService.readHandshake()` once, the session's
- * read of `AccountApi.handshake()`, and passes the DTO on, so `Account.handshake` and
- * `Account.supportedLanguages` show the server's facts; an offline start passes `null` and the
- * surface reports `Handshake.NotReceived`.
+ * read of `AccountApi.handshake()`, which publishes the DTO to `SessionService.handshake`; the
+ * factory derives `Account.handshake` and `Account.supportedLanguages` from that state on the SDK
+ * scope. An offline start publishes nothing, the surface reports `Handshake.NotReceived`, and the
+ * first later read that succeeds reaches every held flow without rebuilding the surface.
  *
  * Dependencies:
  * - `scope`: the SDK scope, for the service's lifetime
@@ -384,7 +384,6 @@ internal class AccountWiring(
     private val scope: CoroutineScope,
     private val session: SessionService,
     storedLanguage: LanguageTag,
-    handshake: HandshakeDto?,
 ) {
     /** The account surface, built by the api project's factory with the Ready-time reads. */
     public val account: Account = AccountSurfaceFactory.create(
@@ -398,14 +397,15 @@ internal class AccountWiring(
             )
         },
         storedLanguage = storedLanguage,
-        handshake = handshake,
+        scope = scope,
     )
 
     public companion object {
         /**
-         * Builds the wiring once the core exists. The stored-language read and the handshake read
-         * are awaited here, so DefaultAccount is constructed with what the core holds;
-         * configuredLanguage is only the fallback for a failed read, never the normal seed.
+         * Builds the wiring once the core exists. The stored-language read and the first
+         * handshake read are awaited here, so DefaultAccount starts with what the core holds;
+         * configuredLanguage is only the fallback for a failed read, never the normal seed, and
+         * a failed handshake read leaves the session's state empty for a later read to fill.
          */
         public suspend fun build(
             scope: CoroutineScope,
@@ -414,11 +414,8 @@ internal class AccountWiring(
         ): AccountWiring {
             val session = SessionService(core = core)
             val storedLanguage = core.language().getOrElse { configuredLanguage }
-            val handshake: HandshakeDto? = when (val read = session.readHandshake()) {
-                is Outcome.Ok -> read.value
-                is Outcome.Err -> null
-            }
-            return AccountWiring(scope, session, storedLanguage, handshake)
+            session.readHandshake()
+            return AccountWiring(scope, session, storedLanguage)
         }
     }
 }

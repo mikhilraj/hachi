@@ -754,7 +754,15 @@ private const val ELF_MAGIC: Int = 0x464C457F
 private const val PT_LOAD: Int = 1
 private const val ELF_HEADER_BYTES: Int = 64
 
-/** Every size or alignment failure of the packaged native libraries; empty when they pass. */
+/**
+ * Every size or alignment failure of the packaged native libraries; empty when they pass.
+ *
+ * Purpose: Reads the size budget per ABI and the page alignment from the repository's
+ * `generated/artefacts.toml`, then checks that each ABI's core library exists and fits its budget,
+ * and that every LOAD segment of every packaged `.so`, in `jniLibs` and in each resolved AAR, is
+ * aligned to at least that page size. Each failure names the library, so `checkNativeLibraries`
+ * points at the one artefact to rebuild.
+ */
 private fun nativeLibraryFailures(
     artefacts: String,
     jniLibs: File,
@@ -794,7 +802,13 @@ private fun nativeLibraryFailures(
     return failures
 }
 
-/** The failure of one ELF file with a LOAD segment aligned below `page`, or null. */
+/**
+ * The failure of one ELF file with a LOAD segment aligned below `page`, or null.
+ *
+ * Purpose: Parses only the ELF header and the program headers, for 32-bit and 64-bit files alike,
+ * and compares each LOAD segment's alignment with the page size; a file too short for a header or
+ * without the ELF magic is reported as not a library instead of crashing the check.
+ */
 private fun loadAlignmentFailure(name: String, elf: ByteArray, page: Long): String? {
     val buffer: ByteBuffer = ByteBuffer.wrap(elf).order(ByteOrder.LITTLE_ENDIAN)
     if (elf.size < ELF_HEADER_BYTES || buffer.getInt(0) != ELF_MAGIC) {
@@ -814,16 +828,34 @@ private fun loadAlignmentFailure(name: String, elf: ByteArray, page: Long): Stri
     return null
 }
 
-/** A 32-bit ELF field read as the unsigned value it is. */
+/**
+ * A 32-bit ELF field read as the unsigned value it is.
+ *
+ * Purpose: The ELF32 header stores offsets and alignments as unsigned 32-bit values, and Kotlin
+ * reads them as a signed `Int`; masking with the low 32 bits keeps a large offset positive, so the
+ * 32-bit and 64-bit paths compare the same `Long`.
+ */
 private fun unsigned(value: Int): Long = value.toLong() and 0xFFFFFFFFL
 
-/** The lines of one `[table]` of a TOML file, up to the next table header. */
+/**
+ * The lines of one `[table]` of a TOML file, up to the next table header.
+ *
+ * Purpose: A deliberately small reader for `generated/artefacts.toml`, which the FFI plugin reads
+ * only for two `[android]` keys; it returns the lines after the header up to the next header, and
+ * the caller reads one key from them, so no TOML library enters build-logic.
+ */
 private fun tomlTable(text: String, name: String): List<String> = text.lines()
     .dropWhile { it.trim() != "[$name]" }
     .drop(1)
     .takeWhile { !it.trim().startsWith("[") }
 
-/** The raw value of `key = value` in one table, without a trailing comment. */
+/**
+ * The raw value of `key = value` in one table, without a trailing comment.
+ *
+ * Purpose: Returns the text after `=` with a trailing comment removed and the ends trimmed, and
+ * fails the check with the key's name when the table does not set it, so a renamed key in the
+ * artefacts file stops the build instead of reading a default.
+ */
 private fun tomlValue(table: List<String>, key: String): String = table
     .firstOrNull { it.substringBefore('=').trim() == key }
     ?.substringAfter('=')
@@ -831,7 +863,13 @@ private fun tomlValue(table: List<String>, key: String): String = table
     ?.trim()
     ?: throw GradleException("generated/artefacts.toml [android] has no $key")
 
-/** The generated files that differ between the committed and the regenerated bindings. */
+/**
+ * The generated files that differ between the committed and the regenerated bindings.
+ *
+ * Purpose: Compares every generated `.kt` file of the committed bindings with the copy
+ * `cargo xtask export-bindings` just wrote, byte for byte, and returns the relative paths that were
+ * added, removed or changed; the hand-written `NativeCore.kt` is the one file it skips.
+ */
 private fun bindingDrift(committed: File, regenerated: File): List<String> {
     fun generated(root: File): Map<String, File> = root.walkTopDown()
         .filter { it.isFile && it.extension == "kt" && it.name != HAND_WRITTEN }
@@ -906,8 +944,9 @@ import org.jetbrains.kotlin.gradle.dsl.abi.ExperimentalAbiValidation
  * Every publication carries the six POM fields the publishing rule requires: `name` and
  * `description` come from the project path, the developer is the team, and `url`, the license and
  * the `scm` block read the root `gradle.properties` keys `sdkPomUrl`, `sdkPomLicenseName`,
- * `sdkPomLicenseUrl` and `sdkPomScmUrl`, so a POM generated without one of them fails the job
- * instead of shipping an incomplete POM.
+ * `sdkPomLicenseUrl` and `sdkPomScmUrl`, each trimmed, so a POM generated without one of them, or
+ * with one set to a blank value such as `sdkPomUrl=`, fails the job instead of shipping an
+ * incomplete POM.
  *
  * Created_on: 22nd-Oct-2026
  * Created_by: Rusty
@@ -961,6 +1000,10 @@ public class {Project}SdkPublishingPlugin : Plugin<Project> {
 /**
  * The six POM fields of the publishing rule, set alike on the JVM and the Android publication.
  * The scm connection is derived from `sdkPomScmUrl`.
+ *
+ * Purpose: Sets `name` to the artifactId, `description` to a sentence naming the project path, the
+ * developer to the team, and `url`, the license and the `scm` block from the four required
+ * `gradle.properties` keys, so a JVM and an Android publication carry the same six fields.
  */
 private fun describePom(target: Project, publication: MavenPublication, artifact: String) {
     val scmUrl: Provider<String> = requiredPomValue(target, "sdkPomScmUrl")
@@ -987,15 +1030,27 @@ private fun describePom(target: Project, publication: MavenPublication, artifact
     }
 }
 
-/** A root gradle.properties value; resolving the POM without it fails the publication. */
-private fun requiredPomValue(target: Project, key: String): Provider<String> =
-    target.providers.gradleProperty(key).orElse(
-        target.providers.provider<String> {
-            throw GradleException("gradle.properties must set " + key + " for the release POM")
-        },
-    )
+/**
+ * A root gradle.properties value, trimmed. Resolving the POM fails when the key is missing or its
+ * trimmed value is empty, so `sdkPomUrl=` can never ship `<url></url>`.
+ *
+ * Purpose: The value stays a lazy `Provider`, so configuration reads no property and the
+ * configuration cache keeps working; the failure happens only when a task resolves the POM.
+ */
+private fun requiredPomValue(target: Project, key: String): Provider<String> {
+    val message: String = "gradle.properties must set a non-blank " + key + " for the release POM"
+    return target.providers.gradleProperty(key)
+        .map { value: String -> value.trim().ifEmpty { throw GradleException(message) } }
+        .orElse(target.providers.provider<String> { throw GradleException(message) })
+}
 
-/** The manifest's public projects: runtime, kernel, shared:common:api and each module api. */
+/**
+ * The manifest's public projects: runtime, kernel, shared:common:api and each module api.
+ *
+ * Purpose: These are the projects whose ABI a host compiles against, so the publishing plugin turns
+ * on ABI validation for them and the firewall allows an `api(...)` edge only between two of them;
+ * every other project is published as an implementation artefact without a dump.
+ */
 internal fun isPublicProject(path: String): Boolean =
     path == ":sdk:runtime" || path == ":sdk:kernel" || path == ":sdk:shared:common:api" ||
         (path.startsWith(":sdk:") && !path.startsWith(":sdk:shared:") &&
@@ -1004,6 +1059,9 @@ internal fun isPublicProject(path: String): Boolean =
 /**
  * KGP's ABI validation, with the internal-API marker excluded from the public dump. Since KGP
  * 2.4 configuring `abiValidation { }` is what turns it on; there is no separate `enabled` flag.
+ *
+ * Purpose: The reference dump is the project's committed `api/` directory, so `checkKotlinAbi`
+ * fails on any public change a release did not record.
  */
 @OptIn(ExperimentalAbiValidation::class)
 private fun enableAbiValidation(target: Project) {
@@ -1019,7 +1077,13 @@ private fun enableAbiValidation(target: Project) {
     }
 }
 
-/** Connects AGP project classes to the pinned KGP 2.4.21 dump task's JVM inputs. */
+/**
+ * Connects AGP project classes to the pinned KGP 2.4.21 dump task's JVM inputs.
+ *
+ * Purpose: AGP's release variant exposes its project classes as a scoped artifact, and the KGP dump
+ * task expects a JVM target input; this function wires the classes jars and directories into the
+ * task through its target-info class, so an Android library gets the same ABI dump a JVM one does.
+ */
 private fun attachAndroidReleaseAbi(project: Project, release: LibraryVariant) {
     val dump = project.tasks.named("internalDumpKotlinAbi")
     val jars = project.objects.listProperty(RegularFile::class.java)
@@ -1081,11 +1145,14 @@ import org.gradle.api.provider.Provider
  * Purpose: Records the project's dependencies when the build is configured and checks them when
  * `check` runs. Each declarable configuration contributes `allDependencies`, so a dependency a
  * configuration inherits through `extendsFrom` is checked under the configuration that inherits
- * it; a production entry is kept once, and a test configuration keeps only what no production
- * configuration already brings. `checkDependencyOwners` parses
- * `android/sdk/dependency-owners.toml` as TOML (a comment or a quoted word outside a value grants
- * nothing): a main-code library outside the platform set needs a catalog row and an exception or
- * owner, and `kotlinx-coroutines-android` needs an Android project before any exception applies.
+ * it; every distinct (configuration, edge) pair is checked, so a `compileOnly` declaration can
+ * never hide the same edge's `releaseApi` exposure, a test configuration keeps only what no
+ * production configuration already brings, and the diagnostics are deduplicated instead.
+ * `checkDependencyOwners` parses `android/sdk/dependency-owners.toml` as typed TOML (a comment or
+ * a quoted word outside a value grants nothing, `libraries` and `wraps` must be flat string arrays
+ * and `project` a string): a main-code library outside the platform set needs a catalog row and an
+ * exception or owner, and `kotlinx-coroutines-android` needs an Android project before any
+ * exception applies.
  * Test configurations and test-time projects require only the catalog row. `checkLayerEdges` walks
  * every main-code project edge against layer-dependencies.toml (api never reaches a domain or
  * infrastructure project, S-68) and fails a code-bearing or depended-on `:sdk:shared:` project
@@ -1172,9 +1239,10 @@ private val ANDROID_ONLY: Set<String> = setOf("org.jetbrains.kotlinx:kotlinx-cor
  * Each effective dependency as `configuration|project|path` or `configuration|module|g:a`.
  *
  * Every declarable configuration contributes `allDependencies`, the entries it declares and the
- * ones it inherits through `extendsFrom`. An edge keeps one entry per scope: production entries
- * are kept once, under the first configuration name in sorted order, and a test configuration
- * keeps only the edges no production configuration brings.
+ * ones it inherits through `extendsFrom`. Every distinct (configuration, edge) pair is kept, so
+ * the API-exposure check still sees `releaseApi` when `compileOnly` declares the same project; a
+ * test configuration keeps only the edges no production configuration brings, and the checks
+ * deduplicate their diagnostics rather than the pairs.
  */
 private fun declaredDependencies(project: Project): List<String> {
     val entries: List<Pair<String, String>> = project.configurations
@@ -1196,14 +1264,22 @@ private fun declaredDependencies(project: Project): List<String> {
             .toSet()
     return entries
         .filter { (configuration, edge) -> !isTest(configuration) || edge !in production }
-        .distinctBy { (configuration, edge) -> isTest(configuration) to edge }
+        .distinct()
         .map { (configuration, edge) -> "$configuration|$edge" }
 }
 
 private fun isTest(configuration: String): Boolean =
     configuration.startsWith("test") || configuration.startsWith("androidTest")
 
-/** Library failures: a coordinate outside the catalog, or a main one without an owner. */
+/**
+ * Library failures: a coordinate outside the catalog, or a main one without an owner.
+ *
+ * Every `[[owner]]` row is read with its TOML types before any is matched, so a row whose
+ * `project` is not one string, or whose `wraps` is not a flat array of strings, fails the check
+ * even when it names another project; `[exceptions].libraries` must be a flat array of strings
+ * too, so neither `"junit:junit"` nor `[["junit:junit"]]` grants an exception. One diagnostic per
+ * distinct message.
+ */
 private fun ownerFailures(
     projectPath: String,
     owners: String,
@@ -1213,10 +1289,12 @@ private fun ownerFailures(
 ): List<String> {
     val tables: OwnerTables = OwnerTomlReader(owners).read()
     val owned: Set<String> = tables.owners
-        .filter { row -> row["project"]?.singleOrNull() == projectPath }
-        .flatMap { row -> row["wraps"].orEmpty() }
+        .map { row -> requiredString(row, "project") to stringArray(row, "wraps", "[[owner]]") }
+        .filter { (project, _) -> project == projectPath }
+        .flatMap { (_, wraps) -> wraps }
         .toSet()
-    val exceptions: Set<String> = tables.exceptions["libraries"].orEmpty().toSet()
+    val exceptions: Set<String> =
+        stringArray(tables.exceptions, "libraries", "[exceptions]").toSet()
     return declared.map { it.split('|') }
         .filter { (_, kind, _) -> kind == "module" }
         .mapNotNull { (configuration, _, module) ->
@@ -1234,13 +1312,69 @@ private fun ownerFailures(
                 else -> "$configuration $module has no owner row for $projectPath"
             }
         }
+        .distinct()
 }
 
-/** The `[[owner]]` rows and the `[exceptions]` table of dependency-owners.toml, as strings. */
+/**
+ * The `[[owner]]` rows and the `[exceptions]` table of dependency-owners.toml, typed.
+ *
+ * Purpose: The reader's result: every `[[owner]]` row as a map from key to its typed `OwnerValue`,
+ * in file order, and the `[exceptions]` table the same way. Keeping the TOML types lets
+ * `ownerFailures` require that `libraries` and `wraps` are flat arrays of strings and `project` one
+ * string, so a scalar or a nested array can never pass as an owner or an exception. The class has
+ * no behaviour; it only carries the parse.
+ */
 private class OwnerTables(
-    val owners: List<Map<String, List<String>>>,
-    val exceptions: Map<String, List<String>>,
+    val owners: List<Map<String, OwnerValue>>,
+    val exceptions: Map<String, OwnerValue>,
 )
+
+/**
+ * One dependency-owners.toml value with its TOML type kept; an array is never flattened.
+ *
+ * Purpose: dependency-owners.toml uses three value shapes: a quoted string, a bare boolean or
+ * number, and an array. The reader keeps each as written, an array of arrays included, so the
+ * checks can refuse a value of the wrong shape instead of accepting what a flattened list would
+ * have looked like. Only `Text` items count as library coordinates, owners or projects; a `Bare`
+ * value or a nested `Items` value is always a shape failure.
+ */
+private sealed interface OwnerValue {
+    /** A basic or literal string. */
+    data class Text(val value: String) : OwnerValue
+
+    /** A bare boolean or number, kept as written. */
+    data class Bare(val value: String) : OwnerValue
+
+    /** An array, its items in order and each with its own type. */
+    data class Items(val items: List<OwnerValue>) : OwnerValue
+}
+
+/**
+ * `key` of `table` as a flat array of strings; absent is empty, any other shape fails.
+ *
+ * Purpose: `libraries` and `wraps` must be TOML arrays whose items are all strings; a scalar such
+ * as `"junit:junit"` or a nested array fails the check with the table and key it found.
+ */
+private fun stringArray(table: Map<String, OwnerValue>, key: String, where: String): List<String> {
+    val failure = "dependency-owners.toml $where $key must be a flat array of strings"
+    val value: OwnerValue = table[key] ?: return emptyList()
+    val items: List<OwnerValue> = (value as? OwnerValue.Items)?.items
+        ?: throw GradleException(failure)
+    return items.map { item: OwnerValue ->
+        (item as? OwnerValue.Text)?.value ?: throw GradleException(failure)
+    }
+}
+
+/**
+ * The `[[owner]]` row's `project`, which must be one string.
+ *
+ * Purpose: An `[[owner]]` row without a `project` string, or with an array or a bare value there,
+ * fails the check with the key it found, because a row that names no project would silently own
+ * nothing.
+ */
+private fun requiredString(row: Map<String, OwnerValue>, key: String): String =
+    (row[key] as? OwnerValue.Text)?.value
+        ?: throw GradleException("dependency-owners.toml [[owner]] $key must be a string")
 
 /**
  * A TOML reader for the subset dependency-owners.toml uses: `[table]` and `[[owner]]` headers,
@@ -1249,13 +1383,16 @@ private class OwnerTables(
  * and `#` comments the way TOML does, so a quoted word inside a comment is never a value, and it
  * fails the check on anything else (a multi-line string, an inline table, a repeated key) rather
  * than guess.
+ *
+ * Purpose: It keeps every value's TOML type, so the owner check can refuse a scalar or nested value
+ * where a flat array of strings belongs.
  */
 private class OwnerTomlReader(private val text: String) {
     private var index: Int = 0
     private var line: Int = 1
-    private val owners: MutableList<MutableMap<String, List<String>>> = mutableListOf()
-    private val tables: MutableMap<String, MutableMap<String, List<String>>> = mutableMapOf()
-    private var current: MutableMap<String, List<String>> = mutableMapOf()
+    private val owners: MutableList<MutableMap<String, OwnerValue>> = mutableListOf()
+    private val tables: MutableMap<String, MutableMap<String, OwnerValue>> = mutableMapOf()
+    private var current: MutableMap<String, OwnerValue> = mutableMapOf()
     private var currentName: String = ""
 
     fun read(): OwnerTables {
@@ -1299,8 +1436,8 @@ private class OwnerTomlReader(private val text: String) {
         skipBlank(newlines = false)
         expect('=')
         skipBlank(newlines = false)
-        val value: List<String> = readValue()
-        val target: MutableMap<String, List<String>> =
+        val value: OwnerValue = readValue()
+        val target: MutableMap<String, OwnerValue> =
             if (path.size == 1) {
                 current
             } else {
@@ -1336,22 +1473,22 @@ private class OwnerTomlReader(private val text: String) {
         return text.substring(start, index)
     }
 
-    private fun readValue(): List<String> = when {
+    private fun readValue(): OwnerValue = when {
         index >= text.length -> fail("expected a value")
         text[index] == '[' -> readArray()
         text[index] == '{' -> fail("an inline table is not supported")
-        isQuote(text[index]) -> listOf(readString())
-        else -> listOf(readBare())
+        isQuote(text[index]) -> OwnerValue.Text(readString())
+        else -> OwnerValue.Bare(readBare())
     }
 
-    private fun readArray(): List<String> {
+    private fun readArray(): OwnerValue.Items {
         index += 1
-        val items: MutableList<String> = mutableListOf()
+        val items: MutableList<OwnerValue> = mutableListOf()
         while (true) {
             skipBlank(newlines = true)
             if (index < text.length && text[index] == ']') {
                 index += 1
-                return items
+                return OwnerValue.Items(items)
             }
             items += readValue()
             skipBlank(newlines = true)
@@ -1359,7 +1496,7 @@ private class OwnerTomlReader(private val text: String) {
                 index < text.length && text[index] == ',' -> index += 1
                 index < text.length && text[index] == ']' -> {
                     index += 1
-                    return items
+                    return OwnerValue.Items(items)
                 }
                 else -> fail("expected a comma or the end of the array")
             }
@@ -1432,7 +1569,13 @@ private class OwnerTomlReader(private val text: String) {
     }
 }
 
-/** Edge failures of one project's main-code project dependencies, and its own shared path. */
+/**
+ * Edge failures of one project's main-code project dependencies, and its own shared path.
+ *
+ * Each (configuration, edge) pair is checked on its own, so the API-exposure rule sees every
+ * `api`-suffixed configuration; the list is then deduplicated, because a shared-path failure of
+ * one target is found once per configuration that declares it.
+ */
 private fun edgeFailures(projectPath: String, declared: List<String>): List<String> {
     val failures: MutableList<String> = mutableListOf()
     sharedPathFailure(projectPath)?.let(failures::add)
@@ -1444,14 +1587,19 @@ private fun edgeFailures(projectPath: String, declared: List<String>): List<Stri
                 failures += "$configuration $projectPath -> $to: $reason"
             }
         }
-    return failures
+    return failures.distinct()
 }
 
 private fun layerOf(path: String): String? = path.substringAfterLast(':').takeIf { it in LAYERS }
 
 private fun moduleOf(path: String): String = path.substringBeforeLast(':')
 
-/** A code-bearing or depended-on :sdk:shared: project ends in a layer (S-68). */
+/**
+ * A code-bearing or depended-on :sdk:shared: project ends in a layer (S-68).
+ *
+ * Purpose: It is checked for the project itself and for every project it depends on, so a flat
+ * shared path is reported where it is declared and where it is used.
+ */
 private fun sharedPathFailure(path: String): String? =
     if (path.startsWith(":sdk:shared:") && layerOf(path) == null) {
         "$path is a flat shared project; it must end in a layer (S-68)"
@@ -1459,7 +1607,13 @@ private fun sharedPathFailure(path: String): String? =
         null
     }
 
-/** Null when layer-dependencies.toml allows `from -> to`; otherwise the reason it does not. */
+/**
+ * Null when layer-dependencies.toml allows `from -> to`; otherwise the reason it does not.
+ *
+ * Purpose: The special projects come first: the runtime, the kernel, the fixture, the FFI and
+ * keystore owners and the test-time projects; an `api`-suffixed configuration must join two public
+ * projects; every other edge falls through to the layer rows.
+ */
 private fun layerEdgeFailure(from: String, to: String, configuration: String): String? {
     val toLayer: String? = layerOf(to)
     val sharedTo: Boolean = to.startsWith(":sdk:shared:")
@@ -1489,7 +1643,13 @@ private fun layerEdgeFailure(from: String, to: String, configuration: String): S
     }
 }
 
-/** The §3.1 rows for an edge between two layer projects. */
+/**
+ * The §3.1 rows for an edge between two layer projects.
+ *
+ * Purpose: It reads both ends' layers and modules: an api project never reaches a domain or
+ * infrastructure project, the shared projects have narrower rows than modules, and the remaining
+ * edges follow the table of allowed inward dependencies.
+ */
 private fun layeredEdgeFailure(from: String, to: String): String? {
     val fromLayer: String = layerOf(from) ?: return "$from is not a layer project"
     val toLayer: String = layerOf(to) ?: return "$to is not a layer project"

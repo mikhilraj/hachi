@@ -341,8 +341,9 @@ internal class {Project}CallScreeningService : CallScreeningService() {
     /**
      * Detaches the component from the module registry.
      *
-     * Purpose: Keeps a destroyed component out of the registry, so the next callback does not
-     * hand work to a dead service.
+     * Purpose: Keeps a destroyed component out of the registry, so the next callback does not hand
+     * work to a dead service. It runs on the main thread and never touches the SDK scope. A later
+     * instance attaches itself again.
      *
      * Created_on: 22nd-Oct-2026
      * Created_by: Rusty
@@ -401,6 +402,8 @@ file per L-148).
 ## Provides
 - Thread-safe `@Volatile` slots for `DeviceComponentService`, SDK `CoroutineScope`, the live
   accessibility service, and the live notification-lookup provider for `NotificationReplyAdapter`
+- The notification listener's `ServiceState` and its rebind request
+- One idempotent `reset` that clears every slot together on shutdown
 
 ## Architecture Layer: infrastructure
 ## Bounded Context: kiosk
@@ -409,8 +412,8 @@ file per L-148).
 
 Created_on: 22nd-Oct-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 8th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tech Lead
 Review_date: N/A
 Domain_expert: Product Owner
@@ -419,29 +422,39 @@ Related_tickets: N/A
 package {project_package}.sdk.kiosk.infrastructure.components
 
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 
+import android.content.Context
 import android.service.notification.StatusBarNotification
 
 import {project_package}.sdk.kernel.annotations.{Project}InternalApi
 import {project_package}.sdk.kiosk.application.orchestration.services.DeviceComponentService
+import {project_package}.sdk.kiosk.domain.models.types.enums.ServiceState
 
 /**
  * The module's one registry of the live component and the component service.
  *
  * Purpose: Gives the module's adapters and components one slot to find each other without an
- * interface and without a global mutable service locator: `ComponentsPhase` sets `service` once,
- * a component attaches itself in its connect callback, and an adapter reads the live platform
- * object it needs. The slot is the module's only cross-layer runtime seam; infrastructure never
- * imports `:sdk:runtime`.
+ * interface and without a global mutable service locator: `install` fills `service` and `scope`
+ * when `initialize` runs, a component attaches itself in its connect callback, and an adapter
+ * reads the live platform object it needs. The slot is the module's only cross-layer runtime
+ * seam; infrastructure never imports `:sdk:runtime`, so `DeviceFactory` forwards `install` and
+ * `reset` to the composition root. The registry also owns the notification listener's
+ * `ServiceState` and its rebind request: a listener bound before `initialize` unbinds itself, so
+ * `install` asks the system to bind it again, and `reset` clears the service, the scope and every
+ * live component together on shutdown, so no listener can attach to a stopped SDK.
  *
- * Threading: `service`, `scope`, `accessibility`, and `postedProvider` are all `@Volatile`;
- * `attach`/`detach` are called on the component's callback thread and the fields are read from
- * the SDK scope.
+ * Threading: `service`, `scope`, `accessibility`, `postedProvider` and `listener` are all
+ * `@Volatile`; `attach`/`detach` are called on the component's callback thread and the fields are
+ * read from the SDK scope. `install` and `reset` run on the caller's thread during
+ * `initialize` and `shutdown`.
  *
  * Created_on: 22nd-Oct-2026
  * Created_by: Rusty
- * Updated_on: N/A
- * Updated_by: N/A
+ * Updated_on: 8th-Dec-2026
+ * Updated_by: Rusty
  * Reviewed_by: Tech Lead
  * Review_date: N/A
  * Domain_expert: Product Owner
@@ -463,6 +476,19 @@ internal object DeviceComponentRegistry {
     @Volatile
     private var postedProvider: (() -> Array<StatusBarNotification>?)? = null
 
+    @Volatile
+    private var listener: android.content.ComponentName? = null
+
+    private val listenerStateFlow: MutableStateFlow<ServiceState> =
+        MutableStateFlow(ServiceState.Disabled)
+
+    /**
+     * The notification listener's state: `Disabled` while none is connected, `NotInitialised`
+     * when one connected before `initialize` and unbound itself, and `Attached` while one serves
+     * an initialised SDK.
+     */
+    public val listenerState: StateFlow<ServiceState> = listenerStateFlow.asStateFlow()
+
     public fun attach(component: Any) {
         accessibility = component
     }
@@ -474,18 +500,27 @@ internal object DeviceComponentRegistry {
     /**
      * Returns the live component the system attached, or null before its first callback.
      *
-     * Purpose: The module's one cross-project factory builds the graph before Android creates
-     * the component, so it reads this slot through a provider rather than holding an instance.
+     * Purpose: The module's one cross-project factory builds the graph before Android creates the
+     * component, so it reads this slot through a provider rather than holding an instance. It never
+     * blocks.
      */
     public fun attached(): Any? = accessibility
 
-    /** Registers or clears the active-notifications provider of the bound notification listener. */
+    /** Registers the active-notifications provider of the bound notification listener. */
     public fun attachListener(value: () -> Array<StatusBarNotification>?) {
         postedProvider = value
     }
 
-    public fun detachListener(value: () -> Array<StatusBarNotification>?) {
-        if (postedProvider === value) postedProvider = null
+    /** Clears the provider if it is still `value`; true when this call detached it. */
+    public fun detachListener(value: () -> Array<StatusBarNotification>?): Boolean {
+        if (postedProvider !== value) return false
+        postedProvider = null
+        return true
+    }
+
+    /** Publishes the notification listener's state; the listener reports each transition. */
+    public fun reportListener(state: ServiceState) {
+        listenerStateFlow.value = state
     }
 
     private val observers = mutableSetOf<(StatusBarNotification, Boolean) -> Unit>()
@@ -507,9 +542,53 @@ internal object DeviceComponentRegistry {
     public fun activeNotification(key: String): StatusBarNotification? =
         postedProvider?.invoke()?.firstOrNull { it.key == key }
 
-    public fun setService(value: DeviceComponentService, sdkScope: CoroutineScope) {
+    /**
+     * Fills the slots when `initialize` runs and makes the notification listener usable again.
+     *
+     * Purpose: The system may bind the listener at boot, before the slot is filled; that
+     * listener reported `NotInitialised` and unbound itself. Once the service and the scope are
+     * set, `install` asks the system to bind the listener again, unless one is already attached,
+     * so notification access works without the user toggling it. Called through
+     * `DeviceFactory.installComponents`.
+     */
+    public fun install(value: DeviceComponentService, sdkScope: CoroutineScope, context: Context) {
+        listener = android.content.ComponentName(
+            context,
+            {Project}NotificationListenerService::class.java,
+        )
         service = value
         scope = sdkScope
+        if (postedProvider == null) requestListenerRebind()
+    }
+
+    /**
+     * Clears the service, the scope and every live component together; idempotent.
+     *
+     * Purpose: `ComponentsPhase.detachAll` calls it through `DeviceFactory.detachComponents` on
+     * shutdown, before the core closes. A listener or accessibility service the system still
+     * holds then finds the empty slot and takes its not-initialised path, so nothing it reads
+     * reaches a stopped SDK. A second call finds nothing to clear.
+     */
+    public fun reset() {
+        service = null
+        scope = null
+        accessibility = null
+        postedProvider = null
+        listener = null
+        listenerStateFlow.value = ServiceState.Disabled
+    }
+
+    /**
+     * Asks the system to bind the notification listener again. It does nothing before `install`
+     * or after `reset`, and a refusal leaves the listener unbound until the next request.
+     */
+    public fun requestListenerRebind() {
+        val component: android.content.ComponentName = listener ?: return
+        try {
+            android.service.notification.NotificationListenerService.requestRebind(component)
+        } catch (_: SecurityException) {
+            // The system refuses a rebind it does not allow; the listener stays unbound.
+        }
     }
 }
 
@@ -519,7 +598,9 @@ internal object DeviceComponentRegistry {
 Registers the bound notification listener and forwards posted and removed entries.
 
 ## Provides
-- Registers the bound notification listener and forwards posted and removed entries.
+- Registers the bound notification listener and forwards posted and removed entries
+- Reports NotInitialised, Attached and Disabled through the registry, and asks for a rebind after
+  an unexpected disconnect while the SDK is active
 
 ## Architecture Layer: infrastructure
 ## Bounded Context: kiosk
@@ -528,8 +609,8 @@ Registers the bound notification listener and forwards posted and removed entrie
 
 Created_on: 22nd-Oct-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 8th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tech Lead
 Review_date: N/A
 Domain_expert: Product Owner
@@ -540,6 +621,7 @@ package {project_package}.sdk.kiosk.infrastructure.components
 import android.service.notification.StatusBarNotification
 
 import {project_package}.sdk.kernel.annotations.{Project}InternalApi
+import {project_package}.sdk.kiosk.domain.models.types.enums.ServiceState
 import {project_package}.sdk.shared.observability.application.LogEvent
 import {project_package}.sdk.shared.observability.application.SdkLog
 
@@ -547,9 +629,13 @@ import {project_package}.sdk.shared.observability.application.SdkLog
  * Binds lookup of live reply actions to the system listener lifecycle.
  *
  * Purpose: The system may bind the listener at boot, before `initialize` fills the registry. A
- * connect with an empty service slot reports `NotInitialised`, calls `requestUnbind()` and
- * registers nothing, so no listener stays attached to an SDK that never started (the empty-slot
- * row of android/services.toml).
+ * connect with an empty service slot reports `ServiceState.NotInitialised`, calls
+ * `requestUnbind()` and registers nothing, so no listener stays attached to an SDK that never
+ * started (the empty-slot row of android/services.toml); `DeviceComponentRegistry.install` asks
+ * for the rebind once the slot is filled. A connect with a filled slot registers the provider and
+ * reports `Attached`. A disconnect of the attached listener while the SDK is active reports
+ * `Disabled` and asks the system for a rebind, as the services rule's interrupt row requires; a
+ * disconnect after shutdown finds the slot empty and asks for nothing.
  */
 @OptIn({Project}InternalApi::class)
 internal class {Project}NotificationListenerService :
@@ -569,15 +655,22 @@ internal class {Project}NotificationListenerService :
         // Edge case: bound before initialize; the empty slot is checked before registration.
         if (DeviceComponentRegistry.service == null) {
             SdkLog.warn(LogEvent.COMPONENT_NOT_INITIALISED)
+            DeviceComponentRegistry.reportListener(ServiceState.NotInitialised)
             requestUnbind()
             return
         }
         DeviceComponentRegistry.attachListener(posted)
+        DeviceComponentRegistry.reportListener(ServiceState.Attached)
     }
 
     public override fun onListenerDisconnected() {
-        DeviceComponentRegistry.detachListener(posted)
+        val wasAttached: Boolean = DeviceComponentRegistry.detachListener(posted)
         super.onListenerDisconnected()
+        // Business rule: an unexpected disconnect while the SDK is active asks for a rebind.
+        if (wasAttached && DeviceComponentRegistry.service != null) {
+            DeviceComponentRegistry.reportListener(ServiceState.Disabled)
+            DeviceComponentRegistry.requestListenerRebind()
+        }
     }
 
     public override fun onDestroy() {
