@@ -42,10 +42,16 @@ body = """
 public struct SnapshotHarness {
     public let scale: CGFloat
     public let tolerance: Double
+    public let record: Bool
 
-    public init(scale: CGFloat = 2, tolerance: Double = 0.02) {
+    public init(
+        scale: CGFloat = 2,
+        tolerance: Double = 0.02,
+        record: Bool = ProcessInfo.processInfo.environment["RECORD_SNAPSHOTS"] == "1"
+    ) {
         self.scale = scale
         self.tolerance = tolerance
+        self.record = record
     }
 
     public func render<V: View>(_ view: V, size: CGSize) throws -> Data {
@@ -72,7 +78,7 @@ tolerance = "stated, never zero"
 references = "committed under __Snapshots__"
 
 [methods]
-constructor = "init(scale:tolerance:)"
+constructor = "init(scale:tolerance:record:)"
 
 [[methods.common]]
 name = "render"
@@ -158,7 +164,7 @@ render = "ImageRenderer at a fixed scale and size"
 compare = "a per-pixel comparison with a stated tolerance"
 reference = "__Snapshots__ next to the test; the file name encodes the matrix case"
 failure = "a mismatch records the actual, expected and diff PNGs as Swift Testing attachments named {case}-actual.png, {case}-expected.png and {case}-diff.png, then throws SnapshotError.mismatch carrying the same three PNGs in SnapshotArtifacts"
-update = "an update rewrites only the named reference; a reviewer inspects it"
+update = "a run with RECORD_SNAPSHOTS=1 writes every reference it asserts and compares nothing; a reviewer inspects each written PNG, and CI never sets the variable"
 no_device = "the harness never reads UIScreen.main or the device traits"
 
 [matrix]
@@ -210,9 +216,23 @@ public struct SnapshotHarness {
     public let scale: CGFloat
     public let tolerance: Double
 
-    public init(scale: CGFloat = 2, tolerance: Double = 0.02) {
+    /// True when this run writes the references instead of comparing against them.
+    public let record: Bool
+
+    /// True when the test process's environment sets `RECORD_SNAPSHOTS=1`. With `xcodebuild`,
+    /// export `TEST_RUNNER_RECORD_SNAPSHOTS=1`: it reaches the test runner without its prefix.
+    public nonisolated static var recordRequested: Bool {
+        ProcessInfo.processInfo.environment["RECORD_SNAPSHOTS"] == "1"
+    }
+
+    public init(
+        scale: CGFloat = 2,
+        tolerance: Double = 0.02,
+        record: Bool = SnapshotHarness.recordRequested
+    ) {
         self.scale = scale
         self.tolerance = tolerance
+        self.record = record
     }
 
     public func render<Content: View>(_ view: Content, size: CGSize) throws -> Data {
@@ -234,6 +254,14 @@ public struct SnapshotHarness {
             .deletingLastPathComponent()
             .appendingPathComponent("__Snapshots__")
         let url = directory.appendingPathComponent("\(name).png")
+        if record {
+            // A recording run writes the named reference and compares nothing; CI never records.
+            try FileManager.default.createDirectory(
+                at: directory, withIntermediateDirectories: true
+            )
+            try data.write(to: url, options: .atomic)
+            return
+        }
         guard let expected = try? Data(contentsOf: url) else {
             throw SnapshotError.missingReference(name)
         }
@@ -457,7 +485,8 @@ nonisolated public enum SnapshotError: Error, CustomStringConvertible, Sendable 
         case .renderFailed: "the renderer produced no image"
         case .sizeMismatch: "snapshot dimensions differ"
         case .decodeFailed: "a reference is not a PNG"
-        case .missingReference(let name): "missing reference \(name)"
+        case .missingReference(let name):
+            "missing reference \(name); record it once with RECORD_SNAPSHOTS=1"
         case .mismatch(let name, let difference, _):
             "snapshot \(name) differs at \(difference.firstPixel ?? "unknown")"
                 + " (\(difference.difference)); actual, expected and diff PNGs are attached"

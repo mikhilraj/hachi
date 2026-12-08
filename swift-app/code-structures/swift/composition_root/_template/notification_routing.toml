@@ -12,12 +12,13 @@
 category = "notification_routing"
 layer = "composition_root"
 description = """
-Maps a UNNotificationResponse to an AppRoute through the SDK's notification keys. It reads ids
-only; a payload is untrusted and never carries a URL, a prompt or an instruction. An unknown
-action, a missing key, a malformed identifier and a notification delivered while the app is in the
-foreground all fall back to the loans list, so a notification can never open an arbitrary screen.
-The route is returned to the delegate and consumed once by AppState; nothing is stored between
-launches.
+Maps a UNNotificationResponse to a RoutedNotification (the request id and an AppRoute) through
+the SDK's notification keys, or to nil for a dismissal, which never navigates. It reads ids only; a
+payload is untrusted and never carries a URL, a prompt or an instruction. An unknown action, a
+missing key, a malformed identifier and an approval id beside another entity all fall back to the
+loans list, so a notification can never open an arbitrary screen. The routed notification goes to
+the route stream, which opens one request id once, and AppState consumes the route; nothing is
+stored between launches.
 """
 swift_type = "struct"
 file_pattern = "NotificationRouting.swift"
@@ -41,38 +42,62 @@ access = "internal"
 name_pattern = "NotificationRouting"
 mutability = "immutable"
 body = """
+struct RoutedNotification: Sendable, Equatable {
+    let requestId: String
+    let route: AppRoute
+}
+
 nonisolated struct NotificationRouting: Sendable {
     static let fallback: AppRoute = .loans(.list)
 
-    func route(for response: UNNotificationResponse) -> AppRoute {
-        guard response.actionIdentifier == UNNotificationDefaultActionIdentifier else {
-            return Self.fallback
-        }
-        let info = response.notification.request.content.userInfo
-        let loan = info[NotificationIdentifiers.loanIdKey]
-        let approval = info[NotificationIdentifiers.approvalIdKey]
-        if approval == nil, let id = loan as? String, Self.isUUID(id),
-           let loanId = LoanId(rawValue: id) {
-            return .loans(.detail(loanId: loanId))
-        }
-        if loan == nil, let id = approval as? String, Self.isUUID(id),
-           let approvalId = ApprovalId(rawValue: id) {
-            return .renewals(.detail(approvalId: approvalId))
-        }
-        return Self.fallback
+    static let entityKeys = [
+        NotificationIdentifiers.loanIdKey,
+        NotificationIdentifiers.fineIdKey,
+        NotificationIdentifiers.receiptIdKey,
+        NotificationIdentifiers.holdIdKey,
+    ]
+
+    private let router = NotificationRouter()
+
+    func route(for response: UNNotificationResponse) -> RoutedNotification? {
+        guard response.actionIdentifier != UNNotificationDismissActionIdentifier else { return nil }
+        let request = response.notification.request
+        return RoutedNotification(
+            requestId: request.identifier,
+            route: route(action: response.actionIdentifier, userInfo: request.content.userInfo)
+        )
     }
 
-    static func isUUID(_ value: String) -> Bool {
-        UUID(uuidString: value) != nil
+    func route(action: String, userInfo: [AnyHashable: Any]) -> AppRoute {
+        guard action == UNNotificationDefaultActionIdentifier else { return Self.fallback }
+        if let approval = userInfo[NotificationIdentifiers.approvalIdKey] {
+            guard !Self.namesAnotherEntity(userInfo),
+                  (try? router.destination(from: userInfo)) == nil,
+                  let raw = approval as? String,
+                  let approvalId = ApprovalId(rawValue: raw)
+            else { return Self.fallback }
+            return .renewals(.detail(approvalId: approvalId))
+        }
+        switch try? router.destination(from: userInfo) {
+        case .loan(let loanId)?: return .loans(.detail(loanId: loanId))
+        case .fine(let fineId)?: return .fines(.detail(fineId: fineId))
+        case .receipt(let receiptId)?: return .receipts(.detail(receiptId: receiptId))
+        case .hold?, .desk?, .diagnostics?, nil: return Self.fallback
+        }
+    }
+
+    static func namesAnotherEntity(_ userInfo: [AnyHashable: Any]) -> Bool {
+        entityKeys.contains { userInfo[$0] != nil }
     }
 }
 """
 notes = """
-The router is a pure value with no stored state: the delegate calls it, gets one typed route and
-navigates. A payload must supply exactly one supported identifier key. A payload with both keys is
-ambiguous and returns `Self.fallback`. The static fallback gives the shell one destination for an
-unreadable tap. `isUUID` is `static` because it has no instance state and the delegate adapter can
-use it while validating a foreground payload.
+The router is a pure value with no stored state: the delegate calls it, gets one routed
+notification and sends it into the route stream. A dismissal returns nil and never navigates; the
+shell keeps its path. The app's approval key opens the renewal detail only when it stands alone: a
+payload that also carries an SDK entity key (loan, fine, receipt or hold) or that the SDK's router
+can read is ambiguous and opens `Self.fallback`. Every other payload is read by the SDK's
+`NotificationRouter`, and an unreadable one opens the fallback too.
 """
 
 [attributes]
@@ -91,12 +116,12 @@ the route value is safe to construct there.
 [properties]
 visibility = "internal"
 input = "a notification response"
-output = "one typed route, falling back to the loans list"
+output = "one RoutedNotification (the request id and a typed route, falling back to the loans list), or nil for a dismissal"
 stored = "none: the router holds no response, no userInfo dictionary and no pending route"
-keys = "the SDK's loan and approval identifier keys only; no title, body, subtitle, sound or URL"
+keys = "the app's approval key and the SDK router's surface and entity keys only; no title, body, subtitle, sound or URL"
 notes = """
-The type has no instance properties. `fallback` is the one static constant, and it is internal so the
-shell and the tests name the same destination. A stored `UNNotificationResponse` would retain the
+The type's one instance property is the SDK's stateless `NotificationRouter`. `fallback` and the
+entity-key list are static constants, internal so the shell and the tests name the same values. A stored `UNNotificationResponse` would retain the
 notification content and its attachment URLs for the process lifetime, which is the leak this shape
 exists to avoid.
 """
@@ -106,22 +131,23 @@ constructor = "none"
 
 [[methods.common]]
 name = "route"
-signature = "func route(for response: UNNotificationResponse) -> AppRoute"
-returns = "AppRoute"
+signature = "func route(for response: UNNotificationResponse) -> RoutedNotification?"
+returns = "RoutedNotification?"
 notes = """
-Checks the action first, then verifies that exactly one identifier key is present and its value is
-valid. Every failure returns `Self.fallback`; the method never throws and never returns nil, because
-the delegate must always navigate somewhere.
+Returns nil for a dismissal, which never navigates. For any other action it keeps the request id
+and maps the payload through `route(action:userInfo:)`: a lone approval id opens the renewal
+detail, an SDK payload opens its detail, and every unreadable, ambiguous or custom-action tap opens
+`Self.fallback`. The method never throws.
 """
 
 [[methods.common]]
-name = "isUUID"
-signature = "static func isUUID(_ value: String) -> Bool"
+name = "namesAnotherEntity"
+signature = "static func namesAnotherEntity(_ userInfo: [AnyHashable: Any]) -> Bool"
 returns = "Bool"
 notes = """
-Validates the identifier's shape before it becomes a kernel id. A malformed value is dropped, not
-repaired: converting a foreign string with `LoanId(_:)` without this check would push an invalid id
-into the navigation path.
+True when the payload carries any SDK entity key (loan, fine, receipt or hold). An approval id
+beside one of them is ambiguous, so the tap opens the fallback instead of guessing which entity
+the notification meant; a lone value is validated by its kernel type's initialiser, never repaired.
 """
 
 [concurrency]
@@ -200,12 +226,13 @@ checks = ["Check the route for a known notification and the fallback for an inva
 
 [edge_cases]
 cases = [
-    "a tap on a loan notification with a valid uuid opens the loan detail",
+    "a tap on an SDK loan payload opens the loan detail; a fine or receipt payload opens its detail",
+    "a tap on a payload with the approval key alone opens the renewal detail",
     "a tap without a supported identifier key opens the loans list",
     "a tap with a malformed identifier opens the loans list",
-    "an ambiguous tap payload with both identifier keys returns Self.fallback",
+    "an ambiguous payload, an approval id beside any SDK entity key (loan, fine, receipt or hold) or beside a payload the SDK's router can read, routes to Self.fallback",
     "a foreground presentation is not a tap: it never navigates, it only updates the badge",
-    "a dismiss action is not a tap: it returns the fallback and the shell keeps its path",
+    "a dismiss action is not a tap: route(for:) returns nil, nothing is sent and the shell keeps its path",
     "a second notification arriving before the shell is ready replaces pendingRoute so only the latest is acted on; once ready, open(_:) appends without deduplicating",
 ]
 notes = """
@@ -282,7 +309,8 @@ struct RoutedNotification: Sendable, Equatable {
 /// - an SDK fine payload such as `fine-9001`: produces `AppRoute.fines(.detail(FineId))`
 /// - an SDK receipt payload: produces `AppRoute.receipts(.detail(ReceiptId))`
 /// - a dismissal: produces nothing
-/// - missing, ambiguous or unknown keys, or a custom action: produces `fallback`
+/// - missing or unknown keys, an approval id beside an SDK entity key or an SDK-readable payload,
+///   or a custom action: produces `fallback`
 ///
 /// Trust Boundary: the payload is untrusted input from the system. Every identifier is built by
 /// its kernel type's validating initialiser, never from a raw string, and the destination re-reads
@@ -299,6 +327,14 @@ struct RoutedNotification: Sendable, Equatable {
 nonisolated struct NotificationRouting: Sendable {
     /// The one destination an unreadable tap reaches.
     static let fallback: AppRoute = .loans(.list)
+
+    /// The SDK entity keys an approval payload must not carry beside its approval id.
+    static let entityKeys = [
+        NotificationIdentifiers.loanIdKey,
+        NotificationIdentifiers.fineIdKey,
+        NotificationIdentifiers.receiptIdKey,
+        NotificationIdentifiers.holdIdKey,
+    ]
 
     /// The SDK's router for the payloads the SDK posts.
     private let router = NotificationRouter()
@@ -346,7 +382,10 @@ nonisolated struct NotificationRouting: Sendable {
     func route(action: String, userInfo: [AnyHashable: Any]) -> AppRoute {
         guard action == UNNotificationDefaultActionIdentifier else { return Self.fallback }
         if let approval = userInfo[NotificationIdentifiers.approvalIdKey] {
-            guard userInfo[NotificationIdentifiers.loanIdKey] == nil,
+            // An approval id opens the renewal only when it stands alone: beside an SDK entity
+            // key, or in a payload the SDK's router can read, the tap is ambiguous.
+            guard !Self.namesAnotherEntity(userInfo),
+                  (try? router.destination(from: userInfo)) == nil,
                   let raw = approval as? String,
                   let approvalId = ApprovalId(rawValue: raw)
             else { return Self.fallback }
@@ -365,6 +404,25 @@ nonisolated struct NotificationRouting: Sendable {
         case .hold, .desk, .diagnostics:
             return Self.fallback
         }
+    }
+
+    /// Whether a payload carries any SDK entity key.
+    ///
+    /// Parameters:
+    /// - `userInfo`: the notification payload.
+    ///
+    /// Returns: true when a loan, fine, receipt or hold key is present.
+    ///
+    /// Created_on: 8th-Dec-2026
+    /// Created_by: Rusty
+    /// Updated_on: N/A
+    /// Updated_by: N/A
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: iOS Platform Lead
+    /// Related_tickets: N/A
+    static func namesAnotherEntity(_ userInfo: [AnyHashable: Any]) -> Bool {
+        entityKeys.contains { userInfo[$0] != nil }
     }
 }
 """
