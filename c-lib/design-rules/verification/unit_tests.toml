@@ -68,8 +68,10 @@ sanitizers = "the executable runs with {C_PREFIX}_SANITIZE=address,undefined and
 status_paths = "every {C_PREFIX}_NATIVE_STATUS_* the unit can return is asserted: OK, INVALID_ARGUMENT and, where reachable, BUFFER_TOO_SMALL, UNSUPPORTED and OVERFLOW"
 bounds_refusals = "every bounds refusal is asserted: an index at its bound, a length over its limit, a length that contradicts another, a NULL pointer with a positive length"
 overflow = "a checked multiplication or addition that can overflow is driven to OVERFLOW and the test asserts that nothing was written: every state byte and the output sentinels compare equal to their values before the call. An operand that only state reaches, such as the frame index the frame unit advances by one per call, is seeded through the state accessors ([local_notes] reach), never by processing SIZE_MAX frames"
-buffer_too_small = "the two-call protocol is exercised on both calls: call 1 returns BUFFER_TOO_SMALL and the required length, call 2 returns OK and the written length"
+buffer_too_small = "the two-call protocol is exercised on both calls: call 1 returns BUFFER_TOO_SMALL and the required length, call 2 returns OK and the written length; the state is snapshotted before call 1 and compared after it, so a sizing probe that advances the state fails like a short span that does"
+determinate_bytes = "a test that compares its whole stack block, not only the state_size() bytes state_init writes, fills the block with a fixed byte (0x5A) before state_init, so every compared byte is determinate and the comparison never reads an indeterminate value"
 null_rules = "a NULL state, a NULL out span pointer and each non-empty span with NULL ptr (every span of the params on its own, the optional pcm frame included) are asserted to return INVALID_ARGUMENT and to write nothing, each in its own isolated call with every other argument valid, so one check can never answer for another"
+unprepared_state = "when the state carries an initialisation marker (the magic value of native/units.toml), a non-NULL block state_init never prepared, filled with one byte value that cannot hold the marker, is passed to state_reset, which must leave every byte as it was, and to the processing function, which must answer INVALID_ARGUMENT and write nothing; the two are separate tests, so each marker check is proven on its own"
 state_lifecycle = "state_init, use, state_reset and use again produce the same result as a fresh init: the test processes at least once before the reset, then compares the reset block byte for byte with a freshly initialised one and processes both, so a reset that does nothing fails"
 
 # ============================================================
@@ -134,7 +136,9 @@ check = """
 ✅ every status the unit can return is asserted, INVALID_ARGUMENT and OVERFLOW and BUFFER_TOO_SMALL included
 ✅ every bounds refusal asserted, with state bytes and the out buffer still matching their pre-call sentinels
 ✅ state_reset after use compared byte for byte with a fresh init, and both blocks processed again
-✅ the two-call protocol asserted on both calls, with the required and written lengths
+✅ a state with an initialisation marker: an unprepared block left untouched by state_reset and refused by processing, in separate tests
+✅ the two-call protocol asserted on both calls, with the required and written lengths, and call 1 compared with a state snapshot taken before it
+✅ a stack block compared in full is filled with a fixed byte before state_init
 ✅ a platform-approximate function uses _ASSERT_NEAR_F32 with a documented absolute tolerance (a relative or ULP budget converted first)
 ✅ main checks the state storage first and returns {C_PREFIX}_TEST_EXIT() before any test when it does not fit
 ✅ a deterministic table or polynomial, or a synthetic vector from a documented script
@@ -150,7 +154,8 @@ code = '''
 /**
  * @file test_frame.c
  *
- * @brief Unit tests of the frame unit: the two-call sizing, the refusals, the peaks and the reset.
+ * @brief Unit tests of the frame unit: the two-call sizing, the refusals, the peaks, the reset and
+ *        the softness transform.
  *
  * The test reaches the unit through its FFI header only and links {c_prefix}_native.
  *
@@ -158,10 +163,13 @@ code = '''
  * Exercise both sizing calls, the short span and a frame with no peak; check that every refusal
  * leaves the state bytes, out.len and the output as they were; compare the peaks bit for bit; and
  * check that a reset after use matches a fresh init. A peak is an input sample copied unchanged,
- * so the comparison needs no tolerance.
+ * so the comparison needs no tolerance. Softness calls tanhf, which is platform-approximate, so it
+ * is compared within the 2e-3 absolute tolerance its @par Algorithm documents; its NULL and
+ * non-finite refusals leave *out and every state byte as they were.
  *
  * @par Fixtures
- * Synthetic vectors from tools/generate_frame_vectors.py (seed 7).
+ * Synthetic vectors from tools/generate_frame_vectors.py (seed 7). Every state block is filled
+ * with 0x5A before state_init, so a comparison of all 256 bytes reads no indeterminate byte.
  *
  * @note Test code: Only the file block is required. Body comments follow the two-line limit.
  * @note Layer: verification
@@ -181,6 +189,7 @@ code = '''
 
 #include "{c_prefix}_test.h"
 
+#include <math.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <string.h>
@@ -209,14 +218,19 @@ static void test_protocol_refusals_and_peaks(void) {
     {c_prefix}_native_f32_span_t ask = {NULL, 0U};
     {c_prefix}_native_f32_span_t out = {output, 1U};
 
+    // Every byte is set before init, so the 256-byte comparisons below read no indeterminate byte.
+    memset(state, 0x5A, sizeof state);
     {c_prefix}_native_{feature}_state_init(state);
     memset(sentinel, 0xAA, sizeof sentinel);
     memset(output, 0xAA, sizeof output);
 
-    // Call 1 asks for the peak count, which only the samples decide; {NULL, 0} writes no byte.
+    // Call 1 asks for the peak count, which only the samples decide; {NULL, 0} writes no byte
+    // and advances no state byte.
+    memcpy(state_snapshot, state, sizeof state_snapshot);
     {C_PREFIX}_ASSERT_STATUS({C_PREFIX}_NATIVE_STATUS_BUFFER_TOO_SMALL,
                              {c_prefix}_native_{feature}_peaks(state, frame_in, 6U, &ask));
     {C_PREFIX}_ASSERT_EQ_SIZE(2U, ask.len);
+    {C_PREFIX}_ASSERT_MEM_EQ(state_snapshot, state, sizeof state_snapshot);
 
     // A short span answers the same count, advances no state byte and writes no peak.
     memcpy(state_snapshot, state, sizeof state_snapshot);
@@ -290,6 +304,8 @@ static void test_state_reset_after_use(void) {
     {c_prefix}_native_f32_span_t fresh_out = {fresh_peaks, 2U};
     const size_t state_bytes = {c_prefix}_native_{feature}_state_size();
 
+    memset(state, 0x5A, sizeof state);
+    memset(fresh, 0x5A, sizeof fresh);
     {c_prefix}_native_{feature}_state_init(state);
     {c_prefix}_native_{feature}_state_init(fresh);
     {C_PREFIX}_ASSERT_STATUS({C_PREFIX}_NATIVE_STATUS_OK,
@@ -310,14 +326,41 @@ static void test_state_reset_after_use(void) {
 
 static void test_softness_tolerance(void) {
     _Alignas(max_align_t) uint8_t state[{C_PREFIX}_TEST_STATE_BYTES];
+    uint8_t state_snapshot[{C_PREFIX}_TEST_STATE_BYTES];
     float actual = 0.0f;
 
+    memset(state, 0x5A, sizeof state);
     {c_prefix}_native_{feature}_state_init(state);
+    memcpy(state_snapshot, state, sizeof state_snapshot);
     {C_PREFIX}_ASSERT_STATUS({C_PREFIX}_NATIVE_STATUS_OK,
                              {c_prefix}_native_{feature}_softness(state, 0.5f, &actual));
     // Tolerance 2e-3 absolute: tanhf is platform-approximate, and the unit's @par Algorithm
     // documents 2e-3 as the bound every supported platform meets.
     {C_PREFIX}_ASSERT_NEAR_F32(0.462117f, actual, 2e-3f);
+    // The transform is pure: no state byte changes.
+    {C_PREFIX}_ASSERT_MEM_EQ(state_snapshot, state, sizeof state_snapshot);
+}
+
+static void test_softness_refusals(void) {
+    _Alignas(max_align_t) uint8_t state[{C_PREFIX}_TEST_STATE_BYTES];
+    uint8_t state_snapshot[{C_PREFIX}_TEST_STATE_BYTES];
+    float actual = 0.25f;
+
+    memset(state, 0x5A, sizeof state);
+    {c_prefix}_native_{feature}_state_init(state);
+    memcpy(state_snapshot, state, sizeof state_snapshot);
+    // NULL state, NULL out, a NaN and an infinity, each alone beside valid arguments: each is
+    // INVALID_ARGUMENT, and *out keeps 0.25f.
+    {C_PREFIX}_ASSERT_STATUS({C_PREFIX}_NATIVE_STATUS_INVALID_ARGUMENT,
+                             {c_prefix}_native_{feature}_softness(NULL, 0.5f, &actual));
+    {C_PREFIX}_ASSERT_STATUS({C_PREFIX}_NATIVE_STATUS_INVALID_ARGUMENT,
+                             {c_prefix}_native_{feature}_softness(state, 0.5f, NULL));
+    {C_PREFIX}_ASSERT_STATUS({C_PREFIX}_NATIVE_STATUS_INVALID_ARGUMENT,
+                             {c_prefix}_native_{feature}_softness(state, NAN, &actual));
+    {C_PREFIX}_ASSERT_STATUS({C_PREFIX}_NATIVE_STATUS_INVALID_ARGUMENT,
+                             {c_prefix}_native_{feature}_softness(state, INFINITY, &actual));
+    {C_PREFIX}_ASSERT_NEAR_F32(0.25f, actual, 0.0f);
+    {C_PREFIX}_ASSERT_MEM_EQ(state_snapshot, state, sizeof state_snapshot);
 }
 
 int main(void) {
@@ -329,6 +372,7 @@ int main(void) {
     {C_PREFIX}_RUN(test_protocol_refusals_and_peaks);
     {C_PREFIX}_RUN(test_state_reset_after_use);
     {C_PREFIX}_RUN(test_softness_tolerance);
+    {C_PREFIX}_RUN(test_softness_refusals);
     return {C_PREFIX}_TEST_EXIT();
 }
 

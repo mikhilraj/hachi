@@ -27,7 +27,8 @@ one_executable_per_file = true
 bodies = "Every file CMake compiles from this category has one complete, renderable body in [examples]: output_example is c/tests/abi/test_{object}.c (test_core.c), and the keys test_status, test_buffers, test_version and test_layout are the four singleton files of the same name. The set and c/CMakeLists.txt's {C_PREFIX}_ABI_TESTS list are the same five names."
 data_dir = "Only test_core.c creates a live core, so only it reads {PROJECT}_DATA_DIR; CTest provides it a fresh, writable directory through the ENVIRONMENT property (toolchain/cmakelists.toml). A missing variable fails the test; nothing is skipped. The four singleton files need no core and no directory."
 fixtures = "The config fixture (fill_config, init_core) and the detail check (expect_detail) are test_core.c's own: the one file that needs them keeps them. The singleton files build no live core: where they need a refusal they pass a zero-initialised config, which the validator refuses."
-handle_sentinel = "Every refused {c_prefix}_core_new starts its out handle at unwritten_core, a non-NULL pointer to a file-scope max_align_t object that no core can occupy, and asserts the handle unchanged afterwards, so a refusal that writes NULL or any handle to *out fails. test_core.c and test_status.c each keep this value of their own: it is a fixture value, not a helper (shared-vs-modules.toml test_helper)."
+handle_sentinel = "Every refused {c_prefix}_core_new starts its out handle at unwritten_core, a non-NULL pointer to a file-scope max_align_t object that no core can occupy, and asserts the handle unchanged afterwards, so a refusal that writes NULL or any handle to *out fails. test_core.c, test_status.c and test_buffers.c each keep this value of their own: it is a fixture value, not a helper (shared-vs-modules.toml test_helper)."
+output_sentinels = "Every out a refused call receives starts at a non-zero sentinel and is compared after the refusal: a _buf_t out holds a non-empty {&sentinel, 1} and an id out the 0xAA fill. After shutdown too, so a refusal that clears an output to {NULL, 0} or to zero bytes fails like any other write, for the read and the network-backed verb each on its own."
 error_detail = "After a refusal that promises a detail, the test reads {c_prefix}_last_error_detail at once, before a later call on the same thread can overwrite it (after shutdown each refused call is checked, not only the last), and compares the registry code and the field exactly: VALIDATION_FAILED with the parameter or config field name after INVALID_UTF8, INVALID_CONFIG with the field after a refused config, RUN_NOT_FOUND, CORE_ALREADY_CREATED and SHUT_DOWN with an empty field."
 status_sentences = "test_status.c pins the 14 sentences of {c_prefix}_status_message and its fallback verbatim. They are rust-sdk's: the generated test copies them from shared-cabi-presentation's status_message, and the sentences in the example stand for that copy. c-lib never rewords one."
 main = "int main(void) { {C_PREFIX}_RUN(...); return {C_PREFIX}_TEST_EXIT(); }"
@@ -106,7 +107,8 @@ output_example = '''/**
  *   refusal leaves a non-empty sentinel out exactly as it was
  * - Network-backed verb: a refused create_task leaves *out_correlation_id at its 0xAA fill
  * - After shutdown: SHUT_DOWN from every other call made with valid pointers and views, while a
- *   NULL out and a malformed view still answer NULL_POINTER and INVALID_UTF8, checked first
+ *   NULL out and a malformed view still answer NULL_POINTER and INVALID_UTF8, checked first; the
+ *   refused read keeps its non-empty out and the refused create_task its 0xAA correlation id
  * - Error detail: the exact registry code and field after each refusal that promises them,
  *   read at once, before a later call on the thread can overwrite it
  * - Config: every unconditional string view rejected when it is not valid UTF-8
@@ -468,8 +470,10 @@ static void test_after_shutdown(void) {
     {c_prefix}_str_t invalid = {bad, 1U};
     {c_prefix}_core_callbacks_t callbacks;
     {c_prefix}_id_t id;
+    uint8_t sentinel = 0U;
     {c_prefix}_buf_t out;
     {c_prefix}_id_t correlation;
+    {c_prefix}_id_t fill;
 
     if (core == NULL) {
         return;
@@ -477,8 +481,11 @@ static void test_after_shutdown(void) {
     memset(&callbacks, 0, sizeof callbacks);
     callbacks.on_event = stub_on_event;
     memset(&id, 0x11, sizeof id);
-    memset(&out, 0, sizeof out);
-    memset(&correlation, 0, sizeof correlation);
+    // Non-zero sentinels, so a refusal that clears either output fails like any other write.
+    out.ptr = &sentinel;
+    out.len = 1U;
+    memset(&correlation, 0xAA, sizeof correlation);
+    memset(&fill, 0xAA, sizeof fill);
     {C_PREFIX}_ASSERT_STATUS({C_PREFIX}_STATUS_NULL_POINTER, {c_prefix}_core_shutdown(NULL));
     {C_PREFIX}_ASSERT_STATUS({C_PREFIX}_STATUS_OK, {c_prefix}_core_shutdown(core));
 
@@ -487,9 +494,14 @@ static void test_after_shutdown(void) {
     {C_PREFIX}_ASSERT_STATUS({C_PREFIX}_STATUS_SHUT_DOWN,
                              {c_prefix}_core_run_status(core, &id, &out));
     expect_detail("SHUT_DOWN", "");
+    // The refused read wrote no out: the non-empty sentinel is still there.
+    {C_PREFIX}_ASSERT_TRUE(out.ptr == &sentinel);
+    {C_PREFIX}_ASSERT_EQ_SIZE(1U, out.len);
     {C_PREFIX}_ASSERT_STATUS({C_PREFIX}_STATUS_SHUT_DOWN,
                              {c_prefix}_core_create_task(core, request, &correlation));
     expect_detail("SHUT_DOWN", "");
+    // The refused network-backed verb wrote no correlation id: the whole 0xAA fill is intact.
+    {C_PREFIX}_ASSERT_TRUE(memcmp(&correlation, &fill, sizeof fill) == 0);
     {C_PREFIX}_ASSERT_STATUS({C_PREFIX}_STATUS_SHUT_DOWN, {c_prefix}_core_set_language(core, tag));
     expect_detail("SHUT_DOWN", "");
     {C_PREFIX}_ASSERT_STATUS({C_PREFIX}_STATUS_SHUT_DOWN,
@@ -732,10 +744,12 @@ test_buffers = '''/**
  * - Written only on OK: a refused call leaves a sentinel buffer exactly as it was
  * - buf_free: ptr and len are zero afterwards; NULL and an empty buffer are no-ops
  * - error_detail_t: code and field are released field by field, never as a struct
+ * - Refused new: the core_new that leaves the detail keeps *out at its non-NULL sentinel
  *
  * @par Fixtures
  * - id: sixteen synthetic bytes 0x00..0x0f, never a real identifier
  * - config: a zero-initialised {c_prefix}_core_config_t, refused so that a detail exists
+ * - unwritten_core: a non-NULL handle no core can have; the refused core_new must leave it
  *
  * @note Test code: Static test functions and main are exempt from item blocks (c-lib.md §6.3);
  * body comments follow the // rules.
@@ -763,6 +777,11 @@ enum {
     TEST_ID_BYTES = 16,
     TEST_UUID_TEXT_LEN = 36
 };
+
+// No core can occupy this storage, so a refused core_new that writes NULL or any handle to *out
+// changes a handle that starts at unwritten_core.
+static max_align_t unwritten_storage;
+static {c_prefix}_core_t *const unwritten_core = ({c_prefix}_core_t *)&unwritten_storage;
 
 static void fill_id({c_prefix}_id_t *id) {
     size_t i;
@@ -821,12 +840,14 @@ static void test_buf_free_zeroes_the_struct(void) {
 static void test_error_detail_field_by_field(void) {
     {c_prefix}_error_detail_t detail;
     {c_prefix}_core_config_t config;
-    {c_prefix}_core_t *core = NULL;
+    {c_prefix}_core_t *core = unwritten_core;
 
     memset(&config, 0, sizeof config);
     memset(&detail, 0, sizeof detail);
     {C_PREFIX}_ASSERT_STATUS({C_PREFIX}_STATUS_INVALID_ARGUMENT,
                              {c_prefix}_core_new(&config, &core));
+    // The refusal writes no handle: core keeps its non-NULL sentinel.
+    {C_PREFIX}_ASSERT_TRUE(core == unwritten_core);
     {C_PREFIX}_ASSERT_STATUS({C_PREFIX}_STATUS_OK, {c_prefix}_last_error_detail(&detail));
     {C_PREFIX}_ASSERT_TRUE(detail.code.len > 0U);
     {C_PREFIX}_ASSERT_TRUE(detail.field.len > 0U);
