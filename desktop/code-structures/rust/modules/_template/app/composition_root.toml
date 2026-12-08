@@ -18,15 +18,18 @@ update-required view), the CoreHandle, KeyStore, Notifier (for the detected pack
 SingleInstance and Paths, registers AppState and the generate_handler! list of all nineteen
 commands, configures Tauri.toml's tray and main window in the setup hook and only then starts the
 single-instance and notification-activation listeners (each logs a failed poll and retries),
-enters the RunEvent loop and owns the shutdown order: state.shutdown_core() -> state.log().flush()
-when the pump drained (a drain deadline expiry is reported on stderr instead, never through the
-stalled writer) -> remove tray -> drop ProcessGuards -> detach the UiChannel (clear the AppHandle
-slot, stop the notice worker) -> _free on the last CoreHandle drop. Its UiChannel keeps the latest
-update requirement, each notice's IPC copy and every undelivered notification route until the
-current document's UI reports its event listener installed (LISTENER_READY_NAME; a document that
-starts loading clears the report), and its TauriEventSink hands each core notice's native copy to
-one ordered notice worker, which shows it once through AppState::notify off the pump. It holds no
-command body, calls no {c_prefix}_* symbol and decides no business rule.
+enters the RunEvent loop and owns the shutdown order: state.shutdown_core() -> finish_native (the
+notice worker shows the notices it accepted, bounded) -> state.log().flush() when the pump drained
+(a drain deadline expiry is reported on stderr instead, never through the stalled writer) -> remove
+tray -> drop ProcessGuards -> detach the UiChannel (clear the AppHandle slot, stop the notice
+worker) -> _free on the last CoreHandle drop. Its UiChannel keeps the latest update requirement and
+one FIFO order of every other event until the current document's UI reports its event listener
+installed (LISTENER_READY_NAME; a document that starts loading clears the report); a notice or a
+route carries Delivery { id, document } and leaves only on that document's DELIVERY_ACK_NAME
+acknowledgement, and a failed emit is retried with backoff. Its TauriEventSink hands each core
+notice's notification-safe body to one ordered notice worker, which shows it once through
+AppState::notify off the pump. It holds no command body, calls no {c_prefix}_* symbol and decides
+no business rule.
 """
 rust_type = "struct"
 
@@ -55,7 +58,7 @@ private_after_public = false
 visibility = "pub"
 file = "src-tauri/src/app/composition_root.rs"
 name_pattern = "ProcessGuards | TauriEventSink | UiChannel"
-companion = "run(), start_core(), launch_message(), forward_second_launch(), setup(), on_run_event(), shutdown(), flush_log(), report_drain_deadline_expired(), spawn_notice_worker(), spawn_single_instance_listener(), spawn_activation_listener(), listen(), poll_of(), Poll, ipc_event_from_core(), show_notice(), notice_route(), push_bounded(), NOTIFICATION_TITLE, UI_RETAIN_CAPACITY, NOTICE_RETAIN_CAPACITY, TauriEventSink, UiChannel, PendingUi, NativeNotices, ShellLogSink, StartedCore, Listeners and ProcessGuards (AppState and ShellError live in crates/shell/application/src/state.rs)"
+companion = "run(), start_core(), launch_message(), forward_second_launch(), setup(), on_run_event(), shutdown(), flush_log(), report_drain_deadline_expired(), spawn_notice_worker(), spawn_single_instance_listener(), spawn_activation_listener(), listen(), poll_of(), Poll, ipc_event_from_core(), notice_kind(), notification_body(), show_notice(), notice_route(), push_bounded(), NOTIFICATION_TITLE, HOLD_AVAILABLE_BODY, DUE_SOON_BODY, UI_RETAIN_CAPACITY, NOTICE_RETAIN_CAPACITY, TRANSIENT_RETAIN_CAPACITY, EMIT_RETRY_DELAY, EMIT_RETRY_MAX_DELAY, NOTICE_DRAIN_TIMEOUT, Lane, Outgoing, TauriEventSink, UiChannel, PendingUi, NativeNotices, ShellLogSink, StartedCore, Listeners and ProcessGuards (AppState and ShellError live in crates/shell/application/src/state.rs)"
 mutability = "immutable after construction"
 mod_file = "src-tauri/src/app/mod.rs"
 mod_rule = "mod.rs declares composition_root, window and tray and re-exports run; no other module joins app/ without a row in folder-structures/app/composition_root.toml"
@@ -116,7 +119,7 @@ description = "Builds CabiCore, starts EventPump over its pending map and instal
 name = "ipc_event_from_core"
 visibility = "private"
 signature = "fn ipc_event_from_core(event: CoreEvent) -> Option<Event>"
-description = "Exhaustively maps shell_domain::port::CoreEvent into shell_presentation::ipc::events::Event at the composition root (returning None for CoreEvent::Log; UpdateRequired keeps its min_app_version) so core/ never imports ipc/ and ipc/ stays pure; an OperationFailed error goes through the command's own From<ShellError> for IpcError, so the event code equals the code the waiting command returned"
+description = "Exhaustively maps shell_domain::port::CoreEvent into shell_presentation::ipc::events::Event at the composition root (returning None for CoreEvent::Log and for CoreEvent::Notice, which UiChannel::deliver_notice builds with its Delivery; UpdateRequired keeps its min_app_version) so core/ never imports ipc/ and ipc/ stays pure; an OperationFailed error goes through the command's own From<ShellError> for IpcError, so the event code equals the code the waiting command returned"
 
 [[methods.common]]
 name = "spawn_single_instance_listener"
@@ -128,7 +131,7 @@ description = "Spawns the blocking listener reading SingleInstanceGuard::next() 
 name = "spawn_activation_listener"
 visibility = "private"
 signature = "fn spawn_activation_listener(notifier: Arc<dyn Notifier>, ui: Arc<UiChannel>, stop: Arc<(Mutex<bool>, Condvar)>, log: Arc<dyn ShellLog>) -> Result<(), Box<dyn Error>>"
-description = "Spawns the blocking listener that takes each notification activation route from the notifier once (platform::notifications::activate) through listen(), focuses the main window on the main thread and hands the route to UiChannel, which emits Event::NotificationActivated { route } once the UI reported its listener and keeps the route until then; a failed read is logged once per run of failures and retried, and only shutdown ends it; setup() is its only caller, after the main window is ready"
+description = "Spawns the blocking listener that takes each notification activation route from the notifier once (platform::notifications::activate) through listen(), focuses the main window on the main thread and hands the route to UiChannel, which emits Event::NotificationActivated { route, delivery } once the UI reported its listener and keeps the route until the current document acknowledges it; a failed read is logged once per run of failures and retried, and only shutdown ends it; setup() is its only caller, after the main window is ready"
 
 [[methods.common]]
 name = "launch_message"
@@ -146,25 +149,25 @@ description = "The second-launch path: forwards launch_message(args_os, current_
 name = "setup"
 visibility = "private"
 signature = "fn setup(app: &mut App, first_event: Event, listeners: Listeners) -> Result<(), Box<dyn Error>>"
-description = "Configures Tauri.toml's tray (menu and primary click) and main window (via tray_by_id and get_webview_window), listens for the UI's LISTENER_READY_NAME report (Listener::listen_any -> UiChannel::listener_ready), emits hello on ipc::events::EVENT_NAME or hands update-required (while IncompatibleCore stands in) to UiChannel, which replays it on every report, and then starts the notice worker and the single-instance and activation listeners, so a launch forwarded or a notification clicked during startup waits until the window can take focus; performs no business call"
+description = "Configures Tauri.toml's tray (menu and primary click) and main window (via tray_by_id and get_webview_window), listens for the UI's LISTENER_READY_NAME report (Listener::listen_any -> UiChannel::listener_ready) and its DELIVERY_ACK_NAME acknowledgements (Delivery::from_ack -> UiChannel::acknowledge), emits hello on ipc::events::EVENT_NAME or hands update-required (while IncompatibleCore stands in) to UiChannel, which replays it on every report, and then starts the notice worker and the single-instance and activation listeners, so a launch forwarded or a notification clicked during startup waits until the window can take focus; performs no business call"
 
 [[methods.common]]
 name = "spawn_notice_worker"
 visibility = "private"
 signature = "fn spawn_notice_worker(ui: Arc<UiChannel>) -> Result<(), Box<dyn Error>>"
-description = "Starts the one notice worker on Tauri's blocking pool: it shows each native notice UiChannel queued, in arrival order and the ones that arrived before setup first, through AppState::notify (show_notice), so a slow OS notifier never holds EventSink::emit or the pump; detach() stops it; setup() is its only caller"
+description = "Starts the one notice worker on Tauri's blocking pool: it shows each native notice UiChannel queued, in arrival order and the ones that arrived before setup first, through AppState::notify (show_notice), so a slow OS notifier never holds EventSink::emit or the pump; finish_native() lets it finish its accepted queue at exit and detach() stops it; setup() is its only caller"
 
 [[methods.common]]
 name = "on_run_event"
 visibility = "private"
 signature = "fn on_run_event(app: &AppHandle, event: RunEvent, guards: &mut Option<ProcessGuards>, ui: &UiChannel)"
-description = "ExitRequested { code: None, .. } hides the window to the tray while explicit app.exit(0) (code: Some(_)) proceeds; Exit takes ProcessGuards once, runs shutdown and then detaches the UiChannel, clearing the AppHandle slot and stopping the notice worker"
+description = "ExitRequested { code: None, .. } hides the window to the tray while explicit app.exit(0) (code: Some(_)) proceeds; Exit takes ProcessGuards once, runs shutdown (which lets the notice worker show the notices it accepted) and then detaches the UiChannel, clearing the AppHandle slot and stopping the notice worker"
 
 [[methods.common]]
 name = "shutdown"
 visibility = "private"
-signature = "fn shutdown(app: &AppHandle, state: &AppState, guards: ProcessGuards)"
-description = "Calls state.shutdown_core() (later verbs are refused before the C ABI, the pump hands on and flushes its accepted lines and outstanding waiters answer SHUT_DOWN); on Drained it flushes state.log() through flush_log, and on DeadlineExpired, when the pump may still hold the log writer's lock inside a stalled write, it reports the expiry on stderr through report_drain_deadline_expired and leaves the flush behind the last line to the pump; then it removes the tray icon and drops ProcessGuards; the exit handler then detaches the UiChannel. The last CoreHandle owner calls _free"
+signature = "fn shutdown(app: &AppHandle, state: &AppState, guards: ProcessGuards, ui: &UiChannel)"
+description = "Calls state.shutdown_core() (later verbs and local reads are refused before the C ABI, the pump hands on and flushes its accepted lines and outstanding waiters answer SHUT_DOWN), then UiChannel::finish_native, which closes native admission and waits at most NOTICE_DRAIN_TIMEOUT while the notice worker shows the notices it accepted (an expiry goes to stderr); on Drained it flushes state.log() through flush_log, and on DeadlineExpired, when the pump may still hold the log writer's lock inside a stalled write, it reports the expiry on stderr through report_drain_deadline_expired and leaves the flush behind the last line to the pump; then it removes the tray icon and drops ProcessGuards; the exit handler then detaches the UiChannel. The last CoreHandle owner calls _free"
 
 [[methods.common]]
 name = "flush_log"
@@ -175,20 +178,20 @@ description = "Flushes the one log after a drained shutdown, and behind the pump
 [[methods.common]]
 name = "report_drain_deadline_expired"
 visibility = "private"
-signature = "fn report_drain_deadline_expired()"
-description = "Writes one allow-listed note (level, action_kind core_shutdown, status drain_deadline_expired) to stderr, a path that never takes the log writer's lock, so a stalled writer can never hold shutdown or the process guards"
+signature = "fn report_drain_deadline_expired(action_kind: &str)"
+description = "Writes one allow-listed note (level, action_kind core_shutdown for the pump or notify for the notice worker, status drain_deadline_expired) to stderr, a path that never takes the log writer's lock, so a stalled writer can never hold shutdown or the process guards"
 
 [[methods.common]]
 name = "UiChannel"
 visibility = "private"
-signature = "struct UiChannel { app: Arc<Mutex<Option<AppHandle>>>, pending: Mutex<PendingUi>, native: Mutex<NativeNotices>, native_ready: Condvar }"
-description = "The one path to the UI, tracking each notice's two deliveries apart: attach()/detach() fill and clear the AppHandle slot (detach also stops the notice worker), show_natively() queues a notice's native copy for the worker (next_native() hands it on in order), require_update() keeps the latest update requirement and emits it, deliver_notice() and deliver_route() queue a notice's IPC copy and a notification route, listener_ready(), the current document's LISTENER_READY_NAME report, replays the update requirement and emits each queued notice and route once (each leaves its queue only after it was emitted), and document_started(), called by the page-load hook, clears the report so the next document's listener is waited for; the route queue holds at most UI_RETAIN_CAPACITY (32) routes and each notice queue NOTICE_RETAIN_CAPACITY (the pump's EVENT_QUEUE_CAPACITY) notices, dropping the oldest when full"
+signature = "struct UiChannel { app: Arc<Mutex<Option<AppHandle>>>, pending: Mutex<PendingUi>, retry_wake: Condvar, native: Mutex<NativeNotices>, native_ready: Condvar }"
+description = "The one path to the UI, tracking each notice's two deliveries apart: attach()/detach() fill and clear the AppHandle slot (detach also stops the notice worker and any emit retry); show_natively() queues a notice's notification-safe body for the worker (next_native() hands it on in order) and finish_native() closes that admission at exit and waits, bounded, for the worker to finish; require_update() keeps the latest update requirement and emits it; deliver_notice(), deliver_route() and deliver() append to one FIFO order, a notice or a route stamped with the next Delivery id; listener_ready(), the current document's LISTENER_READY_NAME report, replays the update requirement and emits the order again; acknowledge() drops a notice or route when its Delivery names the current document; document_started(), called by the page-load hook, clears the report and advances the document count. Transient events leave once emitted, kept ones on acknowledgement; each lane has its own quota (NOTICE_RETAIN_CAPACITY notices, UI_RETAIN_CAPACITY (32) routes, TRANSIENT_RETAIN_CAPACITY other events), dropping its own oldest; a failed emit is retried with backoff (EMIT_RETRY_DELAY doubling to EMIT_RETRY_MAX_DELAY) while the same document listens"
 
 [[methods.common]]
 name = "TauriEventSink::emit"
 visibility = "pub"
 signature = "fn emit(&self, event: CoreEvent)"
-description = "Maps the CoreEvent through ipc_event_from_core and emits it through UiChannel; a CoreEvent::Notice's native copy is queued for the notice worker, which shows it once through AppState::notify with Notice { title: NOTIFICATION_TITLE ({display_name}), body: the event's text, route: notice_route(kind) } (a refused notice is one warn line, never a body), its Event::Notice goes to UiChannel::deliver_notice, and an update requirement goes to UiChannel::require_update for replay; emit never waits on the OS notifier"
+description = "Hands every CoreEvent to UiChannel: a CoreEvent::Notice's native copy is queued for the notice worker, which shows it once through AppState::notify with Notice { title: NOTIFICATION_TITLE ({display_name}), body: notification_body(kind, text), route: notice_route(kind) } (the fixed key hold_available or due_soon for user content, the fine key otherwise; a refused notice is one warn line, never a body), its IPC copy goes to UiChannel::deliver_notice, an update requirement goes to UiChannel::require_update for replay and every other event through ipc_event_from_core to UiChannel::deliver; emit never waits on the OS notifier"
 
 [[methods.common]]
 name = "listen"
@@ -239,7 +242,7 @@ external = [
     "shell_infrastructure::platform",
     "shell_infrastructure::platform::single_instance::{InstanceRole, SingleInstanceGuard}",
     "shell_presentation::commands",
-    "shell_presentation::ipc::events::{CoreStatusPayload, EVENT_NAME, Event, LISTENER_READY_NAME, NoticeKind, OperationOutcome, ROUTE_FINES, ROUTE_HOLDS, ROUTE_LOANS}",
+    "shell_presentation::ipc::events::{CoreStatusPayload, DELIVERY_ACK_NAME, Delivery, EVENT_NAME, Event, LISTENER_READY_NAME, NoticeKind, OperationOutcome, ROUTE_FINES, ROUTE_HOLDS, ROUTE_LOANS}",
 ]
 crate = []
 
@@ -313,15 +316,17 @@ use shell_infrastructure::platform;
 use shell_infrastructure::platform::single_instance::{InstanceRole, SingleInstanceGuard};
 use shell_presentation::commands;
 use shell_presentation::ipc::events::{
-    CoreStatusPayload, EVENT_NAME, Event, LISTENER_READY_NAME, NoticeKind, OperationOutcome,
-    ROUTE_FINES, ROUTE_HOLDS, ROUTE_LOANS,
+    CoreStatusPayload, DELIVERY_ACK_NAME, Delivery, EVENT_NAME, Event, LISTENER_READY_NAME,
+    NoticeKind, OperationOutcome, ROUTE_FINES, ROUTE_HOLDS, ROUTE_LOANS,
 };
 
 /// Exhaustively translates a pure domain CoreEvent to the presentation IPC Event at the
 /// composition root so shell-infrastructure never imports ipc/ and ipc/ stays pure (S-66).
-/// Returns None for CoreEvent::Log (diagnostic lines travel through ShellLogSink, not the UI). A
-/// failure's code comes from the command's own From<ShellError> for IpcError, so the UI event and
-/// the waiting command carry the same code.
+/// Returns None for CoreEvent::Log (diagnostic lines travel through ShellLogSink, not the UI) and
+/// for CoreEvent::Notice, which TauriEventSink hands to UiChannel::deliver_notice, so its
+/// Event::Notice carries the delivery stamp the UI acknowledges. A failure's code comes from the
+/// command's own From<ShellError> for IpcError, so the UI event and the waiting command carry the
+/// same code.
 fn ipc_event_from_core(event: CoreEvent) -> Option<Event> {
     match event {
         CoreEvent::OperationProgress {
@@ -349,14 +354,6 @@ fn ipc_event_from_core(event: CoreEvent) -> Option<Event> {
                 .code
                 .to_string(),
         }),
-        CoreEvent::Notice { kind, text } => Some(Event::Notice {
-            kind: match kind {
-                CoreNoticeKind::HoldAvailable => NoticeKind::HoldAvailable,
-                CoreNoticeKind::DueSoon => NoticeKind::DueSoon,
-                CoreNoticeKind::FineRecorded => NoticeKind::FineRecorded,
-            },
-            text,
-        }),
         CoreEvent::CoreStatus {
             abi_version,
             available,
@@ -367,7 +364,16 @@ fn ipc_event_from_core(event: CoreEvent) -> Option<Event> {
         CoreEvent::UpdateRequired { min_app_version } => {
             Some(Event::UpdateRequired { min_app_version })
         }
-        CoreEvent::Log { .. } => None,
+        CoreEvent::Notice { .. } | CoreEvent::Log { .. } => None,
+    }
+}
+
+/// The IPC notice kind of one core notice kind.
+fn notice_kind(kind: CoreNoticeKind) -> NoticeKind {
+    match kind {
+        CoreNoticeKind::HoldAvailable => NoticeKind::HoldAvailable,
+        CoreNoticeKind::DueSoon => NoticeKind::DueSoon,
+        CoreNoticeKind::FineRecorded => NoticeKind::FineRecorded,
     }
 }
 
@@ -383,17 +389,36 @@ fn notice_route(kind: CoreNoticeKind) -> &'static str {
     }
 }
 
+/// The notification-safe body of a hold-available notice: a fixed key, never the core's summary.
+const HOLD_AVAILABLE_BODY: &str = "hold_available";
+
+/// The notification-safe body of a due-soon notice: a fixed key, never the core's question.
+const DUE_SOON_BODY: &str = "due_soon";
+
+/// The body the OS shows for one notice. The lock screen and the notification history sit outside
+/// the app, so a body never carries user content: the C header classifies APPROVAL_REQUESTED's
+/// summary and QUESTION_ASKED's question as user content, so a hold-available or due-soon notice
+/// shows its kind's fixed key and the core's text reaches only the in-app UI; a fine notice shows
+/// its text, a key core/json.rs builds from the alert's kind and amount alone.
+fn notification_body(kind: CoreNoticeKind, text: String) -> String {
+    match kind {
+        CoreNoticeKind::HoldAvailable => HOLD_AVAILABLE_BODY.to_owned(),
+        CoreNoticeKind::DueSoon => DUE_SOON_BODY.to_owned(),
+        CoreNoticeKind::FineRecorded => text,
+    }
+}
+
 /// Shows one core notice through the managed AppState::notify: the configured app title, the
-/// event's user-facing text and its kind's route. A refused or failed notice is one warn line with
-/// no body; nothing is shown when no AppState is managed. Only the notice worker calls it, so a
-/// slow OS notifier never holds the pump.
-fn show_notice(app: &AppHandle, kind: CoreNoticeKind, text: String) {
+/// notice's notification-safe body and its kind's route. A refused or failed notice is one warn
+/// line with no body; nothing is shown when no AppState is managed. Only the notice worker calls
+/// it, so a slow OS notifier never holds the pump.
+fn show_notice(app: &AppHandle, kind: CoreNoticeKind, body: String) {
     let Some(state) = app.try_state::<AppState>() else {
         return;
     };
     let notice = Notice {
         title: NOTIFICATION_TITLE.to_owned(),
-        body: text,
+        body,
         route: notice_route(kind).to_owned(),
     };
     if state.notify(&notice).is_err() {
@@ -407,13 +432,29 @@ fn show_notice(app: &AppHandle, kind: CoreNoticeKind, text: String) {
     }
 }
 
-/// The most notification routes UiChannel keeps until the current document listens; a full queue
-/// drops its oldest route, so a UI that never reports cannot grow it without bound.
+/// The most notification routes the IPC order keeps until the current document acknowledges them;
+/// a full quota drops its oldest route, so a UI that never acknowledges cannot grow it without
+/// bound.
 const UI_RETAIN_CAPACITY: usize = 32;
 
-/// The most notices each notice queue keeps: the pump's own bound on queued notices, so a burst the
-/// pump accepted is never cut short here; a full queue drops its oldest notice.
+/// The most notices the IPC order and the native queue each keep: the pump's own bound, so a burst
+/// the pump accepted is never cut short here; a full quota drops its oldest notice.
 const NOTICE_RETAIN_CAPACITY: usize = EVENT_QUEUE_CAPACITY;
+
+/// The most progress, completion and failure events the IPC order holds while they wait for the
+/// current document's listener or behind an event that failed to leave; a full quota drops its
+/// oldest one.
+const TRANSIENT_RETAIN_CAPACITY: usize = EVENT_QUEUE_CAPACITY;
+
+/// The first wait before UiChannel emits again after an emit failed while the document listened;
+/// each further failure doubles it, up to EMIT_RETRY_MAX_DELAY.
+const EMIT_RETRY_DELAY: Duration = Duration::from_millis(50);
+
+/// The longest wait between two emit retries.
+const EMIT_RETRY_MAX_DELAY: Duration = Duration::from_secs(2);
+
+/// The longest the shutdown order waits for the notice worker to show the notices it accepted.
+const NOTICE_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Appends `item`, dropping the oldest entry once the queue holds `capacity`.
 fn push_bounded<T>(queue: &mut VecDeque<T>, capacity: usize, item: T) {
@@ -423,60 +464,157 @@ fn push_bounded<T>(queue: &mut VecDeque<T>, capacity: usize, item: T) {
     queue.push_back(item);
 }
 
-/// What the current document's UI must not miss before it reports its EVENT_NAME listener.
+/// The lane of one event in the IPC order: its quota and how it leaves.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Lane {
+    /// An Event::Notice; it leaves once the current document acknowledges its delivery.
+    Notice,
+
+    /// An Event::NotificationActivated; it leaves once the current document acknowledges it.
+    Route,
+
+    /// Progress, a completion or a failure; it leaves once emitted.
+    Transient,
+}
+
+impl Lane {
+    /// The most events of this lane the order keeps; each quota counts its own lane only.
+    fn capacity(self) -> usize {
+        match self {
+            Self::Notice => NOTICE_RETAIN_CAPACITY,
+            Self::Route => UI_RETAIN_CAPACITY,
+            Self::Transient => TRANSIENT_RETAIN_CAPACITY,
+        }
+    }
+}
+
+/// One event of the IPC order.
+struct Outgoing {
+    /// Its quota and how it leaves.
+    lane: Lane,
+
+    /// The event; a notice or a route carries its Delivery, whose document each emit sets.
+    event: Event,
+
+    /// Set once it was emitted to the current document since that document's listener report.
+    sent: bool,
+}
+
+impl Outgoing {
+    /// The delivery id of a notice or a route; None for a transient event.
+    fn id(&self) -> Option<u64> {
+        match &self.event {
+            Event::Notice { delivery, .. } | Event::NotificationActivated { delivery, .. } => {
+                Some(delivery.id)
+            }
+            _ => None,
+        }
+    }
+
+    /// The event as `document` receives it: a notice or a route carries that document, so only
+    /// its acknowledgement releases the event.
+    fn stamped(&self, document: u64) -> Event {
+        let mut event = self.event.clone();
+        if let Event::Notice { delivery, .. } | Event::NotificationActivated { delivery, .. } =
+            &mut event
+        {
+            delivery.document = document;
+        }
+        event
+    }
+}
+
+/// The IPC order and what the current document's UI reported.
 #[derive(Default)]
 struct PendingUi {
     /// Set by the current document's LISTENER_READY_NAME report; cleared when a document starts
     /// loading, because the old document's listener went with it.
     listening: bool,
 
+    /// How many documents started loading; each emit stamps a notice or a route with it, and an
+    /// acknowledgement counts only when it carries the current one.
+    document: u64,
+
+    /// The last delivery id handed out; ids grow by one and are never reused in the process.
+    last_id: u64,
+
     /// The latest update requirement; replayed on every listener report.
     update_required: Option<Event>,
 
-    /// IPC notices not yet emitted to a listening document, oldest first; each leaves once
-    /// emitted.
-    notices: VecDeque<Event>,
+    /// The one IPC order, oldest first: notices and routes until the current document
+    /// acknowledges them, every other event until it is emitted.
+    order: VecDeque<Outgoing>,
 
-    /// Notification routes not yet emitted to a listening document, oldest first; each leaves
-    /// once emitted.
-    routes: VecDeque<Event>,
+    /// Set while one emit retry is scheduled.
+    retrying: bool,
+
+    /// Set by detach(): nothing more is emitted and a scheduled retry ends.
+    detached: bool,
+}
+
+impl PendingUi {
+    /// The stamp of the next notice or route: a fresh id; each emit sets the document.
+    fn next_delivery(&mut self) -> Delivery {
+        self.last_id += 1;
+        Delivery {
+            id: self.last_id,
+            document: self.document,
+        }
+    }
 }
 
 /// The native copies of notices, in arrival order, for the one notice worker.
 #[derive(Default)]
 struct NativeNotices {
-    /// Notices not yet handed to AppState::notify, oldest first.
+    /// Notification-safe bodies not yet handed to AppState::notify, oldest first.
     queue: VecDeque<(CoreNoticeKind, String)>,
 
-    /// Set by detach(): the worker exits and later notices are not shown.
+    /// Set by finish_native() once the pump drained: no further notice is accepted, and the worker
+    /// shows what is queued and exits.
+    closed: bool,
+
+    /// Set by detach(): the worker exits at once and later notices are not shown.
     stopped: bool,
+
+    /// Whether the notice worker runs; finish_native() waits until it has exited.
+    running: bool,
 }
 
 /*
 Purpose: UiChannel is the composition root's one path to the UI. It reads the AppHandle slot the
 setup hook fills and the exit handler clears, and it tracks each notice's two deliveries apart.
-The native copy waits in an ordered queue that one notice worker drains through AppState::notify
-once setup has started it, so a slow OS notifier never holds the pump. The IPC copy, like each
-notification route and the latest update requirement, waits until the current document reports its
-EVENT_NAME listener installed (LISTENER_READY_NAME); a document that starts loading clears that
-report, so an event emitted while the next document has no listener yet is kept, not lost. Each
-retained notice and route is emitted once, oldest first; the update requirement is replayed on
-every report.
+The native copy, the notice's notification-safe body, waits in an ordered queue that one notice
+worker drains through AppState::notify once setup has started it, so a slow OS notifier never
+holds the pump; at exit the worker shows what it accepted before the slot is cleared. Every IPC
+event the pump and the activation listener hand over waits in one FIFO order until the current
+document reports its EVENT_NAME listener (LISTENER_READY_NAME), and no event overtakes an earlier
+one: progress, completions and failures leave once emitted, while a notice or a route carries a
+Delivery { id, document } and stays until the current document acknowledges it on
+DELIVERY_ACK_NAME, so a stale report or an emit that reached no listener never consumes it. A
+document that starts loading clears the report and advances the document count, so a late
+acknowledgement from the old document releases nothing; every report replays the update
+requirement and each kept event in order, and the UI handles an id once. A failed emit is retried
+with backoff while the same document listens.
 
-Thread Safety: one lock orders the IPC state and one lock and Condvar order the native queue; the
-AppHandle is cloned out of its slot before each emit and no lock is held across AppState::notify.
+Thread Safety: one lock and Condvar order the IPC state and its retry, one lock and Condvar order
+the native queue; the AppHandle is cloned out of its slot before each emit and no lock is held
+across AppState::notify.
 */
 struct UiChannel {
     /// The AppHandle slot the setup hook fills and the exit handler clears.
     app: Arc<Mutex<Option<AppHandle>>>,
 
-    /// The current document's listener state and the IPC events it must not miss.
+    /// The current document's listener state and the IPC order.
     pending: Mutex<PendingUi>,
+
+    /// Wakes a scheduled emit retry early when a document starts loading or detach() runs.
+    retry_wake: Condvar,
 
     /// The native copies of notices the notice worker shows.
     native: Mutex<NativeNotices>,
 
-    /// Wakes the notice worker for a queued notice or the stop.
+    /// Wakes the notice worker for a queued notice, the close or the stop, and finish_native()
+    /// for the worker's exit.
     native_ready: Condvar,
 }
 
@@ -486,6 +624,7 @@ impl UiChannel {
         Self {
             app,
             pending: Mutex::new(PendingUi::default()),
+            retry_wake: Condvar::new(),
             native: Mutex::new(NativeNotices::default()),
             native_ready: Condvar::new(),
         }
@@ -508,8 +647,8 @@ impl UiChannel {
         *self.app.lock().unwrap_or_else(|e| e.into_inner()) = Some(app);
     }
 
-    /// Clears the slot on setup failure or exit and stops the notice worker; later events are
-    /// dropped.
+    /// Clears the slot on setup failure or at the end of exit, stops the notice worker and ends
+    /// every emit and a scheduled retry; later events are dropped.
     fn detach(&self) {
         self.app.lock().unwrap_or_else(|e| e.into_inner()).take();
         self.native
@@ -517,20 +656,26 @@ impl UiChannel {
             .unwrap_or_else(|e| e.into_inner())
             .stopped = true;
         self.native_ready.notify_all();
+        self.pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .detached = true;
+        self.retry_wake.notify_all();
     }
 
-    /// Queues the native copy of one notice for the notice worker and returns at once.
-    fn show_natively(&self, kind: CoreNoticeKind, text: String) {
+    /// Queues the native copy of one notice, its notification-safe body, for the notice worker and
+    /// returns at once; nothing is queued once finish_native() closed admission or detach() ran.
+    fn show_natively(&self, kind: CoreNoticeKind, body: String) {
         let mut native = self.native.lock().unwrap_or_else(|e| e.into_inner());
-        if native.stopped {
+        if native.closed || native.stopped {
             return;
         }
-        push_bounded(&mut native.queue, NOTICE_RETAIN_CAPACITY, (kind, text));
-        self.native_ready.notify_one();
+        push_bounded(&mut native.queue, NOTICE_RETAIN_CAPACITY, (kind, body));
+        self.native_ready.notify_all();
     }
 
     /// The notice worker's next notice, oldest first; waits while none is queued and returns None
-    /// once detach() stopped the worker.
+    /// once detach() stopped the worker or finish_native() closed an empty queue.
     fn next_native(&self) -> Option<(CoreNoticeKind, String)> {
         let mut native = self.native.lock().unwrap_or_else(|e| e.into_inner());
         loop {
@@ -540,10 +685,44 @@ impl UiChannel {
             if let Some(notice) = native.queue.pop_front() {
                 return Some(notice);
             }
+            if native.closed {
+                return None;
+            }
             native = self
                 .native_ready
                 .wait(native)
                 .unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    /// Records the notice worker's exit, so finish_native() stops waiting.
+    fn native_worker_exited(&self) {
+        self.native
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .running = false;
+        self.native_ready.notify_all();
+    }
+
+    /// The shutdown order's native drain, run once the pump has drained: closes native admission
+    /// and waits at most `limit` while the notice worker shows the notices it accepted, the
+    /// AppHandle still set. Drained once the worker has exited; DeadlineExpired when a slow
+    /// notifier outlasted the bound.
+    fn finish_native(&self, limit: Duration) -> DrainOutcome {
+        let mut native = self.native.lock().unwrap_or_else(|e| e.into_inner());
+        native.closed = true;
+        self.native_ready.notify_all();
+        let waited = self
+            .native_ready
+            .wait_timeout_while(native, limit, |native| native.running);
+        let native = match waited {
+            Ok((native, _)) => native,
+            Err(poisoned) => poisoned.into_inner().0,
+        };
+        if native.running {
+            DrainOutcome::DeadlineExpired
+        } else {
+            DrainOutcome::Drained
         }
     }
 
@@ -554,80 +733,180 @@ impl UiChannel {
         self.emit(event);
     }
 
-    /// Queues the IPC copy of one notice and emits the queue while the current document listens;
-    /// a notice leaves the queue only after it was emitted.
-    fn deliver_notice(&self, event: Event) {
+    /// Queues the IPC copy of one notice with the next delivery id and emits the order while the
+    /// current document listens.
+    fn deliver_notice(self: &Arc<Self>, kind: NoticeKind, text: String) {
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-        push_bounded(&mut pending.notices, NOTICE_RETAIN_CAPACITY, event);
-        if pending.listening {
-            self.emit_queue(&mut pending.notices);
-        }
+        let delivery = pending.next_delivery();
+        let event = Event::Notice {
+            kind,
+            text,
+            delivery,
+        };
+        self.enqueue(&mut pending, Lane::Notice, event);
     }
 
-    /// Queues one notification route and emits the queue while the current document listens; a
-    /// route leaves the queue only after it was emitted.
-    fn deliver_route(&self, route: String) {
+    /// Queues one notification route with the next delivery id and emits the order while the
+    /// current document listens.
+    fn deliver_route(self: &Arc<Self>, route: String) {
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-        let event = Event::NotificationActivated { route };
-        push_bounded(&mut pending.routes, UI_RETAIN_CAPACITY, event);
-        if pending.listening {
-            self.emit_queue(&mut pending.routes);
+        let delivery = pending.next_delivery();
+        let event = Event::NotificationActivated { route, delivery };
+        self.enqueue(&mut pending, Lane::Route, event);
+    }
+
+    /// Queues one progress, completion or failure event behind every earlier one and emits the
+    /// order while the current document listens; it leaves once emitted.
+    fn deliver(self: &Arc<Self>, event: Event) {
+        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        self.enqueue(&mut pending, Lane::Transient, event);
+    }
+
+    /// Appends one event to the order, dropping the oldest event of its lane when the lane's quota
+    /// is full, and emits the order.
+    fn enqueue(self: &Arc<Self>, pending: &mut PendingUi, lane: Lane, event: Event) {
+        if pending.detached {
+            return;
         }
+        let queued = pending.order.iter().filter(|entry| entry.lane == lane).count();
+        if queued >= lane.capacity() {
+            if let Some(oldest) = pending.order.iter().position(|entry| entry.lane == lane) {
+                pending.order.remove(oldest);
+            }
+        }
+        pending.order.push_back(Outgoing {
+            lane,
+            event,
+            sent: false,
+        });
+        self.flush(pending);
     }
 
     /// The current document's report that its EVENT_NAME listener is installed: replays the latest
-    /// update requirement and emits every retained notice and route once, oldest first.
-    fn listener_ready(&self) {
+    /// update requirement and emits the whole order again, oldest first; the UI handles each
+    /// delivery id once.
+    fn listener_ready(self: &Arc<Self>) {
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
         pending.listening = true;
         if let Some(event) = pending.update_required.clone() {
             self.emit(event);
         }
-        self.emit_queue(&mut pending.notices);
-        self.emit_queue(&mut pending.routes);
+        for entry in pending.order.iter_mut() {
+            entry.sent = false;
+        }
+        self.flush(&mut pending);
+    }
+
+    /// The UI's acknowledgement of one notice or route it received: the event leaves the order when
+    /// the stamp names the current document; one from a replaced document, or for an id no longer
+    /// kept, changes nothing.
+    fn acknowledge(&self, delivery: Delivery) {
+        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        if delivery.document == pending.document {
+            pending.order.retain(|entry| entry.id() != Some(delivery.id));
+        }
     }
 
     /// A document started loading (a reload or a navigation): the old document's listener is gone,
-    /// so notices and routes are kept again until the new document reports its listener.
+    /// so the order waits for the new document's report, an acknowledgement from the old document
+    /// no longer counts and a retry scheduled for it ends.
     fn document_started(&self) {
-        self.pending
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .listening = false;
+        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        pending.listening = false;
+        pending.document += 1;
+        self.retry_wake.notify_all();
     }
 
-    /// Emits the queued events in order, stopping at the first one that cannot leave yet.
-    fn emit_queue(&self, queue: &mut VecDeque<Event>) {
-        while let Some(event) = queue.front().cloned() {
-            if !self.emit(event) {
+    /// Emits the order to the listening document, oldest first, skipping what it was already sent:
+    /// a transient event leaves once emitted, a notice or a route stays until acknowledged. The
+    /// first failed emit stops the walk, so nothing overtakes it, and schedules a retry. Returns
+    /// whether everything was emitted.
+    fn flush(self: &Arc<Self>, pending: &mut PendingUi) -> bool {
+        if !pending.listening || pending.detached {
+            return false;
+        }
+        let document = pending.document;
+        let mut index = 0;
+        while index < pending.order.len() {
+            let entry = &pending.order[index];
+            if entry.sent {
+                index += 1;
+                continue;
+            }
+            if !self.emit(entry.stamped(document)) {
+                self.schedule_retry(pending);
+                return false;
+            }
+            if pending.order[index].lane == Lane::Transient {
+                pending.order.remove(index);
+            } else {
+                pending.order[index].sent = true;
+                index += 1;
+            }
+        }
+        true
+    }
+
+    /// Schedules one emit retry on Tauri's blocking pool unless one is pending: it waits
+    /// EMIT_RETRY_DELAY, doubling after each failure up to EMIT_RETRY_MAX_DELAY, and emits the
+    /// order again while the document that saw the failure listens.
+    fn schedule_retry(self: &Arc<Self>, pending: &mut PendingUi) {
+        if pending.retrying {
+            return;
+        }
+        let ui = Arc::clone(self);
+        let document = pending.document;
+        pending.retrying = async_runtime::spawn_blocking(move || ui.retry(document)).is_ok();
+    }
+
+    /// The retry schedule_retry() starts; a page load or detach() wakes it and ends it.
+    fn retry(self: &Arc<Self>, document: u64) {
+        let current = |pending: &mut PendingUi| pending.document == document && !pending.detached;
+        let mut delay = EMIT_RETRY_DELAY;
+        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            pending = match self.retry_wake.wait_timeout_while(pending, delay, current) {
+                Ok((pending, _)) => pending,
+                Err(poisoned) => poisoned.into_inner().0,
+            };
+            if !current(&mut pending) || self.flush(&mut pending) {
                 break;
             }
-            queue.pop_front();
+            delay = (delay * 2).min(EMIT_RETRY_MAX_DELAY);
         }
+        pending.retrying = false;
     }
 }
 
 /// Starts the one notice worker on Tauri's blocking pool: it shows each queued native notice
-/// through AppState::notify in arrival order, off the pump, until detach() stops it. setup() is
-/// its one caller, after the AppHandle is attached and AppState is managed.
+/// through AppState::notify in arrival order, off the pump, until detach() stops it or
+/// finish_native() closed its emptied queue. setup() is its one caller, after the AppHandle is
+/// attached and AppState is managed.
 fn spawn_notice_worker(ui: Arc<UiChannel>) -> Result<(), Box<dyn Error>> {
-    async_runtime::spawn_blocking(move || {
-        while let Some((kind, text)) = ui.next_native() {
-            if let Some(app) = ui.handle() {
-                show_notice(&app, kind, text);
+    ui.native.lock().unwrap_or_else(|e| e.into_inner()).running = true;
+    let worker = Arc::clone(&ui);
+    let started = async_runtime::spawn_blocking(move || {
+        while let Some((kind, body)) = worker.next_native() {
+            if let Some(app) = worker.handle() {
+                show_notice(&app, kind, body);
             }
         }
-    })
-    .map_err(|_| -> Box<dyn Error> { "notice worker failed to start".into() })?;
+        worker.native_worker_exited();
+    });
+    if started.is_err() {
+        ui.native_worker_exited();
+        return Err("notice worker failed to start".into());
+    }
     Ok(())
 }
 
 /*
 Purpose: TauriEventSink is the app's EventSink over the UiChannel. A CoreEvent::Notice is queued
-for the notice worker, which shows it once through AppState::notify (title, text and route), and
-its Event::Notice is kept until the current document listens; an update requirement is emitted and
-kept, so every listener report replays it; every other event is emitted while the AppHandle is set
-and dropped outside that interval. emit never waits on the OS notifier.
+for the notice worker, which shows its notification-safe body once through AppState::notify (title,
+body and route), and its Event::Notice joins the IPC order until the current document acknowledges
+it; an update requirement is emitted and kept, so every listener report replays it; every other
+event joins the IPC order and leaves once emitted to the listening document. emit never waits on
+the OS notifier.
 
 Thread Safety: Called on the pump task and the dispatch workers; UiChannel orders its state.
 */
@@ -645,18 +924,18 @@ impl TauriEventSink {
 
 impl EventSink for TauriEventSink {
     /// Maps shell_domain::CoreEvent -> shell_presentation::ipc::events::Event at the composition
-    /// root and emits; a notice is also queued for the notice worker, and a notice and an update
-    /// requirement are kept for the current document's listener.
+    /// root and hands it to UiChannel: a notice's notification-safe body goes to the notice worker
+    /// and its IPC copy into the order, an update requirement is kept for replay and every other
+    /// event joins the order.
     fn emit(&self, event: CoreEvent) {
-        if let CoreEvent::Notice { kind, text } = &event {
-            self.ui.show_natively(*kind, text.clone());
+        if let CoreEvent::Notice { kind, text } = event {
+            self.ui.show_natively(kind, notification_body(kind, text.clone()));
+            self.ui.deliver_notice(notice_kind(kind), text);
+            return;
         }
         match ipc_event_from_core(event) {
             Some(event @ Event::UpdateRequired { .. }) => self.ui.require_update(event),
-            Some(event @ Event::Notice { .. }) => self.ui.deliver_notice(event),
-            Some(event) => {
-                self.ui.emit(event);
-            }
+            Some(event) => self.ui.deliver(event),
             None => {}
         }
     }
@@ -963,12 +1242,13 @@ fn flush_log(log: &dyn ShellLog) {
     }
 }
 
-/// Reports a drain deadline expiry on stderr: the pump may still hold the log writer's lock inside
-/// a stalled write, so this note never touches ShellLog; it carries allow-listed fields only.
-fn report_drain_deadline_expired() {
+/// Reports a drain deadline expiry of `action_kind` (core_shutdown for the pump, notify for the
+/// notice worker) on stderr: the pump may still hold the log writer's lock inside a stalled write,
+/// so this note never touches ShellLog; it carries allow-listed fields only.
+fn report_drain_deadline_expired(action_kind: &str) {
     let _ = writeln!(
         std::io::stderr(),
-        "level=WARN action_kind=core_shutdown status=drain_deadline_expired"
+        "level=WARN action_kind={action_kind} status=drain_deadline_expired"
     );
 }
 
@@ -1138,7 +1418,8 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             ::shared_tauri_presentation::tauri
         ))?;
 
-    // Exit detaches the UiChannel: the AppHandle slot is cleared and the notice worker stops.
+    // Exit lets the notice worker finish its accepted notices, then detaches the UiChannel: the
+    // AppHandle slot is cleared and the notice worker stops.
     // Commands still in flight may hold the core longer.
     let exit_code =
         app.run_return(move |app, event| on_run_event(app, event, &mut guards, &exit_ui));
@@ -1156,8 +1437,8 @@ struct Listeners {
     /// The notifier whose activation routes the activation listener consumes.
     notifier: Arc<dyn Notifier>,
 
-    /// The UI channel: the AppHandle both listeners focus through, the route queue, the
-    /// listener-ready report and the notice worker's queue.
+    /// The UI channel: the AppHandle both listeners focus through, the IPC order, the
+    /// listener-ready report, the acknowledgements and the notice worker's queue.
     ui: Arc<UiChannel>,
 
     /// The stop signal ProcessGuards::drop raises for both listeners.
@@ -1169,7 +1450,8 @@ struct Listeners {
 
 /*
 Purpose: setup() attaches handlers to the Tauri.toml-created tray icon and main window, registers
-the UI's LISTENER_READY_NAME report and hands on the first event: hello is emitted on
+the UI's LISTENER_READY_NAME report and DELIVERY_ACK_NAME acknowledgement and hands on the first
+event: hello is emitted on
 ipc::events::EVENT_NAME for a live core, and update-required, while IncompatibleCore stands in,
 is retained by UiChannel and replayed on every report. The setup closure has already attached the
 AppHandle. Only then does it start the notice worker, which shows the native notices that waited
@@ -1179,8 +1461,8 @@ It performs no business call and constructs no facade: run() already built every
 the ports in AppState.
 
 Side Effects: Configures the tray menu and primary click, attaches the window close handler,
-listens for the UI's report, hands on the first event and starts the notice worker and both
-listeners.
+listens for the UI's report and acknowledgements, hands on the first event and starts the notice
+worker and both listeners.
 
 Error Handling: A missing config-created tray or window, or a worker or listener that cannot start,
 is a startup error; the process exits before the event loop.
@@ -1191,6 +1473,12 @@ fn setup(app: &mut App, first_event: Event, listeners: Listeners) -> Result<(), 
     crate::app::window::show_and_focus(&window);
     let ready = Arc::clone(&listeners.ui);
     app.listen_any(LISTENER_READY_NAME, move |_| ready.listener_ready());
+    let acknowledged = Arc::clone(&listeners.ui);
+    app.listen_any(DELIVERY_ACK_NAME, move |event| {
+        if let Some(delivery) = Delivery::from_ack(event.payload()) {
+            acknowledged.acknowledge(delivery);
+        }
+    });
     if matches!(first_event, Event::UpdateRequired { .. }) {
         listeners.ui.require_update(first_event);
     } else {
@@ -1216,8 +1504,9 @@ fn setup(app: &mut App, first_event: Event, listeners: Listeners) -> Result<(), 
 /*
 Purpose: on_run_event() keeps the process alive in the tray on implicit/window-close exit requests
 (code: None), lets explicit app.exit(0) from tray Quit (code: Some(_)) proceed to RunEvent::Exit,
-and runs shutdown once with owned ProcessGuards on RunEvent::Exit, then detaches the UiChannel,
-clearing the AppHandle slot and stopping the notice worker.
+and runs shutdown once with owned ProcessGuards on RunEvent::Exit, which lets the notice worker
+show the notices it accepted, then detaches the UiChannel, clearing the AppHandle slot and stopping
+the notice worker.
 
 Thread Safety: Runs on the main thread. shutdown() is idempotent.
 */
@@ -1241,7 +1530,7 @@ fn on_run_event(
                 return;
             };
             if let Some(state) = app.try_state::<AppState>() {
-                shutdown(app, &state, owned_guards);
+                shutdown(app, &state, owned_guards, ui);
             } else {
                 drop(owned_guards);
             }
@@ -1254,25 +1543,34 @@ fn on_run_event(
 /*
 Purpose: shutdown() runs the one shutdown order: state.shutdown_core() (refusing later verbs,
 detaching callbacks, letting the pump hand on and flush its accepted lines, resolving outstanding
-waiters with SHUT_DOWN and stopping the core through AppState), flush state.log() through
-flush_log when the pump drained (a failed flush is recorded once), remove the tray icon, then drop
-ProcessGuards. A DrainOutcome of DeadlineExpired means the pump may still be inside a stalled
-LogSink write that holds the log writer's lock: the expiry is reported on stderr, a path that
-never takes that lock, and the flush behind the last line stays with the pump, so the tray and the
-guards are released at once. The pump's own final flush goes through flush_log as well, so a
-failed flush it hit is recorded even when this flush succeeds or never runs. The exit handler then
-detaches the UiChannel. A panic during shutdown is logged once with its code and no payload.
+waiters with SHUT_DOWN and stopping the core through AppState), then UiChannel::finish_native:
+native admission closes once the pump has handed on every notice, and the notice worker shows the
+notices it accepted while the AppHandle is still set, for at most NOTICE_DRAIN_TIMEOUT (an expiry
+is one stderr note). It then flushes state.log() through flush_log when the pump drained (a failed
+flush is recorded once), removes the tray icon and drops ProcessGuards. A DrainOutcome of
+DeadlineExpired means the pump may still be inside a stalled LogSink write that holds the log
+writer's lock: the expiry is reported on stderr, a path that never takes that lock, and the flush
+behind the last line stays with the pump, so the tray and the guards are released at once. The
+pump's own final flush goes through flush_log as well, so a failed flush it hit is recorded even
+when this flush succeeds or never runs. The exit handler then detaches the UiChannel. A panic
+during shutdown is logged once with its code and no payload.
 
 Ownership: ProcessGuards holds one Arc<CoreHandle> and SingleInstanceGuard; CabiCore inside managed
 AppState also owns the handle. The last owner to release it calls _free, even after the loop exits.
 
 Panic Safety: catch_unwind surrounds the body; a panic is logged and swallowed.
 */
-fn shutdown(app: &AppHandle, state: &AppState, guards: ProcessGuards) {
+fn shutdown(app: &AppHandle, state: &AppState, guards: ProcessGuards, ui: &UiChannel) {
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        match state.shutdown_core() {
+        let drained = state.shutdown_core();
+        // The pump has handed on every notice it accepted: close native admission and let the
+        // notice worker show the accepted ones while the AppHandle is still set.
+        if ui.finish_native(NOTICE_DRAIN_TIMEOUT) == DrainOutcome::DeadlineExpired {
+            report_drain_deadline_expired("notify");
+        }
+        match drained {
             DrainOutcome::Drained => flush_log(state.log().as_ref()),
-            DrainOutcome::DeadlineExpired => report_drain_deadline_expired(),
+            DrainOutcome::DeadlineExpired => report_drain_deadline_expired("core_shutdown"),
         }
         let _ = app.remove_tray_by_id(crate::app::tray::TRAY_ID);
         drop(guards);
@@ -1302,12 +1600,13 @@ check = """
 - Does the generate_handler! list name every command of ipc::commands::ALL_COMMANDS exactly once (nineteen), checked as a set?
 - Is single-instance ownership settled before init_log, so a second launch never opens shell.log?
 - Does an ABI refusal open the window on the update-required view through IncompatibleCore instead of exiting?
-- Does the activation listener start after the main window is ready and consume each route once, leaving it queued in UiChannel until the current document's LISTENER_READY_NAME report and emitted only then?
+- Does the activation listener start after the main window is ready and consume each route once, leaving it in UiChannel's order until the current document's LISTENER_READY_NAME report and acknowledgement?
 - Is the latest update requirement retained, emitted and replayed on every LISTENER_READY_NAME report, even one that arrived before setup?
-- Does TauriEventSink hand each CoreEvent::Notice's native copy to the one notice worker, which shows it once through AppState::notify with the configured title, the event's text and its kind's route, and keep its Event::Notice until the current document listens, an early notice included?
+- Does TauriEventSink hand each CoreEvent::Notice's notification-safe body to the one notice worker, which shows it once through AppState::notify with the configured title and its kind's route, never the summary or the question, and keep its Event::Notice until the current document acknowledges it, an early notice included?
+- Do notices, routes and later progress leave in one FIFO order with independent quotas, is a failed emit retried with backoff while the document listens, and does only the current document's DELIVERY_ACK_NAME release a notice or a route?
 - Does a document that starts loading clear the listener report, so a notice or a route during a reload reaches the next document?
 - Do both listeners log a failed poll and retry it after the stop-aware wait, exiting only on shutdown or a closed adapter?
-- Is the shutdown order state.shutdown_core() -> state.log().flush() (when the pump drained) -> remove tray -> drop ProcessGuards -> detach the UiChannel -> _free on the last CoreHandle drop?
+- Is the shutdown order state.shutdown_core() -> finish_native (bounded) -> state.log().flush() (when the pump drained) -> remove tray -> drop ProcessGuards -> detach the UiChannel -> _free on the last CoreHandle drop?
 - Is a second core refused with CORE_ALREADY_CREATED before a window exists?
 - Does a second launch forward args_os losslessly and return the forward error, never Ok(()) on a failed forward?
 - Is the single-instance listener started only by setup(), after the main window is ready?

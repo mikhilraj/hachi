@@ -21,12 +21,15 @@ and sets the rest locally. decode_completion decodes an OPERATION_COMPLETED once
 CompletionKind its verb registered, into the verb's declared return record (SessionRecord for
 verify_otp, nothing for sign_out), so the waiter and the UI event share one result and a shape
 mismatch is INTERNAL for both. Every decode is strict: the result bytes are copied unchanged and
-must be UTF-8, every SDK record position must hold a JSON object (serde's derive alone also reads a
+must be UTF-8, a result view with a NULL pointer and a nonzero length breaks the C view contract and
+is INTERNAL, never the empty result, every SDK record position must hold a JSON object (serde's derive alone also reads a
 positional array), the SDK's LoginRecord needs its string correlation_id, and an
 ApprovalDecisionRecord or LogLevelRecord value is one exact lowercase string, never a variant
 object. The C ABI v2 notice events map to CoreEvent::Notice: APPROVAL_REQUESTED (HoldAvailable,
-the SDK's redacted summary), QUESTION_ASKED (DueSoon, the redacted question) and FINE_ALERT_RAISED
-(FineRecorded, the alert kind's wire name plus the currency and minor units when present).
+the summary), QUESTION_ASKED (DueSoon, the question) and FINE_ALERT_RAISED (FineRecorded, the alert
+kind's wire name plus the currency and minor units when present). The C header classifies the
+summary and the question as user content: they reach the in-app UI only, and the composition root
+shows the notice kind's notification-safe key in the OS notification instead.
 """
 rust_type = "function"
 
@@ -61,13 +64,13 @@ shape = "one copy function per callback payload and one decoder per bounded loca
 name = "copy_agent_event"
 visibility = "pub"
 signature = "pub unsafe fn copy_agent_event(event: &{c_prefix}_agent_event_t) -> AgentEventRecord"
-description = "Matches on event.kind first and copies only the fields the C contract makes meaningful for that kind (vocabulary.toml {c_prefix}_agent_event_t): min_app_version for UPDATE_REQUIRED, the result bytes unchanged for OPERATION_COMPLETED, the summary for APPROVAL_REQUESTED, the question for QUESTION_ASKED and alert_kind plus the amount for FINE_ALERT_RAISED; every other record field is set locally, never read, and nothing is decoded on the callback thread"
+description = "Matches on event.kind first and copies only the fields the C contract makes meaningful for that kind (vocabulary.toml {c_prefix}_agent_event_t): min_app_version for UPDATE_REQUIRED, the result bytes unchanged for OPERATION_COMPLETED (a NULL result pointer with a nonzero length sets malformed_result instead of reading as empty), the summary for APPROVAL_REQUESTED, the question for QUESTION_ASKED and alert_kind plus the amount for FINE_ALERT_RAISED; every other record field is set locally, never read, and nothing is decoded on the callback thread"
 
 [[methods.common]]
 name = "decode_completion"
 visibility = "pub"
 signature = "pub fn decode_completion(&self, expected: CompletionKind) -> Result<CoreOutcome, CoreError>"
-description = "Decodes an OPERATION_COMPLETED once against the record its verb registered (SessionRecord for verify_otp, LoginRecord with its required string correlation_id for login, ApprovalRecord with a decision that is one exact lowercase name for approve_step and deny_step, an empty result for sign_out); a non-OK status keeps the registry code, and a result that is not UTF-8, holds a positional array where a record is due or is not the expected record is INTERNAL for the waiting command and the completion event alike, never a generic success"
+description = "Decodes an OPERATION_COMPLETED once against the record its verb registered (SessionRecord for verify_otp, LoginRecord with its required string correlation_id for login, ApprovalRecord with a decision that is one exact lowercase name for approve_step and deny_step, an empty result for sign_out); a non-OK status keeps the registry code, and a result that is not UTF-8, came through a malformed { NULL, len != 0 } view, holds a positional array where a record is due or is not the expected record is INTERNAL for the waiting command and the completion event alike, never a generic success"
 
 [[methods.common]]
 name = "into_core_event"
@@ -267,6 +270,11 @@ pub struct AgentEventRecord {
     /// UTF-8 instead of replacing it; empty otherwise.
     pub result: Vec<u8>,
 
+    /// Set when the completion's result view broke the C view contract (a NULL pointer with a
+    /// nonzero length): the completion decodes to INTERNAL, never to the empty success an absent
+    /// result means.
+    pub malformed_result: bool,
+
     /// The progress label key the UI localizes; empty for every other kind.
     pub label: &'static str,
 
@@ -276,8 +284,8 @@ pub struct AgentEventRecord {
     /// The lowest host app version an UPDATE_REQUIRED event carries; empty otherwise.
     pub min_app_version: String,
 
-    /// The SDK's redacted notice text, copied unchanged: APPROVAL_REQUESTED's summary or
-    /// QUESTION_ASKED's question; empty otherwise.
+    /// The notice text, copied unchanged: APPROVAL_REQUESTED's summary or QUESTION_ASKED's
+    /// question, user content that only the in-app UI shows; empty otherwise.
     pub text: Vec<u8>,
 
     /// FINE_ALERT_RAISED's alert_kind, one of FineAlertKindRecord's ordinals; zero otherwise.
@@ -299,9 +307,9 @@ pub struct AgentEventRecord {
 ///
 /// The `code` and `result` views of an OPERATION_COMPLETED event, the `code` view of a
 /// POLICY_BLOCKED event, the `summary` view of an APPROVAL_REQUESTED event, the `question` view of
-/// a QUESTION_ASKED event and the `min_app_version` view of an UPDATE_REQUIRED event must be null
-/// or point to valid readable memory of `len` bytes for the duration of this call; no other view
-/// is read.
+/// a QUESTION_ASKED event and the `min_app_version` view of an UPDATE_REQUIRED event must have a
+/// zero `len` or point to valid readable memory of `len` bytes for the duration of this call; a
+/// NULL pointer with a nonzero `len` is never read, and no other view is read.
 pub unsafe fn copy_agent_event(event: &{c_prefix}_agent_event_t) -> AgentEventRecord {
     let mut record = AgentEventRecord {
         kind: AgentEventKind::Other,
@@ -309,6 +317,7 @@ pub unsafe fn copy_agent_event(event: &{c_prefix}_agent_event_t) -> AgentEventRe
         status: {C_PREFIX}_STATUS_OK,
         code: String::new(),
         result: Vec::new(),
+        malformed_result: false,
         label: "",
         step_index: 0,
         min_app_version: String::new(),
@@ -332,7 +341,10 @@ pub unsafe fn copy_agent_event(event: &{c_prefix}_agent_event_t) -> AgentEventRe
             record.kind = AgentEventKind::Completed;
             record.status = event.status;
             record.code = copy_str_view(&event.code);
-            record.result = view_bytes(&event.result).to_vec();
+            match view_bytes(&event.result) {
+                Some(bytes) => record.result = bytes.to_vec(),
+                None => record.malformed_result = true,
+            }
         }
         {C_PREFIX}_AGENT_EVENT_KIND_POLICY_BLOCKED => {
             record.kind = AgentEventKind::Failed;
@@ -352,11 +364,11 @@ pub unsafe fn copy_agent_event(event: &{c_prefix}_agent_event_t) -> AgentEventRe
         }
         {C_PREFIX}_AGENT_EVENT_KIND_APPROVAL_REQUESTED => {
             record.kind = AgentEventKind::Notice(CoreNoticeKind::HoldAvailable);
-            record.text = view_bytes(&event.summary).to_vec();
+            record.text = view_bytes(&event.summary).unwrap_or_default().to_vec();
         }
         {C_PREFIX}_AGENT_EVENT_KIND_QUESTION_ASKED => {
             record.kind = AgentEventKind::Notice(CoreNoticeKind::DueSoon);
-            record.text = view_bytes(&event.question).to_vec();
+            record.text = view_bytes(&event.question).unwrap_or_default().to_vec();
         }
         {C_PREFIX}_AGENT_EVENT_KIND_FINE_ALERT_RAISED => {
             record.kind = AgentEventKind::Notice(CoreNoticeKind::FineRecorded);
@@ -373,19 +385,25 @@ pub unsafe fn copy_agent_event(event: &{c_prefix}_agent_event_t) -> AgentEventRe
     record
 }
 
-/// Borrows one C view's bytes for the duration of the callback; a null or empty view is empty.
-fn view_bytes(view: &{c_prefix}_str_t) -> &[u8] {
-    if view.ptr.is_null() || view.len == 0 {
-        return &[];
+/// Borrows one C view's bytes for the duration of the callback. A zero-length view is empty; a NULL
+/// pointer with a nonzero length breaks the C view contract and is None, never an empty view. A
+/// malformed summary or question therefore copies nothing and is refused as blank text.
+fn view_bytes(view: &{c_prefix}_str_t) -> Option<&[u8]> {
+    if view.len == 0 {
+        return Some(&[]);
     }
-    // SAFETY: the view is library-owned for the duration of the callback.
-    unsafe { std::slice::from_raw_parts(view.ptr, view.len) }
+    if view.ptr.is_null() {
+        return None;
+    }
+    // SAFETY: the pointer is non-null and the view is library-owned for the duration of the
+    // callback.
+    Some(unsafe { std::slice::from_raw_parts(view.ptr, view.len) })
 }
 
 /// Copies one borrowed C string view into an owned String for a registry code, a version or a
-/// log field; a null or empty view is empty.
+/// log field; an empty or malformed view is empty.
 fn copy_str_view(view: &{c_prefix}_str_t) -> String {
-    String::from_utf8_lossy(view_bytes(view)).into_owned()
+    String::from_utf8_lossy(view_bytes(view).unwrap_or_default()).into_owned()
 }
 
 /// Where one SDK JSON value must hold JSON objects. serde's derive also reads a struct from a
@@ -551,7 +569,7 @@ impl DecideApprovalWire {
 /// alert_kind carries: 0 DuplicateFine, 1 FineDue, 2 RefundFailed.
 const FINE_ALERT_KINDS: [&str; 3] = ["duplicate_fine", "fine_due", "refund_failed"];
 
-/// The SDK's redacted notice text: UTF-8 and not blank, or the record is malformed.
+/// The notice text the in-app UI shows: UTF-8 and not blank, or the record is malformed.
 fn notice_text(bytes: Vec<u8>) -> Result<String, String> {
     String::from_utf8(bytes)
         .ok()
@@ -625,10 +643,11 @@ impl AgentEventRecord {
 
     /// Decodes a completion once, against the record its verb registered: a non-OK status keeps
     /// the registry code (the status is the fallback), and a result that is not the expected record
-    /// (bytes that are not UTF-8, a positional array where a record is due, an empty result where
-    /// SessionRecord is due, a LoginRecord without its string correlation_id, a decision outside
-    /// the SDK's exact names, a record where sign_out returns nothing) is INTERNAL, never a generic
-    /// success. The waiter and the UI event both receive this value.
+    /// (bytes that are not UTF-8, a malformed { NULL, len != 0 } result view, a positional array
+    /// where a record is due, an empty result where SessionRecord is due, a LoginRecord without its
+    /// string correlation_id, a decision outside the SDK's exact names, a record where sign_out
+    /// returns nothing) is INTERNAL, never a generic success. The waiter and the UI event both
+    /// receive this value.
     pub fn decode_completion(&self, expected: CompletionKind) -> Result<CoreOutcome, CoreError> {
         let id = self.correlation_id.clone();
         if self.status != {C_PREFIX}_STATUS_OK {
@@ -643,6 +662,9 @@ impl AgentEventRecord {
                 }
             };
             return Err(error.with_correlation(id));
+        }
+        if self.malformed_result {
+            return Err(CoreError::internal("INTERNAL").with_correlation(id));
         }
         let bytes = self.result.as_slice();
         let outcome = match expected {

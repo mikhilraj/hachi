@@ -43,7 +43,7 @@ private_after_public = false
 visibility = "pub"
 file = "crates/shell/presentation/src/ipc/events.rs"
 name_pattern = "Event"
-companion = "EVENT_NAME, the EVENT_* constants, LISTENER_READY_NAME (the one UI -> shell signal), the ROUTE_* notification routes and the notice and status payloads"
+companion = "EVENT_NAME, the EVENT_* constants, LISTENER_READY_NAME and DELIVERY_ACK_NAME (the two UI -> shell signals), the Delivery stamp, the ROUTE_* notification routes and the notice and status payloads"
 mutability = "immutable"
 mod_file = "crates/shell/presentation/src/ipc/mod.rs"
 mod_rule = "mod.rs declares events with commands, errors and version and re-exports the public names"
@@ -76,7 +76,12 @@ description = "The registry code of a failed operation, kept verbatim"
 [[fields.common]]
 name = "text"
 type = "String"
-description = "The notice text the UI localizes; never a provider or model word"
+description = "The notice text the in-app UI shows: a key it localizes for a fine alert, the core's text for a hold or a due-soon notice; never a provider or model word"
+
+[[fields.common]]
+name = "delivery"
+type = "Delivery"
+description = "The stamp of a notice or a notification route the shell keeps: id grows by one per kept event and is never reused in the process, document is the shell's count of page loads at the emit; the UI handles each id once and echoes the stamp on DELIVERY_ACK_NAME"
 
 # ============================================================
 # METHODS
@@ -98,6 +103,12 @@ visibility = "pub"
 signature = "pub fn operation_completed(correlation_id: String, outcome: OperationOutcome) -> Event"
 description = "Builds the one completion event; the UI matches it by correlation id and never treats it as a second response"
 
+[[methods.common]]
+name = "from_ack"
+visibility = "pub"
+signature = "pub fn from_ack(payload: &str) -> Option<Delivery>"
+description = "Delivery's one decoder: reads a DELIVERY_ACK_NAME payload ({\"id\":7,\"document\":2}); anything else is None, so a malformed acknowledgement releases nothing"
+
 # ============================================================
 # DEPENDENCY INJECTION
 # ============================================================
@@ -118,7 +129,7 @@ constant and serialized envelope; no facade is involved.
 [imports]
 std = []
 external = [
-    "shared_json_presentation::{Deserialize, Serialize}",
+    "shared_json_presentation::{Deserialize, Serialize, from_str}",
 ]
 crate = [
     "crate::ipc::commands::Envelope",
@@ -169,7 +180,7 @@ output_example = '''
 // Envelope<Event> { v, data }; the shell never emits an untyped name and the UI ignores one it
 // does not know.
 
-use shared_json_presentation::{Deserialize, Serialize};
+use shared_json_presentation::{Deserialize, Serialize, from_str};
 
 use crate::ipc::commands::Envelope;
 use crate::ipc::version::HelloPayload;
@@ -204,10 +215,16 @@ pub const EVENT_UPDATE_REQUIRED: &str = "update-required";
 /// The user clicked a notification; the window was focused and the UI opens the route.
 pub const EVENT_NOTIFICATION_ACTIVATED: &str = "notification-activated";
 
-/// The one UI -> shell signal: the UI emits it with no payload once its EVENT_NAME listener is
-/// installed, once per document; the shell then replays the latest update requirement and
-/// delivers the notices and routes it kept. A document that starts loading clears the report.
+/// The UI -> shell signal with no payload: the UI emits it once its EVENT_NAME listener is
+/// installed, once per document; the shell then replays the latest update requirement and emits
+/// every notice and route it keeps, in order. A document that starts loading clears the report.
 pub const LISTENER_READY_NAME: &str = "desktop-listener-ready";
+
+/// The UI -> shell acknowledgement of one kept notice or notification route: the UI emits it with
+/// the event's Delivery as the whole payload ({"id":7,"document":2}) for every notice and route it
+/// receives, a replayed duplicate included; the shell stops keeping the event once the stamp names
+/// the current document.
+pub const DELIVERY_ACK_NAME: &str = "desktop-delivery-ack";
 
 /// The route a hold-available notification opens; NotificationActivated carries it back.
 pub const ROUTE_HOLDS: &str = "/holds";
@@ -229,16 +246,19 @@ Variants:
 - OperationProgress: a step of a longer operation
 - OperationCompleted: the one completion of a network-backed command
 - OperationFailed: a terminal failure with its registry code
-- Notice: a non-fatal notice
+- Notice: a non-fatal notice, kept until the UI acknowledges its Delivery
 - TrayLabelsApplied: the UI's four labels took effect
 - CoreStatus: the core's ABI and availability
 - UpdateRequired: the host app must update (the core's min_app_version, absent for an ABI refusal)
-- NotificationActivated: a notification click, delivered once with its route after the focus
+- NotificationActivated: a notification click with its route after the focus, kept until the UI
+  acknowledges its Delivery and handled once per id
 
 Business Implications:
 - A completion is matched by id and never duplicated
 - A failure carries a code, not a message: the UI localizes it
 - A notice carries text the UI may render; it never carries a payload
+- A kept notice or route is acknowledged with its Delivery, so a reload never loses it and a replay
+  never repeats it
 
 Envelope:
 Every event is Envelope<Event> { v: DESKTOP_IPC_VERSION, data: Event }.
@@ -298,8 +318,12 @@ pub enum Event {
     Notice {
         /// The notice kind, never a provider or model word.
         kind: NoticeKind,
-        /// The text the UI localizes.
+        /// The text the in-app UI shows: a key it localizes for a fine alert, the core's text
+        /// otherwise; the OS notification never shows the core's text.
         text: String,
+
+        /// The stamp the UI acknowledges on DELIVERY_ACK_NAME; a replay repeats the id.
+        delivery: Delivery,
     },
 
     /// The UI's four tray labels took effect.
@@ -317,8 +341,11 @@ pub enum Event {
 
     /// A notification was clicked: the shell focused the one window and the UI opens the route.
     NotificationActivated {
-        /// The route the notification carried, delivered once per click.
+        /// The route the notification carried; the UI opens it once per delivery id.
         route: String,
+
+        /// The stamp the UI acknowledges on DELIVERY_ACK_NAME; a replay repeats the id.
+        delivery: Delivery,
     },
 }
 
@@ -362,6 +389,29 @@ pub struct OperationOutcome {
     pub ok: bool,
 }
 
+/// The stamp of one notice or notification route the shell keeps for the UI. `id` grows by one for
+/// each kept event and is never reused while the process runs, so the UI handles an id once and
+/// ignores a replayed duplicate; `document` is the shell's count of page loads at the emit, so an
+/// acknowledgement from a replaced document never releases an event the current one has not
+/// received. The UI echoes it unchanged as the DELIVERY_ACK_NAME payload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(crate = "shared_json_presentation::__serde")]
+pub struct Delivery {
+    /// The kept event's id: one higher for each kept event, never reused in the process.
+    pub id: u64,
+
+    /// The shell's count of documents that started loading when it emitted the event.
+    pub document: u64,
+}
+
+impl Delivery {
+    /// Reads one DELIVERY_ACK_NAME payload; anything but a {"id", "document"} object is None, so a
+    /// malformed acknowledgement releases nothing.
+    pub fn from_ack(payload: &str) -> Option<Self> {
+        from_str(payload).ok()
+    }
+}
+
 /// A notice kind; the UI maps it to an icon and a localized title.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(crate = "shared_json_presentation::__serde", rename_all = "kebab-case")]
@@ -399,6 +449,7 @@ check = """
 - Does every progress, completion and failure carry its correlation id?
 - Is a removal or rename accompanied by a DESKTOP_IPC_VERSION bump and a fixture change?
 - Does the shell never emit an event name it has not typed here?
-- Is LISTENER_READY_NAME the one UI -> shell signal (no payload, no Event variant), and does each ROUTE_* constant name the page its notice kind opens?
+- Are LISTENER_READY_NAME (no payload) and DELIVERY_ACK_NAME (a Delivery) the only UI -> shell signals, neither an Event variant, and does each ROUTE_* constant name the page its notice kind opens?
+- Do Event::Notice and Event::NotificationActivated carry the Delivery the UI acknowledges, with an id that is never reused?
 - Does the enum name no core type, model word or raw pointer?
 """

@@ -76,7 +76,7 @@ description = "The one owning handle, shared with ProcessGuards in src-tauri/src
 [[fields.common]]
 name = "pending"
 type = "PendingMap"
-description = "The race-safe correlation id -> completion waiter map shared with EventPump; admits each dispatch before its C call and tracks it so early completions are buffered, failed completions preserve registry error codes, a dropped verb future removes its waiter, and shutdown refuses later verbs before the C ABI and resolves the outstanding waiters with SHUT_DOWN"
+description = "The race-safe correlation id -> completion waiter map shared with EventPump; admits each dispatch and each bounded local read before its C call and tracks it so early completions are buffered, failed completions preserve registry error codes, a dropped verb future removes its waiter, and shutdown refuses later verbs and reads before the C ABI, waits for the admitted ones and resolves the outstanding waiters with SHUT_DOWN"
 
 [[fields.common]]
 name = "sink"
@@ -141,7 +141,7 @@ description = "Exposes EXPECTED_ABI_VERSION through CorePort so shell-presentati
 name = "list_loans"
 visibility = "pub"
 signature = "fn list_loans(&self, input: LoanListInput) -> BoxFuture<'_, Result<LoanListOutcome, CoreError>>"
-description = "The local-read shape: mint the read's correlation id at entry, encode the input via a private FFI wire record, call the symbol on spawn_blocking through read_buffer, decode the out buffer and free it; every failure carries the minted id and is logged once"
+description = "The local-read shape: mint the read's correlation id at entry, encode the input via a private FFI wire record, call the symbol on spawn_blocking through read_buffer under its admission guard (SHUT_DOWN with no C call once shutdown closed admission), decode the out buffer and free it; every failure carries the minted id and is logged once"
 
 [[methods.common]]
 name = "get_loan"
@@ -183,7 +183,7 @@ description = "The network-backed sign_out; fronts _core_sign_out(handle, &mut i
 name = "list_fines"
 visibility = "pub"
 signature = "fn list_fines(&self) -> BoxFuture<'_, Result<FineListOutcome, CoreError>>"
-description = "A bounded local read over _core_list_fine_alerts(handle, &mut out) through read_buffer; mints the read's id at entry and decodes FineAlertRecord rows"
+description = "A bounded local read over _core_list_fine_alerts(handle, &mut out) through read_buffer, under its admission guard; mints the read's id at entry and decodes FineAlertRecord rows, and once shutdown closed admission it answers SHUT_DOWN with no C call"
 
 [[methods.common]]
 name = "export_logs"
@@ -201,7 +201,7 @@ description = "Unbound until the SDK exports an operation that performs them: ea
 name = "shutdown"
 visibility = "pub"
 signature = "fn shutdown(&self) -> DrainOutcome"
-description = "Runs the shutdown order once, under one owner (OnceLock): closes dispatch admission first (a later verb answers SHUT_DOWN without a C call) and waits for the admitted dispatches to register, then detaches callbacks (the pump drains and flushes), closes the pending map with SHUT_DOWN for every outstanding waiter, stops the core once and logs a non-OK shutdown status (queued off the shutdown thread when the drain expired); returns DeadlineExpired when either bounded wait expired, else Drained. An overlapping call waits for the owner and returns the same outcome, and a later call returns it again"
+description = "Runs the shutdown order once, under one owner (OnceLock): closes admission first (a later verb or local read answers SHUT_DOWN without a C call) and waits for the admitted dispatches to register and the admitted reads to leave the C ABI, then detaches callbacks (the pump drains and flushes), closes the pending map with SHUT_DOWN for every outstanding waiter, stops the core once and logs a non-OK shutdown status (queued off the shutdown thread when the drain expired); returns DeadlineExpired when either bounded wait expired, else Drained. An overlapping call waits for the owner and returns the same outcome, and a later call returns it again"
 
 [[methods.common]]
 name = "IncompatibleCore"
@@ -509,7 +509,8 @@ fn unbound<T: Send + 'static>() -> BoxFuture<'static, Result<T, CoreError>> {
 /*
 Purpose: CabiCore is the one production CorePort. It owns the shared CoreHandle, the pending map of
 correlation ids and the one CallbackSink, and it is the only place in the shell that names a
-{c_prefix}_* symbol. A local read encodes the request, calls the symbol on spawn_blocking, decodes
+{c_prefix}_* symbol. A local read encodes the request, calls the symbol on spawn_blocking under
+the pending map's admission guard, decodes
 the out buffer and releases it; a network-backed verb returns a correlation id at once and stores
 its oneshot before it returns.
 
@@ -1004,12 +1005,16 @@ impl CabiCore {
     }
 
     /*
-    Purpose: read_buffer is the one bounded local-read body. It runs `call` on spawn_blocking with
-    a fresh out buffer, decodes the bytes with `decode` when the status is OK and the pointer is
-    non-null, and releases the buffer with _buf_free on the same thread, even when the decode
-    fails. A failure status is mapped with the thread-local detail before anything else runs.
+    Purpose: read_buffer is the one bounded local-read body. On spawn_blocking it takes
+    PendingMap::begin_read() and holds the guard across the call, so shutdown waits for a read
+    inside the C ABI and a read admitted after shutdown closed admission answers SHUT_DOWN and
+    `call` never runs. It runs `call` with a fresh out buffer, decodes the bytes with `decode` when
+    the status is OK and the pointer is non-null, and releases the buffer with _buf_free on the
+    same thread, even when the decode fails. A failure status is mapped with the thread-local
+    detail before anything else runs.
 
-    Returns: the decoded value, or the mapped CoreError (INTERNAL for an OK status with no bytes).
+    Returns: the decoded value, or the mapped CoreError (INTERNAL for an OK status with no bytes,
+    SHUT_DOWN once admission is closed).
 
     Created_on: 7th-Dec-2026
     Created_by: Rusty
@@ -1020,13 +1025,16 @@ impl CabiCore {
     Domain_expert: Platform Engineer
     Related_tickets: N/A
     */
-    async fn read_buffer<T, F, D>(call: F, decode: D) -> Result<T, CoreError>
+    async fn read_buffer<T, F, D>(&self, call: F, decode: D) -> Result<T, CoreError>
     where
         T: Send + 'static,
         F: FnOnce(&mut {c_prefix}_buf_t) -> {c_prefix}_status_t + Send + 'static,
         D: FnOnce(&[u8]) -> Result<T, CoreError> + Send + 'static,
     {
+        let pending = self.pending.clone();
         async_runtime::spawn_blocking(move || {
+            // Admission is taken on the worker, right before the call, and held across it.
+            let _admitted = pending.begin_read()?;
             let mut out = {c_prefix}_buf_t {
                 ptr: std::ptr::null_mut(),
                 len: 0,
@@ -1165,7 +1173,7 @@ impl CorePort for CabiCore {
                 })
                 .map_err(|_| CoreError::invalid_argument("request"))?;
                 let handle = Arc::clone(&self.handle);
-                Self::read_buffer(
+                self.read_buffer(
                     move |out| {
                         // SAFETY: handle is live, the view borrows request for the call and out
                         // is a valid slot.
@@ -1219,7 +1227,7 @@ impl CorePort for CabiCore {
             let read = async {
                 let task_id = Self::parse_ffi_id(&input.loan_id, "loan_id")?;
                 let handle = Arc::clone(&self.handle);
-                Self::read_buffer(
+                self.read_buffer(
                     move |out| {
                         // SAFETY: handle is live, task_id is a valid 16-byte id and out is a valid
                         // slot.
@@ -1435,11 +1443,13 @@ impl CorePort for CabiCore {
 
     /*
     Purpose: list_fines is a bounded local read over the SDK's list_fine_alerts. It mints the
-    read's correlation id at entry, calls {c_prefix}_core_list_fine_alerts on spawn_blocking and
-    decodes the FineAlertRecord rows into FineListOutcome, releasing the buffer on the same thread.
+    read's correlation id at entry, calls {c_prefix}_core_list_fine_alerts on spawn_blocking under
+    read_buffer's admission guard and decodes the FineAlertRecord rows into FineListOutcome,
+    releasing the buffer on the same thread.
 
     Error Handling: A NULL out, a malformed record or a failure status is a CoreError carrying the
-    minted id, also logged once.
+    minted id, also logged once; after shutdown closed admission the read answers SHUT_DOWN and
+    makes no C call.
 
     Created_on: 7th-Dec-2026
     Created_by: Rusty
@@ -1454,7 +1464,7 @@ impl CorePort for CabiCore {
         Box::pin(async move {
             let correlation_id = Self::mint_correlation_id(self.mint_local_id)?;
             let handle = Arc::clone(&self.handle);
-            let read = Self::read_buffer(
+            let read = self.read_buffer(
                 move |out| {
                     // SAFETY: handle is live and out is a valid slot.
                     unsafe { {c_prefix}_core_list_fine_alerts(handle.as_ptr(), out) }
@@ -1510,7 +1520,7 @@ impl CorePort for CabiCore {
         Box::pin(async move {
             let correlation_id = Self::mint_correlation_id(self.mint_local_id)?;
             let handle = Arc::clone(&self.handle);
-            let read = Self::read_buffer(
+            let read = self.read_buffer(
                 move |out| {
                     // SAFETY: handle is live and out is a valid slot.
                     unsafe { {c_prefix}_core_export_redacted_logs(handle.as_ptr(), out) }
@@ -1527,11 +1537,12 @@ impl CorePort for CabiCore {
     }
 
     /*
-    Purpose: shutdown() first closes dispatch admission, so a verb called from now on answers
-    SHUT_DOWN without reaching the C ABI, and waits for each admitted dispatch to register its
-    waiter. It then detaches callbacks with NULL (the pump hands on and flushes what it accepted),
-    closes the pending map so every outstanding waiter answers SHUT_DOWN with its correlation id,
-    and stops the core through CoreHandle's AtomicBool-guarded shutdown. A first non-OK shutdown
+    Purpose: shutdown() first closes admission, so a verb or a local read called from now on
+    answers SHUT_DOWN without reaching the C ABI, and waits for each admitted dispatch to register
+    its waiter and each admitted read to leave the C ABI. It then detaches callbacks with NULL (the
+    pump hands on and flushes what it accepted), closes the pending map so every outstanding waiter
+    answers SHUT_DOWN with its correlation id, and stops the core through CoreHandle's
+    AtomicBool-guarded shutdown. A first non-OK shutdown
     status is logged through LogSink before state.log().flush(); when the drain expired the pump
     may still hold a stalled writer, so the line is queued on the blocking pool instead of blocking
     shutdown. One caller owns the order: an overlapping call waits for it and returns the same
@@ -1539,7 +1550,8 @@ impl CorePort for CabiCore {
     and a later call returns that outcome again, so a drain that expired is never reported Drained.
     `_core_shutdown` never runs a second time on Drop.
 
-    Returns: DeadlineExpired when the admitted dispatches or the pump outlasted their bound, which
+    Returns: DeadlineExpired when the admitted dispatches and reads or the pump outlasted their
+    bound, which
     the composition root's shutdown order reports; Drained otherwise. Every call returns the
     owner's outcome.
 
@@ -1690,7 +1702,7 @@ check = """
 - Is the ABI version compared before _core_new, with CORE_INCOMPATIBLE on a mismatch?
 - Does every verb run on spawn_blocking and return through a oneshot?
 - Is every buffer released with _buf_free and every pending entry removed on completion, timeout or a dropped future (Registration), with SHUT_DOWN for the rest at shutdown?
-- Does shutdown close dispatch admission before it detaches the callbacks, so a verb refused with SHUT_DOWN never reaches the C ABI?
+- Does shutdown close admission before it detaches the callbacks, so a verb or a local read refused with SHUT_DOWN never reaches the C ABI, and does every local read hold its admission guard across the C call?
 - Do approve_step and deny_step take DecideApprovalRecord as a by-value {c_prefix}_str_t of JSON whose bytes live through the call?
 - Does a declared operation with no SDK verb answer CAPABILITY_UNSUPPORTED without a C call (never create_task with a non-loan kind)?
 - Is the registry code read once, on the same thread, before the status is mapped, and kept verbatim for INVALID_ARGUMENT?

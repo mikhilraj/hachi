@@ -106,7 +106,7 @@ description = "Looks up the one Tauri.toml-created tray icon by TRAY_ID, attache
 name = "set_labels"
 visibility = "pub"
 signature = "pub fn set_labels(app: &AppHandle, tray: &TrayIcon, labels: &TrayLabels) -> Result<(), TrayError>"
-description = "Validates four non-empty labels of at most MAX_TRAY_LABEL_LEN chars, rebuilds and attaches the tray menu and tooltip, and emits TrayLabelsApplied; returns TrayError (mapped via ShellError -> IpcError in commands/error.rs)"
+description = "Validates four non-empty labels of at most MAX_TRAY_LABEL_LEN chars, builds every menu item first and installs the new menu as the last fallible step (the constant tooltip is set once by build(), never here), and emits TrayLabelsApplied; returns TrayError (mapped via ShellError -> IpcError in commands/error.rs)"
 
 [[methods.common]]
 name = "TauriTrayAdapter::new"
@@ -240,7 +240,7 @@ on mount and on every locale change. The item ids never change; only the labels 
 Responsibilities:
 - Carry the Show, Hide, Settings and Quit labels as one value
 - Be validated once, at the command boundary
-- Be applied to the tray menu and tooltip by set_labels
+- Be applied to the tray menu by set_labels; the tooltip stays the constant {display_name}
 
 Collaborators:
 - commands::settings::set_tray_labels, the only setter
@@ -366,7 +366,9 @@ fn on_close_requested(window: &WebviewWindow, event: &WindowEvent) {
     }
 }
 
-/// Builds and attaches the four-item tray menu and tooltip from `labels`.
+/// Builds the four-item tray menu from `labels` and installs it. Installing the menu is the one and
+/// last fallible mutation: every item is built first, so a failure leaves the previous menu and
+/// labels in place.
 fn apply_menu(app: &AppHandle, tray: &TrayIcon, labels: &TrayLabels) -> Result<(), TrayError> {
     let menu = Menu::with_items(
         app,
@@ -389,31 +391,32 @@ fn apply_menu(app: &AppHandle, tray: &TrayIcon, labels: &TrayLabels) -> Result<(
     )
     .map_err(|_| TrayError::Unavailable)?;
     tray.set_menu(Some(menu))
-        .map_err(|_| TrayError::Unavailable)?;
-    tray.set_tooltip(Some("{display_name}"))
-        .map_err(|_| TrayError::Unavailable)?;
-    Ok(())
+        .map_err(|_| TrayError::Unavailable)
 }
 
 /*
 Purpose: build() retrieves the one tray icon already created from src-tauri/Tauri.toml
-([app.trayIcon] id = "tray", iconPath = "icons/icon.png"), attaches the four-item menu using
-TrayLabels defaults, registers the global menu-event handler on AppHandle and registers the
+([app.trayIcon] id = "tray", iconPath = "icons/icon.png"), sets the constant {display_name}
+tooltip once, attaches the four-item menu using TrayLabels defaults, registers the global
+menu-event handler on AppHandle and registers the
 primary click (a left-button release on the icon) through
 shared_tauri_presentation::on_tray_primary_click, which restores the main window with
 focus_main_window. It never builds a duplicate TrayIconBuilder with TRAY_ID.
 
-Side Effects: Attaches the four-item menu, the menu-event listener and the primary-click handler
-to the config-created tray icon.
+Side Effects: Sets the tooltip and attaches the four-item menu, the menu-event listener and the
+primary-click handler to the config-created tray icon.
 
-Error Handling: A missing config-created tray or a menu failure maps to PlatformError::Internal;
-the process exits at startup.
+Error Handling: A missing config-created tray, a tooltip failure or a menu failure maps to
+PlatformError::Internal; the process exits at startup.
 
 Accessibility: Every item has a keyboard path through the tray menu on Windows; the label is its
 screen-reader name. The menu follows the system theme and high contrast.
 */
 pub fn build(app: &AppHandle) -> Result<TrayIcon, PlatformError> {
     let tray = app.tray_by_id(TRAY_ID).ok_or(PlatformError::Internal)?;
+    // The tooltip is the constant app name: it is set once here, never on a label change.
+    tray.set_tooltip(Some("{display_name}"))
+        .map_err(|_| PlatformError::Internal)?;
     let labels = TrayLabels::new();
     apply_menu(app, &tray, &labels).map_err(|_| PlatformError::Internal)?;
     app.on_menu_event(on_menu_event);
@@ -439,9 +442,10 @@ fn validate_labels(labels: &TrayLabels) -> Result<(), TrayError> {
 }
 
 /*
-Purpose: set_labels() is the only setter of the four tray labels. It validates each string, rebuilds
-and attaches the four-item tray menu and tooltip, and emits Event::TrayLabelsApplied on EVENT_NAME.
-A rejected label leaves the previous labels in place.
+Purpose: set_labels() is the only setter of the four tray labels. It validates each string, builds
+the four-item tray menu and installs it as its last fallible step, and emits
+Event::TrayLabelsApplied on EVENT_NAME. A rejected label or a failed build or install leaves the
+previous labels in place; the tooltip is the constant app name build() set and never changes.
 
 Parameters:
 - `app: &AppHandle`: the Tauri application handle used to build MenuItems and emit TrayLabelsApplied

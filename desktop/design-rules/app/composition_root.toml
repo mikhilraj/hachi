@@ -20,10 +20,11 @@ builds CabiCore and the CoreHandle, installs the callbacks, registers AppState a
 list, runs the setup hook (which starts the single-instance listener once the window is ready) and
 enters the RunEvent loop. It is
 the only constructor of the six facades and of the core. A second CabiCore is a startup error. The
-shutdown order is fixed: state.shutdown_core() -> state.log().flush() (when the pump drained; a
-drain deadline expiry is reported on stderr instead) -> remove tray -> drop ProcessGuards -> detach
-the UiChannel (clear the AppHandle slot and stop the notice worker) -> _free on the last CoreHandle
-drop.
+shutdown order is fixed: state.shutdown_core() -> UiChannel::finish_native (native admission
+closes and the notice worker shows the notices it accepted, bounded by NOTICE_DRAIN_TIMEOUT) ->
+state.log().flush() (when the pump drained; a drain deadline expiry is reported on stderr instead)
+-> remove tray -> drop ProcessGuards -> detach the UiChannel (clear the AppHandle slot and stop the
+notice worker) -> _free on the last CoreHandle drop.
 """
 
 [cross_cutting]
@@ -45,9 +46,9 @@ order = [
   "platform::startup::detect_mode() -> platform::notifications::select(startup_mode) (the packaged toast, the NSIS tray balloon or the Linux notification) and platform::startup::select(startup_mode)",
   "AppState::new(core.port, tray, key_store, Arc::clone(&notifier), startup, paths, log) and ProcessGuards { _handle: core.handle, _single_instance: single_instance, listener_stop }, keeping a Weak guard, the notifier, a clone of the log and the stop signal for the setup hook",
   "the generate_handler! list and generate_context!(\"Tauri.toml\", ::shared_tauri_presentation::tauri)",
-  "Builder::on_page_load(...): a document that starts loading (shared_tauri_presentation::document_started) clears the UI's listener report, so UiChannel keeps notices and routes until the new document reports",
-  "the setup hook: attach AppHandle to UiChannel, configure Tauri.toml's tray (menu and primary click) and main window, listen for the UI's LISTENER_READY_NAME report, emit hello on ipc::events::EVENT_NAME or hand update-required (while IncompatibleCore stands in) to UiChannel for replay, then spawn_notice_worker(...) (which shows the notices that arrived before setup), spawn_single_instance_listener(...) and spawn_activation_listener(...) so a launch forwarded or a notification clicked during startup is read only once the window can take focus",
-  "the RunEvent loop via app.run_return(...) with the UiChannel detached on RunEvent::Exit (the shared AppHandle slot cleared and the notice worker stopped)",
+  "Builder::on_page_load(...): a document that starts loading (shared_tauri_presentation::document_started) clears the UI's listener report and advances UiChannel's document count, so UiChannel keeps every event until the new document reports and only the new document's acknowledgements release a notice or a route",
+  "the setup hook: attach AppHandle to UiChannel, configure Tauri.toml's tray (menu and primary click) and main window, listen for the UI's LISTENER_READY_NAME report and its DELIVERY_ACK_NAME acknowledgements (Delivery::from_ack -> UiChannel::acknowledge), emit hello on ipc::events::EVENT_NAME or hand update-required (while IncompatibleCore stands in) to UiChannel for replay, then spawn_notice_worker(...) (which shows the notices that arrived before setup), spawn_single_instance_listener(...) and spawn_activation_listener(...) so a launch forwarded or a notification clicked during startup is read only once the window can take focus",
+  "the RunEvent loop via app.run_return(...): RunEvent::Exit runs shutdown, which lets the notice worker finish the notices it accepted, and then detaches the UiChannel (the shared AppHandle slot cleared and the notice worker stopped)",
 ]
 one_each = "run() constructs each adapter once; a second construction site is a finding"
 state = "shell_application::AppState is the only managed state (private domain ports only); CoreHandle and SingleInstanceGuard live in composition-root ProcessGuards"
@@ -61,21 +62,21 @@ duplicate = "a command listed twice fails the check"
 missing = "a command defined but not listed fails the check"
 
 [lifecycle]
-setup = "attaches AppHandle to UiChannel, configures Tauri.toml's tray and main window, listens for the UI's LISTENER_READY_NAME report, hands on the first event and then starts the notice worker, the single-instance listener and the notification-activation listener; no business call and no adapter construction"
-activation = "spawn_activation_listener takes each route platform::notifications::activate returns from the notifier once: it focuses the main window on the main thread and hands the route to UiChannel, which emits Event::NotificationActivated { route } once the current document's UI reported its listener and keeps the route until then, stopping when ProcessGuards drops"
-listener_ready = "the UI's one document-lifetime transport subscription emits LISTENER_READY_NAME (no payload) once its EVENT_NAME listener is installed; until then UiChannel keeps the latest update requirement (from TauriEventSink, or the first event while IncompatibleCore stands in), the IPC copy of every notice and every undelivered notification route. The report belongs to the current document: the Builder's page-load hook clears it when a document starts loading (a reload or a navigation), so the old document's gone listener is never sent to. Every report replays the update requirement, which is also emitted when it arrives; a notice or a route is emitted only after a report and leaves its queue only once it was emitted, so a click during startup or a reload is never consumed unseen. The route queue keeps the newest UI_RETAIN_CAPACITY (32) routes and each notice queue the newest EVENT_QUEUE_CAPACITY notices"
-notices = "TauriEventSink tracks each CoreEvent::Notice's two deliveries apart: the native copy is queued for the one ordered notice worker setup starts, which shows it once through AppState::notify with Notice { title: {display_name}, body: the event's user-facing text, route: ROUTE_HOLDS, ROUTE_LOANS or ROUTE_FINES by kind }, so emit never waits on the OS notifier and a notice that arrives before setup is shown once the worker runs; the IPC copy leaves as Event::Notice once the current document's UI reported its listener. A refused or failed notice is one warn line with no body"
+setup = "attaches AppHandle to UiChannel, configures Tauri.toml's tray and main window, listens for the UI's LISTENER_READY_NAME report and its DELIVERY_ACK_NAME acknowledgements, hands on the first event and then starts the notice worker, the single-instance listener and the notification-activation listener; no business call and no adapter construction"
+activation = "spawn_activation_listener takes each route platform::notifications::activate returns from the notifier once: it focuses the main window on the main thread and hands the route to UiChannel, which stamps it with the next Delivery id, emits Event::NotificationActivated { route, delivery } once the current document's UI reported its listener and keeps it until that document acknowledges it, stopping when ProcessGuards drops"
+listener_ready = "the UI's one document-lifetime transport subscription emits LISTENER_READY_NAME (no payload) once its EVENT_NAME listener is installed; until then UiChannel keeps the latest update requirement (from TauriEventSink, or the first event while IncompatibleCore stands in) and holds every other event in one FIFO order. The report belongs to the current document: the Builder's page-load hook clears it and advances the document count when a document starts loading (a reload or a navigation), so the old document's gone listener is never sent to. Every report replays the update requirement, which is also emitted when it arrives, and emits the order again, oldest first; no event overtakes an earlier one. Progress, completions and failures leave once emitted; a notice or a route carries Delivery { id, document } and leaves only when the current document acknowledges it on DELIVERY_ACK_NAME, so a stale report or an emit that reached no listener never consumes it, and the UI handles each id once. Each lane has its own quota, dropping its own oldest entry: EVENT_QUEUE_CAPACITY notices, UI_RETAIN_CAPACITY (32) routes and EVENT_QUEUE_CAPACITY other events. A failed emit stops the order at that event and one retry runs with backoff (EMIT_RETRY_DELAY doubling to EMIT_RETRY_MAX_DELAY) while the same document listens; a page load or exit ends it"
+notices = "TauriEventSink tracks each CoreEvent::Notice's two deliveries apart: the native copy is queued for the one ordered notice worker setup starts, which shows it once through AppState::notify with Notice { title: {display_name}, body: notification_body(kind, text), route: ROUTE_HOLDS, ROUTE_LOANS or ROUTE_FINES by kind }, so emit never waits on the OS notifier and a notice that arrives before setup is shown once the worker runs; the IPC copy joins the UiChannel order as Event::Notice with its Delivery. The OS body is notification-safe: APPROVAL_REQUESTED's summary and QUESTION_ASKED's question are user content (the C header says so), so a hold-available or due-soon notice shows its kind's fixed key (hold_available, due_soon) and only the in-app UI shows the core's text; a fine notice shows its key built from the alert's kind and amount. A refused or failed notice is one warn line with no body"
 listener_errors = "both listeners run one loop (listen): a failed poll is one warn line per run of failures (status poll_failed, error_code PLATFORM_UNAVAILABLE) and is retried after the stop-aware LISTENER_POLL_INTERVAL wait; only shutdown, or the dropped SingleInstanceGuard, ends a listener"
 incompatible = "an ABI refusal keeps the process and the window: IncompatibleCore answers hello and every operational command with CORE_INCOMPATIBLE (the UI opens the update-required view) while tray labels, settings and core_status keep working"
 exit_requested = "RunEvent::ExitRequested { code: None, .. } hides the window to the tray and prevents exit; explicit app.exit(0) (code: Some(0)) proceeds to RunEvent::Exit"
-exit = "takes ProcessGuards once and runs shutdown; a second RunEvent::Exit is a no-op; the exit handler then detaches the UiChannel, clearing the shared AppHandle slot and stopping the notice worker"
+exit = "takes ProcessGuards once and runs shutdown, which closes native admission once the pump drained and waits at most NOTICE_DRAIN_TIMEOUT while the notice worker, the AppHandle still set, shows the notices it accepted (an expiry is one stderr note); a second RunEvent::Exit is a no-op; the exit handler then detaches the UiChannel, clearing the shared AppHandle slot and stopping the notice worker"
 close = "a window close hides; only Quit or the OS shutdown exits"
 second_instance = "run() acquires single-instance before opening the log, the keyring or CabiCore; a second launch forwards ForwardedLaunch (std::env::args_os(), lossless) and returns the forward result (a failed forward is an error exit) without ever opening shell.log, while the first instance's listener, started by the setup hook after the main window is ready, reads SingleInstanceGuard::next() and focuses the main window via app.run_on_main_thread(...), stopping cleanly when ProcessGuards drops"
 second_core = "CORE_ALREADY_CREATED is shown and the process exits; no second core is created"
 
 [shutdown]
-order = "state.shutdown_core() (closes dispatch admission and waits for the admitted dispatches to register, detaches callbacks, the pump hands on and flushes its accepted lines, outstanding waiters answer SHUT_DOWN, then _core_shutdown) -> state.log().flush() when the pump drained -> remove tray -> drop ProcessGuards -> detach the UiChannel (clear the AppHandle slot, stop the notice worker) -> _free on the last CoreHandle drop"
-drain = "shutdown_core returns DeadlineExpired when the admitted dispatches or the pump outlasted their bound; the pump may then still hold the log writer's lock inside a stalled write, so the expiry is reported on stderr, a path that never takes that lock, the flush behind the last line stays with the pump, and the tray and ProcessGuards are released at once"
+order = "state.shutdown_core() (closes admission and waits for the admitted dispatches to register and the admitted local reads to leave the C ABI, detaches callbacks, the pump hands on and flushes its accepted lines, outstanding waiters answer SHUT_DOWN, then _core_shutdown) -> UiChannel::finish_native (the notice worker shows the notices it accepted, bounded) -> state.log().flush() when the pump drained -> remove tray -> drop ProcessGuards -> detach the UiChannel (clear the AppHandle slot, stop the notice worker) -> _free on the last CoreHandle drop"
+drain = "shutdown_core returns DeadlineExpired when the admitted dispatches and reads or the pump outlasted their bound; the pump may then still hold the log writer's lock inside a stalled write, so the expiry is reported on stderr, a path that never takes that lock, the flush behind the last line stays with the pump, and the tray and ProcessGuards are released at once"
 idempotent = "CabiCore::shutdown has one owner: an overlapping call waits for it and returns the same DrainOutcome, so only the owner answers waiters with SHUT_DOWN and never before its pump drained, and a later call returns that outcome again, so a drain that expired is never reported Drained; the order is asserted by the contract test"
 log = "the shutdown is logged with the code and no payload; a failed flush returns LogFlushError and flush_log records it once, after the writer lock is released, then flushes again; the pump's own final flush (ShellLogSink::flush) goes through flush_log too, so its failure is recorded even when the composition root's flush later succeeds or, after a drain deadline expiry, never runs"
 no_panic = "shutdown returns no error; a failure is logged"
@@ -90,8 +91,9 @@ check = """
 - Is run() the only constructor of the six facades and the core?
 - Is AppState the only managed state?
 - Does the handler list name every command exactly once?
-- Is the shutdown order state.shutdown_core() -> state.log().flush() (when the pump drained) -> remove tray -> drop ProcessGuards -> detach the UiChannel -> _free on the last CoreHandle drop, with a drain deadline expiry reported on stderr instead of through the stalled log writer?
-- Are the latest update requirement, every notice's IPC copy and every undelivered route kept until the current document's LISTENER_READY_NAME report, and is each core notice shown once through AppState::notify by the notice worker, off the pump?
+- Is the shutdown order state.shutdown_core() -> finish_native (the accepted native notices shown, bounded) -> state.log().flush() (when the pump drained) -> remove tray -> drop ProcessGuards -> detach the UiChannel -> _free on the last CoreHandle drop, with a drain deadline expiry reported on stderr instead of through the stalled log writer?
+- Are the latest update requirement and every other event kept in one FIFO order until the current document's LISTENER_READY_NAME report, does a notice or a route leave only on that document's DELIVERY_ACK_NAME acknowledgement, and is a failed emit retried with backoff while the document listens?
+- Is each core notice shown once through AppState::notify by the notice worker, off the pump, with a notification-safe body that never carries the summary or the question?
 - Does each listener log a failed poll and retry it, ending only on shutdown?
 - Does a second launch forward args_os losslessly and return the forward error, never opening shell.log?
 - Does an ABI refusal keep the window on the update-required view through IncompatibleCore?
@@ -133,8 +135,9 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     );
 
     let app_handle = Arc::new(Mutex::new(None));
-    // UiChannel keeps update-required, notices and clicked routes until the UI reports its
-    // listener, and queues each notice's native copy for the notice worker.
+    // UiChannel keeps update-required and one FIFO order of events until the UI reports its
+    // listener, keeps notices and clicked routes until the UI acknowledges them, and queues each
+    // notice's notification-safe body for the notice worker.
     let ui = Arc::new(UiChannel::new(Arc::clone(&app_handle)));
     let event_sink = Arc::new(TauriEventSink::new(Arc::clone(&ui)));
     let log_sink: Arc<dyn LogSink> = Arc::new(ShellLogSink(Arc::clone(&log)));
@@ -215,7 +218,8 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             "Tauri.toml",
             ::shared_tauri_presentation::tauri
         ))?;
-    // Exit detaches the UiChannel; the last CoreHandle owner calls _free.
+    // Exit lets the notice worker finish, then detaches the UiChannel; the last CoreHandle owner
+    // calls _free.
     let exit_code =
         app.run_return(move |app, event| on_run_event(app, event, &mut guards, &exit_ui));
     if exit_code != 0 {

@@ -61,8 +61,9 @@ example = '''//! ## Responsibilities
 //! - Receive owned `AgentEventRecord` values and decode their JSON on the blocking pool
 //! - Map the record to the pure domain `CoreEvent` (never importing `ipc/` or `shell-presentation`)
 //! - Preserve arrival order within each queue and drain terminal records before UI records
-//! - Bound the UI queue; a full queue refuses an incoming non-completion/non-failure and never a
-//!   completion or failure
+//! - Bound the progress records and notices from admission until delivery, the ones held behind
+//!   a buffered completion included; a full bound refuses an incoming non-completion/non-failure
+//!   and never a completion or failure
 //! - Resolve exactly one `OPERATION_COMPLETED` per correlation id
 //! - Emit the mapped event through the `EventSink`; never emit a duplicate completion
 //! - Keep an unknown event kind as a log line, not an error to the UI
@@ -85,10 +86,11 @@ example = '''//! ## Contains
 //!   pending map, `EventSink` and `LogSink`
 //! - `InboundEvent`: a completion, other event or log line dequeued for the consumer
 //! - `EventPump::submit`: enqueues `OPERATION_COMPLETED`, `Failed` and `UPDATE_REQUIRED` onto the
-//!   priority FIFO (never dropped) and bounds UI notices at `EVENT_QUEUE_CAPACITY` without blocking
+//!   priority FIFO (never dropped) and bounds UI notices at `EVENT_QUEUE_CAPACITY`, each place held
+//!   until the record leaves through the `EventSink`, without blocking
 //! - `Registration` and `PendingMap::close`: the owning guard that removes a dropped verb's waiter
 //!   and the shutdown close that answers every outstanding waiter with `SHUT_DOWN`, after
-//!   `PendingMap::close_admission` refused later verbs before the C ABI
+//!   `PendingMap::close_admission` refused later verbs and local reads before the C ABI
 //! - `EventPump::close`: returns `DrainOutcome::Drained` or `DeadlineExpired`, never discards it
 //! - `PumpTask::run` and `PendingMap::complete`: the one consumer draining completions and
 //!   failures with priority; each completion is decoded once against its waiter's `CompletionKind`
@@ -125,8 +127,9 @@ example = '''//! ## Invariants
 //! - Each queue keeps the core's order; a completion or terminal failure overtakes queued UI
 //!   events, and an early completion waits unemitted for its waiter, holding every event behind
 //!   it, queued progress and notices included, so all leave in the order the pump took them
-//! - The UI and log queues are bounded by `EVENT_QUEUE_CAPACITY` and `LOG_QUEUE_CAPACITY`.
-//!   A full queue refuses the incoming record or line with `EventPumpError::Dropped`
+//! - The progress records and notices are bounded by `EVENT_QUEUE_CAPACITY` from admission until
+//!   delivery, held ones included, and the log queue by `LOG_QUEUE_CAPACITY`. A full bound refuses
+//!   the incoming record or line with `EventPumpError::Dropped`
 //! - A failed operation is emitted as one `OperationFailed`; it carries no fabricated result
 //! - No event carries a model name, a prompt, a token or a server message
 //! - The pump holds no lock across `EventSink::emit`'''
@@ -173,11 +176,11 @@ validation = "min_length:20"
 example = '''//! One parse and one map per event; the `CoreEvent` value is moved, not cloned. The UI queue is a
 //! bounded `VecDeque` capped at `EVENT_QUEUE_CAPACITY` while completions and terminal failures use
 //! a dedicated priority
-//! FIFO under `Mutex<PumpQueues>` + `Condvar`, so UI bursts never drop terminal events or grow the
-//! UI
-//! queue without bound. Duplicate completions are rejected in O(1) via `PendingMap`'s bounded
-//! completed-id history. No event is serialized until `TauriEventSink` maps it to
-//! `ipc::events::Event`.'''
+//! FIFO under `Mutex<PumpQueues>` + `Condvar`, so UI bursts never drop terminal events. The bound
+//! counts each UI record until it leaves through the `EventSink`, so the records held behind a
+//! buffered completion cannot grow memory past it either. Duplicate completions are rejected in
+//! O(1) via `PendingMap`'s bounded completed-id history. No event is serialized until
+//! `TauriEventSink` maps it to `ipc::events::Event`.'''
 
 # Section 10: IPC Contract
 [[sections]]
@@ -232,8 +235,9 @@ complete = '''//! # Core Events
 //! - Receive owned `AgentEventRecord` values and decode their JSON on the blocking pool
 //! - Map the record to the pure domain `CoreEvent` (never importing `ipc/` or `shell-presentation`)
 //! - Preserve arrival order within each queue and drain terminal records before UI records
-//! - Bound the UI queue; a full queue refuses an incoming non-completion/non-failure and never a
-//!   completion or failure
+//! - Bound the progress records and notices from admission until delivery, the ones held behind
+//!   a buffered completion included; a full bound refuses an incoming non-completion/non-failure
+//!   and never a completion or failure
 //! - Resolve exactly one `OPERATION_COMPLETED` per correlation id
 //! - Emit the mapped event through the `EventSink`; never emit a duplicate completion
 //! - Keep an unknown event kind as a log line, not an error to the UI
@@ -248,10 +252,11 @@ complete = '''//! # Core Events
 //!   pending map, `EventSink` and `LogSink`
 //! - `InboundEvent`: a completion, other event or log line dequeued for the consumer
 //! - `EventPump::submit`: enqueues `OPERATION_COMPLETED`, `Failed` and `UPDATE_REQUIRED` onto the
-//!   priority FIFO (never dropped) and bounds UI notices at `EVENT_QUEUE_CAPACITY` without blocking
+//!   priority FIFO (never dropped) and bounds UI notices at `EVENT_QUEUE_CAPACITY`, each place held
+//!   until the record leaves through the `EventSink`, without blocking
 //! - `Registration` and `PendingMap::close`: the owning guard that removes a dropped verb's waiter
 //!   and the shutdown close that answers every outstanding waiter with `SHUT_DOWN`, after
-//!   `PendingMap::close_admission` refused later verbs before the C ABI
+//!   `PendingMap::close_admission` refused later verbs and local reads before the C ABI
 //! - `EventPump::close`: returns `DrainOutcome::Drained` or `DeadlineExpired`, never discards it
 //! - `PumpTask::run` and `PendingMap::complete`: the one consumer draining completions and
 //!   failures with priority; each completion is decoded once against its waiter's `CompletionKind`
@@ -272,8 +277,9 @@ complete = '''//! # Core Events
 //! - Each queue keeps the core's order; a completion or terminal failure overtakes queued UI
 //!   events, and an early completion waits unemitted for its waiter, holding every event behind
 //!   it, queued progress and notices included, so all leave in the order the pump took them
-//! - The UI and log queues are bounded by `EVENT_QUEUE_CAPACITY` and `LOG_QUEUE_CAPACITY`.
-//!   A full queue refuses the incoming record or line with `EventPumpError::Dropped`
+//! - The progress records and notices are bounded by `EVENT_QUEUE_CAPACITY` from admission until
+//!   delivery, held ones included, and the log queue by `LOG_QUEUE_CAPACITY`. A full bound refuses
+//!   the incoming record or line with `EventPumpError::Dropped`
 //! - A failed operation is emitted as one `OperationFailed`; it carries no fabricated result
 //! - No event carries a model name, a prompt, a token or a server message
 //! - The pump holds no lock across `EventSink::emit`
@@ -296,11 +302,11 @@ complete = '''//! # Core Events
 //! One parse and one map per event; the `CoreEvent` value is moved, not cloned. The UI queue is a
 //! bounded `VecDeque` capped at `EVENT_QUEUE_CAPACITY` while completions and terminal failures use
 //! a dedicated priority
-//! FIFO under `Mutex<PumpQueues>` + `Condvar`, so UI bursts never drop terminal events or grow the
-//! UI
-//! queue without bound. Duplicate completions are rejected in O(1) via `PendingMap`'s bounded
-//! completed-id history. No event is serialized until `TauriEventSink` maps it to
-//! `ipc::events::Event`.
+//! FIFO under `Mutex<PumpQueues>` + `Condvar`, so UI bursts never drop terminal events. The bound
+//! counts each UI record until it leaves through the `EventSink`, so the records held behind a
+//! buffered completion cannot grow memory past it either. Duplicate completions are rejected in
+//! O(1) via `PendingMap`'s bounded completed-id history. No event is serialized until
+//! `TauriEventSink` maps it to `ipc::events::Event`.
 //!
 //! ## IPC Contract
 //! - `EventPump` emits pure `CoreEvent` values through `EventSink`;
@@ -340,4 +346,4 @@ check = '''- Does the header name the four jobs: parse, map, order, resolve?
 [guidelines]
 one_completion = "A completion resolves once; a duplicate is logged and dropped."
 order = "Never reorder, sort or coalesce events."
-bounded = "EVENT_QUEUE_CAPACITY and LOG_QUEUE_CAPACITY cap the UI and log queues. Full queues reject the incoming item with EventPumpError::Dropped. Completions and terminal failures use the priority FIFO."
+bounded = "EVENT_QUEUE_CAPACITY caps the progress records and notices from admission until they leave through the EventSink, held ones included, and LOG_QUEUE_CAPACITY caps the log queue. A full bound rejects the incoming item with EventPumpError::Dropped. Completions and terminal failures use the priority FIFO."

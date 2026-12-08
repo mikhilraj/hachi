@@ -22,10 +22,14 @@ PendingMap::complete and every other mapped event, a UI progress record or notic
 PendingMap::emit_in_order, so every event leaves in the order the pump took it. A completion
 resolves its waiter before the same result is emitted. An early completion is buffered unemitted
 in its place, holding every event behind it, progress and notices included, until its waiter
-registers on the blocking dispatch worker or the last dispatch ends without it. Registration hands the verb an
+registers on the blocking dispatch worker or the last dispatch ends without it.
+EVENT_QUEUE_CAPACITY counts each progress record and notice from submit until it leaves through the
+EventSink, so the ones held behind a buffered completion keep their places and a full bound refuses
+the next one. Registration hands the verb an
 owning guard that removes its waiter when the verb's future ends or is dropped. At shutdown
-PendingMap::close_admission refuses later verbs before the C ABI and waits for the admitted ones
-to register, and PendingMap::close resolves every outstanding waiter with SHUT_DOWN. The
+PendingMap::close_admission refuses later verbs and local reads before the C ABI and waits for the
+admitted ones to register or leave the C ABI, and PendingMap::close resolves every outstanding
+waiter with SHUT_DOWN. The
 composition root maps CoreEvent to ipc::events::Event on ipc::events::EVENT_NAME. The task also
 hands log lines to LogSink and, after close, flushes it once behind the last accepted line; close
 reports the DrainOutcome.
@@ -57,7 +61,7 @@ private_after_public = false
 visibility = "pub"
 file = "crates/shell/infrastructure/src/core/events.rs"
 name_pattern = "EventPump"
-companion = "InboundEvent, PendingMap, Outbound, Resolution, DispatchGuard, Registration, EventPumpError, EVENT_QUEUE_CAPACITY and LOG_QUEUE_CAPACITY (EVENT_NAME lives in ipc/events.rs)"
+companion = "InboundEvent, PendingMap, Outbound, Resolution, DispatchGuard, Registration, ReadGuard, EventPumpError, EVENT_QUEUE_CAPACITY and LOG_QUEUE_CAPACITY (EVENT_NAME lives in ipc/events.rs)"
 mutability = "immutable"
 mod_file = "crates/shell/infrastructure/src/core/mod.rs"
 mod_rule = "mod.rs declares events with the other core modules; events.rs declares no module"
@@ -96,7 +100,7 @@ description = "Priority unbounded completion/failure FIFO, bounded UI FIFO (EVEN
 [[fields.common]]
 name = "capacity"
 type = "usize"
-description = "EVENT_QUEUE_CAPACITY bounds the UI queue; a full UI queue drops the incoming UI record, while completions and terminal failures use the priority FIFO"
+description = "EVENT_QUEUE_CAPACITY bounds the progress records and notices the pump holds, from submit until they leave through the EventSink, the ones held behind a buffered completion included; a full bound drops the incoming UI record, while completions and terminal failures use the priority FIFO"
 
 # ============================================================
 # METHODS
@@ -116,7 +120,7 @@ description = "Creates the bounded queue and spawns the one pump task on Tauri's
 name = "submit"
 visibility = "pub"
 signature = "pub fn submit(&self, record: AgentEventRecord) -> Result<(), EventPumpError>"
-description = "Routes OPERATION_COMPLETED, terminal failure (AgentEventKind::Failed) and UPDATE_REQUIRED records onto the priority queue (never dropped) and bounds UI notices/progress at EVENT_QUEUE_CAPACITY; never blocks the callback thread"
+description = "Routes OPERATION_COMPLETED, terminal failure (AgentEventKind::Failed) and UPDATE_REQUIRED records onto the priority queue (never dropped) and bounds UI notices/progress at EVENT_QUEUE_CAPACITY, counted from admission until each leaves through the EventSink; never blocks the callback thread"
 
 [[methods.common]]
 name = "submit_log"
@@ -134,7 +138,7 @@ description = "Closes admission to the queues, wakes the consumer and waits at m
 name = "run"
 visibility = "private"
 signature = "fn run(self)"
-description = "The single consumer: drains priority completions, terminal failures (AgentEventKind::Failed) and UPDATE_REQUIRED, then UI events, then log lines, each queue FIFO; a completion goes to PendingMap::complete, which resolves its waiter before the same result is emitted, and every other mapped event, UI progress and notices included, goes to PendingMap::emit_in_order, so events leave in dequeue order and queued progress never overtakes a held completion"
+description = "The single consumer: drains priority completions, terminal failures (AgentEventKind::Failed) and UPDATE_REQUIRED, then UI events, then log lines, each queue FIFO; a completion goes to PendingMap::complete, which resolves its waiter before the same result is emitted, a mapped failure or UPDATE_REQUIRED goes to PendingMap::emit_in_order and a mapped progress record or notice to PendingMap::emit_ui_in_order, which keeps its place in the UI bound until it leaves, so events leave in dequeue order and queued progress never overtakes a held completion"
 
 [[methods.common]]
 name = "complete"
@@ -155,16 +159,22 @@ signature = "PendingMap::begin_dispatch(&self) -> Result<DispatchGuard, CoreErro
 description = "Admits one network-backed verb call before it reaches the C ABI; once close_admission() has run it answers SHUT_DOWN (no correlation id) and the verb makes no C call"
 
 [[methods.common]]
+name = "begin_read"
+visibility = "pub"
+signature = "PendingMap::begin_read(&self) -> Result<ReadGuard, CoreError>"
+description = "Admits one bounded local read before it reaches the C ABI; the ReadGuard lives across the blocking call, so close_admission() waits for the read to leave the C ABI, and once close_admission() has run it answers SHUT_DOWN and the read makes no C call"
+
+[[methods.common]]
 name = "close_admission"
 visibility = "pub"
 signature = "PendingMap::close_admission(&self) -> DrainOutcome"
-description = "The first step of CabiCore::shutdown: refuses every later begin_dispatch() with SHUT_DOWN and waits at most PUMP_DRAIN_TIMEOUT until each admitted dispatch has registered its waiter or ended, so the callbacks detach only after every accepted operation holds its waiter"
+description = "The first step of CabiCore::shutdown: refuses every later begin_dispatch() and begin_read() with SHUT_DOWN and waits at most PUMP_DRAIN_TIMEOUT until each admitted dispatch has registered its waiter or ended and each admitted local read has left the C ABI, so the callbacks detach and the core stops only after every accepted operation holds its waiter"
 
 [[methods.common]]
 name = "emit_in_order"
 visibility = "pub"
 signature = "PendingMap::emit_in_order(&self, event: CoreEvent)"
-description = "Queues one mapped event (a terminal failure, UPDATE_REQUIRED, a progress record or a notice) behind every event the pump took before it and emits what is ready, one emitting thread at a time and outside the lock"
+description = "Queues one mapped terminal failure or UPDATE_REQUIRED behind every event the pump took before it and emits what is ready, one emitting thread at a time and outside the lock; emit_ui_in_order does the same for a progress record or a notice, which holds its EVENT_QUEUE_CAPACITY place until it leaves"
 
 [[methods.common]]
 name = "close_pending"
@@ -265,8 +275,10 @@ use shell_domain::port::{
 
 use crate::core::json::{AgentEventKind, AgentEventRecord, CompletionKind};
 
-/// The one bound on the pump's UI notice/progress queue; completions use a dedicated priority FIFO
-/// so a full UI queue can never drop an OPERATION_COMPLETED record.
+/// The one bound on the progress records and notices the pump holds, counted from submit() until
+/// each leaves through the EventSink, so the ones held behind a buffered completion keep their
+/// places; completions use a dedicated priority FIFO, so a full bound never drops an
+/// OPERATION_COMPLETED record.
 pub const EVENT_QUEUE_CAPACITY: usize = 256;
 
 /// The bound on the pump's log-line queue: on_log enqueues without blocking, the pump task does
@@ -275,15 +287,16 @@ pub const LOG_QUEUE_CAPACITY: usize = 256;
 
 /// The longest close() waits for the pump task to hand on what is queued, so shutdown flushes a
 /// complete log without hanging on a stalled sink; PendingMap::close_admission() waits as long at
-/// most for the dispatches still inside the C ABI.
+/// most for the dispatches and local reads still inside the C ABI.
 const PUMP_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Bounded history of recently completed/cancelled correlation ids so duplicate completions are
 /// rejected even while another unrelated FFI dispatch is in flight (`dispatching > 0`).
 const COMPLETED_HISTORY_CAPACITY: usize = 256;
 
-/// The registry code of a verb refused after close_admission() (it made no C ABI call and has no
-/// correlation id) and of an outstanding waiter PendingMap::close resolves (it keeps its id).
+/// The registry code of a verb or local read refused after close_admission() (it made no C ABI
+/// call and has no core correlation id) and of an outstanding waiter PendingMap::close resolves
+/// (it keeps its id).
 const SHUT_DOWN_CODE: &str = "SHUT_DOWN";
 
 /// The adapter's race-safe correlation id -> completion waiter map, shared with the pump.
@@ -296,9 +309,10 @@ const SHUT_DOWN_CODE: &str = "SHUT_DOWN";
 /// later event, queued progress and notices included, until `DispatchGuard::register`
 /// resolves it or the last dispatch ends without it. Duplicate completions for already completed
 /// or timed-out ids are rejected. The returned Registration removes its waiter when the verb's
-/// future ends or is dropped. At shutdown close_admission() refuses every later dispatch before it
-/// reaches the C ABI and waits for the admitted ones to register, and close() resolves every
-/// outstanding waiter with SHUT_DOWN.
+/// future ends or is dropped. The map also counts the progress records and notices the pump holds
+/// against EVENT_QUEUE_CAPACITY until they leave. At shutdown close_admission() refuses every
+/// later dispatch and local read before it reaches the C ABI and waits for the admitted ones to
+/// register or leave the C ABI, and close() resolves every outstanding waiter with SHUT_DOWN.
 #[derive(Clone)]
 pub struct PendingMap {
     inner: Arc<Mutex<PendingState>>,
@@ -322,6 +336,10 @@ enum Outbound {
 
     /// An event ready for the EventSink once every entry ahead of it has left.
     Ready(CoreEvent),
+
+    /// A progress record or a notice ready like Ready; it holds one of the EVENT_QUEUE_CAPACITY
+    /// places until it leaves.
+    Ui(CoreEvent),
 }
 
 #[derive(Default)]
@@ -331,6 +349,13 @@ struct PendingState {
     completed: VecDeque<CoreCorrelationId>,
     completed_set: HashSet<CoreCorrelationId>,
     dispatching: usize,
+
+    /// The admitted local reads still inside the C ABI; close_admission() waits for them too.
+    reading: usize,
+
+    /// The progress records and notices admitted by EventPump::submit that have not left through
+    /// the EventSink, queued in the pump or held in `outbound`; at most EVENT_QUEUE_CAPACITY.
+    ui_held: usize,
     emitting: bool,
     admission_closed: bool,
     closed: bool,
@@ -394,12 +419,18 @@ impl PendingState {
         }
     }
 
-    /// Takes the ready events at the front of the order, stopping at the first held entry.
+    /// Takes the ready events at the front of the order, stopping at the first held entry; each
+    /// progress record or notice taken frees its place in the UI bound.
     fn take_ready(&mut self) -> Vec<CoreEvent> {
         let mut ready = Vec::new();
-        while matches!(self.outbound.front(), Some(Outbound::Ready(_))) {
-            if let Some(Outbound::Ready(event)) = self.outbound.pop_front() {
-                ready.push(event);
+        while matches!(self.outbound.front(), Some(Outbound::Ready(_) | Outbound::Ui(_))) {
+            match self.outbound.pop_front() {
+                Some(Outbound::Ready(event)) => ready.push(event),
+                Some(Outbound::Ui(event)) => {
+                    self.ui_held = self.ui_held.saturating_sub(1);
+                    ready.push(event);
+                }
+                _ => {}
             }
         }
         ready
@@ -411,6 +442,14 @@ impl PendingState {
         self.dispatching = self.dispatching.saturating_sub(1);
         if self.dispatching == 0 {
             self.drop_early(None);
+            idle.notify_all();
+        }
+    }
+
+    /// Ends one admitted local read; the last one wakes close_admission().
+    fn end_read(&mut self, idle: &Condvar) {
+        self.reading = self.reading.saturating_sub(1);
+        if self.reading == 0 {
             idle.notify_all();
         }
     }
@@ -452,6 +491,22 @@ impl Drop for Registration {
     }
 }
 
+/// RAII admission of one bounded local read, returned by PendingMap::begin_read. The read holds it
+/// across its blocking C call, so close_admission() waits until the read has left the C ABI.
+pub struct ReadGuard {
+    pending: PendingMap,
+}
+
+impl Drop for ReadGuard {
+    fn drop(&mut self) {
+        self.pending
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .end_read(&self.pending.idle);
+    }
+}
+
 impl PendingMap {
     /// Creates an empty pending map shared between `CabiCore` and `EventPump`; it emits each
     /// priority event through `sink`, the EventSink the pump also uses.
@@ -478,16 +533,31 @@ impl PendingMap {
         })
     }
 
+    /// Admits one bounded local read; the returned ReadGuard must live across the blocking C call.
+    /// Once close_admission() has run it refuses the read with SHUT_DOWN instead, before the read
+    /// reaches the C ABI, so no read enters the core after shutdown began.
+    pub fn begin_read(&self) -> Result<ReadGuard, CoreError> {
+        let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if state.admission_closed {
+            return Err(CoreError::internal(SHUT_DOWN_CODE));
+        }
+        state.reading += 1;
+        Ok(ReadGuard {
+            pending: self.clone(),
+        })
+    }
+
     /*
     Purpose: close_admission() is the first step of CabiCore::shutdown. Every later
-    begin_dispatch() answers SHUT_DOWN without a C ABI call, and it waits at most
-    PUMP_DRAIN_TIMEOUT until each dispatch it already admitted has registered its waiter or ended,
-    so the callbacks detach only after every operation the C ABI accepted holds its waiter.
+    begin_dispatch() and begin_read() answers SHUT_DOWN without a C ABI call, and it waits at most
+    PUMP_DRAIN_TIMEOUT until each dispatch it already admitted has registered its waiter or ended
+    and each admitted local read has left the C ABI, so the callbacks detach and the core stops
+    only after every operation the C ABI accepted holds its waiter and no read is inside the core.
 
-    Returns: Drained, or DeadlineExpired when a dispatch is still inside the C ABI at the bound; it
-    registers later and answers SHUT_DOWN with its correlation id.
+    Returns: Drained, or DeadlineExpired when a dispatch or a read is still inside the C ABI at the
+    bound; a late dispatch registers later and answers SHUT_DOWN with its correlation id.
 
-    Thread Safety: waits on the idle Condvar, which the last ending dispatch signals.
+    Thread Safety: waits on the idle Condvar, which the last ending dispatch or read signals.
 
     Created_on: 8th-Dec-2026
     Created_by: Rusty
@@ -501,14 +571,14 @@ impl PendingMap {
     pub fn close_admission(&self) -> DrainOutcome {
         let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         state.admission_closed = true;
-        let waited = self
-            .idle
-            .wait_timeout_while(state, PUMP_DRAIN_TIMEOUT, |state| state.dispatching > 0);
+        let waited = self.idle.wait_timeout_while(state, PUMP_DRAIN_TIMEOUT, |state| {
+            state.dispatching > 0 || state.reading > 0
+        });
         let state = match waited {
             Ok((state, _)) => state,
             Err(poisoned) => poisoned.into_inner().0,
         };
-        if state.dispatching == 0 {
+        if state.dispatching == 0 && state.reading == 0 {
             DrainOutcome::Drained
         } else {
             DrainOutcome::DeadlineExpired
@@ -601,9 +671,8 @@ impl PendingMap {
         resolution
     }
 
-    /// Queues one mapped event (a terminal failure, UPDATE_REQUIRED, a progress record or a notice)
-    /// behind every event the pump took before it, so it never overtakes a held completion, and
-    /// emits what is ready.
+    /// Queues one mapped terminal failure or UPDATE_REQUIRED behind every event the pump took
+    /// before it, so it never overtakes a held completion, and emits what is ready.
     pub fn emit_in_order(&self, event: CoreEvent) {
         self.inner
             .lock()
@@ -611,6 +680,34 @@ impl PendingMap {
             .outbound
             .push_back(Outbound::Ready(event));
         self.drain();
+    }
+
+    /// Queues one mapped progress record or notice like emit_in_order; it keeps the place
+    /// admit_ui() gave it in the UI bound until it leaves through the EventSink.
+    fn emit_ui_in_order(&self, event: CoreEvent) {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .outbound
+            .push_back(Outbound::Ui(event));
+        self.drain();
+    }
+
+    /// Gives an incoming progress record or notice one of `capacity` places; false when every
+    /// place is taken by a record still queued in the pump or held in the order.
+    fn admit_ui(&self, capacity: usize) -> bool {
+        let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if state.ui_held >= capacity {
+            return false;
+        }
+        state.ui_held += 1;
+        true
+    }
+
+    /// Frees the place of a progress record or notice the pump dropped as malformed or unknown.
+    fn release_ui(&self) {
+        let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        state.ui_held = state.ui_held.saturating_sub(1);
     }
 
     /// Removes any pending waiter or buffered completion for `id` on timeout and records `id`
@@ -787,7 +884,8 @@ struct PumpQueues {
     /// a full UI notice queue never drops a completion or a failure.
     priority: VecDeque<AgentEventRecord>,
 
-    /// Bounded FIFO (EVENT_QUEUE_CAPACITY) for UI progress, notices and malformed records.
+    /// FIFO for UI progress, notices and malformed records; each holds one EVENT_QUEUE_CAPACITY
+    /// place, which the pending map counts until the record leaves through the EventSink.
     ui: VecDeque<AgentEventRecord>,
 
     /// Bounded FIFO (LOG_QUEUE_CAPACITY) of copied on_log lines.
@@ -803,8 +901,10 @@ struct PumpQueues {
 /*
 Purpose: EventPump connects the core's callbacks to one PumpTask. on_event copies the C event and
 submit() enqueues the owned AgentEventRecord by kind, without decoding or mapping. Completions,
-terminal failures and UPDATE_REQUIRED use the priority FIFO. Other records use the UI FIFO, bounded
-by EVENT_QUEUE_CAPACITY. submit_log() enqueues ShellLogLine in the log FIFO, bounded by
+terminal failures and UPDATE_REQUIRED use the priority FIFO. Other records use the UI FIFO;
+EVENT_QUEUE_CAPACITY counts each of them from submit() until it leaves through the EventSink, so a
+record held behind a buffered completion keeps its place. submit_log() enqueues ShellLogLine in
+the log FIFO, bounded by
 LOG_QUEUE_CAPACITY. PumpTask::run drains priority records first, then UI records, then log lines;
 every mapped event leaves through the pending map in the order it took them. After close it flushes
 LogSink once behind the last accepted line, and close() returns whether that happened before
@@ -815,8 +915,9 @@ Responsibilities:
 - Keep the core's order within each queue; never duplicate; completions and terminal failures
   overtake queued UI events, and a priority event never overtakes an earlier one, a buffered
   completion included
-- Bound the UI and log queues; reject incoming Notice, Progress or log lines when full, never an
-  OPERATION_COMPLETED, terminal failure or UPDATE_REQUIRED record
+- Bound the progress records and notices from admission until delivery, and the log queue;
+  reject incoming Notice, Progress or log lines when full, never an OPERATION_COMPLETED, terminal
+  failure or UPDATE_REQUIRED record
 - Flush LogSink once after the last accepted line at shutdown and report the DrainOutcome
 - Resolve one completion per correlation id via PendingMap::complete
 - Hand every mapped CoreEvent to the pending map's one outbound order, so queued progress and
@@ -834,6 +935,8 @@ Invariants:
 - A completion is resolved before its UI event is emitted
 - Every event leaves in the order the pump took it
 - A full UI queue never drops a completion or a failure
+- At most EVENT_QUEUE_CAPACITY progress records and notices are held, queued in the pump or behind
+  a buffered completion
 - The pump names no tauri app or window type
 
 Thread Safety: submit and submit_log take a brief queue lock on the core's delivering thread.
@@ -845,9 +948,9 @@ Error Handling: A malformed or unknown record emits one warn ShellLogLine throug
 pump keeps running. A duplicate, late or unknown completion emits one debug ShellLogLine through
 LogSink and is dropped without emitting a second event.
 
-Performance Considerations: One priority completion/failure queue, one bounded UI queue, one
-bounded log queue and one consumer; emit is synchronous and non-blocking, so a slow UI or a slow
-log file never stalls the callback thread.
+Performance Considerations: One priority completion/failure queue, one UI queue bounded from
+admission until delivery, one bounded log queue and one consumer; emit is synchronous and
+non-blocking, so a slow UI or a slow log file never stalls the callback thread.
 
 Fields:
 pending: the adapter's map and the one outbound order over the app's EventSink; log: the shell's
@@ -882,7 +985,7 @@ pub struct EventPump {
     /// Shared priority completion/failure FIFO and bounded UI and log FIFOs drained by PumpTask.
     queues: Arc<(Mutex<PumpQueues>, Condvar)>,
 
-    /// The one named bound on the UI notice/progress queue.
+    /// The one named bound on the progress records and notices held from submit() until delivery.
     capacity: usize,
 }
 
@@ -938,8 +1041,10 @@ impl EventPump {
     /*
     Purpose: submit() routes one AgentEventRecord without blocking the core's callback thread:
     OPERATION_COMPLETED, terminal Failure and UPDATE_REQUIRED records enter the priority FIFO (never
-    dropped by UI queue pressure), while every other record enters the bounded UI FIFO and rejects
-    incoming records with EventPumpError::Dropped when full.
+    dropped by UI queue pressure), while every other record takes one of the EVENT_QUEUE_CAPACITY
+    places, holds it until it leaves through the EventSink, and is rejected with
+    EventPumpError::Dropped when every place is taken, records held behind a buffered completion
+    included.
 
     Error Handling: The pump logs malformed records after dequeue. A stopped pump returns
     EventPumpError::Stopped.
@@ -967,7 +1072,9 @@ impl EventPump {
             cvar.notify_one();
             return Ok(());
         }
-        if queues.ui.len() >= self.capacity {
+        // The place is counted until the record leaves through the EventSink, so the progress and
+        // notices held behind a buffered completion count against the same bound.
+        if !self.pending.admit_ui(self.capacity) {
             return Err(EventPumpError::Dropped);
         }
         queues.ui.push_back(record);
@@ -1031,8 +1138,9 @@ impl PumpTask {
     /*
     Purpose: run() drains priority, UI and log records in that order on Tauri's Tokio blocking
     pool. After dequeue, it hands completions to PendingMap::complete, which resolves the waiter
-    before emitting the result, and maps every other record into PendingMap::emit_in_order, UI
-    progress and notices included, so nothing overtakes a held completion. Invalid records and
+    before emitting the result, maps failures and UPDATE_REQUIRED into PendingMap::emit_in_order
+    and UI progress and notices into PendingMap::emit_ui_in_order, so nothing overtakes a held
+    completion; a dropped UI record frees its place in the bound. Invalid records and
     queued on_log lines go to LogSink. Once closed and empty, it flushes LogSink after the last
     accepted line and only then reports drained to close().
 
@@ -1099,29 +1207,34 @@ impl PumpTask {
                     }
                 }
                 InboundEvent::Priority(record) => {
-                    self.map(record, |event| self.pending.emit_in_order(event));
+                    if let Some(event) = self.map(record) {
+                        self.pending.emit_in_order(event);
+                    }
                 }
-                InboundEvent::Event(record) => {
-                    self.map(record, |event| self.pending.emit_in_order(event));
-                }
+                InboundEvent::Event(record) => match self.map(record) {
+                    Some(event) => self.pending.emit_ui_in_order(event),
+                    None => self.pending.release_ui(),
+                },
                 InboundEvent::Log(line) => self.log.log(line),
             }
         }
     }
 
-    /// Maps one record and hands the event to `emit`; a malformed or unknown record is one warn
-    /// line through LogSink instead.
-    fn map(&self, record: AgentEventRecord, emit: impl FnOnce(CoreEvent)) {
+    /// Maps one record; a malformed or unknown record is one warn line through LogSink and None.
+    fn map(&self, record: AgentEventRecord) -> Option<CoreEvent> {
         let correlation_id = record.correlation_id.clone();
         match record.into_core_event() {
-            Ok(event) => emit(event),
-            Err(reason) => self.log.log(ShellLogLine {
-                level: LogLevel::Warn,
-                correlation_id: Some(correlation_id.into_string()),
-                action_kind: Some("event_pump".to_owned()),
-                status: Some(reason),
-                ..ShellLogLine::empty()
-            }),
+            Ok(event) => Some(event),
+            Err(reason) => {
+                self.log.log(ShellLogLine {
+                    level: LogLevel::Warn,
+                    correlation_id: Some(correlation_id.into_string()),
+                    action_kind: Some("event_pump".to_owned()),
+                    status: Some(reason),
+                    ..ShellLogLine::empty()
+                });
+                None
+            }
         }
     }
 }
@@ -1129,8 +1242,8 @@ impl PumpTask {
 /// The pump's non-fatal failure; a dropped Notice or Log is not a command error.
 #[derive(Debug)]
 pub enum EventPumpError {
-    /// A bounded UI or log queue was full and the dropped item was not a completion or terminal
-    /// failure.
+    /// The UI bound or the log queue was full and the dropped item was not a completion or
+    /// terminal failure.
     Dropped,
 
     /// The pump task is gone; the core is shutting down.
