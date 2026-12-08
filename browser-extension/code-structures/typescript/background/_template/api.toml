@@ -16,7 +16,7 @@ The createApiClient and backgroundSession files: backgroundSession is the backgr
 Session and ApiClient owner per wake (restored from storage.session, shared by verify, sign-out,
 the expiry gate and every request); createApiClient wraps that Session with the
 VITE_{PROJECT}_EXTENSION_API_BASE_URL base URL and a fetch wrapper that runs backgroundSession's
-expiry gate before every attempt, reads the per-install DeviceId on every request and sends
+expiry gate after reading the per-install DeviceId and immediately before every fetch. It sends
 credentials: omit. It holds no retry loop and opens no stream.
 '''
 typescript_type = "transport construction module"
@@ -52,16 +52,16 @@ body = '''
 /**
  * Purpose:
  * Builds the extension's one ApiClient around the live Session that backgroundSession owns, with
- * the environment base URL and the build version. The fetch wrapper runs the expiry gate before
- * every attempt, a retry included, so a held client or a retry past the deadline never sends the
- * expired bearer. It then reads the per-install DeviceId from deviceIdStore on every request, so a
- * rotation reaches the next call, and applies HEADER_DEVICE_ID plus credentials: omit.
+ * the environment base URL and the build version. Each attempt checks its signal and reads the
+ * per-install DeviceId from deviceIdStore, so a rotation reaches the next call. With the headers
+ * ready, it runs the serialized expiry gate and checks the signal again before calling fetch
+ * immediately with credentials: omit. The same order applies to every retry.
  *
  * Parameters:
  * - `session`: the one live Session backgroundSession restored from storage.session for this wake
  * - `onUnauthorized`: backgroundSession's hook that queues the 401 teardown behind its transitions
  * - `beforeFetch`: backgroundSession's serialized expiry gate; it resolves true once it expired
- *   the session, and the attempt then aborts before any network dispatch
+ *   the session; the attempt aborts unsent on expiry and rejects on a gate storage failure
  *
  * Returns:
  * The one ApiClient; backgroundSession is its only caller, once per wake.
@@ -70,7 +70,7 @@ body = '''
  * A plain `Error` when the environment value is empty, naming the missing variable; an attempt
  * whose gate expired the session, or whose generation ended while the gate waited, throws an
  * AbortError that api-client maps to `ApiError.aborted()` and never retries; a storage failure
- * while reading the device id rejects that request; api-client maps every wire failure to an
+ * in the expiry gate or the device ID read rejects that request; api-client maps failures to an
  * ApiError that toExtensionError turns into a message id and the reference id.
  *
  * Side Effects:
@@ -106,16 +106,19 @@ export function createApiClient(
     appVersion: APP_VERSION,
     appName: "extension",
     fetch: async (input, init) => {
-      // Every attempt meets the deadline here, so neither a held client nor a retry sends it late.
-      const expired = await beforeFetch();
-      if (expired || init?.signal?.aborted === true) {
+      const signal = init?.signal;
+      if (signal?.aborted === true) {
         throw new DOMException("Session expired", "AbortError");
       }
-      // A multipart attempt carries its headers on the Request; a JSON one carries them in init.
+      // Use the Request headers for multipart and init headers for JSON.
       const headers = new Headers(
         init?.headers ?? (input instanceof Request ? input.headers : undefined),
       );
       headers.set(HEADER_DEVICE_ID, await deviceIdStore.getOrCreate());
+      const expired = await beforeFetch();
+      if (expired || init?.signal?.aborted === true) {
+        throw new DOMException("Session expired", "AbortError");
+      }
       return fetch(input, { ...init, headers, credentials: "omit" });
     },
     session,
@@ -156,7 +159,10 @@ blank_line_between_groups = true
 sort_within_group = true
 type_imports = "separate (verbatimModuleSyntax)"
 
-first_party = "the api-client package, the background session store, the shared alarm and app-version constants, the error mappers and the extension-API facade"
+first_party = """\
+  the api-client package, the background session store, the shared alarm and app-version \
+  constants, the error mappers and the extension-API facade\
+  """
 
 [imports.forbidden]
 paths = [
@@ -179,8 +185,22 @@ name = "background"
 dom = false
 trust = "trusted"
 entry = "src/background/index.ts"
-may_import = ["@{project}/api-client", "@{project}/generated-types", "shared/constants", "shared/storage", "shared/errors", "shared/browser", "background/session"]
-must_never = ["a second ApiClient or a second Session", "a bearer write behind the live Session", "a literal URL, path or header", "a cookie or a stream", "the token in a log line"]
+may_import = [
+  "@{project}/api-client",
+  "@{project}/generated-types",
+  "shared/constants",
+  "shared/storage",
+  "shared/errors",
+  "shared/browser",
+  "background/session",
+]
+must_never = [
+  "a second ApiClient or a second Session",
+  "a bearer write behind the live Session",
+  "a literal URL, path or header",
+  "a cookie or a stream",
+  "the token in a log line",
+]
 
 # ============================================================
 # DOCUMENTATION
@@ -223,14 +243,25 @@ design_rules = [
   ".code-generation-config/stack/browser-extension/design-rules/_cross_cutting/auth-session.toml",
   ".code-generation-config/stack/browser-extension/design-rules/_cross_cutting/observability.toml",
   ".code-generation-config/stack/browser-extension/design-rules/_cross_cutting/security-csp.toml",
-  ".code-generation-config/stack/browser-extension/design-rules/_cross_cutting/no-inline-literals.toml",
+  """\
+    .code-generation-config/stack/browser-extension/design-rules/_cross_cutting/\
+  no-inline-literals.toml\
+    """,
 ]
-folder_structures = ".code-generation-config/stack/browser-extension/folder-structures/background.toml"
+folder_structures = """\
+  .code-generation-config/stack/browser-extension/folder-structures/background.toml\
+  """
 cross_target = [
   ".code-generation-config/stack/_cross_target/design-rules/contracts/wire-contract.toml",
-  ".code-generation-config/stack/_cross_target/design-rules/contracts/versioning-compatibility.toml",
+  """\
+    .code-generation-config/stack/_cross_target/design-rules/contracts/\
+  versioning-compatibility.toml\
+    """,
   ".code-generation-config/stack/_cross_target/design-rules/security/security-privacy.toml",
-  ".code-generation-config/stack/_cross_target/design-rules/observability/observability-correlation.toml",
+  """\
+    .code-generation-config/stack/_cross_target/design-rules/observability/\
+  observability-correlation.toml\
+    """,
 ]
 
 # ============================================================
@@ -253,7 +284,7 @@ of racing them; an attempt past the deadline aborts unsent once the gate expired
 ## Architecture Layer: background
 ## Extension Context: background
 ## Bounded Context: transport
-## Team: AI Developer
+## Team: Browser Extension Team
 Lifecycle: The client is built once per wake by backgroundSession and discarded with the worker; it
 holds no token in a field that outlives the worker. The Session is the one token holder;
 onUnauthorized is backgroundSession's hook, so an HTTP 401 queues the clear of the live Session and,
@@ -282,16 +313,16 @@ import type { Session } from "@{project}/api-client";
 /**
  * Purpose:
  * Builds the extension's one ApiClient around the live Session that backgroundSession owns, with
- * the environment base URL and the build version. The fetch wrapper runs the expiry gate before
- * every attempt, a retry included, so a held client or a retry past the deadline never sends the
- * expired bearer. It then reads the per-install DeviceId from deviceIdStore on every request, so a
- * rotation reaches the next call, and applies HEADER_DEVICE_ID plus credentials: omit.
+ * the environment base URL and the build version. Each attempt checks its signal and reads the
+ * per-install DeviceId from deviceIdStore, so a rotation reaches the next call. With the headers
+ * ready, it runs the serialized expiry gate and checks the signal again before calling fetch
+ * immediately with credentials: omit. The same order applies to every retry.
  *
  * Parameters:
  * - `session`: the one live Session backgroundSession restored from storage.session for this wake
  * - `onUnauthorized`: backgroundSession's hook that queues the 401 teardown behind its transitions
  * - `beforeFetch`: backgroundSession's serialized expiry gate; it resolves true once it expired
- *   the session, and the attempt then aborts before any network dispatch
+ *   the session; the attempt aborts unsent on expiry and rejects on a gate storage failure
  *
  * Returns:
  * The one ApiClient; backgroundSession is its only caller, once per wake.
@@ -300,7 +331,7 @@ import type { Session } from "@{project}/api-client";
  * A plain `Error` when the environment value is empty, naming the missing variable; an attempt
  * whose gate expired the session, or whose generation ended while the gate waited, throws an
  * AbortError that api-client maps to `ApiError.aborted()` and never retries; a storage failure
- * while reading the device id rejects that request; api-client maps every wire failure to an
+ * in the expiry gate or the device ID read rejects that request; api-client maps failures to an
  * ApiError that toExtensionError turns into a message id and the reference id.
  *
  * Side Effects:
@@ -336,16 +367,19 @@ export function createApiClient(
     appVersion: APP_VERSION,
     appName: "extension",
     fetch: async (input, init) => {
-      // Every attempt meets the deadline here, so neither a held client nor a retry sends it late.
-      const expired = await beforeFetch();
-      if (expired || init?.signal?.aborted === true) {
+      const signal = init?.signal;
+      if (signal?.aborted === true) {
         throw new DOMException("Session expired", "AbortError");
       }
-      // A multipart attempt carries its headers on the Request; a JSON one carries them in init.
+      // Use the Request headers for multipart and init headers for JSON.
       const headers = new Headers(
         init?.headers ?? (input instanceof Request ? input.headers : undefined),
       );
       headers.set(HEADER_DEVICE_ID, await deviceIdStore.getOrCreate());
+      const expired = await beforeFetch();
+      if (expired || init?.signal?.aborted === true) {
+        throw new DOMException("Session expired", "AbortError");
+      }
       return fetch(input, { ...init, headers, credentials: "omit" });
     },
     session,
@@ -383,7 +417,7 @@ interleave their storage or alarm writes.
 ## Architecture Layer: background
 ## Extension Context: background
 ## Bounded Context: session
-## Team: AI Developer
+## Team: Browser Extension Team
 Lifecycle: The owner is rebuilt on every wake from storage.session: restore() loads the bearer, a
 bearer stored without its deadline is expired, the persisted deadline gates the first
 session-dependent dispatch and nothing outlives the worker. startSession clears any prior expiry
@@ -470,16 +504,17 @@ type LiveSession = {
  *   that teardown's failure
  * - `discardExpiredSession`: expires the session and persists its reason when the deadline has
  *   passed or a bearer is stored without one, so every cold wake gates session-dependent work on
- *   the same bound; it resolves false when no bearer or deadline needed teardown
+ *   the same bound; it reads the clock after storage unless a timestamp is supplied, resolves
+ *   false when nothing needed teardown and rejects if teardown or marker persistence fails
  * - `settled`: resolves once every transition queued so far, a 401's teardown included, has
  *   settled; the router awaits it before it replies, so no surface reads a stale session
  *
  * Invariants:
  * No caller builds a second Session or ApiClient, and no caller writes the bearer behind the live
  * Session; the bearer never leaves the background. The Session never expires the bearer itself,
- * so no expiry clears storage.session without persisting the expiry marker after the teardown. A
- * transition starts only after the previous one settled, so a sign-out's teardown never erases the
- * next sign-in's deadline or alarm, and a 401's teardown is skipped once a later transition
+ * so the owner clears storage.session and then persists the expiry marker, logging and propagating
+ * a failed write. A transition starts only after the previous one settled, so sign-out never
+ * erases the next sign-in's deadline or alarm, and a 401's teardown is skipped once a transition
  * replaced the generation that answered 401.
  *
  * Created_on: 5th-Nov-2026
@@ -494,7 +529,7 @@ type LiveSession = {
 export const backgroundSession = {
   async apiClient(): Promise<ApiClient> {
     // The fetch wrapper repeats this gate per attempt; neither relies on the Session's authorize.
-    await discardExpired(Date.now());
+    await discardExpired();
     return (await openLiveSession()).apiClient;
   },
 
@@ -521,7 +556,7 @@ export const backgroundSession = {
     return serialize(async () => clearSession((await openLiveSession()).session));
   },
 
-  discardExpiredSession(nowMs: number = Date.now()): Promise<boolean> {
+  discardExpiredSession(nowMs?: number): Promise<boolean> {
     return discardExpired(nowMs);
   },
 
@@ -554,11 +589,12 @@ export const backgroundSession = {
  */
 export type BackgroundSession = typeof backgroundSession;
 
-/** The expiry gate per hand-out and per attempt: expires a passed or missing deadline's bearer. */
-function discardExpired(nowMs: number): Promise<boolean> {
+/** Expires a passed or missing deadline inside the queue, sampling time after the read. */
+function discardExpired(nowMs?: number): Promise<boolean> {
   return serialize(async () => {
     const expiresAtMs = await sessionStore.getExpiresAtMs();
-    if (expiresAtMs !== undefined && nowMs < expiresAtMs) return false;
+    const currentMs = nowMs ?? Date.now();
+    if (expiresAtMs !== undefined && currentMs < expiresAtMs) return false;
     if (expiresAtMs === undefined && (await sessionStore.getToken()) === undefined) return false;
     // A cold open already expired a restored bearer without a deadline; this clears the rest.
     const liveSession = await openLiveSession();
@@ -610,7 +646,7 @@ async function restoreLiveSession(): Promise<LiveSession> {
     () => {
       expireUnauthorizedSession(session);
     },
-    () => discardExpired(Date.now()),
+    () => discardExpired(),
   );
   return { session, apiClient };
 }
@@ -619,7 +655,7 @@ async function restoreLiveSession(): Promise<LiveSession> {
 function expireUnauthorizedSession(session: Session): void {
   // Captured now, so a sign-in or sign-out that replaced this generation first is never undone.
   const generation = session.generationSignal;
-  // The token store logged a failed teardown; the 401 caller already holds its own ApiError.
+  // Teardown and marker writes log their own failures. The caller already has its 401 error.
   void serialize(async () => {
     if (!generation.aborted) await expireSession(session);
   }).catch(() => undefined);
@@ -631,11 +667,12 @@ async function hasStoredSession(): Promise<boolean> {
   return (await sessionStore.getExpiresAtMs()) !== undefined;
 }
 
-/** Clears an expired Session, then persists its reason without masking a teardown failure. */
+/** Clears an expired Session and persists its reason, rejecting on either storage failure. */
 async function expireSession(session: Session): Promise<void> {
   await clearSession(session);
   await sessionStore.setExpired(true).catch((error: unknown) => {
     logExtensionError(toExtensionError(error));
+    throw error;
   });
 }
 
@@ -670,10 +707,10 @@ session_owner_test_example = '''
 Pins how a 401 joins the session owner's one queue of transitions and how expiry survives a wake.
 One case lets an older session's request answer 401 while a new sign-in waits on its deadline write,
 and requires the new token and deadline to survive together at every storage write. Another holds
-the 401 teardown in storage before the router's reply wait resolves. Further cases cover deadline
-expiry, a request past the deadline on the wake that signed in, a held client and a 429 retry that
-cross the deadline, a cold status read, a bearer without a deadline at the open and at the expiry
-gate, an empty session area, fresh sign-in and explicit sign-out.
+the 401 teardown in storage before the router's reply wait resolves. Deadline cases cover a held
+client, a queued expiry check, pending storage reads and a 429 retry crossing the deadline.
+Other cases cover marker write failure, a cold status read, a bearer without a deadline, an empty
+session area, fresh sign-in and explicit sign-out.
 ## Provides
 - The 401 ordering cases for the session owner's queue, its settled hook and its expiry gate
 - The persisted expiry marker cases for deadline, cold-wake, sign-in and explicit sign-out behavior
@@ -681,7 +718,7 @@ gate, an empty session area, fresh sign-in and explicit sign-out.
 ## Architecture Layer: tests
 ## Extension Context: background
 ## Bounded Context: session
-## Team: AI Developer
+## Team: Browser Extension Team
 Lifecycle: Each case opens a fresh owner module over the stub storage, parks one storage write or
 response behind a gate and releases it only after the competing transition is queued, so the
 interleaving is fixed by the test rather than by timing.
@@ -691,13 +728,11 @@ Registrations:
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { ApiClient } from "@{project}/api-client";
 import { PATH_LOANS } from "@{project}/generated-types";
 
 import { SESSION_LIFETIME_MS } from "../../shared/constants/alarmConstants";
 import { sessionStore } from "../session/sessionStore";
 
-import type { Session } from "@{project}/api-client";
 import type { ExtensionError } from "../../shared/errors/ExtensionError";
 import type { SessionState } from "../session/sessionStore";
 import type { BackgroundSession } from "./backgroundSession";
@@ -724,8 +759,11 @@ let events: string[] = [];
 let sent: (string | null)[] = [];
 let logged: ExtensionError[] = [];
 let deadlineGate: Gate | undefined;
+let deadlineReadGate: Gate | undefined;
+let deviceIdGate: Gate | undefined;
 let clearGate: Gate | undefined;
 let responseGate: Gate | undefined;
+let markerError: Error | undefined;
 let reply: () => Response = tokenExpired;
 
 vi.mock("../session/sessionStore", () => ({
@@ -738,6 +776,7 @@ vi.mock("../session/sessionStore", () => ({
       writes.push(stored);
     },
     async getExpiresAtMs(): Promise<number | undefined> {
+      await deadlineReadGate?.pass();
       return stored.expiresAtMs;
     },
     async setExpiresAtMs(expiresAtMs: number): Promise<void> {
@@ -749,6 +788,7 @@ vi.mock("../session/sessionStore", () => ({
       return stored.expired === true;
     },
     async setExpired(expired: boolean): Promise<void> {
+      if (expired && markerError !== undefined) throw markerError;
       stored = { ...stored, expired };
       writes.push(stored);
     },
@@ -761,28 +801,12 @@ vi.mock("../session/sessionStore", () => ({
   },
 }));
 
-vi.mock("./createApiClient", () => ({
-  createApiClient(
-    session: Session,
-    onUnauthorized: () => void,
-    beforeFetch: () => Promise<boolean>,
-  ): ApiClient {
-    return new ApiClient({
-      baseUrl: "https://api.test.invalid",
-      appVersion: "0.0.0-test",
-      appName: "extension",
-      fetch: async (_input, init) => {
-        const expired = await beforeFetch();
-        if (expired || init?.signal?.aborted === true) {
-          throw new DOMException("Session expired", "AbortError");
-        }
-        sent.push(new Headers(init?.headers).get("Authorization"));
-        await responseGate?.pass();
-        return reply();
-      },
-      session,
-      onUnauthorized,
-    });
+vi.mock("../../shared/storage/deviceIdStore", () => ({
+  deviceIdStore: {
+    async getOrCreate(): Promise<string> {
+      await deviceIdGate?.pass();
+      return "test-device-id";
+    },
   },
 }));
 
@@ -796,7 +820,7 @@ vi.mock("../../shared/errors/logExtensionError", () => ({
   },
 }));
 
-/** A storage write or response the test parks, reporting when it arrived and when to go on. */
+/** Pauses a storage operation or response until the test releases it. */
 function gate(): Gate {
   let arrive = (): void => undefined;
   let release = (): void => undefined;
@@ -856,19 +880,30 @@ describe("backgroundSession and a 401", () => {
   beforeEach(() => {
     vi.useFakeTimers({ toFake: ["Date"] });
     vi.setSystemTime(NOW_MS);
+    vi.stubEnv("VITE_{PROJECT}_EXTENSION_API_BASE_URL", "https://api.test.invalid");
+    vi.stubGlobal("fetch", async (_input: Request | string | URL, init?: RequestInit) => {
+      sent.push(new Headers(init?.headers).get("Authorization"));
+      await responseGate?.pass();
+      return reply();
+    });
     stored = { token: OLD_TOKEN, expiresAtMs: NOW_MS + SESSION_LIFETIME_MS };
     writes = [];
     events = [];
     sent = [];
     logged = [];
     deadlineGate = undefined;
+    deadlineReadGate = undefined;
+    deviceIdGate = undefined;
     clearGate = undefined;
     responseGate = undefined;
+    markerError = undefined;
     reply = tokenExpired;
   });
 
   afterEach(() => {
     vi.useRealTimers();
+    vi.unstubAllGlobals();
+    vi.unstubAllEnvs();
   });
 
   it("keeps a new sign-in whole when an older request answers 401 mid-sign-in", async () => {
@@ -988,6 +1023,82 @@ describe("backgroundSession and a 401", () => {
       reason: "expired",
     });
     expect(logged).toEqual([]);
+  });
+
+  it("checks the deadline after waiting behind an earlier session transition", async () => {
+    stored = { token: OLD_TOKEN, expiresAtMs: NOW_MS + 1 };
+    const owner = await openOwner();
+    const client = await owner.apiClient();
+    const read = gate();
+    deadlineReadGate = read;
+    const earlier = owner.discardExpiredSession(NOW_MS);
+    await read.entered;
+    const earlierTail = owner.settled();
+
+    reply = success;
+    const pending = client.request({ path: PATH_LOANS, method: "GET" });
+    // Observe the new queue tail before moving the clock, while the earlier check is still parked.
+    try {
+      await vi.waitFor(() => expect(owner.settled()).not.toBe(earlierTail));
+      vi.setSystemTime(NOW_MS + 1);
+    } finally {
+      read.open();
+    }
+
+    await expect(earlier).resolves.toBe(false);
+    await expect(pending).rejects.toMatchObject({ kind: "aborted" });
+    expect(sent).toEqual([]);
+    expect(stored).toEqual({ expired: true });
+  });
+
+  it("samples the clock after reading the stored deadline", async () => {
+    stored = { token: OLD_TOKEN, expiresAtMs: NOW_MS + 1 };
+    const owner = await openOwner();
+    const client = await owner.apiClient();
+    const read = gate();
+    deadlineReadGate = read;
+    reply = success;
+
+    const pending = client.request({ path: PATH_LOANS, method: "GET" });
+    await read.entered;
+    vi.setSystemTime(NOW_MS + 1);
+    read.open();
+
+    await expect(pending).rejects.toMatchObject({ kind: "aborted" });
+    expect(sent).toEqual([]);
+    expect(stored).toEqual({ expired: true });
+  });
+
+  it("runs the expiry gate after the pending device ID read", async () => {
+    stored = { token: OLD_TOKEN, expiresAtMs: NOW_MS + 1 };
+    const owner = await openOwner();
+    const client = await owner.apiClient();
+    const read = gate();
+    deviceIdGate = read;
+    reply = success;
+
+    const pending = client.request({ path: PATH_LOANS, method: "GET" });
+    await read.entered;
+    vi.setSystemTime(NOW_MS + 1);
+    read.open();
+
+    await expect(pending).rejects.toMatchObject({ kind: "aborted" });
+    expect(sent).toEqual([]);
+    expect(stored).toEqual({ expired: true });
+  });
+
+  it("logs and propagates a failed expiry marker write after teardown", async () => {
+    stored = { token: OLD_TOKEN, expiresAtMs: NOW_MS };
+    const owner = await openOwner();
+    markerError = new Error("expiry marker write failed");
+
+    await expect(owner.discardExpiredSession()).rejects.toBe(markerError);
+    await owner.settled();
+
+    expect(events).toEqual(["cleared"]);
+    expect(stored).toEqual({});
+    expect(logged).toHaveLength(1);
+    expect(sent).toEqual([]);
   });
 
   it("aborts a 429 retry whose Retry-After wait crosses the deadline", async () => {
