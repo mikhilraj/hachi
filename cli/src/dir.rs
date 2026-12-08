@@ -230,7 +230,8 @@ impl Dir {
     /// with `RENAME_NOREPLACE` on Linux and Android, and on Windows a rename without its replace
     /// flag. On Unix a file system without that call gets a hard link at `to` (which refuses an
     /// existing one) and then the removal of `from`. A Unix file system with neither (exFAT on
-    /// macOS, for example), and platforms other than Unix and Windows, have no way to rename
+    /// macOS, for example; or hard links refused by a security policy, as SELinux refuses them in
+    /// an Android app sandbox), and platforms other than Unix and Windows, have no way to rename
     /// without the risk of replacing an entry another process creates at `to` meanwhile: there
     /// nothing is renamed, and the error is of kind `Unsupported` (see
     /// [`crate::pin::create_new_in`], which then creates the file exclusively in place).
@@ -250,6 +251,28 @@ impl Dir {
     pub(crate) fn remove_dir(&self, name: &str) -> Result<()> {
         check_component(name, &self.path)?;
         imp::remove_dir(self, name)
+    }
+
+    /// Remove the entry `name` and, when it is a directory, everything below it, through this
+    /// directory's handle: nothing above this directory is resolved again, so a directory
+    /// renamed or swapped for a symlink meanwhile (this one or an ancestor) never redirects the
+    /// removal. A symlink is removed itself, never followed, and a missing `name` is not an
+    /// error.
+    ///
+    /// On Unix this is [`remove_tree`] below this directory's descriptor: no file or symlink has
+    /// its permissions changed. Elsewhere every directory is made writable for this user before
+    /// it is emptied (see [`Dir::make_writable`]) and every file loses its read-only attribute
+    /// before it is removed, unless it has other names (see [`Dir::make_file_writable`]).
+    pub(crate) fn remove_tree(&self, name: &str) -> Result<()> {
+        check_component(name, &self.path)?;
+        #[cfg(unix)]
+        {
+            imp::remove_tree_below(self, name)
+        }
+        #[cfg(not(unix))]
+        {
+            remove_tree_below(self, name)
+        }
     }
 
     /// An exclusive advisory lock on the directory itself, held until the returned file is
@@ -385,6 +408,56 @@ pub(crate) fn is_writable(file: &File) -> std::io::Result<bool> {
 #[cfg(unix)]
 pub(crate) fn remove_tree(path: &Path) -> Result<()> {
     imp::remove_tree(path)
+}
+
+/// [`Dir::remove_tree`] off Unix, built on the other [`Dir`] operations, so it reaches every
+/// entry relative to the handle of the directory holding it (on Windows; elsewhere by path, see
+/// the module documentation).
+#[cfg(not(unix))]
+fn remove_tree_below(dir: &Dir, name: &str) -> Result<()> {
+    let removed = match dir.kind(name)? {
+        None => return Ok(()),
+        Some(EntryKind::Dir) => empty_dir_below(dir, name).and_then(|()| dir.remove_dir(name)),
+        Some(EntryKind::File) => dir
+            .make_file_writable(name)
+            .and_then(|()| dir.remove_file(name)),
+        // A link to a directory (on Windows also a junction) is removed as a directory.
+        Some(EntryKind::Symlink) => dir
+            .remove_file(name)
+            .or_else(|err| dir.remove_dir(name).map_err(|_| err)),
+        Some(EntryKind::Other) => dir.remove_file(name),
+    };
+    match removed {
+        // Removed by someone else meanwhile.
+        Err(HachiError::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {
+            Ok(())
+        }
+        removed => removed,
+    }
+}
+
+/// Make the subdirectory `name` of `dir` writable and remove everything inside it (see
+/// [`Dir::remove_tree`]). Something other than a directory found there now is left for the
+/// removal of `name` itself to refuse.
+#[cfg(not(unix))]
+fn empty_dir_below(dir: &Dir, name: &str) -> Result<()> {
+    let Some(sub) = dir.open_dir(name)? else {
+        return Ok(());
+    };
+    sub.make_writable()?;
+    for raw in sub.entry_names()? {
+        let Some(child) = raw.to_str() else {
+            return Err(HachiError::io(
+                sub.path.join(&raw),
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "cannot remove an entry whose name is not valid Unicode",
+                ),
+            ));
+        };
+        sub.remove_tree(child)?;
+    }
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -826,12 +899,18 @@ mod imp {
     }
 
     /// Whether `linkat` failed because the file system has no hard links, or none it allows
-    /// here: `EPERM` (Linux), `ENOTSUP` or `EOPNOTSUPP` (macOS), `EMLINK`, `EXDEV` or `ENOSYS`.
-    /// An existing destination is `EEXIST` instead.
-    fn lacks_hard_links(err: &io::Error) -> bool {
+    /// here: `EPERM` (Linux), `ENOTSUP` or `EOPNOTSUPP` (macOS), `EMLINK`, `EXDEV` or `ENOSYS`,
+    /// or `EACCES` from a security policy that refuses hard links, as SELinux does in an Android
+    /// app sandbox, where before API level 30 there is no native call either (see
+    /// [`rename_native`]). A destination directory that really is not writable answers `EACCES`
+    /// too: the caller's exclusive create that follows (see [`crate::pin::create_new_in`]) then
+    /// fails with `EACCES` itself, of kind `PermissionDenied`. An existing destination is
+    /// `EEXIST` instead.
+    pub(super) fn lacks_hard_links(err: &io::Error) -> bool {
         err.raw_os_error().is_some_and(|code| {
             [
                 libc::EPERM,
+                libc::EACCES,
                 libc::ENOTSUP,
                 libc::EOPNOTSUPP,
                 libc::EMLINK,
@@ -1005,6 +1084,16 @@ mod imp {
         };
         let c_name = c_string(name.as_bytes()).map_err(io_err)?;
         remove_entry(parent_fd.as_raw_fd(), &c_name, path)
+    }
+
+    /// [`Dir::remove_tree`]: the entry `name` of `dir`, removed relative to `dir`'s own
+    /// descriptor, so no path above it is resolved.
+    pub(super) fn remove_tree_below(dir: &Dir, name: &str) -> Result<()> {
+        remove_entry(
+            dir.fd.as_raw_fd(),
+            &c_name(dir, name)?,
+            &dir.path.join(name),
+        )
     }
 
     /// Remove the entry `name` of the open directory `parent` (shown as `shown`), emptying it
@@ -1297,6 +1386,7 @@ mod imp {
     const FILE_RENAME_FLAG_POSIX_SEMANTICS: u32 = 0x2;
     const FILE_DISPOSITION_FLAG_DELETE: u32 = 0x1;
     const FILE_DISPOSITION_FLAG_POSIX_SEMANTICS: u32 = 0x2;
+    const FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE: u32 = 0x10;
 
     // `FILE_FULL_DIR_INFO` field offsets.
     const DIR_INFO_FILE_NAME_LENGTH: usize = 60;
@@ -2252,12 +2342,18 @@ mod imp {
         .map_err(|e| HachiError::io(&shown, e))
     }
 
+    /// Delete the entry `name` of `dir`, opened without following a reparse point: with POSIX
+    /// semantics, which ignore the entry's own read-only attribute as `unlink` ignores a file's
+    /// permissions on Unix (and as the standard library's `remove_dir_all` deletes), or where an
+    /// older Windows release or the file system lacks them, marked for deletion on close.
     fn remove(dir: &Dir, name: &str, options: u32) -> Result<()> {
         let path = dir.path.join(name);
         let io_err = |e| HachiError::io(&path, e);
         let file =
             nt_open(&dir.handle, name, DELETE, FILE_OPEN, options, 0, null()).map_err(io_err)?;
-        let posix: u32 = FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS;
+        let posix: u32 = FILE_DISPOSITION_FLAG_DELETE
+            | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS
+            | FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE;
         // SAFETY: `posix` is a `FILE_DISPOSITION_INFO_EX`.
         let set = unsafe {
             SetFileInformationByHandle(
@@ -2942,6 +3038,99 @@ mod tests {
         // Removing what is not there is not an error.
         remove_tree(&root).expect("nothing to remove");
         fs::set_permissions(&outside, fs::Permissions::from_mode(0o755)).expect("chmod");
+        fs::remove_dir_all(&base).expect("cleanup");
+    }
+
+    #[test]
+    fn removing_a_tree_through_a_held_directory_never_follows_a_swap() {
+        let base = scratch("remove-held");
+        let held_at = base.join("held");
+        let victim = base.join("victim");
+        fs::create_dir_all(held_at.join("tree/sub")).expect("mkdir");
+        fs::write(held_at.join("tree/sub/file"), "x").expect("write");
+        fs::write(held_at.join("file"), "x").expect("write");
+        fs::create_dir_all(victim.join("tree")).expect("mkdir");
+        fs::write(victim.join("tree/keep"), "keep").expect("write");
+        symlink(&victim, held_at.join("link")).expect("symlink");
+        // Read-only directories, as the cache publishes them.
+        for dir in [held_at.join("tree/sub"), held_at.join("tree")] {
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o555)).expect("chmod");
+        }
+        let held = Dir::open(&held_at).expect("open");
+        // The held directory is renamed away and a symlink to another directory left in its
+        // place.
+        let moved = base.join("moved");
+        fs::rename(&held_at, &moved).expect("move");
+        symlink(&victim, &held_at).expect("symlink");
+
+        held.remove_tree("tree").expect("remove a tree");
+        held.remove_tree("file").expect("remove a file");
+        held.remove_tree("link").expect("remove a symlink");
+        held.remove_tree("missing").expect("nothing to remove");
+        assert!(held.entry_names().expect("names").is_empty());
+        assert_eq!(
+            fs::read_to_string(victim.join("tree/keep")).expect("the other tree is untouched"),
+            "keep"
+        );
+        let err = held
+            .remove_tree("../victim")
+            .expect_err("not one component");
+        assert!(matches!(err, HachiError::PathEscape(_)), "{err}");
+        assert!(victim.join("tree/keep").is_file());
+        fs::remove_dir_all(&base).expect("cleanup");
+    }
+
+    #[test]
+    fn hard_links_refused_with_eacces_leave_the_exclusive_create_to_decide() {
+        // SELinux refuses `linkat` with `EACCES` in an Android app sandbox.
+        assert!(imp::lacks_hard_links(&io::Error::from_raw_os_error(
+            libc::EACCES
+        )));
+        assert!(!imp::lacks_hard_links(&io::Error::from_raw_os_error(
+            libc::EEXIST
+        )));
+        // SAFETY: reads the effective user ID only.
+        if unsafe { libc::geteuid() } == 0 {
+            return; // root writes to a directory whatever its mode
+        }
+        let base = scratch("link-eacces");
+        let (from, to) = (base.join("from"), base.join("to"));
+        fs::create_dir_all(&from).expect("mkdir");
+        fs::create_dir_all(&to).expect("mkdir");
+        fs::write(from.join("staged"), "staged").expect("write");
+        fs::set_permissions(&to, fs::Permissions::from_mode(0o555)).expect("chmod");
+        let (from_dir, to_dir) = (
+            Dir::open(&from).expect("open"),
+            Dir::open(&to).expect("open"),
+        );
+        // A directory that really is not writable refuses the hard link with `EACCES` too, so
+        // no way to rename is left...
+        let err = imp::rename_new_from(
+            imp::NoReplace::Link,
+            &from_dir,
+            "staged",
+            &to_dir,
+            "published",
+        )
+        .expect_err("an unwritable destination");
+        assert!(
+            matches!(&err, HachiError::Io { source, .. } if source.kind() == io::ErrorKind::Unsupported),
+            "{err}"
+        );
+        // ...and the exclusive create is refused there with `PermissionDenied`, leaving nothing
+        // behind.
+        let err = crate::pin::create_new_in(&to_dir, "published", &mut &b"mine"[..])
+            .expect_err("an unwritable directory");
+        assert!(
+            matches!(&err, HachiError::Io { source, .. } if source.kind() == io::ErrorKind::PermissionDenied),
+            "{err}"
+        );
+        assert!(to_dir.entry_names().expect("names").is_empty());
+        assert_eq!(
+            fs::read_to_string(from.join("staged")).expect("the source stays"),
+            "staged"
+        );
+        fs::set_permissions(&to, fs::Permissions::from_mode(0o755)).expect("chmod");
         fs::remove_dir_all(&base).expect("cleanup");
     }
 

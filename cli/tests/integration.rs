@@ -6821,6 +6821,88 @@ fn interrupting_or_terminating_hachi_kills_and_reaps_its_running_gate() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn two_different_termination_signals_back_to_back_always_end_hachi() {
+    use std::os::unix::process::{CommandExt, ExitStatusExt};
+    use std::time::{Duration, Instant};
+
+    // The kernel delivers the lowest-numbered pending signal first, so a lower-numbered second
+    // signal that arrives while the first one's handler runs comes before the signal that
+    // handler re-raises: each pair sends the higher-numbered signal first.
+    let pairs = [
+        (libc::SIGTERM, libc::SIGINT),
+        (libc::SIGTERM, libc::SIGHUP),
+        (libc::SIGINT, libc::SIGHUP),
+    ];
+    // How long after the first signal the second one is sent, in microseconds. The handler of an
+    // idle `hachi mcp` starts a few microseconds after its signal and is done a few microseconds
+    // later, so most gaps are that short (and busy-waited); a few reach 2 ms.
+    const GAPS_US: [u64; 20] = [
+        0, 1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 14, 16, 20, 25, 30, 50, 100, 500, 2000,
+    ];
+    let mut hung = Vec::new();
+    for (first, second) in pairs {
+        for gap_us in GAPS_US {
+            let mut session = McpSession::spawn(|cmd| {
+                // A test run started as a background job inherits an ignored SIGINT, and a
+                // blocked signal never reaches hachi: it starts with the default actions and
+                // none of the three blocked.
+                // SAFETY: `signal`, `sigemptyset`, `sigaddset` and `pthread_sigmask` are
+                // async-signal-safe and run in the child before `exec`.
+                unsafe {
+                    cmd.pre_exec(|| {
+                        let mut set: libc::sigset_t = std::mem::zeroed();
+                        libc::sigemptyset(&mut set);
+                        for sig in [libc::SIGHUP, libc::SIGINT, libc::SIGTERM] {
+                            libc::signal(sig, libc::SIG_DFL);
+                            libc::sigaddset(&mut set, sig);
+                        }
+                        libc::pthread_sigmask(libc::SIG_UNBLOCK, &set, std::ptr::null_mut());
+                        Ok(())
+                    });
+                }
+            });
+            // `initialize` was answered, so the handlers are installed and hachi waits for input.
+            let pid = i32::try_from(session.pid()).expect("pid");
+            // SAFETY: `pid` is this test's own unreaped child.
+            unsafe { libc::kill(pid, first) };
+            let until = Instant::now() + Duration::from_micros(gap_us);
+            while Instant::now() < until {
+                std::hint::spin_loop();
+            }
+            // SAFETY: as above.
+            unsafe { libc::kill(pid, second) };
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let status = loop {
+                if let Some(status) = session.child.try_wait().expect("poll hachi") {
+                    break Some(status);
+                }
+                if Instant::now() >= deadline {
+                    break None;
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            };
+            match status {
+                Some(status) => assert!(
+                    status.signal() == Some(first) || status.signal() == Some(second),
+                    "signals {first} then {second}, {gap_us} us apart: hachi did not end by either ({status:?})"
+                ),
+                None => {
+                    // SAFETY: `pid` is still this test's own unreaped child; it is then reaped.
+                    unsafe { libc::kill(pid, libc::SIGKILL) };
+                    let _ = session.child.wait();
+                    hung.push((first, second, gap_us));
+                }
+            }
+        }
+    }
+    assert!(
+        hung.is_empty(),
+        "hachi still ran 10 s after two termination signals (first, second, microseconds apart): {hung:?}"
+    );
+}
+
 #[test]
 fn tool_results_have_an_aggregate_size_limit() {
     let tmp = TempDir::new("invalid-cached-tree5");

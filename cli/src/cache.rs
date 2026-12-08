@@ -580,31 +580,40 @@ pub fn ensure_cached(pin: &HachiPin, offline_flag: bool) -> Result<CachedEntry> 
 
 /// Remove staging, backup and metadata entries left by an interrupted fetch of this cache key.
 ///
-/// The caller holds the key's exclusive lock. Unrelated keys are untouched, and removal never
-/// follows a symlink found at or below a stale entry.
-fn remove_stale_staging_entries(staging_root: &Path, key: &str) -> Result<()> {
+/// The caller holds the key's exclusive lock. Unrelated keys are untouched, and every stale
+/// entry is listed and removed through the held `.staging` handle, never following a symlink
+/// found at or below it (see [`Dir::remove_tree`]).
+fn remove_stale_staging_entries(staging: &Dir, key: &str) -> Result<()> {
     let patterns = [
         (format!("{key}-"), ""),
         (format!("old-{key}-"), ""),
         (format!("meta-{key}-"), ".json"),
     ];
-    for entry in fs::read_dir(staging_root).map_err(|e| HachiError::io(staging_root, e))? {
-        let entry = entry.map_err(|e| HachiError::io(staging_root, e))?;
-        let stale = entry.file_name().to_str().is_some_and(|name| {
-            patterns.iter().any(|(prefix, extension)| {
-                name.strip_prefix(prefix)
-                    .and_then(|tag| tag.strip_suffix(*extension))
-                    .and_then(|tag| tag.split_once('-'))
-                    .is_some_and(|(pid, nanos)| {
-                        [pid, nanos].iter().all(|part| {
-                            !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit())
-                        })
+    let is_stale = |name: &str| {
+        patterns.iter().any(|(prefix, extension)| {
+            name.strip_prefix(prefix)
+                .and_then(|tag| tag.strip_suffix(*extension))
+                .and_then(|tag| tag.split_once('-'))
+                .is_some_and(|(pid, nanos)| {
+                    [pid, nanos].iter().all(|part| {
+                        !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit())
                     })
-            })
-        });
-        if stale {
-            remove_read_only_tree(&entry.path())?;
+                })
+        })
+    };
+    // Listed in full first (only the stale names are kept): removing entries while the listing
+    // is read is unspecified.
+    let mut stale = Vec::new();
+    staging.for_each_entry(&mut |name| {
+        if let Some(name) = name.to_str()
+            && is_stale(name)
+        {
+            stale.push(name.to_string());
         }
+        Ok(())
+    })?;
+    for name in stale {
+        staging.remove_tree(&name)?;
     }
     Ok(())
 }
@@ -623,18 +632,22 @@ fn publish_entry(
 ) -> Result<()> {
     let staging_root = base.join(".staging");
     ensure_non_symlink_dir(&staging_root)?;
-    remove_stale_staging_entries(&staging_root, key)?;
+    let staging = Dir::open(&staging_root)?;
+    remove_stale_staging_entries(&staging, key)?;
     let nonce = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos();
     let tag = format!("{key}-{}-{nonce}", std::process::id());
     let stage_dir = staging_root.join(&tag);
-    // The stage and its `stack/` are created, and then exported into, hashed and made read-only,
-    // through directory handles held from their creation on, never by path: in a shared cache
-    // that others may write to, a staging directory (or an ancestor) replaced meanwhile cannot
-    // redirect a file the export creates. Only git, which takes paths, works in `stage_dir`.
-    let stage = Dir::open(&staging_root)?.create_dir(&tag, false)?;
+    // The stage and its `stack/` are created, and then exported into, rid of the fetched
+    // repository, hashed and made read-only, through directory handles held from their creation
+    // on, and a stage that fails is removed through the `.staging` handle held here, never by
+    // path: in a shared cache that others may write to, a staging directory (or an ancestor)
+    // replaced meanwhile cannot redirect a file the export creates, nor a removal. Only git,
+    // which takes paths, works in `stage_dir`, and publication renames `stage_dir` by path (a
+    // rename moves a symlink itself, never what it points to).
+    let stage = staging.create_dir(&tag, false)?;
     let result = (|| -> Result<CacheMeta> {
         let stack = stage.create_dir("stack", false)?;
         let resolved_commit = git_export_version(&pin.repo, &pin.version, &stage, &stack)?;
@@ -688,7 +701,7 @@ fn publish_entry(
     let meta = match result {
         Ok(m) => m,
         Err(err) => {
-            let _ = remove_read_only_tree(&stage_dir);
+            let _ = staging.remove_tree(&tag);
             return Err(err);
         }
     };
@@ -697,7 +710,7 @@ fn publish_entry(
     let version_dir = &entry.version_dir;
     move_aside(version_dir, &staging_root.join(format!("old-{tag}")));
     if let Err(err) = fs::rename(&stage_dir, version_dir) {
-        let _ = remove_read_only_tree(&stage_dir);
+        let _ = staging.remove_tree(&tag);
         return Err(HachiError::io(version_dir, err));
     }
     // Lock version_dir read-only AFTER rename (macOS/BSD rename updates `..` inside a moved dir).
@@ -712,7 +725,6 @@ fn publish_entry(
     let meta_json = serde_json::to_string_pretty(&meta)
         .map_err(|e| HachiError::InvalidManifest(e.to_string()))?;
     {
-        let staging = Dir::open(&staging_root)?;
         let mut file = staging.create_file(&meta_tmp_name, false)?;
         use std::io::Write as _;
         file.write_all(meta_json.as_bytes())
@@ -735,7 +747,7 @@ fn publish_entry(
     #[cfg(not(unix))]
     let _ = Dir::open(&entry.meta_dir).and_then(|dir| dir.make_file_writable(&entry.meta_name));
     if let Err(err) = replace_file(&meta_tmp, meta_path) {
-        let _ = remove_read_only_tree(&meta_tmp);
+        let _ = staging.remove_tree(&meta_tmp_name);
         return Err(HachiError::io(meta_path, err));
     }
     #[cfg(not(unix))]
@@ -1948,9 +1960,11 @@ fn git_url_decoded(text: &str) -> String {
 ///
 /// Publication renames the whole stage to the cache entry, and the pre-0.9.0 `--config-root
 /// <version_dir>` fallback walks that entry, so a repository that could not be removed must stop
-/// the publication instead of riding along beside `stack/`.
+/// the publication instead of riding along beside `stack/`. The repository is removed through
+/// the held `stage` handle (see [`Dir::remove_tree`]), never by path: a stage renamed away and
+/// replaced (by a symlink, say) meanwhile cannot turn the removal to another `fetch` directory.
 fn discard_fetch_dir(stage: &Dir) -> Result<()> {
-    remove_read_only_tree(&stage.path().join("fetch"))?;
+    stage.remove_tree("fetch")?;
     for name in stage.entry_names()? {
         if name != "stack" {
             return Err(HachiError::StackTree(format!(
@@ -2984,6 +2998,42 @@ mod tests {
         remove_read_only_tree(&stage).expect("cleanup");
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn discarding_the_fetched_repository_never_follows_a_swapped_stage() {
+        let base = scratch("stage-swap");
+        let staging = base.join(".staging");
+        let stage = staging.join("tag");
+        write(&stage.join("stack/_cross_target/a.toml"), "a = 1\n");
+        write(&stage.join("fetch/.git/HEAD"), "ref: refs/heads/main\n");
+        let victim = base.join("victim");
+        write(&victim.join("fetch/important.txt"), "important");
+        let held = Dir::open(&stage).expect("open the stage");
+        // Another user of a shared cache renames the stage away and leaves a symlink to a
+        // directory of the victim's in its place.
+        let moved = staging.join("moved");
+        fs::rename(&stage, &moved).expect("move the stage away");
+        std::os::unix::fs::symlink(&victim, &stage).expect("symlink");
+
+        let result = discard_fetch_dir(&held);
+        assert_eq!(
+            fs::read_to_string(victim.join("fetch/important.txt")).ok(),
+            Some("important".to_string()),
+            "a fetch directory outside the held stage was removed"
+        );
+        result.expect("discard the held stage's repository");
+        assert!(
+            fs::symlink_metadata(moved.join("fetch")).is_err(),
+            "the held stage's repository is still there"
+        );
+        assert!(moved.join("stack/_cross_target/a.toml").is_file());
+        assert_eq!(
+            fs::read_link(&stage).expect("the symlink is left alone"),
+            victim
+        );
+        remove_read_only_tree(&base).expect("cleanup");
+    }
+
     #[test]
     fn stale_staging_cleanup_matches_only_the_given_key_and_numeric_suffixes() {
         let root = scratch("staging-cleanup");
@@ -3007,7 +3057,8 @@ mod tests {
             write(&root.join(name), "staging contents");
         }
 
-        remove_stale_staging_entries(&root, key).expect("purge stale staging entries");
+        remove_stale_staging_entries(&Dir::open(&root).expect("open staging"), key)
+            .expect("purge stale staging entries");
 
         for name in stale {
             assert!(!root.join(name).exists(), "{name} was retained");

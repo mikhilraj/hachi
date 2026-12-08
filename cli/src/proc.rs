@@ -483,8 +483,18 @@ mod imp {
         /// or re-raises (which would end this process while the first still kills, reaps or
         /// removes what it claimed) but waits for the first to end the process.
         ///
-        /// Only async-signal-safe calls (`kill`, `waitpid`, `sigaction`, `raise`, `pause`) and
-        /// lock-free atomics.
+        /// On the first handler's own thread, a different termination signal that arrives
+        /// meanwhile stays pending, and once the handler returns the kernel delivers the
+        /// lowest-numbered pending signal first, which may be that one rather than the re-raised
+        /// `signal`. So once its cleanup is done the first handler gives every termination
+        /// signal it handles its default action back (one inherited as ignored stays ignored),
+        /// unblocks `signal` on its own thread and only then re-raises it: the process ends with
+        /// `signal` before `raise` returns, and no pending termination signal can run this
+        /// handler again, where it would wait forever for an owner that is gone.
+        ///
+        /// Only async-signal-safe calls (`kill`, `waitpid`, `unlink`, `rmdir`, `sigaction`,
+        /// `sigemptyset`, `sigaddset`, `pthread_sigmask`, `raise`, `pause`) and lock-free
+        /// atomics.
         extern "C" fn on_termination(signal: libc::c_int) {
             if TERMINATING.swap(true, Ordering::SeqCst) {
                 loop {
@@ -527,13 +537,26 @@ mod imp {
             unsafe {
                 crate::gates::unlink_sealed_gate_scripts_for_termination();
             }
-            // SAFETY: restores the default action and re-raises; the signal stays blocked until
-            // this handler returns, and is then delivered with that default action.
+            // SAFETY: plain-old-data structs and valid pointers; restores the default actions,
+            // then unblocks `signal` on this thread alone and re-raises it, which ends the
+            // process with that default action before `raise` returns.
             unsafe {
                 let mut default: libc::sigaction = std::mem::zeroed();
                 default.sa_sigaction = libc::SIG_DFL;
                 libc::sigemptyset(&mut default.sa_mask);
-                libc::sigaction(signal, &default, ptr::null_mut());
+                for other in SIGNALS {
+                    let mut current: libc::sigaction = std::mem::zeroed();
+                    if other == signal
+                        || (libc::sigaction(other, ptr::null(), &mut current) == 0
+                            && current.sa_sigaction == handler_address())
+                    {
+                        libc::sigaction(other, &default, ptr::null_mut());
+                    }
+                }
+                let mut raised: libc::sigset_t = std::mem::zeroed();
+                libc::sigemptyset(&mut raised);
+                libc::sigaddset(&mut raised, signal);
+                libc::pthread_sigmask(libc::SIG_UNBLOCK, &raised, ptr::null_mut());
                 libc::raise(signal);
             }
         }
