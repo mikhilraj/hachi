@@ -17,6 +17,17 @@ scripted responses, record every call and offer `failNext(with:)`. `FakeLoans` a
 `failNextVerifyWithCodeRefused()`; each helper builds the error inside the testing target. A test
 asserts on the recorded calls, never on a verification DSL.
 
+A host test lives in another package, so it sees only `public` declarations, and the api models
+a fake answers with keep a `package` initialiser. Every scripting member that queues or publishes
+such a model therefore has a public counterpart taking the model's fields as kernel values, and the
+fake builds the model inside `{swift_module_prefix}TestingSurfaces`:
+`FakeApprovals.emitApproval(approvalId:runId:kind:amount:summary:requestedAt:)`,
+`FakeMembers.scriptChallenge(phone:correlationId:expiresAt:)`,
+`FakeLoans.seedDeskLoan(loanId:memberReference:dueAt:outstanding:holdCount:renewedCount:)` and
+`FakeLoans.scriptRenewal(dueOn:receipt:fee:)`. The model-taking forms stay for a test that
+already holds a model, such as one a fake answered. `FakeMembers.Verify` and `FakeLoans.Call`
+have public initialisers, so a host test can compare the recorded calls.
+
 A fake is a real implementation, not a stub library: it implements the contract or surface,
 answers from a scripted queue, records the calls it received and can fail the next call with the
 interface's error type. A contract fake returns its contract's own error: the kernel's `PortError`
@@ -66,11 +77,16 @@ names = [
 loans = '''
 FakeLoans implements Loans: desk is a scripted SdkStateStream of the loan shelf, renew(_:days:)
 records the loan id and the requested days and answers the scripted Renewal, and events is a
-scripted event stream. A test scripts LN-1042 due 31st-Oct-2026, renews it for 14 days, and
+scripted event stream.
+seedDeskLoan(loanId:memberReference:dueAt:outstanding:holdCount:renewedCount:) appends one
+LoanSummary to the loaded desk and scriptRenewal(dueOn:receipt:fee:) queues one Renewal, both
+built from kernel values. A test scripts LN-1042 due 31st-Oct-2026, renews it for 14 days, and
 asserts the one renew call and the new date. An unread loan throws .notFound(code: ErrorCodes.loanRecordNotFound)
 '''
 renewals = '''
-FakeApprovals implements Approvals: pendingApprovals() yields scripted PendingApproval values and records each subscription in pendingApprovalsCalls, and
+FakeApprovals implements Approvals: pendingApprovals() yields the PendingApproval values that
+emitApproval(approvalId:runId:kind:amount:summary:requestedAt:) builds and records each
+subscription in pendingApprovalsCalls, and
 approveStep(approvalId) and denyStep(approvalId) record the id in approveCalls and denyCalls as well as in
 calls. scriptDecision selects the decision the next answer carries; failNextWithConflict and
 failNextWithNotFound arm a typed error by registry code. A test scripts RNW-7706 for LN-1042,
@@ -84,16 +100,18 @@ cancel. An empty shelf answers an empty array, never nil
 '''
 fines = '''
 FakeFines implements Fines: outstanding(for:) answers the scripted Money balance, `.zero` when the
-ledger is clear, and settle(fineID:) records the fine id and answers the scripted Receipt. A test
+ledger is clear, and settle(fineID:) records the fine id and answers the DeskReceipt a test
+scripts from its fields (receipt number, loan id, amount, issue time and correlation id). A test
 scripts a 4,500-pence balance, settles FN-1042, and asserts the id and the returned receipt. A
 settlement of a zero balance is recorded and answered like any other, so a test can prove the view
 model refused it before the call
 '''
 desk = '''
-FakeDesk implements Desk: digest() returns an SdkEventStream<DeskDigest> a test collects, emit(digest) yields a
-fresh DeskDigest to that stream, and draftNotice(itemId) and dismiss(itemId) record the desk item
-and answer from the scripted queue. A test emits a digest with a hold ready and a 4,500-pence
-fine, dismisses DSK-5504, and asserts the dismissed id
+FakeDesk implements Desk: digest() returns an SdkEventStream<DeskDigest> a test collects,
+emit(needsYou:canWait:) builds and yields a fresh DeskDigest to that stream, and
+draftNotice(itemId) and dismiss(itemId) record the desk item and answer from the scripted queue.
+A test emits a digest with a hold ready and a 4,500-pence fine, dismisses DSK-5504, and asserts
+the dismissed id
 '''
 receipts = '''
 FakeReceipts implements Receipts: list() answers the scripted receipts, transcript(receiptId)
@@ -109,7 +127,8 @@ notice text. An empty stream completes only when the test cancels it; it is neve
 fake
 '''
 account = '''
-FakeMembers implements Members: signIn(phone) returns a scripted OtpChallenge (async throws),
+FakeMembers implements Members: signIn(phone) returns the oldest OtpChallenge queued by
+scriptChallenge(phone:correlationId:expiresAt:) or scriptChallenge(_:) (async throws),
 verifyOtp(challenge, code) records both and returns normally or throws the armed SdkError, and
 failNextVerifyWithCodeRefused() arms SdkError.codeRefused(code: ErrorCodes.unauthenticated) for
 the next verifyOtp. setLanguage(tag) records the tag and updates the value language() returns. A
@@ -268,6 +287,7 @@ fail = "`failNext(with:)` arms exactly one failure, then clears; a second call a
 defaults = "an empty queue answers the documented default: `.unavailable` for a contract fake, `.notFound` for a surface fake"
 typed_logs = "a surface with two commands keeps two typed logs, `approveCalls` and `denyCalls`, as well as the ordered `calls`"
 errors = "a fake builds `SdkError` only inside the testing target through a helper such as `failNextWithConflict(code:)`; a host test names a registry code, never an error initialiser"
+public_inputs = "every public scripting member takes only publicly constructible types: a member that queues or publishes an api model with a `package` initialiser has a public counterpart taking the model's fields (`scriptRenewal(dueOn:receipt:fee:)`), and a recorded-call value a test compares has a public initialiser"
 no_mock = "no mocking library is added to the package; there is no runtime introspection and no recorded expectation object"
 no_delay = "a fake never sleeps and never delays; a test that needs time uses the scripted clock in `Support/`"
 isolation = "a fake is an actor, so a test awaits every call; it is never `@MainActor`, so a view-model test can call it from any task"
@@ -324,6 +344,14 @@ target that may. `FakeMembers` names its typed logs `signInCalls` and `verifyOtp
 `calls` alone and adds `failNextVerifyWithCodeRefused()`, which arms
 `SdkError.codeRefused(code: ErrorCodes.unauthenticated)`.
 
+An api model's initialiser is `package`, so a host test in another package cannot build the
+`Renewal`, `LoanSummary`, `PendingApproval` or `OtpChallenge` a scripting member takes. Each such
+member has a public counterpart that takes the model's fields and builds the model inside
+`{swift_module_prefix}TestingSurfaces`, the same way the error helpers build `SdkError`:
+`scriptRenewal(dueOn:receipt:fee:)`, `seedDeskLoan(...)`, `emitApproval(approvalId:...)` and
+`scriptChallenge(phone:correlationId:expiresAt:)`. The counterpart forwards to the model-taking
+member, so the two forms share one queue and one order.
+
 A helper that takes a code takes the typed `ErrorCode`; there is no `String` overload because a
 Swift string literal is not an `ErrorCode`, and a test writes `ErrorCodes.renewalTimeBoxEnded`. A
 surface fake with a stream exposes `func renewals() async -> AsyncStream<...>`; the fake keeps the
@@ -354,7 +382,9 @@ description = '''
 Queues one response for the next matching call. A member with several answering members has one
 queue each and a named setter, such as `scriptRenewal` or `scriptFinePayment`, so a queued renewal
 cannot be consumed by a fine payment. An unscripted call answers the fake's documented default,
-never a crash.
+never a crash. A surface fake whose response model has a `package` initialiser adds a public
+overload of the setter that takes the model's fields, so a host test outside the package can
+script it.
 '''
 
 [[methods.common]]
@@ -672,6 +702,28 @@ public actor FakeApprovals: Approvals {
         pending.send(.loaded((pending.value.value ?? []) + [approval]))
     }
 
+    /// Builds a pending approval from public kernel values and publishes it to every collector.
+    ///
+    /// `PendingApproval` has no public initialiser, so a host test outside the package scripts
+    /// an approval through this member and never builds the model itself.
+    public func emitApproval(
+        approvalId: ApprovalId,
+        runId: RunId?,
+        kind: ApprovalKind,
+        amount: Money?,
+        summary: String,
+        requestedAt: Timestamp
+    ) {
+        emitApproval(PendingApproval(
+            approvalId: approvalId,
+            runId: runId,
+            kind: kind,
+            amount: amount,
+            summary: summary,
+            requestedAt: requestedAt
+        ))
+    }
+
     /// The pending approvals, emitted on every change; records each subscription.
     public nonisolated func pendingApprovals() -> SdkStateStream<Loadable<[PendingApproval]>> {
         let stream = pending.stream
@@ -727,6 +779,36 @@ public actor FakeApprovals: Approvals {
         )
     }
 }
+
+// Tests/{swift_module_prefix}TestingTests/FakeApprovalsTests.swift
+import Testing
+
+import {swift_module_prefix}CommonApi
+import {swift_module_prefix}Kernel
+import {swift_module_prefix}LendingApi
+import {swift_module_prefix}TestingSurfaces
+
+@Test("An approval scripted from public values reaches pendingApprovals and is approved")
+func approvalScriptedFromPublicValuesIsPending() async throws {
+    let fake = FakeApprovals()
+    let approvalId = try ApprovalId(validating: "RNW-7706")
+    let gbp = try CurrencyCode(validating: "GBP")
+    await fake.emitApproval(
+        approvalId: approvalId,
+        runId: nil,
+        kind: .renew,
+        amount: Money(minorUnits: 4_500, currency: gbp),
+        summary: "Renew LN-1042 to 31st-Oct-2026",
+        requestedAt: try Timestamp(unixMillis: 1_793_491_200_000)
+    )
+
+    let pending = try #require(fake.pendingApprovals().value.value)
+    #expect(pending.map(\.approvalId) == [approvalId])
+    #expect(pending.first?.needsDecision == true)
+    let outcome = try await fake.approveStep(approvalId)
+    #expect(outcome.decision == .approved)
+    #expect(await fake.approveCalls == [approvalId])
+}
 '''
 
 account_fake_example = '''
@@ -751,6 +833,12 @@ public actor FakeMembers: Members {
     public struct Verify: Sendable, Equatable {
         public let challenge: OtpChallenge
         public let code: OtpCode
+
+        /// Builds the value a host test compares with `verifyOtpCalls`.
+        public init(challenge: OtpChallenge, code: OtpCode) {
+            self.challenge = challenge
+            self.code = code
+        }
     }
 
     /// One recorded call, as a value a test can match.
@@ -805,6 +893,22 @@ public actor FakeMembers: Members {
     /// Queues a challenge; each signIn consumes the oldest queued one.
     public func scriptChallenge(_ challenge: OtpChallenge) {
         challengeReplies.append(challenge)
+    }
+
+    /// Builds a challenge from public kernel values and queues it behind any earlier one.
+    ///
+    /// `OtpChallenge` has no public initialiser, so a host test outside the package scripts a
+    /// challenge through this member and never builds the model itself.
+    public func scriptChallenge(
+        phone: PhoneNumber,
+        correlationId: CorrelationId,
+        expiresAt: Timestamp
+    ) {
+        scriptChallenge(OtpChallenge(
+            phone: phone,
+            correlationId: correlationId,
+            expiresAt: expiresAt
+        ))
     }
 
     /// Records the phone and returns the oldest scripted challenge, or a fixture challenge for
@@ -902,6 +1006,25 @@ func scriptedChallengesAreConsumedInOrder() async throws {
     #expect(fixture != second)
     #expect(fixture.phone == phone)
     #expect(await fake.signInCalls == [phone, phone, phone])
+}
+
+@Test("Challenges scripted from public values answer signIn first in, first out")
+func challengesScriptedFromPublicValuesAreFifo() async throws {
+    let fake = FakeMembers()
+    let phone = try PhoneNumber(e164: "+447700900123")
+    let first = try CorrelationId(validating: "00000000-0000-4000-8000-000000000041")
+    let second = try CorrelationId(validating: "00000000-0000-4000-8000-000000000042")
+    let expiry = try Timestamp(unixMillis: 1_793_491_200_000)
+    await fake.scriptChallenge(phone: phone, correlationId: first, expiresAt: expiry)
+    await fake.scriptChallenge(phone: phone, correlationId: second, expiresAt: expiry)
+
+    let answered = try await fake.signIn(phone: phone)
+    #expect(answered.correlationId == first)
+    #expect(try await fake.signIn(phone: phone).correlationId == second)
+    try await fake.verifyOtp(challenge: answered, code: OtpCode(value: "123456"))
+    #expect(await fake.verifyOtpCalls == [
+        FakeMembers.Verify(challenge: answered, code: OtpCode(value: "123456")),
+    ])
 }
 '''
 
@@ -1207,6 +1330,12 @@ public actor FakeLoans: Loans {
     public struct Call: Equatable, Sendable {
         public let loanId: LoanId
         public let days: Int
+
+        /// Builds the value a host test compares with `calls`.
+        public init(loanId: LoanId, days: Int) {
+            self.loanId = loanId
+            self.days = days
+        }
     }
 
     public private(set) var calls: [Call] = []
@@ -1227,6 +1356,37 @@ public actor FakeLoans: Loans {
     public func setDesk(_ snapshot: Loadable<[LoanSummary]>) { deskState.send(snapshot) }
     public func emit(_ event: LoanEvent) async { await channel.send(event) }
     public func scriptRenewal(_ reply: Renewal) { replies.append(reply) }
+
+    /// Builds a loan summary from public kernel values and appends it to the loaded desk; a
+    /// desk that is still loading or failed becomes a loaded desk holding only this loan.
+    /// `LoanSummary` has no public initialiser, so a host test outside the package seeds the
+    /// desk through this member.
+    public func seedDeskLoan(
+        loanId: LoanId,
+        memberReference: String,
+        dueAt: Timestamp,
+        outstanding: Money,
+        holdCount: Int,
+        renewedCount: Int
+    ) {
+        let loan = LoanSummary(
+            loanId: loanId,
+            memberReference: memberReference,
+            dueAt: dueAt,
+            outstanding: outstanding,
+            holdCount: holdCount,
+            renewedCount: renewedCount
+        )
+        setDesk(.loaded((deskState.value.value ?? []) + [loan]))
+    }
+
+    /// Builds a renewal from public kernel values and queues it for the next `renew` call.
+    /// `Renewal` has no public initialiser, so a host test outside the package scripts the
+    /// reply through this member.
+    public func scriptRenewal(dueOn: CalendarDay, receipt: ReceiptNumber, fee: Money) {
+        scriptRenewal(Renewal(dueOn: dueOn, receipt: receipt, fee: fee))
+    }
+
     public func failNext(with error: SdkError) { nextFailure = error }
     public func failNextWithConflict(code: ErrorCode) { failNext(with: .conflict(code: code)) }
     public func failNextWithNotFound(code: ErrorCode) { failNext(with: .notFound(code: code)) }
@@ -1242,5 +1402,44 @@ public actor FakeLoans: Loans {
         }
         return replies.removeFirst()
     }
+}
+
+// Tests/{swift_module_prefix}TestingTests/FakeLoansTests.swift
+import Testing
+
+import {swift_module_prefix}CommonApi
+import {swift_module_prefix}Kernel
+import {swift_module_prefix}LendingApi
+import {swift_module_prefix}TestingSurfaces
+
+@Test("A desk and a renewal scripted from public values answer like the real surface")
+func deskAndRenewalScriptedFromPublicValues() async throws {
+    let fake = FakeLoans()
+    let loanId = try LoanId(validating: "LN-1042")
+    let gbp = try CurrencyCode(validating: "GBP")
+    let dueOn = CalendarDay(2026, 10, 31)
+    await fake.seedDeskLoan(
+        loanId: loanId,
+        memberReference: "M-2201",
+        dueAt: try Timestamp(unixMillis: 1_793_491_200_000),
+        outstanding: Money(minorUnits: 4_500, currency: gbp),
+        holdCount: 0,
+        renewedCount: 1
+    )
+    await fake.scriptRenewal(
+        dueOn: dueOn,
+        receipt: ReceiptNumber(rawValue: "R-2026-0081"),
+        fee: Money(minorUnits: 0, currency: gbp)
+    )
+
+    #expect(fake.desk.value.value?.map { $0.loanId } == [loanId])
+    #expect(try await fake.renew(loanId, days: 14).dueOn == dueOn)
+    await #expect(throws: SdkError.notFound(code: ErrorCodes.loanRecordNotFound)) {
+        try await fake.renew(loanId, days: 14)
+    }
+    #expect(await fake.calls == [
+        FakeLoans.Call(loanId: loanId, days: 14),
+        FakeLoans.Call(loanId: loanId, days: 14),
+    ])
 }
 """
