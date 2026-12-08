@@ -68,10 +68,12 @@ import type { MessageSender, RouterResponse } from "../../shared/protocol/types"
  * such as toString is unknown) or a disallowed context, discards a session whose persisted
  * deadline has passed and delegates to dispatchRoute to validate the payload with the operation's
  * one validator and run the single handler. The checks run in the fixed order sender id, context,
- * envelope/operation, allowlist, the session deadline gate, validator, handler.
+ * envelope/operation, allowlist, the session deadline gate, validator, handler; the reply then
+ * waits for every queued session transition, so a 401's teardown has finished before it returns.
  *
  * Parameters:
- * - `request`: the untrusted envelope the onMessage listener received
+ * - `request`: the untrusted envelope the onMessage listener received, parsed only after the sender
+ *   checks
  * - `sender`: the extension API's sender, whose id and context are checked
  *
  * Returns:
@@ -84,8 +86,9 @@ import type { MessageSender, RouterResponse } from "../../shared/protocol/types"
  *
  * Side Effects:
  * Signs out a session whose persisted deadline has passed before any dispatch, so a cold wake
- * never serves a session-dependent operation past the bound; otherwise none beyond the handler's
- * own call. The router logs the allow-listed fields of a rejection.
+ * never serves a session-dependent operation past the bound, and awaits backgroundSession.settled
+ * after the handler, so a 401 teardown the handler's call queued completes first; otherwise none
+ * beyond the handler's own call. The router logs the allow-listed fields of a rejection.
  *
  * Type Parameters:
  * None
@@ -130,7 +133,10 @@ export async function messageRouter(
   }
 
   await backgroundSession.discardExpiredSession();
-  const result = await dispatchRoute(operationName, parsed.payload, context);
+  // A 401 queues its session teardown; the reply waits for it, so no surface reads a stale session.
+  const result = await dispatchRoute(operationName, parsed.payload, context).finally(() =>
+    backgroundSession.settled(),
+  );
   if (!result.ok) return failure(parsed.requestId, result.error);
   return { ok: true, requestId: parsed.requestId, data: result.data };
 }
@@ -165,8 +171,8 @@ function contextOf(sender: MessageSender): SenderContext | null {
  * messageRouter refuses that message before it parses the envelope.
  *
  * Variants:
- * - `"popup"`: the trusted extension popup page
- * - `"options"`: the trusted extension options page
+ * - `"popup"`: the trusted extension popup page, matched by its exact runtime.getURL address
+ * - `"options"`: the trusted extension options page, matched by its exact runtime.getURL address
  * - `"content"`: the isolated content script running on a non-extension tab URL
  *
  * Unknown Handling:
@@ -191,7 +197,7 @@ export type SenderContext = "popup" | "options" | "content";
  * wraps the resolved value in the success envelope.
  *
  * Properties:
- * - `request`: the validated request, never the raw envelope
+ * - `request`: the validated request the operation's validator returned, never the raw envelope
  * - `context`: the sender's classified context, already checked against the allowlist
  *
  * Invariants:
@@ -328,16 +334,17 @@ background/router/dispatchRoute.ts to validate with the operation's one validato
 exactly one handler. It never fetches a caller-supplied URL, method or header and never returns the
 token. Before it dispatches, the expiry gate signs out a session past its local deadline.
 ## Provides
-- `messageRouter`: the router entry the onMessage listener calls
-- `RouterResponse`: the scoped result or the typed ExtensionError
+- `messageRouter`: the router entry the onMessage listener calls once for every runtime message
+- `RouterResponse`: the scoped result or the typed ExtensionError, echoing the caller's request id
 - `routeLoansList`: an example handler in its own file, one operation
 ## Architecture Layer: background
 ## Extension Context: background
 ## Bounded Context: loan
 ## Team: AI Developer
 Lifecycle: Each call is one wake's work: the router checks the persisted session deadline through
-backgroundSession before it dispatches, the handler reads what it needs from storage and the call
-returns; nothing is cached across a worker death.
+backgroundSession before it dispatches, the handler reads what it needs from storage, and the call
+returns once every queued session transition, such as a 401's teardown, has settled; nothing is
+cached across a worker death.
 Registrations:
 - `runtime.onMessage`: the only caller, registered by registerRuntimeListeners at top level
 - `alarms.onAlarm`: not here; an alarm calls its own module, never the router
@@ -374,10 +381,12 @@ import type { MessageSender, RouterResponse } from "../../shared/protocol/types"
  * such as toString is unknown) or a disallowed context, discards a session whose persisted
  * deadline has passed and delegates to dispatchRoute to validate the payload with the operation's
  * one validator and run the single handler. The checks run in the fixed order sender id, context,
- * envelope/operation, allowlist, the session deadline gate, validator, handler.
+ * envelope/operation, allowlist, the session deadline gate, validator, handler; the reply then
+ * waits for every queued session transition, so a 401's teardown has finished before it returns.
  *
  * Parameters:
- * - `request`: the untrusted envelope the onMessage listener received
+ * - `request`: the untrusted envelope the onMessage listener received, parsed only after the sender
+ *   checks
  * - `sender`: the extension API's sender, whose id and context are checked
  *
  * Returns:
@@ -390,8 +399,9 @@ import type { MessageSender, RouterResponse } from "../../shared/protocol/types"
  *
  * Side Effects:
  * Signs out a session whose persisted deadline has passed before any dispatch, so a cold wake
- * never serves a session-dependent operation past the bound; otherwise none beyond the handler's
- * own call. The router logs the allow-listed fields of a rejection.
+ * never serves a session-dependent operation past the bound, and awaits backgroundSession.settled
+ * after the handler, so a 401 teardown the handler's call queued completes first; otherwise none
+ * beyond the handler's own call. The router logs the allow-listed fields of a rejection.
  *
  * Type Parameters:
  * None
@@ -436,7 +446,10 @@ export async function messageRouter(
   }
 
   await backgroundSession.discardExpiredSession();
-  const result = await dispatchRoute(operationName, parsed.payload, context);
+  // A 401 queues its session teardown; the reply waits for it, so no surface reads a stale session.
+  const result = await dispatchRoute(operationName, parsed.payload, context).finally(() =>
+    backgroundSession.settled(),
+  );
   if (!result.ok) return failure(parsed.requestId, result.error);
   return { ok: true, requestId: parsed.requestId, data: result.data };
 }
@@ -471,8 +484,8 @@ function contextOf(sender: MessageSender): SenderContext | null {
  * messageRouter refuses that message before it parses the envelope.
  *
  * Variants:
- * - `"popup"`: the trusted extension popup page
- * - `"options"`: the trusted extension options page
+ * - `"popup"`: the trusted extension popup page, matched by its exact runtime.getURL address
+ * - `"options"`: the trusted extension options page, matched by its exact runtime.getURL address
  * - `"content"`: the isolated content script running on a non-extension tab URL
  *
  * Unknown Handling:
@@ -497,7 +510,7 @@ export type SenderContext = "popup" | "options" | "content";
  * wraps the resolved value in the success envelope.
  *
  * Properties:
- * - `request`: the validated request, never the raw envelope
+ * - `request`: the validated request the operation's validator returned, never the raw envelope
  * - `context`: the sender's classified context, already checked against the allowlist
  *
  * Invariants:
@@ -578,9 +591,12 @@ import type { SenderContext } from "./messageRouter";
  * rejected payload returns the validator's typed error without calling any handler.
  *
  * Parameters:
- * - `operationName`: the allow-listed OperationName verified by messageRouter
- * - `payload`: the raw envelope payload to validate with operations[operationName].validate
- * - `context`: the classified SenderContext already checked against allowedContexts
+ * - `operationName`: the allow-listed OperationName that messageRouter has already verified for
+ *   this sender
+ * - `payload`: the raw envelope payload, validated here once with
+ *   operations[operationName].validate
+ * - `context`: the classified SenderContext that messageRouter already checked against
+ *   allowedContexts
  *
  * Returns:
  * A discriminated dispatch outcome carrying the handler's scoped data or the validator's typed
@@ -1050,7 +1066,7 @@ let permissionQueue: Promise<void> = Promise.resolve();
  * browser grants and which denials are remembered.
  *
  * Parameters:
- * - `patterns`: product-allowlisted origins
+ * - `patterns`: the product-allowlisted origins whose optional host permissions are reconciled here
  * - `action`: read the current state, record a completed prompt, or revoke access
  *
  * Returns:
@@ -1166,7 +1182,7 @@ import type { SenderContext } from "./messageRouter";
  *
  * Parameters:
  * - `payload`: the validated optional host patterns for the completed prompt
- * - `_context`: the classified options sender
+ * - `_context`: the classified options sender, unused because only options may call this operation
  *
  * Returns:
  * The verified grants and the remembered denials for the selected hosts.
@@ -1245,8 +1261,8 @@ import type { SenderContext } from "./messageRouter";
  * queued step.
  *
  * Parameters:
- * - `payload`: the validated optional host patterns to revoke
- * - `_context`: the classified options sender
+ * - `payload`: the validated optional host patterns to revoke, each one on the product allowlist
+ * - `_context`: the classified options sender, unused because only options may call this operation
  *
  * Returns:
  * The selected patterns that are absent after removal, including already absent patterns.
@@ -1333,8 +1349,9 @@ import type { SenderContext } from "./messageRouter";
  * only while the notifications grant still holds.
  *
  * Parameters:
- * - `_payload`: the validated empty preferences.get payload
- * - `_context`: the classified options sender
+ * - `_payload`: the validated empty preferences.get payload, unused because the request carries no
+ *   field
+ * - `_context`: the classified options sender, unused because only options may call this operation
  *
  * Returns:
  * The verified host patterns, remembered denials, locale and notification state.
