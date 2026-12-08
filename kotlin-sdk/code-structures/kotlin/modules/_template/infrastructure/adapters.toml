@@ -188,27 +188,40 @@ only on an `Uniffi*Adapter`.
 output_example = """
 // android/sdk/kiosk/infrastructure/src/main/kotlin/{project_package_path}/sdk/kiosk/infrastructure/adapters/NotificationReplyAdapter.kt
 /*
-# NotificationReplyAdapter
-Sends an approved reply through a live notification's own reply action.
+# NotificationReplyAdapter.kt (kiosk infrastructure adapter)
+Declares NotificationReplyAdapter, the kiosk infrastructure's implementation of the notification
+reply port, in :sdk:kiosk:infrastructure. It sends the text a user approved through the reply action
+of the notification it answers: it resolves the live StatusBarNotification from
+DeviceComponentRegistry by its key, fills the action's RemoteInput and fires its PendingIntent, the
+only reply path the Play policy allows, so the SDK never holds READ_SMS or SEND_SMS. A gone
+notification or reply action is TargetMissing, and neither the text nor the key ever reaches a log
+line.
 
 ## Provides
-- The RemoteInput fill and the action PendingIntent send, the only SMS-reply path the Play
-  policy allows
-- Live StatusBarNotification / Notification.Action lookup through DeviceComponentRegistry so
-  domain NotificationSnapshot stays free of Android types
-- TargetMissing for a gone notification, a missing action or a null key, so the core falls back
-  to app control
-- No READ_SMS and no content logging: the reply text and the key never reach a log line
+- The RemoteInput fill and PendingIntent send, the only SMS-reply path the Play policy allows
+- Live notification lookup through DeviceComponentRegistry; the domain holds no Android type
+- TargetMissing for a gone notification, a missing action or a null key
+- No READ_SMS and no content logging
 
-## Architecture Layer: infrastructure
-## Bounded Context: kiosk
+## Related Files
+- NotificationReplyContract in :sdk:kiosk:domain, the port it implements
+- components/DeviceComponentRegistry.kt, which holds the live notifications
+
+## Architecture Layer
+infrastructure. May import the Android framework, the module's application service and domain types
+and the kernel; never the api layer, the composition root or another module.
+
+## Bounded Context
+kiosk, package {project_package}.sdk.kiosk.infrastructure.adapters; the adapter speaks the kiosk
+module's device vocabulary only.
+
 ## Gradle Project: :sdk:kiosk:infrastructure
 ## Team: {team}
 
 Created_on: 22nd-Oct-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 8th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tech Lead
 Review_date: N/A
 Domain_expert: Product Owner
@@ -249,15 +262,25 @@ import {project_package}.sdk.shared.core.domain.models.valueobjects.ActionOutcom
  * text is untrusted user data and is never logged; neither is the key, which embeds the posting
  * app's tag.
  *
- * Implements: `NotificationReplyContract`
+ * Implements:
+ * - `NotificationReplyContract`, the kiosk domain's port for sending an approved reply through a
+ *   notification's own action
  *
- * Guarantees:
- * - `TargetMissing` is an outcome, never an exception: a gone notification is not a failure
- * - The send is bounded by `GESTURE_TIMEOUT_MS`; a hang becomes `PortError.TimedOut`
- * - Every platform exception is caught and mapped; the caller never sees an `android.*` type
+ * Foreign Side:
+ * - The live `StatusBarNotification`, its `Notification.Action`, `RemoteInput` and `PendingIntent`,
+ *   read from `DeviceComponentRegistry`
  *
- * Threading: Runs on the SDK scope's default dispatcher; the `PendingIntent.send` is a short
- * binder call and is not moved to main. The adapter holds no lock.
+ * Responsibilities:
+ * - Resolve the live notification by its key and find its free-form reply action
+ * - Fill the action's `RemoteInput` with the approved text and fire its `PendingIntent`
+ * - Answer `TargetMissing` when the notification or its reply action is gone
+ *
+ * Constructor Dependencies:
+ * - `context`: the application context `PendingIntent.send` needs
+ * - `timeoutMs`: the send's deadline, `GESTURE_TIMEOUT_MS`
+ *
+ * Properties:
+ * - None beyond the two constructor values; the adapter keeps no state between sends
  *
  * Api Level: `RemoteInput.addResultsToIntent` and `PendingIntent.send` are available on every
  * supported level (from the minSdk floor of `min-sdk-and-api-levels.toml`); no API branch is
@@ -266,10 +289,39 @@ import {project_package}.sdk.shared.core.domain.models.valueobjects.ActionOutcom
  * Platform Policy: Notification access is the only capability used; the reply leaves through the
  * notification's action, never through an SMS API (play-policy, `_cross_target` §1.3).
  *
+ * Threading: Runs on the SDK scope's default dispatcher; the `PendingIntent.send` is a short
+ * binder call and is not moved to main. The adapter holds no lock.
+ *
+ * Error Handling:
+ * - A timeout becomes `PortError.TimedOut` and a `SecurityException` becomes `PortError.Denied`
+ * - A cancelled `PendingIntent` is `TargetMissing`, and a coroutine cancellation is rethrown
+ *
+ * Invariants:
+ * - `TargetMissing` is an outcome, never an exception: a gone notification is not a failure
+ * - The send is bounded by `GESTURE_TIMEOUT_MS`; a hang becomes `PortError.TimedOut`
+ * - Every platform exception is caught and mapped; the caller never sees an `android.*` type
+ * - The reply text and the key never reach a log line
+ *
+ * Lifecycle: Built once per start by `DeviceFactory.create` and held by the controller service
+ * until `shutdown` drops the graph.
+ *
+ * Performance Characteristics: One registry lookup and one short binder call per send; nothing is
+ * cached or retried.
+ *
+ * Testing Support: A Robolectric test can post a notification with a reply action and assert the
+ * fired intent's `RemoteInput` result.
+ *
+ * Usage Context:
+ * - The kiosk controller service, whenever the core asks it to send a reply the user approved
+ *
+ * Related Types:
+ * - `NotificationReplyContract`, `NotificationKey` and `ActionOutcome`
+ * - `DeviceComponentRegistry`, which holds the live notifications
+ *
  * Created_on: 22nd-Oct-2026
  * Created_by: Rusty
- * Updated_on: N/A
- * Updated_by: N/A
+ * Updated_on: 8th-Dec-2026
+ * Updated_by: Rusty
  * Reviewed_by: Tech Lead
  * Review_date: N/A
  * Domain_expert: Product Owner
@@ -351,22 +403,37 @@ internal class NotificationReplyAdapter(
 
 // android/sdk/kiosk/infrastructure/src/main/kotlin/{project_package_path}/sdk/kiosk/infrastructure/adapters/TreeCopier.kt
 /*
-# TreeCopier
-Copies a live AccessibilityNodeInfo hierarchy into a flat ScreenTree (own file per L-148).
+# TreeCopier.kt (kiosk infrastructure helper)
+Declares TreeCopier, the kiosk infrastructure's one traversal of live accessibility nodes, in
+:sdk:kiosk:infrastructure. copy walks the tree breadth first within the caller's node and depth caps
+and copies each node into the flat ScreenTree the core consumes, leaving out the text of a password
+or secret-input field; click re-checks a copied node against the live one before it clicks; release
+returns an old-platform handle to its pool. Every child handle the walk obtains is released in a
+finally, so no platform object crosses the bridge or leaks.
 
 ## Provides
 - One bounded traversal inside :sdk:kiosk:infrastructure so NodeTreeReaderAdapter shares its package
   without crossing into :sdk:shared:core:infrastructure (S-68)
 
-## Architecture Layer: infrastructure
-## Bounded Context: kiosk
+## Related Files
+- services/factories/DeviceFactory.kt, whose screen reader and gesture delegates call it
+- ScreenTree and UiNode in :sdk:shared:core:domain, the values it builds
+
+## Architecture Layer
+infrastructure. May import the Android framework, the module's application service and domain types
+and the kernel; never the api layer, the composition root or another module.
+
+## Bounded Context
+kiosk, package {project_package}.sdk.kiosk.infrastructure.adapters; the adapter speaks the kiosk
+module's device vocabulary only.
+
 ## Gradle Project: :sdk:kiosk:infrastructure
 ## Team: {team}
 
 Created_on: 22nd-Oct-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 8th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tech Lead
 Review_date: N/A
 Domain_expert: Product Owner
@@ -393,7 +460,69 @@ import {project_package}.sdk.shared.core.domain.models.valueobjects.UiNode
  * `:sdk:kiosk:infrastructure` alongside `NodeTreeReaderAdapter` (S-68), reads on the screen-reader
  * thread and never caches a node. Each copy is a fresh value: nothing is cached between reads, and
  * the caps are the caller's arguments, so the size of what crosses the bridge is decided in one
- * place.
+ * place. The text of a secret field is never copied.
+ *
+ * Implements:
+ * - No interface: an internal helper object the kiosk adapters and delegates call directly
+ *
+ * Foreign Side:
+ * - `AccessibilityNodeInfo` handles: the live root the caller owns and every child handle the
+ *   traversal obtains
+ *
+ * Responsibilities:
+ * - Copy a bounded breadth-first walk of the live tree into a flat `ScreenTree`
+ * - Click a node only after re-checking that it still matches the copied `UiNode`
+ * - Release every child handle it obtained, on old platforms through the node pool
+ *
+ * Constructor Dependencies:
+ * - None: a Kotlin `object`; the caps and the root are each call's arguments
+ *
+ * Properties:
+ * - None: the object keeps no field, so nothing is cached between reads
+ *
+ * Api Level: `release` recycles a handle only below API 33, where node pooling still exists; every
+ * other call works on every supported level.
+ *
+ * Platform Policy: Reads only what the accessibility service already exposes; a password or
+ * secret-input field's text and description are never copied.
+ *
+ * Threading: Runs on the screen-reader thread the caller uses; the object holds no lock and no
+ * state, so two calls on different roots never interact.
+ *
+ * Error Handling:
+ * - A missing child or a stale node is skipped, and `click` answers false instead of throwing
+ * - Every obtained child handle is released in a `finally`, even when the read throws
+ *
+ * Invariants:
+ * - At most `maxNodes` nodes and `maxDepth` levels are copied
+ * - A node seen twice is released and not copied again, so a cycle cannot loop
+ * - The caller owns the root; the traversal releases only the children it obtained
+ *
+ * Lifecycle: A stateless object that lives for the process; each call's handles live only until
+ * that call returns.
+ *
+ * Performance Characteristics: One pass over at most `maxNodes` nodes, with one reused `Rect` for
+ * the bounds of every copied node.
+ *
+ * Testing Support: A Robolectric test can build a node tree with shadows and assert the caps, the
+ * copied fields and the secret-field rule.
+ *
+ * Usage Context:
+ * - The screen reader delegate in `DeviceFactory`, which copies the tree for the core
+ * - The gesture path, which clicks a node through `click` after the core chose it
+ *
+ * Related Types:
+ * - `ScreenTree`, `UiNode`, `NodeId`, `WindowId` and `ScreenBounds`
+ * - `DeviceConstants`, which supplies the caps
+ *
+ * Created_on: 22nd-Oct-2026
+ * Created_by: Rusty
+ * Updated_on: 8th-Dec-2026
+ * Updated_by: Rusty
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Product Owner
+ * Related_tickets: N/A
  */
 @OptIn({Project}InternalApi::class)
 internal object TreeCopier {
@@ -465,7 +594,77 @@ internal object TreeCopier {
         }
     }
 
-    /** Node pooling ended on API 33. Return old-platform handles to their pool. */
+    /**
+     * Returns an old-platform node handle to its pool; node pooling ended on API 33.
+     *
+     * Purpose: Gives every caller one way to give back a node handle it obtained: below API 33 the
+     * platform pools `AccessibilityNodeInfo` objects and expects `recycle`, while from API 33
+     * recycling is a no-op the platform deprecated. Keeping the version check here means no caller
+     * branches on the API level and no handle leaks on an old device.
+     *
+     * Parameters:
+     * - `node`: a handle the caller obtained and owns, never a node another caller still reads
+     *
+     * Returns: Nothing; the handle must not be used after the call.
+     *
+     * Exceptions:
+     * - `IllegalStateException` from the platform when the same handle is released twice on an old
+     *   level
+     *
+     * Side Effects:
+     * - Below API 33 the handle returns to the platform's pool and may be reused for another node
+     *
+     * Preconditions: The caller owns the handle and has not released it already.
+     *
+     * Postconditions: The caller holds no further reference it may use.
+     *
+     * Threading: Call it on the thread that used the handle; it neither suspends nor locks.
+     *
+     * Api Level: Recycles only below API 33 (`TIRAMISU`); from API 33 it does nothing.
+     *
+     * Platform Policy: Touches no user data: it only returns a handle to the platform pool.
+     *
+     * Foreign Side: One `AccessibilityNodeInfo` handle and, below API 33, the platform's node pool.
+     *
+     * Cancellation: Not suspending, so it cannot be cancelled and always completes at once.
+     *
+     * Error Handling: No error is mapped: a double release is a programmer error and surfaces as
+     * the platform's exception.
+     *
+     * Performance: Constant time: one version check and at most one platform call.
+     *
+     * Visibility: A public member of an internal object, so only `:sdk:kiosk:infrastructure` calls
+     * it.
+     *
+     * Concurrency: Never release a handle another thread still reads; the object holds no shared
+     * state.
+     *
+     * Usage Context:
+     * - The traversal's own `finally`, for every child handle it obtained
+     * - The factory's delegates, for the root and the focused node they obtained
+     *
+     * Testing Support: A Robolectric test at API 32 and 33 can assert the recycle and the no-op.
+     *
+     * Related:
+     * - `copy` and `click`, whose traversal releases every child it obtained
+     *
+     * Examples:
+     * val root: AccessibilityNodeInfo = rootProvider() ?: return null
+     * try {
+     *     return TreeCopier.copy(root, DeviceConstants.MAX_NODES, DeviceConstants.MAX_DEPTH)
+     * } finally {
+     *     TreeCopier.release(root)
+     * }
+     *
+     * Created_on: 22nd-Oct-2026
+     * Created_by: Rusty
+     * Updated_on: 8th-Dec-2026
+     * Updated_by: Rusty
+     * Reviewed_by: Tech Lead
+     * Review_date: N/A
+     * Domain_expert: Product Owner
+     * Related_tickets: N/A
+     */
     @Suppress("DEPRECATION")
     fun release(node: AccessibilityNodeInfo) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) node.recycle()

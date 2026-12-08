@@ -156,15 +156,21 @@ takes `function.toml`.
 output_example = """
 // android/sdk/lending/domain/src/main/kotlin/{project_package_path}/sdk/lending/domain/models/types/primitives/GoalText.kt
 /*
-# GoalText
-The goal a user starts a run with, trimmed and length-capped before it leaves the device.
+# Lending Primitive: GoalText
+Declares GoalText, the lending module's wrapped goal string in :sdk:lending:domain: the text a user
+starts a run with, whether typed, dictated in the Latin-script variant or prefilled from a
+notification. The private constructor and the companion's of apply rust-sdk's goal rule once,
+refusing an unpaired surrogate, a blank goal, more than MAX_GOAL_CHARS scalars, a C0 or C1 control
+other than a line feed and a bidi embedding, override or isolate, after trimming Unicode White_Space
+at both ends. StartRunCommand.validate and StartRunHandler call the same of, so the device and the
+core never disagree, and the value is never logged.
 
 ## Provides
 - One value type for every goal path: typed, dictated and read from a voice note in the Latin-script
   variant
 - The rust-sdk goal rule (trim, non-blank, scalar cap, control and bidi refusals) plus the
   unpaired-surrogate refusal, validated once at construction
-- A `toString` that prints the text only when a caller deliberately asks for it
+- One read, `value`, which reaches the core and never a log line
 
 ## Architecture Layer: domain
 ## Bounded Context: lending
@@ -173,8 +179,8 @@ The goal a user starts a run with, trimmed and length-capped before it leaves th
 
 Created_on: 22nd-Oct-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 8th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tech Lead
 Review_date: N/A
 Domain_expert: Product Owner
@@ -196,36 +202,51 @@ import {project_package}.sdk.lending.domain.errors.LendingError
  * disagree about a goal. A goal can arrive typed in the assistant, dictated as a voice note in the
  * Latin-script variant and transcribed, or prefilled from a notification ("renew the loan before
  * the 12th"); all three become a `GoalText` through `of`, and the handler never re-checks it. The
- * wrapped value is the only user text in the lending domain that reaches the core, and it is
- * never logged.
+ * wrapped value is the only user text in the lending domain that reaches the core, and it is never
+ * logged.
  *
- * Invariants:
- * - The text holds no unpaired UTF-16 surrogate; one is refused before any conversion, because
- *   the core's UTF-8 boundary would otherwise replace it silently
- * - Its ends carry no Unicode White_Space, the set rust-sdk's `str::trim` removes, so a lone
- *   U+0085 is a blank goal
+ * Wrapped Type: A `String` holding the trimmed goal, at most `MAX_GOAL_CHARS` Unicode scalars,
+ * compiled to a bare string by `@JvmInline`.
+ *
+ * Validation Rules:
+ * - The text holds no unpaired UTF-16 surrogate; one is refused before any conversion, because the
+ *   core's UTF-8 boundary would otherwise replace it silently
+ * - Its ends carry no Unicode White_Space, the set rust-sdk's `str::trim` removes, so a lone U+0085
+ *   is a blank goal
  * - The trimmed text is not blank
- * - It holds at most `CirculationConstants.MAX_GOAL_CHARS` Unicode scalars (code points), the
- *   count rust-sdk's `GoalText::new` applies, so an emoji counts once and both sides agree
- * - It carries no C0 or C1 control except a line feed, and no bidi embedding, override or
- *   isolate (U+202A to U+202E, U+2066 to U+2069)
+ * - It holds at most `CirculationConstants.MAX_GOAL_CHARS` Unicode scalars (code points), the count
+ *   rust-sdk's `GoalText::new` applies, so an emoji counts once and both sides agree
+ * - It carries no C0 or C1 control except a line feed, and no bidi embedding, override or isolate
+ *   (U+202A to U+202E, U+2066 to U+2069)
  *
- * Business Implications:
+ * Business Rules:
  * - An empty goal is refused on the device, before a network call
  * - A pasted paragraph cannot become a run; the user is asked to shorten it
  * - A goal the core would refuse for a control or bidi character is refused here first, with the
  *   same rule
+ * - Recovery: ask for a goal when it is empty, show the cap when it is too long, and ask the user
+ *   to retype rather than paste when a control, bidi or broken character is refused
  *
- * Recovery Guidance:
- * - Empty: ask the user to say what they want done
- * - Too long: show the cap and ask for a shorter goal
- * - A control, bidi or broken character: ask the user to retype the goal instead of pasting it
+ * Construction: Only through the companion's `of`, which trims, checks and returns
+ * `Outcome<GoalText, LendingError>`; the constructor is private, so no unchecked goal exists.
+ * `StartRunCommand.validate` and `StartRunHandler` both call `of`, and `StartRunCommand.goal` and
+ * `RunGoal.text` carry the result.
  *
- * Usage Context:
- * - `StartRunCommand.goal` and `RunGoal.text` in params
- * - `StartRunCommand.validate` and `StartRunHandler`, which both call `of`
+ * Properties: `value` is the trimmed, validated text; `isShort` is a derived read for the api
+ * layer's one-line chip.
  *
- * Threading: Immutable and pure; safe from any thread.
+ * Methods:
+ * - `of` in the companion: the one validated construction path
+ * - `isShort`: whether the goal fits `SHORT_GOAL_MAX_CHARS` scalars, counted like the cap
+ * - No other member: equality, hashing and `toString` are the value class defaults
+ *
+ * Equality: Value equality on the trimmed text, case-sensitive, as `@JvmInline` provides; two goals
+ * that differ only in outer White_Space are equal after `of`.
+ *
+ * Implements:
+ * - No interface: the value class implements nothing and adds no supertype
+ *
+ * Threading: Immutable and pure, so any thread may create or read one safely.
  *
  * Created_on: 22nd-Oct-2026
  * Created_by: Rusty
@@ -240,19 +261,8 @@ import {project_package}.sdk.lending.domain.errors.LendingError
 @JvmInline
 public value class GoalText private constructor(public val value: String) {
     /**
-     * Whether the goal is short enough to show in one line.
-     *
-     * Purpose: A pure derived read for the api layer's chip; it never changes the value and is not
-     * a second validation. It counts scalars, as the cap does, so an emoji counts once.
-     *
-     * Created_on: 22nd-Oct-2026
-     * Created_by: Rusty
-     * Updated_on: N/A
-     * Updated_by: N/A
-     * Reviewed_by: Tech Lead
-     * Review_date: N/A
-     * Domain_expert: Product Owner
-     * Related_tickets: N/A
+     * Whether the goal fits one chip line: at most `SHORT_GOAL_MAX_CHARS` scalars, counted as the
+     * cap counts; a derived read, not a second validation.
      */
     public val isShort: Boolean
         get() = value.codePointCount(0, value.length) <= CirculationConstants.SHORT_GOAL_MAX_CHARS
@@ -261,17 +271,31 @@ public value class GoalText private constructor(public val value: String) {
      * The validated construction path.
      *
      * Purpose: Applies the one goal rule and returns the module error that names the failure:
-     * unpaired surrogates first, then rust-sdk's order of trim, blank, scalar cap, control and
-     * bidi checks. Trimming here means every downstream comparison sees the same text and no
-     * handler needs to normalise it, and calling it from the command keeps one validator.
+     * unpaired surrogates first, then rust-sdk's order of trim, blank, scalar cap, control and bidi
+     * checks. Trimming here means every downstream comparison sees the same text and no handler
+     * needs to normalise it, and calling it from the command keeps one validator.
      *
-     * Parameters:
-     * - `value`: the goal exactly as the host or the transcriber produced it
+     * Responsibilities:
+     * - Refuse an unpaired UTF-16 surrogate before any conversion
+     * - Trim Unicode White_Space, the set rust-sdk's `str::trim` removes, from both ends
+     * - Refuse a blank goal, a goal over `MAX_GOAL_CHARS` scalars, a forbidden control and a bidi
+     *   control, in that order
+     * - Build the `GoalText` only after every check passed
      *
-     * Returns:
-     * `Outcome.Ok(GoalText)` for a valid goal; otherwise `Outcome.Err` with
-     * `LendingError.GoalUnpairedSurrogate`, `GoalBlank`, `GoalTooLong(limit)`,
-     * `GoalControlCharacter` or `GoalBidiOverride`.
+     * Implementation Details: `of` takes the goal exactly as the host or the transcriber produced
+     * it. It walks the UTF-16 units once for surrogates, trims with a private White_Space predicate
+     * that adds U+0085 and the trimmed control range to `isSpaceChar`, counts code points for the
+     * cap, and checks the remaining code points with two private predicates whose ranges come from
+     * `CirculationConstants`.
+     *
+     * Error Handling: Every refusal is an `Outcome.Err` with the `LendingError` that names it:
+     * `GoalUnpairedSurrogate`, `GoalBlank`, `GoalTooLong(limit)`, `GoalControlCharacter` or
+     * `GoalBidiOverride`; nothing is thrown, and the first failed check wins.
+     *
+     * Members:
+     * - `of(value)`: the public factory returning `Outcome<GoalText, LendingError>`
+     * - Private predicates `hasUnpairedSurrogate`, `isWhiteSpace`, `isForbiddenControl` and
+     *   `isBidiControl`, one per rule
      *
      * Created_on: 22nd-Oct-2026
      * Created_by: Rusty
@@ -340,12 +364,19 @@ otp_code_example = """
 // android/sdk/kernel/src/main/kotlin/{project_package_path}/sdk/kernel/models/types/primitives/
 // OtpCode.kt
 /*
-# OtpCode
-The login one-time code, checked once before the surface or the app passes it on.
+# Kernel Primitive: OtpCode
+Declares OtpCode, the kernel's wrapped one-time sign-in code in :sdk:kernel. The private constructor
+and the companion's parse accept exactly CoreConstants.OTP_CODE_LENGTH ASCII digits and refuse
+anything else with KernelError.InvalidInput naming the code field, so a refused code never reaches
+the core and never spends a verification attempt. toString is redacted, because the code is a
+credential: it is never logged, never copied into saved state and never formatted. Account.verifyOtp
+and VerifyOtpCommand carry the parsed value, and the app's OtpCodeValidator shapes the field before
+parse runs.
 
 ## Provides
 - Validated ASCII-digit OTP code wrapper bounded by CoreConstants.OTP_CODE_LENGTH
 - Redacted toString so OTP codes never leak into logs
+- One parse path answering KernelError.InvalidInput("code") for every refused input
 
 ## Architecture Layer: domain (kernel)
 ## Bounded Context: kernel
@@ -354,8 +385,8 @@ The login one-time code, checked once before the surface or the app passes it on
 
 Created_on: 26th-Oct-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 8th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tech Lead
 Review_date: N/A
 Domain_expert: Security Lead
@@ -374,22 +405,47 @@ import {project_package}.sdk.kernel.models.types.results.Outcome
  * and so the length comes from `CoreConstants.OTP_CODE_LENGTH` in exactly one place. The value is
  * never logged, never copied into saved state and never formatted; a test asserts the boundaries
  * with the kernel constant as its only limit. A refused code never reaches the core, so it never
- * spends a verification attempt.
+ * spends a verification attempt. `Account.verifyOtp(challenge, code)` and `VerifyOtpCommand.code`
+ * carry the parsed value, and the app's `OtpCodeValidator` shapes the field before this factory
+ * runs, so the user meets the length rule before any call.
  *
- * Invariants:
+ * Wrapped Type: A `String` of exactly `OTP_CODE_LENGTH` ASCII digits, compiled to a bare string by
+ * `@JvmInline`; leading zeros are kept.
+ *
+ * Validation Rules:
  * - The text is exactly `CoreConstants.OTP_CODE_LENGTH` characters long
- * - Every character is an ASCII digit
+ * - Every character is an ASCII digit, `0` to `9`; a digit from another script is refused
+ * - An empty string is refused before the length is compared
  *
- * Usage Context:
- * - `Account.verifyOtp(challenge, code)` and `VerifyOtpCommand.code`
- * - `OtpCodeValidator` in the app, which shapes the field before this factory runs
+ * Business Rules:
+ * - A refused code never reaches the core, so it never spends one of the user's verification
+ *   attempts
+ * - The code is a credential: it is never logged, saved or formatted
+ *
+ * Construction: Only through the companion's `parse`, which returns `Outcome<OtpCode,
+ * KernelError>`; the constructor is private, so every `OtpCode` in the SDK has passed the check.
+ *
+ * Properties: `value` is the validated digit string; the surface passes it to the core unchanged
+ * and never displays it.
+ *
+ * Methods:
+ * - `parse(raw)` in the companion: the one validated construction path
+ * - `toString`: answers `<redacted>`, so string interpolation never reveals the code
+ *
+ * Equality: Value equality on the digit string, as `@JvmInline` provides; equal codes compare equal
+ * without revealing either value.
+ *
+ * Implements:
+ * - No interface: the value class implements nothing and adds no supertype
+ *
+ * Threading: Immutable and pure, so any thread may create or read one safely.
  *
  * Since: 1.0.0
  *
  * Created_on: 26th-Oct-2026
  * Created_by: Rusty
- * Updated_on: N/A
- * Updated_by: N/A
+ * Updated_on: 8th-Dec-2026
+ * Updated_by: Rusty
  * Reviewed_by: Tech Lead
  * Review_date: N/A
  * Domain_expert: Security Lead
@@ -416,12 +472,17 @@ public value class OtpCode private constructor(public val value: String) {
 module_primitives_example = """
 // android/sdk/kernel/src/main/kotlin/{project_package_path}/sdk/kernel/models/types/primitives/NodeId.kt
 /*
-# NodeId
-The kernel key of one accessibility node in the screen tree.
+# Kernel Primitive: NodeId
+Declares NodeId, the kernel's key for one accessibility node in a copied ScreenTree, in :sdk:kernel.
+It replaces a bare Int in UiNode, in the kiosk module's gesture and text-entry contracts and in the
+domain errors that name a node, so a device action names its target by the index the screen reader
+assigned rather than by a live platform node that may be recycled. The companion's of refuses a
+negative index; the public constructor serves the reader, which assigns indexes from zero. A key is
+meaningful only within the tree it came from, so an action against a stale key fails in the adapter.
 
 ## Provides
 - One type for the node a gesture or UiNode targets, in place of a bare Int
-- A non-negative check at construction
+- A non-negative check in `of`, the validated construction path
 - Shared cleanly across `:sdk:shared:core:domain` (`UiNode`) and `:sdk:kiosk:domain` without
   cross-module edges (S-68)
 
@@ -432,8 +493,8 @@ The kernel key of one accessibility node in the screen tree.
 
 Created_on: 22nd-Oct-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 8th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tech Lead
 Review_date: N/A
 Domain_expert: Product Owner
@@ -451,9 +512,49 @@ import {project_package}.sdk.kernel.models.types.results.Outcome
  * target by the index the core read rather than by a live platform node that may be recycled. `of`
  * refuses a negative index, the key is meaningful only within the `ScreenTree` it came from, and a
  * new screen read issues new keys, so an action against a stale key fails in the adapter instead of
- * touching the wrong element.
+ * touching the wrong element. As a value class it is stored as a bare `Int` field in `UiNode`.
+ *
+ * Wrapped Type: An `Int` holding the node's index in the copied tree, compiled to a bare `int` by
+ * `@JvmInline`.
+ *
+ * Validation Rules:
+ * - `of` refuses a negative index with `KernelError.InvalidInput("nodeId")`
+ * - The public constructor does not check, so only the screen reader, which assigns indexes from
+ *   zero, calls it directly
+ * - No upper bound: the size of the tree that issued the key limits it
+ *
+ * Business Rules:
+ * - A key is meaningful only within the `ScreenTree` it came from; a new read issues new keys
+ * - An action against a stale key fails in the adapter instead of touching the wrong element
+ *
+ * Construction: `NodeId.of(value)` for any index from outside the reader, returning
+ * `Outcome<NodeId, KernelError>`; the screen reader adapter calls the constructor with the index it
+ * assigned.
+ *
+ * Properties: `value` is the zero-based index of the node in the tree that issued it.
+ *
+ * Methods:
+ * - `of(value)` in the companion: the checked construction path
+ * - No other member: equality, hashing and `toString` are the value class defaults
+ *
+ * Equality: Value equality on the index; keys from different trees may be equal, so a key is
+ * compared only within its own tree.
+ *
+ * Implements:
+ * - No interface: the value class implements nothing and adds no supertype
+ *
+ * Threading: Immutable and pure, so any thread may create or read one safely.
  *
  * Since: 1.0.0
+ *
+ * Created_on: 22nd-Oct-2026
+ * Created_by: Rusty
+ * Updated_on: 8th-Dec-2026
+ * Updated_by: Rusty
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Product Owner
+ * Related_tickets: N/A
  */
 @JvmInline
 public value class NodeId(public val value: Int) {
@@ -469,13 +570,18 @@ public value class NodeId(public val value: Int) {
 
 // android/sdk/shared/core/domain/src/main/kotlin/{project_package_path}/sdk/shared/core/domain/models/types/primitives/NotificationKey.kt
 /*
-# NotificationKey
-The host's device-local notification key, bounded and redacted.
+# Shared Core Primitive: NotificationKey
+Declares NotificationKey, the shared core domain's wrapped key of one notification the device
+observed, in :sdk:shared:core:domain. It replaces a bare String in the notification snapshot and in
+the reply adapter's lookup, so a key can never be confused with a title or a package name. The key
+may embed the posting app's tag and a sender's number, so toString answers <redacted> and no log
+field carries the raw value. The companion's of refuses a blank key, and the platform adapters wrap
+the StatusBarNotification key they read directly.
 
 ## Provides
 - One type for the key an observed notification carries, in place of a bare String
 - A redacting toString, because the key may embed the posting app's tag and a sender's number
-- A non-blank check at construction
+- A non-blank check in `of`, the validated construction path
 
 ## Architecture Layer: domain (shared core)
 ## Bounded Context: shared/core
@@ -484,8 +590,8 @@ The host's device-local notification key, bounded and redacted.
 
 Created_on: 22nd-Oct-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 8th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tech Lead
 Review_date: N/A
 Domain_expert: Product Owner
@@ -522,10 +628,17 @@ a negative `DurationMillis` or a `Pixels` below one is a programmer error, never
 example = """
 // android/sdk/kernel/src/main/kotlin/{project_package_path}/sdk/kernel/models/types/primitives/WindowId.kt
 /*
-# WindowId
+# Kernel Primitive: WindowId
+Declares WindowId, the kernel's wrapped id of the platform window an accessibility node was read
+from, in :sdk:kernel. UiNode carries it, so a node can be matched to its window without a bare Int
+that could be swapped with a node index or a pixel size, and the screen reader adapter wraps the
+platform node's window id exactly as it reads it. The platform owns the value's meaning and its
+range, so the SDK never interprets the number beyond comparing it. It is a plain carrier: the class
+adds no check, no constructor rule and no behaviour, and it compiles to a bare Int.
 
 ## Provides
-- WindowId in :sdk:kernel
+- WindowId: a typed window id in place of a bare Int, carried by every UiNode
+- No validation: the platform's own window id is wrapped exactly as the reader received it
 
 ## Architecture Layer: kernel
 ## Bounded Context: kernel
@@ -534,8 +647,8 @@ example = """
 
 Created_on: 22nd-Oct-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 8th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tech Lead
 Review_date: N/A
 Domain_expert: Product Owner
@@ -548,10 +661,17 @@ public value class WindowId(public val value: Int)
 
 // android/sdk/kernel/src/main/kotlin/{project_package_path}/sdk/kernel/models/types/primitives/CurrencyCode.kt
 /*
-# CurrencyCode
+# Kernel Primitive: CurrencyCode
+Declares CurrencyCode, the kernel's wrapped currency code in :sdk:kernel, so a currency is never a
+bare String that could be swapped with a reference or a label. The fines domain's
+UnsupportedCurrency error carries it to name the currency the current plan does not support. The
+code comes from the core or from a parsed notification, and the domain rule that consumes it decides
+whether that currency is supported, so this type never judges it. It is a plain carrier: the class
+adds no check, no constructor rule and no behaviour, and it compiles to a bare String.
 
 ## Provides
-- CurrencyCode in :sdk:kernel
+- CurrencyCode: a typed currency code in place of a bare String
+- No validation: the rule that reads the code decides whether that currency is supported
 
 ## Architecture Layer: kernel
 ## Bounded Context: kernel
@@ -560,8 +680,8 @@ public value class WindowId(public val value: Int)
 
 Created_on: 22nd-Oct-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 8th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tech Lead
 Review_date: N/A
 Domain_expert: Product Owner
@@ -574,10 +694,18 @@ public value class CurrencyCode(public val value: String)
 
 // android/sdk/kernel/src/main/kotlin/{project_package_path}/sdk/kernel/models/types/primitives/DurationMillis.kt
 /*
-# DurationMillis
+# Kernel Primitive: DurationMillis
+Declares DurationMillis, the kernel's wrapped length of time in milliseconds, in :sdk:kernel, so a
+duration is never a bare Long that could be confused with a timestamp or a count. The sign-in answer
+carries it as resendAfter, the wait before another one-time code may be requested, from the
+application DTO to the public OtpChallenge. Its public constructor requires a non-negative value: a
+negative duration is a programmer error, never user input, so require throws instead of returning an
+Outcome. The class adds no arithmetic and compiles to a bare Long.
 
 ## Provides
-- DurationMillis in :sdk:kernel
+- DurationMillis: a typed millisecond duration in place of a bare Long
+- A non-negative require in the public constructor, because a negative duration is a programmer
+  error
 
 ## Architecture Layer: kernel
 ## Bounded Context: kernel
@@ -586,8 +714,8 @@ public value class CurrencyCode(public val value: String)
 
 Created_on: 22nd-Oct-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 8th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tech Lead
 Review_date: N/A
 Domain_expert: Product Owner
@@ -604,10 +732,18 @@ public value class DurationMillis(public val value: Long) {
 
 // android/sdk/kernel/src/main/kotlin/{project_package_path}/sdk/kernel/models/types/primitives/Pixels.kt
 /*
-# Pixels
+# Kernel Primitive: Pixels
+Declares Pixels, the kernel's wrapped length in physical pixels, in :sdk:kernel, so a size is never
+a bare Int that could be confused with a node index or a window id. The screenshot contract takes it
+as maxLongEdge, the longest edge a capture is scaled down to, from the application service through
+the kiosk factory. Its public constructor requires a value of at least one: a zero or negative size
+is a programmer error, never user input, so require throws instead of returning an Outcome. The
+class adds no arithmetic and compiles to a bare Int.
 
 ## Provides
-- Pixels in :sdk:kernel
+- Pixels: a typed physical-pixel length in place of a bare Int
+- A positive require in the public constructor, because a zero or negative size is a programmer
+  error
 
 ## Architecture Layer: kernel
 ## Bounded Context: kernel
@@ -616,8 +752,8 @@ public value class DurationMillis(public val value: Long) {
 
 Created_on: 22nd-Oct-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 8th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tech Lead
 Review_date: N/A
 Domain_expert: Product Owner
@@ -634,10 +770,17 @@ public value class Pixels(public val value: Int) {
 
 // android/sdk/kernel/src/main/kotlin/{project_package_path}/sdk/kernel/models/types/primitives/NoticeVersion.kt
 /*
-# NoticeVersion
+# Kernel Primitive: NoticeVersion
+Declares NoticeVersion, the kernel's wrapped version of one consent notice, in :sdk:kernel. The
+handshake lists the current version for each sharing purpose, and a ConsentGrant names the version
+the user saw when the host records consent, so a grant can be matched to the notice text it answered
+and a newer notice can ask again. The version is the server's own label: the SDK compares it and
+passes it on, but never parses or orders it. It is a plain carrier: the class adds no check, no
+constructor rule and no behaviour, and it compiles to a bare String.
 
 ## Provides
-- NoticeVersion in :sdk:kernel
+- NoticeVersion: a typed consent-notice version in place of a bare String
+- No validation: the server's version label is carried and compared exactly as given
 
 ## Architecture Layer: kernel
 ## Bounded Context: kernel
@@ -646,8 +789,8 @@ public value class Pixels(public val value: Int) {
 
 Created_on: 22nd-Oct-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 8th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tech Lead
 Review_date: N/A
 Domain_expert: Product Owner
@@ -660,10 +803,18 @@ public value class NoticeVersion(public val value: String)
 
 // android/sdk/kernel/src/main/kotlin/{project_package_path}/sdk/kernel/models/types/primitives/LanguageTag.kt
 /*
-# LanguageTag
+# Kernel Primitive: LanguageTag
+Declares LanguageTag, the kernel's wrapped BCP 47 language tag in :sdk:kernel, the agent language a
+user picks and the tags the handshake lists. The private constructor and the companion's parse check
+RFC 5646 syntax only, with the grammar parsed by hand because Locale.Builder refuses a digit
+extension singleton, plus the rule that no variant and no extension singleton repeats before the
+private-use subtag; the supported set is the server's handshake list, never a compiled table. A
+blank tag or one longer than MAX_LANGUAGE_TAG_LEN is refused, and the value keeps the caller's
+spelling.
 
 ## Provides
-- LanguageTag in :sdk:kernel
+- LanguageTag: a typed BCP 47 tag in place of a bare String, checked once by parse
+- KernelError.InvalidInput("languageTag") for a blank, over-long or ill-formed tag
 
 ## Architecture Layer: kernel
 ## Bounded Context: kernel
@@ -672,8 +823,8 @@ public value class NoticeVersion(public val value: String)
 
 Created_on: 22nd-Oct-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 8th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tech Lead
 Review_date: N/A
 Domain_expert: Product Owner
@@ -699,7 +850,49 @@ import {project_package}.sdk.kernel.models.types.results.Outcome
  * repeat, ignoring case, before the private-use `x` subtag. The value keeps the caller's
  * spelling, because the core compares tags case-insensitively.
  *
+ * Wrapped Type: A `String` holding the tag in the caller's own spelling, at most
+ * `MAX_LANGUAGE_TAG_LEN` characters, compiled to a bare string by `@JvmInline`.
+ *
+ * Validation Rules:
+ * - The tag is not blank and is at most `KernelConstants.MAX_LANGUAGE_TAG_LEN` characters long
+ * - It matches the RFC 5646 section 2.1 grammar, ignoring case, or is one of the irregular
+ *   grandfathered tags
+ * - No variant and no extension singleton repeats, ignoring case, before the private-use `x` subtag
+ *
+ * Business Rules:
+ * - Syntax only: whether a language is supported is the server's handshake list, never a compiled
+ *   table
+ * - The caller's spelling is kept, because the core compares tags case-insensitively
+ *
+ * Construction: Only through the companion's `parse`, which returns `Outcome<LanguageTag,
+ * KernelError>` and answers `InvalidInput("languageTag")` for any refused tag; the constructor is
+ * private, so every tag in the SDK is well formed.
+ *
+ * Properties: `value` is the validated tag exactly as the caller spelled it; nothing is normalised.
+ *
+ * Methods:
+ * - `parse(raw)` in the companion: the one validated construction path, with private grammar
+ *   helpers
+ * - No other member: equality, hashing and `toString` are the value class defaults
+ *
+ * Equality: Value equality on the stored text, which is case-sensitive; compare two tags
+ * case-insensitively when their spelling may differ.
+ *
+ * Implements:
+ * - No interface: the value class implements nothing and adds no supertype
+ *
+ * Threading: Immutable and pure, so any thread may create or read one safely.
+ *
  * Since: 1.0.0
+ *
+ * Created_on: 22nd-Oct-2026
+ * Created_by: Rusty
+ * Updated_on: 8th-Dec-2026
+ * Updated_by: Rusty
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Product Owner
+ * Related_tickets: N/A
  */
 @JvmInline
 public value class LanguageTag private constructor(public val value: String) {

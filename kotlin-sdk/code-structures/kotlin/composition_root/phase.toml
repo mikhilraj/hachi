@@ -175,12 +175,25 @@ output_example = """
 // android/sdk/runtime/src/main/kotlin/{project_package_path}/sdk/bootstrap/ConfigPhase.kt
 /*
 # ConfigPhase
-The first synchronous phase, which turns the host's SdkConfig into the SDK's config.
+Declares ConfigPhase, the first synchronous start-up phase, which Bootstrap.start runs on the
+caller's thread before anything else. It validates the host's SdkConfig through SdkConfigValidator,
+creates the SDK's data directory under files/{project}_sdk/, and builds the BootstrapConfig the
+later phases read: the CoreConfig without the database key, the NotificationChannelConfig with the
+NotificationExtras keys and the host's foreground texts, the OverlayConfig and the watch flag. A
+refused field fails initialize synchronously with InvalidConfig before any scope or coroutine
+exists, so a refusal leaves nothing to clean up.
 
 ## Provides
 - BootstrapConfig with the core configuration, notification channels and resolved overlay options
 - CoreConfig's data directory under files/{project}_sdk/
 - NotificationChannelConfig with the NotificationExtras keys, so infrastructure never imports root
+
+## Phases
+- 1. ConfigPhase: validates SdkConfig and builds BootstrapConfig (caller's thread)
+
+## Thread
+Runs synchronously on the caller's (main) thread inside Bootstrap.start; it validates strings and
+creates one directory, and never opens a store or makes a network call.
 
 ## Architecture Layer: composition root
 ## Bounded Context: runtime
@@ -189,8 +202,8 @@ The first synchronous phase, which turns the host's SdkConfig into the SDK's con
 
 Created_on: 22nd-Oct-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 8th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tech Lead
 Review_date: N/A
 Domain_expert: Product Owner
@@ -216,22 +229,42 @@ import {project_package}.sdk.shared.core.domain.models.valueobjects.CoreEnvironm
 /**
  * Derives the SDK's internal config from the host's `SdkConfig`.
  *
- * Purpose: The one place a public config becomes a core config and the internal config models.
- * It stores nothing on the platform: it computes `dataDir` under `files/{project}_sdk/`, copies
- * the language, the host app version and the optional partner token, builds the notification
- * channel config from `NotificationExtras` and the SDK's defaults, and leaves the database key to
- * `KeystorePhase` (it is not in the public config). It returns the `BootstrapConfig` that
- * `CorePhase` later reads, so `DeviceFactory` receives the `Context` and the channels from the
- * initialize call. Running before anything is launched is what lets a bad config fail `initialize`
- * synchronously with `SdkError.InvalidInput`.
+ * Purpose: The one place a public config becomes a core config and the internal config models. It
+ * writes nothing on the platform but the data directory: it computes `dataDir` under
+ * `files/{project}_sdk/` and creates it, copies the language, the host app version and the optional
+ * device token, builds the notification channel config from `NotificationExtras` and the SDK's
+ * defaults, and leaves the database key to `KeystorePhase` (it is not in the public config). It
+ * returns the `BootstrapConfig` that `CorePhase` later reads, so `DeviceFactory` receives the
+ * `Context` and the channels from the initialize call. Running before anything is launched is what
+ * lets a bad config fail `initialize` synchronously with `SdkError.InvalidInput`.
  *
- * Threading: Runs on the caller's (main) thread and does only string and package-manager work; it
- * never touches the store or the network.
+ * Responsibilities:
+ * - Validate the host's `SdkConfig` through `SdkConfigValidator` before anything is created
+ * - Create the data directory and build `CoreConfig` without the database key
+ * - Build the notification channel and overlay configuration from the host's values and the SDK's
+ *   constants
+ *
+ * Properties:
+ * - `phaseName`: "config", the phase's diagnostic name
+ *
+ * Threading: Runs on the caller's (main) thread and does only validation, string work and one
+ * `mkdirs` of the data directory; it never opens the store or touches the network.
+ *
+ * Lifecycle: A stateless object: `run` executes once per process inside `start`, and nothing it
+ * built is kept here, because `Bootstrap` holds the returned bundle.
+ *
+ * Error Handling: Every refusal is an `Err(InvalidConfig(field))` naming the field: an invalid
+ * `SdkConfig` field from the validator, or `dataDir` when the directory cannot be made; nothing is
+ * thrown.
+ *
+ * Usage Context:
+ * - `Bootstrap.start`, which runs it first of the seven phases
+ * - `Bootstrap.phases`, which lists it first
  *
  * Created_on: 22nd-Oct-2026
  * Created_by: Rusty
- * Updated_on: N/A
- * Updated_by: N/A
+ * Updated_on: 8th-Dec-2026
+ * Updated_by: Rusty
  * Reviewed_by: Tech Lead
  * Review_date: N/A
  * Domain_expert: Product Owner
@@ -257,10 +290,35 @@ internal object ConfigPhase : BootstrapPhase {
      * when the host version is not SemVer, a present device token is blank, or `dataDir` is not a
      * directory after the phase tried to create it. Validation runs before anything is created.
      *
+     * Exceptions: None for an expected failure: an invalid field or an unusable data directory is
+     * returned as an `Err`, never thrown.
+     *
+     * Workflow Orchestration: Validates an `SdkConfigInput` built from the host's values, creates
+     * `files/{project}_sdk/` and checks that it is a directory, then builds `CoreConfig` with an
+     * empty key placeholder, the `NotificationChannelConfig` from the channel constants, the
+     * `NotificationExtras` keys and the host's foreground texts, and the `OverlayConfig` from the
+     * host's overlay options and language.
+     *
+     * Error Handling: The validator's refused field becomes `InvalidConfig(field)`, and a data
+     * directory that is not a directory after `mkdirs` becomes `InvalidConfig("dataDir")`;
+     * `Bootstrap.start` maps either through `toSdkError()` to `InvalidInput`.
+     *
+     * Threading: Runs synchronously on the caller's thread inside `Bootstrap.start`, under its
+     * monitor; the only filesystem work is one `mkdirs` and one `isDirectory` on the app's private
+     * files directory.
+     *
+     * Cancellation: Not suspending and launches nothing, so there is nothing to cancel and nothing
+     * to undo.
+     *
+     * Visibility: A public member of an internal phase object; only `Bootstrap.start` calls it.
+     *
+     * Lifecycle: Runs once per process, first among the phases; a refusal ends the start before any
+     * scope or coroutine exists.
+     *
      * Created_on: 22nd-Oct-2026
      * Created_by: Rusty
-     * Updated_on: N/A
-     * Updated_by: N/A
+     * Updated_on: 8th-Dec-2026
+     * Updated_by: Rusty
      * Reviewed_by: Tech Lead
      * Review_date: N/A
      * Domain_expert: Product Owner

@@ -259,23 +259,35 @@ included from `_stakeholder_metadata.toml`.
 output_example = """
 // android/sdk/testing/src/main/kotlin/{project_package_path}/sdk/testing/fakes/FakeCirculationCore.kt
 /*
-# FakeCirculationCore
-The contract fake the JVM tests use instead of the Rust core.
+# FakeCirculationCore.kt (test fake)
+Declares FakeCirculationCore, the scriptable fake of CirculationCoreContract in :sdk:testing. SDK
+tests use it wherever the real core would sit behind the UniFFI seam: a test scripts the start-run
+replies, the handshake answer and the next error, then asserts the recorded calls. Every call is
+recorded as a typed Call value, so a test checks the exact goal, run or incoming call it passed
+without a mocking library. The fake keeps no native state, never opens the real core, and is not
+thread-safe by design. It is not thread-safe by design: a test drives it from one thread, as runTest
+does.
 
 ## Provides
 - A scripted startRun reply, a recorded call log and failNextWith(CoreError)
 - A StateFlow of the current run status
 - No native library: a JVM test needs no Rust toolchain
 
-## Architecture Layer: testing
-## Bounded Context: testing
+## Related Files
+- The contract it fakes: CirculationCoreContract in :sdk:shared:core:domain
+- The surfaces tested over it: the lending, members and kiosk application tests
+
+## Architecture Layer: test support. May import the kernel, the shared core and gate domain
+contracts and the public api surfaces it fakes; never an adapter, the runtime or a platform service.
+## Bounded Context: testing, package {project_package}.sdk.testing.fakes; the fake speaks the
+shared core contract's vocabulary and nothing else.
 ## Gradle Project: :sdk:testing
 ## Team: {team}
 
 Created_on: 22nd-Oct-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 8th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tech Lead
 Review_date: N/A
 Domain_expert: Product Owner
@@ -310,17 +322,65 @@ import {project_package}.sdk.shared.core.domain.models.valueobjects.RunStatus
  * values it needs, which keeps the fake free of a verification DSL and the SDK free of a mocking
  * library.
  *
- * Implements: `CirculationCoreContract`
+ * Implements:
+ * - CirculationCoreContract: every member, with scripted replies, a one-shot error and a record of
+ *   every call it received
  *
- * Guarantees:
+ * Foreign Side:
+ * - None: the fake replaces the UniFFI-backed core adapter entirely, so no generated binding or
+ *   native library is loaded
+ *
+ * Responsibilities:
+ * - Answer startRun from the scripted replies and fail once when armed
+ * - Answer the handshake from the scripted value
+ * - Record every startRun, cancelRun and screenCall as a Call
+ *
+ * Constructor Dependencies:
+ * - None: the fake starts with no reply, no error and an empty record, and a test arms it through
+ *   its methods
+ *
+ * Properties:
+ * - runStatus: the last status startRun returned, as a StateFlow
+ * - recorded: a copy of every Call received, in order
+ *
+ * Api Level: No API-level branch: a JVM test double with no platform call, identical on every API
+ * level.
+ *
+ * Platform Policy: No Play-policy or OEM rule applies: the fake reads no device data and asks for
+ * no permission.
+ *
+ * Threading: The test thread: the fake is not synchronized, so a test arms it and calls it from one
+ * thread at a time, as runTest's scheduler does.
+ *
+ * Error Handling:
+ * - A missing startRun reply answers CoreError.Unavailable with BACKEND_UNAVAILABLE
+ * - An armed error is returned once, then cleared
+ *
+ * Invariants:
  * - An unscripted call answers the documented default, never an exception
- * - `failNextWith` affects exactly one call
- * - `recorded` is a copy; a test cannot mutate the log
+ * - failNextWith affects exactly one call
+ * - recorded is a copy; a test cannot mutate the log
+ *
+ * Lifecycle: Created fresh by each test and discarded with it; close does nothing because the fake
+ * holds no native resource.
+ *
+ * Performance Characteristics: A list append and a few field reads per call; no I/O and no delay.
+ *
+ * Testing Support: The fake is the testing support itself: SDK tests construct it, arm it and
+ * assert recorded and runStatus.
+ *
+ * Usage Context:
+ * - Application and api tests that need a core without the native library
+ * - The harness tests of the lending and kiosk modules
+ *
+ * Related Types:
+ * - CirculationCoreContract and CoreError
+ * - RunStatus and Call
  *
  * Created_on: 22nd-Oct-2026
  * Created_by: Rusty
- * Updated_on: N/A
- * Updated_by: N/A
+ * Updated_on: 8th-Dec-2026
+ * Updated_by: Rusty
  * Reviewed_by: Tech Lead
  * Review_date: N/A
  * Domain_expert: Product Owner
@@ -340,19 +400,243 @@ public class FakeCirculationCore : CirculationCoreContract {
     private var nextError: CoreError? = null
     private val startRunReplies: ArrayDeque<RunStatus> = ArrayDeque()
 
-    /** Arms the next call to answer this error instead of a scripted reply. */
+    /**
+     * Fails the next startRun, cancelRun or screenCall with error.
+     *
+     * Purpose: Arms a one-shot failure: the next call of startRun, cancelRun or screenCall returns
+     * Outcome.Err(error) instead of its scripted or default answer, and the error is cleared, so a
+     * test exercises one failure path without affecting later calls. The fake applies no SDK rule
+     * of its own, keeps the value in memory only and never reaches the core or the platform.
+     *
+     * Parameters:
+     * - error: the CoreError the next matching call returns, used exactly as the test passes it
+     *
+     * Returns: Nothing; the next matching call reports the error, as soon as the value is stored.
+     *
+     * Exceptions:
+     * - None: it stores a value or appends to a list and cannot throw
+     *
+     * Side Effects:
+     * - Replaces any error armed before and not yet consumed
+     * - No other state of the fake changes, and nothing is logged or posted
+     *
+     * Preconditions: None: a test may arm it at any point before the call it scripts.
+     *
+     * Postconditions: The next startRun, cancelRun or screenCall returns error, then answers
+     * normally.
+     *
+     * Threading: The test thread: the fake is not synchronized, so a test arms it and calls it from
+     * one thread at a time, as runTest's scheduler does.
+     *
+     * Api Level: No API-level branch: a JVM test double with no platform call, identical on every
+     * API level.
+     *
+     * Platform Policy: No Play-policy or OEM rule applies: the fake reads no device data and asks
+     * for no permission.
+     *
+     * Foreign Side: None: the fake replaces the contract entirely, so no UniFFI binding or native
+     * call is involved.
+     *
+     * Cancellation: Not a suspend function: it returns at once, so there is no suspension point to
+     * cancel.
+     *
+     * Error Handling: Nothing to handle: arming cannot fail, and the scripted value is consumed by
+     * the next matching call.
+     *
+     * Performance: One field write or list append; no I/O and no work beyond storing the value.
+     *
+     * Visibility: Public on a public test fake, so host and SDK tests call it directly.
+     *
+     * Concurrency: Not thread-safe by design: a test arms it on the same thread that then makes the
+     * call it scripts.
+     *
+     * Usage Context:
+     * - Tests of the mapping from CoreError to ApplicationError and SdkError
+     *
+     * Testing Support: This member is itself test support: it scripts what the fake does on a later
+     * call, so a test needs no mocking library.
+     *
+     * Related:
+     * - CoreError and recorded
+     * - startRun, cancelRun and screenCall
+     * - The fake's class documentation, which lists every arming member
+     *
+     * Examples:
+     * // Arrange the fake first, then act and assert:
+     * core.failNextWith(CoreError.Unavailable(ErrorCodes.BACKEND_UNAVAILABLE))
+     * val result = core.startRun("renew", null)
+     *
+     * Created_on: 22nd-Oct-2026
+     * Created_by: Rusty
+     * Updated_on: 8th-Dec-2026
+     * Updated_by: Rusty
+     * Reviewed_by: Tech Lead
+     * Review_date: N/A
+     * Domain_expert: Product Owner
+     * Related_tickets: N/A
+     */
     public fun failNextWith(error: CoreError) {
         nextError = error
     }
 
-    /** Queues one startRun reply. */
+    /**
+     * Queues one startRun reply.
+     *
+     * Purpose: Queues the RunStatus the next startRun returns. Replies are consumed in the order
+     * they were scripted, so a test can script two runs for two starts; a start with no reply left
+     * answers CoreError.Unavailable, which keeps a forgotten script visible as a failure. The fake
+     * applies no SDK rule of its own, keeps the value in memory only and never reaches the core or
+     * the platform.
+     *
+     * Parameters:
+     * - status: the RunStatus the next unanswered startRun returns, used exactly as the test passes
+     *   it
+     *
+     * Returns: Nothing; the reply waits in the queue for the next startRun.
+     *
+     * Exceptions:
+     * - None: it stores a value or appends to a list and cannot throw
+     *
+     * Side Effects:
+     * - Appends status to the start-run reply queue
+     * - No other state of the fake changes, and nothing is logged or posted
+     *
+     * Preconditions: None: a test may arm it at any point before the call it scripts.
+     *
+     * Postconditions: The next startRun without an armed error returns status and publishes it on
+     * runStatus.
+     *
+     * Threading: The test thread: the fake is not synchronized, so a test arms it and calls it from
+     * one thread at a time, as runTest's scheduler does.
+     *
+     * Api Level: No API-level branch: a JVM test double with no platform call, identical on every
+     * API level.
+     *
+     * Platform Policy: No Play-policy or OEM rule applies: the fake reads no device data and asks
+     * for no permission.
+     *
+     * Foreign Side: None: the fake replaces the contract entirely, so no UniFFI binding or native
+     * call is involved.
+     *
+     * Cancellation: Not a suspend function: it returns at once, so there is no suspension point to
+     * cancel.
+     *
+     * Error Handling: Nothing to handle: arming cannot fail, and the scripted value is consumed by
+     * the next matching call.
+     *
+     * Performance: One field write or list append; no I/O and no work beyond storing the value.
+     *
+     * Visibility: Public on a public test fake, so host and SDK tests call it directly.
+     *
+     * Concurrency: Not thread-safe by design: a test arms it on the same thread that then makes the
+     * call it scripts.
+     *
+     * Usage Context:
+     * - Tests of StartRunHandler and the circulation surface's startRun
+     *
+     * Testing Support: This member is itself test support: it scripts what the fake does on a later
+     * call, so a test needs no mocking library.
+     *
+     * Related:
+     * - RunStatus and runStatus
+     * - startRun and failNextWith
+     * - The fake's class documentation, which lists every arming member
+     *
+     * Examples:
+     * // Arrange the fake first, then act and assert:
+     * core.scriptStartRun(RunStatus(runId, correlationId))
+     * val started = handler.handle(command)
+     *
+     * Created_on: 22nd-Oct-2026
+     * Created_by: Rusty
+     * Updated_on: 8th-Dec-2026
+     * Updated_by: Rusty
+     * Reviewed_by: Tech Lead
+     * Review_date: N/A
+     * Domain_expert: Product Owner
+     * Related_tickets: N/A
+     */
     public fun scriptStartRun(status: RunStatus) {
         startRunReplies.addLast(status)
     }
 
     private var handshakeReply: Handshake? = null
 
-    /** Sets the handshake the core reports; `null`, the default, answers as an offline start. */
+    /**
+     * Sets the handshake answer.
+     *
+     * Purpose: Sets what the next handshake reads return: a value answers Ok, null answers
+     * CoreError.Unavailable, so a test drives the account surface's handshake state through a
+     * success, a later success with new facts or a failure, as the session tests do. The fake
+     * applies no SDK rule of its own, keeps the value in memory only and never reaches the core or
+     * the platform.
+     *
+     * Parameters:
+     * - value: the Handshake to return, or null to answer Unavailable
+     *
+     * Returns: Nothing; every later handshake read uses the value until it is changed.
+     *
+     * Exceptions:
+     * - None: it stores a value or appends to a list and cannot throw
+     *
+     * Side Effects:
+     * - Replaces the scripted handshake for every later read
+     * - No other state of the fake changes, and nothing is logged or posted
+     *
+     * Preconditions: None: a test may arm it at any point before the call it scripts.
+     *
+     * Postconditions: Every handshake read returns value, or Unavailable when it is null.
+     *
+     * Threading: The test thread: the fake is not synchronized, so a test arms it and calls it from
+     * one thread at a time, as runTest's scheduler does.
+     *
+     * Api Level: No API-level branch: a JVM test double with no platform call, identical on every
+     * API level.
+     *
+     * Platform Policy: No Play-policy or OEM rule applies: the fake reads no device data and asks
+     * for no permission.
+     *
+     * Foreign Side: None: the fake replaces the contract entirely, so no UniFFI binding or native
+     * call is involved.
+     *
+     * Cancellation: Not a suspend function: it returns at once, so there is no suspension point to
+     * cancel.
+     *
+     * Error Handling: Nothing to handle: arming cannot fail, and the scripted value is consumed by
+     * the next matching call.
+     *
+     * Performance: One field write or list append; no I/O and no work beyond storing the value.
+     *
+     * Visibility: Public on a public test fake, so host and SDK tests call it directly.
+     *
+     * Concurrency: Not thread-safe by design: a test arms it on the same thread that then makes the
+     * call it scripts.
+     *
+     * Usage Context:
+     * - Session and account tests of the published handshake state
+     *
+     * Testing Support: This member is itself test support: it scripts what the fake does on a later
+     * call, so a test needs no mocking library.
+     *
+     * Related:
+     * - Handshake and SessionService
+     * - CoreError.Unavailable
+     * - The fake's class documentation, which lists every arming member
+     *
+     * Examples:
+     * // Arrange the fake first, then act and assert:
+     * core.scriptHandshake(handshakeFixture)
+     * val read = session.readHandshake()
+     *
+     * Created_on: 22nd-Oct-2026
+     * Created_by: Rusty
+     * Updated_on: 8th-Dec-2026
+     * Updated_by: Rusty
+     * Reviewed_by: Tech Lead
+     * Review_date: N/A
+     * Domain_expert: Product Owner
+     * Related_tickets: N/A
+     */
     public fun scriptHandshake(value: Handshake?) {
         handshakeReply = value
     }
@@ -420,7 +704,39 @@ public class FakeCirculationCore : CirculationCoreContract {
 
     public override fun close(): Unit = Unit
 
-    /** One recorded call, as a sealed value a test can match. */
+    /**
+     * One call the fake core received, recorded in order.
+     *
+     * Purpose: The typed record of one call FakeCirculationCore received. A test reads recorded and
+     * matches each Call exhaustively, so it checks the exact goal, correlation id, run id or
+     * incoming call the code under test passed, without a mocking library and without string
+     * matching. The hierarchy is closed and lives inside the fake because only tests read it;
+     * adding a recorded call adds a subtype here when the contract gains a member. The record holds
+     * no reply and changes no behaviour of the fake.
+     *
+     * Entries:
+     * - StartRun(goal, correlationId): one startRun call
+     * - CancelRun(runId): one cancelRun call
+     * - ScreenCall(call): one screenCall call
+     *
+     * Mapping: Each subtype records the arguments of one CirculationCoreContract member exactly as
+     * received; language, handshake, coreVersion and close are not recorded.
+     *
+     * Recovery:
+     * - None needed: a test that sees an unexpected Call fails its assertion, and the fake keeps no
+     *   state to recover
+     *
+     * Threading: Immutable data classes, readable on any thread once recorded has copied them.
+     *
+     * Created_on: 22nd-Oct-2026
+     * Created_by: Rusty
+     * Updated_on: 8th-Dec-2026
+     * Updated_by: Rusty
+     * Reviewed_by: Tech Lead
+     * Review_date: N/A
+     * Domain_expert: Product Owner
+     * Related_tickets: N/A
+     */
     public sealed interface Call {
         public data class StartRun(
             public val goal: String,
@@ -435,21 +751,32 @@ public class FakeCirculationCore : CirculationCoreContract {
 
 // android/sdk/testing-android/src/main/kotlin/{project_package_path}/sdk/testing/surfaces/FakeDesk.kt
 /*
-# FakeDesk
-In-memory fake of the public Desk surface for host UI tests.
+# FakeDesk.kt (test fake)
+Declares FakeDesk, the scriptable fake of the public Desk surface in :sdk:testing-android. A host
+test injects it where its screens use Desk: emit publishes a DeskDigest on the digest flow,
+failNextWith arms a one-shot SdkError, and dismissed records every item the screen dismissed.
+draftNotice and dismiss answer the armed error or DESK_ITEM_NOT_FOUND, so a test drives every error
+state of a desk screen without the SDK running, and nothing here touches the core. It is not
+thread-safe by design: a test drives it from one thread, as runTest does.
 
 ## Provides
 - Scriptable digest StateFlow, call log of dismissed item ids, and failNextWith(SdkError)
 
-## Architecture Layer: testing
-## Bounded Context: testing
+## Related Files
+- The surface it fakes: Desk in :sdk:lending:api
+- The models it publishes: DeskDigest and DeskItem in :sdk:lending:api
+
+## Architecture Layer: test support. May import the kernel, the shared core and gate domain
+contracts and the public api surfaces it fakes; never an adapter, the runtime or a platform service.
+## Bounded Context: testing, package {project_package}.sdk.testing.surfaces; the fake speaks the
+public surface's vocabulary and nothing else.
 ## Gradle Project: :sdk:testing-android
 ## Team: {team}
 
 Created_on: 22nd-Oct-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 8th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tech Lead
 Review_date: N/A
 Domain_expert: Product Owner
@@ -473,19 +800,69 @@ import {project_package}.sdk.shared.common.api.models.SdkResult
 /**
  * A fake of the public `Desk` surface.
  *
- * Purpose: Lets a host test its lending-desk screen without an SDK instance. It holds a
- * `MutableStateFlow<DeskDigest>` a test sets, answers `draftNotice`/`dismiss` from a scripted queue
- * or a `failNextWith` error, and records the ids it was called with, so a ViewModel test asserts
- * the user's action reached the surface. Every member follows the `Desk` contract, so a screen that
- * passes against the fake also passes against the gate; the digest flow keeps its last value like
- * the real one.
+ * Purpose: A host-side stand-in for Desk that a test controls completely. emit publishes a digest
+ * on the same StateFlow a real Desk exposes, failNextWith arms a one-shot SdkError for the next
+ * draftNotice or dismiss, and dismissed records every item id the screen dismissed. Without an
+ * armed error, draftNotice and dismiss answer SdkError.NotFound with DESK_ITEM_NOT_FOUND, so a test
+ * sees the error path by default and never needs the SDK, the gate or the core. It is not
+ * thread-safe by design: a test drives it from one thread, as runTest does.
  *
- * Implements: `Desk`
+ * Implements:
+ * - Desk: digest as a StateFlow, draftNotice and dismiss with an armed or default NotFound error
+ *
+ * Foreign Side:
+ * - None: the fake replaces the public surface entirely, so no gate, application service or native
+ *   call sits behind it
+ *
+ * Responsibilities:
+ * - Publish whatever digest the test emits
+ * - Answer draftNotice and dismiss with the armed or default error
+ * - Record every dismissed item id
+ *
+ * Constructor Dependencies:
+ * - None: the fake starts empty and a test arms it through its public methods before the code under
+ *   test calls it
+ *
+ * Properties:
+ * - digest: the StateFlow of the last emitted DeskDigest
+ * - dismissed: a copy of every dismissed DeskItemId
+ *
+ * Api Level: No API-level branch: a JVM test double with no platform call, identical on every API
+ * level.
+ *
+ * Platform Policy: No Play-policy or OEM rule applies: the fake reads no device data and asks for
+ * no permission.
+ *
+ * Threading: The test thread: the fake is not synchronized, so a test arms it and calls it from one
+ * thread at a time, as runTest's scheduler does.
+ *
+ * Error Handling:
+ * - An armed error is returned once and cleared
+ * - Without one, both members answer NotFound(DESK_ITEM_NOT_FOUND)
+ *
+ * Invariants:
+ * - dismiss records the id before it answers
+ * - The digest changes only when the test emits one
+ *
+ * Lifecycle: Created fresh by each host test and discarded with it; it holds no resource that needs
+ * closing.
+ *
+ * Performance Characteristics: A list append or a field read per call; no I/O and no delay.
+ *
+ * Testing Support: The fake is the testing support itself: a host test constructs it, injects it
+ * where the surface is used and asserts its call logs.
+ *
+ * Usage Context:
+ * - Host tests of desk screens and their error states
+ *
+ * Related Types:
+ * - Desk, DeskDigest and DeskItem
+ * - SdkError
  *
  * Created_on: 22nd-Oct-2026
  * Created_by: Rusty
- * Updated_on: N/A
- * Updated_by: N/A
+ * Updated_on: 8th-Dec-2026
+ * Updated_by: Rusty
  * Reviewed_by: Tech Lead
  * Review_date: N/A
  * Domain_expert: Product Owner
@@ -530,21 +907,32 @@ public class FakeDesk : Desk {
 fake_agent_surface_example = """
 // android/sdk/testing-android/src/main/kotlin/{project_package_path}/sdk/testing/surfaces/FakeCirculation.kt
 /*
-# FakeCirculation
-In-memory fake of the public Circulation surface for host UI tests.
+# FakeCirculation.kt (test fake)
+Declares FakeCirculation, the scriptable fake of the public Circulation surface in
+:sdk:testing-android. A host test emits AgentEvent values, publishes pending approvals, scripts
+plans and decisions and arms one-shot SdkError values, then asserts the approve, deny and refresh
+logs. The failNextWith overloads accept an ErrorCode or its string, so a host test needs no opt-in
+to build a typed error. Nothing here starts a run, reaches a gate or opens the core. It is not
+thread-safe by design: a test drives it from one thread, as runTest does.
 
 ## Provides
 - Scriptable pending approvals, events, plans, call logs and code-taking error helpers
 
-## Architecture Layer: testing
-## Bounded Context: testing
+## Related Files
+- The surface it fakes: Circulation in :sdk:lending:api
+- The models it publishes: AgentEvent, PendingApproval and PlanProgress
+
+## Architecture Layer: test support. May import the kernel, the shared core and gate domain
+contracts and the public api surfaces it fakes; never an adapter, the runtime or a platform service.
+## Bounded Context: testing, package {project_package}.sdk.testing.surfaces; the fake speaks the
+public surface's vocabulary and nothing else.
 ## Gradle Project: :sdk:testing-android
 ## Team: {team}
 
 Created_on: 26th-Oct-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 8th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tech Lead
 Review_date: N/A
 Domain_expert: Product Owner
@@ -584,20 +972,69 @@ import {project_package}.sdk.shared.common.api.models.SdkResult
 /**
  * A fake of the public `Circulation` surface.
  *
- * Purpose: Lets a host test a renewals or chat screen without an SDK instance. It holds a
- * `MutableStateFlow<Loadable<List<PendingApproval>>>` a test fills with `emitApprovals`, which
- * publishes `Loadable.Loaded`, records every approve and deny call in the typed
- * `approveCalls`/`denyCalls` logs, and can fail the next `SdkResult` call with `failNextWith`
- * or one of `failNextWithConflict`, `failNextWithNotFound` and `failNextWithUnavailable`.
- * A host test can call `failNextWithUnavailable(ErrorCodes.OFFLINE)` without an opt-in
- * because the fake constructs the error. It never asserts and never reaches the core.
+ * Purpose: A host-side stand-in for Circulation that a test controls completely. emit sends an
+ * AgentEvent on events, emitApprovals publishes pending approvals as Loaded, scriptPlan and
+ * scriptRefreshedPlan set the plan answers, scriptDecision sets the approval decision, and the
+ * failNextWith family arms one-shot SdkError values built from an ErrorCode or its string. Every
+ * approve, deny and plan refresh is logged, so a host test asserts what the screen did without the
+ * SDK running. It is not thread-safe by design: a test drives it from one thread, as runTest does.
  *
- * Implements: `Circulation`
+ * Implements:
+ * - Circulation: every member, answering from scripted values or one armed error
+ *
+ * Foreign Side:
+ * - None: the fake replaces the public surface entirely, so no gate, application service or native
+ *   call sits behind it
+ *
+ * Responsibilities:
+ * - Emit events and publish approvals on the test's command
+ * - Answer each member from scripted values or the armed error
+ * - Log every approve, deny and plan refresh
+ *
+ * Constructor Dependencies:
+ * - None: the fake starts empty and a test arms it through its public methods before the code under
+ *   test calls it
+ *
+ * Properties:
+ * - events and pendingApprovals: the flows a real surface exposes
+ * - approveCalls, denyCalls and refreshPlanCalls: copies of the logs
+ *
+ * Api Level: No API-level branch: a JVM test double with no platform call, identical on every API
+ * level.
+ *
+ * Platform Policy: No Play-policy or OEM rule applies: the fake reads no device data and asks for
+ * no permission.
+ *
+ * Threading: The test thread: the fake is not synchronized, so a test arms it and calls it from one
+ * thread at a time, as runTest's scheduler does.
+ *
+ * Error Handling:
+ * - An armed error is returned by the next member and cleared
+ * - The overloads build Conflict, NotFound or Unavailable errors
+ *
+ * Invariants:
+ * - pendingApprovals starts at Loading until emitApprovals publishes
+ * - Each armed error is consumed by exactly one call
+ *
+ * Lifecycle: Created fresh by each host test and discarded with it; it holds no resource that needs
+ * closing.
+ *
+ * Performance Characteristics: A list append or a field read per call; no I/O and no delay.
+ *
+ * Testing Support: The fake is the testing support itself: a host test constructs it, injects it
+ * where the surface is used and asserts its call logs.
+ *
+ * Usage Context:
+ * - Host tests of run, approval and plan screens
+ *
+ * Related Types:
+ * - Circulation, AgentEvent and PendingApproval
+ * - SdkError and ErrorCode
  *
  * Created_on: 26th-Oct-2026
  * Created_by: Rusty
- * Updated_on: N/A
- * Updated_by: N/A
+ * Updated_on: 8th-Dec-2026
+ * Updated_by: Rusty
  * Reviewed_by: Tech Lead
  * Review_date: N/A
  * Domain_expert: Product Owner
@@ -627,17 +1064,238 @@ public class FakeCirculation : Circulation {
     /** Every refreshPlan call this fake received, in order. */
     public val refreshPlanCalls: List<LoanId> get() = refreshPlanLog.toList()
 
-    /** Scripts the cached plan `plan` answers; null answers `PlanProgress.empty(loanId)`. */
+    /**
+     * Sets the plan answer.
+     *
+     * Purpose: Sets what plan(loanId) returns: a PlanProgress answers Ok with it, and null answers
+     * Ok with PlanProgress.empty(loanId), so a host test covers a plan screen's cached and empty
+     * states without a refresh; an armed error still takes precedence. The fake applies no SDK rule
+     * of its own, keeps the value in memory only and never reaches the core or the platform.
+     *
+     * Parameters:
+     * - plan: the PlanProgress plan returns, or null for the empty plan of the loan
+     *
+     * Returns: Nothing; later plan reads use the value until it changes.
+     *
+     * Exceptions:
+     * - None: it stores a value or appends to a list and cannot throw
+     *
+     * Side Effects:
+     * - Replaces the scripted cached plan
+     * - No other state of the fake changes, and nothing is logged or posted
+     *
+     * Preconditions: None: a test may arm it at any point before the call it scripts.
+     *
+     * Postconditions: Every later plan read answers from plan. Every earlier recorded call is kept.
+     *
+     * Threading: The test thread: the fake is not synchronized, so a test arms it and calls it from
+     * one thread at a time, as runTest's scheduler does.
+     *
+     * Api Level: No API-level branch: a JVM test double with no platform call, identical on every
+     * API level.
+     *
+     * Platform Policy: No Play-policy or OEM rule applies: the fake reads no device data and asks
+     * for no permission.
+     *
+     * Foreign Side: None: the fake replaces the contract entirely, so no UniFFI binding or native
+     * call is involved.
+     *
+     * Cancellation: Not a suspend function: it returns at once, so there is no suspension point to
+     * cancel.
+     *
+     * Error Handling: Nothing to handle: arming cannot fail, and the scripted value is consumed by
+     * the next matching call.
+     *
+     * Performance: One field write or list append; no I/O and no work beyond storing the value.
+     *
+     * Visibility: Public on a public test fake, so host and SDK tests call it directly.
+     *
+     * Concurrency: Not thread-safe by design: a test arms it on the same thread that then makes the
+     * call it scripts.
+     *
+     * Usage Context:
+     * - Host tests of a plan screen's first render
+     *
+     * Testing Support: This member is itself test support: it scripts what the fake does on a later
+     * call, so a test needs no mocking library.
+     *
+     * Related:
+     * - plan and PlanProgress
+     * - scriptRefreshedPlan
+     * - The fake's class documentation, which lists every arming member
+     *
+     * Examples:
+     * // Arrange the fake first, then act and assert:
+     * circulation.scriptPlan(PlanProgress.empty(loanId))
+     * val cached = circulation.plan(loanId)
+     *
+     * Created_on: 26th-Oct-2026
+     * Created_by: Rusty
+     * Updated_on: 8th-Dec-2026
+     * Updated_by: Rusty
+     * Reviewed_by: Tech Lead
+     * Review_date: N/A
+     * Domain_expert: Product Owner
+     * Related_tickets: N/A
+     */
     public fun scriptPlan(plan: PlanProgress?) {
         scriptedPlan = plan
     }
 
-    /** Scripts the refreshed plan `refreshPlan` answers; null answers the cached or empty plan. */
+    /**
+     * Sets the refreshPlan answer.
+     *
+     * Purpose: Sets what refreshPlan(loanId) returns, separately from the cached plan, so a host
+     * test can show a stale cached plan and then a refreshed one, and assert through
+     * refreshPlanCalls that the screen asked for the refresh. With null, refreshPlan falls back to
+     * the scripted plan and then to the empty plan.
+     *
+     * Parameters:
+     * - plan: the PlanProgress refreshPlan returns, or null to fall back to the cached script
+     *
+     * Returns: Nothing; later refreshes use the value until it changes, as soon as the value is
+     * stored.
+     *
+     * Exceptions:
+     * - None: it stores a value or appends to a list and cannot throw
+     *
+     * Side Effects:
+     * - Replaces the scripted refreshed plan
+     * - No other state of the fake changes, and nothing is logged or posted
+     *
+     * Preconditions: None: a test may arm it at any point before the call it scripts.
+     *
+     * Postconditions: Every later refreshPlan answers from plan. Every earlier recorded call is
+     * kept.
+     *
+     * Threading: The test thread: the fake is not synchronized, so a test arms it and calls it from
+     * one thread at a time, as runTest's scheduler does.
+     *
+     * Api Level: No API-level branch: a JVM test double with no platform call, identical on every
+     * API level.
+     *
+     * Platform Policy: No Play-policy or OEM rule applies: the fake reads no device data and asks
+     * for no permission.
+     *
+     * Foreign Side: None: the fake replaces the contract entirely, so no UniFFI binding or native
+     * call is involved.
+     *
+     * Cancellation: Not a suspend function: it returns at once, so there is no suspension point to
+     * cancel.
+     *
+     * Error Handling: Nothing to handle: arming cannot fail, and the scripted value is consumed by
+     * the next matching call.
+     *
+     * Performance: One field write or list append; no I/O and no work beyond storing the value.
+     *
+     * Visibility: Public on a public test fake, so host and SDK tests call it directly.
+     *
+     * Concurrency: Not thread-safe by design: a test arms it on the same thread that then makes the
+     * call it scripts.
+     *
+     * Usage Context:
+     * - Host tests of pull-to-refresh on a plan screen
+     *
+     * Testing Support: This member is itself test support: it scripts what the fake does on a later
+     * call, so a test needs no mocking library.
+     *
+     * Related:
+     * - refreshPlan and refreshPlanCalls
+     * - The fake's class documentation, which lists every arming member
+     *
+     * Examples:
+     * // Arrange the fake first, then act and assert:
+     * circulation.scriptRefreshedPlan(updatedPlan)
+     * val fresh = circulation.refreshPlan(loanId)
+     *
+     * Created_on: 26th-Oct-2026
+     * Created_by: Rusty
+     * Updated_on: 8th-Dec-2026
+     * Updated_by: Rusty
+     * Reviewed_by: Tech Lead
+     * Review_date: N/A
+     * Domain_expert: Product Owner
+     * Related_tickets: N/A
+     */
     public fun scriptRefreshedPlan(plan: PlanProgress?) {
         scriptedRefreshedPlan = plan
     }
 
-    /** Publishes one event on the fake's event flow, so a test can drive `planUpdates`. */
+    /**
+     * Emits one event on events.
+     *
+     * Purpose: Sends one AgentEvent to every collector of events, exactly as the real surface
+     * delivers core events, so a host test drives a screen through a run's steps, approvals,
+     * questions and end. The event buffer holds sixteen events for a slow collector. The fake
+     * applies no SDK rule of its own, keeps the value in memory only and never reaches the core or
+     * the platform.
+     *
+     * Parameters:
+     * - event: the AgentEvent every collector of events receives, used exactly as the test passes
+     *   it
+     *
+     * Returns: Nothing; the event is delivered to the current collectors, as soon as the value is
+     * stored.
+     *
+     * Exceptions:
+     * - None: a shared flow emission does not throw
+     *
+     * Side Effects:
+     * - Delivers event on the shared events flow
+     * - No other state of the fake changes, and nothing is logged or posted
+     *
+     * Preconditions: None: a test may arm it at any point before the call it scripts.
+     *
+     * Postconditions: Every current collector has received event, or it waits in the buffer.
+     *
+     * Threading: The test thread: the fake is not synchronized, so a test arms it and calls it from
+     * one thread at a time, as runTest's scheduler does.
+     *
+     * Api Level: No API-level branch: a JVM test double with no platform call, identical on every
+     * API level.
+     *
+     * Platform Policy: No Play-policy or OEM rule applies: the fake reads no device data and asks
+     * for no permission.
+     *
+     * Foreign Side: None: the fake replaces the contract entirely, so no UniFFI binding or native
+     * call is involved.
+     *
+     * Cancellation: Cooperative: emit suspends only while the sixteen-event buffer is full, and a
+     * cancelled test stops there.
+     *
+     * Error Handling: Nothing to handle: arming cannot fail, and the scripted value is consumed by
+     * the next matching call.
+     *
+     * Performance: One buffered emission; it suspends only when the buffer is full.
+     *
+     * Visibility: Public on a public test fake, so host and SDK tests call it directly.
+     *
+     * Concurrency: Not thread-safe by design: a test arms it on the same thread that then makes the
+     * call it scripts.
+     *
+     * Usage Context:
+     * - Host tests that follow a run on the events flow
+     *
+     * Testing Support: This member is itself test support: it scripts what the fake does on a later
+     * call, so a test needs no mocking library.
+     *
+     * Related:
+     * - events and AgentEvent
+     * - The fake's class documentation, which lists every arming member
+     *
+     * Examples:
+     * // Arrange the fake first, then act and assert:
+     * circulation.emit(AgentEvent.RunFinished(runId, RunState.DONE, correlationId))
+     *
+     * Created_on: 26th-Oct-2026
+     * Created_by: Rusty
+     * Updated_on: 8th-Dec-2026
+     * Updated_by: Rusty
+     * Reviewed_by: Tech Lead
+     * Review_date: N/A
+     * Domain_expert: Product Owner
+     * Related_tickets: N/A
+     */
     public suspend fun emit(event: AgentEvent) {
         eventFlow.emit(event)
     }
@@ -645,49 +1303,706 @@ public class FakeCirculation : Circulation {
     private var nextError: SdkError? = null
     private var scriptedDecision: ApprovalDecision? = null
 
-    /** Arms the next result-returning call to answer this error. */
+    /**
+     * Arms a one-shot SdkError.
+     *
+     * Purpose: Arms the next member to fail with error, any SdkError the test built, so a host test
+     * covers an error state the convenience overloads do not name; the error is consumed by one
+     * call and later calls answer normally. The fake applies no SDK rule of its own, keeps the
+     * value in memory only and never reaches the core or the platform.
+     *
+     * Parameters:
+     * - error: the SdkError the next member returns, used exactly as the test passes it
+     *
+     * Returns: Nothing; the next member returns the error, as soon as the value is stored.
+     *
+     * Exceptions:
+     * - None: it stores a value or appends to a list and cannot throw
+     *
+     * Side Effects:
+     * - Replaces any error armed before and not yet consumed
+     * - No other state of the fake changes, and nothing is logged or posted
+     *
+     * Preconditions: None: a test may arm it at any point before the call it scripts.
+     *
+     * Postconditions: The next member answers Err(error), then answers normally.
+     *
+     * Threading: The test thread: the fake is not synchronized, so a test arms it and calls it from
+     * one thread at a time, as runTest's scheduler does.
+     *
+     * Api Level: No API-level branch: a JVM test double with no platform call, identical on every
+     * API level.
+     *
+     * Platform Policy: No Play-policy or OEM rule applies: the fake reads no device data and asks
+     * for no permission.
+     *
+     * Foreign Side: None: the fake replaces the contract entirely, so no UniFFI binding or native
+     * call is involved.
+     *
+     * Cancellation: Not a suspend function: it returns at once, so there is no suspension point to
+     * cancel.
+     *
+     * Error Handling: Nothing to handle: arming cannot fail, and the scripted value is consumed by
+     * the next matching call.
+     *
+     * Performance: One field write or list append; no I/O and no work beyond storing the value.
+     *
+     * Visibility: Public on a public test fake, so host and SDK tests call it directly.
+     *
+     * Concurrency: Not thread-safe by design: a test arms it on the same thread that then makes the
+     * call it scripts.
+     *
+     * Usage Context:
+     * - Host tests of uncommon error states
+     *
+     * Testing Support: This member is itself test support: it scripts what the fake does on a later
+     * call, so a test needs no mocking library.
+     *
+     * Related:
+     * - SdkError and the failNextWith overloads
+     * - The fake's class documentation, which lists every arming member
+     *
+     * Examples:
+     * // Arrange the fake first, then act and assert:
+     * circulation.failNextWith(SdkError.NotInitialised)
+     * val result = circulation.cancel(runId)
+     *
+     * Created_on: 26th-Oct-2026
+     * Created_by: Rusty
+     * Updated_on: 8th-Dec-2026
+     * Updated_by: Rusty
+     * Reviewed_by: Tech Lead
+     * Review_date: N/A
+     * Domain_expert: Product Owner
+     * Related_tickets: N/A
+     */
     public fun failNextWith(error: SdkError) {
         nextError = error
     }
 
-    /** Arms a conflict for the next result-returning call. */
+    /**
+     * Arms a one-shot SdkError.Conflict with code.
+     *
+     * Purpose: Arms the next member to fail with SdkError.Conflict carrying code, so a host test
+     * drives a screen's conflict state without building the error itself; the error is consumed by
+     * one call and later calls answer normally. The fake applies no SDK rule of its own, keeps the
+     * value in memory only and never reaches the core or the platform.
+     *
+     * Parameters:
+     * - code: the registry ErrorCode the error carries, used exactly as the test passes it
+     *
+     * Returns: Nothing; the next member returns the error, as soon as the value is stored.
+     *
+     * Exceptions:
+     * - None: it stores a value or appends to a list and cannot throw
+     *
+     * Side Effects:
+     * - Replaces any error armed before and not yet consumed
+     * - No other state of the fake changes, and nothing is logged or posted
+     *
+     * Preconditions: None: a test may arm it at any point before the call it scripts.
+     *
+     * Postconditions: The next member answers Err(SdkError.Conflict(code)), then answers normally.
+     *
+     * Threading: The test thread: the fake is not synchronized, so a test arms it and calls it from
+     * one thread at a time, as runTest's scheduler does.
+     *
+     * Api Level: No API-level branch: a JVM test double with no platform call, identical on every
+     * API level.
+     *
+     * Platform Policy: No Play-policy or OEM rule applies: the fake reads no device data and asks
+     * for no permission.
+     *
+     * Foreign Side: None: the fake replaces the contract entirely, so no UniFFI binding or native
+     * call is involved.
+     *
+     * Cancellation: Not a suspend function: it returns at once, so there is no suspension point to
+     * cancel.
+     *
+     * Error Handling: Nothing to handle: arming cannot fail, and the scripted value is consumed by
+     * the next matching call.
+     *
+     * Performance: One field write or list append; no I/O and no work beyond storing the value.
+     *
+     * Visibility: Public on a public test fake, so host and SDK tests call it directly.
+     *
+     * Concurrency: Not thread-safe by design: a test arms it on the same thread that then makes the
+     * call it scripts.
+     *
+     * Usage Context:
+     * - Host tests of a screen's conflict state
+     *
+     * Testing Support: This member is itself test support: it scripts what the fake does on a later
+     * call, so a test needs no mocking library.
+     *
+     * Related:
+     * - SdkError.Conflict and ErrorCode
+     * - failNextWith
+     * - The fake's class documentation, which lists every arming member
+     *
+     * Examples:
+     * // Arrange the fake first, then act and assert:
+     * circulation.failNextWithConflict(ErrorCodes.RUN_NOT_FOUND)
+     * val result = circulation.cancel(runId)
+     *
+     * Created_on: 26th-Oct-2026
+     * Created_by: Rusty
+     * Updated_on: 8th-Dec-2026
+     * Updated_by: Rusty
+     * Reviewed_by: Tech Lead
+     * Review_date: N/A
+     * Domain_expert: Product Owner
+     * Related_tickets: N/A
+     */
     public fun failNextWithConflict(code: ErrorCode) {
         nextError = SdkError.Conflict(code)
     }
 
-    /** Arms a conflict from a registry code's string value. */
+    /**
+     * Arms a one-shot SdkError.Conflict from the code's string.
+     *
+     * Purpose: The string overload of failNextWithConflict: it wraps the text in an ErrorCode and
+     * arms the same one-shot error, so a host test that only knows the registry string needs no
+     * opt-in and no import of the generated ErrorCodes object. The fake applies no SDK rule of its
+     * own, keeps the value in memory only and never reaches the core or the platform.
+     *
+     * Parameters:
+     * - code: the registry code's string, as the product's error registry spells it
+     *
+     * Returns: Nothing; the next member returns the error, as soon as the value is stored.
+     *
+     * Exceptions:
+     * - None: it stores a value or appends to a list and cannot throw
+     *
+     * Side Effects:
+     * - Replaces any error armed before and not yet consumed
+     * - No other state of the fake changes, and nothing is logged or posted
+     *
+     * Preconditions: None: a test may arm it at any point before the call it scripts.
+     *
+     * Postconditions: The next member answers Err(SdkError.Conflict(ErrorCode(code))). Every
+     * earlier recorded call is kept.
+     *
+     * Threading: The test thread: the fake is not synchronized, so a test arms it and calls it from
+     * one thread at a time, as runTest's scheduler does.
+     *
+     * Api Level: No API-level branch: a JVM test double with no platform call, identical on every
+     * API level.
+     *
+     * Platform Policy: No Play-policy or OEM rule applies: the fake reads no device data and asks
+     * for no permission.
+     *
+     * Foreign Side: None: the fake replaces the contract entirely, so no UniFFI binding or native
+     * call is involved.
+     *
+     * Cancellation: Not a suspend function: it returns at once, so there is no suspension point to
+     * cancel.
+     *
+     * Error Handling: Nothing to handle: arming cannot fail, and the scripted value is consumed by
+     * the next matching call.
+     *
+     * Performance: One field write or list append; no I/O and no work beyond storing the value.
+     *
+     * Visibility: Public on a public test fake, so host and SDK tests call it directly.
+     *
+     * Concurrency: Not thread-safe by design: a test arms it on the same thread that then makes the
+     * call it scripts.
+     *
+     * Usage Context:
+     * - Host tests written against registry strings
+     *
+     * Testing Support: This member is itself test support: it scripts what the fake does on a later
+     * call, so a test needs no mocking library.
+     *
+     * Related:
+     * - failNextWithConflict(code: ErrorCode)
+     * - ErrorCode
+     * - The fake's class documentation, which lists every arming member
+     *
+     * Examples:
+     * // Arrange the fake first, then act and assert:
+     * circulation.failNextWithConflict("RUN_NOT_FOUND")
+     * val result = circulation.cancel(runId)
+     *
+     * Created_on: 26th-Oct-2026
+     * Created_by: Rusty
+     * Updated_on: 8th-Dec-2026
+     * Updated_by: Rusty
+     * Reviewed_by: Tech Lead
+     * Review_date: N/A
+     * Domain_expert: Product Owner
+     * Related_tickets: N/A
+     */
     public fun failNextWithConflict(code: String) {
         failNextWithConflict(ErrorCode(code))
     }
 
-    /** Arms a not-found error for the next result-returning call. */
+    /**
+     * Arms a one-shot SdkError.NotFound with code.
+     *
+     * Purpose: Arms the next member to fail with SdkError.NotFound carrying code, so a host test
+     * drives a screen's notfound state without building the error itself; the error is consumed by
+     * one call and later calls answer normally. The fake applies no SDK rule of its own, keeps the
+     * value in memory only and never reaches the core or the platform.
+     *
+     * Parameters:
+     * - code: the registry ErrorCode the error carries, used exactly as the test passes it
+     *
+     * Returns: Nothing; the next member returns the error, as soon as the value is stored.
+     *
+     * Exceptions:
+     * - None: it stores a value or appends to a list and cannot throw
+     *
+     * Side Effects:
+     * - Replaces any error armed before and not yet consumed
+     * - No other state of the fake changes, and nothing is logged or posted
+     *
+     * Preconditions: None: a test may arm it at any point before the call it scripts.
+     *
+     * Postconditions: The next member answers Err(SdkError.NotFound(code)), then answers normally.
+     *
+     * Threading: The test thread: the fake is not synchronized, so a test arms it and calls it from
+     * one thread at a time, as runTest's scheduler does.
+     *
+     * Api Level: No API-level branch: a JVM test double with no platform call, identical on every
+     * API level.
+     *
+     * Platform Policy: No Play-policy or OEM rule applies: the fake reads no device data and asks
+     * for no permission.
+     *
+     * Foreign Side: None: the fake replaces the contract entirely, so no UniFFI binding or native
+     * call is involved.
+     *
+     * Cancellation: Not a suspend function: it returns at once, so there is no suspension point to
+     * cancel.
+     *
+     * Error Handling: Nothing to handle: arming cannot fail, and the scripted value is consumed by
+     * the next matching call.
+     *
+     * Performance: One field write or list append; no I/O and no work beyond storing the value.
+     *
+     * Visibility: Public on a public test fake, so host and SDK tests call it directly.
+     *
+     * Concurrency: Not thread-safe by design: a test arms it on the same thread that then makes the
+     * call it scripts.
+     *
+     * Usage Context:
+     * - Host tests of a screen's notfound state
+     *
+     * Testing Support: This member is itself test support: it scripts what the fake does on a later
+     * call, so a test needs no mocking library.
+     *
+     * Related:
+     * - SdkError.NotFound and ErrorCode
+     * - failNextWith
+     * - The fake's class documentation, which lists every arming member
+     *
+     * Examples:
+     * // Arrange the fake first, then act and assert:
+     * circulation.failNextWithNotFound(ErrorCodes.RUN_NOT_FOUND)
+     * val result = circulation.cancel(runId)
+     *
+     * Created_on: 26th-Oct-2026
+     * Created_by: Rusty
+     * Updated_on: 8th-Dec-2026
+     * Updated_by: Rusty
+     * Reviewed_by: Tech Lead
+     * Review_date: N/A
+     * Domain_expert: Product Owner
+     * Related_tickets: N/A
+     */
     public fun failNextWithNotFound(code: ErrorCode) {
         nextError = SdkError.NotFound(code)
     }
 
-    /** Arms a not-found error from a registry code's string value. */
+    /**
+     * Arms a one-shot SdkError.NotFound from the code's string.
+     *
+     * Purpose: The string overload of failNextWithNotFound: it wraps the text in an ErrorCode and
+     * arms the same one-shot error, so a host test that only knows the registry string needs no
+     * opt-in and no import of the generated ErrorCodes object. The fake applies no SDK rule of its
+     * own, keeps the value in memory only and never reaches the core or the platform.
+     *
+     * Parameters:
+     * - code: the registry code's string, as the product's error registry spells it
+     *
+     * Returns: Nothing; the next member returns the error, as soon as the value is stored.
+     *
+     * Exceptions:
+     * - None: it stores a value or appends to a list and cannot throw
+     *
+     * Side Effects:
+     * - Replaces any error armed before and not yet consumed
+     * - No other state of the fake changes, and nothing is logged or posted
+     *
+     * Preconditions: None: a test may arm it at any point before the call it scripts.
+     *
+     * Postconditions: The next member answers Err(SdkError.NotFound(ErrorCode(code))). Every
+     * earlier recorded call is kept.
+     *
+     * Threading: The test thread: the fake is not synchronized, so a test arms it and calls it from
+     * one thread at a time, as runTest's scheduler does.
+     *
+     * Api Level: No API-level branch: a JVM test double with no platform call, identical on every
+     * API level.
+     *
+     * Platform Policy: No Play-policy or OEM rule applies: the fake reads no device data and asks
+     * for no permission.
+     *
+     * Foreign Side: None: the fake replaces the contract entirely, so no UniFFI binding or native
+     * call is involved.
+     *
+     * Cancellation: Not a suspend function: it returns at once, so there is no suspension point to
+     * cancel.
+     *
+     * Error Handling: Nothing to handle: arming cannot fail, and the scripted value is consumed by
+     * the next matching call.
+     *
+     * Performance: One field write or list append; no I/O and no work beyond storing the value.
+     *
+     * Visibility: Public on a public test fake, so host and SDK tests call it directly.
+     *
+     * Concurrency: Not thread-safe by design: a test arms it on the same thread that then makes the
+     * call it scripts.
+     *
+     * Usage Context:
+     * - Host tests written against registry strings
+     *
+     * Testing Support: This member is itself test support: it scripts what the fake does on a later
+     * call, so a test needs no mocking library.
+     *
+     * Related:
+     * - failNextWithNotFound(code: ErrorCode)
+     * - ErrorCode
+     * - The fake's class documentation, which lists every arming member
+     *
+     * Examples:
+     * // Arrange the fake first, then act and assert:
+     * circulation.failNextWithNotFound("RUN_NOT_FOUND")
+     * val result = circulation.cancel(runId)
+     *
+     * Created_on: 26th-Oct-2026
+     * Created_by: Rusty
+     * Updated_on: 8th-Dec-2026
+     * Updated_by: Rusty
+     * Reviewed_by: Tech Lead
+     * Review_date: N/A
+     * Domain_expert: Product Owner
+     * Related_tickets: N/A
+     */
     public fun failNextWithNotFound(code: String) {
         failNextWithNotFound(ErrorCode(code))
     }
 
-    /** Arms a retryable unavailable error for the next result-returning call. */
+    /**
+     * Arms a one-shot SdkError.Unavailable with code.
+     *
+     * Purpose: Arms the next member to fail with SdkError.Unavailable carrying code, so a host test
+     * drives a screen's unavailable state without building the error itself; the error is consumed
+     * by one call and later calls answer normally. The fake applies no SDK rule of its own, keeps
+     * the value in memory only and never reaches the core or the platform.
+     *
+     * Parameters:
+     * - code: the registry ErrorCode the error carries, used exactly as the test passes it
+     *
+     * Returns: Nothing; the next member returns the error, as soon as the value is stored.
+     *
+     * Exceptions:
+     * - None: it stores a value or appends to a list and cannot throw
+     *
+     * Side Effects:
+     * - Replaces any error armed before and not yet consumed
+     * - No other state of the fake changes, and nothing is logged or posted
+     *
+     * Preconditions: None: a test may arm it at any point before the call it scripts.
+     *
+     * Postconditions: The next member answers Err(SdkError.Unavailable(code)), then answers
+     * normally.
+     *
+     * Threading: The test thread: the fake is not synchronized, so a test arms it and calls it from
+     * one thread at a time, as runTest's scheduler does.
+     *
+     * Api Level: No API-level branch: a JVM test double with no platform call, identical on every
+     * API level.
+     *
+     * Platform Policy: No Play-policy or OEM rule applies: the fake reads no device data and asks
+     * for no permission.
+     *
+     * Foreign Side: None: the fake replaces the contract entirely, so no UniFFI binding or native
+     * call is involved.
+     *
+     * Cancellation: Not a suspend function: it returns at once, so there is no suspension point to
+     * cancel.
+     *
+     * Error Handling: Nothing to handle: arming cannot fail, and the scripted value is consumed by
+     * the next matching call.
+     *
+     * Performance: One field write or list append; no I/O and no work beyond storing the value.
+     *
+     * Visibility: Public on a public test fake, so host and SDK tests call it directly.
+     *
+     * Concurrency: Not thread-safe by design: a test arms it on the same thread that then makes the
+     * call it scripts.
+     *
+     * Usage Context:
+     * - Host tests of a screen's unavailable state
+     *
+     * Testing Support: This member is itself test support: it scripts what the fake does on a later
+     * call, so a test needs no mocking library.
+     *
+     * Related:
+     * - SdkError.Unavailable and ErrorCode
+     * - failNextWith
+     * - The fake's class documentation, which lists every arming member
+     *
+     * Examples:
+     * // Arrange the fake first, then act and assert:
+     * circulation.failNextWithUnavailable(ErrorCodes.RUN_NOT_FOUND)
+     * val result = circulation.cancel(runId)
+     *
+     * Created_on: 26th-Oct-2026
+     * Created_by: Rusty
+     * Updated_on: 8th-Dec-2026
+     * Updated_by: Rusty
+     * Reviewed_by: Tech Lead
+     * Review_date: N/A
+     * Domain_expert: Product Owner
+     * Related_tickets: N/A
+     */
     public fun failNextWithUnavailable(code: ErrorCode) {
         failNextWith(SdkError.Unavailable(detailCode = code))
     }
 
-    /** Arms a retryable unavailable error from a registry code's string value. */
+    /**
+     * Arms a one-shot SdkError.Unavailable from the code's string.
+     *
+     * Purpose: The string overload of failNextWithUnavailable: it wraps the text in an ErrorCode
+     * and arms the same one-shot error, so a host test that only knows the registry string needs no
+     * opt-in and no import of the generated ErrorCodes object. The fake applies no SDK rule of its
+     * own, keeps the value in memory only and never reaches the core or the platform.
+     *
+     * Parameters:
+     * - code: the registry code's string, as the product's error registry spells it
+     *
+     * Returns: Nothing; the next member returns the error, as soon as the value is stored.
+     *
+     * Exceptions:
+     * - None: it stores a value or appends to a list and cannot throw
+     *
+     * Side Effects:
+     * - Replaces any error armed before and not yet consumed
+     * - No other state of the fake changes, and nothing is logged or posted
+     *
+     * Preconditions: None: a test may arm it at any point before the call it scripts.
+     *
+     * Postconditions: The next member answers Err(SdkError.Unavailable(ErrorCode(code))). Every
+     * earlier recorded call is kept.
+     *
+     * Threading: The test thread: the fake is not synchronized, so a test arms it and calls it from
+     * one thread at a time, as runTest's scheduler does.
+     *
+     * Api Level: No API-level branch: a JVM test double with no platform call, identical on every
+     * API level.
+     *
+     * Platform Policy: No Play-policy or OEM rule applies: the fake reads no device data and asks
+     * for no permission.
+     *
+     * Foreign Side: None: the fake replaces the contract entirely, so no UniFFI binding or native
+     * call is involved.
+     *
+     * Cancellation: Not a suspend function: it returns at once, so there is no suspension point to
+     * cancel.
+     *
+     * Error Handling: Nothing to handle: arming cannot fail, and the scripted value is consumed by
+     * the next matching call.
+     *
+     * Performance: One field write or list append; no I/O and no work beyond storing the value.
+     *
+     * Visibility: Public on a public test fake, so host and SDK tests call it directly.
+     *
+     * Concurrency: Not thread-safe by design: a test arms it on the same thread that then makes the
+     * call it scripts.
+     *
+     * Usage Context:
+     * - Host tests written against registry strings
+     *
+     * Testing Support: This member is itself test support: it scripts what the fake does on a later
+     * call, so a test needs no mocking library.
+     *
+     * Related:
+     * - failNextWithUnavailable(code: ErrorCode)
+     * - ErrorCode
+     * - The fake's class documentation, which lists every arming member
+     *
+     * Examples:
+     * // Arrange the fake first, then act and assert:
+     * circulation.failNextWithUnavailable("RUN_NOT_FOUND")
+     * val result = circulation.cancel(runId)
+     *
+     * Created_on: 26th-Oct-2026
+     * Created_by: Rusty
+     * Updated_on: 8th-Dec-2026
+     * Updated_by: Rusty
+     * Reviewed_by: Tech Lead
+     * Review_date: N/A
+     * Domain_expert: Product Owner
+     * Related_tickets: N/A
+     */
     public fun failNextWithUnavailable(code: String) {
         failNextWithUnavailable(ErrorCode(code))
     }
 
-    /** Publishes a real pending-approval answer as `Loadable.Loaded`. */
+    /**
+     * Publishes approvals as Loaded.
+     *
+     * Purpose: Publishes approvals on pendingApprovals as Loadable.Loaded, ending the Loading
+     * state, so a host test drives an approval list through its loading, empty and populated states
+     * exactly as the real surface would after the core's first answer. The fake applies no SDK rule
+     * of its own, keeps the value in memory only and never reaches the core or the platform.
+     *
+     * Parameters:
+     * - approvals: the pending approvals to publish, newest first, possibly empty
+     *
+     * Returns: Nothing; collectors of pendingApprovals see the new value, as soon as the value is
+     * stored.
+     *
+     * Exceptions:
+     * - None: it stores a value or appends to a list and cannot throw
+     *
+     * Side Effects:
+     * - Sets pendingApprovals to Loaded(approvals)
+     * - No other state of the fake changes, and nothing is logged or posted
+     *
+     * Preconditions: None: a test may arm it at any point before the call it scripts.
+     *
+     * Postconditions: pendingApprovals holds Loaded(approvals) until the next emitApprovals. Every
+     * earlier recorded call is kept.
+     *
+     * Threading: The test thread: the fake is not synchronized, so a test arms it and calls it from
+     * one thread at a time, as runTest's scheduler does.
+     *
+     * Api Level: No API-level branch: a JVM test double with no platform call, identical on every
+     * API level.
+     *
+     * Platform Policy: No Play-policy or OEM rule applies: the fake reads no device data and asks
+     * for no permission.
+     *
+     * Foreign Side: None: the fake replaces the contract entirely, so no UniFFI binding or native
+     * call is involved.
+     *
+     * Cancellation: Not a suspend function: it returns at once, so there is no suspension point to
+     * cancel.
+     *
+     * Error Handling: Nothing to handle: arming cannot fail, and the scripted value is consumed by
+     * the next matching call.
+     *
+     * Performance: One field write or list append; no I/O and no work beyond storing the value.
+     *
+     * Visibility: Public on a public test fake, so host and SDK tests call it directly.
+     *
+     * Concurrency: Not thread-safe by design: a test arms it on the same thread that then makes the
+     * call it scripts.
+     *
+     * Usage Context:
+     * - Host tests of approval lists and prompts
+     *
+     * Testing Support: This member is itself test support: it scripts what the fake does on a later
+     * call, so a test needs no mocking library.
+     *
+     * Related:
+     * - pendingApprovals and Loadable
+     * - The fake's class documentation, which lists every arming member
+     *
+     * Examples:
+     * // Arrange the fake first, then act and assert:
+     * circulation.emitApprovals(listOf(pendingFixture))
+     *
+     * Created_on: 26th-Oct-2026
+     * Created_by: Rusty
+     * Updated_on: 8th-Dec-2026
+     * Updated_by: Rusty
+     * Reviewed_by: Tech Lead
+     * Review_date: N/A
+     * Domain_expert: Product Owner
+     * Related_tickets: N/A
+     */
     public fun emitApprovals(approvals: List<PendingApproval>) {
         _pendingApprovals.value = Loadable.Loaded(approvals)
     }
 
     /**
-     * Overrides the decision of the next approveStep or denyStep only; unscripted, approveStep
-     * answers APPROVED and denyStep DENIED.
+     * Sets the approval decision.
+     *
+     * Purpose: Sets the ApprovalDecision the next approveStep or denyStep reports in its
+     * ApprovalOutcome, once; later decisions report the defaults, APPROVED for approveStep and
+     * DENIED for denyStep, and approveCalls or denyCalls shows which member the screen called. The
+     * fake applies no SDK rule of its own, keeps the value in memory only and never reaches the
+     * core or the platform.
+     *
+     * Parameters:
+     * - decision: the ApprovalDecision the next decision call reports, used exactly as the test
+     *   passes it
+     *
+     * Returns: Nothing; the next decision call reports the value, as soon as the value is stored.
+     *
+     * Exceptions:
+     * - None: it stores a value or appends to a list and cannot throw
+     *
+     * Side Effects:
+     * - Replaces the scripted decision until one decision call consumes it
+     *
+     * Preconditions: None: a test may arm it at any point before the call it scripts.
+     *
+     * Postconditions: The next approveStep or denyStep reports decision, then the defaults return.
+     *
+     * Threading: The test thread: the fake is not synchronized, so a test arms it and calls it from
+     * one thread at a time, as runTest's scheduler does.
+     *
+     * Api Level: No API-level branch: a JVM test double with no platform call, identical on every
+     * API level.
+     *
+     * Platform Policy: No Play-policy or OEM rule applies: the fake reads no device data and asks
+     * for no permission.
+     *
+     * Foreign Side: None: the fake replaces the contract entirely, so no UniFFI binding or native
+     * call is involved.
+     *
+     * Cancellation: Not a suspend function: it returns at once, so there is no suspension point to
+     * cancel.
+     *
+     * Error Handling: Nothing to handle: arming cannot fail, and the scripted value is consumed by
+     * the next matching call.
+     *
+     * Performance: One field write or list append; no I/O and no work beyond storing the value.
+     *
+     * Visibility: Public on a public test fake, so host and SDK tests call it directly.
+     *
+     * Concurrency: Not thread-safe by design: a test arms it on the same thread that then makes the
+     * call it scripts.
+     *
+     * Usage Context:
+     * - Host tests of approval results
+     *
+     * Testing Support: This member is itself test support: it scripts what the fake does on a later
+     * call, so a test needs no mocking library.
+     *
+     * Related:
+     * - approveStep, denyStep and ApprovalOutcome
+     * - The fake's class documentation, which lists every arming member
+     *
+     * Examples:
+     * // Arrange the fake first, then act and assert:
+     * circulation.scriptDecision(ApprovalDecision.APPROVED)
+     * val outcome = circulation.approveStep(approvalId)
+     *
+     * Created_on: 26th-Oct-2026
+     * Created_by: Rusty
+     * Updated_on: 8th-Dec-2026
+     * Updated_by: Rusty
+     * Reviewed_by: Tech Lead
+     * Review_date: N/A
+     * Domain_expert: Product Owner
+     * Related_tickets: N/A
      */
     public fun scriptDecision(decision: ApprovalDecision) {
         scriptedDecision = decision
@@ -791,22 +2106,33 @@ public class FakeCirculation : Circulation {
 fake_account_example = """
 // android/sdk/testing-android/src/main/kotlin/{project_package_path}/sdk/testing/surfaces/FakeAccount.kt
 /*
-# FakeAccount
-In-memory fake of the public Account surface for host UI tests.
+# FakeAccount.kt (test fake)
+Declares FakeAccount, the scriptable fake of the public Account surface in :sdk:testing-android. A
+host test publishes a handshake, enables feature flags, scripts the OTP challenge and arms one-shot
+errors, including the refused-code error of verifyOtp, then asserts the sign-in, verify and language
+logs. Fixtures for the companion token and the device authorization are built in, so every account
+screen can be driven without the SDK, the session service or the core. It is not thread-safe by
+design: a test drives it from one thread, as runTest does.
 
 ## Provides
 - Scriptable OtpChallenge, language, handshake and supported-language StateFlows, reactive
   per-flag feature StateFlows, and call logs
 
-## Architecture Layer: testing
-## Bounded Context: testing
+## Related Files
+- The surface it fakes: Account in :sdk:members:api
+- The models it returns: OtpChallenge, CompanionToken and DeviceAuthorization
+
+## Architecture Layer: test support. May import the kernel, the shared core and gate domain
+contracts and the public api surfaces it fakes; never an adapter, the runtime or a platform service.
+## Bounded Context: testing, package {project_package}.sdk.testing.surfaces; the fake speaks the
+public surface's vocabulary and nothing else.
 ## Gradle Project: :sdk:testing-android
 ## Team: {team}
 
 Created_on: 26th-Oct-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 8th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tech Lead
 Review_date: N/A
 Domain_expert: Security Lead
@@ -852,12 +2178,63 @@ import {project_package}.sdk.shared.common.api.models.SdkResult
  * is `SdkError.CodeRefused` and not a sign-in prompt. The fake never asserts and never reaches
  * the core. Pairing calls also return deterministic synthetic fixtures.
  *
- * Implements: `Account`
+ * Implements:
+ * - Account: every member, answering from scripted values, built-in fixtures or one armed error
+ *
+ * Foreign Side:
+ * - None: the fake replaces the public surface entirely, so no gate, application service or native
+ *   call sits behind it
+ *
+ * Responsibilities:
+ * - Publish the handshake, languages and flags the test chooses
+ * - Answer sign-in and verify from scripts or armed errors
+ * - Log every sign-in, verify and language change
+ *
+ * Constructor Dependencies:
+ * - None: the fake starts empty and a test arms it through its public methods before the code under
+ *   test calls it
+ *
+ * Properties:
+ * - language, handshake and supportedLanguages: the flows a real surface exposes
+ * - signInCalls, verifyOtpCalls and setLanguageCalls: log copies
+ *
+ * Api Level: No API-level branch: a JVM test double with no platform call, identical on every API
+ * level.
+ *
+ * Platform Policy: No Play-policy or OEM rule applies: the fake reads no device data and asks for
+ * no permission.
+ *
+ * Threading: The test thread: the fake is not synchronized, so a test arms it and calls it from one
+ * thread at a time, as runTest's scheduler does. The feature-flag map is the one synchronized
+ * member.
+ *
+ * Error Handling:
+ * - An armed error is returned by the next member and cleared
+ * - failNextVerifyWithCodeRefused arms the refused-code error for verifyOtp
+ *
+ * Invariants:
+ * - handshake starts at NotReceived until publishHandshake
+ * - Every sign-in and verify is logged before it answers
+ *
+ * Lifecycle: Created fresh by each host test and discarded with it; it holds no resource that needs
+ * closing.
+ *
+ * Performance Characteristics: A list append or a field read per call; no I/O and no delay.
+ *
+ * Testing Support: The fake is the testing support itself: a host test constructs it, injects it
+ * where the surface is used and asserts its call logs.
+ *
+ * Usage Context:
+ * - Host tests of sign-in, language, pairing and device-authorization screens
+ *
+ * Related Types:
+ * - Account, OtpChallenge and Handshake
+ * - SdkError and CompanionToken
  *
  * Created_on: 26th-Oct-2026
  * Created_by: Rusty
- * Updated_on: N/A
- * Updated_by: N/A
+ * Updated_on: 8th-Dec-2026
+ * Updated_by: Rusty
  * Reviewed_by: Tech Lead
  * Review_date: N/A
  * Domain_expert: Security Lead
@@ -902,7 +2279,80 @@ public class FakeAccount : Account {
     public override val supportedLanguages: StateFlow<List<LanguageTag>> =
         mutableSupportedLanguages.asStateFlow()
 
-    /** Publishes a handshake; its languages become `supportedLanguages`, as on the real surface. */
+    /**
+     * Publishes a received handshake.
+     *
+     * Purpose: Publishes value on handshake and its languages on supportedLanguages, as the real
+     * surface does after a successful handshake read, so a host test drives update-required,
+     * consent and language screens from one fixture. The fake applies no SDK rule of its own, keeps
+     * the value in memory only and never reaches the core or the platform.
+     *
+     * Parameters:
+     * - value: the Handshake.Received fixture to publish, used exactly as the test passes it
+     *
+     * Returns: Nothing; collectors see the new handshake and languages, as soon as the value is
+     * stored.
+     *
+     * Exceptions:
+     * - None: it stores a value or appends to a list and cannot throw
+     *
+     * Side Effects:
+     * - Sets handshake and supportedLanguages together
+     * - No other state of the fake changes, and nothing is logged or posted
+     *
+     * Preconditions: None: a test may arm it at any point before the call it scripts.
+     *
+     * Postconditions: handshake holds value and supportedLanguages its languages. Every earlier
+     * recorded call is kept.
+     *
+     * Threading: The test thread: the fake is not synchronized, so a test arms it and calls it from
+     * one thread at a time, as runTest's scheduler does.
+     *
+     * Api Level: No API-level branch: a JVM test double with no platform call, identical on every
+     * API level.
+     *
+     * Platform Policy: No Play-policy or OEM rule applies: the fake reads no device data and asks
+     * for no permission.
+     *
+     * Foreign Side: None: the fake replaces the contract entirely, so no UniFFI binding or native
+     * call is involved.
+     *
+     * Cancellation: Not a suspend function: it returns at once, so there is no suspension point to
+     * cancel.
+     *
+     * Error Handling: Nothing to handle: arming cannot fail, and the scripted value is consumed by
+     * the next matching call.
+     *
+     * Performance: One field write or list append; no I/O and no work beyond storing the value.
+     *
+     * Visibility: Public on a public test fake, so host and SDK tests call it directly.
+     *
+     * Concurrency: Not thread-safe by design: a test arms it on the same thread that then makes the
+     * call it scripts.
+     *
+     * Usage Context:
+     * - Host tests of update, consent and language screens
+     *
+     * Testing Support: This member is itself test support: it scripts what the fake does on a later
+     * call, so a test needs no mocking library.
+     *
+     * Related:
+     * - handshake and supportedLanguages
+     * - The fake's class documentation, which lists every arming member
+     *
+     * Examples:
+     * // Arrange the fake first, then act and assert:
+     * account.publishHandshake(receivedFixture)
+     *
+     * Created_on: 26th-Oct-2026
+     * Created_by: Rusty
+     * Updated_on: 8th-Dec-2026
+     * Updated_by: Rusty
+     * Reviewed_by: Tech Lead
+     * Review_date: N/A
+     * Domain_expert: Security Lead
+     * Related_tickets: N/A
+     */
     public fun publishHandshake(value: Handshake.Received) {
         mutableHandshake.value = value
         mutableSupportedLanguages.value = value.supportedLanguages
@@ -920,22 +2370,310 @@ public class FakeAccount : Account {
     /** Every setLanguage call this fake received, in order. */
     public val setLanguageCalls: List<LanguageTag> get() = setLanguageLog.toList()
 
-    /** Arms the next suspend member to answer this error instead of the scripted result. */
+    /**
+     * Arms a one-shot SdkError.
+     *
+     * Purpose: Arms the next account member to fail with error, so a host test covers a screen's
+     * error state; the error is consumed by one call and later calls answer from their scripts and
+     * fixtures again. The fake applies no SDK rule of its own, keeps the value in memory only and
+     * never reaches the core or the platform.
+     *
+     * Parameters:
+     * - error: the SdkError the next member returns, used exactly as the test passes it
+     *
+     * Returns: Nothing; the next member returns the error, as soon as the value is stored.
+     *
+     * Exceptions:
+     * - None: it stores a value or appends to a list and cannot throw
+     *
+     * Side Effects:
+     * - Replaces any error armed before and not yet consumed
+     * - No other state of the fake changes, and nothing is logged or posted
+     *
+     * Preconditions: None: a test may arm it at any point before the call it scripts.
+     *
+     * Postconditions: The next member answers Err(error), then answers normally.
+     *
+     * Threading: The test thread: the fake is not synchronized, so a test arms it and calls it from
+     * one thread at a time, as runTest's scheduler does.
+     *
+     * Api Level: No API-level branch: a JVM test double with no platform call, identical on every
+     * API level.
+     *
+     * Platform Policy: No Play-policy or OEM rule applies: the fake reads no device data and asks
+     * for no permission.
+     *
+     * Foreign Side: None: the fake replaces the contract entirely, so no UniFFI binding or native
+     * call is involved.
+     *
+     * Cancellation: Not a suspend function: it returns at once, so there is no suspension point to
+     * cancel.
+     *
+     * Error Handling: Nothing to handle: arming cannot fail, and the scripted value is consumed by
+     * the next matching call.
+     *
+     * Performance: One field write or list append; no I/O and no work beyond storing the value.
+     *
+     * Visibility: Public on a public test fake, so host and SDK tests call it directly.
+     *
+     * Concurrency: Not thread-safe by design: a test arms it on the same thread that then makes the
+     * call it scripts.
+     *
+     * Usage Context:
+     * - Host tests of sign-in and pairing error states
+     *
+     * Testing Support: This member is itself test support: it scripts what the fake does on a later
+     * call, so a test needs no mocking library.
+     *
+     * Related:
+     * - SdkError and failNextVerifyWithCodeRefused
+     * - The fake's class documentation, which lists every arming member
+     *
+     * Examples:
+     * // Arrange the fake first, then act and assert:
+     * account.failNextWith(SdkError.NotInitialised)
+     * val result = account.signIn(phone)
+     *
+     * Created_on: 26th-Oct-2026
+     * Created_by: Rusty
+     * Updated_on: 8th-Dec-2026
+     * Updated_by: Rusty
+     * Reviewed_by: Tech Lead
+     * Review_date: N/A
+     * Domain_expert: Security Lead
+     * Related_tickets: N/A
+     */
     public fun failNextWith(error: SdkError) {
         nextError = error
     }
 
-    /** Arms the next verifyOtp to answer SdkError.CodeRefused with the refused-code code. */
+    /**
+     * Arms the refused-code error for the next verifyOtp.
+     *
+     * Purpose: Arms the next verifyOtp to fail with SdkError.CodeRefused carrying UNAUTHENTICATED,
+     * the error the real surface returns for a wrong code, so a host test covers the retry path of
+     * its code-entry screen without building the internal-API error itself. The fake applies no SDK
+     * rule of its own, keeps the value in memory only and never reaches the core or the platform.
+     *
+     * Parameters:
+     * - None: the error is always CodeRefused with UNAUTHENTICATED, used exactly as the test passes
+     *   it
+     *
+     * Returns: Nothing; the next verifyOtp returns the error, as soon as the value is stored.
+     *
+     * Exceptions:
+     * - None: it stores a value or appends to a list and cannot throw
+     *
+     * Side Effects:
+     * - Arms a verify-only error that sign-in never consumes
+     * - No other state of the fake changes, and nothing is logged or posted
+     *
+     * Preconditions: None: a test may arm it at any point before the call it scripts.
+     *
+     * Postconditions: The next verifyOtp answers Err(CodeRefused), then answers normally.
+     *
+     * Threading: The test thread: the fake is not synchronized, so a test arms it and calls it from
+     * one thread at a time, as runTest's scheduler does.
+     *
+     * Api Level: No API-level branch: a JVM test double with no platform call, identical on every
+     * API level.
+     *
+     * Platform Policy: No Play-policy or OEM rule applies: the fake reads no device data and asks
+     * for no permission.
+     *
+     * Foreign Side: None: the fake replaces the contract entirely, so no UniFFI binding or native
+     * call is involved.
+     *
+     * Cancellation: Not a suspend function: it returns at once, so there is no suspension point to
+     * cancel.
+     *
+     * Error Handling: Nothing to handle: arming cannot fail, and the scripted value is consumed by
+     * the next matching call.
+     *
+     * Performance: One field write or list append; no I/O and no work beyond storing the value.
+     *
+     * Visibility: Public on a public test fake, so host and SDK tests call it directly.
+     *
+     * Concurrency: Not thread-safe by design: a test arms it on the same thread that then makes the
+     * call it scripts.
+     *
+     * Usage Context:
+     * - Host tests of a wrong one-time code
+     *
+     * Testing Support: This member is itself test support: it scripts what the fake does on a later
+     * call, so a test needs no mocking library.
+     *
+     * Related:
+     * - verifyOtp and SdkError.CodeRefused
+     * - The fake's class documentation, which lists every arming member
+     *
+     * Examples:
+     * // Arrange the fake first, then act and assert:
+     * account.failNextVerifyWithCodeRefused()
+     * val result = account.verifyOtp(challenge, code)
+     *
+     * Created_on: 26th-Oct-2026
+     * Created_by: Rusty
+     * Updated_on: 8th-Dec-2026
+     * Updated_by: Rusty
+     * Reviewed_by: Tech Lead
+     * Review_date: N/A
+     * Domain_expert: Security Lead
+     * Related_tickets: N/A
+     */
     public fun failNextVerifyWithCodeRefused() {
         nextVerifyError = SdkError.CodeRefused(ErrorCodes.UNAUTHENTICATED)
     }
 
-    /** Sets the challenge the next signIn returns. */
+    /**
+     * Sets the sign-in challenge.
+     *
+     * Purpose: Sets the OtpChallenge every later signIn returns, replacing the built-in fixture, so
+     * a host test controls the expiry and the resend delay its code-entry screen renders. The fake
+     * applies no SDK rule of its own, keeps the value in memory only and never reaches the core or
+     * the platform.
+     *
+     * Parameters:
+     * - challenge: the OtpChallenge signIn returns from now on, used exactly as the test passes it
+     *
+     * Returns: Nothing; later sign-ins return the challenge, as soon as the value is stored.
+     *
+     * Exceptions:
+     * - None: it stores a value or appends to a list and cannot throw
+     *
+     * Side Effects:
+     * - Replaces the scripted challenge
+     * - No other state of the fake changes, and nothing is logged or posted
+     *
+     * Preconditions: None: a test may arm it at any point before the call it scripts.
+     *
+     * Postconditions: Every later signIn without an armed error returns it.
+     *
+     * Threading: The test thread: the fake is not synchronized, so a test arms it and calls it from
+     * one thread at a time, as runTest's scheduler does.
+     *
+     * Api Level: No API-level branch: a JVM test double with no platform call, identical on every
+     * API level.
+     *
+     * Platform Policy: No Play-policy or OEM rule applies: the fake reads no device data and asks
+     * for no permission.
+     *
+     * Foreign Side: None: the fake replaces the contract entirely, so no UniFFI binding or native
+     * call is involved.
+     *
+     * Cancellation: Not a suspend function: it returns at once, so there is no suspension point to
+     * cancel.
+     *
+     * Error Handling: Nothing to handle: arming cannot fail, and the scripted value is consumed by
+     * the next matching call.
+     *
+     * Performance: One field write or list append; no I/O and no work beyond storing the value.
+     *
+     * Visibility: Public on a public test fake, so host and SDK tests call it directly.
+     *
+     * Concurrency: Not thread-safe by design: a test arms it on the same thread that then makes the
+     * call it scripts.
+     *
+     * Usage Context:
+     * - Host tests of resend timers and expiry
+     *
+     * Testing Support: This member is itself test support: it scripts what the fake does on a later
+     * call, so a test needs no mocking library.
+     *
+     * Related:
+     * - signIn and OtpChallenge
+     * - The fake's class documentation, which lists every arming member
+     *
+     * Examples:
+     * // Arrange the fake first, then act and assert:
+     * account.scriptChallenge(challengeFixture)
+     * val challenge = account.signIn(phone)
+     *
+     * Created_on: 26th-Oct-2026
+     * Created_by: Rusty
+     * Updated_on: 8th-Dec-2026
+     * Updated_by: Rusty
+     * Reviewed_by: Tech Lead
+     * Review_date: N/A
+     * Domain_expert: Security Lead
+     * Related_tickets: N/A
+     */
     public fun scriptChallenge(challenge: OtpChallenge) {
         nextChallenge = challenge
     }
 
-    /** Enables one feature flag and emits `true` to every active collector of `isEnabled(flag)`. */
+    /**
+     * Enables one feature flag.
+     *
+     * Purpose: Turns the flag on in the flow isEnabled(flag) returns, creating the flow if needed,
+     * so a host test shows the entry point a flag guards; the flag map is synchronized, so the call
+     * is safe even while a screen collects the flow. The fake applies no SDK rule of its own, keeps
+     * the value in memory only and never reaches the core or the platform.
+     *
+     * Parameters:
+     * - flag: the feature name to enable, used exactly as the test passes it
+     *
+     * Returns: Nothing; collectors of isEnabled(flag) see true, as soon as the value is stored.
+     *
+     * Exceptions:
+     * - None: it stores a value or appends to a list and cannot throw
+     *
+     * Side Effects:
+     * - Sets the flag's StateFlow to true
+     * - No other state of the fake changes, and nothing is logged or posted
+     *
+     * Preconditions: None: a test may arm it at any point before the call it scripts.
+     *
+     * Postconditions: isEnabled(flag) holds true. Every earlier recorded call is kept.
+     *
+     * Threading: The test thread: the fake is not synchronized, so a test arms it and calls it from
+     * one thread at a time, as runTest's scheduler does.
+     *
+     * Api Level: No API-level branch: a JVM test double with no platform call, identical on every
+     * API level.
+     *
+     * Platform Policy: No Play-policy or OEM rule applies: the fake reads no device data and asks
+     * for no permission.
+     *
+     * Foreign Side: None: the fake replaces the contract entirely, so no UniFFI binding or native
+     * call is involved.
+     *
+     * Cancellation: Not a suspend function: it returns at once, so there is no suspension point to
+     * cancel.
+     *
+     * Error Handling: Nothing to handle: arming cannot fail, and the scripted value is consumed by
+     * the next matching call.
+     *
+     * Performance: One field write or list append; no I/O and no work beyond storing the value.
+     *
+     * Visibility: Public on a public test fake, so host and SDK tests call it directly.
+     *
+     * Concurrency: Safe with a concurrent isEnabled: the flag map is guarded by @Synchronized and
+     * the flow update is atomic.
+     *
+     * Usage Context:
+     * - Host tests of feature-gated entry points
+     *
+     * Testing Support: This member is itself test support: it scripts what the fake does on a later
+     * call, so a test needs no mocking library.
+     *
+     * Related:
+     * - isEnabled and Handshake.features
+     * - The fake's class documentation, which lists every arming member
+     *
+     * Examples:
+     * // Arrange the fake first, then act and assert:
+     * account.enableFeature("companion_pairing")
+     *
+     * Created_on: 26th-Oct-2026
+     * Created_by: Rusty
+     * Updated_on: 8th-Dec-2026
+     * Updated_by: Rusty
+     * Reviewed_by: Tech Lead
+     * Review_date: N/A
+     * Domain_expert: Security Lead
+     * Related_tickets: N/A
+     */
     public fun enableFeature(flag: String) {
         featureFlow(flag).value = true
     }
@@ -1015,21 +2753,33 @@ in `:sdk:testing-android` and is not declared here (testing-strategy [examples.g
 example = """
 // android/sdk/testing/src/main/kotlin/{project_package_path}/sdk/testing/fakes/FakeAgentCore.kt
 /*
-# FakeAgentCore
-Answers the core contract in JVM tests.
+# FakeAgentCore.kt (test fake)
+Declares FakeAgentCore, the fake of AgentCoreContract in :sdk:testing. It records each call by name,
+answers startRun with a fixed RunStatus and fails one call when armed, so an application test drives
+the code under test through the allowed and the refused path without the real adapter, the platform
+or the core. The fake holds no platform type, keeps no state beyond what its constructor or arming
+call set, and is created fresh by each test that needs it; it is not thread-safe by design, because
+a test drives it from one thread.
 
 ## Provides
-- Call recording and a one-shot core error
+- FakeAgentCore: the scriptable AgentCoreContract that records each call by name, answers startRun
+  with a fixed RunStatus and fails one call when armed
 
-## Architecture Layer: testing
-## Bounded Context: testing
+## Related Files
+- The contract it fakes: AgentCoreContract in the shared domain
+- The application tests that use it: the lending and members application tests
+
+## Architecture Layer: test support. May import the kernel, the shared core and gate domain
+contracts and the public api surfaces it fakes; never an adapter, the runtime or a platform service.
+## Bounded Context: testing, package {project_package}.sdk.testing.fakes; the fake speaks the
+shared core contract's vocabulary and nothing else.
 ## Gradle Project: :sdk:testing
 ## Team: {team}
 
 Created_on: 22nd-Oct-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 8th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tech Lead
 Review_date: N/A
 Domain_expert: Product Owner
@@ -1110,21 +2860,33 @@ public class FakeAgentCore : AgentCoreContract {
 
 // android/sdk/testing/src/main/kotlin/{project_package_path}/sdk/testing/fakes/FakePermissionGate.kt
 /*
-# FakePermissionGate
-Answers permission checks for a JVM test.
+# FakePermissionGate.kt (test fake)
+Declares FakePermissionGate, the fake of PermissionGateContract in :sdk:testing. It answers check
+with every required kind Granted or Denied, as its allowed flag says, and mayStartRun with that
+flag, so an application test drives the code under test through the allowed and the refused path
+without the real adapter, the platform or the core. The fake holds no platform type, keeps no state
+beyond what its constructor or arming call set, and is created fresh by each test that needs it; it
+is not thread-safe by design, because a test drives it from one thread.
 
 ## Provides
-- A permission snapshot containing every requested kind
+- FakePermissionGate: the scriptable PermissionGateContract that answers check with every required
+  kind Granted or Denied, as its allowed flag says, and mayStartRun with that flag
 
-## Architecture Layer: testing
-## Bounded Context: testing
+## Related Files
+- The contract it fakes: PermissionGateContract in the shared domain
+- The application tests that use it: the lending and members application tests
+
+## Architecture Layer: test support. May import the kernel, the shared core and gate domain
+contracts and the public api surfaces it fakes; never an adapter, the runtime or a platform service.
+## Bounded Context: testing, package {project_package}.sdk.testing.fakes; the fake speaks the
+shared core contract's vocabulary and nothing else.
 ## Gradle Project: :sdk:testing
 ## Team: {team}
 
 Created_on: 22nd-Oct-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 8th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tech Lead
 Review_date: N/A
 Domain_expert: Product Owner
@@ -1162,21 +2924,34 @@ public class FakePermissionGate(
 
 // android/sdk/testing/src/main/kotlin/{project_package_path}/sdk/testing/fakes/FakeConsentGate.kt
 /*
-# FakeConsentGate
-Answers consent checks for a JVM test.
+# FakeConsentGate.kt (test fake)
+Declares FakeConsentGate, the fake of ConsentGateContract in :sdk:testing. It answers check with Ok
+or PortError.Denied, and isGranted with its allowed flag, so an application test drives the code
+under test through the allowed and the refused path without the real adapter, the platform or the
+core. The fake holds no platform type, keeps no state beyond what its constructor or arming call
+set, and is created fresh by each test that needs it; it is not thread-safe by design, because a
+test drives it from one thread. It is not thread-safe by design: a test drives it from one thread,
+as runTest does.
 
 ## Provides
-- The configured answer for the requested sharing purposes
+- FakeConsentGate: the scriptable ConsentGateContract that answers check with Ok or
+  PortError.Denied, and isGranted with its allowed flag
 
-## Architecture Layer: testing
-## Bounded Context: testing
+## Related Files
+- The contract it fakes: ConsentGateContract in the shared domain
+- The application tests that use it: the lending and members application tests
+
+## Architecture Layer: test support. May import the kernel, the shared core and gate domain
+contracts and the public api surfaces it fakes; never an adapter, the runtime or a platform service.
+## Bounded Context: testing, package {project_package}.sdk.testing.fakes; the fake speaks the
+shared core contract's vocabulary and nothing else.
 ## Gradle Project: :sdk:testing
 ## Team: {team}
 
 Created_on: 22nd-Oct-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 8th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tech Lead
 Review_date: N/A
 Domain_expert: Product Owner
@@ -1204,22 +2979,33 @@ public class FakeConsentGate(
 example = """
 // android/sdk/testing-android/src/main/kotlin/{project_package_path}/sdk/testing/surfaces/FakeDiagnostics.kt
 /*
-# FakeDiagnostics
-The diagnostics surface fake: records each host entry and answers an empty redacted bundle.
+# FakeDiagnostics.kt (test fake)
+Declares FakeDiagnostics, the recording fake of the public Diagnostics surface in
+:sdk:testing-android. log records every HostLogEntry a screen writes, entries returns them in order,
+and exportRedactedLogs answers an empty RedactedLogBundle, so a host test asserts what its code
+logged without the SDK's ring buffer or redactor. The fake keeps entries only in memory, never sends
+anything, and is discarded with the test. A host test reads entries() after the code under test ran.
+It is not thread-safe by design: a test drives it from one thread, as runTest does.
 
 ## Provides
 - In-memory HostLogEntry capture so a test asserts what the release logger forwarded without an SDK
   call
 
-## Architecture Layer: testing
-## Bounded Context: testing
+## Related Files
+- The surface it fakes: Diagnostics in :sdk:lending:api
+- The model it records: HostLogEntry in :sdk:lending:api
+
+## Architecture Layer: test support. May import the kernel, the shared core and gate domain
+contracts and the public api surfaces it fakes; never an adapter, the runtime or a platform service.
+## Bounded Context: testing, package {project_package}.sdk.testing.surfaces; the fake speaks the
+public surface's vocabulary and nothing else.
 ## Gradle Project: :sdk:testing-android
 ## Team: {team}
 
 Created_on: 26th-Oct-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 8th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tech Lead
 Review_date: N/A
 Domain_expert: Product Owner
@@ -1236,7 +3022,78 @@ import {project_package}.sdk.shared.common.api.models.SdkResult
 public class FakeDiagnostics : Diagnostics {
     private val recorded = mutableListOf<HostLogEntry>()
 
-    /** The entries a test asserts, in call order. */
+    /**
+     * Returns every logged entry in order.
+     *
+     * Purpose: Gives a host test the entries its code logged through Diagnostics.log, in the order
+     * they were logged, as a copy, so an assertion can never race a later log call or change the
+     * fake's record. The fake applies no SDK rule of its own, keeps the value in memory only and
+     * never reaches the core or the platform.
+     *
+     * Parameters:
+     * - None: it reads the fake's own record, used exactly as the test passes it
+     *
+     * Returns: A copy of every HostLogEntry logged so far, oldest first.
+     *
+     * Exceptions:
+     * - None: copying the record cannot throw
+     *
+     * Side Effects:
+     * - None: the record is copied, never cleared
+     * - No other state of the fake changes, and nothing is logged or posted
+     *
+     * Preconditions: None: it may be called before or after any log call.
+     *
+     * Postconditions: The record is unchanged and the caller holds its own copy.
+     *
+     * Threading: The test thread: the fake is not synchronized, so a test arms it and calls it from
+     * one thread at a time, as runTest's scheduler does.
+     *
+     * Api Level: No API-level branch: a JVM test double with no platform call, identical on every
+     * API level.
+     *
+     * Platform Policy: No Play-policy or OEM rule applies: the fake reads no device data and asks
+     * for no permission.
+     *
+     * Foreign Side: None: the fake replaces the contract entirely, so no UniFFI binding or native
+     * call is involved.
+     *
+     * Cancellation: Not a suspend function: it returns at once, so there is no suspension point to
+     * cancel.
+     *
+     * Error Handling: Nothing to handle: copying a list cannot fail.
+     *
+     * Performance: One list copy of the recorded entries.
+     *
+     * Visibility: Public on a public test fake, so host and SDK tests call it directly.
+     *
+     * Concurrency: Not thread-safe by design: a test arms it on the same thread that then makes the
+     * call it scripts.
+     *
+     * Usage Context:
+     * - Host tests that assert what a screen logged
+     *
+     * Testing Support: This member is itself test support: it exposes what the code under test
+     * logged.
+     *
+     * Related:
+     * - log and HostLogEntry
+     * - The fake's class documentation, which lists every arming member
+     *
+     * Examples:
+     * // Arrange the fake first, then act and assert:
+     * diagnostics.log(entry)
+     * assertEquals(listOf(entry), diagnostics.entries())
+     *
+     * Created_on: 26th-Oct-2026
+     * Created_by: Rusty
+     * Updated_on: 8th-Dec-2026
+     * Updated_by: Rusty
+     * Reviewed_by: Tech Lead
+     * Review_date: N/A
+     * Domain_expert: Product Owner
+     * Related_tickets: N/A
+     */
     public fun entries(): List<HostLogEntry> = recorded.toList()
 
     public override suspend fun exportRedactedLogs(): SdkResult<RedactedLogBundle> =

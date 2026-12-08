@@ -184,23 +184,37 @@ object in the same project takes `class.toml` too, and its `attach`/`detach` tak
 output_example = """
 // android/sdk/kiosk/infrastructure/src/main/kotlin/{project_package_path}/sdk/kiosk/infrastructure/components/{Project}CallScreeningService.kt
 /*
-# {Project}CallScreeningService
-The system-bound call-screening component.
+# {Project}CallScreeningService.kt (Android component)
+The system-bound call-screening component of :sdk:kiosk:infrastructure. Android binds it for
+incoming calls while the host holds ROLE_CALL_SCREENING and expects an answer within a short
+deadline. The file maps the platform Call to the kernel IncomingCall, hands it to
+DeviceComponentService through DeviceComponentRegistry and answers with the core's CallVerdict. It
+owns the always-answer rule: ALLOW when the SDK is not ready, the core is late or the scope stops.
+It never parses a call log, stores a number or logs a caller detail; the decision is the core's.
 
 ## Provides
 - The onScreenCall bridge from the platform's Call to the core's screening push
 - The always-answer rule: ALLOW when the SDK is not ready, the core is late or consent is missing
 - No number parsing and no call log: the adapter maps the Call, the core decides
 
-## Architecture Layer: infrastructure
-## Bounded Context: kiosk
+## Related Files
+- The registry the component reads: DeviceComponentRegistry.kt in this package
+- The forwarders the root calls: services/factories/DeviceFactory.kt
+- The screening port: application/orchestration/services/DeviceComponentService.kt
+- The deadline constant: constants/DeviceInfrastructureConstants.kt
+
+## Architecture Layer: infrastructure. May import the Android framework, the module's application
+service and domain enums and the kernel; never the api layer, the composition root or another
+module.
+## Bounded Context: kiosk, package {project_package}.sdk.kiosk.infrastructure.components; the
+component speaks the kiosk module's device vocabulary only.
 ## Gradle Project: :sdk:kiosk:infrastructure
 ## Team: {team}
 
 Created_on: 22nd-Oct-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 8th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tech Lead
 Review_date: N/A
 Domain_expert: Product Owner
@@ -230,8 +244,6 @@ import {project_package}.sdk.shared.observability.application.LogEvent
 import {project_package}.sdk.shared.observability.application.SdkLog
 
 /**
- * The system-bound call-screening service of the SDK.
- *
  * Purpose: Android binds this service for incoming calls the user's contacts do not cover while
  * the host holds `ROLE_CALL_SCREENING`, and expects the service to answer every call within the
  * platform's short deadline. The component does one thing: hand the `Call` to
@@ -242,12 +254,27 @@ import {project_package}.sdk.shared.observability.application.SdkLog
  * consent is missing, or the core did not answer before the deadline (§10 D31). It reads no call
  * log, stores no number and logs no caller detail.
  *
- * Implements: `android.telecom.CallScreeningService`
+ * Implements:
+ * - android.telecom.CallScreeningService: onScreenCall answers every screened call exactly once
+ *   through respondToCall
+ * - onDestroy detaches the component from DeviceComponentRegistry before the base class tears the
+ *   service down
  *
- * Guarantees:
- * - `respondToCall` is called exactly once for every `onScreenCall`
- * - The answer is `ALLOW` when the SDK cannot decide, never a silent hang
- * - No caller number reaches a log line
+ * Responsibilities:
+ * - Map the platform Call.Details to IncomingCall: a tel handle parsed to PhoneNumber, the display
+ *   name, the verification status and the creation time
+ * - Push the call through DeviceComponentService.screenCall on the SDK scope, bounded by
+ *   SCREEN_CALL_DEADLINE_MS
+ * - Answer exactly once: the verdict when it arrives in time, ALLOW otherwise
+ *
+ * Constructor Dependencies:
+ * - None: the system instantiates the service with its no-argument constructor, so the service, the
+ *   scope and the deadline come from DeviceComponentRegistry and DeviceInfrastructureConstants at
+ *   call time
+ *
+ * Properties:
+ * - None of its own: the only state is the answered flag local to one onScreenCall, so two calls
+ *   never share a response
  *
  * Threading: The system calls `onScreenCall` on a binder thread; the component hands the call to
  * the registry, which posts to the SDK scope and answers before the deadline. The component itself
@@ -261,10 +288,39 @@ import {project_package}.sdk.shared.observability.application.SdkLog
  * honoured because this component reads only the `Call` it is handed (play-policy,
  * `_cross_target` §1.3).
  *
+ * Error Handling:
+ * - An empty registry slot logs COMPONENT_NOT_INITIALISED and answers ALLOW at once
+ * - A late, failed or cancelled screening answers ALLOW from the main-loop deadline or the
+ *   completion handler; nothing is rethrown to the binder
+ *
+ * Invariants:
+ * - respondToCall is called exactly once for every onScreenCall
+ * - The answer is ALLOW when the SDK cannot decide, never a silent hang
+ * - No caller number reaches a log line
+ *
+ * Lifecycle: The system creates the service when it binds the screening role and destroys it when
+ * it unbinds; it keeps no state between calls and onDestroy detaches it from the registry so no
+ * work reaches a dead instance.
+ *
+ * Performance Characteristics: One coroutine launch and one main-loop post per call; the core's
+ * screening call dominates and the deadline caps the wait at SCREEN_CALL_DEADLINE_MS.
+ *
+ * Testing Support: Robolectric drives onScreenCall with a fake DeviceComponentService: an empty
+ * slot, a verdict in time and a core that never answers, asserting one respondToCall each time.
+ *
+ * Usage Context:
+ * - Declared in the kiosk manifest fragment and bound by the system for the call-screening role the
+ *   host requested
+ * - DeviceComponentService.screenCall is the only SDK code it calls
+ *
+ * Related Types:
+ * - IncomingCall, CallVerdict and CallerVerification in :sdk:shared:core:domain
+ * - DeviceComponentRegistry and DeviceComponentService
+ *
  * Created_on: 22nd-Oct-2026
  * Created_by: Rusty
- * Updated_on: N/A
- * Updated_by: N/A
+ * Updated_on: 8th-Dec-2026
+ * Updated_by: Rusty
  * Reviewed_by: Tech Lead
  * Review_date: N/A
  * Domain_expert: Product Owner
@@ -395,9 +451,14 @@ internal class {Project}CallScreeningService : CallScreeningService() {
 
 // android/sdk/kiosk/infrastructure/src/main/kotlin/{project_package_path}/sdk/kiosk/infrastructure/components/DeviceComponentRegistry.kt
 /*
-# DeviceComponentRegistry
-The kiosk module's single volatile slot linking system-bound Android components and services (own
-file per L-148).
+# DeviceComponentRegistry.kt (component registry)
+The kiosk module's one registry of system-bound components, in :sdk:kiosk:infrastructure.
+DeviceFactory fills it when initialize runs and clears it on shutdown; the accessibility,
+notification-listener and call-screening components find the component service and the SDK scope
+through it, and the adapters read the live accessibility service and posted notifications from it.
+It owns the notification listener's ServiceState and every rebind request, and its reset drops every
+live link, observers included, so nothing a component still holds reaches a stopped SDK. It holds no
+business rule.
 
 ## Provides
 - Thread-safe `@Volatile` slots for `DeviceComponentService`, SDK `CoroutineScope`, the live
@@ -405,8 +466,16 @@ file per L-148).
 - The notification listener's `ServiceState` and its rebind request
 - One idempotent `reset` that clears every slot together on shutdown
 
-## Architecture Layer: infrastructure
-## Bounded Context: kiosk
+## Related Files
+- The forwarders the composition root calls: services/factories/DeviceFactory.kt
+- The listener that reports through it: {Project}NotificationListenerService.kt
+- The state it publishes: domain/models/types/enums/ServiceState.kt
+
+## Architecture Layer: infrastructure. May import the Android framework, the module's application
+service and domain enums and the kernel; never the api layer, the composition root or another
+module.
+## Bounded Context: kiosk, package {project_package}.sdk.kiosk.infrastructure.components; the
+slot serves only this module's components and adapters.
 ## Gradle Project: :sdk:kiosk:infrastructure
 ## Team: {team}
 
@@ -438,18 +507,70 @@ import {project_package}.sdk.kiosk.domain.models.types.enums.ServiceState
  *
  * Purpose: Gives the module's adapters and components one slot to find each other without an
  * interface and without a global mutable service locator: `install` fills `service` and `scope`
- * when `initialize` runs, a component attaches itself in its connect callback, and an adapter
- * reads the live platform object it needs. The slot is the module's only cross-layer runtime
- * seam; infrastructure never imports `:sdk:runtime`, so `DeviceFactory` forwards `install` and
- * `reset` to the composition root. The registry also owns the notification listener's
- * `ServiceState` and its rebind request: a listener bound before `initialize` unbinds itself, so
- * `install` asks the system to bind it again, and `reset` clears the service, the scope and every
- * live component together on shutdown, so no listener can attach to a stopped SDK.
+ * when `initialize` runs, a component attaches itself in its connect callback, and an adapter reads
+ * the live platform object it needs. The slot is the module's only cross-layer runtime seam;
+ * infrastructure never imports `:sdk:runtime`, so `DeviceFactory` forwards `install` and `reset` to
+ * the composition root. The registry also owns the notification listener's `ServiceState` and every
+ * rebind request: `connectListener` refuses a listener while the slot is empty, `install` asks for
+ * the rebind once the slot is filled, and `disconnectListener` asks again when a refused listener
+ * unbinds after that request, so the rebind is never lost to the race.
  *
- * Threading: `service`, `scope`, `accessibility`, `postedProvider` and `listener` are all
- * `@Volatile`; `attach`/`detach` are called on the component's callback thread and the fields are
- * read from the SDK scope. `install` and `reset` run on the caller's thread during
- * `initialize` and `shutdown`.
+ * Implements:
+ * - No interface: an internal object, the one registry the module has, so there is no second
+ *   implementation to choose
+ * - The services rule's [registers] shape: service, attach and detach, plus the listener state and
+ *   its rebind requests
+ *
+ * Responsibilities:
+ * - Hold the component service, the SDK scope, the live accessibility service and the
+ *   posted-notification provider in volatile slots
+ * - Publish the notification listener's ServiceState and request every rebind it needs
+ * - Clear every slot and every notification observer in one idempotent reset
+ *
+ * Constructor Dependencies:
+ * - None: a Kotlin object, created on first use; install supplies the service, the scope and the
+ *   context the rebind component name needs
+ *
+ * Properties:
+ * - service and scope: the component service and the SDK scope, set by install and cleared by reset
+ * - listenerState: the listener ServiceState flow, Disabled until a listener connects
+ *
+ * Threading: `service`, `scope`, `accessibility`, `postedProvider` and `listener` are `@Volatile`;
+ * the connect and disconnect callbacks run on the main thread, `install` and `reset` on the
+ * caller's thread during `initialize` and `shutdown`, and the observer set is guarded by its own
+ * monitor.
+ *
+ * Api Level: No API-level branch: the registry is plain Kotlin over platform types that exist from
+ * the shared minSdk floor (min-sdk-and-api-levels.toml).
+ *
+ * Platform Policy: The registry requests the listener rebind only for the SDK's own component,
+ * never asks for notification access itself, and drops every live link on shutdown.
+ *
+ * Error Handling:
+ * - A refused rebind (SecurityException) is caught: the listener stays unbound until the next
+ *   request
+ * - Every other member stores or clears a reference and cannot fail
+ *
+ * Invariants:
+ * - A listener is Attached only while the service slot is filled
+ * - After reset no observer, provider or component remains and the state is Disabled
+ *
+ * Lifecycle: Lives for the process: install fills it on every initialize, reset empties it on every
+ * shutdown, and a later initialize fills it again with the new graph.
+ *
+ * Performance Characteristics: Every member is a volatile read or write or a short synchronized
+ * copy of the observer set; nothing allocates per notification beyond that copy.
+ *
+ * Testing Support: Robolectric tests drive the real listener service against it on API 33, 34 and
+ * 35 and reset it before and after every test.
+ *
+ * Usage Context:
+ * - DeviceFactory.installComponents and detachComponents, called by ComponentsPhase
+ * - The listener, accessibility and call-screening components and the notification adapters
+ *
+ * Related Types:
+ * - DeviceComponentService, ServiceState and StatusBarNotification
+ * - DeviceFactory and {Project}NotificationListenerService
  *
  * Created_on: 22nd-Oct-2026
  * Created_by: Rusty
@@ -482,10 +603,11 @@ internal object DeviceComponentRegistry {
     private val listenerStateFlow: MutableStateFlow<ServiceState> =
         MutableStateFlow(ServiceState.Disabled)
 
+    private val observers = mutableSetOf<(StatusBarNotification, Boolean) -> Unit>()
+
     /**
-     * The notification listener's state: `Disabled` while none is connected, `NotInitialised`
-     * when one connected before `initialize` and unbound itself, and `Attached` while one serves
-     * an initialised SDK.
+     * The listener state: Disabled while none is connected, NotInitialised after a refused early
+     * connect, Attached while one serves the SDK.
      */
     public val listenerState: StateFlow<ServiceState> = listenerStateFlow.asStateFlow()
 
@@ -498,32 +620,238 @@ internal object DeviceComponentRegistry {
     }
 
     /**
-     * Returns the live component the system attached, or null before its first callback.
+     * Returns the live component the system attached, or null.
      *
      * Purpose: The module's one cross-project factory builds the graph before Android creates the
-     * component, so it reads this slot through a provider rather than holding an instance. It never
-     * blocks.
+     * accessibility component, so the factory reads this slot through a provider rather than
+     * holding an instance; each render or text entry calls it again and sees a service that
+     * connected after wiring. It never blocks and never creates anything.
+     *
+     * Parameters:
+     * - None: it reads the slot the component's attach callback filled
+     *
+     * Returns: The attached component as Any, or null before its first connect or after reset.
+     *
+     * Exceptions:
+     * - None: a volatile read cannot fail and nothing is thrown
+     *
+     * Side Effects:
+     * - None: the slot is read, never changed, and nothing is logged or posted
+     *
+     * Preconditions: None; it may be called before install and after reset.
+     *
+     * Postconditions: The registry is unchanged and the caller holds a reference or null.
+     *
+     * Threading: Any thread: the slot is volatile, so the caller sees the latest attach.
+     *
+     * Api Level: No API-level branch: the registry is plain Kotlin over platform types that exist
+     * from the shared minSdk floor (min-sdk-and-api-levels.toml).
+     *
+     * Platform Policy: No Play-policy step happens here: the registry only stores references the
+     * system handed to a component, reads no user data and requests no permission.
+     *
+     * Cancellation: Not a suspend function: it runs to completion on the calling thread, so no
+     * suspension point exists for a cancellation to stop.
+     *
+     * Error Handling: Null is the only failure signal; the caller maps it to Unavailable.
+     *
+     * Performance: One volatile read; no allocation and no lock.
+     *
+     * Visibility: Public inside the internal object, so only :sdk:kiosk:infrastructure can call it.
+     *
+     * Concurrency: Safe with a concurrent attach or detach: the read sees one or the other.
+     *
+     * Usage Context:
+     * - DeviceFactory.accessibilityService, the provider every adapter reads
+     *
+     * Testing Support: Robolectric attaches a test service and asserts the same instance comes
+     * back.
+     *
+     * Related:
+     * - attach and detach, which fill and clear the slot
+     * - DeviceFactory
+     *
+     * Examples:
+     * val live: AccessibilityService? =
+     *     DeviceComponentRegistry.attached() as? AccessibilityService
+     *
+     * Created_on: 22nd-Oct-2026
+     * Created_by: Rusty
+     * Updated_on: 8th-Dec-2026
+     * Updated_by: Rusty
+     * Reviewed_by: Tech Lead
+     * Review_date: N/A
+     * Domain_expert: Product Owner
+     * Related_tickets: N/A
      */
     public fun attached(): Any? = accessibility
 
-    /** Registers the active-notifications provider of the bound notification listener. */
-    public fun attachListener(value: () -> Array<StatusBarNotification>?) {
-        postedProvider = value
-    }
-
-    /** Clears the provider if it is still `value`; true when this call detached it. */
-    public fun detachListener(value: () -> Array<StatusBarNotification>?): Boolean {
-        if (postedProvider !== value) return false
-        postedProvider = null
+    /**
+     * Attaches a connected listener's provider and reports `Attached`; while the service slot is
+     * still empty it reports `NotInitialised` instead and returns false, and the listener unbinds.
+     *
+     * Purpose: Applies the empty-slot rule when the notification listener connects: with the
+     * service slot filled it registers the listener's active-notifications provider and reports
+     * Attached; with the slot still empty it reports NotInitialised and returns false, and the
+     * listener then logs and unbinds itself, so no listener stays attached to an SDK that never
+     * started.
+     *
+     * Parameters:
+     * - provider: the listener's own active-notifications lambda, kept by identity so its
+     *   disconnect can tell whether it is still attached
+     *
+     * Returns: True when the provider is attached; false when the slot was empty and the listener
+     * must unbind.
+     *
+     * Exceptions:
+     * - None: it compares and stores references and never throws
+     *
+     * Side Effects:
+     * - Sets the provider slot and publishes Attached, or publishes NotInitialised and leaves the
+     *   provider unchanged
+     *
+     * Preconditions: Called from onListenerConnected, once per connection of one instance.
+     *
+     * Postconditions: The state is Attached with this provider, or NotInitialised with none.
+     *
+     * Threading: The main thread, where the system delivers onListenerConnected to the listener.
+     *
+     * Api Level: No API-level branch: the registry is plain Kotlin over platform types that exist
+     * from the shared minSdk floor (min-sdk-and-api-levels.toml).
+     *
+     * Platform Policy: No Play-policy step happens here: the registry only stores references the
+     * system handed to a component, reads no user data and requests no permission.
+     *
+     * Cancellation: Not a suspend function: it runs to completion on the calling thread, so no
+     * suspension point exists for a cancellation to stop.
+     *
+     * Error Handling: An empty slot is not an error: the false result makes the listener unbind.
+     *
+     * Performance: One volatile read, one volatile write and one StateFlow update.
+     *
+     * Visibility: Public inside the internal object, so only :sdk:kiosk:infrastructure can call it.
+     *
+     * Concurrency: install may fill the slot right after the empty check; the refused listener's
+     * disconnect then requests the rebind again.
+     *
+     * Usage Context:
+     * - {Project}NotificationListenerService.onListenerConnected, called on every new connection
+     *
+     * Testing Support: Robolectric connects a listener before and after install on API 33-35.
+     *
+     * Related:
+     * - disconnectListener and install
+     * - ServiceState
+     *
+     * Examples:
+     * if (!DeviceComponentRegistry.connectListener(posted)) {
+     *     SdkLog.warn(LogEvent.COMPONENT_NOT_INITIALISED)
+     *     requestUnbind()
+     * }
+     *
+     * Created_on: 22nd-Oct-2026
+     * Created_by: Rusty
+     * Updated_on: 8th-Dec-2026
+     * Updated_by: Rusty
+     * Reviewed_by: Tech Lead
+     * Review_date: N/A
+     * Domain_expert: Product Owner
+     * Related_tickets: N/A
+     */
+    public fun connectListener(provider: () -> Array<StatusBarNotification>?): Boolean {
+        if (service == null) {
+            listenerStateFlow.value = ServiceState.NotInitialised
+            return false
+        }
+        postedProvider = provider
+        listenerStateFlow.value = ServiceState.Attached
         return true
     }
 
-    /** Publishes the notification listener's state; the listener reports each transition. */
-    public fun reportListener(state: ServiceState) {
-        listenerStateFlow.value = state
+    /**
+     * Handles a listener disconnect or destroy once; a second report finds nothing to do.
+     *
+     * Purpose: The one place a listener connection ends. An attached provider is cleared and the
+     * state becomes Disabled; a listener refused before initialize keeps NotInitialised until
+     * install, unless install already filled the slot, which means its rebind request may have
+     * reached the system while this listener was still bound. In both cases a rebind is requested
+     * while the SDK is active, so a destroyed or unbound listener comes back attached, and a report
+     * after shutdown asks for nothing.
+     *
+     * Parameters:
+     * - provider: the reporting instance's lambda; only the attached provider is cleared, so a
+     *   stale instance cannot detach a newer one
+     *
+     * Returns: Nothing; the outcome is the published ServiceState and the rebind request.
+     *
+     * Exceptions:
+     * - None: a refused rebind is caught inside requestListenerRebind
+     *
+     * Side Effects:
+     * - Clears the provider slot when it held this provider
+     * - Publishes Disabled and requests one rebind while the service slot is filled
+     *
+     * Preconditions: Called from onListenerDisconnected or onDestroy of the listener.
+     *
+     * Postconditions: No provider of this instance remains; the state is Disabled, or
+     * NotInitialised before install, or unchanged after a second report.
+     *
+     * Threading: The main thread, where the system delivers both of the listener callbacks.
+     *
+     * Api Level: No API-level branch: the registry is plain Kotlin over platform types that exist
+     * from the shared minSdk floor (min-sdk-and-api-levels.toml).
+     *
+     * Platform Policy: No Play-policy step happens here: the registry only stores references the
+     * system handed to a component, reads no user data and requests no permission.
+     *
+     * Cancellation: Not a suspend function: it runs to completion on the calling thread, so no
+     * suspension point exists for a cancellation to stop.
+     *
+     * Error Handling: Nothing to handle: every path either changes state once or returns.
+     *
+     * Performance: A few volatile reads and writes and at most one binder call for the rebind.
+     *
+     * Visibility: Public inside the internal object, so only :sdk:kiosk:infrastructure can call it.
+     *
+     * Concurrency: Idempotent per connection: onDestroy reports again through the base class, and
+     * that second report returns at once.
+     *
+     * Usage Context:
+     * - {Project}NotificationListenerService.onListenerDisconnected and its own onDestroy
+     *
+     * Testing Support: Robolectric covers a destroy while attached, a destroy after shutdown and a
+     * connect that raced install, on API 33, 34 and 35.
+     *
+     * Related:
+     * - connectListener, install and requestListenerRebind
+     * - ServiceState
+     *
+     * Examples:
+     * public override fun onListenerDisconnected() {
+     *     super.onListenerDisconnected()
+     *     DeviceComponentRegistry.disconnectListener(posted)
+     * }
+     *
+     * Created_on: 22nd-Oct-2026
+     * Created_by: Rusty
+     * Updated_on: 8th-Dec-2026
+     * Updated_by: Rusty
+     * Reviewed_by: Tech Lead
+     * Review_date: N/A
+     * Domain_expert: Product Owner
+     * Related_tickets: N/A
+     */
+    public fun disconnectListener(provider: () -> Array<StatusBarNotification>?) {
+        val wasAttached: Boolean = postedProvider === provider
+        if (wasAttached) postedProvider = null
+        val refused: Boolean = listenerStateFlow.value == ServiceState.NotInitialised
+        // Business rule: a listener refused before initialize stays NotInitialised until install.
+        if (!wasAttached && (!refused || service == null)) return
+        listenerStateFlow.value = ServiceState.Disabled
+        // Edge case: a refused connect may unbind after install asked for the rebind while it was
+        // still bound, so its disconnect asks again once the slot is filled.
+        if (service != null) requestListenerRebind()
     }
-
-    private val observers = mutableSetOf<(StatusBarNotification, Boolean) -> Unit>()
 
     public fun observe(observer: (StatusBarNotification, Boolean) -> Unit): () -> Unit {
         synchronized(observers) { observers.add(observer) }
@@ -537,8 +865,73 @@ internal object DeviceComponentRegistry {
 
     public fun posted(): Array<StatusBarNotification>? = postedProvider?.invoke()
 
-    /** Looks up a live posted `StatusBarNotification` by key without leaking platform types to
-     * domain. */
+    /**
+     * Looks up a live posted StatusBarNotification by key without leaking platform types to domain.
+     *
+     * Purpose: Lets NotificationReplyAdapter find the live notification behind a NotificationKey,
+     * so the reply action is taken from the posted entry and never from a copy. The lookup goes
+     * through the attached provider, so it returns null whenever no listener serves the SDK, before
+     * install and after reset alike.
+     *
+     * Parameters:
+     * - key: the StatusBarNotification key the domain snapshot carried as a NotificationKey value
+     *
+     * Returns: The posted notification with that key, or null when it is gone or unreadable.
+     *
+     * Exceptions:
+     * - SecurityException from the platform when access was revoked; the adapter maps it to
+     *   PortError.Denied
+     *
+     * Side Effects:
+     * - One binder read of the active notifications; nothing is stored or logged
+     *
+     * Preconditions: A listener is attached; otherwise the answer is null.
+     *
+     * Postconditions: The registry is unchanged and the caller holds the live entry or null.
+     *
+     * Threading: The adapter's injected dispatcher; the provider call is a binder read.
+     *
+     * Api Level: No API-level branch: the registry is plain Kotlin over platform types that exist
+     * from the shared minSdk floor (min-sdk-and-api-levels.toml).
+     *
+     * Platform Policy: No Play-policy step happens here: the registry only stores references the
+     * system handed to a component, reads no user data and requests no permission.
+     *
+     * Cancellation: Not a suspend function: it runs to completion on the calling thread, so no
+     * suspension point exists for a cancellation to stop.
+     *
+     * Error Handling: Null for a missing entry; the platform's refusal propagates to the adapter.
+     *
+     * Performance: One binder read and a linear scan of the posted notifications.
+     *
+     * Visibility: Public inside the internal object, so only :sdk:kiosk:infrastructure can call it.
+     *
+     * Concurrency: A concurrent disconnect makes the read see null or a still-valid entry.
+     *
+     * Usage Context:
+     * - NotificationReplyAdapter, before it sends a reply action
+     *
+     * Testing Support: Robolectric posts a notification through a connected listener and reads it
+     * back.
+     *
+     * Related:
+     * - posted and NotificationReplyAdapter
+     * - NotificationKey
+     *
+     * Examples:
+     * // Inside NotificationReplyAdapter, before the reply action is sent:
+     * val live: StatusBarNotification? =
+     *     DeviceComponentRegistry.activeNotification(key.value)
+     *
+     * Created_on: 22nd-Oct-2026
+     * Created_by: Rusty
+     * Updated_on: 8th-Dec-2026
+     * Updated_by: Rusty
+     * Reviewed_by: Tech Lead
+     * Review_date: N/A
+     * Domain_expert: Product Owner
+     * Related_tickets: N/A
+     */
     public fun activeNotification(key: String): StatusBarNotification? =
         postedProvider?.invoke()?.firstOrNull { it.key == key }
 
@@ -550,6 +943,66 @@ internal object DeviceComponentRegistry {
      * set, `install` asks the system to bind the listener again, unless one is already attached,
      * so notification access works without the user toggling it. Called through
      * `DeviceFactory.installComponents`.
+     *
+     * Parameters:
+     * - value: the component service the components hand their callbacks to
+     * - sdkScope: the SDK scope components post their work on
+     * - context: the application context naming the listener component
+     *
+     * Returns: Nothing; the slots are filled and a rebind may be requested.
+     *
+     * Exceptions:
+     * - None: a refused rebind is caught inside requestListenerRebind
+     *
+     * Side Effects:
+     * - Fills the service, scope and listener-name slots
+     * - Requests the listener rebind when no provider is attached
+     *
+     * Preconditions: Called by ComponentsPhase through DeviceFactory before initialize returns.
+     *
+     * Postconditions: The service and scope are set; a listener that connects next attaches.
+     *
+     * Threading: The caller's thread during initialize; every slot it writes is volatile.
+     *
+     * Api Level: No API-level branch: the registry is plain Kotlin over platform types that exist
+     * from the shared minSdk floor (min-sdk-and-api-levels.toml).
+     *
+     * Platform Policy: No Play-policy step happens here: the registry only stores references the
+     * system handed to a component, reads no user data and requests no permission.
+     *
+     * Cancellation: Not a suspend function: it runs to completion on the calling thread, so no
+     * suspension point exists for a cancellation to stop.
+     *
+     * Error Handling: Nothing to report: storing three references cannot fail.
+     *
+     * Performance: Three volatile writes and at most one binder call for the rebind.
+     *
+     * Visibility: Public inside the internal object, so only :sdk:kiosk:infrastructure can call it.
+     *
+     * Concurrency: An early connect may check the slot just before it is filled; that listener's
+     * disconnect requests the rebind again.
+     *
+     * Usage Context:
+     * - DeviceFactory.installComponents, called by ComponentsPhase during initialize
+     *
+     * Testing Support: Robolectric asserts one rebind per install while no provider is attached.
+     *
+     * Related:
+     * - reset, connectListener and disconnectListener
+     * - DeviceFactory
+     *
+     * Examples:
+     * DeviceComponentRegistry.install(service, sdkScope, context)
+     * check(DeviceComponentRegistry.service === service)
+     *
+     * Created_on: 22nd-Oct-2026
+     * Created_by: Rusty
+     * Updated_on: 8th-Dec-2026
+     * Updated_by: Rusty
+     * Reviewed_by: Tech Lead
+     * Review_date: N/A
+     * Domain_expert: Product Owner
+     * Related_tickets: N/A
      */
     public fun install(value: DeviceComponentService, sdkScope: CoroutineScope, context: Context) {
         listener = android.content.ComponentName(
@@ -565,9 +1018,69 @@ internal object DeviceComponentRegistry {
      * Clears the service, the scope and every live component together; idempotent.
      *
      * Purpose: `ComponentsPhase.detachAll` calls it through `DeviceFactory.detachComponents` on
-     * shutdown, before the core closes. A listener or accessibility service the system still
-     * holds then finds the empty slot and takes its not-initialised path, so nothing it reads
-     * reaches a stopped SDK. A second call finds nothing to clear.
+     * shutdown, before the core closes. It clears the service, the scope, the live accessibility
+     * service, the notification provider, the listener name and every registered notification
+     * observer, and publishes Disabled. A listener or service the system still holds then finds the
+     * empty slot and takes its not-initialised path, and an observer from the stopped graph never
+     * runs again. A second call finds nothing to clear.
+     *
+     * Parameters:
+     * - None: every slot it clears belongs to the registry itself
+     *
+     * Returns: Nothing; the registry is empty when it returns.
+     *
+     * Exceptions:
+     * - None: clearing references and a set cannot fail
+     *
+     * Side Effects:
+     * - Clears every slot and the observer set and publishes Disabled
+     *
+     * Preconditions: None; it is safe before install and safe twice.
+     *
+     * Postconditions: No service, scope, component, provider or observer remains.
+     *
+     * Threading: The caller's thread during shutdown; the observer set is cleared under its lock.
+     *
+     * Api Level: No API-level branch: the registry is plain Kotlin over platform types that exist
+     * from the shared minSdk floor (min-sdk-and-api-levels.toml).
+     *
+     * Platform Policy: No Play-policy step happens here: the registry only stores references the
+     * system handed to a component, reads no user data and requests no permission.
+     *
+     * Cancellation: Not a suspend function: it runs to completion on the calling thread, so no
+     * suspension point exists for a cancellation to stop.
+     *
+     * Error Handling: Nothing to report: the reset is total and idempotent.
+     *
+     * Performance: A handful of volatile writes and one synchronized clear.
+     *
+     * Visibility: Public inside the internal object, so only :sdk:kiosk:infrastructure can call it.
+     *
+     * Concurrency: A callback racing it sees the old or the empty slot, never a half state.
+     *
+     * Usage Context:
+     * - DeviceFactory.detachComponents, called by ComponentsPhase.detachAll on shutdown
+     *
+     * Testing Support: Robolectric registers an observer, resets and posts a notification,
+     * asserting the observer never runs.
+     *
+     * Related:
+     * - install and observe
+     * - ComponentsPhase
+     *
+     * Examples:
+     * // On shutdown, through DeviceFactory.detachComponents:
+     * DeviceComponentRegistry.reset()
+     * check(DeviceComponentRegistry.service == null)
+     *
+     * Created_on: 22nd-Oct-2026
+     * Created_by: Rusty
+     * Updated_on: 8th-Dec-2026
+     * Updated_by: Rusty
+     * Reviewed_by: Tech Lead
+     * Review_date: N/A
+     * Domain_expert: Product Owner
+     * Related_tickets: N/A
      */
     public fun reset() {
         service = null
@@ -575,12 +1088,74 @@ internal object DeviceComponentRegistry {
         accessibility = null
         postedProvider = null
         listener = null
+        synchronized(observers) { observers.clear() }
         listenerStateFlow.value = ServiceState.Disabled
     }
 
     /**
-     * Asks the system to bind the notification listener again. It does nothing before `install`
-     * or after `reset`, and a refusal leaves the listener unbound until the next request.
+     * Asks the system to bind the notification listener again; nothing before install or after
+     * reset.
+     *
+     * Purpose: The one call to NotificationListenerService.requestRebind for the SDK's own listener
+     * component. install calls it when the slot is filled and no provider is attached, and
+     * disconnectListener calls it after an unexpected disconnect or a refused early connect while
+     * the SDK is active. A refusal leaves the listener unbound until the next request.
+     *
+     * Parameters:
+     * - None: the component name comes from the slot install filled
+     *
+     * Returns: Nothing; the system binds the listener later if it allows the request.
+     *
+     * Exceptions:
+     * - None escape: SecurityException from a refused rebind is caught
+     *
+     * Side Effects:
+     * - One binder call asking the notification manager to rebind the listener
+     *
+     * Preconditions: install has set the listener component name; otherwise it returns.
+     *
+     * Postconditions: A rebind is requested, or nothing happened because no name is set.
+     *
+     * Threading: The caller's thread: initialize's caller or the listener's main thread.
+     *
+     * Api Level: No API-level branch: the registry is plain Kotlin over platform types that exist
+     * from the shared minSdk floor (min-sdk-and-api-levels.toml).
+     *
+     * Platform Policy: It only asks to rebind the SDK's own listener; the user's
+     * notification-access grant decides whether the system complies.
+     *
+     * Cancellation: Not a suspend function: it runs to completion on the calling thread, so no
+     * suspension point exists for a cancellation to stop.
+     *
+     * Error Handling: A SecurityException means the user revoked access; it is swallowed.
+     *
+     * Performance: One binder call when a name is set; otherwise a single volatile read.
+     *
+     * Visibility: Public inside the internal object, so only :sdk:kiosk:infrastructure can call it.
+     *
+     * Concurrency: Duplicate requests are harmless: the system binds a listener at most once.
+     *
+     * Usage Context:
+     * - install and disconnectListener in this registry
+     *
+     * Testing Support: Robolectric counts the rebind requests through its listener shadow.
+     *
+     * Related:
+     * - install and disconnectListener
+     * - NotificationListenerService.requestRebind
+     *
+     * Examples:
+     * // After an unexpected disconnect while the SDK is active:
+     * DeviceComponentRegistry.requestListenerRebind()
+     *
+     * Created_on: 22nd-Oct-2026
+     * Created_by: Rusty
+     * Updated_on: 8th-Dec-2026
+     * Updated_by: Rusty
+     * Reviewed_by: Tech Lead
+     * Review_date: N/A
+     * Domain_expert: Product Owner
+     * Related_tickets: N/A
      */
     public fun requestListenerRebind() {
         val component: android.content.ComponentName = listener ?: return
@@ -594,16 +1169,29 @@ internal object DeviceComponentRegistry {
 
 // android/sdk/kiosk/infrastructure/src/main/kotlin/{project_package_path}/sdk/kiosk/infrastructure/components/{Project}NotificationListenerService.kt
 /*
-# {Project}NotificationListenerService
-Registers the bound notification listener and forwards posted and removed entries.
+# {Project}NotificationListenerService.kt (Android component)
+The system-bound notification listener of :sdk:kiosk:infrastructure. It forwards posted and removed
+notifications to the registry's observers and lends its active notifications to the adapters while
+it serves an initialised SDK. Every connection state goes through DeviceComponentRegistry: a connect
+before initialize is refused and unbinds, a disconnect or a destroy ends the connection once and
+asks for a rebind while the SDK is active. The file holds no business rule and reads only what the
+user granted through notification access in system settings.
 
 ## Provides
 - Registers the bound notification listener and forwards posted and removed entries
 - Reports NotInitialised, Attached and Disabled through the registry, and asks for a rebind after
   an unexpected disconnect while the SDK is active
 
-## Architecture Layer: infrastructure
-## Bounded Context: kiosk
+## Related Files
+- The registry the component reads: DeviceComponentRegistry.kt in this package
+- The forwarders the root calls: services/factories/DeviceFactory.kt
+- The adapters that read through it: adapters/NotificationSnapshotAdapter.kt
+
+## Architecture Layer: infrastructure. May import the Android framework, the module's application
+service and domain enums and the kernel; never the api layer, the composition root or another
+module.
+## Bounded Context: kiosk, package {project_package}.sdk.kiosk.infrastructure.components; the
+listener feeds the kiosk module's notification snapshots.
 ## Gradle Project: :sdk:kiosk:infrastructure
 ## Team: {team}
 
@@ -621,21 +1209,82 @@ package {project_package}.sdk.kiosk.infrastructure.components
 import android.service.notification.StatusBarNotification
 
 import {project_package}.sdk.kernel.annotations.{Project}InternalApi
-import {project_package}.sdk.kiosk.domain.models.types.enums.ServiceState
 import {project_package}.sdk.shared.observability.application.LogEvent
 import {project_package}.sdk.shared.observability.application.SdkLog
 
 /**
  * Binds lookup of live reply actions to the system listener lifecycle.
  *
- * Purpose: The system may bind the listener at boot, before `initialize` fills the registry. A
- * connect with an empty service slot reports `ServiceState.NotInitialised`, calls
- * `requestUnbind()` and registers nothing, so no listener stays attached to an SDK that never
- * started (the empty-slot row of android/services.toml); `DeviceComponentRegistry.install` asks
- * for the rebind once the slot is filled. A connect with a filled slot registers the provider and
- * reports `Attached`. A disconnect of the attached listener while the SDK is active reports
- * `Disabled` and asks the system for a rebind, as the services rule's interrupt row requires; a
- * disconnect after shutdown finds the slot empty and asks for nothing.
+ * Purpose: The system may bind the listener at boot, before `initialize` fills the registry.
+ * `DeviceComponentRegistry.connectListener` checks the empty slot: an empty slot reports
+ * `ServiceState.NotInitialised` and the listener calls `requestUnbind()` and registers nothing (the
+ * empty-slot row of android/services.toml), while a filled slot registers the provider and reports
+ * `Attached`. A disconnect and a destroy both report through `disconnectListener`, which ends the
+ * connection once: the attached listener reports `Disabled` and asks for a rebind while the SDK is
+ * active, as the services rule's interrupt row requires, and a refused listener asks again when
+ * install filled the slot during its unbind. A report after shutdown finds the slot empty and asks
+ * for nothing.
+ *
+ * Implements:
+ * - android.service.notification.NotificationListenerService: it overrides onListenerConnected,
+ *   onListenerDisconnected, onNotificationPosted, onNotificationRemoved and onDestroy
+ *
+ * Responsibilities:
+ * - Report every connection change to DeviceComponentRegistry and unbind when refused
+ * - Forward posted and removed notifications to the registry's observers
+ * - Lend its active notifications through the provider while attached
+ *
+ * Constructor Dependencies:
+ * - None: the system instantiates the listener with its no-argument constructor; the registry is
+ *   the only collaborator
+ *
+ * Properties:
+ * - posted: the provider lambda over activeNotifications, registered by identity so a stale
+ *   instance never detaches a newer one
+ *
+ * Threading: The system delivers every callback on the main thread; the registry calls are short
+ * volatile operations and the observers hop to the SDK scope themselves.
+ *
+ * Api Level: NotificationListenerService, requestUnbind and requestRebind exist from the shared
+ * minSdk floor, so no branch is needed.
+ *
+ * Platform Policy: The user grants notification access; the listener reads only what that grant
+ * allows and never asks for the access itself.
+ *
+ * Error Handling:
+ * - An empty slot is the not-initialised path: log, report and unbind, never a throw
+ * - A refused rebind is caught inside the registry
+ *
+ * Invariants:
+ * - The provider is attached only while the service slot is filled
+ * - Each connection ends through disconnectListener exactly once
+ *
+ * Lifecycle: Bound by the system while notification access is granted; it connects, may be
+ * disconnected and rebound, and its destroy reports through the registry before the base class
+ * tears it down.
+ *
+ * Performance Characteristics: One registry call per callback; each posted or removed entry is
+ * copied once to the observer list.
+ *
+ * Testing Support: Robolectric builds the service with buildService, drives connect, disconnect and
+ * destroy on API 33, 34 and 35, and counts unbind and rebind requests.
+ *
+ * Usage Context:
+ * - Declared in the kiosk manifest fragment and bound by the system once the user grants
+ *   notification access
+ *
+ * Related Types:
+ * - DeviceComponentRegistry, ServiceState and StatusBarNotification
+ * - NotificationSnapshotAdapter
+ *
+ * Created_on: 22nd-Oct-2026
+ * Created_by: Rusty
+ * Updated_on: 8th-Dec-2026
+ * Updated_by: Rusty
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Product Owner
+ * Related_tickets: N/A
  */
 @OptIn({Project}InternalApi::class)
 internal class {Project}NotificationListenerService :
@@ -652,29 +1301,22 @@ internal class {Project}NotificationListenerService :
 
     public override fun onListenerConnected() {
         super.onListenerConnected()
-        // Edge case: bound before initialize; the empty slot is checked before registration.
-        if (DeviceComponentRegistry.service == null) {
+        // Edge case: bound before initialize; the registry checks the empty slot first.
+        if (!DeviceComponentRegistry.connectListener(posted)) {
             SdkLog.warn(LogEvent.COMPONENT_NOT_INITIALISED)
-            DeviceComponentRegistry.reportListener(ServiceState.NotInitialised)
             requestUnbind()
-            return
         }
-        DeviceComponentRegistry.attachListener(posted)
-        DeviceComponentRegistry.reportListener(ServiceState.Attached)
     }
 
     public override fun onListenerDisconnected() {
-        val wasAttached: Boolean = DeviceComponentRegistry.detachListener(posted)
         super.onListenerDisconnected()
-        // Business rule: an unexpected disconnect while the SDK is active asks for a rebind.
-        if (wasAttached && DeviceComponentRegistry.service != null) {
-            DeviceComponentRegistry.reportListener(ServiceState.Disabled)
-            DeviceComponentRegistry.requestListenerRebind()
-        }
+        DeviceComponentRegistry.disconnectListener(posted)
     }
 
     public override fun onDestroy() {
-        DeviceComponentRegistry.detachListener(posted)
+        // The base class reports onListenerDisconnected from onDestroy; the registry handles the
+        // first report and ignores the second, so a destroy is handled even without that call.
+        DeviceComponentRegistry.disconnectListener(posted)
         super.onDestroy()
     }
 }

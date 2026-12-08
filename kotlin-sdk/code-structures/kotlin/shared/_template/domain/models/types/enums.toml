@@ -157,13 +157,18 @@ The enum takes `enum.toml` with an `Entries:` list, the companion `companion.tom
 output_example = """
 // android/sdk/kernel/src/main/kotlin/{project_package_path}/sdk/kernel/models/types/enums/LoanStatus.kt
 /*
-# LoanStatus
-The wire's loan lifecycle, mirrored so the app renders it without the core's types.
+# LoanStatus (kernel enum)
+Declares LoanStatus in :sdk:kernel: the lifecycle state of one loan as the core reports it:
+requested, active, overdue, returned, closed or cancelled, with UNKNOWN as the additive escape hatch
+for a state a newer core adds. wireValue is the lowercase wire spelling and fromWire maps a wire
+string back, answering UNKNOWN instead of throwing, so a host compiled against an older SDK keeps
+working when the backend grows a state. The type imports nothing from Android, the application or
+the api layers, so every layer can carry it unchanged.
 
 ## Provides
-- One entry per wire loan status, CANCELLED included, plus UNKNOWN
-- `fromWire`, which never throws and never drops a value it does not know
-- The vocabulary the task list, the run status and the notification copy share
+- LoanStatus with REQUESTED, ACTIVE, OVERDUE, RETURNED, CLOSED, CANCELLED and UNKNOWN, its lowercase
+  wireValue and the companion fromWire that never throws
+- No member beyond the entries and the helpers listed here; a new entry is a reviewed change
 
 ## Architecture Layer: domain (kernel)
 ## Bounded Context: kernel
@@ -172,8 +177,8 @@ The wire's loan lifecycle, mirrored so the app renders it without the core's typ
 
 Created_on: 22nd-Oct-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 8th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tech Lead
 Review_date: N/A
 Domain_expert: Product Owner
@@ -184,12 +189,12 @@ package {project_package}.sdk.kernel.models.types.enums
 /**
  * The state of a loan on the wire.
  *
- * Purpose: Mirrors `LoanStatusDto`'s variants in the SDK so the host can switch over a loan's
- * state without seeing a wire or UniFFI type. The entries are SCREAMING_SNAKE, the Kotlin
- * projection `shared-vocabularies.toml` fixes, and `UNKNOWN` is last: a status a newer backend
- * adds arrives as `UNKNOWN`, is passed through and rendered generically, and never fails the
- * loan stream. `fromWire` is the one conversion, total by construction, so no caller writes a
- * `try` around a status string.
+ * Purpose: The loan lifecycle the core reports for every loan: requested, active, overdue,
+ * returned, closed or cancelled. UNKNOWN is the additive escape hatch: fromWire answers it for any
+ * wire value this SDK does not know, so a host compiled against an older SDK keeps working when the
+ * backend adds a state. wireValue is the lowercase wire spelling, and the core owns every
+ * transition between the entries. The entries are the whole vocabulary: no layer keeps a second
+ * list for the same idea, and a change to them is a reviewed change made with the core.
  *
  * Entries:
  * - `REQUESTED`: the member asked for the loan
@@ -200,15 +205,38 @@ package {project_package}.sdk.kernel.models.types.enums
  * - `CANCELLED`: the loan was cancelled
  * - `UNKNOWN`: a status this SDK version does not know
  *
- * Unknown handling: Passed through as `UNKNOWN`; the host renders a generic status and the loan
- * remains visible.
+ * Business Rules:
+ * - A loan's state changes only when the core reports a new one
+ * - An unknown wire state is UNKNOWN, never an exception or a guess
+ * - The SDK never moves a loan from one state to another itself
+ *
+ * Entry Data: Each entry carries only its name; wireValue derives the lowercase wire spelling from
+ * it, so no second table of strings can drift.
+ *
+ * Pattern Matching: A when over LoanStatus is exhaustive and must handle UNKNOWN; hosts treat it as
+ * a neutral state with no actions. The compiler reports a missing branch, so a new entry is never
+ * ignored.
+ *
+ * Serialisation: The wire form is the lowercase entry name through wireValue and fromWire; Kotlin
+ * never uses ordinal values. No ordinal value is ever stored or sent.
+ *
+ * Default Behaviour: fromWire maps any value it does not recognise to UNKNOWN instead of throwing.
+ * No call site picks a default of its own; the host renders a generic status for UNKNOWN, and the
+ * loan remains visible.
+ *
+ * Implements:
+ * - Nothing beyond the Kotlin enum or sealed contract: no interface of its own, so a when over it
+ *   stays exhaustive
+ *
+ * Threading: Enum constants and sealed objects are immutable singletons, safe to read and compare
+ * on any thread without a lock.
  *
  * Since: 1.0.0
  *
  * Created_on: 22nd-Oct-2026
  * Created_by: Rusty
- * Updated_on: N/A
- * Updated_by: N/A
+ * Updated_on: 8th-Dec-2026
+ * Updated_by: Rusty
  * Reviewed_by: Tech Lead
  * Review_date: N/A
  * Domain_expert: Product Owner
@@ -237,46 +265,61 @@ public enum class LoanStatus {
     UNKNOWN,
     ;
 
-    /**
-     * The string the wire sends for this entry.
-     *
-     * Purpose: The inverse of `fromWire`, used by tests and by the bridge's record mapper. It is
-     * the entry name lower-cased, so the two directions cannot drift. A test asserts
-     * `fromWire(wireValue)` returns the same entry.
-     *
-     * Since: 1.0.0
-     *
-     * Created_on: 22nd-Oct-2026
-     * Created_by: Rusty
-     * Updated_on: N/A
-     * Updated_by: N/A
-     * Reviewed_by: Tech Lead
-     * Review_date: N/A
-     * Domain_expert: Product Owner
-     * Related_tickets: N/A
-     */
+    /** The wire spelling: the entry name in lowercase, the inverse of fromWire. */
     public val wireValue: String get() = name.lowercase()
 
     public companion object {
         /**
          * Maps a wire string to an entry.
          *
-         * Purpose: The one tolerant conversion at the kernel boundary. A status the backend adds
-         * later becomes `UNKNOWN` instead of failing the stream, as the shared vocabulary's unknown
-         * rule requires. The comparison is exact, never case-folded.
+         * Purpose: Maps one wire string to its LoanStatus by comparing it with every entry's
+         * wireValue, and answers UNKNOWN when no entry matches, so a state a newer backend adds
+         * never throws inside the SDK and an older host keeps working. It allocates nothing and
+         * reads no state outside the entries.
          *
          * Parameters:
-         * - `value`: the wire's snake_case status string
+         * - value: the wire string the core reported, expected in lowercase, compared exactly with
+         *   each entry's wireValue
          *
          * Returns:
-         * The matching entry, or `UNKNOWN` for any other string.
+         * - The entry whose wireValue equals value
+         * - UNKNOWN when no entry matches, including for a wrongly cased value
+         *
+         * Behaviour: Walk the entries in declaration order Return the first entry whose wireValue
+         * equals value Return UNKNOWN when none does Never trim, fold the case of or log the value
+         *
+         * Business Rules:
+         * - An unknown state is never an exception
+         * - The comparison is exact, so the wire must use lowercase
+         * - A newer backend never breaks an older host
+         *
+         * Validation: No trimming and no case folding: the wire spelling is exact Any string is
+         * accepted; unknown ones map to UNKNOWN
+         *
+         * Exceptions:
+         * - None: the lookup cannot throw for any input
+         *
+         * Side Effects:
+         * - None: a pure lookup over the entries
+         *
+         * Pre/Post Conditions: No precondition; afterwards nothing has changed and the answer
+         * depends only on value. Repeated calls return the same entry for the same value.
+         *
+         * Threading: Any thread; pure.
+         *
+         * Visibility: Public on the kernel enum's companion, so the bridge mapper and tests call
+         * it.
+         *
+         * Usage Context:
+         * - Mapping code that reads a wire loan state, such as a bridge mapper
+         * - Tests of every wire spelling and of an unknown one
          *
          * Since: 1.0.0
          *
          * Created_on: 22nd-Oct-2026
          * Created_by: Rusty
-         * Updated_on: N/A
-         * Updated_by: N/A
+         * Updated_on: 8th-Dec-2026
+         * Updated_by: Rusty
          * Reviewed_by: Tech Lead
          * Review_date: N/A
          * Domain_expert: Product Owner
@@ -289,12 +332,18 @@ public enum class LoanStatus {
 
 // android/sdk/kernel/src/main/kotlin/{project_package_path}/sdk/kernel/models/types/enums/PermissionState.kt
 /*
-# PermissionState
-The state of one special access, including the conflicting-host case.
+# PermissionState (kernel enum)
+Declares PermissionState in :sdk:kernel: the state of one grant the SDK needs: Granted, Denied,
+Restricted by policy, or ConflictingHost when another package holds the access the SDK needs, naming
+that package. It is a sealed interface rather than an enum because ConflictingHost carries data; the
+gate reads it per PermissionKind before a run may start and the permission surface shows it to the
+host. The type imports nothing from Android, the application or the api layers, so every layer can
+carry it unchanged. A change to its entries is a reviewed change made together with the core.
 
 ## Provides
-- Closed sealed hierarchy shared across `:sdk:shared:gate:domain`, `:sdk:entry:*`, and
-  `:sdk:testing` without cross-layer edges (S-68)
+- PermissionState with Granted, Denied, Restricted and ConflictingHost(packageName), the state of
+  one needed grant
+- No member beyond the entries and the helpers listed here; a new entry is a reviewed change
 
 ## Architecture Layer: domain (kernel)
 ## Bounded Context: kernel
@@ -303,8 +352,8 @@ The state of one special access, including the conflicting-host case.
 
 Created_on: 22nd-Oct-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 8th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tech Lead
 Review_date: N/A
 Domain_expert: Product Owner
@@ -315,12 +364,12 @@ package {project_package}.sdk.kernel.models.types.enums
 /**
  * The state of one special access, including the conflicting-host case.
  *
- * Purpose: A sealed hierarchy rather than an enum because `ConflictingHost` carries the other
- * host's package, which the access screen shows and the user must resolve. `Granted`, `Denied`
- * and `Restricted` are data objects, so a `when` over the hierarchy is exhaustive and a state
- * with no payload has one instance. It lives in `:sdk:kernel` because `:sdk:shared:gate:domain`,
- * `:sdk:entry:api`, and `:sdk:testing` all name it without cross-module or `api -> domain`
- * edges (S-68); it never crosses the FFI, so it has no `UNKNOWN`.
+ * Purpose: The state of one grant the SDK needs: Granted, Denied, Restricted by a device policy, or
+ * ConflictingHost when another package already holds the access, carrying that package name so the
+ * host can tell the user which app to disable. It is a sealed interface rather than an enum because
+ * ConflictingHost carries data, and the permission probe in infrastructure builds it from the
+ * platform for each PermissionKind. The entries are the whole vocabulary: no layer keeps a second
+ * list for the same idea, and a change to them is a reviewed change made with the core.
  *
  * Entries:
  * - `Granted`: the access is held
@@ -328,12 +377,38 @@ package {project_package}.sdk.kernel.models.types.enums
  * - `Restricted`: Android 13+ restricted settings block the grant for a sideloaded host
  * - `ConflictingHost`: another enabled accessibility host holds the capability
  *
+ * Business Rules:
+ * - Only Granted lets a run that needs the kind start
+ * - ConflictingHost refuses the run with the conflicting package named
+ * - Restricted is reported as is; the SDK never tries to lift a policy
+ *
+ * Entry Data: Granted, Denied and Restricted are data objects; ConflictingHost carries the package
+ * name of the app that holds the access. Adding data to an entry would change the type's ABI, so it
+ * is never done silently.
+ *
+ * Pattern Matching: A when over PermissionState is exhaustive across the four cases;
+ * ConflictingHost is matched with is to read its package. The compiler reports a missing branch, so
+ * a new entry is never ignored.
+ *
+ * Serialisation: Not serialised by the SDK; the permission probe rebuilds it from the platform on
+ * every check. No ordinal value is ever stored or sent.
+ *
+ * Default Behaviour: A kind the probe could not read is treated as not granted by
+ * PermissionSnapshot.isGranted. No call site picks a default of its own.
+ *
+ * Implements:
+ * - Nothing beyond the Kotlin enum or sealed contract: no interface of its own, so a when over it
+ *   stays exhaustive
+ *
+ * Threading: Enum constants and sealed objects are immutable singletons, safe to read and compare
+ * on any thread without a lock.
+ *
  * Since: 1.0.0
  *
  * Created_on: 22nd-Oct-2026
  * Created_by: Rusty
- * Updated_on: N/A
- * Updated_by: N/A
+ * Updated_on: 8th-Dec-2026
+ * Updated_by: Rusty
  * Reviewed_by: Tech Lead
  * Review_date: N/A
  * Domain_expert: Product Owner
@@ -362,10 +437,18 @@ each carry UNKNOWN; the bridge maps a wire value by name and never by ordinal.
 example = """
 // android/sdk/kernel/src/main/kotlin/{project_package_path}/sdk/kernel/models/types/enums/StepExecutor.kt
 /*
-# StepExecutor
+# StepExecutor (kernel enum)
+Declares StepExecutor in :sdk:kernel: who executes one plan step: DEVICE when the SDK performs it on
+the phone, SERVER when a backend step runs it, and UNKNOWN for an executor a newer core adds. The
+plan models import it from the kernel instead of re-declaring it, so the domain, application and api
+layers can never disagree on the vocabulary, which mirrors the core's enum entry for entry. The type
+imports nothing from Android, the application or the api layers, so every layer can carry it
+unchanged. A change to its entries is a reviewed change made together with the core.
 
 ## Provides
-- StepExecutor in :sdk:kernel
+- StepExecutor with DEVICE, SERVER and UNKNOWN, the executor of one plan step shared by every plan
+  model
+- No member beyond the entries and the helpers listed here; a new entry is a reviewed change
 
 ## Architecture Layer: kernel
 ## Bounded Context: kernel
@@ -374,8 +457,8 @@ example = """
 
 Created_on: 22nd-Oct-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 8th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tech Lead
 Review_date: N/A
 Domain_expert: Product Owner
@@ -387,10 +470,18 @@ public enum class StepExecutor { DEVICE, SERVER, UNKNOWN }
 
 // android/sdk/kernel/src/main/kotlin/{project_package_path}/sdk/kernel/models/types/enums/PlanStepStatus.kt
 /*
-# PlanStepStatus
+# PlanStepStatus (kernel enum)
+Declares PlanStepStatus in :sdk:kernel: the status of one plan step: pending, running, awaiting the
+user's input, done, failed or skipped, with UNKNOWN for a status a newer core adds. The plan record,
+its DTO and the public PlanStep all carry this one kernel enum, so a host renders a step's status
+with the same entries the core uses, and a failed step is the only one that carries an error code
+and a reason. The type imports nothing from Android, the application or the api layers, so every
+layer can carry it unchanged.
 
 ## Provides
-- PlanStepStatus in :sdk:kernel
+- PlanStepStatus with PENDING, RUNNING, AWAITING_INPUT, DONE, FAILED, SKIPPED and UNKNOWN, one plan
+  step's status
+- No member beyond the entries and the helpers listed here; a new entry is a reviewed change
 
 ## Architecture Layer: kernel
 ## Bounded Context: kernel
@@ -399,8 +490,8 @@ public enum class StepExecutor { DEVICE, SERVER, UNKNOWN }
 
 Created_on: 22nd-Oct-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 8th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tech Lead
 Review_date: N/A
 Domain_expert: Product Owner
@@ -420,10 +511,19 @@ public enum class PlanStepStatus {
 
 // android/sdk/kernel/src/main/kotlin/{project_package_path}/sdk/kernel/models/types/enums/DeviceStepOutcome.kt
 /*
-# DeviceStepOutcome
+# DeviceStepOutcome (kernel enum)
+Declares DeviceStepOutcome in :sdk:kernel: how one device step of a loan's plan ended: completed,
+blocked by policy, needing the user, target missing, budget exhausted, deadline exceeded, abandoned,
+failed or diverged from the plan, with UNKNOWN for an outcome a newer core adds. The device-step
+events carry it unchanged from the core to the host, so every layer reports the same outcome the
+core recorded. The type imports nothing from Android, the application or the api layers, so every
+layer can carry it unchanged. A change to its entries is a reviewed change made together with the
+core.
 
 ## Provides
-- DeviceStepOutcome in :sdk:kernel
+- DeviceStepOutcome with COMPLETED through DIVERGED and UNKNOWN, the end state of one device step of
+  a plan
+- No member beyond the entries and the helpers listed here; a new entry is a reviewed change
 
 ## Architecture Layer: kernel
 ## Bounded Context: kernel
@@ -432,8 +532,8 @@ public enum class PlanStepStatus {
 
 Created_on: 22nd-Oct-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 8th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tech Lead
 Review_date: N/A
 Domain_expert: Product Owner
@@ -453,7 +553,48 @@ package {project_package}.sdk.kernel.models.types.enums
  * bridge maps the binding case by name, never by ordinal, and an outcome this SDK does not know
  * arrives as `UNKNOWN` instead of failing the event flow.
  *
+ * Entries:
+ * - COMPLETED, POLICY_BLOCKED, NEEDS_USER and TARGET_MISSING
+ * - BUDGET_EXHAUSTED, DEADLINE_EXCEEDED, ABANDONED, FAILED and DIVERGED
+ * - UNKNOWN for an outcome a newer core adds
+ * - The entries are listed in the core's declaration order
+ *
+ * Business Rules:
+ * - The core records the outcome; the SDK carries it unchanged
+ * - An unknown wire value becomes UNKNOWN, never an exception
+ * - The SDK never derives one outcome from another
+ *
+ * Entry Data: Each entry carries only its name; the mapping to and from the core's enum is by name,
+ * entry for entry. Adding data to an entry would change the type's ABI, so it is never done
+ * silently.
+ *
+ * Pattern Matching: A when over DeviceStepOutcome is exhaustive and must handle UNKNOWN as an
+ * outcome to show neutrally. The compiler reports a missing branch, so a new entry is never
+ * ignored.
+ *
+ * Serialisation: The bridge carries the entry by its UniFFI enum value; Kotlin never serialises it
+ * to JSON itself, and a log line writes the entry name.
+ *
+ * Default Behaviour: A core value outside the known entries maps to UNKNOWN by name, never to an
+ * exception. No call site picks a default of its own.
+ *
+ * Implements:
+ * - Nothing beyond the Kotlin enum or sealed contract: no interface of its own, so a when over it
+ *   stays exhaustive
+ *
+ * Threading: Enum constants and sealed objects are immutable singletons, safe to read and compare
+ * on any thread without a lock.
+ *
  * Since: 1.0.0
+ *
+ * Created_on: 22nd-Oct-2026
+ * Created_by: Rusty
+ * Updated_on: 8th-Dec-2026
+ * Updated_by: Rusty
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Product Owner
+ * Related_tickets: N/A
  */
 public enum class DeviceStepOutcome {
     COMPLETED,
@@ -481,10 +622,18 @@ has no UNKNOWN; a sealed state carries data objects.
 example = """
 // android/sdk/shared/core/domain/src/main/kotlin/{project_package_path}/sdk/shared/core/domain/models/types/enums/PixelFormat.kt
 /*
-# PixelFormat
+# PixelFormat (screen enum)
+Declares PixelFormat in :sdk:shared:core:domain: the raw pixel layout of a ScreenCapture: RGBA_8888
+or RGB_565, the two formats the screenshot adapter produces after downscaling. The core reads the
+bytes with the format the capture names, so no image is encoded or decoded on either side of the
+bridge, and adding a format is a change the core and this enum make together. The type imports
+nothing from Android, the application or the api layers, so every layer can carry it unchanged. A
+change to its entries is a reviewed change made together with the core.
 
 ## Provides
-- PixelFormat in :sdk:shared:core:domain
+- PixelFormat with RGBA_8888 and RGB_565, the raw layouts a ScreenCapture may use when it crosses
+  the bridge
+- No member beyond the entries and the helpers listed here; a new entry is a reviewed change
 
 ## Architecture Layer: domain
 ## Bounded Context: shared:core
@@ -493,8 +642,8 @@ example = """
 
 Created_on: 22nd-Oct-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 8th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tech Lead
 Review_date: N/A
 Domain_expert: Product Owner
@@ -506,10 +655,17 @@ public enum class PixelFormat { RGBA_8888, RGB_565 }
 
 // android/sdk/kernel/src/main/kotlin/{project_package_path}/sdk/kernel/models/types/enums/LogLevel.kt
 /*
-# LogLevel
+# LogLevel (kernel enum)
+Declares LogLevel in :sdk:kernel: the four severities of an SDK log line: DEBUG, INFO, WARN and
+ERROR. SdkLog writes every line at one of them, the ring buffer keeps the level with the redacted
+fields, and a host entry logged through Diagnostics carries one too, so a support bundle orders and
+filters the SDK's and the host's lines the same way. The type imports nothing from Android, the
+application or the api layers, so every layer can carry it unchanged. A change to its entries is a
+reviewed change made together with the core.
 
 ## Provides
-- LogLevel in :sdk:kernel
+- LogLevel with DEBUG, INFO, WARN and ERROR, the severity every SDK and host log line carries
+- No member beyond the entries and the helpers listed here; a new entry is a reviewed change
 
 ## Architecture Layer: kernel
 ## Bounded Context: kernel
@@ -518,8 +674,8 @@ public enum class PixelFormat { RGBA_8888, RGB_565 }
 
 Created_on: 22nd-Oct-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 8th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tech Lead
 Review_date: N/A
 Domain_expert: Product Owner
@@ -531,10 +687,17 @@ public enum class LogLevel { DEBUG, INFO, WARN, ERROR }
 
 // android/sdk/kernel/src/main/kotlin/{project_package_path}/sdk/kernel/models/types/enums/LogField.kt
 /*
-# LogField
+# LogField (kernel enum)
+Declares LogField in :sdk:kernel: the allow-listed structured fields an SDK log line may carry:
+task, run and correlation ids, the step index, the app package, the action kind, the status, the
+error code, the duration, the amount bucket, the language and the device class. SdkLog accepts only
+these keys, so a log line can never carry free text, a goal, a message body or a phone number. The
+type imports nothing from Android, the application or the api layers, so every layer can carry it
+unchanged. A change to its entries is a reviewed change made together with the core.
 
 ## Provides
-- LogField in :sdk:kernel
+- LogField with the twelve allow-listed keys a structured SdkLog line may carry and nothing else
+- No member beyond the entries and the helpers listed here; a new entry is a reviewed change
 
 ## Architecture Layer: kernel
 ## Bounded Context: kernel
@@ -543,8 +706,8 @@ public enum class LogLevel { DEBUG, INFO, WARN, ERROR }
 
 Created_on: 22nd-Oct-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 8th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tech Lead
 Review_date: N/A
 Domain_expert: Product Owner
@@ -569,10 +732,17 @@ public enum class LogField {
 
 // android/sdk/kernel/src/main/kotlin/{project_package_path}/sdk/kernel/models/types/enums/FineAlertKind.kt
 /*
-# FineAlertKind
+# FineAlertKind (kernel enum)
+Declares FineAlertKind in :sdk:kernel: the kind of fine alert the core raises from a payment
+notification: a duplicate fine, a fine falling due, or a failed refund. It is closed and FFI-only,
+mirroring the core's enum exactly, and the fine alert event, its DTO and the public event carry it
+unchanged so the host can choose the right message for each alert. The type imports nothing from
+Android, the application or the api layers, so every layer can carry it unchanged. A change to its
+entries is a reviewed change made together with the core.
 
 ## Provides
-- FineAlertKind in :sdk:kernel
+- FineAlertKind with DUPLICATE_FINE, FINE_DUE and REFUND_FAILED, the three alerts the core raises
+- No member beyond the entries and the helpers listed here; a new entry is a reviewed change
 
 ## Architecture Layer: kernel
 ## Bounded Context: kernel
@@ -581,8 +751,8 @@ public enum class LogField {
 
 Created_on: 22nd-Oct-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 8th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tech Lead
 Review_date: N/A
 Domain_expert: Product Owner
@@ -594,10 +764,17 @@ public enum class FineAlertKind { DUPLICATE_FINE, FINE_DUE, REFUND_FAILED }
 
 // android/sdk/kernel/src/main/kotlin/{project_package_path}/sdk/kernel/models/types/enums/PermissionKind.kt
 /*
-# PermissionKind
+# PermissionKind (kernel enum)
+Declares PermissionKind in :sdk:kernel: every grant the SDK may need: the accessibility service,
+notification access, the microphone, notification posting, the overlay, the call-screening role,
+usage access and the foreground-service type. PermissionSnapshot maps each kind to its state and the
+gate refuses a run that needs a missing kind, so a host can render one checklist from the same
+vocabulary. The type imports nothing from Android, the application or the api layers, so every layer
+can carry it unchanged. A change to its entries is a reviewed change made together with the core.
 
 ## Provides
-- PermissionKind in :sdk:kernel
+- PermissionKind with the eight grants the SDK may need, from ACCESSIBILITY to FOREGROUND_SERVICE
+- No member beyond the entries and the helpers listed here; a new entry is a reviewed change
 
 ## Architecture Layer: kernel
 ## Bounded Context: kernel
@@ -606,8 +783,8 @@ public enum class FineAlertKind { DUPLICATE_FINE, FINE_DUE, REFUND_FAILED }
 
 Created_on: 22nd-Oct-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 8th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tech Lead
 Review_date: N/A
 Domain_expert: Product Owner
@@ -628,10 +805,17 @@ public enum class PermissionKind {
 
 // android/sdk/shared/core/domain/src/main/kotlin/{project_package_path}/sdk/shared/core/domain/models/types/enums/CallVerdict.kt
 /*
-# CallVerdict
+# CallVerdict (call enum)
+Declares CallVerdict in :sdk:shared:core:domain: the core's decision for one screened call: ALLOW
+lets it ring, SILENCE mutes it and REJECT declines it. The call-screening component maps each
+verdict to the platform response and answers ALLOW whenever the core cannot decide in time, so a
+call is never blocked or silenced because the SDK was starting or the core was late. The type
+imports nothing from Android, the application or the api layers, so every layer can carry it
+unchanged. A change to its entries is a reviewed change made together with the core.
 
 ## Provides
-- CallVerdict in :sdk:shared:core:domain
+- CallVerdict with ALLOW, SILENCE and REJECT, the three answers to one screened call
+- No member beyond the entries and the helpers listed here; a new entry is a reviewed change
 
 ## Architecture Layer: domain
 ## Bounded Context: shared:core
@@ -640,8 +824,8 @@ public enum class PermissionKind {
 
 Created_on: 22nd-Oct-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 8th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tech Lead
 Review_date: N/A
 Domain_expert: Product Owner
@@ -653,10 +837,18 @@ public enum class CallVerdict { ALLOW, SILENCE, REJECT }
 
 // android/sdk/shared/core/domain/src/main/kotlin/{project_package_path}/sdk/shared/core/domain/models/types/enums/CallerVerification.kt
 /*
-# CallerVerification
+# CallerVerification (call enum)
+Declares CallerVerification in :sdk:shared:core:domain: the platform's verification of a caller's
+number: NOT_VERIFIED, PASSED or FAILED, copied from the call details' verification status. The core
+weighs it when it screens the call, so a spoofed number that failed verification can be treated with
+more suspicion, and the SDK itself never decides anything from it. The type imports nothing from
+Android, the application or the api layers, so every layer can carry it unchanged. A change to its
+entries is a reviewed change made together with the core.
 
 ## Provides
-- CallerVerification in :sdk:shared:core:domain
+- CallerVerification with NOT_VERIFIED, PASSED and FAILED, the platform's number verification of one
+  call
+- No member beyond the entries and the helpers listed here; a new entry is a reviewed change
 
 ## Architecture Layer: domain
 ## Bounded Context: shared:core
@@ -665,8 +857,8 @@ public enum class CallVerdict { ALLOW, SILENCE, REJECT }
 
 Created_on: 7th-Dec-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 8th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tech Lead
 Review_date: N/A
 Domain_expert: Product Owner
@@ -683,15 +875,63 @@ package {project_package}.sdk.shared.core.domain.models.types.enums
  * call-screening adapter maps the platform's verification status once, and the core reads it with
  * the number to decide whether to allow, silence or reject the call; the device itself never blocks
  * a call on this value.
+ *
+ * Entries:
+ * - NOT_VERIFIED: the platform did not verify the number
+ * - PASSED: the network verified the caller's number
+ * - FAILED: verification failed, so the number may be spoofed
+ * - The entries are listed in the core's declaration order
+ *
+ * Business Rules:
+ * - The core weighs it when screening; the SDK decides nothing from it
+ * - An unknown platform status maps to NOT_VERIFIED
+ * - A when over the type never needs an else branch, so a new entry is seen
+ *
+ * Entry Data: Each entry carries only its name; the call-screening component maps the platform's
+ * verification status constant to it. Adding data to an entry would change the type's ABI, so it is
+ * never done silently.
+ *
+ * Pattern Matching: A when over CallerVerification is exhaustive across the three entries; there is
+ * no UNKNOWN because NOT_VERIFIED covers it. The compiler reports a missing branch, so a new entry
+ * is never ignored.
+ *
+ * Serialisation: The bridge carries the entry by its UniFFI enum value; Kotlin never serialises it
+ * to JSON itself, and a log line writes the entry name.
+ *
+ * Default Behaviour: Any platform status other than PASSED or FAILED is NOT_VERIFIED, so an
+ * unverified number is never treated as verified.
+ *
+ * Implements:
+ * - Nothing beyond the Kotlin enum or sealed contract: no interface of its own, so a when over it
+ *   stays exhaustive
+ *
+ * Threading: Enum constants and sealed objects are immutable singletons, safe to read and compare
+ * on any thread without a lock.
+ *
+ * Created_on: 7th-Dec-2026
+ * Created_by: Rusty
+ * Updated_on: 8th-Dec-2026
+ * Updated_by: Rusty
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Product Owner
+ * Related_tickets: N/A
  */
 public enum class CallerVerification { NOT_VERIFIED, PASSED, FAILED }
 
 // android/sdk/kernel/src/main/kotlin/{project_package_path}/sdk/kernel/models/types/enums/MessageAuthor.kt
 /*
-# MessageAuthor
+# MessageAuthor (kernel enum)
+Declares MessageAuthor in :sdk:kernel: who wrote one message of a run's conversation: the USER, the
+AGENT, library STAFF, or UNKNOWN for an author a newer core adds. MessageReceived events carry it,
+so a host renders each message on the right side of the thread, and UNKNOWN keeps an older host
+working when the backend adds a new author. The type imports nothing from Android, the application
+or the api layers, so every layer can carry it unchanged. A change to its entries is a reviewed
+change made together with the core.
 
 ## Provides
-- MessageAuthor in :sdk:kernel
+- MessageAuthor with USER, AGENT, STAFF and UNKNOWN, the author of one conversation message
+- No member beyond the entries and the helpers listed here; a new entry is a reviewed change
 
 ## Architecture Layer: kernel
 ## Bounded Context: kernel
@@ -700,8 +940,8 @@ public enum class CallerVerification { NOT_VERIFIED, PASSED, FAILED }
 
 Created_on: 8th-Dec-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 8th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tech Lead
 Review_date: N/A
 Domain_expert: Product Owner
@@ -712,20 +952,68 @@ package {project_package}.sdk.kernel.models.types.enums
 /**
  * Who wrote a message, mirroring the wire's `MessageAuthorDto` (wire-contract.toml [messages]).
  *
- * Purpose: The host renders a message differently for the user, the agent and staff. The wire can
- * add an author, so the bridge maps an author this SDK does not know to `UNKNOWN` by name.
- * `AgentEvent.MessageReceived` carries it, so a chat screen picks its bubble from the entry rather
- * than from the text; `UNKNOWN` renders as a neutral message, never as the user's own, so a new
- * author the wire adds never looks like something the user said.
+ * Purpose: Who wrote one message of a run's conversation: the USER, the AGENT, library STAFF, or
+ * UNKNOWN for an author a newer core adds. MessageReceived events carry it from the core to the
+ * host unchanged, so a host renders each message on the right side of the thread, and UNKNOWN keeps
+ * an older host working when the backend introduces a new kind of author. The entries are the whole
+ * vocabulary: no layer keeps a second list for the same idea, and a change to them is a reviewed
+ * change made with the core.
+ *
+ * Entries:
+ * - USER: the person using the app
+ * - AGENT: the assistant
+ * - STAFF: a library staff member
+ * - UNKNOWN: an author this SDK does not know
+ * - The entries are listed in the core's declaration order
+ *
+ * Business Rules:
+ * - The author is the core's; the SDK never infers it from the text
+ * - UNKNOWN is rendered neutrally, never as the user
+ * - A when over the type never needs an else branch, so a new entry is seen
+ *
+ * Entry Data: Each entry carries only its name; the mapping from the core is by name. Adding data
+ * to an entry would change the type's ABI, so it is never done silently.
+ *
+ * Pattern Matching: A when over MessageAuthor is exhaustive and must handle UNKNOWN as a neutral
+ * author. The compiler reports a missing branch, so a new entry is never ignored.
+ *
+ * Serialisation: The bridge carries the entry by its UniFFI enum value; Kotlin never serialises it
+ * to JSON itself, and a log line writes the entry name.
+ *
+ * Default Behaviour: A wire author this SDK does not know maps to UNKNOWN. No call site picks a
+ * default of its own.
+ *
+ * Implements:
+ * - Nothing beyond the Kotlin enum or sealed contract: no interface of its own, so a when over it
+ *   stays exhaustive
+ *
+ * Threading: Enum constants and sealed objects are immutable singletons, safe to read and compare
+ * on any thread without a lock.
+ *
+ * Created_on: 8th-Dec-2026
+ * Created_by: Rusty
+ * Updated_on: 8th-Dec-2026
+ * Updated_by: Rusty
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Product Owner
+ * Related_tickets: N/A
  */
 public enum class MessageAuthor { USER, AGENT, STAFF, UNKNOWN }
 
 // android/sdk/kernel/src/main/kotlin/{project_package_path}/sdk/kernel/models/types/enums/StepOutcome.kt
 /*
-# StepOutcome
+# StepOutcome (kernel enum)
+Declares StepOutcome in :sdk:kernel: how one step of a run ended: EXECUTED when the action ran,
+TARGET_MISSING when the node it aimed at was gone, FAILED when the platform refused it. The
+step-completed event carries it from the core to the host unchanged, matching rust-sdk and the C ABI
+entry for entry, so every layer agrees on a step's result. The type imports nothing from Android,
+the application or the api layers, so every layer can carry it unchanged. A change to its entries is
+a reviewed change made together with the core.
 
 ## Provides
-- StepOutcome in :sdk:kernel
+- StepOutcome with EXECUTED, TARGET_MISSING and FAILED, the result of one run step
+- No member beyond the entries and the helpers listed here; a new entry is a reviewed change
 
 ## Architecture Layer: kernel
 ## Bounded Context: kernel
@@ -734,8 +1022,8 @@ public enum class MessageAuthor { USER, AGENT, STAFF, UNKNOWN }
 
 Created_on: 8th-Dec-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 8th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tech Lead
 Review_date: N/A
 Domain_expert: Product Owner
@@ -755,16 +1043,63 @@ package {project_package}.sdk.kernel.models.types.enums
  * MAJOR, because a new value raises the core's `SDK_API_VERSION`; it therefore has no `UNKNOWN`,
  * and the bridge maps the binding case by name.
  *
+ * Entries:
+ * - EXECUTED: the action ran on the device
+ * - TARGET_MISSING: the node it aimed at was gone
+ * - FAILED: the platform refused or the action failed
+ * - The entries are listed in the core's declaration order
+ *
+ * Business Rules:
+ * - The vocabulary matches rust-sdk and the C ABI entry for entry
+ * - The core decides what to do after each outcome
+ * - A when over the type never needs an else branch, so a new entry is seen
+ *
+ * Entry Data: Each entry carries only its name; there is no UNKNOWN because the set is closed.
+ * Adding data to an entry would change the type's ABI, so it is never done silently.
+ *
+ * Pattern Matching: A when over StepOutcome is exhaustive across the three entries, as the core's
+ * match is. The compiler reports a missing branch, so a new entry is never ignored.
+ *
+ * Serialisation: The bridge carries the entry by its UniFFI enum value; Kotlin never serialises it
+ * to JSON itself, and a log line writes the entry name.
+ *
+ * Default Behaviour: None needed: the set is closed and the bridge refuses a value outside it. No
+ * call site picks a default of its own.
+ *
+ * Implements:
+ * - Nothing beyond the Kotlin enum or sealed contract: no interface of its own, so a when over it
+ *   stays exhaustive
+ *
+ * Threading: Enum constants and sealed objects are immutable singletons, safe to read and compare
+ * on any thread without a lock.
+ *
  * Since: 1.0.0
+ *
+ * Created_on: 8th-Dec-2026
+ * Created_by: Rusty
+ * Updated_on: 8th-Dec-2026
+ * Updated_by: Rusty
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Product Owner
+ * Related_tickets: N/A
  */
 public enum class StepOutcome { EXECUTED, TARGET_MISSING, FAILED }
 
 // android/sdk/shared/core/domain/src/main/kotlin/{project_package_path}/sdk/shared/core/domain/models/types/enums/RunLifecycle.kt
 /*
-# RunLifecycle
+# RunLifecycle (run enum)
+Declares RunLifecycle in :sdk:shared:core:domain: the core's run state as the bridge reports it:
+running, waiting for an approval, awaiting the user's input or something external, done, failed or
+cancelled. The application maps it to RunStateDto and the api layer to the public RunState, so the
+three vocabularies always agree entry for entry and the core alone owns every transition. The type
+imports nothing from Android, the application or the api layers, so every layer can carry it
+unchanged. A change to its entries is a reviewed change made together with the core.
 
 ## Provides
-- RunLifecycle in :sdk:shared:core:domain
+- RunLifecycle with RUNNING, WAITING_APPROVAL, AWAITING_INPUT, AWAITING_EXTERNAL, DONE, FAILED and
+  CANCELLED
+- No member beyond the entries and the helpers listed here; a new entry is a reviewed change
 
 ## Architecture Layer: domain
 ## Bounded Context: shared:core
@@ -773,8 +1108,8 @@ public enum class StepOutcome { EXECUTED, TARGET_MISSING, FAILED }
 
 Created_on: 8th-Dec-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 8th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tech Lead
 Review_date: N/A
 Domain_expert: Product Owner
@@ -792,6 +1127,44 @@ package {project_package}.sdk.shared.core.domain.models.types.enums
  * backend, and the three final states. Keeping this domain enum apart from the public `RunState`
  * lets the api rename an entry without touching the bridge, and the two mappings in between are
  * exhaustive `when`s.
+ *
+ * Entries:
+ * - RUNNING, WAITING_APPROVAL, AWAITING_INPUT and AWAITING_EXTERNAL: active states
+ * - DONE, FAILED and CANCELLED: the three terminal states
+ * - The entries are listed in the core's declaration order
+ *
+ * Business Rules:
+ * - The core owns every transition between the entries
+ * - The application and api run states mirror it entry for entry
+ * - A when over the type never needs an else branch, so a new entry is seen
+ *
+ * Entry Data: Each entry carries only its name; RunStateDto and RunState map to it by name. Adding
+ * data to an entry would change the type's ABI, so it is never done silently.
+ *
+ * Pattern Matching: A when over RunLifecycle is exhaustive; the terminal entries end a run's event
+ * stream. The compiler reports a missing branch, so a new entry is never ignored.
+ *
+ * Serialisation: The bridge carries the entry by its UniFFI enum value; Kotlin never serialises it
+ * to JSON itself, and a log line writes the entry name.
+ *
+ * Default Behaviour: None needed: the bridge maps every core state to one of the seven entries. No
+ * call site picks a default of its own.
+ *
+ * Implements:
+ * - Nothing beyond the Kotlin enum or sealed contract: no interface of its own, so a when over it
+ *   stays exhaustive
+ *
+ * Threading: Enum constants and sealed objects are immutable singletons, safe to read and compare
+ * on any thread without a lock.
+ *
+ * Created_on: 8th-Dec-2026
+ * Created_by: Rusty
+ * Updated_on: 8th-Dec-2026
+ * Updated_by: Rusty
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Product Owner
+ * Related_tickets: N/A
  */
 public enum class RunLifecycle {
     RUNNING,
@@ -805,10 +1178,17 @@ public enum class RunLifecycle {
 
 // android/sdk/kiosk/domain/src/main/kotlin/{project_package_path}/sdk/kiosk/domain/models/types/enums/OverlayStatus.kt
 /*
-# OverlayStatus
+# OverlayStatus (kiosk enum)
+Declares OverlayStatus in :sdk:kiosk:domain: what the kiosk overlay is showing: a RUNNING run, a run
+WAITING_FOR_APPROVAL, or a BLOCKED screen. OverlayState checks its other fields against it, so
+BLOCKED always has a block screen and an end time and an approval never appears on a blocked
+overlay, and the overlay adapters render the status text it accompanies. The type imports nothing
+from Android, the application or the api layers, so every layer can carry it unchanged. A change to
+its entries is a reviewed change made together with the core.
 
 ## Provides
-- OverlayStatus in :sdk:kiosk:domain
+- OverlayStatus with RUNNING, WAITING_FOR_APPROVAL and BLOCKED, the three things the overlay shows
+- No member beyond the entries and the helpers listed here; a new entry is a reviewed change
 
 ## Architecture Layer: domain
 ## Bounded Context: kiosk
@@ -817,8 +1197,8 @@ public enum class RunLifecycle {
 
 Created_on: 22nd-Oct-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 8th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tech Lead
 Review_date: N/A
 Domain_expert: Product Owner
@@ -830,10 +1210,18 @@ public enum class OverlayStatus { RUNNING, WAITING_FOR_APPROVAL, BLOCKED }
 
 // android/sdk/kiosk/domain/src/main/kotlin/{project_package_path}/sdk/kiosk/domain/models/types/enums/OverlayInvalidReason.kt
 /*
-# OverlayInvalidReason
+# OverlayInvalidReason (kiosk enum)
+Declares OverlayInvalidReason in :sdk:kiosk:domain: why OverlayState.of refused a state: an empty or
+over-long status text, a block without an end time or an end time without a block, BLOCKED without a
+block screen, a block with another status, or an approval on a blocked overlay.
+DeviceError.InvalidOverlay carries one, so a test or a log names the exact rule that failed. The
+type imports nothing from Android, the application or the api layers, so every layer can carry it
+unchanged. A change to its entries is a reviewed change made together with the core.
 
 ## Provides
-- OverlayInvalidReason in :sdk:kiosk:domain
+- OverlayInvalidReason with the seven refusal reasons OverlayState.of reports through
+  DeviceError.InvalidOverlay
+- No member beyond the entries and the helpers listed here; a new entry is a reviewed change
 
 ## Architecture Layer: domain
 ## Bounded Context: kiosk
@@ -842,8 +1230,8 @@ public enum class OverlayStatus { RUNNING, WAITING_FOR_APPROVAL, BLOCKED }
 
 Created_on: 22nd-Oct-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 8th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tech Lead
 Review_date: N/A
 Domain_expert: Product Owner
@@ -863,10 +1251,18 @@ public enum class OverlayInvalidReason {
 
 // android/sdk/kiosk/domain/src/main/kotlin/{project_package_path}/sdk/kiosk/domain/models/types/enums/ServiceState.kt
 /*
-# ServiceState
+# ServiceState (kiosk enum)
+Declares ServiceState in :sdk:kiosk:domain: the notification listener's connection state as
+DeviceComponentRegistry publishes it: Attached while it serves an initialised SDK, NotInitialised
+after a connect that found the empty slot and unbound itself, and Disabled while none is connected.
+The kiosk module reads it to tell a host whether notification features work right now. The type
+imports nothing from Android, the application or the api layers, so every layer can carry it
+unchanged. A change to its entries is a reviewed change made together with the core.
 
 ## Provides
-- ServiceState in :sdk:kiosk:domain
+- ServiceState with Attached, NotInitialised and Disabled, the notification listener's connection
+  state
+- No member beyond the entries and the helpers listed here; a new entry is a reviewed change
 
 ## Architecture Layer: domain
 ## Bounded Context: kiosk
@@ -875,8 +1271,8 @@ public enum class OverlayInvalidReason {
 
 Created_on: 22nd-Oct-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 8th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tech Lead
 Review_date: N/A
 Domain_expert: Product Owner

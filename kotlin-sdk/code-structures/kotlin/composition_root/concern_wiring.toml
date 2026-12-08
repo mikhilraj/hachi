@@ -174,7 +174,12 @@ output_example = """
 // android/sdk/runtime/src/main/kotlin/{project_package_path}/sdk/wiring/EventsWiring.kt
 /*
 # EventsWiring
-The cross-module fan-out of the core's event stream.
+Declares EventsWiring, the composition root's cross-module fan-out of the core's event stream, in
+:sdk:runtime. It collects the lending relay's lossless, ordered event flow once, releases the
+relay's drain as soon as it is subscribed, and hands each event first to NotificationService, as its
+application DTO, and then to the kiosk's OverlayService, so a notification and an overlay never
+disagree. Bootstrap starts it when the graph is published and stops it first on release. The wiring
+owns no buffer, no retry and no business rule.
 
 ## Provides
 - One collector that feeds the lending relay, the notifications and the overlay
@@ -188,8 +193,8 @@ The cross-module fan-out of the core's event stream.
 
 Created_on: 22nd-Oct-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 8th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tech Lead
 Review_date: N/A
 Domain_expert: Product Owner
@@ -221,6 +226,15 @@ import {project_package}.sdk.lending.application.transformation.mappers.Circulat
  * its reaction. There is no speech playback to route: the product does not play synthesised speech
  * on the device at launch (product data, product/features/feature-scope.toml).
  *
+ * Responsibilities:
+ * - Collect the relay's ordered core event stream once
+ * - Release the relay's drain once the collector is subscribed
+ * - Hand each event to the notification service and then to the overlay service, in that order
+ *
+ * Properties:
+ * - `job`: the one active collector, or `null` before `start` and after `stop`
+ * - `scope`, `relay`, `notifications` and `overlay`: the SDK scope and the three services it joins
+ *
  * Workflow Description: `start` launches one collector on the SDK scope. Once the collector is
  * subscribed it calls `relay.startDelivery()`, which releases the relay's drain: the callbacks
  * the core made while the graph was being built waited in the relay's unlimited inbox, so they
@@ -231,10 +245,20 @@ import {project_package}.sdk.lending.application.transformation.mappers.Circulat
  * Threading: The collector runs on the SDK scope's default dispatcher; both services hop to main
  * themselves when they touch a notification or a window.
  *
+ * Lifecycle: Built once per start by `SdkGraph.build`; `Bootstrap` starts it when it publishes the
+ * graph and stops it first when it releases the graph on `shutdown` or a failed start.
+ *
+ * Error Handling: The wiring handles no error itself and retries nothing: the relay is lossless,
+ * and each service owns its reaction to an event, including its own failures.
+ *
+ * Usage Context:
+ * - `SdkGraph`, which holds it as `events`
+ * - `Bootstrap.publish`, which starts it, and `Bootstrap.release`, which stops it
+ *
  * Created_on: 22nd-Oct-2026
  * Created_by: Rusty
- * Updated_on: N/A
- * Updated_by: N/A
+ * Updated_on: 8th-Dec-2026
+ * Updated_by: Rusty
  * Reviewed_by: Tech Lead
  * Review_date: N/A
  * Domain_expert: Product Owner
@@ -256,10 +280,39 @@ internal class EventsWiring(
      * hands each event to the two reacting services. Idempotent while the collector is active,
      * so a second `Ready` does not double-post; a restart releases the drain again harmlessly.
      *
+     * Parameters:
+     * - None: the relay, the services and the scope come from the constructor
+     *
+     * Returns: Nothing; the launched collector runs on the SDK scope until `stop` cancels it or the
+     * scope ends.
+     *
+     * Exceptions: None: launching a collector cannot fail, and a second call while active returns
+     * at once.
+     *
+     * Workflow Orchestration: Returns at once when the collector is active; otherwise subscribes to
+     * `relay.coreEvents`, calls `relay.startDelivery()` on subscription so the waiting inbox drains
+     * in order, and for each event calls
+     * `notifications.onEvent(CirculationEventMapper.toDto(event))` and then
+     * `overlay.onEvent(event)`.
+     *
+     * Error Handling: Nothing is caught here: the relay is lossless and each service owns its
+     * reaction, so the wiring neither retries nor buffers an event a service failed to handle.
+     *
+     * Threading: Called under `Bootstrap`'s monitor while the graph is published; the collector
+     * itself runs on the SDK scope's default dispatcher, and both services hop to main themselves.
+     *
+     * Cancellation: Not suspending; the collector it launches is cancelled by `stop` or by the SDK
+     * scope's cancellation.
+     *
+     * Visibility: A public member of an internal class; only `Bootstrap` calls it.
+     *
+     * Lifecycle: Called once when `Bootstrap` publishes the graph; a repeated call while active
+     * does nothing.
+     *
      * Created_on: 22nd-Oct-2026
      * Created_by: Rusty
-     * Updated_on: N/A
-     * Updated_by: N/A
+     * Updated_on: 8th-Dec-2026
+     * Updated_by: Rusty
      * Reviewed_by: Tech Lead
      * Review_date: N/A
      * Domain_expert: Product Owner
@@ -283,10 +336,36 @@ internal class EventsWiring(
      * collector `start` launched and clears the job, so a second call finds nothing to stop; it
      * never closes the relay or its inbox, which end when the SDK scope is cancelled.
      *
+     * Parameters:
+     * - None: it cancels the one collector `start` launched
+     *
+     * Returns: Nothing; afterwards no event reaches the notification service or the overlay
+     * service.
+     *
+     * Exceptions: None: cancelling a job and clearing a field cannot fail.
+     *
+     * Workflow Orchestration: Cancels the collector job when there is one and clears the field, so
+     * a second call finds nothing to stop; it never closes the relay or its inbox, which end when
+     * the SDK scope is cancelled right after.
+     *
+     * Error Handling: There is no failure path: a missing job is a no-op, and `Bootstrap.release`
+     * cancels the scope in a `finally` even if this call threw.
+     *
+     * Threading: Called under `Bootstrap`'s monitor on the thread that shuts the SDK down or fails
+     * its start; it never suspends or waits for the collector.
+     *
+     * Cancellation: Not suspending; it requests the collector's cancellation and returns without
+     * waiting for it.
+     *
+     * Visibility: A public member of an internal class; only `Bootstrap` calls it.
+     *
+     * Lifecycle: Called first in `Bootstrap.release`, before the scope is cancelled and the core is
+     * closed; repeating it is harmless.
+     *
      * Created_on: 22nd-Oct-2026
      * Created_by: Rusty
-     * Updated_on: N/A
-     * Updated_by: N/A
+     * Updated_on: 8th-Dec-2026
+     * Updated_by: Rusty
      * Reviewed_by: Tech Lead
      * Review_date: N/A
      * Domain_expert: Product Owner

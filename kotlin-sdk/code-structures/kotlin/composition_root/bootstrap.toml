@@ -231,12 +231,28 @@ output_example = """
 // android/sdk/runtime/src/main/kotlin/{project_package_path}/sdk/bootstrap/Bootstrap.kt
 /*
 # Bootstrap
-The ordered phase list of the SDK and the outcome of each phase (own file per L-148).
+Declares Bootstrap, the SDK's start-up and shutdown sequence in :sdk:runtime. start runs the four
+synchronous phases on the caller's thread, so a component the system binds at boot never finds an
+empty registry, then launches the keystore, native-library and core phases on the SDK scope; the
+graph is published and Ready set only once the core exists. shutdown stops the event fan-out,
+cancels the scope, clears the component registries and closes the core, each step in its own
+finally. The file owns no business rule, never blocks the caller, and maps every phase failure
+through BootstrapError.toSdkError, the one place a start-up failure becomes a public error.
 
 ## Provides
 - The four synchronous phases run before initialize returns
 - The three asynchronous phases launched on the SDK scope
 - Deterministic shutdown stopping EventsWiring, closing core and cancelling the SDK scope
+
+## Phases
+- 1. ConfigPhase: validates SdkConfig and builds BootstrapConfig (caller's thread)
+- 2. ObservabilityPhase: installs the SdkLog sinks and the uncaught-exception hook (caller's thread)
+- 3. ScopePhase: creates the SDK scope and its SdkDispatchers (caller's thread)
+- 4. ComponentsPhase: registers each module's component service (caller's thread)
+- 5. KeystorePhase: obtains the database key through KeyProvider (SDK scope)
+- 6. NativeLibraryPhase: loads the core library and checks its API version (SDK scope)
+- 7. CorePhase: creates the core and builds the SdkGraph; Bootstrap then starts EventsWiring and
+  publishes Ready (SDK scope)
 
 ## Architecture Layer: composition root
 ## Bounded Context: runtime
@@ -245,8 +261,8 @@ The ordered phase list of the SDK and the outcome of each phase (own file per L-
 
 Created_on: 22nd-Oct-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 8th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tech Lead
 Review_date: N/A
 Domain_expert: Product Owner
@@ -277,37 +293,66 @@ import {project_package}.sdk.wiring.SdkGraph
 /**
  * The SDK's bootstrap: the phase list and the one place a phase failure becomes a public error.
  *
- * Purpose: Makes the start-up order a value a reader can inspect. `ConfigPhase`,
- * `ObservabilityPhase`, `ScopePhase` and `ComponentsPhase` run synchronously inside `start`, so a
- * component the system binds at boot never finds an empty registry; `KeystorePhase`,
- * `NativeLibraryPhase` and `CorePhase` run on the SDK scope and report through `state`. A failed
- * `create` is turned into `BootstrapError.CoreStartFailed(code)` with the core's registry code, and
- * `toSdkError()` is the single mapping to `SdkError`, so the root never builds a public error from
- * a `CoreError` itself (F205). `CorePhase` builds the `SdkGraph` after the core exists, so no
- * surface can read a graph that has no core.
+ * Purpose: Makes the start-up order a value a reader can inspect, and is the one place a phase
+ * failure becomes a public error. `ConfigPhase`, `ObservabilityPhase`, `ScopePhase` and
+ * `ComponentsPhase` run synchronously inside `start`, so a component the system binds at boot never
+ * finds an empty registry; `KeystorePhase`, `NativeLibraryPhase` and `CorePhase` run on the SDK
+ * scope and report through `state`. A failed `create` is turned into
+ * `BootstrapError.CoreStartFailed(code)` with the core's registry code, and `toSdkError()` is the
+ * single mapping to `SdkError`, so the root never builds a public error from a `CoreError` itself
+ * (F205). `CorePhase` builds the `SdkGraph` after the core exists, so no surface can read a graph
+ * that has no core.
  *
- * Phases:
- * - `ConfigPhase`: `SdkConfig` -> `BootstrapConfig`
- * - `ObservabilityPhase`: install the sinks and the uncaught-exception hook
- * - `ScopePhase`: the SDK scope and its `SdkDispatchers`
- * - `ComponentsPhase`: register each module's component service
- * - `KeystorePhase`: obtain the database key through `KeyProvider`
- * - `NativeLibraryPhase`: `UniffiCoreFactory.load()` and the API-version check
- * - `CorePhase`: `UniffiCoreFactory.create(...)`, the `SdkGraph` and `Ready`
+ * Responsibilities:
+ * - Run the four synchronous phases inside `start` and return a synchronous refusal as `Err`
+ * - Launch the three asynchronous phases on the SDK scope and report them through `state`
+ * - Publish the graph, the core version and the account language before `Ready`
+ * - Release the event fan-out, the scope, the component registries and the core exactly once, on
+ *   `shutdown` or a failed start
+ * - Map every `BootstrapError` to `SdkError` through `toSdkError()`
  *
- * Failure: every asynchronous failure ends in `Failed` under this object's monitor, and the
- * resources of a failed start are released exactly once: a phase's `Err`, and an unexpected
- * exception from a phase or from publishing the graph, which becomes
- * `CoreStartFailed(INTERNAL)`. Cancellation is rethrown untouched, and a `shutdown` that already
- * moved `state` off `Starting` wins: a later failure or core changes nothing but its own release.
+ * Properties:
+ * - `phases`: the seven phases in start-up order
+ * - `state`: the `SdkState` flow, `Starting` until `Ready` or `Failed`
+ * - `language`: the stable account language; every write is synchronous, so `value` is current
+ *   without a collector
+ * - `configuredLanguage`: the first-run tag `ConfigPhase` accepted, `und` before it
+ * - `graph`, `isInitialized` and `hasStarted`: what the entry object and the gates read
+ * - `version`: the generated `BuildConfig.SDK_VERSION`, named by its full package because every
+ *   module has a `BuildConfig`; `coreVersion`: the core's reported version
+ *
+ * Workflow Description: `start` runs `ConfigPhase` (`SdkConfig` to `BootstrapConfig`),
+ * `ObservabilityPhase` (the sinks and the uncaught-exception hook), `ScopePhase` (the SDK scope and
+ * its `SdkDispatchers`) and `ComponentsPhase` (each module's component service), then launches
+ * `KeystorePhase` (the database key through `KeyProvider`), `NativeLibraryPhase`
+ * (`UniffiCoreFactory.load()` and the API-version check) and `CorePhase`
+ * (`UniffiCoreFactory.create(...)` and the `SdkGraph`); `publish` then starts the event fan-out and
+ * sets `Ready`.
  *
  * Threading: `start` runs on the caller's (main) thread and does no blocking work; the launched
- * phases run on the SDK scope's default dispatcher.
+ * phases run on the SDK scope's default dispatcher. Every state change happens under this object's
+ * monitor, so `start`, `shutdown`, a failure and the publication never interleave.
+ *
+ * Lifecycle: A process-lifetime object: `start` runs once per process, and a second call answers
+ * `AlreadyInitialised` even after a failed start. `shutdown` is terminal and idempotent; after it
+ * every surface answers `SdkError.ShutDown`, and the SDK never starts again in this process.
+ *
+ * Error Handling: A synchronous phase's `Err` is returned from `start` after `state` became
+ * `Failed`. Every asynchronous failure ends in `Failed` under this object's monitor, and the
+ * resources of a failed start are released exactly once: a phase's `Err`, and an unexpected
+ * exception from a phase or from publishing the graph, which becomes `CoreStartFailed(INTERNAL)`.
+ * Cancellation is rethrown untouched, and a `shutdown` that already moved `state` off `Starting`
+ * wins: a later failure or core changes nothing but its own release.
+ *
+ * Usage Context:
+ * - `{Project}Sdk.initialize` and `shutdown`, the only callers of `start` and `shutdown`
+ * - The surface gates, which read `state`, `graph` and `hasStarted` to answer or wait
+ * - The account gate, which exposes `language` and calls `forwardLanguage`
  *
  * Created_on: 22nd-Oct-2026
  * Created_by: Rusty
- * Updated_on: N/A
- * Updated_by: N/A
+ * Updated_on: 8th-Dec-2026
+ * Updated_by: Rusty
  * Reviewed_by: Tech Lead
  * Review_date: N/A
  * Domain_expert: Product Owner
@@ -348,10 +393,8 @@ internal object Bootstrap {
         MutableStateFlow(configuredLanguageValue)
 
     /**
-     * The stable account language the account gate exposes. It is `und` before `initialize`, the
-     * tag `ConfigPhase` accepted from the moment `initialize` returns (while `Starting`), the real
-     * account's language once `Ready`, and the configured tag again after a failure or `shutdown`.
-     * Every write is synchronous, so `value` is current without a collector.
+     * The stable account language: `und` before `initialize`, the configured tag while `Starting`,
+     * the account's once `Ready`, the configured tag after a failure.
      */
     public val language: StateFlow<LanguageTag> = languageState.asStateFlow()
 
@@ -365,19 +408,15 @@ internal object Bootstrap {
         get() = initialized
 
     /**
-     * True once `initialize` was called, whatever it answered, and after `shutdown`; a gate's
-     * suspend member waits for `Ready` or `Failed` only when this is true and `state` is
-     * `Starting`, and answers `NotInitialised` at once when it is false.
+     * True once `initialize` was called, whatever it answered; a gate waits for a final state only
+     * while this is true and `state` is `Starting`.
      */
     public val hasStarted: Boolean
         get() = started
 
     /**
-     * The SDK's own version, generated from the publication version: the `{project}.sdk.android`
-     * plugin writes the catalog's `sdk` row, the row `{project}.sdk.publishing` publishes, into
-     * the runtime's `BuildConfig.SDK_VERSION`, so the reported version never drifts from the
-     * coordinate a host depends on. The generated class is named by its full package because
-     * every module has a `BuildConfig`.
+     * The SDK's version from the runtime's generated `BuildConfig.SDK_VERSION`, written from the
+     * catalog row the publication uses, so it never drifts.
      */
     public val version: SdkVersion =
         SdkVersion({project_package}.sdk.runtime.BuildConfig.SDK_VERSION)
@@ -395,10 +434,48 @@ internal object Bootstrap {
      * on the caller's thread, and the keystore, native-library and core phases run on the SDK
      * scope, so `Ready` is published only once the whole graph exists.
      *
+     * Parameters:
+     * - `context`: any context; only its application context is kept
+     * - `config`: the host's `SdkConfig`, validated by `ConfigPhase`
+     *
+     * Returns: `Ok(Unit)` once the synchronous phases passed and the asynchronous ones were
+     * launched; `Err` with the mapped `SdkError` when a synchronous phase refused or when `start`
+     * already ran.
+     *
+     * Exceptions: None for an expected failure, which is always an `Err`; a programmer error inside
+     * a synchronous phase, such as a failed `check`, propagates unchanged.
+     *
+     * Workflow Orchestration: Refuses a second call with `AlreadyInitialised`, then runs
+     * `ConfigPhase` on the application context, records the configured language, runs
+     * `ObservabilityPhase`, `ScopePhase` and `ComponentsPhase` in order, stopping at the first
+     * `Err`, and finally launches `runAsync` on the new SDK scope, which runs `KeystorePhase`,
+     * `NativeLibraryPhase` and `CorePhase` and publishes the graph.
+     *
+     * Error Handling: A synchronous `Err` goes through `fail`, which sets `Failed` with the mapped
+     * error, restores the configured language and releases the scope and the component registries
+     * before `start` returns it. An asynchronous failure ends in `Failed` through `failAsync`,
+     * never through this return value.
+     *
+     * Side Effects: Sets `hasStarted`, writes `language`, installs the sinks, creates the SDK
+     * scope, registers the component services and, on success, sets `isInitialized`.
+     *
+     * Threading: Runs under this object's monitor on the caller's thread, normally the main thread
+     * inside `Application.onCreate`; it does no blocking work, because the key, the native library
+     * and the core are left to the SDK scope.
+     *
+     * Cancellation: Not suspending, so it cannot be cancelled; the launched work belongs to the SDK
+     * scope, which `shutdown` cancels.
+     *
+     * Visibility: A public member of an internal object: only `:sdk:runtime` can call it, and only
+     * `{Project}Sdk.initialize` does.
+     *
+     * Lifecycle: Called once per process; every later call, even after a failure or `shutdown`,
+     * answers `AlreadyInitialised` without running a phase.
+     *
      * Created_on: 22nd-Oct-2026
      * Created_by: Rusty
-     * Updated_on: N/A
-     * Updated_by: N/A
+     * Updated_on: 8th-Dec-2026
+     * Updated_by: Rusty
      * Reviewed_by: Tech Lead
      * Review_date: N/A
      * Domain_expert: Product Owner
@@ -446,10 +523,44 @@ internal object Bootstrap {
      * in its own `finally`, so a failing step never skips the next and a late start-up answer
      * cannot publish a released graph.
      *
+     * Parameters:
+     * - None: it takes no argument and reads only this object's state
+     *
+     * Returns: Nothing: the result is the terminal `Failed(SdkError.ShutDown)` state, which every
+     * gate and collector observes.
+     *
+     * Exceptions: An exception from a release step propagates only after every later step ran,
+     * because each step sits in the previous one's `finally`.
+     *
+     * Workflow Orchestration: Returns at once when `state` already holds `Failed(ShutDown)`;
+     * otherwise marks the SDK started and uninitialised, clears the core version, takes the graph
+     * out, publishes `Failed(ShutDown)`, restores the configured language and then releases the old
+     * graph: stop the event fan-out, cancel the SDK scope, detach the component registries and
+     * close the core.
+     *
+     * Error Handling: Each release step runs in the previous step's `finally`, so a throwing step
+     * never skips the next one; the state is published before any release, so a failure inside the
+     * release never leaves a readable graph.
+     *
+     * Side Effects: Cancels every coroutine of the SDK scope and closes the native core.
+     *
+     * Threading: Runs under this object's monitor on the caller's thread and never suspends; a
+     * start-up publication racing it waits for the monitor, sees the terminal state and closes its
+     * own core instead.
+     *
+     * Cancellation: Not suspending; it is the call that cancels the SDK scope, and nothing cancels
+     * it.
+     *
+     * Visibility: A public member of an internal object; `{Project}Sdk.shutdown` is its only
+     * caller.
+     *
+     * Lifecycle: Terminal and idempotent: a second call returns at once, and the SDK never starts
+     * again in this process.
+     *
      * Created_on: 22nd-Oct-2026
      * Created_by: Rusty
-     * Updated_on: N/A
-     * Updated_by: N/A
+     * Updated_on: 8th-Dec-2026
+     * Updated_by: Rusty
      * Reviewed_by: Tech Lead
      * Review_date: N/A
      * Domain_expert: Product Owner
@@ -469,8 +580,49 @@ internal object Bootstrap {
     }
 
     /**
-     * Forwards a language the real account accepted to the stable state. It is ignored unless
-     * `Ready`, so a late answer from a released graph never replaces the terminal fallback.
+     * Forwards a language the real account accepted to the stable `language` state.
+     *
+     * Purpose: Keeps `language` current without a collector: after the real account accepted a new
+     * tag, the account gate calls it, so the stable state changes before the gate answers the host.
+     * It is ignored unless `state` is `Ready`, so a late answer from a released graph never
+     * replaces the configured fallback a failure or `shutdown` restored.
+     *
+     * Parameters:
+     * - `tag`: the language tag the account just accepted
+     *
+     * Returns: Nothing: the only result is the new value of `language`, which every reader sees at
+     * once.
+     *
+     * Exceptions: None: it compares the state and writes a `MutableStateFlow`, and neither step
+     * throws.
+     *
+     * Workflow Orchestration: Reads `state` under the monitor and, only when it is `Ready`, writes
+     * the tag to the language state; there is no other step, no core call and no suspension, so the
+     * account gate's successful `setLanguage` is visible before the gate returns.
+     *
+     * Error Handling: There is no failure path: a call outside `Ready` is not an error but a stale
+     * answer, and it is dropped silently so the fallback written by `fail` or `shutdown` stays.
+     *
+     * Threading: Runs under this object's monitor on the account gate's thread; the monitor orders
+     * it against `shutdown` and `publish`, so the check and the write are atomic.
+     *
+     * Cancellation: Not suspending and quick, so cancellation never interrupts it between the check
+     * and the write.
+     *
+     * Visibility: A public member of an internal object; only the account gate in `:sdk:runtime`
+     * calls it.
+     *
+     * Lifecycle: Effective only between `Ready` and `shutdown` or a failure; before and after that
+     * window every call is ignored.
+     *
+     * Created_on: 22nd-Oct-2026
+     * Created_by: Rusty
+     * Updated_on: 8th-Dec-2026
+     * Updated_by: Rusty
+     * Reviewed_by: Tech Lead
+     * Review_date: N/A
+     * Domain_expert: Product Owner
+     * Related_tickets: N/A
      */
     @Synchronized
     public fun forwardLanguage(tag: LanguageTag) {
@@ -573,10 +725,21 @@ internal object Bootstrap {
 // android/sdk/runtime/src/main/kotlin/{project_package_path}/sdk/bootstrap/BootstrapConfig.kt
 /*
 # BootstrapConfig
-Internal configuration bundle produced by ConfigPhase (own file per L-148).
+Declares BootstrapConfig, the validated start-up bundle ConfigPhase builds from the host's SdkConfig
+on the caller's thread. It carries the CoreConfig the core is created with, the
+NotificationChannelConfig the component services and the lending wiring use, the OverlayConfig
+DeviceFactory receives and the host's isWear flag. Bootstrap passes the channels to ComponentsPhase
+and the whole bundle to the asynchronous CorePhase, so no later phase reads the host's raw config.
+It is internal to :sdk:runtime, built once per start, never persisted, and never holds the database
+key, which KeystorePhase supplies on its own.
 
 ## Provides
 - CoreConfig, NotificationChannelConfig, OverlayConfig and isWear for CorePhase and module wirings
+
+## Phases
+- 1. ConfigPhase: builds it from the host's SdkConfig (caller's thread)
+- 4. ComponentsPhase: receives its channels from Bootstrap (caller's thread)
+- 7. CorePhase: creates the core and the wirings from it (SDK scope)
 
 ## Architecture Layer: composition root
 ## Bounded Context: runtime
@@ -585,8 +748,8 @@ Internal configuration bundle produced by ConfigPhase (own file per L-148).
 
 Created_on: 22nd-Oct-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 8th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tech Lead
 Review_date: N/A
 Domain_expert: Product Owner
@@ -607,7 +770,41 @@ import {project_package}.sdk.shared.core.domain.models.valueobjects.CoreConfig
  * holds the `CoreConfig` the core is created with, the notification channel configuration the
  * components and the lending wiring use, the `OverlayConfig` `DeviceFactory` receives and the
  * host's `isWear` flag. It is built once per `initialize`, never persisted, and never holds the
- * database key, which `KeystorePhase` supplies on its own.
+ * database key, which `KeystorePhase` supplies on its own. Its four fields are read-only, so every
+ * phase sees the same validated values for the whole start-up.
+ *
+ * Responsibilities:
+ * - Carry the validated core, notification and overlay configuration from `ConfigPhase` to the
+ *   later phases
+ * - Keep the host's raw `SdkConfig` out of `CorePhase` and the module wirings
+ *
+ * Properties:
+ * - `coreConfig`: the `CoreConfig` the core is created with, without the database key
+ * - `channels`: the `NotificationChannelConfig` for the component services and the lending wiring
+ * - `overlay`: the `OverlayConfig` `DeviceFactory` receives
+ * - `isWear`: the host's watch flag
+ *
+ * Threading: Immutable after construction, so it is safe to read on the caller's thread and on the
+ * SDK scope's dispatcher without a lock.
+ *
+ * Lifecycle: Built once per process by `ConfigPhase` inside `start` and read by the later phases of
+ * that start; it is never persisted and never rebuilt, because `start` runs once.
+ *
+ * Error Handling: It cannot fail: `ConfigPhase` validates every field before it builds one, and an
+ * invalid config returns `InvalidConfig` instead of a partial bundle.
+ *
+ * Usage Context:
+ * - `Bootstrap.start`, which passes `channels` to `ComponentsPhase` and the bundle to `runAsync`
+ * - `CorePhase` and `SdkGraph.build`, which create the core and the wirings from it
+ *
+ * Created_on: 22nd-Oct-2026
+ * Created_by: Rusty
+ * Updated_on: 8th-Dec-2026
+ * Updated_by: Rusty
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Product Owner
+ * Related_tickets: N/A
  */
 @OptIn({Project}InternalApi::class)
 internal data class BootstrapConfig(
@@ -620,10 +817,20 @@ internal data class BootstrapConfig(
 // android/sdk/runtime/src/main/kotlin/{project_package_path}/sdk/bootstrap/ScopeComponents.kt
 /*
 # ScopeComponents
-Internal coroutine scope bundle produced by ScopePhase (own file per L-148).
+Declares ScopeComponents, the pair ScopePhase builds on the caller's thread: the SDK's one
+process-lifetime CoroutineScope and its injected SdkDispatchers. Bootstrap launches the asynchronous
+phases on that scope and passes the pair to CorePhase, which hands it to SdkGraph.build, so every
+application service, relay and collector is a child of the one scope shutdown cancels, and no module
+creates its own. Keeping the pair in a value instead of a global lets a test build the graph on a
+test scope with test dispatchers. It is internal to :sdk:runtime and immutable.
 
 ## Provides
 - The one SDK CoroutineScope every application service and collector is a child of
+
+## Phases
+- 3. ScopePhase: builds the scope and its dispatchers (caller's thread)
+- 5. KeystorePhase and 6. NativeLibraryPhase: run on its scope, launched by Bootstrap (SDK scope)
+- 7. CorePhase: hands it to SdkGraph.build for every wiring (SDK scope)
 
 ## Architecture Layer: composition root
 ## Bounded Context: runtime
@@ -632,8 +839,8 @@ Internal coroutine scope bundle produced by ScopePhase (own file per L-148).
 
 Created_on: 22nd-Oct-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 8th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tech Lead
 Review_date: N/A
 Domain_expert: Product Owner
@@ -652,7 +859,38 @@ import {project_package}.sdk.kernel.models.valueobjects.SdkDispatchers
  * `ScopePhase` to `CorePhase` and the wirings, so every application service, relay and collector is
  * a child of one scope that `shutdown` cancels once, and no module creates a second one. Keeping
  * the pair in a value rather than in a global lets a test build the graph on a test scope with test
- * dispatchers; the bundle is immutable and internal to `:sdk:runtime`.
+ * dispatchers; the bundle is immutable and internal to `:sdk:runtime`. `ScopePhase` alone creates
+ * the pair, so the dispatcher set is chosen in one place.
+ *
+ * Responsibilities:
+ * - Carry the one SDK scope and its dispatchers from `ScopePhase` to `CorePhase` and the wirings
+ * - Let a test replace both with a test scope and test dispatchers
+ *
+ * Properties:
+ * - `scope`: the SDK's process-lifetime `CoroutineScope`, which `shutdown` cancels
+ * - `dispatchers`: the `SdkDispatchers` every service receives
+ *
+ * Threading: Immutable, so any thread may read it; the scope and the dispatchers it carries are
+ * thread-safe coroutine types themselves.
+ *
+ * Lifecycle: Built once by `ScopePhase.run` inside `start`; its scope lives until
+ * `ScopePhase.shutdown` cancels it during `shutdown` or a failed start.
+ *
+ * Error Handling: The bundle never fails on its own: it is a plain pair, and `ScopePhase` reports a
+ * refusal through `BootstrapOutcome` before any bundle exists.
+ *
+ * Usage Context:
+ * - `Bootstrap.start`, which launches the asynchronous phases on `scope`
+ * - `CorePhase` and `SdkGraph.build`, which give the scope and the dispatchers to every wiring
+ *
+ * Created_on: 22nd-Oct-2026
+ * Created_by: Rusty
+ * Updated_on: 8th-Dec-2026
+ * Updated_by: Rusty
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Product Owner
+ * Related_tickets: N/A
  */
 internal data class ScopeComponents(
     val scope: CoroutineScope,
@@ -662,11 +900,22 @@ internal data class ScopeComponents(
 // android/sdk/runtime/src/main/kotlin/{project_package_path}/sdk/bootstrap/BootstrapError.kt
 /*
 # BootstrapError
-Internal failure vocabulary for start-up phases and its single toSdkError() mapping (own file per
-L-148).
+Declares the root's start-up failure vocabulary: the BootstrapOutcome alias every phase returns, the
+sealed BootstrapError a phase or Bootstrap builds when start-up refuses, and toSdkError, the single
+mapping to the public SdkError. Bootstrap calls the mapping in one place for a synchronous refusal
+and for an asynchronous one, so the host sees the same registry codes the core uses and no file
+formats its own message. Every declaration is internal to :sdk:runtime and none crosses the api
+boundary; an expected failure is always a value here, never an exception.
 
 ## Provides
 - BootstrapOutcome alias, sealed BootstrapError hierarchy, and internal toSdkError() mapping
+
+## Phases
+- 1. ConfigPhase: InvalidConfig with the refused field (caller's thread)
+- 5. KeystorePhase: KeystoreUnavailable when no key can be obtained (SDK scope)
+- 6. NativeLibraryPhase: CoreIncompatible when the library cannot load or its API version differs
+  (SDK scope)
+- 7. CorePhase: CoreStartFailed with the core's registry code (SDK scope)
 
 ## Architecture Layer: composition root
 ## Bounded Context: runtime
@@ -675,8 +924,8 @@ L-148).
 
 Created_on: 22nd-Oct-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 8th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tech Lead
 Review_date: N/A
 Domain_expert: Product Owner
@@ -697,18 +946,80 @@ import {project_package}.sdk.shared.common.api.errors.SdkError
  * root's own `BootstrapError`, so `Bootstrap` handles a refusal the same way in each phase and maps
  * it in one place with `toSdkError()`. The alias adds no type of its own: a phase result is still
  * an `Outcome`, the kernel's `map`, `mapErr` and `getOrElse` apply to it, and no phase throws for
- * an expected failure. It is internal to `:sdk:runtime`, like the error it carries.
+ * an expected failure. It is internal to `:sdk:runtime`, like the error it carries. Being an alias,
+ * it adds no class and no allocation at run time.
+ *
+ * Responsibilities:
+ * - Give every phase's `run` one result type with the root's error
+ * - Keep a phase result an ordinary kernel `Outcome`
+ *
+ * Properties:
+ * - None of its own: `Ok` carries the phase's value and `Err` a `BootstrapError`
+ *
+ * Threading: An alias has no state, and an `Outcome` value is immutable, so a phase result is safe
+ * to read on any thread.
+ *
+ * Lifecycle: A phase result lives only until `Bootstrap` consumed it: `start` or `runAsync` unwraps
+ * it at once and never stores it.
+ *
+ * Error Handling: The `Err` branch is the error path: `Bootstrap` maps it with `toSdkError()` and
+ * fails the start; no phase throws for an expected refusal.
+ *
+ * Usage Context:
+ * - The return type of every phase's `run`
+ * - `Bootstrap.start` and `runAsync`, which unwrap each result
+ *
+ * Created_on: 22nd-Oct-2026
+ * Created_by: Rusty
+ * Updated_on: 8th-Dec-2026
+ * Updated_by: Rusty
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Product Owner
+ * Related_tickets: N/A
  */
 internal typealias BootstrapOutcome<T> = Outcome<T, BootstrapError>
 
 /**
- * The root's own failure vocabulary, built only by a phase.
+ * The root's own failure vocabulary, built by a phase or by `Bootstrap` itself.
  *
  * Purpose: Names each way start-up can refuse: an invalid config field, a second `initialize`, an
  * unusable Keystore, a core whose API version does not match, and a core that refused to start with
- * its registry code. Only a phase builds one, and `toSdkError()` is the single mapping to the
- * public `SdkError`, so `Bootstrap` never formats a message and the host sees the same codes the
- * core and the registry use. It is internal to `:sdk:runtime` and never crosses the api boundary.
+ * its registry code. A phase builds most of them, `Bootstrap` builds `AlreadyInitialised` and the
+ * `CoreStartFailed(INTERNAL)` of an unexpected exception, and `toSdkError()` is the single mapping
+ * to the public `SdkError`, so `Bootstrap` never formats a message and the host sees the same codes
+ * the core and the registry use. It is internal to `:sdk:runtime` and never crosses the api
+ * boundary.
+ *
+ * Entries:
+ * - `InvalidConfig(field)`: `ConfigPhase` refused the named `SdkConfig` field
+ * - `AlreadyInitialised`: `start` already ran in this process
+ * - `KeystoreUnavailable`: the database key could not be obtained
+ * - `CoreIncompatible`: the native library is missing or its API version differs
+ * - `CoreStartFailed(code)`: the core refused to start, or an unexpected exception (`INTERNAL`)
+ *
+ * Mapping: `toSdkError()` maps `InvalidConfig` to `SdkError.InvalidInput(INVALID_CONFIG, field)`,
+ * `AlreadyInitialised` to `Conflict(CORE_ALREADY_CREATED)`, `KeystoreUnavailable` to
+ * `Internal(INTERNAL)`, `CoreIncompatible` to `SdkError.CoreIncompatible` and `CoreStartFailed` to
+ * `Internal` with its code unchanged.
+ *
+ * Recovery:
+ * - `InvalidConfig`: a host defect; the host fixes the named field in its next release
+ * - `AlreadyInitialised`: harmless; the first `initialize` keeps running and `state` answers
+ * - `KeystoreUnavailable`, `CoreIncompatible` and `CoreStartFailed`: final for this process;
+ *   `state` stays `Failed` and every surface answers that error
+ *
+ * Threading: Immutable values: data classes and data objects with read-only fields, safe on any
+ * thread.
+ *
+ * Created_on: 22nd-Oct-2026
+ * Created_by: Rusty
+ * Updated_on: 8th-Dec-2026
+ * Updated_by: Rusty
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Product Owner
+ * Related_tickets: N/A
  */
 internal sealed class BootstrapError {
     public data class InvalidConfig(public val field: String) : BootstrapError()
@@ -724,11 +1035,37 @@ internal sealed class BootstrapError {
  * Purpose: The one mapping the root uses, keeping every registry code. `InvalidConfig` becomes
  * `InvalidInput`, a second call `Conflict`, an unusable Keystore `Internal(INTERNAL)`, an API
  * mismatch `CoreIncompatible`, and a core refusal `Internal(code)` with the core's code unchanged.
+ * The `when` is exhaustive over the sealed type, so a new `BootstrapError` fails the build until it
+ * is mapped.
+ *
+ * Signature: `internal fun BootstrapError.toSdkError(): SdkError`, an extension on the sealed
+ * failure type.
+ *
+ * Parameters:
+ * - The receiver: the `BootstrapError` to map
+ *
+ * Returns: The public `SdkError` that `start` returns and that `state` and every gate report.
+ *
+ * Exceptions: None; the mapping is total.
+ *
+ * Mapping:
+ * - `InvalidConfig(field)` becomes `SdkError.InvalidInput(INVALID_CONFIG, field)`
+ * - `AlreadyInitialised` becomes `SdkError.Conflict(CORE_ALREADY_CREATED)`
+ * - `KeystoreUnavailable` becomes `SdkError.Internal(INTERNAL)`
+ * - `CoreIncompatible` becomes `SdkError.CoreIncompatible`
+ * - `CoreStartFailed(code)` becomes `SdkError.Internal(code)`
+ *
+ * Side Effects: None; it is pure.
+ *
+ * Threading: Pure, so it is safe on any thread, the SDK scope's dispatcher included.
+ *
+ * Visibility: Internal to `:sdk:runtime`; `Bootstrap.start` and `Bootstrap.fail` are its only
+ * callers.
  *
  * Created_on: 22nd-Oct-2026
  * Created_by: Rusty
- * Updated_on: N/A
- * Updated_by: N/A
+ * Updated_on: 8th-Dec-2026
+ * Updated_by: Rusty
  * Reviewed_by: Tech Lead
  * Review_date: N/A
  * Domain_expert: Product Owner
@@ -749,10 +1086,23 @@ phase_files = """
 // android/sdk/runtime/src/main/kotlin/{project_package_path}/sdk/bootstrap/ObservabilityPhase.kt
 /*
 # ObservabilityPhase
-Installs the configured log sinks.
+Declares ObservabilityPhase, the second synchronous start-up phase, which Bootstrap.start runs on
+the caller's thread right after ConfigPhase. It installs the SDK's logging from the host's
+SdkConfig: the SdkLog sinks, which are the ring buffer and, when SdkConfig.logcat is true, the
+LogcatSink, and the uncaught-exception hook, so every later phase and service already logs through
+SdkLog. It builds no other value, owns no business rule and returns BootstrapOutcome<Unit>; a
+refusal goes back to Bootstrap as a BootstrapError and fails initialize before any scope exists.
 
 ## Provides
-- The typed result for the Observability phase
+- The SdkLog sinks: the ring buffer and, when SdkConfig.logcat is true, the LogcatSink
+- The uncaught-exception hook, which records the last crash for Diagnostics.lastCrash
+
+## Phases
+- 2. ObservabilityPhase: installs the sinks and the reporter (caller's thread)
+
+## Thread
+Runs synchronously on the caller's thread inside Bootstrap.start, before the SDK scope exists; it
+opens no store, makes no network call and never suspends.
 
 ## Architecture Layer: composition root
 ## Bounded Context: runtime
@@ -761,8 +1111,8 @@ Installs the configured log sinks.
 
 Created_on: 22nd-Oct-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 8th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tech Lead
 Review_date: N/A
 Domain_expert: Product Owner
@@ -781,10 +1131,24 @@ internal object ObservabilityPhase : BootstrapPhase {
 // android/sdk/runtime/src/main/kotlin/{project_package_path}/sdk/bootstrap/ScopePhase.kt
 /*
 # ScopePhase
-Creates and releases the SDK coroutine scope.
+Declares ScopePhase, the third synchronous start-up phase, which builds the SDK's one
+process-lifetime CoroutineScope and its SdkDispatchers on the caller's thread and returns them as
+ScopeComponents. Bootstrap launches the asynchronous phases on that scope, and every service, relay
+and collector the wiring builds is its child, so shutdown cancels all SDK work at once. The phase
+keeps the active scope until shutdown, its second entry point, cancels and clears it; shutdown is
+safe before the scope exists and after it was cancelled, which is why a failed start and a later
+release may both call it.
 
 ## Provides
-- The typed result for the Scope phase
+- ScopeComponents: the SDK scope and its SdkDispatchers, read by Bootstrap and CorePhase
+- shutdown: cancels and clears the active scope, called by Bootstrap's release
+
+## Phases
+- 3. ScopePhase: creates the SDK scope and its dispatchers (caller's thread)
+
+## Thread
+run executes synchronously on the caller's thread inside start and only creates the scope; shutdown
+runs on the thread that shuts the SDK down or fails its start, under Bootstrap's monitor.
 
 ## Architecture Layer: composition root
 ## Bounded Context: runtime
@@ -793,8 +1157,8 @@ Creates and releases the SDK coroutine scope.
 
 Created_on: 22nd-Oct-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 8th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tech Lead
 Review_date: N/A
 Domain_expert: Product Owner
@@ -815,10 +1179,24 @@ internal object ScopePhase : BootstrapPhase {
 // android/sdk/runtime/src/main/kotlin/{project_package_path}/sdk/bootstrap/ComponentsPhase.kt
 /*
 # ComponentsPhase
-Registers the component services for system-bound callbacks.
+Declares ComponentsPhase, the fourth and last synchronous start-up phase, which registers each
+module's component service before initialize returns, so an accessibility service, notification
+listener or call-screening service the system binds at boot finds a filled registry instead of an
+empty one. It receives the application context and the NotificationChannelConfig, registers through
+the module factories such as DeviceFactory.installComponents, and never touches the core. Its second
+entry point, detachAll, clears every registry on shutdown and on a failed start, after the scope was
+cancelled and before the core closes, so a component bound later finds the empty slot.
 
 ## Provides
-- The typed result for the Components phase
+- Each module's component service, registered before initialize returns
+- detachAll: clears every component registry on shutdown and on a failed start
+
+## Phases
+- 4. ComponentsPhase: registers the component services (caller's thread)
+
+## Thread
+run and detachAll both execute synchronously on the caller's thread, run inside start and detachAll
+inside Bootstrap's release; neither suspends.
 
 ## Architecture Layer: composition root
 ## Bounded Context: runtime
@@ -827,8 +1205,8 @@ Registers the component services for system-bound callbacks.
 
 Created_on: 22nd-Oct-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 8th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tech Lead
 Review_date: N/A
 Domain_expert: Product Owner
@@ -855,8 +1233,49 @@ internal object ComponentsPhase : BootstrapPhase {
      * Clears every module's component registry; idempotent and safe before `run`.
      *
      * Purpose: `Bootstrap.release` calls it on shutdown and on a failed start, after the scope is
-     * cancelled and before the core closes. The kiosk registry drops its service, its scope and
-     * every live component together, so a listener the system binds later finds the empty slot.
+     * cancelled and before the core closes. The kiosk registry drops its service, its scope, its
+     * observers and every live component together, so a component the system binds later finds the
+     * empty slot.
+     *
+     * Parameters:
+     * - None: it clears every registry the runtime knows and takes no argument
+     *
+     * Returns: Nothing: after it returns, every component registry is empty and every component
+     * sees the empty slot.
+     *
+     * Exceptions: None expected: clearing a registry does not throw, and the call is safe to
+     * repeat.
+     *
+     * Workflow Orchestration: Delegates to `DeviceFactory.detachComponents`, the factory of the one
+     * module with system-bound components, which resets `DeviceComponentRegistry`: the
+     * accessibility, notification-listener and call-screening components lose their service, scope
+     * and observers in one call, and the listener state returns to `Disabled`.
+     *
+     * Error Handling: There is no failure path to handle: detaching an empty or already cleared
+     * registry is a no-op, and `Bootstrap.release` closes the core in a `finally` even if this call
+     * threw.
+     *
+     * Threading: Runs synchronously under `Bootstrap`'s monitor on the thread that calls `shutdown`
+     * or fails the start; the registry's volatile fields make the cleared slots visible to every
+     * component thread.
+     *
+     * Cancellation: Not suspending, so cancellation cannot interrupt it; the SDK scope is already
+     * cancelled when it runs.
+     *
+     * Visibility: A public member of an internal phase object; only `Bootstrap`'s private `release`
+     * calls it.
+     *
+     * Lifecycle: Runs once per release, on `shutdown` and on a failed start, after
+     * `ScopePhase.shutdown` and before the core closes; repeating it is harmless.
+     *
+     * Created_on: 22nd-Oct-2026
+     * Created_by: Rusty
+     * Updated_on: 8th-Dec-2026
+     * Updated_by: Rusty
+     * Reviewed_by: Tech Lead
+     * Review_date: N/A
+     * Domain_expert: Product Owner
+     * Related_tickets: N/A
      */
     public fun detachAll() {
         DeviceFactory.detachComponents()
@@ -866,10 +1285,24 @@ internal object ComponentsPhase : BootstrapPhase {
 // android/sdk/runtime/src/main/kotlin/{project_package_path}/sdk/bootstrap/KeystorePhase.kt
 /*
 # KeystorePhase
-Obtains the database key for startup.
+Declares KeystorePhase, the first asynchronous start-up phase, which Bootstrap launches on the SDK
+scope once the synchronous phases passed. It obtains the database key through the keystore
+capability's KeyProvider, which unwraps the Keystore-wrapped key off the main thread, and returns
+the plaintext bytes in BootstrapOutcome<ByteArray>. Bootstrap owns that one buffer from then on:
+CorePhase borrows it for create, and Bootstrap zeroes it in a finally whatever happens. An unusable
+Keystore becomes KeystoreUnavailable, which ends the start-up in Failed; the phase writes the one
+INFO line through SdkLog and never logs a byte of the key.
 
 ## Provides
-- The typed result for the Keystore phase
+- The database key bytes for CorePhase, zeroed by Bootstrap after use
+- KeystoreUnavailable when the Keystore cannot supply the key
+
+## Phases
+- 5. KeystorePhase: obtains the database key (SDK scope)
+
+## Thread
+Runs on the SDK scope's default dispatcher inside the start-up coroutine, because the Keystore calls
+block; it never runs on the main thread.
 
 ## Architecture Layer: composition root
 ## Bounded Context: runtime
@@ -878,8 +1311,8 @@ Obtains the database key for startup.
 
 Created_on: 22nd-Oct-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 8th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tech Lead
 Review_date: N/A
 Domain_expert: Product Owner
@@ -898,10 +1331,23 @@ internal object KeystorePhase : BootstrapPhase {
 // android/sdk/runtime/src/main/kotlin/{project_package_path}/sdk/bootstrap/NativeLibraryPhase.kt
 /*
 # NativeLibraryPhase
-Loads the native library and validates its API version.
+Declares NativeLibraryPhase, the second asynchronous start-up phase, which runs on the SDK scope
+after KeystorePhase. It calls UniffiCoreFactory.load, which loads the core's native library through
+the generated bindings and compares the library's API version with the one this SDK was built
+against, so a missing or mismatched library fails before any core is created. A failed load or a
+version mismatch becomes CoreIncompatible, which ends the start-up in Failed through Bootstrap. The
+phase returns BootstrapOutcome<Unit>, keeps no state and leaves creating the core to CorePhase.
 
 ## Provides
-- The typed result for the NativeLibrary phase
+- A loaded core library whose API version matches this SDK
+- CoreIncompatible when the library is missing or its version differs
+
+## Phases
+- 6. NativeLibraryPhase: loads and checks the core library (SDK scope)
+
+## Thread
+Runs on the SDK scope's default dispatcher inside the start-up coroutine; the library load blocks,
+so it never runs on the main thread.
 
 ## Architecture Layer: composition root
 ## Bounded Context: runtime
@@ -910,8 +1356,8 @@ Loads the native library and validates its API version.
 
 Created_on: 22nd-Oct-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 8th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tech Lead
 Review_date: N/A
 Domain_expert: Product Owner
@@ -928,10 +1374,24 @@ internal object NativeLibraryPhase : BootstrapPhase {
 // android/sdk/runtime/src/main/kotlin/{project_package_path}/sdk/bootstrap/CorePhase.kt
 /*
 # CorePhase
-Creates the core and builds its graph.
+Declares CorePhase, the last asynchronous start-up phase, which runs on the SDK scope once the key
+and the native library are ready. It builds the CoreEventRelayService the generated callback binds
+to, borrows the database key into the keyed CoreConfig, creates the core through UniffiCoreFactory
+and, only once the core exists, builds the immutable SdkGraph with SdkGraph.build. A refused create
+becomes CoreStartFailed with the core's registry code; if building the graph throws, the phase
+closes the core it owns before rethrowing, so no core outlives a failed start. Bootstrap then
+publishes the graph and sets Ready.
 
 ## Provides
-- The typed result for the Core phase
+- SdkGraph: the core, the module wirings and the event relay, published by Bootstrap
+- The core's ownership until the graph exists: closed here when the graph build throws
+
+## Phases
+- 7. CorePhase: creates the core and builds the SdkGraph (SDK scope)
+
+## Thread
+Runs on the SDK scope's default dispatcher inside the start-up coroutine; the native create may
+block, so it never runs on the main thread.
 
 ## Architecture Layer: composition root
 ## Bounded Context: runtime
@@ -940,8 +1400,8 @@ Creates the core and builds its graph.
 
 Created_on: 22nd-Oct-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 8th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tech Lead
 Review_date: N/A
 Domain_expert: Product Owner
@@ -995,10 +1455,29 @@ example = """
 // android/sdk/runtime/src/main/kotlin/{project_package_path}/sdk/bootstrap/BootstrapPhase.kt
 /*
 # BootstrapPhase
-Names one ordered phase of SDK initialization.
+Declares BootstrapPhase, the sealed interface every start-up phase object implements, with the one
+member phaseName that names the phase in bootstrap diagnostics. Bootstrap.phases lists the seven
+implementations in start-up order, while each phase keeps its own strongly typed run signature,
+because the phases take and build different values. Being sealed, the interface admits only phase
+objects declared in the same module and package, so the list cannot gain a phase from another
+module. It is internal, declares no run and holds no state.
 
 ## Provides
-- The phase name for bootstrap diagnostics
+- phaseName: the stable diagnostic name of each phase, such as "core"
+
+## Phases
+- 1. ConfigPhase: validates SdkConfig and builds BootstrapConfig (caller's thread)
+- 2. ObservabilityPhase: installs the SdkLog sinks and the uncaught-exception hook (caller's thread)
+- 3. ScopePhase: creates the SDK scope and its SdkDispatchers (caller's thread)
+- 4. ComponentsPhase: registers each module's component service (caller's thread)
+- 5. KeystorePhase: obtains the database key through KeyProvider (SDK scope)
+- 6. NativeLibraryPhase: loads the core library and checks its API version (SDK scope)
+- 7. CorePhase: creates the core and builds the SdkGraph; Bootstrap then starts EventsWiring and
+  publishes Ready (SDK scope)
+
+## Thread
+Declares nothing that runs; each implementation runs on its own thread, the caller's or the SDK
+scope's, as the list above states.
 
 ## Architecture Layer: composition root
 ## Bounded Context: runtime
@@ -1007,8 +1486,8 @@ Names one ordered phase of SDK initialization.
 
 Created_on: 22nd-Oct-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 8th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tech Lead
 Review_date: N/A
 Domain_expert: Product Owner

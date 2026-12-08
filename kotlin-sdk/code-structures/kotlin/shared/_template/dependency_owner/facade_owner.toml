@@ -134,7 +134,12 @@ output_example = """
 // android/sdk/shared/observability/domain/src/main/kotlin/{project_package_path}/sdk/shared/observability/domain/LogSinkContract.kt
 /*
 # LogSinkContract
-What a sink implements to receive the SDK's redacted log lines.
+Declares LogSinkContract, the shared observability domain's one seam a log destination implements,
+in :sdk:shared:observability:domain. SdkLog redacts every value first and then hands each line to
+the installed sinks through emit, so no sink knows about Logcat, the ring buffer or the core's own
+log output, and no sink decides what to log. The ring buffer always receives every line, LogcatSink
+receives them only when the host enabled Logcat, and UniffiLogSinkAdapter feeds the core's records
+in through the same method. A sink returns promptly and never calls back into the SDK.
 
 ## Provides
 - One emit method, synchronous and non-blocking
@@ -148,8 +153,8 @@ What a sink implements to receive the SDK's redacted log lines.
 
 Created_on: 22nd-Oct-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 8th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tech Lead
 Review_date: N/A
 Domain_expert: Product Owner
@@ -169,25 +174,29 @@ import {project_package}.sdk.kernel.models.types.enums.LogLevel
  * `LogcatSink` receives them when the host set `SdkConfig.logcat`, and `UniffiLogSinkAdapter` feeds
  * Rust's records in through the same method. A sink must return promptly and must not call back
  * into the SDK: it is on the emitting thread, which may be a callback thread. A sink never decides
- * what to log.
+ * what to log. Every implementation lives inside the SDK; a host never implements it.
+ *
+ * Contract Obligations:
+ * - `emit` never throws and never blocks
+ * - The event and its fields are already redacted when `emit` is called
+ * - No sink may log the values it receives outside the SDK's ring buffer
+ * - A sink never calls back into the SDK from `emit`
+ *
+ * Methods:
+ * - `emit(level, event, fields)`: receives one redacted log line on the emitting thread
  *
  * Implementations:
  * - `RingBuffer` (always installed, in `:sdk:shared:observability:infrastructure`)
  * - `LogcatSink` (in `:sdk:runtime`, the root's one sanctioned adapter over `android.util.Log`)
  * - `UniffiLogSinkAdapter` (in `:sdk:shared:core:infrastructure`, for Rust's `LogSink`)
  *
- * Guarantees:
- * - `emit` never throws and never blocks
- * - The event and its fields are already redacted when `emit` is called
- * - No sink may log the values it receives outside the SDK's ring buffer
- *
  * Threading: Called on the emitting thread; a sink that needs another thread posts to it and
  * returns.
  *
  * Created_on: 22nd-Oct-2026
  * Created_by: Rusty
- * Updated_on: N/A
- * Updated_by: N/A
+ * Updated_on: 8th-Dec-2026
+ * Updated_by: Rusty
  * Reviewed_by: Tech Lead
  * Review_date: N/A
  * Domain_expert: Product Owner
@@ -210,10 +219,32 @@ public interface LogSinkContract {
      * Returns:
      * Nothing. A sink that cannot deliver drops the line rather than throwing.
      *
+     * Exceptions: None: an implementation must not throw; a sink that cannot deliver drops the line
+     * instead.
+     *
+     * Workflow Orchestration: `SdkLog` redacts every value with `Redactor`, then calls `emit` on
+     * each installed sink on the emitting thread; the ring buffer stores the line, `LogcatSink`
+     * prints it, and no sink calls back into the SDK.
+     *
+     * Error Handling: A sink that cannot deliver drops the line silently rather than throwing, so a
+     * failing destination never breaks the caller or the other sinks.
+     *
+     * Threading: Runs on the emitting thread, which may be a core callback thread; an
+     * implementation returns promptly and posts any slow work to its own thread.
+     *
+     * Cancellation: Not suspending, so it cannot be cancelled; it returns before the line reaches
+     * anything slow.
+     *
+     * Visibility: Public and `@{Project}InternalApi`: the SDK's sinks implement it, and a host
+     * never does.
+     *
+     * Lifecycle: Called once per log line while the sink is installed; `ObservabilityPhase`
+     * installs the SDK's sinks at start-up.
+     *
      * Created_on: 22nd-Oct-2026
      * Created_by: Rusty
-     * Updated_on: N/A
-     * Updated_by: N/A
+     * Updated_on: 8th-Dec-2026
+     * Updated_by: Rusty
      * Reviewed_by: Tech Lead
      * Review_date: N/A
      * Domain_expert: Product Owner
@@ -235,20 +266,25 @@ example = """
 // android/sdk/shared/observability/domain/src/main/kotlin/{project_package_path}/sdk/shared/observability/domain/LogEntry.kt
 /*
 # LogEntry
-One redacted structured log entry.
+Declares LogEntry, one redacted structured log entry, in :sdk:shared:observability:domain: the
+kernel's LogLevel, a stable event name and a map of allow-listed LogField keys to values that are
+already redacted. It is the value shape of one log line, so there is no free-text message, no
+throwable and no user value in any field, and nothing downstream has to redact it again. The type is
+plain immutable data in the domain project, marked internal API, so a host never builds one and
+every layer above can carry it unchanged.
 
 ## Provides
 - The severity, event and allow-listed fields
 
-## Architecture Layer: domain
+## Architecture Layer: domain (shared observability)
 ## Bounded Context: observability
 ## Gradle Project: :sdk:shared:observability:domain
 ## Team: {team}
 
 Created_on: 22nd-Oct-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 8th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tech Lead
 Review_date: N/A
 Domain_expert: Product Owner
@@ -270,20 +306,25 @@ public data class LogEntry(
 // android/sdk/shared/observability/application/src/main/kotlin/{project_package_path}/sdk/shared/observability/application/LogEvent.kt
 /*
 # LogEvent
-The events application services can record.
+Declares LogEvent, the closed set of events an SDK service may record through SdkLog, in
+:sdk:shared:observability:application: a run started or failed to start, a login, a decision, a
+voice note starting, a member form submitted, a screen tree read, a purpose not granted and a
+component that found no initialised SDK. Each entry is a typed, stable event name, so no caller
+writes a free-text event and the exported bundle stays searchable. A new event is a reviewed change
+to this enum, never a string at the call site.
 
 ## Provides
 - Typed event names accepted by SdkLog
 
-## Architecture Layer: application
+## Architecture Layer: application (shared observability)
 ## Bounded Context: observability
 ## Gradle Project: :sdk:shared:observability:application
 ## Team: {team}
 
 Created_on: 22nd-Oct-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 8th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tech Lead
 Review_date: N/A
 Domain_expert: Product Owner
@@ -309,20 +350,26 @@ public enum class LogEvent {
 // android/sdk/shared/observability/application/src/main/kotlin/{project_package_path}/sdk/shared/observability/application/SdkLog.kt
 /*
 # SdkLog
-The shared SDK logging facade.
+Declares SdkLog, the shared logging facade every application and api project logs through, in
+:sdk:shared:observability:application. Its four severity methods, debug, info, warn and error, take
+a typed LogEvent and allow-listed LogField values only, run every value through the redactor and
+hand the line to each installed LogSinkContract, the ring buffer always and LogcatSink when the host
+enabled it. No SDK project calls android.util.Log or a logging library directly, and no message
+string or user value ever reaches a sink. The facade itself keeps no state beyond its installed
+sinks.
 
 ## Provides
 - Typed severity methods over allow-listed fields
 
-## Architecture Layer: application
+## Architecture Layer: application (shared observability)
 ## Bounded Context: observability
 ## Gradle Project: :sdk:shared:observability:application
 ## Team: {team}
 
 Created_on: 22nd-Oct-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 8th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tech Lead
 Review_date: N/A
 Domain_expert: Product Owner
@@ -347,20 +394,26 @@ public object SdkLog {
 // android/sdk/shared/observability/infrastructure/src/main/kotlin/{project_package_path}/sdk/shared/observability/infrastructure/UncaughtExceptionReporter.kt
 /*
 # UncaughtExceptionReporter
-Installs SDK crash reporting on the SDK scope.
+Declares UncaughtExceptionReporter, the SDK's crash recorder, in
+:sdk:shared:observability:infrastructure. Its install method hooks it into the SDK scope, and it
+records an uncaught throwable through SdkLog alone, never through android.util.Log or a
+crash-reporting library, so the record is redacted like every other line and reaches the ring buffer
+that Diagnostics.lastCrash and the redacted export read. It takes the SdkLog facade as its one
+dependency and adds no public behaviour beyond install. A crash therefore leaves one redacted record
+and never a raw stack trace with user values.
 
 ## Provides
 - Crash recording through the application logging facade
 
-## Architecture Layer: infrastructure
+## Architecture Layer: infrastructure (shared observability)
 ## Bounded Context: observability
 ## Gradle Project: :sdk:shared:observability:infrastructure
 ## Team: {team}
 
 Created_on: 22nd-Oct-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 8th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tech Lead
 Review_date: N/A
 Domain_expert: Product Owner

@@ -201,24 +201,36 @@ same module title, one comment-structure header each.
 output_example = """
 // android/sdk/lending/api/src/main/kotlin/{project_package_path}/sdk/lending/api/surface/Tasks.kt
 /*
-# Tasks
-The public surface over the tasks the core reports (public interface only; DefaultTasks.kt holds the
-implementation per L-148).
+# Tasks.kt (public surface contract)
+Declares Tasks, the lending module's public read-and-cancel view over the tasks the core reports, in
+:sdk:lending:api. A host collects one StateFlow of LoanSummary values, newest first, and cancels one
+loan by id; it never sees a core record or an application DTO, because DefaultTasks maps the
+application's LoanSummaryDto flow into public models behind the interface. The surface states its
+own threading and cancellation promises, returns SdkResult for every fallible member and adds no
+member the product contract does not list. The runtime's surface gate wraps it, so a call before
+initialize answers SdkError.NotInitialised and a call after shutdown answers SdkError.ShutDown.
 
 ## Provides
 - The task list as a read-only StateFlow of the api model `LoanSummary`
 - A cancel command over the core's task object
 - No core record, wire type or application DTO in either signature
 
-## Architecture Layer: api
-## Bounded Context: lending
+## Related Files
+- The implementation: DefaultTasks.kt in this package
+- The model it exposes: api/models/LoanSummary.kt
+- The gate holder that wraps it: the runtime's surface gate
+
+## Architecture Layer: api. May import :sdk:kernel, :sdk:shared:common:api, the module's own api
+models and application project; never a domain, infrastructure or other module's project (S-68).
+## Bounded Context: lending, package {project_package}.sdk.lending.api.surface; the surface
+speaks the lending module's public vocabulary only.
 ## Gradle Project: :sdk:lending:api
 ## Team: {team}
 
 Created_on: 22nd-Oct-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 8th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tech Lead
 Review_date: N/A
 Domain_expert: Product Owner
@@ -236,19 +248,55 @@ import {project_package}.sdk.shared.common.api.models.SdkResult
  * The tasks surface: the host's read and cancel view over the tasks the core reports.
  *
  * Purpose: Gives a host one read-only state flow and one command without exposing a core record or
- * an application DTO. The application layer owns `StateFlow<List<LoanSummaryDto>>`; the surface
- * maps every DTO to the public `LoanSummary` once, so a host never sees the seam. `cancel` calls
- * the one handler and maps its `ApplicationError` through the module's one `toSdkError`, and a
- * cancelled read abandons only its reply, never the run.
+ * an application DTO. The application layer owns StateFlow<List<LoanSummaryDto>>, fed by the core's
+ * task relay; DefaultTasks maps it to public LoanSummary values and shares it while a collector is
+ * subscribed, and cancel delegates to the cancel handler, whose answer the core decides. A host
+ * renders the list and offers cancel; it never polls and never decides whether a task may still be
+ * cancelled. The interface is the whole public task surface.
  *
- * Threading: Every member is main-safe. The flow is collector-scoped; `cancel` is cancellable and
- * does not block.
- * Since: 1.0.0
+ * Contract:
+ * - tasks is collector-scoped and newest first; an empty list is a real answer
+ * - cancel returns SdkResult and never throws an expected failure
+ *
+ * Methods:
+ * - cancel(loanId): asks the core to cancel one loan's running work
+ *
+ * Properties:
+ * - tasks: the current task summaries as a StateFlow, newest first
+ *
+ * Threading: Every member is main-safe: tasks may be collected on any dispatcher and cancel
+ * suspends on the caller's dispatcher without blocking it.
+ *
+ * Cancellation: cancel is cooperative: a cancelled caller stops at the next suspension point and
+ * the CancellationException propagates unwrapped.
+ *
+ * Error Handling:
+ * - Every failure of cancel is an SdkError mapped by its registry code
+ * - tasks never fails: an unreachable core leaves the last list in place
+ *
+ * Preconditions:
+ * - SdkState.Ready for cancel; tasks may be collected at any time
+ *
+ * Postconditions:
+ * - A cancel the core accepts shows in the next tasks value for the loan
+ *
+ * Implementors:
+ * - DefaultTasks, internal to :sdk:lending:api
+ * - FakeTasks in :sdk:testing for host tests
+ *
+ * Since: 1.0.0, part of the SDK's first public release.
+ *
+ * Usage Context:
+ * - The host's task list screen collects tasks and calls cancel
+ * - The gate holder in :sdk:runtime exposes it as {Project}Sdk.tasks
+ *
+ * Testing Support: Host tests use the fake in :sdk:testing; DefaultTasks is tested over a
+ * controllable application flow and handler.
  *
  * Created_on: 22nd-Oct-2026
  * Created_by: Rusty
- * Updated_on: N/A
- * Updated_by: N/A
+ * Updated_on: 8th-Dec-2026
+ * Updated_by: Rusty
  * Reviewed_by: Tech Lead
  * Review_date: N/A
  * Domain_expert: Product Owner
@@ -256,47 +304,76 @@ import {project_package}.sdk.shared.common.api.models.SdkResult
  */
 public interface Tasks {
     /**
-     * The current tasks, newest first.
-     *
-     * Purpose: The one read a task list collects; it never triggers a second core call on
-     * subscribe, because the application state flow is already fed by the core's task relay. An
-     * empty list is a real answer: the relay publishes the core's tasks once it holds them.
-     *
-     * Cancellation: Collector-scoped; the upstream lives for the SDK's lifetime.
-     * Since: 1.0.0
-     *
-     * Created_on: 22nd-Oct-2026
-     * Created_by: Rusty
-     * Updated_on: N/A
-     * Updated_by: N/A
-     * Reviewed_by: Tech Lead
-     * Review_date: N/A
-     * Domain_expert: Product Owner
-     * Related_tickets: N/A
+     * The current tasks, newest first; an empty list is a real answer, and subscribing never
+     * triggers a second core call.
      */
     public val tasks: StateFlow<List<LoanSummary>>
 
     /**
      * Cancels one loan.
      *
-     * Purpose: The user's one cancel action; the core decides whether the task may still be
+     * Purpose: The user's one cancel action: the core decides whether the task may still be
      * cancelled and the handler maps its answer. A cancel the core accepts is final for the loan's
-     * running work, and the next value of `tasks` shows the loan's new status, so the host never
-     * edits its own copy.
+     * running work, and the next value of tasks shows the loan's new status.
      *
      * Parameters:
-     * - `loanId`: the loan the host showed
+     * - loanId: the LoanId of the task the user asked to stop, as tasks published it
      *
-     * Returns:
-     * `Outcome.Ok(Unit)` on success; `SdkError.NotFound` for an unknown loan,
-     * `SdkError.Conflict` when the loan already finished, or the mapped `SdkError.NotInitialised`.
+     * Returns: SdkResult<Unit>: Ok when the core accepted the cancel, Err with the mapped SdkError
+     * otherwise.
      *
-     * Since: 1.0.0
+     * Exceptions:
+     * - None: every expected failure is an SdkError inside the SdkResult; only a cancellation
+     *   propagates
+     *
+     * Side Effects:
+     * - The core stops the loan's running work and publishes the new status
+     * - One SdkLog line with the correlation id and no task text
+     *
+     * Preconditions: SdkState.Ready: before that the gate answers SdkError.NotInitialised.
+     *
+     * Postconditions: On success the core holds the loan as cancelled; on failure nothing changed.
+     *
+     * Threading: Main-safe: it suspends rather than blocks, so a host may call it from the main
+     * thread, and the result returns on the caller's dispatcher.
+     *
+     * Cancellation: Cooperative: a cancelled caller stops at the next suspension point inside the
+     * application call, and the CancellationException propagates unwrapped.
+     *
+     * Error Handling: An application failure is mapped by its registry code through
+     * ApplicationError.toSdkError, so the host receives one SdkError and never an exception.
+     *
+     * Performance: One core call through the cancel handler; no local storage is touched.
+     *
+     * Visibility: Public on the interface and recorded in the ABI dump; the Default implementation
+     * is internal.
+     *
+     * Concurrency: Concurrent cancels of the same loan are safe: the core answers the second with
+     * its state.
+     *
+     * Usage Context:
+     * - The host's task list cancel button
+     * - A notification action that stops a task
+     *
+     * Testing Support: A host test drives it through the matching fake in :sdk:testing; the module
+     * tests drive the Default implementation over a controllable core.
+     *
+     * Related:
+     * - CancelTaskHandler and CancelTaskCommand
+     * - LoanId and SdkResult
+     *
+     * Since: 1.0.0, part of the SDK's first public release.
+     *
+     * Examples:
+     * when (val result = tasks.cancel(summary.loanId)) {
+     *     is Outcome.Ok -> showCancelled()
+     *     is Outcome.Err -> showError(result.error.code)
+     * }
      *
      * Created_on: 22nd-Oct-2026
      * Created_by: Rusty
-     * Updated_on: N/A
-     * Updated_by: N/A
+     * Updated_on: 8th-Dec-2026
+     * Updated_by: Rusty
      * Reviewed_by: Tech Lead
      * Review_date: N/A
      * Domain_expert: Product Owner
@@ -307,21 +384,33 @@ public interface Tasks {
 
 // android/sdk/lending/api/src/main/kotlin/{project_package_path}/sdk/lending/api/surface/DefaultTasks.kt
 /*
-# DefaultTasks
-Internal implementation of the Tasks surface (own file per L-148).
+# DefaultTasks.kt (internal surface implementation)
+Implements Tasks for :sdk:lending:api. DefaultTasks maps the application's
+StateFlow<List<LoanSummaryDto>> into public LoanSummary values with the injected mapper, shares the
+mapped list while a collector is subscribed, and delegates cancel to CancelTaskHandler, mapping an
+ApplicationError to SdkError by its registry code. The class is internal: the module's surface
+factory constructs it and the runtime exposes it through the gate holder, so a host only ever names
+the Tasks interface. Through the gate holder, its members run only while the SDK is Ready, and a
+host never constructs or names it.
 
 ## Provides
-- Delegates cancel to CancelTaskHandler and maps LoanSummaryDto stream to LoanSummary
+- DefaultTasks: the internal Tasks implementation over the application flow and the cancel handler
 
-## Architecture Layer: api
-## Bounded Context: lending
+## Related Files
+- The interface it implements: Tasks.kt in this package
+- The handler it calls: application/orchestration/handlers in :sdk:lending:application
+
+## Architecture Layer: api. May import :sdk:kernel, :sdk:shared:common:api, the module's own api
+models and application project; never a domain, infrastructure or other module's project (S-68).
+## Bounded Context: lending, package {project_package}.sdk.lending.api.surface; the surface
+speaks the lending module's public vocabulary only.
 ## Gradle Project: :sdk:lending:api
 ## Team: {team}
 
 Created_on: 22nd-Oct-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 8th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tech Lead
 Review_date: N/A
 Domain_expert: Product Owner
@@ -355,12 +444,59 @@ import {project_package}.sdk.shared.common.api.models.SdkResult
  * `WhileSubscribed(STOP_TIMEOUT_MS)`, so every collector shares one upstream, and a cancelled
  * `cancel` call abandons only its reply while the core keeps the cancellation it accepted.
  *
- * Implements: `Tasks`
+ * Implements:
+ * - Tasks: tasks as a mapped, collector-scoped StateFlow and cancel through the cancel handler with
+ *   the registry-code error mapping
+ *
+ * Responsibilities:
+ * - Map LoanSummaryDto to LoanSummary for every published list
+ * - Delegate cancel and map its ApplicationError to SdkError
+ *
+ * Constructor Dependencies:
+ * - cancelTask: CancelTaskHandler, the application handler cancel calls
+ * - mapper: (LoanSummaryDto) -> LoanSummary, the public mapping
+ * - summaries: StateFlow<List<LoanSummaryDto>>, the application task list
+ * - scope: CoroutineScope, the SDK scope the mapped flow is shared on
+ *
+ * Properties:
+ * - tasks: the mapped list, shared WhileSubscribed with a five-second stop timeout and an empty
+ *   initial value
+ *
+ * Threading: Main-safe: cancel suspends on the caller's dispatcher, and the mapping runs on the SDK
+ * scope where the shared flow collects.
+ *
+ * Api Level: No API-level branch: plain Kotlin over coroutine flows on every API level.
+ *
+ * Error Handling:
+ * - cancel maps ApplicationError to SdkError by registry code
+ * - The shared flow keeps its last value if the upstream stops
+ *
+ * Invariants:
+ * - tasks always holds public models, never an application DTO
+ * - The upstream is collected at most once while subscribed
+ *
+ * Lifecycle: Built once per Ready graph by the surface factory and released with the graph; the
+ * shared upstream stops five seconds after the last collector.
+ *
+ * Performance Characteristics: One mapping per published list and one core call per cancel; no
+ * polling and no cache of its own.
+ *
+ * Testing Support: A JVM test feeds a MutableStateFlow of DTOs and a fake handler and asserts the
+ * mapped list and the error mapping.
+ *
+ * Usage Context:
+ * - The lending surface factory constructs it for the runtime's gate holder
+ *
+ * Since: 1.0.0, part of the SDK's first public release.
+ *
+ * Related Types:
+ * - Tasks, LoanSummary and LoanSummaryDto
+ * - CancelTaskHandler
  *
  * Created_on: 22nd-Oct-2026
  * Created_by: Rusty
- * Updated_on: N/A
- * Updated_by: N/A
+ * Updated_on: 8th-Dec-2026
+ * Updated_by: Rusty
  * Reviewed_by: Tech Lead
  * Review_date: N/A
  * Domain_expert: Product Owner
@@ -390,21 +526,34 @@ internal class DefaultTasks(
 surface_factory_example = """
 // android/sdk/kiosk/api/src/main/kotlin/{project_package_path}/sdk/kiosk/api/surface/DeviceSurfaceFactory.kt
 /*
-# DeviceSurfaceFactory
-The kiosk module's single cross-project surface factory for :sdk:runtime (own file per L-148).
+# DeviceSurfaceFactory.kt (public surface factory)
+Declares DeviceSurfaceFactory, the kiosk module's one cross-project surface factory, in
+:sdk:kiosk:api. Its create builds the internal DefaultOverlay over the OverlayService the kiosk
+infrastructure factory returned, so :sdk:runtime obtains the public Overlay surface without naming
+an internal class. The object is marked internal API: a host cannot call it, and the runtime's
+module wiring is its only caller. It holds no state and decides nothing; the overlay's behaviour
+lives in the service and its adapters. It runs only while the Ready graph is built, never on a host
+thread and never after shutdown.
 
 ## Provides
-- Constructs internal DefaultOverlay behind the public Overlay interface
+- DeviceSurfaceFactory: create(overlayService), the one constructor call of the kiosk module's
+  public Overlay surface
 
-## Architecture Layer: api
-## Bounded Context: kiosk
+## Related Files
+- The surface it builds: Overlay.kt and DefaultOverlay.kt in this package
+- The service it wraps: OverlayService in :sdk:kiosk:application
+
+## Architecture Layer: api. May import :sdk:kernel, :sdk:shared:common:api, the module's own api
+models and application project; never a domain, infrastructure or other module's project (S-68).
+## Bounded Context: kiosk, package {project_package}.sdk.kiosk.api.surface; the surface speaks
+the kiosk module's public vocabulary only.
 ## Gradle Project: :sdk:kiosk:api
 ## Team: {team}
 
 Created_on: 22nd-Oct-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 8th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tech Lead
 Review_date: N/A
 Domain_expert: Product Owner
@@ -418,14 +567,63 @@ import {project_package}.sdk.kiosk.application.orchestration.services.OverlaySer
 /**
  * The kiosk module's one cross-project surface factory.
  *
- * Purpose: `DeviceWiring` calls `create` once while the Ready graph is built, with the
- * `OverlayService` that `DeviceFactory` returned, and keeps the public `Overlay` it gets back.
- * Keeping construction behind this object lets the api project keep `DefaultOverlay` internal while
- * the runtime still builds it, and the factory adds no behaviour of its own: it wraps the service
- * and returns.
+ * Purpose: The one door from :sdk:runtime to the kiosk module's public surfaces. create takes the
+ * OverlayService that DeviceFactory built behind the infrastructure boundary and returns the public
+ * Overlay interface over an internal DefaultOverlay, so the runtime never constructs or names an
+ * internal surface class. The object is stateless and marked internal API, so a host cannot call
+ * it; the module wiring calls it once per Ready graph and hands the result to the gate holder. It
+ * is the kiosk api project's only public declaration with a constructor role.
  *
- * It constructs the internal `DefaultOverlay` in this project and returns only the public
- * `Overlay`, so `:sdk:runtime` names no internal surface implementation.
+ * Implements:
+ * - No interface: the module's one public @{Project}InternalApi surface factory object, the only
+ *   kiosk api declaration the runtime constructs with
+ *
+ * Responsibilities:
+ * - Build DefaultOverlay over the given OverlayService and return it as the public Overlay
+ *   interface
+ *
+ * Constructor Dependencies:
+ * - None: a Kotlin object; create takes the OverlayService the module wiring passes
+ *
+ * Properties:
+ * - None: the factory keeps no state between calls, so each create returns a fresh surface
+ *
+ * Threading: create runs on the caller's thread during graph construction and only allocates the
+ * surface, so it is safe on any thread.
+ *
+ * Api Level: No API-level branch: plain Kotlin that allocates one surface object.
+ *
+ * Error Handling:
+ * - None: construction only stores the service reference and cannot fail
+ *
+ * Invariants:
+ * - The returned surface always wraps the service it was given
+ *
+ * Lifecycle: A Kotlin object for the process; create runs once per Ready graph and the surface
+ * lives as long as that graph.
+ *
+ * Performance Characteristics: One small allocation per call; no I/O and no lock.
+ *
+ * Testing Support: A test builds the overlay service with a fake host and asserts the surface
+ * reports its visible state.
+ *
+ * Usage Context:
+ * - The kiosk module wiring in :sdk:runtime, once per Ready graph
+ *
+ * Since: 1.0.0, part of the SDK's first public release.
+ *
+ * Related Types:
+ * - Overlay, DefaultOverlay and OverlayService
+ * - DeviceFactory, which builds the OverlayService it receives
+ *
+ * Created_on: 22nd-Oct-2026
+ * Created_by: Rusty
+ * Updated_on: 8th-Dec-2026
+ * Updated_by: Rusty
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Product Owner
+ * Related_tickets: N/A
  */
 @OptIn({Project}InternalApi::class)
 @{Project}InternalApi
@@ -437,23 +635,35 @@ public object DeviceSurfaceFactory {
 account_surface_example = """
 // android/sdk/members/api/src/main/kotlin/{project_package_path}/sdk/members/api/surface/Account.kt
 /*
-# Account
-The public account surface (interface only; DefaultAccount.kt and AccountSurfaceFactory.kt are
-separate files per L-148).
+# Account.kt (public surface contract)
+Declares Account, the members module's public account surface, in :sdk:members:api. A host reads the
+chosen language, the core's handshake facts, the supported languages and feature flags as state
+flows, and calls one suspend member per account operation: sign-in with a one-time code, language
+choice, the companion token exchange and the device-authorization flow. Every fallible member
+returns SdkResult; DefaultAccount maps the application DTOs to public models, so a host never sees a
+core record. The runtime's surface gate wraps it, so a call before initialize answers
+SdkError.NotInitialised and a call after shutdown answers SdkError.ShutDown.
 
 ## Provides
 - Sign-in, OTP verification, language selection, the handshake facts and supported languages,
   feature flags, companion pairing and device authorization
 
-## Architecture Layer: api
-## Bounded Context: members
+## Related Files
+- The implementation: DefaultAccount.kt in this package
+- The models it exposes: api/models in :sdk:members:api
+- The session it calls: SessionService in :sdk:members:application
+
+## Architecture Layer: api. May import :sdk:kernel, :sdk:shared:common:api, the module's own api
+models and application project; never a domain, infrastructure or other module's project (S-68).
+## Bounded Context: members, package {project_package}.sdk.members.api.surface; the surface
+speaks the members module's public vocabulary only.
 ## Gradle Project: :sdk:members:api
 ## Team: {team}
 
 Created_on: 22nd-Oct-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 8th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tech Lead
 Review_date: N/A
 Domain_expert: Security Lead
@@ -496,17 +706,63 @@ import {project_package}.sdk.shared.common.api.models.SdkResult
  * every sign-in and language member; `DefaultAccount.kt` keeps the same interface-plus-Default
  * shape (L-148).
  *
- * Threading: All members are suspend, main-safe and cancellable.
- * Since: 1.0.0
+ * Contract:
+ * - Every fallible member returns SdkResult; nothing expected is thrown
+ * - The state flows are collector-scoped, main-safe and never null
+ *
+ * Methods:
+ * - signIn and verifyOtp: the one-time-code sign-in
+ * - setLanguage, isEnabled and the companion and device-authorization members
+ *
+ * Properties:
+ * - language, handshake and supportedLanguages: StateFlows a screen collects
+ *
+ * Threading: Every suspend member is main-safe and returns on the caller's dispatcher; the flows
+ * may be collected on any dispatcher.
+ *
+ * Cancellation: Every suspend member is cooperative: a cancelled caller stops at the next
+ * suspension point and the cancellation propagates unwrapped.
+ *
+ * Error Handling:
+ * - Every failure is an SdkError mapped by its registry code
+ * - A refused code or token stays a typed SdkError, never a crash
+ *
+ * Preconditions:
+ * - SdkState.Ready for every suspend member; the flows work at any time
+ *
+ * Postconditions:
+ * - A successful setLanguage shows in language; a later handshake shows in handshake and
+ *   supportedLanguages
+ *
+ * Implementors:
+ * - DefaultAccount, internal to :sdk:members:api
+ * - FakeAccount in :sdk:testing for host tests
+ *
+ * Since: 1.0.0, part of the SDK's first public release.
+ *
+ * Usage Context:
+ * - The host's sign-in, settings and pairing screens
+ * - The gate holder in :sdk:runtime exposes it as {Project}Sdk.account
+ *
+ * Testing Support: Host tests drive it through FakeAccount in :sdk:testing; the members tests drive
+ * DefaultAccount over a controllable session and core.
+ *
+ * Created_on: 22nd-Oct-2026
+ * Created_by: Rusty
+ * Updated_on: 8th-Dec-2026
+ * Updated_by: Rusty
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Security Lead
+ * Related_tickets: N/A
  */
 public interface Account {
     /** The agent language currently chosen; the picker shows this value. Since: 1.0.0 */
     public val language: StateFlow<LanguageTag>
 
     /**
-     * The core's start-up handshake facts: `Handshake.NotReceived` until the core holds one,
-     * then `Received` with each purpose's notice version, the grievance contact and the minimum
-     * app version. Read-only; collector-scoped. Since: 1.0.0
+     * The core's handshake facts: NotReceived until the core holds one, then Received, updated by
+     * every later successful read.
      */
     public val handshake: StateFlow<Handshake>
 
@@ -516,27 +772,417 @@ public interface Account {
      */
     public val supportedLanguages: StateFlow<List<LanguageTag>>
 
-    /** Reads one feature flag; an absent flag hides its entry point. Since: 1.0.0 */
+    /**
+     * Reads one feature flag; an absent flag hides its entry point.
+     *
+     * Purpose: Lets a host show or hide a feature entry point by the flags the core's handshake
+     * enabled. The returned StateFlow starts at the current answer and follows every later
+     * handshake, so a screen that collects it hides the entry point as soon as a flag is withdrawn.
+     *
+     * Parameters:
+     * - flag: the feature name exactly as the core's handshake lists it
+     *
+     * Returns: A StateFlow<Boolean> that is true while the flag is enabled.
+     *
+     * Exceptions:
+     * - None: an unknown flag simply reads false until a handshake enables it
+     *
+     * Side Effects:
+     * - None: reading a flag changes no state and calls no core member
+     *
+     * Preconditions: None; it works before Ready and reads false until a handshake arrives.
+     *
+     * Postconditions: The caller holds a live view of the flag; the session state is unchanged.
+     *
+     * Threading: Any thread: it reads in-memory state and never blocks or suspends.
+     *
+     * Cancellation: Not a suspend function: it returns at once, so there is no suspension point for
+     * a cancellation to stop.
+     *
+     * Error Handling: Nothing can fail: the answer is an in-memory read, so there is no error to
+     * map.
+     *
+     * Performance: One map lookup under a lock; the flow is created once per flag name.
+     *
+     * Visibility: Public on the interface and recorded in the ABI dump; the Default implementation
+     * is internal.
+     *
+     * Concurrency: Any number of collectors may share one flag's flow safely.
+     *
+     * Usage Context:
+     * - A host screen hiding an entry point while a feature is off
+     *
+     * Testing Support: Host tests drive it through FakeAccount in :sdk:testing; the members tests
+     * drive DefaultAccount over a controllable session and core.
+     *
+     * Related:
+     * - SessionService.featureFlag, the delegate
+     * - Handshake.features
+     *
+     * Since: 1.0.0, part of the SDK's first public release.
+     *
+     * Examples:
+     * val showPairing: StateFlow<Boolean> = account.isEnabled("companion_pairing")
+     * showPairing.collect { visible -> pairingButton.isVisible = visible }
+     *
+     * Created_on: 22nd-Oct-2026
+     * Created_by: Rusty
+     * Updated_on: 8th-Dec-2026
+     * Updated_by: Rusty
+     * Reviewed_by: Tech Lead
+     * Review_date: N/A
+     * Domain_expert: Security Lead
+     * Related_tickets: N/A
+     */
     public fun isEnabled(flag: String): StateFlow<Boolean>
 
-    /** Since: 1.0.0 */
+    /**
+     * Starts sign-in for a phone number.
+     *
+     * Purpose: Maps rust-sdk's login: the core sends a one-time code to the phone number and the
+     * member returns the OtpChallenge the host renders, so the next step, verifyOtp, can send the
+     * challenge and the code back. A refused number stays a typed SdkError the host can show.
+     *
+     * Parameters:
+     * - phone: the validated PhoneNumber the user entered, E.164 already checked by parse
+     *
+     * Returns: SdkResult<OtpChallenge>: the challenge to render, or the mapped SdkError.
+     *
+     * Exceptions:
+     * - None: every expected failure is an SdkError inside the SdkResult; only a cancellation
+     *   propagates
+     *
+     * Side Effects:
+     * - The core sends one one-time code to the phone
+     * - Nothing is stored on the device yet
+     *
+     * Preconditions: SdkState.Ready: before that the gate answers SdkError.NotInitialised.
+     *
+     * Postconditions: On success a code is on its way and the challenge identifies it.
+     *
+     * Threading: Main-safe: it suspends rather than blocks, so a host may call it from the main
+     * thread, and the result returns on the caller's dispatcher.
+     *
+     * Cancellation: Cooperative: a cancelled caller stops at the next suspension point inside the
+     * application call, and the CancellationException propagates unwrapped.
+     *
+     * Error Handling: An application failure is mapped by its registry code through
+     * ApplicationError.toSdkError, so the host receives one SdkError and never an exception.
+     *
+     * Performance: One core call through SessionService.login and one mapping.
+     *
+     * Visibility: Public on the interface and recorded in the ABI dump; the Default implementation
+     * is internal.
+     *
+     * Concurrency: Concurrent sign-ins are the core's to order; the last challenge is the valid
+     * one.
+     *
+     * Usage Context:
+     * - The host's sign-in screen, after the user enters a phone number
+     *
+     * Testing Support: Host tests drive it through FakeAccount in :sdk:testing; the members tests
+     * drive DefaultAccount over a controllable session and core.
+     *
+     * Related:
+     * - SessionService, the delegate
+     * - SdkResult and SdkError
+     * - OtpChallenge and PhoneNumber
+     *
+     * Since: 1.0.0, part of the SDK's first public release.
+     *
+     * Examples:
+     * when (val result = account.signIn(phone)) {
+     *     is Outcome.Ok -> showCodeEntry(result.value)
+     *     is Outcome.Err -> showError(result.error.code)
+     * }
+     *
+     * Created_on: 22nd-Oct-2026
+     * Created_by: Rusty
+     * Updated_on: 8th-Dec-2026
+     * Updated_by: Rusty
+     * Reviewed_by: Tech Lead
+     * Review_date: N/A
+     * Domain_expert: Security Lead
+     * Related_tickets: N/A
+     */
     public suspend fun signIn(phone: PhoneNumber): SdkResult<OtpChallenge>
 
-    /** Since: 1.0.0 */
+    /**
+     * Verifies the one-time code.
+     *
+     * Purpose: Maps rust-sdk's verify_otp: it sends the challenge's phone number and the code the
+     * user typed, and a success signs the account in inside the core's store. A refused code stays
+     * a typed SdkError, so the host asks for the code again instead of crashing.
+     *
+     * Parameters:
+     * - challenge: the OtpChallenge signIn returned
+     * - code: the OtpCode the user typed, already validated as digits of the configured length
+     *
+     * Returns: SdkResult<Unit>: Ok once the account is signed in, or the mapped SdkError.
+     *
+     * Exceptions:
+     * - None: every expected failure is an SdkError inside the SdkResult; only a cancellation
+     *   propagates
+     *
+     * Side Effects:
+     * - The core stores the session token in its encrypted store
+     * - The code is never logged and never kept after the call
+     *
+     * Preconditions: SdkState.Ready: before that the gate answers SdkError.NotInitialised. A
+     * challenge from signIn is required.
+     *
+     * Postconditions: On success the account is signed in; on failure nothing is stored.
+     *
+     * Threading: Main-safe: it suspends rather than blocks, so a host may call it from the main
+     * thread, and the result returns on the caller's dispatcher.
+     *
+     * Cancellation: Cooperative: a cancelled caller stops at the next suspension point inside the
+     * application call, and the CancellationException propagates unwrapped.
+     *
+     * Error Handling: An application failure is mapped by its registry code through
+     * ApplicationError.toSdkError, so the host receives one SdkError and never an exception.
+     *
+     * Performance: One core call through SessionService.verifyOtp and no local storage write.
+     *
+     * Visibility: Public on the interface and recorded in the ABI dump; the Default implementation
+     * is internal.
+     *
+     * Concurrency: A second verify of the same challenge is answered by the core's own state.
+     *
+     * Usage Context:
+     * - The host's code-entry screen
+     * - A deep link that carries the one-time code
+     *
+     * Testing Support: Host tests drive it through FakeAccount in :sdk:testing; the members tests
+     * drive DefaultAccount over a controllable session and core.
+     *
+     * Related:
+     * - SessionService, the delegate
+     * - SdkResult and SdkError
+     * - OtpChallenge and OtpCode
+     *
+     * Since: 1.0.0, part of the SDK's first public release.
+     *
+     * Examples:
+     * val result = account.verifyOtp(challenge, code)
+     * if (result is Outcome.Ok) openHome() else showCodeError()
+     *
+     * Created_on: 22nd-Oct-2026
+     * Created_by: Rusty
+     * Updated_on: 8th-Dec-2026
+     * Updated_by: Rusty
+     * Reviewed_by: Tech Lead
+     * Review_date: N/A
+     * Domain_expert: Security Lead
+     * Related_tickets: N/A
+     */
     public suspend fun verifyOtp(challenge: OtpChallenge, code: OtpCode): SdkResult<Unit>
 
-    /** Since: 1.0.0 */
+    /**
+     * Chooses the agent language.
+     *
+     * Purpose: Sends the user's agent language to the core and, once the core accepts it, publishes
+     * it on language so every screen that collects the flow follows the choice. A tag the core
+     * refuses keeps the previous language and returns the mapped SdkError.
+     *
+     * Parameters:
+     * - tag: the LanguageTag the user picked, normally one of supportedLanguages
+     *
+     * Returns: SdkResult<Unit>: Ok after the core accepted the tag, or the mapped SdkError.
+     *
+     * Exceptions:
+     * - None: every expected failure is an SdkError inside the SdkResult; only a cancellation
+     *   propagates
+     *
+     * Side Effects:
+     * - The core stores the choice
+     * - language publishes the new tag on success
+     *
+     * Preconditions: SdkState.Ready: before that the gate answers SdkError.NotInitialised.
+     *
+     * Postconditions: On success language holds tag; on failure it keeps the previous value.
+     *
+     * Threading: Main-safe: it suspends rather than blocks, so a host may call it from the main
+     * thread, and the result returns on the caller's dispatcher.
+     *
+     * Cancellation: Cooperative: a cancelled caller stops at the next suspension point inside the
+     * application call, and the CancellationException propagates unwrapped.
+     *
+     * Error Handling: An application failure is mapped by its registry code through
+     * ApplicationError.toSdkError, so the host receives one SdkError and never an exception.
+     *
+     * Performance: One core call and one StateFlow update.
+     *
+     * Visibility: Public on the interface and recorded in the ABI dump; the Default implementation
+     * is internal.
+     *
+     * Concurrency: Concurrent calls are applied in completion order; the last accepted tag wins.
+     *
+     * Usage Context:
+     * - The host's language picker
+     * - The onboarding language step
+     *
+     * Testing Support: Host tests drive it through FakeAccount in :sdk:testing; the members tests
+     * drive DefaultAccount over a controllable session and core.
+     *
+     * Related:
+     * - SessionService, the delegate
+     * - SdkResult and SdkError
+     * - LanguageTag and Account.language
+     *
+     * Since: 1.0.0, part of the SDK's first public release.
+     *
+     * Examples:
+     * account.setLanguage(tag)
+     * val current: LanguageTag = account.language.value
+     *
+     * Created_on: 22nd-Oct-2026
+     * Created_by: Rusty
+     * Updated_on: 8th-Dec-2026
+     * Updated_by: Rusty
+     * Reviewed_by: Tech Lead
+     * Review_date: N/A
+     * Domain_expert: Security Lead
+     * Related_tickets: N/A
+     */
     public suspend fun setLanguage(tag: LanguageTag): SdkResult<Unit>
 
     /**
      * Adopts the one-time companion-pairing token the phone sends over the Data Layer, without a
      * second initialize. Since: 1.0.0
+     *
+     * Purpose: Lets a watch adopt the one-time companion-pairing token the phone sent over the Data
+     * Layer, so the watch signs in without a second initialize and without the user typing a code
+     * on the watch. The token is handed to the core and never logged or kept by the SDK.
+     *
+     * Parameters:
+     * - token: the CompanionToken the phone created, with its protocol version
+     *
+     * Returns: SdkResult<Unit>: Ok once the core adopted the token, or the mapped SdkError.
+     *
+     * Exceptions:
+     * - None: every expected failure is an SdkError inside the SdkResult; only a cancellation
+     *   propagates
+     *
+     * Side Effects:
+     * - The core signs the watch in with the token and stores the session
+     *
+     * Preconditions: SdkState.Ready: before that the gate answers SdkError.NotInitialised. The
+     * token must come from createCompanionToken on the paired phone.
+     *
+     * Postconditions: On success the watch is signed in; on failure nothing is stored.
+     *
+     * Threading: Main-safe: it suspends rather than blocks, so a host may call it from the main
+     * thread, and the result returns on the caller's dispatcher.
+     *
+     * Cancellation: Cooperative: a cancelled caller stops at the next suspension point inside the
+     * application call, and the CancellationException propagates unwrapped.
+     *
+     * Error Handling: An application failure is mapped by its registry code through
+     * ApplicationError.toSdkError, so the host receives one SdkError and never an exception.
+     *
+     * Performance: One core call through SessionService.adoptCompanionToken and one store write.
+     *
+     * Visibility: Public on the interface and recorded in the ABI dump; the Default implementation
+     * is internal.
+     *
+     * Concurrency: A token is single use: a second adoption of the same token is refused by the
+     * core.
+     *
+     * Usage Context:
+     * - The watch app, when the phone's pairing message arrives
+     *
+     * Testing Support: Host tests drive it through FakeAccount in :sdk:testing; the members tests
+     * drive DefaultAccount over a controllable session and core.
+     *
+     * Related:
+     * - SessionService, the delegate
+     * - SdkResult and SdkError
+     * - CompanionToken and createCompanionToken
+     *
+     * Since: 1.0.0, part of the SDK's first public release.
+     *
+     * Examples:
+     * val adopted = account.adoptCompanionToken(tokenFromPhone)
+     * if (adopted is Outcome.Ok) showWatchHome()
+     *
+     * Created_on: 22nd-Oct-2026
+     * Created_by: Rusty
+     * Updated_on: 8th-Dec-2026
+     * Updated_by: Rusty
+     * Reviewed_by: Tech Lead
+     * Review_date: N/A
+     * Domain_expert: Security Lead
+     * Related_tickets: N/A
      */
     public suspend fun adoptCompanionToken(token: CompanionToken): SdkResult<Unit>
 
     /**
      * Returns the one-time companion-pairing token the phone side sends to the watch.
-     * Since: 1.0.0
+     *
+     * Purpose: Asks the core for the one-time companion-pairing token the phone sends to its paired
+     * watch, so the watch can sign in through adoptCompanionToken without its own one-time code.
+     * The token is returned to the host only to send it to the watch.
+     *
+     * Parameters:
+     * - None: the signed-in phone account is the token's subject
+     *
+     * Returns: SdkResult<CompanionToken>: the token and its protocol version, or the mapped
+     * SdkError.
+     *
+     * Exceptions:
+     * - None: every expected failure is an SdkError inside the SdkResult; only a cancellation
+     *   propagates
+     *
+     * Side Effects:
+     * - The core mints one single-use token for the signed-in account
+     *
+     * Preconditions: SdkState.Ready: before that the gate answers SdkError.NotInitialised. The
+     * phone must be signed in.
+     *
+     * Postconditions: On success a single-use token exists until the watch adopts it or it expires.
+     *
+     * Threading: Main-safe: it suspends rather than blocks, so a host may call it from the main
+     * thread, and the result returns on the caller's dispatcher.
+     *
+     * Cancellation: Cooperative: a cancelled caller stops at the next suspension point inside the
+     * application call, and the CancellationException propagates unwrapped.
+     *
+     * Error Handling: An application failure is mapped by its registry code through
+     * ApplicationError.toSdkError, so the host receives one SdkError and never an exception.
+     *
+     * Performance: One core call through SessionService.createCompanionToken and one token mapping.
+     *
+     * Visibility: Public on the interface and recorded in the ABI dump; the Default implementation
+     * is internal.
+     *
+     * Concurrency: Each call mints a new token; an older unused one is the core's to expire.
+     *
+     * Usage Context:
+     * - The phone app's watch-pairing step
+     *
+     * Testing Support: Host tests drive it through FakeAccount in :sdk:testing; the members tests
+     * drive DefaultAccount over a controllable session and core.
+     *
+     * Related:
+     * - SessionService, the delegate
+     * - SdkResult and SdkError
+     * - CompanionToken and adoptCompanionToken
+     *
+     * Since: 1.0.0, part of the SDK's first public release.
+     *
+     * Examples:
+     * val token = account.createCompanionToken()
+     * if (token is Outcome.Ok) dataLayer.send(token.value)
+     *
+     * Created_on: 22nd-Oct-2026
+     * Created_by: Rusty
+     * Updated_on: 8th-Dec-2026
+     * Updated_by: Rusty
+     * Reviewed_by: Tech Lead
+     * Review_date: N/A
+     * Domain_expert: Security Lead
+     * Related_tickets: N/A
      */
     public suspend fun createCompanionToken(): SdkResult<CompanionToken>
 
@@ -544,6 +1190,70 @@ public interface Account {
      * Starts a device authorization without a watch label: the S-52 form and the binary-compatible
      * form for callers, so a host compiled before the optional label still finds it (N7). It
      * delegates to the optional-label overload with no label. Since: 1.0.0
+     *
+     * Purpose: The binary-compatible form for callers compiled before the optional watch label: it
+     * delegates to the optional-label overload with no label, so an older host still finds the
+     * member it linked against and the S-52 device-authorization flow starts unchanged. Its
+     * behaviour is identical to the overload's.
+     *
+     * Parameters:
+     * - None: it passes a null deviceLabel to the overload
+     *
+     * Returns: SdkResult<DeviceAuthorization>: the QR payload, the fallback code, the URL, the
+     * expiry and the poll interval, or the mapped SdkError.
+     *
+     * Exceptions:
+     * - None: every expected failure is an SdkError inside the SdkResult; only a cancellation
+     *   propagates
+     *
+     * Side Effects:
+     * - The core starts one device authorization and keeps its secret in its store
+     *
+     * Preconditions: SdkState.Ready: before that the gate answers SdkError.NotInitialised.
+     *
+     * Postconditions: On success one authorization is pending until it is approved or expires.
+     *
+     * Threading: Main-safe: it suspends rather than blocks, so a host may call it from the main
+     * thread, and the result returns on the caller's dispatcher.
+     *
+     * Cancellation: Cooperative: a cancelled caller stops at the next suspension point inside the
+     * application call, and the CancellationException propagates unwrapped.
+     *
+     * Error Handling: An application failure is mapped by its registry code through
+     * ApplicationError.toSdkError, so the host receives one SdkError and never an exception.
+     *
+     * Performance: One core call through the overload.
+     *
+     * Visibility: Public on the interface and recorded in the ABI dump; the Default implementation
+     * is internal.
+     *
+     * Concurrency: A second begin starts a new authorization; the core expires the older one.
+     *
+     * Usage Context:
+     * - A watch or TV host compiled before the label overload
+     *
+     * Testing Support: Host tests drive it through FakeAccount in :sdk:testing; the members tests
+     * drive DefaultAccount over a controllable session and core.
+     *
+     * Related:
+     * - SessionService, the delegate
+     * - SdkResult and SdkError
+     * - DeviceAuthorization and pollDeviceAuthorization
+     *
+     * Since: 1.0.0, part of the SDK's first public release.
+     *
+     * Examples:
+     * val started = account.beginDeviceAuthorization()
+     * if (started is Outcome.Ok) showQr(started.value.qrPayload)
+     *
+     * Created_on: 22nd-Oct-2026
+     * Created_by: Rusty
+     * Updated_on: 8th-Dec-2026
+     * Updated_by: Rusty
+     * Reviewed_by: Tech Lead
+     * Review_date: N/A
+     * Domain_expert: Security Lead
+     * Related_tickets: N/A
      */
     public suspend fun beginDeviceAuthorization(): SdkResult<DeviceAuthorization>
 
@@ -551,6 +1261,69 @@ public interface Account {
      * Starts a device authorization and returns the QR payload, the display fallback code, the
      * verification URL, the expiry and the poll interval. `deviceLabel` is the optional watch
      * label the phone shows at describe. Since: 1.0.0
+     *
+     * Purpose: Starts a device authorization and returns what the device shows: the QR payload, the
+     * display fallback code, the verification URL, the expiry and the poll interval. The optional
+     * deviceLabel is the watch label the phone shows when it describes the request.
+     *
+     * Parameters:
+     * - deviceLabel: the optional label the approving phone shows, or null for none
+     *
+     * Returns: SdkResult<DeviceAuthorization>: the values the device renders, or the mapped
+     * SdkError.
+     *
+     * Exceptions:
+     * - None: every expected failure is an SdkError inside the SdkResult; only a cancellation
+     *   propagates
+     *
+     * Side Effects:
+     * - The core starts one device authorization and keeps its secret in its store
+     *
+     * Preconditions: SdkState.Ready: before that the gate answers SdkError.NotInitialised.
+     *
+     * Postconditions: On success one authorization is pending until it is approved or expires.
+     *
+     * Threading: Main-safe: it suspends rather than blocks, so a host may call it from the main
+     * thread, and the result returns on the caller's dispatcher.
+     *
+     * Cancellation: Cooperative: a cancelled caller stops at the next suspension point inside the
+     * application call, and the CancellationException propagates unwrapped.
+     *
+     * Error Handling: An application failure is mapped by its registry code through
+     * ApplicationError.toSdkError, so the host receives one SdkError and never an exception.
+     *
+     * Performance: One core call through SessionService.beginDeviceAuthorization and one mapping.
+     *
+     * Visibility: Public on the interface and recorded in the ABI dump; the Default implementation
+     * is internal.
+     *
+     * Concurrency: A second begin starts a new authorization; the core expires the older one.
+     *
+     * Usage Context:
+     * - The watch or TV sign-in screen that shows the QR code
+     *
+     * Testing Support: Host tests drive it through FakeAccount in :sdk:testing; the members tests
+     * drive DefaultAccount over a controllable session and core.
+     *
+     * Related:
+     * - SessionService, the delegate
+     * - SdkResult and SdkError
+     * - DeviceAuthorization and approveDeviceAuthorization
+     *
+     * Since: 1.0.0, part of the SDK's first public release.
+     *
+     * Examples:
+     * val started = account.beginDeviceAuthorization(deviceLabel = "Kitchen watch")
+     * if (started is Outcome.Ok) showQr(started.value.qrPayload)
+     *
+     * Created_on: 22nd-Oct-2026
+     * Created_by: Rusty
+     * Updated_on: 8th-Dec-2026
+     * Updated_by: Rusty
+     * Reviewed_by: Tech Lead
+     * Review_date: N/A
+     * Domain_expert: Security Lead
+     * Related_tickets: N/A
      */
     public suspend fun beginDeviceAuthorization(
         deviceLabel: String? = null,
@@ -559,6 +1332,72 @@ public interface Account {
     /**
      * Polls the device authorization and returns Pending or Authorized; the token never leaves
      * the SDK's store. Since: 1.0.0
+     *
+     * Purpose: Polls the pending device authorization at the interval begin returned and reports
+     * Pending or Authorized; the token the authorization yields never leaves the SDK's store, so
+     * the host only learns that the device is now signed in. A host stops polling at the expiry
+     * begin returned.
+     *
+     * Parameters:
+     * - None: the pending authorization is the one the last begin started
+     *
+     * Returns: SdkResult<DeviceAuthorizationState>: Pending or Authorized, or the mapped SdkError.
+     *
+     * Exceptions:
+     * - None: every expected failure is an SdkError inside the SdkResult; only a cancellation
+     *   propagates
+     *
+     * Side Effects:
+     * - On Authorized the core stores the session token in its encrypted store
+     *
+     * Preconditions: SdkState.Ready: before that the gate answers SdkError.NotInitialised. A begin
+     * must have started an authorization.
+     *
+     * Postconditions: Authorized means the device is signed in; Pending changes nothing.
+     *
+     * Threading: Main-safe: it suspends rather than blocks, so a host may call it from the main
+     * thread, and the result returns on the caller's dispatcher.
+     *
+     * Cancellation: Cooperative: a cancelled caller stops at the next suspension point inside the
+     * application call, and the CancellationException propagates unwrapped.
+     *
+     * Error Handling: An application failure is mapped by its registry code through
+     * ApplicationError.toSdkError, so the host receives one SdkError and never an exception.
+     *
+     * Performance: One core call per poll; the host paces the polls by the returned interval.
+     *
+     * Visibility: Public on the interface and recorded in the ABI dump; the Default implementation
+     * is internal.
+     *
+     * Concurrency: Polls are serial by design; overlapping polls are answered with the same state.
+     *
+     * Usage Context:
+     * - The device sign-in screen, once per poll interval
+     *
+     * Testing Support: Host tests drive it through FakeAccount in :sdk:testing; the members tests
+     * drive DefaultAccount over a controllable session and core.
+     *
+     * Related:
+     * - SessionService, the delegate
+     * - SdkResult and SdkError
+     * - DeviceAuthorizationState and beginDeviceAuthorization
+     *
+     * Since: 1.0.0, part of the SDK's first public release.
+     *
+     * Examples:
+     * when (val state = account.pollDeviceAuthorization()) {
+     *     is Outcome.Ok -> if (state.value is DeviceAuthorizationState.Authorized) openHome()
+     *     is Outcome.Err -> showError(state.error.code)
+     * }
+     *
+     * Created_on: 22nd-Oct-2026
+     * Created_by: Rusty
+     * Updated_on: 8th-Dec-2026
+     * Updated_by: Rusty
+     * Reviewed_by: Tech Lead
+     * Review_date: N/A
+     * Domain_expert: Security Lead
+     * Related_tickets: N/A
      */
     public suspend fun pollDeviceAuthorization(): SdkResult<DeviceAuthorizationState>
 
@@ -566,13 +1405,140 @@ public interface Account {
      * Approves the scanned QR payload from the signed-in phone. The SDK parses the payload
      * locally, so a malformed payload is a validation error and makes no network call; the user
      * code and watch secret are never logged or stored. S-54. Since: 1.0.0
+     *
+     * Purpose: Approves the scanned QR payload from the signed-in phone. The SDK parses the payload
+     * locally first, so a malformed payload is a validation error and makes no network call, and
+     * the user code and the watch secret inside it are never logged or stored (S-54).
+     *
+     * Parameters:
+     * - qrPayload: the raw text the phone camera scanned from the device's QR code
+     *
+     * Returns: SdkResult<Unit>: Ok once the core approved the request, or the mapped SdkError.
+     *
+     * Exceptions:
+     * - None: every expected failure is an SdkError inside the SdkResult; only a cancellation
+     *   propagates
+     *
+     * Side Effects:
+     * - The core approves the pending authorization for the signed-in account
+     *
+     * Preconditions: SdkState.Ready: before that the gate answers SdkError.NotInitialised. The
+     * phone must be signed in.
+     *
+     * Postconditions: On success the waiting device's next poll reports Authorized.
+     *
+     * Threading: Main-safe: it suspends rather than blocks, so a host may call it from the main
+     * thread, and the result returns on the caller's dispatcher.
+     *
+     * Cancellation: Cooperative: a cancelled caller stops at the next suspension point inside the
+     * application call, and the CancellationException propagates unwrapped.
+     *
+     * Error Handling: An application failure is mapped by its registry code through
+     * ApplicationError.toSdkError, so the host receives one SdkError and never an exception.
+     *
+     * Performance: One local parse and, for a valid payload, one core call.
+     *
+     * Visibility: Public on the interface and recorded in the ABI dump; the Default implementation
+     * is internal.
+     *
+     * Concurrency: Approving the same payload twice is refused by the core as already used.
+     *
+     * Usage Context:
+     * - The phone app's scan-to-approve screen
+     *
+     * Testing Support: Host tests drive it through FakeAccount in :sdk:testing; the members tests
+     * drive DefaultAccount over a controllable session and core.
+     *
+     * Related:
+     * - SessionService, the delegate
+     * - SdkResult and SdkError
+     * - describeDeviceAuthorization and pollDeviceAuthorization
+     *
+     * Since: 1.0.0, part of the SDK's first public release.
+     *
+     * Examples:
+     * val approved = account.approveDeviceAuthorization(scannedText)
+     * if (approved is Outcome.Ok) showApproved()
+     *
+     * Created_on: 22nd-Oct-2026
+     * Created_by: Rusty
+     * Updated_on: 8th-Dec-2026
+     * Updated_by: Rusty
+     * Reviewed_by: Tech Lead
+     * Review_date: N/A
+     * Domain_expert: Security Lead
+     * Related_tickets: N/A
      */
     public suspend fun approveDeviceAuthorization(qrPayload: String): SdkResult<Unit>
 
     /**
      * Reads what the phone is about to approve: when the watch asked and the label it supplied.
      * The separate per-user describe budget never spends an approval attempt. S-54.
-     * Since: 1.0.0
+     *
+     * Purpose: Reads what the phone is about to approve: when the device asked and the label it
+     * supplied, so the user confirms the right device. A separate per-user describe budget applies,
+     * so describing never spends an approval attempt (S-54). The payload is parsed locally first.
+     *
+     * Parameters:
+     * - qrPayload: the raw text the phone scanned, parsed locally before any call
+     *
+     * Returns: SdkResult<DeviceAuthorizationRequest>: the request time and the optional label, or
+     * the mapped SdkError.
+     *
+     * Exceptions:
+     * - None: every expected failure is an SdkError inside the SdkResult; only a cancellation
+     *   propagates
+     *
+     * Side Effects:
+     * - None on the device: the core only reads the pending request
+     *
+     * Preconditions: SdkState.Ready: before that the gate answers SdkError.NotInitialised. The
+     * phone must be signed in.
+     *
+     * Postconditions: Nothing is approved; the request stays pending for
+     * approveDeviceAuthorization.
+     *
+     * Threading: Main-safe: it suspends rather than blocks, so a host may call it from the main
+     * thread, and the result returns on the caller's dispatcher.
+     *
+     * Cancellation: Cooperative: a cancelled caller stops at the next suspension point inside the
+     * application call, and the CancellationException propagates unwrapped.
+     *
+     * Error Handling: An application failure is mapped by its registry code through
+     * ApplicationError.toSdkError, so the host receives one SdkError and never an exception.
+     *
+     * Performance: One local parse and one core read.
+     *
+     * Visibility: Public on the interface and recorded in the ABI dump; the Default implementation
+     * is internal.
+     *
+     * Concurrency: Concurrent describes are independent reads of the same request.
+     *
+     * Usage Context:
+     * - The phone app's confirmation dialog before approval
+     *
+     * Testing Support: Host tests drive it through FakeAccount in :sdk:testing; the members tests
+     * drive DefaultAccount over a controllable session and core.
+     *
+     * Related:
+     * - SessionService, the delegate
+     * - SdkResult and SdkError
+     * - DeviceAuthorizationRequest and approveDeviceAuthorization
+     *
+     * Since: 1.0.0, part of the SDK's first public release.
+     *
+     * Examples:
+     * val request = account.describeDeviceAuthorization(scannedText)
+     * if (request is Outcome.Ok) confirm(request.value.deviceLabel)
+     *
+     * Created_on: 22nd-Oct-2026
+     * Created_by: Rusty
+     * Updated_on: 8th-Dec-2026
+     * Updated_by: Rusty
+     * Reviewed_by: Tech Lead
+     * Review_date: N/A
+     * Domain_expert: Security Lead
+     * Related_tickets: N/A
      */
     public suspend fun describeDeviceAuthorization(
         qrPayload: String,
@@ -581,21 +1547,33 @@ public interface Account {
 
 // android/sdk/members/api/src/main/kotlin/{project_package_path}/sdk/members/api/surface/DefaultAccount.kt
 /*
-# DefaultAccount
-Internal implementation of the Account surface (own file per L-148).
+# DefaultAccount.kt (internal surface implementation)
+Implements Account for :sdk:members:api. DefaultAccount keeps the chosen language in a StateFlow
+seeded from the stored tag, derives handshake and supportedLanguages from SessionService's handshake
+state on the SDK scope, and delegates every account operation to the session service, mapping each
+DTO to its public model and each ApplicationError to SdkError by registry code. The class is
+internal: AccountSurfaceFactory constructs it and the runtime exposes it through the gate holder.
+Through the gate holder, its members run only while the SDK is Ready, and a host never constructs or
+names it.
 
 ## Provides
 - Delegates account operations to SessionService and maps DTOs and errors to public models
 
-## Architecture Layer: api
-## Bounded Context: members
+## Related Files
+- The interface it implements: Account.kt in this package
+- The session it calls: SessionService in :sdk:members:application
+
+## Architecture Layer: api. May import :sdk:kernel, :sdk:shared:common:api, the module's own api
+models and application project; never a domain, infrastructure or other module's project (S-68).
+## Bounded Context: members, package {project_package}.sdk.members.api.surface; the surface
+speaks the members module's public vocabulary only.
 ## Gradle Project: :sdk:members:api
 ## Team: {team}
 
 Created_on: 22nd-Oct-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 8th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tech Lead
 Review_date: N/A
 Domain_expert: Security Lead
@@ -767,21 +1745,33 @@ internal class DefaultAccount(
 
 // android/sdk/members/api/src/main/kotlin/{project_package_path}/sdk/members/api/surface/AccountSurfaceFactory.kt
 /*
-# AccountSurfaceFactory
-Cross-project surface factory for :sdk:runtime (own file per L-148).
+# AccountSurfaceFactory.kt (public surface factory)
+Declares AccountSurfaceFactory, the members module's one cross-project surface factory, in
+:sdk:members:api. create builds the internal DefaultAccount over the SessionService, the OTP
+challenge mapper, the stored language and the SDK scope, and returns the public Account interface,
+so :sdk:runtime never names an internal surface class. The object is marked internal API, holds no
+state and is called once per Ready graph by the members module wiring. It runs only while the Ready
+graph is built, never on a host thread and never after shutdown.
 
 ## Provides
-- Constructs internal DefaultAccount behind the public Account interface
+- AccountSurfaceFactory: create(session, toOtpChallenge, storedLanguage, scope), the one
+  constructor call of Account
 
-## Architecture Layer: api
-## Bounded Context: members
+## Related Files
+- The surface it builds: Account.kt and DefaultAccount.kt in this package
+- The service it wraps: SessionService in :sdk:members:application
+
+## Architecture Layer: api. May import :sdk:kernel, :sdk:shared:common:api, the module's own api
+models and application project; never a domain, infrastructure or other module's project (S-68).
+## Bounded Context: members, package {project_package}.sdk.members.api.surface; the surface
+speaks the members module's public vocabulary only.
 ## Gradle Project: :sdk:members:api
 ## Team: {team}
 
 Created_on: 22nd-Oct-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 8th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tech Lead
 Review_date: N/A
 Domain_expert: Security Lead
@@ -801,9 +1791,72 @@ import {project_package}.sdk.members.application.orchestration.services.SessionS
 @{Project}InternalApi
 public object AccountSurfaceFactory {
     /**
-     * Builds the internal DefaultAccount with the stored language. The handshake flows follow
-     * `session.handshake` on `scope`, the SDK scope, so a read that succeeds after an offline
-     * start reaches them. The runtime only sees the returned Account, never the Default.
+     * Builds the public Account surface.
+     *
+     * Purpose: The one way :sdk:runtime obtains the Account surface: it wraps the session service
+     * in the internal DefaultAccount, seeds the language flow from the stored tag and starts the
+     * handshake-derived flows on the given scope, so Account.handshake follows every later
+     * successful read of the session.
+     *
+     * Parameters:
+     * - session: the SessionService every account member delegates to
+     * - toOtpChallenge: the mapper from LoginDto to the public OtpChallenge
+     * - storedLanguage: the language the host persisted, the first value of language
+     * - scope: the SDK scope the derived flows are shared on
+     *
+     * Returns: The public Account interface over a fresh DefaultAccount.
+     *
+     * Exceptions:
+     * - None: construction stores references and starts eager flows
+     *
+     * Side Effects:
+     * - Starts two eagerly shared flows on scope that follow the session's handshake
+     *
+     * Preconditions: Called by the members module wiring while the Ready graph is built.
+     *
+     * Postconditions: The caller holds an Account whose flows already reflect the session state.
+     *
+     * Threading: The caller's thread during graph construction; it never blocks and the derived
+     * flows run on the given scope.
+     *
+     * Cancellation: Not a suspend function: it returns at once, so there is no suspension point for
+     * a cancellation to stop.
+     *
+     * Error Handling: Nothing to map: construction cannot fail, and the surface maps errors per
+     * call.
+     *
+     * Performance: Two small allocations and two flow subscriptions on the SDK scope.
+     *
+     * Visibility: Public on the interface and recorded in the ABI dump; the Default implementation
+     * is internal.
+     *
+     * Concurrency: Call it once per graph; separate calls build independent surfaces.
+     *
+     * Usage Context:
+     * - The members module wiring in :sdk:runtime
+     *
+     * Testing Support: A host test drives it through the matching fake in :sdk:testing; the module
+     * tests drive the Default implementation over a controllable core.
+     *
+     * Related:
+     * - DefaultAccount and SessionService
+     * - Account
+     *
+     * Since: 1.0.0, part of the SDK's first public release.
+     *
+     * Examples:
+     * val account: Account = AccountSurfaceFactory.create(
+     *     session, toOtpChallenge, storedLanguage, sdkScope,
+     * )
+     *
+     * Created_on: 22nd-Oct-2026
+     * Created_by: Rusty
+     * Updated_on: 8th-Dec-2026
+     * Updated_by: Rusty
+     * Reviewed_by: Tech Lead
+     * Review_date: N/A
+     * Domain_expert: Security Lead
+     * Related_tickets: N/A
      */
     public fun create(
         session: SessionService,
@@ -823,22 +1876,35 @@ public object AccountSurfaceFactory {
 circulation_surface_example = """
 // android/sdk/lending/api/src/main/kotlin/{project_package_path}/sdk/lending/api/surface/Circulation.kt
 /*
-# Circulation
-Public circulation surface (interface only; DefaultCirculation.kt holds the implementation per
-L-148).
+# Circulation.kt (public surface contract)
+Declares Circulation, the lending module's public entry point to the agent's runs and approvals, in
+:sdk:lending:api. A host starts and cancels a run, reads its status and plan, answers a question,
+and reads, approves or denies pending approvals; it collects the replay-zero event flow and the
+pending approvals as Loadable state. Every fallible member returns SdkResult, approve and deny run
+to completion even if the caller is cancelled, and no member exposes a core record, a route or an
+application DTO. The runtime's surface gate wraps it, so a call before initialize answers
+SdkError.NotInitialised and a call after shutdown answers SdkError.ShutDown.
 
 ## Provides
-- Run lifecycle, approval decisions, question answers and plan queries
+- Circulation: the run, approval, question, status and plan members and the event and approval
+  flows
 
-## Architecture Layer: api
-## Bounded Context: lending
+## Related Files
+- The implementation: DefaultCirculation.kt in this package
+- The models it exposes: api/models in :sdk:lending:api
+- The relay contract it reads: CirculationEventsContract in :sdk:lending:application
+
+## Architecture Layer: api. May import :sdk:kernel, :sdk:shared:common:api, the module's own api
+models and application project; never a domain, infrastructure or other module's project (S-68).
+## Bounded Context: lending, package {project_package}.sdk.lending.api.surface; the surface
+speaks the lending module's public vocabulary only.
 ## Gradle Project: :sdk:lending:api
 ## Team: {team}
 
 Created_on: 22nd-Oct-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 8th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tech Lead
 Review_date: N/A
 Domain_expert: Product Owner
@@ -868,20 +1934,59 @@ import {project_package}.sdk.shared.common.api.models.SdkResult
  * The circulation surface: the host's one entry point to the agent's runs and approvals.
  *
  * Purpose: A host starts and cancels a run, reads its status and plan, answers a question and
- * reads, approves or denies the agent's pending approvals without seeing a core record, a wire
- * type or an application DTO. The interface states the thread, cancellation and error guarantees
- * and nothing about how they are met: the Default implementation and the fake in
- * :sdk:testing-android both satisfy it, so the contract is the test seam as well as the API.
+ * reads, approves or denies the agent's pending approvals without seeing a core record, an
+ * application DTO or a route. The interface states the thread, cancellation and error promise of
+ * every member, so DefaultCirculation and the fake in :sdk:testing honour one contract, and a host
+ * can rely on approve and deny finishing once started even when its own scope is cancelled. Nothing
+ * in it names a route, a provider or a model.
  *
- * Threading: Every suspend member is main-safe and cancellable; the two decision members are
- * run-to-completion and finish even when the caller cancels. The two flows are read-only and
- * collector-scoped.
- * Since: 1.0.0
+ * Contract:
+ * - Every fallible member returns SdkResult; nothing expected is thrown
+ * - approveStep and denyStep run to completion once started
+ * - pendingApprovals is Loading until the first successful read
+ *
+ * Methods:
+ * - startRun, cancel, answer and status for runs
+ * - approveStep, denyStep and listApprovals for approvals
+ * - plan, refreshPlan and planUpdates for a loan's plan
+ *
+ * Properties:
+ * - events: the replay-zero AgentEvent flow
+ * - pendingApprovals: the Loadable approval state
+ *
+ * Threading: Every suspend member is main-safe and returns on the caller's dispatcher; the flows
+ * may be collected on any dispatcher.
+ *
+ * Cancellation: Cooperative for every suspend member except approveStep and denyStep, which finish
+ * once started and only then let the cancellation through.
+ *
+ * Error Handling:
+ * - Every failure is an SdkError mapped by its registry code
+ * - A failed approval read leaves pendingApprovals as it was
+ *
+ * Preconditions:
+ * - SdkState.Ready for every suspend member and plan
+ *
+ * Postconditions:
+ * - A successful approve or deny removes the approval from pendingApprovals
+ *
+ * Implementors:
+ * - DefaultCirculation, internal to :sdk:lending:api
+ * - FakeCirculation in :sdk:testing for host tests
+ *
+ * Since: 1.0.0, part of the SDK's first public release.
+ *
+ * Usage Context:
+ * - The host's run, approval and plan screens
+ * - The gate holder in :sdk:runtime exposes it as {Project}Sdk.circulation
+ *
+ * Testing Support: Host tests drive it through FakeCirculation in :sdk:testing; the lending tests
+ * drive DefaultCirculation over the relay and controllable handlers.
  *
  * Created_on: 22nd-Oct-2026
  * Created_by: Rusty
- * Updated_on: N/A
- * Updated_by: N/A
+ * Updated_on: 8th-Dec-2026
+ * Updated_by: Rusty
  * Reviewed_by: Tech Lead
  * Review_date: N/A
  * Domain_expert: Product Owner
@@ -894,34 +1999,683 @@ public interface Circulation {
     /** The pending approvals, newest first; Loading before the first answer, never a null list. */
     public val pendingApprovals: StateFlow<Loadable<List<PendingApproval>>>
 
-    /** Starts one run for a goal and returns its first status. */
+    /**
+     * Starts one run for a goal and returns its first status.
+     *
+     * Purpose: The host's one way to start the agent on a goal the user typed: the goal is
+     * validated by the domain's one goal rule, the gate checks the run may start, and the core
+     * starts the run and answers with its id and first state, which the host then follows on
+     * events.
+     *
+     * Parameters:
+     * - goal: the RunGoal the host built from the user's text
+     * - correlationId: an optional host reference the core keeps on the run and its events
+     *
+     * Returns: SdkResult<RunStarted>: the run id and first state, or the mapped SdkError.
+     *
+     * Exceptions:
+     * - None: every expected failure is an SdkError inside the SdkResult; only a cancellation
+     *   propagates
+     *
+     * Side Effects:
+     * - The core starts one run and begins emitting its events
+     *
+     * Preconditions: SdkState.Ready: before that the gate answers SdkError.NotInitialised. The goal
+     * must pass the goal rule.
+     *
+     * Postconditions: On success one run exists and its events follow on the events flow.
+     *
+     * Threading: Main-safe: it suspends rather than blocks, so a host may call it from the main
+     * thread, and the result returns on the caller's dispatcher.
+     *
+     * Cancellation: Cooperative: a cancelled caller stops at the next suspension point inside the
+     * application call, and the CancellationException propagates unwrapped.
+     *
+     * Error Handling: An application failure is mapped by its registry code through
+     * ApplicationError.toSdkError, so the host receives one SdkError and never an exception.
+     *
+     * Performance: One validation, one gate check and one core call.
+     *
+     * Visibility: Public on the interface and recorded in the ABI dump; the Default implementation
+     * is internal.
+     *
+     * Concurrency: Concurrent starts create independent runs; the gate may refuse a second one.
+     *
+     * Usage Context:
+     * - The host's goal entry screen
+     *
+     * Testing Support: Host tests drive it through FakeCirculation in :sdk:testing; the lending
+     * tests drive DefaultCirculation over the relay and controllable handlers.
+     *
+     * Related:
+     * - DefaultCirculation, the implementation
+     * - SdkResult and SdkError
+     * - RunGoal and RunStarted
+     *
+     * Since: 1.0.0, part of the SDK's first public release.
+     *
+     * Examples:
+     * val started = circulation.startRun(RunGoal.of(text).getOrElse { return }, null)
+     * if (started is Outcome.Ok) follow(started.value.runId)
+     *
+     * Created_on: 22nd-Oct-2026
+     * Created_by: Rusty
+     * Updated_on: 8th-Dec-2026
+     * Updated_by: Rusty
+     * Reviewed_by: Tech Lead
+     * Review_date: N/A
+     * Domain_expert: Product Owner
+     * Related_tickets: N/A
+     */
     public suspend fun startRun(goal: RunGoal, correlationId: CorrelationId?): SdkResult<RunStarted>
 
-    /** Cancels one run; idempotent once it has ended. */
+    /**
+     * Cancels one run; idempotent once it has ended.
+     *
+     * Purpose: Asks the core to stop one run. The cancel is idempotent: a run that already ended
+     * answers Ok, so a host can call it from a stale screen without checking the run's state first,
+     * and the final RunFinished event reports the cancelled state.
+     *
+     * Parameters:
+     * - runId: the RunId startRun returned or an event carried
+     *
+     * Returns: SdkResult<Unit>: Ok once the core accepted or the run had ended, or the mapped
+     * SdkError.
+     *
+     * Exceptions:
+     * - None: every expected failure is an SdkError inside the SdkResult; only a cancellation
+     *   propagates
+     *
+     * Side Effects:
+     * - The core stops the run and emits its final event
+     *
+     * Preconditions: SdkState.Ready: before that the gate answers SdkError.NotInitialised.
+     *
+     * Postconditions: The run is cancelled or had already ended.
+     *
+     * Threading: Main-safe: it suspends rather than blocks, so a host may call it from the main
+     * thread, and the result returns on the caller's dispatcher.
+     *
+     * Cancellation: Cooperative: a cancelled caller stops at the next suspension point inside the
+     * application call, and the CancellationException propagates unwrapped.
+     *
+     * Error Handling: An application failure is mapped by its registry code through
+     * ApplicationError.toSdkError, so the host receives one SdkError and never an exception.
+     *
+     * Performance: One core call. No local state is written.
+     *
+     * Visibility: Public on the interface and recorded in the ABI dump; the Default implementation
+     * is internal.
+     *
+     * Concurrency: Concurrent cancels of one run are safe and idempotent.
+     *
+     * Usage Context:
+     * - The host's stop button and the overlay's stop control
+     *
+     * Testing Support: Host tests drive it through FakeCirculation in :sdk:testing; the lending
+     * tests drive DefaultCirculation over the relay and controllable handlers.
+     *
+     * Related:
+     * - DefaultCirculation, the implementation
+     * - SdkResult and SdkError
+     * - RunId
+     *
+     * Since: 1.0.0, part of the SDK's first public release.
+     *
+     * Examples:
+     * circulation.cancel(runId)
+     * // The run's RunFinished event then reports CANCELLED.
+     *
+     * Created_on: 22nd-Oct-2026
+     * Created_by: Rusty
+     * Updated_on: 8th-Dec-2026
+     * Updated_by: Rusty
+     * Reviewed_by: Tech Lead
+     * Review_date: N/A
+     * Domain_expert: Product Owner
+     * Related_tickets: N/A
+     */
     public suspend fun cancel(runId: RunId): SdkResult<Unit>
 
-    /** Approves one approval; run-to-completion, so it finishes even if the caller cancels. */
+    /**
+     * Approves one approval; run-to-completion.
+     *
+     * Purpose: Sends the user's approval of one pending step to the core. The call runs in
+     * NonCancellable, so it finishes even if the caller cancels, and a successful answer removes
+     * the approval from pendingApprovals through the relay. The core's answer is final.
+     *
+     * Parameters:
+     * - approvalId: the ApprovalId of the pending approval the user approved
+     *
+     * Returns: SdkResult<ApprovalOutcome>: the core's decision outcome, or the mapped SdkError.
+     *
+     * Exceptions:
+     * - None: every expected failure is an SdkError inside the SdkResult; only a cancellation
+     *   propagates
+     *
+     * Side Effects:
+     * - The core records the approval and the run continues
+     * - The approval leaves pendingApprovals on success
+     *
+     * Preconditions: SdkState.Ready: before that the gate answers SdkError.NotInitialised.
+     *
+     * Postconditions: On success the approval is resolved and no longer pending.
+     *
+     * Threading: Main-safe; the decision runs in NonCancellable on the caller's dispatcher and
+     * returns there.
+     *
+     * Cancellation: Cooperative: a cancelled caller stops at the next suspension point inside the
+     * application call, and the CancellationException propagates unwrapped.
+     *
+     * Error Handling: An application failure is mapped by its registry code through
+     * ApplicationError.toSdkError, so the host receives one SdkError and never an exception.
+     *
+     * Performance: One core call and one relay update.
+     *
+     * Visibility: Public on the interface and recorded in the ABI dump; the Default implementation
+     * is internal.
+     *
+     * Concurrency: Approving an approval twice is answered by the core with its resolved state.
+     *
+     * Usage Context:
+     * - The host's approval prompt and the approval notification action
+     *
+     * Testing Support: Host tests drive it through FakeCirculation in :sdk:testing; the lending
+     * tests drive DefaultCirculation over the relay and controllable handlers.
+     *
+     * Related:
+     * - DefaultCirculation, the implementation
+     * - SdkResult and SdkError
+     * - ApprovalOutcome and pendingApprovals
+     *
+     * Since: 1.0.0, part of the SDK's first public release.
+     *
+     * Examples:
+     * val outcome = circulation.approveStep(pending.approvalId)
+     * if (outcome is Outcome.Err) showError(outcome.error.code)
+     *
+     * Created_on: 22nd-Oct-2026
+     * Created_by: Rusty
+     * Updated_on: 8th-Dec-2026
+     * Updated_by: Rusty
+     * Reviewed_by: Tech Lead
+     * Review_date: N/A
+     * Domain_expert: Product Owner
+     * Related_tickets: N/A
+     */
     public suspend fun approveStep(approvalId: ApprovalId): SdkResult<ApprovalOutcome>
 
-    /** Denies one approval; run-to-completion, so it finishes even if the caller cancels. */
+    /**
+     * Denies one approval; run-to-completion.
+     *
+     * Purpose: Sends the user's refusal of one pending step to the core. Like approveStep it runs
+     * in NonCancellable, so it finishes even if the caller cancels, and a successful answer removes
+     * the approval from pendingApprovals through the relay. The core's answer is final.
+     *
+     * Parameters:
+     * - approvalId: the ApprovalId of the pending approval the user denied
+     *
+     * Returns: SdkResult<ApprovalOutcome>: the core's decision outcome, or the mapped SdkError.
+     *
+     * Exceptions:
+     * - None: every expected failure is an SdkError inside the SdkResult; only a cancellation
+     *   propagates
+     *
+     * Side Effects:
+     * - The core records the refusal and the run reacts
+     * - The approval leaves pendingApprovals on success
+     *
+     * Preconditions: SdkState.Ready: before that the gate answers SdkError.NotInitialised.
+     *
+     * Postconditions: On success the approval is resolved and no longer pending.
+     *
+     * Threading: Main-safe; the decision runs in NonCancellable on the caller's dispatcher and
+     * returns there.
+     *
+     * Cancellation: Cooperative: a cancelled caller stops at the next suspension point inside the
+     * application call, and the CancellationException propagates unwrapped.
+     *
+     * Error Handling: An application failure is mapped by its registry code through
+     * ApplicationError.toSdkError, so the host receives one SdkError and never an exception.
+     *
+     * Performance: One core call and one relay update.
+     *
+     * Visibility: Public on the interface and recorded in the ABI dump; the Default implementation
+     * is internal.
+     *
+     * Concurrency: Denying an approval twice is answered by the core with its resolved state.
+     *
+     * Usage Context:
+     * - The host's approval prompt and the approval notification action
+     *
+     * Testing Support: Host tests drive it through FakeCirculation in :sdk:testing; the lending
+     * tests drive DefaultCirculation over the relay and controllable handlers.
+     *
+     * Related:
+     * - DefaultCirculation, the implementation
+     * - SdkResult and SdkError
+     * - ApprovalOutcome and pendingApprovals
+     *
+     * Since: 1.0.0, part of the SDK's first public release.
+     *
+     * Examples:
+     * val outcome = circulation.denyStep(pending.approvalId)
+     * if (outcome is Outcome.Err) showError(outcome.error.code)
+     *
+     * Created_on: 22nd-Oct-2026
+     * Created_by: Rusty
+     * Updated_on: 8th-Dec-2026
+     * Updated_by: Rusty
+     * Reviewed_by: Tech Lead
+     * Review_date: N/A
+     * Domain_expert: Product Owner
+     * Related_tickets: N/A
+     */
     public suspend fun denyStep(approvalId: ApprovalId): SdkResult<ApprovalOutcome>
 
-    /** Reads the approvals the core holds now. */
+    /**
+     * Reads the approvals the core holds now.
+     *
+     * Purpose: An explicit refresh of the pending approvals: the read runs inside the relay's
+     * serialised window, so its answer is published to pendingApprovals before the next read
+     * starts, and the member returns the same list the flow then shows. It never returns a partial
+     * list.
+     *
+     * Parameters:
+     * - None: the read lists every open approval of the account
+     *
+     * Returns: SdkResult<List<PendingApproval>>: the open approvals newest first, or the mapped
+     * SdkError.
+     *
+     * Exceptions:
+     * - None: every expected failure is an SdkError inside the SdkResult; only a cancellation
+     *   propagates
+     *
+     * Side Effects:
+     * - Publishes the answer to pendingApprovals
+     * - Starts no second read while one is in flight: the window serialises it
+     *
+     * Preconditions: SdkState.Ready: before that the gate answers SdkError.NotInitialised.
+     *
+     * Postconditions: On success pendingApprovals holds this answer with later changes applied.
+     *
+     * Threading: Main-safe: it suspends rather than blocks, so a host may call it from the main
+     * thread, and the result returns on the caller's dispatcher.
+     *
+     * Cancellation: Cooperative: a cancelled caller stops at the next suspension point inside the
+     * application call, and the CancellationException propagates unwrapped.
+     *
+     * Error Handling: An application failure is mapped by its registry code through
+     * ApplicationError.toSdkError, so the host receives one SdkError and never an exception.
+     *
+     * Performance: One core read inside the window and one mapping per approval.
+     *
+     * Visibility: Public on the interface and recorded in the ABI dump; the Default implementation
+     * is internal.
+     *
+     * Concurrency: Concurrent reads are serialised by the relay's window.
+     *
+     * Usage Context:
+     * - A pull-to-refresh on the host's approval list
+     *
+     * Testing Support: Host tests drive it through FakeCirculation in :sdk:testing; the lending
+     * tests drive DefaultCirculation over the relay and controllable handlers.
+     *
+     * Related:
+     * - DefaultCirculation, the implementation
+     * - SdkResult and SdkError
+     * - PendingApproval and pendingApprovals
+     *
+     * Since: 1.0.0, part of the SDK's first public release.
+     *
+     * Examples:
+     * val approvals = circulation.listApprovals()
+     * if (approvals is Outcome.Ok) render(approvals.value)
+     *
+     * Created_on: 22nd-Oct-2026
+     * Created_by: Rusty
+     * Updated_on: 8th-Dec-2026
+     * Updated_by: Rusty
+     * Reviewed_by: Tech Lead
+     * Review_date: N/A
+     * Domain_expert: Product Owner
+     * Related_tickets: N/A
+     */
     public suspend fun listApprovals(): SdkResult<List<PendingApproval>>
 
-    /** Answers one question the run waits on. */
+    /**
+     * Answers one question the run waits on.
+     *
+     * Purpose: Sends the user's answer to the clarifying question a run asked. The question id
+     * makes sure the answer reaches the question the user saw, even when a newer question has
+     * arrived since, and the run continues with the answer. The text is sent as typed.
+     *
+     * Parameters:
+     * - questionId: the QuestionId from AgentEvent.QuestionAsked
+     * - text: the user's answer text, passed to the core as typed
+     *
+     * Returns: SdkResult<Unit>: Ok once the core accepted the answer, or the mapped SdkError.
+     *
+     * Exceptions:
+     * - None: every expected failure is an SdkError inside the SdkResult; only a cancellation
+     *   propagates
+     *
+     * Side Effects:
+     * - The core resumes the waiting run with the answer
+     *
+     * Preconditions: SdkState.Ready: before that the gate answers SdkError.NotInitialised. The
+     * question must still be open.
+     *
+     * Postconditions: On success the question is answered and the run resumes.
+     *
+     * Threading: Main-safe: it suspends rather than blocks, so a host may call it from the main
+     * thread, and the result returns on the caller's dispatcher.
+     *
+     * Cancellation: Cooperative: a cancelled caller stops at the next suspension point inside the
+     * application call, and the CancellationException propagates unwrapped.
+     *
+     * Error Handling: An application failure is mapped by its registry code through
+     * ApplicationError.toSdkError, so the host receives one SdkError and never an exception.
+     *
+     * Performance: One core call. No local state is written.
+     *
+     * Visibility: Public on the interface and recorded in the ABI dump; the Default implementation
+     * is internal.
+     *
+     * Concurrency: A second answer to the same question is refused by the core.
+     *
+     * Usage Context:
+     * - The host's question prompt
+     * - A notification reply action
+     *
+     * Testing Support: Host tests drive it through FakeCirculation in :sdk:testing; the lending
+     * tests drive DefaultCirculation over the relay and controllable handlers.
+     *
+     * Related:
+     * - DefaultCirculation, the implementation
+     * - SdkResult and SdkError
+     * - QuestionId and AgentEvent.QuestionAsked
+     *
+     * Since: 1.0.0, part of the SDK's first public release.
+     *
+     * Examples:
+     * val answered = circulation.answer(event.questionId, replyText)
+     * if (answered is Outcome.Err) showError(answered.error.code)
+     *
+     * Created_on: 22nd-Oct-2026
+     * Created_by: Rusty
+     * Updated_on: 8th-Dec-2026
+     * Updated_by: Rusty
+     * Reviewed_by: Tech Lead
+     * Review_date: N/A
+     * Domain_expert: Product Owner
+     * Related_tickets: N/A
+     */
     public suspend fun answer(questionId: QuestionId, text: String): SdkResult<Unit>
 
-    /** Reads one run's progress. */
+    /**
+     * Reads one run's progress.
+     *
+     * Purpose: Reads the current progress of one run from the core, for a screen that opens after
+     * the run started and missed its earlier events; the live progress then follows on the events
+     * flow without polling. A finished run reports its final state.
+     *
+     * Parameters:
+     * - runId: the RunId of the run to read
+     *
+     * Returns: SdkResult<RunProgress>: the run's state and step count, or the mapped SdkError.
+     *
+     * Exceptions:
+     * - None: every expected failure is an SdkError inside the SdkResult; only a cancellation
+     *   propagates
+     *
+     * Side Effects:
+     * - None: a pure read of the core's run state
+     *
+     * Preconditions: SdkState.Ready: before that the gate answers SdkError.NotInitialised.
+     *
+     * Postconditions: Nothing changes; the caller holds a snapshot of the run.
+     *
+     * Threading: Main-safe: it suspends rather than blocks, so a host may call it from the main
+     * thread, and the result returns on the caller's dispatcher.
+     *
+     * Cancellation: Cooperative: a cancelled caller stops at the next suspension point inside the
+     * application call, and the CancellationException propagates unwrapped.
+     *
+     * Error Handling: An application failure is mapped by its registry code through
+     * ApplicationError.toSdkError, so the host receives one SdkError and never an exception.
+     *
+     * Performance: One core read. No local state is written.
+     *
+     * Visibility: Public on the interface and recorded in the ABI dump; the Default implementation
+     * is internal.
+     *
+     * Concurrency: Reads are independent and may run concurrently.
+     *
+     * Usage Context:
+     * - A host screen restored after process death
+     *
+     * Testing Support: Host tests drive it through FakeCirculation in :sdk:testing; the lending
+     * tests drive DefaultCirculation over the relay and controllable handlers.
+     *
+     * Related:
+     * - DefaultCirculation, the implementation
+     * - SdkResult and SdkError
+     * - RunProgress and RunId
+     *
+     * Since: 1.0.0, part of the SDK's first public release.
+     *
+     * Examples:
+     * val progress = circulation.status(runId)
+     * if (progress is Outcome.Ok) render(progress.value)
+     *
+     * Created_on: 22nd-Oct-2026
+     * Created_by: Rusty
+     * Updated_on: 8th-Dec-2026
+     * Updated_by: Rusty
+     * Reviewed_by: Tech Lead
+     * Review_date: N/A
+     * Domain_expert: Product Owner
+     * Related_tickets: N/A
+     */
     public suspend fun status(runId: RunId): SdkResult<RunProgress>
 
-    /** Reads the cached plan of one loan; no network call. */
+    /**
+     * Reads the cached plan of one loan; no network call.
+     *
+     * Purpose: Returns the plan the core has cached for one loan without a network call, so a
+     * screen can render at once; refreshPlan fetches a newer plan and planUpdates follows the
+     * changes the core pushes. It never starts a network request.
+     *
+     * Parameters:
+     * - loanId: the LoanId whose plan to read
+     *
+     * Returns: SdkResult<PlanProgress>: the cached plan, or the mapped SdkError when none is
+     * cached.
+     *
+     * Exceptions:
+     * - None: a missing plan is an SdkError, not an exception
+     *
+     * Side Effects:
+     * - None: a cache read only
+     * - Never refreshes the cache; refreshPlan does that
+     *
+     * Preconditions: SdkState.Ready: before that the gate answers SdkError.NotInitialised.
+     *
+     * Postconditions: Nothing changes; the caller holds the cached plan.
+     *
+     * Threading: Any thread: it reads in-memory state and never blocks or suspends.
+     *
+     * Cancellation: Not a suspend function: it returns at once, so there is no suspension point for
+     * a cancellation to stop.
+     *
+     * Error Handling: An application failure is mapped by its registry code through
+     * ApplicationError.toSdkError, so the host receives one SdkError and never an exception.
+     *
+     * Performance: One in-process cache read; no I/O.
+     *
+     * Visibility: Public on the interface and recorded in the ABI dump; the Default implementation
+     * is internal.
+     *
+     * Concurrency: Cache reads are safe from any thread at any time.
+     *
+     * Usage Context:
+     * - The host's plan screen, before it refreshes
+     *
+     * Testing Support: Host tests drive it through FakeCirculation in :sdk:testing; the lending
+     * tests drive DefaultCirculation over the relay and controllable handlers.
+     *
+     * Related:
+     * - DefaultCirculation, the implementation
+     * - SdkResult and SdkError
+     * - PlanProgress and refreshPlan
+     *
+     * Since: 1.0.0, part of the SDK's first public release.
+     *
+     * Examples:
+     * val cached = circulation.plan(loanId)
+     * if (cached is Outcome.Ok) render(cached.value)
+     *
+     * Created_on: 22nd-Oct-2026
+     * Created_by: Rusty
+     * Updated_on: 8th-Dec-2026
+     * Updated_by: Rusty
+     * Reviewed_by: Tech Lead
+     * Review_date: N/A
+     * Domain_expert: Product Owner
+     * Related_tickets: N/A
+     */
     public fun plan(loanId: LoanId): SdkResult<PlanProgress>
 
-    /** Refreshes the plan of one loan over the plan route. */
+    /**
+     * Refreshes the plan of one loan over the plan route.
+     *
+     * Purpose: Fetches the newest plan of one loan through the core's plan route and updates the
+     * core's cache, so the next plan read and the planUpdates flow reflect it; the member returns
+     * the refreshed plan for an immediate render. The cache is updated first.
+     *
+     * Parameters:
+     * - loanId: the LoanId whose plan to refresh
+     *
+     * Returns: SdkResult<PlanProgress>: the refreshed plan, or the mapped SdkError.
+     *
+     * Exceptions:
+     * - None: every expected failure is an SdkError inside the SdkResult; only a cancellation
+     *   propagates
+     *
+     * Side Effects:
+     * - The core refreshes its plan cache for the loan
+     *
+     * Preconditions: SdkState.Ready: before that the gate answers SdkError.NotInitialised.
+     *
+     * Postconditions: On success the cache holds the refreshed plan.
+     *
+     * Threading: Main-safe: it suspends rather than blocks, so a host may call it from the main
+     * thread, and the result returns on the caller's dispatcher.
+     *
+     * Cancellation: Cooperative: a cancelled caller stops at the next suspension point inside the
+     * application call, and the CancellationException propagates unwrapped.
+     *
+     * Error Handling: An application failure is mapped by its registry code through
+     * ApplicationError.toSdkError, so the host receives one SdkError and never an exception.
+     *
+     * Performance: One core call over the plan route.
+     *
+     * Visibility: Public on the interface and recorded in the ABI dump; the Default implementation
+     * is internal.
+     *
+     * Concurrency: Concurrent refreshes of one loan are the core's to coalesce.
+     *
+     * Usage Context:
+     * - A pull-to-refresh on the host's plan screen
+     *
+     * Testing Support: Host tests drive it through FakeCirculation in :sdk:testing; the lending
+     * tests drive DefaultCirculation over the relay and controllable handlers.
+     *
+     * Related:
+     * - DefaultCirculation, the implementation
+     * - SdkResult and SdkError
+     * - PlanProgress and plan
+     *
+     * Since: 1.0.0, part of the SDK's first public release.
+     *
+     * Examples:
+     * val fresh = circulation.refreshPlan(loanId)
+     * if (fresh is Outcome.Ok) render(fresh.value)
+     *
+     * Created_on: 22nd-Oct-2026
+     * Created_by: Rusty
+     * Updated_on: 8th-Dec-2026
+     * Updated_by: Rusty
+     * Reviewed_by: Tech Lead
+     * Review_date: N/A
+     * Domain_expert: Product Owner
+     * Related_tickets: N/A
+     */
     public suspend fun refreshPlan(loanId: LoanId): SdkResult<PlanProgress>
 
-    /** The plan updates of one loan, filtered from the one events flow. */
+    /**
+     * The plan updates of one loan, filtered from the one events flow.
+     *
+     * Purpose: A cold flow of one loan's plan changes, filtered from the events flow, so a plan
+     * screen follows the core's pushes without a second core subscription and without polling. The
+     * flow carries only PlanUpdated events whose loan id matches, in the order the core sent them.
+     *
+     * Parameters:
+     * - loanId: the LoanId whose plan updates to follow
+     *
+     * Returns: A cold Flow<PlanProgress> of that loan's updates, replay zero.
+     *
+     * Exceptions:
+     * - None: the flow completes only when its collector stops
+     *
+     * Side Effects:
+     * - None: collecting adds a filter over the shared events flow
+     *
+     * Preconditions: None to build it; updates arrive only while the SDK is Ready.
+     *
+     * Postconditions: The collector receives every later PlanUpdated event of the loan.
+     *
+     * Threading: Main-safe: the flow may be collected on any dispatcher and never blocks it.
+     *
+     * Cancellation: Not a suspend function: it returns at once, so there is no suspension point for
+     * a cancellation to stop.
+     *
+     * Error Handling: An application failure is mapped by its registry code through
+     * ApplicationError.toSdkError, so the host receives one SdkError and never an exception.
+     *
+     * Performance: One filter per event; no extra core call.
+     *
+     * Visibility: Public on the interface and recorded in the ABI dump; the Default implementation
+     * is internal.
+     *
+     * Concurrency: Any number of collectors may follow the same or different loans.
+     *
+     * Usage Context:
+     * - The host's plan screen while it is visible
+     *
+     * Testing Support: Host tests drive it through FakeCirculation in :sdk:testing; the lending
+     * tests drive DefaultCirculation over the relay and controllable handlers.
+     *
+     * Related:
+     * - DefaultCirculation, the implementation
+     * - SdkResult and SdkError
+     * - PlanProgress and events
+     *
+     * Since: 1.0.0, part of the SDK's first public release.
+     *
+     * Examples:
+     * circulation.planUpdates(loanId).collect { progress -> render(progress) }
+     *
+     * Created_on: 22nd-Oct-2026
+     * Created_by: Rusty
+     * Updated_on: 8th-Dec-2026
+     * Updated_by: Rusty
+     * Reviewed_by: Tech Lead
+     * Review_date: N/A
+     * Domain_expert: Product Owner
+     * Related_tickets: N/A
+     */
     public fun planUpdates(loanId: LoanId): Flow<PlanProgress>
 }
 """
@@ -930,21 +2684,33 @@ public interface Circulation {
 desk_surface_example = """
 // android/sdk/lending/api/src/main/kotlin/{project_package_path}/sdk/lending/api/surface/Desk.kt
 /*
-# Desk
-Public desk surface (interface only; DefaultDesk.kt holds the implementation per L-148).
+# Desk.kt (public surface contract)
+Declares Desk, the lending module's public view of the lending desk, in :sdk:lending:api. A host
+collects the desk digest, the two counts and the items they summarise, drafts a notice for one item,
+whose wording the core owns, and dismisses one item. Every fallible member returns SdkResult, the
+digest is a collector-scoped StateFlow, and the surface never exposes a core record or an
+application DTO, because its implementation maps everything to public models behind the interface.
+The runtime's surface gate wraps it, so a call before initialize answers SdkError.NotInitialised and
+a call after shutdown answers SdkError.ShutDown.
 
 ## Provides
-- Lending desk digest state flow, notice drafting and item dismissal
+- Desk: the digest flow and the draftNotice and dismiss members of the lending desk
 
-## Architecture Layer: api
-## Bounded Context: lending
+## Related Files
+- The models it exposes: DeskDigest and DeskItem in api/models
+- The gate holder that wraps it: the runtime's surface gate
+
+## Architecture Layer: api. May import :sdk:kernel, :sdk:shared:common:api, the module's own api
+models and application project; never a domain, infrastructure or other module's project (S-68).
+## Bounded Context: lending, package {project_package}.sdk.lending.api.surface; the surface
+speaks the lending module's public vocabulary only.
 ## Gradle Project: :sdk:lending:api
 ## Team: {team}
 
 Created_on: 22nd-Oct-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 8th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tech Lead
 Review_date: N/A
 Domain_expert: Product Owner
@@ -964,18 +2730,55 @@ import {project_package}.sdk.shared.common.api.models.SdkResult
  *
  * Purpose: A host reads the desk digest, drafts a notice for one item and dismisses an item without
  * seeing a core record or an application DTO. The interface states the thread, cancellation and
- * error guarantees; DefaultDesk and the fake in :sdk:testing-android satisfy it. Every call returns
- * an `SdkResult`, so a refusal arrives as a mapped `SdkError` with its registry code and never as
- * an exception, and the digest flow keeps its last value for a screen that subscribes later.
+ * error promise of every member, so the implementation and the fake in :sdk:testing honour one
+ * contract; the core owns the notice wording and decides what the digest contains, so the surface
+ * only reads and forwards the user's two actions. The digest updates on its own, without any host
+ * call.
  *
- * Threading: The digest flow is collector-scoped; both suspend members are main-safe and
- * cancellable.
- * Since: 1.0.0
+ * Contract:
+ * - digest is collector-scoped and always holds the latest counts
+ * - draftNotice and dismiss return SdkResult and never throw an expected failure
+ *
+ * Methods:
+ * - draftNotice(itemId): asks the core to draft a notice for one item
+ * - dismiss(itemId): removes one item from the desk
+ *
+ * Properties:
+ * - digest: the two desk counts and their items as a StateFlow
+ *
+ * Threading: Both suspend members are main-safe and return on the caller's dispatcher; digest may
+ * be collected on any dispatcher.
+ *
+ * Cancellation: Both suspend members are cooperative: a cancelled caller stops at the next
+ * suspension point and the cancellation propagates.
+ *
+ * Error Handling:
+ * - Every failure is an SdkError mapped by its registry code
+ * - A failed action leaves digest unchanged
+ *
+ * Preconditions:
+ * - SdkState.Ready for both suspend members
+ *
+ * Postconditions:
+ * - A successful dismiss shows in the next digest value
+ *
+ * Implementors:
+ * - The lending module's internal Desk implementation
+ * - FakeDesk in :sdk:testing for host tests
+ *
+ * Since: 1.0.0, part of the SDK's first public release.
+ *
+ * Usage Context:
+ * - The host's desk screen
+ * - The gate holder in :sdk:runtime exposes it
+ *
+ * Testing Support: Host tests use FakeDesk; the implementation is tested over a controllable
+ * application flow and service.
  *
  * Created_on: 22nd-Oct-2026
  * Created_by: Rusty
- * Updated_on: N/A
- * Updated_by: N/A
+ * Updated_on: 8th-Dec-2026
+ * Updated_by: Rusty
  * Reviewed_by: Tech Lead
  * Review_date: N/A
  * Domain_expert: Product Owner
@@ -985,10 +2788,136 @@ public interface Desk {
     /** The two desk counts and the items they summarise. */
     public val digest: StateFlow<DeskDigest>
 
-    /** Drafts one notice for an item; the core owns the wording. */
+    /**
+     * Drafts one notice for an item; the core owns the wording.
+     *
+     * Purpose: Asks the core to draft the notice for one desk item, such as a reply to a library
+     * notice; the core writes the text and starts the draft task, and the member returns the
+     * updated item so the host shows the draft state at once.
+     *
+     * Parameters:
+     * - itemId: the DeskItemId of the item the user chose, from digest
+     *
+     * Returns: SdkResult<DeskItem>: the updated item with its draft state, or the mapped SdkError.
+     *
+     * Exceptions:
+     * - None: every expected failure is an SdkError inside the SdkResult; only a cancellation
+     *   propagates
+     *
+     * Side Effects:
+     * - The core starts one draft task for the item and emits no notification
+     *
+     * Preconditions: SdkState.Ready: before that the gate answers SdkError.NotInitialised.
+     *
+     * Postconditions: On success the item carries its draft state.
+     *
+     * Threading: Main-safe: it suspends rather than blocks, so a host may call it from the main
+     * thread, and the result returns on the caller's dispatcher.
+     *
+     * Cancellation: Cooperative: a cancelled caller stops at the next suspension point inside the
+     * application call, and the CancellationException propagates unwrapped.
+     *
+     * Error Handling: An application failure is mapped by its registry code through
+     * ApplicationError.toSdkError, so the host receives one SdkError and never an exception.
+     *
+     * Performance: One core call and one mapping.
+     *
+     * Visibility: Public on the interface and recorded in the ABI dump; the Default implementation
+     * is internal.
+     *
+     * Concurrency: Drafting the same item twice is the core's to coalesce.
+     *
+     * Usage Context:
+     * - The host's desk item detail
+     *
+     * Testing Support: A host test drives it through the matching fake in :sdk:testing; the module
+     * tests drive the Default implementation over a controllable core.
+     *
+     * Related:
+     * - DeskItem and DeskItemId
+     * - SdkResult and SdkError
+     *
+     * Since: 1.0.0, part of the SDK's first public release.
+     *
+     * Examples:
+     * val drafted = desk.draftNotice(item.id)
+     * if (drafted is Outcome.Ok) render(drafted.value)
+     *
+     * Created_on: 22nd-Oct-2026
+     * Created_by: Rusty
+     * Updated_on: 8th-Dec-2026
+     * Updated_by: Rusty
+     * Reviewed_by: Tech Lead
+     * Review_date: N/A
+     * Domain_expert: Product Owner
+     * Related_tickets: N/A
+     */
     public suspend fun draftNotice(itemId: DeskItemId): SdkResult<DeskItem>
 
-    /** Dismisses one item; idempotent once it is gone. */
+    /**
+     * Dismisses one item; idempotent once it is gone.
+     *
+     * Purpose: Removes one item from the desk at the user's request. The call is idempotent, so a
+     * stale screen can dismiss an item that is already gone, and the next digest value no longer
+     * counts it. The item's history stays in the core.
+     *
+     * Parameters:
+     * - itemId: the DeskItemId of the item to dismiss
+     *
+     * Returns: SdkResult<DeskItem>: the dismissed item, or the mapped SdkError.
+     *
+     * Exceptions:
+     * - None: every expected failure is an SdkError inside the SdkResult; only a cancellation
+     *   propagates
+     *
+     * Side Effects:
+     * - The core removes the item and publishes a new digest
+     *
+     * Preconditions: SdkState.Ready: before that the gate answers SdkError.NotInitialised.
+     *
+     * Postconditions: The item is gone from the desk.
+     *
+     * Threading: Main-safe: it suspends rather than blocks, so a host may call it from the main
+     * thread, and the result returns on the caller's dispatcher.
+     *
+     * Cancellation: Cooperative: a cancelled caller stops at the next suspension point inside the
+     * application call, and the CancellationException propagates unwrapped.
+     *
+     * Error Handling: An application failure is mapped by its registry code through
+     * ApplicationError.toSdkError, so the host receives one SdkError and never an exception.
+     *
+     * Performance: One core call and one mapping.
+     *
+     * Visibility: Public on the interface and recorded in the ABI dump; the Default implementation
+     * is internal.
+     *
+     * Concurrency: Concurrent dismissals of one item are idempotent.
+     *
+     * Usage Context:
+     * - The host's desk list swipe action
+     *
+     * Testing Support: A host test drives it through the matching fake in :sdk:testing; the module
+     * tests drive the Default implementation over a controllable core.
+     *
+     * Related:
+     * - DeskItem and DeskDigest
+     * - SdkResult and SdkError
+     *
+     * Since: 1.0.0, part of the SDK's first public release.
+     *
+     * Examples:
+     * desk.dismiss(item.id)
+     * // The next digest value no longer counts the item.
+     *
+     * Created_on: 22nd-Oct-2026
+     * Created_by: Rusty
+     * Updated_on: 8th-Dec-2026
+     * Updated_by: Rusty
+     * Reviewed_by: Tech Lead
+     * Review_date: N/A
+     * Domain_expert: Product Owner
+     * Related_tickets: N/A
+     */
     public suspend fun dismiss(itemId: DeskItemId): SdkResult<DeskItem>
 }
 """
@@ -996,22 +2925,33 @@ public interface Desk {
 conversation_surface_example = """
 // android/sdk/lending/api/src/main/kotlin/{project_package_path}/sdk/lending/api/surface/Conversation.kt
 /*
-# Conversation
-Public conversation surface (interface only; DefaultConversation.kt holds the implementation per
-L-148).
+# Conversation.kt (public surface contract)
+Declares Conversation, the lending module's notice and loan-reply thread, in :sdk:lending:api. A
+host sends one typed message, optionally bound to a loan, and starts and stops one bounded voice
+note whose transcript then reaches the thread through the event flow. Every member returns SdkResult
+and is main-safe; the surface records audio only between start and stop, never plays speech, and
+never exposes a core record or an application DTO to the host. The runtime's surface gate wraps it,
+so a call before initialize answers SdkError.NotInitialised and a call after shutdown answers
+SdkError.ShutDown.
 
 ## Provides
-- Message sending and bounded voice-note start/stop controls
+- Conversation: send, startVoiceNote and stopVoiceNote for the notice and reply thread
 
-## Architecture Layer: api
-## Bounded Context: lending
+## Related Files
+- The events the thread arrives on: Circulation.events and AgentEvent.MessageReceived
+- The gate holder that wraps it: the runtime's surface gate
+
+## Architecture Layer: api. May import :sdk:kernel, :sdk:shared:common:api, the module's own api
+models and application project; never a domain, infrastructure or other module's project (S-68).
+## Bounded Context: lending, package {project_package}.sdk.lending.api.surface; the surface
+speaks the lending module's public vocabulary only.
 ## Gradle Project: :sdk:lending:api
 ## Team: {team}
 
 Created_on: 22nd-Oct-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 8th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tech Lead
 Review_date: N/A
 Domain_expert: Product Owner
@@ -1025,34 +2965,265 @@ import {project_package}.sdk.shared.common.api.models.SdkResult
 /**
  * The conversation surface: the notice and loan-reply thread.
  *
- * Purpose: One host entry point for the message flow and its voice note. `send` records a typed
- * message; `startVoiceNote` starts the bounded capture and `stopVoiceNote` stops it, and the
- * transcript reaches the thread as messages. The interface states the thread and cancellation
- * guarantees; DefaultConversation and the fake in :sdk:testing-android satisfy it. Every result is
- * an `SdkResult`, so a refused message or a busy microphone arrives as a mapped `SdkError`, and no
- * member exposes a core record or a recording file.
+ * Purpose: One host entry point for the message flow and its voice note. send records a typed
+ * message; startVoiceNote starts the bounded capture and stopVoiceNote stops it, and the transcript
+ * reaches the thread as a MessageReceived event. The interface states the thread, cancellation and
+ * error promise of every member, so the implementation and the fake honour one contract, and a host
+ * never handles audio frames itself. Messages of the thread, typed or transcribed, arrive on the
+ * one events flow of Circulation.
  *
- * Threading: Every member is main-safe; send is cancellable and returns after the core records
- * the message; the voice-note pair is one operation and a cancellation stops capture first.
- * Since: 1.0.0
+ * Contract:
+ * - Every member returns SdkResult and never throws an expected failure
+ * - Capture runs only between startVoiceNote and stopVoiceNote
+ *
+ * Methods:
+ * - send(text, loanId): records one message
+ * - startVoiceNote and stopVoiceNote: bound one voice note
+ *
+ * Properties:
+ * - None: the thread's messages arrive on Circulation.events
+ *
+ * Threading: Every member is main-safe: it suspends on the caller's dispatcher, and the audio
+ * capture runs on its own thread inside the SDK.
+ *
+ * Cancellation: Every member is cooperative: a cancelled caller stops at the next suspension point
+ * and the cancellation propagates unwrapped.
+ *
+ * Error Handling:
+ * - Every failure is an SdkError mapped by its registry code
+ * - A missing microphone grant is SdkError.PermissionRequired
+ *
+ * Preconditions:
+ * - SdkState.Ready, and the microphone grant for a voice note
+ *
+ * Postconditions:
+ * - A sent message or a stopped note appears as a MessageReceived event
+ *
+ * Implementors:
+ * - The lending module's internal Conversation implementation
+ * - A fake in :sdk:testing for host tests
+ *
+ * Since: 1.0.0, part of the SDK's first public release.
+ *
+ * Usage Context:
+ * - The host's conversation screen
+ * - The gate holder in :sdk:runtime exposes it
+ *
+ * Testing Support: Host tests use the fake; the implementation is tested with a fake core and a
+ * fake audio source.
  *
  * Created_on: 22nd-Oct-2026
  * Created_by: Rusty
- * Updated_on: N/A
- * Updated_by: N/A
+ * Updated_on: 8th-Dec-2026
+ * Updated_by: Rusty
  * Reviewed_by: Tech Lead
  * Review_date: N/A
  * Domain_expert: Product Owner
  * Related_tickets: N/A
  */
 public interface Conversation {
-    /** Sends one message; the loan id binds a reply and is absent for a new thread. */
+    /**
+     * Sends one message; the loan id binds a reply.
+     *
+     * Purpose: Records one typed message in the thread. A loanId binds the message as a reply about
+     * that loan, and a null loanId starts a new thread; the core stores the message and it arrives
+     * back as a MessageReceived event. The text is sent as typed.
+     *
+     * Parameters:
+     * - text: the message text as the user typed it
+     * - loanId: the LoanId the reply is about, or null for a new thread
+     *
+     * Returns: SdkResult<Unit>: Ok once the core recorded the message, or the mapped SdkError.
+     *
+     * Exceptions:
+     * - None: every expected failure is an SdkError inside the SdkResult; only a cancellation
+     *   propagates
+     *
+     * Side Effects:
+     * - The core stores the message and emits MessageReceived
+     *
+     * Preconditions: SdkState.Ready: before that the gate answers SdkError.NotInitialised.
+     *
+     * Postconditions: On success the message is in the thread.
+     *
+     * Threading: Main-safe: it suspends rather than blocks, so a host may call it from the main
+     * thread, and the result returns on the caller's dispatcher.
+     *
+     * Cancellation: Cooperative: a cancelled caller stops at the next suspension point inside the
+     * application call, and the CancellationException propagates unwrapped.
+     *
+     * Error Handling: An application failure is mapped by its registry code through
+     * ApplicationError.toSdkError, so the host receives one SdkError and never an exception.
+     *
+     * Performance: One core call. No local state is written.
+     *
+     * Visibility: Public on the interface and recorded in the ABI dump; the Default implementation
+     * is internal.
+     *
+     * Concurrency: Concurrent sends are ordered by the core.
+     *
+     * Usage Context:
+     * - The host's conversation input
+     * - A notification reply action
+     *
+     * Testing Support: A host test drives it through the matching fake in :sdk:testing; the module
+     * tests drive the Default implementation over a controllable core.
+     *
+     * Related:
+     * - AgentEvent.MessageReceived and LoanId
+     * - SdkResult
+     *
+     * Since: 1.0.0, part of the SDK's first public release.
+     *
+     * Examples:
+     * val sent = conversation.send(text, loanId = selectedLoan)
+     * if (sent is Outcome.Err) showError(sent.error.code)
+     *
+     * Created_on: 22nd-Oct-2026
+     * Created_by: Rusty
+     * Updated_on: 8th-Dec-2026
+     * Updated_by: Rusty
+     * Reviewed_by: Tech Lead
+     * Review_date: N/A
+     * Domain_expert: Product Owner
+     * Related_tickets: N/A
+     */
     public suspend fun send(text: String, loanId: LoanId? = null): SdkResult<Unit>
 
-    /** Starts one bounded voice note; capture runs until stopVoiceNote. Since: 1.0.0 */
+    /**
+     * Starts one bounded voice note.
+     *
+     * Purpose: Starts recording one bounded voice note through the SDK's audio capture; capture
+     * runs until stopVoiceNote or the configured bound, and the frames go to the core, never to the
+     * host, which only renders the recording state. No audio reaches the host.
+     *
+     * Parameters:
+     * - None: the capture settings come from the SDK configuration
+     *
+     * Returns: SdkResult<Unit>: Ok once capture started, or the mapped SdkError.
+     *
+     * Exceptions:
+     * - None: every expected failure is an SdkError inside the SdkResult; only a cancellation
+     *   propagates
+     *
+     * Side Effects:
+     * - Starts the microphone capture until stopVoiceNote or the bound
+     *
+     * Preconditions: SdkState.Ready: before that the gate answers SdkError.NotInitialised. The
+     * microphone grant is required.
+     *
+     * Postconditions: On success one voice note is recording.
+     *
+     * Threading: Main-safe: it suspends rather than blocks, so a host may call it from the main
+     * thread, and the result returns on the caller's dispatcher.
+     *
+     * Cancellation: Cooperative: a cancelled caller stops at the next suspension point inside the
+     * application call, and the CancellationException propagates unwrapped.
+     *
+     * Error Handling: An application failure is mapped by its registry code through
+     * ApplicationError.toSdkError, so the host receives one SdkError and never an exception.
+     *
+     * Performance: One capture start; audio frames then stream off the caller's thread.
+     *
+     * Visibility: Public on the interface and recorded in the ABI dump; the Default implementation
+     * is internal.
+     *
+     * Concurrency: A second start while recording is refused with an SdkError.
+     *
+     * Usage Context:
+     * - The host's hold-to-talk button
+     * - A watch app's dictation tile
+     *
+     * Testing Support: A host test drives it through the matching fake in :sdk:testing; the module
+     * tests drive the Default implementation over a controllable core.
+     *
+     * Related:
+     * - stopVoiceNote and Conversation.send
+     * - SdkResult
+     *
+     * Since: 1.0.0, part of the SDK's first public release.
+     *
+     * Examples:
+     * val started = conversation.startVoiceNote()
+     * if (started is Outcome.Ok) showRecording()
+     *
+     * Created_on: 22nd-Oct-2026
+     * Created_by: Rusty
+     * Updated_on: 8th-Dec-2026
+     * Updated_by: Rusty
+     * Reviewed_by: Tech Lead
+     * Review_date: N/A
+     * Domain_expert: Product Owner
+     * Related_tickets: N/A
+     */
     public suspend fun startVoiceNote(): SdkResult<Unit>
 
-    /** Stops the current voice note and lets its transcript reach the thread. Since: 1.0.0 */
+    /**
+     * Stops the current voice note.
+     *
+     * Purpose: Stops the current voice note and lets its transcript reach the thread: the core
+     * transcribes the captured audio and the text arrives as a MessageReceived event, so the host
+     * never handles the audio itself. No audio frame is ever returned to the host.
+     *
+     * Parameters:
+     * - None: it stops the note startVoiceNote began
+     *
+     * Returns: SdkResult<Unit>: Ok once capture stopped, or the mapped SdkError.
+     *
+     * Exceptions:
+     * - None: every expected failure is an SdkError inside the SdkResult; only a cancellation
+     *   propagates
+     *
+     * Side Effects:
+     * - Stops the microphone capture and hands the note to the core
+     *
+     * Preconditions: SdkState.Ready: before that the gate answers SdkError.NotInitialised. A voice
+     * note must be recording.
+     *
+     * Postconditions: Capture has stopped; the transcript follows on the event flow.
+     *
+     * Threading: Main-safe: it suspends rather than blocks, so a host may call it from the main
+     * thread, and the result returns on the caller's dispatcher.
+     *
+     * Cancellation: Cooperative: a cancelled caller stops at the next suspension point inside the
+     * application call, and the CancellationException propagates unwrapped.
+     *
+     * Error Handling: An application failure is mapped by its registry code through
+     * ApplicationError.toSdkError, so the host receives one SdkError and never an exception.
+     *
+     * Performance: One capture stop; transcription happens in the core.
+     *
+     * Visibility: Public on the interface and recorded in the ABI dump; the Default implementation
+     * is internal.
+     *
+     * Concurrency: Stopping when nothing records is answered with an SdkError.
+     *
+     * Usage Context:
+     * - The host's hold-to-talk release
+     * - A watch app's dictation tile
+     *
+     * Testing Support: A host test drives it through the matching fake in :sdk:testing; the module
+     * tests drive the Default implementation over a controllable core.
+     *
+     * Related:
+     * - startVoiceNote and AgentEvent.MessageReceived
+     * - Conversation.send for typed messages
+     *
+     * Since: 1.0.0, part of the SDK's first public release.
+     *
+     * Examples:
+     * conversation.stopVoiceNote()
+     * // The transcript arrives as a MessageReceived event.
+     *
+     * Created_on: 22nd-Oct-2026
+     * Created_by: Rusty
+     * Updated_on: 8th-Dec-2026
+     * Updated_by: Rusty
+     * Reviewed_by: Tech Lead
+     * Review_date: N/A
+     * Domain_expert: Product Owner
+     * Related_tickets: N/A
+     */
     public suspend fun stopVoiceNote(): SdkResult<Unit>
 }
 """
@@ -1060,22 +3231,33 @@ public interface Conversation {
 diagnostics_surface_example = """
 // android/sdk/lending/api/src/main/kotlin/{project_package_path}/sdk/lending/api/surface/Diagnostics.kt
 /*
-# Diagnostics
-Public diagnostics surface in :sdk:lending:api (interface only; DefaultDiagnostics.kt holds the
-implementation per L-148).
+# Diagnostics.kt (public surface contract)
+Declares Diagnostics, the host's one redacted-log path, in :sdk:lending:api. A host adds its own
+entries to the SDK's ring buffer, exports the redacted bundle of at most LOG_RING_CAPACITY entries
+for a support report, and reads the last uncaught crash report when one was recorded. Every entry
+passes the redactor before it is kept, the surface never names an internal logger or a core type,
+and exporting never sends anything off the device by itself. The runtime's surface gate wraps it, so
+a call before initialize answers SdkError.NotInitialised and a call after shutdown answers
+SdkError.ShutDown.
 
 ## Provides
 - Redacted log bundle export, host log forwarding and last uncaught crash report read
 
-## Architecture Layer: api
-## Bounded Context: lending
+## Related Files
+- The models it exposes: HostLogEntry, RedactedLogBundle and CrashReport in api/models
+- The gate holder that wraps it: the runtime's surface gate
+
+## Architecture Layer: api. May import :sdk:kernel, :sdk:shared:common:api, the module's own api
+models and application project; never a domain, infrastructure or other module's project (S-68).
+## Bounded Context: lending, package {project_package}.sdk.lending.api.surface; the surface
+speaks the lending module's public vocabulary only.
 ## Gradle Project: :sdk:lending:api
 ## Team: {team}
 
 Created_on: 22nd-Oct-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 8th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tech Lead
 Review_date: N/A
 Domain_expert: Product Owner
@@ -1093,32 +3275,248 @@ import {project_package}.sdk.shared.common.api.models.SdkResult
  *
  * Purpose: A host logs an entry into the SDK's ring buffer and exports the redacted bundle for a
  * support report without naming an internal logger or a core type. The interface states the thread,
- * cancellation and redaction guarantees; DefaultDiagnostics and the fake in :sdk:testing-android
- * satisfy it. Nothing a host logs leaves the device unless the user shares the exported bundle,
- * every value passes the SDK's redactor first, and `lastCrash` answers the last crash report the
- * SDK kept, or null.
+ * cancellation and error promise of every member; the redactor runs before anything is stored, so
+ * neither a host entry nor an SDK line ever keeps personal data, and the export is a value the host
+ * decides whether to send. Nothing it stores leaves the device unless the host sends it.
  *
- * Threading: Every member is main-safe; the export is cancellable and the log write never
- * blocks.
- * Since: 1.0.0
+ * Contract:
+ * - Every stored entry is redacted first
+ * - exportRedactedLogs returns at most LOG_RING_CAPACITY entries
+ *
+ * Methods:
+ * - exportRedactedLogs, log(entry) and lastCrash(), the whole surface
+ *
+ * Properties:
+ * - None: the ring buffer is internal to the SDK
+ *
+ * Threading: log and lastCrash return at once on any thread; exportRedactedLogs is a main-safe
+ * suspend member.
+ *
+ * Cancellation: exportRedactedLogs is cooperative; log and lastCrash do not suspend, so there is
+ * nothing to cancel in them.
+ *
+ * Error Handling:
+ * - Export failures are SdkError values; log never fails or throws
+ *
+ * Preconditions:
+ * - SdkState.Ready for exportRedactedLogs; log works at any time
+ *
+ * Postconditions:
+ * - A logged entry is in the buffer, redacted, until it rotates out
+ *
+ * Implementors:
+ * - The internal Diagnostics implementation over the ring buffer
+ * - A fake in :sdk:testing for host tests
+ *
+ * Since: 1.0.0, part of the SDK's first public release.
+ *
+ * Usage Context:
+ * - The host's support or bug-report screen
+ * - The gate holder in :sdk:runtime exposes it
+ *
+ * Testing Support: Host tests use the fake; the implementation is tested by logging personal data
+ * and asserting the export is redacted.
  *
  * Created_on: 22nd-Oct-2026
  * Created_by: Rusty
- * Updated_on: N/A
- * Updated_by: N/A
+ * Updated_on: 8th-Dec-2026
+ * Updated_by: Rusty
  * Reviewed_by: Tech Lead
  * Review_date: N/A
  * Domain_expert: Product Owner
  * Related_tickets: N/A
  */
 public interface Diagnostics {
-    /** Exports at most LOG_RING_CAPACITY redacted entries. */
+    /**
+     * Exports at most LOG_RING_CAPACITY redacted entries.
+     *
+     * Purpose: Collects the SDK's ring buffer into one redacted bundle for a support report. The
+     * bundle holds at most LOG_RING_CAPACITY entries, newest last, every one already redacted, and
+     * the host decides whether and where to send it. The export does not clear the buffer.
+     *
+     * Parameters:
+     * - None: the bundle is the whole current ring buffer
+     *
+     * Returns: SdkResult<RedactedLogBundle>: the redacted entries, or the mapped SdkError.
+     *
+     * Exceptions:
+     * - None: every expected failure is an SdkError inside the SdkResult; only a cancellation
+     *   propagates
+     *
+     * Side Effects:
+     * - None: the buffer is read, not cleared
+     *
+     * Preconditions: SdkState.Ready: before that the gate answers SdkError.NotInitialised.
+     *
+     * Postconditions: The buffer is unchanged; the caller holds a copy.
+     *
+     * Threading: Main-safe: it suspends rather than blocks, so a host may call it from the main
+     * thread, and the result returns on the caller's dispatcher.
+     *
+     * Cancellation: Cooperative: a cancelled caller stops at the next suspension point inside the
+     * application call, and the CancellationException propagates unwrapped.
+     *
+     * Error Handling: An application failure is mapped by its registry code through
+     * ApplicationError.toSdkError, so the host receives one SdkError and never an exception.
+     *
+     * Performance: One copy of at most LOG_RING_CAPACITY entries.
+     *
+     * Visibility: Public on the interface and recorded in the ABI dump; the Default implementation
+     * is internal.
+     *
+     * Concurrency: Exports are safe while entries are being logged; each sees a consistent copy.
+     *
+     * Usage Context:
+     * - The host's send-feedback action
+     * - A support ticket form
+     *
+     * Testing Support: A host test drives it through the matching fake in :sdk:testing; the module
+     * tests drive the Default implementation over a controllable core.
+     *
+     * Related:
+     * - RedactedLogBundle and log
+     * - SdkResult
+     *
+     * Since: 1.0.0, part of the SDK's first public release.
+     *
+     * Examples:
+     * val bundle = diagnostics.exportRedactedLogs()
+     * if (bundle is Outcome.Ok) attachToReport(bundle.value)
+     *
+     * Created_on: 22nd-Oct-2026
+     * Created_by: Rusty
+     * Updated_on: 8th-Dec-2026
+     * Updated_by: Rusty
+     * Reviewed_by: Tech Lead
+     * Review_date: N/A
+     * Domain_expert: Product Owner
+     * Related_tickets: N/A
+     */
     public suspend fun exportRedactedLogs(): SdkResult<RedactedLogBundle>
 
-    /** Adds one host entry to the redacted ring buffer. */
+    /**
+     * Adds one host entry to the redacted ring buffer.
+     *
+     * Purpose: Lets the host add its own line to the SDK's redacted ring buffer, so a support
+     * bundle shows the host's and the SDK's lines in one order. The entry is redacted before it is
+     * kept and the oldest entry rotates out when the buffer is full.
+     *
+     * Parameters:
+     * - entry: the HostLogEntry with its level, tag and message
+     *
+     * Returns: Nothing; the entry is stored, redacted, or dropped when the SDK is not running.
+     *
+     * Exceptions:
+     * - None: logging never fails and never throws
+     *
+     * Side Effects:
+     * - Stores one redacted entry and may rotate out the oldest one
+     *
+     * Preconditions: None; it may be called at any time.
+     *
+     * Postconditions: The entry is in the buffer, redacted.
+     *
+     * Threading: Any thread: it reads in-memory state and never blocks or suspends.
+     *
+     * Cancellation: Not a suspend function: it returns at once, so there is no suspension point for
+     * a cancellation to stop.
+     *
+     * Error Handling: Nothing to map: the member returns nothing and cannot fail.
+     *
+     * Performance: One redaction pass and one buffer write.
+     *
+     * Visibility: Public on the interface and recorded in the ABI dump; the Default implementation
+     * is internal.
+     *
+     * Concurrency: Concurrent log calls are safe; the buffer orders them as they arrive.
+     *
+     * Usage Context:
+     * - Host code that wants its lines in the support bundle
+     *
+     * Testing Support: A host test drives it through the matching fake in :sdk:testing; the module
+     * tests drive the Default implementation over a controllable core.
+     *
+     * Related:
+     * - HostLogEntry and exportRedactedLogs
+     * - The redactor
+     *
+     * Since: 1.0.0, part of the SDK's first public release.
+     *
+     * Examples:
+     * diagnostics.log(HostLogEntry(level = LogLevel.INFO, tag = "sync", message = "done"))
+     *
+     * Created_on: 22nd-Oct-2026
+     * Created_by: Rusty
+     * Updated_on: 8th-Dec-2026
+     * Updated_by: Rusty
+     * Reviewed_by: Tech Lead
+     * Review_date: N/A
+     * Domain_expert: Product Owner
+     * Related_tickets: N/A
+     */
     public fun log(entry: HostLogEntry)
 
-    /** Returns the most recent uncaught crash report, or null when none was recorded. */
+    /**
+     * Returns the most recent uncaught crash report, or null.
+     *
+     * Purpose: Lets a host offer to send the last crash report on the next start. The report is the
+     * one the SDK's uncaught-exception reporter recorded, already redacted; null means no crash was
+     * recorded, which is also the default implementation's answer. The report is never sent
+     * automatically.
+     *
+     * Parameters:
+     * - None: the SDK keeps at most one crash report
+     *
+     * Returns: The last CrashReport, or null when none was recorded.
+     *
+     * Exceptions:
+     * - None: a missing report is null, not an exception
+     *
+     * Side Effects:
+     * - None: reading the report does not clear it
+     *
+     * Preconditions: None; it may be called before Ready.
+     *
+     * Postconditions: The stored report is unchanged. The report stays available for later reads.
+     *
+     * Threading: Any thread: it reads in-memory state and never blocks or suspends.
+     *
+     * Cancellation: Not a suspend function: it returns at once, so there is no suspension point for
+     * a cancellation to stop.
+     *
+     * Error Handling: Nothing to map: absence is null and nothing else can fail.
+     *
+     * Performance: One in-memory read. No disk read happens.
+     *
+     * Visibility: Public on the interface and recorded in the ABI dump; the Default implementation
+     * is internal.
+     *
+     * Concurrency: Reads are safe from any thread.
+     *
+     * Usage Context:
+     * - The host's crash-report prompt on start-up
+     *
+     * Testing Support: A host test drives it through the matching fake in :sdk:testing; the module
+     * tests drive the Default implementation over a controllable core.
+     *
+     * Related:
+     * - CrashReport and exportRedactedLogs
+     * - The uncaught-exception reporter in observability
+     *
+     * Since: 1.0.0, part of the SDK's first public release.
+     *
+     * Examples:
+     * diagnostics.lastCrash()?.let { report -> offerToSend(report) }
+     *
+     * Created_on: 22nd-Oct-2026
+     * Created_by: Rusty
+     * Updated_on: 8th-Dec-2026
+     * Updated_by: Rusty
+     * Reviewed_by: Tech Lead
+     * Review_date: N/A
+     * Domain_expert: Product Owner
+     * Related_tickets: N/A
+     */
     public fun lastCrash(): CrashReport? = null
 }
 """
@@ -1141,21 +3539,33 @@ public fun planUpdates(loanId: LoanId): Flow<PlanProgress>
 implementation = """
 // android/sdk/lending/api/src/main/kotlin/{project_package_path}/sdk/lending/api/surface/DefaultCirculation.kt
 /*
-# DefaultCirculation
-Internal implementation of the Circulation surface (own file per L-148).
+# DefaultCirculation.kt (internal surface implementation)
+Implements Circulation for :sdk:lending:api. DefaultCirculation maps the relay's CirculationEventDto
+flow into public AgentEvent values, exposes the relay's pending approvals as Loadable state shared
+with CollectorArrivalSharing, so a collector that arrives while nothing is published starts a read,
+and delegates every member to the injected handler lambdas. Approve and deny run in NonCancellable
+and report a success to the relay. The class is internal: the lending surface factory builds it.
+Through the gate holder, its members run only while the SDK is Ready, and a host never constructs or
+names it.
 
 ## Provides
 - Delegates run, approval, question and plan operations to the application handlers and relay
 
-## Architecture Layer: api
-## Bounded Context: lending
+## Related Files
+- The interface it implements: Circulation.kt in this package
+- The relay contract it reads: CirculationEventsContract in :sdk:lending:application
+
+## Architecture Layer: api. May import :sdk:kernel, :sdk:shared:common:api, the module's own api
+models and application project; never a domain, infrastructure or other module's project (S-68).
+## Bounded Context: lending, package {project_package}.sdk.lending.api.surface; the surface
+speaks the lending module's public vocabulary only.
 ## Gradle Project: :sdk:lending:api
 ## Team: {team}
 
 Created_on: 22nd-Oct-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 8th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tech Lead
 Review_date: N/A
 Domain_expert: Product Owner
@@ -1209,7 +3619,63 @@ import {project_package}.sdk.shared.common.api.models.SdkResult
  * (`CirculationEventsContract.requestApprovals`), so `pendingApprovals` leaves `Loading` without
  * the host calling `listApprovals`, and a retry after a failed read reads again.
  *
- * Implements: `Circulation`
+ * Implements:
+ * - Circulation: every member, with the event mapping, the Loadable approval state and
+ *   run-to-completion approve and deny
+ *
+ * Responsibilities:
+ * - Map every CirculationEventDto to its public AgentEvent
+ * - Share pendingApprovals and start a read when a collector arrives
+ * - Delegate each member to its handler lambda
+ *
+ * Constructor Dependencies:
+ * - relay: CirculationEventsContract, the events and approval state
+ * - scope: CoroutineScope, the SDK scope the approval state is shared on
+ * - onStartRun through onStatus: one handler lambda per member, built by the factory
+ *
+ * Properties:
+ * - events: the mapped AgentEvent flow, replay zero
+ * - pendingApprovals: the Loadable state shared eagerly with arrival reads
+ *
+ * Threading: Members suspend on the caller's dispatcher; the approval state is shared on the SDK
+ * scope and the arrival read runs on the relay's scope.
+ *
+ * Api Level: No API-level branch: plain Kotlin over coroutine flows on every API level.
+ *
+ * Error Handling:
+ * - Each handler returns SdkResult already mapped by registry code
+ * - A failed read leaves pendingApprovals at Loading or its last value
+ *
+ * Invariants:
+ * - pendingApprovals is Loading only until the first successful read
+ * - A successful decision always reaches the relay
+ *
+ * Lifecycle: Built once per Ready graph by the surface factory; its init requests the first
+ * approval read, and it is released with the graph.
+ *
+ * Performance Characteristics: One mapping per event and per approval; reads only at build time, on
+ * collector arrival and on request.
+ *
+ * Testing Support: Coroutine tests drive it over the real relay with controllable handlers and
+ * assert the mapped events and the approval state.
+ *
+ * Usage Context:
+ * - The lending surface factory constructs it for the gate holder
+ *
+ * Since: 1.0.0, part of the SDK's first public release.
+ *
+ * Related Types:
+ * - Circulation, AgentEvent and Loadable
+ * - CirculationEventsContract and CollectorArrivalSharing
+ *
+ * Created_on: 22nd-Oct-2026
+ * Created_by: Rusty
+ * Updated_on: 8th-Dec-2026
+ * Updated_by: Rusty
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Product Owner
+ * Related_tickets: N/A
  */
 @OptIn({Project}InternalApi::class)
 internal class DefaultCirculation(
@@ -1461,22 +3927,33 @@ rule = "The read is one cache-only application call; the refresh is one async ap
 collector_arrival_sharing_example = """
 // android/sdk/lending/api/src/main/kotlin/{project_package_path}/sdk/lending/api/surface/CollectorArrivalSharing.kt
 /*
-# CollectorArrivalSharing
-The sharing strategy that reports every collector arrival (own file per L-148).
+# CollectorArrivalSharing.kt (internal sharing strategy)
+Declares CollectorArrivalSharing, a SharingStarted strategy in :sdk:lending:api that delegates to an
+inner strategy and calls onArrival whenever the subscription count rises. DefaultCirculation and the
+gate use it, so a screen whose collector arrives while the approvals are still Loading, including a
+quick resubscribe inside a stop timeout, starts a fresh read without a host call. It is public only
+because the gate in :sdk:runtime shares through it; the internal-API marker keeps it from hosts. The
+callback runs on the sharing coroutine, so it must only start work, never block or throw.
 
 ## Provides
 - The inner strategy's start and stop commands, passed through unchanged
 - One callback per rise in the collector count, so a loadable state can ask for an answer again
 
-## Architecture Layer: api
-## Bounded Context: lending
+## Related Files
+- Its users: DefaultCirculation.kt in this package and the runtime's circulation gate
+- The read it triggers: CirculationEventsContract.requestApprovals
+
+## Architecture Layer: api. May import :sdk:kernel, :sdk:shared:common:api, the module's own api
+models and application project; never a domain, infrastructure or other module's project (S-68).
+## Bounded Context: lending, package {project_package}.sdk.lending.api.surface; the surface
+speaks the lending module's public vocabulary only.
 ## Gradle Project: :sdk:lending:api
 ## Team: {team}
 
 Created_on: 8th-Dec-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 8th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tech Lead
 Review_date: N/A
 Domain_expert: Product Owner
@@ -1504,7 +3981,59 @@ import {project_package}.sdk.kernel.annotations.{Project}InternalApi
  * is still seen. The commands of `inner` pass through unchanged, so eager and while-subscribed
  * sharing keep their timing.
  *
+ * Implements:
+ * - kotlinx.coroutines.flow.SharingStarted: command forwards the inner strategy's commands and adds
+ *   the arrival callback
+ *
+ * Responsibilities:
+ * - Call onArrival once for every rise of the subscription count
+ * - Forward every command of the inner strategy unchanged
+ *
+ * Constructor Dependencies:
+ * - inner: SharingStarted, the strategy whose commands are forwarded
+ * - onArrival: () -> Unit, the callback run when a collector arrives
+ *
+ * Properties:
+ * - None beyond the two constructor parameters, both immutable
+ *
  * Threading: `onArrival` runs on the sharing coroutine's scope; it launches and never blocks.
+ *
+ * Api Level: No API-level branch: plain Kotlin over coroutine flows on every API level.
+ *
+ * Error Handling:
+ * - None of its own: onArrival must not throw; a throwing callback fails the sharing coroutine like
+ *   any other operator
+ *
+ * Invariants:
+ * - The inner strategy sees exactly the commands it would see unwrapped
+ *
+ * Lifecycle: Lives as long as the shared flow it starts; its counting coroutine ends with the
+ * sharing scope.
+ *
+ * Performance Characteristics: One counter compare per subscription-count change; no allocation per
+ * collector.
+ *
+ * Testing Support: A coroutine test subscribes, unsubscribes and resubscribes inside a stop timeout
+ * and counts the arrival calls.
+ *
+ * Usage Context:
+ * - DefaultCirculation.pendingApprovals and the runtime's circulation gate
+ * - The approvals gate in the runtime, for quick resubscribes
+ *
+ * Since: 1.0.0, part of the SDK's first public release.
+ *
+ * Related Types:
+ * - SharingStarted and SharingCommand
+ * - DefaultCirculation
+ *
+ * Created_on: 8th-Dec-2026
+ * Created_by: Rusty
+ * Updated_on: 8th-Dec-2026
+ * Updated_by: Rusty
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Product Owner
+ * Related_tickets: N/A
  */
 @{Project}InternalApi
 public class CollectorArrivalSharing(
@@ -1539,20 +4068,33 @@ declare the public interface only.
 example = """
 // android/sdk/entry/api/src/main/kotlin/{project_package_path}/sdk/entry/api/surface/Access.kt
 /*
-# Access
+# Access.kt (public surface contract)
+Declares Access, the entry module's public permission and special-access surface, in :sdk:entry:api.
+A host reads which grants the SDK needs and their states and obtains the settings Intent that opens
+the right system page, the one api-layer platform type the rules allow. The surface never requests a
+permission itself: the host asks the user after its own disclosure. Every fallible member returns
+SdkResult, and no core record or application DTO crosses the interface. The runtime's surface gate
+wraps it, so a call before initialize answers SdkError.NotInitialised and a call after shutdown
+answers SdkError.ShutDown.
 
 ## Provides
-- Access in :sdk:entry:api
+- Access: the permission states and the settingsIntent member of the entry module
 
-## Architecture Layer: api
-## Bounded Context: entry
+## Related Files
+- The gate holder that exposes it: the runtime's surface gate
+- The rules it follows: design-rules/api/surface rules of the api layer
+
+## Architecture Layer: api. May import :sdk:kernel, :sdk:shared:common:api, the module's own api
+models and application project; never a domain, infrastructure or other module's project (S-68).
+## Bounded Context: entry, package {project_package}.sdk.entry.api.surface; the surface speaks
+the entry module's public vocabulary only.
 ## Gradle Project: :sdk:entry:api
 ## Team: {team}
 
 Created_on: 22nd-Oct-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 8th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tech Lead
 Review_date: N/A
 Domain_expert: Product Owner
@@ -1571,20 +4113,33 @@ public interface Access {
 
 // android/sdk/kiosk/api/src/main/kotlin/{project_package_path}/sdk/kiosk/api/surface/Overlay.kt
 /*
-# Overlay
+# Overlay.kt (public surface contract)
+Declares Overlay, the kiosk module's public overlay surface, in :sdk:kiosk:api. Its one non-flow
+member, visible, tells a host whether the SDK's status overlay is on screen, so the host can avoid
+drawing over it; the overlay itself is rendered by the kiosk services from the run's events, never
+by the host. The surface adds no rendering call, exposes no window or platform type, and the
+internal DefaultOverlay reads the state from OverlayService. The runtime's surface gate wraps it, so
+a call before initialize answers SdkError.NotInitialised and a call after shutdown answers
+SdkError.ShutDown.
 
 ## Provides
-- Overlay in :sdk:kiosk:api
+- Overlay: the visible member a host reads to know whether the status overlay is up
 
-## Architecture Layer: api
-## Bounded Context: kiosk
+## Related Files
+- The gate holder that exposes it: the runtime's surface gate
+- The rules it follows: design-rules/api/surface rules of the api layer
+
+## Architecture Layer: api. May import :sdk:kernel, :sdk:shared:common:api, the module's own api
+models and application project; never a domain, infrastructure or other module's project (S-68).
+## Bounded Context: kiosk, package {project_package}.sdk.kiosk.api.surface; the surface speaks
+the kiosk module's public vocabulary only.
 ## Gradle Project: :sdk:kiosk:api
 ## Team: {team}
 
 Created_on: 22nd-Oct-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 8th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tech Lead
 Review_date: N/A
 Domain_expert: Product Owner
@@ -1598,20 +4153,33 @@ public interface Overlay {
 
 // android/sdk/lending/api/src/main/kotlin/{project_package_path}/sdk/lending/api/surface/Fines.kt
 /*
-# Fines
+# Fines.kt (public surface contract)
+Declares Fines, the lending module's public fines surface, in :sdk:lending:api. Its members are the
+lending module's product data for fines and fine alerts, so the stack rules do not spell them and
+the template declares the public interface only; the generated members follow the surface rules:
+SdkResult for every fallible member, collector-scoped flows, main-safe suspend members and public
+models only, never a core record or an application DTO. The runtime's surface gate wraps it, so a
+call before initialize answers SdkError.NotInitialised and a call after shutdown answers
+SdkError.ShutDown.
 
 ## Provides
-- Fines in :sdk:lending:api
+- Fines: the public interface of the lending module's fines and fine-alert members
 
-## Architecture Layer: api
-## Bounded Context: lending
+## Related Files
+- The gate holder that exposes it: the runtime's surface gate
+- The rules it follows: design-rules/api/surface rules of the api layer
+
+## Architecture Layer: api. May import :sdk:kernel, :sdk:shared:common:api, the module's own api
+models and application project; never a domain, infrastructure or other module's project (S-68).
+## Bounded Context: lending, package {project_package}.sdk.lending.api.surface; the surface
+speaks the lending module's public vocabulary only.
 ## Gradle Project: :sdk:lending:api
 ## Team: {team}
 
 Created_on: 22nd-Oct-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 8th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tech Lead
 Review_date: N/A
 Domain_expert: Product Owner
@@ -1623,20 +4191,33 @@ public interface Fines
 
 // android/sdk/lending/api/src/main/kotlin/{project_package_path}/sdk/lending/api/surface/Holds.kt
 /*
-# Holds
+# Holds.kt (public surface contract)
+Declares Holds, the lending module's public holds surface, in :sdk:lending:api. Its members are the
+lending module's product data for holds, so the stack rules do not spell them and the template
+declares the public interface only; the generated members follow the surface rules: SdkResult for
+every fallible member, collector-scoped flows, main-safe and cancellable suspend members, and public
+models only, never a core record or an application DTO. The runtime's surface gate wraps it, so a
+call before initialize answers SdkError.NotInitialised and a call after shutdown answers
+SdkError.ShutDown.
 
 ## Provides
-- Holds in :sdk:lending:api
+- Holds: the public interface of the lending module's hold members, generated per product
 
-## Architecture Layer: api
-## Bounded Context: lending
+## Related Files
+- The gate holder that exposes it: the runtime's surface gate
+- The rules it follows: design-rules/api/surface rules of the api layer
+
+## Architecture Layer: api. May import :sdk:kernel, :sdk:shared:common:api, the module's own api
+models and application project; never a domain, infrastructure or other module's project (S-68).
+## Bounded Context: lending, package {project_package}.sdk.lending.api.surface; the surface
+speaks the lending module's public vocabulary only.
 ## Gradle Project: :sdk:lending:api
 ## Team: {team}
 
 Created_on: 22nd-Oct-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 8th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tech Lead
 Review_date: N/A
 Domain_expert: Product Owner
@@ -1648,20 +4229,33 @@ public interface Holds
 
 // android/sdk/lending/api/src/main/kotlin/{project_package_path}/sdk/lending/api/surface/Notices.kt
 /*
-# Notices
+# Notices.kt (public surface contract)
+Declares Notices, the lending module's public notices surface, in :sdk:lending:api. Its members are
+the lending module's product data for library notices, so the stack rules do not spell them and the
+template declares the public interface only; the generated members follow the surface rules:
+SdkResult for every fallible member, collector-scoped flows, main-safe and cancellable suspend
+members, and public models only, never a core record or an application DTO. The runtime's surface
+gate wraps it, so a call before initialize answers SdkError.NotInitialised and a call after shutdown
+answers SdkError.ShutDown.
 
 ## Provides
-- Notices in :sdk:lending:api
+- Notices: the public interface of the lending module's notice members, generated per product
 
-## Architecture Layer: api
-## Bounded Context: lending
+## Related Files
+- The gate holder that exposes it: the runtime's surface gate
+- The rules it follows: design-rules/api/surface rules of the api layer
+
+## Architecture Layer: api. May import :sdk:kernel, :sdk:shared:common:api, the module's own api
+models and application project; never a domain, infrastructure or other module's project (S-68).
+## Bounded Context: lending, package {project_package}.sdk.lending.api.surface; the surface
+speaks the lending module's public vocabulary only.
 ## Gradle Project: :sdk:lending:api
 ## Team: {team}
 
 Created_on: 22nd-Oct-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 8th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tech Lead
 Review_date: N/A
 Domain_expert: Product Owner
@@ -1673,20 +4267,32 @@ public interface Notices
 
 // android/sdk/lending/api/src/main/kotlin/{project_package_path}/sdk/lending/api/surface/Receipts.kt
 /*
-# Receipts
+# Receipts.kt (public surface contract)
+Declares Receipts, the lending module's public receipts surface, in :sdk:lending:api. Its members
+are the lending module's product data for loan receipts and their recordings, so the stack rules do
+not spell them and the template declares the public interface only; the generated members follow the
+surface rules: SdkResult for every fallible member, collector-scoped flows, main-safe suspend
+members and public models only. The runtime's surface gate wraps it, so a call before initialize
+answers SdkError.NotInitialised and a call after shutdown answers SdkError.ShutDown.
 
 ## Provides
-- Receipts in :sdk:lending:api
+- Receipts: the public interface of the lending module's receipt members, generated per product
 
-## Architecture Layer: api
-## Bounded Context: lending
+## Related Files
+- The gate holder that exposes it: the runtime's surface gate
+- The rules it follows: design-rules/api/surface rules of the api layer
+
+## Architecture Layer: api. May import :sdk:kernel, :sdk:shared:common:api, the module's own api
+models and application project; never a domain, infrastructure or other module's project (S-68).
+## Bounded Context: lending, package {project_package}.sdk.lending.api.surface; the surface
+speaks the lending module's public vocabulary only.
 ## Gradle Project: :sdk:lending:api
 ## Team: {team}
 
 Created_on: 22nd-Oct-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 8th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tech Lead
 Review_date: N/A
 Domain_expert: Product Owner
@@ -1698,20 +4304,33 @@ public interface Receipts
 
 // android/sdk/lending/api/src/main/kotlin/{project_package_path}/sdk/lending/api/surface/ReadingLog.kt
 /*
-# ReadingLog
+# ReadingLog.kt (public surface contract)
+Declares ReadingLog, the lending module's public reading-log surface, in :sdk:lending:api. Its
+members are the lending module's product data for reading notes, so the stack rules do not spell
+them and the template declares the public interface only; the generated members follow the surface
+rules: SdkResult for every fallible member, collector-scoped flows, main-safe and cancellable
+suspend members, and public models only. The runtime's surface gate wraps it, so a call before
+initialize answers SdkError.NotInitialised and a call after shutdown answers SdkError.ShutDown.
 
 ## Provides
-- ReadingLog in :sdk:lending:api
+- ReadingLog: the public interface of the lending module's reading-note members, generated per
+  product
 
-## Architecture Layer: api
-## Bounded Context: lending
+## Related Files
+- The gate holder that exposes it: the runtime's surface gate
+- The rules it follows: design-rules/api/surface rules of the api layer
+
+## Architecture Layer: api. May import :sdk:kernel, :sdk:shared:common:api, the module's own api
+models and application project; never a domain, infrastructure or other module's project (S-68).
+## Bounded Context: lending, package {project_package}.sdk.lending.api.surface; the surface
+speaks the lending module's public vocabulary only.
 ## Gradle Project: :sdk:lending:api
 ## Team: {team}
 
 Created_on: 22nd-Oct-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 8th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tech Lead
 Review_date: N/A
 Domain_expert: Product Owner
@@ -1731,20 +4350,33 @@ is the one this file's factory calls.
 example = """
 // android/sdk/kiosk/api/src/main/kotlin/{project_package_path}/sdk/kiosk/api/surface/DefaultOverlay.kt
 /*
-# DefaultOverlay
+# DefaultOverlay.kt (internal surface implementation)
+Implements Overlay for :sdk:kiosk:api. DefaultOverlay answers visible from the OverlayService it was
+built with, which reads the overlay host the kiosk factory chose on its last render, so a host sees
+whether the status overlay is on screen without naming a window or an adapter. The class is
+internal: DeviceSurfaceFactory constructs it and the runtime exposes it through the gate holder, so
+a host only ever names the Overlay interface. Through the gate holder, its members run only while
+the SDK is Ready, and a host never constructs or names it.
 
 ## Provides
-- DefaultOverlay in :sdk:kiosk:api
+- DefaultOverlay: the internal Overlay implementation that reads visible from OverlayService
+- No rendering call: the kiosk services draw the overlay from the run's events
 
-## Architecture Layer: api
-## Bounded Context: kiosk
+## Related Files
+- The gate holder that exposes it: the runtime's surface gate
+- The rules it follows: design-rules/api/surface rules of the api layer
+
+## Architecture Layer: api. May import :sdk:kernel, :sdk:shared:common:api, the module's own api
+models and application project; never a domain, infrastructure or other module's project (S-68).
+## Bounded Context: kiosk, package {project_package}.sdk.kiosk.api.surface; the surface speaks
+the kiosk module's public vocabulary only.
 ## Gradle Project: :sdk:kiosk:api
 ## Team: {team}
 
 Created_on: 22nd-Oct-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 8th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tech Lead
 Review_date: N/A
 Domain_expert: Product Owner

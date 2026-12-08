@@ -54,8 +54,10 @@ markers, so a late answer never resurrects a resolved approval or erases a newer
 `Mutex` held across the start marker, the read, the end marker and the wait for the drain's
 acknowledgement that it applied the end marker serialises the read windows, so an older read can
 never publish after a newer one and a second read starts only after the first has published;
-`onEvent` never takes it. The acknowledgement is completed by the drain, or by the refused or
-undelivered marker once the drain has stopped, so a window never outlives the SDK scope.
+`onEvent` never takes it. The wait runs in `withContext(NonCancellable)`, so cancelling the caller
+after its read returned cannot release the mutex before the drain has acknowledged the end
+marker. The acknowledgement is completed by the drain, or by the refused or undelivered marker
+once the drain has stopped, so a window never outlives the SDK scope.
 `requestApprovals` runs the same window on the relay's scope only while nothing is published:
 `DefaultCirculation` calls it when the Ready graph builds the surface and whenever a collector
 arrives while the state is still `null`, so `Loadable.Loading` ends without a host call and a
@@ -87,6 +89,7 @@ package {project_package}.sdk.lending.application.orchestration.services
 
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.Flow
@@ -99,6 +102,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 
 import {project_package}.sdk.kernel.annotations.{Project}InternalApi
 import {project_package}.sdk.kernel.interfaces.technicalcontracts.Clock
@@ -126,6 +130,7 @@ import {project_package}.sdk.shared.core.domain.models.valueobjects.CoreEvent
  * read starts after the first has published, while event delivery never waits for the window. The
  * state stays `null` until the first successful answer, and the list is newest first, a snapshot
  * sorted by `requestedAt` before the drained changes are applied.
+ * ...
  */
 @OptIn({Project}InternalApi::class)
 @{Project}InternalApi
@@ -224,6 +229,7 @@ public class CoreEventRelayService(
      * Purpose: `EventsWiring` calls it from its collector's `onSubscription`, so the events the
      * core raised while the graph was being built wait in the inbox instead of reaching a
      * replay-zero flow nobody collects yet.
+     * ...
      */
     public fun startDelivery() {
         delivery.complete(Unit)
@@ -252,7 +258,9 @@ public class CoreEventRelayService(
      * cannot start while `pendingApprovals` still shows the older state. The markers go through
      * the same inbox as the events, so the end marker reaches the drain after every approval
      * change drained during the read, and the acknowledgement is completed by the drain or, when
-     * the drain has stopped, by the refused or undelivered marker, so the wait always ends.
+     * the drain has stopped, by the refused or undelivered marker, so the wait always ends. The
+     * wait runs `NonCancellable`: cancelling the caller cannot release the window before the
+     * drain has acknowledged the end marker.
      */
     private suspend fun <E> readInWindow(
         read: suspend () -> Outcome<List<PendingApprovalDto>, E>,
@@ -269,7 +277,9 @@ public class CoreEventRelayService(
                 published.complete(Unit)
             }
         }
-        published.await()
+        // Invariant: a cancelled caller still holds the window until the drain acknowledges the
+        // end marker; the drain, or the inbox's cancellation on shutdown, always completes it.
+        withContext(NonCancellable) { published.await() }
         return result
     }
 

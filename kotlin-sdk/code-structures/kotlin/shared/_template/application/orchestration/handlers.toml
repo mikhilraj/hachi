@@ -171,7 +171,13 @@ output_example = """
 // android/sdk/lending/application/src/main/kotlin/{project_package_path}/sdk/lending/application/orchestration/handlers/StartRunHandler.kt
 /*
 # StartRunHandler
-The one operation that starts a run.
+Declares StartRunHandler, the one application operation that starts a run, in
+:sdk:lending:application. handle validates the command, builds the domain GoalText, asks the
+permission gate and then the consent gate, and only then makes the one
+CirculationCoreContract.startRun call, mapping the returned RunStatus to a RunStartedDto that
+carries the correlation id the core used. A refused gate therefore costs no network call and leaves
+no half-started run, and every failure keeps its registry code. The handler owns no business rule.
+It keeps no state between calls.
 
 ## Provides
 - The validate -> gate -> one core call -> map chain every handler follows
@@ -185,8 +191,8 @@ The one operation that starts a run.
 
 Created_on: 22nd-Oct-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 8th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tech Lead
 Review_date: N/A
 Domain_expert: Product Owner
@@ -218,22 +224,29 @@ import {project_package}.sdk.shared.gate.domain.interfaces.businesscontracts.Per
  * asks the permission gate and the consent gate before it touches the core, makes one
  * `CirculationCoreContract.startRun` call and maps the returned record to `RunStartedDto`. The
  * order is fixed: a run that would be refused by a gate must not reach the network, and a gate that
- * fails must not leave a half-started run. The handler owns no business rule; the command's fields
- * were validated at construction, the gates own the permission and consent rules, and the core
- * decides everything about the run. Its collaborators are injected by `CirculationWiring`, so the
- * same class is tested with `FakeCirculationCore` and the gate fakes.
+ * fails must not leave a half-started run. The handler owns no business rule: the command validates
+ * its own fields, the gates own the permission and consent rules, and the core decides everything
+ * about the run. Its collaborators are injected by `CirculationWiring`, so the same class is tested
+ * with `FakeCirculationCore` and the gate fakes.
  *
- * Dependencies:
+ * Responsibilities:
+ * - Validate the command and build the domain `GoalText` before any gate or core call
+ * - Ask the permission gate, then the consent gate, and stop at the first refusal
+ * - Make the one `startRun` core call and map its `RunStatus` to `RunStartedDto`
+ *
+ * Collaborators:
  * - `core: CirculationCoreContract`: the one core call, `startRun`
  * - `permissionGate: PermissionGateContract`: the special access a run needs
  * - `consentGate: ConsentGateContract`: the consent purposes a run needs
+ * - `mapper: RunStartedMapper`: the status-to-DTO mapping
  *
- * Workflow Description: `handle` (1) runs `command.validate()`, (2) maps a validation failure to
- * `ApplicationError.Validation`, (3) asks `permissionGate.check` for the run's required set and
- * refuses with `GateRefused(MissingPermission)` when the snapshot is not satisfied, (4) asks
- * `consentGate.check` for the run's purposes and refuses with `GateRefused(MissingConsent)`,
- * (5) calls `core.startRun(command.goal, command.correlationId)`, (6) maps the returned
- * `RunStatus` to `RunStartedDto`.
+ * Workflow Description: `handle` (1) runs `command.validate()` and maps a failure to
+ * `ApplicationError.Validation`, (2) builds the domain `GoalText` through `GoalText.of`, (3) asks
+ * `permissionGate.check` for the run's required set and refuses with
+ * `GateRefused(MissingPermission)` when `mayStartRun` says no, (4) asks `consentGate.check` for the
+ * run's purposes and stops with the gate's `PortError` as `ApplicationError.Port`, (5) calls
+ * `core.startRun` with the goal's value and the correlation id, (6) maps the returned `RunStatus`
+ * to `RunStartedDto`.
  *
  * Error Handling: Every step returns `Outcome`; the chain short-circuits on the first `Err` and
  * `mapErr(ApplicationError::from)` converts the layered error once. A `CoreError` is projected via
@@ -241,16 +254,20 @@ import {project_package}.sdk.shared.gate.domain.interfaces.businesscontracts.Per
  * api mapper can split `CoreFailure.Rejected` without importing `:sdk:shared:core:domain` (S-68).
  *
  * Threading: `handle` is called on the SDK scope and awaits the core's `suspend` call; it does no
- * blocking work and holds no lock.
+ * blocking work and holds no lock. `FakeCirculationCore` and the gate fakes let a test cover every
+ * refusal path on the JVM without a device.
  *
- * Testing Support: `FakeCirculationCore` scripts the `startRun` reply and records the call; the
- * gate fakes answer `Granted` or a missing purpose, so a test covers the refusal paths without a
- * device.
+ * Cancellation: Cancelling the caller abandons the call at its current suspension point; the core's
+ * `startRun` is abandon-safe, so a cancelled start loses only its reply.
+ *
+ * Usage Context:
+ * - `Circulation.startRun` in `:sdk:lending:api`, its only caller
+ * - `CirculationWiring`, which constructs it with the core and both gates
  *
  * Created_on: 22nd-Oct-2026
  * Created_by: Rusty
- * Updated_on: N/A
- * Updated_by: N/A
+ * Updated_on: 8th-Dec-2026
+ * Updated_by: Rusty
  * Reviewed_by: Tech Lead
  * Review_date: N/A
  * Domain_expert: Product Owner
@@ -273,19 +290,42 @@ public class StartRunHandler(
      * the host's "Report a problem" reference and the SDK's log lines agree.
      *
      * Parameters:
-     * - `command`: the goal and the optional correlation id, already validated at construction
+     * - `command`: the goal and the optional correlation id the surface built
      *
-     * Returns:
-     * `Outcome.Ok(RunStartedDto)` with the run id and correlation id; `Outcome.Err` with
-     * `ApplicationError.Validation`, `.GateRefused` or `.Core`.
+     * Returns: `Outcome.Ok(RunStartedDto)` with the run id and correlation id; `Outcome.Err` with
+     * `ApplicationError.Validation`, `.GateRefused`, `.Port` from a gate that could not answer, or
+     * `.Core`.
+     *
+     * Exceptions: None for an expected failure, which is always an `Err`; only cancellation of the
+     * caller propagates.
+     *
+     * Input Validation: `command.validate()` runs first and applies `GoalText.of` and the
+     * correlation-id check; the handler then builds the `GoalText` it sends, so the core receives
+     * exactly the value the rule accepted.
+     *
+     * Workflow Orchestration: Validate, build the goal, ask `permissionGate.check` and
+     * `mayStartRun`, ask `consentGate.check`, call `core.startRun(goal.value,
+     * command.correlationId)` and map the `RunStatus` with `RunStartedMapper`; each step runs only
+     * when the previous one answered `Ok`. No step is retried.
+     *
+     * Error Handling: The chain short-circuits on the first `Err`, and each layer's error is
+     * converted once with `ApplicationError.from`, keeping its registry code.
+     *
+     * Side Effects: One core call, made only after both gates passed.
+     *
+     * Threading: Suspends on the caller's dispatcher, the SDK scope, while the gates and the core
+     * answer; it blocks no thread and holds no lock.
      *
      * Cancellation: Cancelling the caller abandons this call; the core's `startRun` is
      * abandon-safe, so a cancelled start loses only its reply and the run does not exist.
      *
+     * Visibility: Public on an `@{Project}InternalApi` class, so only opted-in SDK projects call
+     * it.
+     *
      * Created_on: 22nd-Oct-2026
      * Created_by: Rusty
-     * Updated_on: N/A
-     * Updated_by: N/A
+     * Updated_on: 8th-Dec-2026
+     * Updated_by: Rusty
      * Reviewed_by: Tech Lead
      * Review_date: N/A
      * Domain_expert: Product Owner
@@ -344,6 +384,12 @@ example = """
 // android/sdk/lending/application/src/main/kotlin/{project_package_path}/sdk/lending/application/orchestration/handlers/CancelTaskHandler.kt
 /*
 # CancelTaskHandler
+Declares CancelTaskHandler, the one application operation behind the tasks surface's cancel call, in
+:sdk:lending:application. Its handle validates the CancelTaskCommand, makes the one core call that
+cancels the loan's task and maps the core's answer, and a refusal comes back as the core's typed
+error, converted once into ApplicationError with its registry code. It holds only the core contract,
+owns no business rule and keeps no state between calls; its body is the generated part of this
+template. A test drives it with the scriptable core fake.
 
 ## Provides
 - CancelTaskHandler in :sdk:lending:application
@@ -355,8 +401,8 @@ example = """
 
 Created_on: 22nd-Oct-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 8th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tech Lead
 Review_date: N/A
 Domain_expert: Product Owner

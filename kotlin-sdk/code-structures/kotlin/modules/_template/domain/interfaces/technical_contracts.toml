@@ -161,13 +161,20 @@ The interface takes `interface.toml` with `Implements:` (the adapter that implem
 output_example = """
 // android/sdk/kiosk/domain/src/main/kotlin/{project_package_path}/sdk/kiosk/domain/interfaces/technicalcontracts/NotificationSourceContract.kt
 /*
-# NotificationSourceContract
-The kiosk module's port to the Android notification listener.
+# NotificationSourceContract (technical contract)
+Declares NotificationSourceContract, the kiosk module's port to posted notifications, in
+:sdk:kiosk:domain. snapshots is a cold flow of every posted or removed notification as the kernel
+NotificationSnapshot, and current reads the notifications posted right now.
+NotificationSnapshotAdapter implements it over the notification listener, so the application layer
+reads notification data without a platform type and answers Unavailable or Denied when the listener
+is not bound or access was revoked. The contract names only kernel and domain types, so the domain
+and application layers depend on it while the infrastructure adapter behind it stays replaceable by
+a fake.
 
 ## Provides
-- A stream of notification snapshots the listener posts and removes
-- A one-shot snapshot list for a relay that starts after the listener is already bound
-- No Android type: the adapter converts Notification and StatusBarNotification into domain values
+- NotificationSourceContract with snapshots, the flow of posted and removed entries, and current(),
+  the posted entries right now as kernel snapshots
+- No implementation: the adapter lives in an infrastructure project and a fake in :sdk:testing
 
 ## Architecture Layer: domain
 ## Bounded Context: kiosk
@@ -176,8 +183,8 @@ The kiosk module's port to the Android notification listener.
 
 Created_on: 22nd-Oct-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 8th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tech Lead
 Review_date: N/A
 Domain_expert: Product Owner
@@ -194,29 +201,50 @@ import {project_package}.sdk.shared.core.domain.models.valueobjects.Notification
 /**
  * The kiosk module's port to the platform's notification listener.
  *
- * Purpose: Declares how the kiosk application layer reads the notifications the host's listener
- * has posted and removed, without naming `Notification`, `StatusBarNotification` or
+ * Purpose: Declares how the kiosk application layer reads the notifications the host's listener has
+ * posted and removed, without naming `Notification`, `StatusBarNotification` or
  * `NotificationListenerService`. The adapter converts each platform object into the domain's
  * `NotificationSnapshot`, which carries the notification key, the package, the texts as untrusted
  * data and whether a reply action exists; the domain never sees a `PendingIntent` or a
  * `RemoteInput`. The notification relay pushes each snapshot to the core only while the
- * `MEMBER_CARD_SCAN` consent purpose is granted, which the adapter cannot know and the
- * application layer checks.
+ * `MEMBER_CARD_SCAN` consent purpose is granted, which the adapter cannot know and the application
+ * layer checks.
  *
- * Implementations: `NotificationSnapshotAdapter` in `:sdk:kiosk:infrastructure` (the only one).
+ * Technical Requirements:
+ * - snapshots is cold and starts observing only while collected
+ * - Every entry is converted to NotificationSnapshot at the boundary; no platform notification is
+ *   kept
+ * - A collector that cannot keep up closes the flow instead of losing entries silently
  *
- * Guarantees:
+ * Contract Guarantees:
+ * - current answers Unavailable while no listener is attached and Denied when access was revoked
+ * - No notification text reaches a log line, and the key is redacted in every `toString`
+ * - Every failure is a PortError, never a thrown platform exception
  * - Text fields are copied as data; the adapter parses none of them
- * - The notification key is redacted in every `toString` and never logged
  * - A removed notification is a snapshot with `removed = true`, never a silent drop
+ *
+ * Implementation Responsibilities:
+ * - Register and unregister the observer with the collector's lifetime
+ * - Map a SecurityException to PortError.Denied
+ * - Keep no platform notification after converting it to a snapshot
+ * - `NotificationSnapshotAdapter` in `:sdk:kiosk:infrastructure` is the only implementation
+ *
+ * Usage Context:
+ * - The kiosk application services that react to posted notifications
+ * - The desk and fines features fed by payment and library notifications
+ *
+ * Methods:
+ * - snapshots: the cold flow of posted and removed entries
+ * - current(): the entries posted right now, or a PortError
+ * - No other member: the contract is the whole notification port
  *
  * Threading: `snapshots` emits on the listener's callback thread; a collector that touches UI
  * hops to main itself. `current` reads the listener's live set on the main thread.
  *
  * Created_on: 22nd-Oct-2026
  * Created_by: Rusty
- * Updated_on: N/A
- * Updated_by: N/A
+ * Updated_on: 8th-Dec-2026
+ * Updated_by: Rusty
  * Reviewed_by: Tech Lead
  * Review_date: N/A
  * Domain_expert: Product Owner
@@ -224,27 +252,8 @@ import {project_package}.sdk.shared.core.domain.models.valueobjects.Notification
  */
 public interface NotificationSourceContract {
     /**
-     * Every notification the listener observes while it is bound, posted and removed alike.
-     *
-     * Purpose: Gives the notification relay one ordered stream to push into the core, so a
-     * notification the user dismissed is reported as a removal and the desk digest can drop it.
-     * The stream is cold: collecting it registers with the adapter, and cancelling the collector
-     * unregisters. It never completes on its own while the listener is bound.
-     *
-     * Returns:
-     * A `Flow<NotificationSnapshot>`; a listener that is not bound emits nothing until it binds.
-     *
-     * Cancellation: Collector-scoped; cancelling stops the registration and leaves the platform
-     * listener untouched.
-     *
-     * Created_on: 22nd-Oct-2026
-     * Created_by: Rusty
-     * Updated_on: N/A
-     * Updated_by: N/A
-     * Reviewed_by: Tech Lead
-     * Review_date: N/A
-     * Domain_expert: Product Owner
-     * Related_tickets: N/A
+     * Every posted or removed notification as a snapshot, cold and collector-scoped; a collector
+     * that cannot keep up closes the flow.
      */
     public val snapshots: Flow<NotificationSnapshot>
 
@@ -255,17 +264,56 @@ public interface NotificationSourceContract {
      * replaying the stream. The list is a copy taken at one instant, so the caller can push it
      * as one batch and preserve the core's ordering.
      *
+     * Parameters:
+     * - None: the answer is every notification the attached listener reports as posted right now
+     *
      * Returns:
      * `Outcome.Ok(List<NotificationSnapshot>)`, possibly empty; `Outcome.Err(PortError
      * .Unavailable)` when the listener is not bound, and `PortError.Denied` when the host no
      * longer holds notification access.
      *
+     * Behaviour: Read the attached listener's active notifications Convert each to
+     * NotificationSnapshot with removed set to false Answer Unavailable when no listener is
+     * attached Return the typed answer to the caller without retrying
+     *
+     * Business Rules:
+     * - No notification text is logged or stored by the adapter
+     * - A revoked grant is Denied, never an empty list
+     * - The adapter applies no business rule of its own
+     *
+     * Validation: The contract receives domain values that were validated at their own edge The
+     * adapter adds no second check of the same rule
+     *
+     * Exceptions:
+     * - None: the adapter maps SecurityException to PortError.Denied and never throws across the
+     *   contract
+     * - A CancellationException propagates unwrapped, as every coroutine expects
+     *
+     * Side Effects:
+     * - One binder read of the active notifications; nothing is stored, posted or logged
+     * - Nothing is logged with a user value or a secret
+     *
+     * Pre/Post Conditions: Precondition: none, the call is valid at any time. Postcondition: the
+     * caller holds snapshots or a typed PortError. A failed call leaves the caller's state
+     * unchanged.
+     *
+     * Threading: Suspends on the caller's dispatcher; the binder read is short and never blocks the
+     * main thread for long.
+     *
      * Cancellation: Cancelling loses only this reply; the listener keeps its state.
+     *
+     * Visibility: Public on the shared domain interface, so the application layer and the
+     * infrastructure adapter both see it.
+     *
+     * Usage Context:
+     * - Kiosk services that need the current notifications at one moment
+     * - Tests through a fake NotificationSourceContract
+     * - A fake implementation in tests, which needs no native library
      *
      * Created_on: 22nd-Oct-2026
      * Created_by: Rusty
-     * Updated_on: N/A
-     * Updated_by: N/A
+     * Updated_on: 8th-Dec-2026
+     * Updated_by: Rusty
      * Reviewed_by: Tech Lead
      * Review_date: N/A
      * Domain_expert: Product Owner
@@ -279,13 +327,19 @@ agent_core_language_example = """
 // android/sdk/shared/core/domain/src/main/kotlin/{project_package_path}/sdk/shared/core/domain/
 // interfaces/technicalcontracts/CirculationCoreContract.kt
 /*
-# CirculationCoreContract
-The core bridge contract implemented by `:sdk:shared:core:infrastructure` and faked in
-`:sdk:testing`.
+# CirculationCoreContract (technical contract)
+Declares CirculationCoreContract, the one port from Kotlin to the Rust core, in
+:sdk:shared:core:domain. Its members start and cancel a run, read the stored language and the
+handshake facts, screen an incoming call, report the core's version and close the native handle. The
+UniFFI-backed adapter implements it in :sdk:shared:core:infrastructure and maps every generated
+exception to CoreError, so no layer above names a generated binding, and FakeCirculationCore
+replaces it in tests. The contract names only kernel and domain types, so the domain and application
+layers depend on it while the infrastructure adapter behind it stays replaceable by a fake.
 
 ## Provides
-- Typed core operations returning `Outcome<T, CoreError>` so every `CoreError` variant lifts cleanly
-  into `CoreFailure`
+- CirculationCoreContract with startRun, language, handshake, cancelRun, screenCall, coreVersion and
+  close, the whole core seam
+- No implementation: the adapter lives in an infrastructure project and a fake in :sdk:testing
 
 ## Architecture Layer: domain (shared core)
 ## Bounded Context: shared/core
@@ -294,8 +348,8 @@ The core bridge contract implemented by `:sdk:shared:core:infrastructure` and fa
 
 Created_on: 22nd-Oct-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 8th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tech Lead
 Review_date: N/A
 Domain_expert: Product Owner
@@ -314,7 +368,67 @@ import {project_package}.sdk.shared.core.domain.models.valueobjects.IncomingCall
 import {project_package}.sdk.shared.core.domain.models.valueobjects.RunStatus
 
 public interface CirculationCoreContract {
-    /** Starts one device run for the validated goal text; returns its status or a `CoreError`. */
+    /**
+     * Starts one device run for the validated goal text.
+     *
+     * Purpose: Starts one device run in the core for a goal that already passed GoalText.of,
+     * returning the run id and the correlation id every event of the run carries. The core decides
+     * whether the run may start and plans it; Kotlin only carries the goal across and maps a
+     * refusal to CoreError.
+     *
+     * Parameters:
+     * - goal: the validated goal text, as GoalText.value
+     * - correlationId: the optional host reference the core keeps on the run
+     *
+     * Returns:
+     * - Outcome.Ok(RunStatus) with the new run id and its correlation id
+     * - Outcome.Err(CoreError) when the core refuses or cannot start the run
+     *
+     * Behaviour: Call the core's start entry with the goal and the correlation id Map the returned
+     * record to RunStatus Map a generated exception to CoreError Return the typed answer to the
+     * caller without retrying
+     *
+     * Business Rules:
+     * - The core owns the start decision and the plan
+     * - Kotlin never re-validates or rewrites the goal
+     * - The adapter applies no business rule of its own
+     *
+     * Validation: The contract receives domain values that were validated at their own edge The
+     * adapter adds no second check of the same rule
+     *
+     * Exceptions:
+     * - None across the contract: every generated exception becomes a CoreError, and only a
+     *   cancellation propagates
+     * - A CancellationException propagates unwrapped, as every coroutine expects
+     *
+     * Side Effects:
+     * - The core starts a run and begins pushing its events to the sink
+     * - Nothing is logged with a user value or a secret
+     *
+     * Pre/Post Conditions: Before the call the core is open and the goal passed GoalText.of; after
+     * an Ok one run exists and its events follow, and a failed call leaves the caller's state
+     * unchanged.
+     *
+     * Threading: Main-safe suspend member: the adapter moves the blocking UniFFI call off the
+     * caller's thread and resumes the caller with the result.
+     *
+     * Visibility: Public on the shared domain interface, so the application layer and the
+     * infrastructure adapter both see it.
+     *
+     * Usage Context:
+     * - StartRunHandler, the one caller in the application layer
+     * - Tests through FakeCirculationCore
+     * - A fake implementation in tests, which needs no native library
+     *
+     * Created_on: 22nd-Oct-2026
+     * Created_by: Rusty
+     * Updated_on: 8th-Dec-2026
+     * Updated_by: Rusty
+     * Reviewed_by: Tech Lead
+     * Review_date: N/A
+     * Domain_expert: Product Owner
+     * Related_tickets: N/A
+     */
     public suspend fun startRun(
         goal: String,
         correlationId: CorrelationId?,
@@ -326,42 +440,370 @@ public interface CirculationCoreContract {
      * The stored agent language, read through the core's AccountApi.language().
      *
      * Purpose: Lets AccountWiring seed DefaultAccount.language once when the graph becomes Ready.
-     * The adapter calls the generated AccountApi.language() (rust-sdk AccountApi::language) and
-     * maps a generated AccountException through UniffiErrorMapper; the read is abandon-safe. It
-     * never writes the stored tag.
+     * The adapter calls the generated AccountApi.language() and maps a generated AccountException
+     * through UniffiErrorMapper; the read is local, abandon-safe and never writes the stored tag,
+     * so a cancelled caller changes nothing. Nothing above the contract names a generated binding
+     * or a platform type.
+     *
+     * Parameters:
+     * - None: the core reads the stored language of the signed-in account
      *
      * Returns:
      * Outcome.Ok(LanguageTag) with the stored tag, or CoreConfigRecord.language_tag when no row
      * exists; Outcome.Err(CoreError) when the store cannot be read or the core refuses.
      *
+     * Behaviour: Call the core's account language read Answer the stored tag, or the configured tag
+     * when no row exists Map a generated exception to CoreError Return the typed answer to the
+     * caller without retrying
+     *
+     * Business Rules:
+     * - The read never writes the stored tag
+     * - The answer seeds Account.language once at Ready
+     * - The adapter applies no business rule of its own
+     *
+     * Validation: The contract receives domain values that were validated at their own edge The
+     * adapter adds no second check of the same rule
+     *
+     * Exceptions:
+     * - None across the contract: a refused read is a CoreError
+     * - A CancellationException propagates unwrapped, as every coroutine expects
+     *
+     * Side Effects:
+     * - None: a local read of the core's store, nothing is written
+     * - Nothing is logged with a user value or a secret
+     *
+     * Pre/Post Conditions: Precondition: the core is open. Postcondition: the store is unchanged
+     * and the caller holds the tag or a CoreError. A failed call leaves the caller's state
+     * unchanged.
+     *
+     * Threading: Main-safe suspend member: the adapter moves the blocking UniFFI call off the
+     * caller's thread and resumes the caller with the result.
+     *
      * Cancellation: Cancelling loses only this reply; the core keeps its stored tag.
+     *
+     * Visibility: Public on the shared domain interface, so the application layer and the
+     * infrastructure adapter both see it.
+     *
+     * Usage Context:
+     * - The account wiring, which seeds DefaultAccount.language at Ready
+     * - Tests through FakeCirculationCore
+     * - A fake implementation in tests, which needs no native library
+     *
+     * Created_on: 22nd-Oct-2026
+     * Created_by: Rusty
+     * Updated_on: 8th-Dec-2026
+     * Updated_by: Rusty
+     * Reviewed_by: Tech Lead
+     * Review_date: N/A
+     * Domain_expert: Product Owner
+     * Related_tickets: N/A
      */
     public suspend fun language(): Outcome<LanguageTag, CoreError>
 
     /**
      * The facts the core kept from its start-up handshake, read through `AccountApi.handshake()`.
      *
-     * Purpose: The one source of `Account.handshake` and `Account.supportedLanguages`:
-     * `SessionService.readHandshake` calls it once while `AccountWiring` builds at Ready. The
-     * adapter maps the generated `HandshakeRecord` and a generated `AccountException` through
-     * `UniffiErrorMapper`; the read is local and abandon-safe.
+     * Purpose: The one source of Account.handshake and Account.supportedLanguages:
+     * SessionService.readHandshake calls it when the account wiring builds at Ready and on every
+     * later read. The adapter maps the generated record and a generated AccountException through
+     * UniffiErrorMapper; the read is local and abandon-safe, so it never waits on the network.
+     * Nothing above the contract names a generated binding or a platform type.
+     *
+     * Parameters:
+     * - None: the core answers the facts it kept from its start-up handshake
      *
      * Returns:
      * Outcome.Ok(Handshake) once the core holds a handshake; Outcome.Err(CoreError) when it holds
      * none yet (offline start) or the core refuses.
+     *
+     * Behaviour: Call the core's account handshake read Map the generated record to the domain
+     * Handshake Map a generated exception to CoreError Return the typed answer to the caller
+     * without retrying
+     *
+     * Business Rules:
+     * - Offline before the first handshake, the answer is a CoreError
+     * - Every later successful read may carry newer facts
+     * - The adapter applies no business rule of its own
+     *
+     * Validation: The contract receives domain values that were validated at their own edge The
+     * adapter adds no second check of the same rule
+     *
+     * Exceptions:
+     * - None across the contract: a missing handshake is a CoreError
+     * - A CancellationException propagates unwrapped, as every coroutine expects
+     *
+     * Side Effects:
+     * - None: a local read of the core's cached handshake facts
+     * - Nothing is logged with a user value or a secret
+     *
+     * Pre/Post Conditions: Precondition: the core is open. Postcondition: nothing changed and the
+     * caller holds the facts or a CoreError. A failed call leaves the caller's state unchanged.
+     *
+     * Threading: Main-safe suspend member: the adapter moves the blocking UniFFI call off the
+     * caller's thread and resumes the caller with the result.
+     *
+     * Visibility: Public on the shared domain interface, so the application layer and the
+     * infrastructure adapter both see it.
+     *
+     * Usage Context:
+     * - SessionService.readHandshake, which publishes the account state
+     * - Tests through FakeCirculationCore.scriptHandshake
+     * - A fake implementation in tests, which needs no native library
+     *
+     * Created_on: 22nd-Oct-2026
+     * Created_by: Rusty
+     * Updated_on: 8th-Dec-2026
+     * Updated_by: Rusty
+     * Reviewed_by: Tech Lead
+     * Review_date: N/A
+     * Domain_expert: Product Owner
+     * Related_tickets: N/A
      */
     public suspend fun handshake(): Outcome<Handshake, CoreError>
 
-    /** Cancels the run identified by the visible overlay. */
+    /**
+     * Cancels one run.
+     *
+     * Purpose: Asks the core to stop one run, for the overlay's stop control and the surface's
+     * cancel member. The core decides whether the run is still running, stops it and pushes its
+     * final event; cancelling a run that already ended answers Ok, so the call is idempotent.
+     * Nothing above the contract names a generated binding or a platform type.
+     *
+     * Parameters:
+     * - runId: the RunId of the run to stop
+     * - No other input: the adapter adds nothing the caller did not pass
+     *
+     * Returns:
+     * - Outcome.Ok(Unit) once the core accepted the cancel or the run had ended
+     * - Outcome.Err(CoreError) when the core refuses
+     *
+     * Behaviour: Call the core's cancel entry with the run id Map a generated exception to
+     * CoreError Answer Ok for a run that has already ended Return the typed answer to the caller
+     * without retrying
+     *
+     * Business Rules:
+     * - The core owns the run's state; Kotlin only asks
+     * - A cancel of an ended run is not an error
+     * - The adapter applies no business rule of its own
+     *
+     * Validation: The contract receives domain values that were validated at their own edge The
+     * adapter adds no second check of the same rule
+     *
+     * Exceptions:
+     * - None across the contract: every refusal is a CoreError
+     * - A CancellationException propagates unwrapped, as every coroutine expects
+     *
+     * Side Effects:
+     * - The core stops the run and pushes its final RunFinished event
+     * - Nothing is logged with a user value or a secret
+     *
+     * Pre/Post Conditions: Precondition: the core is open. Postcondition: on Ok the run is stopped
+     * or had already ended. A failed call leaves the caller's state unchanged.
+     *
+     * Threading: Main-safe suspend member: the adapter moves the blocking UniFFI call off the
+     * caller's thread and resumes the caller with the result.
+     *
+     * Visibility: Public on the shared domain interface, so the application layer and the
+     * infrastructure adapter both see it.
+     *
+     * Usage Context:
+     * - The overlay's stop control through DeviceFactory
+     * - The circulation surface's cancel, through its handler
+     * - A fake implementation in tests, which needs no native library
+     *
+     * Created_on: 22nd-Oct-2026
+     * Created_by: Rusty
+     * Updated_on: 8th-Dec-2026
+     * Updated_by: Rusty
+     * Reviewed_by: Tech Lead
+     * Review_date: N/A
+     * Domain_expert: Product Owner
+     * Related_tickets: N/A
+     */
     public suspend fun cancelRun(runId: RunId): Outcome<Unit, CoreError>
 
-    /** Looks up the screening verdict for an incoming call. */
+    /**
+     * Asks the core for a call verdict.
+     *
+     * Purpose: Hands one incoming call to the core and returns its CallVerdict. The call-screening
+     * component bounds the wait by its deadline and answers ALLOW when the core is late, fails or
+     * the scope stops, so a call is never blocked because of the SDK; this member only carries the
+     * call across.
+     *
+     * Parameters:
+     * - call: the IncomingCall the screening component built from the platform call
+     *
+     * Returns:
+     * - Outcome.Ok(CallVerdict) with ALLOW, SILENCE or REJECT
+     * - Outcome.Err(CoreError) when the core cannot decide
+     * - Never a thrown exception: failures are typed values
+     *
+     * Behaviour: Call the core's screening entry with the call Map the verdict, or a generated
+     * exception to CoreError Return the typed answer to the caller without retrying
+     *
+     * Business Rules:
+     * - The core decides; the SDK answers ALLOW on any failure
+     * - No caller detail is logged on either side
+     * - The adapter applies no business rule of its own
+     *
+     * Validation: The contract receives domain values that were validated at their own edge The
+     * adapter adds no second check of the same rule
+     *
+     * Exceptions:
+     * - None across the contract: a failure is a CoreError the caller turns into ALLOW
+     * - A CancellationException propagates unwrapped, as every coroutine expects
+     *
+     * Side Effects:
+     * - None on the device: the core may record the screening in its store
+     * - Nothing is logged with a user value or a secret
+     *
+     * Pre/Post Conditions: Before the call the core is open and the registry is filled; afterwards
+     * the caller holds a verdict or a CoreError, and a failed call leaves the caller's state
+     * unchanged.
+     *
+     * Threading: Main-safe suspend member: the adapter moves the blocking UniFFI call off the
+     * caller's thread and resumes the caller with the result.
+     *
+     * Visibility: Public on the shared domain interface, so the application layer and the
+     * infrastructure adapter both see it.
+     *
+     * Usage Context:
+     * - DeviceComponentService.screenCall, on behalf of the screening component
+     * - Tests through FakeCirculationCore
+     * - A fake implementation in tests, which needs no native library
+     *
+     * Created_on: 22nd-Oct-2026
+     * Created_by: Rusty
+     * Updated_on: 8th-Dec-2026
+     * Updated_by: Rusty
+     * Reviewed_by: Tech Lead
+     * Review_date: N/A
+     * Domain_expert: Product Owner
+     * Related_tickets: N/A
+     */
     public suspend fun screenCall(call: IncomingCall): Outcome<CallVerdict, CoreError>
 
-    /** The version string reported by the underlying Rust core. */
+    /**
+     * The version string the Rust core reports.
+     *
+     * Purpose: Reports the version string of the underlying Rust core, so the SDK can show it
+     * beside its own version and support can reproduce a report against the exact core build. It is
+     * a local read with no network call and no state change. Nothing above the contract names a
+     * generated binding or a platform type.
+     *
+     * Parameters:
+     * - None: the version is compiled into the loaded core library
+     * - No other input: the adapter adds nothing the caller did not pass
+     *
+     * Returns:
+     * - The core's version text, such as 1.0.0, never empty
+     * - The same value for the life of the process
+     *
+     * Behaviour: Call the core's version entry of the loaded library Return the text unchanged,
+     * without parsing or trimming it Read nothing from the store or the network Return the typed
+     * answer to the caller without retrying
+     *
+     * Business Rules:
+     * - The SDK never parses or compares the core version
+     * - The SDK's own version is reported separately
+     * - The adapter applies no business rule of its own
+     *
+     * Validation: The contract receives domain values that were validated at their own edge The
+     * adapter adds no second check of the same rule
+     *
+     * Exceptions:
+     * - None: the version read cannot fail once the core is loaded
+     * - A CancellationException propagates unwrapped, as every coroutine expects
+     *
+     * Side Effects:
+     * - None: a constant read from the loaded library
+     * - Nothing is logged with a user value or a secret
+     *
+     * Pre/Post Conditions: Precondition: the native library is loaded. Postcondition: nothing
+     * changed and the caller holds the version text. A failed call leaves the caller's state
+     * unchanged.
+     *
+     * Threading: Any thread: a constant read that never blocks. The caller never holds a lock
+     * across it.
+     *
+     * Visibility: Public on the shared domain interface, so the application layer and the
+     * infrastructure adapter both see it.
+     *
+     * Usage Context:
+     * - {Project}Sdk.coreVersion, read by the host's about screen
+     * - Support reports that pair it with the SDK version
+     * - A fake implementation in tests, which needs no native library
+     *
+     * Created_on: 22nd-Oct-2026
+     * Created_by: Rusty
+     * Updated_on: 8th-Dec-2026
+     * Updated_by: Rusty
+     * Reviewed_by: Tech Lead
+     * Review_date: N/A
+     * Domain_expert: Product Owner
+     * Related_tickets: N/A
+     */
     public fun coreVersion(): String
 
-    /** Closes the native core handle during `Bootstrap.shutdown()`; idempotent. */
+    /**
+     * Closes the native core handle; idempotent.
+     *
+     * Purpose: Closes the native core handle during Bootstrap.shutdown, after every component was
+     * detached, so the core flushes its store and releases its threads. A second call finds the
+     * handle closed and does nothing, which keeps shutdown safe to repeat. Nothing above the
+     * contract names a generated binding or a platform type.
+     *
+     * Parameters:
+     * - None: it closes the handle the adapter opened
+     * - No other input: the adapter adds nothing the caller did not pass
+     *
+     * Returns:
+     * - Nothing; the handle is closed when it returns
+     * - A second call returns at once without effect
+     * - Never a thrown exception: failures are typed values
+     *
+     * Behaviour: Close the native handle once, letting the core flush its store Stop the core's
+     * runtime threads with the handle Ignore every later call, so shutdown can repeat
+     *
+     * Business Rules:
+     * - No core member may be called after close
+     * - Shutdown detaches every component before it closes the core
+     * - The adapter applies no business rule of its own
+     *
+     * Validation: The contract receives domain values that were validated at their own edge The
+     * adapter adds no second check of the same rule
+     *
+     * Exceptions:
+     * - None: closing an already closed handle is a no-op
+     * - A CancellationException propagates unwrapped, as every coroutine expects
+     *
+     * Side Effects:
+     * - The core flushes its store and stops its runtime threads
+     * - Nothing is logged with a user value or a secret
+     *
+     * Pre/Post Conditions: Precondition: the components were detached. Postcondition: the native
+     * handle is closed and every later call is refused. A failed call leaves the caller's state
+     * unchanged.
+     *
+     * Threading: The shutdown caller's thread; it may block briefly while the core flushes.
+     *
+     * Visibility: Public on the shared domain interface, so the application layer and the
+     * infrastructure adapter both see it.
+     *
+     * Usage Context:
+     * - Bootstrap.shutdown, once per SDK lifetime
+     * - Tests, which call it on FakeCirculationCore as a no-op
+     * - A fake implementation in tests, which needs no native library
+     *
+     * Created_on: 22nd-Oct-2026
+     * Created_by: Rusty
+     * Updated_on: 8th-Dec-2026
+     * Updated_by: Rusty
+     * Reviewed_by: Tech Lead
+     * Review_date: N/A
+     * Domain_expert: Product Owner
+     * Related_tickets: N/A
+     */
     public fun close()
 }
 """
@@ -378,10 +820,18 @@ and the kiosk ports returning `Outcome<T, PortError>` (blueprint §4.1
 example = """
 // android/sdk/kernel/src/main/kotlin/{project_package_path}/sdk/kernel/interfaces/technicalcontracts/KeyProvider.kt
 /*
-# KeyProvider
+# KeyProvider (technical contract)
+Declares KeyProvider, the kernel's port to the database key, in :sdk:kernel. Its one member,
+databaseKey, returns the key that opens the core's encrypted store, or a PortError when the keystore
+cannot unwrap it. The keystore owner project implements it with the Android keystore, and the
+keystore phase calls it once per start before the core opens, so no other code ever handles key
+material and the key never reaches a log line or a field outside CoreConfig. The contract names only
+kernel and domain types, so the domain and application layers depend on it while the infrastructure
+adapter behind it stays replaceable by a fake.
 
 ## Provides
-- KeyProvider in :sdk:kernel
+- KeyProvider with databaseKey(), the one read of the key that opens the core's encrypted store
+- No implementation: the adapter lives in an infrastructure project and a fake in :sdk:testing
 
 ## Architecture Layer: kernel
 ## Bounded Context: kernel
@@ -390,8 +840,8 @@ example = """
 
 Created_on: 22nd-Oct-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 8th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tech Lead
 Review_date: N/A
 Domain_expert: Product Owner
@@ -408,10 +858,18 @@ public interface KeyProvider {
 
 // android/sdk/shared/core/domain/src/main/kotlin/{project_package_path}/sdk/shared/core/domain/interfaces/technicalcontracts/AgentCoreContract.kt
 /*
-# AgentCoreContract
+# AgentCoreContract (technical contract alias)
+Declares AgentCoreContract, a typealias of CirculationCoreContract, in :sdk:shared:core:domain. The
+handlers and the testing-strategy rule name the core port by this name, so the alias lets both
+spellings refer to one interface without a second contract and without an adapter implementing two
+types. FakeAgentCore implements it for application tests; a typealias adds no runtime type, so the
+ABI and the fakes see only CirculationCoreContract. The contract names only kernel and domain types,
+so the domain and application layers depend on it while the infrastructure adapter behind it stays
+replaceable by a fake.
 
 ## Provides
-- AgentCoreContract in :sdk:shared:core:domain
+- AgentCoreContract, the typealias of CirculationCoreContract that handlers and their tests name
+- No implementation: the adapter lives in an infrastructure project and a fake in :sdk:testing
 
 ## Architecture Layer: domain
 ## Bounded Context: shared:core
@@ -420,8 +878,8 @@ public interface KeyProvider {
 
 Created_on: 22nd-Oct-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 8th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tech Lead
 Review_date: N/A
 Domain_expert: Product Owner
@@ -433,10 +891,18 @@ public typealias AgentCoreContract = CirculationCoreContract
 
 // android/sdk/shared/core/domain/src/main/kotlin/{project_package_path}/sdk/shared/core/domain/interfaces/technicalcontracts/AgentEventSinkContract.kt
 /*
-# AgentEventSinkContract
+# AgentEventSinkContract (technical contract)
+Declares AgentEventSinkContract, the port the core pushes its events into, in
+:sdk:shared:core:domain. Its one member, onEvent, receives every CoreEvent on the core's callback
+thread and must return at once; CoreEventRelayService implements it by queuing the event in its
+unlimited inbox, so the core's runtime worker never blocks on Kotlin, and the relay delivers the
+events in core order on the SDK scope. The contract names only kernel and domain types, so the
+domain and application layers depend on it while the infrastructure adapter behind it stays
+replaceable by a fake.
 
 ## Provides
-- AgentEventSinkContract in :sdk:shared:core:domain
+- AgentEventSinkContract with onEvent(event), the non-blocking entry point of every core event
+- No implementation: the adapter lives in an infrastructure project and a fake in :sdk:testing
 
 ## Architecture Layer: domain
 ## Bounded Context: shared:core
@@ -445,8 +911,8 @@ public typealias AgentCoreContract = CirculationCoreContract
 
 Created_on: 22nd-Oct-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 8th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tech Lead
 Review_date: N/A
 Domain_expert: Product Owner
@@ -462,10 +928,19 @@ public interface AgentEventSinkContract {
 
 // android/sdk/shared/core/domain/src/main/kotlin/{project_package_path}/sdk/shared/core/domain/interfaces/technicalcontracts/KioskControllerContract.kt
 /*
-# KioskControllerContract
+# KioskControllerContract (technical contract)
+Declares KioskControllerContract, the device-control port the core drives, in
+:sdk:shared:core:domain. readScreen returns the capped screen tree, takeScreenshot a downscaled
+capture, and perform runs one typed action, each as an Outcome with a PortError.
+KioskControllerService implements it over the kiosk adapters and answers Unsupported on a watch, so
+the core asks for device actions without knowing anything about the platform below. The contract
+names only kernel and domain types, so the domain and application layers depend on it while the
+infrastructure adapter behind it stays replaceable by a fake.
 
 ## Provides
-- KioskControllerContract in :sdk:shared:core:domain
+- KioskControllerContract with readScreen, takeScreenshot and perform, the device actions the core
+  may request
+- No implementation: the adapter lives in an infrastructure project and a fake in :sdk:testing
 
 ## Architecture Layer: domain
 ## Bounded Context: shared:core
@@ -474,8 +949,8 @@ public interface AgentEventSinkContract {
 
 Created_on: 22nd-Oct-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 8th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tech Lead
 Review_date: N/A
 Domain_expert: Product Owner
@@ -505,10 +980,18 @@ public interface KioskControllerContract {
 
 // android/sdk/kiosk/domain/src/main/kotlin/{project_package_path}/sdk/kiosk/domain/interfaces/technicalcontracts/ScreenReaderContract.kt
 /*
-# ScreenReaderContract
+# ScreenReaderContract (technical contract)
+Declares ScreenReaderContract, the kiosk module's port to the screen tree, in :sdk:kiosk:domain. Its
+one member, readTree, copies the active window's accessibility tree into the kernel ScreenTree and
+releases every platform node, answering Unavailable when no accessibility service is connected.
+NodeTreeReaderAdapter implements it on the screen-reader dispatcher, and KioskControllerService caps
+the tree before it crosses to the core. The contract names only kernel and domain types, so the
+domain and application layers depend on it while the infrastructure adapter behind it stays
+replaceable by a fake.
 
 ## Provides
-- ScreenReaderContract in :sdk:kiosk:domain
+- ScreenReaderContract with readTree(), the copy of the active window's tree as a kernel ScreenTree
+- No implementation: the adapter lives in an infrastructure project and a fake in :sdk:testing
 
 ## Architecture Layer: domain
 ## Bounded Context: kiosk
@@ -517,8 +1000,8 @@ public interface KioskControllerContract {
 
 Created_on: 22nd-Oct-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 8th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tech Lead
 Review_date: N/A
 Domain_expert: Product Owner
@@ -536,10 +1019,18 @@ public interface ScreenReaderContract {
 
 // android/sdk/kiosk/domain/src/main/kotlin/{project_package_path}/sdk/kiosk/domain/interfaces/technicalcontracts/GestureContract.kt
 /*
-# GestureContract
+# GestureContract (technical contract)
+Declares GestureContract, the kiosk module's port to device gestures, in :sdk:kiosk:domain. Its one
+member, tap, taps the node the core chose from the last tree the screen reader copied, answering
+Interrupted when the node is gone and Denied when the platform refuses. GestureAdapter implements it
+on the main dispatcher, so the application layer requests a tap by NodeId and never sees a platform
+node or a gesture description. The contract names only kernel and domain types, so the domain and
+application layers depend on it while the infrastructure adapter behind it stays replaceable by a
+fake.
 
 ## Provides
-- GestureContract in :sdk:kiosk:domain
+- GestureContract with tap(target), one tap on a node of the last copied tree, by NodeId
+- No implementation: the adapter lives in an infrastructure project and a fake in :sdk:testing
 
 ## Architecture Layer: domain
 ## Bounded Context: kiosk
@@ -548,8 +1039,8 @@ public interface ScreenReaderContract {
 
 Created_on: 22nd-Oct-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 8th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tech Lead
 Review_date: N/A
 Domain_expert: Product Owner
@@ -567,10 +1058,18 @@ public interface GestureContract {
 
 // android/sdk/kiosk/domain/src/main/kotlin/{project_package_path}/sdk/kiosk/domain/interfaces/technicalcontracts/TextInputContract.kt
 /*
-# TextInputContract
+# TextInputContract (technical contract)
+Declares TextInputContract, the kiosk module's port to text entry, in :sdk:kiosk:domain. Its one
+member, enter, types one validated TextEntry into the focused editor. Two adapters implement it, the
+API 33+ accessibility input method and the ACTION_SET_TEXT fallback, and the factory's delegate
+picks one per entry after the editor matched the approved target, so the application layer never
+chooses a strategy and never types into an unchecked field. The contract names only kernel and
+domain types, so the domain and application layers depend on it while the infrastructure adapter
+behind it stays replaceable by a fake.
 
 ## Provides
-- TextInputContract in :sdk:kiosk:domain
+- TextInputContract with enter(entry), the one typing call behind both text-entry strategies
+- No implementation: the adapter lives in an infrastructure project and a fake in :sdk:testing
 
 ## Architecture Layer: domain
 ## Bounded Context: kiosk
@@ -579,8 +1078,8 @@ public interface GestureContract {
 
 Created_on: 22nd-Oct-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 8th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tech Lead
 Review_date: N/A
 Domain_expert: Product Owner
@@ -598,10 +1097,19 @@ public interface TextInputContract {
 
 // android/sdk/kiosk/domain/src/main/kotlin/{project_package_path}/sdk/kiosk/domain/interfaces/technicalcontracts/ScreenshotContract.kt
 /*
-# ScreenshotContract
+# ScreenshotContract (technical contract)
+Declares ScreenshotContract, the kiosk module's port to screenshots, in :sdk:kiosk:domain. Its one
+member, capture, takes a screenshot and downscales it so its long edge is at most the requested
+Pixels, returning raw pixels in a kernel ScreenCapture or a PortError when the platform refuses.
+ScreenshotAdapter implements it, and the image never crosses the bridge encoded or larger than the
+cap the caller passed. The contract names only kernel and domain types, so the domain and
+application layers depend on it while the infrastructure adapter behind it stays replaceable by a
+fake.
 
 ## Provides
-- ScreenshotContract in :sdk:kiosk:domain
+- ScreenshotContract with capture(maxLongEdge), the downscaled raw-pixel screenshot the core may
+  request
+- No implementation: the adapter lives in an infrastructure project and a fake in :sdk:testing
 
 ## Architecture Layer: domain
 ## Bounded Context: kiosk
@@ -610,8 +1118,8 @@ public interface TextInputContract {
 
 Created_on: 22nd-Oct-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 8th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tech Lead
 Review_date: N/A
 Domain_expert: Product Owner
@@ -630,10 +1138,19 @@ public interface ScreenshotContract {
 
 // android/sdk/kiosk/domain/src/main/kotlin/{project_package_path}/sdk/kiosk/domain/interfaces/technicalcontracts/NotificationReplyContract.kt
 /*
-# NotificationReplyContract
+# NotificationReplyContract (technical contract)
+Declares NotificationReplyContract, the kiosk module's port to notification replies, in
+:sdk:kiosk:domain. Its one member, send, replies through the free-form reply action of the live
+notification with the given key, returning an ActionOutcome or a PortError. NotificationReplyAdapter
+implements it within a bounded timeout, finding the live notification through the registry, so the
+reply always uses the posted entry and never a stale copy. The contract names only kernel and domain
+types, so the domain and application layers depend on it while the infrastructure adapter behind it
+stays replaceable by a fake.
 
 ## Provides
-- NotificationReplyContract in :sdk:kiosk:domain
+- NotificationReplyContract with send(key, text), one reply through a live notification's reply
+  action
+- No implementation: the adapter lives in an infrastructure project and a fake in :sdk:testing
 
 ## Architecture Layer: domain
 ## Bounded Context: kiosk
@@ -642,8 +1159,8 @@ public interface ScreenshotContract {
 
 Created_on: 22nd-Oct-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 8th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tech Lead
 Review_date: N/A
 Domain_expert: Product Owner
@@ -665,10 +1182,19 @@ public interface NotificationReplyContract {
 
 // android/sdk/kiosk/domain/src/main/kotlin/{project_package_path}/sdk/kiosk/domain/interfaces/technicalcontracts/OverlayHostContract.kt
 /*
-# OverlayHostContract
+# OverlayHostContract (technical contract)
+Declares OverlayHostContract, the kiosk module's port to the status overlay, in :sdk:kiosk:domain.
+render shows one validated OverlayState, dismiss removes it, and visible reports whether the last
+render is still up. The accessibility overlay and the alert-window fallback implement it, and
+DeviceFactory's delegate picks one on every render, so OverlayService renders the run's state
+without knowing which window type, API path or platform object draws it. The contract names only
+kernel and domain types, so the domain and application layers depend on it while the infrastructure
+adapter behind it stays replaceable by a fake.
 
 ## Provides
-- OverlayHostContract in :sdk:kiosk:domain
+- OverlayHostContract with render, dismiss and visible, the overlay port both overlay adapters
+  implement
+- No implementation: the adapter lives in an infrastructure project and a fake in :sdk:testing
 
 ## Architecture Layer: domain
 ## Bounded Context: kiosk
@@ -677,8 +1203,8 @@ public interface NotificationReplyContract {
 
 Created_on: 22nd-Oct-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 8th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tech Lead
 Review_date: N/A
 Domain_expert: Product Owner

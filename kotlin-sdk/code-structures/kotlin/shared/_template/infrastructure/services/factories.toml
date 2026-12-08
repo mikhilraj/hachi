@@ -173,8 +173,14 @@ private `TextInputContract` delegate that defers the text-entry choice take the 
 output_example = """
 // android/sdk/lending/infrastructure/src/main/kotlin/{project_package_path}/sdk/lending/infrastructure/services/factories/LocalNotificationFactory.kt
 /*
-# LocalNotificationFactory
-Builds every notification the SDK posts.
+# LocalNotificationFactory.kt (notification factory)
+Builds the two local notifications the lending module posts: an approval prompt on the renewals
+channel and a desk digest on the desk-alerts channel. It lives in :sdk:lending:infrastructure, reads
+NotificationChannelConfig and the module's string resources, and returns a ready
+android.app.Notification whose content intent opens the host app's launcher activity with one typed
+extra. It decides nothing: the caller chooses when to post, the channel config names the channel and
+the extras key, and a host without a launcher activity simply gets a notification that opens
+nothing.
 
 ## Provides
 - The task, approval and lending-desk alerts with their extras keys
@@ -182,15 +188,23 @@ Builds every notification the SDK posts.
 - A PendingIntent that opens the host with the extras keys it already publishes, identified per
   notification so two alerts never share one; none when the host has no launcher activity
 
-## Architecture Layer: infrastructure
-## Bounded Context: lending
+## Related Files
+- The channel and extras config: models/config/NotificationChannelConfig.kt
+- The strings it reads: res/values/strings.xml of :sdk:lending:infrastructure
+- The poster that calls it: the lending notification adapter in this project
+
+## Architecture Layer: infrastructure. May import the Android framework, AndroidX Core, the lending
+module's config models and resources and the kernel; never the api layer or another module.
+## Bounded Context: lending, package
+{project_package}.sdk.lending.infrastructure.services.factories; the factory names the lending
+notifications only and never another module's channel.
 ## Gradle Project: :sdk:lending:infrastructure
 ## Team: {team}
 
 Created_on: 22nd-Oct-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 8th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tech Lead
 Review_date: N/A
 Domain_expert: Product Owner
@@ -214,22 +228,66 @@ import {project_package}.sdk.lending.infrastructure.models.config.NotificationCh
  * Purpose: The one place a notification is assembled, so the channels, the small icon, the extras
  * keys and the category are consistent across the task, approval and lending-desk families. It
  * reads `NotificationChannelConfig` for the ids and keys, so infrastructure never imports the
- * root's `NotificationExtras`, and it puts ids and surface names only: a notification never
- * carries screen text, an amount or a recipient. The caller (`NotificationService`) decides
- * whether to post, and checks `POST_NOTIFICATIONS` on API 33+. Each content intent carries an
- * identifier made of its extra key (the notification kind) and the full approval id or desk
- * surface, so two notifications whose request codes collide still hold distinct `PendingIntent`s
- * and neither can open the other's approval. A host without a launcher activity gets the
- * notification without a content intent rather than a crash.
+ * root's `NotificationExtras`, and it puts ids and surface names only: a notification never carries
+ * screen text, an amount or a recipient. The caller (`NotificationService`) decides whether to
+ * post, and checks `POST_NOTIFICATIONS` on API 33+. Each content intent carries an identifier made
+ * of its extra key (the notification kind) and the full approval id or desk surface, so two
+ * notifications whose request codes collide still hold distinct `PendingIntent`s and neither can
+ * open the other's approval. A host without a launcher activity gets the notification without a
+ * content intent rather than a crash. The SDK is the poster of every local notification
+ * (`_cross_target` D34): it creates the channels, a host may rename them, and no notification
+ * carries content from a notification text field.
  *
- * Platform Policy: The SDK is the poster of every local notification (`_cross_target` D34); the
- * channels are created by the SDK and a host may rename them. No notification carries content
- * from a notification text field.
+ * Implements:
+ * - No interface: an internal object with two builders, created on first use; the notification
+ *   adapter is the only caller
+ *
+ * Responsibilities:
+ * - Build the approval and digest notifications with their channel, title, text, priority and
+ *   category
+ * - Attach a content intent that opens the launcher activity with one extra, or none
+ *
+ * Constructor Dependencies:
+ * - None: a stateless object; every builder takes the context and the NotificationChannelConfig it
+ *   needs as parameters
+ *
+ * Properties:
+ * - None: the object holds no state, so two calls never share a builder or an intent
+ *
+ * Threading: Any thread: NotificationCompat.Builder and PendingIntent.getActivity are thread-safe,
+ * and the object keeps nothing between calls.
+ *
+ * Api Level: Uses NotificationCompat, FLAG_IMMUTABLE and Intent.setIdentifier, all available from
+ * the shared minSdk floor.
+ *
+ * Error Handling:
+ * - A missing launcher activity yields a notification without a content intent instead of a
+ *   failure; nothing is thrown
+ *
+ * Invariants:
+ * - Every content intent is immutable and carries exactly one SDK extra
+ * - Two notifications with different values never share a PendingIntent
+ *
+ * Lifecycle: A Kotlin object: created on first use and kept for the process; it holds no Context
+ * beyond each call.
+ *
+ * Performance Characteristics: One builder and at most one PendingIntent per call; the package
+ * manager lookup dominates.
+ *
+ * Testing Support: Robolectric builds both notifications and asserts the channel, the extra and the
+ * intent identifier for each value.
+ *
+ * Usage Context:
+ * - The lending notification adapter, when the core reports an approval request or a desk digest
+ *
+ * Related Types:
+ * - NotificationChannelConfig, Notification and PendingIntent
+ * - NotificationCompat.Builder
  *
  * Created_on: 22nd-Oct-2026
  * Created_by: Rusty
- * Updated_on: N/A
- * Updated_by: N/A
+ * Updated_on: 8th-Dec-2026
+ * Updated_by: Rusty
  * Reviewed_by: Tech Lead
  * Review_date: N/A
  * Domain_expert: Product Owner
@@ -240,9 +298,10 @@ internal object LocalNotificationFactory {
     /**
      * Builds the approval notification for one pending approval.
      *
-     * Purpose: Gives the user the one prompt a run needs, with an intent that opens the host on
-     * the approval, and no amount text: the amount is shown by the host's screen, not on the
-     * lock screen.
+     * Purpose: Builds the high-priority reminder that asks the user to resolve one pending
+     * approval. The notification goes to the renewals channel, shows the localized approval title
+     * and the approval summary the core wrote, and opens the host app with the approval id as the
+     * configured extra so the host can navigate straight to the approval.
      *
      * Parameters:
      * - `context`: the application context, used only for the PendingIntent
@@ -250,13 +309,55 @@ internal object LocalNotificationFactory {
      * - `approvalId`: the approval the intent opens
      * - `summary`: the one-line text the core sent
      *
-     * Returns:
-     * A built `Notification`, not yet posted.
+     * Returns: The built Notification on the renewals channel; it is not posted, the caller posts
+     * it.
+     *
+     * Exceptions:
+     * - None expected: the builder and PendingIntent.getActivity do not throw for a valid context
+     *
+     * Side Effects:
+     * - Creates or updates one PendingIntent keyed by the approval id's hash and identifier;
+     *   nothing is posted or logged
+     *
+     * Preconditions: The renewals channel exists; the poster created it before posting.
+     *
+     * Postconditions: The caller holds a notification whose tap opens the approval in the host.
+     *
+     * Threading: Any thread; the caller normally builds on the SDK scope before posting.
+     *
+     * Api Level: No branch: every builder call exists from the shared minSdk floor.
+     *
+     * Cancellation: Not a suspend function: it runs to completion on the calling thread, so no
+     * suspension point exists for a cancellation to stop.
+     *
+     * Error Handling: A host without a launcher activity gets the notification without a tap
+     * target.
+     *
+     * Performance: One builder, one string lookup and at most one PendingIntent.
+     *
+     * Visibility: Public inside an internal object: callable only within
+     * :sdk:lending:infrastructure.
+     *
+     * Concurrency: Stateless; concurrent calls build independent notifications.
+     *
+     * Usage Context:
+     * - The lending notification adapter, for every approval the core requests
+     *
+     * Testing Support: Robolectric asserts the channel id, the extra and a stable identifier.
+     *
+     * Related:
+     * - createDigest and NotificationChannelConfig
+     * - PendingIntent
+     *
+     * Examples:
+     * val notification = LocalNotificationFactory.createApproval(
+     *     context, config, approvalId = id.value, summary = pending.summary,
+     * )
      *
      * Created_on: 22nd-Oct-2026
      * Created_by: Rusty
-     * Updated_on: N/A
-     * Updated_by: N/A
+     * Updated_on: 8th-Dec-2026
+     * Updated_by: Rusty
      * Reviewed_by: Tech Lead
      * Review_date: N/A
      * Domain_expert: Product Owner
@@ -292,13 +393,53 @@ internal object LocalNotificationFactory {
      * - `surface`: `desk`, `fines`, `borrow_and_return` or `due_date_reminders`
      * - `count`: the number of new items
      *
-     * Returns:
-     * A built `Notification`, not yet posted.
+     * Returns: The built Notification on the desk-alerts channel with the count as its badge
+     * number; the caller posts it.
+     *
+     * Exceptions:
+     * - None expected: the builder and PendingIntent.getActivity do not throw for a valid context
+     *
+     * Side Effects:
+     * - Creates or updates one PendingIntent keyed by the surface name; nothing is posted or logged
+     *
+     * Preconditions: The desk-alerts channel exists; the poster created it before posting.
+     *
+     * Postconditions: The caller holds a digest whose tap opens the named surface in the host.
+     *
+     * Threading: Any thread; the caller normally builds on the SDK scope before posting.
+     *
+     * Api Level: No branch: every builder call exists from the shared minSdk floor.
+     *
+     * Cancellation: Not a suspend function: it runs to completion on the calling thread, so no
+     * suspension point exists for a cancellation to stop.
+     *
+     * Error Handling: A host without a launcher activity gets the digest without a tap target.
+     *
+     * Performance: One builder, two string lookups and at most one PendingIntent.
+     *
+     * Visibility: Public inside an internal object: callable only within
+     * :sdk:lending:infrastructure.
+     *
+     * Concurrency: Stateless; concurrent calls build independent notifications.
+     *
+     * Usage Context:
+     * - The lending notification adapter, when a desk digest is due
+     *
+     * Testing Support: Robolectric asserts the channel id, the badge count and the extra.
+     *
+     * Related:
+     * - createApproval and NotificationChannelConfig
+     * - PendingIntent
+     *
+     * Examples:
+     * val digest = LocalNotificationFactory.createDigest(
+     *     context, config, surface = "desk", count = unread,
+     * )
      *
      * Created_on: 22nd-Oct-2026
      * Created_by: Rusty
-     * Updated_on: N/A
-     * Updated_by: N/A
+     * Updated_on: 8th-Dec-2026
+     * Updated_by: Rusty
      * Reviewed_by: Tech Lead
      * Review_date: N/A
      * Domain_expert: Product Owner
@@ -355,21 +496,36 @@ module_factory_example = """
 // android/sdk/kiosk/infrastructure/src/main/kotlin/{project_package_path}/sdk/kiosk/
 // infrastructure/services/factories/DeviceComponents.kt
 /*
-# DeviceComponents
-The service bundle returned by DeviceFactory to :sdk:runtime (own file per L-148).
+# DeviceComponents.kt (module factory result)
+The bundle DeviceFactory.create returns to :sdk:runtime: the kiosk module's KioskControllerService
+and OverlayService, typed as application services so the runtime and the api surface factory never
+see an adapter. It lives in :sdk:kiosk:infrastructure because only this project may construct the
+adapters behind those services; the class itself is a plain holder with an internal-API constructor,
+so only the factory creates one and a host can never assemble a graph by hand. It carries no
+behaviour, and the runtime keeps it only while it builds the kiosk surfaces.
 
 ## Provides
-- Typed access to KioskControllerService and OverlayService without exposing internal adapters
+- DeviceComponents: the controller and overlay services that DeviceFactory.create builds for the
+  runtime wiring
 
-## Architecture Layer: infrastructure
-## Bounded Context: kiosk
+## Related Files
+- The factory that builds it: services/factories/DeviceFactory.kt
+- The services it carries: application/orchestration/services in :sdk:kiosk:application
+- The wiring that reads it: the kiosk module wiring in :sdk:runtime
+
+## Architecture Layer: infrastructure. May import the Android framework, the kiosk module's
+application services, domain contracts and config models and the kernel; never the api layer, the
+composition root or another module.
+## Bounded Context: kiosk, package
+{project_package}.sdk.kiosk.infrastructure.services.factories; the bundle carries only kiosk
+services.
 ## Gradle Project: :sdk:kiosk:infrastructure
 ## Team: {team}
 
 Created_on: 22nd-Oct-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 8th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tech Lead
 Review_date: N/A
 Domain_expert: Product Owner
@@ -384,12 +540,62 @@ import {project_package}.sdk.kiosk.application.orchestration.services.OverlaySer
 /**
  * The bundle the runtime holds; its properties are services, never adapters.
  *
- * Purpose: What `DeviceFactory.create` returns to `:sdk:runtime`: the `KioskControllerService` the
- * core's device callback drives and the `OverlayService` that `EventsWiring` forwards events to.
- * Holding only application services keeps every adapter internal to `:sdk:kiosk:infrastructure`, so
- * the runtime cannot reach a platform adapter directly, and the constructor is internal API, so a
- * host can never build a second controller around adapters of its own. The bundle is immutable. It
- * is built once per graph and dropped with it on shutdown.
+ * Purpose: The result of DeviceFactory.create: the two application services the kiosk module wiring
+ * hands to the api surface factory. Both are typed as application services, so :sdk:runtime and
+ * :sdk:kiosk:api never name an adapter, a platform object or the registry, and the constructor is
+ * @{Project}InternalApi, so only the factory inside :sdk:kiosk:infrastructure can create one. The
+ * class is a final holder with two immutable properties; it adds no behaviour, no lifecycle of its
+ * own and no state beyond the two references it was built with.
+ *
+ * Implements:
+ * - No interface: a final holder class; the runtime reads its two properties and never subclasses
+ *   it
+ *
+ * Responsibilities:
+ * - Carry the controller and the overlay service from the factory to the runtime wiring, typed as
+ *   application services
+ *
+ * Constructor Dependencies:
+ * - controller: KioskControllerService, the device-control service the factory built
+ * - overlayService: OverlayService, the overlay service over the chosen overlay host
+ *
+ * Properties:
+ * - controller and overlayService: immutable references set once by the constructor
+ *
+ * Threading: Immutable after construction, so any thread may read it; the services it holds
+ * document their own threading.
+ *
+ * Api Level: No API-level branch: a plain Kotlin holder with no platform call.
+ *
+ * Error Handling:
+ * - None: construction only stores two references and cannot fail
+ *
+ * Invariants:
+ * - Both services come from the same DeviceFactory.create call and share its watch flag
+ *
+ * Lifecycle: Created once per initialize by DeviceFactory.create and released with the graph on
+ * shutdown.
+ *
+ * Performance Characteristics: Two references; no allocation beyond the holder itself.
+ *
+ * Testing Support: A test reads the controller and overlay service from a factory call, as the
+ * Robolectric kiosk tests do.
+ *
+ * Usage Context:
+ * - DeviceFactory.create returns it; the kiosk module wiring in :sdk:runtime reads both properties
+ *
+ * Related Types:
+ * - KioskControllerService and OverlayService
+ * - DeviceFactory
+ *
+ * Created_on: 22nd-Oct-2026
+ * Created_by: Rusty
+ * Updated_on: 8th-Dec-2026
+ * Updated_by: Rusty
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Product Owner
+ * Related_tickets: N/A
  */
 @OptIn({Project}InternalApi::class)
 @{Project}InternalApi
@@ -401,8 +607,14 @@ public class DeviceComponents @{Project}InternalApi constructor(
 // android/sdk/kiosk/infrastructure/src/main/kotlin/{project_package_path}/sdk/kiosk/
 // infrastructure/services/factories/DeviceFactory.kt
 /*
-# DeviceFactory
-The kiosk module's single cross-project factory for :sdk:runtime (own file per L-148).
+# DeviceFactory.kt (module factory)
+The kiosk module's one cross-project factory and the only door from :sdk:runtime into
+:sdk:kiosk:infrastructure. create builds every internal adapter and the two application services
+behind the project boundary, decides once whether the device is a watch, and wires the per-render
+overlay and per-entry text-input delegates that read the live accessibility service.
+installComponents and detachComponents fill and clear DeviceComponentRegistry for ComponentsPhase.
+The file names no business rule: every decision belongs to the core or to the domain services the
+factory constructs.
 
 ## Provides
 - Construction of all internal kiosk adapters and application services behind one boundary
@@ -413,15 +625,22 @@ The kiosk module's single cross-project factory for :sdk:runtime (own file per L
 - Deferred text-input strategy selection on every entry so late accessibility attach is honoured
 - The component registry's install and reset, reached from the composition root
 
-## Architecture Layer: infrastructure
-## Bounded Context: kiosk
+## Related Files
+- The registry it fills and clears: components/DeviceComponentRegistry.kt
+- The bundle it returns: services/factories/DeviceComponents.kt
+
+## Architecture Layer: infrastructure. May import the Android framework, the kiosk module's
+application services, domain contracts and config models and the kernel; never the api layer, the
+composition root or another module.
+## Bounded Context: kiosk; the factory builds the kiosk module's graph only, in package
+{project_package}.sdk.kiosk.infrastructure.services.factories.
 ## Gradle Project: :sdk:kiosk:infrastructure
 ## Team: {team}
 
 Created_on: 22nd-Oct-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 8th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tech Lead
 Review_date: N/A
 Domain_expert: Product Owner
@@ -480,6 +699,66 @@ import {project_package}.sdk.shared.core.domain.interfaces.technicalcontracts.Ci
  * and the text input are chosen per call from the live accessibility service, because Android
  * connects the service after `initialize`. `installComponents` and `detachComponents` fill and
  * clear the component registry for `ComponentsPhase`.
+ *
+ * Implements:
+ * - No interface: the module's one public @{Project}InternalApi factory object, the only kiosk
+ *   infrastructure declaration the runtime names
+ *
+ * Responsibilities:
+ * - Build the screen reader, screenshot, gesture, text-input and reply adapters and the two
+ *   application services in one create call
+ * - Choose the overlay on every render and the text input on every entry
+ * - Forward install and reset to DeviceComponentRegistry for ComponentsPhase
+ *
+ * Constructor Dependencies:
+ * - None: a Kotlin object; create takes the scope, core, context, accessibility provider, watch
+ *   flag, overlay config and main dispatcher as parameters
+ *
+ * Properties:
+ * - None: the factory keeps no state; the delegates it builds hold the accessibility provider for
+ *   their own lifetime
+ *
+ * Threading: create, installComponents and detachComponents run on the caller's thread during
+ * initialize and shutdown; the delegates it builds switch to the injected main dispatcher for every
+ * platform call.
+ *
+ * Api Level: The overlay delegate reaches the API 34+ surface path or the API 30-33 dialog through
+ * AccessibilityOverlayAdapter; the factory itself branches only on API 33 for the package-info
+ * flags overload.
+ *
+ * Error Handling:
+ * - A package lookup that fails selects no alert-window fallback; nothing is thrown
+ * - Adapter failures surface later as PortError values from the services it built
+ *
+ * Invariants:
+ * - One watch flag feeds both the controller and the overlay host
+ * - The runtime never receives an adapter, only the services in DeviceComponents
+ *
+ * Lifecycle: A Kotlin object for the process; create runs once per initialize and the registry
+ * calls run once per initialize and shutdown.
+ *
+ * Performance Characteristics: create allocates the adapter graph once per start; the delegates add
+ * one provider read per render or entry.
+ *
+ * Testing Support: Robolectric builds the graph with a fake core and drives the overlay and
+ * text-input delegates with and without a connected service.
+ *
+ * Usage Context:
+ * - The kiosk module wiring and ComponentsPhase in :sdk:runtime, the only callers outside this
+ *   project
+ *
+ * Related Types:
+ * - DeviceComponents, DeviceComponentRegistry and OverlayHostContract
+ * - KioskControllerService and OverlayService
+ *
+ * Created_on: 22nd-Oct-2026
+ * Created_by: Rusty
+ * Updated_on: 8th-Dec-2026
+ * Updated_by: Rusty
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Product Owner
+ * Related_tickets: N/A
  */
 @OptIn({Project}InternalApi::class)
 @{Project}InternalApi
@@ -491,6 +770,60 @@ public object DeviceFactory {
      * graph before any instance exists. The factory takes a provider, not an instance, and the
      * text-input delegate reads it on every entry, so a service attached after wiring is used
      * and a detached one produces `PortError.Unavailable`.
+     *
+     * Parameters:
+     * - None: it reads the registry slot the accessibility component fills on connect
+     *
+     * Returns: The connected AccessibilityService, or null before the system connects it or after
+     * shutdown.
+     *
+     * Exceptions:
+     * - None: a registry read and a safe cast cannot throw
+     *
+     * Side Effects:
+     * - None: nothing is stored, posted or logged; it only reads the slot
+     *
+     * Preconditions: None; it may be called before install and after reset.
+     *
+     * Postconditions: The registry is unchanged; the caller holds the service or null.
+     *
+     * Threading: Any thread: the registry slot is volatile, so the latest attach is visible.
+     *
+     * Api Level: AccessibilityService exists from the shared minSdk floor; no branch is needed.
+     *
+     * Cancellation: Not a suspend function: it runs to completion on the calling thread, so no
+     * suspension point exists for a cancellation to stop.
+     *
+     * Error Handling: Null is the only failure signal; the adapters map it to Unavailable.
+     *
+     * Performance: One volatile read and one type check.
+     *
+     * Visibility: Public and @{Project}InternalApi: the runtime wiring calls it, hosts cannot.
+     *
+     * Concurrency: Safe with a concurrent attach or detach; the read sees one or the other.
+     *
+     * Usage Context:
+     * - The kiosk module wiring passes it to create as the accessibility provider
+     *
+     * Testing Support: Robolectric attaches a service to the registry and asserts the same one.
+     *
+     * Related:
+     * - DeviceComponentRegistry.attached, the slot it reads
+     * - create, which receives it as the accessibility provider
+     *
+     * Examples:
+     * val graph = DeviceFactory.create(
+     *     scope, core, context, DeviceFactory::accessibilityService, isWear, config, main,
+     * )
+     *
+     * Created_on: 22nd-Oct-2026
+     * Created_by: Rusty
+     * Updated_on: 8th-Dec-2026
+     * Updated_by: Rusty
+     * Reviewed_by: Tech Lead
+     * Review_date: N/A
+     * Domain_expert: Product Owner
+     * Related_tickets: N/A
      */
     public fun accessibilityService(): AccessibilityService? =
         DeviceComponentRegistry.attached() as? AccessibilityService
@@ -498,9 +831,66 @@ public object DeviceFactory {
     /**
      * Fills the component registry when `initialize` runs.
      *
-     * Purpose: `ComponentsPhase` calls it so the system-bound components find the service and
-     * the SDK scope; the registry also asks the system to bind the notification listener again,
-     * because a listener bound before `initialize` found the empty slot and unbound itself.
+     * Purpose: `ComponentsPhase` calls it so the system-bound components find the service and the
+     * SDK scope; the registry also asks the system to bind the notification listener again, because
+     * a listener bound before `initialize` found the empty slot and unbound itself, and a listener
+     * that is still unbinding asks again from its disconnect.
+     *
+     * Parameters:
+     * - service: the DeviceComponentService the components call
+     * - scope: the SDK scope the components post work on
+     * - context: the application context that names the listener component
+     *
+     * Returns: Nothing; the registry slots are filled when it returns.
+     *
+     * Exceptions:
+     * - None: a refused rebind is caught inside the registry
+     *
+     * Side Effects:
+     * - Fills the registry's service and scope slots
+     * - Requests the listener rebind when no listener is attached
+     *
+     * Preconditions: Called once per initialize, before initialize returns to the host.
+     *
+     * Postconditions: Components that connect from now on attach to this service and scope.
+     *
+     * Threading: The caller's thread inside ComponentsPhase; every registry slot it fills is
+     * volatile.
+     *
+     * Api Level: No branch: the listener rebind call exists from the shared minSdk floor.
+     *
+     * Cancellation: Not a suspend function: it runs to completion on the calling thread, so no
+     * suspension point exists for a cancellation to stop.
+     *
+     * Error Handling: Nothing to report: filling the slots cannot fail.
+     *
+     * Performance: A few volatile writes and at most one binder call for the rebind.
+     *
+     * Visibility: Public and @{Project}InternalApi: ComponentsPhase calls it, hosts cannot.
+     *
+     * Concurrency: A racing early connect is handled by the registry's disconnect path.
+     *
+     * Usage Context:
+     * - ComponentsPhase in :sdk:runtime, once per initialize
+     *
+     * Testing Support: Robolectric asserts one rebind request per install without a listener.
+     *
+     * Related:
+     * - detachComponents and DeviceComponentRegistry.install
+     * - ComponentsPhase
+     *
+     * Examples:
+     * DeviceFactory.installComponents(componentService, sdkScope, context)
+     * check(DeviceComponentRegistry.service != null)
+     *
+     * Created_on: 22nd-Oct-2026
+     * Created_by: Rusty
+     * Updated_on: 8th-Dec-2026
+     * Updated_by: Rusty
+     * Reviewed_by: Tech Lead
+     * Review_date: N/A
+     * Domain_expert: Product Owner
+     * Related_tickets: N/A
      */
     public fun installComponents(
         service: DeviceComponentService,
@@ -514,8 +904,63 @@ public object DeviceFactory {
      * Clears the component registry's service, scope and live components together; idempotent.
      *
      * Purpose: `ComponentsPhase.detachAll` calls it on shutdown, before the core closes, so a
-     * listener or service the system still binds finds the empty slot instead of a stopped SDK.
-     * Calling it twice is safe.
+     * listener or service the system still binds finds the empty slot instead of a stopped SDK, and
+     * no notification observer of the stopped graph runs again. Calling it twice is safe, because
+     * the registry's reset is idempotent.
+     *
+     * Parameters:
+     * - None: it resets the module registry, which owns every slot it clears
+     *
+     * Returns: Nothing; the registry is empty when it returns.
+     *
+     * Exceptions:
+     * - None: the registry reset cannot fail
+     *
+     * Side Effects:
+     * - Clears the service, scope, live components, provider and observers and publishes Disabled
+     *
+     * Preconditions: None; it is safe before install and safe twice.
+     *
+     * Postconditions: No kiosk component or observer can reach the stopped SDK.
+     *
+     * Threading: The caller's thread inside ComponentsPhase.detachAll, once during every SDK
+     * shutdown sequence.
+     *
+     * Api Level: No API-level branch: it only clears references held by the registry.
+     *
+     * Cancellation: Not a suspend function: it runs to completion on the calling thread, so no
+     * suspension point exists for a cancellation to stop.
+     *
+     * Error Handling: Nothing to report: the reset is total and idempotent.
+     *
+     * Performance: A handful of volatile writes and one synchronized clear.
+     *
+     * Visibility: Public and @{Project}InternalApi: ComponentsPhase calls it, hosts cannot.
+     *
+     * Concurrency: A component callback racing it sees the old slot or the empty one.
+     *
+     * Usage Context:
+     * - ComponentsPhase.detachAll in :sdk:runtime, on every shutdown
+     *
+     * Testing Support: Robolectric resets twice and asserts every slot and observer is gone.
+     *
+     * Related:
+     * - installComponents and DeviceComponentRegistry.reset
+     * - ComponentsPhase
+     *
+     * Examples:
+     * // ComponentsPhase.detachAll, before the core closes:
+     * DeviceFactory.detachComponents()
+     * check(DeviceFactory.accessibilityService() == null)
+     *
+     * Created_on: 22nd-Oct-2026
+     * Created_by: Rusty
+     * Updated_on: 8th-Dec-2026
+     * Updated_by: Rusty
+     * Reviewed_by: Tech Lead
+     * Review_date: N/A
+     * Domain_expert: Product Owner
+     * Related_tickets: N/A
      */
     public fun detachComponents() {
         DeviceComponentRegistry.reset()
@@ -715,20 +1160,35 @@ device port it owns. The ports' member names are the ones the service template c
 example = """
 // android/sdk/kiosk/infrastructure/src/main/kotlin/{project_package_path}/sdk/kiosk/infrastructure/adapters/NodeTreeReaderAdapter.kt
 /*
-# NodeTreeReaderAdapter
+# NodeTreeReaderAdapter.kt (screen reader adapter)
+Implements ScreenReaderContract over the live accessibility root: readTree copies the active
+window's node tree into the kernel ScreenTree within MAX_NODES and MAX_DEPTH and releases the
+platform nodes, tap clicks a node of the last copy, and matchesInputTarget proves a focused editor
+is still the node the application service approved. It lives in :sdk:kiosk:infrastructure, keeps
+only a text-free shape of the last tree, and returns Unavailable without a connected service; it
+chooses no action itself. DeviceFactory.create builds it once per graph and shares it with the
+gesture adapter and the text-input delegate.
 
 ## Provides
-- NodeTreeReaderAdapter in :sdk:kiosk:infrastructure
+- NodeTreeReaderAdapter: ScreenReaderContract over the accessibility root, plus tap and the
+  input-target check
 
-## Architecture Layer: infrastructure
-## Bounded Context: kiosk
+## Related Files
+- The contract it implements: the kiosk domain's technical contracts
+- The factory that constructs it: services/factories/DeviceFactory.kt
+
+## Architecture Layer: infrastructure. May import the Android framework, the kiosk module's
+application services, domain contracts and config models and the kernel; never the api layer, the
+composition root or another module.
+## Bounded Context: kiosk, package {project_package}.sdk.kiosk.infrastructure.adapters; the
+adapter serves the kiosk module's device-control contracts only.
 ## Gradle Project: :sdk:kiosk:infrastructure
 ## Team: {team}
 
 Created_on: 22nd-Oct-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 8th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tech Lead
 Review_date: N/A
 Domain_expert: Product Owner
@@ -807,20 +1267,34 @@ internal class NodeTreeReaderAdapter(
 
 // android/sdk/kiosk/infrastructure/src/main/kotlin/{project_package_path}/sdk/kiosk/infrastructure/adapters/ScreenshotAdapter.kt
 /*
-# ScreenshotAdapter
+# ScreenshotAdapter.kt (screenshot adapter)
+Implements ScreenshotContract for :sdk:kiosk:infrastructure: capture takes a screenshot through the
+platform, downscales it so its long edge is at most the requested Pixels and hands it across as raw
+pixels in a kernel ScreenCapture. The body is generated per product, so the template fixes only the
+contract, the constructor and the cap the caller passes. It stores no image, logs no pixel data and
+returns a PortError instead of throwing when the platform refuses the capture. DeviceFactory.create
+builds it once per graph.
 
 ## Provides
-- ScreenshotAdapter in :sdk:kiosk:infrastructure
+- ScreenshotAdapter: ScreenshotContract over the platform screenshot API, capped by maxLongEdge
+- A PortError for every platform refusal, so no platform exception reaches the core
 
-## Architecture Layer: infrastructure
-## Bounded Context: kiosk
+## Related Files
+- The contract it implements: the kiosk domain's technical contracts
+- The factory that constructs it: services/factories/DeviceFactory.kt
+
+## Architecture Layer: infrastructure. May import the Android framework, the kiosk module's
+application services, domain contracts and config models and the kernel; never the api layer, the
+composition root or another module.
+## Bounded Context: kiosk, package {project_package}.sdk.kiosk.infrastructure.adapters; the
+adapter serves the kiosk module's device-control contracts only.
 ## Gradle Project: :sdk:kiosk:infrastructure
 ## Team: {team}
 
 Created_on: 22nd-Oct-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 8th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tech Lead
 Review_date: N/A
 Domain_expert: Product Owner
@@ -846,20 +1320,34 @@ internal class ScreenshotAdapter(
 
 // android/sdk/kiosk/infrastructure/src/main/kotlin/{project_package_path}/sdk/kiosk/infrastructure/adapters/SetTextInputAdapter.kt
 /*
-# SetTextInputAdapter
+# SetTextInputAdapter.kt (text input adapter)
+The ACTION_SET_TEXT strategy of TextInputContract in :sdk:kiosk:infrastructure. The factory's
+text-input delegate constructs it with the focused node it already matched against the approved
+target, and enter writes the whole text through performAction on the injected main dispatcher. It is
+the fallback below API 33 or without an accessibility input method; it checks nothing itself,
+because the delegate and TextEntryAllowedSpec decided before it was built. The delegate builds a
+fresh instance for each entry, so it never holds a stale node, and no other code constructs it.
 
 ## Provides
-- SetTextInputAdapter in :sdk:kiosk:infrastructure
+- SetTextInputAdapter: TextInputContract that writes through ACTION_SET_TEXT on one matched node
+- A PortError for every platform refusal, never a thrown exception
 
-## Architecture Layer: infrastructure
-## Bounded Context: kiosk
+## Related Files
+- The contract it implements: the kiosk domain's technical contracts
+- The factory that constructs it: services/factories/DeviceFactory.kt
+
+## Architecture Layer: infrastructure. May import the Android framework, the kiosk module's
+application services, domain contracts and config models and the kernel; never the api layer, the
+composition root or another module.
+## Bounded Context: kiosk, package {project_package}.sdk.kiosk.infrastructure.adapters; the
+adapter serves the kiosk module's device-control contracts only.
 ## Gradle Project: :sdk:kiosk:infrastructure
 ## Team: {team}
 
 Created_on: 22nd-Oct-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 8th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tech Lead
 Review_date: N/A
 Domain_expert: Product Owner
@@ -900,20 +1388,33 @@ internal class SetTextInputAdapter(
 
 // android/sdk/kiosk/infrastructure/src/main/kotlin/{project_package_path}/sdk/kiosk/infrastructure/adapters/GestureAdapter.kt
 /*
-# GestureAdapter
+# GestureAdapter.kt (gesture adapter)
+Implements GestureContract for :sdk:kiosk:infrastructure: tap switches to the injected main
+dispatcher and asks NodeTreeReaderAdapter to click the node of its last copied tree, so a tap always
+targets a node the core saw. A SecurityException from the platform becomes PortError.Denied and a
+vanished node becomes Interrupted. The adapter holds no node and no tree of its own; the screen
+reader owns both and releases every platform node it reads. DeviceFactory.create builds it once per
+graph over the shared screen reader instance.
 
 ## Provides
-- GestureAdapter in :sdk:kiosk:infrastructure
+- GestureAdapter: GestureContract that taps through the screen reader's last tree on main
 
-## Architecture Layer: infrastructure
-## Bounded Context: kiosk
+## Related Files
+- The contract it implements: the kiosk domain's technical contracts
+- The factory that constructs it: services/factories/DeviceFactory.kt
+
+## Architecture Layer: infrastructure. May import the Android framework, the kiosk module's
+application services, domain contracts and config models and the kernel; never the api layer, the
+composition root or another module.
+## Bounded Context: kiosk, package {project_package}.sdk.kiosk.infrastructure.adapters; the
+adapter serves the kiosk module's device-control contracts only.
 ## Gradle Project: :sdk:kiosk:infrastructure
 ## Team: {team}
 
 Created_on: 22nd-Oct-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 8th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tech Lead
 Review_date: N/A
 Domain_expert: Product Owner
@@ -944,15 +1445,28 @@ internal class GestureAdapter(
 
 // android/sdk/kiosk/infrastructure/src/main/kotlin/{project_package_path}/sdk/kiosk/infrastructure/adapters/AccessibilityOverlayAdapter.kt
 /*
-# AccessibilityOverlayAdapter
+# AccessibilityOverlayAdapter.kt (overlay adapter)
+The overlay the accessibility service owns, in :sdk:kiosk:infrastructure. On API 34 and later it
+hosts the status view in a SurfaceControlViewHost on a window context of the overlay type and
+attaches its surface to the default display through the service, keeping the host and surface only
+after the attach succeeds and releasing both on any failure; on API 30 to 33 it shows the
+service-owned overlay dialog. Every path reads strings in the configured locale, and every failure
+is a PortError, never an escaped exception.
 
 ## Provides
 - AccessibilityOverlayAdapter in :sdk:kiosk:infrastructure
 - On API 34+ a SurfaceControlViewHost overlay attached with attachAccessibilityOverlayToDisplay and
   released on dismissal; on API 30-33 the service-owned TYPE_ACCESSIBILITY_OVERLAY dialog
 
-## Architecture Layer: infrastructure
-## Bounded Context: kiosk
+## Related Files
+- The contract it implements: the kiosk domain's technical contracts
+- The factory that constructs it: services/factories/DeviceFactory.kt
+
+## Architecture Layer: infrastructure. May import the Android framework, the kiosk module's
+application services, domain contracts and config models and the kernel; never the api layer, the
+composition root or another module.
+## Bounded Context: kiosk, package {project_package}.sdk.kiosk.infrastructure.adapters; the
+adapter serves the kiosk module's device-control contracts only.
 ## Gradle Project: :sdk:kiosk:infrastructure
 ## Team: {team}
 
@@ -994,21 +1508,74 @@ import {project_package}.sdk.kiosk.infrastructure.models.config.OverlayConfig
  * The overlay the accessibility service owns, used whenever the service is connected.
  *
  * Purpose: Shows the run's status, a pending approval's summary or the block title, with the stop
- * control when the host enables it, in a window only the accessibility host may draw. On API 34
- * and later the content is a view hosted in a `SurfaceControlViewHost`, built on a window context
- * of the overlay type for the default display, and its `SurfaceControl` is attached with
- * `attachAccessibilityOverlayToDisplay`; dismissal reparents that surface away from the display
- * and releases the package and the host, so no surface outlives the overlay. On API 30 to 33 the
- * service-owned `TYPE_ACCESSIBILITY_OVERLAY` dialog is kept, built on the service because only its
- * window manager carries the accessibility token. Both paths read their strings from a
- * configuration context in the configured locale.
+ * control when the host enables it, in a window only the accessibility host may draw. On API 34 and
+ * later the content is a view hosted in a `SurfaceControlViewHost`, built on a window context of
+ * the overlay type for the default display, and its `SurfaceControl` is attached with
+ * `attachAccessibilityOverlayToDisplay`; the adapter keeps the host and the surface only after that
+ * attach succeeds, releases both when any step throws (API 35 throws a `NullPointerException` when
+ * the service lost its connection) and reparents and releases them on dismissal, so no surface
+ * outlives the overlay. On API 30 to 33 the service-owned `TYPE_ACCESSIBILITY_OVERLAY` dialog is
+ * kept, built on the service because only its window manager carries the accessibility token. Both
+ * paths read their strings from a configuration context in the configured locale.
  *
- * Implements: `OverlayHostContract`
+ * Implements:
+ * - OverlayHostContract: render and dismiss on the main dispatcher, visible as the state of the
+ *   last render
  *
- * Api Level: 34+ attaches a `SurfaceControlViewHost` surface; 30-33 shows the service dialog.
+ * Responsibilities:
+ * - Render the overlay through the API 34+ surface or the API 30-33 dialog
+ * - Release the surface package and the view host on dismissal and on every failure
+ *
+ * Constructor Dependencies:
+ * - config: OverlayConfig, the alpha, the stop control, the block title and the locale
+ * - main: CoroutineDispatcher, the main dispatcher every window call runs on
+ * - stopRun: (RunId) -> Unit, the callback the stop control invokes
+ * - accessibility: () -> AccessibilityService?, the live service provider read on each render
+ *
+ * Properties:
+ * - visible: whether the last render is still showing
+ * - dialog, viewHost and attachedSurface: the live window, set only after a successful show or
+ *   attach
  *
  * Threading: `render` and `dismiss` run on the injected main dispatcher, the one thread the view
  * host, the dialog and the surface transaction are touched from.
+ *
+ * Api Level: 34+ attaches a `SurfaceControlViewHost` surface; 30-33 shows the service dialog.
+ *
+ * Error Handling:
+ * - A refused grant or permission is PortError.Denied; a bad token or a lost service connection is
+ *   PortError.Unavailable
+ * - No platform exception escapes render or dismiss
+ *
+ * Invariants:
+ * - viewHost and attachedSurface are non-null only after a successful attach
+ * - At most one dialog or one surface is live at a time
+ *
+ * Lifecycle: Created once by DeviceFactory.create and kept for the graph; each render dismisses the
+ * previous window first and dismiss releases everything it holds.
+ *
+ * Performance Characteristics: One window or surface per render; the platform's window and surface
+ * work dominates every call.
+ *
+ * Testing Support: Robolectric renders on API 33, 34 and 35 with a recording, a failing and a
+ * connectionless service and asserts what is attached and released.
+ *
+ * Usage Context:
+ * - DeviceFactory's private overlay delegate, which picks this adapter on each render and passes it
+ *   to OverlayService
+ *
+ * Related Types:
+ * - OverlayHostContract, OverlayConfig and OverlayState
+ * - SurfaceControlViewHost
+ *
+ * Created_on: 22nd-Oct-2026
+ * Created_by: Rusty
+ * Updated_on: 8th-Dec-2026
+ * Updated_by: Rusty
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Product Owner
+ * Related_tickets: N/A
  */
 @OptIn({Project}InternalApi::class)
 internal class AccessibilityOverlayAdapter(
@@ -1128,11 +1695,25 @@ internal class AccessibilityOverlayAdapter(
         )
         val hostToken: android.os.IBinder? = null
         val host = android.view.SurfaceControlViewHost(ui, display, hostToken)
+        var surface: android.view.SurfaceControlViewHost.SurfacePackage? = null
+        var attached = false
+        try {
+            host.setView(content, width, content.measuredHeight)
+            surface = host.surfacePackage ?: return Outcome.Err(PortError.Unavailable)
+            service.attachAccessibilityOverlayToDisplay(display.displayId, surface.surfaceControl)
+            attached = true
+        } catch (_: SecurityException) {
+            return Outcome.Err(PortError.Denied)
+        } catch (_: RuntimeException) {
+            // Edge case: a service whose connection is gone makes the framework throw (API 35: a
+            // NullPointerException on its callback executor); the overlay is unavailable.
+            return Outcome.Err(PortError.Unavailable)
+        } finally {
+            if (!attached) release(surface, host)
+        }
+        // Invariant: the adapter holds a surface and a host only after the attach succeeded.
         viewHost = host
-        host.setView(content, width, content.measuredHeight)
-        val surface = host.surfacePackage ?: return Outcome.Err(PortError.Unavailable)
         attachedSurface = surface
-        service.attachAccessibilityOverlayToDisplay(display.displayId, surface.surfaceControl)
         return Outcome.Ok(Unit)
     }
 
@@ -1170,6 +1751,14 @@ internal class AccessibilityOverlayAdapter(
         val host = viewHost
         attachedSurface = null
         viewHost = null
+        release(surface, host)
+    }
+
+    /** Detaches `surface` from the display if still valid, then releases it and `host`. */
+    private fun release(
+        surface: android.view.SurfaceControlViewHost.SurfacePackage?,
+        host: android.view.SurfaceControlViewHost?,
+    ) {
         if (surface != null) {
             val control = surface.surfaceControl
             if (control.isValid) {
@@ -1185,22 +1774,35 @@ internal class AccessibilityOverlayAdapter(
 
 // android/sdk/kiosk/infrastructure/src/main/kotlin/{project_package_path}/sdk/kiosk/infrastructure/adapters/AlertWindowOverlayAdapter.kt
 /*
-# AlertWindowOverlayAdapter
+# AlertWindowOverlayAdapter.kt (overlay adapter)
+The alert-window fallback overlay of :sdk:kiosk:infrastructure, used only while the accessibility
+service is not connected and the host declared and was granted SYSTEM_ALERT_WINDOW. It shows a
+dialog of TYPE_APPLICATION_OVERLAY on a window context of the default display, the UI context
+Android 15 StrictMode requires, reads its strings in the configured locale and maps a refused grant
+or a bad token to a PortError. It dismisses itself before every render, so one fallback window is up
+at most. DeviceFactory.create builds it once per graph.
 
 ## Provides
 - AlertWindowOverlayAdapter in :sdk:kiosk:infrastructure
 - The fallback dialog on the default display's TYPE_APPLICATION_OVERLAY window context, with its
   strings from a configuration context in the configured locale
 
-## Architecture Layer: infrastructure
-## Bounded Context: kiosk
+## Related Files
+- The contract it implements: the kiosk domain's technical contracts
+- The factory that constructs it: services/factories/DeviceFactory.kt
+
+## Architecture Layer: infrastructure. May import the Android framework, the kiosk module's
+application services, domain contracts and config models and the kernel; never the api layer, the
+composition root or another module.
+## Bounded Context: kiosk, package {project_package}.sdk.kiosk.infrastructure.adapters; the
+adapter serves the kiosk module's device-control contracts only.
 ## Gradle Project: :sdk:kiosk:infrastructure
 ## Team: {team}
 
 Created_on: 8th-Dec-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 8th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tech Lead
 Review_date: N/A
 Domain_expert: Product Owner
@@ -1242,9 +1844,64 @@ import {project_package}.sdk.kiosk.infrastructure.models.config.OverlayConfig
  * each render, because the user can revoke it in settings: a revoked grant answers
  * `PortError.Denied` and draws nothing.
  *
- * Implements: `OverlayHostContract`
+ * Implements:
+ * - OverlayHostContract: render and dismiss on the main dispatcher, visible as the state of the
+ *   last render
  *
- * Threading: `render` and `dismiss` run on the injected main dispatcher.
+ * Responsibilities:
+ * - Show the TYPE_APPLICATION_OVERLAY fallback dialog on the overlay window context
+ * - Refuse with Denied when the overlay grant is missing
+ *
+ * Constructor Dependencies:
+ * - config: OverlayConfig, the alpha, the stop control, the block title and the locale
+ * - main: CoroutineDispatcher, the main dispatcher every window call runs on
+ * - stopRun: (RunId) -> Unit, the callback the stop control invokes
+ * - context: Context, the application context the window context is derived from
+ *
+ * Properties:
+ * - visible: whether the last fallback dialog is still showing
+ * - dialog and windowContext: the live dialog and the cached window context
+ *
+ * Threading: render and dismiss run on the injected main dispatcher, the one thread the dialog and
+ * its window context are touched from.
+ *
+ * Api Level: createWindowContext and TYPE_APPLICATION_OVERLAY exist from the shared minSdk floor;
+ * the window context keeps Android 15 StrictMode quiet.
+ *
+ * Error Handling:
+ * - A refused grant or permission is PortError.Denied; a bad token or a lost service connection is
+ *   PortError.Unavailable
+ * - No platform exception escapes render or dismiss
+ *
+ * Invariants:
+ * - At most one fallback dialog is showing
+ * - No dialog is shown without the overlay grant
+ *
+ * Lifecycle: Created once by DeviceFactory.create and kept for the graph; each render dismisses the
+ * previous window first and dismiss releases everything it holds.
+ *
+ * Performance Characteristics: One window or surface per render; the platform's window and surface
+ * work dominates every call.
+ *
+ * Testing Support: Robolectric on API 35 records StrictMode violations and asserts none for the
+ * fallback, with an application-context dialog as the control.
+ *
+ * Usage Context:
+ * - DeviceFactory's private overlay delegate, which picks this adapter on each render and passes it
+ *   to OverlayService
+ *
+ * Related Types:
+ * - OverlayHostContract, OverlayConfig and OverlayState
+ * - AlertDialog
+ *
+ * Created_on: 8th-Dec-2026
+ * Created_by: Rusty
+ * Updated_on: 8th-Dec-2026
+ * Updated_by: Rusty
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Product Owner
+ * Related_tickets: N/A
  */
 @OptIn({Project}InternalApi::class)
 internal class AlertWindowOverlayAdapter(
@@ -1342,20 +1999,35 @@ internal class AlertWindowOverlayAdapter(
 
 // android/sdk/kiosk/infrastructure/src/main/kotlin/{project_package_path}/sdk/kiosk/infrastructure/adapters/AccessibilityInputMethodAdapter.kt
 /*
-# AccessibilityInputMethodAdapter
+# AccessibilityInputMethodAdapter.kt (text input adapter)
+The API 33+ strategy of TextInputContract in :sdk:kiosk:infrastructure: enter commits the text
+through the accessibility service's input method and its current input connection, on the injected
+main dispatcher. The factory's delegate builds it only when the service exposes an input method and
+the focused editor matches the approved target, so it decides nothing; below API 33, without an
+input method or without a connection it answers Unsupported or Unavailable instead of falling back
+by itself. The delegate builds it per entry.
 
 ## Provides
-- AccessibilityInputMethodAdapter in :sdk:kiosk:infrastructure
+- AccessibilityInputMethodAdapter: TextInputContract that commits text through the accessibility
+  input method
+- A PortError for every platform refusal, never a thrown exception
 
-## Architecture Layer: infrastructure
-## Bounded Context: kiosk
+## Related Files
+- The contract it implements: the kiosk domain's technical contracts
+- The factory that constructs it: services/factories/DeviceFactory.kt
+
+## Architecture Layer: infrastructure. May import the Android framework, the kiosk module's
+application services, domain contracts and config models and the kernel; never the api layer, the
+composition root or another module.
+## Bounded Context: kiosk, package {project_package}.sdk.kiosk.infrastructure.adapters; the
+adapter serves the kiosk module's device-control contracts only.
 ## Gradle Project: :sdk:kiosk:infrastructure
 ## Team: {team}
 
 Created_on: 22nd-Oct-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 8th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tech Lead
 Review_date: N/A
 Domain_expert: Product Owner
@@ -1393,20 +2065,35 @@ internal class AccessibilityInputMethodAdapter(
 
 // android/sdk/kiosk/infrastructure/src/main/kotlin/{project_package_path}/sdk/kiosk/infrastructure/adapters/NotificationSnapshotAdapter.kt
 /*
-# NotificationSnapshotAdapter
+# NotificationSnapshotAdapter.kt (notification adapter)
+Implements NotificationSourceContract for :sdk:kiosk:infrastructure: snapshots is a callback flow
+over the registry's notification observers and current lists the posted notifications of the
+attached listener, both converted at the boundary to the kernel NotificationSnapshot. A collector
+that cannot keep up closes the flow instead of dropping entries silently, a missing listener is
+Unavailable and a revoked grant is Denied. The adapter keeps no platform notification after
+converting it. A module factory constructs it behind the project boundary, so no api type and no
+host ever names it.
 
 ## Provides
-- NotificationSnapshotAdapter in :sdk:kiosk:infrastructure
+- NotificationSnapshotAdapter: NotificationSourceContract over the listener's posted and removed
+  entries, converted at the boundary
 
-## Architecture Layer: infrastructure
-## Bounded Context: kiosk
+## Related Files
+- The registry it observes and reads: components/DeviceComponentRegistry.kt
+- The listener that feeds the registry: components/{Project}NotificationListenerService.kt
+
+## Architecture Layer: infrastructure. May import the Android framework, the kiosk module's
+application services, domain contracts and config models and the kernel; never the api layer, the
+composition root or another module.
+## Bounded Context: kiosk, package {project_package}.sdk.kiosk.infrastructure.adapters; the
+adapter serves the kiosk module's device-control contracts only.
 ## Gradle Project: :sdk:kiosk:infrastructure
 ## Team: {team}
 
 Created_on: 22nd-Oct-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 8th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tech Lead
 Review_date: N/A
 Domain_expert: Product Owner

@@ -169,7 +169,13 @@ output_example = """
 // android/sdk/kiosk/application/src/main/kotlin/{project_package_path}/sdk/kiosk/application/orchestration/services/KioskControllerService.kt
 /*
 # KioskControllerService
-The application service behind the KioskController callback.
+The kiosk module's device-control use case in :sdk:kiosk:application. KioskControllerService
+implements KioskControllerContract over five technical contracts: it reads and caps the screen tree,
+takes a capped screenshot and performs one typed action, and it answers Unsupported from every
+member on a watch. The class owns the device caps and the action dispatch; it never decides which
+action to take, because the core chooses every step, and it never touches a platform type, because
+the adapters behind the contracts own those. The factory in the infrastructure project is its only
+constructor.
 
 ## Provides
 - readScreen, takeScreenshot and perform, the three methods the core calls back
@@ -183,8 +189,8 @@ The application service behind the KioskController callback.
 
 Created_on: 22nd-Oct-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 8th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tech Lead
 Review_date: N/A
 Domain_expert: Product Owner
@@ -214,36 +220,69 @@ import {project_package}.sdk.shared.core.domain.models.valueobjects.ScreenTree
 /**
  * The kiosk module's implementation of the core's KioskController callback.
  *
- * Purpose: The one path by which the core reads the screen, takes a screenshot and asks the
- * device to act. It applies the SDK's decision-27 caps on the tree, the text-entry guard before
- * every typed input, and the reply-notification delegation to `NotificationReplyService`, so the
- * generated callback adapter in `:sdk:shared:core:infrastructure` stays a thin synchronous
- * wrapper. The service holds the five capability ports rather than the adapters, so a test
- * substitutes the fakes and the same class runs on a JVM. It never throws to the callback: every
- * platform failure is a `PortError` and the adapter maps it onto the generated
- * `KioskControllerException`. On Wear (`isWear` true) each method answers `PortError.Unsupported`
- * before any platform call, so no phone-only component the manifest overlay removed is touched
- * (S-52, W2).
+ * Purpose: The one path by which the core reads the screen, takes a screenshot and asks the device
+ * to act. It applies the SDK's decision-27 caps on the tree, the text-entry guard before every
+ * typed input, and the reply-notification delegation to `NotificationReplyService`, so the
+ * generated callback adapter in `:sdk:shared:core:infrastructure` stays a thin synchronous wrapper.
+ * The service holds the five capability ports rather than the adapters, so a test substitutes the
+ * fakes and the same class runs on a JVM. It never throws to the callback: every platform failure
+ * is a `PortError` and the adapter maps it onto the generated `KioskControllerException`. On Wear
+ * (`isWear` true) each method answers `PortError.Unsupported` before any platform call, so no
+ * phone-only component the manifest overlay removed is touched (S-52, W2). It implements
+ * `KioskControllerContract`: `readScreen`, `takeScreenshot` and `perform`.
  *
- * Implements:
- * - `KioskControllerContract`: `readScreen`, `takeScreenshot`, `perform`
- *
- * Guarantees:
- * - `isWear = true` answers `PortError.Unsupported` from all three methods before a port call
- * - The node count, depth and text length are capped before a tree leaves the module
- * - The app's text-entry action asks `TextEntryAllowedSpec` first and refuses a secret or cross-app
+ * Use Case Responsibilities:
+ * - readScreen: copy the screen tree and cap it to MAX_NODES, MAX_DEPTH and MAX_NODE_TEXT_CHARS
+ *   before it leaves the module
+ * - takeScreenshot: capture through the screenshot contract with the caller's long edge
+ * - perform: run one typed Action and report the ActionOutcome
+ * - Answer Unsupported from all three members when the device is a watch, before any port call
+ * - Ask TextEntryAllowedSpec before the app's text-entry action and refuse a secret or cross-app
  *   field
- * - A reply notification with no key, no notification or no reply action answers
- *   `ActionOutcome.TargetMissing`, never an error
+ * - Answer ActionOutcome.TargetMissing, never an error, for a reply notification with no key, no
+ *   notification or no reply action
+ *
+ * Domain Coordination: The service applies the kernel caps of DeviceConstants to the tree it reads
+ * and dispatches the domain Action sealed type to the gesture contract; the text-entry guard
+ * TextEntryAllowedSpec is injected so every entry passes one rule before the text-input contract
+ * runs.
+ *
+ * Dependencies:
+ * - screenReader, screenshot, gestures, textInput and reply: the five technical contracts the kiosk
+ *   adapters implement
+ * - textEntryAllowed: the TextEntryAllowedSpec every text entry passes
+ * - isWear: the one watch flag DeviceFactory computed
+ *
+ * Workflow Description: Each member checks the watch flag first and returns Unsupported on a watch;
+ * otherwise it calls exactly one contract, maps a successful result where needed (the cap for the
+ * tree, Done for a tap) and returns the contract's PortError unchanged.
+ *
+ * Error Handling: Every failure is the PortError the contract returned, passed through unchanged;
+ * an unknown action is Unsupported. Nothing is thrown, logged here or converted into a module
+ * error.
+ *
+ * Ordering And Consistency: The service keeps no state between calls, so concurrent members do not
+ * interfere; the order of actions is the core's, and each call reads the screen as it is at that
+ * moment.
+ *
+ * Redaction: The service never logs: the tree, the screenshot and the text pass straight to the
+ * caller or the contract, and the adapters redact what they log through SdkLog.
  *
  * Threading: Every method hops to the main thread for the platform call through the port's
  * implementation and returns on the caller's dispatcher; the callback adapter runs the body under
  * `runBlocking` on its own dispatcher, so this service never blocks a thread it owns.
  *
+ * Cancellation: Cooperative: every member suspends only inside the contract it calls, so a
+ * cancelled caller stops at that call and the cancellation propagates unwrapped.
+ *
+ * Testing Support: A JVM test injects fake contracts and asserts the caps, the watch refusal and
+ * the action dispatch; the Robolectric kiosk tests reach it through DeviceFactory with the watch
+ * flag on and off.
+ *
  * Created_on: 22nd-Oct-2026
  * Created_by: Rusty
- * Updated_on: N/A
- * Updated_by: N/A
+ * Updated_on: 8th-Dec-2026
+ * Updated_by: Rusty
  * Reviewed_by: Tech Lead
  * Review_date: N/A
  * Domain_expert: Product Owner
@@ -389,6 +428,12 @@ example = """
 // android/sdk/members/application/src/main/kotlin/{project_package_path}/sdk/members/application/orchestration/services/SessionService.kt
 /*
 # SessionService
+The account use cases of the members module in :sdk:members:application. SessionService holds the
+latest handshake the core returned as a StateFlow, derives the feature flags from it, and exposes
+one suspend member per account operation that DefaultAccount calls by name: sign-in, one-time code,
+language, companion token and the device-authorization exchange. Every member returns Outcome with
+an ApplicationError, so the api layer maps one error type. The bodies of the account operations are
+the generated part of the template; the handshake and flag handling shown here is fixed.
 
 ## Provides
 - SessionService in :sdk:members:application
@@ -400,8 +445,8 @@ example = """
 
 Created_on: 22nd-Oct-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 8th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tech Lead
 Review_date: N/A
 Domain_expert: Product Owner
@@ -439,6 +484,52 @@ import {project_package}.sdk.shared.core.domain.models.valueobjects.Handshake
  * `AccountWiring` awaits it at Ready, and every successful read, an offline start's later one
  * included, replaces `handshake`, the state both `Account.handshake` and
  * `Account.supportedLanguages` derive from.
+ *
+ * Use Case Responsibilities:
+ * - readHandshake: read the core handshake, publish it and derive the feature flags
+ * - featureFlag and isFeatureEnabled: answer one flag as a StateFlow or a Boolean
+ * - The account operations DefaultAccount calls, one suspend member each
+ *
+ * Domain Coordination: The handshake is mapped from the shared core domain Handshake to the
+ * application HandshakeDto before it is published, so the api layer never sees a domain type; the
+ * flags are the handshake's feature list and nothing else.
+ *
+ * Dependencies:
+ * - core: CirculationCoreContract, the one port to the core every account operation and the
+ *   handshake read go through
+ *
+ * Workflow Description: readHandshake calls the core, maps a successful handshake to a DTO,
+ * publishes the feature flags and then the handshake state, and returns the DTO; a failure maps to
+ * ApplicationError and leaves both states as they were.
+ *
+ * Error Handling: A core failure becomes ApplicationError.from(error) and is returned, never
+ * thrown; the published handshake and flags keep their last successful values.
+ *
+ * Ordering And Consistency: The flag set and every flag state change together under one lock, and
+ * the flags are published before the handshake, so a collector of the handshake never sees flags
+ * older than it.
+ *
+ * Redaction: The service logs nothing; the handshake carries no credential and the account
+ * operations return their results to DefaultAccount without writing them anywhere.
+ *
+ * Threading: Any caller thread: the flag map and set are guarded by flagLock, the handshake state
+ * is a StateFlow, and the suspend members suspend only inside the core call.
+ *
+ * Cancellation: Cooperative: every member suspends only inside the contract it calls, so a
+ * cancelled caller stops at that call and the cancellation propagates unwrapped.
+ *
+ * Testing Support: A JVM test drives readHandshake against a controllable core and asserts the
+ * published DTO, the flag states and the unchanged state after a failure, as the members session
+ * tests do.
+ *
+ * Created_on: 22nd-Oct-2026
+ * Created_by: Rusty
+ * Updated_on: 8th-Dec-2026
+ * Updated_by: Rusty
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Product Owner
+ * Related_tickets: N/A
  */
 @OptIn({Project}InternalApi::class)
 @{Project}InternalApi
@@ -451,13 +542,67 @@ public class SessionService(
     private val handshakeState: MutableStateFlow<HandshakeDto?> = MutableStateFlow(null)
 
     /**
-     * The latest handshake a read returned: `null` until `readHandshake` first succeeds, then
-     * replaced by every later successful read, so a handshake recovered after an offline start
-     * reaches each collector of the account surface.
+     * The latest successful handshake, null until the first read succeeds; later successful reads
+     * replace it.
      */
     public val handshake: StateFlow<HandshakeDto?> = handshakeState.asStateFlow()
 
-    /** The one shared state of `flag`; it follows every later publish. */
+    /**
+     * One feature flag as a StateFlow.
+     *
+     * Purpose: Gives a surface a live view of one feature flag the handshake enabled: the returned
+     * StateFlow starts at the current answer and changes whenever a later handshake read enables or
+     * disables the flag, so a screen can hide a feature without polling.
+     *
+     * Parameters:
+     * - flag: the feature name as the core's handshake lists it
+     *
+     * Returns: A read-only StateFlow of whether the flag is enabled, one per name.
+     *
+     * Exceptions: None: it reads or creates one state under a lock and cannot fail.
+     *
+     * Workflow Orchestration: It looks up the flag's state under flagLock, creating one from the
+     * current enabled set when the name is new, and returns its read-only view; publishFeatureFlags
+     * later updates every state it created.
+     *
+     * Domain Coordination: The flag set comes from the shared core domain Handshake through
+     * readHandshake; this member only exposes it and applies no rule of its own, so a flag means
+     * exactly what the core's feature list says.
+     *
+     * Infrastructure Coordination:
+     * - None: no port or adapter is called; the state lives in the service
+     *
+     * Ordering And Consistency: The state is created and updated under the same lock, so a flag
+     * created during a publish starts from the new set.
+     *
+     * Input Validation: None needed: any name is accepted and an unknown one simply reads false
+     * until a handshake enables it.
+     *
+     * Error Handling: Nothing can fail: the lookup and the creation are in-memory operations under
+     * one lock, so no error type is returned and no caller needs a fallback.
+     *
+     * Side Effects: Creates and keeps one state per new flag name.
+     *
+     * Threading: Any thread: the map and the enabled set are guarded by flagLock, and the returned
+     * StateFlow may be collected on any dispatcher.
+     *
+     * Cancellation: Not a suspend function: it returns at once, so there is no suspension point a
+     * cancellation could stop.
+     *
+     * Visibility: Public and @{Project}InternalApi: DefaultAccount calls it, hosts cannot.
+     *
+     * Testing Support: A JVM test reads a flag before and after a handshake and asserts the state
+     * flips without a new subscription.
+     *
+     * Created_on: 22nd-Oct-2026
+     * Created_by: Rusty
+     * Updated_on: 8th-Dec-2026
+     * Updated_by: Rusty
+     * Reviewed_by: Tech Lead
+     * Review_date: N/A
+     * Domain_expert: Product Owner
+     * Related_tickets: N/A
+     */
     public fun featureFlag(flag: String): StateFlow<Boolean> = synchronized(flagLock) {
         flagStates.getOrPut(flag) { MutableStateFlow(flag in enabledFlags) }.asStateFlow()
     }
@@ -474,9 +619,63 @@ public class SessionService(
     }
 
     /**
-     * Reads the facts the core kept from its start-up handshake and publishes its feature flags
-     * and `handshake`. An offline start that holds no handshake yet answers the core's error and
-     * changes nothing; the first later read that succeeds publishes it.
+     * Reads the handshake and publishes it.
+     *
+     * Purpose: The one read of the core handshake: it maps the answer to HandshakeDto, publishes
+     * the feature flags and the handshake state, and returns the DTO, so Account.handshake and
+     * supportedLanguages follow every later successful read, not only the first one after
+     * initialize.
+     *
+     * Parameters:
+     * - None: the core supplies the handshake and the service publishes it
+     *
+     * Returns: Outcome.Ok with the published HandshakeDto, or Outcome.Err with the mapped
+     * ApplicationError when the core read fails.
+     *
+     * Exceptions: None thrown: a core failure is returned as ApplicationError; a cancellation
+     * propagates unwrapped.
+     *
+     * Workflow Orchestration: It calls core.handshake(), and on success maps the domain Handshake
+     * to the DTO, publishes the flags, sets the handshake state and returns the DTO; on failure it
+     * returns ApplicationError.from(error) and publishes nothing.
+     *
+     * Domain Coordination: The shared core domain Handshake is converted to the application DTO
+     * here, so no domain type crosses into the api layer and the flags come from its feature list.
+     *
+     * Infrastructure Coordination:
+     * - CirculationCoreContract.handshake, implemented over the UniFFI seam in
+     *   :sdk:shared:core:infrastructure
+     *
+     * Ordering And Consistency: Flags are published before the handshake state, so the two never
+     * disagree for a collector of the handshake, and a later read replaces both together.
+     *
+     * Input Validation: None: the service takes no input; the handshake fields are the core's and
+     * are copied without a second check.
+     *
+     * Error Handling: A failed read returns the mapped ApplicationError and keeps the last
+     * published handshake and flags unchanged, so a surface keeps showing the last good answer.
+     *
+     * Side Effects: Publishes the feature flags and the handshake state on success.
+     *
+     * Threading: Suspends on the caller's dispatcher inside the core call; the publish runs under
+     * flagLock and on the StateFlow.
+     *
+     * Cancellation: Cooperative: a cancelled caller stops at the core call and nothing is published
+     * for that read.
+     *
+     * Visibility: Public and @{Project}InternalApi: the account surface and the wiring call it.
+     *
+     * Testing Support: A JVM test answers the core with a handshake, then a failure, and asserts
+     * the published state keeps the first answer.
+     *
+     * Created_on: 22nd-Oct-2026
+     * Created_by: Rusty
+     * Updated_on: 8th-Dec-2026
+     * Updated_by: Rusty
+     * Reviewed_by: Tech Lead
+     * Review_date: N/A
+     * Domain_expert: Product Owner
+     * Related_tickets: N/A
      */
     public suspend fun readHandshake(): Outcome<HandshakeDto, ApplicationError> =
         when (val result = core.handshake()) {
@@ -534,6 +733,12 @@ public class SessionService(
 // android/sdk/kiosk/application/src/main/kotlin/{project_package_path}/sdk/kiosk/application/orchestration/services/DeviceComponentService.kt
 /*
 # DeviceComponentService
+The kiosk component service in :sdk:kiosk:application: the one application service the system-bound
+components reach through DeviceComponentRegistry. Its only member today, screenCall, pushes an
+incoming call to the core through CirculationCoreContract and turns any core failure into
+CallVerdict.ALLOW, so a screened call is never blocked because the core failed. The class holds no
+state, names no platform type and is built by the kiosk module factory, which installs it in the
+registry during initialize so every component finds the same instance.
 
 ## Provides
 - DeviceComponentService in :sdk:kiosk:application
@@ -545,8 +750,8 @@ public class SessionService(
 
 Created_on: 22nd-Oct-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 8th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tech Lead
 Review_date: N/A
 Domain_expert: Product Owner
@@ -572,6 +777,13 @@ public class DeviceComponentService(
 // android/sdk/lending/application/src/main/kotlin/{project_package_path}/sdk/lending/application/orchestration/services/CirculationEventsContract.kt
 /*
 # CirculationEventsContract
+The application-owned contract the lending api project reads events and approvals through, in
+:sdk:lending:application. It exposes the replay-zero event flow, the pendingApprovals state that
+stays null until the first successful read, the serialised syncApprovals window and
+requestApprovals, the background read that runs only while nothing is published, and
+onApprovalResolved. CoreEventRelayService is its one implementation; :sdk:lending:api depends on
+this interface, never on the relay class, so the api project never reaches a domain or
+infrastructure type, as the S-68 layering rule requires.
 
 ## Provides
 - CirculationEventsContract in :sdk:lending:application
@@ -583,8 +795,8 @@ public class DeviceComponentService(
 
 Created_on: 7th-Dec-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 8th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tech Lead
 Review_date: N/A
 Domain_expert: Product Owner
@@ -604,12 +816,37 @@ import {project_package}.sdk.lending.application.dtos.PendingApprovalDto
 /**
  * The event and approval face of the relay that `:sdk:lending:api` reads.
  *
- * Purpose: Names only application DTOs and kernel values, so `DefaultCirculation` compiles on
- * `implementation(project(":sdk:lending:application"))` alone: the relay class also implements the
- * domain `AgentEventSinkContract`, and an `:api` project never sees a domain project (S-68).
- * `CoreEventRelayService` is the one implementation; the runtime passes it as this contract.
- * Besides the event flow and the approval state it offers `syncApprovals` for a host's own read and
- * `requestApprovals` for the surface's background read at readiness and on each collector arrival.
+ * Purpose: The application-owned seam between the relay and :sdk:lending:api (S-68). The api layer
+ * reads the replay-zero events, the pending approvals and the read windows through this interface,
+ * so it depends on :sdk:lending:application alone and never on CoreEventRelayService or a domain
+ * type. The contract fixes the approval state's meaning: null until the core's first successful
+ * answer, then the open approvals newest first, with every change drained during a read applied
+ * again over that read's answer, whatever order the core answers arrive in.
+ *
+ * Contract Obligations:
+ * - events is replay zero and in core order
+ * - pendingApprovals stays null until a read succeeds and is newest first afterwards
+ * - syncApprovals and requestApprovals never let an older read publish after a newer one
+ *
+ * Methods:
+ * - syncApprovals: one serialised read window that returns the read's outcome
+ * - requestApprovals: the same window on the relay scope, only while nothing is published
+ * - onApprovalResolved: record a resolution the core confirmed
+ *
+ * Implementations:
+ * - CoreEventRelayService in this project, the only implementation
+ *
+ * Threading: events and pendingApprovals may be collected on any dispatcher; syncApprovals suspends
+ * the caller, requestApprovals and onApprovalResolved return at once.
+ *
+ * Created_on: 7th-Dec-2026
+ * Created_by: Rusty
+ * Updated_on: 8th-Dec-2026
+ * Updated_by: Rusty
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Product Owner
+ * Related_tickets: N/A
  */
 @{Project}InternalApi
 public interface CirculationEventsContract {
@@ -620,30 +857,193 @@ public interface CirculationEventsContract {
     public val pendingApprovals: StateFlow<List<PendingApprovalDto>?>
 
     /**
-     * Reads the open approvals through `read` and publishes the answer, sorted newest first and
-     * reconciled with every approval change the relay drained while the read was in flight;
-     * returns `read`'s answer. One read runs at a time, and a call returns only after the drain
-     * has published its answer, so a later call's read starts after the earlier publication.
+     * Runs one approval read inside the serialised read window.
+     *
+     * Purpose: The read DefaultCirculation calls for a host's approval refresh: it brackets the
+     * core read with start and end markers in the relay's inbox and waits until the drain has
+     * published the answer, so the next read cannot start while the state still shows the older
+     * answer.
+     *
+     * Parameters:
+     * - read: the core call that lists the open approvals; its error type is kept and returned
+     *   unchanged
+     *
+     * Returns: The read's own Outcome, after the answer, if any, has been published.
+     *
+     * Exceptions: None thrown by the window; a cancellation during the read propagates after the
+     * end marker is queued.
+     *
+     * Workflow Orchestration: Take the window mutex, queue the start marker, run read, queue the
+     * end marker with the answer, then wait without being cancellable for the drain's
+     * acknowledgement before the mutex is released.
+     *
+     * Domain Coordination: The answer is sorted newest first and every approval change drained
+     * during the read is applied over it by the relay, so a late answer never resurrects or erases
+     * an approval.
+     *
+     * Infrastructure Coordination:
+     * - The read lambda reaches the core through the api layer's port; the window adds no other
+     *   call
+     *
+     * Ordering And Consistency: Windows are serialised, so an older read never publishes after a
+     * newer one and a second read starts only after the first published.
+     *
+     * Input Validation: None: the read is supplied by the api layer and its result is published as
+     * the core returned it.
+     *
+     * Error Handling: A failed read publishes nothing and returns its error to the caller; the
+     * state keeps its previous value or stays null.
+     *
+     * Side Effects: Queues two markers and may publish a new pending-approvals list.
+     *
+     * Threading: Suspends the caller; the publication happens on the relay's drain coroutine on the
+     * SDK scope.
+     *
+     * Cancellation: A cancelled caller still holds the window until the drain acknowledges the end
+     * marker, then the cancellation propagates.
+     *
+     * Visibility: Public and @{Project}InternalApi: DefaultCirculation calls it, hosts cannot.
+     *
+     * Testing Support: Coroutine tests hold the drain on a manual dispatcher, cancel the caller and
+     * assert the next read sees the published answer.
+     *
+     * Created_on: 7th-Dec-2026
+     * Created_by: Rusty
+     * Updated_on: 8th-Dec-2026
+     * Updated_by: Rusty
+     * Reviewed_by: Tech Lead
+     * Review_date: N/A
+     * Domain_expert: Product Owner
+     * Related_tickets: N/A
      */
     public suspend fun <E> syncApprovals(
         read: suspend () -> Outcome<List<PendingApprovalDto>, E>,
     ): Outcome<List<PendingApprovalDto>, E>
 
     /**
-     * Starts one such read on the relay's scope and returns at once. The read runs only if no
-     * answer is published when its window opens, so a request made while another read is in
-     * flight costs nothing, and a failed read leaves `pendingApprovals` `null` for the next
-     * request to read again.
+     * Starts a background read while nothing is published.
+     *
+     * Purpose: Lets the surface end Loadable.Loading without a host call: DefaultCirculation calls
+     * it when the Ready graph builds the surface and whenever a collector arrives while the state
+     * is still null, and the read runs in the same window on the relay scope.
+     *
+     * Parameters:
+     * - read: the core call that lists the open approvals
+     *
+     * Returns: Nothing; the result appears on pendingApprovals when the background read succeeds
+     * and is published.
+     *
+     * Exceptions: None: the read runs on the relay scope and its failure publishes nothing.
+     *
+     * Workflow Orchestration: Launch on the relay scope, take the window mutex and, only if the
+     * state is still null inside the window, run the same read window as syncApprovals, markers and
+     * acknowledgement included.
+     *
+     * Domain Coordination: The answer is ordered newest first and merged with the changes drained
+     * during the read exactly as a syncApprovals answer is, so both paths publish the same list.
+     *
+     * Infrastructure Coordination:
+     * - The read lambda reaches the core through the api layer's port; nothing else is called
+     *
+     * Ordering And Consistency: An earlier read that already published ends the request inside the
+     * window, so no redundant read runs and no older answer is published.
+     *
+     * Input Validation: None: the read is supplied by the api layer, and its result is published
+     * only when it succeeds.
+     *
+     * Error Handling: A failed read publishes nothing and leaves the state null, so a later
+     * collector arrival or a retry starts another request.
+     *
+     * Side Effects: Launches one coroutine on the relay scope and may publish a list.
+     *
+     * Threading: Returns at once on the caller's thread; the read itself runs later on the SDK
+     * scope.
+     *
+     * Cancellation: The launched read ends when the relay scope is cancelled at shutdown; the
+     * caller has nothing to cancel.
+     *
+     * Visibility: Public and @{Project}InternalApi: DefaultCirculation calls it, hosts cannot.
+     *
+     * Testing Support: Coroutine tests assert one read at build time, a second on a collector
+     * arrival while null, and none once published.
+     *
+     * Created_on: 7th-Dec-2026
+     * Created_by: Rusty
+     * Updated_on: 8th-Dec-2026
+     * Updated_by: Rusty
+     * Reviewed_by: Tech Lead
+     * Review_date: N/A
+     * Domain_expert: Product Owner
+     * Related_tickets: N/A
      */
     public fun requestApprovals(read: suspend () -> Outcome<List<PendingApprovalDto>, *>)
 
-    /** Removes one decided approval, in order with the core's events. */
+    /**
+     * Records an approval resolution.
+     *
+     * Purpose: Removes a resolved approval from the published list and from every read in flight,
+     * so a late answer cannot bring it back. DefaultCirculation calls it after the core confirmed
+     * an approve or deny for the id, and never for an unconfirmed one.
+     *
+     * Parameters:
+     * - id: the ApprovalId the core confirmed as resolved
+     *
+     * Returns: Nothing; the change is applied by the relay's drain in core order.
+     *
+     * Exceptions: None: the change is queued with trySend and a closed inbox refuses it quietly.
+     *
+     * Workflow Orchestration: Queue a resolution input; the drain removes the id from the published
+     * list and adds the change to every open read so it is applied again over that read's answer.
+     *
+     * Domain Coordination: Nothing is decided here: the core already resolved the approval and the
+     * relay only reflects it in the published list and in every change log of a read still in
+     * flight.
+     *
+     * Infrastructure Coordination:
+     * - None: no port is called; the relay's inbox carries the change
+     *
+     * Ordering And Consistency: The resolution is ordered with the core events in the same inbox,
+     * so the published list matches the event order.
+     *
+     * Input Validation: None: the id came from a core answer and is applied as the core confirmed
+     * it, without a second check.
+     *
+     * Error Handling: After shutdown the inbox is cancelled and the change is dropped, which is
+     * correct because nothing is published any more.
+     *
+     * Side Effects: Queues one input that changes the published list.
+     *
+     * Threading: Returns at once on the caller's thread; the drain applies the change later on the
+     * SDK scope.
+     *
+     * Cancellation: Not a suspend function: nothing waits, so there is nothing to cancel.
+     *
+     * Visibility: Public and @{Project}InternalApi: DefaultCirculation calls it, hosts cannot.
+     *
+     * Testing Support: Coroutine tests resolve an id while a read is in flight and assert that the
+     * late answer does not resurrect it.
+     *
+     * Created_on: 7th-Dec-2026
+     * Created_by: Rusty
+     * Updated_on: 8th-Dec-2026
+     * Updated_by: Rusty
+     * Reviewed_by: Tech Lead
+     * Review_date: N/A
+     * Domain_expert: Product Owner
+     * Related_tickets: N/A
+     */
     public fun onApprovalResolved(id: ApprovalId)
 }
 
 // android/sdk/lending/application/src/main/kotlin/{project_package_path}/sdk/lending/application/orchestration/services/CoreEventRelayService.kt
 /*
 # CoreEventRelayService
+The lending module's relay from core events to the api layer, in :sdk:lending:application.
+CoreEventRelayService drains one unlimited inbox in core order on the SDK scope: it emits every
+CoreEvent on a replay-zero flow and keeps the one pending-approval state, applying every approval
+change it drained during a read again over that read's answer. One coroutine Mutex serialises the
+read windows and each window waits, without being cancellable, until the drain has published its
+answer, so an older read never publishes after a newer one. The relay owns no business rule.
 
 ## Provides
 - CoreEventRelayService in :sdk:lending:application
@@ -655,8 +1055,8 @@ public interface CirculationEventsContract {
 
 Created_on: 22nd-Oct-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 8th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tech Lead
 Review_date: N/A
 Domain_expert: Product Owner
@@ -666,6 +1066,7 @@ package {project_package}.sdk.lending.application.orchestration.services
 
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.Flow
@@ -678,6 +1079,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 
 import {project_package}.sdk.kernel.annotations.{Project}InternalApi
 import {project_package}.sdk.kernel.interfaces.technicalcontracts.Clock
@@ -705,6 +1107,52 @@ import {project_package}.sdk.shared.core.domain.models.valueobjects.CoreEvent
  * read starts after the first has published, while event delivery never waits for the window. The
  * state stays `null` until the first successful answer, and the list is newest first, a snapshot
  * sorted by `requestedAt` before the drained changes are applied.
+ *
+ * Use Case Responsibilities:
+ * - Deliver every CoreEvent in core order on a replay-zero flow
+ * - Own the pending-approval state and its read windows
+ * - Apply every approval change drained during a read over that read's answer
+ *
+ * Domain Coordination: An ApprovalRequested event becomes a PendingApprovalDto through
+ * CirculationEventMapper with the injected clock, and a snapshot is ordered newest first by
+ * requestedAt; the relay never decides an approval and never filters an event.
+ *
+ * Dependencies:
+ * - scope: the SDK scope the drain and background reads run on
+ * - clock: the Clock that stamps a requested approval
+ *
+ * Workflow Description: The drain waits for startDelivery, then takes inputs in order: events are
+ * emitted and recorded, start markers open a change log, end markers publish the answer with the
+ * logged changes applied and complete the window's acknowledgement.
+ *
+ * Error Handling: A failed read publishes nothing; an undelivered end marker completes its
+ * acknowledgement through onUndeliveredElement, and every input after shutdown is refused quietly.
+ *
+ * Ordering And Consistency: Events, markers and resolutions share one inbox, so the state follows
+ * core order; the window mutex and the non-cancellable acknowledgement keep reads from publishing
+ * out of order.
+ *
+ * Redaction: The relay logs nothing; events and approval summaries pass to the api layer, which
+ * applies the redaction rules before anything reaches a log line.
+ *
+ * Threading: onEvent and onApprovalResolved run on the caller's thread and only queue; the drain
+ * runs on the SDK scope and is the only writer of the state and the change logs.
+ *
+ * Cancellation: Cancelling the SDK scope stops the drain, cancels the inbox and completes every
+ * pending acknowledgement, so no read window outlives the scope.
+ *
+ * Testing Support: Coroutine tests drive it with a held dispatcher and real scheduling: initial and
+ * collector-arrival reads, newest-first sorting, reconciliation during a read and a cancelled
+ * caller that keeps the window until publication.
+ *
+ * Created_on: 22nd-Oct-2026
+ * Created_by: Rusty
+ * Updated_on: 8th-Dec-2026
+ * Updated_by: Rusty
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Product Owner
+ * Related_tickets: N/A
  */
 @OptIn({Project}InternalApi::class)
 @{Project}InternalApi
@@ -802,7 +1250,56 @@ public class CoreEventRelayService(
      *
      * Purpose: `EventsWiring` calls it from its collector's `onSubscription`, so the events the
      * core raised while the graph was being built wait in the inbox instead of reaching a
-     * replay-zero flow nobody collects yet.
+     * replay-zero flow nobody collects yet. A second call finds the delivery already started and
+     * changes nothing.
+     *
+     * Parameters:
+     * - None: it completes the relay's own delivery gate
+     *
+     * Returns: Nothing; the drain begins taking the queued inputs when it next runs on the SDK
+     * scope.
+     *
+     * Exceptions: None: completing a CompletableDeferred twice is a no-op and never throws.
+     *
+     * Workflow Orchestration: It completes the delivery deferred the drain awaits; the drain then
+     * processes every queued input in order, events, markers and resolutions included, and
+     * continues with new ones as they arrive.
+     *
+     * Domain Coordination: No domain rule applies: the gate only decides when the queued core
+     * events start flowing to the subscriber; the mapping and the approval rules run in the drain.
+     *
+     * Infrastructure Coordination:
+     * - None: no port is called; the inbox already holds the queued inputs
+     *
+     * Ordering And Consistency: Inputs queued before the call are delivered first and in core
+     * order, so the subscriber sees no gap and no reordering.
+     *
+     * Input Validation: None: the call takes no input and may arrive before or after any queued
+     * event or read marker.
+     *
+     * Error Handling: Nothing can fail: it is a single idempotent completion of a deferred the
+     * relay owns, and a repeated call changes nothing.
+     *
+     * Side Effects: Releases the drain once for the life of the relay.
+     *
+     * Threading: Any thread; the drain resumes on the SDK scope, never on the caller's thread,
+     * after the call returns.
+     *
+     * Cancellation: Not a suspend function: it returns at once, so there is nothing to cancel.
+     *
+     * Visibility: Public and @{Project}InternalApi: EventsWiring calls it, hosts cannot.
+     *
+     * Testing Support: Coroutine tests queue events before and after the call and assert that the
+     * subscriber receives all of them, in order.
+     *
+     * Created_on: 22nd-Oct-2026
+     * Created_by: Rusty
+     * Updated_on: 8th-Dec-2026
+     * Updated_by: Rusty
+     * Reviewed_by: Tech Lead
+     * Review_date: N/A
+     * Domain_expert: Product Owner
+     * Related_tickets: N/A
      */
     public fun startDelivery() {
         delivery.complete(Unit)
@@ -831,7 +1328,9 @@ public class CoreEventRelayService(
      * cannot start while `pendingApprovals` still shows the older state. The markers go through
      * the same inbox as the events, so the end marker reaches the drain after every approval
      * change drained during the read, and the acknowledgement is completed by the drain or, when
-     * the drain has stopped, by the refused or undelivered marker, so the wait always ends.
+     * the drain has stopped, by the refused or undelivered marker, so the wait always ends. The
+     * wait runs `NonCancellable`: cancelling the caller cannot release the window before the
+     * drain has acknowledged the end marker.
      */
     private suspend fun <E> readInWindow(
         read: suspend () -> Outcome<List<PendingApprovalDto>, E>,
@@ -848,7 +1347,9 @@ public class CoreEventRelayService(
                 published.complete(Unit)
             }
         }
-        published.await()
+        // Invariant: a cancelled caller still holds the window until the drain acknowledges the
+        // end marker; the drain, or the inbox's cancellation on shutdown, always completes it.
+        withContext(NonCancellable) { published.await() }
         return result
     }
 
@@ -886,6 +1387,12 @@ public class CoreEventRelayService(
 // android/sdk/lending/application/src/main/kotlin/{project_package_path}/sdk/lending/application/orchestration/services/NotificationService.kt
 /*
 # NotificationService
+The lending notification use case in :sdk:lending:application. NotificationService receives every
+mapped CirculationEventDto from the events wiring and decides, through its generated body, which
+event becomes a local notification: an approval prompt or a desk digest built by the infrastructure
+notification factory and posted by its adapter. The class holds no platform type and no state of its
+own; the event mapping and the channel choice stay in the generated body, and a host never calls it
+directly. The events wiring is its only caller.
 
 ## Provides
 - NotificationService in :sdk:lending:application
@@ -897,8 +1404,8 @@ public class CoreEventRelayService(
 
 Created_on: 22nd-Oct-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 8th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tech Lead
 Review_date: N/A
 Domain_expert: Product Owner
@@ -918,6 +1425,12 @@ public class NotificationService {
 // android/sdk/kiosk/application/src/main/kotlin/{project_package_path}/sdk/kiosk/application/orchestration/services/OverlayService.kt
 /*
 # OverlayService
+The kiosk overlay use case in :sdk:kiosk:application. OverlayService turns each CoreEvent of a
+running agent into an overlay state and renders or dismisses it through OverlayHostContract, the
+contract whose implementation the kiosk factory chooses on every render. It exposes visible from the
+host, so the surface can show whether an overlay is up. The class holds no window, no platform type
+and no business rule of its own: the core decides what happens next, and the overlay only reflects
+the state the events report on the device screen.
 
 ## Provides
 - OverlayService in :sdk:kiosk:application
@@ -929,8 +1442,8 @@ public class NotificationService {
 
 Created_on: 22nd-Oct-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 8th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tech Lead
 Review_date: N/A
 Domain_expert: Product Owner

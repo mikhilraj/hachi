@@ -155,8 +155,13 @@ the `PortError` variants the operation can answer.
 output_example = """
 // android/sdk/shared/gate/domain/src/main/kotlin/{project_package_path}/sdk/shared/gate/domain/interfaces/businesscontracts/PermissionGateContract.kt
 /*
-# PermissionGateContract
-The gate the agent asks before a run or a capture starts.
+# Shared Gate Contract: PermissionGateContract
+Declares PermissionGateContract, the business contract the lending and kiosk modules ask before a
+run or a capture starts, in :sdk:shared:gate:domain. check reads one live snapshot of exactly the
+special accesses an operation needs and answers a PortError when a probe cannot run, and mayStartRun
+decides the run rule from that snapshot without probing again. Living in the shared gate domain
+keeps the lending and entry modules from importing each other, and the contract names no platform
+type, because PermissionWatchService in the entry module does the probing.
 
 ## Provides
 - One question and one answer: is every permission this operation needs granted?
@@ -170,8 +175,8 @@ The gate the agent asks before a run or a capture starts.
 
 Created_on: 22nd-Oct-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 8th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tech Lead
 Review_date: N/A
 Domain_expert: Product Owner
@@ -188,31 +193,47 @@ import {project_package}.sdk.shared.gate.domain.models.valueobjects.PermissionSn
 /**
  * The permission gate between the lending, the kiosk and the entry module.
  *
- * Purpose: Declares the one question the lending's `StartRunHandler` and the kiosk's capture
- * relays ask the entry module: whether the special accesses an operation needs are currently
- * granted, and when they are not, which one is missing. Implementing it in `shared/gate/domain`
- * means the lending module never imports `:sdk:entry:*` and the entry module never imports the
- * lending;
- * both depend on this interface, and `ComponentsPhase` binds the one implementation
- * (`PermissionWatchService`) into both wirings. The contract carries a `PermissionSnapshot`
- * rather than a Boolean so a caller can show the user the system screen for the missing access,
- * and it answers `PortError` because a probe can fail (a service not bound, a role manager
- * unavailable) without the permission being denied.
+ * Purpose: Declares the one question the lending's `StartRunHandler` and the kiosk's capture relays
+ * ask the entry module: whether the special accesses an operation needs are currently granted, and
+ * when they are not, which one is missing. Implementing it in `shared/gate/domain` means the
+ * lending module never imports `:sdk:entry:*` and the entry module never imports the lending; both
+ * depend on this interface, and the runtime binds the one implementation, `PermissionWatchService`,
+ * into both wirings. The contract carries a `PermissionSnapshot` rather than a Boolean so a caller
+ * can show the user the system screen for the missing access, and it answers `PortError` because a
+ * probe can fail (a service not bound, a role manager unavailable) without the permission being
+ * denied.
  *
- * Implementations: `PermissionWatchService` in `:sdk:entry:application` (the only one).
+ * Business Rules:
+ * - A run or a capture starts only when every special access it needs is granted
+ * - A missing access is named through the snapshot, so the host opens the right system screen
+ * - A probe that cannot run is a `PortError`, never a denial, so the user is never told to grant an
+ *   access already held
  *
- * Guarantees:
+ * Contract Guarantees:
  * - `check` reads the live platform state on every call; it never serves a cached grant
  * - The returned snapshot is taken at one instant, so two questions in one step agree
  * - A probe failure is a `PortError`, never `PermissionState.Denied`
+ *
+ * Implementation Responsibilities:
+ * - `PermissionWatchService` in `:sdk:entry:application` is the only implementation
+ * - It probes the platform on the main thread for every call and returns on the caller's dispatcher
+ * - It never caches a grant and decides nothing beyond `mayStartRun`'s rule
+ *
+ * Usage Context:
+ * - `StartRunHandler` in the lending module, before `startRun`
+ * - The kiosk module's capture relays, before a capture starts
+ *
+ * Methods:
+ * - `check(required)`: one live snapshot of exactly the requested permissions, or a `PortError`
+ * - `mayStartRun(snapshot)`: the run rule, decided from a snapshot without probing again
  *
  * Threading: The implementation hops to the main thread for the platform probes and returns on
  * the caller's dispatcher; the interface itself names no dispatcher.
  *
  * Created_on: 22nd-Oct-2026
  * Created_by: Rusty
- * Updated_on: N/A
- * Updated_by: N/A
+ * Updated_on: 8th-Dec-2026
+ * Updated_by: Rusty
  * Reviewed_by: Tech Lead
  * Review_date: N/A
  * Domain_expert: Product Owner
@@ -237,12 +258,43 @@ public interface PermissionGateContract {
      * `PortError.Unavailable` when the platform probe cannot run (the access service is not bound
      * yet), or `PortError.Denied` when the platform refuses the probe itself.
      *
+     * Behaviour: Probe the platform for each requested permission on the main thread Record every
+     * state with the instant the snapshot was taken Answer the snapshot, or the `PortError` of a
+     * probe that could not run
+     *
+     * Business Rules:
+     * - An empty set is allowed and answers a snapshot with no entries
+     * - Every answer is live: a grant is never served from a cache
+     *
+     * Validation: No input validation: every `PermissionKind` is a valid question A probe that
+     * cannot run answers `PortError.Unavailable`; a refused probe answers `PortError.Denied`
+     *
+     * Exceptions:
+     * - None for an expected failure: a probe failure is an `Err`; only cancellation propagates
+     *
+     * Side Effects:
+     * - None on the device: it only reads platform state and changes no permission or setting
+     *
+     * Pre/Post Conditions: Nothing is required before the call; when the access service is not
+     * bound yet it answers `PortError.Unavailable`, and afterwards the snapshot holds exactly one
+     * entry per requested permission, taken at one instant.
+     *
+     * Threading: Suspends; the implementation hops to the main thread for the probes and resumes on
+     * the caller's dispatcher.
+     *
      * Cancellation: Cancelling interrupts the probe hop; the platform state is unchanged.
+     *
+     * Visibility: Public on a shared gate contract, so the lending and kiosk modules call it
+     * without importing the entry module.
+     *
+     * Usage Context:
+     * - `StartRunHandler`, before it asks `mayStartRun` and calls `startRun`
+     * - The kiosk capture relays, before a screenshot or a screen read
      *
      * Created_on: 22nd-Oct-2026
      * Created_by: Rusty
-     * Updated_on: N/A
-     * Updated_by: N/A
+     * Updated_on: 8th-Dec-2026
+     * Updated_by: Rusty
      * Reviewed_by: Tech Lead
      * Review_date: N/A
      * Domain_expert: Product Owner
@@ -265,10 +317,39 @@ public interface PermissionGateContract {
      * `true` when every required permission is `Granted` and no conflicting host is present;
      * `false` otherwise.
      *
+     * Behaviour: Read each required permission's state from the snapshot Answer `true` only when
+     * every required permission is `Granted` and no conflicting host is present Never probe the
+     * platform again
+     *
+     * Business Rules:
+     * - The run rule lives on the contract, so the device and the agent cannot decide it
+     *   differently
+     * - Denied and not-asked both refuse the run
+     *
+     * Validation: No validation beyond reading the snapshot: an absent entry counts as not granted
+     *
+     * Exceptions:
+     * - None: it reads an immutable snapshot and answers a Boolean, so no input can make it throw
+     *
+     * Side Effects:
+     * - None: it never probes the platform, writes no log line and changes no state anywhere
+     *
+     * Pre/Post Conditions: Before the call the snapshot came from `check` for the run's required
+     * set; afterwards it is unchanged, and the answer depends on it alone.
+     *
+     * Threading: Pure and non-suspending, so any thread may call it with a snapshot in hand.
+     *
+     * Visibility: Public on a shared gate contract, so the lending and kiosk modules call it
+     * without importing the entry module.
+     *
+     * Usage Context:
+     * - `StartRunHandler`, after `check`, to decide whether `startRun` may run
+     * - Tests that assert the run rule from a snapshot they build
+     *
      * Created_on: 22nd-Oct-2026
      * Created_by: Rusty
-     * Updated_on: N/A
-     * Updated_by: N/A
+     * Updated_on: 8th-Dec-2026
+     * Updated_by: Rusty
      * Reviewed_by: Tech Lead
      * Review_date: N/A
      * Domain_expert: Product Owner
@@ -287,10 +368,18 @@ and is one of the two gates a run asks before `startRun` (blueprint §4.1
 example = """
 // android/sdk/shared/gate/domain/src/main/kotlin/{project_package_path}/sdk/shared/gate/domain/interfaces/businesscontracts/ConsentGateContract.kt
 /*
-# ConsentGateContract
+# Shared Gate Contract: ConsentGateContract
+Declares ConsentGateContract, the second gate a run asks before startRun, in
+:sdk:shared:gate:domain: whether the user granted the sharing purposes an operation needs. check
+answers for a set of purposes through an Outcome with PortError, and isGranted answers one purpose
+as a Boolean. Like the permission gate it lives in the shared gate domain, so the modules that ask
+never import the module that records consent, and it names no platform or storage type. Every
+implementation reads the recorded consent and never grants a purpose itself.
 
 ## Provides
-- ConsentGateContract in :sdk:shared:gate:domain
+- ConsentGateContract in :sdk:shared:gate:domain: check for a set of sharing purposes and isGranted
+  for one
+- The second gate a run asks before startRun, beside the permission gate
 
 ## Architecture Layer: domain
 ## Bounded Context: shared:gate
@@ -299,8 +388,8 @@ example = """
 
 Created_on: 22nd-Oct-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 8th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tech Lead
 Review_date: N/A
 Domain_expert: Product Owner

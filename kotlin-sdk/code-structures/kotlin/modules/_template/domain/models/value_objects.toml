@@ -161,13 +161,21 @@ output_example = """
 // android/sdk/kiosk/domain/src/main/kotlin/{project_package_path}/sdk/kiosk/domain/models/
 // valueobjects/OverlayState.kt
 /*
-# OverlayState
-What the SDK's overlay window is showing at one instant.
+# OverlayState (overlay value object)
+Declares OverlayState, the validated state the kiosk overlay renders, in :sdk:kiosk:domain. It
+carries the overlay status, a trimmed status text of at most 160 characters, an optional approval
+prompt, an optional block screen with its end time and the optional run id. The private constructor
+and the companion's of keep every combination consistent: a block needs an end time, BLOCKED needs a
+block screen, and an approval never appears on a blocked overlay, so an adapter can render any
+instance without checking it again. It is a value of the domain layer: it imports no Android,
+application or api type, and every layer above passes it by value without copying it into a second
+representation.
 
 ## Provides
-- The status line and its stop control while a run is alive
-- The approval prompt (`OverlayApprovalPrompt`) when the core asks for a decision
-- The block screen when a reading-time rule refuses an app, with its until timestamp
+- OverlayState with its companion of(status, statusText, approval, block, blockUntil, runId), which
+  returns Outcome with a DeviceError.InvalidOverlay reason for every refused combination
+- No import of an Android, application or api type, so the domain and every layer above it can carry
+  the value unchanged
 
 ## Architecture Layer: domain
 ## Bounded Context: kiosk
@@ -176,8 +184,8 @@ What the SDK's overlay window is showing at one instant.
 
 Created_on: 22nd-Oct-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 8th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tech Lead
 Review_date: N/A
 Domain_expert: Product Owner
@@ -195,39 +203,57 @@ import {project_package}.sdk.kiosk.domain.models.types.enums.OverlayStatus
 /**
  * The content the overlay window shows, as one immutable value.
  *
- * Purpose: Gives the overlay host one value to render instead of a set of independent flags,
- * so the status line, the stop control, the approval prompt and the reading-time block screen can
- * never be visible together in a combination the rules forbid. `OverlayService` builds this value
- * from the current run and the latest core event and hands it to `OverlayHostContract`; the
- * adapter only paints it. A block screen always carries the instant it lifts (a focus schedule
- * may lift it later); an approval prompt always carries the summary the notification shows. The
- * private constructor plus `of` keeps a caller from creating an empty overlay or a block screen
- * with no until time.
+ * Purpose: Gives the overlay host one value to render instead of a set of independent flags, so the
+ * status line, the stop control, the approval prompt and the reading-time block screen can never be
+ * visible together in a combination the rules forbid. `OverlayService` builds this value from the
+ * current run and the latest core event and hands it to `OverlayHostContract`, whose `render` only
+ * paints it. A block screen always carries the instant it lifts (a focus schedule may lift it
+ * later); an approval prompt always carries the summary the notification shows. The private
+ * constructor plus `of` keeps a caller from creating an empty overlay or a block screen with no
+ * until time.
  *
- * Invariants:
- * - A block screen replaces the status line exactly while `status` is `BLOCKED`
- * - `approval` is present only while `status` is `RUNNING` or `WAITING_FOR_APPROVAL`
- * - `blockUntil` is present exactly when the block screen is shown
+ * Immutability: A data class with val properties only, so an instance never changes after
+ * construction and every update is a new value created through the same checked path.
  *
- * Business Implications:
+ * Equality: Generated data-class equality over all six properties, so two states with the same
+ * status, text, prompt, block, end time and run are equal.
+ *
+ * Validation Rules:
+ * - statusText is trimmed and must be non-empty and at most 160 characters
+ * - A block needs a blockUntil and a blockUntil needs a block
+ * - BLOCKED needs a block screen, and a block needs the BLOCKED status
+ * - An approval prompt never appears on a BLOCKED overlay
+ *
+ * Business Rules:
+ * - A blocked overlay always says why and until when it blocks
+ * - The overlay never asks for a decision while it blocks the screen
  * - A user sees one message at a time, never two overlapping prompts
  * - A block screen cannot appear without the time it lifts, so a user is never stuck
- * - An approval prompt cannot outlive the run that asked for it
+ * - A dismissed prompt is posted again only when the core repeats `ApprovalRequested`
  *
- * Recovery Guidance:
- * - A stale overlay after process death is rebuilt by ComponentsPhase from `OverlayService`
- * - A dismissed prompt is re-posted only when the core repeats `ApprovalRequested`
+ * Construction: Only through OverlayState.of, which returns Outcome with a
+ * DeviceError.InvalidOverlay reason; the constructor is private and copy keeps that visibility
+ * through @ConsistentCopyVisibility. A caller handles the Err branch; it never constructs an
+ * unchecked state.
  *
- * Usage Context:
- * - `OverlayService` building the state and `OverlayHostContract.render` painting it
- * - The accessibility overlay adapter and the alert-window fallback, which share the value
+ * Properties: status, statusText, approval, block, blockUntil and runId, each immutable and checked
+ * together by of. None is mutable; a new state replaces the old one on every render.
  *
- * Threading: Immutable; built and read on the main thread.
+ * Methods:
+ * - None besides the generated data-class members; of on the companion is the only construction
+ *   path
+ * - The companion holds the private 160-character cap the status text is checked against
+ *
+ * Implements:
+ * - Nothing: a plain data class with no interface
+ *
+ * Threading: Immutable, so any thread may read and share it without a lock or a copy. The overlay
+ * adapters read it on main.
  *
  * Created_on: 22nd-Oct-2026
  * Created_by: Rusty
- * Updated_on: N/A
- * Updated_by: N/A
+ * Updated_on: 8th-Dec-2026
+ * Updated_by: Rusty
  * Reviewed_by: Tech Lead
  * Review_date: N/A
  * Domain_expert: Product Owner
@@ -276,26 +302,35 @@ public data class OverlayState private constructor(
     /**
      * The validated construction path.
      *
-     * Purpose: Enforces the three invariants before a state reaches the overlay host, so a
-     * renderer never has to defend against a contradictory value. The status text is length-capped
-     * here because infrastructure would otherwise need the cap, and a block screen with no until
-     * time is refused rather than defaulted.
+     * Purpose: Enforces the three invariants before a state reaches the overlay host, so a renderer
+     * never has to defend against a contradictory value. The status text is length-capped here
+     * because infrastructure would otherwise need the cap, and a block screen with no until time is
+     * refused rather than defaulted. It takes the status, the status text of 1 to 160 UTF-16 code
+     * units after trimming, the optional prompt, block and lift time, and the run, and answers
+     * `Outcome.Ok(OverlayState)` or `Outcome.Err(DeviceError.InvalidOverlay(reason))`.
      *
-     * Parameters:
-     * - `status`: what the overlay does now
-     * - `statusText`: the line the host renders, 1–160 UTF-16 code units after trimming
-     * - `approval`: the prompt, or `null`
-     * - `block`: the block screen, or `null`
-     * - `blockUntil`: the lift time, present exactly with `block`
+     * Responsibilities:
+     * - Own the one construction path of OverlayState
+     * - Trim the status text and refuse an empty or over-long one
+     * - Refuse every inconsistent combination of status, block, end time and approval
      *
-     * Returns:
-     * `Outcome.Ok(OverlayState)` when the invariants hold; otherwise
-     * `Outcome.Err(DeviceError.InvalidOverlay(reason))`.
+     * Implementation Details: of trims the text, checks its length against MAX_STATUS_TEXT_LENGTH,
+     * then checks the block and end-time pair, the BLOCKED status against the block, and the
+     * approval against the status, returning the first refusal it finds.
+     *
+     * Error Handling: Every refusal is Outcome.Err(DeviceError.InvalidOverlay(reason)) with one
+     * OverlayInvalidReason; nothing is thrown. The caller receives the first refusal found, so one
+     * call reports one reason.
+     *
+     * Members:
+     * - of(status, statusText, approval, block, blockUntil, runId): the factory
+     * - MAX_STATUS_TEXT_LENGTH: the private 160-character cap
+     * - No other member: the companion holds no state and creates nothing else
      *
      * Created_on: 22nd-Oct-2026
      * Created_by: Rusty
-     * Updated_on: N/A
-     * Updated_by: N/A
+     * Updated_on: 8th-Dec-2026
+     * Updated_by: Rusty
      * Reviewed_by: Tech Lead
      * Review_date: N/A
      * Domain_expert: Product Owner
@@ -366,10 +401,20 @@ or plain shape and gains its members when the rule that owns them does.
 example = """
 // android/sdk/shared/core/domain/src/main/kotlin/{project_package_path}/sdk/shared/core/domain/models/valueobjects/ScreenBounds.kt
 /*
-# ScreenBounds
+# ScreenBounds (screen value object)
+Declares ScreenBounds, the pixel rectangle of one node on the screen, in :sdk:shared:core:domain. It
+carries the left, top, right and bottom edges in screen coordinates exactly as the accessibility
+node reported them, so the screen reader can compare a focused editor's position with the node the
+core approved and the core can reason about layout. The record mirrors the rust-sdk screen bounds
+field for field and applies no rule of its own. It is a value of the domain layer: it imports no
+Android, application or api type, and every layer above passes it by value without copying it into a
+second representation.
 
 ## Provides
-- The absolute left, top, right and bottom edges of a UI node, in integer screen pixels
+- ScreenBounds(left, top, right, bottom), the screen rectangle of one UiNode in pixels, copied from
+  the platform node without any scaling or rounding
+- No import of an Android, application or api type, so the domain and every layer above it can carry
+  the value unchanged
 
 ## Architecture Layer: domain
 ## Bounded Context: shared:core
@@ -378,8 +423,8 @@ example = """
 
 Created_on: 22nd-Oct-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 8th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tech Lead
 Review_date: N/A
 Domain_expert: Product Owner
@@ -390,12 +435,54 @@ package {project_package}.sdk.shared.core.domain.models.valueobjects
 /**
  * Absolute pixel edges in the order of the bridge BoundsRecord.
  *
- * Purpose: Carries one node's or window's rectangle across the bridge in the left, top, right and
- * bottom order the core's `BoundsRecord` uses, so the mapper copies four integers and never
- * reorders them. The values are absolute screen pixels as the platform reported them, not
- * density-independent units; a gesture adapter computes the centre from them, and an empty or
- * inverted rectangle is passed on unchanged for the core to judge. It holds no platform `Rect`, so
- * the domain stays JVM-only.
+ * Purpose: The pixel rectangle of one copied accessibility node, in screen coordinates, exactly as
+ * the platform node reported it through getBoundsInScreen. The screen reader compares a focused
+ * editor's bounds with the node the core approved before it types, and the core uses the rectangles
+ * to reason about layout. The record mirrors the rust-sdk screen bounds field for field and applies
+ * no rule, scaling or rounding of its own, so the four edges always match what the platform
+ * measured. The core receives the same values the reader compared.
+ *
+ * Immutability: A data class with val properties only, so an instance never changes after
+ * construction and every update is a new value created through the same checked path.
+ *
+ * Equality: Generated data-class equality over the four edges, so two bounds are equal when every
+ * edge is equal. The comparison is exact, with no tolerance for a one-pixel move.
+ *
+ * Validation Rules:
+ * - None: the edges are copied from the platform node unchanged, so an empty or inverted rectangle
+ *   is reported as the platform gave it
+ * - The record never reorders or clamps the edges
+ *
+ * Business Rules:
+ * - The text-entry check requires the focused editor's bounds to equal the approved node's bounds
+ *   before it types
+ * - A moved editor fails the check, so text is never typed into a field that shifted after the core
+ *   chose it
+ *
+ * Construction: The public constructor, called by the tree copier for every node it copies; there
+ * is no factory because there is nothing to check. A test builds one directly with four integers.
+ *
+ * Properties: left, top, right and bottom: Int pixel edges in screen coordinates. They are vals set
+ * once by the constructor and never change afterwards.
+ *
+ * Methods:
+ * - None besides the generated data-class members: equals, hashCode, toString, copy and the four
+ *   component functions
+ * - No custom member: the record adds no behaviour to its four edges
+ *
+ * Implements:
+ * - Nothing: a plain data class with no interface
+ *
+ * Threading: Immutable, so any thread may read and share it without a lock or a copy.
+ *
+ * Created_on: 22nd-Oct-2026
+ * Created_by: Rusty
+ * Updated_on: 8th-Dec-2026
+ * Updated_by: Rusty
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Product Owner
+ * Related_tickets: N/A
  */
 public data class ScreenBounds(
     public val left: Int,
@@ -406,10 +493,20 @@ public data class ScreenBounds(
 
 // android/sdk/shared/core/domain/src/main/kotlin/{project_package_path}/sdk/shared/core/domain/models/valueobjects/UiNode.kt
 /*
-# UiNode
+# UiNode (screen value object)
+Declares UiNode, one node of a copied screen tree, in :sdk:shared:core:domain. It carries the node's
+id, class, optional text, description and resource id, its bounds, package and window, its
+clickable, editable, enabled, password and focus flags, its input type and the indices of its
+children in the tree's node list. isSecretInputType reads the input type's class and variation, so
+the text-entry guard can refuse a password field even when the platform's password flag is missing.
+It is a value of the domain layer: it imports no Android, application or api type, and every layer
+above passes it by value without copying it into a second representation.
 
 ## Provides
-- UiNode in :sdk:shared:core:domain
+- UiNode, the copied accessibility node with its flags and child indices, and isSecretInputType(),
+  the password-variation check the text-entry guard uses
+- No import of an Android, application or api type, so the domain and every layer above it can carry
+  the value unchanged
 
 ## Architecture Layer: domain
 ## Bounded Context: shared:core
@@ -418,8 +515,8 @@ public data class ScreenBounds(
 
 Created_on: 22nd-Oct-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 8th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tech Lead
 Review_date: N/A
 Domain_expert: Product Owner
@@ -451,6 +548,58 @@ public data class UiNode(
      * Returns true when `inputType` selects any Android text or numeric password/PIN variation
      * (`TYPE_TEXT_VARIATION_PASSWORD`, `TYPE_TEXT_VARIATION_VISIBLE_PASSWORD`,
      * `TYPE_TEXT_VARIATION_WEB_PASSWORD`, or `TYPE_NUMBER_VARIATION_PASSWORD`).
+     *
+     * Purpose: Tells the text-entry guard whether the node's input type marks a secret: a text
+     * field with a password, visible-password or web-password variation, or a number field with the
+     * password variation. The guard refuses to type into such a node even when the platform's
+     * isPassword flag is missing, because the input type is the more reliable signal.
+     *
+     * Parameters:
+     * - None: it reads the node's own inputType, the platform input-type bits copied when the tree
+     *   was read
+     *
+     * Returns:
+     * - true when the input class and variation describe a secret field
+     * - false for every other input type, the null type included
+     *
+     * Behaviour: Mask the input type into its class and its variation Compare the text class
+     * against the three secret text variations Compare the number class against the number password
+     * variation
+     *
+     * Business Rules:
+     * - The SDK never types into a password or PIN field
+     * - The check uses the platform's documented bit masks only
+     *
+     * Validation: The masks are the platform constants, copied as private constants Unknown classes
+     * or variations are not secret The answer never throws, whatever bits the input type carries
+     *
+     * Exceptions:
+     * - None: the member reads its own immutable fields and cannot throw for any input
+     *
+     * Side Effects:
+     * - None: it allocates at most a new value and never mutates the receiver, logs or calls out
+     *
+     * Pre/Post Conditions: No precondition: any input type is accepted; afterwards the node is
+     * unchanged and the answer depends only on inputType. Repeated calls return the same answer.
+     *
+     * Threading: Any thread: it reads immutable state and never blocks or suspends.
+     *
+     * Visibility: Public on a public domain record, so the guard in the application layer and the
+     * adapters can call it.
+     *
+     * Usage Context:
+     * - TextEntryAllowedSpec, before any text entry
+     * - NodeTreeReaderAdapter.matchesInputTarget, on the focused editor
+     * - The tree copier, which drops the text of a secret node it copies
+     *
+     * Created_on: 22nd-Oct-2026
+     * Created_by: Rusty
+     * Updated_on: 8th-Dec-2026
+     * Updated_by: Rusty
+     * Reviewed_by: Tech Lead
+     * Review_date: N/A
+     * Domain_expert: Product Owner
+     * Related_tickets: N/A
      */
     public fun isSecretInputType(): Boolean {
         val inputClass: Int = inputType and TYPE_MASK_CLASS
@@ -478,10 +627,20 @@ public data class UiNode(
 
 // android/sdk/shared/core/domain/src/main/kotlin/{project_package_path}/sdk/shared/core/domain/models/valueobjects/ScreenTree.kt
 /*
-# ScreenTree
+# ScreenTree (screen value object)
+Declares ScreenTree, the copied tree of one screen, in :sdk:shared:core:domain. It holds the nodes
+in breadth-first order with the root at index zero, each node naming its children by index. capped
+returns a new tree within a node budget, a depth limit and a per-node text limit, renumbering the
+kept children and skipping out-of-range or repeated indices, so a malformed tree can never loop or
+overflow the budget before it crosses to the core. It is a value of the domain layer: it imports no
+Android, application or api type, and every layer above passes it by value without copying it into a
+second representation.
 
 ## Provides
-- ScreenTree in :sdk:shared:core:domain
+- ScreenTree(nodes) with capped(maxNodes, maxDepth, maxTextChars), the breadth-first cap that keeps
+  the tree within the device budget before it crosses the bridge
+- No import of an Android, application or api type, so the domain and every layer above it can carry
+  the value unchanged
 
 ## Architecture Layer: domain
 ## Bounded Context: shared:core
@@ -490,8 +649,8 @@ public data class UiNode(
 
 Created_on: 22nd-Oct-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 8th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tech Lead
 Review_date: N/A
 Domain_expert: Product Owner
@@ -502,7 +661,63 @@ package {project_package}.sdk.shared.core.domain.models.valueobjects
 public data class ScreenTree(
     public val nodes: List<UiNode>,
 ) {
-    /** Returns a copy truncated to the node, depth and per-node text budgets before the FFI. */
+    /**
+     * Returns a copy truncated to the node, depth and per-node text budgets before the FFI.
+     *
+     * Purpose: Returns a copy of the tree that fits the device budget before it crosses the bridge:
+     * at most maxNodes nodes, no node deeper than maxDepth, and every text and description cut to
+     * maxTextChars. It walks breadth first from the root, renumbers the kept children and skips
+     * out-of-range or repeated indices, so a malformed tree can never loop or exceed the budget.
+     *
+     * Parameters:
+     * - maxNodes: the node budget; zero or less yields an empty tree
+     * - maxDepth: the deepest level kept; a negative value yields an empty tree
+     * - maxTextChars: the per-node text limit; a negative value is treated as zero
+     *
+     * Returns:
+     * - A new ScreenTree in breadth-first order whose child indices point into it
+     * - An empty tree when the input is empty or the budgets leave nothing
+     *
+     * Behaviour: Start at the root and visit nodes breadth first Keep a child only while the node
+     * count is below maxNodes Skip an index that is out of range or already visited Cut text and
+     * contentDescription to maxTextChars on every kept node
+     *
+     * Business Rules:
+     * - The screen tree never crosses the bridge over its node, depth or text caps
+     * - A cycle or a shared child never repeats a node
+     *
+     * Validation: Non-positive maxNodes and negative maxDepth return an empty tree Negative
+     * maxTextChars is coerced to zero A child index outside the node list is skipped instead of
+     * failing the copy A repeated index is skipped, so a cycle cannot loop
+     *
+     * Exceptions:
+     * - None: the member reads its own immutable fields and cannot throw for any input
+     *
+     * Side Effects:
+     * - None: it allocates at most a new value and never mutates the receiver, logs or calls out
+     *
+     * Pre/Post Conditions: No precondition beyond the root at index zero; afterwards the receiver
+     * is unchanged and the result satisfies every cap. Repeated calls return equal trees.
+     *
+     * Threading: Any thread: it reads immutable state and never blocks or suspends.
+     *
+     * Visibility: Public on a public domain record; KioskControllerService calls it with the
+     * DeviceConstants caps.
+     *
+     * Usage Context:
+     * - KioskControllerService.readScreen, on every tree it returns
+     * - Unit tests of the cap boundaries
+     * - Any caller that must bound a tree before logging or sending it
+     *
+     * Created_on: 22nd-Oct-2026
+     * Created_by: Rusty
+     * Updated_on: 8th-Dec-2026
+     * Updated_by: Rusty
+     * Reviewed_by: Tech Lead
+     * Review_date: N/A
+     * Domain_expert: Product Owner
+     * Related_tickets: N/A
+     */
     public fun capped(maxNodes: Int, maxDepth: Int, maxTextChars: Int): ScreenTree {
         if (nodes.isEmpty() || maxNodes <= 0 || maxDepth < 0) return ScreenTree(emptyList())
         val sourceIndices = mutableListOf(0)
@@ -537,10 +752,20 @@ public data class ScreenTree(
 
 // android/sdk/kiosk/domain/src/main/kotlin/{project_package_path}/sdk/kiosk/domain/models/valueobjects/OverlayApprovalPrompt.kt
 /*
-# OverlayApprovalPrompt
+# OverlayApprovalPrompt (overlay value object)
+Declares OverlayApprovalPrompt, the approval an overlay may show while a run waits, in
+:sdk:kiosk:domain. It pairs the ApprovalId the decision needs with the summary text the core wrote
+for the user, so the overlay can show the prompt and the host can route the user's choice to
+approveStep or denyStep. OverlayState carries it only on an overlay that is not blocked, and the
+record applies no rule of its own. It is a value of the domain layer: it imports no Android,
+application or api type, and every layer above passes it by value without copying it into a second
+representation.
 
 ## Provides
-- OverlayApprovalPrompt in :sdk:kiosk:domain
+- OverlayApprovalPrompt(approvalId, summary), the approval id and the core's summary text an overlay
+  shows while the run waits on the user
+- No import of an Android, application or api type, so the domain and every layer above it can carry
+  the value unchanged
 
 ## Architecture Layer: domain
 ## Bounded Context: kiosk
@@ -549,8 +774,8 @@ public data class ScreenTree(
 
 Created_on: 22nd-Oct-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 8th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tech Lead
 Review_date: N/A
 Domain_expert: Product Owner
@@ -567,10 +792,19 @@ public data class OverlayApprovalPrompt(
 
 // android/sdk/fines/domain/src/main/kotlin/{project_package_path}/sdk/fines/domain/models/valueobjects/Fine.kt
 /*
-# Fine
+# Fine (fines value object)
+Declares Fine, one fine the fines module tracks, in :sdk:fines:domain. It carries the FineId, the
+Money amount, the payee label shown to the user and the FineFlag the core attached, such as a
+suspected duplicate. The record is the module's domain view of a fine the core reported; the fines
+surface maps it to its public model, and the record never carries a payment instrument or an account
+number. It is a value of the domain layer: it imports no Android, application or api type, and every
+layer above passes it by value without copying it into a second representation.
 
 ## Provides
-- Fine in :sdk:fines:domain
+- Fine(id, amount, payeeLabel, flag), the domain record of one fine with its Money amount and the
+  FineFlag the core attached
+- No import of an Android, application or api type, so the domain and every layer above it can carry
+  the value unchanged
 
 ## Architecture Layer: domain
 ## Bounded Context: fines
@@ -579,8 +813,8 @@ public data class OverlayApprovalPrompt(
 
 Created_on: 22nd-Oct-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 8th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tech Lead
 Review_date: N/A
 Domain_expert: Product Owner
@@ -601,10 +835,18 @@ public data class Fine(
 
 // android/sdk/fines/domain/src/main/kotlin/{project_package_path}/sdk/fines/domain/models/types/enums/FineFlag.kt
 /*
-# FineFlag
+# FineFlag (fines value enum)
+Declares FineFlag, the flags the core may attach to a fine, in :sdk:fines:domain. DUPLICATE_FINE
+marks a fine the core suspects repeats an earlier one, so the host can warn the user before a second
+payment. The enum lives with the fines value objects because only Fine uses it; a new flag is a new
+entry the core and this enum add together, never a free-form string. It is a value of the domain
+layer: it imports no Android, application or api type, and every layer above passes it by value
+without copying it into a second representation.
 
 ## Provides
-- FineFlag in :sdk:fines:domain
+- FineFlag with DUPLICATE_FINE, the flag the core sets on a fine it suspects repeats an earlier one
+- No import of an Android, application or api type, so the domain and every layer above it can carry
+  the value unchanged
 
 ## Architecture Layer: domain
 ## Bounded Context: fines
@@ -613,8 +855,8 @@ public data class Fine(
 
 Created_on: 22nd-Oct-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 8th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tech Lead
 Review_date: N/A
 Domain_expert: Product Owner
@@ -626,10 +868,19 @@ public enum class FineFlag { DUPLICATE_FINE }
 
 // android/sdk/shared/core/domain/src/main/kotlin/{project_package_path}/sdk/shared/core/domain/models/valueobjects/ScreenCapture.kt
 /*
-# ScreenCapture
+# ScreenCapture (screen value object)
+Declares ScreenCapture, one downscaled screenshot as raw pixels, in :sdk:shared:core:domain. It
+carries the width, height, row stride and PixelFormat and keeps a private copy of the pixel bytes,
+returning a fresh copy on every read, so no caller can change a capture after it was taken. equals
+and hashCode compare the pixel contents, and the record crosses to the core as raw pixels, never as
+an encoded image. It is a value of the domain layer: it imports no Android, application or api type,
+and every layer above passes it by value without copying it into a second representation.
 
 ## Provides
-- ScreenCapture in :sdk:shared:core:domain
+- ScreenCapture(width, height, stride, format, pixels) with a defensive copy of the pixels and
+  content-based equals and hashCode
+- No import of an Android, application or api type, so the domain and every layer above it can carry
+  the value unchanged
 
 ## Architecture Layer: domain
 ## Bounded Context: shared:core
@@ -638,8 +889,8 @@ public enum class FineFlag { DUPLICATE_FINE }
 
 Created_on: 22nd-Oct-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 8th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tech Lead
 Review_date: N/A
 Domain_expert: Product Owner
@@ -682,10 +933,19 @@ public class ScreenCapture(
 
 // android/sdk/shared/core/domain/src/main/kotlin/{project_package_path}/sdk/shared/core/domain/models/valueobjects/AudioFrame.kt
 /*
-# AudioFrame
+# AudioFrame (audio value object)
+Declares AudioFrame, the shape of one captured audio frame, in :sdk:shared:core:domain. The audio
+capture rule owns its members, so the template declares the plain class now and the frame's sample
+buffer and timing arrive with that rule; until then nothing in the stack constructs or reads one.
+Declaring the shape here keeps every layer's imports stable when the members land. It is a value of
+the domain layer: it imports no Android, application or api type, and every layer above passes it by
+value without copying it into a second representation.
 
 ## Provides
-- AudioFrame in :sdk:shared:core:domain
+- AudioFrame, the declared shape of one captured audio frame whose members arrive with the audio
+  capture rule
+- No import of an Android, application or api type, so the domain and every layer above it can carry
+  the value unchanged
 
 ## Architecture Layer: domain
 ## Bounded Context: shared:core
@@ -694,8 +954,8 @@ public class ScreenCapture(
 
 Created_on: 22nd-Oct-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 8th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tech Lead
 Review_date: N/A
 Domain_expert: Product Owner
@@ -707,10 +967,20 @@ public class AudioFrame { }
 
 // android/sdk/shared/core/domain/src/main/kotlin/{project_package_path}/sdk/shared/core/domain/models/valueobjects/NotificationSnapshot.kt
 /*
-# NotificationSnapshot
+# NotificationSnapshot (notification value object)
+Declares NotificationSnapshot, the domain copy of one posted or removed notification, in
+:sdk:shared:core:domain. It carries the NotificationKey, the package, the optional title and text,
+the post time, whether a free-form reply action exists and whether the entry was removed. toString
+redacts every field, because a notification's text is personal data, and the listener adapter builds
+it at the boundary so no platform notification travels further. It is a value of the domain layer:
+it imports no Android, application or api type, and every layer above passes it by value without
+copying it into a second representation.
 
 ## Provides
-- NotificationSnapshot in :sdk:shared:core:domain
+- NotificationSnapshot(key, packageName, title, text, postedAt, hasReplyAction, removed) with a
+  fully redacted toString
+- No import of an Android, application or api type, so the domain and every layer above it can carry
+  the value unchanged
 
 ## Architecture Layer: domain
 ## Bounded Context: shared:core
@@ -719,8 +989,8 @@ public class AudioFrame { }
 
 Created_on: 22nd-Oct-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 8th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tech Lead
 Review_date: N/A
 Domain_expert: Product Owner
@@ -745,10 +1015,19 @@ public data class NotificationSnapshot(
 
 // android/sdk/shared/core/domain/src/main/kotlin/{project_package_path}/sdk/shared/core/domain/models/valueobjects/IncomingCall.kt
 /*
-# IncomingCall
+# IncomingCall (call value object)
+Declares IncomingCall, the domain view of one screened call, in :sdk:shared:core:domain. It carries
+the optional caller PhoneNumber, the optional display name, the platform's caller verification and
+the time the call arrived. toString redacts the caller, and the call-screening component builds it
+from the platform call so the core decides the verdict without the SDK reading a call log or storing
+a number. It is a value of the domain layer: it imports no Android, application or api type, and
+every layer above passes it by value without copying it into a second representation.
 
 ## Provides
-- IncomingCall in :sdk:shared:core:domain
+- IncomingCall(callerNumber, callerDisplayName, verification, receivedAt) with a toString that
+  redacts the caller
+- No import of an Android, application or api type, so the domain and every layer above it can carry
+  the value unchanged
 
 ## Architecture Layer: domain
 ## Bounded Context: shared:core
@@ -757,8 +1036,8 @@ public data class NotificationSnapshot(
 
 Created_on: 22nd-Oct-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 8th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tech Lead
 Review_date: N/A
 Domain_expert: Product Owner
@@ -773,12 +1052,54 @@ import {project_package}.sdk.shared.core.domain.models.types.enums.CallerVerific
 /**
  * One screened call, as the call-screening adapter read it.
  *
- * Purpose: `callerNumber` is the kernel `PhoneNumber` the adapter parsed from the telephone handle,
- * `null` when the number is withheld or is not E.164, and `verification` is the network's
- * verification of that number. The caller's number and name are redacted in `toString`.
- * `receivedAt` is the platform's creation time of the call, and the display name is the caller name
- * the platform provided, which the SDK never stores. The core receives the value through
- * `DeviceComponentService.screenCall` and answers with a `CallVerdict`.
+ * Purpose: Everything the core needs to screen one incoming call, built by the call-screening
+ * component from the platform call at the boundary: the caller number when the handle was a valid
+ * E.164 telephone number, the optional display name, the platform's caller verification and the
+ * arrival time. The record lets the core decide the verdict without the SDK reading a call log,
+ * storing a number or logging a caller detail, and its toString redacts the caller so a log line
+ * never leaks it.
+ *
+ * Immutability: A data class with val properties only, so an instance never changes after
+ * construction and every update is a new value created through the same checked path.
+ *
+ * Equality: Generated data-class equality over the four properties; the redacted toString does not
+ * change how two calls compare. Two calls with the same caller and time are equal.
+ *
+ * Validation Rules:
+ * - callerNumber is null for a withheld, non-telephone or non-E.164 handle, because
+ *   PhoneNumber.parse refused it
+ * - callerDisplayName is the platform's display name as given, or null when the platform had none
+ * - receivedAt is the platform call's creation time
+ *
+ * Business Rules:
+ * - The core decides the verdict; the SDK answers ALLOW when it cannot decide in time
+ * - No caller detail is ever logged
+ * - A withheld number is screened like any other call
+ *
+ * Construction: The public constructor, called by the call-screening component after it parsed the
+ * handle; there is no factory because PhoneNumber already validated the number. A test builds one
+ * directly with a parsed PhoneNumber.
+ *
+ * Properties: callerNumber, callerDisplayName, verification and receivedAt, all immutable and
+ * copied from the platform call. None of them is ever written to a log line in clear text.
+ *
+ * Methods:
+ * - toString(): redacts the caller and keeps the verification and the time
+ * - The generated equals, hashCode, copy and component functions over the four properties
+ *
+ * Implements:
+ * - Nothing: a plain data class with no interface
+ *
+ * Threading: Immutable, so any thread may read and share it without a lock or a copy.
+ *
+ * Created_on: 22nd-Oct-2026
+ * Created_by: Rusty
+ * Updated_on: 8th-Dec-2026
+ * Updated_by: Rusty
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Product Owner
+ * Related_tickets: N/A
  */
 public data class IncomingCall(
     public val callerNumber: PhoneNumber?,
@@ -792,10 +1113,20 @@ public data class IncomingCall(
 
 // android/sdk/shared/core/domain/src/main/kotlin/{project_package_path}/sdk/shared/core/domain/models/valueobjects/CoreEvent.kt
 /*
-# CoreEvent
+# CoreEvent (core event value object)
+Declares CoreEvent, the sealed hierarchy of every event the core pushes to Kotlin, in
+:sdk:shared:core:domain. Each subtype mirrors one rust-sdk event field for field and carries the
+correlation id and the optional account id the core stamped. The lending relay drains them in core
+order, maps them to CirculationEventDto and keeps the approval state; a variant this SDK does not
+know arrives as Unknown with its wire name instead of failing the stream. It is a value of the
+domain layer: it imports no Android, application or api type, and every layer above passes it by
+value without copying it into a second representation.
 
 ## Provides
-- CoreEvent in :sdk:shared:core:domain
+- CoreEvent, the sealed interface of every core-pushed event with correlationId and accountId, from
+  StepStarted to Unknown
+- No import of an Android, application or api type, so the domain and every layer above it can carry
+  the value unchanged
 
 ## Architecture Layer: domain
 ## Bounded Context: shared:core
@@ -804,8 +1135,8 @@ public data class IncomingCall(
 
 Created_on: 22nd-Oct-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 8th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tech Lead
 Review_date: N/A
 Domain_expert: Product Owner
@@ -984,10 +1315,20 @@ public sealed interface CoreEvent {
 
 // android/sdk/shared/core/domain/src/main/kotlin/{project_package_path}/sdk/shared/core/domain/models/valueobjects/PlanProgressRecord.kt
 /*
-# PlanProgressRecord
+# PlanProgressRecord (plan value object)
+Declares PlanProgressRecord, the core's record of one loan's plan, in :sdk:shared:core:domain. It
+carries the loan id, the optional plan id, the revision, the ordered PlanStepRecord rows and the
+update time, mirroring the rust-sdk plan record field for field. The application maps it to
+PlanProgressDto and the api layer to the public PlanProgress, dropping the record suffix at that
+boundary; the record never names a route, a tool or a provider. It is a value of the domain layer:
+it imports no Android, application or api type, and every layer above passes it by value without
+copying it into a second representation.
 
 ## Provides
-- PlanProgressRecord in :sdk:shared:core:domain
+- PlanProgressRecord(loanId, planId, revision, steps, updatedAt), the core's plan record for one
+  loan
+- No import of an Android, application or api type, so the domain and every layer above it can carry
+  the value unchanged
 
 ## Architecture Layer: domain
 ## Bounded Context: shared:core
@@ -996,8 +1337,8 @@ public sealed interface CoreEvent {
 
 Created_on: 22nd-Oct-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 8th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tech Lead
 Review_date: N/A
 Domain_expert: Product Owner
@@ -1019,10 +1360,19 @@ public data class PlanProgressRecord(
 
 // android/sdk/shared/core/domain/src/main/kotlin/{project_package_path}/sdk/shared/core/domain/models/valueobjects/PlanStepRecord.kt
 /*
-# PlanStepRecord
+# PlanStepRecord (plan value object)
+Declares PlanStepRecord, one row of a core plan record, in :sdk:shared:core:domain. It carries the
+step id, the sequence number, the kernel StepExecutor and PlanStepStatus, the user-facing label and,
+for a failed step only, the registry ErrorCode and the user-safe failure reason. It mirrors the
+rust-sdk plan step field for field; the public PlanStep is mapped from it, and no field names a
+route or a tool. It is a value of the domain layer: it imports no Android, application or api type,
+and every layer above passes it by value without copying it into a second representation.
 
 ## Provides
-- PlanStepRecord in :sdk:shared:core:domain
+- PlanStepRecord(stepId, seq, executor, status, label, errorCode, failureReason), one row of the
+  core's plan record
+- No import of an Android, application or api type, so the domain and every layer above it can carry
+  the value unchanged
 
 ## Architecture Layer: domain
 ## Bounded Context: shared:core
@@ -1031,8 +1381,8 @@ public data class PlanProgressRecord(
 
 Created_on: 22nd-Oct-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 8th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tech Lead
 Review_date: N/A
 Domain_expert: Product Owner
@@ -1057,10 +1407,19 @@ public data class PlanStepRecord(
 
 // android/sdk/shared/core/domain/src/main/kotlin/{project_package_path}/sdk/shared/core/domain/models/valueobjects/ActionOutcome.kt
 /*
-# ActionOutcome
+# ActionOutcome (device value object)
+Declares ActionOutcome, the result of one device action the core asked for, in
+:sdk:shared:core:domain. Done means the action ran, TargetMissing means the node it aimed at was
+gone, and Failed means the platform refused it. KioskControllerService returns it from perform and
+the core decides what to do next; the closed hierarchy lets both sides match every outcome
+exhaustively. It is a value of the domain layer: it imports no Android, application or api type, and
+every layer above passes it by value without copying it into a second representation.
 
 ## Provides
-- ActionOutcome in :sdk:shared:core:domain
+- ActionOutcome with Done, TargetMissing and Failed, the three results of one device action the core
+  requested
+- No import of an Android, application or api type, so the domain and every layer above it can carry
+  the value unchanged
 
 ## Architecture Layer: domain
 ## Bounded Context: shared:core
@@ -1069,8 +1428,8 @@ public data class PlanStepRecord(
 
 Created_on: 22nd-Oct-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 8th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tech Lead
 Review_date: N/A
 Domain_expert: Product Owner
@@ -1088,10 +1447,19 @@ public sealed interface ActionOutcome {
 
 // android/sdk/shared/core/domain/src/main/kotlin/{project_package_path}/sdk/shared/core/domain/models/valueobjects/RunStatus.kt
 /*
-# RunStatus
+# RunStatus (run value object)
+Declares RunStatus, the core's answer when a run starts, in :sdk:shared:core:domain. It carries the
+RunId the core minted and the CorrelationId every event of the run will carry. The start handler
+maps it to the application answer and the api layer to the public RunStarted, so a host can follow
+the run on the events flow; the record carries no goal text and no plan. It is a value of the domain
+layer: it imports no Android, application or api type, and every layer above passes it by value
+without copying it into a second representation.
 
 ## Provides
-- RunStatus in :sdk:shared:core:domain
+- RunStatus(runId, correlationId), the core's answer to starting a run with the new run id and its
+  correlation id
+- No import of an Android, application or api type, so the domain and every layer above it can carry
+  the value unchanged
 
 ## Architecture Layer: domain
 ## Bounded Context: shared:core
@@ -1100,8 +1468,8 @@ public sealed interface ActionOutcome {
 
 Created_on: 22nd-Oct-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 8th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tech Lead
 Review_date: N/A
 Domain_expert: Product Owner
@@ -1119,10 +1487,19 @@ public data class RunStatus(
 
 // android/sdk/shared/core/domain/src/main/kotlin/{project_package_path}/sdk/shared/core/domain/models/valueobjects/CoreEnvironment.kt
 /*
-# CoreEnvironment
+# CoreEnvironment (core value object)
+Declares CoreEnvironment, the backend environment the core connects to, in :sdk:shared:core:domain.
+Production and Staging name the two hosted environments and Local carries the base URL of a
+developer backend. CoreConfig carries it to the core factory; the core resolves the endpoints, so
+Kotlin never holds a production URL, and a release build never selects Local. It is a value of the
+domain layer: it imports no Android, application or api type, and every layer above passes it by
+value without copying it into a second representation.
 
 ## Provides
-- CoreEnvironment in :sdk:shared:core:domain
+- CoreEnvironment with Production, Staging and Local(baseUrl), the environment CoreConfig hands to
+  the core factory
+- No import of an Android, application or api type, so the domain and every layer above it can carry
+  the value unchanged
 
 ## Architecture Layer: domain
 ## Bounded Context: shared:core
@@ -1131,8 +1508,8 @@ public data class RunStatus(
 
 Created_on: 22nd-Oct-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 8th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tech Lead
 Review_date: N/A
 Domain_expert: Product Owner
@@ -1150,10 +1527,20 @@ public sealed interface CoreEnvironment {
 
 // android/sdk/shared/core/domain/src/main/kotlin/{project_package_path}/sdk/shared/core/domain/models/valueobjects/CoreConfig.kt
 /*
-# CoreConfig
+# CoreConfig (core value object)
+Declares CoreConfig, the configuration the core is opened with, in :sdk:shared:core:domain. It
+carries the environment, the data directory, the database key, the language tag, the host app
+version and the optional device token. equals and hashCode compare the key by content, toString
+redacts the key and the token, and withDatabaseKey returns a copy with a new key, so the keystore
+phase can add the key without mutating the original configuration. It is a value of the domain
+layer: it imports no Android, application or api type, and every layer above passes it by value
+without copying it into a second representation.
 
 ## Provides
-- CoreConfig in :sdk:shared:core:domain
+- CoreConfig(environment, dataDir, databaseKey, languageTag, hostAppVersion, deviceToken) with
+  withDatabaseKey and a redacting toString
+- No import of an Android, application or api type, so the domain and every layer above it can carry
+  the value unchanged
 
 ## Architecture Layer: domain
 ## Bounded Context: shared:core
@@ -1162,8 +1549,8 @@ public sealed interface CoreEnvironment {
 
 Created_on: 22nd-Oct-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 8th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tech Lead
 Review_date: N/A
 Domain_expert: Product Owner
@@ -1182,6 +1569,49 @@ import {project_package}.sdk.kernel.models.types.primitives.LanguageTag
  * the one `fill(0)` the bootstrap runs in `finally` once `create` returns clears the only Kotlin
  * plaintext (secrets-and-keystore.toml [database_key].handover). It is the one value object
  * that never copies a byte array, because a copy of a secret is a copy nobody wipes.
+ *
+ * Immutability: Every property is a val, but databaseKey is a ByteArray, so the class compares and
+ * hashes it by content and withDatabaseKey returns a new instance instead of writing into the old
+ * one.
+ *
+ * Equality: Hand-written: equals compares the key with contentEquals and hashCode uses
+ * contentHashCode, so two configs with equal keys are equal. Two equal configs open the same core.
+ *
+ * Validation Rules:
+ * - None here: ConfigPhase validated the SdkConfig it was built from, and the keystore phase
+ *   supplies a key of the required length
+ * - The environment and the data directory are copied from the validated SdkConfig
+ *
+ * Business Rules:
+ * - The database key and the device token never appear in a log line
+ * - The key is added once by the keystore phase through withDatabaseKey
+ *
+ * Construction: The public constructor, called by the config phase; the keystore phase then calls
+ * withDatabaseKey with the unwrapped key before the core opens. A test builds one directly with a
+ * fake key.
+ *
+ * Properties: environment, dataDir, databaseKey, languageTag, hostAppVersion and the optional
+ * deviceToken the core is opened with. The key array is never copied out to a log, a field or a
+ * string.
+ *
+ * Methods:
+ * - withDatabaseKey(key): a copy with a new database key
+ * - equals, hashCode and toString: content equality and a redacting toString
+ *
+ * Implements:
+ * - Nothing: a plain class with hand-written equality
+ *
+ * Threading: Never mutated by the SDK, so any thread may read and share it without a lock or a
+ * copy. The bootstrap phases pass it between threads.
+ *
+ * Created_on: 22nd-Oct-2026
+ * Created_by: Rusty
+ * Updated_on: 8th-Dec-2026
+ * Updated_by: Rusty
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Product Owner
+ * Related_tickets: N/A
  */
 public class CoreConfig(
     public val environment: CoreEnvironment,
@@ -1192,7 +1622,61 @@ public class CoreConfig(
     public val hostAppVersion: String,
     public val deviceToken: String? = null,
 ) {
-    /** This config carrying `key`, borrowed the same way; `CorePhase` calls it before create. */
+    /**
+     * This config carrying `key`, borrowed the same way; `CorePhase` calls it before create.
+     *
+     * Purpose: Returns a copy of the configuration with the database key the keystore phase
+     * unwrapped, so the key is added once, after the config phase built the rest, and the original
+     * instance is never written into. Every other property is carried over unchanged, the device
+     * token included.
+     *
+     * Parameters:
+     * - key: the unwrapped database key bytes, held by the new instance as given
+     * - The array is not copied, so the caller must not write into it afterwards
+     *
+     * Returns:
+     * - A new CoreConfig equal to the receiver except for databaseKey
+     * - The receiver is never returned, even for an equal key
+     *
+     * Behaviour: Copy environment, dataDir, languageTag, hostAppVersion and deviceToken Set
+     * databaseKey to key Return the new instance The receiver keeps its own key reference, so both
+     * instances stay valid after the call
+     *
+     * Business Rules:
+     * - The key enters the configuration only through this method
+     * - The redacting toString hides the new key too
+     * - No other path changes the key of a configuration
+     *
+     * Validation: None: the keystore phase supplies a key of the required length The method copies
+     * values and checks nothing The caller owns the length check of the key
+     *
+     * Exceptions:
+     * - None: the member reads its own immutable fields and cannot throw for any input
+     *
+     * Side Effects:
+     * - None: it allocates at most a new value and never mutates the receiver, logs or calls out
+     *
+     * Pre/Post Conditions: Precondition: called by the keystore phase with the unwrapped key;
+     * postcondition: the receiver is unchanged and the copy carries the key.
+     *
+     * Threading: Any thread: it reads immutable state and never blocks or suspends.
+     *
+     * Visibility: Public on a public domain class; the keystore phase in the runtime calls it once
+     * per start.
+     *
+     * Usage Context:
+     * - KeystorePhase, before CorePhase opens the core
+     * - Tests that open a fake core with a known key, through the same method
+     *
+     * Created_on: 22nd-Oct-2026
+     * Created_by: Rusty
+     * Updated_on: 8th-Dec-2026
+     * Updated_by: Rusty
+     * Reviewed_by: Tech Lead
+     * Review_date: N/A
+     * Domain_expert: Product Owner
+     * Related_tickets: N/A
+     */
     public fun withDatabaseKey(key: ByteArray): CoreConfig = CoreConfig(
         environment = environment,
         dataDir = dataDir,
@@ -1230,10 +1714,19 @@ public class CoreConfig(
 
 // android/sdk/shared/core/domain/src/main/kotlin/{project_package_path}/sdk/shared/core/domain/models/valueobjects/QueueStatus.kt
 /*
-# QueueStatus
+# QueueStatus (core value object)
+Declares QueueStatus, the shape of the core's offline-queue status, in :sdk:shared:core:domain. The
+rule that owns the offline queue spells its members, so the template declares the plain class now
+and the counts and timestamps arrive with that rule; until then nothing constructs or reads one.
+Declaring the shape keeps the layers' imports stable when the members land. It is a value of the
+domain layer: it imports no Android, application or api type, and every layer above passes it by
+value without copying it into a second representation.
 
 ## Provides
-- QueueStatus in :sdk:shared:core:domain
+- QueueStatus, the declared shape of the core's offline-queue status whose members arrive with the
+  queue rule
+- No import of an Android, application or api type, so the domain and every layer above it can carry
+  the value unchanged
 
 ## Architecture Layer: domain
 ## Bounded Context: shared:core
@@ -1242,8 +1735,8 @@ public class CoreConfig(
 
 Created_on: 22nd-Oct-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 8th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tech Lead
 Review_date: N/A
 Domain_expert: Product Owner
@@ -1255,10 +1748,19 @@ public class QueueStatus { }
 
 // android/sdk/shared/core/domain/src/main/kotlin/{project_package_path}/sdk/shared/core/domain/models/valueobjects/Handshake.kt
 /*
-# Handshake
+# Handshake (core value object)
+Declares Handshake, the core's start-up facts, in :sdk:shared:core:domain. It carries the minimum
+app version, the supported languages, the enabled features, the optional grievance contact URL and
+the notice version of each sharing purpose. SessionService maps it to HandshakeDto and publishes it,
+so the account surface's state follows every later successful read; the record holds no credential
+and no session token. It is a value of the domain layer: it imports no Android, application or api
+type, and every layer above passes it by value without copying it into a second representation.
 
 ## Provides
-- Handshake in :sdk:shared:core:domain
+- Handshake(minAppVersion, supportedLanguages, features, grievanceContactUrl,
+  consentNoticeVersions), the core's start-up facts
+- No import of an Android, application or api type, so the domain and every layer above it can carry
+  the value unchanged
 
 ## Architecture Layer: domain
 ## Bounded Context: shared:core
@@ -1267,8 +1769,8 @@ public class QueueStatus { }
 
 Created_on: 22nd-Oct-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 8th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tech Lead
 Review_date: N/A
 Domain_expert: Product Owner
@@ -1290,10 +1792,19 @@ public data class Handshake(
 
 // android/sdk/shared/gate/domain/src/main/kotlin/{project_package_path}/sdk/shared/gate/domain/models/valueobjects/ConsentState.kt
 /*
-# ConsentState
+# ConsentState (gate value object)
+Declares ConsentState, the user's current consent per sharing purpose, in :sdk:shared:gate:domain.
+It maps each SharingPurpose to the PurposeConsent the user gave and carries the language the notices
+were shown in. The gate reads it before a run may start, so a purpose without a current consent
+refuses with ConsentRequired; the record stores no notice text, only the version the user accepted.
+It is a value of the domain layer: it imports no Android, application or api type, and every layer
+above passes it by value without copying it into a second representation.
 
 ## Provides
-- ConsentState in :sdk:shared:gate:domain
+- ConsentState(purposes, language), the map from each SharingPurpose to its PurposeConsent with the
+  notice language
+- No import of an Android, application or api type, so the domain and every layer above it can carry
+  the value unchanged
 
 ## Architecture Layer: domain
 ## Bounded Context: shared:gate
@@ -1302,8 +1813,8 @@ public data class Handshake(
 
 Created_on: 22nd-Oct-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 8th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tech Lead
 Review_date: N/A
 Domain_expert: Product Owner
@@ -1321,10 +1832,19 @@ public data class ConsentState(
 
 // android/sdk/shared/gate/domain/src/main/kotlin/{project_package_path}/sdk/shared/gate/domain/models/valueobjects/PurposeConsent.kt
 /*
-# PurposeConsent
+# PurposeConsent (gate value object)
+Declares PurposeConsent, the record of one consent the user gave, in :sdk:shared:gate:domain. It
+carries the NoticeVersion the user accepted and the time they accepted it, so the gate can tell
+whether a newer notice requires the user to consent again. ConsentState maps each sharing purpose to
+one of these; the record never stores the notice text or the user's identity. It is a value of the
+domain layer: it imports no Android, application or api type, and every layer above passes it by
+value without copying it into a second representation.
 
 ## Provides
-- PurposeConsent in :sdk:shared:gate:domain
+- PurposeConsent(noticeVersion, grantedAt), the accepted notice version and the time the user
+  accepted it
+- No import of an Android, application or api type, so the domain and every layer above it can carry
+  the value unchanged
 
 ## Architecture Layer: domain
 ## Bounded Context: shared:gate
@@ -1333,8 +1853,8 @@ public data class ConsentState(
 
 Created_on: 22nd-Oct-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 8th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tech Lead
 Review_date: N/A
 Domain_expert: Product Owner
@@ -1352,10 +1872,19 @@ public data class PurposeConsent(
 
 // android/sdk/shared/gate/domain/src/main/kotlin/{project_package_path}/sdk/shared/gate/domain/models/valueobjects/HostConflict.kt
 /*
-# HostConflict
+# HostConflict (gate value object)
+Declares HostConflict, another package found holding the SDK's special accesses, in
+:sdk:shared:gate:domain. It carries the package name of the conflicting accessibility service or
+notification listener, so the gate refuses a run with ConflictingHost and the host can tell the user
+which app to disable. The probe that finds it lives in infrastructure; the record holds only the
+package name. It is a value of the domain layer: it imports no Android, application or api type, and
+every layer above passes it by value without copying it into a second representation.
 
 ## Provides
-- HostConflict in :sdk:shared:gate:domain
+- HostConflict(packageName), the package of another app holding an accessibility or listener access
+  the SDK needs
+- No import of an Android, application or api type, so the domain and every layer above it can carry
+  the value unchanged
 
 ## Architecture Layer: domain
 ## Bounded Context: shared:gate
@@ -1364,8 +1893,8 @@ public data class PurposeConsent(
 
 Created_on: 22nd-Oct-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 8th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tech Lead
 Review_date: N/A
 Domain_expert: Product Owner
@@ -1377,10 +1906,19 @@ public data class HostConflict(public val packageName: String)
 
 // android/sdk/entry/domain/src/main/kotlin/{project_package_path}/sdk/entry/domain/models/valueobjects/SettingsTarget.kt
 /*
-# SettingsTarget
+# SettingsTarget (entry value object)
+Declares SettingsTarget, the system settings page a missing grant needs, in :sdk:entry:domain. It
+carries the settings Intent action and whether the page is scoped to the host's own package, so
+Access.settingsIntent can build the right Intent without the domain naming an Android type. The
+domain decides which page a permission needs; the api layer turns this record into the Intent. It is
+a value of the domain layer: it imports no Android, application or api type, and every layer above
+passes it by value without copying it into a second representation.
 
 ## Provides
-- SettingsTarget in :sdk:entry:domain
+- SettingsTarget(action, packageScoped), the settings action and package scope the api layer turns
+  into an Intent
+- No import of an Android, application or api type, so the domain and every layer above it can carry
+  the value unchanged
 
 ## Architecture Layer: domain
 ## Bounded Context: entry
@@ -1389,8 +1927,8 @@ public data class HostConflict(public val packageName: String)
 
 Created_on: 22nd-Oct-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 8th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tech Lead
 Review_date: N/A
 Domain_expert: Product Owner
@@ -1405,10 +1943,19 @@ public data class SettingsTarget(
 
 // android/sdk/kiosk/domain/src/main/kotlin/{project_package_path}/sdk/kiosk/domain/models/valueobjects/TextEntry.kt
 /*
-# TextEntry
+# TextEntry (kiosk value object)
+Declares TextEntry, one validated text the kiosk may type into a node, in :sdk:kiosk:domain. Its
+private constructor and the companion's of refuse an empty text and a text longer than
+MAX_TEXT_ENTRY_CHARS with a DeviceError, and the record names the NodeId the text targets, so the
+text-input adapters never receive an unchecked string and never guess where to type it. It is a
+value of the domain layer: it imports no Android, application or api type, and every layer above
+passes it by value without copying it into a second representation.
 
 ## Provides
-- TextEntry in :sdk:kiosk:domain
+- TextEntry(text, targetNode) with of(text, targetNode), which refuses empty and over-long text with
+  a DeviceError
+- No import of an Android, application or api type, so the domain and every layer above it can carry
+  the value unchanged
 
 ## Architecture Layer: domain
 ## Bounded Context: kiosk
@@ -1417,8 +1964,8 @@ public data class SettingsTarget(
 
 Created_on: 22nd-Oct-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 8th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tech Lead
 Review_date: N/A
 Domain_expert: Product Owner
@@ -1450,10 +1997,18 @@ public data class TextEntry private constructor(
 
 // android/sdk/kiosk/domain/src/main/kotlin/{project_package_path}/sdk/kiosk/domain/models/valueobjects/BlockScreen.kt
 /*
-# BlockScreen
+# BlockScreen (kiosk value object)
+Declares BlockScreen, the reason a blocked overlay shows, in :sdk:kiosk:domain. It carries the
+user-facing reason the core supplied, such as a reading-time limit, and OverlayState carries it only
+with the BLOCKED status and an end time. The overlay renders the reason or the host's title
+override; the record applies no rule of its own and holds no timer. It is a value of the domain
+layer: it imports no Android, application or api type, and every layer above passes it by value
+without copying it into a second representation.
 
 ## Provides
-- BlockScreen in :sdk:kiosk:domain
+- BlockScreen(reason), the user-facing reason a blocked overlay shows until its end time
+- No import of an Android, application or api type, so the domain and every layer above it can carry
+  the value unchanged
 
 ## Architecture Layer: domain
 ## Bounded Context: kiosk
@@ -1462,8 +2017,8 @@ public data class TextEntry private constructor(
 
 Created_on: 22nd-Oct-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 8th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tech Lead
 Review_date: N/A
 Domain_expert: Product Owner
@@ -1475,10 +2030,18 @@ public data class BlockScreen(public val reason: String)
 
 // android/sdk/kiosk/domain/src/main/kotlin/{project_package_path}/sdk/kiosk/domain/models/valueobjects/GestureStroke.kt
 /*
-# GestureStroke
+# GestureStroke (kiosk value object)
+Declares GestureStroke, the shape of one gesture stroke the kiosk may perform, in :sdk:kiosk:domain.
+The gesture rule owns its members, so the template declares the plain class now and the stroke's
+points and timing arrive with that rule; until then the gesture adapter performs taps only.
+Declaring the shape keeps the contracts' imports stable when the members land. It is a value of the
+domain layer: it imports no Android, application or api type, and every layer above passes it by
+value without copying it into a second representation.
 
 ## Provides
-- GestureStroke in :sdk:kiosk:domain
+- GestureStroke, the declared shape of one gesture stroke whose members arrive with the gesture rule
+- No import of an Android, application or api type, so the domain and every layer above it can carry
+  the value unchanged
 
 ## Architecture Layer: domain
 ## Bounded Context: kiosk
@@ -1487,8 +2050,8 @@ public data class BlockScreen(public val reason: String)
 
 Created_on: 22nd-Oct-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 8th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tech Lead
 Review_date: N/A
 Domain_expert: Product Owner
@@ -1500,10 +2063,19 @@ public class GestureStroke { }
 
 // android/sdk/shared/core/domain/src/main/kotlin/{project_package_path}/sdk/shared/core/domain/models/valueobjects/ScreenTick.kt
 /*
-# ScreenTick
+# ScreenTick (screen value object)
+Declares ScreenTick, the shape of one screen-change notification, in :sdk:shared:core:domain. The
+screen-observation rule owns its members, so the template declares the plain class now and the
+window and change details arrive with that rule; until then nothing constructs or reads one.
+Declaring the shape keeps the layers' imports stable when the members land. It is a value of the
+domain layer: it imports no Android, application or api type, and every layer above passes it by
+value without copying it into a second representation.
 
 ## Provides
-- ScreenTick in :sdk:shared:core:domain
+- ScreenTick, the declared shape of one screen-change notification whose members arrive with the
+  observation rule
+- No import of an Android, application or api type, so the domain and every layer above it can carry
+  the value unchanged
 
 ## Architecture Layer: domain
 ## Bounded Context: shared:core
@@ -1512,8 +2084,8 @@ public class GestureStroke { }
 
 Created_on: 22nd-Oct-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 8th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tech Lead
 Review_date: N/A
 Domain_expert: Product Owner
@@ -1525,10 +2097,19 @@ public class ScreenTick { }
 
 // android/sdk/shared/core/domain/src/main/kotlin/{project_package_path}/sdk/shared/core/domain/models/valueobjects/TranscriptPage.kt
 /*
-# TranscriptPage
+# TranscriptPage (transcript value object)
+Declares TranscriptPage, the shape of one page of a voice-note transcript, in
+:sdk:shared:core:domain. The transcript rule owns its members, so the template declares the plain
+class now and the text and paging fields arrive with that rule; until then the transcript reaches
+the host only as a MessageReceived event. Declaring the shape keeps the imports stable when the
+members land. It is a value of the domain layer: it imports no Android, application or api type, and
+every layer above passes it by value without copying it into a second representation.
 
 ## Provides
-- TranscriptPage in :sdk:shared:core:domain
+- TranscriptPage, the declared shape of one transcript page whose members arrive with the transcript
+  rule
+- No import of an Android, application or api type, so the domain and every layer above it can carry
+  the value unchanged
 
 ## Architecture Layer: domain
 ## Bounded Context: shared:core
@@ -1537,8 +2118,8 @@ public class ScreenTick { }
 
 Created_on: 22nd-Oct-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 8th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tech Lead
 Review_date: N/A
 Domain_expert: Product Owner
@@ -1550,10 +2131,19 @@ public class TranscriptPage { }
 
 // android/sdk/kernel/src/main/kotlin/{project_package_path}/sdk/kernel/models/valueobjects/SdkDispatchers.kt
 /*
-# SdkDispatchers
+# SdkDispatchers (kernel value object)
+Declares SdkDispatchers, the named coroutine dispatchers the SDK runs on, in :sdk:kernel. It carries
+main, default, io, the single-thread screenReader, the audio thread and the binder-callback
+dispatcher, built once by the scope phase and injected everywhere, so a class names the dispatcher
+its Threading section promises and a test replaces every one with a test dispatcher. It is a value
+of the domain layer: it imports no Android, application or api type, and every layer above passes it
+by value without copying it into a second representation.
 
 ## Provides
-- SdkDispatchers in :sdk:kernel
+- SdkDispatchers(main, default, io, screenReader, audio, callback), the injected dispatchers every
+  threading section names
+- No import of an Android, application or api type, so the domain and every layer above it can carry
+  the value unchanged
 
 ## Architecture Layer: kernel
 ## Bounded Context: kernel
@@ -1562,8 +2152,8 @@ public class TranscriptPage { }
 
 Created_on: 22nd-Oct-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 8th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tech Lead
 Review_date: N/A
 Domain_expert: Product Owner
@@ -1584,10 +2174,19 @@ public data class SdkDispatchers(
 
 // android/sdk/kernel/src/main/kotlin/{project_package_path}/sdk/kernel/models/valueobjects/RedactedLogBundle.kt
 /*
-# RedactedLogBundle
+# RedactedLogBundle (kernel value object)
+Declares RedactedLogBundle, the shape of the redacted log export, in :sdk:kernel. The diagnostics
+rule owns its members, so the template declares the plain class now and the redacted entries arrive
+with that rule; Diagnostics.exportRedactedLogs returns it. Every entry it will hold has already
+passed the redactor, so the bundle is safe to attach to a support report. It is a value of the
+domain layer: it imports no Android, application or api type, and every layer above passes it by
+value without copying it into a second representation.
 
 ## Provides
-- RedactedLogBundle in :sdk:kernel
+- RedactedLogBundle, the declared shape of the redacted log export returned by
+  Diagnostics.exportRedactedLogs
+- No import of an Android, application or api type, so the domain and every layer above it can carry
+  the value unchanged
 
 ## Architecture Layer: kernel
 ## Bounded Context: kernel
@@ -1596,8 +2195,8 @@ public data class SdkDispatchers(
 
 Created_on: 22nd-Oct-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 8th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tech Lead
 Review_date: N/A
 Domain_expert: Product Owner
@@ -1612,12 +2211,19 @@ public class RedactedLogBundle { }
 example = """
 // android/sdk/shared/gate/domain/src/main/kotlin/{project_package_path}/sdk/shared/gate/domain/models/valueobjects/PermissionSnapshot.kt
 /*
-# PermissionSnapshot
-Records the platform permission states observed together for one gate decision.
+# PermissionSnapshot (gate value object)
+Declares PermissionSnapshot, the domain record of every grant the SDK needs, in
+:sdk:shared:gate:domain. It carries the time of the check and the state of each PermissionKind, and
+isGranted answers one kind, so the gate refuses a run with PermissionRequired when a needed grant is
+missing. The api layer maps it to the public snapshot; the record never requests a permission and
+holds no platform type. It is a value of the domain layer: it imports no Android, application or api
+type, and every layer above passes it by value without copying it into a second representation.
 
 ## Provides
-- The observation time and each requested permission's state
-- A membership check that treats an absent or denied permission as ungranted
+- PermissionSnapshot(checkedAt, states) with isGranted(kind), the gate's record of every grant the
+  SDK needs
+- No import of an Android, application or api type, so the domain and every layer above it can carry
+  the value unchanged
 
 ## Architecture Layer: domain
 ## Bounded Context: shared gate
@@ -1626,8 +2232,8 @@ Records the platform permission states observed together for one gate decision.
 
 Created_on: 22nd-Oct-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 8th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tech Lead
 Review_date: N/A
 Domain_expert: Product Owner
@@ -1643,19 +2249,112 @@ import {project_package}.sdk.kernel.models.types.primitives.Timestamp
 /**
  * One observation used by permission contracts and their fakes.
  *
- * Purpose: The domain record of which special accesses the SDK held at `checkedAt`: one
- * `PermissionState` per `PermissionKind`, `ConflictingHost` included when another enabled app holds
- * the accessibility capability. `PermissionGateContract.check` builds it from the probes, and
- * `mayStartRun` and `RunMayStartSpec` read only this value, so one decision never probes twice and
- * a fake can supply any combination in a JVM test; `isGranted` answers one kind. It is immutable
- * and holds no platform object. A newer probe builds a new snapshot.
+ * Purpose: The domain record of every grant the SDK needs at one moment: the time of the check and
+ * the PermissionState of each PermissionKind. The gate reads it when it decides whether a run may
+ * start, refusing with PermissionRequired when a needed grant is missing, and the api layer maps it
+ * to the public snapshot a host renders. isGranted answers one kind, so callers never compare
+ * states by hand, and the record never requests a permission or holds a platform type.
+ *
+ * Immutability: A data class with val properties only, so an instance never changes after
+ * construction and every update is a new value created through the same checked path.
+ *
+ * Equality: Generated data-class equality over checkedAt and the states map, so two snapshots of
+ * the same moment and states are equal.
+ *
+ * Validation Rules:
+ * - None: the probe copies each state as the platform reported it
+ * - A kind missing from the map reads as not granted
+ * - The time is the probe's check time, never the current time
+ *
+ * Business Rules:
+ * - A needed grant counts only when its state is Granted
+ * - The snapshot reports; the host asks the user
+ * - A newer snapshot replaces an older one; snapshots are never merged
+ *
+ * Construction: The public constructor, called by the permission probe in infrastructure after it
+ * read every grant. A test builds one directly with a map of states, which is how the gate tests
+ * cover every missing-grant case.
+ *
+ * Properties: checkedAt: Timestamp of the check; states: Map<PermissionKind, PermissionState> of
+ * every needed grant. Both are vals set once and the map is read, never modified.
+ *
+ * Methods:
+ * - isGranted(kind): true only when the kind's state is Granted
+ * - The generated equals, hashCode, copy and component functions over checkedAt and states
+ *
+ * Implements:
+ * - Nothing: a plain data class with no interface
+ *
+ * Threading: Immutable, so any thread may read and share it without a lock or a copy.
+ *
+ * Created_on: 22nd-Oct-2026
+ * Created_by: Rusty
+ * Updated_on: 8th-Dec-2026
+ * Updated_by: Rusty
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Product Owner
+ * Related_tickets: N/A
  */
 @{Project}InternalApi
 public data class PermissionSnapshot(
     public val checkedAt: Timestamp,
     public val states: Map<PermissionKind, PermissionState>,
 ) {
-    /** True only for a permission granted at the time of the observation. */
+    /**
+     * True only for a permission granted at the time of the observation.
+     *
+     * Purpose: Answers whether one permission kind was granted at the time of the check, so the
+     * gate and the api layer never compare PermissionState values by hand. A kind that the snapshot
+     * does not list reads as not granted, which keeps the gate on the safe side when a probe could
+     * not read a grant.
+     *
+     * Parameters:
+     * - kind: the PermissionKind to look up in the snapshot's states map
+     * - Any kind is accepted, listed or not
+     *
+     * Returns:
+     * - true only when the kind's state is PermissionState.Granted
+     * - false for every other state and for a missing kind
+     *
+     * Behaviour: Look up kind in states Compare the result with PermissionState.Granted Return
+     * false at once when the lookup finds nothing Never read the platform again: the answer is the
+     * snapshot's
+     *
+     * Business Rules:
+     * - A missing kind is never treated as granted
+     * - The answer reflects checkedAt, not the current moment
+     * - Denied and not-asked both read as false
+     *
+     * Validation: None needed: any kind is accepted and a missing one reads false The map is read,
+     * never changed The answer never throws for any kind
+     *
+     * Exceptions:
+     * - None: the member reads its own immutable fields and cannot throw for any input
+     *
+     * Side Effects:
+     * - None: it allocates at most a new value and never mutates the receiver, logs or calls out
+     *
+     * Pre/Post Conditions: No precondition; afterwards the snapshot is unchanged and the answer
+     * depends only on its states map. Repeated calls return the same answer.
+     *
+     * Threading: Any thread: it reads immutable state and never blocks or suspends.
+     *
+     * Visibility: Public on a public domain record; the gate and the permission surface call it.
+     *
+     * Usage Context:
+     * - No template code calls it yet: a gate or a surface that needs one grant's answer reads it
+     *   here instead of comparing states by hand
+     *
+     * Created_on: 22nd-Oct-2026
+     * Created_by: Rusty
+     * Updated_on: 8th-Dec-2026
+     * Updated_by: Rusty
+     * Reviewed_by: Tech Lead
+     * Review_date: N/A
+     * Domain_expert: Product Owner
+     * Related_tickets: N/A
+     */
     public fun isGranted(kind: PermissionKind): Boolean = states[kind] == PermissionState.Granted
 }
 """

@@ -238,7 +238,13 @@ output_example = """
 // android/sdk/kiosk/application/src/main/kotlin/{project_package_path}/sdk/kiosk/application/errors/ApplicationError.kt
 /*
 # ApplicationError
-The kiosk module's one error type at the application boundary.
+Declares ApplicationError, the kiosk module's one error type at the application boundary in
+:sdk:kiosk:application. It wraps the four lower failure families, a kiosk domain refusal, a port
+failure, a bridge failure lifted to CoreFailure and a command validation failure, and adds the three
+refusals only the application layer knows: not initialised, shut down and gate refused. Every
+variant carries one registry ErrorCode taken from a lower layer or the registry, never minted here.
+The companion's from overloads build the wrapped variants, and the api layer's error mapper is the
+one reader that turns them into public SdkError values.
 
 ## Provides
 - The four wrapped sources: the kiosk domain, a port, the core and command validation
@@ -252,8 +258,8 @@ The kiosk module's one error type at the application boundary.
 
 Created_on: 22nd-Oct-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 8th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tech Lead
 Review_date: N/A
 Domain_expert: Product Owner
@@ -282,7 +288,9 @@ import {project_package}.sdk.shared.core.domain.errors.CoreError
  * shut down, or a gate refused a run or a capture. The api layer's `DeviceErrorMapper` turns this
  * into a public `SdkError` using only `:sdk:kiosk:application`, `:sdk:shared:core:application`,
  * `:sdk:kernel` and `:sdk:shared:common:api` (zero `*:domain` imports), keeping `code` unchanged so
- * a host branches on the same value a log carries.
+ * a host branches on the same value a log carries. A refused permission and a failed probe
+ * therefore stay distinguishable all the way to the host, a command's validation failure is never
+ * collapsed into a domain error, and the api mapper never has to guess a code from a message.
  *
  * Error Categories:
  * - Domain: an application-owned `Domain(code, field?)` mapped from `DeviceError`
@@ -292,25 +300,35 @@ import {project_package}.sdk.shared.core.domain.errors.CoreError
  * - Lifecycle: `NotInitialised`, `ShutDown`
  * - Gate: `GateRefused` for a missing consent purpose, permission or a conflicting host
  *
- * Business Implications:
- * - A refused permission and a failed probe stay distinguishable all the way to the host
- * - A command's validation failure is not collapsed into a domain error
- * - The api mapper never has to guess a code from a message
+ * Codes: Every variant carries one registry `ErrorCode` and never mints one: `Domain` the domain
+ * error's code, `Port` the code `PortErrorCodes.of` chose, `Core` the bridge's code, `Validation`
+ * `VALIDATION_FAILED`, `NotInitialised` `NOT_INITIALISED`, `ShutDown` `SHUT_DOWN`, and
+ * `GateRefused` the reason's `CONSENT_REQUIRED`, `PERMISSION_REQUIRED` or `CONFLICTING_HOST`.
+ *
+ * Entries:
+ * - `Domain(code, field?)`, `Port(error)`, `Core(error)` and `Validation(error)`: the four wrapped
+ *   sources
+ * - `NotInitialised` and `ShutDown`: the lifecycle refusals
+ * - `GateRefused(reason)`: a consent, permission or host-conflict gate refused
+ *
+ * Mapping: The companion's `from` overloads build every wrapped variant: `from(DeviceError)` and
+ * `from(CoreError)` are internal so no domain type leaks, while `from(PortError)`,
+ * `from(CoreFailure)` and `from(ValidationError)` are public. `DeviceErrorMapper.toSdkError` in
+ * `:sdk:kiosk:api` maps each variant to `SdkError` with `code` unchanged.
  *
  * Recovery Guidance:
  * - Domain: correct the input or wait for the run state the rule needs
  * - Port: retry the probe once; a denied port needs the user to grant the access
- * - Core: surface the mapped `SdkError`; a `ShutDown` needs a new `initialize`
+ * - Core: surface the mapped `SdkError`; after a `ShutDown` this process serves no further SDK call
  * - Gate: show the missing permission or consent, or resolve the conflicting host
  *
- * Usage Context:
- * - Every handler and service of `:sdk:kiosk:application`
- * - `DeviceErrorMapper.toSdkError` in `:sdk:kiosk:api`
+ * Threading: Immutable data classes and data objects with read-only fields: a handler builds one on
+ * the SDK scope, and any thread, the main thread included, may read it safely.
  *
  * Created_on: 22nd-Oct-2026
  * Created_by: Rusty
- * Updated_on: N/A
- * Updated_by: N/A
+ * Updated_on: 8th-Dec-2026
+ * Updated_by: Rusty
  * Reviewed_by: Tech Lead
  * Review_date: N/A
  * Domain_expert: Product Owner
@@ -319,8 +337,7 @@ import {project_package}.sdk.shared.core.domain.errors.CoreError
 public sealed class ApplicationError(
     public open val code: ErrorCode,
 ) {
-    /** A device domain refusal mapped into kernel/application values (never exposes
-     * `DeviceError`). */
+    /** A device domain refusal, never exposing `DeviceError` - code from the domain error. */
     public data class Domain(
         override val code: ErrorCode,
         public val field: String? = null,
@@ -330,8 +347,7 @@ public sealed class ApplicationError(
     public data class Port(public val error: PortError) :
         ApplicationError(PortErrorCodes.of(error))
 
-    /** A failure mapped from the UniFFI bridge's `CoreError` into
-     * `:sdk:shared:core:application`'s `CoreFailure`. */
+    /** A bridge failure lifted to `CoreFailure` - code from the `CoreError` it maps. */
     public data class Core(public val error: CoreFailure) : ApplicationError(error.code)
 
     /** A command that failed its own validation. */
@@ -354,12 +370,33 @@ public sealed class ApplicationError(
          *
          * Purpose: The one conversion a handler applies with `mapErr(ApplicationError::from)` after
          * a domain call; it never re-codes the failure and is `internal` so `ApplicationError`'s
-         * public API exposes zero `*:domain` types (S-68).
+         * public API exposes zero `*:domain` types (S-68). Each of the eight device refusals keeps
+         * its own code, and only `PasswordFieldRefused` adds the refused field's name.
+         *
+         * Parameters:
+         * - `error`: the `DeviceError` a kiosk domain call returned
+         *
+         * Returns: `ApplicationError.Domain` with the domain error's registry code and, for a
+         * refused password field, the field name; never another variant.
+         *
+         * Exceptions: None: the `when` is exhaustive over the sealed `DeviceError`, so the mapping
+         * is total.
+         *
+         * Behaviour: Matches the sealed `DeviceError` and builds one `Domain` per variant, copying
+         * `code`; a new device refusal fails the build here until it is mapped, so no refusal
+         * reaches the api layer as an unmapped type.
+         *
+         * Side Effects: None; it is pure.
+         *
+         * Threading: Pure and lock-free, so a handler may call it on any dispatcher.
+         *
+         * Visibility: Internal to the kiosk application project, so `DeviceError` never appears in
+         * `ApplicationError`'s public API.
          *
          * Created_on: 22nd-Oct-2026
          * Created_by: Rusty
-         * Updated_on: N/A
-         * Updated_by: N/A
+         * Updated_on: 8th-Dec-2026
+         * Updated_by: Rusty
          * Reviewed_by: Tech Lead
          * Review_date: N/A
          * Domain_expert: Product Owner
@@ -384,10 +421,29 @@ public sealed class ApplicationError(
          * `PortErrorCodes.of`. Every other port error keeps its own registry code the same way, so
          * the api mapper chooses the public variant from the code alone.
          *
+         * Parameters:
+         * - `error`: the `PortError` a port call returned
+         *
+         * Returns: `ApplicationError.Port` wrapping the error, whose code `PortErrorCodes.of`
+         * derives: the variant's own code, `POLICY_BLOCKED` or `DEVICE_UNAVAILABLE`.
+         *
+         * Exceptions: None: wrapping a value cannot fail, and the code lookup is total.
+         *
+         * Behaviour: Wraps the error unchanged in `Port`; the superclass constructor asks
+         * `PortErrorCodes.of` for the code, so the same port failure always carries the same
+         * registry code in a log and at the api mapper.
+         *
+         * Side Effects: None; it is pure.
+         *
+         * Threading: Pure and lock-free, so a handler may call it on any dispatcher.
+         *
+         * Visibility: Public: `PortError` is a kernel type, so exposing the overload leaks no
+         * domain type.
+         *
          * Created_on: 22nd-Oct-2026
          * Created_by: Rusty
-         * Updated_on: N/A
-         * Updated_by: N/A
+         * Updated_on: 8th-Dec-2026
+         * Updated_by: Rusty
          * Reviewed_by: Tech Lead
          * Review_date: N/A
          * Domain_expert: Product Owner
@@ -404,10 +460,29 @@ public sealed class ApplicationError(
          * `ApplicationError`'s public API exposes zero `*:domain` types so the api mapper splits
          * `CoreFailure.Rejected` without depending on `:sdk:shared:core:domain` (S-68).
          *
+         * Parameters:
+         * - `coreError`: the `CoreError` the bridge built from a core exception
+         *
+         * Returns: `ApplicationError.Core` wrapping the `CoreFailure` of the same variant, with the
+         * bridge's registry code unchanged. It is never another variant.
+         *
+         * Exceptions: None: `toCoreFailure()` is total, so the conversion cannot fail.
+         *
+         * Behaviour: Lifts the domain error with `toCoreFailure()` and wraps the result in `Core`;
+         * the code and every payload are copied verbatim, so the api mapper sees exactly what the
+         * core reported.
+         *
+         * Side Effects: None; it is pure.
+         *
+         * Threading: Pure and lock-free, so a handler may call it on any dispatcher.
+         *
+         * Visibility: Internal to the kiosk application project, so `CoreError`, a shared domain
+         * type, never appears in the public API.
+         *
          * Created_on: 22nd-Oct-2026
          * Created_by: Rusty
-         * Updated_on: N/A
-         * Updated_by: N/A
+         * Updated_on: 8th-Dec-2026
+         * Updated_by: Rusty
          * Reviewed_by: Tech Lead
          * Review_date: N/A
          * Domain_expert: Product Owner
@@ -417,11 +492,75 @@ public sealed class ApplicationError(
 
         /**
          * Wraps a `CoreFailure` directly, keeping its code.
+         *
+         * Purpose: For a caller that already holds the application projection, it wraps the failure
+         * without converting it again. The code and payload stay exactly the core's, so the result
+         * maps to the same public `SdkError` as the `from(CoreError)` overload would produce for
+         * the same core failure, and a handler may use either overload.
+         *
+         * Parameters:
+         * - `error`: a `CoreFailure` already lifted from the bridge's error
+         *
+         * Returns: `ApplicationError.Core` wrapping the failure, whose code is the failure's own
+         * registry code. It is never another variant and never a rewritten code.
+         *
+         * Exceptions: None: wrapping a value cannot fail. The call has no failure path at all.
+         *
+         * Behaviour: Wraps the failure in `Core` without inspecting it; the superclass takes
+         * `error.code`, so the code a log carries is the code the api mapper reads.
+         *
+         * Side Effects: None; it is pure.
+         *
+         * Threading: Pure and lock-free, so a handler may call it on any dispatcher.
+         *
+         * Visibility: Public: `CoreFailure` is an application type, so the overload exposes no
+         * domain type.
+         *
+         * Created_on: 22nd-Oct-2026
+         * Created_by: Rusty
+         * Updated_on: 8th-Dec-2026
+         * Updated_by: Rusty
+         * Reviewed_by: Tech Lead
+         * Review_date: N/A
+         * Domain_expert: Product Owner
+         * Related_tickets: N/A
          */
         public fun from(error: CoreFailure): ApplicationError = Core(error)
 
         /**
          * Wraps a command `ValidationError`, keeping its code.
+         *
+         * Purpose: A command that fails its own check returns a `ValidationError` naming the field
+         * and the typed reason; this overload wraps it as `Validation`, so the failure is never
+         * collapsed into a domain error, and the api mapper builds `SdkError.InvalidInput` with the
+         * same `VALIDATION_FAILED` code and field.
+         *
+         * Parameters:
+         * - `error`: the `ValidationError` a command's own check returned
+         *
+         * Returns: `ApplicationError.Validation` wrapping the error, with the error's
+         * `VALIDATION_FAILED` code. It is never another variant and never a rewritten code.
+         *
+         * Exceptions: None: wrapping a value cannot fail. The call has no failure path at all.
+         *
+         * Behaviour: Wraps the error unchanged; the field name and the reason stay typed, and no
+         * message is formatted, so the host chooses its own text for the refused field.
+         *
+         * Side Effects: None; it is pure.
+         *
+         * Threading: Pure and lock-free, so a handler may call it on any dispatcher.
+         *
+         * Visibility: Public: `ValidationError` is an application type, so the overload exposes no
+         * domain type.
+         *
+         * Created_on: 22nd-Oct-2026
+         * Created_by: Rusty
+         * Updated_on: 8th-Dec-2026
+         * Updated_by: Rusty
+         * Reviewed_by: Tech Lead
+         * Review_date: N/A
+         * Domain_expert: Product Owner
+         * Related_tickets: N/A
          */
         public fun from(error: ValidationError): ApplicationError = Validation(error)
 
@@ -431,8 +570,13 @@ public sealed class ApplicationError(
 // android/sdk/kiosk/application/src/main/kotlin/{project_package_path}/sdk/kiosk/application/errors/GateReason.kt
 /*
 # GateReason
-The typed reason a permission, consent, or host-conflict gate refused an operation (own file per
-L-148).
+Declares GateReason, the typed reason a kiosk gate refused a run or a capture, in
+:sdk:kiosk:application. MissingConsent names the sharing purposes still to grant, MissingPermission
+the special access that is not held, and ConflictingHost the package of another enabled host that
+holds the accessibility capability. Each reason carries one registry code, CONSENT_REQUIRED,
+PERMISSION_REQUIRED or CONFLICTING_HOST, so ApplicationError.GateRefused reuses it and the api
+mapper chooses ConsentRequired, PermissionRequired or ConflictingHost from the reason rather than
+from a message. The host uses the payload to open the right settings screen.
 
 ## Provides
 - MissingConsent, MissingPermission, and ConflictingHost with their registry ErrorCode
@@ -444,8 +588,8 @@ L-148).
 
 Created_on: 22nd-Oct-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 8th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tech Lead
 Review_date: N/A
 Domain_expert: Product Owner
@@ -466,12 +610,41 @@ import {project_package}.sdk.kernel.models.types.primitives.ErrorCode
  * carries one of the registry's device-only codes. `MissingConsent` names the purposes still to
  * grant, `MissingPermission` the special access and `ConflictingHost` the package that holds the
  * capability, so the host can open the right settings screen; the gate never refuses without one of
- * them. The api mapper reads only the code and this payload.
+ * them. The api mapper reads only the code and this payload. The sealed hierarchy keeps the api
+ * mapper's `when` exhaustive, so a new reason cannot reach the host unmapped.
+ *
+ * Error Categories:
+ * - Consent: `MissingConsent`, a sharing purpose is not granted
+ * - Permission: `MissingPermission`, a special access is not held
+ * - Host conflict: `ConflictingHost`, another enabled host holds the accessibility capability
+ *
+ * Codes: Each reason carries one registry code fixed by its class: `MissingConsent`
+ * `CONSENT_REQUIRED`, `MissingPermission` `PERMISSION_REQUIRED` and `ConflictingHost`
+ * `CONFLICTING_HOST`; `ApplicationError.GateRefused` reuses that code, so the log and the host see
+ * the same value.
+ *
+ * Entries:
+ * - `MissingConsent(purposes)`: the sharing purposes still to grant
+ * - `MissingPermission(kind)`: the special access to grant
+ * - `ConflictingHost(packageName)`: the package that holds the capability
+ *
+ * Mapping: The api mapper turns `MissingConsent` into `SdkError.ConsentRequired(purposes)`,
+ * `MissingPermission` into `PermissionRequired(kind)` and `ConflictingHost` into
+ * `ConflictingHost(packageName)`, reading only the reason's type and payload, never a message. The
+ * registry code travels inside each public error unchanged.
+ *
+ * Recovery Guidance:
+ * - Consent: show the consent notice for the named purposes, then retry
+ * - Permission: open the system settings page for the named access, then retry
+ * - Host conflict: ask the user to turn off the named host's accessibility service
+ *
+ * Threading: Immutable data classes with read-only fields; a gate builds one on the SDK scope, and
+ * any thread, the main thread included, may read it safely.
  *
  * Created_on: 22nd-Oct-2026
  * Created_by: Rusty
- * Updated_on: N/A
- * Updated_by: N/A
+ * Updated_on: 8th-Dec-2026
+ * Updated_by: Rusty
  * Reviewed_by: Tech Lead
  * Review_date: N/A
  * Domain_expert: Product Owner
@@ -498,7 +671,13 @@ port_error_codes_example = """
 // android/sdk/kiosk/application/src/main/kotlin/{project_package_path}/sdk/kiosk/application/errors/PortErrorCodes.kt
 /*
 # PortErrorCodes
-The kiosk module's one mapping from a port failure to a registry code.
+Declares PortErrorCodes, the kiosk module's one mapping from a PortError to the registry ErrorCode
+an ApplicationError.Port carries, in :sdk:kiosk:application. NotFound and Conflict keep the code
+their adapter chose, Denied becomes POLICY_BLOCKED so a refused access is never retried as
+Unavailable, and the four technical variants, Unavailable, Unsupported, Interrupted and TimedOut,
+become DEVICE_UNAVAILABLE. No code is minted here: every value comes from ErrorCodes or from the
+variant itself, and the api mapper calls the same function, so the code a log carries is the code
+the host sees.
 
 ## Provides
 - The code carried by NotFound or Conflict, so an adapter's `READING_NOTE_NOT_FOUND`,
@@ -515,8 +694,8 @@ The kiosk module's one mapping from a port failure to a registry code.
 
 Created_on: 22nd-Oct-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 8th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tech Lead
 Review_date: N/A
 Domain_expert: Product Owner
@@ -552,10 +731,15 @@ example = """
 // android/sdk/lending/application/src/main/kotlin/{project_package_path}/sdk/lending/application/errors/ValidationReason.kt
 /*
 # ValidationReason
-Closed set of command-validation failure reasons (own file per L-148).
+Declares ValidationReason, the closed set of reasons a lending command can fail its own validation,
+in :sdk:lending:application: empty, too long, not digits, an invalid format, out of range and a
+missing purpose. A ValidationError pairs one reason with the field name, never with a formatted
+sentence, so a caller branches on the typed reason and the host picks its own string resource for
+the refused field. The enum holds no message and no user value, and it has no behaviour of its own,
+only the six constants.
 
 ## Provides
-- ValidationReason
+- ValidationReason: the six typed reasons a command check reports
 
 ## Architecture Layer: application
 ## Bounded Context: lending
@@ -564,8 +748,8 @@ Closed set of command-validation failure reasons (own file per L-148).
 
 Created_on: 22nd-Oct-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 8th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tech Lead
 Review_date: N/A
 Domain_expert: Product Owner
@@ -585,11 +769,15 @@ public enum class ValidationReason {
 // android/sdk/lending/application/src/main/kotlin/{project_package_path}/sdk/lending/application/errors/ValidationError.kt
 /*
 # ValidationError
-Field-level command validation failure carrying a field name and typed ValidationReason (own file
-per L-148).
+Declares ValidationError, the field-level failure a lending command reports when its own check
+refuses an input, in :sdk:lending:application. It carries the field name and a typed
+ValidationReason, never the entered value or a formatted sentence, and its code is always the
+registry's VALIDATION_FAILED. The module's ApplicationError wraps it as Validation, and the api
+mapper turns that into SdkError.InvalidInput with the same code and field, so a host can mark the
+right input without parsing a message. The class keeps no other state.
 
 ## Provides
-- ValidationError
+- ValidationError: the field name, the typed reason and the VALIDATION_FAILED code
 
 ## Architecture Layer: application
 ## Bounded Context: lending
@@ -598,8 +786,8 @@ per L-148).
 
 Created_on: 22nd-Oct-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 8th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tech Lead
 Review_date: N/A
 Domain_expert: Product Owner
@@ -630,7 +818,13 @@ example = """
 // android/sdk/shared/core/application/src/main/kotlin/{project_package_path}/sdk/shared/core/application/errors/CoreFailure.kt
 /*
 # CoreFailure
-The pure application-layer projection of CoreError in :sdk:shared:core:application.
+Declares CoreFailure, the pure application-layer projection of the bridge's CoreError in
+:sdk:shared:core:application. It has one variant per CoreError variant with the same name, registry
+ErrorCode and typed payload, built only by CoreError.toCoreFailure(), and it uses nothing but
+:sdk:kernel types and the standard library. Every module's ApplicationError wraps it as Core, and
+each module's api mapper turns it into the public SdkError, so no api project ever depends on
+:sdk:shared:core:domain. The type adds no behaviour: it carries the core's verdict to the boundary
+unchanged.
 
 ## Provides
 - One variant per CoreError variant, using only :sdk:kernel and Kotlin stdlib types
@@ -644,8 +838,8 @@ The pure application-layer projection of CoreError in :sdk:shared:core:applicati
 
 Created_on: 6th-Dec-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 8th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tech Lead
 Review_date: N/A
 Domain_expert: Product Owner
@@ -665,7 +859,48 @@ import {project_package}.sdk.kernel.models.types.primitives.ErrorCode
  * (S-68). Built strictly from `CoreError.toCoreFailure()` inside `:sdk:shared:core:application`.
  * Each variant keeps the core's registry code unchanged, and the payloads a host acts on (the
  * refused field, the policy reason, the consent purpose) stay typed, so the api mapper builds the
- * public `SdkError` without parsing a message.
+ * public `SdkError` without parsing a message. A new `CoreError` variant fails the build at
+ * `toCoreFailure()` until it gains its own `CoreFailure` variant.
+ *
+ * Error Categories:
+ * - Input: `Validation`, `InvalidConfig`, `PolicyBlocked`, `BudgetExhausted`, `ConsentRequired`
+ * - State: `NotFound`, `Conflict`, `Rejected`
+ * - Session: `Unauthenticated`, `CodeRefused`
+ * - Compatibility: `UpdateRequired`, `ProtocolMismatch`, `Incompatible`, `StoreSchemaTooNew`
+ * - Availability and lifecycle: `Unavailable`, `StoreLocked`, `ShutDown`, `Reentrant`, `Internal`
+ *
+ * Codes: Every variant carries the registry `ErrorCode` the bridge read from the core's exception,
+ * copied verbatim by `toCoreFailure()`; no code is minted or rewritten here, and the payloads carry
+ * only names, purposes, versions and user-safe reasons, never a user's value.
+ *
+ * Entries:
+ * - One variant per `CoreError` variant, nineteen in all, with the same names
+ * - `Validation` and `InvalidConfig` carry the refused field's name; `PolicyBlocked` an optional
+ *   user-safe reason
+ * - `ConsentRequired` carries the purpose; `UpdateRequired` and `ProtocolMismatch` the minimum app
+ *   version
+ *
+ * Mapping: Built only by `CoreError.toCoreFailure()`, variant for variant. Each module's api mapper
+ * turns it into `SdkError`: most variants map by name, `Rejected` splits by its registry code, and
+ * `Reentrant`, `StoreLocked` and `StoreSchemaTooNew` become `Internal` with their code.
+ *
+ * Recovery Guidance:
+ * - Input: correct the named field or grant the named purpose, then retry
+ * - Session: sign in again with a new one-time code
+ * - Compatibility: update the host app or the SDK
+ * - Availability: retry later; `ShutDown` and `Internal` are final for the call
+ *
+ * Threading: Immutable data classes with read-only fields; a failure built on the SDK scope may be
+ * read on any thread, including the main thread that shows the mapped error.
+ *
+ * Created_on: 6th-Dec-2026
+ * Created_by: Rusty
+ * Updated_on: 8th-Dec-2026
+ * Updated_by: Rusty
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Product Owner
+ * Related_tickets: N/A
  */
 public sealed class CoreFailure(
     public open val code: ErrorCode,
@@ -749,11 +984,17 @@ public sealed class CoreFailure(
 // android/sdk/shared/core/application/src/main/kotlin/{project_package_path}/sdk/shared/core/application/transformation/mappers/CoreFailureMapper.kt
 /*
 # CoreFailureMapper
-Maps a bridge `CoreError` into `:sdk:shared:core:application`'s `CoreFailure`, keeping `code`
-verbatim.
+Declares CoreError.toCoreFailure(), the one conversion from the bridge's domain CoreError to the
+application's CoreFailure, in :sdk:shared:core:application. It maps variant for variant, copies the
+registry code and every payload verbatim, and merges or renames nothing, so every module's
+ApplicationError and api mapper read the same codes the core produced without importing a domain
+type into an api project. The when is exhaustive over the sealed CoreError, so a new core failure
+fails the build here until it gains its CoreFailure variant. The function is pure and keeps no
+state.
 
 ## Provides
-- CoreFailureMapper
+- CoreError.toCoreFailure(): the variant-for-variant conversion every module's
+  ApplicationError.from(CoreError) calls
 
 ## Architecture Layer: application
 ## Bounded Context: shared:core
@@ -762,8 +1003,8 @@ verbatim.
 
 Created_on: 22nd-Oct-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 8th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tech Lead
 Review_date: N/A
 Domain_expert: Product Owner
@@ -782,6 +1023,35 @@ import {project_package}.sdk.shared.core.domain.errors.CoreError
  * variant, so every module's error mapper reads the same codes and payloads without importing a
  * domain type into its api project (S-68). The registry `code` is copied verbatim and no variant is
  * merged or renamed.
+ *
+ * Signature: `public fun CoreError.toCoreFailure(): CoreFailure`, a public extension on the shared
+ * domain error.
+ *
+ * Parameters:
+ * - The receiver: the `CoreError` the bridge built
+ *
+ * Returns: The `CoreFailure` variant of the same name, with the same code and payload.
+ *
+ * Exceptions: None; the mapping is total.
+ *
+ * Delegation: Delegates nothing: each branch constructs one `CoreFailure` from the receiver's own
+ * fields, and `ApplicationError.from(CoreError)` is the caller that wraps the result.
+ *
+ * Side Effects: None; it is pure.
+ *
+ * Threading: Pure, so it runs on any thread without a lock.
+ *
+ * Visibility: Public, because each module's application project calls it across the project
+ * boundary.
+ *
+ * Created_on: 22nd-Oct-2026
+ * Created_by: Rusty
+ * Updated_on: 8th-Dec-2026
+ * Updated_by: Rusty
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Product Owner
+ * Related_tickets: N/A
  */
 public fun CoreError.toCoreFailure(): CoreFailure = when (this) {
     is CoreError.Validation -> CoreFailure.Validation(code, field)
@@ -815,7 +1085,13 @@ example = """
 // android/sdk/lending/application/src/main/kotlin/{project_package_path}/sdk/lending/application/errors/LendingErrorMapping.kt
 /*
 # LendingErrorMapping
-Maps lending domain failures into application errors for the companion's lending overload.
+Declares mapLendingError, the lending module's one mapping from a domain LendingError to its
+ApplicationError, in :sdk:lending:application. The companion's lending overload of
+ApplicationError.from calls it when GoalText.of refuses a goal inside StartRunHandler; every goal
+refusal, blank, too long, a control character, a bidi override or an unpaired surrogate, becomes
+Domain with the domain's own registry code and the goal field. The when is exhaustive, so a new
+LendingError fails the build until it is mapped, and the function is internal, so no domain type
+reaches the module's public API.
 
 ## Provides
 - A goal-field error that preserves the domain failure's registry code
@@ -827,8 +1103,8 @@ Maps lending domain failures into application errors for the companion's lending
 
 Created_on: 22nd-Oct-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 8th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tech Lead
 Review_date: N/A
 Domain_expert: Product Owner
@@ -847,6 +1123,35 @@ import {project_package}.sdk.lending.domain.errors.LendingError
  * registry code and names the `goal` field, so the api mapper builds the same
  * `SdkError.InvalidInput` whichever rule failed, and the `when` stays exhaustive when the domain
  * adds a refusal.
+ *
+ * Signature: `internal fun mapLendingError(error: LendingError): ApplicationError`, a top-level
+ * function in the lending application project.
+ *
+ * Parameters:
+ * - `error`: the `LendingError` the goal check returned
+ *
+ * Returns: `ApplicationError.Domain` with the refusal's registry code and the field `goal`.
+ *
+ * Exceptions: None; the mapping is total.
+ *
+ * Delegation: Delegates nothing: every branch builds `ApplicationError.Domain(error.code, field =
+ * "goal")`, and the companion's `from(LendingError)` member is the one caller that forwards to it.
+ *
+ * Side Effects: None; it is pure.
+ *
+ * Threading: Pure, so it runs on any thread without a lock.
+ *
+ * Visibility: Internal to `:sdk:lending:application`, so `LendingError` never appears in a public
+ * signature.
+ *
+ * Created_on: 22nd-Oct-2026
+ * Created_by: Rusty
+ * Updated_on: 8th-Dec-2026
+ * Updated_by: Rusty
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Product Owner
+ * Related_tickets: N/A
  */
 @OptIn({Project}InternalApi::class)
 internal fun mapLendingError(error: LendingError): ApplicationError = when (error) {

@@ -165,7 +165,13 @@ output_example = """
 // android/sdk/shared/ffi/infrastructure/src/main/kotlin/{project_package_path}/sdk/shared/ffi/NativeCore.kt
 /*
 # NativeCore
-Loads lib{project}_core.so once and checks the UniFFI SDK API version against the generated handle.
+Declares NativeCore, the one hand-written file of the FFI bindings project, in
+:sdk:shared:ffi:infrastructure. Its load touches the generated library handle, which loads
+lib{project}_core.so, and compares the core's sdkApiVersion() with EXPECTED_SDK_API_VERSION, the
+literal just check-drift keeps equal to rust-sdk's SDK_API_VERSION. A version mismatch, a missing
+library or symbol, a failed generated initializer and UniFFI's own checksum failure all become
+ErrorCodes.SDK_API_MISMATCH in a kernel Outcome, so no JNA type leaves this project and the runtime
+reports CoreIncompatible. The object keeps no state between calls.
 
 ## Provides
 - EXPECTED_SDK_API_VERSION matched against rust-sdk's SDK_API_VERSION by just check-drift
@@ -179,8 +185,8 @@ Loads lib{project}_core.so once and checks the UniFFI SDK API version against th
 
 Created_on: 22nd-Oct-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 8th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tech Lead
 Review_date: N/A
 Domain_expert: Product Owner
@@ -210,13 +216,33 @@ import {project_package}.sdk.kernel.models.types.results.Outcome
  * `CoreError.Incompatible` for the runtime. `just check-drift` compares the two literals, so no
  * unit test reads Rust. No JNA type appears in the signature.
  *
+ * Responsibilities:
+ * - Touch the generated library handle and read the core's `sdkApiVersion()` once
+ * - Compare it with `EXPECTED_SDK_API_VERSION` and map every expected load failure to
+ *   `SDK_API_MISMATCH`
+ *
+ * Properties:
+ * - `EXPECTED_SDK_API_VERSION`: the API version the committed bindings were generated for, kept
+ *   equal to Rust by `just check-drift`
+ *
  * Threading: Called once, on the SDK scope, from `NativeLibraryPhase`; it is not safe to call
  * concurrently and does not need to be.
  *
+ * Lifecycle: A stateless object whose `load` runs once per start inside `NativeLibraryPhase`; it
+ * caches nothing, and a failed load ends that start.
+ *
+ * Error Handling: Expected failures become `Outcome.Err(ErrorCodes.SDK_API_MISMATCH)`: a version
+ * mismatch, a `LinkageError` and UniFFI's `RuntimeException`; cancellation is rethrown first, and
+ * every other `Error` propagates.
+ *
+ * Usage Context:
+ * - `UniffiCoreFactory.load`, which maps the result to `CoreError.Incompatible`
+ * - `NativeLibraryPhase`, which reaches it through that factory once per start
+ *
  * Created_on: 22nd-Oct-2026
  * Created_by: Rusty
- * Updated_on: N/A
- * Updated_by: N/A
+ * Updated_on: 8th-Dec-2026
+ * Updated_by: Rusty
  * Reviewed_by: Tech Lead
  * Review_date: N/A
  * Domain_expert: Product Owner
@@ -232,16 +258,47 @@ public object NativeCore {
     /**
      * Loads `lib{project}_core.so` and verifies the API version.
      *
+     * Purpose: The one load-and-check call: touching the generated handle loads the native library,
+     * and comparing the core's reported `sdkApiVersion()` with the expected constant proves the
+     * library and the committed bindings were built together, before any core object exists. A
+     * mismatch is reported, never repaired.
+     *
+     * Parameters:
+     * - None: the expected version is the object's constant and the library name is the bindings'
+     *
      * Returns:
      * `Outcome.Ok(Unit)` when the library loads and the version matches; otherwise
      * `Outcome.Err(ErrorCodes.SDK_API_MISMATCH)` for the expected load failures above.
      *
-     * Error Handling: `CancellationException` and every other `Error` propagate unchanged.
+     * Exceptions: `CancellationException` is rethrown, and a fatal VM error such as
+     * `OutOfMemoryError` propagates; nothing else escapes.
+     *
+     * Workflow Orchestration: Calls the generated `sdkApiVersion()`, which loads
+     * `lib{project}_core.so` through JNA on first use, then answers `Ok(Unit)` when the version
+     * equals `EXPECTED_SDK_API_VERSION` and `Err(SDK_API_MISMATCH)` when it differs or when loading
+     * fails. Nothing is retried.
+     *
+     * Error Handling: A `LinkageError` (a missing library or symbol, or a failed generated
+     * initializer) and UniFFI's checksum or contract `RuntimeException` become `SDK_API_MISMATCH`;
+     * `CancellationException` and every other `Error` propagate unchanged.
+     *
+     * Threading: Called once, on the SDK scope, from `NativeLibraryPhase` through
+     * `UniffiCoreFactory`; it blocks while the library loads, so it never runs on the main thread,
+     * and it is not safe to call concurrently.
+     *
+     * Cancellation: Not suspending; a `CancellationException` that reaches it is rethrown
+     * untouched, never reported as a mismatch.
+     *
+     * Visibility: Public and `@{Project}InternalApi`, so only the SDK's core infrastructure calls
+     * it.
+     *
+     * Lifecycle: Called once per start, before the core is created; the library stays loaded for
+     * the rest of the process.
      *
      * Created_on: 22nd-Oct-2026
      * Created_by: Rusty
-     * Updated_on: N/A
-     * Updated_by: N/A
+     * Updated_on: 8th-Dec-2026
+     * Updated_by: Rusty
      * Reviewed_by: Tech Lead
      * Review_date: N/A
      * Domain_expert: Product Owner

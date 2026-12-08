@@ -185,7 +185,13 @@ output_example = """
 // android/sdk/runtime/src/main/kotlin/{project_package_path}/sdk/wiring/DeviceWiring.kt
 /*
 # DeviceWiring
-Calls the kiosk module's two cross-project factories.
+Declares DeviceWiring, the runtime's one door into the kiosk module, in :sdk:runtime. During
+CorePhase, SdkGraph.build calls its build once the core exists: the wiring calls
+DeviceFactory.create, which builds every kiosk adapter, the KioskControllerService the core's
+callback calls and the OverlayService, and then DeviceSurfaceFactory.create, which builds the public
+Overlay around that service. The runtime therefore names no adapter and no Default class, both
+internal to their projects. The wiring owns no business rule, stores no Activity and holds only the
+application context.
 
 ## Provides
 - The DeviceComponents the infrastructure factory built behind its project boundary
@@ -199,8 +205,8 @@ Calls the kiosk module's two cross-project factories.
 
 Created_on: 22nd-Oct-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 8th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tech Lead
 Review_date: N/A
 Domain_expert: Product Owner
@@ -225,18 +231,27 @@ import {project_package}.sdk.shared.core.domain.interfaces.technicalcontracts.Ci
 /**
  * Wires the kiosk module by calling its factories.
  *
- * Purpose: The one place the runtime reaches the kiosk module. It calls
- * `DeviceFactory.create`, the `public @{Project}InternalApi` factory that
- * `:sdk:kiosk:infrastructure` exposes, which constructs the node-tree, screenshot, gesture,
- * text-input, notification and overlay adapters, defers the text-input strategy to each entry
- * and the overlay strategy to each render, and builds `KioskControllerService` and
- * `OverlayService`.
- * It then calls `DeviceSurfaceFactory.create`, the factory `:sdk:kiosk:api` exposes, which
- * constructs the internal `DefaultOverlay` around that service. The runtime therefore names no
- * adapter and no `Default{Noun}`: both are internal to their Gradle projects. `ComponentsPhase`
- * hands `components.controller` to `DeviceComponentRegistry`, so the system-bound components call
- * the same instance the callback uses. The wiring stores no Activity, only the application context
- * the factory takes.
+ * Purpose: The one place the runtime reaches the kiosk module. It calls `DeviceFactory.create`, the
+ * `public @{Project}InternalApi` factory that `:sdk:kiosk:infrastructure` exposes, which constructs
+ * the node-tree, screenshot, gesture, text-input, notification and overlay adapters, defers the
+ * text-input strategy to each entry and the overlay strategy to each render, and builds
+ * `KioskControllerService` and `OverlayService`. It then calls `DeviceSurfaceFactory.create`, the
+ * factory `:sdk:kiosk:api` exposes, which constructs the internal `DefaultOverlay` around that
+ * service. The runtime therefore names no adapter and no `Default{Noun}`: both are internal to
+ * their Gradle projects. The system-bound components are registered earlier, by `ComponentsPhase`
+ * through `DeviceComponentRegistry`, so this wiring registers nothing itself. The wiring stores no
+ * Activity, only the application context the factory takes.
+ *
+ * Responsibilities:
+ * - Call `DeviceFactory.create` once with the scope, core, context, accessibility provider, watch
+ *   flag, overlay config and main dispatcher
+ * - Call `DeviceSurfaceFactory.create` once around the overlay service
+ * - Expose the controller, the overlay service and the overlay surface
+ *
+ * Properties:
+ * - `controller`: the `KioskControllerService` the core's callback calls
+ * - `overlayService`: the `OverlayService` `EventsWiring` forwards events to
+ * - `overlay`: the public `Overlay` surface built by the api project's factory
  *
  * Dependencies:
  * - `scope`: the SDK scope, for the services' lifetimes
@@ -247,13 +262,26 @@ import {project_package}.sdk.shared.core.domain.interfaces.technicalcontracts.Ci
  *   delegate reads it on each entry, using a service that attached after wiring
  * - `isWear`: the host flag, OR-ed with `FEATURE_WATCH` in `DeviceFactory` for the W2 gate
  *
+ * Threading: Built on the SDK scope's default dispatcher inside `CorePhase`; its properties are
+ * read-only afterwards, and the services it holds switch to the injected main dispatcher for every
+ * platform call.
+ *
+ * Lifecycle: Built once per start by `SdkGraph.build` after the core exists, and held by the graph
+ * until `shutdown` drops the graph and cancels the scope its services run on.
+ *
+ * Error Handling: Building cannot fail with an expected error, because the factories only construct
+ * objects; an unexpected exception propagates to `CorePhase`, which closes the core and fails the
+ * start.
+ *
  * Usage Context:
- * - `Bootstrap` builds it after the core exists; `{Project}Sdk.overlay` reads its surface
+ * - `SdkGraph.build`, its one caller, during `CorePhase` after the core exists
+ * - `{Project}Sdk.overlay` through the overlay gate, and `EventsWiring`, which reads
+ *   `overlayService`
  *
  * Created_on: 22nd-Oct-2026
  * Created_by: Rusty
- * Updated_on: N/A
- * Updated_by: N/A
+ * Updated_on: 8th-Dec-2026
+ * Updated_by: Rusty
  * Reviewed_by: Tech Lead
  * Review_date: N/A
  * Domain_expert: Product Owner
@@ -311,7 +339,12 @@ account_wiring_example = """
 // android/sdk/runtime/src/main/kotlin/{project_package_path}/sdk/wiring/AccountWiring.kt
 /*
 # AccountWiring
-Builds the account surface with the stored language and the handshake the core reports at Ready.
+Declares AccountWiring, the runtime's wiring of the members module, in :sdk:runtime. Members is a
+passthrough module with no infrastructure project, so the wiring builds SessionService directly from
+the core and hands it to AccountSurfaceFactory with the stored language the core reports. Its build
+awaits two reads once, while CorePhase builds the graph: the stored language, which falls back to
+the configured tag only when the read fails, and the first handshake, so the surface starts with
+what the core holds and never reads SdkConfig.
 
 ## Provides
 - The Account the entry object exposes
@@ -325,8 +358,8 @@ Builds the account surface with the stored language and the handshake the core r
 
 Created_on: 25th-Oct-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 8th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tech Lead
 Review_date: N/A
 Domain_expert: Product Owner
@@ -363,17 +396,35 @@ import {project_package}.sdk.shared.core.domain.interfaces.technicalcontracts.Ci
  * scope. An offline start publishes nothing, the surface reports `Handshake.NotReceived`, and the
  * first later read that succeeds reaches every held flow without rebuilding the surface.
  *
+ * Responsibilities:
+ * - Build the one `SessionService` from the core
+ * - Read the stored language and the first handshake once, while the graph is built
+ * - Build the `Account` surface through `AccountSurfaceFactory` with those reads
+ *
+ * Properties:
+ * - `account`: the public `Account` surface, built with the Ready-time reads
+ * - `scope` and `session`: the SDK scope and the session service the surface runs on
+ *
  * Dependencies:
  * - `scope`: the SDK scope, for the service's lifetime
  * - `session`: the one SessionService, built from the CirculationCoreContract in `build()`
+ *
+ * Threading: `build` suspends on the SDK scope inside `CorePhase` while it awaits the two core
+ * reads; the built wiring is read-only and safe from any thread.
+ *
+ * Lifecycle: Built once per start by `SdkGraph.build` after the core exists, and held by the graph
+ * until `shutdown` drops it; the surface's flows live on the SDK scope.
+ *
+ * Error Handling: A failed language read falls back to the configured tag, and a failed handshake
+ * read leaves the session's state empty for a later read; neither fails the start.
  *
  * Usage Context:
  * - `SdkGraph.build` calls it after the core exists; `{Project}Sdk.account` reads its surface
  *
  * Created_on: 25th-Oct-2026
  * Created_by: Rusty
- * Updated_on: N/A
- * Updated_by: N/A
+ * Updated_on: 8th-Dec-2026
+ * Updated_by: Rusty
  * Reviewed_by: Tech Lead
  * Review_date: N/A
  * Domain_expert: Product Owner
@@ -402,10 +453,56 @@ internal class AccountWiring(
 
     public companion object {
         /**
-         * Builds the wiring once the core exists. The stored-language read and the first
-         * handshake read are awaited here, so DefaultAccount starts with what the core holds;
-         * configuredLanguage is only the fallback for a failed read, never the normal seed, and
-         * a failed handshake read leaves the session's state empty for a later read to fill.
+         * Builds the wiring once the core exists.
+         *
+         * Purpose: The stored-language read and the first handshake read are awaited here, so
+         * `DefaultAccount` starts with what the core holds; `configuredLanguage` is only the
+         * fallback for a failed read, never the normal seed, and a failed handshake read leaves the
+         * session's state empty for a later read to fill.
+         *
+         * Parameters:
+         * - `scope`: the SDK scope the surface's flows run on
+         * - `core`: the created `CirculationCoreContract`
+         * - `configuredLanguage`: the tag `ConfigPhase` accepted, used only when the
+         *   stored-language read fails
+         *
+         * Returns: The `AccountWiring` holding the session service and the `Account` surface built
+         * with the stored language.
+         *
+         * Exceptions: None for an expected failure: both reads answer an `Outcome`; only
+         * cancellation of the start-up coroutine propagates.
+         *
+         * Workflow Orchestration: Constructs `SessionService` from the core, reads
+         * `core.language()` and falls back to `configuredLanguage` on an `Err`, awaits
+         * `session.readHandshake()`, which publishes the handshake DTO on success, and then
+         * constructs the wiring, whose `account` property calls `AccountSurfaceFactory.create`.
+         *
+         * Error Handling: A failed language read is replaced by the configured tag; a failed
+         * handshake read is ignored here, so the surface reports `Handshake.NotReceived` until a
+         * later read succeeds; neither failure fails the start.
+         *
+         * Side Effects: Two core reads; the handshake read publishes into the session's state flow.
+         *
+         * Threading: Suspends on the SDK scope's default dispatcher inside `CorePhase`, never on
+         * the main thread, while it awaits the two core reads in order.
+         *
+         * Cancellation: Cancellable at each core read; a `shutdown` that cancels the SDK scope ends
+         * the build, and `Bootstrap` rethrows the cancellation.
+         *
+         * Visibility: A public member of an internal class's companion; only `SdkGraph.build` calls
+         * it.
+         *
+         * Lifecycle: Called once per start, during `CorePhase`, after the core exists and before
+         * `Ready` is published.
+         *
+         * Created_on: 25th-Oct-2026
+         * Created_by: Rusty
+         * Updated_on: 8th-Dec-2026
+         * Updated_by: Rusty
+         * Reviewed_by: Tech Lead
+         * Review_date: N/A
+         * Domain_expert: Product Owner
+         * Related_tickets: N/A
          */
         public suspend fun build(
             scope: CoroutineScope,
@@ -432,7 +529,13 @@ example = """
 // android/sdk/runtime/src/main/kotlin/{project_package_path}/sdk/wiring/CirculationWiring.kt
 /*
 # CirculationWiring
-Assembles the lending public surfaces.
+Declares CirculationWiring, the runtime's wiring of the lending module, in :sdk:runtime. Its build
+calls the lending module's cross-project factories once the core exists, passing the SDK scope, the
+core, the application context, the notification channel configuration and the event relay the core's
+callback already uses, and exposes the result: the relay, the NotificationService and the nine
+lending surfaces, Circulation, Tasks, Notices, Receipts, Desk, Fines, Holds, ReadingLog and
+Diagnostics. SdkGraph holds it, EventsWiring reads its relay and notifications, and the wiring names
+no adapter or business rule.
 
 ## Provides
 - The lending surfaces, notification service and event relay
@@ -444,8 +547,8 @@ Assembles the lending public surfaces.
 
 Created_on: 22nd-Oct-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 8th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tech Lead
 Review_date: N/A
 Domain_expert: Product Owner
@@ -506,7 +609,12 @@ internal class CirculationWiring(
 // android/sdk/runtime/src/main/kotlin/{project_package_path}/sdk/wiring/AccessWiring.kt
 /*
 # AccessWiring
-Assembles the entry surface.
+Declares AccessWiring, the runtime's wiring of the entry module, in :sdk:runtime. Its build calls
+the entry module's factories with the SDK scope, the core and the application context once the core
+exists, and the wiring exposes the one resulting Access surface: the permission, special-access and
+consent calls a host makes before a run can start. SdkGraph holds it, {Project}Sdk.access reads its
+surface through the access gate, and the wiring itself names no adapter, owns no business rule and
+keeps no other state.
 
 ## Provides
 - One Access surface built by the entry factories
@@ -518,8 +626,8 @@ Assembles the entry surface.
 
 Created_on: 22nd-Oct-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 8th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tech Lead
 Review_date: N/A
 Domain_expert: Product Owner

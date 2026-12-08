@@ -227,7 +227,12 @@ output_example = """
 // android/sdk/runtime/src/main/kotlin/{project_package_path}/sdk/{Project}Sdk.kt
 /*
 # {Project}Sdk
-The one public entry of the Android SDK.
+Declares {Project}Sdk, the Android SDK's one public entry object and its only sanctioned global, in
+:sdk:runtime. initialize, called from Application.onCreate, runs the synchronous start-up phases and
+launches the asynchronous ones without blocking on the core; shutdown releases everything for the
+rest of the process. state, isInitialized, version and coreVersion expose the lifecycle, and twelve
+properties hand out one stable gate per public surface, each created once, waiting while the SDK
+starts and answering a typed error before initialize or after shutdown.
 
 ## Provides
 - initialize and shutdown, the only lifecycle calls a host makes
@@ -242,8 +247,8 @@ The one public entry of the Android SDK.
 
 Created_on: 22nd-Oct-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 8th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tech Lead
 Review_date: N/A
 Domain_expert: Product Owner
@@ -291,19 +296,39 @@ import {project_package}.sdk.wiring.SurfaceGates
  * service at boot with no Activity. `initialize` never blocks on the core, so a slow store open
  * cannot delay the host's first frame.
  *
+ * Responsibilities:
+ * - Start and stop the SDK through `initialize` and `shutdown`, the only lifecycle calls a host
+ *   makes
+ * - Expose `state`, `isInitialized`, `version` and `coreVersion`
+ * - Hand out one stable gate per public surface, twelve in all
+ *
+ * Properties:
+ * - `state`, `isInitialized`, `version` and `coreVersion`: read from `Bootstrap`
+ * - `agent`, `tasks`, `notices`, `receipts`, `desk`, `fines`, `holds`, `readingLog`, `access`,
+ *   `account`, `overlay` and `diagnostics`: the gates from `SurfaceGates`
+ *
+ * Threading: `initialize` and `shutdown` are main-thread calls and do only fast work; the
+ * asynchronous phases run on the SDK scope's default dispatcher.
+ *
  * Lifecycle:
  * - `Starting`: `initialize` ran and the asynchronous phases are in flight
  * - `Ready`: the core is created, the graph is built and every gate delegates
  * - `Failed(error)`: a phase failed or the SDK shut down; a surface call answers that error
  *
- * Threading: `initialize` and `shutdown` are main-thread calls and do only fast work; the
- * asynchronous phases run on the SDK scope's default dispatcher.
- * Since: 1.0.0
+ * Error Handling: No member throws for an expected failure: `initialize` answers `InvalidInput` or
+ * `Conflict`, an asynchronous failure ends in `state`, and every gate answers through its surface's
+ * own result type.
+ *
+ * Usage Context:
+ * - A host's `Application.onCreate`, which calls `initialize`
+ * - Every host screen that reads a surface or collects `state`
+ *
+ * Since: 1.0.0, the first public release.
  *
  * Created_on: 22nd-Oct-2026
  * Created_by: Rusty
- * Updated_on: N/A
- * Updated_by: N/A
+ * Updated_on: 8th-Dec-2026
+ * Updated_by: Rusty
  * Reviewed_by: Tech Lead
  * Review_date: N/A
  * Domain_expert: Product Owner
@@ -330,12 +355,37 @@ public object {Project}Sdk {
      * `Outcome.Ok(Unit)` when the synchronous phases succeeded; `Err(InvalidInput)` or
      * `Err(Conflict)` otherwise. The asynchronous outcome is `state`.
      *
-     * Since: 1.0.0
+     * Exceptions: None for an expected failure, which is always an `Err`; a programmer error inside
+     * a synchronous phase propagates unchanged.
+     *
+     * Workflow Orchestration: Delegates to `Bootstrap.start` with the application context:
+     * `ConfigPhase`, `ObservabilityPhase`, `ScopePhase` and `ComponentsPhase` run before it
+     * returns, and `KeystorePhase`, `NativeLibraryPhase` and `CorePhase` are launched on the SDK
+     * scope, after which the graph is published and `state` becomes `Ready`.
+     *
+     * Error Handling: A refused config answers `InvalidInput` and a second call `Conflict`, both
+     * synchronously; an asynchronous failure is not returned here but ends in `state` as `Failed`
+     * with its mapped `SdkError`.
+     *
+     * Threading: A main-thread call from `Application.onCreate`; it does only fast, local work
+     * under `Bootstrap`'s monitor and never blocks on the core, so the host's first frame is not
+     * delayed.
+     *
+     * Cancellation: Not suspending, so it cannot be cancelled; `shutdown` cancels the start-up work
+     * it launched.
+     *
+     * Visibility: Public API of the SDK's only sanctioned global, recorded in the runtime's ABI
+     * dump.
+     *
+     * Lifecycle: Called once per process, before any surface is used; every later call answers
+     * `Conflict` without running a phase.
+     *
+     * Since: 1.0.0, the first public release.
      *
      * Created_on: 22nd-Oct-2026
      * Created_by: Rusty
-     * Updated_on: N/A
-     * Updated_by: N/A
+     * Updated_on: 8th-Dec-2026
+     * Updated_by: Rusty
      * Reviewed_by: Tech Lead
      * Review_date: N/A
      * Domain_expert: Product Owner
@@ -352,12 +402,41 @@ public object {Project}Sdk {
      * delegates to `Bootstrap.shutdown` on the caller's thread and never suspends, so a host may
      * call it from a test's teardown or its own shutdown path.
      *
-     * Since: 1.0.0
+     * Parameters:
+     * - None: it shuts down the one SDK instance of this process
+     *
+     * Returns: Nothing; afterwards `state` stays `Failed(ShutDown)` and every later surface call
+     * answers `SdkError.ShutDown`.
+     *
+     * Exceptions: An exception from a release step propagates only after every later step ran; none
+     * is expected.
+     *
+     * Workflow Orchestration: Delegates to `Bootstrap.shutdown`, which publishes
+     * `Failed(ShutDown)`, restores the configured language and then stops the event fan-out,
+     * cancels the SDK scope, detaches every component registry and closes the core, each step in
+     * the previous one's `finally`.
+     *
+     * Error Handling: Each release step runs even when an earlier one throws, and the terminal
+     * state is published first, so a failing step never leaves a readable graph behind.
+     *
+     * Threading: Runs on the caller's thread under `Bootstrap`'s monitor and never suspends, so a
+     * host may call it from a test's teardown or its own shutdown path.
+     *
+     * Cancellation: Not suspending; it is the call that cancels the SDK scope, and nothing cancels
+     * it.
+     *
+     * Visibility: Public API of the SDK's only sanctioned global, recorded in the runtime's ABI
+     * dump.
+     *
+     * Lifecycle: Terminal and idempotent: a second call does nothing, and this process's SDK never
+     * starts again.
+     *
+     * Since: 1.0.0, the first public release.
      *
      * Created_on: 22nd-Oct-2026
      * Created_by: Rusty
-     * Updated_on: N/A
-     * Updated_by: N/A
+     * Updated_on: 8th-Dec-2026
+     * Updated_by: Rusty
      * Reviewed_by: Tech Lead
      * Review_date: N/A
      * Domain_expert: Product Owner

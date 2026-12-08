@@ -161,8 +161,13 @@ names the error variants the clause can answer. A `private` clause helper takes 
 output_example = """
 // android/sdk/kiosk/domain/src/main/kotlin/{project_package_path}/sdk/kiosk/domain/specifications/TextEntryAllowedSpec.kt
 /*
-# TextEntryAllowedSpec
-The one duplicated guard in front of every text-entry path.
+# Kiosk Specification: TextEntryAllowedSpec
+Declares TextEntryAllowedSpec, the kiosk domain's one guard in front of every text-entry path, in
+:sdk:kiosk:domain. Before any platform call fills a field it refuses a password or PIN field, a node
+that is not editable or not enabled, a node from another app than the step expects, and an empty or
+over-long text, answering the first failed clause as a DeviceError. Both the input-method path and
+the ACTION_SET_TEXT path ask it through KioskControllerService, so the two cannot drift, and the
+rule is pure and stateless.
 
 ## Provides
 - The password/PIN refusal (both isPassword and secret inputType variations), before any platform
@@ -177,8 +182,8 @@ The one duplicated guard in front of every text-entry path.
 
 Created_on: 22nd-Oct-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 8th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tech Lead
 Review_date: N/A
 Domain_expert: Product Owner
@@ -195,40 +200,46 @@ import {project_package}.sdk.shared.core.domain.models.valueobjects.UiNode
  * The guard every text-entry path checks before it fills a field.
  *
  * Purpose: Implements the one hard rule of `text-entry-guard.toml` in the domain: the SDK types
- * into a field only when the field is not a password or PIN, the field is editable and enabled,
- * and the field's package is the package the core named for the step. The rule is a
- * specification rather than an `if` inside `TextInputContract`'s adapter so the accessibility
- * input-method path and the `ACTION_SET_TEXT` path cannot drift: both call
- * `KioskControllerService`, which asks this one object first. Every refusal answers a
- * `DeviceError` variant, so no caller composes a message and the scan over every
+ * into a field only when the field is not a password or PIN, the field is editable and enabled, the
+ * field's package is the package the core named for the step, and the text is neither empty nor
+ * over `MAX_TEXT_ENTRY_CHARS`. The rule is a specification rather than an `if` inside
+ * `TextInputContract`'s adapter so the accessibility input-method path and the `ACTION_SET_TEXT`
+ * path cannot drift: both call `KioskControllerService`, which asks this one object first. Every
+ * refusal answers a `DeviceError` variant, so no caller composes a message and the scan over every
  * `ACTION_SET_TEXT` call has one rule to find.
  *
- * Rule Clauses:
- * - Editable: the node reports `isEditable` and `isEnabled`; a static label is never typed into
- * - Not secret: `isPassword` is false and the input type is not a PIN variation
- * - Same app: the node's `packageName` equals the step's expected package
- *
- * Business Implications:
+ * Business Rules:
  * - The SDK cannot type a password, a PIN or an OTP into a field it guessed
  * - A cross-app field is refused even when the core's outline named its id
- * - The refusal is visible to the core as `PortError.Denied`, never as a silent no-op
+ * - A refusal is always a typed `DeviceError`, never a silent no-op
+ * - Recovery: the user types a secret field themselves, a different app means reading the screen
+ *   again, and an uneditable node means waiting for the screen to settle and retrying the step once
  *
- * Recovery Guidance:
- * - Secret field: ask the user to type it; the SDK never does
- * - Different app: re-read the screen, because the window changed under the step
- * - Not editable: wait for the screen to settle and retry the step once
+ * Evaluation Criteria:
+ * - Not secret: `isPassword` is false and the input type is not a secret variation, checked first
+ * - Editable: the node reports `isEditable` and `isEnabled`; a static label is never typed into
+ * - Same app: the node's `packageName` equals the step's expected package
+ * - Text: not empty and at most `DeviceConstants.MAX_TEXT_ENTRY_CHARS` characters
  *
  * Usage Context:
  * - `KioskControllerService.perform` for the app's text-entry action, before
  *   `TextInputContract.enter`
  * - The accessibility input-method adapter and the `ACTION_SET_TEXT` adapter, through the service
  *
+ * Composability:
+ * - `isSatisfiedBy` is defined through `whyNot`, so the two answers never disagree
+ * - It answers the kiosk module's `DeviceError` only, so it composes with `and` or `or` only beside
+ *   another `DeviceError` specification
+ *
+ * Properties: None: the class is stateless, holds no constructor dependency and keeps nothing
+ * between calls.
+ *
  * Threading: Stateless and pure; safe to call from the `screenReader` dispatcher.
  *
  * Created_on: 22nd-Oct-2026
  * Created_by: Rusty
- * Updated_on: N/A
- * Updated_by: N/A
+ * Updated_on: 8th-Dec-2026
+ * Updated_by: Rusty
  * Reviewed_by: Tech Lead
  * Review_date: N/A
  * Domain_expert: Product Owner
@@ -239,20 +250,56 @@ public class TextEntryAllowedSpec {
     /**
      * Whether entering text in this node is allowed for the given expected package.
      *
-     * Purpose: The two-valued form, for a caller that only needs the decision and not the
-     * reason (a metrics counter, for instance). It is defined in terms of [whyNot] so the two
-     * answers can never disagree.
+     * Purpose: The two-valued form, for a caller that only needs the decision and not the reason (a
+     * metrics counter, for instance). It is defined in terms of [whyNot] so the two answers can
+     * never disagree. It answers true exactly when `whyNot` answers null.
      *
      * Parameters:
-     * - `candidate`: the node the core named, and the package the step expects
+     * - `candidate`: the node the core named, the package the step expects and the text to type,
+     *   all as domain values
      *
      * Returns:
-     * `true` when every clause holds; `false` otherwise.
+     * - `true` when every clause holds, so the entry may proceed
+     * - `false` when any clause fails; call `whyNot` for the reason
+     *
+     * Behaviour: Call `whyNot` with the same candidate Answer whether its result is `null`, without
+     * inspecting the refusal Keep no state between calls, so the same candidate always gets the
+     * same answer
+     *
+     * Business Rules:
+     * - The decision is exactly `whyNot`'s, so a caller that needs both answers calls `whyNot` once
+     * - A metrics counter or a precondition check may use this form; a caller that reports a
+     *   refusal uses `whyNot`
+     *
+     * Validation: Every clause of the rule is checked through `whyNot`, in its order: secret,
+     * editable, package, then text No clause is checked twice or skipped
+     *
+     * Exceptions:
+     * - None: every clause is a comparison on immutable domain values, and a refusal is an answer,
+     *   not an exception
+     *
+     * Side Effects:
+     * - None: it reads only the candidate, writes nothing, logs nothing and never touches the
+     *   platform
+     *
+     * Pre/Post Conditions: Before the call the candidate holds the copied node, never a live
+     * platform node; afterwards the answer equals `whyNot(candidate) == null`, and the candidate is
+     * unchanged.
+     *
+     * Threading: Pure and stateless, so any thread may call it, the screen-reader dispatcher
+     * included.
+     *
+     * Visibility: Public in `:sdk:kiosk:domain`, so the kiosk application service can ask it before
+     * every entry.
+     *
+     * Usage Context:
+     * - A caller that needs only the decision, such as a metrics counter or a precondition check
+     * - Tests that assert the allowed cases without naming a refusal
      *
      * Created_on: 22nd-Oct-2026
      * Created_by: Rusty
-     * Updated_on: N/A
-     * Updated_by: N/A
+     * Updated_on: 8th-Dec-2026
+     * Updated_by: Rusty
      * Reviewed_by: Tech Lead
      * Review_date: N/A
      * Domain_expert: Product Owner
@@ -266,20 +313,59 @@ public class TextEntryAllowedSpec {
      *
      * Purpose: Returns the refusal the caller acts on, in clause order: a secret field first,
      * because typing into it is the dangerous case; then an uneditable node; then a package
-     * mismatch. `null` means the entry may proceed.
+     * mismatch; then an empty or over-long text. `null` means the entry may proceed.
      *
      * Parameters:
-     * - `candidate`: the node, expected package, and text to type, all as domain values
+     * - `candidate`: the copied node, the package the step expects and the text to type, all as
+     *   domain values
      *
      * Returns:
-     * `DeviceError.PasswordFieldRefused`, `DeviceError.NodeNotEditable`,
-     * `DeviceError.PackageMismatch`, `DeviceError.EmptyTextEntry`, or
-     * `DeviceError.TextEntryTooLong`; `null` when the entry is allowed.
+     * - `DeviceError.PasswordFieldRefused`, `NodeNotEditable`, `PackageMismatch`, `EmptyTextEntry`
+     *   or `TextEntryTooLong` for the first failed clause
+     * - `null` when every clause holds and the entry is allowed
+     *
+     * Behaviour: Refuse a password or secret-input node with `PasswordFieldRefused`, naming its
+     * resource id or node index Refuse a node that is not editable or not enabled with
+     * `NodeNotEditable` Refuse a node from another package with `PackageMismatch`, naming both
+     * packages Refuse an empty text with `EmptyTextEntry` and a text over the cap with
+     * `TextEntryTooLong` Answer `null` when every clause held
+     *
+     * Business Rules:
+     * - The secret-field check runs first, so a password field is never reported as merely
+     *   uneditable
+     * - Each refusal names only identifiers and packages, never the text to type
+     *
+     * Validation: Check the secret flags before anything else Check editability, then the package,
+     * then the text's length bounds Stop at the first failed clause and answer its refusal
+     *
+     * Exceptions:
+     * - None: each clause compares immutable domain values; a refusal is a returned `DeviceError`,
+     *   never a throw
+     *
+     * Side Effects:
+     * - None: it reads only the candidate, writes nothing, logs nothing and never touches the
+     *   platform
+     *
+     * Pre/Post Conditions: Before the call the candidate's node is the copied `UiNode`, never a
+     * live platform node; afterwards the candidate is unchanged, and a `null` answer means
+     * `isSatisfiedBy` answers true.
+     *
+     * Threading: Pure and stateless, so any thread may call it, the screen-reader dispatcher
+     * included.
+     *
+     * Visibility: Public in `:sdk:kiosk:domain`, so the kiosk application service can ask it before
+     * every entry.
+     *
+     * Usage Context:
+     * - `KioskControllerService.perform`, before `TextInputContract.enter`, which reports the
+     *   refusal
+     * - Both text-entry paths, the input-method adapter and the `ACTION_SET_TEXT` adapter, through
+     *   that service
      *
      * Created_on: 22nd-Oct-2026
      * Created_by: Rusty
-     * Updated_on: N/A
-     * Updated_by: N/A
+     * Updated_on: 8th-Dec-2026
+     * Updated_by: Rusty
      * Reviewed_by: Tech Lead
      * Review_date: N/A
      * Domain_expert: Product Owner
@@ -304,11 +390,18 @@ public class TextEntryAllowedSpec {
 
 // android/sdk/kiosk/domain/src/main/kotlin/{project_package_path}/sdk/kiosk/domain/specifications/TextEntryCandidate.kt
 /*
-# TextEntryCandidate
-The values the text-entry specification reads (split into its own file per L-148).
+# Kiosk Specification: TextEntryCandidate
+Declares TextEntryCandidate, the value the text-entry specification reads, in :sdk:kiosk:domain: the
+copied UiNode of the focused field, the package the step expects that field to belong to, and the
+text the core asked to type. Keeping the platform node out of the rule makes TextEntryAllowedSpec
+pure and testable on the JVM, and the adapter writes only after the rule allowed the entry. The
+candidate is built per entry and never kept, and it carries the text to type only as far as the rule
+that checks its length.
 
 ## Provides
 - The immutable candidate holding the target UiNode, expected package and text to enter
+- Domain values only, so the specification never touches a platform node or the accessibility
+  framework
 
 ## Architecture Layer: domain
 ## Bounded Context: kiosk
@@ -317,8 +410,8 @@ The values the text-entry specification reads (split into its own file per L-148
 
 Created_on: 22nd-Oct-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 8th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tech Lead
 Review_date: N/A
 Domain_expert: Product Owner
@@ -337,10 +430,32 @@ import {project_package}.sdk.shared.core.domain.models.valueobjects.UiNode
  * the core asked to type. `TextEntryAllowedSpec` decides from these values alone, and the adapter
  * writes only after the rule allowed the entry. It is built per entry and never kept.
  *
+ * Business Rules:
+ * - The platform node stays out of the rule: the adapter copies the facts the rule reads into this
+ *   value
+ * - The candidate is built per entry and never kept, so a stale node cannot be checked twice
+ *
+ * Evaluation Criteria:
+ * - `node`: the secret flags, editability, enabled state and package the rule reads
+ * - `expectedPackage`: compared with the node's package
+ * - `text`: checked against empty and the `MAX_TEXT_ENTRY_CHARS` cap
+ *
+ * Usage Context:
+ * - `TextEntryAllowedSpec.whyNot` and `isSatisfiedBy`, its only readers
+ * - The text-entry path, which builds one per entry from the copied node
+ *
+ * Composability:
+ * - Plain data with no behaviour, so any specification over text entry can read the same value
+ *
+ * Properties: `node` is the copied focused field, `expectedPackage` the package the step expects,
+ * and `text` the text to type.
+ *
+ * Threading: Immutable after construction, so any thread may read it.
+ *
  * Created_on: 22nd-Oct-2026
  * Created_by: Rusty
- * Updated_on: N/A
- * Updated_by: N/A
+ * Updated_on: 8th-Dec-2026
+ * Updated_by: Rusty
  * Reviewed_by: Tech Lead
  * Review_date: N/A
  * Domain_expert: Product Owner
@@ -361,10 +476,19 @@ and testable (blueprint §4.1 `specifications`; business-validation rule [exampl
 example = """
 // android/sdk/entry/domain/src/main/kotlin/{project_package_path}/sdk/entry/domain/specifications/RunGateInput.kt
 /*
-# RunGateInput
+# Entry Specification: RunGateInput
+Declares RunGateInput, the three device facts RunMayStartSpec reads, in :sdk:entry:domain: the
+permission snapshot, the consent state and the optional conflicting host. Keeping them in one value
+lets the specification stay pure and testable: the application gate gathers the facts from its
+ports, and the specification answers the first failed clause as an EntryError naming the missing
+access, the conflicting host or the missing consent. The value is immutable, built per check and
+never stored, and it carries no platform type.
 
 ## Provides
-- RunGateInput in :sdk:entry:domain
+- RunGateInput in :sdk:entry:domain: the permission snapshot, consent state and optional host
+  conflict
+- One immutable value per check, so RunMayStartSpec reads domain facts only and never a platform
+  object
 
 ## Architecture Layer: domain
 ## Bounded Context: entry
@@ -373,8 +497,8 @@ example = """
 
 Created_on: 22nd-Oct-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 8th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tech Lead
 Review_date: N/A
 Domain_expert: Product Owner
