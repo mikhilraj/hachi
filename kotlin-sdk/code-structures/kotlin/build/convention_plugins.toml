@@ -57,7 +57,8 @@ The plugin reads the SDK levels and the toolchain from the shared catalog rows
 (`minSdk`/`compileSdk`/`targetSdk`/`jvmToolchain`/`jvmTarget`), never a literal: those rows are
 `_cross_target`'s (`monorepo-layout.toml [android_build]`, L-40). It sets `jvmToolchain` and
 `jvmTarget` to the same value on every project, so a JVM jar and an Android AAR agree on class-file
-level. It applies `explicitApi()` to every project but `:sdk:shared:ffi:infrastructure`. It never names a
+level. It applies `explicitApi()` to every project but `:sdk:shared:ffi:infrastructure`. It never
+names a
 third-party library; a project's build script adds its catalog aliases.
 """
 
@@ -367,6 +368,34 @@ package sdk
 
 import org.gradle.api.Project
 
+/**
+ * Resolves the build's `libs` version catalog for every SDK convention plugin.
+ *
+ * Purpose: Gives each plugin one typed lookup path for catalog versions and library aliases, so no
+ * plugin hard-codes a coordinate or version. The property delegates to Gradle's
+ * VersionCatalogsExtension each time it is read and holds no catalog copy or mutable state.
+ *
+ * Returns: The VersionCatalog named `libs` from android/gradle/libs.versions.toml.
+ *
+ * Exceptions:
+ * - Gradle's extension or catalog lookup fails configuration when `libs` is absent or misnamed
+ *
+ * Threading: Read during Gradle configuration on the target project's configuration thread.
+ *
+ * Visibility: Internal to :build-logic:convention; every SDK convention plugin is its caller.
+ *
+ * Usage Context:
+ * - Plugins call `libs.findVersion` and `libs.findLibrary` while configuring a project or task
+ *
+ * Created_on: 22nd-Oct-2026
+ * Created_by: Rusty
+ * Updated_on: 9th-Dec-2026
+ * Updated_by: Rusty
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Product Owner
+ * Related_tickets: N/A
+ */
 internal val Project.libs: org.gradle.api.artifacts.VersionCatalog
     get() = extensions
         .getByType(org.gradle.api.artifacts.VersionCatalogsExtension::class.java)
@@ -405,7 +434,80 @@ package sdk
 import org.gradle.api.Project
 import org.gradle.api.tasks.testing.Test
 
+/**
+ * The convention plugins' one Robolectric test-home configuration.
+ *
+ * Purpose: Points every Test task's `user.home` and `maven.repo.local` into the project build
+ * directory so Robolectric never writes to the developer's home. When `robolectricOfflineDir` is
+ * set, it also enables offline dependency resolution against that existing absolute directory.
+ * The object chooses no SDK level and adds no dependency.
+ *
+ * Responsibilities:
+ * - Isolate Robolectric's home and local Maven repository per project
+ * - Configure optional offline android-all resolution without changing the global Gradle cache
+ *
+ * Properties:
+ * - None: the object is stateless; task properties carry the resolved paths
+ *
+ * Threading: Configuration runs on the project's configuration thread; directory creation and
+ * offline-path validation run in each Test task's `doFirst` action.
+ *
+ * Lifecycle: A stateless object whose configure method runs once for each Android or fixture
+ * project; test-home files live only under that project's build directory.
+ *
+ * Error Handling: A relative offline path fails configuration; a missing directory fails the test
+ * task before Robolectric starts, rather than silently accessing the network or home directory.
+ *
+ * Usage Context:
+ * - {Project}SdkAndroidPlugin and {Project}SdkFixturePlugin call configure exactly once
+ *
+ * Created_on: 22nd-Oct-2026
+ * Created_by: Rusty
+ * Updated_on: 9th-Dec-2026
+ * Updated_by: Rusty
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Product Owner
+ * Related_tickets: N/A
+ */
 public object RobolectricTestHome {
+    /**
+     * Configures every Test task in `target` with an isolated Robolectric home.
+     *
+     * Purpose: Registers lazy Test-task configuration for the build-directory home and local Maven
+     * repository, plus the optional offline android-all directory. No task runs at configuration
+     * time, and no path outside the supplied offline directory or project build directory is used.
+     *
+     * Parameters:
+     * - `target`: the Android library or fixture application project to configure
+     *
+     * Returns: Unit; the Test tasks carry the resulting system properties.
+     *
+     * Exceptions:
+     * - `IllegalArgumentException` when `robolectricOfflineDir` is not absolute or is not a
+     *   directory when a Test task starts
+     *
+     * Side Effects:
+     * - Registers task configuration and creates only the per-project test-home Maven directory
+     *   immediately before a test runs
+     *
+     * Threading: Configuration is on the Gradle configuration thread; directory creation and
+     * validation occur on the Test task's execution thread.
+     *
+     * Visibility: Public so the Android and fixture convention plugins share this one policy.
+     *
+     * Usage Context:
+     * - Called once from each Android or fixture plugin's apply method
+     *
+     * Created_on: 22nd-Oct-2026
+     * Created_by: Rusty
+     * Updated_on: 9th-Dec-2026
+     * Updated_by: Rusty
+     * Reviewed_by: Tech Lead
+     * Review_date: N/A
+     * Domain_expert: Product Owner
+     * Related_tickets: N/A
+     */
     public fun configure(target: Project) {
         val homeDir = target.layout.buildDirectory.dir("robolectric-home")
         val offlineDir = target.providers.gradleProperty("robolectricOfflineDir").orNull
@@ -512,6 +614,7 @@ import org.jetbrains.kotlin.gradle.tasks.KotlinCompile
  * Related_tickets: N/A
  */
 public class {Project}SdkJvmPlugin : Plugin<Project> {
+    /** Applies the shared JVM, explicit-API and JUnit Platform configuration. */
     public override fun apply(target: Project) {
         with(target) {
             dependencyLocking {
@@ -584,7 +687,45 @@ import org.gradle.api.Project
 import org.gradle.kotlin.dsl.configure
 import org.jetbrains.kotlin.gradle.dsl.KotlinAndroidProjectExtension
 
+/**
+ * The SDK's Android-library convention plugin.
+ *
+ * Purpose: Gives every Android library project strict dependency locking, AGP's built-in Kotlin,
+ * explicit API mode, the catalog SDK levels and JVM target, a path-derived namespace, prefixed
+ * resources, release sources and the isolated Robolectric test home. Only :sdk:runtime receives
+ * the SDK_VERSION BuildConfig field; consumer rules are added only when the project ships them.
+ *
+ * Responsibilities:
+ * - Apply com.android.library and configure the shared Android and Kotlin settings
+ * - Publish one release variant with sources and optional consumer rules
+ * - Configure JUnit 4 plus Robolectric and the per-project test home
+ *
+ * Properties:
+ * - None: the plugin is stateless; every pin comes from the catalog when apply runs
+ *
+ * Threading: Gradle calls apply on the configuration thread once per project; tests and other
+ * registered work run later on their Gradle workers.
+ *
+ * Lifecycle: One plugin instance per applying project, with no state retained between builds.
+ *
+ * Error Handling: Missing catalog rows fail configuration with the alias named; an unsupported
+ * project path derives a deterministic namespace rather than silently using the host package.
+ *
+ * Usage Context:
+ * - Every Android library applies it directly, and the FFI plugin applies it before its native
+ *   library and bindings checks
+ *
+ * Created_on: 22nd-Oct-2026
+ * Created_by: Rusty
+ * Updated_on: 9th-Dec-2026
+ * Updated_by: Rusty
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Product Owner
+ * Related_tickets: N/A
+ */
 public class {Project}SdkAndroidPlugin : Plugin<Project> {
+    /** Applies the shared Android-library, Kotlin, publishing and Robolectric configuration. */
     public override fun apply(target: Project) {
         with(target) {
             dependencyLocking {
@@ -740,6 +881,7 @@ import org.jetbrains.kotlin.gradle.dsl.KotlinAndroidProjectExtension
  * Related_tickets: N/A
  */
 public class {Project}SdkFfiPlugin : Plugin<Project> {
+    /** Applies Android configuration and registers native and binding checks. */
     public override fun apply(target: Project) {
         with(target) {
             // The Android plugin configures STRICT locking, release publishing and the test home.
@@ -825,16 +967,8 @@ private const val ELF_MAGIC: Int = 0x464C457F
 private const val PT_LOAD: Int = 1
 private const val ELF_HEADER_BYTES: Int = 64
 
-/**
- * Every size, ABI or alignment failure of the packaged native libraries; empty when they pass.
- *
- * Purpose: Reads the size budget per ABI and the page alignment from the repository's
- * `generated/artefacts.toml`, then checks that each ABI's core library exists and fits its budget,
- * that `jniLibs` holds no ABI directory outside that budget table, and that every LOAD segment of
- * every packaged `.so`, in `jniLibs` and in each resolved AAR, is aligned to at least that page
- * size. Each failure names the library or the ABI, so `checkNativeLibraries` points at the one
- * artefact to rebuild or remove.
- */
+// [private_helpers] Every size, ABI or alignment failure of the packaged native libraries;
+// empty when they pass.
 private fun nativeLibraryFailures(
     artefacts: String,
     jniLibs: File,
@@ -879,13 +1013,8 @@ private fun nativeLibraryFailures(
     return failures
 }
 
-/**
- * The failure of one ELF file with a LOAD segment aligned below `page`, or null.
- *
- * Purpose: Parses only the ELF header and the program headers, for 32-bit and 64-bit files alike,
- * and compares each LOAD segment's alignment with the page size; a file too short for a header or
- * without the ELF magic is reported as not a library instead of crashing the check.
- */
+// [private_helpers] The failure of one ELF file with a LOAD segment aligned below `page`, or
+// null.
 private fun loadAlignmentFailure(name: String, elf: ByteArray, page: Long): String? {
     val buffer: ByteBuffer = ByteBuffer.wrap(elf).order(ByteOrder.LITTLE_ENDIAN)
     if (elf.size < ELF_HEADER_BYTES || buffer.getInt(0) != ELF_MAGIC) {
@@ -905,34 +1034,16 @@ private fun loadAlignmentFailure(name: String, elf: ByteArray, page: Long): Stri
     return null
 }
 
-/**
- * A 32-bit ELF field read as the unsigned value it is.
- *
- * Purpose: The ELF32 header stores offsets and alignments as unsigned 32-bit values, and Kotlin
- * reads them as a signed `Int`; masking with the low 32 bits keeps a large offset positive, so the
- * 32-bit and 64-bit paths compare the same `Long`.
- */
+// [private_helpers] A 32-bit ELF field read as the unsigned value it is.
 private fun unsigned(value: Int): Long = value.toLong() and 0xFFFFFFFFL
 
-/**
- * The lines of one `[table]` of a TOML file, up to the next table header.
- *
- * Purpose: A deliberately small reader for `generated/artefacts.toml`, which the FFI plugin reads
- * only for two `[android]` keys; it returns the lines after the header up to the next header, and
- * the caller reads one key from them, so no TOML library enters build-logic.
- */
+// [private_helpers] The lines of one `[table]` of a TOML file, up to the next table header.
 private fun tomlTable(text: String, name: String): List<String> = text.lines()
     .dropWhile { it.trim() != "[$name]" }
     .drop(1)
     .takeWhile { !it.trim().startsWith("[") }
 
-/**
- * The raw value of `key = value` in one table, without a trailing comment.
- *
- * Purpose: Returns the text after `=` with a trailing comment removed and the ends trimmed, and
- * fails the check with the key's name when the table does not set it, so a renamed key in the
- * artefacts file stops the build instead of reading a default.
- */
+// [private_helpers] The raw value of `key = value` in one table, without a trailing comment.
 private fun tomlValue(table: List<String>, key: String): String = table
     .firstOrNull { it.substringBefore('=').trim() == key }
     ?.substringAfter('=')
@@ -940,13 +1051,8 @@ private fun tomlValue(table: List<String>, key: String): String = table
     ?.trim()
     ?: throw GradleException("generated/artefacts.toml [android] has no $key")
 
-/**
- * The generated files that differ between the committed and the regenerated bindings.
- *
- * Purpose: Compares every generated `.kt` file of the committed bindings with the copy
- * `cargo xtask export-bindings` just wrote, byte for byte, and returns the relative paths that were
- * added, removed or changed; the hand-written `NativeCore.kt` is the one file it skips.
- */
+// [private_helpers] The generated files that differ between the committed and the
+// regenerated bindings.
 private fun bindingDrift(committed: File, regenerated: File): List<String> {
     fun generated(root: File): Map<String, File> = root.walkTopDown()
         .filter { it.isFile && it.extension == "kt" && it.name != HAND_WRITTEN }
@@ -1062,6 +1168,7 @@ import org.jetbrains.kotlin.gradle.dsl.abi.ExperimentalAbiValidation
  * Related_tickets: N/A
  */
 public class {Project}SdkPublishingPlugin : Plugin<Project> {
+    /** Applies release publication, POM and public-project ABI validation. */
     public override fun apply(target: Project) {
         with(target) {
             pluginManager.apply("maven-publish")
@@ -1101,14 +1208,8 @@ public class {Project}SdkPublishingPlugin : Plugin<Project> {
     }
 }
 
-/**
- * The six POM fields of the publishing rule, set alike on the JVM and the Android publication.
- * The scm connection is derived from `sdkPomScmUrl`.
- *
- * Purpose: Sets `name` to the artifactId, `description` to a sentence naming the project path, the
- * developer to the team, and `url`, the license and the `scm` block from the four required
- * `gradle.properties` keys, so a JVM and an Android publication carry the same six fields.
- */
+// [private_helpers] The six POM fields of the publishing rule, set alike on the JVM and the
+// Android publication.
 private fun describePom(target: Project, publication: MavenPublication, artifact: String) {
     val scmUrl: Provider<String> = requiredPomValue(target, "sdkPomScmUrl")
     publication.pom {
@@ -1134,13 +1235,8 @@ private fun describePom(target: Project, publication: MavenPublication, artifact
     }
 }
 
-/**
- * A root gradle.properties value, trimmed. Resolving the POM fails when the key is missing or its
- * trimmed value is empty, so `sdkPomUrl=` can never ship `<url></url>`.
- *
- * Purpose: The value stays a lazy `Provider`, so configuration reads no property and the
- * configuration cache keeps working; the failure happens only when a task resolves the POM.
- */
+// [private_helpers] A root gradle.properties value, trimmed. Resolving the POM fails when
+// the key is missing or its
 private fun requiredPomValue(target: Project, key: String): Provider<String> {
     val message: String = "gradle.properties must set a non-blank " + key + " for the release POM"
     return target.providers.gradleProperty(key)
@@ -1192,13 +1288,8 @@ internal fun isPublicProject(path: String): Boolean =
         (path.startsWith(":sdk:") && !path.startsWith(":sdk:shared:") &&
             path.endsWith(":api") && path.count { it == ':' } == 3)
 
-/**
- * KGP's ABI validation, with the internal-API marker excluded from the public dump. Since KGP
- * 2.4 configuring `abiValidation { }` is what turns it on; there is no separate `enabled` flag.
- *
- * Purpose: The reference dump is the project's committed `api/` directory, so `checkKotlinAbi`
- * fails on any public change a release did not record.
- */
+// [private_helpers] KGP's ABI validation, with the internal-API marker excluded from the
+// public dump. Since KGP
 @OptIn(ExperimentalAbiValidation::class)
 private fun enableAbiValidation(target: Project) {
     target.extensions.getByType(KotlinProjectExtension::class.java).abiValidation {
@@ -1213,13 +1304,8 @@ private fun enableAbiValidation(target: Project) {
     }
 }
 
-/**
- * Connects AGP project classes to the pinned KGP 2.4.21 dump task's JVM inputs.
- *
- * Purpose: AGP's release variant exposes its project classes as a scoped artifact, and the KGP dump
- * task expects a JVM target input; this function wires the classes jars and directories into the
- * task through its target-info class, so an Android library gets the same ABI dump a JVM one does.
- */
+// [private_helpers] Connects AGP project classes to the pinned KGP 2.4.21 dump task's JVM
+// inputs.
 private fun attachAndroidReleaseAbi(project: Project, release: LibraryVariant) {
     val dump = project.tasks.named("internalDumpKotlinAbi")
     val jars = project.objects.listProperty(RegularFile::class.java)
@@ -1335,6 +1421,7 @@ import org.gradle.api.provider.Provider
  * Related_tickets: N/A
  */
 public class {Project}SdkFirewallPlugin : Plugin<Project> {
+    /** Registers the dependency-owner and layer-edge verification tasks. */
     public override fun apply(target: Project) {
         with(target) {
             val owners: File = rootProject.file("sdk/dependency-owners.toml")
@@ -1401,18 +1488,8 @@ private val PLATFORM_STD: Set<String> = setOf(
 )
 private val ANDROID_ONLY: Set<String> = setOf("org.jetbrains.kotlinx:kotlinx-coroutines-android")
 
-/**
- * Each effective dependency as `configuration|project|path`, `configuration|module|g:a` or
- * `configuration|files|local`.
- *
- * Every declarable configuration contributes `allDependencies`, the entries it declares and the
- * ones it inherits through `extendsFrom`. Every distinct (configuration, edge) pair is kept, so
- * the API-exposure check still sees `releaseApi` when `compileOnly` declares the same project; a
- * test configuration keeps only the edges no production configuration brings, and the checks
- * deduplicate their diagnostics rather than the pairs. A `FileCollectionDependency`, a local jar
- * or class directory, becomes a `files` entry, so the owner check refuses it instead of the
- * catalog and owner rules never seeing it.
- */
+// [private_helpers] Each effective dependency as `configuration|project|path`,
+// `configuration|module|g:a` or
 private fun declaredDependencies(project: Project): List<String> {
     val entries: List<Pair<String, String>> = project.configurations
         .filter { DECLARABLE.matches(it.name) }
@@ -1443,19 +1520,8 @@ private fun declaredDependencies(project: Project): List<String> {
 private fun isTest(configuration: String): Boolean =
     configuration.startsWith("test") || configuration.startsWith("androidTest")
 
-/**
- * Library failures: a second owner, a local file, a coordinate outside the catalog, an
- * Android-only library in a JVM project, or a main coordinate without an owner.
- *
- * Every `[[owner]]` row is read with its TOML types before any is matched, so a row whose
- * `project` is not one string, or whose `wraps` is not a flat array of strings (a scalar, a nested
- * array or a table built from dotted keys), fails the check even when it names another project;
- * `[exceptions].libraries` must be a flat array of strings too, so neither `"junit:junit"`,
- * `[["junit:junit"]]` nor a `libraries.x` table grants an exception. A coordinate two rows wrap
- * fails every project's check before the rows are matched to this project. The platform rule runs
- * before the test exemptions, so `:sdk:testing` cannot declare an Android-only library either.
- * One diagnostic per distinct message.
- */
+// [private_helpers] Library failures: a second owner, a local file, a coordinate outside the
+// catalog, an
 private fun ownerFailures(
     projectPath: String,
     owners: String,
@@ -1516,6 +1582,15 @@ private fun ownerFailures(
  * `ownerFailures` require that `libraries` and `wraps` are flat arrays of strings and `project` one
  * string, so a scalar or a nested array can never pass as an owner or an exception. The class has
  * no behaviour; it only carries the parse.
+ *
+ * Created_on: 22nd-Oct-2026
+ * Created_by: Rusty
+ * Updated_on: 9th-Dec-2026
+ * Updated_by: Rusty
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Product Owner
+ * Related_tickets: N/A
  */
 private class OwnerTables(
     val owners: List<Map<String, OwnerValue>>,
@@ -1531,6 +1606,15 @@ private class OwnerTables(
  * a value of the wrong shape instead of accepting what a flattened list would have looked like.
  * Only `Text` items count as library coordinates, owners or projects; a `Bare` value, a nested
  * `Items` value or a `Table` where a list belongs is always a shape failure.
+ *
+ * Created_on: 22nd-Oct-2026
+ * Created_by: Rusty
+ * Updated_on: 9th-Dec-2026
+ * Updated_by: Rusty
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Product Owner
+ * Related_tickets: N/A
  */
 private sealed interface OwnerValue {
     /** A basic or literal string. */
@@ -1548,12 +1632,8 @@ private sealed interface OwnerValue {
     }
 }
 
-/**
- * `key` of `table` as a flat array of strings; absent is empty, any other shape fails.
- *
- * Purpose: `libraries` and `wraps` must be TOML arrays whose items are all strings; a scalar such
- * as `"junit:junit"` or a nested array fails the check with the table and key it found.
- */
+// [private_helpers] `key` of `table` as a flat array of strings; absent is empty, any other
+// shape fails.
 private fun stringArray(table: Map<String, OwnerValue>, key: String, where: String): List<String> {
     val failure = "dependency-owners.toml $where $key must be a flat array of strings"
     val value: OwnerValue = table[key] ?: return emptyList()
@@ -1564,13 +1644,7 @@ private fun stringArray(table: Map<String, OwnerValue>, key: String, where: Stri
     }
 }
 
-/**
- * The `[[owner]]` row's `project`, which must be one string.
- *
- * Purpose: An `[[owner]]` row without a `project` string, or with an array or a bare value there,
- * fails the check with the key it found, because a row that names no project would silently own
- * nothing.
- */
+// [private_helpers] The `[[owner]]` row's `project`, which must be one string.
 private fun requiredString(row: Map<String, OwnerValue>, key: String): String =
     (row[key] as? OwnerValue.Text)?.value
         ?: throw GradleException("dependency-owners.toml [[owner]] $key must be a string")
@@ -1587,6 +1661,15 @@ private fun requiredString(row: Map<String, OwnerValue>, key: String): String =
  * `[exceptions.libraries]` or a dotted key `libraries.x = ...` makes `libraries` a `Table` inside
  * its parent, exactly where a parser such as `tomllib` puts it, so the owner check can refuse a
  * scalar, a nested array or a table where a flat array of strings belongs.
+ *
+ * Created_on: 22nd-Oct-2026
+ * Created_by: Rusty
+ * Updated_on: 9th-Dec-2026
+ * Updated_by: Rusty
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Product Owner
+ * Related_tickets: N/A
  */
 private class OwnerTomlReader(private val text: String) {
     private var index: Int = 0
@@ -1802,13 +1885,8 @@ private class OwnerTomlReader(private val text: String) {
     }
 }
 
-/**
- * Edge failures of one project's main-code project dependencies, and its own shared path.
- *
- * Each (configuration, edge) pair is checked on its own, so the API-exposure rule sees every
- * `api`-suffixed configuration; the list is then deduplicated, because a shared-path failure of
- * one target is found once per configuration that declares it.
- */
+// [private_helpers] Edge failures of one project's main-code project dependencies, and its
+// own shared path.
 private fun edgeFailures(projectPath: String, declared: List<String>): List<String> {
     val failures: MutableList<String> = mutableListOf()
     sharedPathFailure(projectPath)?.let(failures::add)
@@ -1827,12 +1905,8 @@ private fun layerOf(path: String): String? = path.substringAfterLast(':').takeIf
 
 private fun moduleOf(path: String): String = path.substringBeforeLast(':')
 
-/**
- * A code-bearing or depended-on :sdk:shared: project ends in a layer (S-68).
- *
- * Purpose: It is checked for the project itself and for every project it depends on, so a flat
- * shared path is reported where it is declared and where it is used.
- */
+// [private_helpers] A code-bearing or depended-on :sdk:shared: project ends in a layer
+// (S-68).
 private fun sharedPathFailure(path: String): String? =
     if (path.startsWith(":sdk:shared:") && layerOf(path) == null) {
         "$path is a flat shared project; it must end in a layer (S-68)"
@@ -1840,13 +1914,8 @@ private fun sharedPathFailure(path: String): String? =
         null
     }
 
-/**
- * Null when layer-dependencies.toml allows `from -> to`; otherwise the reason it does not.
- *
- * Purpose: The special projects come first: the runtime, the kernel, the fixture, the FFI and
- * keystore owners and the test-time projects; an `api`-suffixed configuration must join two public
- * projects; every other edge falls through to the layer rows.
- */
+// [private_helpers] Null when layer-dependencies.toml allows `from -> to`; otherwise the
+// reason it does not.
 private fun layerEdgeFailure(from: String, to: String, configuration: String): String? {
     val toLayer: String? = layerOf(to)
     val sharedTo: Boolean = to.startsWith(":sdk:shared:")
@@ -1876,13 +1945,7 @@ private fun layerEdgeFailure(from: String, to: String, configuration: String): S
     }
 }
 
-/**
- * The §3.1 rows for an edge between two layer projects.
- *
- * Purpose: It reads both ends' layers and modules: an api project never reaches a domain or
- * infrastructure project, the shared projects have narrower rows than modules, and the remaining
- * edges follow the table of allowed inward dependencies.
- */
+// [private_helpers] The §3.1 rows for an edge between two layer projects.
 private fun layeredEdgeFailure(from: String, to: String): String? {
     val fromLayer: String = layerOf(from) ?: return "$from is not a layer project"
     val toLayer: String = layerOf(to) ?: return "$to is not a layer project"
@@ -1956,7 +2019,45 @@ import org.gradle.api.Project
 import org.gradle.kotlin.dsl.configure
 import org.jetbrains.kotlin.gradle.dsl.KotlinAndroidProjectExtension
 
+/**
+ * The convention plugin for the SDK's one instrumented fixture application.
+ *
+ * Purpose: Configures :sdk:fixture as an Android application with strict dependency locking,
+ * explicit API mode, catalog SDK levels and JVM target, the isolated Robolectric test home and the
+ * AndroidX instrumented-test runner. It applies the firewall so the fixture depends on
+ * :sdk:runtime alone and never applies publishing.
+ *
+ * Responsibilities:
+ * - Apply com.android.application and configure the fixture namespace and applicationId
+ * - Configure AndroidX instrumented tests and the per-project test home
+ * - Apply the dependency-owner and layer-edge firewall to the fixture host
+ *
+ * Properties:
+ * - None: the plugin is stateless; all versions and catalog values are read when apply runs
+ *
+ * Threading: Gradle calls apply on the configuration thread; registered tests execute later on
+ * their normal test workers.
+ *
+ * Lifecycle: One plugin instance for the one fixture project, with no publication and no retained
+ * state between invocations.
+ *
+ * Error Handling: Missing catalog entries fail configuration; the firewall rejects every fixture
+ * main-code dependency other than :sdk:runtime.
+ *
+ * Usage Context:
+ * - Applied only by :sdk:fixture, the application used for release and instrumented smoke tests
+ *
+ * Created_on: 22nd-Oct-2026
+ * Created_by: Rusty
+ * Updated_on: 9th-Dec-2026
+ * Updated_by: Rusty
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Product Owner
+ * Related_tickets: N/A
+ */
 public class {Project}SdkFixturePlugin : Plugin<Project> {
+    /** Applies the fixture application's Android, test and firewall configuration. */
     public override fun apply(target: Project) {
         with(target) {
             dependencyLocking {
