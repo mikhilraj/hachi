@@ -422,7 +422,8 @@ type LiveSession = {
  *   teardown (storage, redactor map and all three alarms), removing the expiry marker and surfacing
  *   that teardown's failure
  * - `discardExpiredSession`: expires the session and persists its reason when the deadline has
- *   passed, so every cold wake gates session-dependent work on the same bound
+ *   passed or a bearer is stored without one, so every cold wake gates session-dependent work on
+ *   the same bound; it resolves false when no bearer or deadline needed teardown
  * - `settled`: resolves once every transition queued so far, a 401's teardown included, has
  *   settled; the router awaits it before it replies, so no surface reads a stale session
  *
@@ -471,8 +472,13 @@ export const backgroundSession = {
   discardExpiredSession(nowMs: number = Date.now()): Promise<boolean> {
     return serialize(async () => {
       const expiresAtMs = await sessionStore.getExpiresAtMs();
-      if (expiresAtMs === undefined || nowMs < expiresAtMs) return false;
-      await expireSession((await openLiveSession()).session);
+      if (expiresAtMs !== undefined && nowMs < expiresAtMs) return false;
+      if (expiresAtMs === undefined && (await sessionStore.getToken()) === undefined) return false;
+      // A cold open already expired a restored bearer without a deadline; this clears the rest.
+      const liveSession = await openLiveSession();
+      if (liveSession.session.state.kind === "signedIn" || (await hasStoredSession())) {
+        await expireSession(liveSession.session);
+      }
       return true;
     });
   },
@@ -558,6 +564,12 @@ function expireUnauthorizedSession(session: Session): void {
   }).catch(() => undefined);
 }
 
+/** Reports whether storage.session still holds a bearer or a deadline that expiry must clear. */
+async function hasStoredSession(): Promise<boolean> {
+  if ((await sessionStore.getToken()) !== undefined) return true;
+  return (await sessionStore.getExpiresAtMs()) !== undefined;
+}
+
 /** Clears an expired Session, then persists its reason without masking a teardown failure. */
 async function expireSession(session: Session): Promise<void> {
   await clearSession(session);
@@ -598,7 +610,8 @@ Pins how a 401 joins the session owner's one queue of transitions and how expiry
 One case lets an older session's request answer 401 while a new sign-in waits on its deadline write,
 and requires the new token and deadline to survive together at every storage write. Another holds
 the 401 teardown in storage before the router's reply wait resolves. Further cases cover deadline
-expiry, a cold status read, a bearer without a deadline, fresh sign-in and explicit sign-out.
+expiry, a cold status read, a bearer without a deadline at the open and at the expiry gate, an
+empty session area, fresh sign-in and explicit sign-out.
 ## Provides
 - The 401 ordering cases for the session owner's queue, its settled hook and its expiry gate
 - The persisted expiry marker cases for deadline, cold-wake, sign-in and explicit sign-out behavior
@@ -880,6 +893,33 @@ describe("backgroundSession and a 401", () => {
       kind: "signedOut",
       reason: "expired",
     });
+  });
+
+  it("expires a bearer without a deadline at the expiry gate on a cold wake", async () => {
+    stored = { token: OLD_TOKEN };
+    const owner = await openOwner();
+
+    await expect(owner.discardExpiredSession(NOW_MS)).resolves.toBe(true);
+    await owner.settled();
+
+    expect(stored).toEqual({ expired: true });
+    expect(events).toEqual(["cleared"]);
+    await expect(routeSessionStatusForTest()).resolves.toEqual({
+      kind: "signedOut",
+      reason: "expired",
+    });
+    expect(logged).toEqual([]);
+  });
+
+  it("leaves an empty session area signed out without an expired marker", async () => {
+    stored = {};
+    const owner = await openOwner();
+
+    await expect(owner.discardExpiredSession(NOW_MS)).resolves.toBe(false);
+
+    expect(stored).toEqual({});
+    expect(writes).toEqual([]);
+    await expect(routeSessionStatusForTest()).resolves.toEqual({ kind: "signedOut" });
   });
 
   it("clears a prior expired marker when a new session starts", async () => {
