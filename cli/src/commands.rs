@@ -1,6 +1,5 @@
-use std::env;
-use std::fs;
-use std::io::Read;
+use std::fs::{self, File};
+use std::io::{self, Read};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -12,8 +11,8 @@ use crate::error::{HachiError, Result};
 use crate::gates::{GateOutput, run_check_config, run_repo_script};
 use crate::pin::{
     CONFIG_DIR_NAME, DEFAULT_STACK_REPO, ENV_LOCAL_PATH, HachiPin, MANIFEST_FILE_NAME,
-    absolutize_path, atomic_write_in, discover_repo_root, normalize_sha256, read_manifest_at,
-    read_text_capped, redact_repo_url, stack_version_in_dir, validate_repo_url,
+    absolutize_path, atomic_copy_in, discover_repo_root, local_path_override, normalize_sha256,
+    read_manifest_at, read_text_capped, redact_repo_url, stack_version_in_dir, validate_repo_url,
     validate_version_ref, write_manifest_in,
 };
 
@@ -32,7 +31,7 @@ pub fn default_init_version() -> String {
 /// file, never by path. The destination is written the same way: the repository directory is
 /// opened once, and every directory below it is opened (or created) relative to its held parent,
 /// with every file created and renamed into place relative to its held directory (see
-/// [`atomic_write_in`]).
+/// [`atomic_copy_in`]).
 pub fn cmd_init(
     repo_dir: &Path,
     version: Option<String>,
@@ -63,17 +62,16 @@ pub fn cmd_init(
     }
 
     let repo_str = validate_repo_url(&repo_url.unwrap_or_else(|| DEFAULT_STACK_REPO.to_string()))?;
-    let local_override = env::var(ENV_LOCAL_PATH)
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
 
     // A cached stack's lease is kept until the templates are copied, so the tree they come from
     // is exactly the one whose digest the pin records.
-    let (stack, pin, _lease) = if let Some(local) = local_override {
-        let local_abs = absolutize_path(Path::new(&local))?;
+    let (stack, pin, _lease) = if let Some(local) = local_path_override() {
+        let local_abs = absolutize_path(&local)?;
         let local_path = fs::canonicalize(&local_abs).map_err(|_| {
-            HachiError::NotFound(format!("{ENV_LOCAL_PATH}='{local}' does not exist"))
+            HachiError::NotFound(format!(
+                "{ENV_LOCAL_PATH}='{}' does not exist",
+                local.display()
+            ))
         })?;
         let stack = Dir::open(&local_path)?;
         if stack.open_dir("_cross_target")?.is_none() {
@@ -355,7 +353,8 @@ pub fn cmd_rename(repo_dir: &Path, check: bool, offline: bool) -> Result<i32> {
 /// Upgrade `.code-generation-config/hachi.toml` to `target_version`, print upgrade notes, and run `--todo`.
 ///
 /// The manifest is read and rewritten through the repository's `.code-generation-config/`
-/// directory, opened once without following a symlink.
+/// directory, opened once without following a symlink. It is rewritten under the destination
+/// lock `hachi init` takes, and only when it still holds the pin read before the fetch.
 pub fn cmd_upgrade(
     repo_dir: &Path,
     target_version: &str,
@@ -371,9 +370,8 @@ pub fn cmd_upgrade(
             manifest_shown.display()
         ))
     };
-    let config = Dir::open(&repo_root)?
-        .open_dir(CONFIG_DIR_NAME)?
-        .ok_or_else(not_found)?;
+    let repo = Dir::open(&repo_root)?;
+    let config = repo.open_dir(CONFIG_DIR_NAME)?.ok_or_else(not_found)?;
     let old_pin = read_manifest_at(&config, MANIFEST_FILE_NAME)?.ok_or_else(not_found)?;
     // Inspect the previously pinned stack directly (ignoring HACHI_LOCAL_PATH) so local dev
     // overrides never mask the real previous version when computing upgrade notes.
@@ -401,7 +399,21 @@ pub fn cmd_upgrade(
             None
         },
     };
-    write_manifest_in(&config, MANIFEST_FILE_NAME, &new_pin)?;
+    {
+        // The pin is replaced under the destination lock `hachi init` takes (see
+        // `lock_init_destination`), and only while it is still the pin read before the fetch:
+        // otherwise this upgrade would undo the pin (and the templates) another `hachi init` or
+        // `hachi upgrade` published meanwhile.
+        let _lock = lock_init_destination(&repo, &repo_root)?;
+        if read_manifest_at(&config, MANIFEST_FILE_NAME)?.as_ref() != Some(&old_pin) {
+            return Err(HachiError::InvalidManifest(format!(
+                "{} changed while `hachi upgrade` fetched '{}' (another `hachi init` or `hachi upgrade` wrote it); nothing was written: rerun `hachi upgrade` against the pin now in place",
+                manifest_shown.display(),
+                new_pin.version
+            )));
+        }
+        write_manifest_in(&config, MANIFEST_FILE_NAME, &new_pin)?;
+    }
 
     let new_version =
         stack_md_version(cached.lease.stack_dir()).or_else(|| parse_release_tag(&new_pin.version));
@@ -539,7 +551,7 @@ enum TemplatePass {
 /// Refuses symlinks on either side, a non-directory where a directory must go, and a
 /// non-regular entry where a file must go. Every source file is read from a descriptor verified
 /// to be a regular file (see [`Dir::open_file`]), never by path, and every destination entry is
-/// checked, created and replaced relative to its held directory (see [`atomic_write_in`]).
+/// checked, created and replaced relative to its held directory (see [`atomic_copy_in`]).
 /// `TemplatePass::Preflight` performs exactly these checks and writes nothing.
 fn copy_template_dir(
     src: &Dir,
@@ -614,11 +626,15 @@ fn copy_template_dir(
                     Some(EntryKind::File) | None => {}
                 }
                 if pass == TemplatePass::Copy {
-                    let (mut file, len) = src.open_file(&name)?.ok_or_else(changed)?;
-                    let mut bytes = Vec::with_capacity(usize::try_from(len).unwrap_or(0));
-                    file.read_to_end(&mut bytes)
-                        .map_err(|e| HachiError::io(&src_path, e))?;
-                    atomic_write_in(dst, &name, &bytes)?;
+                    let (file, len) = src.open_file(&name)?.ok_or_else(changed)?;
+                    // Streamed through a fixed-size buffer, never held in memory whole, and
+                    // exactly as long as the template was when it was opened.
+                    let mut source = ExactLength::new(file, len);
+                    let written = atomic_copy_in(dst, &name, &mut source);
+                    if source.changed {
+                        return Err(changed());
+                    }
+                    written?;
                     *copied += 1;
                 }
             }
@@ -627,6 +643,48 @@ fn copy_template_dir(
         }
     }
     Ok(())
+}
+
+/// The bytes of an opened file, exactly as many as it held when it was opened.
+///
+/// A file that turns out shorter, or longer, changed after it was opened: reading it then fails
+/// and sets `changed`, so a copy of it is refused rather than written as a mix of two versions.
+struct ExactLength {
+    file: File,
+    left: u64,
+    changed: bool,
+}
+
+impl ExactLength {
+    fn new(file: File, len: u64) -> Self {
+        Self {
+            file,
+            left: len,
+            changed: false,
+        }
+    }
+}
+
+impl Read for ExactLength {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        // With nothing left to read, one more byte means the file grew.
+        let want = usize::try_from(self.left).map_or(buf.len(), |left| left.min(buf.len()));
+        let n = self.file.read(&mut buf[..want.max(1)])?;
+        match (self.left, n) {
+            (0, 0) => Ok(0),
+            (0, _) | (_, 0) => {
+                self.changed = true;
+                Err(io::Error::other("the file changed while it was read"))
+            }
+            _ => {
+                self.left -= n as u64;
+                Ok(n)
+            }
+        }
+    }
 }
 
 /// Extract `## Upgrading from ...` sections from `STACK.md` covering `old_version` -> `new_version`.
@@ -907,5 +965,25 @@ mod tests {
         assert!(unknown[0].contains("Eight."));
         // Within the old version's own series no earlier patch heading applies.
         assert!(upgrade_notes_between(md, from, v(0, 8, 2)).is_empty());
+    }
+
+    #[test]
+    fn a_copied_file_keeps_exactly_the_length_it_was_opened_with() {
+        let dir = std::env::temp_dir().join(format!("hachi-exact-length-{}", std::process::id()));
+        fs::create_dir_all(&dir).expect("mkdir");
+        let path = dir.join("template.toml");
+        fs::write(&path, b"0123456789").expect("write");
+        // As long as when it was opened; then shorter (it shrank) and longer (it grew) now.
+        for (opened_len, intact) in [(10, true), (20, false), (4, false), (0, false)] {
+            let mut source = ExactLength::new(File::open(&path).expect("open"), opened_len);
+            let mut copy = Vec::new();
+            let copied = io::copy(&mut source, &mut copy);
+            assert_eq!(copied.is_ok(), intact, "{opened_len}");
+            assert_eq!(source.changed, !intact, "{opened_len}");
+            if intact {
+                assert_eq!(copy, b"0123456789");
+            }
+        }
+        fs::remove_dir_all(&dir).expect("cleanup");
     }
 }

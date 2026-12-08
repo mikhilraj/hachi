@@ -126,10 +126,47 @@ impl Dir {
         Ok(Some(current))
     }
 
-    /// Whether the directory itself can be written to: any write permission bit on Unix, no
-    /// read-only attribute elsewhere.
+    /// Whether anyone may write to the directory itself (see [`is_writable`]); on Windows its
+    /// DACL counts too, because the read-only attribute of a directory keeps nobody from adding,
+    /// replacing or removing its entries.
     pub(crate) fn is_writable(&self) -> Result<bool> {
         imp::dir_is_writable(self)
+    }
+
+    /// Remove every write permission of the directory itself, and report whether nobody may
+    /// write to it now (see [`Dir::is_writable`]): a file system that does not enforce
+    /// permissions (FAT, exFAT) accepts the change and leaves the directory writable.
+    ///
+    /// On Unix its write permission bits are cleared and, on macOS, an ACL that allows a write is
+    /// removed. On Windows its read-only attribute is set and its DACL is replaced by a protected
+    /// copy whose entries allow nothing but reading and traversing, so each principal keeps the
+    /// read access it had.
+    pub(crate) fn make_read_only(&self) -> Result<bool> {
+        imp::make_read_only(self)
+    }
+
+    /// [`Dir::make_read_only`] for the regular file `name` of this directory, opened without
+    /// following a symlink (a symlink is refused, as is anything else that is no regular file).
+    /// On Windows a file gets its read-only attribute, which keeps everyone from writing it.
+    pub(crate) fn make_file_read_only(&self, name: &str) -> Result<bool> {
+        check_component(name, &self.path)?;
+        imp::make_file_read_only(self, name)
+    }
+
+    /// Let the owner add and remove entries of the directory itself again: on Unix the owner's
+    /// write and search permission bits are set; on Windows its DACL becomes a protected one that
+    /// grants this process's user full access, and its read-only attribute is cleared.
+    pub(crate) fn make_writable(&self) -> Result<()> {
+        imp::make_writable(self)
+    }
+
+    /// Clear the read-only attribute of the regular file `name` of this directory, opened without
+    /// following a symlink, unless the file has other names (hard links): they would all change
+    /// with it. Unix needs no such step, because removing a file depends on its directory alone.
+    #[cfg(not(unix))]
+    pub(crate) fn make_file_writable(&self, name: &str) -> Result<()> {
+        check_component(name, &self.path)?;
+        imp::make_file_writable(self, name)
     }
 
     /// Create the subdirectory `name`, which must not exist, and open it.
@@ -231,18 +268,18 @@ fn symlink_refused(path: &Path) -> HachiError {
     HachiError::PathEscape(format!("symlink refused at '{}'", path.display()))
 }
 
-/// Whether the opened file can be written to: any write permission bit on Unix, no read-only
-/// attribute elsewhere.
+/// Whether anyone may write to the opened file: on Unix a write permission bit, or on macOS an
+/// ACL entry that allows a write (one that grants a write whatever the permission bits say);
+/// elsewhere no read-only attribute.
 pub(crate) fn is_writable(file: &File) -> std::io::Result<bool> {
-    let meta = file.metadata()?;
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        Ok(meta.permissions().mode() & 0o222 != 0)
+        use std::os::fd::AsRawFd;
+        imp::fd_is_writable(file.as_raw_fd())
     }
     #[cfg(not(unix))]
     {
-        Ok(!meta.permissions().readonly())
+        Ok(!file.metadata()?.permissions().readonly())
     }
 }
 
@@ -512,9 +549,66 @@ mod imp {
         }
     }
 
+    /// Whether anyone may write to the open file or directory `fd`: a write permission bit, or
+    /// an ACL entry that allows a write.
+    pub(super) fn fd_is_writable(fd: RawFd) -> io::Result<bool> {
+        Ok(mode_of(fd)? & 0o222 != 0 || crate::acl::grants_write(fd)?)
+    }
+
     pub(super) fn dir_is_writable(dir: &Dir) -> Result<bool> {
-        let mode = mode_of(dir.fd.as_raw_fd()).map_err(|e| HachiError::io(&dir.path, e))?;
-        Ok(mode & 0o222 != 0)
+        fd_is_writable(dir.fd.as_raw_fd()).map_err(|e| HachiError::io(&dir.path, e))
+    }
+
+    /// Clear the write permission bits of the open file or directory `fd` (shown as `shown`)
+    /// and remove an ACL that allows a write; return whether nobody may write to it now.
+    fn make_fd_read_only(fd: RawFd, shown: &Path) -> Result<bool> {
+        let io_err = |err| HachiError::io(shown, err);
+        let mode = mode_of(fd).map_err(io_err)?;
+        // SAFETY: `fd` is an open descriptor, opened without following a symlink.
+        if mode & 0o222 != 0 && unsafe { libc::fchmod(fd, mode & !0o222) } != 0 {
+            return Err(io_err(io::Error::last_os_error()));
+        }
+        if crate::acl::grants_write(fd).map_err(io_err)? {
+            crate::acl::clear(fd).map_err(io_err)?;
+        }
+        Ok(!fd_is_writable(fd).map_err(io_err)?)
+    }
+
+    pub(super) fn make_read_only(dir: &Dir) -> Result<bool> {
+        make_fd_read_only(dir.fd.as_raw_fd(), &dir.path)
+    }
+
+    pub(super) fn make_file_read_only(dir: &Dir, name: &str) -> Result<bool> {
+        let path = dir.path.join(name);
+        let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY;
+        let file = match open_at(dir.fd.as_raw_fd(), &c_name(dir, name)?, flags, 0) {
+            Ok(fd) => File::from(fd),
+            Err(err) if matches!(err.raw_os_error(), Some(libc::ELOOP | libc::EMLINK)) => {
+                return Err(symlink_refused(&path));
+            }
+            Err(err) => return Err(HachiError::io(&path, err)),
+        };
+        if !file
+            .metadata()
+            .map_err(|e| HachiError::io(&path, e))?
+            .is_file()
+        {
+            return Err(HachiError::io(
+                &path,
+                io::Error::new(io::ErrorKind::InvalidInput, "not a regular file"),
+            ));
+        }
+        make_fd_read_only(file.as_raw_fd(), &path)
+    }
+
+    pub(super) fn make_writable(dir: &Dir) -> Result<()> {
+        let fd = dir.fd.as_raw_fd();
+        let mode = mode_of(fd).map_err(|e| HachiError::io(&dir.path, e))?;
+        // SAFETY: `fd` is a directory descriptor opened without following a symlink.
+        if mode & 0o700 != 0o700 && unsafe { libc::fchmod(fd, mode | 0o700) } != 0 {
+            return Err(HachiError::io(&dir.path, io::Error::last_os_error()));
+        }
+        Ok(())
     }
 
     pub(super) fn create_dir(dir: &Dir, name: &str, private: bool) -> Result<Dir> {
@@ -836,14 +930,32 @@ mod imp {
 
     const FILE_LIST_DIRECTORY: u32 = 0x0000_0001;
     const FILE_READ_ATTRIBUTES: u32 = 0x0000_0080;
+    const FILE_WRITE_ATTRIBUTES: u32 = 0x0000_0100;
     const DELETE: u32 = 0x0001_0000;
     const READ_CONTROL: u32 = 0x0002_0000;
     const WRITE_DAC: u32 = 0x0004_0000;
     const WRITE_OWNER: u32 = 0x0008_0000;
     const SYNCHRONIZE: u32 = 0x0010_0000;
+    const GENERIC_ALL: u32 = 0x1000_0000;
+    const GENERIC_EXECUTE: u32 = 0x2000_0000;
     const GENERIC_WRITE: u32 = 0x4000_0000;
     const GENERIC_READ: u32 = 0x8000_0000;
     const FILE_ALL_ACCESS: u32 = 0x001F_01FF;
+    const FILE_GENERIC_READ: u32 = 0x0012_0089;
+    const FILE_GENERIC_WRITE: u32 = 0x0012_0116;
+    const FILE_GENERIC_EXECUTE: u32 = 0x0012_00A0;
+    /// Every right that changes a file or directory or what it holds: writing or appending data
+    /// (on a directory: adding a file or a subdirectory), writing extended attributes, deleting
+    /// an entry inside, writing attributes (the read-only attribute among them), deleting or
+    /// renaming it, and changing its DACL or owner.
+    const WRITE_RIGHTS: u32 = 0x0000_0002
+        | 0x0000_0004
+        | 0x0000_0010
+        | 0x0000_0040
+        | FILE_WRITE_ATTRIBUTES
+        | DELETE
+        | WRITE_DAC
+        | WRITE_OWNER;
 
     const FILE_SHARE_READ_WRITE_DELETE: u32 = 0x0000_0007;
     const FILE_OPEN: u32 = 1;
@@ -894,7 +1006,13 @@ mod imp {
     const SECURITY_DESCRIPTOR_REVISION: u32 = 1;
     const OBJECT_INHERIT_ACE: u32 = 0x1;
     const CONTAINER_INHERIT_ACE: u32 = 0x2;
+    /// `AceFlags` of an entry that only children inherit, and of one inherited from the parent.
+    const INHERIT_ONLY_ACE: u8 = 0x08;
+    const INHERITED_ACE: u8 = 0x10;
     const SE_DACL_PROTECTED: u16 = 0x1000;
+    const SE_FILE_OBJECT: u32 = 1;
+    const DACL_SECURITY_INFORMATION: u32 = 0x0000_0004;
+    const PROTECTED_DACL_SECURITY_INFORMATION: u32 = 0x8000_0000;
 
     #[repr(C)]
     struct UnicodeString {
@@ -962,6 +1080,7 @@ mod imp {
             size: u32,
         ) -> i32;
         fn GetCurrentProcess() -> Handle;
+        fn LocalFree(memory: *mut c_void) -> *mut c_void;
     }
 
     #[link(name = "advapi32")]
@@ -991,6 +1110,21 @@ mod imp {
             defaulted: i32,
         ) -> i32;
         fn SetSecurityDescriptorControl(descriptor: *mut c_void, mask: u16, bits: u16) -> i32;
+        fn GetSecurityInfo(
+            handle: Handle,
+            object_type: u32,
+            security_info: u32,
+            owner: *mut *mut c_void,
+            group: *mut *mut c_void,
+            dacl: *mut *mut c_void,
+            sacl: *mut *mut c_void,
+            descriptor: *mut *mut c_void,
+        ) -> u32;
+        fn SetKernelObjectSecurity(
+            handle: Handle,
+            security_info: u32,
+            descriptor: *mut c_void,
+        ) -> i32;
     }
 
     /// The object attribute flags of every open; `OBJ_DONT_REPARSE` is dropped on Windows
@@ -1063,10 +1197,11 @@ mod imp {
         }
     }
 
-    /// The attributes and length of an open file or directory.
+    /// The attributes, length and number of names (hard links) of an open file or directory.
     struct Info {
         attributes: u32,
         len: u64,
+        links: u32,
     }
 
     fn info(file: &File) -> io::Result<Info> {
@@ -1079,6 +1214,7 @@ mod imp {
         Ok(Info {
             attributes: raw[0],
             len: (u64::from(raw[8]) << 32) | u64::from(raw[9]),
+            links: raw[10],
         })
     }
 
@@ -1286,10 +1422,310 @@ mod imp {
     }
 
     pub(super) fn dir_is_writable(dir: &Dir) -> Result<bool> {
-        let attributes = info(&dir.handle)
-            .map_err(|e| HachiError::io(&dir.path, e))?
+        directory_is_writable(&dir.handle).map_err(|e| HachiError::io(&dir.path, e))
+    }
+
+    /// Whether anyone may write to the open directory `handle`: it has no read-only attribute,
+    /// or its DACL lets anyone write (see [`dacl_grants_write`]).
+    fn directory_is_writable(handle: &File) -> io::Result<bool> {
+        Ok(info(handle)?.attributes & FILE_ATTRIBUTE_READONLY == 0 || dacl_grants_write(handle)?)
+    }
+
+    /// The access mask `mask` with each generic right replaced by the file rights it stands for.
+    fn map_generic(mask: u32) -> u32 {
+        let generic = GENERIC_READ | GENERIC_WRITE | GENERIC_EXECUTE | GENERIC_ALL;
+        let mut mapped = mask & !generic;
+        for (right, rights) in [
+            (GENERIC_READ, FILE_GENERIC_READ),
+            (GENERIC_WRITE, FILE_GENERIC_WRITE),
+            (GENERIC_EXECUTE, FILE_GENERIC_EXECUTE),
+            (GENERIC_ALL, FILE_ALL_ACCESS),
+        ] {
+            if mask & right != 0 {
+                mapped |= rights;
+            }
+        }
+        mapped
+    }
+
+    /// Whether an entry of type `ace_type` allows access: `ACCESS_ALLOWED_ACE_TYPE` and its
+    /// compound, object and callback forms.
+    fn allows(ace_type: u8) -> bool {
+        matches!(ace_type, 0x0 | 0x4 | 0x5 | 0x9 | 0xB)
+    }
+
+    /// The access mask of the entry `ace`, which every entry type keeps right after its header.
+    fn mask_of(ace: &[u8]) -> u32 {
+        u32::from_le_bytes([ace[4], ace[5], ace[6], ace[7]])
+    }
+
+    /// A copy of the bytes of the DACL of the open file or directory `file` (opened with
+    /// `READ_CONTROL`); `None` when it has none, which gives everyone full access.
+    fn dacl_of(file: &File) -> io::Result<Option<Vec<u8>>> {
+        let (mut dacl, mut descriptor) = (null_mut(), null_mut());
+        // SAFETY: `file` is an open handle; every out-pointer is valid.
+        let status = unsafe {
+            GetSecurityInfo(
+                file.as_raw_handle(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                null_mut(),
+                null_mut(),
+                &mut dacl,
+                null_mut(),
+                &mut descriptor,
+            )
+        };
+        if status != 0 {
+            return Err(io::Error::from_raw_os_error(status as i32));
+        }
+        let bytes = (!dacl.is_null()).then(|| {
+            let base = dacl.cast::<u8>().cast_const();
+            // SAFETY: `dacl` points to a valid ACL inside `descriptor`, as long as the `AclSize`
+            // (a `u16` at offset 2) of its header says.
+            unsafe {
+                let size = usize::from(base.add(2).cast::<u16>().read_unaligned());
+                std::slice::from_raw_parts(base, size).to_vec()
+            }
+        });
+        // SAFETY: `descriptor` was allocated by `GetSecurityInfo` and is freed exactly once.
+        unsafe { LocalFree(descriptor) };
+        Ok(bytes)
+    }
+
+    /// The entries of the ACL whose bytes are `acl`, each with its header; `None` when they do
+    /// not fit in it.
+    fn aces(acl: &[u8]) -> Option<Vec<&[u8]>> {
+        let field = |at: usize| {
+            acl.get(at..at + 2)
+                .map(|raw| usize::from(u16::from_le_bytes([raw[0], raw[1]])))
+        };
+        let count = field(4)?;
+        let mut entries = Vec::with_capacity(count);
+        let mut at = 8;
+        for _ in 0..count {
+            let size = field(at + 2)?;
+            // The header and the access mask at least.
+            if size < 8 {
+                return None;
+            }
+            entries.push(acl.get(at..at + size)?);
+            at += size;
+        }
+        Some(entries)
+    }
+
+    /// Whether the DACL of the open file or directory `file` lets anyone write: it has no DACL,
+    /// or an entry that applies to `file` itself (not only to its children) allows one of the
+    /// [`WRITE_RIGHTS`]. A DACL that cannot be read in full counts as one that does.
+    fn dacl_grants_write(file: &File) -> io::Result<bool> {
+        let Some(dacl) = dacl_of(file)? else {
+            return Ok(true);
+        };
+        let Some(entries) = aces(&dacl) else {
+            return Ok(true);
+        };
+        Ok(entries.iter().any(|ace| {
+            allows(ace[0])
+                && ace[1] & INHERIT_ONLY_ACE == 0
+                && map_generic(mask_of(ace)) & WRITE_RIGHTS != 0
+        }))
+    }
+
+    /// Replace the DACL of the open file or directory `file` (opened with `READ_CONTROL` and
+    /// `WRITE_DAC`) by a protected copy that allows none of the [`WRITE_RIGHTS`].
+    ///
+    /// Each allow entry keeps the rest of its access (generic rights mapped to file rights
+    /// first) and is dropped when nothing is left; a deny entry is kept as it is; an entry
+    /// inherited before becomes one of `file`'s own, as nothing is inherited into a protected
+    /// DACL. An object without a DACL gets one that lets everyone read and traverse it. It is set
+    /// with `SetKernelObjectSecurity`, which computes no inheritance and changes nothing below.
+    fn remove_write_from_dacl(file: &File) -> io::Result<()> {
+        // `S-1-1-0` (Everyone): revision 1, one sub-authority, authority 1, sub-authority 0.
+        const EVERYONE: [u8; 12] = [1, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0];
+        let (revision, kept) = match dacl_of(file)? {
+            None => {
+                // `ACCESS_ALLOWED_ACE`: type 0, no flags, 20 bytes; the mask; the SID.
+                let mut ace = vec![0u8, 0, 20, 0];
+                ace.extend_from_slice(&(FILE_GENERIC_READ | FILE_GENERIC_EXECUTE).to_le_bytes());
+                ace.extend_from_slice(&EVERYONE);
+                (ACL_REVISION as u8, vec![ace])
+            }
+            Some(dacl) => {
+                let entries =
+                    aces(&dacl).ok_or_else(|| io::Error::other("the DACL could not be read"))?;
+                let mut kept = Vec::with_capacity(entries.len());
+                for entry in entries {
+                    let mut ace = entry.to_vec();
+                    ace[1] &= !INHERITED_ACE;
+                    if allows(ace[0]) {
+                        let mask = map_generic(mask_of(&ace)) & !WRITE_RIGHTS;
+                        if mask == 0 {
+                            continue;
+                        }
+                        ace[4..8].copy_from_slice(&mask.to_le_bytes());
+                    }
+                    kept.push(ace);
+                }
+                (dacl[0], kept)
+            }
+        };
+        let too_large = || io::Error::other("the read-only DACL would be too large");
+        let size = 8 + kept.iter().map(Vec::len).sum::<usize>();
+        let size_u16 = u16::try_from(size).map_err(|_| too_large())?;
+        let count = u16::try_from(kept.len()).map_err(|_| too_large())?;
+        // `ACL`: revision, padding, size, entry count, padding; then the entries.
+        let mut bytes = vec![revision, 0];
+        bytes.extend_from_slice(&size_u16.to_le_bytes());
+        bytes.extend_from_slice(&count.to_le_bytes());
+        bytes.extend_from_slice(&[0, 0]);
+        for ace in &kept {
+            bytes.extend_from_slice(ace);
+        }
+        // An ACL is `DWORD`-aligned.
+        let mut acl = vec![0u32; size.div_ceil(4)];
+        // SAFETY: `acl` holds at least `bytes.len()` bytes and does not overlap `bytes`.
+        unsafe { ptr::copy_nonoverlapping(bytes.as_ptr(), acl.as_mut_ptr().cast(), bytes.len()) };
+        // An absolute `SECURITY_DESCRIPTOR`, which points to `acl` while it is used.
+        let mut descriptor = [0usize; 5];
+        let raw = descriptor.as_mut_ptr().cast::<c_void>();
+        // SAFETY: `descriptor` has the size and alignment of an absolute `SECURITY_DESCRIPTOR`,
+        // `acl` is a well-formed ACL that outlives every call, and `file` is open with
+        // `WRITE_DAC`.
+        let set = unsafe {
+            InitializeSecurityDescriptor(raw, SECURITY_DESCRIPTOR_REVISION) != 0
+                && SetSecurityDescriptorDacl(raw, 1, acl.as_mut_ptr().cast(), 0) != 0
+                && SetSecurityDescriptorControl(raw, SE_DACL_PROTECTED, SE_DACL_PROTECTED) != 0
+                && SetKernelObjectSecurity(
+                    file.as_raw_handle(),
+                    DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                    raw,
+                ) != 0
+        };
+        if set {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+
+    /// Set or clear the read-only attribute of the open file or directory `file` (opened with
+    /// `FILE_READ_ATTRIBUTES` and `FILE_WRITE_ATTRIBUTES`).
+    fn set_read_only_attribute(file: &File, read_only: bool) -> io::Result<()> {
+        let mut permissions = file.metadata()?.permissions();
+        permissions.set_readonly(read_only);
+        file.set_permissions(permissions)
+    }
+
+    pub(super) fn make_read_only(dir: &Dir) -> Result<bool> {
+        let io_err = |e| HachiError::io(&dir.path, e);
+        let access = READ_CONTROL | WRITE_DAC | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES;
+        let handle = nt_open(
+            &dir.handle,
+            "",
+            access,
+            FILE_OPEN,
+            FILE_DIRECTORY_FILE,
+            0,
+            null(),
+        )
+        .map_err(io_err)?;
+        // The attribute first: the DACL set next leaves nobody the right to change it, while
+        // this handle keeps the access it was opened with.
+        set_read_only_attribute(&handle, true).map_err(io_err)?;
+        match remove_write_from_dacl(&handle) {
+            Ok(()) => Ok(!directory_is_writable(&handle).map_err(io_err)?),
+            // A file system without access control (FAT, exFAT): the directory stays writable.
+            Err(err) if unsupported(&err) => Ok(false),
+            Err(err) => Err(io_err(err)),
+        }
+    }
+
+    /// The regular file `name` of `dir`, opened with `FILE_READ_ATTRIBUTES` and
+    /// `FILE_WRITE_ATTRIBUTES`, never through a reparse point.
+    fn open_file_attributes(dir: &Dir, name: &str) -> Result<(File, Info)> {
+        let path = dir.path.join(name);
+        let file = nt_open(
+            &dir.handle,
+            name,
+            FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES,
+            FILE_OPEN,
+            FILE_NON_DIRECTORY_FILE,
+            0,
+            null(),
+        )
+        .map_err(|e| HachiError::io(&path, e))?;
+        let found = info(&file).map_err(|e| HachiError::io(&path, e))?;
+        match classify(found.attributes) {
+            EntryKind::File => Ok((file, found)),
+            EntryKind::Symlink => Err(symlink_refused(&path)),
+            _ => Err(HachiError::io(
+                &path,
+                io::Error::new(io::ErrorKind::InvalidInput, "not a regular file"),
+            )),
+        }
+    }
+
+    pub(super) fn make_file_read_only(dir: &Dir, name: &str) -> Result<bool> {
+        let path = dir.path.join(name);
+        let (file, _) = open_file_attributes(dir, name)?;
+        set_read_only_attribute(&file, true).map_err(|e| HachiError::io(&path, e))?;
+        let attributes = info(&file)
+            .map_err(|e| HachiError::io(&path, e))?
             .attributes;
-        Ok(attributes & FILE_ATTRIBUTE_READONLY == 0)
+        Ok(attributes & FILE_ATTRIBUTE_READONLY != 0)
+    }
+
+    pub(super) fn make_writable(dir: &Dir) -> Result<()> {
+        let io_err = |e| HachiError::io(&dir.path, e);
+        // The owner may always change the DACL; the attribute only once the DACL allows it.
+        let descriptor = PrivateDescriptor::new().map_err(io_err)?;
+        let security = nt_open(
+            &dir.handle,
+            "",
+            READ_CONTROL | WRITE_DAC,
+            FILE_OPEN,
+            FILE_DIRECTORY_FILE,
+            0,
+            null(),
+        )
+        .map_err(io_err)?;
+        // SAFETY: `security` is open with `WRITE_DAC` and `descriptor` is a live absolute
+        // security descriptor holding a protected DACL.
+        if unsafe {
+            SetKernelObjectSecurity(
+                security.as_raw_handle(),
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                descriptor.as_ptr().cast_mut(),
+            )
+        } == 0
+        {
+            let err = io::Error::last_os_error();
+            // A file system without access control (FAT, exFAT) has no DACL to change.
+            if !unsupported(&err) {
+                return Err(io_err(err));
+            }
+        }
+        drop(security);
+        let attributes = nt_open(
+            &dir.handle,
+            "",
+            FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES,
+            FILE_OPEN,
+            FILE_DIRECTORY_FILE,
+            0,
+            null(),
+        )
+        .map_err(io_err)?;
+        set_read_only_attribute(&attributes, false).map_err(io_err)
+    }
+
+    pub(super) fn make_file_writable(dir: &Dir, name: &str) -> Result<()> {
+        let (file, found) = open_file_attributes(dir, name)?;
+        if found.links > 1 || found.attributes & FILE_ATTRIBUTE_READONLY == 0 {
+            return Ok(());
+        }
+        set_read_only_attribute(&file, false).map_err(|e| HachiError::io(dir.path.join(name), e))
     }
 
     pub(super) fn create_dir(dir: &Dir, name: &str, private: bool) -> Result<Dir> {
@@ -1596,7 +2032,13 @@ mod imp {
     pub(super) fn open_file(dir: &Dir, name: &str) -> Result<Option<(File, u64)>> {
         let path = dir.path.join(name);
         match kind_of_path(&path)? {
-            Some(EntryKind::File) => crate::pin::open_regular_file(&path).map(Some),
+            Some(EntryKind::File) => {
+                let io_err = |e| HachiError::io(&path, e);
+                let file = File::open(&path).map_err(io_err)?;
+                let meta = file.metadata().map_err(io_err)?;
+                // Swapped for something else after the look: refused before any read.
+                Ok(meta.is_file().then_some((file, meta.len())))
+            }
             Some(EntryKind::Symlink) => Err(symlink_refused(&path)),
             _ => Ok(None),
         }
@@ -1615,6 +2057,45 @@ mod imp {
     pub(super) fn dir_is_writable(dir: &Dir) -> Result<bool> {
         let meta = fs::symlink_metadata(&dir.path).map_err(|e| HachiError::io(&dir.path, e))?;
         Ok(!meta.permissions().readonly())
+    }
+
+    /// Set or clear the read-only attribute of the file or directory at `path`, which must be
+    /// of the `wanted` kind; return whether it is read-only afterwards.
+    fn set_read_only(path: &Path, wanted: EntryKind, read_only: bool) -> Result<bool> {
+        match kind_of_path(path)? {
+            Some(kind) if kind == wanted => {}
+            Some(EntryKind::Symlink) => return Err(symlink_refused(path)),
+            _ => {
+                return Err(HachiError::io(
+                    path,
+                    io::Error::new(io::ErrorKind::InvalidInput, "not the expected entry"),
+                ));
+            }
+        }
+        let io_err = |e| HachiError::io(path, e);
+        let mut permissions = fs::symlink_metadata(path).map_err(io_err)?.permissions();
+        permissions.set_readonly(read_only);
+        fs::set_permissions(path, permissions).map_err(io_err)?;
+        Ok(fs::symlink_metadata(path)
+            .map_err(io_err)?
+            .permissions()
+            .readonly())
+    }
+
+    pub(super) fn make_read_only(dir: &Dir) -> Result<bool> {
+        set_read_only(&dir.path, EntryKind::Dir, true)
+    }
+
+    pub(super) fn make_file_read_only(dir: &Dir, name: &str) -> Result<bool> {
+        set_read_only(&dir.path.join(name), EntryKind::File, true)
+    }
+
+    pub(super) fn make_writable(dir: &Dir) -> Result<()> {
+        set_read_only(&dir.path, EntryKind::Dir, false).map(drop)
+    }
+
+    pub(super) fn make_file_writable(dir: &Dir, name: &str) -> Result<()> {
+        set_read_only(&dir.path.join(name), EntryKind::File, false).map(drop)
     }
 
     pub(super) fn create_dir(dir: &Dir, name: &str, _private: bool) -> Result<Dir> {

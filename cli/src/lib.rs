@@ -1,5 +1,7 @@
 //! Clone-independent CLI and scoped MCP server for the hachi reusable stack (S-67).
 
+#[cfg(unix)]
+pub(crate) mod acl;
 pub mod cache;
 pub(crate) mod casefold;
 pub mod commands;

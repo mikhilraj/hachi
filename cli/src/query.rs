@@ -1824,6 +1824,10 @@ pub fn get_template(
 
     let override_target_dir = format!("product/overrides/{target}");
 
+    // A template file, in the stack or as a product-only override, is served before any
+    // directory of the same name: the listing names every file, so each listed name must read
+    // that file back, whatever directory the other location (or the next search location) holds
+    // under the same name. Only a name that is no file anywhere lists a directory.
     for candidate_rel in &candidate_paths {
         let stack_rel = format!("{target}/{candidate_rel}");
         if let Some(content) = ctx.stack.read_optional(&stack_rel)? {
@@ -1844,6 +1848,27 @@ pub fn get_template(
             });
         }
 
+        // Product-only override template file under `product/overrides/<target>/`.
+        let override_rel = format!("{override_target_dir}/{candidate_rel}");
+        if let Some(app) = app
+            && let Some(content) = app.read_optional(&override_rel)?
+        {
+            budget.charge(content.len())?;
+            return Ok(TemplateResponse {
+                pinned_version: ctx.resolved.version,
+                target: target.to_string(),
+                source: Some("product-override".to_string()),
+                requested_path: rel_path.to_string(),
+                resolved_path: Some(override_rel),
+                content: Some(content),
+                product_override: None,
+                available_templates: None,
+            });
+        }
+    }
+
+    for candidate_rel in &candidate_paths {
+        let stack_rel = format!("{target}/{candidate_rel}");
         let override_rel = format!("{override_target_dir}/{candidate_rel}");
         let stack_is_dir = ctx.stack.is_dir(&stack_rel)?;
         let override_is_dir = match app {
@@ -1866,9 +1891,8 @@ pub fn get_template(
                     )?;
                 }
             }
-            // A directory without a template in it holds nothing to list. It must not hide a
-            // product override file of the same name (looked up just below), nor a template of
-            // the same name in the next search location.
+            // A directory without a template in it holds nothing to list: it must not hide a
+            // directory of the same name in the next search location.
             if !merged.is_empty() {
                 let (source, resolved_path) = if stack_is_dir {
                     ("stack".to_string(), stack_rel)
@@ -1887,23 +1911,6 @@ pub fn get_template(
                     available_templates: Some(merged.into_iter().collect()),
                 });
             }
-        }
-
-        // Product-only override template file under `product/overrides/<target>/`.
-        if let Some(app) = app
-            && let Some(content) = app.read_optional(&override_rel)?
-        {
-            budget.charge(content.len())?;
-            return Ok(TemplateResponse {
-                pinned_version: ctx.resolved.version,
-                target: target.to_string(),
-                source: Some("product-override".to_string()),
-                requested_path: rel_path.to_string(),
-                resolved_path: Some(override_rel),
-                content: Some(content),
-                product_override: None,
-                available_templates: None,
-            });
         }
     }
 
@@ -1994,10 +2001,11 @@ pub fn get_compliance_checklist(
     })
 }
 
-/// Tool 7: `hachi_run_gates(repo_path, gate)`
+/// Tool 7: `hachi_run_gates(repo_path, gate)`, where `gate` is exactly one of the gate names
+/// [`run_named_gate`] dispatches.
 pub fn run_gates(repo_path: &Path, gate: &str, offline: bool) -> Result<GateOutput> {
     let resolved = resolve_repo_and_stack(repo_path, offline)?;
-    run_named_gate(&resolved, gate.trim(), offline)
+    run_named_gate(&resolved, gate, offline)
 }
 
 #[cfg(all(test, unix))]

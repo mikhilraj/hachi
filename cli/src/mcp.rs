@@ -41,9 +41,9 @@ pub const MAX_TOOL_RESULT_BYTES: usize = 16 * 1024 * 1024;
 /// longer line gets such errors for the members that no longer fit.
 pub const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 
-/// The shortest answer a request can get, which every response line keeps room for: an error for
-/// a request whose ID cannot be echoed within the limit.
-const MINIMAL_RESPONSE: &str = r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32603,"message":"internal error: the response would exceed the JSON-RPC message size limit"}}"#;
+/// The message of the shortest answer a request can get (see [`minimal_response`]).
+const MINIMAL_MESSAGE: &str =
+    "internal error: the response would exceed the JSON-RPC message size limit";
 
 /// JSON-RPC error code for a request that needs an initialized session (as in LSP).
 const SERVER_NOT_INITIALIZED: i64 = -32002;
@@ -94,7 +94,9 @@ impl McpServer {
                     write_response(&mut writer, &resp)?;
                 }
                 BoundedLine::Line(line) => {
-                    let trimmed = line.trim();
+                    // Only JSON's own whitespace surrounds a message: anything else (a
+                    // no-break space, say) makes the line no JSON text.
+                    let trimmed = line.trim_matches([' ', '\t', '\r', '\n']);
                     if trimmed.is_empty() {
                         continue;
                     }
@@ -118,8 +120,9 @@ impl McpServer {
     /// A batch's responses are written into the one JSON array line as each message completes,
     /// so only one response is held in memory at a time however large the batch's results are.
     /// The whole line stays within [`MAX_RESPONSE_BYTES`]: each response gets the room the line
-    /// has left after keeping room for the shortest answer to every later message, and one that
-    /// does not fit is replaced by a short error (see [`encode_response`]).
+    /// has left after keeping room for the shortest answer to every later message, which echoes
+    /// that message's own ID (see [`minimal_response`]), so one that does not fit is replaced by
+    /// a short error for the same request (see [`encode_response`]) and never loses its ID.
     fn respond<W: Write>(&mut self, msg: &Value, writer: &mut W) -> Result<()> {
         let Value::Array(messages) = msg else {
             return match self.handle_single(msg, false) {
@@ -130,16 +133,21 @@ impl McpServer {
         if let Some(rejection) = self.batch_rejection(messages) {
             return write_response(writer, &rejection);
         }
+        // The shortest answer to each message with its separator, and the closing bracket. A
+        // notification needs none, but keeping room for one only leaves later members more.
+        let shortest: Vec<usize> = messages
+            .iter()
+            .map(|message| serialized_len(&minimal_response(reply_id(message))) + 1)
+            .collect();
+        let mut reserved = shortest.iter().sum::<usize>() + 1;
         let mut opened = false;
         let mut written = 0usize;
-        for (index, message) in messages.iter().enumerate() {
+        for (message, shortest) in messages.iter().zip(shortest) {
+            // From here on, kept only for the messages after this one.
+            reserved -= shortest;
             let Some(resp) = self.handle_single(message, true) else {
                 continue;
             };
-            // Kept for later: the shortest answer to every later message, each with its
-            // separator, and the closing bracket.
-            let later = messages.len() - index - 1;
-            let reserved = later * (MINIMAL_RESPONSE.len() + 1) + 1;
             let room = MAX_RESPONSE_BYTES.saturating_sub(written + 1 + reserved);
             let bytes = encode_response(&resp, room);
             write_bytes(writer, if opened { b"," } else { b"[" })?;
@@ -412,7 +420,8 @@ impl McpServer {
                 ))),
             }
         };
-        // Identifier arguments (target, rule, gate) are normalized by trimming.
+        // Identifier arguments (target, rule) are normalized by trimming; a gate is not (see
+        // `hachi_run_gates`).
         let req_str = |key: &str| -> std::result::Result<&str, ToolCallError> {
             match args.get(key) {
                 Some(Value::String(s)) if !s.trim().is_empty() => Ok(s.trim()),
@@ -488,13 +497,17 @@ impl McpServer {
                 to_pretty_json(&res)
             }
             "hachi_run_gates" => {
-                let gate = req_str("gate")?;
-                if !ALLOWED_GATES.contains(&gate) {
-                    return Err(ToolCallError::InvalidParams(format!(
-                        "invalid gate '{gate}'; expected one of: {}",
-                        ALLOWED_GATES.join(", ")
-                    )));
-                }
+                // A gate is one of the advertised enum values exactly, as a client validating
+                // the schema checks it: ` check ` is no gate.
+                let gate = match args.get("gate") {
+                    Some(Value::String(gate)) if ALLOWED_GATES.contains(&gate.as_str()) => gate,
+                    _ => {
+                        return Err(ToolCallError::InvalidParams(format!(
+                            "tool '{name}' requires string argument 'gate' holding exactly one of: {}",
+                            ALLOWED_GATES.join(", ")
+                        )));
+                    }
+                };
                 let res = query::run_gates(repo_path()?, gate, offline)
                     .map_err(ToolCallError::ToolError)?;
                 to_pretty_json(&res)
@@ -714,12 +727,50 @@ fn write_response<W: Write>(writer: &mut W, resp: &Value) -> Result<()> {
     writer.flush().map_err(|e| HachiError::io("stdout", e))
 }
 
+/// The ID the response to `message` carries: its own when it is a valid request ID, `null`
+/// otherwise (as [`McpServer::handle_single`] answers it).
+fn reply_id(message: &Value) -> Value {
+    message
+        .get("id")
+        .filter(|id| is_valid_request_id(id))
+        .cloned()
+        .unwrap_or(Value::Null)
+}
+
+/// The shortest answer to the request `id`, which every response line keeps room for: an error
+/// that echoes the ID and says the response would exceed the size limit.
+fn minimal_response(id: Value) -> Value {
+    jsonrpc_error(id, -32603, MINIMAL_MESSAGE)
+}
+
+/// How many bytes `value` takes serialized, counted without being stored.
+fn serialized_len(value: &Value) -> usize {
+    struct Count(usize);
+    impl Write for Count {
+        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+            self.0 += data.len();
+            Ok(data.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut count = Count(0);
+    // A `Value` always serializes, and this writer never fails.
+    let _ = serde_json::to_writer(&mut count, value);
+    count.0
+}
+
 /// The wire bytes of `resp` when they take at most `limit` bytes once serialized.
 ///
 /// Otherwise a short replacement for the same request: a tool result becomes a tool error naming
-/// the limit, an error response keeps its code but not its message. When even that does not fit
-/// (the request's own ID is too long to echo within `limit`), [`MINIMAL_RESPONSE`] answers.
-/// `limit` is at least that long wherever a response is written.
+/// the limit, an error response keeps its code but not its message, and when even that does not
+/// fit, [`minimal_response`] answers with the request's ID. Every response line keeps room for
+/// that answer: a single response has the whole limit, which an ID read from a frame of at most
+/// [`MAX_RPC_FRAME_BYTES`] never fills, and a batch keeps room for each member's own (see
+/// [`McpServer::respond`]). Only an ID too long to echo within `limit` at all, which no frame
+/// can carry, is answered with a `null` ID.
 fn encode_response(resp: &Value, limit: usize) -> Vec<u8> {
     if let Some(bytes) = encode_within(resp, limit) {
         return bytes;
@@ -727,7 +778,7 @@ fn encode_response(resp: &Value, limit: usize) -> Vec<u8> {
     let id = resp.get("id").cloned().unwrap_or(Value::Null);
     let replacement = if resp.pointer("/result/content").is_some() {
         jsonrpc_ok(
-            id,
+            id.clone(),
             json!({
                 "content": [{
                     "type": "text",
@@ -744,14 +795,16 @@ fn encode_response(resp: &Value, limit: usize) -> Vec<u8> {
             .and_then(Value::as_i64)
             .unwrap_or(-32603);
         jsonrpc_error(
-            id,
+            id.clone(),
             code,
             &format!(
                 "message omitted: the response would exceed the {MAX_RESPONSE_BYTES}-byte limit for one JSON-RPC message once serialized"
             ),
         )
     };
-    encode_within(&replacement, limit).unwrap_or_else(|| MINIMAL_RESPONSE.as_bytes().to_vec())
+    encode_within(&replacement, limit)
+        .or_else(|| encode_within(&minimal_response(id), limit))
+        .unwrap_or_else(|| serde_json::to_vec(&minimal_response(Value::Null)).unwrap_or_default())
 }
 
 /// `value` serialized, if that takes at most `limit` bytes; the attempt stops at the limit.
@@ -1046,13 +1099,46 @@ mod tests {
         );
         let long_id = jsonrpc_error(json!("\u{1}".repeat(3 * 1024 * 1024)), -32601, "x");
         let line = encode_response(&long_id, MAX_RESPONSE_BYTES);
-        assert_eq!(line, MINIMAL_RESPONSE.as_bytes());
+        let null_id = serde_json::to_vec(&minimal_response(Value::Null)).expect("json");
+        assert_eq!(line, null_id);
         // A small response is written as it is.
         let small = jsonrpc_ok(json!(1), json!({}));
         assert_eq!(
             encode_response(&small, MAX_RESPONSE_BYTES),
             serde_json::to_vec(&small).expect("json")
         );
+    }
+
+    #[test]
+    fn the_shortest_answer_keeps_the_request_id_whenever_its_room_was_kept() {
+        let id = json!(format!("req-{}", "x".repeat(4096)));
+        let shortest = serialized_len(&minimal_response(id.clone()));
+        assert_eq!(
+            shortest,
+            serde_json::to_vec(&minimal_response(id.clone()))
+                .expect("json")
+                .len()
+        );
+        // Neither the result nor the shorter tool error fits; the room kept for the request is
+        // exactly its shortest answer, which still echoes its ID.
+        let resp = jsonrpc_ok(
+            id.clone(),
+            json!({ "content": [{ "type": "text", "text": "y".repeat(8192) }], "isError": false }),
+        );
+        let sent: Value =
+            serde_json::from_slice(&encode_response(&resp, shortest)).expect("valid JSON");
+        assert_eq!(sent["id"], id);
+        assert_eq!(sent["error"]["code"], -32603);
+        // The ID each message's answer carries is reserved, `null` only for an invalid one.
+        assert_eq!(
+            reply_id(&json!({ "id": "a", "method": "ping" })),
+            json!("a")
+        );
+        assert_eq!(
+            reply_id(&json!({ "id": 1.5, "method": "ping" })),
+            Value::Null
+        );
+        assert_eq!(reply_id(&json!([1])), Value::Null);
     }
 
     #[test]

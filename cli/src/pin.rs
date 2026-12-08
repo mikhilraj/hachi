@@ -1,5 +1,6 @@
 use std::env;
-use std::fs::{self, File, OpenOptions};
+use std::ffi::OsString;
+use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::net::Ipv6Addr;
 use std::path::{Path, PathBuf};
@@ -277,8 +278,10 @@ pub fn validate_repo_url(raw: &str) -> Result<String> {
 ///
 /// Deliberately broader than URL parsing: in a `scheme://` URL everything up to the last `@` is
 /// masked, and without a well-formed scheme a `user:secret@` shape is masked too, so a malformed
-/// URL cannot leak a credential through its own error message. Everything from the first `?` or
-/// `#` (a query string or fragment, where signed URLs carry their tokens) is masked as well.
+/// URL cannot leak a credential through its own error message. The user name of an SCP-style
+/// remote (`user@host:path`) is masked like the one of an `ssh://` URL. Everything from the first
+/// `?` or `#` (a query string or fragment, where signed URLs carry their tokens) is masked as
+/// well.
 ///
 /// Both regions are located in the original string and masked together, so neither can unmask
 /// the other: a `?` inside a password cannot end the userinfo mask early, and an `@` inside a
@@ -290,7 +293,13 @@ pub fn redact_repo_url(url: &str) -> String {
     };
     let userinfo_end = rest
         .rfind('@')
-        .filter(|&at| !prefix.is_empty() || rest[..at].contains(':'));
+        .filter(|&at| !prefix.is_empty() || rest[..at].contains(':'))
+        .or_else(|| {
+            // An SCP-style remote's user name ends at the `@` before its host.
+            split_scp_remote(rest)
+                .filter(|_| prefix.is_empty())
+                .and_then(|(user_and_host, _)| user_and_host.find('@'))
+        });
     let query_start = rest.find(['?', '#']);
     let mut shown = prefix.to_string();
     match (userinfo_end, query_start) {
@@ -623,44 +632,6 @@ pub fn manifest_path(repo_root: &Path) -> PathBuf {
     repo_root.join(CONFIG_DIR_NAME).join(MANIFEST_FILE_NAME)
 }
 
-/// Open `path` for reading only if it is a regular file, and return it with its length.
-///
-/// Symlinks and non-regular entries are refused; a FIFO, device or socket is rejected without
-/// blocking. On Unix the file is opened with `O_NOFOLLOW | O_NONBLOCK | O_NOCTTY` and its type
-/// is checked again on the opened descriptor, so an entry swapped in after the first check is
-/// never read in its place. POSIX has no open that accepts only a regular file: a device swapped
-/// in between the two checks can be opened (without blocking or becoming the controlling
-/// terminal), but it is refused before anything is read.
-pub(crate) fn open_regular_file(path: &Path) -> Result<(File, u64)> {
-    let not_regular =
-        || HachiError::InvalidManifest(format!("'{}' is not a regular file", path.display()));
-
-    let meta = fs::symlink_metadata(path).map_err(|e| HachiError::io(path, e))?;
-    if meta.file_type().is_symlink() {
-        return Err(HachiError::PathEscape(format!(
-            "symlink refused at '{}'",
-            path.display()
-        )));
-    }
-    if !meta.is_file() {
-        return Err(not_regular());
-    }
-
-    let mut options = OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY);
-    }
-    let file = options.open(path).map_err(|e| HachiError::io(path, e))?;
-    let opened = file.metadata().map_err(|e| HachiError::io(path, e))?;
-    if !opened.is_file() {
-        return Err(not_regular());
-    }
-    Ok((file, opened.len()))
-}
-
 /// Read the UTF-8 text of an opened regular file of `len` bytes, refusing more than `max_bytes`.
 ///
 /// `path` only names the file in diagnostics.
@@ -689,13 +660,6 @@ pub(crate) fn read_text_capped(
     String::from_utf8(bytes).map_err(|e| {
         HachiError::InvalidManifest(format!("file '{}' is not valid UTF-8: {e}", path.display()))
     })
-}
-
-/// Read a UTF-8 text file of at most `max_bytes`, refusing symlinks and non-regular entries
-/// (see [`open_regular_file`]).
-pub(crate) fn read_regular_capped(path: &Path, max_bytes: u64) -> Result<String> {
-    let (file, len) = open_regular_file(path)?;
-    read_text_capped(file, len, path, max_bytes)
 }
 
 /// Read and validate the pin manifest at `path`, refusing a symlink as the manifest or as its
@@ -893,23 +857,38 @@ fn render_manifest(pin: &HachiPin) -> Result<String> {
 /// stays exactly as it was. A new file is written to a temporary file beside it and renamed into
 /// place, so it gets the usual creation mode and inherited ACL.
 pub(crate) fn atomic_write_in(dir: &Dir, name: &str, bytes: &[u8]) -> Result<()> {
-    atomic_write_with(dir, name, bytes, &access::copy)
+    atomic_copy_in(dir, name, &mut &*bytes)
+}
+
+/// [`atomic_write_in`] with the new contents streamed from `source` through a fixed-size buffer,
+/// so a large file is never held in memory whole. When reading `source` fails, nothing is
+/// replaced or created.
+pub(crate) fn atomic_copy_in(dir: &Dir, name: &str, source: &mut dyn Read) -> Result<()> {
+    atomic_write_with(dir, name, source, &access::copy)
 }
 
 /// What the replacement is called inside its private staging directory.
 const STAGED_NAME: &str = "replacement";
+
+/// Make the directory `dir`, just created private (see [`Dir::create_dir`]), its owner's alone,
+/// checked: on Unix mode `0700` without any ACL entry (one inherited from its parent is removed,
+/// so nothing created inside inherits one either); on Windows the protected owner-only DACL it
+/// was created with.
+pub(crate) fn make_private(dir: &Dir) -> Result<()> {
+    access::make_private(dir).map_err(|e| HachiError::io(dir.path(), e))
+}
 
 /// [`atomic_write_in`] with the original's access control given to the replacement by
 /// `keep_access(original, replacement)` (injectable for tests).
 fn atomic_write_with(
     dir: &Dir,
     name: &str,
-    bytes: &[u8],
+    source: &mut dyn Read,
     keep_access: &dyn Fn(&File, &File) -> io::Result<()>,
 ) -> Result<()> {
     let path = dir.path().join(name);
     let original = match dir.kind(name)? {
-        None => return write_new_in(dir, name, bytes),
+        None => return write_new_in(dir, name, source),
         Some(EntryKind::Symlink) => return Err(symlink_refused(&path)),
         Some(EntryKind::File) => dir.open_file(name)?.map(|(file, _)| file),
         Some(_) => None,
@@ -922,7 +901,7 @@ fn atomic_write_with(
     })?;
     let stage_name = temp_name("stage");
     let stage = dir.create_dir(&stage_name, true)?;
-    let replaced = stage_and_replace(dir, name, &stage, bytes, original, keep_access);
+    let replaced = stage_and_replace(dir, name, &stage, source, original, keep_access);
     if replaced.is_err() {
         let _ = stage.remove_file(STAGED_NAME);
     }
@@ -938,25 +917,24 @@ fn symlink_refused(path: &Path) -> HachiError {
     ))
 }
 
-/// Write `bytes` into the private staging directory `stage`, give the staged file the access
-/// control of `original` and rename it over the entry `name` of `dir`.
+/// Write what `source` holds into the private staging directory `stage`, give the staged file
+/// the access control of `original` and rename it over the entry `name` of `dir`.
 fn stage_and_replace(
     dir: &Dir,
     name: &str,
     stage: &Dir,
-    bytes: &[u8],
+    source: &mut dyn Read,
     original: File,
     keep_access: &dyn Fn(&File, &File) -> io::Result<()>,
 ) -> Result<()> {
     let path = dir.path().join(name);
-    access::make_private(stage).map_err(|e| HachiError::io(stage.path(), e))?;
+    make_private(stage)?;
     {
         let original_file = original;
         let staged_path = stage.path().join(STAGED_NAME);
         let mut staged = stage.create_file(STAGED_NAME, true)?;
-        staged
-            .write_all(bytes)
-            .and_then(|()| staged.flush())
+        io::copy(source, &mut staged)
+            .and_then(|_| staged.flush())
             .map_err(|e| HachiError::io(&staged_path, e))?;
         keep_access(&original_file, &staged).map_err(|err| {
             HachiError::io(
@@ -972,13 +950,14 @@ fn stage_and_replace(
     stage.rename(STAGED_NAME, dir, name)
 }
 
-/// Write the new entry `name` of `dir` through a temporary file beside it and a rename.
-fn write_new_in(dir: &Dir, name: &str, bytes: &[u8]) -> Result<()> {
+/// Write the new entry `name` of `dir`, with what `source` holds, through a temporary file
+/// beside it and a rename.
+fn write_new_in(dir: &Dir, name: &str, source: &mut dyn Read) -> Result<()> {
     let tmp = temp_name("tmp");
     let written = {
         let mut file = dir.create_file(&tmp, false)?;
-        file.write_all(bytes)
-            .and_then(|()| file.flush())
+        io::copy(source, &mut file)
+            .and_then(|_| file.flush())
             .map_err(|e| HachiError::io(dir.path().join(&tmp), e))
     };
     let renamed = written.and_then(|()| dir.rename(&tmp, dir, name));
@@ -1019,6 +998,7 @@ mod access {
     use std::os::fd::AsRawFd;
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
+    use crate::acl;
     use crate::dir::Dir;
 
     /// Make the freshly created staging directory `stage` its owner's alone: no ACL entry (one
@@ -1077,230 +1057,6 @@ mod access {
             ));
         }
         Ok(())
-    }
-
-    /// The extended ACL macOS file systems keep (`ACL_TYPE_EXTENDED`), read and written through
-    /// descriptors and copied exactly: entries the replacement inherited from its directory are
-    /// replaced by the original's (none when the original has none), and the result is checked.
-    #[cfg(target_os = "macos")]
-    mod acl {
-        use std::ffi::{CStr, c_char, c_int, c_void};
-        use std::fs::File;
-        use std::io;
-        use std::os::fd::AsRawFd;
-
-        /// `ACL_TYPE_EXTENDED` from `<sys/acl.h>`.
-        const ACL_TYPE_EXTENDED: c_int = 0x0000_0100;
-
-        unsafe extern "C" {
-            fn acl_get_fd_np(fd: c_int, kind: c_int) -> *mut c_void;
-            fn acl_set_fd_np(fd: c_int, acl: *mut c_void, kind: c_int) -> c_int;
-            fn acl_init(count: c_int) -> *mut c_void;
-            fn acl_to_text(acl: *mut c_void, len: *mut isize) -> *mut c_char;
-            fn acl_free(object: *mut c_void) -> c_int;
-        }
-
-        /// An ACL owned by this process, freed when dropped.
-        struct Acl(*mut c_void);
-
-        impl Drop for Acl {
-            fn drop(&mut self) {
-                // SAFETY: the ACL was allocated by the ACL library and is freed exactly once.
-                unsafe { acl_free(self.0) };
-            }
-        }
-
-        /// The ACL an `acl_get_*` call returned; `None` when the file has none (`ENOENT`).
-        fn owned(raw: *mut c_void) -> io::Result<Option<Acl>> {
-            if !raw.is_null() {
-                return Ok(Some(Acl(raw)));
-            }
-            let err = io::Error::last_os_error();
-            if err.raw_os_error() == Some(libc::ENOENT) {
-                Ok(None)
-            } else {
-                Err(err)
-            }
-        }
-
-        /// The entries of `acl` as text, without the header line; empty for no ACL.
-        fn entries(acl: Option<&Acl>) -> io::Result<String> {
-            let Some(acl) = acl else {
-                return Ok(String::new());
-            };
-            let mut len: isize = 0;
-            // SAFETY: `acl.0` is a valid ACL and `len` a valid out-pointer.
-            let text = unsafe { acl_to_text(acl.0, &mut len) };
-            if text.is_null() {
-                return Err(io::Error::last_os_error());
-            }
-            // SAFETY: `acl_to_text` returned a NUL-terminated string, freed right after.
-            let rendered = unsafe { CStr::from_ptr(text) }
-                .to_string_lossy()
-                .into_owned();
-            // SAFETY: the text was allocated by the ACL library and is freed exactly once.
-            unsafe { acl_free(text.cast()) };
-            Ok(rendered
-                .lines()
-                .filter(|line| !line.starts_with("!#acl"))
-                .collect::<Vec<_>>()
-                .join("\n"))
-        }
-
-        fn of_fd(fd: c_int) -> io::Result<Option<Acl>> {
-            // SAFETY: `fd` is an open descriptor.
-            owned(unsafe { acl_get_fd_np(fd, ACL_TYPE_EXTENDED) })
-        }
-
-        /// Give the open file or directory `fd` exactly the entries of `wanted` (none for `None`).
-        fn set(fd: c_int, wanted: Option<Acl>, wanted_text: &str) -> io::Result<()> {
-            let acl = match wanted {
-                Some(acl) => acl,
-                // SAFETY: `acl_init` has no preconditions; a null result is checked.
-                None => owned(unsafe { acl_init(0) })?
-                    .ok_or_else(|| io::Error::other("cannot create an empty ACL"))?,
-            };
-            // SAFETY: `fd` is an open descriptor and `acl.0` a valid ACL.
-            if unsafe { acl_set_fd_np(fd, acl.0, ACL_TYPE_EXTENDED) } != 0 {
-                return Err(io::Error::last_os_error());
-            }
-            if entries(of_fd(fd)?.as_ref())? != wanted_text {
-                return Err(io::Error::other("the ACL did not take effect"));
-            }
-            Ok(())
-        }
-
-        pub(super) fn copy(original: &File, replacement: &File) -> io::Result<()> {
-            let wanted = of_fd(original.as_raw_fd())?;
-            let wanted_text = entries(wanted.as_ref())?;
-            let fd = replacement.as_raw_fd();
-            if wanted_text == entries(of_fd(fd)?.as_ref())? {
-                return Ok(());
-            }
-            set(fd, wanted, &wanted_text)
-        }
-
-        /// Remove every ACL entry of the open file or directory `fd`.
-        pub(super) fn clear(fd: c_int) -> io::Result<()> {
-            if entries(of_fd(fd)?.as_ref())?.is_empty() {
-                return Ok(());
-            }
-            set(fd, None, "")
-        }
-    }
-
-    /// The POSIX ACLs (`system.posix_acl_access`, and on directories `system.posix_acl_default`),
-    /// read and written through descriptors. The access ACL is copied exactly: one the
-    /// replacement inherited from its directory's default ACL is removed when the original has
-    /// none.
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    mod acl {
-        use std::ffi::{CStr, c_int};
-        use std::fs::File;
-        use std::io;
-        use std::os::fd::AsRawFd;
-
-        const ACCESS_ACL: &CStr = c"system.posix_acl_access";
-        const DEFAULT_ACL: &CStr = c"system.posix_acl_default";
-
-        /// No such attribute, or a file system without extended attributes.
-        fn absent(err: &io::Error) -> bool {
-            err.raw_os_error().is_some_and(|code| {
-                code == libc::ENODATA || code == libc::ENOTSUP || code == libc::EOPNOTSUPP
-            })
-        }
-
-        fn read(original: &File) -> io::Result<Option<Vec<u8>>> {
-            let fd = original.as_raw_fd();
-            for _ in 0..4 {
-                // SAFETY: valid descriptor and name; a null buffer asks for the size.
-                let size =
-                    unsafe { libc::fgetxattr(fd, ACCESS_ACL.as_ptr(), std::ptr::null_mut(), 0) };
-                if size < 0 {
-                    let err = io::Error::last_os_error();
-                    return if absent(&err) { Ok(None) } else { Err(err) };
-                }
-                let mut value = vec![0u8; size.unsigned_abs()];
-                // SAFETY: `value` is writable for its whole length.
-                let got = unsafe {
-                    libc::fgetxattr(
-                        fd,
-                        ACCESS_ACL.as_ptr(),
-                        value.as_mut_ptr().cast(),
-                        value.len(),
-                    )
-                };
-                if got >= 0 {
-                    value.truncate(got.unsigned_abs());
-                    return Ok(Some(value));
-                }
-                let err = io::Error::last_os_error();
-                if err.raw_os_error() != Some(libc::ERANGE) {
-                    return if absent(&err) { Ok(None) } else { Err(err) };
-                }
-                // The ACL grew between the two calls: measure it again.
-            }
-            Err(io::Error::other(
-                "the access control list kept changing while it was read",
-            ))
-        }
-
-        fn remove(fd: c_int, name: &CStr) -> io::Result<()> {
-            // SAFETY: valid descriptor and NUL-terminated name.
-            if unsafe { libc::fremovexattr(fd, name.as_ptr()) } != 0 {
-                let err = io::Error::last_os_error();
-                if !absent(&err) {
-                    return Err(err);
-                }
-            }
-            Ok(())
-        }
-
-        pub(super) fn copy(original: &File, replacement: &File) -> io::Result<()> {
-            let fd = replacement.as_raw_fd();
-            match read(original)? {
-                Some(value) => {
-                    // SAFETY: valid descriptor and name; `value` is readable for its length.
-                    let set = unsafe {
-                        libc::fsetxattr(
-                            fd,
-                            ACCESS_ACL.as_ptr(),
-                            value.as_ptr().cast(),
-                            value.len(),
-                            0,
-                        )
-                    };
-                    if set != 0 {
-                        return Err(io::Error::last_os_error());
-                    }
-                    Ok(())
-                }
-                None => remove(fd, ACCESS_ACL),
-            }
-        }
-
-        /// Remove the access and default ACLs of the open file or directory `fd`.
-        pub(super) fn clear(fd: c_int) -> io::Result<()> {
-            remove(fd, DEFAULT_ACL)?;
-            remove(fd, ACCESS_ACL)
-        }
-    }
-
-    /// Other Unix systems: no ACL is copied (owner, group and permission bits still are), and the
-    /// mode alone keeps a directory private.
-    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "android")))]
-    mod acl {
-        use std::ffi::c_int;
-        use std::fs::File;
-        use std::io;
-
-        pub(super) fn copy(_original: &File, _replacement: &File) -> io::Result<()> {
-            Ok(())
-        }
-
-        pub(super) fn clear(_fd: c_int) -> io::Result<()> {
-            Ok(())
-        }
     }
 }
 
@@ -1556,32 +1312,29 @@ pub(crate) fn load_pin_source(repo_root: &Path) -> Result<PinLookup> {
         None => None,
     };
 
-    if let Ok(raw_local) = env::var(ENV_LOCAL_PATH) {
-        let trimmed = raw_local.trim();
-        if !trimmed.is_empty() {
-            let local_path = absolutize_path(Path::new(trimmed))?;
-            let canonical = fs::canonicalize(&local_path).map_err(|_| {
-                HachiError::NotFound(format!(
-                    "{ENV_LOCAL_PATH} points to '{}' which does not exist",
-                    local_path.display()
-                ))
-            })?;
-            let stack = Dir::open(&canonical)?;
-            if stack.open_dir("_cross_target")?.is_none() {
-                return Err(HachiError::InvalidManifest(format!(
-                    "{ENV_LOCAL_PATH}='{}' is not a valid hachi stack root (missing _cross_target/)",
-                    canonical.display()
-                )));
-            }
-            return Ok(PinLookup {
-                config,
-                source: PinSource::LocalOverride {
-                    path: canonical,
-                    stack,
-                    manifest,
-                },
-            });
+    if let Some(local) = local_path_override() {
+        let local_path = absolutize_path(&local)?;
+        let canonical = fs::canonicalize(&local_path).map_err(|_| {
+            HachiError::NotFound(format!(
+                "{ENV_LOCAL_PATH} points to '{}' which does not exist",
+                local_path.display()
+            ))
+        })?;
+        let stack = Dir::open(&canonical)?;
+        if stack.open_dir("_cross_target")?.is_none() {
+            return Err(HachiError::InvalidManifest(format!(
+                "{ENV_LOCAL_PATH}='{}' is not a valid hachi stack root (missing _cross_target/)",
+                canonical.display()
+            )));
         }
+        return Ok(PinLookup {
+            config,
+            source: PinSource::LocalOverride {
+                path: canonical,
+                stack,
+                manifest,
+            },
+        });
     }
 
     if let Some(pin) = manifest {
@@ -1608,6 +1361,20 @@ pub(crate) fn load_pin_source(repo_root: &Path) -> Result<PinLookup> {
         repo_root.join(CONFIG_DIR_NAME).display(),
         repo_root.display()
     )))
+}
+
+/// The stack checkout `HACHI_LOCAL_PATH` names, when it is set and not blank.
+///
+/// It is read as the operating system gives it, so a path that is not UTF-8 (a Unix file name
+/// can be any bytes) is used as given rather than ignored, which would silently resolve another
+/// stack. Whitespace around a UTF-8 value is trimmed.
+pub(crate) fn local_path_override() -> Option<PathBuf> {
+    let raw = env::var_os(ENV_LOCAL_PATH)?;
+    let value = match raw.to_str() {
+        Some(text) => OsString::from(text.trim()),
+        None => raw,
+    };
+    (!value.is_empty()).then(|| PathBuf::from(value))
 }
 
 /// The `Stack version X.Y.Z` of the `STACK.md` in the opened stack root `stack`, if it has a
@@ -1693,7 +1460,14 @@ mod tests {
                 "https://<redacted>@host/repo.git",
             ),
             ("user:secret@host:org/repo", "<redacted>@host:org/repo"),
-            ("git@github.com:org/repo.git", "git@github.com:org/repo.git"),
+            // An SCP-style user name is masked like an `ssh://` one; a host alone is shown.
+            (
+                "git@github.com:org/repo.git",
+                "<redacted>@github.com:org/repo.git",
+            ),
+            ("deploy@[::1]:org/repo.git", "<redacted>@[::1]:org/repo.git"),
+            ("github.com:org/repo.git", "github.com:org/repo.git"),
+            ("[::1]:org/repo.git", "[::1]:org/repo.git"),
             ("https://host/repo.git", "https://host/repo.git"),
         ] {
             assert_eq!(redact_repo_url(url), shown, "{url}");
@@ -1807,8 +1581,8 @@ mod tests {
             ))
         };
         let held = Dir::open(&dir).expect("open");
-        let err =
-            atomic_write_with(&held, "hachi.toml", b"replacement", &refuse).expect_err("refused");
+        let err = atomic_write_with(&held, "hachi.toml", &mut &b"replacement"[..], &refuse)
+            .expect_err("refused");
         assert!(err.to_string().contains("same owner"), "{err}");
         assert!(err.to_string().contains("left unchanged"), "{err}");
         assert_eq!(fs::read_to_string(&path).expect("read"), "original");
@@ -1818,8 +1592,70 @@ mod tests {
             "no staging directory or temporary file is left"
         );
         // A new file needs no access control from anywhere.
-        atomic_write_with(&held, "new.toml", b"new", &refuse).expect("create");
+        atomic_write_with(&held, "new.toml", &mut &b"new"[..], &refuse).expect("create");
         fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    #[test]
+    fn a_copy_streams_through_a_fixed_buffer_into_new_and_replaced_files() {
+        /// 32 MiB of one byte, handed out in whatever pieces the reader asks for, noting the
+        /// largest piece asked for.
+        struct Source {
+            left: usize,
+            largest_request: usize,
+        }
+        impl Read for Source {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                self.largest_request = self.largest_request.max(buf.len());
+                let n = buf.len().min(self.left);
+                buf[..n].fill(b'x');
+                self.left -= n;
+                Ok(n)
+            }
+        }
+        const LEN: usize = 32 * 1024 * 1024;
+        let dir = scratch("stream");
+        let held = Dir::open(&dir).expect("open");
+        fs::write(dir.join("replaced.bin"), "before").expect("write original");
+        for name in ["created.bin", "replaced.bin"] {
+            let mut source = Source {
+                left: LEN,
+                largest_request: 0,
+            };
+            atomic_copy_in(&held, name, &mut source).expect("copy");
+            assert_eq!(
+                fs::metadata(dir.join(name)).expect("stat").len(),
+                LEN as u64
+            );
+            assert!(
+                source.largest_request <= 64 * 1024,
+                "{name}: the copy asked for {} bytes at once",
+                source.largest_request
+            );
+        }
+        // A source that fails part-way creates and replaces nothing.
+        let failing = |name: &str| {
+            let mut source = io::Read::chain(&b"partial"[..], FailingReader);
+            atomic_copy_in(&held, name, &mut source).expect_err("a failed read")
+        };
+        failing("never.bin");
+        failing("replaced.bin");
+        assert!(!dir.join("never.bin").exists());
+        assert_eq!(
+            fs::metadata(dir.join("replaced.bin")).expect("stat").len(),
+            LEN as u64
+        );
+        assert_eq!(entries(&dir), ["created.bin", "replaced.bin"]);
+        fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    /// A reader whose every read fails.
+    struct FailingReader;
+
+    impl Read for FailingReader {
+        fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+            Err(io::Error::other("the source failed"))
+        }
     }
 
     #[test]
@@ -1993,7 +1829,7 @@ mod tests {
             checked.set(true);
             access::copy(original, replacement)
         };
-        atomic_write_with(&held, "plain.toml", b"after", &inspect).expect("replace");
+        atomic_write_with(&held, "plain.toml", &mut &b"after"[..], &inspect).expect("replace");
         assert!(checked.get(), "the replacement was never staged");
         assert_eq!(fs::read_to_string(&plain).expect("read"), "after");
         assert!(
@@ -2042,7 +1878,7 @@ mod tests {
             );
             access::copy(original, replacement)
         };
-        atomic_write_with(&held, "hachi.toml", b"after", &inspect).expect("replace");
+        atomic_write_with(&held, "hachi.toml", &mut &b"after"[..], &inspect).expect("replace");
         assert_eq!(fs::read_to_string(&path).expect("read"), "after");
         assert_eq!(
             fs::metadata(&path).expect("stat").permissions().mode() & 0o7777,

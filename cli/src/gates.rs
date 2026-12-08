@@ -1,23 +1,115 @@
+use std::env;
 use std::fs;
+use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
 
-use crate::cache::is_offline;
+use crate::cache::{is_offline, remove_read_only_tree};
+use crate::dir::Dir;
 use crate::error::{HachiError, Result};
-use crate::pin::{ResolutionMode, ResolvedStack, read_regular_capped};
+use crate::pin::{self, ResolutionMode, ResolvedStack};
 use crate::proc::{
     DEFAULT_TIMEOUT_SECS, ENV_GATE_TIMEOUT_SECS, ENV_GIT_TIMEOUT_SECS, MAX_OUTPUT_BYTES,
     clear_git_repo_env, run_command_bounded, timeout_from_env,
 };
 use crate::python::discover_python;
-use crate::query::safe_join_under;
 
 /// Environment variable passed to repo scripts so they read stack files from the resolved stack.
 pub const ENV_STACK_ROOT: &str = "HACHI_STACK_ROOT";
 
-const MAX_SCRIPT_INSPECT_BYTES: u64 = 2 * 1024 * 1024;
+/// Largest gate script (2 MiB) that is read, checked and run.
+const MAX_SCRIPT_BYTES: u64 = 2 * 1024 * 1024;
+
+/// A gate script's checked bytes, sealed for one run in a private temporary directory.
+///
+/// The script is opened once, as a regular file reached through the resolved stack's directory
+/// handle (see [`Dir`]; a symlink is refused), and read in full. Exactly those bytes are written
+/// into a directory of this process's user alone (see [`pin::make_private`]) and run from
+/// there: the stack's script is never opened again, so replacing it after the check (in a
+/// writable local checkout, say) changes neither the bytes that run nor the arguments chosen
+/// from them. The copy keeps the script's file name; its directory is removed on drop.
+struct SealedScript {
+    /// The script in the stack, as diagnostics and the reported command name it.
+    shown: PathBuf,
+    /// The private directory holding the copy.
+    dir: PathBuf,
+    /// The copy that runs.
+    path: PathBuf,
+}
+
+impl SealedScript {
+    /// Seal the script `name` of the stack directory `folder`, returning it with its bytes.
+    fn seal(resolved: &ResolvedStack, folder: &str, name: &str) -> Result<(Self, Vec<u8>)> {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let shown = resolved.stack_root.join(folder).join(name);
+        let missing = || HachiError::NotFound(format!("missing {name} at {}", shown.display()));
+        let parent = resolved.stack_dir.open_dir(folder)?.ok_or_else(missing)?;
+        let (file, len) = parent.open_file(name)?.ok_or_else(missing)?;
+        let too_large = || {
+            HachiError::InvalidManifest(format!(
+                "{name} at {} exceeds {MAX_SCRIPT_BYTES} byte safety cap",
+                shown.display()
+            ))
+        };
+        if len > MAX_SCRIPT_BYTES {
+            return Err(too_large());
+        }
+        let mut bytes = Vec::new();
+        file.take(MAX_SCRIPT_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|e| HachiError::io(&shown, e))?;
+        if bytes.len() as u64 > MAX_SCRIPT_BYTES {
+            return Err(too_large());
+        }
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir_name = format!(
+            "hachi-gate-{}-{}-{nanos}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        );
+        let private = temp_root()?.create_dir(&dir_name, true)?;
+        let sealed = Self {
+            shown,
+            dir: private.path().to_path_buf(),
+            path: private.path().join(name),
+        };
+        // From here on, dropping `sealed` removes the directory.
+        pin::make_private(&private)?;
+        let mut copy = private.create_file(name, true)?;
+        copy.write_all(&bytes)
+            .and_then(|()| copy.flush())
+            .and_then(|()| {
+                let mut permissions = copy.metadata()?.permissions();
+                permissions.set_readonly(true);
+                copy.set_permissions(permissions)
+            })
+            .map_err(|e| HachiError::io(&sealed.path, e))?;
+        Ok((sealed, bytes))
+    }
+}
+
+impl Drop for SealedScript {
+    fn drop(&mut self) {
+        let _ = remove_read_only_tree(&self.dir);
+    }
+}
+
+/// The system's temporary directory, opened. On Unix it is resolved first, so a temporary
+/// directory reached through a symlink (`/tmp` on macOS) is opened where it really is.
+fn temp_root() -> Result<Dir> {
+    let temp = env::temp_dir();
+    #[cfg(unix)]
+    let temp = fs::canonicalize(&temp).map_err(|e| HachiError::io(&temp, e))?;
+    Dir::open(&temp)
+}
 
 /// Apply the environment every gate subprocess runs under.
 ///
@@ -52,6 +144,9 @@ pub struct GateOutput {
 }
 
 /// Execute `scripts/check_config.py` against `resolved`.
+///
+/// The script runs from a sealed copy of the bytes it was checked as (see [`SealedScript`]),
+/// and its arguments are chosen from those same bytes.
 pub fn run_check_config(
     resolved: &ResolvedStack,
     todo: bool,
@@ -59,40 +154,19 @@ pub fn run_check_config(
     binds: Option<&str>,
     offline_flag: bool,
 ) -> Result<GateOutput> {
-    let script = safe_join_under(&resolved.stack_root, "scripts/check_config.py")?;
-    let meta = fs::symlink_metadata(&script).map_err(|_| {
-        HachiError::NotFound(format!("missing check_config.py at {}", script.display()))
-    })?;
-    if meta.file_type().is_symlink() {
-        return Err(HachiError::PathEscape(format!(
-            "refusing to execute symlinked script {}",
-            script.display()
-        )));
-    }
-    if !meta.is_file() {
-        return Err(HachiError::NotFound(format!(
-            "missing check_config.py at {}",
-            script.display()
-        )));
-    }
-    if meta.len() > MAX_SCRIPT_INSPECT_BYTES {
-        return Err(HachiError::InvalidManifest(format!(
-            "check_config.py at {} exceeds {} byte safety cap",
-            script.display(),
-            MAX_SCRIPT_INSPECT_BYTES
-        )));
-    }
-
-    let script_text = read_regular_capped(&script, MAX_SCRIPT_INSPECT_BYTES)?;
-    let supports_stack_root = script_text.contains("--stack-root");
+    let (script, bytes) = SealedScript::seal(resolved, "scripts", "check_config.py")?;
+    let supports_stack_root = contains(&bytes, b"--stack-root");
     let offline = is_offline(offline_flag);
 
     let runner = discover_python()?;
-    let mut cmd = runner.command_for_script(&script, offline);
+    let mut cmd = runner.command_for_script(&script.path, offline);
     cmd.current_dir(&resolved.repo_root);
     isolate_gate_env(&mut cmd);
 
-    let mut args_display = vec![runner.display_label(offline), script.display().to_string()];
+    let mut args_display = vec![
+        runner.display_label(offline),
+        script.shown.display().to_string(),
+    ];
     if supports_stack_root {
         // Explicitly anchor --config-root to app_root so check_config.py never infers a parent
         // directory outside the repository or cache.
@@ -166,7 +240,7 @@ pub fn run_check_config(
 
     let timeout = timeout_from_env(ENV_GATE_TIMEOUT_SECS, DEFAULT_TIMEOUT_SECS);
     let output = run_command_bounded(&mut cmd, timeout, MAX_OUTPUT_BYTES)
-        .map_err(|e| HachiError::io(&script, e))?;
+        .map_err(|e| HachiError::io(&script.shown, e))?;
     let gate_name = if todo { "todo" } else { "check" };
     Ok(build_gate_output(
         gate_name,
@@ -178,33 +252,20 @@ pub fn run_check_config(
 }
 
 /// Execute one of the stack's `repo-scripts/*.sh` scripts with `HACHI_STACK_ROOT` set.
+///
+/// The script runs from a sealed copy of the bytes it was checked as (see [`SealedScript`]).
 pub fn run_repo_script(
     resolved: &ResolvedStack,
     gate_name: &str,
     script_name: &str,
     extra_args: &[&str],
 ) -> Result<GateOutput> {
-    let script = safe_join_under(&resolved.stack_root, &format!("repo-scripts/{script_name}"))?;
-    let meta = fs::symlink_metadata(&script).map_err(|_| {
-        HachiError::NotFound(format!("missing repo-script at {}", script.display()))
-    })?;
-    if meta.file_type().is_symlink() {
-        return Err(HachiError::PathEscape(format!(
-            "refusing to execute symlinked repo-script {}",
-            script.display()
-        )));
-    }
-    if !meta.is_file() {
-        return Err(HachiError::NotFound(format!(
-            "missing repo-script at {}",
-            script.display()
-        )));
-    }
+    let (script, _) = SealedScript::seal(resolved, "repo-scripts", script_name)?;
 
     ensure_work_tree_is_the_project(resolved, gate_name)?;
 
     let mut cmd = Command::new("bash");
-    cmd.arg(&script)
+    cmd.arg(&script.path)
         .args(extra_args)
         .current_dir(&resolved.repo_root)
         .env(ENV_STACK_ROOT, &resolved.stack_root);
@@ -212,11 +273,11 @@ pub fn run_repo_script(
 
     let timeout = timeout_from_env(ENV_GATE_TIMEOUT_SECS, DEFAULT_TIMEOUT_SECS);
     let output = run_command_bounded(&mut cmd, timeout, MAX_OUTPUT_BYTES)
-        .map_err(|e| HachiError::io(&script, e))?;
+        .map_err(|e| HachiError::io(&script.shown, e))?;
     let mut cmd_parts = vec![
         format!("{ENV_STACK_ROOT}={}", resolved.stack_root.display()),
         "bash".to_string(),
-        script.display().to_string(),
+        script.shown.display().to_string(),
     ];
     cmd_parts.extend(extra_args.iter().map(|s| (*s).to_string()));
 
@@ -277,6 +338,13 @@ fn ensure_work_tree_is_the_project(resolved: &ResolvedStack, gate_name: &str) ->
         top_level.display(),
         project.display()
     )))
+}
+
+/// Whether `needle` occurs in `haystack`.
+fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack
+        .windows(needle.len())
+        .any(|window| window == needle)
 }
 
 /// The path `git rev-parse --show-toplevel` printed: its output without exactly one line
@@ -393,5 +461,73 @@ mod tests {
         for unreadable in [&b"/repo/app"[..], b"\n", b""] {
             assert_eq!(parse_top_level(unreadable), None, "{unreadable:?}");
         }
+    }
+
+    #[test]
+    fn a_needle_is_found_anywhere_in_the_bytes() {
+        assert!(contains(b"usage: --stack-root DIR", b"--stack-root"));
+        assert!(!contains(b"--stack", b"--stack-root"));
+        assert!(!contains(b"", b"--stack-root"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_gate_runs_the_bytes_it_checked_from_a_private_sealed_copy() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        use std::path::Path;
+        use std::sync::Arc;
+
+        let root = env::temp_dir().join(format!("hachi-gate-seal-{}", std::process::id()));
+        let stack = root.join("stack");
+        let script = stack.join("scripts/check_config.py");
+        fs::create_dir_all(script.parent().expect("parent")).expect("mkdir");
+        let checked = b"print('checked')  # accepts --stack-root\n";
+        fs::write(&script, checked).expect("write");
+        let resolved = ResolvedStack {
+            repo_root: root.clone(),
+            app_root: root.join(".code-generation-config"),
+            stack_root: stack.clone(),
+            mode: ResolutionMode::LocalOverride,
+            version: "local".to_string(),
+            repo_url: None,
+            sha256: None,
+            cache_version_dir: None,
+            cache_lease: None,
+            app_dir: None,
+            stack_dir: Arc::new(Dir::open(&stack).expect("open the stack")),
+        };
+        let (sealed, bytes) =
+            SealedScript::seal(&resolved, "scripts", "check_config.py").expect("seal");
+        assert_eq!(bytes, checked);
+        assert_eq!(sealed.shown, script);
+        assert_eq!(sealed.path.file_name(), script.file_name());
+        // Replacing the stack's script after the check changes nothing that runs.
+        fs::write(&script, b"print('swapped')\n").expect("swap");
+        assert_eq!(fs::read(&sealed.path).expect("read the copy"), checked);
+        let mode = |path: &Path| fs::metadata(path).expect("stat").permissions().mode() & 0o777;
+        assert_eq!(mode(&sealed.dir), 0o700, "the copy's directory is private");
+        assert_eq!(mode(&sealed.path) & 0o222, 0, "the copy is read-only");
+        let dir = sealed.dir.clone();
+        drop(sealed);
+        assert!(
+            fs::symlink_metadata(&dir).is_err(),
+            "the copy outlived its run"
+        );
+
+        // A symlinked, missing or oversized script is refused before anything is sealed.
+        fs::remove_file(&script).expect("remove");
+        let refused =
+            |expected: &str| match SealedScript::seal(&resolved, "scripts", "check_config.py") {
+                Err(err) => assert!(err.to_string().contains(expected), "{err}"),
+                Ok(_) => panic!("sealed despite: {expected}"),
+            };
+        refused("missing check_config.py");
+        symlink(root.join("elsewhere.py"), &script).expect("symlink");
+        refused("symlink");
+        fs::remove_file(&script).expect("remove");
+        let oversized = fs::File::create(&script).expect("create");
+        oversized.set_len(MAX_SCRIPT_BYTES + 1).expect("grow");
+        refused("safety cap");
+        fs::remove_dir_all(&root).expect("cleanup");
     }
 }

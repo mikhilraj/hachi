@@ -655,27 +655,20 @@ fn publish_entry(
 
     // Replace any incomplete/corrupt previous entry atomically via staging rename.
     let version_dir = &entry.version_dir;
-    if fs::symlink_metadata(version_dir).is_ok() {
-        let _ = add_owner_write_bit(version_dir);
-        let backup = staging_root.join(format!("old-{tag}"));
-        if fs::rename(version_dir, &backup).is_ok() {
-            let _ = remove_read_only_tree(&backup);
-        } else {
-            let _ = remove_read_only_tree(version_dir);
-        }
-    }
+    move_aside(version_dir, &staging_root.join(format!("old-{tag}")));
     if let Err(err) = fs::rename(&stage_dir, version_dir) {
         let _ = remove_read_only_tree(&stage_dir);
         return Err(HachiError::io(version_dir, err));
     }
     // Lock version_dir read-only AFTER rename (macOS/BSD rename updates `..` inside a moved dir).
-    strip_write_bits(version_dir)?;
+    make_dir_read_only(version_dir)?;
 
     // Persist metadata outside `<version_dir>` so `<version_dir>` holds strictly `stack/`
     // (keeping pre-0.9.0 `--config-root <version_dir>` walks clean of metadata files).
     let meta_path = &entry.meta_path;
     ensure_non_symlink_dir(&entry.meta_dir)?;
-    let meta_tmp = staging_root.join(format!("meta-{tag}.json"));
+    let meta_tmp_name = format!("meta-{tag}.json");
+    let meta_tmp = staging_root.join(&meta_tmp_name);
     let meta_json = serde_json::to_string_pretty(&meta)
         .map_err(|e| HachiError::InvalidManifest(e.to_string()))?;
     fs::write(&meta_tmp, meta_json).map_err(|e| HachiError::io(&meta_tmp, e))?;
@@ -691,19 +684,15 @@ fn publish_entry(
     // cache's own file, rewritten under the exclusive lock) is made writable first, and the new
     // one is made read-only once in place.
     #[cfg(unix)]
-    strip_write_bits(&meta_tmp)?;
+    make_file_read_only(&staging_root, &meta_tmp_name)?;
     #[cfg(not(unix))]
-    if let Ok(m) = fs::symlink_metadata(meta_path)
-        && m.is_file()
-    {
-        let _ = add_owner_write_bit(meta_path);
-    }
+    let _ = Dir::open(&entry.meta_dir).and_then(|dir| dir.make_file_writable(&entry.meta_name));
     if let Err(err) = replace_file(&meta_tmp, meta_path) {
         let _ = remove_read_only_tree(&meta_tmp);
         return Err(HachiError::io(meta_path, err));
     }
     #[cfg(not(unix))]
-    strip_write_bits(meta_path)?;
+    make_file_read_only(&entry.meta_dir, &entry.meta_name)?;
     Ok(())
 }
 
@@ -1603,45 +1592,90 @@ fn run_git(dir: &Path, repo: &str, args: &[&str], timeout: Duration) -> Result<(
     Ok(())
 }
 
+/// `diagnostic` (a git command line, or what git printed) with every spelling of `repo` that git
+/// can print masked as [`redact_repo_url`] masks the URL itself.
+///
+/// Git reads a `scheme://` URL percent-decoded (`%41` as `A`), so a user name, path, query or
+/// fragment reaches its messages, and those of the SSH client it runs, in either spelling. Of a
+/// `file://` URL git prints only the path, whatever host the URL names. An SSH user name is
+/// printed beside the host, which an IPv6 literal reaches without its brackets. An SCP-style
+/// remote (`[user@]host:path`) is never decoded.
 fn redact_git_diagnostic(diagnostic: &str, repo: &str) -> String {
-    let masked = redact_repo_url(repo);
-    let mut out = diagnostic.replace(repo, &masked);
-    let authority = if let Some((scheme, rest)) = repo.split_once("://") {
-        if scheme.eq_ignore_ascii_case("file") {
-            let masked_rest = &masked[scheme.len() + "://".len()..];
-            out = out.replace(rest, masked_rest);
-            if let Some((host, _)) = rest.split_once('/')
-                && host.eq_ignore_ascii_case("localhost")
-            {
-                let masked_local = masked_rest.strip_prefix(host).unwrap_or(masked_rest);
-                out = out.replace(&rest[host.len()..], masked_local);
-            }
-            return out;
+    let mut out = diagnostic.replace(repo, &redact_repo_url(repo));
+    let Some((scheme, rest)) = repo.split_once("://") else {
+        if let Some((authority, _)) = pin::split_scp_remote(repo) {
+            mask_ssh_user(&mut out, authority);
         }
-        rest.split('/').next()
-    } else {
-        pin::split_scp_remote(repo).map(|(authority, _)| authority)
-    };
-    let Some((userinfo, host)) = authority
-        .and_then(|authority| authority.split_once('@'))
-        .filter(|(userinfo, _)| !userinfo.is_empty())
-    else {
         return out;
     };
-    let mut mask_userinfo = |host: &str| {
-        out = out.replace(&format!("{userinfo}@{host}"), &format!("<redacted>@{host}"));
-    };
-    mask_userinfo(host);
-    if host.starts_with('[') {
-        if let Some(close) = host.find(']') {
-            mask_userinfo(&host[..=close]);
-            // Git passes IPv6 literals to SSH without the brackets.
-            mask_userinfo(&host[1..close]);
+    let decoded = git_url_decoded(rest);
+    for spelling in [rest, decoded.as_str()] {
+        if scheme.eq_ignore_ascii_case("file") {
+            let path = spelling.find('/').map_or("", |slash| &spelling[slash..]);
+            for shown in [spelling, path] {
+                if !shown.is_empty() {
+                    let prefix = format!("{scheme}://");
+                    let masked = redact_repo_url(&format!("{prefix}{shown}"));
+                    out = out.replace(shown, masked.strip_prefix(&prefix).unwrap_or(&masked));
+                }
+            }
+        } else if let Some(authority) = spelling.split('/').next() {
+            mask_ssh_user(&mut out, authority);
         }
-    } else if let Some((bare_host, _)) = host.rsplit_once(':') {
-        mask_userinfo(bare_host);
     }
     out
+}
+
+/// Mask the user name of `authority` (`[user@]host[:port]`) wherever `out` shows it beside the
+/// host: with the port, without it, and for an IPv6 literal also without its brackets, as git
+/// hands it to SSH. The user name runs to the last `@`, where SSH ends it.
+fn mask_ssh_user(out: &mut String, authority: &str) {
+    let Some((user, host)) = authority
+        .rsplit_once('@')
+        .filter(|(user, _)| !user.is_empty())
+    else {
+        return;
+    };
+    let mut mask = |host: &str| {
+        *out = out.replace(&format!("{user}@{host}"), &format!("<redacted>@{host}"));
+    };
+    mask(host);
+    if host.starts_with('[') {
+        if let Some(close) = host.find(']') {
+            mask(&host[..=close]);
+            mask(&host[1..close]);
+        }
+    } else if let Some((bare_host, _)) = host.rsplit_once(':') {
+        mask(bare_host);
+    }
+}
+
+/// `text` percent-decoded as git decodes a URL: `%` and two hex digits stand for that byte,
+/// except `%00`, which stays as it is, like every other character. Bytes that are not UTF-8 read
+/// as git's output is read, lossily.
+fn git_url_decoded(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    while let Some(&byte) = bytes.get(at) {
+        let escaped = bytes
+            .get(at + 1..at + 3)
+            .filter(|hex| byte == b'%' && hex.iter().all(u8::is_ascii_hexdigit))
+            .and_then(|hex| std::str::from_utf8(hex).ok())
+            .and_then(|hex| u8::from_str_radix(hex, 16).ok())
+            .filter(|&value| value != 0);
+        match escaped {
+            Some(value) => {
+                decoded.push(value);
+                at += 3;
+            }
+            None => {
+                decoded.push(byte);
+                at += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&decoded).into_owned()
 }
 
 /// Remove the fetched repository from the stage and confirm the stage holds only the export.
@@ -1664,21 +1698,78 @@ fn discard_fetch_dir(stage_dir: &Path, fetch_dir: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Remove write permissions recursively (files first, directories bottom-up).
+/// Remove every write permission of `root` and of everything below it (see
+/// [`Dir::make_read_only`]), each directory once everything inside it is done.
+///
+/// `root` must be a directory, not a symlink. Every directory below it is opened and listed
+/// through the handle of the directory holding it, and every entry is changed through a handle
+/// opened without following a symlink, so nothing outside the tree is ever reached: a symlink
+/// inside is left alone, and a directory swapped for a symlink meanwhile is refused.
 pub fn set_read_only_recursive(root: &Path) -> Result<()> {
-    let mut dirs = Vec::new();
-    let mut files = Vec::new();
-    collect_paths_for_chmod(root, &mut dirs, &mut files)?;
+    make_tree_read_only(&Dir::open(root)?)
+}
 
-    for file in files {
-        strip_write_bits(&file)?;
+fn make_tree_read_only(dir: &Dir) -> Result<()> {
+    for raw in dir.entry_names()? {
+        let name = utf8_component(&raw, dir.path())?;
+        match dir.kind(name)? {
+            Some(EntryKind::Dir) => {
+                if let Some(sub) = dir.open_dir(name)? {
+                    make_tree_read_only(&sub)?;
+                }
+            }
+            Some(EntryKind::File) => {
+                require_read_only(&dir.path().join(name), dir.make_file_read_only(name)?)?;
+            }
+            // A symlink is never followed, and a FIFO, socket or device never opened.
+            Some(EntryKind::Symlink | EntryKind::Other) | None => {}
+        }
     }
-    // Deepest directories first so child updates complete before parents lock.
-    dirs.sort_by_key(|p| std::cmp::Reverse(p.components().count()));
-    for dir in dirs {
-        strip_write_bits(&dir)?;
+    require_read_only(dir.path(), dir.make_read_only()?)
+}
+
+/// Make the directory at `path` (never a symlink) read-only itself (see [`Dir::make_read_only`]).
+fn make_dir_read_only(path: &Path) -> Result<()> {
+    require_read_only(path, Dir::open(path)?.make_read_only()?)
+}
+
+/// Make the regular file `name` of the directory at `dir` read-only (see
+/// [`Dir::make_file_read_only`]).
+fn make_file_read_only(dir: &Path, name: &str) -> Result<()> {
+    require_read_only(&dir.join(name), Dir::open(dir)?.make_file_read_only(name)?)
+}
+
+/// Refuse a cache path that is still writable once its write permissions were removed.
+fn require_read_only(path: &Path, read_only: bool) -> Result<()> {
+    if read_only {
+        return Ok(());
     }
-    Ok(())
+    Err(HachiError::StackTree(format!(
+        "cannot make cache path '{}' read-only: its file system does not enforce permission bits (for example FAT/exFAT); move HACHI_CACHE_DIR to a file system that supports read-only permissions",
+        path.display()
+    )))
+}
+
+/// Move whatever occupies an entry's version directory to `backup` and remove it there (or
+/// remove it in place when it cannot be moved).
+///
+/// Only a directory found there is made writable first, because moving a directory updates its
+/// `..` entry on macOS and the BSDs, which needs write permission on it. A file there, possibly a
+/// hard link whose other name lies outside the cache, never has its permissions changed (see
+/// [`remove_read_only_tree`]), and a symlink is never followed.
+fn move_aside(version_dir: &Path, backup: &Path) {
+    if fs::symlink_metadata(version_dir).is_err() {
+        return;
+    }
+    // `Dir::open` opens nothing but a directory, never through a symlink.
+    if let Ok(dir) = Dir::open(version_dir) {
+        let _ = dir.make_writable();
+    }
+    if fs::rename(version_dir, backup).is_ok() {
+        let _ = remove_read_only_tree(backup);
+    } else {
+        let _ = remove_read_only_tree(version_dir);
+    }
 }
 
 /// Delete a (potentially read-only) tree, or a single file, without following symlinks.
@@ -1686,8 +1777,11 @@ pub fn set_read_only_recursive(root: &Path) -> Result<()> {
 /// On Unix the tree is walked through directory descriptors and only the directories being
 /// emptied get the owner write and search permission that needs: no file or symlink has its
 /// permissions changed, so a hard link elsewhere keeps its mode (see [`dir::remove_tree`]).
-/// Elsewhere every entry is made writable (its read-only attribute cleared) first, as deleting a
-/// read-only file requires there.
+/// Elsewhere every directory is first made writable for this user (see [`Dir::make_writable`])
+/// and every file loses its read-only attribute, which older Windows releases need to delete it,
+/// unless the file has other names (hard links), which would all change with it. A symlink
+/// (on Windows also a junction) is removed itself: a directory link as a directory, which is how
+/// Windows removes one.
 pub fn remove_read_only_tree(root: &Path) -> Result<()> {
     #[cfg(unix)]
     {
@@ -1701,152 +1795,49 @@ pub fn remove_read_only_tree(root: &Path) -> Result<()> {
             Err(err) => return Err(HachiError::io(root, err)),
         };
         if meta.file_type().is_symlink() {
+            #[cfg(windows)]
+            if std::os::windows::fs::FileTypeExt::is_symlink_dir(&meta.file_type()) {
+                return fs::remove_dir(root).map_err(|e| HachiError::io(root, e));
+            }
             return fs::remove_file(root).map_err(|e| HachiError::io(root, e));
         }
         if meta.is_dir() {
-            make_writable_recursive(root)?;
+            make_tree_writable(&Dir::open(root)?)?;
             fs::remove_dir_all(root).map_err(|e| HachiError::io(root, e))
         } else {
-            add_owner_write_bit(root)?;
+            if let Some(name) = root.file_name().and_then(|name| name.to_str()) {
+                let parent = root
+                    .parent()
+                    .filter(|parent| !parent.as_os_str().is_empty())
+                    .unwrap_or(Path::new("."));
+                Dir::open(parent)?.make_file_writable(name)?;
+            }
             fs::remove_file(root).map_err(|e| HachiError::io(root, e))
         }
     }
 }
 
+/// Make the opened directory `dir` and every directory below it writable for this user, and
+/// clear the read-only attribute of every file inside (see [`remove_read_only_tree`]); a symlink
+/// is never followed.
 #[cfg(not(unix))]
-fn make_writable_recursive(path: &Path) -> Result<()> {
-    let meta = fs::symlink_metadata(path).map_err(|e| HachiError::io(path, e))?;
-    if meta.file_type().is_symlink() {
-        return Ok(());
-    }
-    add_owner_write_bit(path)?;
-    if meta.is_dir() {
-        for entry in fs::read_dir(path).map_err(|e| HachiError::io(path, e))? {
-            let entry = entry.map_err(|e| HachiError::io(path, e))?;
-            let child = entry.path();
-            let child_meta = fs::symlink_metadata(&child).map_err(|e| HachiError::io(&child, e))?;
-            if child_meta.file_type().is_symlink() {
-                continue;
-            }
-            if child_meta.is_dir() {
-                make_writable_recursive(&child)?;
-            } else {
-                add_owner_write_bit(&child)?;
-            }
-        }
-    }
-    Ok(())
-}
-
-fn collect_paths_for_chmod(
-    dir: &Path,
-    dirs: &mut Vec<PathBuf>,
-    files: &mut Vec<PathBuf>,
-) -> Result<()> {
-    dirs.push(dir.to_path_buf());
-    for entry in fs::read_dir(dir).map_err(|e| HachiError::io(dir, e))? {
-        let entry = entry.map_err(|e| HachiError::io(dir, e))?;
-        let path = entry.path();
-        let meta = fs::symlink_metadata(&path).map_err(|e| HachiError::io(&path, e))?;
-        if meta.file_type().is_symlink() {
+fn make_tree_writable(dir: &Dir) -> Result<()> {
+    dir.make_writable()?;
+    for raw in dir.entry_names()? {
+        let Some(name) = raw.to_str() else {
             continue;
-        }
-        if meta.is_dir() {
-            collect_paths_for_chmod(&path, dirs, files)?;
-        } else if meta.is_file() {
-            files.push(path);
+        };
+        match dir.kind(name)? {
+            Some(EntryKind::Dir) => {
+                if let Some(sub) = dir.open_dir(name)? {
+                    make_tree_writable(&sub)?;
+                }
+            }
+            Some(EntryKind::File) => dir.make_file_writable(name)?,
+            Some(EntryKind::Symlink | EntryKind::Other) | None => {}
         }
     }
     Ok(())
-}
-
-/// Clear every write permission of the file or directory at `path` (off Unix, set its read-only
-/// attribute). A symlink is left alone, never followed.
-fn strip_write_bits(path: &Path) -> Result<()> {
-    #[cfg(unix)]
-    change_mode(path, |mode, _| mode & !0o222)?;
-    #[cfg(not(unix))]
-    {
-        let meta = fs::symlink_metadata(path).map_err(|e| HachiError::io(path, e))?;
-        if meta.file_type().is_symlink() {
-            return Ok(());
-        }
-        let mut perms = meta.permissions();
-        perms.set_readonly(true);
-        fs::set_permissions(path, perms).map_err(|e| HachiError::io(path, e))?;
-    }
-
-    let meta = fs::symlink_metadata(path).map_err(|e| HachiError::io(path, e))?;
-    if meta.file_type().is_symlink() {
-        return Ok(());
-    }
-    require_read_only(path, &meta.permissions())
-}
-
-fn require_read_only(path: &Path, permissions: &fs::Permissions) -> Result<()> {
-    #[cfg(unix)]
-    let read_only = {
-        use std::os::unix::fs::PermissionsExt;
-        permissions.mode() & 0o222 == 0
-    };
-    #[cfg(not(unix))]
-    let read_only = permissions.readonly();
-    if read_only {
-        return Ok(());
-    }
-    Err(HachiError::StackTree(format!(
-        "cannot make cache path '{}' read-only: its file system does not enforce permission bits (for example FAT/exFAT); move HACHI_CACHE_DIR to a file system that supports read-only permissions",
-        path.display()
-    )))
-}
-
-/// Give the owner write permission on the file or directory at `path` (search permission too on
-/// a directory; off Unix, clear its read-only attribute). A symlink is left alone, never
-/// followed.
-fn add_owner_write_bit(path: &Path) -> Result<()> {
-    #[cfg(unix)]
-    {
-        change_mode(path, |mode, is_dir| {
-            mode | if is_dir { 0o700 } else { 0o600 }
-        })
-    }
-    #[cfg(not(unix))]
-    {
-        let meta = fs::symlink_metadata(path).map_err(|e| HachiError::io(path, e))?;
-        if meta.file_type().is_symlink() {
-            return Ok(());
-        }
-        let mut perms = meta.permissions();
-        #[allow(clippy::permissions_set_readonly_false)] // not Unix: no mode bits to widen
-        perms.set_readonly(false);
-        fs::set_permissions(path, perms).map_err(|e| HachiError::io(path, e))
-    }
-}
-
-/// Set the permission bits of the file or directory at `path` to `change(mode, is_dir)`.
-///
-/// The entry is opened without following a symlink or blocking on a special file and changed
-/// through that descriptor (`fchmod`), so a symlink swapped in at `path` is never followed; a
-/// symlink found there is left alone.
-#[cfg(unix)]
-fn change_mode(path: &Path, change: impl Fn(u32, bool) -> u32) -> Result<()> {
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-
-    let opened = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
-        .open(path);
-    let file = match opened {
-        Ok(file) => file,
-        Err(err) if matches!(err.raw_os_error(), Some(libc::ELOOP | libc::EMLINK)) => {
-            return Ok(());
-        }
-        Err(err) => return Err(HachiError::io(path, err)),
-    };
-    let meta = file.metadata().map_err(|e| HachiError::io(path, e))?;
-    let mode = change(meta.permissions().mode(), meta.is_dir()) & 0o7777;
-    file.set_permissions(fs::Permissions::from_mode(mode))
-        .map_err(|e| HachiError::io(path, e))
 }
 
 /// An advisory lock held on an open lock file until dropped (the kernel also releases it when the
@@ -2130,11 +2121,13 @@ mod tests {
         // The entry's directory is published read-only; a writable one may have changed since.
         let err = open_published_stack(&entry).expect_err("a writable entry directory");
         assert!(err.to_string().contains("read-only"), "{err}");
-        strip_write_bits(&entry.version_dir).expect("publish read-only");
+        make_dir_read_only(&entry.version_dir).expect("publish read-only");
         assert!(open_published_stack(&entry).is_ok());
-        add_owner_write_bit(&entry.version_dir).expect("open up");
+        Dir::open(&entry.version_dir)
+            .and_then(|dir| dir.make_writable())
+            .expect("open up");
         write(&entry.version_dir.join("extra.toml"), "beside stack/");
-        strip_write_bits(&entry.version_dir).expect("read-only again");
+        make_dir_read_only(&entry.version_dir).expect("read-only again");
         let err = open_published_stack(&entry).expect_err("sibling of stack/");
         assert!(err.to_string().contains("beside stack/"), "{err}");
         remove_read_only_tree(&base).expect("cleanup");
@@ -2711,12 +2704,260 @@ mod tests {
     }
 
     #[test]
+    fn git_diagnostics_mask_the_decoded_and_host_free_spellings_git_prints() {
+        // Git decodes `%XX` in a URL and prints a file URL's path without its host.
+        for (repo, printed, masked) in [
+            (
+                "file:///srv/releases/h%61chi.git?sig=T%4FKEN123#fr%61g456",
+                "/srv/releases/hachi.git?sig=TOKEN123#frag456",
+                "/srv/releases/hachi.git?<redacted>",
+            ),
+            (
+                "file://example.invalid/srv/hachi.git?sig=TOKEN123",
+                "/srv/hachi.git?sig=TOKEN123",
+                "/srv/hachi.git?<redacted>",
+            ),
+            (
+                "file://LOCALHOST/srv/m%69ssing.git?sig=T%4FKEN123",
+                "/srv/missing.git?sig=TOKEN123",
+                "/srv/missing.git?<redacted>",
+            ),
+        ] {
+            let stderr = format!(
+                "fatal: '{printed}' does not appear to be a git repository\nfatal: '{repo}'"
+            );
+            let shown = redact_git_diagnostic(&stderr, repo);
+            assert!(shown.contains(&format!("'{masked}'")), "{repo}: {shown}");
+            for secret in ["TOKEN123", "T%4FKEN123", "frag456", "fr%61g456"] {
+                assert!(!shown.contains(secret), "{repo}: {shown}");
+            }
+        }
+
+        // SSH receives the decoded user name, and prints it beside the host.
+        for (repo, printed) in [
+            (
+                "ssh://deploy%2Duser@[::1]/team/hachi.git",
+                "deploy-user@::1: Permission denied",
+            ),
+            (
+                "ssh://deploy%2Duser@example.invalid:2222/team/hachi.git",
+                "deploy-user@example.invalid: Permission denied",
+            ),
+            (
+                "ssh://deploy%40ops@example.invalid/team/hachi.git",
+                "deploy@ops@example.invalid: Permission denied",
+            ),
+        ] {
+            let shown = redact_git_diagnostic(&format!("{printed}\n{repo}"), repo);
+            assert!(shown.starts_with("<redacted>@"), "{repo}: {shown}");
+            assert!(!shown.contains("deploy"), "{repo}: {shown}");
+        }
+
+        // Exactly git's decoding: `%00`, a lone `%`, non-hex digits and `+` stay as written.
+        assert_eq!(
+            git_url_decoded("a%00b%zz%4%41+%e2%82%ac%"),
+            "a%00b%zz%4A+\u{20ac}%"
+        );
+        assert_eq!(git_url_decoded("bad%FFbyte"), "bad\u{fffd}byte");
+    }
+
+    #[test]
+    fn cache_metadata_mismatches_mask_scp_user_names() {
+        let base = scratch("meta-mismatch");
+        let key = "v0.10.0-0123456789abcdef";
+        let entry = EntryPaths::new(&base, key);
+        write(&entry.stack_dir.join("_cross_target/a.toml"), "a = 1\n");
+        let cached = CacheMeta {
+            repo: "cached-user@example.invalid:team/hachi.git".to_string(),
+            version: "v0.10.0".to_string(),
+            resolved_commit: "c".repeat(40),
+            sha256: "a".repeat(64),
+            fetched_at_unix: 1,
+            export_format: EXPORT_FORMAT,
+            legacy_sha256: None,
+        };
+        write(
+            &entry.meta_path,
+            &serde_json::to_string(&cached).expect("json"),
+        );
+        make_file_read_only(&entry.meta_dir, &entry.meta_name).expect("read-only metadata");
+        let pin = HachiPin {
+            repo: "pinned-user@example.invalid:team/hachi.git".to_string(),
+            version: "v0.10.0".to_string(),
+            sha256: None,
+        };
+        let err = match load_existing(&entry, &pin, true) {
+            Err(err) => err.to_string(),
+            Ok(_) => panic!("a mismatching entry was served"),
+        };
+        assert!(err.contains("cache metadata mismatch"), "{err}");
+        assert!(
+            err.contains("<redacted>@example.invalid:team/hachi.git"),
+            "{err}"
+        );
+        assert!(
+            !err.contains("cached-user") && !err.contains("pinned-user"),
+            "{err}"
+        );
+        remove_read_only_tree(&base).expect("cleanup");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn moving_an_entry_aside_never_changes_a_hard_linked_files_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base = scratch("move-aside");
+        let outside = base.join("outside.toml");
+        write(&outside, "kept = true\n");
+        fs::set_permissions(&outside, fs::Permissions::from_mode(0o444)).expect("chmod");
+        let version_dir = base.join("v0.10.0-0123456789abcdef");
+        fs::hard_link(&outside, &version_dir).expect("hard link");
+        move_aside(&version_dir, &base.join("old-entry"));
+        assert!(
+            fs::symlink_metadata(&version_dir).is_err(),
+            "still in place"
+        );
+        assert!(fs::symlink_metadata(base.join("old-entry")).is_err());
+        let mode = fs::metadata(&outside).expect("stat").permissions().mode() & 0o7777;
+        assert_eq!(mode, 0o444, "the other name of the hard link changed");
+        assert_eq!(fs::read_to_string(&outside).expect("read"), "kept = true\n");
+
+        // A read-only directory there is made writable, moved aside and removed.
+        write(&version_dir.join("stack/_cross_target/a.toml"), "a = 1\n");
+        set_read_only_recursive(&version_dir).expect("read-only entry");
+        move_aside(&version_dir, &base.join("old-entry"));
+        assert!(fs::symlink_metadata(&version_dir).is_err());
+        assert!(fs::symlink_metadata(base.join("old-entry")).is_err());
+        fs::set_permissions(&outside, fs::Permissions::from_mode(0o644)).expect("chmod");
+        remove_read_only_tree(&base).expect("cleanup");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_only_conversion_never_follows_a_symlink_at_or_below_its_root() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let base = scratch("read-only-symlinks");
+        let outside = base.join("outside");
+        write(&outside.join("victim.toml"), "x = 1\n");
+        let mode = |path: &Path| fs::metadata(path).expect("stat").permissions().mode() & 0o777;
+        let before = (mode(&outside), mode(&outside.join("victim.toml")));
+
+        // A symlink as the root is refused before anything is listed or changed.
+        let link_root = base.join("link-root");
+        symlink(&outside, &link_root).expect("symlink root");
+        let err = set_read_only_recursive(&link_root).expect_err("a symlinked root");
+        assert!(err.to_string().contains("symlink"), "{err}");
+        assert_eq!((mode(&outside), mode(&outside.join("victim.toml"))), before);
+
+        // Inside the tree a symlink is left alone, and what it points to is never changed.
+        let tree = base.join("tree");
+        write(&tree.join("own.toml"), "own = 1\n");
+        symlink(&outside, tree.join("linked-dir")).expect("symlink dir");
+        symlink(outside.join("victim.toml"), tree.join("linked-file")).expect("symlink file");
+        set_read_only_recursive(&tree).expect("read-only tree");
+        assert_eq!((mode(&outside), mode(&outside.join("victim.toml"))), before);
+        assert_eq!(mode(&tree.join("own.toml")) & 0o222, 0);
+        assert_eq!(mode(&tree) & 0o222, 0);
+        remove_read_only_tree(&base).expect("cleanup");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_acl_entry_that_allows_writing_makes_a_published_entry_writable() {
+        let chmod_acl = |entry: &str, path: &Path| {
+            let status = std::process::Command::new("/bin/chmod")
+                .args(["+a", entry])
+                .arg(path)
+                .status()
+                .expect("chmod");
+            assert!(status.success(), "chmod +a {entry}");
+        };
+        let root = scratch("acl-read-only");
+        write(&root.join("_cross_target/a.toml"), "a = 1\n");
+        // An entry allowing writes that the tree had before publication is removed with the
+        // permission bits.
+        chmod_acl(
+            "group:everyone allow write",
+            &root.join("_cross_target/a.toml"),
+        );
+        set_read_only_recursive(&root).expect("publish read-only");
+        let published = || tree_sha256_of(&Dir::open(&root).expect("open"), TreeKind::Published);
+        let digest = published().expect("read-only throughout");
+
+        // One added afterwards, to a file or a directory, grants writing despite the bits.
+        for (path, entry) in [
+            (
+                root.join("_cross_target/a.toml"),
+                "group:everyone allow append",
+            ),
+            (root.join("_cross_target"), "group:everyone allow add_file"),
+        ] {
+            chmod_acl(entry, &path);
+            let err = published().expect_err("an ACL that allows writing was verified");
+            assert!(err.to_string().contains("writable"), "{path:?}: {err}");
+            set_read_only_recursive(&root).expect("read-only again");
+            assert_eq!(published().expect("verified"), digest);
+        }
+        // A deny entry grants nothing.
+        chmod_acl(
+            "group:everyone deny write",
+            &root.join("_cross_target/a.toml"),
+        );
+        assert_eq!(published().expect("verified"), digest);
+        remove_read_only_tree(&root).expect("cleanup");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_read_only_directory_keeps_no_dacl_entry_that_allows_writing() {
+        let root = scratch("dacl-read-only");
+        write(&root.join("_cross_target/a.toml"), "a = 1\n");
+        set_read_only_recursive(&root).expect("publish read-only");
+        let dir = Dir::open(&root.join("_cross_target")).expect("open");
+        assert!(
+            !dir.is_writable().expect("DACL"),
+            "a directory still grants writing"
+        );
+        assert!(
+            fs::write(root.join("_cross_target/new.toml"), "x").is_err(),
+            "a file was created in a read-only directory"
+        );
+        let published = tree_sha256_of(&Dir::open(&root).expect("open"), TreeKind::Published);
+        assert!(published.is_ok(), "{published:?}");
+        dir.make_writable().expect("writable again");
+        assert!(dir.is_writable().expect("DACL"));
+        remove_read_only_tree(&root).expect("cleanup");
+        assert!(fs::symlink_metadata(&root).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_stale_directory_symlink_is_removed_as_a_directory_without_following_it() {
+        let base = scratch("dir-symlink");
+        let outside = base.join("outside");
+        write(&outside.join("keep.toml"), "keep = true\n");
+        let link = base.join("v0.10.0-0123456789abcdef-1-2");
+        if std::os::windows::fs::symlink_dir(&outside, &link).is_err() {
+            // Creating a symlink needs Developer Mode or a privilege on this machine.
+            remove_read_only_tree(&base).expect("cleanup");
+            return;
+        }
+        remove_read_only_tree(&link).expect("remove the directory symlink");
+        assert!(fs::symlink_metadata(&link).is_err());
+        assert!(outside.join("keep.toml").is_file());
+        remove_read_only_tree(&base).expect("cleanup");
+    }
+
+    #[test]
     fn publication_refuses_permissions_that_remain_writable() {
         let root = scratch("unsupported-permissions");
         let file = root.join("stack.toml");
         write(&file, "x = 1\n");
-        let permissions = fs::metadata(&file).expect("stat").permissions();
-        let err = require_read_only(&file, &permissions).expect_err("still writable");
+        let opened = File::open(&file).expect("open");
+        let writable = dir::is_writable(&opened).expect("stat");
+        let err = require_read_only(&file, !writable).expect_err("still writable");
         let text = err.to_string();
         assert!(
             text.contains("file system")
@@ -2725,9 +2966,11 @@ mod tests {
                 && text.contains(ENV_CACHE_DIR),
             "{text}"
         );
-        strip_write_bits(&file).expect("make read-only");
-        let permissions = fs::metadata(&file).expect("stat").permissions();
-        require_read_only(&file, &permissions).expect("verified read-only");
+        make_file_read_only(&root, "stack.toml").expect("make read-only");
+        assert!(
+            !dir::is_writable(&opened).expect("stat"),
+            "verified read-only"
+        );
         remove_read_only_tree(&root).expect("cleanup");
     }
 }
