@@ -131,7 +131,7 @@ secondary_sort = "alphabetical"
 # DOCUMENTATION
 # ============================================================
 [documentation]
-comment_structure_ref = "comment-structures/shared/_template/domain/models/aggregates/"
+comment_structure_ref = "comment-structures/domain/models/aggregates/"
 use_comment_structure = true
 
 # ============================================================
@@ -508,7 +508,7 @@ impl Route {
 
 // crates/circulation/domain/src/models/aggregates/circulation_run.rs
 
-use shared_api_domain::{StepIndex, StepOutcome};
+use shared_api_domain::{ApprovalKind, StepIndex, StepOutcome};
 use shared_common_domain::{RunId, RunStatus};
 use shared_kernel_domain::{LoanId, Timestamp};
 use shared_step_domain::{PlaceholderMap, StepBudget};
@@ -591,6 +591,9 @@ pub struct CirculationRun {
     /// The pending approval request while the run is AwaitingApproval, or None otherwise
     approval: Option<ApprovalRequest>,
 
+    /// Backend-acknowledged sign-off for the next step only.
+    grant: Option<ApprovalKind>,
+
     /// When the run started
     started_at: Timestamp,
 
@@ -614,6 +617,7 @@ Methods Overview:
 `record_step()`: consumes budget and records the step's outcome
 `transition()`: moves to a new status when the graph allows it and clears the pending approval
 `park_on_approval()`: stores the pending request and enters AwaitingApproval
+`acknowledge_approval()`: resumes with the matching grant until the next recorded step
 `status()`, `budget()`, `placeholders()`, `loan_id()`, `current_step()`, `approval()`: read-only
 access
 
@@ -673,6 +677,7 @@ impl CirculationRun {
             placeholders,
             current_step: None,
             approval: None,
+            grant: None,
             started_at: now,
             updated_at: now,
         }
@@ -739,6 +744,7 @@ impl CirculationRun {
             return Err(CirculationRunError::BudgetExhausted);
         }
 
+        self.grant = None;
         self.current_step = Some(step_index);
         self.updated_at = now;
         Ok(outcome)
@@ -793,7 +799,7 @@ impl CirculationRun {
         next: RunStatus,
         now: Timestamp,
     ) -> Result<(), CirculationRunError> {
-        if !self.status.can_transition_to(next) {
+        if next == RunStatus::AwaitingApproval || !self.status.can_transition_to(next) {
             return Err(CirculationRunError::InvalidTransition {
                 from: self.status,
                 to: next,
@@ -801,6 +807,7 @@ impl CirculationRun {
         }
         self.status = next;
         self.approval = None;
+        self.grant = None;
         self.updated_at = now;
         Ok(())
     }
@@ -831,7 +838,7 @@ impl CirculationRun {
 
     Testing Support: Park a Running run and assert approval(); park twice and assert NotRunning
 
-    Visibility: pub - DecideApprovalHandler calls it when a policy verdict returns RequireApproval.
+    Visibility: pub - RunCirculationApplicationService parks the run when policy requires approval.
 
     Panics: None
 
@@ -857,7 +864,14 @@ impl CirculationRun {
                 status: self.status,
             });
         }
-        self.transition(RunStatus::AwaitingApproval, now)?;
+        if approval.run_id() != self.run_id || approval.loan_id() != self.loan_id
+            || approval.expires_at() <= now
+        {
+            return Err(CirculationRunError::InvalidApproval);
+        }
+        self.status = RunStatus::AwaitingApproval;
+        self.updated_at = now;
+        self.grant = None;
         self.approval = Some(approval);
         Ok(())
     }
@@ -890,6 +904,29 @@ impl CirculationRun {
     /// Returns the index of the step in flight, if any.
     pub fn current_step(&self) -> Option<StepIndex> {
         self.current_step
+    }
+
+    /// Returns the next index, shared by the run loop and single-step commands.
+    pub fn next_step_index(&self) -> StepIndex {
+        self.current_step.map(|index| index.next()).unwrap_or_default()
+    }
+
+    /// Returns the sign-off valid for this step.
+    pub fn grant(&self) -> Option<ApprovalKind> {
+        self.grant
+    }
+
+    /// Applies the backend acknowledgement to the request this run actually parked on.
+    pub fn acknowledge_approval(
+        &mut self,
+        id: shared_kernel_domain::ApprovalId,
+        now: Timestamp,
+    ) -> Result<(), CirculationRunError> {
+        let kind = self.approval.as_ref().filter(|request| request.approval_id() == id)
+            .ok_or(CirculationRunError::InvalidApproval)?.kind();
+        self.resume(now)?;
+        self.grant = Some(kind);
+        Ok(())
     }
 
     /// Returns the pending approval request while the run is AwaitingApproval.
@@ -1246,6 +1283,12 @@ impl ResolvedAction {
             target,
             placeholders,
         }
+    }
+
+    /// Binds an allowed reply to the notification selected for its task.
+    pub fn with_notification(mut self, key: NotificationKey) -> Self {
+        self.target = ActionTarget::Notification(key);
+        self
     }
 
     /// Returns the action to perform.

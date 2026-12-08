@@ -83,7 +83,7 @@ check = """
 [example]
 code = """
 // crates/circulation/domain/src/models/aggregates/circulation_run.rs
-use shared_api_domain::{StepIndex, StepOutcome};
+use shared_api_domain::{ApprovalKind, StepIndex, StepOutcome};
 use shared_common_domain::{RunId, RunStatus};
 use shared_kernel_domain::{LoanId, Timestamp};
 use shared_step_domain::{PlaceholderMap, StepBudget};
@@ -99,6 +99,7 @@ pub struct CirculationRun {
     placeholders: PlaceholderMap,
     current_step: Option<StepIndex>,
     approval: Option<ApprovalRequest>,
+    grant: Option<ApprovalKind>,
     started_at: Timestamp,
     updated_at: Timestamp,
 }
@@ -119,6 +120,7 @@ impl CirculationRun {
             placeholders,
             current_step: None,
             approval: None,
+            grant: None,
             started_at: now,
             updated_at: now,
         }
@@ -148,17 +150,28 @@ impl CirculationRun {
         if self.status != RunStatus::Running {
             return Err(CirculationRunError::NotRunning { status: self.status });
         }
+        if approval.run_id() != self.run_id || approval.loan_id() != self.loan_id
+            || approval.expires_at() <= now
+        {
+            return Err(CirculationRunError::InvalidApproval);
+        }
         self.status = RunStatus::AwaitingApproval;
-        self.approval = Some(approval);
         self.updated_at = now;
+        self.grant = None;
+        self.approval = Some(approval);
         Ok(())
     }
 
-    pub fn resume(&mut self, now: Timestamp) -> Result<(), CirculationRunError> {
-        if self.status != RunStatus::AwaitingApproval {
-            return Err(CirculationRunError::NotRunning { status: self.status });
-        }
+    pub fn acknowledge_approval(
+        &mut self,
+        id: shared_kernel_domain::ApprovalId,
+        now: Timestamp,
+    ) -> Result<(), CirculationRunError> {
+        let kind = self.approval.as_ref().filter(|request| request.approval_id() == id)
+            .ok_or(CirculationRunError::InvalidApproval)?.kind();
+        self.approval = None;
         self.status = RunStatus::Running;
+        self.grant = Some(kind);
         self.updated_at = now;
         Ok(())
     }
@@ -175,6 +188,7 @@ impl CirculationRun {
         if !self.budget.consume() {
             return Err(CirculationRunError::BudgetExhausted);
         }
+        self.grant = None;
         self.current_step = Some(step_index);
         self.updated_at = now;
         Ok(outcome)

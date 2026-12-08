@@ -64,24 +64,13 @@ required = true
 type = "text"
 min_words = 50
 description = "The step-by-step workflow, with the decision points, the early returns and the report points. This is the HOW of the use case."
-example = """(1) If `run.status()` is not Running, return its status. (2) If `run.budget().exhausted()`,
-    transition
-to Failed and return BudgetExhausted. (3) Read the screen through ScreenSource; a device failure
-returns
-its ApplicationError. (4) Build a StepContext from the snapshot, the step index and the placeholder
-map.
-(5) Evaluate the candidate action through PolicyService; on Block record PolicyBlocked and loop, on
-RequireApproval transition to AwaitingApproval and return, on Allow continue. (6) Ask RouteService;
-a hit
-supplies the resolved action, a miss asks DecisionService under the retry bound. (7) When the screen
-needs
-the grid and the tier is the backend, run ScannerService under spawn_blocking and attach
-GridImageDto. (8)
-Execute the action through ActionExecutor. (9) Record the outcome and the step index on the run.
-(10)
-Report the step through RunObserver and loop. The run is saved by the handler after `run` returns,
-not
-per iteration, so an interrupted loop re-observes rather than replays a half-written step."""
+example = """Check the run status and remaining budget before observing the screen. Build StepContext
+from the run id, next index, snapshot and acknowledged grant. A matching route supplies the
+candidate action. On a miss, build the request and ask the decision stage. The step handler
+resolves the target and applies policy. Park and save the matching request on RequireApproval.
+On Allow, bind a notice to the task's notification before execution. Record and save each
+finished outcome, including TargetMissing, then notify the observer and continue. Use the
+injected clock for every transition."""
 
 # Section 4: Domain Coordination
 [[sections]]
@@ -116,8 +105,10 @@ example = """
   wrapped ActionExecutorError
 - `executor.perform(&action)`: once per allowed action; a vanished target is an ActionOutcome, not
   an error
-- `policy.evaluate(&action, &context)`: sync and infallible, before any route or decision call
-- `routes.next_action(&context, goal)`: once per iteration; a miss falls through to the decision
+- `policy.evaluate(&action, &context)`: sync and infallible, after a route or decision supplies
+  the action
+- `routes.next_step(scope, position, fingerprint)`: once per iteration; a miss falls through to
+  the decision
   tier
 - `decisions.decide(&request)`: only on a route miss, under DECISION_TIMEOUT_MS and the retry bound
 - `observer.on_step_finished(..)`: after the step is recorded, never before, so the report matches
@@ -132,14 +123,12 @@ name = "Transaction Management"
 required = true
 type = "text"
 allow_none = true
-none_meaning = "N/A - no transaction: the run is saved by the caller after the loop returns."
+none_meaning = "Each repository save commits the run as one aggregate."
 description = "How consistency is kept without an outer transaction, or why none is needed."
-example = """None here: the method mutates the in-memory aggregate and returns; the handler saves the run once
-afterwards, and the repository's save is one transaction per aggregate. A step interrupted between
-the
-device action and the save is re-observed on the next run, and a repeated action is guarded by the
-policy and the idempotency of the backend call. The method never holds the SQLite mutex across an
-await, because it never touches the store directly."""
+example = """The repository saves the pending approval with the waiting status in one transaction.
+A completed step saves its outcome position, remaining budget and consumed grant before the
+observer receives its report. Reaching a terminal status also saves the run. Each repository
+call owns its transaction and the service holds no SQLite lock across an await."""
 
 # Section 7: Input Validation
 [[sections]]
@@ -290,9 +279,10 @@ type = "code"
 description = "A short illustration with a fixture run and synthetic values."
 example = """
 ```rust
-let mut run = CirculationRun::start(loan_id, goal.clone(), StepBudget::new(24), clock.now())?;
-let status = service.run(&mut run, &goal).await?;
-assert!(matches!(status.status(), RunStatus::Done | RunStatus::AwaitingApproval));
+let budget = StepBudget::new(12)?;
+let mut run = CirculationRun::new(run_id, loan_id, budget, placeholders, now);
+let status = service.run(&mut run, &scope, &build_request).await?;
+assert!(matches!(status.status, RunStatus::Done | RunStatus::AwaitingApproval));
 ```
 """
 
@@ -386,9 +376,9 @@ observation. Checking first means an exhausted run never reads the screen, never
 tier and
 never spends battery on an iteration it cannot finish. When the check fails the run transitions to
 Failed,
-the method returns BudgetExhausted, and the handler saves the run and publishes RunFinishedEvent.
+the service saves the run and returns BudgetExhausted.
 The budget
-is bounded by DEFAULT_STEP_BUDGET and by the [api] MAX_STEPS_PER_TASK; a caller may pass a smaller
+is bounded by DEVICE_MAX_STEPS_PER_RUN; a caller may pass a smaller
 StepBudget but never a larger one. The per-step CPU budget is separate and does not extend the step
 count."""
 

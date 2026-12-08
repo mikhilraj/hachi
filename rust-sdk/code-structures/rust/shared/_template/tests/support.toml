@@ -66,6 +66,12 @@ example = """
 //
 // Test code only: no double reaches the network, and the clock and the ids are always fixed.
 
+use std::{error::Error, fs, path::Path};
+
+use shared_api_domain::{Bounds, ElementId, ElementRole};
+use shared_screen_application::dtos::{ScreenNodeDto, ScreenTreeDto};
+use shared_screen_application::transformation::mappers::AccessibilityTreeMapper;
+use shared_serialization_infrastructure::{from_json_slice, Decode};
 use shared_screen_domain::models::types::collections::UiNodeTree;
 
 /*
@@ -102,18 +108,74 @@ pub struct Fixtures;
 
 impl Fixtures {
     /// Loads one golden screen fixture by package and tag.
-    pub fn load_screen(package: &str, tag: &str) -> Fixture {
-        Fixture::new(package, tag)
+    pub fn load_screen(package: &str, tag: &str) -> Result<Fixture, Box<dyn Error>> {
+        for name in [package, tag] {
+            if Path::new(name).file_name().and_then(|part| part.to_str()) != Some(name) {
+                return Err("invalid fixture path component".into());
+            }
+        }
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("fixtures/screens").join(package).join(format!("{tag}.tree.json"));
+        let screen: RecordedScreen = from_json_slice(&fs::read(path)?)?;
+        if screen.package_name != package {
+            return Err("fixture package does not match the requested screen".into());
+        }
+        let dto = ScreenTreeDto {
+            package_name: screen.package_name,
+            root: screen.root,
+            nodes: screen.nodes.into_iter().map(|node| ScreenNodeDto {
+                id: ElementId::new(node.id), role: node.role, text: node.text,
+                bounds: Bounds {
+                    left: node.bounds.left, top: node.bounds.top,
+                    right: node.bounds.right, bottom: node.bounds.bottom,
+                },
+                flags: node.flags, children: node.children,
+            }).collect(),
+        };
+        Ok(Fixture { tree: AccessibilityTreeMapper::new().to_domain(&dto)? })
     }
 }
 
+#[derive(Decode)]
+#[serde(crate = "shared_serialization_infrastructure::__serde")]
+struct RecordedScreen {
+    package_name: String,
+    root: u16,
+    nodes: Vec<RecordedNode>,
+}
+
+#[derive(Decode)]
+#[serde(crate = "shared_serialization_infrastructure::__serde")]
+#[serde(remote = "ElementRole", rename_all = "snake_case")]
+enum RecordedRole {
+    Button, EditText, Image, Text, Checkbox, Switch, Spinner, Other,
+}
+
+#[derive(Decode)]
+#[serde(crate = "shared_serialization_infrastructure::__serde")]
+struct RecordedBounds {
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+}
+
+#[derive(Decode)]
+#[serde(crate = "shared_serialization_infrastructure::__serde")]
+struct RecordedNode {
+    id: u16,
+    #[serde(with = "RecordedRole")]
+    role: ElementRole,
+    text: Option<String>,
+    bounds: RecordedBounds,
+    flags: u32,
+    children: Vec<u16>,
+}
+
 /*
-Purpose: Fixture is one loaded golden screen: the package, the tag and the parsed tree. It is a
-test-only value the doubles read.
+Purpose: Fixture is one loaded golden screen: the parsed tree the test doubles read.
 
 Fields:
-- package: the fixture's package
-- tag: the fixture's tag
 - tree: the parsed screen tree
 
 Business Implications:
@@ -139,26 +201,11 @@ Domain_expert: Platform Engineer
 Related_tickets: N/A
 */
 pub struct Fixture {
-    /// The fixture's package
-    package: String,
-
-    /// The fixture's tag
-    tag: String,
-
     /// The parsed screen tree
     tree: UiNodeTree,
 }
 
 impl Fixture {
-    /// Builds the fixture value for one committed screen.
-    pub fn new(package: &str, tag: &str) -> Self {
-        Self {
-            package: package.to_owned(),
-            tag: tag.to_owned(),
-            tree: UiNodeTree::default(),
-        }
-    }
-
     /// Returns the parsed tree.
     pub fn tree(&self) -> &UiNodeTree {
         &self.tree
@@ -220,6 +267,14 @@ impl FakeKioskController {
             tree: tree.clone(),
             actions: Vec::new(),
         }
+    }
+
+    pub fn read_screen(&self) -> &UiNodeTree {
+        &self.tree
+    }
+
+    pub fn perform(&mut self, action: Action) {
+        self.actions.push(action);
     }
 
     /// Returns the actions the core performed.
@@ -325,14 +380,17 @@ impl LogSink for FakeLogSink {
 example = """
 // sdk/tests/support/fake_gateway.rs
 
-use circulation_application::dtos::StepReportDto;
+use std::sync::{Arc, Mutex};
+
+use shared_common_domain::{IdempotencyKey, models::value_objects::QueuedUpload};
+use shared_gateway_domain::{errors::GatewayError, interfaces::technical_contracts::ReportGateway};
 
 /*
 Purpose: FakeGateway is the scripted gateway: every port answers a chosen result and records the
 calls, so a scenario asserts the idempotency key and the body without a network.
 
 Fields:
-- reports: the recorded step reports
+- keys: the stored idempotency keys in delivery order
 
 Business Implications:
 - No scenario reaches the backend
@@ -358,20 +416,26 @@ Review_date: N/A
 Domain_expert: Platform Engineer
 Related_tickets: N/A
 */
+#[derive(Clone, Default)]
 pub struct FakeGateway {
-    /// The recorded step reports
-    reports: Vec<StepReportDto>,
+    keys: Arc<Mutex<Vec<IdempotencyKey>>>,
 }
 
 impl FakeGateway {
-    /// Scripts every port to answer Ok.
+    /// Scripts successful deliveries, recording the key on the delivered row.
     pub fn answering_ok() -> Self {
-        Self { reports: Vec::new() }
+        Self::default()
     }
 
-    /// Returns the recorded step reports.
-    pub fn report_calls(&self) -> &[StepReportDto] {
-        &self.reports
+    pub fn report_calls(&self) -> Vec<IdempotencyKey> {
+        self.keys.lock().unwrap_or_else(|poison| poison.into_inner()).clone()
+    }
+}
+
+impl ReportGateway for FakeGateway {
+    async fn deliver(&self, upload: &QueuedUpload) -> Result<(), GatewayError> {
+        self.keys.lock().map_err(|_| GatewayError::Unavailable)?.push(*upload.idempotency_key());
+        Ok(())
     }
 }
 """
@@ -410,6 +474,7 @@ Review_date: N/A
 Domain_expert: Platform Engineer
 Related_tickets: N/A
 */
+#[derive(Clone, Copy)]
 pub struct FixedClock {
     /// The fixed instant in unix millis
     now: i64,
@@ -419,6 +484,12 @@ impl FixedClock {
     /// Builds one fixed clock at the given instant.
     pub fn at(now_ms: i64) -> Self {
         Self { now: now_ms }
+    }
+}
+
+impl shared_kernel_domain::Clock for FixedClock {
+    fn now(&self) -> shared_kernel_domain::Timestamp {
+        shared_kernel_domain::Timestamp::from_unix_millis(self.now)
     }
 }
 """
@@ -481,9 +552,7 @@ impl IdFactory for SequenceIdFactory {
     /// Atomically returns the next deterministic 16-byte identifier.
     fn new_id(&self) -> [u8; 16] {
         let value = self.next.fetch_add(1, Ordering::Relaxed);
-        let mut bytes = [0u8; 16];
-        bytes[8..16].copy_from_slice(&value.to_be_bytes());
-        bytes
+        u128::from(value).to_be_bytes()
     }
 }
 """
@@ -492,6 +561,14 @@ impl IdFactory for SequenceIdFactory {
 example = """
 // sdk/tests/support/test_core.rs
 
+use std::sync::{Arc, Mutex};
+
+use replication_application::orchestration::services::FlushQueueApplicationService;
+use replication_domain::{errors::RepositoryError, interfaces::repositories::UploadQueueRepository};
+use shared_common_domain::{
+    IdempotencyKey, models::types::enums::UploadKind, models::value_objects::QueuedUpload,
+};
+use shared_kernel_domain::{IdFactory, Timestamp};
 use shared_screen_domain::models::types::collections::UiNodeTree;
 
 use super::{FakeGateway, FakeKioskController, FixedClock, SequenceIdFactory};
@@ -544,14 +621,48 @@ pub struct TestCore {
 }
 
 impl TestCore {
-    /// Wires the core over the fixed clock and the sequence id factory.
-    pub fn new(clock: FixedClock, ids: SequenceIdFactory) -> Self {
-        Self {
-            clock,
-            ids,
-            device: FakeKioskController::from_tree(&UiNodeTree::default()),
-            gateway: FakeGateway::answering_ok(),
+    /// Injects the screen and gateway that the scenario scripts.
+    pub fn new(
+        clock: FixedClock, ids: SequenceIdFactory,
+        device: FakeKioskController, gateway: FakeGateway,
+    ) -> Self {
+        Self { clock, ids, device, gateway }
+    }
+
+    pub fn read_screen(&self) -> &UiNodeTree {
+        self.device.read_screen()
+    }
+
+    /// Seeds one eligible report, just as the enqueue path stores its key before delivery.
+    pub fn seed_report(&self, body: Vec<u8>) -> (SeededQueue, IdempotencyKey) {
+        let key = IdempotencyKey::from_bytes(self.ids.new_id());
+        let row = QueuedUpload::new(self.ids.new_id(), UploadKind::StepReport, body, key, 0);
+        (SeededQueue(Arc::new(Mutex::new(Some(row)))), key)
+    }
+
+    pub fn flush_service(
+        &self, queue: SeededQueue,
+    ) -> FlushQueueApplicationService<SeededQueue, FakeGateway, FixedClock> {
+        FlushQueueApplicationService::new(queue, self.gateway.clone(), self.clock)
+    }
+}
+
+/// One eligible row shared by the flush service and its scenario.
+#[derive(Clone)]
+pub struct SeededQueue(Arc<Mutex<Option<QueuedUpload>>>);
+
+impl UploadQueueRepository for SeededQueue {
+    async fn next_due(&self, _: Timestamp) -> Result<Option<QueuedUpload>, RepositoryError> {
+        Ok(self.0.lock().map_err(|_| RepositoryError::Unavailable)?.clone())
+    }
+
+    async fn mark_sent(&self, id: [u8; 16], _: Timestamp) -> Result<(), RepositoryError> {
+        let mut row = self.0.lock().map_err(|_| RepositoryError::Unavailable)?;
+        if row.as_ref().is_none_or(|upload| upload.id() != id) {
+            return Err(RepositoryError::NotFound);
         }
+        *row = None;
+        Ok(())
     }
 }
 """

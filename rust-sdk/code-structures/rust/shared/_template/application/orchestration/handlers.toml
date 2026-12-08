@@ -115,7 +115,7 @@ secondary_sort = "alphabetical"
 # DOCUMENTATION
 # ============================================================
 [documentation]
-comment_structure_ref = "comment-structures/shared/_template/application/orchestration/handlers/"
+comment_structure_ref = "comment-structures/application/orchestration/handlers/"
 use_comment_structure = true
 
 # ============================================================
@@ -144,7 +144,10 @@ output_example = """
 use shared_kernel_domain::Clock;
 use circulation_domain::interfaces::technical_contracts::{ActionExecutor, ScreenSource};
 use shared_actions_domain::models::aggregates::ResolvedAction;
-use shared_step_domain::interfaces::services::PolicyService;
+use shared_api_domain::{Action, ActionKind, ApprovalKind, StepOutcome};
+use shared_kernel_domain::{LoanId, Timestamp};
+use shared_screen_domain::models::aggregates::ScreenSnapshot;
+use shared_step_domain::interfaces::services::{PolicyService, ReplyTargetService};
 use shared_step_domain::models::value_objects::StepContext;
 use shared_step_domain::models::types::enums::PolicyVerdict;
 
@@ -198,13 +201,7 @@ Domain_expert: Product Owner
 Related_tickets: N/A
 */
 #[derive(Clone)]
-pub struct ExecuteStepHandler<S, A, P, C>
-where
-    S: ScreenSource,
-    A: ActionExecutor,
-    P: PolicyService,
-    C: Clock,
-{
+pub struct ExecuteStepHandler<S, A, P, T, C> {
     /// The device read port
     screen: S,
 
@@ -214,24 +211,65 @@ where
     /// The policy gate for each action before the host sees it.
     policy: P,
 
+    /// Resolves the task’s device-local reply key only after policy allows a notice.
+    targets: T,
+
     /// The time source for the step record
     clock: C,
 }
 
-impl<S, A, P, C> ExecuteStepHandler<S, A, P, C>
+impl<S, A, P, T, C> ExecuteStepHandler<S, A, P, T, C>
 where
     S: ScreenSource,
     A: ActionExecutor,
     P: PolicyService,
+    T: ReplyTargetService,
     C: Clock,
 {
-    /// Stores the four dependencies; construction cannot fail.
-    pub fn new(screen: S, executor: A, policy: P, clock: C) -> Self {
+    /// Stores the device ports, policy, reply lookup and clock.
+    pub fn new(screen: S, executor: A, policy: P, targets: T, clock: C) -> Self {
         Self {
             screen,
             executor,
             policy,
+            targets,
             clock,
+        }
+    }
+
+    pub(crate) fn now(&self) -> Timestamp {
+        self.clock.now()
+    }
+
+    pub(crate) fn read_screen(&self) -> Result<ScreenSnapshot, ApplicationError> {
+        Ok(self.screen.read_screen()?)
+    }
+
+    /// Both entry points resolve and check the same action before performing it.
+    pub(crate) async fn attempt(
+        &self,
+        action: Action,
+        loan: LoanId,
+        context: &StepContext,
+    ) -> Result<StepDisposition, ApplicationError> {
+        let Some(mut candidate) = ResolvedAction::on_screen(action, context.screen()) else {
+            return Ok(StepDisposition::Finished(StepOutcome::TargetMissing));
+        };
+        match self.policy.evaluate(&candidate, context) {
+            PolicyVerdict::RequireApproval { kind } => Ok(StepDisposition::AwaitApproval(kind)),
+            PolicyVerdict::Block { .. } => {
+                Ok(StepDisposition::Finished(StepOutcome::PolicyBlocked))
+            }
+            PolicyVerdict::Allow => {
+                if candidate.action().kind() == ActionKind::SendDueNotice {
+                    let Some(key) = self.targets.reply_target(loan).await else {
+                        return Ok(StepDisposition::Finished(StepOutcome::TargetMissing));
+                    };
+                    candidate = candidate.with_notification(key);
+                }
+                let outcome = self.executor.perform(&candidate)?.to_step_outcome();
+                Ok(StepDisposition::Finished(outcome))
+            }
         }
     }
 
@@ -280,8 +318,9 @@ where
         &self,
         command: ExecuteStepCommand,
     ) -> Result<StepReportDto, ApplicationError> {
-        let snapshot = self.screen.read_screen()?;
-        let context = StepContext::new(command.run_id(), command.step_index(), snapshot);
+        let context = StepContext::new(
+            command.run_id(), command.step_index(), self.read_screen()?, command.grant(),
+        );
 
         match command.decision().action() {
             None => Ok(StepReportDto::finished(
@@ -292,12 +331,10 @@ where
                 self.clock.now(),
             )),
             Some(action) => {
-                let resolved = ResolvedAction::on_screen(action.clone(), context.screen())
-                    .ok_or(ApplicationError::Device)?;
-                let outcome = match self.policy.evaluate(&resolved, &context) {
-                    PolicyVerdict::Allow => self.executor.perform(&resolved)?.to_step_outcome(),
-                    PolicyVerdict::Block { .. } | PolicyVerdict::RequireApproval { .. } =>
-                        shared_api_domain::StepOutcome::PolicyBlocked,
+                let attempt = self.attempt(action.clone(), command.loan_id(), &context).await?;
+                let outcome = match attempt {
+                    StepDisposition::Finished(outcome) => outcome,
+                    StepDisposition::AwaitApproval(_) => StepOutcome::PolicyBlocked,
                 };
                 Ok(StepReportDto::executed(
                     command.correlation_id(),
@@ -310,6 +347,12 @@ where
             }
         }
     }
+}
+
+/// The loop can park a request before recording a step.
+pub(crate) enum StepDisposition {
+    Finished(StepOutcome),
+    AwaitApproval(ApprovalKind),
 }
 
 // crates/circulation/application/src/orchestration/handlers/decide_approval_handler.rs
@@ -467,7 +510,8 @@ where
 
         if let Some(mut run) = self.runs.find_waiting_approval(command.approval_id()).await? {
             match command.decision() {
-                ApprovalDecision::Approved => run.resume(self.clock.now())?,
+                ApprovalDecision::Approved =>
+                    run.acknowledge_approval(command.approval_id(), self.clock.now())?,
                 ApprovalDecision::Denied => run.transition(RunStatus::Cancelled, self.clock.now())?,
             }
             self.runs.save(&run).await?;

@@ -71,13 +71,22 @@ description = "Stores the dependencies the composition root chose; it performs n
 [[methods.common]]
 name = "run"
 visibility = "pub"
-signature = "pub async fn run<B>(&self, run: &mut CirculationRun, scope: &RouteScope, build_request: &B) -> Result<RunStatusDto, ApplicationError> where B: Fn(&StepContext, &CirculationRun) -> Result<DecisionRequest, ApplicationError> + Sync"
+signature = """
+pub async fn run<B>(
+    &self, run: &mut CirculationRun, scope: &RouteScope, build_request: &B,
+) -> Result<RunStatusDto, ApplicationError>
+where
+    B: Fn(&StepContext, &CirculationRun) -> Result<DecisionRequest, ApplicationError> + Sync
+"""
 description = "The inner observe-decide-act loop: observes, asks policy then the verified route then decision, executes an allowed action, records the step and ends on a terminal status"
 
 [[methods.common]]
 name = "execute"
 visibility = "pub"
-signature = "pub async fn execute(&self, command: ExecuteDeviceStepCommand) -> Result<DeviceStepResultDto, ApplicationError>"
+signature = """
+pub async fn execute(&self, command: ExecuteDeviceStepCommand)
+    -> Result<DeviceStepResultDto, ApplicationError>
+"""
 description = "ExecuteDeviceStepApplicationService: admission, at-most-once, route verification, replay/divergence, decide fallback, slot extraction and the one redacted result"
 
 # ============================================================
@@ -127,7 +136,7 @@ secondary_sort = "alphabetical"
 # DOCUMENTATION
 # ============================================================
 [documentation]
-comment_structure_ref = "comment-structures/shared/_template/application/orchestration/services/"
+comment_structure_ref = "comment-structures/application/orchestration/services/"
 use_comment_structure = true
 
 # ============================================================
@@ -192,11 +201,15 @@ output_example = """
 use shared_common_domain::RunStatus;
 use shared_kernel_domain::Clock;
 use shared_step_domain::{
-    DecisionService, PolicyService, PolicyVerdict, RouteService, StepContext,
+    DecisionService, PolicyService, RouteService, StepContext,
 };
 use circulation_domain::interfaces::technical_contracts::{ActionExecutor, ScreenSource};
 use circulation_domain::models::aggregates::CirculationRun;
 use shared_step_domain::interfaces::technical_contracts::RunObserver;
+
+use circulation_domain::interfaces::repositories::CirculationRunRepository;
+use shared_step_domain::interfaces::services::ReplyTargetService;
+use crate::orchestration::handlers::execute_step_handler::{ExecuteStepHandler, StepDisposition};
 
 use crate::dtos::RunStatusDto;
 use crate::errors::ApplicationError;
@@ -204,7 +217,8 @@ use crate::errors::ApplicationError;
 /*
 Purpose: RunCirculationApplicationService is the circulation module's use-case orchestrator: it runs
 one
-device run's observe-decide-act loop, in the order PolicyService -> RouteService -> DecisionService,
+device run's observe-decide-act loop, using route replay, decision fallback and policy before
+execution,
 consumes the run's StepBudget once per finished step, executes an allowed action through
 ActionExecutor, reports each step through RunObserver and ends the run on a terminal status. It
 owns the only loop and the only cascade order in the SDK; no handler re-implements either. It is
@@ -231,13 +245,13 @@ Infrastructure Dependencies:
 - `routes: R where R: RouteService`: the route replay stage
 - `decisions: D where D: DecisionService`: the decision cascade
 - `observer: O where O: RunObserver`: the report-only run observer
-- `clock: C where C: Clock`: the timestamp source
+- The step handler owns the clock and resolves notification targets through ReplyTargetService
+- The run repository supplies pending requests and saves the waiting state
 
-Workflow Description: (1) Check the budget; when exhausted, end the run. (2) Read the screen.
-(3) Evaluate the candidate action through policy. (4) On Block, report PolicyBlocked and finish
-the step. (5) On RequireApproval, transition to AwaitingApproval and stop. (6) On Allow, ask the
-route stage; a hit replays, a miss asks the decision stage. (7) Execute the action, record the
-step, report it and loop. Every failure returns early through ?.
+Workflow Description: Check the budget and observe the screen. Replay a route or ask the
+decision stage. The step handler resolves the candidate and applies policy before execution.
+Park and save a matching approval request, or record the completed outcome and notify the
+observer. A missing target consumes one step without reaching the executor.
 
 Transaction Management: N/A - no transaction here: each repository call is its own unit of work,
 and the run's save happens after the step is recorded.
@@ -266,7 +280,7 @@ Usage Context:
 - CirculationFacade's methods delegate every command to this service
 
 Generics: S: ScreenSource, A: ActionExecutor, P: PolicyService, R: RouteService,
-D: DecisionService, O: RunObserver, C: Clock
+D: DecisionService, O: RunObserver, C: Clock, T: ReplyTargetService, U: CirculationRunRepository
 
 Lifetimes: None
 
@@ -280,24 +294,9 @@ Domain_expert: Product Owner
 Related_tickets: N/A
 */
 #[derive(Clone)]
-pub struct RunCirculationApplicationService<S, A, P, R, D, O, C>
-where
-    S: ScreenSource,
-    A: ActionExecutor,
-    P: PolicyService,
-    R: RouteService,
-    D: DecisionService,
-    O: RunObserver,
-    C: Clock,
-{
-    /// The device read port
-    screen: S,
-
-    /// The device write port
-    executor: A,
-
-    /// The deterministic policy stage
-    policy: P,
+pub struct RunCirculationApplicationService<S, A, P, T, C, R, D, O, U> {
+    /// Observes the screen, applies policy and performs an allowed action.
+    steps: ExecuteStepHandler<S, A, P, T, C>,
 
     /// The route replay stage
     routes: R,
@@ -308,8 +307,8 @@ where
     /// The report-only run observer
     observer: O,
 
-    /// The timestamp source
-    clock: C,
+    /// Supplies backend-issued requests and persists the parked run.
+    runs: U,
 }
 
 /*
@@ -332,7 +331,7 @@ Error Handling: Methods return Result<_, ApplicationError>; a device failure is 
 block is a report, and a decision failure maps through DecisionError.
 
 Methods Overview:
-`new()`: stores the seven dependencies
+`new()`: stores the step handler, route and decision stages, observer and run store
 `run()`: runs the loop until a terminal status or an error
 `resume()`: continues a AwaitingApproval run after the decision arrives
 
@@ -348,7 +347,7 @@ Review_date: N/A
 Domain_expert: Product Owner
 Related_tickets: N/A
 */
-impl<S, A, P, R, D, O, C> RunCirculationApplicationService<S, A, P, R, D, O, C>
+impl<S, A, P, T, C, R, D, O, U> RunCirculationApplicationService<S, A, P, T, C, R, D, O, U>
 where
     S: ScreenSource,
     A: ActionExecutor,
@@ -357,13 +356,15 @@ where
     D: DecisionService,
     O: RunObserver,
     C: Clock,
+    T: ReplyTargetService,
+    U: CirculationRunRepository,
 {
     /*
-    Purpose: Stores the seven dependencies the composition root chose. It performs no I/O and no
-    validation; the wiring has already built every concrete port and stage.
+    Purpose: Stores the step handler, route and decision stages, observer and run store.
+    The wiring has already built each dependency.
 
     Parameters:
-    - `screen, executor, policy, routes, decisions, observer, clock`: the seven dependencies
+    - `steps, routes, decisions, observer, runs`: the stages and persistence ports
 
     Returns: Self
 
@@ -382,22 +383,18 @@ where
     Related_tickets: N/A
     */
     pub fn new(
-        screen: S,
-        executor: A,
-        policy: P,
+        steps: ExecuteStepHandler<S, A, P, T, C>,
         routes: R,
         decisions: D,
         observer: O,
-        clock: C,
+        runs: U,
     ) -> Self {
         Self {
-            screen,
-            executor,
-            policy,
+            steps,
             routes,
             decisions,
             observer,
-            clock,
+            runs,
         }
     }
 
@@ -456,21 +453,24 @@ where
         -> Result<shared_step_domain::models::value_objects::DecisionRequest, ApplicationError>
         + Sync,
     {
+        if scope.loan_id() != run.loan_id() {
+            return Err(ApplicationError::Validation(vec![crate::errors::ValidationError::new(
+                "loan_id", "route scope must belong to the active run",
+            )]));
+        }
         loop {
             if run.status() != RunStatus::Running {
                 return Ok(RunStatusDto::from_run(run));
             }
             if run.budget().exhausted() {
-                run.transition(RunStatus::Failed, self.clock.now())?;
+                run.transition(RunStatus::Failed, self.steps.now())?;
+                self.runs.save(run).await?;
                 return Err(ApplicationError::BudgetExhausted);
             }
 
-            let snapshot = self.screen.read_screen()?;
-            let step_index = run
-                .current_step()
-                .map(|index| index.next())
-                .unwrap_or_default();
-            let context = StepContext::new(run.run_id(), step_index, snapshot);
+            let snapshot = self.steps.read_screen()?;
+            let step_index = run.next_step_index();
+            let context = StepContext::new(run.run_id(), step_index, snapshot, run.grant());
             let route = self
                 .routes
                 .next_step(scope, step_index.as_u32(), &context.screen().fingerprint())
@@ -483,34 +483,27 @@ where
                 self.decisions.decide(&request).await?.action().cloned()
             };
             let Some(action) = action else {
-                run.transition(RunStatus::Done, self.clock.now())?;
+                run.transition(RunStatus::Done, self.steps.now())?;
+                self.runs.save(run).await?;
                 return Ok(RunStatusDto::from_run(run));
             };
-            let candidate = shared_actions_domain::models::aggregates::ResolvedAction::on_screen(
-                action, context.screen()).ok_or(ApplicationError::Device)?;
-
-            match self.policy.evaluate(&candidate, &context) {
-                PolicyVerdict::Block { .. } => {
-                    let outcome = shared_api_domain::StepOutcome::PolicyBlocked;
-                    run.record_step(context.step_index(), outcome, self.clock.now())?;
-                    self.observer.on_step_finished(run.run_id(), context.step_index(), outcome);
+            match self.steps.attempt(action, run.loan_id(), &context).await? {
+                StepDisposition::Finished(outcome) => {
+                    run.record_step(step_index, outcome, self.steps.now())?;
+                    self.runs.save(run).await?;
+                    self.observer.on_step_finished(run.run_id(), step_index, outcome);
                 }
-                PolicyVerdict::RequireApproval { .. } => {
-                    run.transition(RunStatus::AwaitingApproval, self.clock.now())?;
+                StepDisposition::AwaitApproval(kind) => {
+                    let request = self.runs.pending_approval(run, step_index, kind).await?;
+                    if request.kind() != kind {
+                        return Err(circulation_domain::errors::CirculationRunError::InvalidApproval
+                            .into());
+                    }
+                    let mut parked = run.clone();
+                    parked.park_on_approval(request, self.steps.now())?;
+                    self.runs.save(&parked).await?;
+                    *run = parked;
                     return Ok(RunStatusDto::from_run(run));
-                }
-                PolicyVerdict::Allow => {
-                    let outcome = self.executor.perform(&candidate)?;
-                    run.record_step(
-                        context.step_index(),
-                        outcome.to_step_outcome(),
-                        self.clock.now(),
-                    )?;
-                    self.observer.on_step_finished(
-                        run.run_id(),
-                        context.step_index(),
-                        outcome.to_step_outcome(),
-                    );
                 }
             }
         }
@@ -959,6 +952,7 @@ use rules_domain::specifications::no_capture_on_secret_screen_specification::{
     NoCaptureOnSecretScreenSpecification,
 };
 use shared_actions_domain::models::aggregates::ResolvedAction;
+use shared_screen_domain::models::value_objects::OutlineBuilder;
 use shared_step_domain::{PolicyReason, PolicyVerdict, StepContext};
 
 /*
@@ -1023,16 +1017,26 @@ impl EvaluateActionApplicationService {
                 context.screen().field_class(node.id()),
             _ => context.screen().field_class(context.screen().root()),
         };
-        if !ActionPermittedSpecification::new().is_satisfied_by(action.action(), field_class) {
-            let reason = if matches!(action.action().kind(), ActionKind::SendDueNotice) {
-                // The two-argument check has no grant for a send-notice action.
-                PolicyReason::MissingSendMessageApproval
-            } else if field_class.is_secret() {
-                PolicyReason::SecretFieldOnScreen
-            } else if field_class.is_final_confirmation() {
+        let grants = context.granted_approvals();
+        let required = ApprovalRequiredSpecification::new().required_kind(action.action());
+        if action.action().kind() == ActionKind::SendDueNotice
+            && !required.is_some_and(|kind| grants.contains(&kind))
+        {
+            return PolicyVerdict::Block { reason: PolicyReason::MissingSendMessageApproval };
+        }
+        if field_class.is_secret() {
+            return PolicyVerdict::Block { reason: PolicyReason::SecretFieldOnScreen };
+        }
+        let Ok(outline) = OutlineBuilder::new().build(context.screen()) else {
+            return PolicyVerdict::Block { reason: PolicyReason::TargetOutOfBounds };
+        };
+        if !ActionPermittedSpecification::new().is_satisfied_by_outline(
+            action.action(), &outline, grants,
+        ) {
+            let reason = if field_class.is_final_confirmation() {
                 PolicyReason::PaymentConfirmationOnScreen
             } else {
-                PolicyReason::MissingSendMessageApproval
+                PolicyReason::TargetOutOfBounds
             };
             return PolicyVerdict::Block { reason };
         }
@@ -1046,8 +1050,7 @@ impl EvaluateActionApplicationService {
             };
         }
 
-        let approval = ApprovalRequiredSpecification::new();
-        if let Some(kind) = approval.required_kind(action.action()) {
+        if let Some(kind) = required.filter(|kind| !grants.contains(kind)) {
             return PolicyVerdict::RequireApproval { kind };
         }
 
@@ -1083,7 +1086,7 @@ mod tests {
         let screen = ScreenSnapshot::new(
             tree, id, ScreenFingerprint::from_bytes([0; 32]), [(id, class)].into(), [].into(),
         );
-        Ok(StepContext::new(RunId::from_bytes([0; 16]), StepIndex::new(0), screen))
+        Ok(StepContext::new(RunId::from_bytes([0; 16]), StepIndex::new(0), screen, None))
     }
 
     #[test]

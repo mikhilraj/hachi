@@ -112,7 +112,7 @@ secondary_sort = "alphabetical"
 # DOCUMENTATION
 # ============================================================
 [documentation]
-comment_structure_ref = "comment-structures/shared/_template/domain/models/value_objects/"
+comment_structure_ref = "comment-structures/domain/models/value_objects/"
 use_comment_structure = true
 
 # ============================================================
@@ -345,7 +345,7 @@ MAX_STEPS_PER_TASK because the device budget is tighter (DEVICE_MAX_STEPS_PER_RU
 run may be resumed with less budget than it started with.
 
 Invariants:
-- remaining never increases and never goes below zero
+- remaining starts within 0..=DEVICE_MAX_STEPS_PER_RUN and never increases
 - exhausted() is true exactly when remaining == 0
 
 Business Implications:
@@ -382,9 +382,12 @@ pub struct StepBudget {
 }
 
 impl StepBudget {
-    /// Builds a budget with `max` units; a zero budget is exhausted at once.
-    pub fn new(max: u32) -> Self {
-        Self { remaining: max }
+    /// Validates the device cap. Zero represents an already exhausted budget.
+    pub fn new(max: u32) -> Result<Self, crate::errors::StepBudgetError> {
+        if max > shared_screen_domain::constants::DEVICE_MAX_STEPS_PER_RUN {
+            return Err(crate::errors::StepBudgetError);
+        }
+        Ok(Self { remaining: max })
     }
 
     /// Returns the units left.
@@ -727,20 +730,20 @@ impl RouteScope {
 }
 
 // crates/shared/step/domain/src/models/value_objects/step_context.rs
-use shared_api_domain::StepIndex;
+use shared_api_domain::{ApprovalKind, StepIndex};
 use shared_common_domain::models::types::identifiers::RunId;
 use shared_screen_domain::models::aggregates::ScreenSnapshot;
 
 /*
 Purpose: StepContext is the context the policy and route stages evaluate one step in: the active
 run id, the step index and the bounded ScreenSnapshot observed for this iteration. The policy
-service takes it by reference and returns a verdict; nothing here performs I/O. The task's consent
-snapshot and grant are enforced by the consent service before this value is built.
+service reads the acknowledged approval for this step after consent has been checked.
 
 Fields:
 - run_id: the active device run id
 - step_index: the step's position in the run
 - screen: the bounded ScreenSnapshot observed for this iteration
+- grant: the pending step’s backend-acknowledged approval, if any
 
 Business Implications:
 - The policy stage judges the exact screen snapshot the loop observed
@@ -751,7 +754,7 @@ Usage Context:
 - RunCirculationApplicationService and ExecuteStepHandler
 
 Methods Overview:
-`new()`: stores the run id, step index and screen snapshot
+`new()`: stores the run id, step index, screen snapshot and acknowledged grant
 `run_id()`, `step_index()`, `screen()`: read-only access
 
 Generics: None
@@ -776,16 +779,30 @@ pub struct StepContext {
 
     /// The bounded ScreenSnapshot observed for this iteration
     screen: ScreenSnapshot,
+
+    /// The grant for this step, cleared by the run when it records the outcome.
+    grant: Option<ApprovalKind>,
 }
 
 impl StepContext {
     /// Builds the step context from values the loop already observed.
-    pub fn new(run_id: RunId, step_index: StepIndex, screen: ScreenSnapshot) -> Self {
+    pub fn new(
+        run_id: RunId,
+        step_index: StepIndex,
+        screen: ScreenSnapshot,
+        grant: Option<ApprovalKind>,
+    ) -> Self {
         Self {
             run_id,
             step_index,
             screen,
+            grant,
         }
+    }
+
+    /// Returns the approvals applicable to this step for the outline permission check.
+    pub fn granted_approvals(&self) -> &[ApprovalKind] {
+        self.grant.as_slice()
     }
 
     /// Returns the active run id.
