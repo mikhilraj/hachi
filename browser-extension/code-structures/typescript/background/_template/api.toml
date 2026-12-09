@@ -1104,9 +1104,9 @@ from the expiry alarm and from verify, an alarm expiry without the API base URL,
 failure, a gate storage failure reaching only its own caller as STORAGE_UNAVAILABLE even beside a
 call that shares its correlation id and after expiry's own clear or marker write failed, an
 AbortError from a preflight read and a caller abort during a failing preflight read staying aborted,
-per-call signals linked by hand with AbortSignal.any absent, a stream refused before its signal is
-read, a caller abort during a Retry-After wait, a cold status read, a bearer without a deadline, an
-empty session area, fresh sign-in and explicit sign-out.
+per-call signals linked by hand with AbortSignal.any absent, a stream refused before any read of
+its request or signal, a caller abort during a Retry-After wait, a cold status read, a bearer
+without a deadline, an empty session area, fresh sign-in and explicit sign-out.
 
 ## Provides
 - The 401 ordering cases for the session owner's queue, its settled hook and its expiry gate
@@ -1115,7 +1115,7 @@ empty session area, fresh sign-in and explicit sign-out.
 - The per-attempt gate cases: a held client and a retry past the deadline abort before the network
 - The gate failure cases: a storage failure rejects only its own call; an AbortError stays aborted
 - The signal cases: each call links its caller by hand, without AbortSignal.any, leaving no listener
-- The stream case: openStream rejects at once, before it reads its signal, so it never sends
+- The stream case: openStream rejects before it reads its request or signal, so it never sends
 - The transport-free expiry cases: the alarm expires a session with no API base URL and logs once
 
 ## Architecture Layer: tests
@@ -1284,6 +1284,12 @@ function success(): Response {
 function rateLimited(): Response {
   const body = { status: "error", error: { code: "RATE_LIMITED", message: "test limit" } };
   return new Response(JSON.stringify(body), { status: 429, headers: { "Retry-After": "2" } });
+}
+
+/** Records one read of a stream request and throws, so a stream that touches its request fails. */
+function refuseRead(reads: (string | symbol)[], key: string | symbol): never {
+  reads.push(key);
+  throw new Error(`openStream read its request: ${String(key)}`);
 }
 
 /** Opens a fresh owner module, so each case starts from a cold wake over the stored values. */
@@ -1903,7 +1909,7 @@ describe("backgroundSession and a 401", () => {
     }
   });
 
-  it("refuses a stream before reading its signal when AbortSignal.any is absent", async () => {
+  it("refuses a stream before reading its request when AbortSignal.any is absent", async () => {
     const any = Object.getOwnPropertyDescriptor(AbortSignal, "any");
     Reflect.deleteProperty(AbortSignal, "any");
 
@@ -1912,14 +1918,25 @@ describe("backgroundSession and a 401", () => {
       const owner = await openOwner();
       const client = await owner.apiClient();
       const caller = new AbortController();
-      const stream = client.openStream({
+      const target: Parameters<typeof client.openStream>[0] = {
         path: PATH_LOANS,
         accept: "text/event-stream",
         correlationId: "test-stream-id",
         signal: caller.signal,
+      };
+      // Every read, key check or key listing throws, so reading the signal first fails here, and
+      // so does stripping the signal before delegating to api-client's own openStream.
+      const reads: (string | symbol)[] = [];
+      const request = new Proxy(target, {
+        get: (_target, key) => refuseRead(reads, key),
+        has: (_target, key) => refuseRead(reads, key),
+        ownKeys: () => refuseRead(reads, "ownKeys"),
+        getOwnPropertyDescriptor: (_target, key) => refuseRead(reads, key),
       });
+      const stream = client.openStream(request);
 
       await expect(stream).rejects.toMatchObject({ kind: "aborted" });
+      expect(reads).toEqual([]);
       expect(sent).toEqual([]);
       expect(getEventListeners(caller.signal, "abort")).toHaveLength(0);
       expect(getEventListeners(client.generationSignal, "abort")).toHaveLength(0);
