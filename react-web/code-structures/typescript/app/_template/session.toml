@@ -3,9 +3,10 @@
 # ============================================================
 # The session gate, the session-scoped query store and the one sign-out teardown: signOutNow has
 # the Session retire the bearer, then detachSession deletes pending OIDC values, publishes a fresh
-# query client, cancels and clears only the detached one, aborts the streams and stops the redactor
-# worker before any listener runs or any await; the Session's expiry drop runs the same teardown,
-# the gate's onExpired only presents the expiry, and useSignOut adapts the flow to React.
+# query client, starts the redactor stop, aborts the streams registered so far and only then cancels
+# and clears the detached client, all before any listener runs or any await; the Session's expiry
+# drop and a login that replaces a held bearer run the same teardown, the gate's onExpired only
+# presents the expiry, and useSignOut adapts the flow to React.
 # Source: stack/_blueprints/react-web.md section 4.1-4.2, section 6, section 7, section 8;
 # _cross_target design-rules and the comment structures of this folder.
 
@@ -15,9 +16,10 @@ layer = "app"
 description = '''
 The session gate, the session-scoped query store and the one sign-out teardown: signOutNow has the
 Session retire the bearer, then detachSession deletes pending OIDC values, publishes a fresh query
-client, cancels and clears only the detached one, aborts the streams and stops the redactor worker
-before any listener runs or any await; the Session's expiry drop runs the same teardown, the gate's
-onExpired only presents the expiry, and useSignOut adapts the flow to React.
+client, starts the redactor stop, aborts the streams registered so far and only then cancels and
+clears the detached client, all before any listener runs or any await; the Session's expiry drop
+and a login that replaces a held bearer run the same teardown, the gate's onExpired only presents
+the expiry, and useSignOut adapts the flow to React.
 '''
 typescript_type = "component, React hook and plain function"
 file_pattern = "SessionGate.tsx, useSignOut.ts, signOutNow.ts, sessionQueryClient.ts"
@@ -100,6 +102,7 @@ allowed_secondary = [
   "SignOutDependencies",
   "detachSession",
   "SessionQueryClient",
+  "SessionCache",
 ]
 barrel = '''
 The app layer has no barrel: main.tsx, routes/_authenticated.tsx and public auth routes import
@@ -334,20 +337,24 @@ output_example_sign_out_now = '''
 /*
 # Sign Out Now
 The one plain sign-out flow, callable outside React, and its synchronous teardown step. The
-Session retires the bearer, then `detachSession` deletes pending OIDC values, publishes a fresh
-session query client before anything can run an abort listener, cancels and clears only the
-detached outgoing client, aborts every stream and starts the redactor stop, and only then does the
-Session end the outgoing generation and notify its listeners. A listener that starts the next
-sign-in, even from a query's abort listener, never reads the outgoing cache, sends the outgoing
-bearer or finds the outgoing PKCE transaction, and nothing clears the next user's cache, OIDC
-values or token. Every step runs in its own guard, so one failing step never skips the rest. The
-API client's 401 hook and the sign-out button run `signOutNow`; the Session's expiry drop runs
-`detachSession` through its `onExpire` option.
+Session retires the bearer, then `detachSession` takes the outgoing user's state before it runs
+anything that can call back: it deletes pending OIDC values, publishes a fresh session query
+client, starts the redactor stop and aborts the streams registered so far, and only then cancels
+and clears the detached outgoing client, whose abort listeners run last; the Session then ends the
+outgoing generation and notifies its listeners. A listener that starts the next sign-in, even from
+a query's abort listener, never reads the outgoing cache, sends the outgoing bearer or finds the
+outgoing PKCE transaction, and nothing stops the next user's stream or worker or clears their
+cache, OIDC values or token. Every step runs in its own guard, so one failing step never skips the
+rest, and the returned promise waits for both the worker stop and the cancellations before it
+reports the first failure. The API client's 401 hook and the sign-out button run `signOutNow`; the
+Session's expiry drop and a login that replaces a held bearer run `detachSession` through its
+`onExpire` and `onReplace` options.
 
 ## Provides
 - `signOutNow`: the plain sign-out flow that clears the cache, streams, worker, OIDC values and
   token,
-- `detachSession`: the synchronous teardown shared by `signOutNow` and the Session's expiry drop,
+- `detachSession`: the synchronous teardown shared by `signOutNow`, the Session's expiry drop and
+  a login that replaces a held bearer,
 - `SignOutDependencies`: what the composition root and `useSignOut` pass in, constructed once per
   app.
 
@@ -381,8 +388,8 @@ import type { SessionQueryClient } from "./sessionQueryClient";
  *   shares,
  * - `queryClients`: the session-scoped query store, which publishes a fresh client before the
  *   outgoing one is cancelled and cleared, after the bearer is retired and before any listener,
- * - `abortStreams`: aborts every open stream and stream retry of the signed-out user, in the same
- *   teardown step,
+ * - `abortStreams`: aborts every stream and stream retry registered so far, the signed-out user's;
+ *   the registry takes them all before it aborts one, so a stream an abort listener opens survives,
  * - `clearPendingOidcValues`: deletes a pending PKCE transaction, a no-op in the user web app,
  * - `redactor`: the optional worker client, which only the user web app has.
  *
@@ -404,7 +411,7 @@ export type SignOutDependencies = {
   readonly session: Session;
   /** The session-scoped query store; only the client it detaches is cancelled and cleared. */
   readonly queryClients: SessionQueryClient;
-  /** Aborts every open stream and stream retry of the signed-out user, before any listener runs. */
+  /** Aborts the streams registered so far; one an abort listener opens meanwhile stays open. */
   readonly abortStreams: () => void;
   /** Deletes a pending PKCE transaction, a no-op in the user web app. */
   readonly clearPendingOidcValues: () => void;
@@ -425,9 +432,9 @@ const SIGN_OUT_WORKER_TIMEOUT_MS = 1_000;
  * Purpose:
  * Runs the one sign-out flow without React, with every state change before its first await:
  * `beginSignOut` retires the bearer, runs `detachSession` (the pending OIDC values, a fresh query
- * client, the detached client's cancellation and clear, the stream abort and the redactor stop)
+ * client, the redactor stop, the stream abort and the detached client's cancellation and clear)
  * and only then ends the outgoing generation and notifies, so no listener sees the outgoing
- * bearer, cache or PKCE transaction. The await only lets the cancellations and the worker stop
+ * bearer, cache or PKCE transaction. The await only lets the worker stop and the cancellations
  * settle.
  *
  * Parameters:
@@ -439,23 +446,23 @@ const SIGN_OUT_WORKER_TIMEOUT_MS = 1_000;
  * bearer, the cache and the OIDC values were gone before its first await.
  *
  * Errors:
- * A failing teardown step rejects after the later steps ran, the generation ended and the awaits
- * settled; the bearer is retired before any step runs, so no failure keeps it, and a hung redactor
- * is abandoned at the deadline.
+ * A failing teardown step rejects with the first failure after the later steps ran, the
+ * generation ended and both awaits settled; the bearer is retired before any step runs, so no
+ * failure keeps it, and a hung redactor is abandoned at the deadline.
  *
  * Side Effects:
  * Retires the bearer and its stored copy, deletes the one-time PKCE values, publishes a fresh query
- * client, cancels and clears the detached one, aborts the streams and starts the worker's
- * termination synchronously, before the Session ends the outgoing generation and notifies;
- * afterwards it changes no shared state, so a newer sign-in's cache, OIDC values and token are
- * never touched.
+ * client, starts the worker's termination, aborts the streams registered so far and cancels and
+ * clears the detached client synchronously, before the Session ends the outgoing generation and
+ * notifies; afterwards it changes no shared state, so a newer sign-in's cache, streams, worker,
+ * OIDC values and token are never touched.
  *
  * Type Parameters:
  * None
  *
  * Execution Context:
  * The main thread; it is called by `useSignOut` and by the `onUnauthorized` 401 path, never from
- * a worker; an expiry runs `detachSession` inside the Session instead.
+ * a worker; an expiry and a replacing login run `detachSession` inside the Session instead.
  *
  * Created_on: 27th-Oct-2026
  * Created_by: Rusty
@@ -479,33 +486,38 @@ export async function signOutNow({
 
 /**
  * Purpose:
- * Runs the one synchronous teardown of the outgoing user's state, shared by `signOutNow` and the
- * Session's expiry drop: it deletes the pending OIDC values, publishes a fresh session query
- * client, cancels and clears only the detached outgoing client, aborts the streams and starts the
- * redactor stop, each step guarded so a failing one never skips the rest.
+ * Runs the one synchronous teardown of the outgoing user's state, shared by `signOutNow`, the
+ * Session's expiry drop and a login that replaces a held bearer: it deletes the pending OIDC
+ * values, publishes a fresh session query client, starts the redactor stop and aborts the streams
+ * registered so far, and only then cancels and clears the detached outgoing client, so every step
+ * that runs an abort listener comes after the steps that take the outgoing state, each step
+ * guarded so a failing one never skips the rest.
  *
  * Parameters:
  * - `teardown`: the session query store, the stream abort, the OIDC clear and the optional
  *   redactor, everything `SignOutDependencies` holds but the Session.
  *
  * Returns:
- * A promise that settles once the outgoing client's cancellations and the redactor's stop
- * settled, and rejects with the first failing step's error only then.
+ * A promise that settles once both the redactor's stop and the outgoing client's cancellations
+ * settled, whichever fails, and then rejects with the failure a step recorded synchronously, else
+ * with the first rejected wait in step order.
  *
  * Errors:
  * Never throws synchronously, so the Session's transition always reaches its abort and its
  * notification; a failing step is the returned promise's rejection.
  *
  * Side Effects:
- * Deletes the one-time PKCE values, replaces the current QueryClient, cancels and clears the
- * detached one, aborts the streams and starts the worker's termination, all before it returns.
+ * Deletes the one-time PKCE values, replaces the current QueryClient, starts the worker's
+ * termination, aborts the streams registered so far and cancels and clears the detached client,
+ * all before it returns.
  *
  * Type Parameters:
  * None
  *
  * Execution Context:
- * The main thread, synchronously inside `beginSignOut`'s detach step or the Session's expiry
- * drop, before the outgoing generation ends and before any subscriber runs.
+ * The main thread, synchronously inside `beginSignOut`'s detach step, the Session's expiry drop
+ * or its replacing `beginLogin`, before the outgoing generation ends and before any subscriber
+ * runs.
  *
  * Created_on: 8th-Dec-2026
  * Created_by: Rusty
@@ -531,25 +543,32 @@ export function detachSession({
     }
   };
   let outgoing: QueryClient | undefined;
-  let cancelled: Promise<void> = Promise.resolve();
   let stopped: Promise<void> = Promise.resolve();
+  let cancelled: Promise<void> = Promise.resolve();
   step(clearPendingOidcValues);
   step(() => {
     outgoing = queryClients.detach();
   });
+  step(() => {
+    stopped = stopRedactor(redactor);
+  });
+  step(abortStreams);
   step(() => {
     cancelled = outgoing?.cancelQueries() ?? cancelled;
   });
   step(() => {
     outgoing?.clear();
   });
-  step(abortStreams);
-  step(() => {
-    stopped = stopRedactor(redactor);
+  const recorded = failure;
+  return Promise.allSettled([stopped, cancelled]).then((results) => {
+    let first = recorded;
+    for (const result of results) {
+      if (first === undefined && result.status === "rejected") {
+        first = { error: result.reason };
+      }
+    }
+    return first === undefined ? undefined : Promise.reject(first.error);
   });
-  const failed = failure;
-  const settled = Promise.all([cancelled, stopped]).then(() => undefined);
-  return failed === undefined ? settled : settled.then(() => Promise.reject(failed.error));
 }
 
 /** Starts the redactor's signOut now and settles when it does or at the deadline, if sooner. */
@@ -579,14 +598,17 @@ function stopRedactor(redactor: SignOutDependencies["redactor"]): Promise<void> 
 output_example_session_query_client = '''
 /*
 # Session Query Client
-The app's session-scoped query cache: one QueryClient per signed-in session, published through a
-small store that `AppProviders`, the router context and the sign-out flow read. `detach()` puts a
-fresh client in place and notifies the store's listeners before it hands back the outgoing one,
-so the sign-out and the expiry teardown cancel and clear only that detached client: an abort
-listener the cancellation runs, even one that starts the next sign-in at once, can only read or
-fill the fresh client, and the next user's entries are never cleared by the outgoing teardown.
+The app's session-scoped query cache: one QueryClient per signed-in session, published with a key
+that grows with every replacement through a small store that `AppProviders`, the router context
+and the sign-out flow read. `detach()` puts a fresh client and the next key in place and notifies
+the store's listeners, each in its own guard, before it hands back the outgoing one, so the
+teardown cancels and clears only that detached client: an abort listener the cancellation runs,
+even one that starts the next sign-in at once, can only read or fill the fresh client, the next
+user's entries are never cleared by the outgoing teardown, and `AppProviders` remounts every query
+observer under the new key, so none keeps writing to the retired client.
 
 ## Provides
+- `SessionCache`: the store's snapshot, the current session's QueryClient and its key,
 - `SessionQueryClient`: the store of the current session's QueryClient, with its subscribe and
   detach,
 - `createSessionQueryClient`: builds that store around the app's QueryClient factory, once in
@@ -610,20 +632,54 @@ import type { QueryClient } from "@tanstack/react-query";
 
 /**
  * Purpose:
+ * One snapshot of the session query store: the current session's QueryClient and the key that
+ * changes with it, so `AppProviders` provides the client and remounts the query observers under
+ * the key whenever the client is replaced, and no mounted `useQuery` keeps the retired client.
+ *
+ * Properties:
+ * - `client`: the QueryClient of the current session, provided above the router and passed into
+ *   its context,
+ * - `key`: the store's replacement count, 0 for the first client and one more for each detach, the
+ *   React key of the query provider's subtree.
+ *
+ * Invariants:
+ * Only `detach()` creates a new snapshot, with a new client and a larger key, so a reader that
+ * compares snapshots by reference sees every replacement exactly once.
+ *
+ * Created_on: 9th-Dec-2026
+ * Created_by: Rusty
+ * Updated_on: N/A
+ * Updated_by: N/A
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Tech Lead
+ * Related_tickets: N/A
+ */
+export type SessionCache = {
+  /** The QueryClient of the current session, provided above the router and in its context. */
+  readonly client: QueryClient;
+  /** The replacement count, one more for each detach: the React key of the query subtree. */
+  readonly key: number;
+};
+
+/**
+ * Purpose:
  * The store of the current session's QueryClient: what `AppProviders` renders, what the router
  * context carries and what the sign-out flow detaches, so every reader reaches the same session's
  * cache and a teardown can never touch the next session's.
  *
  * Properties:
- * - `current`: returns the QueryClient of the current session, the snapshot every reader uses,
+ * - `current`: returns the current session's `SessionCache`, the one snapshot every reader uses,
  * - `subscribe`: adds a listener called after every replacement and returns the function that
  *   removes it,
- * - `detach`: publishes a fresh client, notifies the listeners and returns the outgoing one, which
- *   only the teardown that detached it may cancel and clear.
+ * - `detach`: publishes a fresh client under the next key, notifies every listener, each in its
+ *   own guard, and returns the outgoing client, which only the teardown that detached it may
+ *   cancel and clear.
  *
  * Invariants:
- * `current()` changes only inside `detach()`, and the fresh client is published before `detach()`
- * returns, so no cancellation of the outgoing client runs while it is still the current one.
+ * `current()` changes only inside `detach()`, its key grows by one each time, and the fresh client
+ * is published before `detach()` returns, so no cancellation of the outgoing client runs while it
+ * is still the current one and a throwing listener never stops the others or the teardown.
  *
  * Created_on: 8th-Dec-2026
  * Created_by: Rusty
@@ -635,11 +691,11 @@ import type { QueryClient } from "@tanstack/react-query";
  * Related_tickets: N/A
  */
 export type SessionQueryClient = {
-  /** Returns the current session's QueryClient, the one snapshot that every reader shares. */
-  readonly current: () => QueryClient;
+  /** Returns the current session's client and key, the one snapshot that every reader shares. */
+  readonly current: () => SessionCache;
   /** Adds a listener called after each replacement; the returned function removes it again. */
   readonly subscribe: (listener: () => void) => () => void;
-  /** Publishes a fresh client, notifies the listeners and returns the detached outgoing one. */
+  /** Publishes a fresh client and key, notifies each listener guarded, returns the outgoing one. */
   readonly detach: () => QueryClient;
 };
 
@@ -654,13 +710,15 @@ export type SessionQueryClient = {
  *   once per detach.
  *
  * Returns:
- * The `SessionQueryClient` store, holding a first client created at once.
+ * The `SessionQueryClient` store, holding a first client created at once under key 0.
  *
  * Errors:
- * None - a listener that throws propagates from `detach()` after the fresh client is published.
+ * None - a listener that throws is reported through `reportError` and never stops the other
+ * listeners, the returned outgoing client or the teardown that detached it.
  *
  * Side Effects:
- * Creates the first QueryClient; each `detach()` creates the next one and calls every listener.
+ * Creates the first QueryClient; each `detach()` creates the next one under the next key and calls
+ * every listener.
  *
  * Type Parameters:
  * None
@@ -678,10 +736,10 @@ export type SessionQueryClient = {
  * Related_tickets: N/A
  */
 export function createSessionQueryClient(create: () => QueryClient): SessionQueryClient {
-  let client = create();
+  let cache: SessionCache = { client: create(), key: 0 };
   const listeners = new Set<() => void>();
   return {
-    current: () => client,
+    current: () => cache,
     subscribe: (listener) => {
       listeners.add(listener);
       return () => {
@@ -689,10 +747,14 @@ export function createSessionQueryClient(create: () => QueryClient): SessionQuer
       };
     },
     detach: () => {
-      const outgoing = client;
-      client = create();
+      const outgoing = cache.client;
+      cache = { client: create(), key: cache.key + 1 };
       for (const listener of [...listeners]) {
-        listener();
+        try {
+          listener();
+        } catch (error: unknown) {
+          reportError(error);
+        }
       }
       return outgoing;
     },
@@ -736,8 +798,8 @@ import type { SignOutDependencies } from "./signOutNow";
  * Purpose:
  * Returns the one sign-out callback: it calls `signOutNow` with the composition root's
  * dependencies, which has the Session retire the token, then deletes pending OIDC values, swaps in
- * a fresh query client, cancels and clears the detached one, aborts the streams and stops the
- * redactor, each step in its own guard.
+ * a fresh query client, stops the redactor, aborts the streams and cancels and clears the detached
+ * client, each step in its own guard.
  *
  * Parameters:
  * - `dependencies`: the Session, the session query store, the stream abort, the OIDC clear and
@@ -750,9 +812,9 @@ import type { SignOutDependencies } from "./signOutNow";
  * A failing cleanup step rejects after the bearer was retired; `signOutNow` owns that ordering.
  *
  * Side Effects:
- * Retires the Session token, deletes the one-time PKCE values, replaces the query client, cancels
- * and clears the detached one, aborts streams, terminates the worker and then notifies the
- * Session's subscribers.
+ * Retires the Session token, deletes the one-time PKCE values, replaces the query client,
+ * terminates the worker, aborts streams, cancels and clears the detached client and then notifies
+ * the Session's subscribers.
  *
  * Execution Context:
  * The React render thread; the returned callback runs in the event handler that awaits it.
@@ -794,12 +856,16 @@ check = '''
 ✅ The TSDoc sections of the element templates present, stakeholder include last?
 ✅ Imports in the order React, TanStack, @{project}/*, relative, types?
 ✅ Does detachSession guard every teardown step, inside beginSignOut's detach and the Session's
-   onExpire?
+   onExpire and onReplace?
 ✅ Does beginSignOut retire the bearer before the step deletes the OIDC values, publishes a fresh
-   query client, cancels and clears only the detached one, aborts the streams and starts the
-   redactor's signOut, all before any listener?
-✅ Does it change no cache, OIDC value or token after the generation ends, so a listener's newer
-   sign-in, even one a query abort listener started, keeps its own?
+   query client, starts the redactor's signOut, aborts the streams registered so far and only
+   then cancels and clears the detached client, all before any listener?
+✅ Does it change no cache, stream, worker, OIDC value or token after the generation ends, so a
+   listener's newer sign-in, even one a query abort listener started, keeps its own?
+✅ Does detachSession wait for both the redactor stop and the cancellations (Promise.allSettled)
+   and then reject with the failure recorded first?
+✅ Does detach() report a throwing store listener and still notify the rest and return the
+   outgoing client, with a key that grows with every replacement?
 ✅ Does useSignOut call signOutNow with the composition root's dependencies rather than repeating
    the steps?
 ✅ Does the gate call the optional onExpired once for the Session's expired signed-out state, for

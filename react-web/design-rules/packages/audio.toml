@@ -53,7 +53,7 @@ imports = "Only @{project}/generated-types (MAX_AUDIO_CHUNK_BYTES and UploadAudi
 browser_native = "WebCodecs or MediaRecorder only; no wasm codec and no JS Opus library."
 capability = "Check AudioEncoder Opus, then MediaRecorder.isTypeSupported('audio/ogg;codecs=opus'), before showing the recorder (isOpusCaptureSupported is true for either path) and again in start() before getUserMedia(), which starts the chosen path or rejects with a NotSupportedError without a prompt; otherwise hide the recorder with a translated explanation."
 format = "Opus, mono, 48 kHz, 20 ms frames; the Ogg writer emits the Opus head with the encoder's pre-skip (from the encoder's OpusHead description or the fallback's own head, 312 samples when WebCodecs reports none) and the tags, counts each page's granule from its packets' TOC bytes and ends the last page at the pre-skip plus the captured samples, so a decoder plays exactly the recorded length."
-fallback = "MediaRecorder audio/ogg;codecs=opus when WebCodecs lacks Opus; its chunks are read back into Opus packets (OggPacketReader) and written into the capture's own Ogg writer, so the size check and the timing are the WebCodecs path's; no MP4 or WebM upload."
+fallback = "MediaRecorder audio/ogg;codecs=opus when WebCodecs lacks Opus, or when the document cannot load the opus-frames worklet: a rejected addModule() calls markWebCodecsUnavailable, closes that start's AudioContext and starts MediaRecorder on the same stream, and every later start and isOpusCaptureSupported() check selects the fallback (or no path) from then on; its chunks are read back into Opus packets (OggPacketReader) and written into the capture's own Ogg writer, so the size check and the timing are the WebCodecs path's; no MP4 or WebM upload."
 limit = "Stop before the next packet would make the Ogg blob exceed MAX_AUDIO_CHUNK_BYTES, counting the Ogg page headers and lacing values, and tell the user; stop at maxDurationMs with or without a callback, keeping the finished recording for stop(); the upload checks the same generated constant."
 upload = "PATH_COVERS multipart: the metadata part is UploadAudioRequest JSON, the audio part is audio/ogg."
 privacy = "No audio in IndexedDB, the Cache API or a FileSystem handle; the stream is stopped on every exit, including a start that stop() cancelled during the permission prompt, which releases the stream and the AudioContext it acquired, and a start that stop() cancelled while its worklet module loaded: the start records the stream and context before it awaits addModule(), stop() releases them before it resolves, and the start's resumed cleanup closes nothing twice. A start reserves itself before getUserMedia() and listens for pagehide from then on, so an overlapping start() rejects with an InvalidStateError and a hidden page cancels the start or ends the capture; a start records the release of each resource as it acquires it (the stream, the AudioContext, the node's port callback, the AudioEncoder, the processorerror listener, the timer, the MediaRecorder) and a start that fails on its own runs every recorded release and joins them into the shutdown promise before it gives up its reservation; an encoder, worklet or recorder error ends only the capture whose writer it feeds, never a later one; a processorerror ends the capture and removes both listeners; ending a capture disconnects the source, asks the worklet to drain and waits for its acknowledgement (1 s at most), so the last partial frame is encoded before the port is detached and the encoder flushed; and every concurrent stop() awaits the one shutdown promise that joins each pending AudioContext close and receives the capture's one recording promise."
@@ -79,7 +79,11 @@ code = '''
 // packages/audio/src/capture/VoiceRecorder.ts
 import { MAX_AUDIO_CHUNK_BYTES } from "@{project}/generated-types";
 
-import { OGG_OPUS_MIME_TYPE, opusCapturePath } from "../encoder/isOpusCaptureSupported";
+import {
+  OGG_OPUS_MIME_TYPE,
+  markWebCodecsUnavailable,
+  opusCapturePath,
+} from "../encoder/isOpusCaptureSupported";
 import { OggPacketReader, readOpusPreSkip } from "../ogg/OggPacketReader";
 import { OggWriter } from "../ogg/OggWriter";
 import opusFramesWorkletUrl from "../worklet/opus-frames.worklet.ts?worker&url";
@@ -205,6 +209,7 @@ export class VoiceRecorder {
         path === "webcodecs"
           ? await this.startWebCodecs(stream, starting, generation)
           : this.startMediaRecorder(stream, starting);
+      this.ensureCurrent(generation);
       starting.cleanups.length = 0;
       this.starting = null;
       this.capture = capture;
@@ -284,10 +289,22 @@ export class VoiceRecorder {
     generation: number,
   ): Promise<Capture> {
     const context = new AudioContext({ sampleRate: SAMPLE_RATE });
-    starting.cleanups.push(() => context.close().catch(() => undefined));
+    const closeContext = (): Promise<void> => context.close().catch(() => undefined);
+    starting.cleanups.push(closeContext);
     const rawUrl = new URL(opusFramesWorkletUrl, import.meta.url);
-    const workletUrl = this.options.createScriptUrl?.(rawUrl) ?? rawUrl.toString();
-    await context.audioWorklet.addModule(workletUrl);
+    try {
+      const workletUrl = this.options.createScriptUrl?.(rawUrl) ?? rawUrl.toString();
+      await context.audioWorklet.addModule(workletUrl);
+    } catch (error: unknown) {
+      markWebCodecsUnavailable();
+      const fallback = await opusCapturePath();
+      this.ensureCurrent(generation);
+      if (fallback !== "mediarecorder") {
+        throw error;
+      }
+      this.joinShutdown(closeContext());
+      return this.startMediaRecorder(stream, starting);
+    }
     this.ensureCurrent(generation);
     const source = context.createMediaStreamSource(stream);
     const workletCtor = globalThis.AudioWorkletNode;
@@ -299,6 +316,7 @@ export class VoiceRecorder {
     const ogg = new OggWriter();
     const sink = this.packetSink(ogg);
     let preSkip = DEFAULT_PRE_SKIP;
+    let open = true;
     const encoder = new AudioEncoder({
       output: (chunk, metadata) => {
         const description = metadata?.decoderConfig?.description;
@@ -313,6 +331,7 @@ export class VoiceRecorder {
         sink(packet);
       },
       error: () => {
+        open = false;
         this.endCaptureOf(ogg);
       },
     });
@@ -339,7 +358,6 @@ export class VoiceRecorder {
     starting.cleanups.push(() => {
       node.removeEventListener(PROCESSOR_ERROR_EVENT, onProcessorError);
     });
-    let open = true;
     let timestampUs = 0;
     let sourceSamples = 0;
     node.port.onmessage = (event: MessageEvent<FrameMessage | typeof DRAINED_MESSAGE>) => {
@@ -363,10 +381,16 @@ export class VoiceRecorder {
         timestamp: timestampUs,
         data: samples,
       });
-      timestampUs += Math.round((samples.length * MICROSECONDS_PER_SECOND) / SAMPLE_RATE);
-      sourceSamples += samples.length;
-      encoder.encode(data);
-      data.close();
+      try {
+        encoder.encode(data);
+        timestampUs += Math.round((samples.length * MICROSECONDS_PER_SECOND) / SAMPLE_RATE);
+        sourceSamples += samples.length;
+      } catch {
+        open = false;
+        this.endCaptureOf(ogg);
+      } finally {
+        data.close();
+      }
     };
     const timer = this.startTimer(ogg, starting);
     source.connect(node);

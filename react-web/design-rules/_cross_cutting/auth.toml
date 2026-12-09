@@ -56,12 +56,12 @@ subscribe(listener): () => void;
 state: { kind: 'signedOut'; reason?: 'expired' } | { kind: 'signedIn'; expiresAtMs?: number }
 """
 closure = "The token and the device id are private # fields of the Session instance; authorize is the only reader of the token, and a component receives the state."
-login_start = "beginLogin() mints one fresh X-Device-Id with crypto.randomUUID() before either sign-in flow and returns the new login generation's signal, committed before any listener runs, which the flow checks after every await; setToken never mints it."
+login_start = "beginLogin() mints one fresh X-Device-Id with crypto.randomUUID() before either sign-in flow and returns the new login generation's signal, committed before any listener runs, which the flow checks after every await; setToken never mints it. A beginLogin() over a held bearer ends that account inside its transition: it runs SessionOptions.onReplace (main.tsx's detachSession) before the outgoing generation ends or a subscriber runs, so the next account never reads the outgoing cache, streams or worker."
 storage = "No cookie, localStorage, sessionStorage, IndexedDB or Cache API holds the bearer token, the identity provider's token, a refresh token or a placeholder map."
 storage_exception = "The staff OIDC one-time code_verifier, state and nonce are the only sessionStorage values: namespaced to the console in app/oidc/pkceStorage.ts, written before the single redirect, read once on the callback and deleted before the exchange when their state matches; a new redirect and a sign-out delete a pending set before any listener runs, so an older callback can neither restore a session nor preempt the newer redirect. The flat config's named override oidc-pkce-session-storage is the only place the storage ban is lifted."
 url = "No token, code or ID token in a URL; the OIDC code arrives on the redirect and is exchanged immediately."
 reload = "A reload or a new tab starts signed out; this is L-149's accepted consequence, not a bug."
-sign_out = "app/session's signOutNow is the one plain sign-out, all of whose state changes happen before its first await: it calls beginSignOut(detach), so the Session retires the bearer, its expiry and its stored copy first; the detach step (detachSession) then deletes any pending one-time OIDC values, publishes a fresh session query client (createSessionQueryClient's detach) before anything can run an abort listener, cancels and clears only the detached outgoing client, aborts the streams and calls redactor.signOut() when the app has one, each step guarded; and only then does the Session end the outgoing generation, so a pending callback, request or stream stops, and notify its subscribers. A listener that starts the next sign-in therefore never reads the outgoing cache, never sends the outgoing bearer and finds no outgoing PKCE transaction, and the sign-out changes no shared state after its generation ends, so it never clears the next user's cache, OIDC values or token; a rejecting redactor never retains the token. useSignOut calls it and main.tsx's onUnauthorized calls it for a session 401; an expired token runs the same detachSession inside the Session's expiry drop through SessionOptions.onExpire, before the outgoing generation ends, and the gate's onExpired only presents the expiry; both background paths attach a rejection handler that reports a failed cleanup step to the development-only logger, so no background sign-out leaves an unhandled rejection. The Session's clear() drops only the token and its expiry and notifies subscribers; the device id stays until beginLogin mints the next one. A route leave does not sign out."
+sign_out = "app/session's signOutNow is the one plain sign-out, all of whose state changes happen before its first await: it calls beginSignOut(detach), so the Session retires the bearer, its expiry and its stored copy first; the detach step (detachSession) then deletes any pending one-time OIDC values, publishes a fresh session query client (createSessionQueryClient's detach) before anything can run an abort listener, calls redactor.signOut() when the app has one, aborts the streams registered so far and only then cancels and clears the detached outgoing client, each step guarded, so every step that runs an abort listener comes after the ones that take the outgoing state; and only then does the Session end the outgoing generation, so a pending callback, request or stream stops, and notify its subscribers. A listener that starts the next sign-in therefore never reads the outgoing cache, never sends the outgoing bearer and finds no outgoing PKCE transaction, and the sign-out changes no shared state after its generation ends, so it never clears the next user's cache, OIDC values or token; a rejecting redactor never retains the token. useSignOut calls it and main.tsx's onUnauthorized calls it for a session 401; an expired token and a beginLogin over a held bearer run the same detachSession inside the Session's transition through SessionOptions.onExpire and onReplace, before the outgoing generation ends, and the gate's onExpired only presents the expiry; the background paths attach a rejection handler that reports a failed cleanup step to the development-only logger, so no background sign-out leaves an unhandled rejection. The Session's clear() drops only the token and its expiry and notifies subscribers; the device id stays until beginLogin mints the next one. A route leave does not sign out."
 gate = "app/session's SessionGate subscribes to Session.state and renders the route's sign-in screen while signed out; it never reads the token, never creates a second Session and never guesses a sign-in URL."
 
 [staff_oidc]
@@ -112,13 +112,17 @@ check = """
 - Does the staff console use OIDC + PKCE with S256, state and nonce, in app/oidc?
 - Is pkceStorage.ts the only sessionStorage use, under the named ESLint override?
 - Does only a 401 UNAUTHENTICATED or TOKEN_EXPIRED run signOutNow, keeping the return path?
-- Does an expired token publish reason expired so the gate runs signOutNow?
+- Does an expired token run detachSession inside the Session (onExpire) and publish reason
+  expired, which the gate only presents?
+- Does a beginLogin over a held bearer run detachSession inside the Session (onReplace)?
 - Does clear drop only the token, with the cache, streams and worker owned by signOutNow?
-- Does signOutNow's beginSignOut retire the bearer before its detach step deletes the OIDC values
-  and clears the cache, streams and worker, all before any listener and before its first await?
+- Does signOutNow's beginSignOut retire the bearer before its detach step deletes the OIDC values,
+  publishes a fresh query client, stops the worker, aborts the streams and only then cancels and
+  clears the detached cache, all before any listener and before its first await?
 - Do a new redirect and a sign-out delete a pending PKCE transaction before any listener, and
   does the callback consume one only when its state matches?
-- Do onUnauthorized and onExpired report a rejected background sign-out, never leave it unhandled?
+- Do onUnauthorized, onExpire and onReplace report a rejected background teardown, never leave it
+  unhandled?
 - Does the callback refuse a provider error= redirect with PROVIDER_REFUSED?
 - Does a wrong OTP start a new login after five attempts?
 """
@@ -150,12 +154,12 @@ const teardown = {
   abortStreams,
   clearPendingOidcValues: () => pkceStorage.clear(),
 };
-// An expiry drop runs the same teardown inside the Session, before any listener can start a login.
-const session = new Session({
-  onExpire: () => {
-    detachSession(teardown).catch(reportSignOutFailure);
-  },
-});
+// An expiry drop and a login that replaces a held bearer run the same teardown inside the Session,
+// before any listener can start a login or the next account can read the outgoing cache.
+const detachInBackground = (): void => {
+  detachSession(teardown).catch(reportSignOutFailure);
+};
+const session = new Session({ onExpire: detachInBackground, onReplace: detachInBackground });
 const signOut = (): Promise<void> => signOutNow({ session, ...teardown });
 const signOutInBackground = (): void => {
   signOut().catch(reportSignOutFailure);
@@ -188,7 +192,8 @@ read_first = [
 ]
 do = [
   "keep the token in the Session closure",
-  "run signOutNow for a session 401, an expired token and a user sign-out",
+  "run signOutNow for a session 401 and a user sign-out",
+  "let the Session run detachSession through SessionOptions.onExpire for an expired token and onReplace for a login that replaces a held bearer",
   "attach a rejection handler that reports to the development-only logger at each background sign-out",
   "delete the one-time PKCE values on the callback",
   "drop the identity provider's token after the exchange",

@@ -885,7 +885,8 @@ then answers `ready`; any failure answers one typed `error` code instead of thro
 update hands its points to that builder with the node's bigint handle, never a codec. Each frame
 reads the status's low bits first: an error stops the renderer before any frame time is posted or
 another frame is requested, and a lost device is recreated once on the kept canvas with the latest
-scene, a failed recreation or a second loss degrading to the fallback. It touches no DOM API, so a
+scene; a failed recreation, a failed restore of that scene included, or a second loss releases the
+replacement and degrades to the fallback. It touches no DOM API, so a
 pure WebWorker program type checks it, and Vite emits it as its own JS bundle through
 GraphicsClient's `?worker&url` import.
 
@@ -1084,16 +1085,20 @@ function deviceLost(generation: number): void {
   void recreate(canvas);
 }
 
-/** Recreates the session on the kept canvas and redraws the latest scene; a failure degrades. */
+/** Recreates the session on the kept canvas and redraws the latest scene; any failure degrades. */
 async function recreate(target: GraphicsCanvas): Promise<void> {
   try {
     await startSession(target);
+    if (latestPoints !== undefined) {
+      applyScene(latestPoints);
+    }
   } catch {
+    const replacement = current;
+    current = undefined;
+    if (replacement !== undefined) {
+      releaseSession(replacement);
+    }
     fail("DEVICE_LOST");
-    return;
-  }
-  if (latestPoints !== undefined) {
-    applyScene(latestPoints);
   }
 }
 
@@ -1172,7 +1177,8 @@ function unsupported(_request: never): void {
  * Errors:
  * None thrown - a failed load, a version mismatch, a failed session, a render trap or failure
  * status, a scene before readiness, an unknown kind and any unexpected throw each post one typed
- * `error` code; a first device loss posts none while the session is recreated.
+ * `error` code; a first device loss posts none while the session is recreated, and a recreation
+ * whose session or scene restore fails posts `DEVICE_LOST` once the replacement is released.
  *
  * Side Effects:
  * Instantiates the wasm module and the WebGPU session, allocates the scene's Lines node, keeps the
@@ -1349,7 +1355,8 @@ until WebGPU is confirmed, probes `navigator.gpu.requestAdapter()` before it dyn
 `@{project}/wasm-graphics`, passes the shared `createWorkerScriptUrl` callback, the initial scene
 and an abort signal to `GraphicsClient.create`, and forwards every later scene to the worker.
 Unmounting aborts a pending handshake and terminates its worker at once, and a worker failure
-after readiness switches the surface back to the fallback.
+after readiness, a failed post of the scene that changed during startup included, switches the
+surface back to the fallback and keeps the canvas hidden.
 
 ## Provides
 - `SceneSurface`: the capability-gated graphics surface component that falls back to the TypeScript
@@ -1395,7 +1402,8 @@ const EXPECTED_GRAPHICS_API_VERSION = 1;
  *
  * State:
  * Local `useGpu` boolean and `canvasRef`; `clientRef` holds the ready client for scene updates
- * and `sceneRef` the latest scene, while worker ownership stays in the effect closure.
+ * and `sceneRef` the latest scene, while worker ownership and the startup's `failed` flag stay in
+ * the effect closure, so a client whose catch-up scene post failed never turns `useGpu` on.
  *
  * Rendering:
  * Keeps `<canvas>` mounted (hidden until ready) alongside `<TypeScriptScene>` while degrading,
@@ -1450,12 +1458,14 @@ export function SceneSurface({ scene }: SceneSurfaceProps): ReactElement {
           return;
         }
         const initialScene = sceneRef.current;
+        let failed = false;
         const client = await GraphicsClient.create(canvas, {
           expectedApiVersion: EXPECTED_GRAPHICS_API_VERSION,
           scene: initialScene,
           createScriptUrl: createWorkerScriptUrl,
           signal: controller.signal,
           onFailure: () => {
+            failed = true;
             clientRef.current = null;
             setUseGpu(false);
           },
@@ -1472,7 +1482,9 @@ export function SceneSurface({ scene }: SceneSurfaceProps): ReactElement {
         if (sceneRef.current !== initialScene) {
           client.setScene(sceneRef.current);
         }
-        setUseGpu(true);
+        if (!failed) {
+          setUseGpu(true);
+        }
       } catch {
         // Degrade cleanly to TypeScriptScene on a dynamic-import or worker failure.
       }
@@ -1529,6 +1541,8 @@ check = '''
    bigint handle to set_points, never a numeric literal id?
 ✅ Does drawFrame read the low status bits before it posts a frame time or requests a frame, and
    recreate a lost device once on the kept canvas with the latest scene before it degrades?
+✅ Does a recreation whose session or scene restore throws release the replacement and post
+   DEVICE_LOST, never an unhandled rejection?
 ✅ Does setScene post `{ points }` alone, and does a throwing post dispose the client and run
    onFailure?
 ✅ Does the ./protocol subpath re-export the three protocol types alone, so a pure WebWorker
@@ -1544,6 +1558,8 @@ check = '''
 ✅ Is the worker entry a `?worker&url` import passed through the injected createScriptUrl?
 ✅ Does create take an abort signal that removes the listeners and terminates a pending worker?
 ✅ Does the client keep its error listeners for life and switch the surface back to the fallback?
+✅ Does the surface turn the canvas on only when no failure ran during startup, the catch-up scene
+   post included?
 ✅ Do the worker and the TypeScript fallback receive the same typed GraphicsScene, with updates?
 ✅ Are GraphicsRequest and GraphicsResponse the client's message types, exported by the barrel?
 '''

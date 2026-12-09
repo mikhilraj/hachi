@@ -61,6 +61,7 @@ export type SessionTokenStore = {
 export type SessionOptions = {
   readonly tokenStore?: SessionTokenStore;
   readonly onExpire?: () => void;
+  readonly onReplace?: () => void;
 };
 
 export class Session {
@@ -98,10 +99,15 @@ export class Session {
   }
 
   public beginLogin(): AbortSignal {
-    return this.#transition({ kind: "signedOut" }, () => {
-      this.#dropToken();
-      this.#deviceId = crypto.randomUUID();
-    });
+    const replaced = this.#token !== null;
+    return this.#transition(
+      { kind: "signedOut" },
+      () => {
+        this.#dropToken();
+        this.#deviceId = crypto.randomUUID();
+      },
+      replaced ? this.options.onReplace : undefined,
+    );
   }
 
   public beginSignOut(detach?: () => void): AbortSignal {
@@ -306,8 +312,9 @@ notifies a subscriber, so no listener can interleave with it and the store's sav
 one at a time in call order. beginLogin and beginSignOut return the signal of the generation they
 started, so a flow checks the exact generation it owns. beginSignOut retires the bearer and runs
 the caller's teardown of the outgoing user's state before the old signal aborts, and an expiry
-drop runs the composition root's `onExpire` teardown the same way, so no listener sees the
-outgoing bearer or cache, even when it starts the next sign-in. The staff console's one-time PKCE
+drop and a beginLogin that replaces a held bearer run the composition root's `onExpire` and
+`onReplace` teardowns the same way, so no listener and no next account sees the outgoing bearer or
+cache, even when it starts the next sign-in. The staff console's one-time PKCE
 code_verifier, state and nonce are the only sessionStorage values, in their own redirect module.
 Components never read the token; they call authorize through api-client.
 
@@ -318,7 +325,7 @@ Components never read the token; they call authorize through api-client.
 - `SessionTokenStore`: the optional storage port for load, save and clear that keeps api-client
   DOM-free, and
 - `SessionOptions`: the construction options, holding the optional token-store port the session
-  writes through.
+  writes through and the composition root's expiry and replacement teardowns.
 
 ## Architecture Layer: API Client (package)
 ## Bounded Context: api-client
@@ -433,8 +440,10 @@ export type SessionTokenStore = {
 /**
  * Purpose:
  * The construction options: the optional token store the session uses to restore and persist the
- * bearer, and the composition root's expiry teardown. An omitted store keeps the session in memory
- * only, which is the web apps' default, so a page reload signs the user out.
+ * bearer, and the composition root's teardowns for the two transitions that retire a bearer on the
+ * Session's own initiative, an expiry drop and a login that replaces a signed-in session. An
+ * omitted store keeps the session in memory only, which is the web apps' default, so a page reload
+ * signs the user out.
  *
  * Properties:
  * - `tokenStore`: the optional storage port that the extension background worker supplies for its
@@ -442,11 +451,15 @@ export type SessionTokenStore = {
  * - `onExpire`: the composition root's synchronous teardown of the outgoing user's state (the
  *   same step `signOutNow` hands `beginSignOut`), which an expiry drop runs after it retires the
  *   bearer and before it ends the outgoing generation or notifies; it reports its own failures and
- *   never throws.
+ *   never throws,
+ * - `onReplace`: the same teardown for a `beginLogin` that replaces a held bearer, run after the
+ *   bearer is retired and before the outgoing generation ends or a subscriber runs, so the next
+ *   account never reads the outgoing account's cache, streams or worker; it never throws either.
  *
  * Invariants:
  * The options are readonly; a session is never given a second store or teardown, the store it was
- * given is used for every write, and the teardown runs once per expiry drop.
+ * given is used for every write, `onExpire` runs once per expiry drop and `onReplace` once per
+ * login that retires a held bearer, never for a login that starts signed out.
  *
  * Created_on: 27th-Oct-2026
  * Created_by: Rusty
@@ -462,6 +475,8 @@ export type SessionOptions = {
   readonly tokenStore?: SessionTokenStore;
   /** The composition root's synchronous teardown, run inside an expiry drop before any listener. */
   readonly onExpire?: () => void;
+  /** The same teardown, run inside a beginLogin that replaces a held bearer, before a listener. */
+  readonly onReplace?: () => void;
 };
 
 /**
@@ -483,15 +498,15 @@ export type SessionOptions = {
  *   change,
  * - `#listeners`: the session gate's subscribers, each called with every state change in the order
  *   they joined,
- * - `options`: the optional token-store port every queued write uses and the expiry teardown,
- *   both as the constructor received them.
+ * - `options`: the optional token-store port every queued write uses and the expiry and
+ *   replacement teardowns, all as the constructor received them.
  *
  * Invariants:
  * No component reads the token; clear leaves no token and no expiry and keeps the device id until
  * beginLogin mints the next one; authorize drops an expired token before building the headers;
  * a later store write never overtakes an earlier one; a transition is fully committed before an
- * abort listener or a subscriber runs, a sign-out's or an expiry's teardown runs before either,
- * and a listener's own transition supersedes it.
+ * abort listener or a subscriber runs, a sign-out's, an expiry's or a replacing login's teardown
+ * runs before either, and a listener's own transition supersedes it.
  *
  * Created_on: 27th-Oct-2026
  * Created_by: Rusty
@@ -712,7 +727,9 @@ export class Session {
    * Purpose:
    * Starts a login: mints the one X-Device-Id, resets the token and its expiry and starts a new
    * generation, so the login and verify calls are unauthenticated but still carry the device id
-   * and no operation of the previous user survives.
+   * and no operation of the previous user survives; when it replaces a held bearer, it also runs
+   * the composition root's `onReplace` teardown, so the previous user's cache, streams and worker
+   * are detached before the next account can read them.
    *
    * Parameters:
    * None.
@@ -725,9 +742,10 @@ export class Session {
    * None.
    *
    * Side Effects:
-   * Commits the new generation, the device id, the empty token and a queued store clear, then
-   * aborts the previous generation and only then notifies subscribers, so a listener's own
-   * transition is stored after this one and aborts the returned signal.
+   * Commits the new generation, the device id, the empty token and a queued store clear, runs
+   * `onReplace` when a bearer was held, then aborts the previous generation and only then notifies
+   * subscribers, so a listener's own transition is stored after this one and aborts the returned
+   * signal.
    *
    * Type Parameters:
    * None
@@ -745,10 +763,15 @@ export class Session {
    * Related_tickets: N/A
    */
   public beginLogin(): AbortSignal {
-    return this.#transition({ kind: "signedOut" }, () => {
-      this.#dropToken();
-      this.#deviceId = crypto.randomUUID();
-    });
+    const replaced = this.#token !== null;
+    return this.#transition(
+      { kind: "signedOut" },
+      () => {
+        this.#dropToken();
+        this.#deviceId = crypto.randomUUID();
+      },
+      replaced ? this.options.onReplace : undefined,
+    );
   }
 
   /**
@@ -760,8 +783,8 @@ export class Session {
    *
    * Parameters:
    * - `detach`: the optional synchronous teardown (`signOutNow` deletes the pending OIDC values,
-   *   cancels and clears the query cache, aborts the streams and starts the worker stop), run
-   *   after the bearer is retired and before any listener.
+   *   swaps in a fresh query client, starts the worker stop, aborts the streams and cancels and
+   *   clears the detached cache), run after the bearer is retired and before any listener.
    *
    * Returns:
    * The cleanup generation's `AbortSignal`; a later `beginLogin`, `setToken`, `clear`, expiry drop
@@ -1054,6 +1077,8 @@ check = '''
 ✅ Header: /* */ with bare lines, ## Architecture Layer, ## Bounded Context and ## Team?
 ✅ One primary export `Session`, named; the barrel re-exports `Session` and `SessionState` by name?
 ✅ The token and device id are private # fields; beginLogin mints the device id at login start?
+✅ Does a beginLogin that replaces a held bearer run the onReplace teardown before it aborts the
+   outgoing generation or notifies, and does a login that starts signed out run none?
 ✅ authorize returns the same Headers, drops expired tokens and sets Authorization when live?
 ✅ Does the expired drop run the onExpire teardown before it aborts the outgoing generation or
    notifies, and publish reason "expired" for the gate's presentation?

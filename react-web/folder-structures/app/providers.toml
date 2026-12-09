@@ -39,12 +39,12 @@ visibility = "internal to the app; no package imports an app provider"
 order = [
   "ThemeProvider: @{project}/ui, the token and colour-scheme provider; outermost, so everything below reads tokens",
   "IntlProvider: @{project}/i18n, the locale and messages provider; outside the router, so a route's error boundary can translate",
-  "QueryProvider: provides the current client of the session query store received from main.tsx outside the router, and AppProviders passes the same client into the router context",
-  "SessionProvider: exposes the one api-client Session via SessionContext.Provider above RouterProvider so public routes (sign-in.tsx, auth.callback.tsx) and routes/_authenticated.tsx can read useSession() under the narrow routes -> app/{session,oidc,providers/useSession} allow-list; app/session's SessionGate mounts inside routes/_authenticated.tsx around all protected routes under routes/_authenticated/ with onExpired wired to signOutNow (the session 401 path is ApiClientOptions.onUnauthorized in main.tsx)",
+  "QueryProvider: provides the current client of the session query store received from main.tsx outside the router, keyed by the store's key so a replaced client remounts every query observer below it, and AppProviders passes the same client into the router context",
+  "SessionProvider: exposes the one api-client Session via SessionContext.Provider above RouterProvider so public routes (sign-in.tsx, auth.callback.tsx) and routes/_authenticated.tsx can read useSession() under the narrow routes -> app/{session,oidc,providers/useSession} allow-list; app/session's SessionGate mounts inside routes/_authenticated.tsx around all protected routes under routes/_authenticated/ with an onExpired that only presents an expiry (the Session's onExpire and onReplace run detachSession, and the session 401 path is ApiClientOptions.onUnauthorized, all wired in main.tsx)",
   "RouterProvider: @tanstack/react-router, the router created by createAppRouter(queryClient, apiClient) in app/router/router.ts",
 ]
 contract = "Each provider takes children and, where it needs a value, reads it from a props object or a module-level factory; the ApiClient is constructed and configured once in main.tsx, not a provider value, and no provider fetches, mutates or reads the URL."
-query_client = "main.tsx creates one session query store per app instance, createSessionQueryClient(createQueryClient), whose QueryClients take the defaults of queries.toml: retry: false, staleTime per entity constant and a mutation cache that reports nothing globally. AppProviders renders the store's current client and passes it into the router context, so route loaders and queries share one cache, which holds one signed-in user's data at a time: app/session's detachSession publishes a fresh client before it cancels and clears the detached one, so a key such as the overdue queue's filters-only key never serves the outgoing user's entries to the next one, even to a sign-in that a query's abort listener starts. A test creates a fresh client."
+query_client = "main.tsx creates one session query store per app instance, createSessionQueryClient(createQueryClient), whose QueryClients take the defaults of queries.toml: retry: false, staleTime per entity constant and a mutation cache that reports nothing globally. AppProviders renders the store's current client and passes it into the router context, so route loaders and queries share one cache, which holds one signed-in user's data at a time: app/session's detachSession, run by a sign-out, an expiry and a login that replaces a held bearer, publishes a fresh client under the next key before it cancels and clears the detached one, so a key such as the overdue queue's filters-only key never serves the outgoing user's entries to the next one, even to a sign-in that a query's abort listener starts, and the keyed provider remounts every mounted observer onto the fresh client. A test creates a fresh client."
 
 [package]
 name = "the app package (@{project}/staff-console, @{project}/web, or @{project}/desktop)"
@@ -58,7 +58,7 @@ reason = "app/ is the composition root; a barrel would invite an import from a f
 [rules]
 no_business_logic = "A provider wires a dependency; it never decides whether a loan may be taken over or what a button does."
 no_env_read = "import.meta.env is read only in app/environment/environment.ts; main.tsx calls readEnvironment() and passes values to providers as props."
-one_instance = "The session query store, the router and the Session are created once per app instance; the store's client changes only in a sign-out or expiry teardown, and a provider never constructs a second one on render."
+one_instance = "The session query store, the router and the Session are created once per app instance; the store's client changes only in a sign-out, expiry or replacing-login teardown, under a new key, and a provider never constructs a second one on render."
 children_only = "A provider renders {children} and, at most, a loading shell while its value is not ready; it renders no route and no feature."
 error_boundary = "SessionProvider provides SessionContext only; SessionGate inside routes/_authenticated.tsx renders the sign-in screen for protected routes, and RootErrorBoundary in app/errors/ catches a provider failure."
 
@@ -93,12 +93,16 @@ import { QueryClientProvider } from "@tanstack/react-query";
 import type { SessionQueryClient } from "../session/sessionQueryClient";
 
 export function QueryProvider({ queryClients, children }: QueryProviderProps) {
-  const queryClient = useSyncExternalStore(
+  const { client, key } = useSyncExternalStore(
     queryClients.subscribe,
     queryClients.current,
     queryClients.current,
   );
-  return <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>;
+  return (
+    <QueryClientProvider key={key} client={client}>
+      {children}
+    </QueryClientProvider>
+  );
 }
 
 export interface QueryProviderProps {

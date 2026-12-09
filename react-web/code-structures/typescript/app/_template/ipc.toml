@@ -338,12 +338,12 @@ sections = [
 # ============================================================
 [rules]
 one_channel = "Every shell event arrives on EVENTS.any; the envelope's v is checked against DESKTOP_IPC_VERSION before data is used, inside the listen callback, which drops a malformed envelope or delivery instead of throwing."
-page_subscription = "TauriTransport.onEvent keeps one page-lifetime subscription: the first call awaits listen(EVENTS.any, ...), then emits the payload-free EVENTS.listenerReady (\"desktop-listener-ready\", Rust's LISTENER_READY_NAME) once per page and calls unlisten() and rethrows if that emit rejects; every later call joins the same subscription, its returned function only removes its handler, and events that arrive while no handler is subscribed wait for the next one (up to 256, the oldest dropped first)."
-delivery_ack = "A notice or notification-activated event carries delivery { id, document }, read by parseDelivery as safe non-negative integers; every received copy, a duplicate included, is echoed as { id, document } on EVENTS.deliveryAck (\"desktop-delivery-ack\", Rust's DELIVERY_ACK_NAME) with no envelope, and the event reaches the handlers only when its id exceeds the highest id this page handled; a malformed delivery is dropped unacknowledged."
+page_subscription = "TauriTransport.onEvent keeps one page-lifetime subscription: the first call awaits listen(EVENTS.any, ...), then emits the payload-free EVENTS.listenerReady (\"desktop-listener-ready\", Rust's LISTENER_READY_NAME) once per page and calls unlisten() and rethrows if that emit rejects; every later call joins the same subscription and checks the recorded update verdict again after it, its returned function only removes its handler, and events that arrive while no handler is subscribed wait for the next one: up to 256, where a full buffer drops its oldest ordinary event and never an acknowledged notice or notification route, and a notice or route that a buffer holding only acknowledged deliveries cannot keep is left unacknowledged, so the shell keeps and replays it."
+delivery_ack = "A notice or notification-activated event carries delivery { id, document }, read by parseDelivery as safe non-negative integers; every copy the page handed on or kept, a duplicate included, is echoed as { id, document } on EVENTS.deliveryAck (\"desktop-delivery-ack\", Rust's DELIVERY_ACK_NAME) with no envelope, and the event reaches the handlers only when its id exceeds the highest id this page handled; a malformed delivery, and a new one the full buffer cannot keep, is dropped unacknowledged."
 notification_routes = "DESKTOP_NOTIFICATION_ROUTES mirrors Rust's ROUTE_HOLDS, ROUTE_LOANS and ROUTE_FINES (/holds, /loans, /fines); a fine-recorded notice's text is a key the UI localizes, the alert kind with the currency and minor units when present (fine_due EUR 1250), never a due date."
 hello = "COMMANDS.hello is started once per app instance by the app shell's mount path (useUpdateRequired installs the update-required listener first, then calls startDesktopHandshake), before any operational command or event subscription, and every command and subscription awaits that same cached promise; isCompatibleHello accepts only a well-formed Envelope<HelloPayload> whose v and ipc_version both equal DESKTOP_IPC_VERSION, whose app_version is a string and whose abi_version is an integer from 0 through 4_294_967_295 (the Rust u32). On a mismatch or a malformed reply, and on a hello rejection whose ErrorPayload is an update-required code such as CORE_INCOMPATIBLE, the transport records the typed 426 verdict (with that local code and the shell's correlation id), only then calls showUpdateRequired, invokes no operational command and rejects each one with that recorded ApiError; any other hello rejection is its own typed ApiError and the next call retries hello (versioning-compatibility.toml [[seams]] desktop-ipc)."
 errors = "An operational invoke or listen rejection is validated by parseErrorPayload as the shell's ErrorPayload with exactly the keys code, correlation_id and details and only the five allow-listed details keys (field, expected, actual, retry_after_s, correlation_id), then mapped to the port's ApiError with the shell's correlation id kept (one is minted only when the shell sent null). The four shell-local codes are classified first and keep their identity in ApiError.localCode: IPC_VERSION_MISMATCH and CORE_INCOMPATIBLE record this app instance as incompatible before they show update-required and are the 426 PROTOCOL_UNSUPPORTED, and CORE_UNAVAILABLE and PLATFORM_UNAVAILABLE are the retryable 503 BACKEND_UNAVAILABLE with retry_after_s as retryAfterMs. A forwarded registry PROTOCOL_UNSUPPORTED or APP_UPDATE_REQUIRED is recorded as the update-required verdict before the view shows and is a 426 with that code. Every other code is kind api with status 0 because IPC has no HTTP status, the code kept when KNOWN_ERROR_CODES has it and UNKNOWN otherwise, and retry_after_s as retryAfterMs; a rejection without that shape is ApiError.parse(). A plain object never reaches a caller."
-incompatible = "Once a hello, an IPC_VERSION_MISMATCH or CORE_INCOMPATIBLE (answering hello or a command), a forwarded registry PROTOCOL_UNSUPPORTED or APP_UPDATE_REQUIRED, or an event envelope with another version has shown that this app instance needs an update, the transport records that typed ApiError as the verdict before it notifies the UI and consults it before every later invoke, subscription and event delivery: invokeChecked awaits the handshake and then reads the verdict and calls invoke with no await between them, so a later invoke rejects with that same ApiError, its localCode and correlation_id kept, startDesktopHandshake resolves false at once, useUpdateRequired starts every mount from isUpdateRequired(), no command is sent and no event reaches a handler."
+incompatible = "Once a hello, an IPC_VERSION_MISMATCH or CORE_INCOMPATIBLE (answering hello or a command), a forwarded registry PROTOCOL_UNSUPPORTED or APP_UPDATE_REQUIRED, an event envelope with another version or the shell's own update-required event (Rust's Event::UpdateRequired, recorded as a 426 APP_UPDATE_REQUIRED whether it arrives live or replayed after EVENTS.listenerReady, and never dispatched) has shown that this app instance needs an update, the transport records that typed ApiError as the verdict before it notifies the UI and consults it before every later invoke, subscription and event delivery: invokeChecked awaits the handshake and then reads the verdict and calls invoke with no await between them, so a later invoke rejects with that same ApiError, its localCode and correlation_id kept, startDesktopHandshake resolves false at once, useUpdateRequired starts every mount from isUpdateRequired(), an onEvent call that awaited the page subscription checks the verdict again before it registers its handler or hands on a kept event, the kept events are dropped, no command is sent and no event reaches a handler."
 no_literal = "A command or event name is read from COMMANDS or EVENTS, never written as a string at an invoke, listen or emit site."
 no_transport = "This file imports no @tauri-apps/api and no FetchTransport; transport/tauri.ts owns the invoke and listen calls."
 handoff_fields = "ApprovalHandoff mirrors the Rust IPC type field for field: url, payment_uri, expected_origin, expected_package, task_id. Exactly one of url and payment_uri is non-null; no payment rail is named that product contract data does not name."
@@ -1193,16 +1193,20 @@ PROTOCOL_UNSUPPORTED. A shell rejection after a compatible `hello` is validated 
 shell-local codes keep their identity in `localCode` with an update-required 426 or a retryable
 503, and a forwarded 426 registry code stays a 426. Every update-required outcome, a hello
 mismatch, a shell-local update code (`CORE_INCOMPATIBLE` answering `hello` included), a forwarded
-registry 426 and a future event envelope, is recorded as one typed verdict before the UI hears of
-it; every later invoke rethrows that `ApiError`, read with no await before the command is sent,
-so its local code and correlation id survive, and every subscription, event delivery and app
-shell mount starts from it. Events arrive on one page-lifetime subscription: the first `onEvent`
-awaits `listen` and only then emits the payload-free `EVENTS.listenerReady`, removing the listener
-again if that report fails, and every later `onEvent` joins it, its unsubscribe never unlistening.
-Inside the callback a malformed envelope or delivery is dropped; every copy of a notice or
-notification route is acknowledged on `EVENTS.deliveryAck` with its `{ id, document }`, and only an
-id above the highest one this page handled reaches the handlers, which events that arrive while
-none is subscribed wait for.
+registry 426, a future event envelope and the shell's own update-required event, live or replayed
+after the ready report, is recorded as one typed verdict before the UI hears of it; every later
+invoke rethrows that `ApiError`, read with no await before the command is sent, so its local code
+and correlation id survive, and every subscription, event delivery and app shell mount starts from
+it, a subscription checking it again once the page's listener is installed. Events arrive on one
+page-lifetime subscription: the first `onEvent` awaits `listen` and only then emits the
+payload-free `EVENTS.listenerReady`, removing the listener again if that report fails, and every
+later `onEvent` joins it, its unsubscribe never unlistening. Inside the callback a malformed
+envelope or delivery is dropped; a notice or notification route is acknowledged on
+`EVENTS.deliveryAck` with its `{ id, document }` once the page handed it on or kept it, a duplicate
+included, and only an id above the highest one this page handled reaches the handlers. Events that
+arrive while none is subscribed wait for the next handler, up to 256: an ordinary event is dropped
+before any acknowledged delivery, and a delivery the full buffer cannot keep stays unacknowledged,
+so the shell replays it.
 
 ## Provides
 - `startDesktopHandshake`: the cached hello handshake the app shell starts on mount and every
@@ -1265,9 +1269,15 @@ const PROTOCOL_UNSUPPORTED_CODE = "PROTOCOL_UNSUPPORTED";
 
 /**
  * The registry code APP_UPDATE_REQUIRED - a forwarded 426 that keeps its own code.
- * Used by: toIpcError, which records it as the update-required verdict before the view shows
+ * Used by: toIpcError and receive, which record it as the update-required verdict first
  */
 const APP_UPDATE_REQUIRED_CODE = "APP_UPDATE_REQUIRED";
+
+/**
+ * The shell's update-required event kind, "update-required" - Rust's Event::UpdateRequired.
+ * Used by: isUpdateRequiredEvent, so receive records the verdict instead of dispatching the event
+ */
+const UPDATE_REQUIRED_EVENT_KIND = "update-required";
 
 /**
  * The registry code BACKEND_UNAVAILABLE - the retryable 503 a local outage maps to.
@@ -1313,7 +1323,7 @@ const MS_PER_SECOND = 1_000;
 
 /**
  * The events kept while no handler is subscribed, 256 - the size of the shell's own notice lane.
- * Used by: dispatch, which drops the oldest kept event once the buffer is full
+ * Used by: dispatch, which drops the oldest kept ordinary event once the buffer is full
  */
 const MAX_BUFFERED_EVENTS = 256;
 
@@ -1341,11 +1351,19 @@ let pageSubscription: Promise<void> | undefined;
  */
 const handlers = new Set<(event: unknown) => void>();
 
+/** One event kept while no handler is subscribed, marked when its delivery was acknowledged. */
+type KeptEvent = {
+  /** The envelope's data, handed to the next subscribed handler unchanged. */
+  readonly event: unknown;
+  /** True for an acknowledged notice or route, which no ordinary event evicts from the buffer. */
+  readonly delivery: boolean;
+};
+
 /**
  * The events that arrived while no handler was subscribed - the next handler receives them.
- * Used by: dispatch, which keeps them, and TauriTransport.onEvent, which hands them on
+ * Used by: dispatch, which keeps them, requireUpdate, which drops them, and TauriTransport.onEvent
  */
-const buffered: unknown[] = [];
+const buffered: KeptEvent[] = [];
 
 /**
  * The highest delivery id this page handed on, -1 before any - a lower or equal id is a replay.
@@ -1456,11 +1474,28 @@ export function isUpdateRequired(): boolean {
   return updateRequired !== undefined;
 }
 
-/** Records the first update-required verdict, then tells the UI; returns the error it was given. */
+/** Records the first update-required verdict, drops the kept events, then tells the UI. */
 function requireUpdate(error: ApiError): ApiError {
   updateRequired ??= error;
+  buffered.length = 0;
   showUpdateRequired();
   return error;
+}
+
+/** Builds the 426 APP_UPDATE_REQUIRED the shell's own update-required event records. */
+function appUpdateRequired(): ApiError {
+  return ApiError.api({
+    status: UPGRADE_REQUIRED_STATUS,
+    code: APP_UPDATE_REQUIRED_CODE,
+    correlationId: newCorrelationId(),
+  });
+}
+
+/** Reports whether an event's data is the shell's update-required event, live or replayed. */
+function isUpdateRequiredEvent(data: unknown): boolean {
+  return (
+    typeof data === "object" && data !== null && Object.hasOwn(data, UPDATE_REQUIRED_EVENT_KIND)
+  );
 }
 
 /** Builds the port's 426 PROTOCOL_UNSUPPORTED, keeping the shell's id and code when it sent one. */
@@ -1551,7 +1586,7 @@ async function subscribePage(): Promise<void> {
   }
 }
 
-/** Reads one shell event: drops a malformed one, acknowledges a kept one, hands each id on once. */
+/** Reads one shell event: records update-required, then acknowledges and hands on each id once. */
 function receive(payload: unknown): void {
   if (updateRequired !== undefined) {
     return;
@@ -1568,31 +1603,44 @@ function receive(payload: unknown): void {
     requireUpdate(protocolUnsupported());
     return;
   }
-  if (delivery !== undefined) {
-    // A lost acknowledgement leaves the event kept; the next page's report replays it.
-    void emit(EVENTS.deliveryAck, { id: delivery.id, document: delivery.document }).catch(
-      () => undefined,
-    );
-    if (delivery.id <= lastDeliveryId) {
+  if (isUpdateRequiredEvent(envelope.data)) {
+    requireUpdate(appUpdateRequired());
+    return;
+  }
+  if (delivery === undefined) {
+    dispatch(envelope.data, false);
+    return;
+  }
+  if (delivery.id > lastDeliveryId) {
+    if (!dispatch(envelope.data, true)) {
+      // Kept nowhere: unacknowledged, the shell keeps its copy for the next page's report.
       return;
     }
     lastDeliveryId = delivery.id;
   }
-  dispatch(envelope.data);
+  // A lost acknowledgement leaves the event kept; the next page's report replays it.
+  void emit(EVENTS.deliveryAck, { id: delivery.id, document: delivery.document }).catch(
+    () => undefined,
+  );
 }
 
-/** Hands one event to every subscribed handler, or keeps it for the next one while none is. */
-function dispatch(event: unknown): void {
-  if (handlers.size === 0) {
-    buffered.push(event);
-    if (buffered.length > MAX_BUFFERED_EVENTS) {
-      buffered.shift();
+/** Hands one event to the handlers, or keeps it, dropping ordinary events before deliveries. */
+function dispatch(event: unknown, delivery: boolean): boolean {
+  if (handlers.size > 0) {
+    for (const handler of [...handlers]) {
+      deliver(handler, event);
     }
-    return;
+    return true;
   }
-  for (const handler of [...handlers]) {
-    deliver(handler, event);
+  if (buffered.length >= MAX_BUFFERED_EVENTS) {
+    const ordinary = buffered.findIndex((kept) => !kept.delivery);
+    if (ordinary === -1) {
+      return false;
+    }
+    buffered.splice(ordinary, 1);
   }
+  buffered.push({ event, delivery });
+  return true;
 }
 
 /** Calls one handler; a handler that throws is reported and never stops the others. */
@@ -1621,9 +1669,12 @@ export const TauriTransport: ApiTransport = {
       throw toIpcError(error);
     });
     await pageSubscription;
+    if (updateRequired !== undefined) {
+      return () => undefined;
+    }
     handlers.add(handler);
-    for (const event of buffered.splice(0)) {
-      deliver(handler, event);
+    for (const kept of buffered.splice(0)) {
+      deliver(handler, kept.event);
     }
     return () => {
       handlers.delete(handler);
@@ -1721,8 +1772,13 @@ check = '''
    envelope or delivery dropped inside the listen callback?
 ✅ Does onEvent keep one page-lifetime subscription that emits EVENTS.listenerReady once after
    listen resolves and calls unlisten() when that emit rejects?
-✅ Is every copy of a notice or notification route acknowledged on EVENTS.deliveryAck with its
-   { id, document }, and handed on only when its id exceeds the highest one the page handled?
+✅ Is every copy of a notice or notification route the page handed on or kept acknowledged on
+   EVENTS.deliveryAck with its { id, document }, and handed on only when its id exceeds the
+   highest one the page handled?
+✅ Does a full buffer drop its oldest ordinary event before any acknowledged notice or route, and
+   leave a delivery it cannot keep unacknowledged for the shell to replay?
+✅ Does the shell's update-required event, live or replayed, record the 426 verdict instead of
+   reaching a handler, and does onEvent check the verdict again after awaiting the subscription?
 ✅ Do COMMANDS, EVENTS, DESKTOP_LOCAL_CODES and DESKTOP_NOTIFICATION_ROUTES carry the union
    sections (Variants, Unknown Handling, Rendering)?
 ✅ Is hello in COMMANDS, started once on mount after the update-required listener is installed,

@@ -39,8 +39,10 @@ stream, cache or worker. The app/session signOutNow flow owns that cleanup and h
 beginSignOut, which retires the token before the cleanup runs and ends the generation after it.
 A 401 whose code is UNAUTHENTICATED or TOKEN_EXPIRED calls the ApiClient's onUnauthorized hook
 once, and main.tsx wires that hook to signOutNow. An expired token is dropped by authorize before
-the request and publishes the signedOut state with reason expired, so the gate calls signOutNow
-once; a reload or a new tab starts signed out.
+the request, and a beginLogin that replaces a held bearer retires it: inside either transition
+the Session runs the composition root's detachSession, through SessionOptions.onExpire or
+onReplace, before the outgoing generation ends; the expiry then publishes the signedOut state
+with reason expired, which the gate only presents. A reload or a new tab starts signed out.
 """
 
 [cross_cutting]
@@ -57,23 +59,23 @@ must_read = [
 [session_rules]
 closure = "The token is a private # field; authorize(headers) is the only reader and returns the same Headers; a component receives the state, never the token."
 state = "{ kind: 'signedOut'; reason?: 'expired' } | { kind: 'signedIn'; expiresAtMs?: number }; a subscriber is called once on subscribe and on every change; only an expiry drop carries reason 'expired'."
-login = "beginLogin mints one X-Device-Id with crypto.randomUUID() at login start and returns the signal of the login generation it started, so a sign-in flow checks that exact signal after every await; setToken never mints it."
+login = "beginLogin mints one X-Device-Id with crypto.randomUUID() at login start and returns the signal of the login generation it started, so a sign-in flow checks that exact signal after every await; setToken never mints it. A beginLogin that replaces a held bearer ends the outgoing account: after it retires the bearer and before the outgoing generation ends or a subscriber runs it runs SessionOptions.onReplace, which main.tsx wires to detachSession, so once the replacement bearer is installed no query, stream or worker of the outgoing account answers the next one; a login that starts signed out runs no teardown."
 set = "setToken replaces the token and sets signedIn, with the optional expiry; the OIDC callback calls it with the backend's staff bearer only."
 authorize = "authorize(headers) drops a token whose expiresAtMs has passed, then sets X-Device-Id whenever the Session holds one (beginLogin minted it and clear deliberately left it), and Authorization only for a live token; it returns headers and never throws."
 clear = "clear drops only the token and its expiry, notifies subscribers and leaves the per-login device id in place until beginLogin mints the next one; it owns no stream, query cache or worker cleanup."
 401 = "A 401 whose decoded code is UNAUTHENTICATED or TOKEN_EXPIRED calls ApiClientOptions.onUnauthorized once, before the ApiError is thrown; any other 401 code does not. main.tsx wires that hook to app/session's signOutNow, which retires the token, then deletes pending OIDC values and clears the cache, streams and worker, and the app routes to sign-in with the current in-app path."
-sign_out = "The app/session signOutNow flow is the one plain sign-out. It calls beginSignOut(detach) before its first await: the Session retires the token, its expiry and its stored copy in a new cleanup generation and moves to signedOut, then runs signOutNow's synchronous detach step (detachSession), which deletes any pending OIDC verifier, state and nonce, publishes a fresh session query client, cancels and clears only the detached outgoing client, aborts the streams and starts the redactor's stop, each step guarded, and only then aborts the outgoing generation (the outgoing user's requests, streams and pending callbacks) and notifies subscribers. No abort listener or subscriber can read the outgoing cache, send the outgoing bearer or complete the outgoing PKCE transaction, and after the generation ends signOutNow only awaits the cancellations and the worker stop, changing no shared state, so a sign-in a listener started keeps its cache, OIDC values and token; useSignOut and main.tsx's onUnauthorized call it, and an expiry drop runs the same detachSession through SessionOptions.onExpire. No residual token remains in memory. SessionGate renders the route's sign-in screen while signed out."
+sign_out = "The app/session signOutNow flow is the one plain sign-out. It calls beginSignOut(detach) before its first await: the Session retires the token, its expiry and its stored copy in a new cleanup generation and moves to signedOut, then runs signOutNow's synchronous detach step (detachSession), which deletes any pending OIDC verifier, state and nonce, publishes a fresh session query client, starts the redactor's stop and aborts the streams registered so far (the stream registry takes every registered abort before it runs one), and only then cancels and clears the detached outgoing client, whose abort listeners run last, each step guarded, and only then aborts the outgoing generation (the outgoing user's requests, streams and pending callbacks) and notifies subscribers. No abort listener or subscriber can read the outgoing cache, send the outgoing bearer or complete the outgoing PKCE transaction, and after the generation ends signOutNow only awaits the cancellations and the worker stop, changing no shared state, so a sign-in a listener started keeps its cache, streams, worker, OIDC values and token, and detachSession's promise waits for both the worker stop and the cancellations before it rejects with the first failure; useSignOut and main.tsx's onUnauthorized call it, and an expiry drop and a replacing beginLogin run the same detachSession through SessionOptions.onExpire and onReplace. No residual token remains in memory. SessionGate renders the route's sign-in screen while signed out."
 no_storage = "No cookie, localStorage, sessionStorage, IndexedDB or Cache API write holds a token; no token in a URL, a header log or a data attribute. The one exception is the staff OIDC one-time code_verifier, state and nonce in sessionStorage, read once on the callback and deleted."
 no_second = "One Session per app instance, created in main.tsx and provided by SessionProvider; a second is a finding."
 transport = "ApiClient owns the browser HTTP path (headers, idempotency, retry and SSE); createApiClient({ transport }) binds an ApiTransport port (ApiOperation, ApiResult<T> and the existing ApiError union) where FetchTransport wraps ApiClient by default, while apps/desktop provides TauriTransport over @tauri-apps/api invoke/listen mapping each operation to one shell command and may not import FetchTransport, call fetch, open a WebSocket or an EventSource (S-18, RW-2)."
 token_store = "Session takes an optional SessionTokenStore port (load, save, clear) and stays DOM-free: the web app omits it (in-memory only), browser-extension passes its storage.session adapter and calls restore() after construction; packages/api-client never depends on a browser-extension API, and the port carries no browser type (S-17, RE-2)."
 expiry = "The state carries an optional expiry from the backend's response; authorize drops an expired token and, inside that transition, runs SessionOptions.onExpire (the composition root's detachSession) after the bearer is retired and before the outgoing generation ends or a subscriber runs, so an abort listener that starts the next sign-in never reads the expired user's cache; it then publishes reason 'expired', which the gate only presents, all before the next request is sent."
-generation = "Every credential change (beginLogin, beginSignOut, setToken, a restore that signs in, clear and an expiry drop) starts a new generation and aborts Session.generationSignal of the previous one. A transition commits its generation, token, expiry, device id, queued store write and state before it aborts the previous signal or notifies a subscriber, so an abort listener or a subscriber that starts its own transition supersedes it completely, and beginLogin and beginSignOut return the signal of the generation they started; beginSignOut runs its caller's detach step after that commit and before the abort and the notification, and publishes no state that a transition inside the step superseded. ApiClient binds every request, retry and stream to the signal it read when the operation started, so an ended generation's pending fetch, body read and retry wait stop with ApiError.aborted(), nothing is resent with the next user's bearer or device id, and its late answer calls neither onUnauthorized nor onDeprecated."
+generation = "Every credential change (beginLogin, beginSignOut, setToken, a restore that signs in, clear and an expiry drop) starts a new generation and aborts Session.generationSignal of the previous one. A transition commits its generation, token, expiry, device id, queued store write and state before it aborts the previous signal or notifies a subscriber, so an abort listener or a subscriber that starts its own transition supersedes it completely, and beginLogin and beginSignOut return the signal of the generation they started; beginSignOut runs its caller's detach step, and an expiry drop and a replacing beginLogin run onExpire and onReplace, after that commit and before the abort and the notification, and publishes no state that a transition inside the step superseded. ApiClient binds every request, retry and stream to the signal it read when the operation started, so an ended generation's pending fetch, body read and retry wait stop with ApiError.aborted(), nothing is resent with the next user's bearer or device id, and its late answer calls neither onUnauthorized nor onDeprecated."
 store_writes = "Each transition (beginLogin, beginSignOut, setToken, clear and an expiry drop) queues its token-store write before it aborts the previous generation or notifies a subscriber, so a listener's own transition is stored after it and the store's saves and clears run in call order; a failed write never blocks a later one and never surfaces as an unhandled rejection for a caller that does not await; restore() awaits the queued writes and rejects with a failed one before it loads, so a token a failed clear left behind is never revived; persisted() resolves after the last queued write or rejects with its failure. A storage-backed owner (browser-extension's backgroundSession) awaits session.persisted() after every setToken() and clear(), and its adapter logs a failure and rethrows it so the failure reaches the owner through that promise."
 
 [enforcement]
 eslint = "a local rule fails document.cookie, a storage call outside the OIDC redirect module's named keys, a token in a URL or a public token field."
-test = "the test asserts beginLogin mints one device id, authorize drops an expired token with reason expired and returns the headers with X-Device-Id on login and Authorization only after a live setToken, a subscribe call, a 401 UNAUTHENTICATED or TOKEN_EXPIRED that calls onUnauthorized and a 401 with another code that does not, a signOutNow sign-out with no token left after a redactor rejection, a transition committed before an abort listener or a subscriber re-enters, a sign-out whose bearer is retired and whose cache, streams and OIDC values are detached before any abort listener or subscriber runs and before its first await, a keyed POST waiting on Retry-After and a delayed TOKEN_EXPIRED answer that a session change aborts without a resend or a callback, a save delayed past a clear that leaves no stored token, and that a reload has no token."
+test = "the test asserts beginLogin mints one device id, authorize drops an expired token with reason expired and returns the headers with X-Device-Id on login and Authorization only after a live setToken, a subscribe call, a 401 UNAUTHENTICATED or TOKEN_EXPIRED that calls onUnauthorized and a 401 with another code that does not, a signOutNow sign-out with no token left after a redactor rejection, a transition committed before an abort listener or a subscriber re-enters, a sign-out whose bearer is retired and whose cache, streams and OIDC values are detached before any abort listener or subscriber runs and before its first await, a beginLogin over a held bearer that runs onReplace before a subscriber and leaves the next account no outgoing query result, a keyed POST waiting on Retry-After and a delayed TOKEN_EXPIRED answer that a session change aborts without a resend or a callback, a save delayed past a clear that leaves no stored token, and that a reload has no token."
 review = "a token in storage, sessionStorage outside the named OIDC keys, a public token field, a second Session or a retained token after sign-out is blocking."
 
 [quick_check]
@@ -91,6 +93,8 @@ check = """
   returning the new generation's signal?
 - Does beginSignOut retire the token and run its detach step before any abort listener or
   subscriber, so a listener never sees the outgoing bearer or cache?
+- Does a beginLogin that replaces a held bearer run onReplace (detachSession) the same way, and
+  does main.tsx wire onExpire and onReplace with a rejection handler?
 - Do the token store's writes run in call order, each queued before its transition notifies,
   with restore() rejecting on a failed write and persisted() awaited by the storage owner?
 - Does signOutNow keep every step in a try/finally and leave no token and no pending OIDC values?
@@ -104,11 +108,30 @@ code = '''
 import { Session } from "@{project}/api-client";
 import type { SessionTokenStore } from "@{project}/api-client";
 
-// apps/web/src/main.tsx: one in-memory Session per app instance, passed to createApiClient.
-export const session = new Session();
+import { createSessionQueryClient } from "./app/session/sessionQueryClient";
+import { detachSession } from "./app/session/signOutNow";
+
+// apps/web/src/main.tsx: one in-memory Session per app instance, passed to createApiClient. The
+// Session runs the composition root's detachSession inside each transition that retires a bearer
+// on its own, an expiry drop (onExpire) and a login that replaces a held bearer (onReplace), after
+// the bearer is retired and before the outgoing generation ends, so neither a listener nor the
+// next login reads the outgoing user's cache, streams or worker. No caller awaits that teardown,
+// so a failed step goes to the development-only logger (reportSignOutFailure, app-providers).
+const teardown = {
+  queryClients: createSessionQueryClient(createQueryClient),
+  abortStreams,
+  clearPendingOidcValues: () => undefined,
+  redactor,
+};
+const detachInBackground = (): void => {
+  detachSession(teardown).catch(reportSignOutFailure);
+};
+export const session = new Session({ onExpire: detachInBackground, onReplace: detachInBackground });
 
 // A sign-in flow keeps the exact signal beginLogin() returned and installs the bearer only while
 // it is current, so a sign-out, another sign-in or a listener's own transition in between wins.
+// A beginLogin() over a held bearer ends that account first: its onReplace above detaches the
+// outgoing cache, so no still-fresh query of the outgoing account answers the next one.
 export function startLogin(): AbortSignal {
   return session.beginLogin();
 }
@@ -143,7 +166,8 @@ read_first = [
 do = [
   "keep the token in a private # field",
   "mint the device id in beginLogin before the login request",
-  "clear the cache, streams, worker and token through signOutNow on a session 401, an expiry or a sign-out",
+  "clear the cache, streams, worker and token through signOutNow on a session 401 or a sign-out",
+  "wire SessionOptions.onExpire and onReplace to detachSession in main.tsx, so an expiry and a login that replaces a held bearer detach the outgoing user's state inside the Session",
   "create one Session in main.tsx",
 ]
 never = [
