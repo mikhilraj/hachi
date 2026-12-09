@@ -8,12 +8,15 @@ description = """
 `{Screen}ScreenTest.kt` in a feature's `src/test/kotlin/.../presentation/screens/` and the shell's
 `NavigationSmokeTest.kt` with `TestSdkModule.kt` in `wear/app/src/test/.../wear/app/navigation/`: the
 Robolectric Compose tests of a stateless Screen and of the graph. A Screen test renders one UiState
-with a fixed callback, asserts the semantics, the 48 dp target, the round and square safe area and
-the review-gate rule; the smoke test runs the real nav host with `TestSdkModule` so a route key and a
-callback wire fail on the JVM lane, not on a watch.
+with a fixed callback, asserts the semantics, the 48 dp target, the review-gate rule and, through the
+production `WearScaffold` padding, the round and square safe area; one route test proves a
+`ShowMessage` effect reaches the shell once. The smoke test runs the real nav host in the debug-only
+`@AndroidEntryPoint` `HiltTestActivity`, with `HiltTestApplication` from `robolectric.properties` and
+`TestSdkModule` replacing `SdkModule`, so all six destinations, their Hilt ViewModels and a rejected
+routing extra are exercised on the JVM lane, not on a watch.
 """
 kotlin_type = "JUnit 4 test class + Hilt test module"
-file_pattern = "{Screen}ScreenTest.kt, NavigationSmokeTest.kt, TestSdkModule.kt"
+file_pattern = "{Screen}ScreenTest.kt, NavigationSmokeTest.kt, TestSdkModule.kt, src/test/resources/robolectric.properties, src/debug/.../HiltTestActivity.kt, src/debug/AndroidManifest.xml"
 source_set = "test"
 
 # ============================================================
@@ -30,14 +33,14 @@ blank_line_after_comment = true
 blank_line_between_tests = true
 one_behaviour_per_test = true
 file_header = "title line only: test code is exempt from the stakeholder block"
-compose_rule = "createComposeRule() before the test body"
+compose_rule = "createComposeRule() before the test body; createAndroidComposeRule<HiltTestActivity>() in a Hilt test"
 
 # ============================================================
 # TEMPLATE STRUCTURE
 # ============================================================
 [template]
 visibility = "internal"
-name_pattern = "{Screen}ScreenTest, NavigationSmokeTest, TestSdkModule"
+name_pattern = "{Screen}ScreenTest, NavigationSmokeTest, TestSdkModule, HiltTestActivity"
 mutability = "immutable test class"
 body = """
 @RunWith(RobolectricTestRunner::class)
@@ -59,6 +62,20 @@ internal class {Screen}ScreenTest {
                     onEvent = { event -> events += event },
                     twoStepConfirm = twoStepConfirm,
                 )
+            }
+        }
+    }
+
+    private fun renderInScaffold() {
+        compose.setContent {
+            {Project}WearTheme {
+                WearScaffold(timeText = {}) { padding ->
+                    {Screen}Screen(
+                        uiState = content(reviewed = true),
+                        onEvent = { event -> events += event },
+                        padding = padding,
+                    )
+                }
             }
         }
     }
@@ -87,13 +104,110 @@ internal class {Screen}ScreenTest {
         compose.onNodeWithText("Tap again to sign off").performClick()
         assertEquals(1, approvals())
     }
+
+    @Test
+    @Config(qualifiers = "w192dp-h192dp-round")
+    fun `round keeps the sign-off inside the scaffold's safe area`() {
+        renderInScaffold()
+        val root = compose.onRoot().getUnclippedBoundsInRoot()
+        val signOff = compose.onNodeWithText("Sign off").getUnclippedBoundsInRoot()
+        // layout applies the inset in whole pixels, so the bounds may round by one pixel
+        val pixel = with(compose.density) { 1.toDp() }
+        assertTrue(signOff.left >= root.left + ROUND_INSET - pixel)
+        assertTrue(signOff.right <= root.right - ROUND_INSET + pixel)
+    }
+
+    @Test
+    @Config(qualifiers = "w192dp-h192dp-notround")
+    fun `square keeps the sign-off inside the display`() {
+        renderInScaffold()
+        val root = compose.onRoot().getUnclippedBoundsInRoot()
+        val signOff = compose.onNodeWithText("Sign off").getUnclippedBoundsInRoot()
+        assertTrue(signOff.left >= root.left && signOff.right <= root.right)
+    }
 }
+
+@RunWith(RobolectricTestRunner::class)
+@GraphicsMode(GraphicsMode.Mode.NATIVE)
+@HiltAndroidTest
+internal class NavigationSmokeTest {
+
+    @get:Rule(order = 0)
+    val hilt = HiltAndroidRule(this)
+
+    @get:Rule(order = 1)
+    val compose = createAndroidComposeRule<HiltTestActivity>()
+
+    @Inject
+    lateinit var preferences: PreferencesRepository
+
+    private lateinit var appState: {Project}WearAppState
+
+    @Before
+    fun setUp() {
+        hilt.inject()
+    }
+
+    @Test
+    fun `a rejected routing extra lands on the loans list`() {
+        runBlocking { preferences.setLastSurface(WearDestination.DESK) }
+        val tap = Intent().putExtra(NotificationExtras.EXTRA_TASK_ID, "not-a-loan-id")
+        compose.setContent {
+            {Project}WearTheme {
+                appState = rememberWearAppState()
+                {Project}WearNavHost(
+                    appState = appState,
+                    padding = PaddingValues(),
+                    launchRequest = IntentRouting.route(tap),
+                )
+            }
+        }
+        compose.waitForIdle()
+        compose.onNodeWithText("Loans").assertIsDisplayed()
+    }
+}
+
+@Module
+@dagger.hilt.testing.TestInstallIn(
+    components = [SingletonComponent::class],
+    replaces = [SdkModule::class],
+)
+internal object TestSdkModule {
+
+    @Provides
+    @Singleton
+    fun sdk(): {Project}Sdk = {Project}Sdk
+
+    @Provides
+    @Singleton
+    fun state(): StateFlow<SdkState> = MutableStateFlow(SdkState.Ready)
+
+    @Provides
+    @Singleton
+    fun account(): Account = FakeAccount()
+
+    @Provides
+    @Singleton
+    fun circulation(): Circulation = FakeCirculation()
+
+    @Provides
+    @Singleton
+    fun diagnostics(): Diagnostics = FakeDiagnostics()
+}
+
+@AndroidEntryPoint
+internal class HiltTestActivity : androidx.activity.ComponentActivity()
 """
 notes = """
 The test renders the stateless Screen in `{Project}WearTheme` and asserts one behaviour per test.
 `@GraphicsMode(NATIVE)` is required for Compose's semantics and for the screenshot-adjacent checks.
-The round and square runs use Robolectric qualifiers; the touch-target assertion reads the node's
-bounds and compares with 48 dp.
+The round and square runs use Robolectric qualifiers and render the Screen inside the production
+`WearScaffold`, so the padding under test is the one the shell applies, never a value the test
+supplies; the touch-target assertion reads the node's bounds and compares with 48 dp. The navigation
+smoke test hosts its content in `HiltTestActivity`, the `@AndroidEntryPoint` activity the debug
+manifest declares, because `hiltViewModel()` needs a Hilt component a plain `ComponentActivity` does
+not have; `robolectric.properties` makes `HiltTestApplication` the test application and
+`TestSdkModule` replaces `SdkModule` for every Hilt test of `:wear:app`.
 """
 
 # ============================================================
@@ -102,13 +216,15 @@ bounds and compares with 48 dp.
 [annotations]
 standard = ["@RunWith(RobolectricTestRunner::class)"]
 compose = []
-hilt = []
+hilt = ["@HiltAndroidTest", "@TestInstallIn (TestSdkModule)", "@AndroidEntryPoint (HiltTestActivity)"]
 serialization = []
 opt_in = ["@GraphicsMode(GraphicsMode.Mode.NATIVE) for Compose semantics on the JVM"]
 notes = """
 `@HiltAndroidTest` is used only on the navigation smoke test, which needs the graph; a Screen test
 takes `createComposeRule()` and no graph. `@Config` with device qualifiers selects the round and square
-device configuration.
+device configuration. `TestSdkModule` names `@TestInstallIn` by its full package, so it is the one
+module that replaces `SdkModule` in every Hilt test of the app module, and `HiltTestActivity` carries
+`@AndroidEntryPoint`, the Hilt component `hiltViewModel()` reads.
 """
 
 # ============================================================
@@ -117,12 +233,14 @@ device configuration.
 [properties]
 visibility = "private"
 mutability = "val"
-compose_rule = "@get:Rule val compose = createComposeRule() - the Compose test rule"
+compose_rule = "@get:Rule val compose = createComposeRule() - the Compose test rule of a Screen test; the smoke test's is createAndroidComposeRule<HiltTestActivity>()"
 state = "the content helper: a fixed UiState built from WearFixtures, never a ViewModel"
 tap = "the onEvent recorder: a local var set by the callback, asserted after the click"
 notes = """
-A UI test builds its state from `WearFixtures`; it never obtains a ViewModel. The test's callbacks
-record into a local `var`, which is safe because the test is single-threaded on the main looper.
+A UI test builds its state from `WearFixtures`; it never obtains a ViewModel, except the one route
+test that builds the real ViewModel over the SDK fake to prove a `ShowMessage` effect reaches the
+shell's callback once. The test's callbacks record into a local `var`, which is safe because the
+test is single-threaded on the main looper.
 """
 
 # ============================================================
@@ -132,28 +250,64 @@ record into a local `var`, which is safe because the test is single-threaded on 
 constructor = "none"
 
 [[methods.common]]
-name = "renders the content"
-visibility = "internal"
-signature = "@Test fun `renders the content and reports the sign-off`()"
-description = "Renders the Content state, clicks the approve control and asserts the event"
-
-[[methods.common]]
 name = "enforces the review gate"
 visibility = "internal"
 signature = "@Test fun `approve is disabled before review`()"
-description = "Renders Content with reviewed = false and asserts the approve control is disabled"
+description = "Renders Content with reviewed = false and asserts the sign-off control is disabled"
 
 [[methods.common]]
-name = "keeps inside the safe area"
+name = "a tap never approves"
 visibility = "internal"
-signature = "@Test fun `round and square keep the content inside the safe area`()"
-description = "Runs the screen under the round and square qualifiers and asserts the root bounds"
+signature = "@Test fun `an ordinary tap never approves`()"
+description = "Clicks the sign-off once and asserts no HoldConfirmed event"
+
+[[methods.common]]
+name = "an early release never approves"
+visibility = "internal"
+signature = "@Test fun `a hold released before the threshold never approves`()"
+description = "Presses for half of HOLD_TO_CONFIRM_MILLIS, releases and asserts no HoldConfirmed event"
+
+[[methods.common]]
+name = "a full hold approves once"
+visibility = "internal"
+signature = "@Test fun `a hold past the threshold approves once`()"
+description = "Long-presses past HOLD_TO_CONFIRM_MILLIS and asserts exactly one HoldConfirmed event"
+
+[[methods.common]]
+name = "the accessible two-step sign-off"
+visibility = "internal"
+signature = "@Test fun `with accessibility only the second activation approves`()"
+description = "With twoStepConfirm, asserts the first activation arms the control and only the second approves"
+
+[[methods.common]]
+name = "round safe area"
+visibility = "internal"
+signature = "@Test fun `round keeps the sign-off inside the scaffold's safe area`()"
+description = "Renders the Screen inside the production WearScaffold under the w192dp-h192dp-round qualifier and asserts the sign-off's bounds stay inside the round inset"
+
+[[methods.common]]
+name = "square safe area"
+visibility = "internal"
+signature = "@Test fun `square keeps the sign-off inside the display`()"
+description = "Renders the Screen inside the production WearScaffold under the w192dp-h192dp-notround qualifier and asserts the sign-off's bounds stay inside the display"
+
+[[methods.common]]
+name = "one message reaches the shell"
+visibility = "internal"
+signature = "@Test fun `the route delivers one ShowMessage to the shell`()"
+description = "Renders the Route over the real ViewModel and the SDK fake, fails the decision retryably and asserts the shell's onShowMessage callback received exactly one message"
 
 [[methods.common]]
 name = "navigation smoke"
 visibility = "internal"
-signature = "@Test fun `every phase-1 route is registered`()"
-description = "NavigationSmokeTest: launches the graph with TestSdkModule and asserts each start destination renders"
+signature = "@Test fun `every registered destination renders its own heading`()"
+description = "NavigationSmokeTest: hosts the real nav host in HiltTestActivity over TestSdkModule, navigates to all six destinations and asserts each destination's own heading"
+
+[[methods.common]]
+name = "a rejected extra lands on loans"
+visibility = "internal"
+signature = "@Test fun `a rejected routing extra lands on the loans list`()"
+description = "NavigationSmokeTest: stores DESK as the start surface, routes an intent whose loan id is rejected and asserts the loans list is shown, not the stored surface"
 
 # ============================================================
 # DEPENDENCY INJECTION
@@ -161,21 +315,24 @@ description = "NavigationSmokeTest: launches the graph with TestSdkModule and as
 [dependency_injection]
 style = "none for a Screen test; @HiltAndroidTest with TestSdkModule for the navigation smoke test"
 notes = """
-A Screen test passes a fixed state and a no-op callback. The smoke test uses
-`@HiltAndroidTest` and replaces the SDK module with `TestSdkModule`, which provides the surface
-fakes and the in-memory stores, so the real nav host runs without the core.
+A Screen test passes a fixed state and a no-op callback. The smoke test uses `@HiltAndroidTest` in
+`HiltTestActivity`, with `HiltTestApplication` as the application (`src/test/resources/
+robolectric.properties`); `TestSdkModule` replaces `SdkModule` and provides the SDK object, a
+`StateFlow<SdkState>` that is `Ready`, and the `:sdk:testing-android` surface fakes, so the real nav
+host and the real `hiltViewModel()` factory run without the core.
 """
 
 # ============================================================
 # IMPORTS
 # ============================================================
 [imports]
-stdlib = []
+stdlib = ["kotlinx.coroutines.runBlocking", "kotlinx.coroutines.flow.MutableStateFlow", "kotlinx.coroutines.flow.StateFlow"]
 compose = [
     "androidx.compose.foundation.layout.PaddingValues",
     "androidx.compose.ui.test.assertIsDisplayed",
     "androidx.compose.ui.test.assertIsNotEnabled",
     "androidx.compose.ui.test.getUnclippedBoundsInRoot",
+    "androidx.compose.ui.test.junit4.createAndroidComposeRule",
     "androidx.compose.ui.test.junit4.createComposeRule",
     "androidx.compose.ui.test.longClick",
     "androidx.compose.ui.test.onNodeWithText",
@@ -185,17 +342,43 @@ compose = [
     "androidx.compose.ui.unit.dp",
 ]
 first_party = [
+    "{project_package}.sdk.NotificationExtras",
+    "{project_package}.sdk.testing.surfaces.FakeAccount",
+    "{project_package}.sdk.testing.surfaces.FakeCirculation",
+    "{project_package}.sdk.testing.surfaces.FakeDiagnostics",
+    "{project_package}.wear.app.HiltTestActivity",
+    "{project_package}.wear.app.di.SdkModule",
     "{project_package}.wear.core.designsystem.theme.{Project}WearTheme",
+    "{project_package}.wear.core.preferences.PreferencesRepository",
+    "{project_package}.wear.core.preferences.WearDestination",
     "{project_package}.wear.core.testing.WearFixtures",
+    "{project_package}.wear.core.ui.components.WearScaffold",
     "{project_package}.wear.feature.{feature}.presentation.screens.{Screen}Screen",
     "{project_package}.wear.feature.{feature}.presentation.state.{Screen}UiEvent",
     "{project_package}.wear.feature.{feature}.presentation.state.{Screen}UiState",
+    "{project_package}.sdk.{Project}Sdk",
+    "{project_package}.sdk.kernel.generated.ErrorCodes",
+    "{project_package}.sdk.lending.api.surface.Diagnostics",
+    "{project_package}.sdk.members.api.surface.Account",
+    "{project_package}.sdk.shared.common.api.models.SdkState",
+    "{project_package}.wear.core.testing.FakeClock",
+    "{project_package}.wear.core.testing.RecordingLogger",
+    "{project_package}.wear.core.ui.formatting.RelativeTimeFormatter",
+    "{project_package}.wear.core.ui.mappers.ErrorMessageMapper",
+    "{project_package}.wear.feature.renewals.presentation.mappers.RenewalUiMapper",
+    "{project_package}.wear.feature.renewals.presentation.navigation.ARG_RENEWAL_ID",
+    "{project_package}.wear.feature.renewals.presentation.viewmodels.RenewalDetailViewModel",
 ]
 external = [
-    "androidx.test.ext.junit.runners.AndroidJUnit4",
+    "android.content.Intent",
+    "dagger.Module",
+    "dagger.Provides",
+    "dagger.hilt.android.AndroidEntryPoint",
     "dagger.hilt.android.testing.HiltAndroidRule",
     "dagger.hilt.android.testing.HiltAndroidTest",
-    "dagger.hilt.android.testing.UninstallModules",
+    "dagger.hilt.components.SingletonComponent",
+    "javax.inject.Inject",
+    "javax.inject.Singleton",
     "org.junit.Assert.assertEquals",
     "org.junit.Assert.assertTrue",
     "org.junit.Before",
@@ -205,23 +388,28 @@ external = [
     "org.robolectric.RobolectricTestRunner",
     "org.robolectric.annotation.Config",
     "org.robolectric.annotation.GraphicsMode",
+    "androidx.lifecycle.SavedStateHandle",
 ]
 forbidden = [
-    "a ViewModel or a real surface in a Screen test",
-    "a real DataStore or a network call",
+    "a ViewModel or a real surface in a Screen test, beyond the one route-delivery test over the SDK fake",
+    "a real DataStore or a network call in a Screen test",
     "a fixed sleep or a flaky animation assertion",
     "a screenshot baseline taken on the JVM (the screenshot lane is separate)",
+    "a test-supplied inset in a safe-area test: the padding comes from the production WearScaffold",
 ]
 notes = """
-The Screen test imports the Compose test rule and matchers, the theme, the fixtures and the Screen.
-The smoke test adds the Hilt test rule and `TestSdkModule`. No test imports a production adapter.
+The Screen test imports the Compose test rule and matchers, the theme, the fixtures, the production
+`WearScaffold` and the Screen. The smoke test adds the Hilt test rule, `HiltTestActivity` and the
+preference port; `TestSdkModule` imports the SDK fakes and names `@TestInstallIn` by its full package.
+No test imports a production adapter.
 """
 
 [imports.rules]
-stateless = "a Screen test renders the stateless Screen; it never obtains the ViewModel"
+stateless = "a Screen test renders the stateless Screen; only the route-delivery test builds the ViewModel, over the SDK fake"
 state = "the UiState is built from WearFixtures and a local helper"
-safe_area = "the round and square runs use @Config qualifiers and assert the root's bounds"
+safe_area = "the round and square runs use @Config qualifiers, render through the production WearScaffold and assert the sign-off's bounds"
 gate = "the review-gate test asserts the approve control is disabled before the review event"
+hilt_host = "the smoke test hosts its content in HiltTestActivity, the debug-manifest @AndroidEntryPoint activity, over HiltTestApplication from robolectric.properties"
 
 [imports.ordering]
 groups = ["all"]
@@ -249,8 +437,10 @@ use_comment_structure = true
 elements = ["file"]
 file_header = "title line only; test code is exempt from the stakeholder block"
 notes = """
-Test code takes the file header only. A test's one-line KDoc says the behaviour; the test name is the
-sentence a failure reports. The class has no stakeholder block.
+Test code takes the file header only, and so do the test support files: `TestSdkModule`,
+`robolectric.properties` and the debug-only `HiltTestActivity` and its manifest entry. A test's
+one-line comment says the behaviour; the test name is the sentence a failure reports. The class has
+no stakeholder block.
 """
 
 # ============================================================
@@ -266,7 +456,6 @@ output_example = """
 
 package {project_package}.wear.feature.renewals.presentation.screens
 
-import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.junit4.createComposeRule
@@ -276,13 +465,24 @@ import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.SavedStateHandle
 import kotlinx.collections.immutable.persistentListOf
+import {project_package}.sdk.kernel.generated.ErrorCodes
+import {project_package}.sdk.testing.surfaces.FakeCirculation
 import {project_package}.wear.core.designsystem.theme.{Project}WearTheme
+import {project_package}.wear.core.testing.FakeClock
+import {project_package}.wear.core.testing.RecordingLogger
 import {project_package}.wear.core.testing.WearFixtures
+import {project_package}.wear.core.ui.components.WearScaffold
+import {project_package}.wear.core.ui.formatting.RelativeTimeFormatter
+import {project_package}.wear.core.ui.mappers.ErrorMessageMapper
 import {project_package}.wear.core.ui.uimodels.UiText
+import {project_package}.wear.feature.renewals.presentation.mappers.RenewalUiMapper
+import {project_package}.wear.feature.renewals.presentation.navigation.ARG_RENEWAL_ID
 import {project_package}.wear.feature.renewals.presentation.state.RenewalDetailUiEvent
 import {project_package}.wear.feature.renewals.presentation.state.RenewalDetailUiState
 import {project_package}.wear.feature.renewals.presentation.uimodels.RenewalLineUiModel
+import {project_package}.wear.feature.renewals.presentation.viewmodels.RenewalDetailViewModel
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -303,7 +503,8 @@ private val ROUND_INSET = (ROUND_DIAMETER_DP * (1f - 1f / sqrt(2f)) / 2f).dp
 private const val HOLD_MARGIN_MILLIS: Long = 100L
 
 // Renders one UiState with a recording callback and asserts what a member sees: the gate, the
-// hold-to-confirm sign-off and the round safe area. No ViewModel, no graph and no device.
+// hold-to-confirm sign-off and, through the shell's own WearScaffold padding, the safe area on a
+// round and a square display. One route test proves a ShowMessage effect reaches the shell once.
 @RunWith(RobolectricTestRunner::class)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 internal class RenewalDetailScreenTest {
@@ -330,16 +531,30 @@ internal class RenewalDetailScreenTest {
     private fun render(
         reviewed: Boolean = true,
         twoStepConfirm: Boolean = false,
-        padding: PaddingValues = PaddingValues(),
     ) {
         compose.setContent {
             {Project}WearTheme {
                 RenewalDetailScreen(
                     uiState = content(reviewed),
                     onEvent = { event -> events += event },
-                    padding = padding,
                     twoStepConfirm = twoStepConfirm,
                 )
+            }
+        }
+    }
+
+    // The shell's path: the production WearScaffold derives the content padding from the device's
+    // shape, and the Screen consumes it; the test supplies no inset of its own.
+    private fun renderInScaffold() {
+        compose.setContent {
+            {Project}WearTheme {
+                WearScaffold(timeText = {}) { padding ->
+                    RenewalDetailScreen(
+                        uiState = content(reviewed = true),
+                        onEvent = { event -> events += event },
+                        padding = padding,
+                    )
+                }
             }
         }
     }
@@ -390,12 +605,58 @@ internal class RenewalDetailScreenTest {
 
     @Test
     @Config(qualifiers = "w192dp-h192dp-round")
-    fun `round keeps the sign-off inside the safe area`() {
-        render(padding = PaddingValues(horizontal = ROUND_INSET))
+    fun `round keeps the sign-off inside the scaffold's safe area`() {
+        renderInScaffold()
         val root = compose.onRoot().getUnclippedBoundsInRoot()
         val signOff = compose.onNodeWithText("Sign off").getUnclippedBoundsInRoot()
-        assertTrue(signOff.left >= root.left + ROUND_INSET)
-        assertTrue(signOff.right <= root.right - ROUND_INSET)
+        // layout applies the inset in whole pixels, so the bounds may round by one pixel
+        val pixel = with(compose.density) { 1.toDp() }
+        assertTrue(signOff.left >= root.left + ROUND_INSET - pixel)
+        assertTrue(signOff.right <= root.right - ROUND_INSET + pixel)
+    }
+
+    @Test
+    @Config(qualifiers = "w192dp-h192dp-notround")
+    fun `square keeps the sign-off inside the display`() {
+        renderInScaffold()
+        val root = compose.onRoot().getUnclippedBoundsInRoot()
+        val signOff = compose.onNodeWithText("Sign off").getUnclippedBoundsInRoot()
+        assertTrue(signOff.left >= root.left && signOff.right <= root.right)
+        assertTrue(signOff.top >= root.top && signOff.bottom <= root.bottom)
+    }
+
+    @Test
+    fun `the route delivers one ShowMessage to the shell`() {
+        val agent = FakeCirculation()
+        agent.emitApprovals(listOf(WearFixtures.pendingApproval()))
+        agent.failNextWithUnavailable(ErrorCodes.OFFLINE)
+        val viewModel =
+            RenewalDetailViewModel(
+                agent = agent,
+                mapper = RenewalUiMapper(RelativeTimeFormatter(FakeClock(WearFixtures.NOW))),
+                errorMessages = ErrorMessageMapper(),
+                logger = RecordingLogger(),
+                savedStateHandle =
+                    SavedStateHandle(mapOf(ARG_RENEWAL_ID to WearFixtures.APPROVAL_ID.value)),
+            )
+        val messages = mutableListOf<UiText>()
+        compose.setContent {
+            {Project}WearTheme {
+                RenewalDetailRoute(
+                    onNavigateBack = {},
+                    onNavigateToLoan = {},
+                    onSignInRequired = {},
+                    onShowMessage = { message -> messages += message },
+                    viewModel = viewModel,
+                )
+            }
+        }
+        compose.waitForIdle()
+        compose.onNodeWithText("Sign off").performTouchInput {
+            longClick(durationMillis = HOLD_TO_CONFIRM_MILLIS + HOLD_MARGIN_MILLIS)
+        }
+        compose.waitForIdle()
+        assertEquals(1, messages.size)
     }
 }
 
@@ -407,18 +668,23 @@ internal class RenewalDetailScreenTest {
 
 package {project_package}.wear.app.navigation
 
+import android.content.Intent
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.ui.test.assertIsDisplayed
-import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithText
 import dagger.hilt.android.testing.HiltAndroidRule
 import dagger.hilt.android.testing.HiltAndroidTest
-import dagger.hilt.android.testing.UninstallModules
+import kotlinx.coroutines.runBlocking
+import {project_package}.sdk.NotificationExtras
 import {project_package}.sdk.lending.api.surface.Circulation
 import {project_package}.sdk.testing.surfaces.FakeCirculation
-import {project_package}.wear.app.di.SdkModule
+import {project_package}.wear.app.HiltTestActivity
 import {project_package}.wear.app.ui.{Project}WearAppState
 import {project_package}.wear.app.ui.rememberWearAppState
+import {project_package}.wear.core.designsystem.theme.{Project}WearTheme
+import {project_package}.wear.core.preferences.PreferencesRepository
+import {project_package}.wear.core.preferences.WearDestination
 import {project_package}.wear.core.testing.WearFixtures
 import {project_package}.wear.feature.desk.presentation.navigation.DeskListKey
 import {project_package}.wear.feature.enrolment.presentation.navigation.EnrolmentKey
@@ -434,22 +700,24 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.GraphicsMode
 import javax.inject.Inject
 
-// Composes the shell's one nav host over the Hilt test graph, where TestSdkModule replaces
-// SdkModule with the SDK fakes, then navigates to every registered destination in turn and
-// asserts that destination's own heading before moving on.
+// Composes the shell's one nav host in HiltTestActivity over the Hilt test graph, where
+// TestSdkModule replaces SdkModule with the SDK fakes, then visits every registered destination
+// and checks that a tap with a rejected routing extra lands on the loans list.
 @RunWith(RobolectricTestRunner::class)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 @HiltAndroidTest
-@UninstallModules(SdkModule::class)
 internal class NavigationSmokeTest {
     @get:Rule(order = 0)
     val hilt = HiltAndroidRule(this)
 
     @get:Rule(order = 1)
-    val compose = createComposeRule()
+    val compose = createAndroidComposeRule<HiltTestActivity>()
 
     @Inject
     lateinit var agent: Circulation
+
+    @Inject
+    lateinit var preferences: PreferencesRepository
 
     private lateinit var appState: {Project}WearAppState
 
@@ -457,15 +725,25 @@ internal class NavigationSmokeTest {
     fun setUp() {
         hilt.inject()
         (agent as FakeCirculation).emitApprovals(listOf(WearFixtures.pendingApproval()))
+    }
+
+    private fun render(launchRequest: WearLaunchRequest? = null) {
         compose.setContent {
-            appState = rememberWearAppState()
-            {Project}WearNavHost(appState = appState, padding = PaddingValues())
+            {Project}WearTheme {
+                appState = rememberWearAppState()
+                {Project}WearNavHost(
+                    appState = appState,
+                    padding = PaddingValues(),
+                    launchRequest = launchRequest,
+                )
+            }
         }
         compose.waitForIdle()
     }
 
     @Test
     fun `every registered destination renders its own heading`() {
+        render()
         val destinations: List<Pair<Any, String>> =
             listOf(
                 LoanListKey to "Loans",
@@ -481,5 +759,101 @@ internal class NavigationSmokeTest {
             compose.onNodeWithText(heading).assertIsDisplayed()
         }
     }
+
+    @Test
+    fun `a rejected routing extra lands on the loans list`() {
+        runBlocking { preferences.setLastSurface(WearDestination.DESK) }
+        val tap = Intent().putExtra(NotificationExtras.EXTRA_TASK_ID, "not-a-loan-id")
+        render(launchRequest = IntentRouting.route(tap))
+        compose.onNodeWithText("Loans").assertIsDisplayed()
+    }
 }
+
+// android/wear/app/src/test/kotlin/{project_package_path}/wear/app/navigation/TestSdkModule.kt
+/*
+# Test SDK Module
+*/
+
+package {project_package}.wear.app.navigation
+
+import dagger.Module
+import dagger.Provides
+import dagger.hilt.components.SingletonComponent
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import {project_package}.sdk.{Project}Sdk
+import {project_package}.sdk.lending.api.surface.Circulation
+import {project_package}.sdk.lending.api.surface.Diagnostics
+import {project_package}.sdk.members.api.surface.Account
+import {project_package}.sdk.shared.common.api.models.SdkState
+import {project_package}.sdk.testing.surfaces.FakeAccount
+import {project_package}.sdk.testing.surfaces.FakeCirculation
+import {project_package}.sdk.testing.surfaces.FakeDiagnostics
+import {project_package}.wear.app.di.SdkModule
+import javax.inject.Singleton
+
+// Replaces SdkModule in every Hilt test of :wear:app: the SDK object is provided but never started,
+// each surface is its :sdk:testing-android fake, and the SDK state is Ready, so the shell renders.
+@Module
+@dagger.hilt.testing.TestInstallIn(
+    components = [SingletonComponent::class],
+    replaces = [SdkModule::class],
+)
+internal object TestSdkModule {
+    @Provides
+    @Singleton
+    fun sdk(): {Project}Sdk = {Project}Sdk
+
+    @Provides
+    @Singleton
+    fun state(): StateFlow<SdkState> = MutableStateFlow(SdkState.Ready)
+
+    @Provides
+    @Singleton
+    fun account(): Account = FakeAccount()
+
+    @Provides
+    @Singleton
+    fun circulation(): Circulation = FakeCirculation()
+
+    @Provides
+    @Singleton
+    fun diagnostics(): Diagnostics = FakeDiagnostics()
+}
+
+# android/wear/app/src/test/resources/robolectric.properties
+# Robolectric Test Properties
+
+application=dagger.hilt.android.testing.HiltTestApplication
+
+// android/wear/app/src/debug/kotlin/{project_package_path}/wear/app/HiltTestActivity.kt
+/*
+# Hilt Test Activity
+*/
+
+package {project_package}.wear.app
+
+import dagger.hilt.android.AndroidEntryPoint
+
+// The empty Hilt entry point a Robolectric Compose test hosts its content in; only the debug
+// manifest declares it, and a plain ComponentActivity has no component for hiltViewModel().
+@AndroidEntryPoint
+internal class HiltTestActivity : androidx.activity.ComponentActivity()
+
+<!-- android/wear/app/src/debug/AndroidManifest.xml -->
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+# Debug Test Host Manifest
+-->
+
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <!-- The debug-only application entries the JVM UI tests merge over the main manifest -->
+    <application>
+        <!-- The Hilt test host Robolectric launches for the smoke test; unexported, debug only -->
+        <activity
+            android:name="{project_package}.wear.app.HiltTestActivity"
+            android:exported="false" />
+    </application>
+</manifest>
 """

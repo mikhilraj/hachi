@@ -48,6 +48,7 @@ public class MainActivity : AppCompatActivity() {
 
     @Inject lateinit var sdk: {Project}Sdk
     @Inject lateinit var logger: Logger
+    @Inject internal lateinit var snapshotWriter: WearSnapshotWriter
 
     private var launchRequest by mutableStateOf<WearLaunchRequest?>(null)
 
@@ -78,7 +79,12 @@ public class MainActivity : AppCompatActivity() {
                 )
             }
         }
-        launchRequest = IntentRouting.route(intent)
+        // A recreation restores the pending request it saved, never re-routing the current intent.
+        launchRequest = if (savedInstanceState == null) {
+            IntentRouting.route(intent)
+        } else {
+            savedInstanceState.getBundle(KEY_PENDING_LAUNCH)?.let(IntentRouting::fromExtras)
+        }
         setContent {
             {Project}WearApp(
                 appState = rememberWearAppState(),
@@ -94,11 +100,23 @@ public class MainActivity : AppCompatActivity() {
         IntentRouting.route(intent)?.let { launchRequest = it }
     }
 
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        launchRequest?.let { outState.putBundle(KEY_PENDING_LAUNCH, IntentRouting.extrasOf(it)) }
+    }
+
+    override fun onStop() {
+        super.onStop()
+        snapshotWriter.requestFlush()
+    }
+
     private fun onLaunchRequestHandled() {
         launchRequest = null
         setIntent(IntentRouting.withoutRoutingExtras(intent))
     }
 }
+
+private const val KEY_PENDING_LAUNCH: String = "wear_pending_launch"
 
 public sealed interface WearLaunchRequest {
     public data class OpenRun(public val runId: RunId) : WearLaunchRequest
@@ -112,24 +130,32 @@ internal object IntentRouting {
     private const val SURFACE_RENEWALS: String = "renewals"
     private const val SURFACE_DESK: String = "desk"
 
-    fun route(intent: Intent?): WearLaunchRequest? {
-        if (intent == null) return null
-        intent.getStringExtra(NotificationExtras.EXTRA_RUN_ID)?.let { raw ->
+    private val ROUTING_KEYS: List<String> = listOf(
+        NotificationExtras.EXTRA_RUN_ID,
+        NotificationExtras.EXTRA_TASK_ID,
+        NotificationExtras.EXTRA_ALERT_SURFACE,
+    )
+
+    fun route(intent: Intent?): WearLaunchRequest? = intent?.extras?.let(::fromExtras)
+
+    fun fromExtras(extras: Bundle): WearLaunchRequest? {
+        // An ordinary launch carries no routing key; a routed tap always yields a request.
+        if (ROUTING_KEYS.none(extras::containsKey)) return null
+        extras.getString(NotificationExtras.EXTRA_RUN_ID)?.let { raw ->
             when (val parsed = RunId.parse(raw)) {
                 is Outcome.Ok -> return WearLaunchRequest.OpenRun(parsed.value)
                 is Outcome.Err -> Unit
             }
         }
-        intent.getStringExtra(NotificationExtras.EXTRA_TASK_ID)?.let { raw ->
+        extras.getString(NotificationExtras.EXTRA_TASK_ID)?.let { raw ->
             when (val parsed = LoanId.parse(raw)) {
                 is Outcome.Ok -> return WearLaunchRequest.OpenLoan(parsed.value)
                 is Outcome.Err -> Unit
             }
         }
-        val surface = intent.getStringExtra(NotificationExtras.EXTRA_ALERT_SURFACE) ?: return null
+        // A missing, unknown or rejected value lands on the loans list, never on a stored surface.
         return WearLaunchRequest.OpenSurface(
-            when (surface) {
-                SURFACE_LOANS -> WearDestination.LOANS
+            when (extras.getString(NotificationExtras.EXTRA_ALERT_SURFACE)) {
                 SURFACE_RENEWALS -> WearDestination.RENEWALS
                 SURFACE_DESK -> WearDestination.DESK
                 else -> WearDestination.LOANS
@@ -137,11 +163,29 @@ internal object IntentRouting {
         )
     }
 
+    fun extrasOf(request: WearLaunchRequest): Bundle =
+        Bundle().apply {
+            when (request) {
+                is WearLaunchRequest.OpenRun ->
+                    putString(NotificationExtras.EXTRA_RUN_ID, request.runId.value)
+                is WearLaunchRequest.OpenLoan ->
+                    putString(NotificationExtras.EXTRA_TASK_ID, request.loanId.value)
+                is WearLaunchRequest.OpenSurface ->
+                    putString(
+                        NotificationExtras.EXTRA_ALERT_SURFACE,
+                        request.destination.surfaceName(),
+                    )
+            }
+        }
+
     fun withoutRoutingExtras(intent: Intent): Intent =
-        Intent(intent).apply {
-            removeExtra(NotificationExtras.EXTRA_RUN_ID)
-            removeExtra(NotificationExtras.EXTRA_TASK_ID)
-            removeExtra(NotificationExtras.EXTRA_ALERT_SURFACE)
+        Intent(intent).apply { ROUTING_KEYS.forEach { key -> removeExtra(key) } }
+
+    private fun WearDestination.surfaceName(): String =
+        when (this) {
+            WearDestination.RENEWALS -> SURFACE_RENEWALS
+            WearDestination.DESK -> SURFACE_DESK
+            WearDestination.LOANS, WearDestination.ENROLMENT -> SURFACE_LOANS
         }
 }
 """
@@ -155,7 +199,12 @@ accepting no other payload. `onCreate` and `onNewIntent` both call it, so the la
 later tap pass the same validator. The activity retains the one request in Compose state until the
 root's nav host, which exists only behind the auth gate, navigates to it and calls back; the activity
 then forgets it and strips the routing extras from its current intent, so recreation never replays
-a consumed request and an unconsumed one survives recreation.
+a consumed request. An unconsumed request is saved in `onSaveInstanceState` as its own routing
+extras and restored through the same validator on recreation, independently of the activity's
+current intent, so an unrelated later intent cannot erase a pending loan. An intent that carries a
+routing key whose value is rejected opens the loans list; only an ordinary launch without any
+routing key returns null and keeps the persisted start surface. `onStop` requests the one deferred
+snapshot flush through `WearSnapshotWriter`.
 
 The single start carries `SdkConfig.isWear = true`, the flag that makes `KioskController` answer
 `Unsupported` and the manifest overlay remove the phone-only components (`wear-app.md` §9a.9, S-52).
@@ -183,10 +232,11 @@ because the activity is platform-constructed. `IntentRouting` takes none: it is 
 # ============================================================
 [properties]
 visibility = "private for the activity's state; internal for the routing keys"
-mutability = "lateinit var for the two injected fields; one private Compose state var for the retained launch request"
+mutability = "lateinit var for the three injected fields; one private Compose state var for the retained launch request"
 sdk = "lateinit var sdk: {Project}Sdk and lateinit var logger: Logger - used only for the guarded one-time initialize and logging synchronous Err"
 extras = "the tile and notification extras keys come from :sdk:runtime constants; no key is spelled inline"
-launch_request = "private var launchRequest by mutableStateOf<WearLaunchRequest?>(null) - the validated tap the shell has not consumed; set by onCreate and onNewIntent through IntentRouting.route, cleared by onLaunchRequestHandled"
+launch_request = "private var launchRequest by mutableStateOf<WearLaunchRequest?>(null) - the validated tap the shell has not consumed; set by onCreate (from the launch intent, or on recreation from the request onSaveInstanceState saved under KEY_PENDING_LAUNCH) and onNewIntent through IntentRouting, cleared by onLaunchRequestHandled"
+snapshot_writer = "internal lateinit var snapshotWriter: WearSnapshotWriter - used only by onStop to request the one deferred snapshot flush"
 notes = """
 The activity's one var of its own is the retained launch request. The intent's data is validated by
 `IntentRouting` in `onCreate` and `onNewIntent` and handed to the root; the nav host consumes it once
@@ -205,7 +255,19 @@ constructor = "platform-constructed; no constructor parameter"
 name = "onCreate"
 visibility = "public"
 signature = "override fun onCreate(savedInstanceState: Bundle?)"
-description = "Enables edge-to-edge, starts the SDK once signed-out with BuildConfig.VERSION_NAME, routes the launch intent through IntentRouting.route and sets the root composable with the retained request"
+description = "Enables edge-to-edge, starts the SDK once signed-out with BuildConfig.VERSION_NAME, routes the launch intent through IntentRouting.route (or, on recreation, restores the pending request saved under KEY_PENDING_LAUNCH through IntentRouting.fromExtras) and sets the root composable with the retained request"
+
+[[methods.common]]
+name = "onSaveInstanceState"
+visibility = "public"
+signature = "override fun onSaveInstanceState(outState: Bundle)"
+description = "Saves the unconsumed launch request as its own routing extras under KEY_PENDING_LAUNCH, independently of the activity's current intent; ids only, never a token"
+
+[[methods.common]]
+name = "onStop"
+visibility = "public"
+signature = "override fun onStop()"
+description = "Requests the one deferred snapshot flush through WearSnapshotWriter.requestFlush() as the member leaves the app"
 
 [[methods.common]]
 name = "onNewIntent"
@@ -217,7 +279,19 @@ description = "Sets the new intent and routes it through the same IntentRouting.
 name = "route"
 visibility = "internal"
 signature = "fun route(intent: Intent?): WearLaunchRequest?"
-description = "Validates untrusted intent extras via RunId.parse/LoanId.parse and the EXTRA_ALERT_SURFACE table and returns one WearLaunchRequest (run first, then loan, then surface); null when the intent carries no valid extra"
+description = "Validates untrusted intent extras through fromExtras: RunId.parse/LoanId.parse and the EXTRA_ALERT_SURFACE table return one WearLaunchRequest (run first, then loan, then surface); an intent with a routing key but no accepted value returns OpenSurface(LOANS); null only for an ordinary launch without any routing key"
+
+[[methods.common]]
+name = "fromExtras"
+visibility = "internal"
+signature = "fun fromExtras(extras: Bundle): WearLaunchRequest?"
+description = "The one validator behind route and the saved-state restore: null without any routing key, otherwise the validated run, loan or surface request, with LOANS for any rejected or unknown value"
+
+[[methods.common]]
+name = "extrasOf"
+visibility = "internal"
+signature = "fun extrasOf(request: WearLaunchRequest): Bundle"
+description = "The request written back as the one routing extra it came from, so the activity saves it and fromExtras validates it again on restore"
 
 [[methods.common]]
 name = "withoutRoutingExtras"
@@ -253,7 +327,8 @@ rejected = "every other extra, a data URI, a URL, a token, a payload object and 
 trust_boundary = "only the launcher activity is exported; the tile and notification intents are explicit and package-scoped; an id is validated as a kernel id before it is used"
 extras_source = "the keys are constants in :sdk:runtime, imported by both the sender and this router; the watch never spells one inline"
 no_deep_link = "no deep link, no URL and no path routing: the watch opens from a tile or a notification and nothing else"
-both_paths = "onCreate (the launch intent) and onNewIntent (every later tap) call the same IntentRouting.route; the activity retains the WearLaunchRequest until the root's nav host, behind the auth gate, navigates to it and calls back, then strips the extras: a run opens the renewals queue, a loan its detail, a surface its list"
+both_paths = "onCreate (the launch intent) and onNewIntent (every later tap) call the same IntentRouting.route; the activity retains the WearLaunchRequest, saving it across recreation through extrasOf and fromExtras, until the root's nav host, behind the auth gate, navigates to it and calls back, then strips the extras: a run opens the renewals queue, a loan its detail, a surface its list"
+rejected_extras = "a routing key whose value is rejected (an unparsable id or an unknown surface) opens the LOANS list; only an ordinary launch with no routing key keeps the persisted start surface"
 
 # ============================================================
 # DEPENDENCY INJECTION
@@ -297,6 +372,7 @@ first_party = [
     "{project_package}.wear.core.common.logging.Logger",
     "{project_package}.wear.core.common.logging.WearLogField",
     "{project_package}.wear.core.preferences.WearDestination",
+    "{project_package}.wear.app.snapshot.WearSnapshotWriter",
 ]
 external = [
     "android.content.Intent",
@@ -375,8 +451,8 @@ output_example = """
 The watch's one activity. It is an AppCompatActivity so the AppCompat per-app-language delegate
 exists below API 33, it starts the core once signed-out, and it sets the root composable. Both the
 launch intent and every later intent pass through `IntentRouting.route`; the validated request is
-retained until the shell's auth gate and nav host are ready, then consumed exactly once. The auth
-gate is the root's, not the activity's.
+retained, across recreation too, until the shell's auth gate and nav host are ready, then consumed
+exactly once. The auth gate is the root's, not the activity's.
 
 ## Window & Locale Set-up
 Edge-to-edge is enabled; the black theme draws the window and the scaffold applies the insets. The
@@ -427,6 +503,7 @@ import {project_package}.sdk.shared.common.api.params.SdkConfig
 import {project_package}.wear.BuildConfig
 import {project_package}.wear.app.navigation.IntentRouting
 import {project_package}.wear.app.navigation.WearLaunchRequest
+import {project_package}.wear.app.snapshot.WearSnapshotWriter
 import {project_package}.wear.app.ui.{Project}WearApp
 import {project_package}.wear.app.ui.rememberWearAppState
 import {project_package}.wear.core.common.logging.LogEvents
@@ -442,13 +519,15 @@ import javax.inject.Inject
  * signed-out, with the build's version name as `hostAppVersion`, which the convention plugin sets
  * from the shared catalog, so the SDK's validator never sees an empty version. It routes the launch
  * intent and every later intent through `IntentRouting.route` and retains the one validated
- * request until the shell can navigate, then forgets it. The start carries
- * `SdkConfig.isWear = true` (S-52); the SDK restores its own stored token, so the watch passes no
- * `deviceToken`. The activity is an `AppCompatActivity` for the per-app-language delegate (L-58).
+ * request, saving it across recreation, until the shell can navigate, then forgets it. The start
+ * carries `SdkConfig.isWear = true` (S-52); the SDK restores its own stored token, so the watch
+ * passes no `deviceToken`. The activity is an `AppCompatActivity` for the per-app-language delegate
+ * (L-58).
  *
  * Wiring:
  * - `sdk`: the SDK entry object, field-injected for the one guarded start
  * - `logger`: the app logger, which records a synchronous start failure by code
+ * - `snapshotWriter`: the snapshot writer whose deferred flush `onStop` requests
  *
  * Provides:
  * - The root composition: `{Project}WearApp` with the remembered app state
@@ -457,9 +536,9 @@ import javax.inject.Inject
  * State Held:
  * - `launchRequest`: the validated tile or notification request not yet consumed
  *
- * Lifecycle: Created by the platform; a recreation re-reads its intent, whose routing extras are
- * removed once consumed, so an unconsumed request survives recreation and a consumed one never
- * repeats.
+ * Lifecycle: Created by the platform; an unconsumed request is saved in `onSaveInstanceState` and
+ * restored on recreation, independently of the activity's current intent, and a consumed one is
+ * forgotten and its routing extras removed, so it never repeats.
  *
  * Threading: Main thread only: the platform calls every override there, and the SDK start returns
  * synchronously after moving its own work off the main thread.
@@ -477,13 +556,20 @@ import javax.inject.Inject
  * Domain_expert: Android Platform Lead
  * Related_tickets: N/A
  */
+
 @AndroidEntryPoint
 public class MainActivity : AppCompatActivity() {
-    /** The SDK entry object Hilt injects; read only by the one guarded start in onCreate. */
+    /** The SDK entry object Hilt injects, read only by the one guarded start; the {Project}Sdk
+     * object from SdkModule; used on the main thread; lateinit, set once by Hilt */
     @Inject lateinit var sdk: {Project}Sdk
 
-    /** The app logger Hilt injects; it records a synchronous SDK start failure by its code. */
+    /** The app logger Hilt injects, which records a failed SDK start by its code; a Logger bound by
+     * AppModule; called on the main thread; lateinit, set once by Hilt */
     @Inject lateinit var logger: Logger
+
+    /** The snapshot writer Hilt injects, through which onStop requests the flush; the process
+     * WearSnapshotWriter singleton; called on the main thread; lateinit, set once by Hilt */
+    @Inject internal lateinit var snapshotWriter: WearSnapshotWriter
 
     /** The validated tap request the shell has not consumed yet; null when there is none. */
     private var launchRequest by mutableStateOf<WearLaunchRequest?>(null)
@@ -493,11 +579,12 @@ public class MainActivity : AppCompatActivity() {
      *
      * Purpose: The activity's one start-up path. It enables edge-to-edge, starts the SDK exactly
      * once with the build's version name and the device language, logging a synchronous failure by
-     * code, then routes the launch intent through the same validator `onNewIntent` uses and sets
-     * the root composable with the retained request and the callback that consumes it once.
+     * code, then routes the launch intent through the same validator `onNewIntent` uses, or on a
+     * recreation restores the request it saved, and sets the root composable with the retained
+     * request and the callback that consumes it once.
      *
      * Parameters:
-     * - `savedInstanceState`: the platform's saved state; the activity keeps nothing in it
+     * - `savedInstanceState`: the platform's saved state, holding only a pending request's ids
      *
      * Returns: Unit; the platform drives the rest of the lifecycle.
      *
@@ -518,6 +605,7 @@ public class MainActivity : AppCompatActivity() {
      * Domain_expert: Android Platform Lead
      * Related_tickets: N/A
      */
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
@@ -551,7 +639,13 @@ public class MainActivity : AppCompatActivity() {
             }
         }
 
-        launchRequest = IntentRouting.route(intent)
+        // A recreation restores the pending request it saved, never re-routing the current intent.
+        launchRequest =
+            if (savedInstanceState == null) {
+                IntentRouting.route(intent)
+            } else {
+                savedInstanceState.getBundle(KEY_PENDING_LAUNCH)?.let(IntentRouting::fromExtras)
+            }
         setContent {
             {Project}WearApp(
                 appState = rememberWearAppState(),
@@ -591,10 +685,84 @@ public class MainActivity : AppCompatActivity() {
      * Domain_expert: Android Platform Lead
      * Related_tickets: N/A
      */
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
         IntentRouting.route(intent)?.let { launchRequest = it }
+    }
+
+    /**
+     * Saves the unconsumed launch request so a recreation can restore it.
+     *
+     * Purpose: Keeps a validated tap that the shell has not opened yet, for example because the
+     * watch is still signed out, independently of the activity's current intent. A later unrelated
+     * intent replaces the current intent but not the pending request, so without this copy a
+     * recreation would lose the loan. Only the request's own routing extra is saved, as ids, and
+     * the restore runs it through the same validator.
+     *
+     * Parameters:
+     * - `outState`: the platform's bundle for this activity's saved state on recreation
+     *
+     * Returns: Unit; the platform keeps the bundle until the activity is recreated.
+     *
+     * State Changes: Writes the pending request under `KEY_PENDING_LAUNCH`; nothing when none.
+     *
+     * Threading: Main thread, called by the platform before the activity stops.
+     *
+     * Errors: None; a request is written as one string extra, and no token or payload is saved.
+     *
+     * Generics: None
+     *
+     * Created_on: 5th-Nov-2026
+     * Created_by: Rusty
+     * Updated_on: N/A
+     * Updated_by: N/A
+     * Reviewed_by: Tech Lead
+     * Review_date: N/A
+     * Domain_expert: Android Platform Lead
+     * Related_tickets: N/A
+     */
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        launchRequest?.let { outState.putBundle(KEY_PENDING_LAUNCH, IntentRouting.extrasOf(it)) }
+    }
+
+    /**
+     * Requests the one deferred snapshot flush as the member leaves the app.
+     *
+     * Purpose: The tile reads the derived snapshot without starting the core, so the watch asks
+     * WorkManager for the one sanctioned flush when the activity stops. The request is unique and
+     * runs only while the watch is charging on unmetered Wi-Fi, so leaving and reopening the app
+     * never queues a second flush, and the writer's sign-out cancels it. No SDK call runs here.
+     *
+     * Parameters:
+     * - None: the platform calls it when the activity is no longer visible
+     *
+     * Returns: Unit; WorkManager runs the flush later, under its constraints.
+     *
+     * State Changes: Enqueues the unique flush request, or keeps the one already queued.
+     *
+     * Threading: Main thread, called by the platform; enqueuing never blocks the caller.
+     *
+     * Errors: None; WorkManager owns retry and backoff, and a failed flush leaves a stale tile.
+     *
+     * Generics: None
+     *
+     * Created_on: 5th-Nov-2026
+     * Created_by: Rusty
+     * Updated_on: N/A
+     * Updated_by: N/A
+     * Reviewed_by: Tech Lead
+     * Review_date: N/A
+     * Domain_expert: Android Platform Lead
+     * Related_tickets: N/A
+     */
+
+    override fun onStop() {
+        super.onStop()
+        snapshotWriter.requestFlush()
     }
 
     /** Forgets the consumed request and strips its extras so a recreation cannot replay it. */
@@ -604,19 +772,24 @@ public class MainActivity : AppCompatActivity() {
     }
 }
 
+/** The saved-state key under which a pending launch request's routing extras survive. */
+private const val KEY_PENDING_LAUNCH: String = "wear_pending_launch"
+
 // android/wear/app/src/main/kotlin/{project_package_path}/wear/app/navigation/IntentRouting.kt
 /*
 # Intent Routing
 The tile and notification tap validator. It reads three extras whose keys come from `:sdk:runtime`,
 validates each id as a kernel id, and returns one sealed `WearLaunchRequest`: a run, a loan or a
-top-level surface. `MainActivity` sends both its launch intent and every later intent through it,
-retains the result until the shell is ready and then strips the extras, so a request opens its
-destination exactly once. No URL, token or payload object is ever read.
+top-level surface, the loans list for a routing extra it rejects, and null only for an ordinary
+launch. `MainActivity` sends both its launch intent and every later intent through it, saves the
+pending result across recreation and strips the extras once it is consumed. No URL, token or
+payload object is ever read.
 
 ## Accepted Intents
 - `EXTRA_RUN_ID`: a run id from the ongoing notification; opens the renewals queue
 - `EXTRA_TASK_ID`: a loan id from the tile or a notification; opens that loan's detail
 - `EXTRA_ALERT_SURFACE`: a surface name from the tile; an unknown name opens the loans list
+- Any routing key with a rejected value: opens the loans list instead of the stored surface
 
 ## Trust Boundary
 Only the launcher activity is exported; the tile and notification intents are explicit and
@@ -644,6 +817,7 @@ Related_tickets: N/A
 package {project_package}.wear.app.navigation
 
 import android.content.Intent
+import android.os.Bundle
 import {project_package}.sdk.NotificationExtras
 import {project_package}.sdk.kernel.models.types.identifiers.LoanId
 import {project_package}.sdk.kernel.models.types.identifiers.RunId
@@ -681,19 +855,29 @@ import {project_package}.wear.core.preferences.WearDestination
  * Domain_expert: Android Platform Lead
  * Related_tickets: N/A
  */
+
 public sealed interface WearLaunchRequest {
-    /** The ongoing notification's run: carries the RunId; the host opens the renewals queue. */
+    /** The ongoing notification of a watch-started run was tapped, so its queue opens; carries the
+     * validated RunId; the host opens the renewals queue once */
     public data class OpenRun(
+        /** The validated id of the watch-started run whose notification was tapped; a kernel RunId
+         * the router parsed; read on the main thread; never null, parsed before use */
         public val runId: RunId,
     ) : WearLaunchRequest
 
-    /** A tapped loan: carries the validated LoanId; the host opens that loan's detail screen. */
+    /** A tile or a notification named a loan, so that loan's detail screen opens; carries the
+     * validated LoanId; the host opens that loan's detail screen once */
     public data class OpenLoan(
+        /** The validated id of the loan that the tile or a notification named; a kernel LoanId the
+         * router parsed; read on the main thread; never null, parsed before use */
         public val loanId: LoanId,
     ) : WearLaunchRequest
 
-    /** A tile without a loan: carries the WearDestination; the host opens that top-level list. */
+    /** A tile named a surface, or a routing extra was rejected, so a list opens; carries the
+     * WearDestination to open; the host opens that top-level list once */
     public data class OpenSurface(
+        /** The list a tile named, or the loans list for a rejected routing extra; a WearDestination
+         * from the table; read on the main thread; never null, LOANS when unknown */
         public val destination: WearDestination,
     ) : WearLaunchRequest
 }
@@ -703,16 +887,18 @@ public sealed interface WearLaunchRequest {
  *
  * Purpose: A tap is the only entry besides the launcher, and it may carry a run whose notification
  * was tapped, a loan to open or a surface to show. The router reads the three extras whose keys the
- * SDK owns, validates each id's shape as a kernel id and returns one sealed request, or null when
- * the intent carries nothing it accepts, so the shell falls back to its start surface. It never
- * fetches anything: the destination reads its data from the SDK. The same router strips its own
- * extras once a request is consumed, so the activity can never replay one.
+ * SDK owns, validates each id's shape as a kernel id and returns one sealed request. An intent that
+ * carries a routing key whose value it rejects opens the loans list, and only an ordinary launch
+ * without any routing key returns null, so the shell keeps its start surface. It never fetches
+ * anything, and it strips its own extras once a request is consumed, so nothing replays.
  *
  * Wiring:
  * - None: a pure object over the intent and the SDK's extras keys
  *
  * Provides:
- * - `route(intent)`: the one validated request a tap carries, or null
+ * - `route(intent)`: the one validated request a tap carries, or null for an ordinary launch
+ * - `fromExtras(extras)`: the same validator over an extras bundle, for the saved-state restore
+ * - `extrasOf(request)`: the request written back as its one routing extra, for saved state
  * - `withoutRoutingExtras(intent)`: a copy of the intent with the three extras removed
  *
  * State Held:
@@ -725,8 +911,8 @@ public sealed interface WearLaunchRequest {
  *
  * Implements: N/A
  *
- * Trust Boundary: Extras are untrusted; an id that does not parse is ignored, and an unknown
- * surface name opens the loans list, never a destination the table does not name.
+ * Trust Boundary: Extras are untrusted; an id that does not parse and an unknown surface name open
+ * the loans list, never a destination the table does not name or a surface stored earlier.
  *
  * Generics: None
  *
@@ -739,6 +925,7 @@ public sealed interface WearLaunchRequest {
  * Domain_expert: Android Platform Lead
  * Related_tickets: N/A
  */
+
 internal object IntentRouting {
     /** The tile's surface name for the loans list, also the default for an unknown name. */
     private const val SURFACE_LOANS: String = "loans"
@@ -749,24 +936,33 @@ internal object IntentRouting {
     /** The tile's surface name for the desk queue of items the member's attention is needed on. */
     private const val SURFACE_DESK: String = "desk"
 
+    /** The SDK's three extras keys; any one of them present makes the intent a routed tap. */
+    private val ROUTING_KEYS: List<String> =
+        listOf(
+            NotificationExtras.EXTRA_RUN_ID,
+            NotificationExtras.EXTRA_TASK_ID,
+            NotificationExtras.EXTRA_ALERT_SURFACE,
+        )
+
     /**
-     * Validates untrusted intent extras into one launch request; null when none is valid.
+     * Validates untrusted intent extras into one launch request; null for an ordinary launch.
      *
-     * Purpose: The one validator for both the launch intent and every later intent. A run id from
-     * the ongoing notification wins, then a loan id, then a surface name; each id must parse as a
-     * kernel id, and a surface outside the table opens the loans list. A missing or invalid extra
-     * yields null, so the shell shows its persisted start surface instead of a broken destination.
+     * Purpose: The one validator for both the launch intent and every later intent. It reads the
+     * intent's extras through `fromExtras`, so a run id from the ongoing notification wins, then a
+     * loan id, then a surface name, and any routing key whose value is rejected opens the loans
+     * list. An intent without any routing key yields null, so the shell shows its persisted start
+     * surface instead of a broken destination.
      *
      * Parameters:
      * - `intent`: the launch or new intent the platform delivered, possibly null
      *
-     * Returns: The validated request, or null when no accepted extra is present.
+     * Returns: The validated request, or null when the intent carries no routing key.
      *
-     * State Changes: None; the router reads the intent's extras and changes nothing.
+     * State Changes: None; the router reads a copy of the intent's extras and changes nothing.
      *
      * Threading: Pure and non-suspending; called on the main thread.
      *
-     * Errors: None thrown; an invalid id or a foreign extra is simply ignored.
+     * Errors: None thrown; an invalid id or an unknown surface becomes the loans list.
      *
      * Generics: None
      *
@@ -779,24 +975,59 @@ internal object IntentRouting {
      * Domain_expert: Android Platform Lead
      * Related_tickets: N/A
      */
-    fun route(intent: Intent?): WearLaunchRequest? {
-        if (intent == null) return null
-        intent.getStringExtra(NotificationExtras.EXTRA_RUN_ID)?.let { raw ->
+
+    fun route(intent: Intent?): WearLaunchRequest? = intent?.extras?.let(::fromExtras)
+
+    /**
+     * Validates one extras bundle into a launch request; the loans list for a rejected value.
+     *
+     * Purpose: The validator behind `route` and the activity's saved-state restore, so a delivered
+     * intent and a restored request pass the same checks. A bundle without any routing key is an
+     * ordinary launch and returns null; otherwise a valid run id wins, then a valid loan id, then
+     * the surface table, and a rejected id or an unknown or missing surface name returns the loans
+     * list. A stored start surface such as the desk is therefore never reused for a rejected tap.
+     *
+     * Parameters:
+     * - `extras`: the untrusted extras of a delivered intent, or the activity's saved request
+     *
+     * Returns: The validated request, or null only when no routing key is present.
+     *
+     * State Changes: None; the bundle is read and left unchanged.
+     *
+     * Threading: Pure and non-suspending; called on the main thread.
+     *
+     * Errors: None thrown; a value of the wrong type reads as absent and is treated as rejected.
+     *
+     * Generics: None
+     *
+     * Created_on: 5th-Nov-2026
+     * Created_by: Rusty
+     * Updated_on: N/A
+     * Updated_by: N/A
+     * Reviewed_by: Tech Lead
+     * Review_date: N/A
+     * Domain_expert: Android Platform Lead
+     * Related_tickets: N/A
+     */
+
+    fun fromExtras(extras: Bundle): WearLaunchRequest? {
+        // An ordinary launch carries no routing key; a routed tap always yields a request.
+        if (ROUTING_KEYS.none(extras::containsKey)) return null
+        extras.getString(NotificationExtras.EXTRA_RUN_ID)?.let { raw ->
             when (val parsed = RunId.parse(raw)) {
                 is Outcome.Ok -> return WearLaunchRequest.OpenRun(parsed.value)
                 is Outcome.Err -> Unit
             }
         }
-        intent.getStringExtra(NotificationExtras.EXTRA_TASK_ID)?.let { raw ->
+        extras.getString(NotificationExtras.EXTRA_TASK_ID)?.let { raw ->
             when (val parsed = LoanId.parse(raw)) {
                 is Outcome.Ok -> return WearLaunchRequest.OpenLoan(parsed.value)
                 is Outcome.Err -> Unit
             }
         }
-        val surface = intent.getStringExtra(NotificationExtras.EXTRA_ALERT_SURFACE) ?: return null
+        // A missing, unknown or rejected value lands on the loans list, never on a stored surface.
         val destination =
-            when (surface) {
-                SURFACE_LOANS -> WearDestination.LOANS
+            when (extras.getString(NotificationExtras.EXTRA_ALERT_SURFACE)) {
                 SURFACE_RENEWALS -> WearDestination.RENEWALS
                 SURFACE_DESK -> WearDestination.DESK
                 else -> WearDestination.LOANS
@@ -805,12 +1036,59 @@ internal object IntentRouting {
     }
 
     /**
+     * Writes one launch request back as the routing extra it came from.
+     *
+     * Purpose: Lets the activity save a pending request in its instance state without a second
+     * format: the request becomes the one routing extra `fromExtras` reads, so a restored request
+     * passes the same validator as a delivered intent. Only ids and a surface name are written;
+     * the bundle never carries a token, a URL or any payload, so saved state stays ids only.
+     *
+     * Parameters:
+     * - `request`: the validated request the activity has not consumed yet
+     *
+     * Returns: A new bundle holding exactly one routing extra.
+     *
+     * State Changes: None; the request is read and a new bundle is built.
+     *
+     * Threading: Pure and non-suspending; called on the main thread.
+     *
+     * Errors: None; every request kind has exactly one extra, so writing it never fails.
+     *
+     * Generics: None
+     *
+     * Created_on: 5th-Nov-2026
+     * Created_by: Rusty
+     * Updated_on: N/A
+     * Updated_by: N/A
+     * Reviewed_by: Tech Lead
+     * Review_date: N/A
+     * Domain_expert: Android Platform Lead
+     * Related_tickets: N/A
+     */
+
+    fun extrasOf(request: WearLaunchRequest): Bundle =
+        Bundle().apply {
+            when (request) {
+                is WearLaunchRequest.OpenRun ->
+                    putString(NotificationExtras.EXTRA_RUN_ID, request.runId.value)
+                is WearLaunchRequest.OpenLoan ->
+                    putString(NotificationExtras.EXTRA_TASK_ID, request.loanId.value)
+                is WearLaunchRequest.OpenSurface ->
+                    putString(
+                        NotificationExtras.EXTRA_ALERT_SURFACE,
+                        request.destination.surfaceName(),
+                    )
+            }
+        }
+
+    /**
      * Returns a copy of the intent without the three routing extras.
      *
      * Purpose: Marks a request as consumed in the one place the platform keeps across recreation:
      * the activity's current intent. After the nav host has navigated, the activity replaces its
-     * intent with this copy, so a configuration change that re-runs `onCreate` routes nothing and
-     * the same destination is never opened twice; every other extra is kept unchanged.
+     * intent with this copy and forgets its saved request, so a configuration change that re-runs
+     * `onCreate` routes nothing and the same destination is never opened twice; every other extra
+     * is kept unchanged.
      *
      * Parameters:
      * - `intent`: the activity's current intent whose request was just consumed
@@ -834,11 +1112,16 @@ internal object IntentRouting {
      * Domain_expert: Android Platform Lead
      * Related_tickets: N/A
      */
+
     fun withoutRoutingExtras(intent: Intent): Intent =
-        Intent(intent).apply {
-            removeExtra(NotificationExtras.EXTRA_RUN_ID)
-            removeExtra(NotificationExtras.EXTRA_TASK_ID)
-            removeExtra(NotificationExtras.EXTRA_ALERT_SURFACE)
+        Intent(intent).apply { ROUTING_KEYS.forEach { key -> removeExtra(key) } }
+
+    /** The tile's name for a surface; the enrolment surface has none and maps to the loans list. */
+    private fun WearDestination.surfaceName(): String =
+        when (this) {
+            WearDestination.RENEWALS -> SURFACE_RENEWALS
+            WearDestination.DESK -> SURFACE_DESK
+            WearDestination.LOANS, WearDestination.ENROLMENT -> SURFACE_LOANS
         }
 }
 """

@@ -220,7 +220,7 @@ public data class CompanionMessage(
 ) {
     public fun toBytes(): ByteArray? {
         val raw = token.value.encodeToByteArray()
-        if (token.value.isBlank() || raw.size > UShort.MAX_VALUE.toInt()) return null
+        if (!isFrameable(token.value, raw)) return null
         return ByteBuffer.allocate(Int.SIZE_BYTES + Short.SIZE_BYTES + raw.size)
             .putInt(protocolVersion.toInt())
             .putShort(raw.size.toShort())
@@ -233,16 +233,21 @@ public data class CompanionMessage(
             val bytes = ByteBuffer.wrap(payload)
             if (bytes.remaining() < Int.SIZE_BYTES + Short.SIZE_BYTES) return null
             val version = bytes.int.toUInt()
-            if (version != CompanionProtocol.WEAR_COMPANION_PROTOCOL_VERSION) return null
             val size = bytes.short.toUShort().toInt()
             if (size == 0 || size != bytes.remaining()) return null
             val raw = ByteArray(size).also { bytes.get(it) }
             val credential = raw.decodeToString()
-            if (!credential.encodeToByteArray().contentEquals(raw) ||
-                credential.isBlank() || credential.any(Char::isISOControl)
-            ) return null
+            if (!isFrameable(credential, raw)) return null
             return CompanionMessage(version, CompanionToken(credential, version))
         }
+
+        /** The one acceptance rule both codecs apply: strict UTF-8, not blank, no control char */
+        private fun isFrameable(text: String, raw: ByteArray): Boolean =
+            raw.size in 1..UShort.MAX_VALUE.toInt() &&
+                raw.decodeToString() == text &&
+                text.encodeToByteArray().contentEquals(raw) &&
+                text.isNotBlank() &&
+                text.none(Char::isISOControl)
     }
 }
 
@@ -281,12 +286,14 @@ public interface WearAuth {
     public suspend fun begin(): Outcome<AuthState, WearAuthError>
 
     public suspend fun poll(): Outcome<AuthState, WearAuthError>
+
+    public fun end(attempt: AuthState)
 }
 
 public interface WearSession {
     public val state: StateFlow<AuthState?>
 
-    public suspend fun check(): AuthState
+    public suspend fun check(): Outcome<AuthState, WearAuthError>
 
     public fun signedIn()
 
@@ -407,13 +414,19 @@ description = "Retires one finished run's record; the ongoing service calls it f
 name = "toBytes"
 visibility = "public"
 signature = "fun CompanionMessage.toBytes(): ByteArray?"
-description = "Encodes the u32 version, the u16 byte count and the token bytes in the order fromBytes reads them; null when the token cannot be framed"
+description = "Encodes the u32 version, the u16 byte count and the token bytes in the order fromBytes reads them; null when the token cannot be framed or breaks the decoder's own rule (blank, a control character such as NUL, or text that is not strict UTF-8, such as an unpaired surrogate), so the transport reports MALFORMED instead of sending a frame its peer rejects or changes"
 
 [[methods.common]]
 name = "check"
 visibility = "public"
-signature = "suspend fun WearSession.check(): AuthState"
-description = "The SDK-backed session check: SignedIn unless an SDK surface answers Unauthenticated; the first answer is kept for the process"
+signature = "suspend fun WearSession.check(): Outcome<AuthState, WearAuthError>"
+description = "The SDK-backed session check: a successful authenticated read answers SignedIn and an SDK Unauthenticated answers SignedOut, and only those two answers are kept for the process; any other SDK failure (offline, unavailable, internal) is inconclusive, returns its WearAuthError and keeps the session unresolved so the shell offers a retry"
+
+[[methods.common]]
+name = "end"
+visibility = "public"
+signature = "fun WearAuth.end(attempt: AuthState)"
+description = "Ends one sign-in attempt: the implementation drops the challenge the given attempt displayed (DeviceCodeAuth's pending QR payload and user code) and leaves a newer attempt's challenge untouched; the gate calls it whenever an attempt stops"
 
 # ============================================================
 # DEPENDENCY INJECTION
@@ -629,13 +642,28 @@ import {project_package}.sdk.kernel.models.types.primitives.Timestamp
  * Domain_expert: Android Platform Lead
  * Related_tickets: N/A
  */
+
 public data class WearSnapshot(
+    /** When the writer last wrote the cache, which the tile shows as an as-of time; a kernel
+     * Timestamp from the clock; read on any thread; never null, zero when EMPTY */
     public val generatedAt: Timestamp,
+    /** Whether the member was signed in at the write, which picks the tile layout; a Boolean set by
+     * the writer; read on any thread; never null, false when EMPTY */
     public val signedIn: Boolean,
+    /** The one glanceable count of items that need the member's action now; an Int the writer
+     * counts; read on any thread; never null, never negative */
     public val needsYou: Int,
+    /** The second count, of items that wait on someone other than the member; an Int the writer
+     * counts; read on any thread; never null, never negative */
     public val waiting: Int,
+    /** The next due date the tile may show, absent when no loan has one; a kernel Timestamp or
+     * null; read on any thread; null when no loan is due */
     public val nextDueAt: Timestamp?,
+    /** The one loan a tile tap opens, carried as an opaque id and no text; a kernel LoanId or null;
+     * read on any thread; null when signed out or empty */
     public val topLoanId: LoanId?,
+    /** The top loan's status, which the tile maps to its short label; a kernel LoanStatus or null;
+     * read on any thread; null when there is no top loan */
     public val topStatus: LoanStatus?,
 ) {
     /**
@@ -666,8 +694,10 @@ public data class WearSnapshot(
      * Domain_expert: Android Platform Lead
      * Related_tickets: N/A
      */
+
     public companion object {
-        /** The signed-out cache: zero counts, no loan and no due date; failed reads return it. */
+        /** The signed-out cache with zero counts, no loan and no due date at all; a WearSnapshot
+         * built once here; read on any thread; never null, each failed read's value */
         public val EMPTY: WearSnapshot =
             WearSnapshot(
                 generatedAt = Timestamp(0),
@@ -753,8 +783,10 @@ import kotlinx.coroutines.flow.Flow
  * Domain_expert: Android Platform Lead
  * Related_tickets: N/A
  */
+
 public interface WearSnapshotStore {
-    /** The stored snapshot as a flow; it emits WearSnapshot.EMPTY again after a clear. */
+    /** The stored snapshot as a flow, which emits EMPTY again after a clear; a Flow<WearSnapshot>
+     * of the store; collected on the caller's thread; never null, EMPTY before a write */
     public val snapshot: Flow<WearSnapshot>
 
     /**
@@ -787,6 +819,7 @@ public interface WearSnapshotStore {
      * Domain_expert: Android Platform Lead
      * Related_tickets: N/A
      */
+
     public suspend fun current(): WearSnapshot
 
     /**
@@ -819,6 +852,7 @@ public interface WearSnapshotStore {
      * Domain_expert: Android Platform Lead
      * Related_tickets: N/A
      */
+
     public suspend fun write(snapshot: WearSnapshot)
 
     /**
@@ -851,6 +885,7 @@ public interface WearSnapshotStore {
      * Domain_expert: Android Platform Lead
      * Related_tickets: N/A
      */
+
     public suspend fun clear()
 }
 
@@ -925,20 +960,26 @@ package {project_package}.wear.core.data.companion
  * Domain_expert: Security Lead
  * Related_tickets: N/A
  */
+
 public object CompanionProtocol {
-    /** The protocol revision this build speaks; a frame with any other version is refused. */
+    /** The one frame version this build can send and read - so no check of it can ever drift
+     * Used by: DataLayerCompanionTransport.sendPairingToken and onMessage, the version gate */
     public const val WEAR_COMPANION_PROTOCOL_VERSION: UInt = 1u
 
-    /** The one Data Layer message path every pairing frame travels on; used by the transport. */
+    /** The one Data Layer path a pairing frame goes on - so the send and listener meet on it
+     * Used by: DataLayerCompanionTransport.sendPairingToken and its message listener */
     public const val PATH: String = "/wear/companion"
 
-    /** The capability a reachable phone advertises; the transport sends pairing frames to it. */
+    /** The tag a phone shows when it can pair the watch - one name so a send finds that phone
+     * Used by: DataLayerCompanionTransport.sendPairingToken, which finds a reachable phone */
     public const val CAPABILITY: String = "wear_pairing"
 
-    /** The eight characters of the S-54 pairing code, displayed as XXXX-XXXX on the watch. */
+    /** A pairing code has this many letters, eight in all - so no check of it can ever drift
+     * Used by: the pairing-code check of the presentation/validation.toml rule */
     public const val PAIRING_CODE_LENGTH: Int = 8
 
-    /** The unambiguous uppercase letters an S-54 pairing code may use; no vowel, no digit. */
+    /** The letters a code may use, with no vowel or digit - so no check of it can ever drift
+     * Used by: the pairing-code check of the presentation/validation.toml rule */
     public const val PAIRING_CODE_ALPHABET: String = "BCDFGHJKLMNPQRSTVWXZ"
 }
 
@@ -1023,9 +1064,11 @@ import javax.inject.Inject
  * Domain_expert: Android Platform Lead
  * Related_tickets: N/A
  */
+
 public class WearSnapshotSerializer
     @Inject
     constructor(
+        /** The logger that records an unknown cache version, never the cache's content. */
         private val logger: Logger,
     ) : Serializer<WearSnapshot> {
         /**
@@ -1054,8 +1097,10 @@ public class WearSnapshotSerializer
          * Domain_expert: Android Platform Lead
          * Related_tickets: N/A
          */
+
         public companion object {
-            /** The format version written first; a reader that sees another one returns EMPTY. */
+            /** The version a cache is written in and read by - so a file in any other is EMPTY
+             * Used by: WearSnapshotSerializer.readFrom and writeTo, and its unit test */
             public const val SNAPSHOT_VERSION: Int = 1
         }
 
@@ -1239,6 +1284,7 @@ import javax.inject.Singleton
  * Domain_expert: Android Platform Lead
  * Related_tickets: N/A
  */
+
 @Singleton
 public class StartedHereStore
     @Inject
@@ -1276,6 +1322,7 @@ public class StartedHereStore
          * Domain_expert: Android Platform Lead
          * Related_tickets: N/A
          */
+
         public fun record(runId: RunId) {
             runIds.add(runId)
         }
@@ -1310,6 +1357,7 @@ public class StartedHereStore
          * Domain_expert: Android Platform Lead
          * Related_tickets: N/A
          */
+
         public fun contains(runId: RunId): Boolean = runIds.contains(runId)
 
         /**
@@ -1342,6 +1390,7 @@ public class StartedHereStore
          * Domain_expert: Android Platform Lead
          * Related_tickets: N/A
          */
+
         public fun remove(runId: RunId) {
             runIds.remove(runId)
         }
@@ -1376,6 +1425,7 @@ public class StartedHereStore
          * Domain_expert: Android Platform Lead
          * Related_tickets: N/A
          */
+
         public fun clear() {
             runIds.clear()
         }
@@ -1451,17 +1501,22 @@ package {project_package}.wear.core.data.snapshot
  * Domain_expert: Android Platform Lead
  * Related_tickets: N/A
  */
+
 public interface WearTileLaunchContract {
-    /** The package that hosts the watch launcher activity the tile tap opens. */
+    /** The package that hosts the launcher activity the tile tap opens; a String the app module
+     * supplies; read on the tile's thread; never null, the app's package */
     public val packageName: String
 
-    /** The fully qualified class name of MainActivity, the one activity a tile tap launches. */
+    /** The fully qualified class name of MainActivity, the one tap target; a String the app module
+     * supplies; read on the tile's thread; never null, MainActivity's name */
     public val activityClassName: String
 
-    /** The extras key a signed-in tile tap sets to the top loan's id for the router. */
+    /** The extras key a signed-in tile tap sets to the top loan's opaque id; the SDK's
+     * EXTRA_TASK_ID key; read on the tile's thread; never null, one fixed key */
     public val taskIdExtraKey: String
 
-    /** The extras key a tile tap without a loan sets to the surface name to open. */
+    /** The extras key a tile tap without a loan sets to the surface to open; the SDK's
+     * EXTRA_ALERT_SURFACE key; read on the tile's thread; never null, one fixed key */
     public val alertSurfaceExtraKey: String
 }
 
@@ -1533,8 +1588,13 @@ package {project_package}.wear.core.data.companion
  * Domain_expert: Security Lead
  * Related_tickets: N/A
  */
+
 public data class CompanionToken(
+    /** The opaque one-time token text the SDK adopts, never logged or saved; a String from the
+     * decoded frame; read on the listener thread; never null, never blank */
     public val value: String,
+    /** The protocol version the token was framed with by the phone that sent it; a UInt from the
+     * decoded frame; read on the listener thread; never null, the supported one */
     public val protocolVersion: UInt,
 ) {
     /**
@@ -1567,6 +1627,7 @@ public data class CompanionToken(
      * Domain_expert: Security Lead
      * Related_tickets: N/A
      */
+
     override fun toString(): String = "<redacted>"
 }
 
@@ -1625,8 +1686,9 @@ import java.nio.ByteBuffer
  *
  * Threading: An immutable value; both codecs are pure and safe on any thread.
  *
- * Invariants: A decoded message always carries the supported version and a non-blank token without
- * control characters whose UTF-8 bytes round-trip exactly.
+ * Invariants: A decoded or encoded message always carries a non-blank token without control
+ * characters whose UTF-8 bytes round-trip exactly; a decoded one also carries the supported
+ * version.
  *
  * Generics: None
  *
@@ -1639,8 +1701,13 @@ import java.nio.ByteBuffer
  * Domain_expert: Security Lead
  * Related_tickets: N/A
  */
+
 public data class CompanionMessage(
+    /** The protocol version the frame carries, compared with this build's own; a UInt read from the
+     * frame; read on the listener thread; never null, the supported one */
     public val protocolVersion: UInt,
+    /** The one-time pairing token the frame carries for the SDK to adopt; a CompanionToken from the
+     * frame; read on the listener thread; never null, redacted in toString */
     public val token: CompanionToken,
 ) {
     /**
@@ -1648,8 +1715,10 @@ public data class CompanionMessage(
      *
      * Purpose: Builds the bytes the transport sends on `CompanionProtocol.PATH`: the u32 version,
      * the u16 byte count and the token's UTF-8 bytes, in the order `fromBytes` reads them back. A
-     * token that cannot be framed, because it is blank or longer than a u16 count allows, yields
-     * null, so the transport reports a malformed message instead of sending a truncated frame.
+     * token the decoder would refuse yields null: one that is blank, longer than a u16 count, holds
+     * a control character such as NUL, or is not strict UTF-8, such as an unpaired surrogate the
+     * plain encoder would silently turn into `?`. The transport then reports a malformed message
+     * instead of sending a frame its peer rejects or changes.
      *
      * Parameters:
      * - None: the frame is built from this message's version and token
@@ -1660,7 +1729,7 @@ public data class CompanionMessage(
      *
      * Threading: Pure and non-suspending; safe on any thread.
      *
-     * Errors: None thrown; an unframeable token returns null for the caller to map.
+     * Errors: None thrown; an unframeable or non-round-tripping token returns null to map.
      *
      * Generics: None
      *
@@ -1673,9 +1742,10 @@ public data class CompanionMessage(
      * Domain_expert: Security Lead
      * Related_tickets: N/A
      */
+
     public fun toBytes(): ByteArray? {
         val raw = token.value.encodeToByteArray()
-        if (token.value.isBlank() || raw.size > UShort.MAX_VALUE.toInt()) return null
+        if (!isFrameable(token.value, raw)) return null
         return ByteBuffer
             .allocate(Int.SIZE_BYTES + Short.SIZE_BYTES + raw.size)
             .putInt(protocolVersion.toInt())
@@ -1689,11 +1759,13 @@ public data class CompanionMessage(
      *
      * Purpose: Keeps the frame decoder beside the encoder, so the transport calls
      * `CompanionMessage.fromBytes` on every received payload and no other class parses the pairing
-     * frame. The companion holds only that pure function; it allocates nothing at class
-     * initialisation, reads no configuration and starts no work.
+     * frame. The companion holds only pure functions, the decoder and the one acceptance rule both
+     * codecs share; it allocates nothing at class initialisation, reads no configuration and starts
+     * no work.
      *
      * Members:
      * - `fromBytes`: decodes one received frame or returns null when it is malformed
+     * - `isFrameable`: the private token rule the encoder and the decoder both apply
      *
      * Visibility: Public, because the app module's transport decodes every message it receives with
      * it.
@@ -1711,14 +1783,16 @@ public data class CompanionMessage(
      * Domain_expert: Security Lead
      * Related_tickets: N/A
      */
+
     public companion object {
         /**
          * Decodes one payload; null for a malformed or truncated message.
          *
          * Purpose: Reads one received frame defensively: the payload is untrusted bytes from a
-         * paired node, so every length is checked before it is used, an unsupported version is
-         * refused, and a token that is blank, carries a control character or does not round-trip
-         * as UTF-8 is refused. Refusal is a null, so the caller falls back to the device code.
+         * paired node, so every length is checked before it is used, and a token that is blank,
+         * carries a control character or does not round-trip as UTF-8 is refused. The version is
+         * returned as sent, so the transport's onMessage judges it and logs a mismatch. Refusal is
+         * a null, so the caller falls back to the device code.
          *
          * Parameters:
          * - `payload`: the raw bytes one Data Layer message delivered to the watch
@@ -1742,23 +1816,29 @@ public data class CompanionMessage(
          * Domain_expert: Security Lead
          * Related_tickets: N/A
          */
+
         public fun fromBytes(payload: ByteArray): CompanionMessage? {
             val bytes = ByteBuffer.wrap(payload)
             if (bytes.remaining() < Int.SIZE_BYTES + Short.SIZE_BYTES) return null
             val version = bytes.int.toUInt()
-            if (version != CompanionProtocol.WEAR_COMPANION_PROTOCOL_VERSION) return null
             val size = bytes.short.toUShort().toInt()
             if (size == 0 || size != bytes.remaining()) return null
             val raw = ByteArray(size).also { bytes.get(it) }
             val credential = raw.decodeToString()
-            if (!credential.encodeToByteArray().contentEquals(raw) ||
-                credential.isBlank() ||
-                credential.any(Char::isISOControl)
-            ) {
-                return null
-            }
+            if (!isFrameable(credential, raw)) return null
             return CompanionMessage(version, CompanionToken(credential, version))
         }
+
+        /** True when text and bytes round-trip as strict UTF-8, not blank and without a control. */
+        private fun isFrameable(
+            text: String,
+            raw: ByteArray,
+        ): Boolean =
+            raw.size in 1..UShort.MAX_VALUE.toInt() &&
+                raw.decodeToString() == text &&
+                text.encodeToByteArray().contentEquals(raw) &&
+                text.isNotBlank() &&
+                text.none(Char::isISOControl)
     }
 }
 
@@ -1828,14 +1908,18 @@ package {project_package}.wear.core.data.companion
  * Domain_expert: Security Lead
  * Related_tickets: N/A
  */
+
 public enum class CompanionError {
-    /** The frame or token cannot be decoded or framed: no payload; the gate shows the code. */
+    /** The frame or the token can not be decoded, or a token can not be framed; no payload, the
+     * entry is the value; the gate falls back to the device code instead */
     MALFORMED,
 
-    /** The peer speaks another protocol version: no payload; the gate falls back to the code. */
+    /** The peer speaks a protocol version other than the one this build supports; no payload, the
+     * entry is the value; the gate falls back to the device code instead */
     VERSION_MISMATCH,
 
-    /** No reachable phone or a failed send: no payload; the gate falls back to the device code. */
+    /** No reachable phone advertised the capability, or the send itself failed; no payload, the
+     * entry is the value; the gate falls back to the device code instead */
     UNAVAILABLE,
 }
 
@@ -1897,8 +1981,8 @@ import {project_package}.sdk.kernel.models.types.results.Outcome
  * Trust Boundary: A received frame is untrusted until `CompanionMessage.fromBytes` and `onMessage`
  * accept it; a token is kept only until the SDK adopts it.
  *
- * Protocol Version: Every member compares `CompanionProtocol.WEAR_COMPANION_PROTOCOL_VERSION`, and
- * any other version is refused before a token is read.
+ * Protocol Version: Every member compares `CompanionProtocol.WEAR_COMPANION_PROTOCOL_VERSION`;
+ * `onMessage` logs any other version and refuses it, so its token is never kept.
  *
  * Generics: None
  *
@@ -1911,6 +1995,7 @@ import {project_package}.sdk.kernel.models.types.results.Outcome
  * Domain_expert: Security Lead
  * Related_tickets: N/A
  */
+
 public interface CompanionTransport {
     /**
      * Consumes the latest validated token once, when the watch opens its pairing gate.
@@ -1942,6 +2027,7 @@ public interface CompanionTransport {
      * Domain_expert: Security Lead
      * Related_tickets: N/A
      */
+
     public fun takePairingToken(): CompanionToken?
 
     /**
@@ -1975,6 +2061,7 @@ public interface CompanionTransport {
      * Domain_expert: Security Lead
      * Related_tickets: N/A
      */
+
     public suspend fun sendPairingToken(token: CompanionToken): Outcome<Unit, CompanionError>
 
     /**
@@ -1983,7 +2070,8 @@ public interface CompanionTransport {
      * Purpose: Accepts a decoded message only when its frame and token carry the supported protocol
      * version and the token is not blank; the token is then kept for `takePairingToken`. Any other
      * message is refused with null, so the device-code path takes over and nothing of the refused
-     * message is kept. It runs once per frame.
+     * message is kept. The implementation's own Data Layer listener calls it once per frame that
+     * arrives on `CompanionProtocol.PATH` and that `CompanionMessage.fromBytes` decoded.
      *
      * Parameters:
      * - `message`: one message `CompanionMessage.fromBytes` decoded from a received frame
@@ -2007,6 +2095,7 @@ public interface CompanionTransport {
      * Domain_expert: Security Lead
      * Related_tickets: N/A
      */
+
     public fun onMessage(message: CompanionMessage): CompanionMessage?
 }
 
@@ -2021,7 +2110,7 @@ only, so neither port ever sees an `SdkError`, a token or a socket; the implemen
 
 ## Provides
 - `WearAuthError`: the kernel error code and retry flag an auth call failed with
-- `WearAuth`: the begin and poll port the auth gate drives until sign-in
+- `WearAuth`: the begin, poll and end port the auth gate drives until sign-in
 - `WearSession`: the SDK-backed session the shell gates on and updates
 - `AuthState`: the closed set of states the gate and the session report
 
@@ -2086,8 +2175,13 @@ import {project_package}.sdk.kernel.models.types.results.Outcome
  * Domain_expert: Android Platform Lead
  * Related_tickets: N/A
  */
+
 public data class WearAuthError(
+    /** The exact registry code the SDK reported for the failed auth call; a kernel ErrorCode from
+     * SdkError; read on the gate's main thread; never null, copied from the SDK */
     public val code: ErrorCode,
+    /** Whether the same auth call may succeed if the member starts it again; a Boolean from
+     * SdkError.retryable; read on the gate's main thread; never null, copied unchanged */
     public val retryable: Boolean,
 )
 
@@ -2103,6 +2197,7 @@ public data class WearAuthError(
  * Contract:
  * - `begin()`: starts companion pairing or the device-code flow and returns its first state
  * - `poll()`: reports the active flow's next state without starting another flow
+ * - `end(attempt)`: drops the challenge one attempt displayed, once that attempt stops
  *
  * Threading: Both members suspend on the caller's coroutine and are main-safe, because the SDK
  * moves its own work off the main thread.
@@ -2125,6 +2220,7 @@ public data class WearAuthError(
  * Domain_expert: Android Platform Lead
  * Related_tickets: N/A
  */
+
 public interface WearAuth {
     /**
      * Starts the companion pairing or S-54 QR-bound device-authorization flow.
@@ -2156,6 +2252,7 @@ public interface WearAuth {
      * Domain_expert: Android Platform Lead
      * Related_tickets: N/A
      */
+
     public suspend fun begin(): Outcome<AuthState, WearAuthError>
 
     /**
@@ -2188,7 +2285,43 @@ public interface WearAuth {
      * Domain_expert: Android Platform Lead
      * Related_tickets: N/A
      */
+
     public suspend fun poll(): Outcome<AuthState, WearAuthError>
+
+    /**
+     * Ends one sign-in attempt and drops the challenge it displayed.
+     *
+     * Purpose: The gate calls it whenever an attempt stops, because it signed in, failed, was
+     * replaced by a retry or left composition, so the QR payload and the user code of that attempt
+     * do not stay in memory after the gate stops showing them. It is attempt-specific: an
+     * implementation forgets only the challenge `attempt` names, so a late call from a replaced
+     * attempt can never clear the challenge a newer attempt is displaying.
+     *
+     * Parameters:
+     * - `attempt`: the last state the ending attempt reported to the gate, possibly `SignedOut`
+     *
+     * Returns: Unit; the call reports nothing back to the gate.
+     *
+     * State Changes: Drops the pending device code when it is the one `attempt` names; any other
+     * pending state is left unchanged.
+     *
+     * Threading: Non-suspending; safe on the main thread and from a coroutine's `finally` block.
+     *
+     * Errors: None; ending an attempt that holds nothing changes nothing and never throws.
+     *
+     * Generics: None
+     *
+     * Created_on: 5th-Nov-2026
+     * Created_by: Rusty
+     * Updated_on: N/A
+     * Updated_by: N/A
+     * Reviewed_by: Tech Lead
+     * Review_date: N/A
+     * Domain_expert: Android Platform Lead
+     * Related_tickets: N/A
+     */
+
+    public fun end(attempt: AuthState)
 }
 
 /**
@@ -2201,8 +2334,8 @@ public interface WearAuth {
  * `Unauthenticated` signs out. The credential itself never leaves the SDK; only the state does.
  *
  * Contract:
- * - `state`: null until the first check answers, then `SignedIn` or `SignedOut`
- * - `check()`: asks the SDK once and keeps the answer for the rest of the process
+ * - `state`: null until a check settles the session, then `SignedIn` or `SignedOut`
+ * - `check()`: asks the SDK and keeps only a conclusive answer for the rest of the process
  * - `signedIn()`: records that the auth gate completed pairing or device authorization
  * - `signedOut()`: records that the SDK reported the session ended and resets the session data
  *
@@ -2226,28 +2359,32 @@ public interface WearAuth {
  * Domain_expert: Android Platform Lead
  * Related_tickets: N/A
  */
+
 public interface WearSession {
-    /** The process-wide session the root gates on; null until check() has answered once. */
+    /** The process-wide session answer the root gates on, set by a check; a StateFlow<AuthState?>
+     * port value; collected on the main thread; null until a check settles it */
     public val state: StateFlow<AuthState?>
 
     /**
-     * Checks the session against the SDK once and keeps the answer.
+     * Checks the session against the SDK and keeps only a conclusive answer.
      *
-     * Purpose: Gives the shell its first session answer. A watch whose SDK restored a token answers
-     * `SignedIn`, a watch whose SDK reports `Unauthenticated` answers `SignedOut`, and a second
-     * call after an answer returns the kept value without asking the SDK again, so recreating the
-     * activity never re-opens the pairing gate or flashes the signed-out screen.
+     * Purpose: Gives the shell its first session answer. A successful authenticated read answers
+     * `SignedIn` and an SDK `Unauthenticated` answers `SignedOut`; both are kept, so a later call
+     * returns the kept value without asking the SDK again and a recreated activity never re-opens
+     * the pairing gate. Any other failure, such as an offline read, proves nothing about the
+     * session: it is returned as an error, nothing is kept and the shell offers a retry.
      *
      * Parameters:
      * - None: the check reads only the SDK surface the implementation injects
      *
-     * Returns: The session state now published on `state`.
+     * Returns: `Ok` with the settled state now on `state`, or `Err` for an inconclusive answer.
      *
-     * State Changes: Publishes the first answer on `state`; later calls change nothing.
+     * State Changes: Publishes a conclusive answer on `state`; an inconclusive one leaves it null.
      *
      * Threading: Suspends on the caller while the SDK answers; main-safe.
      *
-     * Errors: None returned; only an SDK `Unauthenticated` answer means signed out.
+     * Errors: An offline, unavailable or internal SDK failure returns its `WearAuthError`; the
+     * session stays unresolved until a retried check settles it.
      *
      * Generics: None
      *
@@ -2260,7 +2397,8 @@ public interface WearSession {
      * Domain_expert: Android Platform Lead
      * Related_tickets: N/A
      */
-    public suspend fun check(): AuthState
+
+    public suspend fun check(): Outcome<AuthState, WearAuthError>
 
     /**
      * Records that the auth gate completed pairing or device authorization.
@@ -2292,6 +2430,7 @@ public interface WearSession {
      * Domain_expert: Android Platform Lead
      * Related_tickets: N/A
      */
+
     public fun signedIn()
 
     /**
@@ -2299,15 +2438,18 @@ public interface WearSession {
      *
      * Purpose: Moves the session to `SignedOut` when a surface answers `Unauthenticated`, so the
      * root re-opens the auth gate, and resets the session-scoped watch data: the started-here
-     * records are cleared because no run of the ended session may keep an ongoing notification.
-     * It is the whole-session reset; a single finished run never calls it.
+     * records are cleared, because no run of the ended session may keep an ongoing notification,
+     * and the tile snapshot is reset: its queued flush is cancelled, a write still in flight is
+     * voided and the empty snapshot is written. It is the whole-session reset; a single finished
+     * run never calls it.
      *
      * Parameters:
      * - None: the shell calls it from the nav host's `onSignInRequired` callback
      *
      * Returns: Unit; the new state is read from `state`.
      *
-     * State Changes: Sets `state` to `SignedOut` and clears every `StartedHereStore` record.
+     * State Changes: Sets `state` to `SignedOut`, clears every `StartedHereStore` record and
+     * replaces the stored snapshot with `WearSnapshot.EMPTY`.
      *
      * Threading: Non-suspending; safe on the main thread.
      *
@@ -2324,6 +2466,7 @@ public interface WearSession {
      * Domain_expert: Android Platform Lead
      * Related_tickets: N/A
      */
+
     public fun signedOut()
 }
 
@@ -2359,16 +2502,29 @@ public interface WearSession {
  * Domain_expert: Android Platform Lead
  * Related_tickets: N/A
  */
+
 public sealed interface AuthState {
-    /** No account is paired and no flow runs: no payload; the gate begins a sign-in flow. */
+    /** No account is paired yet and no sign-in flow is running on the watch; no payload, the
+     * variant is the value; the gate begins a new sign-in attempt */
     public data object SignedOut : AuthState
 
-    /** S-54 device code: the QR payload and XXXX-XXXX code to show; the gate polls at its pace. */
+    /** The S-54 challenge to show, a QR payload and an XXXX-XXXX fallback code; carries the code,
+     * payload, URL, expiry and interval; the gate shows it and polls at its interval */
     public data class DeviceCode(
+        /** The eight-letter XXXX-XXXX fallback code the member enters on the phone; a String from
+         * the SDK's challenge; read on the gate main thread; never null, redacted in toString */
         public val userCode: String,
+        /** The secret QR payload the phone scans to approve this one sign-in; a String from the
+         * SDK's challenge; read on the gate main thread; never null, redacted in toString */
         public val qrPayload: String,
+        /** The address the member may open on the phone to approve by the code; a String from the
+         * SDK's challenge; read on the gate's main thread; never null, shown, never fetched */
         public val verificationUrl: String,
+        /** The time after which this device code no longer signs the watch in; a kernel Timestamp
+         * from the SDK; read on the gate's main thread; never null, set by the SDK */
         public val expiresAt: Timestamp,
+        /** The seconds the gate waits between two polls of this one challenge; an Int from the
+         * SDK's challenge; read on the gate's main thread; never null, floored at one second */
         public val pollIntervalSeconds: Int,
     ) : AuthState {
         /** Redacts the user code and QR payload, keeping only the expiry and poll interval. */
@@ -2378,10 +2534,12 @@ public sealed interface AuthState {
                 "pollIntervalSeconds=$pollIntervalSeconds)"
     }
 
-    /** Waiting for the phone's pairing token over the Data Layer: no payload; the gate polls. */
+    /** The watch waits for the phone's one-time pairing token over the Data Layer; no payload, the
+     * variant is the value; the gate shows the wait line and keeps polling */
     public data object Pairing : AuthState
 
-    /** The account is paired: no payload; the root swaps the gate for the nav host. */
+    /** The account is paired and the session is live, so no gate is needed; no payload, the variant
+     * is the value; the root swaps the gate for the nav host */
     public data object SignedIn : AuthState
 }
 """

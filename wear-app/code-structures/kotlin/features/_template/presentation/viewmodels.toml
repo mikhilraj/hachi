@@ -107,17 +107,7 @@ internal class {Screen}ViewModel @Inject constructor(
             try {
                 when (val result = agent.approveStep({id})) {
                     is Outcome.Ok -> _effects.send({Screen}UiEffect.NavigateBack)
-                    is Outcome.Err -> {
-                        logger.warn(
-                            event = LogEvents.APPROVAL_DECISION_FAILED,
-                            WearLogField.ErrorCode(result.error.code),
-                        )
-                        contentState.value = {Screen}UiState.Failed(
-                            message = RenewalErrorMessages.map(result.error)
-                                ?: errorMessages.map(result.error),
-                            retryable = result.error.retryable,
-                        )
-                    }
+                    is Outcome.Err -> onDecisionFailed(result.error)
                 }
             } finally {
                 submitting.value = false
@@ -132,21 +122,25 @@ internal class {Screen}ViewModel @Inject constructor(
             try {
                 when (val result = agent.denyStep({id})) {
                     is Outcome.Ok -> _effects.send({Screen}UiEffect.NavigateBack)
-                    is Outcome.Err -> {
-                        logger.warn(
-                            event = LogEvents.APPROVAL_DECISION_FAILED,
-                            WearLogField.ErrorCode(result.error.code),
-                        )
-                        contentState.value = {Screen}UiState.Failed(
-                            message = RenewalErrorMessages.map(result.error)
-                                ?: errorMessages.map(result.error),
-                            retryable = result.error.retryable,
-                        )
-                    }
+                    is Outcome.Err -> onDecisionFailed(result.error)
                 }
             } finally {
                 submitting.value = false
             }
+        }
+    }
+
+    private suspend fun onDecisionFailed(error: SdkError) {
+        logger.warn(
+            event = LogEvents.APPROVAL_DECISION_FAILED,
+            WearLogField.ErrorCode(error.code),
+        )
+        val message = RenewalErrorMessages.map(error) ?: errorMessages.map(error)
+        when {
+            error is SdkError.Unauthenticated -> _effects.send({Screen}UiEffect.SignInRequired)
+            error.retryable -> _effects.send({Screen}UiEffect.ShowMessage(message))
+            else ->
+                contentState.value = {Screen}UiState.Failed(message = message, retryable = false)
         }
     }
 
@@ -313,6 +307,7 @@ first_party = [
     "{project_package}.wear.feature.{feature}.presentation.state.keepingReviewFrom",
     "{project_package}.wear.feature.{feature}.presentation.state.withReviewed",
     "{project_package}.wear.feature.{feature}.presentation.state.withSubmitting",
+    "{project_package}.sdk.shared.common.api.errors.SdkError",
 ]
 external = [
     "androidx.lifecycle.SavedStateHandle",
@@ -452,6 +447,7 @@ import {project_package}.sdk.kernel.generated.ErrorCodes
 import {project_package}.sdk.kernel.models.types.identifiers.ApprovalId
 import {project_package}.sdk.kernel.models.types.results.Outcome
 import {project_package}.sdk.lending.api.surface.Circulation
+import {project_package}.sdk.shared.common.api.errors.SdkError
 import {project_package}.wear.core.common.logging.LogEvents
 import {project_package}.wear.core.common.logging.Logger
 import {project_package}.wear.core.common.logging.WearLogField
@@ -494,6 +490,8 @@ private const val STOP_TIMEOUT_MILLIS: Long = 5_000L
  *
  * Effects Emitted:
  * - `NavigateBack`: once, after the SDK accepted the approval or the denial
+ * - `SignInRequired`: once, when a decision answers `Unauthenticated`, for the shell's sign-in
+ * - `ShowMessage`: once, with the mapped text of a retryable decision failure
  *
  * Surfaces Used:
  * - `Circulation.pendingApprovals`: the stream the detail is projected from
@@ -503,8 +501,9 @@ private const val STOP_TIMEOUT_MILLIS: Long = 5_000L
  * the state is shared while subscribed and five seconds after, and the effects channel delivers
  * each effect to exactly one collector.
  *
- * Error Handling: A failed decision is logged by registry code and mapped to a Failed state with
- * the feature's text or the shared mapper's; a stream failure becomes a retryable Failed state.
+ * Error Handling: A failed decision is logged by registry code; `Unauthenticated` raises the
+ * shell's sign-in, a retryable failure keeps the reviewed content and shows the mapped text once,
+ * and any other failure becomes a Failed state; a stream failure becomes a retryable Failed state.
  *
  * Threading: Main thread: `viewModelScope` runs on the main dispatcher, and the SDK's suspend
  * calls are main-safe, so no dispatcher is injected.
@@ -520,13 +519,18 @@ private const val STOP_TIMEOUT_MILLIS: Long = 5_000L
  * Domain_expert: Security Lead
  * Related_tickets: N/A
  */
+
 @HiltViewModel
 internal class RenewalDetailViewModel
     @Inject
     constructor(
+        /** The SDK circulation surface that streams pending approvals and takes each decision */
         private val agent: Circulation,
+        /** The renewal mapper that turns the approvals stream into this screen's state */
         private val mapper: RenewalUiMapper,
+        /** The shared mapper that turns an SDK error code into the text a member reads */
         private val errorMessages: ErrorMessageMapper,
+        /** The injected logger that records a failed load or decision by its event name */
         private val logger: Logger,
         savedStateHandle: SavedStateHandle,
     ) : ViewModel() {
@@ -543,7 +547,8 @@ internal class RenewalDetailViewModel
         /** True while one approve or deny call is in flight; guards against a second call. */
         private val submitting = MutableStateFlow(false)
 
-        /** The screen's one rendering input, with the submitting flag combined into Content. */
+        /** The screen's one rendering input, with the submitting flag folded in; a `StateFlow`
+         * built by stateIn; main-safe, collected on Main; never null, starts as Loading */
         val uiState: StateFlow<RenewalDetailUiState> =
             combine(contentState, submitting) {
                 state,
@@ -559,7 +564,8 @@ internal class RenewalDetailViewModel
         /** The buffered channel behind the one-off effects, so each is delivered exactly once. */
         private val _effects = Channel<RenewalDetailUiEffect>(Channel.BUFFERED)
 
-        /** The one-off effects the route performs once each, such as navigating back. */
+        /** The one-off effects the route performs once each, such as navigating back; a Flow over a
+         * buffered Channel; main-safe, collected on Main; never null, each sent once */
         val effects: Flow<RenewalDetailUiEffect> = _effects.receiveAsFlow()
 
         /** The running observation of the pending approvals stream, replaced on each retry. */
@@ -600,6 +606,7 @@ internal class RenewalDetailViewModel
          * Domain_expert: Security Lead
          * Related_tickets: N/A
          */
+
         fun onEvent(event: RenewalDetailUiEvent) {
             when (event) {
                 RenewalDetailUiEvent.ReviewCompleted -> markReviewed()
@@ -628,19 +635,7 @@ internal class RenewalDetailViewModel
                 try {
                     when (val result = agent.approveStep(approvalId)) {
                         is Outcome.Ok -> _effects.send(RenewalDetailUiEffect.NavigateBack)
-                        is Outcome.Err -> {
-                            logger.warn(
-                                event = LogEvents.APPROVAL_DECISION_FAILED,
-                                WearLogField.ErrorCode(result.error.code),
-                            )
-                            contentState.value =
-                                RenewalDetailUiState.Failed(
-                                    message =
-                                        RenewalErrorMessages.map(result.error)
-                                            ?: errorMessages.map(result.error),
-                                    retryable = result.error.retryable,
-                                )
-                        }
+                        is Outcome.Err -> onDecisionFailed(result.error)
                     }
                 } finally {
                     submitting.value = false
@@ -657,23 +652,30 @@ internal class RenewalDetailViewModel
                 try {
                     when (val result = agent.denyStep(approvalId)) {
                         is Outcome.Ok -> _effects.send(RenewalDetailUiEffect.NavigateBack)
-                        is Outcome.Err -> {
-                            logger.warn(
-                                event = LogEvents.APPROVAL_DECISION_FAILED,
-                                WearLogField.ErrorCode(result.error.code),
-                            )
-                            contentState.value =
-                                RenewalDetailUiState.Failed(
-                                    message =
-                                        RenewalErrorMessages.map(result.error)
-                                            ?: errorMessages.map(result.error),
-                                    retryable = result.error.retryable,
-                                )
-                        }
+                        is Outcome.Err -> onDecisionFailed(result.error)
                     }
                 } finally {
                     submitting.value = false
                 }
+            }
+        }
+
+        /** Logs a refused decision, then raises sign-in, shows a message or fails the screen. */
+        private suspend fun onDecisionFailed(error: SdkError) {
+            logger.warn(
+                event = LogEvents.APPROVAL_DECISION_FAILED,
+                WearLogField.ErrorCode(error.code),
+            )
+            val message = RenewalErrorMessages.map(error) ?: errorMessages.map(error)
+            when {
+                // An expired session is the shell's to handle: it swaps the nav host for the gate.
+                error is SdkError.Unauthenticated ->
+                    _effects.send(RenewalDetailUiEffect.SignInRequired)
+                // A passing failure keeps the reviewed content, so the member can hold again.
+                error.retryable -> _effects.send(RenewalDetailUiEffect.ShowMessage(message))
+                else ->
+                    contentState.value =
+                        RenewalDetailUiState.Failed(message = message, retryable = false)
             }
         }
 

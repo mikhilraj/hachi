@@ -95,6 +95,7 @@ internal sealed interface {Screen}UiEffect {
     data object NavigateBack : {Screen}UiEffect
     data class OpenLoan(val loanId: LoanId) : {Screen}UiEffect
     data class ShowMessage(val message: UiText) : {Screen}UiEffect
+    data object SignInRequired : {Screen}UiEffect
 }
 """
 notes = """
@@ -337,26 +338,45 @@ import {project_package}.wear.feature.renewals.presentation.uimodels.RenewalLine
  * Domain_expert: Security Lead
  * Related_tickets: N/A
  */
+
 @Immutable
 internal sealed interface RenewalDetailUiState {
-    /** The first emission has not arrived: no payload; the screen shows the loading indicator. */
+    /** The first emission has not arrived, so nothing is known about the renewal yet; no payload,
+     * the variant alone suffices; the screen shows the loading indicator only */
     data object Loading : RenewalDetailUiState
 
-    /** A pending approval to review and decide: its lines and gate; the screen renders them. */
+    /** A pending approval the member can review and then approve or deny; its id, title, lines and
+     * both gate flags; the screen renders the lines and controls */
     data class Content(
+        /** The approval the member reviews and decides, sent with each decision; ApprovalId from
+         * the approval; immutable, read on any thread; never null, fixed per Content */
         val approvalId: ApprovalId,
+        /** The detail screen's title, one resource for every pending approval; UiText.Resource from
+         * the mapper; immutable, read on any thread; never null, always a resource */
         val title: UiText,
+        /** The lines the member scrolls through before sign-off is enabled; an immutable list of
+         * RenewalLineUiModel; immutable, read on any thread; never null, two lines today */
         val lines: ImmutableList<RenewalLineUiModel>,
+        /** Whether the member scrolled to the last line, which enables the sign-off; Boolean set by
+         * withReviewed; immutable, read on any thread; false by default, closed gate */
         val reviewed: Boolean = false,
+        /** Whether one approve or deny call is in flight, disabling both controls; Boolean set by
+         * withSubmitting; immutable, read on any thread; false by default, nothing in flight */
         val submitting: Boolean = false,
     ) : RenewalDetailUiState
 
-    /** The renewal is no longer pending: no payload; the screen shows the expired message. */
+    /** The renewal is no longer pending, because it was decided or it expired; no payload, the
+     * variant alone suffices; the screen shows the expired message instead */
     data object Empty : RenewalDetailUiState
 
-    /** A failed load or decision: the mapped message and retry flag; Retry shows when it helps. */
+    /** A load or a decision failed and the review cannot be shown for now; the mapped message and
+     * the retry flag; the screen shows the message, Retry if retryable */
     data class Failed(
+        /** The mapped failure text the screen shows in place of the review lines; UiText mapped by
+         * ErrorMessageMapper; immutable, read on any thread; never null, always mapped text */
         val message: UiText,
+        /** Whether retrying can help, which decides if the screen offers a Retry action; Boolean
+         * from the SDK error; immutable, read on any thread; never null, false hides Retry */
         val retryable: Boolean,
     ) : RenewalDetailUiState
 }
@@ -390,6 +410,7 @@ internal sealed interface RenewalDetailUiState {
  * Domain_expert: Security Lead
  * Related_tickets: N/A
  */
+
 internal fun RenewalDetailUiState.withReviewed(): RenewalDetailUiState =
     when (this) {
         is RenewalDetailUiState.Content -> copy(reviewed = true)
@@ -425,6 +446,7 @@ internal fun RenewalDetailUiState.withReviewed(): RenewalDetailUiState =
  * Domain_expert: Security Lead
  * Related_tickets: N/A
  */
+
 internal fun RenewalDetailUiState.withSubmitting(submitting: Boolean): RenewalDetailUiState =
     when (this) {
         is RenewalDetailUiState.Content -> copy(submitting = submitting)
@@ -461,6 +483,7 @@ internal fun RenewalDetailUiState.withSubmitting(submitting: Boolean): RenewalDe
  * Domain_expert: Security Lead
  * Related_tickets: N/A
  */
+
 internal fun RenewalDetailUiState.keepingReviewFrom(
     previous: RenewalDetailUiState,
 ): RenewalDetailUiState =
@@ -550,17 +573,22 @@ package {project_package}.wear.feature.renewals.presentation.state
  * Domain_expert: Security Lead
  * Related_tickets: N/A
  */
+
 internal sealed interface RenewalDetailUiEvent {
-    /** The member scrolled the review to its end; the sign-off control becomes enabled. */
+    /** The member scrolled the review to its end, so the sign-off may be enabled; no payload, the
+     * variant alone suffices; the ViewModel opens the review gate on Content */
     data object ReviewCompleted : RenewalDetailUiEvent
 
-    /** The member completed the 600 ms hold or the two-step; one approve call follows. */
+    /** The member completed the 600 ms hold or the two-step confirmation; no payload, the variant
+     * alone suffices; the ViewModel makes exactly one approve call */
     data object HoldConfirmed : RenewalDetailUiEvent
 
-    /** The member denied the renewal; exactly one deny call to the surface follows. */
+    /** The member chose to deny the renewal with the detail screen's control; no payload, the
+     * variant alone suffices; the ViewModel makes exactly one deny call */
     data object DenyClicked : RenewalDetailUiEvent
 
-    /** The member asked to retry after a retryable failure; the ViewModel observes again. */
+    /** The member asked to retry after a retryable failure shown on the screen; no payload, the
+     * variant alone suffices; the ViewModel observes the approval again */
     data object RetryClicked : RenewalDetailUiEvent
 }
 
@@ -575,7 +603,8 @@ through a buffered channel that the Route collects once. Each effect carries a k
 `UiText`, never raw text.
 
 ## Provides
-- `RenewalDetailUiEffect`: NavigateBack, OpenLoan and ShowMessage, each delivered at most once
+- `RenewalDetailUiEffect`: NavigateBack, OpenLoan, ShowMessage and SignInRequired, each delivered
+  at most once
 
 ## Architecture Layer: Presentation
 Presentation: Compose, the design system and this feature's own UI types;
@@ -612,13 +641,14 @@ import {project_package}.wear.core.ui.uimodels.UiText
  * would re-navigate or re-show a message. The ViewModel sends each effect through a
  * `Channel(BUFFERED)` and the Route collects the flow once, inside a `LaunchedEffect`, so every
  * effect is handled at most once. A successful approve or deny sends `NavigateBack`; `OpenLoan`
- * moves to the loan through the cross-feature callback, and the Route ignores `ShowMessage` until
- * the shell has a message owner. No effect carries free text.
+ * moves to the loan through the cross-feature callback, `ShowMessage` goes to the shell's message
+ * owner and `SignInRequired` to the shell's sign-in callback. No effect carries free text.
  *
  * Variants:
  * - `NavigateBack`: ends the screen and returns to the renewal list
  * - `OpenLoan`: opens the loan the renewal belongs to, by its kernel id
  * - `ShowMessage`: a transient `UiText` message for the shell's message owner
+ * - `SignInRequired`: a decision found the session expired; the shell re-opens the auth gate
  *
  * Invariants: An effect is delivered at most once; a new collector receives only effects not yet
  * delivered, never a replay.
@@ -640,18 +670,30 @@ import {project_package}.wear.core.ui.uimodels.UiText
  * Domain_expert: Security Lead
  * Related_tickets: N/A
  */
+
 internal sealed interface RenewalDetailUiEffect {
-    /** End the screen and return to the renewal list after a completed decision. */
+    /** Ends the screen and returns to the renewal list after a completed decision; no payload, the
+     * variant alone suffices; the Route calls onNavigateBack exactly once */
     data object NavigateBack : RenewalDetailUiEffect
 
-    /** Open the loan the renewal belongs to, through the cross-feature loan callback. */
+    /** Opens the loan this renewal belongs to through the cross-feature loan callback; the loanId
+     * of the loan to open; the Route calls onNavigateToLoan with that id */
     data class OpenLoan(
+        /** The loan this renewal belongs to, which the loan screen opens next; LoanId the ViewModel
+         * supplies; immutable, read on any thread; never null, one fixed loan */
         val loanId: LoanId,
     ) : RenewalDetailUiEffect
 
-    /** A transient confirmation or non-blocking error, for the shell's message owner to show. */
+    /** A transient confirmation or non-blocking error for the shell's message owner; the message,
+     * already mapped to UiText; the Route passes it to onShowMessage once */
     data class ShowMessage(
+        /** The text the shell's message owner shows once, a confirmation or an error; UiText mapped
+         * by the ViewModel; immutable, read on any thread; never null, shown exactly once */
         val message: UiText,
     ) : RenewalDetailUiEffect
+
+    /** A decision found the session expired, so the member must sign in again; no payload, the
+     * variant alone suffices; the Route calls onSignInRequired exactly once */
+    data object SignInRequired : RenewalDetailUiEffect
 }
 """

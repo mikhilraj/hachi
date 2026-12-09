@@ -49,15 +49,25 @@ public fun {Project}WearApp(
     onLaunchRequestHandled: () -> Unit = {},
 ) {
     {Project}WearTheme {
+        val errorMessages = remember { ErrorMessageMapper() }
         val sdkState by appState.sdkState.collectAsStateWithLifecycle()
         val authState by appState.authState.collectAsStateWithLifecycle()
-        LaunchedEffect(appState, sdkState) {
+        val sessionCheckError by appState.sessionCheckError.collectAsStateWithLifecycle()
+        val message by appState.message.collectAsStateWithLifecycle()
+        var sessionAttempt by remember { mutableIntStateOf(0) }
+        LaunchedEffect(appState, sdkState, sessionAttempt) {
             if (sdkState == SdkState.Ready) appState.checkSession()
         }
-        when (val gate = toGate(sdkState, authState)) {
+        when (val gate = toGate(sdkState, authState, sessionCheckError)) {
             {Project}WearGate.Loading -> WearLoading()
             {Project}WearGate.UpdateRequired -> WearUpdateRequired()
             is {Project}WearGate.Failed -> WearFailed(gate.error)
+            is {Project}WearGate.SessionUnresolved -> WearMessage(
+                message = errorMessages.map(gate.error.code),
+                padding = PaddingValues(),
+                retryable = true,
+                onRetry = { sessionAttempt += 1 },
+            )
             {Project}WearGate.SignedOut ->
                 WearAuthGate(auth = appState.wearAuth, onPaired = appState::onPaired)
             {Project}WearGate.Ready -> WearScaffold(timeText = { WearTimeText() }) { padding ->
@@ -67,6 +77,14 @@ public fun {Project}WearApp(
                     launchRequest = launchRequest,
                     onLaunchRequestHandled = onLaunchRequestHandled,
                 )
+                message?.let { shown ->
+                    WearConfirmation(
+                        onTimeout = appState::onMessageShown,
+                        onDismiss = appState::onMessageShown,
+                    ) {
+                        Text(shown.asString())
+                    }
+                }
             }
         }
     }
@@ -80,13 +98,25 @@ public class {Project}WearAppState internal constructor(
     private val preferences: PreferencesRepository,
     public val navController: androidx.navigation.NavHostController,
 ) {
+    private val sessionFailure = MutableStateFlow<WearAuthError?>(null)
+
+    private val pendingMessage = MutableStateFlow<UiText?>(null)
+
     public val authState: StateFlow<AuthState?> = session.state
+
+    public val sessionCheckError: StateFlow<WearAuthError?> = sessionFailure.asStateFlow()
+
+    public val message: StateFlow<UiText?> = pendingMessage.asStateFlow()
 
     public val startSurface: Flow<WearDestination> =
         preferences.preferences.map { it.lastSurface }.take(1)
 
     public suspend fun checkSession() {
-        session.check()
+        sessionFailure.value = null
+        sessionFailure.value = when (val checked = session.check()) {
+            is Outcome.Ok -> null
+            is Outcome.Err -> checked.error
+        }
     }
 
     public fun onSignInRequired() {
@@ -95,6 +125,14 @@ public class {Project}WearAppState internal constructor(
 
     public fun onPaired() {
         session.signedIn()
+    }
+
+    public fun showMessage(text: UiText) {
+        pendingMessage.value = text
+    }
+
+    public fun onMessageShown() {
+        pendingMessage.value = null
     }
 }
 
@@ -125,7 +163,11 @@ public fun rememberWearAppState(): {Project}WearAppState {
     }
 }
 
-public fun toGate(sdkState: SdkState, authState: AuthState?): {Project}WearGate =
+public fun toGate(
+    sdkState: SdkState,
+    authState: AuthState?,
+    sessionCheckError: WearAuthError?,
+): {Project}WearGate =
     when (sdkState) {
         SdkState.Starting -> {Project}WearGate.Loading
         is SdkState.Failed -> when (sdkState.error) {
@@ -133,7 +175,8 @@ public fun toGate(sdkState: SdkState, authState: AuthState?): {Project}WearGate 
             else -> {Project}WearGate.Failed(sdkState.error)
         }
         SdkState.Ready -> when (authState) {
-            null -> {Project}WearGate.Loading
+            null -> sessionCheckError?.let { {Project}WearGate.SessionUnresolved(it) }
+                ?: {Project}WearGate.Loading
             AuthState.SignedIn -> {Project}WearGate.Ready
             AuthState.SignedOut, is AuthState.DeviceCode, AuthState.Pairing ->
                 {Project}WearGate.SignedOut
@@ -157,7 +200,10 @@ private fun WearFailed(error: SdkError) {
 """
 notes = """
 The root has one branch per gate and no other logic: a screen is composed only in `Ready`, and the
-auth gate is the shell's, not a feature's. The state holder is `@Stable` and exposes read-only flows
+auth gate is the shell's, not a feature's. An inconclusive session check is `SessionUnresolved`, a
+message with a retry that runs the check again, never a signed-in shell. The holder is also the
+shell's message owner: a feature's `ShowMessage` effect reaches `showMessage` through the nav host,
+and the root shows it over the nav host until it times out. The state holder is `@Stable` and exposes read-only flows
 and a `gate`; the nav controller is the one mutable platform object it owns. `rememberWearAppState`
 is the only place the graph and the preferences are read, so the activity stays a one-line caller.
 """
@@ -184,11 +230,13 @@ identity. The composable takes only `@Composable`. The internal graph interface 
 [properties]
 visibility = "public for the gate and the nav controller; private for the collected flows"
 mutability = "val flows; the gate is a StateFlow read with collectAsStateWithLifecycle"
-gate = "toGate(sdkState, authState): combines SdkState and the session's AuthState? to map to Loading (SDK starting, or Ready before the first session check answers), UpdateRequired, Failed(error), SignedOut (SdkState.Ready and a session other than SignedIn) and Ready"
+gate = "toGate(sdkState, authState, sessionCheckError): combines SdkState, the session's AuthState? and the last inconclusive check's WearAuthError? to map to Loading (SDK starting, or Ready while the session check runs), UpdateRequired, Failed(error), SessionUnresolved(error) (Ready, no settled session and an inconclusive check, offered as a retry), SignedOut (SdkState.Ready and a session other than SignedIn) and Ready"
+session_check_error = "val sessionCheckError: StateFlow<WearAuthError?> - the failure of the last inconclusive session check (offline or another non-Unauthenticated SDK failure); null while a check runs or once one settled the session"
+message = "val message: StateFlow<UiText?> - the shell's one pending transient message, set by showMessage() from a feature's ShowMessage effect and cleared by onMessageShown()"
 nav_controller = "val navController: androidx.navigation.NavHostController - the one back stack returned by rememberSwipeDismissableNavController()"
 start_surface = "val startSurface: Flow<WearDestination> - WearPreferences.lastSurface, emitted once (take(1)) so the start key never changes mid-run; the enum names the surface, not a route string"
 sdk_state = "val sdkState: StateFlow<SdkState> - the SDK state the root collects once and combines with authState"
-auth_state = "val authState: StateFlow<AuthState?> - the process-wide WearSession.state: null until checkSession() runs the SDK-backed session check (once the SDK is Ready), then SignedIn or SignedOut, moved by onPaired() and onSignInRequired(); never a literal SignedOut, so a recreated activity and a restored SDK session stay signed in, and the credential stays in the SDK"
+auth_state = "val authState: StateFlow<AuthState?> - the process-wide WearSession.state: null until checkSession() settles the SDK-backed session check (once the SDK is Ready), then SignedIn or SignedOut, moved by onPaired() and onSignInRequired(); never a literal SignedOut, so a recreated activity and a restored SDK session stay signed in, and the credential stays in the SDK"
 wear_auth = "val wearAuth: WearAuth - the composite auth port the root passes to WearAuthGate"
 notes = """
 The state holder holds no session of its own: `authState` is the process-wide `WearSession`'s state,
@@ -208,7 +256,7 @@ constructor = "internal constructor(sdkState: StateFlow<SdkState>, session: Wear
 name = "{Project}WearApp"
 visibility = "public"
 signature = "@Composable fun {Project}WearApp(appState: {Project}WearAppState, launchRequest: WearLaunchRequest? = null, onLaunchRequestHandled: () -> Unit = {})"
-description = "The root: the theme, the session check once the SDK is ready, one branch per gate (WearAuthGate over appState.wearAuth when signed out) and the nav host in the ready state, which consumes the retained launch request once"
+description = "The root: the theme, the session check once the SDK is ready, one branch per gate (a retryable message when the check was inconclusive, WearAuthGate over appState.wearAuth when signed out) and the nav host in the ready state, which consumes the retained launch request once, with the shell's pending message shown over it"
 
 [[methods.common]]
 name = "rememberWearAppState"
@@ -232,7 +280,19 @@ description = "The nav host's onSignInRequired callback for a surface that answe
 name = "checkSession"
 visibility = "public"
 signature = "suspend fun checkSession()"
-description = "Runs WearSession.check(), the SDK-backed session check, once the SDK reports Ready; a second call returns the kept answer"
+description = "Runs WearSession.check(), the SDK-backed session check, once the SDK reports Ready and again on each retry; a settled answer is kept by the session, and an inconclusive one is published on sessionCheckError for the SessionUnresolved gate"
+
+[[methods.common]]
+name = "showMessage"
+visibility = "public"
+signature = "fun showMessage(text: UiText)"
+description = "The shell's message owner: the nav host passes it to a feature as onShowMessage, and the root shows the text over the nav host until onMessageShown clears it"
+
+[[methods.common]]
+name = "onMessageShown"
+visibility = "public"
+signature = "fun onMessageShown()"
+description = "Clears the pending message once its confirmation timed out or was dismissed"
 
 # ============================================================
 # WEAR SCAFFOLD PARAMETERS (blueprint §8: [params])
@@ -267,16 +327,21 @@ entry point and remembers the holder. The holder owns the nav controller returne
 [imports]
 stdlib = [
     "kotlinx.coroutines.flow.Flow",
+    "kotlinx.coroutines.flow.MutableStateFlow",
     "kotlinx.coroutines.flow.StateFlow",
+    "kotlinx.coroutines.flow.asStateFlow",
     "kotlinx.coroutines.flow.map",
     "kotlinx.coroutines.flow.take",
 ]
 compose = [
+    "androidx.compose.foundation.layout.PaddingValues",
     "androidx.compose.runtime.Composable",
     "androidx.compose.runtime.LaunchedEffect",
     "androidx.compose.runtime.Stable",
     "androidx.compose.runtime.getValue",
+    "androidx.compose.runtime.mutableIntStateOf",
     "androidx.compose.runtime.remember",
+    "androidx.compose.runtime.setValue",
     "androidx.compose.ui.platform.LocalContext",
     "androidx.compose.ui.res.stringResource",
     "androidx.wear.compose.material3.CircularProgressIndicator",
@@ -295,11 +360,18 @@ first_party = [
     "{project_package}.wear.core.data.auth.AuthState",
     "{project_package}.wear.core.data.auth.WearAuth",
     "{project_package}.wear.core.data.auth.WearSession",
+    "{project_package}.wear.core.data.auth.WearAuthError",
+    "{project_package}.sdk.kernel.models.types.results.Outcome",
     "{project_package}.wear.core.designsystem.theme.{Project}WearTheme",
     "{project_package}.wear.core.preferences.PreferencesRepository",
     "{project_package}.wear.core.preferences.WearDestination",
+    "{project_package}.wear.core.ui.components.WearConfirmation",
+    "{project_package}.wear.core.ui.components.WearMessage",
     "{project_package}.wear.core.ui.components.WearScaffold",
     "{project_package}.wear.core.ui.components.WearTimeText",
+    "{project_package}.wear.core.ui.mappers.ErrorMessageMapper",
+    "{project_package}.wear.core.ui.uimodels.UiText",
+    "{project_package}.wear.core.ui.uimodels.asString",
 ]
 external = [
     "dagger.hilt.EntryPoint",
@@ -380,9 +452,11 @@ signed in, and a session the SDK restored at start opens the nav host without th
 owns no feature state and no business rule.
 
 ## Gates
-- `Loading`: the SDK is starting or the first session check has not answered
+- `Loading`: the SDK is starting or the session check is still running
 - `UpdateRequired`: `SdkState.Failed` carrying `SdkError.CoreIncompatible` from the core
 - `Failed`: any other terminal start-up failure, with the SDK error for the message
+- `SessionUnresolved`: the SDK is ready but the session check failed without an answer, offered
+  as a retry
 - `SignedOut`: the SDK is ready and the session check or a surface reports no session
 - `Ready`: the SDK is ready and the session is signed in, so the nav host renders
 
@@ -421,16 +495,21 @@ import dagger.hilt.InstallIn
 import dagger.hilt.android.EntryPointAccessors
 import dagger.hilt.components.SingletonComponent
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.take
+import {project_package}.sdk.kernel.models.types.results.Outcome
 import {project_package}.sdk.shared.common.api.errors.SdkError
 import {project_package}.sdk.shared.common.api.models.SdkState
 import {project_package}.wear.core.data.auth.AuthState
 import {project_package}.wear.core.data.auth.WearAuth
+import {project_package}.wear.core.data.auth.WearAuthError
 import {project_package}.wear.core.data.auth.WearSession
 import {project_package}.wear.core.preferences.PreferencesRepository
 import {project_package}.wear.core.preferences.WearDestination
+import {project_package}.wear.core.ui.uimodels.UiText
 
 /**
  * The shell's state holder.
@@ -451,11 +530,14 @@ import {project_package}.wear.core.preferences.WearDestination
  *
  * Provides:
  * - `authState`: the session the root combines with the SDK state in `toGate`
+ * - `sessionCheckError`: the last inconclusive session check, which the root offers to retry
+ * - `message` and `showMessage()`: the shell's one transient message from a feature's effect
  * - `startSurface`: the persisted top-level destination, emitted exactly once
  * - `checkSession()`, `onPaired()` and `onSignInRequired()`: the session transitions
  *
  * State Held:
- * - None of its own: the session and the controller hold the state it exposes
+ * - `sessionFailure`: the inconclusive check's error, cleared when a check starts or settles
+ * - `pendingMessage`: the one message a feature asked the shell to show, until it is shown
  *
  * Lifecycle: Remembered by `rememberWearAppState()` for as long as the activity's composition
  * lives; the session it reads outlives the activity, and the controller is recreated with it.
@@ -476,39 +558,67 @@ import {project_package}.wear.core.preferences.WearDestination
  * Domain_expert: Android Platform Lead
  * Related_tickets: N/A
  */
+
 @Stable
 public class {Project}WearAppState internal constructor(
+    /** The SDK state the root folds with the session into one shell gate; a StateFlow<SdkState>
+     * from SdkModule; collected on the main thread; never null, Starting at first */
     public val sdkState: StateFlow<SdkState>,
+    /** The process-wide session port whose state and transitions this holder exposes. */
     private val session: WearSession,
+    /** The composite sign-in port that the root hands to the auth gate while signed out; a WearAuth
+     * from AuthModule; polled on the main thread; never null, one process singleton */
     public val wearAuth: WearAuth,
+    /** The preference port whose first emitted value names the persisted start surface. */
     private val preferences: PreferencesRepository,
+    /** The one nav controller the nav host drives for every destination; a NavHostController
+     * remembered here; used on the main thread; never null, remembered once */
     public val navController: androidx.navigation.NavHostController,
 ) {
-    /** The SDK-backed session the root combines with sdkState; null until the first check. */
+    /** The last inconclusive session check's error; null while a check runs or once settled. */
+    private val sessionFailure = MutableStateFlow<WearAuthError?>(null)
+
+    /** The one transient message a feature asked the shell to show; null when none is pending. */
+    private val pendingMessage = MutableStateFlow<UiText?>(null)
+
+    /** The SDK-backed session answer the root combines with the SDK state; a StateFlow<AuthState?>
+     * from WearSession; collected on the main thread; null until a check settles it */
     public val authState: StateFlow<AuthState?> = session.state
 
-    /** The persisted top-level destination, emitted once so the start key never changes. */
+    /** The error of the last inconclusive session check, which the root offers to retry; a
+     * StateFlow over the private flow; written on the main thread; null while a check runs */
+    public val sessionCheckError: StateFlow<WearAuthError?> = sessionFailure.asStateFlow()
+
+    /** The one transient message a feature asked the shell to show over the nav host; a
+     * StateFlow<UiText?> of the holder; changed on the main thread; null when nothing is pending */
+    public val message: StateFlow<UiText?> = pendingMessage.asStateFlow()
+
+    /** The persisted top-level destination that the nav host starts on, read exactly once; a Flow
+     * mapped from preferences; collected on the main thread; never null, LOANS by default */
     public val startSurface: Flow<WearDestination> =
         preferences.preferences.map { it.lastSurface }.take(1)
 
     /**
-     * Runs the SDK-backed session check once for the process.
+     * Runs the SDK-backed session check and publishes an inconclusive failure for a retry.
      *
-     * Purpose: Gives the gate its first session answer. The root calls it once the SDK reports
-     * ready; the session asks the SDK through an authenticated read and keeps the answer, so a
-     * second call, from a recreated activity, returns at once without another SDK call and the
-     * shell never shows the pairing gate to a watch whose SDK already restored its token.
+     * Purpose: Gives the gate its session answer. The root calls it once the SDK reports ready and
+     * again whenever the member retries; the session asks the SDK through an authenticated read
+     * and keeps only a conclusive answer, so a call after a settled answer returns at once without
+     * another SDK call. An inconclusive failure, such as an offline read, is published on
+     * `sessionCheckError`, which shows the retry instead of opening the signed-in shell.
      *
      * Parameters:
      * - None: the holder delegates to its injected session port
      *
-     * Returns: Unit; the answer is published on `authState`.
+     * Returns: Unit; a settled answer is published on `authState`, a failure on the error flow.
      *
-     * State Changes: The session's first answer becomes `authState`, which moves the gate.
+     * State Changes: Clears `sessionCheckError` while the check runs, then sets it to an
+     * inconclusive failure or leaves it null when the session settled.
      *
      * Threading: Suspends on the root's coroutine; main-safe.
      *
-     * Errors: None returned; only an SDK `Unauthenticated` answer means signed out.
+     * Errors: None thrown; an inconclusive SDK failure becomes `sessionCheckError`, never a
+     * signed-in or signed-out answer.
      *
      * Generics: None
      *
@@ -521,8 +631,14 @@ public class {Project}WearAppState internal constructor(
      * Domain_expert: Android Platform Lead
      * Related_tickets: N/A
      */
+
     public suspend fun checkSession() {
-        session.check()
+        sessionFailure.value = null
+        sessionFailure.value =
+            when (val checked = session.check()) {
+                is Outcome.Ok -> null
+                is Outcome.Err -> checked.error
+            }
     }
 
     /**
@@ -555,6 +671,7 @@ public class {Project}WearAppState internal constructor(
      * Domain_expert: Android Platform Lead
      * Related_tickets: N/A
      */
+
     public fun onSignInRequired() {
         session.signedOut()
     }
@@ -589,8 +706,79 @@ public class {Project}WearAppState internal constructor(
      * Domain_expert: Android Platform Lead
      * Related_tickets: N/A
      */
+
     public fun onPaired() {
         session.signedIn()
+    }
+
+    /**
+     * Takes one transient message a feature asked the shell to show.
+     *
+     * Purpose: The shell is the message owner of the routes contract: the nav host passes this
+     * function to a feature as its message callback, and a route calls it for each `ShowMessage`
+     * effect it collects. The message is published on `message`, and the root shows it over the
+     * nav host until it times out, so a feature never builds its own toast or overlay.
+     *
+     * Parameters:
+     * - `text`: the translatable message the feature's ViewModel built, never raw text
+     *
+     * Returns: Unit; the root reads the message from `message`.
+     *
+     * State Changes: Replaces any message still pending with `text`, so only the latest shows.
+     *
+     * Threading: Non-suspending; called on the main thread by the route's effect collector.
+     *
+     * Errors: None; publishing a message cannot fail and keeps no history of earlier ones.
+     *
+     * Generics: None
+     *
+     * Created_on: 5th-Nov-2026
+     * Created_by: Rusty
+     * Updated_on: N/A
+     * Updated_by: N/A
+     * Reviewed_by: Tech Lead
+     * Review_date: N/A
+     * Domain_expert: Android Platform Lead
+     * Related_tickets: N/A
+     */
+
+    public fun showMessage(text: UiText) {
+        pendingMessage.value = text
+    }
+
+    /**
+     * Clears the shown message once its confirmation ends.
+     *
+     * Purpose: The root calls it when the message's confirmation times out or the member dismisses
+     * it, so the message disappears and a recomposition never shows it a second time. A newer
+     * message published after the shown one replaced it is cleared too, because only one message
+     * is ever pending and the confirmation always shows the latest one.
+     *
+     * Parameters:
+     * - None: the shell clears whichever message is pending
+     *
+     * Returns: Unit; `message` becomes null.
+     *
+     * State Changes: Sets the pending message to null, which removes the confirmation.
+     *
+     * Threading: Non-suspending; called on the main thread by the confirmation's callbacks.
+     *
+     * Errors: None; clearing an empty message changes nothing and never throws.
+     *
+     * Generics: None
+     *
+     * Created_on: 5th-Nov-2026
+     * Created_by: Rusty
+     * Updated_on: N/A
+     * Updated_by: N/A
+     * Reviewed_by: Tech Lead
+     * Review_date: N/A
+     * Domain_expert: Android Platform Lead
+     * Related_tickets: N/A
+     */
+
+    public fun onMessageShown() {
+        pendingMessage.value = null
     }
 }
 
@@ -627,19 +815,24 @@ public class {Project}WearAppState internal constructor(
  * Domain_expert: Android Platform Lead
  * Related_tickets: N/A
  */
+
 @EntryPoint
 @InstallIn(SingletonComponent::class)
 internal interface WearAppStateEntryPoint {
-    /** The SDK object's state flow the shell's start-up gates read, one per process. */
+    /** The SDK object's state flow the shell's gates read, one per process; a StateFlow<SdkState>
+     * from SdkModule; read on the main thread; never null, a singleton */
     val sdkState: StateFlow<SdkState>
 
-    /** The process-wide session port the shell's auth gate and sign-out callbacks update. */
+    /** The process-wide session port the gate and sign-out callbacks update; SdkWearSession bound
+     * by AuthModule; read on the main thread; never null, a singleton */
     val wearSession: WearSession
 
-    /** The composite auth port the shell's auth gate begins and polls for a sign-in. */
+    /** The composite auth port the auth gate begins and polls for a sign-in; CompositeWearAuth
+     * bound by AuthModule; read on the main thread; never null, a singleton */
     val wearAuth: WearAuth
 
-    /** The preference port whose first value names the shell's persisted start surface. */
+    /** The preference port whose first value names the shell's persisted start surface; provided by
+     * the preferences module; read on the main thread; never null, one process singleton */
     val preferencesRepository: PreferencesRepository
 }
 
@@ -686,6 +879,7 @@ internal interface WearAppStateEntryPoint {
  * Domain_expert: Android Platform Lead
  * Related_tickets: N/A
  */
+
 @Composable
 public fun rememberWearAppState(): {Project}WearAppState {
     val context = LocalContext.current.applicationContext
@@ -710,13 +904,14 @@ public fun rememberWearAppState(): {Project}WearAppState {
  *
  * Purpose: The one rule that decides what the root renders. The SDK state decides first: starting
  * is loading, an incompatible core asks for an update and any other failure is a failure. Only a
- * ready SDK consults the session, where no answer yet is still loading, a signed-in session opens
- * the nav host and every other state shows the auth gate. It is a pure function, so a test covers
- * the whole truth table without a composition.
+ * ready SDK consults the session, where no answer is loading while a check runs and unresolved
+ * after an inconclusive check, a signed-in session opens the nav host and every other state shows
+ * the auth gate. It is a pure function, so a test covers the whole truth table.
  *
  * Parameters:
  * - `sdkState`: the SDK object's current state, collected by the root
- * - `authState`: the session's current answer, null before the first check
+ * - `authState`: the session's current answer, null before a check settles it
+ * - `sessionCheckError`: the last inconclusive check's error, null while a check runs
  *
  * Returns: The one gate the root renders.
  *
@@ -736,9 +931,11 @@ public fun rememberWearAppState(): {Project}WearAppState {
  * Domain_expert: Android Platform Lead
  * Related_tickets: N/A
  */
+
 public fun toGate(
     sdkState: SdkState,
     authState: AuthState?,
+    sessionCheckError: WearAuthError?,
 ): {Project}WearGate =
     when (sdkState) {
         SdkState.Starting -> {Project}WearGate.Loading
@@ -749,7 +946,9 @@ public fun toGate(
             }
         SdkState.Ready ->
             when (authState) {
-                null -> {Project}WearGate.Loading
+                null ->
+                    sessionCheckError?.let { {Project}WearGate.SessionUnresolved(it) }
+                        ?: {Project}WearGate.Loading
                 AuthState.SignedIn -> {Project}WearGate.Ready
                 AuthState.SignedOut,
                 is AuthState.DeviceCode,
@@ -762,15 +961,16 @@ public fun toGate(
  * The shell's gates; one branch each in the root.
  *
  * Purpose: The closed set of gates the root composable renders before the nav host: loading,
- * update required, failed, signed out or ready. It is the one type `toGate(sdkState, authState)`
- * produces and the root consumes, so no feature reads the SDK state to decide what to draw. Each
- * SDK or session emission updates the gate, and the root renders it with one exhaustive `when`.
- * The gate carries no ID, token or credential, only the SDK error a failure needs for its message.
+ * update required, failed, session unresolved, signed out or ready. It is the one type `toGate`
+ * produces from the SDK state, the session and the last check's error, and the root consumes it,
+ * so no feature reads the SDK state to decide what to draw. The root renders each emission with
+ * one exhaustive `when`. A gate carries no ID, token or credential, only the error a message needs.
  *
  * Variants:
- * - `Loading`: no payload; the SDK is starting or the session check has not answered
+ * - `Loading`: no payload; the SDK is starting or the session check is still running
  * - `UpdateRequired`: no payload; `SdkState.Failed` with `SdkError.CoreIncompatible`
  * - `Failed`: the `SdkError` of any other terminal start-up failure
+ * - `SessionUnresolved`: the `WearAuthError` of an inconclusive session check, offered as a retry
  * - `SignedOut`: no payload; the SDK is ready and no session exists, so the gate shows
  * - `Ready`: no payload; the session is signed in and the nav host renders
  *
@@ -791,22 +991,38 @@ public fun toGate(
  * Domain_expert: Android Platform Lead
  * Related_tickets: N/A
  */
+
 public sealed interface {Project}WearGate {
-    /** The SDK is starting or the session check is pending: no payload; the root shows progress. */
+    /** The SDK is still starting or the session check has not answered yet; no payload, the variant
+     * is the value; the root shows progress until the gate moves on */
     public data object Loading : {Project}WearGate
 
-    /** The core reports an incompatible API: no payload; the root asks the member to update. */
+    /** The core reports an incompatible API, so this app build can no longer start it; no payload,
+     * the variant is the value; the root asks the member to update the app */
     public data object UpdateRequired : {Project}WearGate
 
-    /** A terminal start-up failure: carries the SdkError; the root shows the failed message. */
+    /** The SDK reported a terminal start-up failure other than an incompatible core version;
+     * carries the SdkError that ended it; the root shows the start-failed message instead */
     public data class Failed(
+        /** The terminal start-up failure the SDK reported, kept for the failed message; an SdkError
+         * from SdkState.Failed; read on the main thread; never null, set by toGate */
         public val error: SdkError,
     ) : {Project}WearGate
 
-    /** The SDK is ready without a session: no payload; the root composes the auth gate instead. */
+    /** The SDK is ready but the session check failed without telling in from out; carries the
+     * check's WearAuthError; the root shows its text with a retry that checks again */
+    public data class SessionUnresolved(
+        /** The inconclusive session check's failure, which picks the message the root shows; a
+         * WearAuthError from the holder; read on the main thread; never null, set by toGate */
+        public val error: WearAuthError,
+    ) : {Project}WearGate
+
+    /** The SDK is ready and no session exists, so the watch must sign in first; no payload, the
+     * variant is the value; the root composes the auth gate instead of the nav host */
     public data object SignedOut : {Project}WearGate
 
-    /** The session is signed in: no payload; the root composes the scaffold and the nav host. */
+    /** The session is signed in and the SDK is ready, so every destination may render; no payload,
+     * the variant is the value; the root composes the scaffold and the nav host */
     public data object Ready : {Project}WearGate
 }
 
@@ -822,8 +1038,9 @@ business rule and composes no feature screen of its own.
 ## Shell Provides
 - `{Project}WearTheme`: the one black theme around the whole tree
 - `WearScaffold` and `WearTimeText`: the safe area, insets and the system time
-- The gates: loading, update required, start failed and the auth gate for sign-in
+- The gates: loading, update required, start failed, the session retry and the auth gate
 - `{Project}WearNavHost`: the one navigation host, with the pending launch request
+- `WearConfirmation`: the shell's one transient message, shown over the nav host
 
 ## Architecture Layer: Composition root
 Composition root: the shell's root composable.
@@ -845,9 +1062,13 @@ Related_tickets: N/A
 
 package {project_package}.wear.app.ui
 
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.res.stringResource
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.wear.compose.material3.CircularProgressIndicator
@@ -859,18 +1080,22 @@ import {project_package}.wear.app.auth.WearAuthGate
 import {project_package}.wear.app.navigation.{Project}WearNavHost
 import {project_package}.wear.app.navigation.WearLaunchRequest
 import {project_package}.wear.core.designsystem.theme.{Project}WearTheme
+import {project_package}.wear.core.ui.components.WearConfirmation
+import {project_package}.wear.core.ui.components.WearMessage
 import {project_package}.wear.core.ui.components.WearScaffold
 import {project_package}.wear.core.ui.components.WearTimeText
+import {project_package}.wear.core.ui.mappers.ErrorMessageMapper
+import {project_package}.wear.core.ui.uimodels.asString
 
 /**
  * The watch's root.
  *
  * Purpose: Wraps the app in `{Project}WearTheme`, runs the SDK-backed session check once the SDK
- * is ready, then renders exactly one branch of the gate: loading, update required, failed,
- * signed-out (the auth gate over `WearAuth`) or ready (the scaffold and the nav host). A pending
- * tile or notification request is passed to the nav host, which consumes it once the gate is ready.
- * The shell decides nothing about the circulation; it composes the feature entry builders the nav
- * host registers.
+ * is ready, then renders exactly one branch of the gate: loading, update required, failed, an
+ * inconclusive check's message with a retry, signed-out (the auth gate over `WearAuth`) or ready
+ * (the scaffold and the nav host). A pending tile or notification request is passed to the nav
+ * host, which consumes it once the gate is ready, and the shell's one pending message is shown
+ * over the nav host. The shell decides nothing about the circulation itself.
  *
  * Parameters:
  * - `appState: {Project}WearAppState`: the one shell state the activity remembers
@@ -878,10 +1103,12 @@ import {project_package}.wear.core.ui.components.WearTimeText
  * - `onLaunchRequestHandled: () -> Unit`: tells the activity the request was consumed once
  *
  * State: Stateless with respect to feature state: the app state and the launch request are hoisted
- * by the activity, and the root only collects the SDK state and the session with the lifecycle.
+ * by the activity; the root collects the SDK state, the session, the check error and the message
+ * with the lifecycle and remembers only the session-check retry counter.
  *
- * Recomposition: Recomposes when the SDK state, the session or the launch request changes; the
- * session check runs in an effect keyed on the holder and the SDK state, never on recomposition.
+ * Recomposition: Recomposes when the SDK state, the session, the check error, the message or the
+ * launch request changes; the session check runs in an effect keyed on the holder, the SDK state
+ * and the retry counter, never on recomposition.
  *
  * Accessibility: Each gate is a full-screen message, progress indicator or the auth gate, so a
  * screen reader always lands on one clear state; the nav host's screens carry their own labels.
@@ -889,8 +1116,9 @@ import {project_package}.wear.core.ui.components.WearTimeText
  * Shell Provides:
  * - `{Project}WearTheme`: the one theme around the tree
  * - `WearScaffold` and `WearTimeText`: the safe area and the system time
- * - The gates: update, start failure and the auth gate replacements
+ * - The gates: update, start failure, the session retry and the auth gate replacements
  * - `{Project}WearNavHost`: every feature destination and the launch request
+ * - `WearConfirmation`: the pending feature message, shown until it times out
  *
  * Previews:
  * - `WearAuthGateDeviceCodePreview`: the signed-out branch's device code on the matrix
@@ -911,6 +1139,7 @@ import {project_package}.wear.core.ui.components.WearTimeText
  * Domain_expert: Android Platform Lead
  * Related_tickets: N/A
  */
+
 @Composable
 public fun {Project}WearApp(
     appState: {Project}WearAppState,
@@ -918,15 +1147,26 @@ public fun {Project}WearApp(
     onLaunchRequestHandled: () -> Unit = {},
 ) {
     {Project}WearTheme {
+        val errorMessages = remember { ErrorMessageMapper() }
         val sdkState by appState.sdkState.collectAsStateWithLifecycle()
         val authState by appState.authState.collectAsStateWithLifecycle()
-        LaunchedEffect(appState, sdkState) {
+        val sessionCheckError by appState.sessionCheckError.collectAsStateWithLifecycle()
+        val message by appState.message.collectAsStateWithLifecycle()
+        var sessionAttempt by remember { mutableIntStateOf(0) }
+        LaunchedEffect(appState, sdkState, sessionAttempt) {
             if (sdkState == SdkState.Ready) appState.checkSession()
         }
-        when (val gate = toGate(sdkState, authState)) {
+        when (val gate = toGate(sdkState, authState, sessionCheckError)) {
             {Project}WearGate.Loading -> WearLoading()
             {Project}WearGate.UpdateRequired -> WearUpdateRequired()
             is {Project}WearGate.Failed -> WearFailed(gate.error)
+            is {Project}WearGate.SessionUnresolved ->
+                WearMessage(
+                    message = errorMessages.map(gate.error.code),
+                    padding = PaddingValues(),
+                    retryable = true,
+                    onRetry = { sessionAttempt += 1 },
+                )
             {Project}WearGate.SignedOut ->
                 WearAuthGate(auth = appState.wearAuth, onPaired = appState::onPaired)
             {Project}WearGate.Ready ->
@@ -937,6 +1177,14 @@ public fun {Project}WearApp(
                         launchRequest = launchRequest,
                         onLaunchRequestHandled = onLaunchRequestHandled,
                     )
+                    message?.let { shown ->
+                        WearConfirmation(
+                            onTimeout = appState::onMessageShown,
+                            onDismiss = appState::onMessageShown,
+                        ) {
+                            Text(shown.asString())
+                        }
+                    }
                 }
         }
     }

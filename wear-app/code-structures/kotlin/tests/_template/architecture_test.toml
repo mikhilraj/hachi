@@ -43,6 +43,10 @@ mutability = "immutable test class"
 body = """
 private const val SDK_OBJECT: String = "{project_package}.sdk.{Project}Sdk"
 
+private const val SDK_PACKAGE: String = "{project_package}.sdk"
+
+private const val SDK_OBJECT_NAME: String = "{Project}Sdk"
+
 private val SANCTIONED: Set<String> = setOf(
     "wear/app/src/main/kotlin/{project_package_path}/wear/app/MainActivity.kt",
     "wear/app/src/main/kotlin/{project_package_path}/wear/app/di/SdkModule.kt",
@@ -55,14 +59,86 @@ private val SANCTIONED: Set<String> = setOf(
 private fun wearMainFiles(): List<KoFileDeclaration> =
     Konsist.scopeFromDirectory("wear").files.filter { file -> file.sourceSetName == "main" }
 
+// One Kotlin parser for the test run: Konsist's public API exposes a file's text, never its tree,
+// so the test parses that text with the compiler's own parser (kotlin-compiler-embeddable).
+private val parser: org.jetbrains.kotlin.psi.KtPsiFactory by lazy {
+    val configuration =
+        org.jetbrains.kotlin.config.CompilerConfiguration().apply {
+            put(
+                org.jetbrains.kotlin.config.CommonConfigurationKeys.MESSAGE_COLLECTOR_KEY,
+                org.jetbrains.kotlin.cli.common.messages.MessageCollector.NONE,
+            )
+        }
+    val environment =
+        org.jetbrains.kotlin.cli.jvm.compiler.KotlinCoreEnvironment.createForProduction(
+            org.jetbrains.kotlin.com.intellij.openapi.util.Disposer
+                .newDisposable(),
+            configuration,
+            org.jetbrains.kotlin.cli.jvm.compiler.EnvironmentConfigFiles.JVM_CONFIG_FILES,
+        )
+    org.jetbrains.kotlin.psi
+        .KtPsiFactory(environment.project, markGenerated = false)
+}
+
+// The Kotlin syntax tree of one file, parsed from the text Konsist read.
+private fun treeOf(file: KoFileDeclaration): org.jetbrains.kotlin.psi.KtFile =
+    parser.createFile("${file.name}.kt", file.text)
+
+// The dotted name a receiver or a type qualifier spells, read from the tree's names alone, so a
+// comment between its parts changes nothing; null for any other kind of expression.
+private fun dottedName(element: org.jetbrains.kotlin.com.intellij.psi.PsiElement?): String? =
+    when (element) {
+        is org.jetbrains.kotlin.psi.KtNameReferenceExpression -> element.getReferencedName()
+        is org.jetbrains.kotlin.psi.KtDotQualifiedExpression -> {
+            val receiver = dottedName(element.receiverExpression)
+            val selector = dottedName(element.selectorExpression)
+            if (receiver != null && selector != null) "$receiver.$selector" else null
+        }
+        is org.jetbrains.kotlin.psi.KtUserType -> {
+            val name = element.referencedName
+            val qualifier = element.qualifier
+            when {
+                name == null -> null
+                qualifier == null -> name
+                else -> dottedName(qualifier)?.let { "$it.$name" }
+            }
+        }
+        else -> null
+    }
+
+// The package a reference to the SDK object's bare name is qualified with; null when it is bare.
+private fun qualifierOf(reference: org.jetbrains.kotlin.psi.KtNameReferenceExpression): String? {
+    val parent = reference.parent
+    return when {
+        parent is org.jetbrains.kotlin.psi.KtDotQualifiedExpression &&
+            parent.selectorExpression == reference -> dottedName(parent.receiverExpression)
+        parent is org.jetbrains.kotlin.psi.KtUserType -> parent.qualifier?.let(::dottedName)
+        else -> null
+    }
+}
+
+// True when the file's Kotlin syntax names the SDK object: an import of it, a reference qualified
+// with its package, or its bare name under a star import of that package. A comment or a string
+// literal holds no reference, so neither can report a use nor hide one.
+private fun namesSdkObject(file: KoFileDeclaration): Boolean {
+    if (file.imports.any { it.name == SDK_OBJECT }) return true
+    val starImported =
+        file.imports.any { it.isWildcard && it.name.removeSuffix(".*") == SDK_PACKAGE }
+    return treeOf(file)
+        .collectDescendantsOfType<org.jetbrains.kotlin.psi.KtNameReferenceExpression> { reference ->
+            reference.getReferencedName() == SDK_OBJECT_NAME
+        }.any { reference ->
+            val qualifier = qualifierOf(reference)
+            qualifier == SDK_PACKAGE || (qualifier == null && starImported)
+        }
+}
+
 internal class WearSdkAccessTest {
 
     @Test
     fun `the SDK object is named only in its six sanctioned files`() {
         wearMainFiles()
-            .filter { file ->
-                file.imports.any { it.name == SDK_OBJECT } || codeOf(file).contains(SDK_OBJECT)
-            }
+            .filter(::namesSdkObject)
             .assertTrue { file -> SANCTIONED.any { path -> file.path.endsWith("/$path") } }
     }
 
@@ -185,6 +261,7 @@ external = [
     "com.lemonappdev.konsist.api.Konsist",
     "com.lemonappdev.konsist.api.verify.assertFalse",
     "com.lemonappdev.konsist.api.verify.assertTrue",
+    "org.jetbrains.kotlin.psi.psiUtil.collectDescendantsOfType",
     "dagger.hilt.android.testing.HiltAndroidRule",
     "dagger.hilt.android.testing.HiltAndroidTest",
     "org.junit.Assert.assertTrue",
@@ -204,7 +281,8 @@ the Android test runner. Neither imports a production adapter or a screen.
 
 [imports.rules]
 scope = "Konsist.scopeFromDirectory(\"wear\") over the main source set; every watch module is scanned, so a new module cannot escape, and the SDK's own sources cannot trip a watch rule"
-sdk_use = "the SDK object counts as named by an import of it, a star import of its package used with the bare name, or a fully qualified reference in code outside comments"
+sdk_use = "the SDK object counts as named by an import of it or by a Kotlin PSI reference expression in the file's syntax tree: a reference qualified with the SDK's package (its dotted name read from the tree's names, so a /* comment */ between the parts or before the reference changes nothing) or the bare name under a star import of that package; comments, KDoc and string literals hold no reference, so a trailing comment or a string that spells the qualified name is never a use"
+psi_types = "Konsist's public API exposes the text only (KoFileDeclarationCore is internal), so the test parses that text with the compiler's public KtPsiFactory and names the PSI types (KtFile, KtNameReferenceExpression, KtDotQualifiedExpression, KtUserType) by their full package; collectDescendantsOfType is the one PSI import"
 one_invariant = "each test asserts one invariant, so a failure names one rule"
 report = "a failure names the file and the declaration; no assertion is silent"
 instrumented = "an instrumented test uses the real graph and a Wear AVD, never a JVM fake"
@@ -257,6 +335,7 @@ import com.lemonappdev.konsist.api.Konsist
 import com.lemonappdev.konsist.api.declaration.KoFileDeclaration
 import com.lemonappdev.konsist.api.verify.assertFalse
 import com.lemonappdev.konsist.api.verify.assertTrue
+import org.jetbrains.kotlin.psi.psiUtil.collectDescendantsOfType
 import org.junit.Test
 
 // The SDK entry object's fully qualified name.
@@ -287,32 +366,78 @@ private fun wearMainFiles(): List<KoFileDeclaration> =
         .files
         .filter { file -> file.sourceSetName == "main" }
 
-// The file's code with its comments removed, so a KDoc that mentions the object is not a use.
-private fun codeOf(file: KoFileDeclaration): String {
-    var inComment = false
-    return file.text
-        .lines()
-        .filter { line ->
-            val trimmed = line.trim()
-            val keep = !inComment && !trimmed.startsWith("//") && !trimmed.startsWith("/*")
-            if (trimmed.startsWith("/*")) {
-                inComment = !trimmed.endsWith("*/")
-            } else if (inComment && trimmed.endsWith("*/")) {
-                inComment = false
-            }
-            keep
-        }.joinToString(" ")
+// One Kotlin parser for the test run: Konsist's public API exposes a file's text, never its tree,
+// so the test parses that text with the compiler's own parser (kotlin-compiler-embeddable).
+private val parser: org.jetbrains.kotlin.psi.KtPsiFactory by lazy {
+    val configuration =
+        org.jetbrains.kotlin.config.CompilerConfiguration().apply {
+            put(
+                org.jetbrains.kotlin.config.CommonConfigurationKeys.MESSAGE_COLLECTOR_KEY,
+                org.jetbrains.kotlin.cli.common.messages.MessageCollector.NONE,
+            )
+        }
+    val environment =
+        org.jetbrains.kotlin.cli.jvm.compiler.KotlinCoreEnvironment.createForProduction(
+            org.jetbrains.kotlin.com.intellij.openapi.util.Disposer
+                .newDisposable(),
+            configuration,
+            org.jetbrains.kotlin.cli.jvm.compiler.EnvironmentConfigFiles.JVM_CONFIG_FILES,
+        )
+    org.jetbrains.kotlin.psi
+        .KtPsiFactory(environment.project, markGenerated = false)
 }
 
-// True when the file names the SDK object: an import of it, a star import of its package used
-// with the bare name, or a fully qualified reference in its code.
+// The Kotlin syntax tree of one file, parsed from the text Konsist read.
+private fun treeOf(file: KoFileDeclaration): org.jetbrains.kotlin.psi.KtFile =
+    parser.createFile("${file.name}.kt", file.text)
+
+// The dotted name a receiver or a type qualifier spells, read from the tree's names alone, so a
+// comment between its parts changes nothing; null for any other kind of expression.
+private fun dottedName(element: org.jetbrains.kotlin.com.intellij.psi.PsiElement?): String? =
+    when (element) {
+        is org.jetbrains.kotlin.psi.KtNameReferenceExpression -> element.getReferencedName()
+        is org.jetbrains.kotlin.psi.KtDotQualifiedExpression -> {
+            val receiver = dottedName(element.receiverExpression)
+            val selector = dottedName(element.selectorExpression)
+            if (receiver != null && selector != null) "$receiver.$selector" else null
+        }
+        is org.jetbrains.kotlin.psi.KtUserType -> {
+            val name = element.referencedName
+            val qualifier = element.qualifier
+            when {
+                name == null -> null
+                qualifier == null -> name
+                else -> dottedName(qualifier)?.let { "$it.$name" }
+            }
+        }
+        else -> null
+    }
+
+// The package a reference to the SDK object's bare name is qualified with; null when it is bare.
+private fun qualifierOf(reference: org.jetbrains.kotlin.psi.KtNameReferenceExpression): String? {
+    val parent = reference.parent
+    return when {
+        parent is org.jetbrains.kotlin.psi.KtDotQualifiedExpression &&
+            parent.selectorExpression == reference -> dottedName(parent.receiverExpression)
+        parent is org.jetbrains.kotlin.psi.KtUserType -> parent.qualifier?.let(::dottedName)
+        else -> null
+    }
+}
+
+// True when the file's Kotlin syntax names the SDK object: an import of it, a reference qualified
+// with its package, or its bare name under a star import of that package. A comment or a string
+// literal holds no reference, so neither can report a use nor hide one.
 private fun namesSdkObject(file: KoFileDeclaration): Boolean {
-    val code = codeOf(file)
+    if (file.imports.any { it.name == SDK_OBJECT }) return true
     val starImported =
         file.imports.any { it.isWildcard && it.name.removeSuffix(".*") == SDK_PACKAGE }
-    return file.imports.any { it.name == SDK_OBJECT } ||
-        (starImported && code.contains(SDK_OBJECT_NAME)) ||
-        code.contains(SDK_OBJECT)
+    return treeOf(file)
+        .collectDescendantsOfType<org.jetbrains.kotlin.psi.KtNameReferenceExpression> { reference ->
+            reference.getReferencedName() == SDK_OBJECT_NAME
+        }.any { reference ->
+            val qualifier = qualifierOf(reference)
+            qualifier == SDK_PACKAGE || (qualifier == null && starImported)
+        }
 }
 
 // The SDK object is named in exactly the six sanctioned files, checked by exact path over the

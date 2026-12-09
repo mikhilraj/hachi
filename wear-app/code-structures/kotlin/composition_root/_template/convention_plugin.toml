@@ -45,11 +45,15 @@ mutability = "immutable"
 body = """
 private val WEAR_UI_LOCALES: List<String> = listOf("en", "cy")
 
+private const val DEFAULT_UI_LOCALE: String = "en"
+
 private const val VERIFICATION_GROUP: String = "verification"
 
 private const val ARCHITECTURE_TESTS: String = "*.architecture.*"
 
-private const val CORE_LIBRARY: String = "lib{project}_core.so"
+private const val NATIVE_LIBRARY_DIR: String = "lib/"
+
+private const val NATIVE_LIBRARY_SUFFIX: String = ".so"
 
 private const val PAGE_ALIGNMENT_BYTES: Long = 16_384L
 
@@ -153,23 +157,23 @@ private fun Project.registerLocaleParityCheck() {
     val resources = layout.projectDirectory.dir("src/main/res")
     tasks.register("localeParityCheck") {
         group = VERIFICATION_GROUP
-        description = "Compares every translated strings file's keys with values/strings.xml."
+        description = "Requires each product locale's strings file to declare the default keys."
         doLast {
             val root = resources.asFile
             val defaults = stringKeys(File(root, "values/strings.xml"))
-            root
-                .listFiles { folder -> folder.isDirectory && folder.name.startsWith("values-") }
-                .orEmpty()
-                .map { folder -> File(folder, "strings.xml") }
-                .filter { file -> file.isFile }
-                .forEach { translated ->
-                    val keys = stringKeys(translated)
-                    if (keys != defaults) {
-                        val missing = defaults - keys
-                        val extra = keys - defaults
-                        throw GradleException("${translated.path}: missing $missing, extra $extra")
-                    }
+            if (defaults.isEmpty()) return@doLast
+            (WEAR_UI_LOCALES - DEFAULT_UI_LOCALE).forEach { locale ->
+                val translated = File(root, "values-$locale/strings.xml")
+                if (!translated.isFile) {
+                    throw GradleException("${translated.path}: missing; defaults declare $defaults")
                 }
+                val keys = stringKeys(translated)
+                if (keys != defaults) {
+                    val missing = defaults - keys
+                    val extra = keys - defaults
+                    throw GradleException("${translated.path}: missing $missing, extra $extra")
+                }
+            }
         }
     }
 }
@@ -178,7 +182,7 @@ private fun Project.registerCheck16KbAlignment() {
     val apks = layout.buildDirectory.dir("outputs/apk/release")
     tasks.register("check16KbAlignment") {
         group = VERIFICATION_GROUP
-        description = "Checks the LOAD segment alignment of every packaged core library."
+        description = "Checks the LOAD segment alignment of every packaged native library."
         dependsOn("assembleRelease")
         doLast {
             val packages =
@@ -193,8 +197,10 @@ private fun Project.registerCheck16KbAlignment() {
                     zip
                         .entries()
                         .asSequence()
-                        .filter { entry -> entry.name.endsWith(CORE_LIBRARY) }
-                        .forEach { entry ->
+                        .filter { entry ->
+                            entry.name.startsWith(NATIVE_LIBRARY_DIR) &&
+                                entry.name.endsWith(NATIVE_LIBRARY_SUFFIX)
+                        }.forEach { entry ->
                             val image = zip.getInputStream(entry).use { it.readBytes() }
                             val wrong = loadAlignments(image).filter { it != PAGE_ALIGNMENT_BYTES }
                             if (wrong.isNotEmpty()) {
@@ -263,9 +269,11 @@ debug unit tests filtered to `*.architecture.*`; `wearScreenshotCheck` delegates
 `validateDebugScreenshotTest` (the `.wear.library.compose` plugin registers the same name in every
 Compose module, so a root invocation fans out); `tileCheck` delegates to
 `:wear:tile:testDebugUnitTest`; `ongoingCheck` delegates to `connectedDebugAndroidTest`, the
-instrumented ongoing tests on the Wear emulator lane; `localeParityCheck` compares every translated
-strings file's keys with `values/strings.xml`; and `check16KbAlignment` reads the PT_LOAD program
-headers of every packaged 64-bit `lib{project}_core.so` in the release APK.
+instrumented ongoing tests on the Wear emulator lane; `localeParityCheck` iterates the product's UI
+locales other than the default and fails when a locale's `values-{lang}/strings.xml` is absent while
+`values/strings.xml` declares keys, or when its keys differ; and `check16KbAlignment` reads the
+PT_LOAD program headers of every packaged 64-bit `.so` under `lib/` in the release APK, the SDK's
+core and JNA's `libjnidispatch.so` included.
 """
 
 # ============================================================
@@ -512,16 +520,22 @@ import javax.xml.parsers.DocumentBuilderFactory
 /** The product's UI locales: values/ holds the default en-GB copy and values-cy/ the Welsh. */
 private val WEAR_UI_LOCALES: List<String> = listOf("en", "cy")
 
+/** The UI locale the unqualified values/ folder holds; every other locale needs its own file. */
+private const val DEFAULT_UI_LOCALE: String = "en"
+
 /** The Gradle task group that lists the six Wear verification tasks in the task report. */
 private const val VERIFICATION_GROUP: String = "verification"
 
 /** The test-name filter that selects the watch's architecture tests from the unit tests. */
 private const val ARCHITECTURE_TESTS: String = "*.architecture.*"
 
-/** The packaged core library whose LOAD segments must be aligned to sixteen kilobyte pages. */
-private const val CORE_LIBRARY: String = "lib{project}_core.so"
+/** The APK folder of every packaged native library, the SDK core's and JNA's included. */
+private const val NATIVE_LIBRARY_DIR: String = "lib/"
 
-/** The page alignment every LOAD segment of a sixty-four bit core library must declare (L-13). */
+/** The file suffix of a packaged native library; every such entry has its LOAD segments read. */
+private const val NATIVE_LIBRARY_SUFFIX: String = ".so"
+
+/** The page alignment every LOAD segment of a sixty-four bit native library must declare (L-13). */
 private const val PAGE_ALIGNMENT_BYTES: Long = 16_384L
 
 /** The ELF identification byte that holds the file class, thirty-two or sixty-four bit. */
@@ -588,6 +602,7 @@ private const val PT_LOAD: Int = 1
  * Domain_expert: Android Platform Lead
  * Related_tickets: N/A
  */
+
 public class {Project}WearApplicationPlugin : Plugin<Project> {
     /** Applies the shared plugins, writes the android block and registers the six tasks. */
     override fun apply(target: Project) {
@@ -672,38 +687,38 @@ private fun Project.registerVerificationTasks() {
     registerCheck16KbAlignment()
 }
 
-/** Fails when a translated values-* strings file misses or adds a key against values/. */
+/** Fails when a product locale's strings file is absent, or misses or adds a default key. */
 private fun Project.registerLocaleParityCheck() {
     val resources = layout.projectDirectory.dir("src/main/res")
     tasks.register("localeParityCheck") {
         group = VERIFICATION_GROUP
-        description = "Compares every translated strings file's keys with values/strings.xml."
+        description = "Requires each product locale's strings file to declare the default keys."
         doLast {
             val root = resources.asFile
             val defaults = stringKeys(File(root, "values/strings.xml"))
-            root
-                .listFiles { folder -> folder.isDirectory && folder.name.startsWith("values-") }
-                .orEmpty()
-                .map { folder -> File(folder, "strings.xml") }
-                .filter { file -> file.isFile }
-                .forEach { translated ->
-                    val keys = stringKeys(translated)
-                    if (keys != defaults) {
-                        val missing = defaults - keys
-                        val extra = keys - defaults
-                        throw GradleException("${translated.path}: missing $missing, extra $extra")
-                    }
+            if (defaults.isEmpty()) return@doLast
+            (WEAR_UI_LOCALES - DEFAULT_UI_LOCALE).forEach { locale ->
+                val translated = File(root, "values-$locale/strings.xml")
+                if (!translated.isFile) {
+                    throw GradleException("${translated.path}: missing; defaults declare $defaults")
                 }
+                val keys = stringKeys(translated)
+                if (keys != defaults) {
+                    val missing = defaults - keys
+                    val extra = keys - defaults
+                    throw GradleException("${translated.path}: missing $missing, extra $extra")
+                }
+            }
         }
     }
 }
 
-/** Fails when a packaged 64-bit core library declares a LOAD alignment other than 16 KB. */
+/** Fails when any packaged 64-bit native library declares a LOAD alignment other than 16 KB. */
 private fun Project.registerCheck16KbAlignment() {
     val apks = layout.buildDirectory.dir("outputs/apk/release")
     tasks.register("check16KbAlignment") {
         group = VERIFICATION_GROUP
-        description = "Checks the LOAD segment alignment of every packaged core library."
+        description = "Checks the LOAD segment alignment of every packaged native library."
         dependsOn("assembleRelease")
         doLast {
             val packages =
@@ -718,8 +733,10 @@ private fun Project.registerCheck16KbAlignment() {
                     zip
                         .entries()
                         .asSequence()
-                        .filter { entry -> entry.name.endsWith(CORE_LIBRARY) }
-                        .forEach { entry ->
+                        .filter { entry ->
+                            entry.name.startsWith(NATIVE_LIBRARY_DIR) &&
+                                entry.name.endsWith(NATIVE_LIBRARY_SUFFIX)
+                        }.forEach { entry ->
                             val image = zip.getInputStream(entry).use { it.readBytes() }
                             val wrong = loadAlignments(image).filter { it != PAGE_ALIGNMENT_BYTES }
                             if (wrong.isNotEmpty()) {
@@ -840,8 +857,10 @@ import org.gradle.api.Project
  * Domain_expert: Android Platform Lead
  * Related_tickets: N/A
  */
+
 public object WearPackages {
-    /** The shared base package; a watch-only product may use its own, which is product data */
+    /** The root of each namespace and of the app id - one value so no module spells its own
+     * Used by: {Project}WearApplicationPlugin.apply and WearPackages.app, core, feature and tile */
     public const val BASE_PACKAGE: String = "{project_package}"
 
     /**
@@ -875,6 +894,7 @@ public object WearPackages {
      * Domain_expert: Android Platform Lead
      * Related_tickets: N/A
      */
+
     public fun app(target: Project): String = "$BASE_PACKAGE.wear"
 
     /**
@@ -908,6 +928,7 @@ public object WearPackages {
      * Domain_expert: Android Platform Lead
      * Related_tickets: N/A
      */
+
     public fun feature(target: Project): String = "$BASE_PACKAGE.wear.feature.${target.name}"
 
     /**
@@ -941,6 +962,7 @@ public object WearPackages {
      * Domain_expert: Android Platform Lead
      * Related_tickets: N/A
      */
+
     public fun core(target: Project): String = "$BASE_PACKAGE.wear.core.${target.name}"
 
     /**
@@ -974,6 +996,7 @@ public object WearPackages {
      * Domain_expert: Android Platform Lead
      * Related_tickets: N/A
      */
+
     public fun tile(target: Project): String = "$BASE_PACKAGE.wear.tile"
 }
 """
