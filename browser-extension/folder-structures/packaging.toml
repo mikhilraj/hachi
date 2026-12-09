@@ -29,9 +29,9 @@ source_recipe = "just package-extension --source (the Firefox source ZIP)"
 
 [files]
 script_file = "package.ts: the only packager; one function per target and one deterministic writer"
-helper_files = "writeDeterministicZip.ts: the one ZIP writer; artifactName.ts: the artefact name builder; packageConstants.ts: PACKAGE_EXCLUDES, SOURCE_ROOT, SOURCE_PACKAGE_EXCLUDES (excluding dist/, node_modules/, .env*, and build artefacts for AMO source ZIPs) and FIXED_TIMESTAMP; budgets.ts: BUDGETS, the one budget table; check-budgets.ts: the gzip and ZIP budget gate over the real dist/ files"
-type_file = "types.ts: BrowserTarget, PackagedArtefact and BudgetBreach, the typed over-budget failure package.ts and check-budgets.ts both throw"
-cli = "package.ts is also the package script's CLI: run directly by node, it reads --target=chromium,firefox,safari (all three by default) and the package.json version, packages each target and checks each archive against BUDGETS.packageZip as it writes it; every relative import names its .ts file so Node resolves it"
+helper_files = "writeDeterministicZip.ts: the one ZIP writer; artifactName.ts: the artefact name builder; packageConstants.ts: PACKAGE_EXCLUDES, SOURCE_ROOT, SOURCE_PACKAGE_EXCLUDES (excluding dist/, node_modules/, .env*, and build artefacts for AMO source ZIPs) and FIXED_TIMESTAMP; budgets.ts: budgets, the one budget table; checkBudgets.ts: the gzip and ZIP budget gate over the real dist/ files"
+type_file = "types.ts: BrowserTarget, PackagedArtefact and BudgetBreach, the typed over-budget failure package.ts and checkBudgets.ts both throw"
+cli = "package.ts is also the package script's CLI: run directly by node (the guard compares process.argv[1] with the module's own path, both through realpathSync), it reads --target=chromium,firefox,safari (all three by default) and the package.json version, checks every requested Chromium output's release key, packages each target and checks each archive against budgets.packageZip as it writes it; every relative import names its .ts file so Node resolves it. The [example] is that whole file, with each multi-line TSDoc block cut to a one-line summary"
 listing_files = "listings/{browser}.json: the store metadata read by the release job, not by the manifest"
 naming = "the artefact name is {project}-extension-{chromium,firefox,safari}-<version>.zip; the Firefox source ZIP adds -source  # [confirm] (S-24)"
 no_second_packager = "No shell zip, no second Node script and no CI-only archiver; every target goes through package.ts"
@@ -50,7 +50,7 @@ no_source_map = "A packaged build carries no source map; the Vite build sets sou
 readable = "The packaged code is readable or minified but never obfuscated (store review, D19)."
 one_key = "Chrome and Edge share {chrome_key}, so their package and origin are identical; a second key is a finding."
 safari_path = "Safari goes through the ZIP packager; there is no generated Xcode project in slice 1. The upload may need a macOS runner  # [confirm] (S-24)."
-size = "Each ZIP meets BUDGETS.packageZip: package.ts throws BudgetBreach as it writes an over-budget archive, and check-budgets.ts checks every ZIP that exists (or requires them under --zip)."
+size = "Each ZIP meets budgets.packageZip: package.ts throws BudgetBreach as it writes an over-budget archive, and checkBudgets.ts checks every ZIP that exists (or requires them under --zip)."
 no_remote = "A packaged bundle that names a remote script or a dynamic import from a URL fails the build (section 5.3)."
 
 [examples]
@@ -77,17 +77,35 @@ check = """
 [example]
 code = '''
 // web/extensions/browser-extension/packaging/package.ts: Node runs it directly, so every relative
-// import names its .ts file; run as a CLI it packages the --target list.
-import { stat } from "node:fs/promises";
+// import names its .ts file; run as a CLI it packages the --target list (all three by default).
+import { realpathSync } from "node:fs";
+import { readFile, stat } from "node:fs/promises";
+import { fileURLToPath } from "node:url";
 
 import { artifactName } from "./artifactName.ts";
-import { BUDGETS } from "./budgets.ts";
-import { FIXED_TIMESTAMP, PACKAGE_EXCLUDES } from "./packageConstants.ts";
+import { budgets } from "./budgets.ts";
+import {
+  FIXED_TIMESTAMP,
+  PACKAGE_EXCLUDES,
+  SOURCE_PACKAGE_EXCLUDES,
+  SOURCE_ROOT,
+} from "./packageConstants.ts";
 import { BudgetBreach } from "./types.ts";
 import { writeDeterministicZip } from "./writeDeterministicZip.ts";
 
 import type { BrowserTarget, PackagedArtefact } from "./types.ts";
 
+/** The release targets the CLI accepts, each mapped to the dist/ output it packages. */
+const RELEASE_TARGETS: ReadonlyMap<string, BrowserTarget> = new Map([
+  ["chromium", "chrome"],
+  ["firefox", "firefox"],
+  ["safari", "safari"],
+]);
+
+/** The one CLI flag naming the comma-separated release targets to package. */
+const TARGET_FLAG = "--target=";
+
+/** Packs one target's deterministic store ZIP and, for Firefox, its AMO source ZIP. */
 export async function packageTarget(
   target: BrowserTarget,
   version: string,
@@ -101,12 +119,77 @@ export async function packageTarget(
     exclude: PACKAGE_EXCLUDES,
     timestamp: FIXED_TIMESTAMP,
   });
+  const bytes = await withinPackageBudget(output);
 
-  const bytes = (await stat(output)).size;
-  if (bytes > BUDGETS.packageZip) {
-    throw new BudgetBreach(`packageZip ${output}`, bytes, BUDGETS.packageZip);
+  if (target === "firefox") {
+    const source = `dist/packages/${artifactName(target, version, "source")}`;
+    await writeDeterministicZip({
+      input: SOURCE_ROOT,
+      output: source,
+      exclude: SOURCE_PACKAGE_EXCLUDES,
+      timestamp: FIXED_TIMESTAMP,
+    });
+    await withinPackageBudget(source);
   }
+
   return { target, output, bytes };
+}
+
+/** Reads one archive's raw size and throws BudgetBreach when it exceeds budgets.packageZip. */
+async function withinPackageBudget(path: string): Promise<number> {
+  const bytes = (await stat(path)).size;
+  if (bytes > budgets.packageZip) {
+    throw new BudgetBreach(`packageZip ${path}`, bytes, budgets.packageZip);
+  }
+  return bytes;
+}
+
+/** Packages every --target release target (all three by default) at the package.json version. */
+async function runPackageCli(argv: readonly string[]): Promise<void> {
+  const pkg = JSON.parse(await readFile("package.json", "utf8")) as { readonly version?: unknown };
+  if (typeof pkg.version !== "string") throw new Error("package.json has no version");
+  const targets = releaseTargets(argv);
+  // Every output passes the release-key check before the first archive is written.
+  for (const target of targets) await assertPackedReleaseKey(target);
+  for (const target of targets) {
+    const artefact = await packageTarget(target, pkg.version);
+    process.stdout.write(`${artefact.output} ${artefact.bytes}\n`);
+  }
+}
+
+/** Under {PROJECT}_EXTENSION_RELEASE=1, refuses a Chromium output whose manifest lacks the key. */
+async function assertPackedReleaseKey(target: BrowserTarget): Promise<void> {
+  if (target !== "chrome" && target !== "edge") return;
+  if (process.env["{PROJECT}_EXTENSION_RELEASE"] !== "1") return;
+  const envKey = process.env["{PROJECT}_CHROME_EXTENSION_KEY"]?.trim() ?? "";
+  const manifestPath = `dist/${target}/manifest.json`;
+  const manifest = JSON.parse(await readFile(manifestPath, "utf8")) as { readonly key?: unknown };
+  const packedKey = typeof manifest.key === "string" ? manifest.key.trim() : "";
+  if (envKey.length === 0 || packedKey !== envKey) {
+    throw new Error(
+      `{PROJECT}_CHROME_EXTENSION_KEY is empty or not in ${manifestPath}; refusing to pack it`,
+    );
+  }
+}
+
+/** Maps --target=chromium,firefox,safari to the dist/ outputs; an unknown name fails. */
+function releaseTargets(argv: readonly string[]): readonly BrowserTarget[] {
+  const flag = argv.find((arg) => arg.startsWith(TARGET_FLAG));
+  const names =
+    flag === undefined ? [...RELEASE_TARGETS.keys()] : flag.slice(TARGET_FLAG.length).split(",");
+  return names.map((name) => {
+    const target = RELEASE_TARGETS.get(name);
+    if (target === undefined) throw new Error(`Unknown release target ${name}`);
+    return target;
+  });
+}
+
+// Both sides resolve symlinks, so a /tmp alias and its /private/tmp target run the same CLI.
+if (
+  process.argv[1] !== undefined &&
+  realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url))
+) {
+  await runPackageCli(process.argv.slice(2));
 }
 '''
 

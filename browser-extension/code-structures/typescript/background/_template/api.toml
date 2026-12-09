@@ -1,7 +1,7 @@
 # ============================================================
 # Background Api Code Structure
 # ============================================================
-# The one ApiClient construction: the environment base URL, the build version, a Session and
+# The one ApiClient construction: the environment base URL, the installed version, a Session and
 # credentials: omit through the fetch implementation. api-client builds the wire headers. No other
 # file builds a transport.
 # Generated 5th-Nov-2026 from browser-extension.md revision 3.
@@ -52,7 +52,8 @@ body = '''
 /**
  * Purpose:
  * Builds the extension's one ApiClient around the live Session that backgroundSession owns, with
- * the environment base URL and the build version. Each attempt checks its call's signal and reads
+ * the environment base URL and the installed manifest's version, which buildManifest wrote from
+ * package.json, as the X-App-Version value. Each attempt checks its call's signal and reads
  * the per-install DeviceId from deviceIdStore, so a rotation reaches the next call. With the
  * headers ready, it runs the serialized expiry gate and checks the signal again before calling
  * fetch immediately with credentials: omit. The same order applies to every retry.
@@ -103,7 +104,7 @@ export function createApiClient(
 ): ApiClient {
   const settings: ClientSettings = {
     baseUrl: readBaseUrl(),
-    appVersion: APP_VERSION,
+    appVersion: {Project}ExtensionApi.runtime.getManifest().version,
     appName: "extension",
     session,
     onUnauthorized,
@@ -474,7 +475,7 @@ Related_tickets: N/A
 import { ApiClient, ApiError } from "@{project}/api-client";
 import { HEADER_DEVICE_ID } from "@{project}/generated-types";
 
-import { APP_VERSION } from "../../shared/constants/appConstants";
+import { {Project}ExtensionApi } from "../../shared/browser/{Project}ExtensionApi";
 import { logExtensionError } from "../../shared/errors/logExtensionError";
 import { toExtensionError } from "../../shared/errors/toExtensionError";
 import { deviceIdStore } from "../../shared/storage/deviceIdStore";
@@ -484,7 +485,8 @@ import type { ApiClientOptions, Session } from "@{project}/api-client";
 /**
  * Purpose:
  * Builds the extension's one ApiClient around the live Session that backgroundSession owns, with
- * the environment base URL and the build version. Each attempt checks its call's signal and reads
+ * the environment base URL and the installed manifest's version, which buildManifest wrote from
+ * package.json, as the X-App-Version value. Each attempt checks its call's signal and reads
  * the per-install DeviceId from deviceIdStore, so a rotation reaches the next call. With the
  * headers ready, it runs the serialized expiry gate and checks the signal again before calling
  * fetch immediately with credentials: omit. The same order applies to every retry.
@@ -535,7 +537,7 @@ export function createApiClient(
 ): ApiClient {
   const settings: ClientSettings = {
     baseUrl: readBaseUrl(),
-    appVersion: APP_VERSION,
+    appVersion: {Project}ExtensionApi.runtime.getManifest().version,
     appName: "extension",
     session,
     onUnauthorized,
@@ -1106,7 +1108,8 @@ call that shares its correlation id and after expiry's own clear or marker write
 AbortError from a preflight read and a caller abort during a failing preflight read staying aborted,
 per-call signals linked by hand with AbortSignal.any absent, a stream refused before any read of
 its request or signal, a caller abort during a Retry-After wait, a cold status read, a bearer
-without a deadline, an empty session area, fresh sign-in and explicit sign-out.
+without a deadline, an empty session area, fresh sign-in and explicit sign-out. One case requires
+X-App-Version to carry the installed manifest's version.
 
 ## Provides
 - The 401 ordering cases for the session owner's queue, its settled hook and its expiry gate
@@ -1117,6 +1120,7 @@ without a deadline, an empty session area, fresh sign-in and explicit sign-out.
 - The signal cases: each call links its caller by hand, without AbortSignal.any, leaving no listener
 - The stream case: openStream rejects before it reads its request or signal, so it never sends
 - The transport-free expiry cases: the alarm expires a session with no API base URL and logs once
+- The version case: X-App-Version names the installed manifest's version, never a source literal
 
 ## Architecture Layer: tests
 
@@ -1138,7 +1142,12 @@ import { getEventListeners } from "node:events";
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { HEADER_CORRELATION_ID, PATH_LOANS, PATH_SESSION_VERIFY } from "@{project}/generated-types";
+import {
+  HEADER_APP_VERSION,
+  HEADER_CORRELATION_ID,
+  PATH_LOANS,
+  PATH_SESSION_VERIFY,
+} from "@{project}/generated-types";
 
 import { SESSION_LIFETIME_MS } from "../../shared/constants/alarmConstants";
 import { toExtensionError } from "../../shared/errors/toExtensionError";
@@ -1231,7 +1240,11 @@ vi.mock("../../shared/storage/deviceIdStore", () => ({
 }));
 
 vi.mock("../../shared/browser/{Project}ExtensionApi", () => ({
-  {Project}ExtensionApi: { alarms: { create: async (): Promise<void> => undefined } },
+  {Project}ExtensionApi: {
+    alarms: { create: async (): Promise<void> => undefined },
+    // The installed manifest's version, which createApiClient sends as X-App-Version.
+    runtime: { getManifest: () => ({ version: "2.3.4" }) },
+  },
 }));
 
 vi.mock("../../shared/errors/logExtensionError", () => ({
@@ -1338,6 +1351,19 @@ describe("backgroundSession and a 401", () => {
     vi.useRealTimers();
     vi.unstubAllGlobals();
     vi.unstubAllEnvs();
+  });
+
+  it("sends the installed manifest's version as X-App-Version", async () => {
+    const versions: (string | null)[] = [];
+    vi.stubGlobal("fetch", async (_input: Request | string | URL, init?: RequestInit) => {
+      versions.push(new Headers(init?.headers).get(HEADER_APP_VERSION));
+      return success();
+    });
+    const client = await (await openOwner()).apiClient();
+
+    await client.request({ path: PATH_LOANS, method: "GET" });
+
+    expect(versions).toEqual(["{project}-extension/2.3.4"]);
   });
 
   it("keeps a new sign-in whole when an older request answers 401 mid-sign-in", async () => {

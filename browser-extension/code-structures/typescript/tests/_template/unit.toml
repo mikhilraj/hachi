@@ -115,7 +115,7 @@ trust = "as the module"
 entry = "beside the module, or tests/i18n/catalogParity.test.ts for the catalog lint"
 may_import = [
   "the module under test",
-  "a hand-written stub or an MSW handler",
+  "a hand-written stub installed with Vitest's vi.fn, vi.mock or vi.stubGlobal",
   "a synthetic fixture",
   "the DOM-free i18n subpaths for catalog parity",
 ]
@@ -191,7 +191,7 @@ sides with synthetic fixtures only.
 
 import { describe, expect, it } from "vitest";
 
-import { MAX_SELECTION_CHARS } from "../../constants/pageLimits";
+import { MAX_SELECTION_CHARS } from "../../constants/pageLimitConstants";
 import { FIXTURE_IDEMPOTENCY_KEY, FIXTURE_LOAN_ID } from "../../testing/fixtures";
 import { validateCaptureSend } from "./validateCaptureSend";
 
@@ -227,10 +227,13 @@ Checks the extracted UI catalogs and the committed manifest catalogs against the
 The first case requires exactly one UI catalog per supported locale with the same message fields
 and ICU arguments as the default locale; the second requires one _locales directory per locale,
 the manifest message keys of extensionMessageIds and the same ICU arguments as manifestMessages.ts,
-so a missing or drifted translation fails the build.
+so a missing or drifted translation fails the build. The per-locale case requires the generated
+compiledCatalogs.ts, which i18n:build writes, to hold each UI catalog's keys as compiled ASTs and
+never as extraction descriptors, because react-intl cannot format a descriptor.
 
 ## Provides
 - The UI catalog and manifest catalog parity cases that i18n:check and manifest:check run
+- The per-locale compiled-catalog case for the module every UI catalog loader reads
 
 ## Architecture Layer: tests
 
@@ -248,6 +251,7 @@ import { describe, expect, it } from "vitest";
 import { checkLocaleParity, extensionMessageIds } from "@{project}/i18n/extension";
 import { defaultLocale, supportedLocales } from "@{project}/i18n/locale";
 
+import { compiledCatalogs } from "../../src/shared/i18n/compiledCatalogs";
 import { manifestMessages } from "../../src/shared/i18n/manifestMessages";
 import { toExtensionLocale } from "../../src/shared/i18n/toExtensionLocale";
 
@@ -291,6 +295,20 @@ describe("catalog parity", () => {
       }),
     ).toEqual([]);
   });
+
+  it.each(supportedLocales)(
+    "compiles the %s UI catalog to the ASTs its loaders read",
+    async (locale) => {
+      const extracted = JSON.parse(await readFile(`src/messages/${locale}.json`, "utf8")) as object;
+      const compiled = compiledCatalogs[locale];
+      expect(Object.keys(compiled).sort()).toEqual(Object.keys(extracted).sort());
+      // A { defaultMessage, description } descriptor here would be a FORMAT_ERROR at run time.
+      const descriptors = Object.values(compiled).filter(
+        (message) => typeof message !== "string" && !Array.isArray(message),
+      );
+      expect(descriptors).toEqual([]);
+    },
+  );
 });
 '''
 
@@ -480,11 +498,14 @@ Runs against the synthetic compiled catalog fixture with inherited and own dicti
 cases check that a missing id named like an Object.prototype member returns the id unchanged, that
 select and plural branches resolve only through own options in order, that inherited number and
 date style names are rejected and that an argument must be an own property, so the background's
-framework-free lookup never reads the prototype chain. The one-test fixture stays in this file:
-vi.hoisted builds it before the hoisted vi.mock factory installs it for the default locale.
+framework-free lookup never reads the prototype chain. A number skeleton in the compiler's own
+shape checks that ::scale/100 multiplies the argument before Intl formats it. The one-test fixture
+stays in this file: vi.hoisted builds it before the hoisted vi.mock factory installs it for the
+default locale.
 
 ## Provides
 - The prototype-safety regression cases for the framework-free message lookup t()
+- The scaled and unscaled cases for a compiled number skeleton
 
 ## Architecture Layer: tests
 
@@ -547,6 +568,18 @@ const { dictionaryFixture } = vi.hoisted(() => {
     "fixture.numberStyle": [{ type: 2, value: "n", style: "toString" }],
     "fixture.dateStyle": [{ type: 3, value: "n", style: "constructor" }],
     "fixture.numberOwn": [{ type: 2, value: "n", style: "integer" }],
+    "fixture.numberScaled": [
+      {
+        type: 2,
+        value: "n",
+        style: {
+          type: 0,
+          tokens: [{ stem: "scale", options: ["100"] }],
+          parsedOptions: { scale: 100 },
+        },
+      },
+    ],
+    "fixture.numberPlain": [{ type: 2, value: "n", style: null }],
     "fixture.argument": [{ type: 1, value: "toString" }],
   };
   return { dictionaryFixture: catalog };
@@ -603,6 +636,11 @@ describe("message dictionary lookups", () => {
       new RangeError("Unknown message style constructor"),
     );
     expect(t("fixture.numberOwn", defaultLocale, { n: 1.2 })).toBe("1");
+  });
+
+  it("multiplies a number by its compiled skeleton's scale before formatting it", () => {
+    expect(t("fixture.numberScaled", defaultLocale, { n: 2 })).toBe("200");
+    expect(t("fixture.numberPlain", defaultLocale, { n: 2 })).toBe("2");
   });
 
   it("requires an own argument even when its name is on Object.prototype", () => {

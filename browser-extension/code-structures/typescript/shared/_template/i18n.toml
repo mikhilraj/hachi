@@ -156,7 +156,7 @@ may_import = [
   "@{project}/i18n/locale (the worker-safe locale list and type)",
   "@{project}/i18n/extension (the DOM-free manifest ids, union and parity check)",
   "@{project}/generated-types (types only)",
-  "messages/* (bundled UI catalogs, via shared/i18n/compiledCatalogs.ts)",
+  "the generated shared/i18n/compiledCatalogs.ts (the UI catalogs as compiled ASTs)",
 ]
 must_never = [
   "a hand-authored translated UI string",
@@ -707,9 +707,10 @@ message_example = '''
 
 Non-React message lookup over the precompiled UI catalogs for background notifications and content
 mount labels. It evaluates the FormatJS precompiled AST (@formatjs/cli compile --ast) with native
-Intl.PluralRules, Intl.NumberFormat and Intl.DateTimeFormat: no i18n library and no run-time ICU
-parser is bundled, and every call names an explicit SupportedLocale. A missing id returns the id
-itself, and a missing argument is a TypeError rather than an empty string.
+Intl.PluralRules, Intl.NumberFormat and Intl.DateTimeFormat, and applies a number skeleton's
+scale itself because Intl has no such option. No i18n library and no run-time ICU parser is
+bundled, and every call names an explicit SupportedLocale. A missing id returns the id itself, and
+a missing argument is a TypeError rather than an empty string.
 
 ## Provides
 - `t`: resolves and formats one precompiled catalog message for an explicit locale
@@ -790,18 +791,38 @@ export type MessageValues = Readonly<Record<string, string | number>>;
 /** One plural or select branch of a precompiled message. */
 type MessageOption = { readonly value: readonly MessageElement[] };
 
-/** A precompiled number argument; a skeleton arrives resolved to Intl options by the compiler. */
+/** The Intl options of a number style, plus the scale an ICU skeleton multiplies the number by. */
+type NumberOptions = Intl.NumberFormatOptions & { readonly scale?: number };
+
+/** Skeleton options as compiled; one may name an Intl option the ES2022 lib does not type. */
+type ResolvedOptions<O> = O & { readonly [option: string]: unknown };
+
+/** A compiled number skeleton: its tokens and the options the compiler resolved from them. */
+type NumberSkeleton = {
+  readonly type: 0;
+  readonly tokens: readonly { readonly stem: string; readonly options: readonly string[] }[];
+  readonly parsedOptions: ResolvedOptions<NumberOptions>;
+};
+
+/** A compiled date or time skeleton: its pattern and the options the compiler resolved. */
+type DateTimeSkeleton = {
+  readonly type: 1;
+  readonly pattern: string;
+  readonly parsedOptions: ResolvedOptions<Intl.DateTimeFormatOptions>;
+};
+
+/** A precompiled number argument, with a named style or a compiled skeleton. */
 type NumberElement = {
   readonly type: 2;
   readonly value: string;
-  readonly style?: string | { readonly parsedOptions: Intl.NumberFormatOptions } | null;
+  readonly style?: string | NumberSkeleton | null;
 };
 
-/** A precompiled date (3) or time (4) argument, with a named style or a resolved skeleton. */
+/** A precompiled date (3) or time (4) argument, with a named style or a compiled skeleton. */
 type DateTimeElement = {
   readonly type: 3 | 4;
   readonly value: string;
-  readonly style?: string | { readonly parsedOptions: Intl.DateTimeFormatOptions } | null;
+  readonly style?: string | DateTimeSkeleton | null;
 };
 
 /**
@@ -872,7 +893,7 @@ export type CompiledCatalog = Readonly<Record<MessageId, string | readonly Messa
  * The named number styles a precompiled message may carry, as Intl options.
  * Used by: formatElement when a number argument names integer or percent
  */
-const NUMBER_STYLES: Readonly<Record<string, Intl.NumberFormatOptions>> = {
+const NUMBER_STYLES: Readonly<Record<string, NumberOptions>> = {
   integer: { maximumFractionDigits: 0 },
   percent: { style: "percent" },
 };
@@ -913,7 +934,8 @@ const TIME_STYLES: Readonly<Record<string, Intl.DateTimeFormatOptions>> = {
  * Purpose:
  * Looks up and formats one precompiled UI catalog message for non-React contexts (background
  * notifications and content Shadow-host ARIA labels) using an explicit product locale, evaluating
- * plural (with offset and `#`), select, number, date and time nodes with the native Intl API.
+ * plural (with offset and `#`), select, number (scaled by its skeleton), date and time nodes with
+ * the native Intl API.
  *
  * Parameters:
  * - `id`: the UI catalog message id present in every [market] locales catalog
@@ -981,11 +1003,17 @@ function formatElement(
       return element.value;
     case 1:
       return String(argument(values, element.value));
-    case 2:
-      return new Intl.NumberFormat(locale, {
-        ...styleOptions(element.style, NUMBER_STYLES, {}),
-        numberingSystem: "latn",
-      }).format(numberArgument(values, element.value));
+    case 2: {
+      const { scale = 1, ...options } = styleOptions<NumberOptions>(
+        element.style,
+        NUMBER_STYLES,
+        {},
+      );
+      // Intl.NumberFormat has no scale option, so the argument is multiplied as ICU's ::scale asks.
+      return new Intl.NumberFormat(locale, { ...options, numberingSystem: "latn" }).format(
+        numberArgument(values, element.value) * scale,
+      );
+    }
     case 3:
       return formatDateTime(element, locale, values, DATE_STYLES, {});
     case 4:
