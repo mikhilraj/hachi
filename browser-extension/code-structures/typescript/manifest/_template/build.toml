@@ -143,14 +143,14 @@ it reads the dist/{browser}/manifest.json that buildManifest wrote.
 # IMPORTS
 # ============================================================
 [imports]
-order = ["node", "relative", "types"]
+order = ["node", "packages", "relative", "types"]
 blank_line_between_groups = true
 sort_within_group = true
 type_imports = "separate (verbatimModuleSyntax)"
 
 node = """\
   node:child_process (execFileSync, with which writeLocales.ts runs @formatjs/cli), node:fs \
-  (realpathSync for the CLI guard), node:fs/promises, node:path and node:url only; \
+  (realpathSync for the CLI guard), node:fs/promises, node:path, node:url and node:util; \
   writeLocales.ts names relative .ts files; Node uses the tsx loader for package re-exports\
   """
 
@@ -177,6 +177,8 @@ trust = "build_time"
 entry = "manifest/build.ts"
 may_import = [
   "@{project}/i18n/locale",
+  "@{project}/i18n/extension (catalog parity at build time)",
+  "prettier (the locale writer formats generated TypeScript at build time)",
   "shared/constants",
   "shared/i18n (buildLocales, manifestMessages, parseManifestMessages)",
   "base.ts",
@@ -436,9 +438,14 @@ import { realpathSync } from "node:fs";
 import { mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { isDeepStrictEqual } from "node:util";
 
+import { format, resolveConfig } from "prettier";
+
+import { checkLocaleParity } from "@{project}/i18n/extension";
 import { defaultLocale, supportedLocales } from "@{project}/i18n/locale";
 
+import { MIN_DESCRIPTION_CHARS } from "../src/shared/constants/appConstants.ts";
 import { buildLocales } from "../src/shared/i18n/buildLocales.ts";
 import { manifestMessages } from "../src/shared/i18n/manifestMessages.ts";
 import { parseManifestMessages } from "../src/shared/i18n/parseManifestMessages.ts";
@@ -459,6 +466,12 @@ const TRANSLATIONS_DIR = "src/shared/i18n/translations";
 const UI_CATALOGS_DIR = "src/messages";
 
 /**
+ * The literal UI descriptors that FormatJS extracts into the default locale.
+ * Used by: checkUiCatalogs to validate the committed inputs before compilation
+ */
+const UI_MESSAGES_SOURCE = "src/messages/uiMessages.ts";
+
+/**
  * The generated _locales tree; every entry in it belongs to a product locale.
  * Used by: removeStaleLocales, which deletes an entry that no product locale writes
  */
@@ -472,7 +485,7 @@ const COMPILED_CATALOGS_FILE = "src/shared/i18n/compiledCatalogs.ts";
 
 /**
  * The FormatJS CLI of this package's own @formatjs/cli devDependency.
- * Used by: compileCatalog, which runs it under the current Node binary
+ * Used by: checkUiCatalogs and compileCatalog, which run it under the current Node binary
  */
 const FORMATJS_CLI = fileURLToPath(import.meta.resolve("@formatjs/cli/bin/formatjs"));
 
@@ -505,8 +518,8 @@ const GENERATED_HEADER = [
  * name or a UI catalog that @formatjs/cli cannot compile rejects before any file is written.
  *
  * Side Effects:
- * Runs @formatjs/cli once per product locale, removes each src/_locales entry no product locale
- * writes, writes one messages.json per product locale and rewrites compiledCatalogs.ts.
+ * Extracts the UI descriptors, compiles each locale, removes stale src/_locales entries and writes
+ * one messages.json per locale and the formatted compiledCatalogs.ts.
  *
  * Type Parameters:
  * None
@@ -532,7 +545,8 @@ export async function writeLocales(root: string): Promise<readonly string[]> {
     translations.set(locale, messages);
   }
   const files = new Map(buildLocales(supportedLocales, translations));
-  const compiled = compiledCatalogsModule(root);
+  await checkUiCatalogs(root);
+  const compiled = await compiledCatalogsModule(root);
   // Every parity check and every compile above finished before this first change to the tree.
   await removeStaleLocales(root, files);
   files.set(COMPILED_CATALOGS_FILE, compiled);
@@ -560,12 +574,51 @@ async function removeStaleLocales(root: string, files: ReadonlyMap<string, strin
   }
 }
 
-/** Compiles every product locale's UI catalog and renders the typed compiledCatalogs.ts. */
-function compiledCatalogsModule(root: string): string {
+/** Checks the locale inputs against the descriptors before any build output changes. */
+async function checkUiCatalogs(root: string): Promise<void> {
+  const extracted = JSON.parse(
+    execFileSync(process.execPath, [FORMATJS_CLI, "extract", UI_MESSAGES_SOURCE, "--throws"], {
+      cwd: root,
+      encoding: "utf8",
+      maxBuffer: Infinity,
+    }),
+  );
+  const requiredKeys = Object.keys(extracted);
+  if (requiredKeys.length === 0) throw new Error(`No UI messages in ${UI_MESSAGES_SOURCE}`);
+
+  type Entry = { readonly defaultMessage: string; readonly description: string };
+  const catalogs = new Map<string, Record<string, Entry>>();
+  for (const locale of supportedLocales) {
+    const file = path.join(root, UI_CATALOGS_DIR, `${locale}.json`);
+    catalogs.set(locale, JSON.parse(await readFile(file, "utf8")));
+  }
+  const problems = checkLocaleParity(catalogs, {
+    locales: supportedLocales,
+    referenceLocale: defaultLocale,
+    requiredFields: ["defaultMessage", "description"],
+    messageField: "defaultMessage",
+    requiredKeys,
+  });
+  if (problems.length > 0) throw new Error(problems.join("\n"));
+  for (const [locale, catalog] of catalogs) {
+    for (const [id, { defaultMessage, description }] of Object.entries(catalog)) {
+      if (!defaultMessage.trim()) throw new Error(`${locale}.${id} has no defaultMessage`);
+      if (Array.from(description.trim()).length < MIN_DESCRIPTION_CHARS) {
+        throw new Error(`${locale}.${id}: description shorter than ${MIN_DESCRIPTION_CHARS}`);
+      }
+    }
+  }
+  if (!isDeepStrictEqual(extracted, catalogs.get(defaultLocale))) {
+    throw new Error(`Extract ${UI_MESSAGES_SOURCE} into ${UI_CATALOGS_DIR}/${defaultLocale}.json`);
+  }
+}
+
+/** Compiles every UI catalog and formats the module with the package's own Prettier config. */
+async function compiledCatalogsModule(root: string): Promise<string> {
   const entries = supportedLocales.map(
     (locale) => `  ${JSON.stringify(locale)}: ${astLiteral(compileCatalog(root, locale))},`,
   );
-  return [
+  const source = [
     GENERATED_HEADER,
     'import type { SupportedLocale } from "@{project}/i18n/locale";',
     "",
@@ -576,6 +629,8 @@ function compiledCatalogsModule(root: string): string {
     "};",
     "",
   ].join("\n");
+  const filepath = path.join(root, COMPILED_CATALOGS_FILE);
+  return format(source, { ...(await resolveConfig(filepath, { editorconfig: true })), filepath });
 }
 
 /** Compiles one UI catalog to the FormatJS AST with @formatjs/cli compile --ast. */
@@ -588,11 +643,10 @@ function compileCatalog(root: string, locale: SupportedLocale): unknown {
   return JSON.parse(output);
 }
 
-/** Writes a compiled AST as an indented TypeScript literal; "__proto__" stays an own key. */
+/** Writes a compiled AST as a TypeScript literal; "__proto__" stays an own key. */
 function astLiteral(ast: unknown): string {
   // JSON starts every key on its own line; a plain "__proto__" key would set the prototype.
-  const literal = JSON.stringify(ast, null, 2).replace(/^( *)"__proto__":/gm, '$1["__proto__"]:');
-  return literal.replaceAll("\n", "\n  ");
+  return JSON.stringify(ast, null, 2).replace(/^( *)"__proto__":/gm, '$1["__proto__"]:');
 }
 
 // Both sides resolve symlinks, so a /tmp alias and its /private/tmp target run the same CLI.
