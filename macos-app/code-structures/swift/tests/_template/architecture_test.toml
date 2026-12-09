@@ -128,6 +128,110 @@ struct SourceTree {
     }
 }
 
+private extension SourceTree.File {
+    static let appKitOwners: Set<String> = [
+        "Sources/{Project}CoreUI/Components/WindowAccessor.swift",
+        "Sources/{Project}CoreUI/Components/PanelController.swift",
+        "Sources/{Project}CoreUI/Components/FilePanelLauncher.swift",
+        "Sources/{Project}CoreUI/Components/LinkLauncher.swift",
+        "Sources/{Project}CoreUI/Components/FileRevealer.swift",
+        "Sources/{Project}CoreUI/Components/SystemSettingsLauncher.swift",
+        "Sources/{Project}CoreUI/Components/ShareLauncher.swift",
+        "Sources/{Project}CoreUI/Components/SecureWindow.swift",
+        "Sources/{Project}CoreUI/Components/MenuBarStatusFallback.swift",
+        "Sources/{Project}AppShell/AppDelegate.swift",
+        "Sources/{Project}AppShell/MenuBarPanel.swift",
+    ]
+}
+
+extension SourceTree.File {
+    var violatesAppKitSeam: Bool {
+        guard !Self.appKitOwners.contains(path), text.contains("AppKit") else { return false }
+        let kinds: Set<Substring> = [
+            "typealias", "struct", "class", "enum", "protocol", "let", "var", "func",
+        ]
+        var tokens = SwiftSourceTokens(source: text[...])
+        while let token = tokens.next() {
+            guard token == "import", let next = tokens.next() else { continue }
+            if next == "AppKit" || (kinds.contains(next) && tokens.next() == "AppKit") {
+                return true
+            }
+        }
+        return false
+    }
+}
+
+/// Reads identifiers and punctuation while treating comments as whitespace and strings as values.
+private struct SwiftSourceTokens {
+    var source: Substring
+
+    mutating func next() -> Substring? {
+        while let first = source.first {
+            if first.isWhitespace {
+                source.removeFirst()
+            } else if consume("//") {
+                source = source.drop(while: { !$0.isNewline })
+            } else if consume("/*") {
+                skipBlockComment()
+            } else if first == "\\"" || first == "#" {
+                let hashes = String(source.prefix(while: { $0 == "#" }))
+                source.removeFirst(hashes.count)
+                let quote = source.hasPrefix("\\"\\"\\"") ? "\\"\\"\\"" : "\\""
+                if consume(quote) {
+                    skipString(quote: quote, hashes: hashes)
+                    return "\\""
+                }
+                return "#"
+            } else if first.isLetter || first.isNumber || first == "_" {
+                let word = source.prefix(while: { $0.isLetter || $0.isNumber || $0 == "_" })
+                source = source[word.endIndex...]
+                return word
+            } else {
+                let token = source.prefix(1)
+                source.removeFirst()
+                return token
+            }
+        }
+        return nil
+    }
+
+    private mutating func consume(_ prefix: String) -> Bool {
+        guard source.hasPrefix(prefix) else { return false }
+        source.removeFirst(prefix.count)
+        return true
+    }
+
+    private mutating func skipBlockComment() {
+        var depth = 1
+        while depth > 0 && !source.isEmpty {
+            if consume("/*") { depth += 1 }
+            else if consume("*/") { depth -= 1 }
+            else { source.removeFirst() }
+        }
+    }
+
+    private mutating func skipString(quote: String, hashes: String) {
+        let end = quote + hashes
+        let escape = "\\\\" + hashes
+        while !source.isEmpty {
+            if consume(end) { return }
+            if consume(escape) {
+                if consume("(") {
+                    var depth = 1
+                    while depth > 0, let token = next() {
+                        if token == "(" { depth += 1 }
+                        if token == ")" { depth -= 1 }
+                    }
+                } else if !source.isEmpty {
+                    source.removeFirst()
+                }
+            } else {
+                source.removeFirst()
+            }
+        }
+    }
+}
+
 @Suite("AppKit seam")
 struct AppKitSeamTests {
     @Test("the production scan sees only Swift files under Sources and App")
@@ -207,23 +311,42 @@ struct AppKitSeamTests {
         }
     }
 
-    @Test("AppKit is imported only in CoreUI and the shell's AppDelegate and MenuBarPanel")
+    @Test("only the listed owner files may import AppKit")
+    func listedAppKitOwners() {
+        let paths = [
+            "Sources/{Project}CoreUI/Components/WindowAccessor.swift",
+            "Sources/{Project}AppShell/AppDelegate.swift",
+            "Sources/{Project}CoreUI/Components/UnlistedTypographyProbe.swift",
+            "Sources/Feature/WindowAccessor.swift",
+        ]
+        let files = paths.map { SourceTree.File(path: $0, text: "import AppKit") }
+        #expect(files.filter(\\.violatesAppKitSeam).map(\\.path) == Array(paths.suffix(2)))
+    }
+
+    @Test("quoted examples and comments are ignored; a real qualified import is detected")
+    func appKitImportSyntax() {
+        let path = "Sources/Feature/Examples.swift"
+        let source = ####\"\"\"
+        let plain = "example: import AppKit"
+        let multiline = \"\"\"
+        import AppKit
+        \"\"\"
+        let raw = ##\"\"\"
+        \"\"\"
+        import AppKit
+        text with \\##("an interpolated string")
+        \"\"\"##
+        // import AppKit
+        /* outer /* inner */ import AppKit */
+        \"\"\"####
+        #expect(!SourceTree.File(path: path, text: source).violatesAppKitSeam)
+        let declaration = "\\n@preconcurrency import /* module */ class AppKit.NSWindow"
+        #expect(SourceTree.File(path: path, text: source + declaration).violatesAppKitSeam)
+    }
+
+    @Test("AppKit imports occur only at the listed CoreUI and shell sites")
     func appKitSeam() throws {
-        let offenders: [SourceTree.File] = try SourceTree().swiftFiles()
-            .filter { file in
-                file.text.split(whereSeparator: \\.isNewline).contains { line in
-                    let tokens = line.prefix { $0 != "/" }.split(whereSeparator: \\.isWhitespace)
-                    guard let start = tokens.firstIndex(of: "import") else { return false }
-                    return tokens.suffix(from: tokens.index(after: start)).contains {
-                        $0 == "AppKit" || $0.hasPrefix("AppKit.")
-                    }
-                }
-            }
-            .filter { file in
-                !file.path.hasPrefix("Sources/{Project}CoreUI/")
-                    && file.path != "Sources/{Project}AppShell/AppDelegate.swift"
-                    && file.path != "Sources/{Project}AppShell/MenuBarPanel.swift"
-            }
+        let offenders = try SourceTree().swiftFiles().filter(\\.violatesAppKitSeam)
         #expect(offenders.isEmpty, "AppKit outside the seam: \\(offenders.map(\\.path))")
     }
 }
@@ -485,6 +608,110 @@ struct SourceTree {
     }
 }
 
+private extension SourceTree.File {
+    static let appKitOwners: Set<String> = [
+        "Sources/{Project}CoreUI/Components/WindowAccessor.swift",
+        "Sources/{Project}CoreUI/Components/PanelController.swift",
+        "Sources/{Project}CoreUI/Components/FilePanelLauncher.swift",
+        "Sources/{Project}CoreUI/Components/LinkLauncher.swift",
+        "Sources/{Project}CoreUI/Components/FileRevealer.swift",
+        "Sources/{Project}CoreUI/Components/SystemSettingsLauncher.swift",
+        "Sources/{Project}CoreUI/Components/ShareLauncher.swift",
+        "Sources/{Project}CoreUI/Components/SecureWindow.swift",
+        "Sources/{Project}CoreUI/Components/MenuBarStatusFallback.swift",
+        "Sources/{Project}AppShell/AppDelegate.swift",
+        "Sources/{Project}AppShell/MenuBarPanel.swift",
+    ]
+}
+
+extension SourceTree.File {
+    var violatesAppKitSeam: Bool {
+        guard !Self.appKitOwners.contains(path), text.contains("AppKit") else { return false }
+        let kinds: Set<Substring> = [
+            "typealias", "struct", "class", "enum", "protocol", "let", "var", "func",
+        ]
+        var tokens = SwiftSourceTokens(source: text[...])
+        while let token = tokens.next() {
+            guard token == "import", let next = tokens.next() else { continue }
+            if next == "AppKit" || (kinds.contains(next) && tokens.next() == "AppKit") {
+                return true
+            }
+        }
+        return false
+    }
+}
+
+/// Reads identifiers and punctuation while treating comments as whitespace and strings as values.
+private struct SwiftSourceTokens {
+    var source: Substring
+
+    mutating func next() -> Substring? {
+        while let first = source.first {
+            if first.isWhitespace {
+                source.removeFirst()
+            } else if consume("//") {
+                source = source.drop(while: { !$0.isNewline })
+            } else if consume("/*") {
+                skipBlockComment()
+            } else if first == "\\"" || first == "#" {
+                let hashes = String(source.prefix(while: { $0 == "#" }))
+                source.removeFirst(hashes.count)
+                let quote = source.hasPrefix("\\"\\"\\"") ? "\\"\\"\\"" : "\\""
+                if consume(quote) {
+                    skipString(quote: quote, hashes: hashes)
+                    return "\\""
+                }
+                return "#"
+            } else if first.isLetter || first.isNumber || first == "_" {
+                let word = source.prefix(while: { $0.isLetter || $0.isNumber || $0 == "_" })
+                source = source[word.endIndex...]
+                return word
+            } else {
+                let token = source.prefix(1)
+                source.removeFirst()
+                return token
+            }
+        }
+        return nil
+    }
+
+    private mutating func consume(_ prefix: String) -> Bool {
+        guard source.hasPrefix(prefix) else { return false }
+        source.removeFirst(prefix.count)
+        return true
+    }
+
+    private mutating func skipBlockComment() {
+        var depth = 1
+        while depth > 0 && !source.isEmpty {
+            if consume("/*") { depth += 1 }
+            else if consume("*/") { depth -= 1 }
+            else { source.removeFirst() }
+        }
+    }
+
+    private mutating func skipString(quote: String, hashes: String) {
+        let end = quote + hashes
+        let escape = "\\\\" + hashes
+        while !source.isEmpty {
+            if consume(end) { return }
+            if consume(escape) {
+                if consume("(") {
+                    var depth = 1
+                    while depth > 0, let token = next() {
+                        if token == "(" { depth += 1 }
+                        if token == ")" { depth -= 1 }
+                    }
+                } else if !source.isEmpty {
+                    source.removeFirst()
+                }
+            } else {
+                source.removeFirst()
+            }
+        }
+    }
+}
+
 /// The AppKit seam rule.
 ///
 /// Purpose: Fails an `import AppKit` outside the two owner targets and their listed sites, so the
@@ -584,23 +811,42 @@ struct AppKitSeamTests {
         }
     }
 
-    @Test("AppKit is imported only in CoreUI and the shell's AppDelegate and MenuBarPanel")
+    @Test("only the listed owner files may import AppKit")
+    func listedAppKitOwners() {
+        let paths = [
+            "Sources/{Project}CoreUI/Components/WindowAccessor.swift",
+            "Sources/{Project}AppShell/AppDelegate.swift",
+            "Sources/{Project}CoreUI/Components/UnlistedTypographyProbe.swift",
+            "Sources/Feature/WindowAccessor.swift",
+        ]
+        let files = paths.map { SourceTree.File(path: $0, text: "import AppKit") }
+        #expect(files.filter(\\.violatesAppKitSeam).map(\\.path) == Array(paths.suffix(2)))
+    }
+
+    @Test("quoted examples and comments are ignored; a real qualified import is detected")
+    func appKitImportSyntax() {
+        let path = "Sources/Feature/Examples.swift"
+        let source = ####\"\"\"
+        let plain = "example: import AppKit"
+        let multiline = \"\"\"
+        import AppKit
+        \"\"\"
+        let raw = ##\"\"\"
+        \"\"\"
+        import AppKit
+        text with \\##("an interpolated string")
+        \"\"\"##
+        // import AppKit
+        /* outer /* inner */ import AppKit */
+        \"\"\"####
+        #expect(!SourceTree.File(path: path, text: source).violatesAppKitSeam)
+        let declaration = "\\n@preconcurrency import /* module */ class AppKit.NSWindow"
+        #expect(SourceTree.File(path: path, text: source + declaration).violatesAppKitSeam)
+    }
+
+    @Test("AppKit imports occur only at the listed CoreUI and shell sites")
     func appKitSeam() throws {
-        let offenders: [SourceTree.File] = try SourceTree().swiftFiles()
-            .filter { file in
-                file.text.split(whereSeparator: \\.isNewline).contains { line in
-                    let tokens = line.prefix { $0 != "/" }.split(whereSeparator: \\.isWhitespace)
-                    guard let start = tokens.firstIndex(of: "import") else { return false }
-                    return tokens.suffix(from: tokens.index(after: start)).contains {
-                        $0 == "AppKit" || $0.hasPrefix("AppKit.")
-                    }
-                }
-            }
-            .filter { file in
-                !file.path.hasPrefix("Sources/{Project}CoreUI/")
-                    && file.path != "Sources/{Project}AppShell/AppDelegate.swift"
-                    && file.path != "Sources/{Project}AppShell/MenuBarPanel.swift"
-            }
+        let offenders = try SourceTree().swiftFiles().filter(\\.violatesAppKitSeam)
         #expect(offenders.isEmpty, "AppKit outside the seam: \\(offenders.map(\\.path))")
     }
 }

@@ -1037,3 +1037,177 @@ struct DeviceControlGateTests {
     }
 }
 """
+
+preferences_output_example = """
+import Foundation
+import Testing
+import {Project}CorePreferences
+
+@Suite("Preference transactions")
+struct PreferenceTransactionTests {
+    @Test("repositories over the same domain preserve concurrent field changes")
+    func independentRepositories() throws {
+        let name = "tests.preferences." + UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: name))
+        defer { defaults.removePersistentDomain(forName: name) }
+        let first = UserDefaultsPreferencesRepository(suite: defaults)
+        let otherHandle = try #require(UserDefaults(suiteName: name))
+        let second = UserDefaultsPreferencesRepository(suite: otherHandle)
+        let named = try #require(UserDefaultsPreferencesRepository(suiteName: name))
+        let anotherNamed = try #require(UserDefaultsPreferencesRepository(suiteName: name))
+        for (a, b) in [(first, second), (first, named), (named, anotherNamed)] {
+            a.set(.defaults)
+            let entered = DispatchSemaphore(value: 0)
+            let attempting = DispatchSemaphore(value: 0)
+            let committed = DispatchSemaphore(value: 0)
+            let writers = OperationQueue()
+            writers.maxConcurrentOperationCount = 2
+            writers.addOperation {
+                _ = a.update { value in
+                    entered.signal()
+                    attempting.wait()
+                    _ = committed.wait(timeout: .now() + .milliseconds(100))
+                    return value.with(lastRoute: "fines")
+                }
+            }
+            entered.wait()
+            writers.addOperation {
+                attempting.signal()
+                _ = b.update { $0.with(showMenuBarExtra: true) }
+                committed.signal()
+            }
+            writers.waitUntilAllOperationsAreFinished()
+            #expect(a.value == AppPreferences.defaults.with(lastRoute: "fines")
+                .with(showMenuBarExtra: true))
+            #expect(b.value == a.value)
+        }
+    }
+}
+"""
+
+login_item_output_example = '''
+import Testing
+import os
+import {Project}CoreCommon
+import {Project}CoreTesting
+@testable import {Project}FeaturePreferences
+
+@Suite("Settings launch at login")
+@MainActor
+struct LoginItemSettingsTests {
+    nonisolated private struct LoginItem: LoginItemPort {
+        struct System: Sendable {
+            var status = LoginItemStatus.notRegistered
+            var calls: [String] = []
+            var refusesRegistration = false
+        }
+
+        let system: OSAllocatedUnfairLock<System> = .init(initialState: System())
+        var status: LoginItemStatus { system.withLock { $0.status } }
+
+        func register() -> LoginItemOutcome {
+            system.withLock {
+                $0.calls.append("register")
+                if $0.refusesRegistration { return .registrationFailed }
+                $0.status = .requiresApproval
+                return .updated($0.status)
+            }
+        }
+
+        func unregister() -> LoginItemOutcome {
+            system.withLock {
+                $0.calls.append("unregister")
+                $0.status = .notRegistered
+                return .updated($0.status)
+            }
+        }
+
+        func openSystemSettingsLoginItems() {
+            system.withLock {
+                $0.calls.append("settings")
+                $0.status = .enabled
+            }
+        }
+    }
+
+    @Test("an explicit toggle records intent, shows system approval and opens Login Items")
+    func toggleAndApprove() {
+        let item = LoginItem()
+        let preferences = FakePreferencesRepository()
+        var settings = LoginItemSettings(service: item, preferences: preferences)
+        #expect(!settings.requested)
+        #expect(item.system.withLock { $0.calls.isEmpty })
+        settings.setRequested(true)
+        #expect(preferences.value.loginItemRequested)
+        #expect(settings.requested && settings.status == .requiresApproval)
+        settings.openApprovalSettings()
+        settings.refresh()
+        #expect(settings.status == .enabled)
+        settings.setRequested(false)
+        #expect(!preferences.value.loginItemRequested)
+        #expect(!settings.requested && settings.status == .notRegistered)
+        #expect(item.system.withLock { $0.calls } == ["register", "settings", "unregister"])
+    }
+
+    @Test("a refusal exposes the failure and actual system status beside the requested setting")
+    func refusedToggle() {
+        let item = LoginItem()
+        item.system.withLock { $0.refusesRegistration = true }
+        var settings = LoginItemSettings(service: item, preferences: FakePreferencesRepository())
+        settings.setRequested(true)
+        #expect(settings.failed && settings.requested)
+        #expect(settings.status == .notRegistered)
+        settings.openApprovalSettings()
+        #expect(item.system.withLock { $0.calls } == ["register"])
+    }
+}
+'''
+
+validator_output_example = '''
+//
+// # Enrolment Validator Tests
+// Checks the input bounds the Renewals feature supplies.
+//
+// ## Provides
+// - `EnrolmentValidatorTests`: coverage of both inclusive limits and their field errors
+//
+// ## Related Files
+// - `../../Sources/{Project}Feature{Feature}/Validation/EnrolmentValidator.swift`
+// - `../../Sources/{Project}Feature{Feature}/Constants/RenewalsPresentationConstants.swift`
+//
+// ## Architecture Layer: Testing (unit)
+// ## Bounded Context: renewals
+// ## Swift Package: {Project}Feature{Feature}Tests
+// ## Team: AI Developer
+//
+// Created_on: 9th-Dec-2026
+// Created_by: Rusty
+// Updated_on: N/A
+// Updated_by: N/A
+// Reviewed_by: Tech Lead
+// Review_date: N/A
+// Domain_expert: Product Owner
+// Related_tickets: N/A
+//
+@testable import {Project}Feature{Feature}
+import Testing
+
+@Suite("Enrolment input limits")
+@MainActor
+struct EnrolmentValidatorTests {
+    @Test("accepts both feature limits and reports both fields when they are exceeded")
+    func validatesFeatureLimits() throws {
+        let code = String(repeating: "a", count: RenewalsPresentationConstants.memberCodeLength)
+        let term = String(repeating: "b", count: RenewalsPresentationConstants.searchTermLength)
+        let validator = EnrolmentValidator()
+        #expect(validator.validate(.init(memberCode: code, searchTerm: term)) == .valid)
+
+        let invalid = validator.validate(.init(memberCode: code + "a", searchTerm: term + "b"))
+        guard case .invalid(let messages) = invalid else {
+            Issue.record("Expected both fields to exceed their limits")
+            return
+        }
+        #expect(messages.map(\.field) == [.memberCode, .searchTerm])
+    }
+}
+'''

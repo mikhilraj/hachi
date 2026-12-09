@@ -499,6 +499,37 @@ struct RenewalDetailViewModelTests {
         #expect(await effects.next() == .dismiss)
     }
 
+    @Test("an unreadable payment URI or web origin raises the hand-off alert", arguments: [
+        true, false,
+    ])
+    func malformedHandoffShowsFailure(web: Bool) async throws {
+        let review = try review()
+        let url = try #require(URL(string: "https://checkout.example/pay"))
+        let handoff = try CheckoutHandoff(
+            url: web ? url : nil,
+            paymentUri: web ? nil : "https://[",
+            expectedOrigin: web ? "https://[" : nil,
+            expectedPackage: web ? nil : "org.example.pay",
+            taskId: nil,
+        )
+        let model = model(
+            RenewalDetailSource(
+                read: { _ in review },
+                approve: { _ in (decision: .approved, handoff: handoff) },
+                deny: { _ in throw CancellationError() },
+            )
+        )
+        await model.onEvent(.appeared)
+        await model.onEvent(.reviewAcknowledged)
+        await model.onEvent(.approveConfirmed)
+        #expect(model.state == .decided(.approved))
+        await model.onEvent(.closeClicked)
+
+        var effects = model.effects().makeAsyncIterator()
+        try #require(await effects.next() == .handoffFailed)
+        #expect(await effects.next() == .dismiss)
+    }
+
     @Test("a collector cancelled while it performs an effect takes no later one; the next does")
     func cancelledBusyCollectorTakesNoLaterEffect() async throws {
         let model = try model(source(FakeApprovals(), listed: false))
@@ -698,6 +729,13 @@ visibility = "internal"
 signature = "@Test func paymentAppHandoffIsKept() async throws"
 returns = "Void"
 notes = "A hand-off built with the SDK's validating initialiser from a payment URI and an expected package, with no web URL, becomes the openPaymentApp effect before Close's dismiss; opening a new collector ends the first stream, so the test drains it without waiting forever."
+
+[[methods.common]]
+name = "malformedHandoffShowsFailure"
+visibility = "internal"
+signature = "@Test func malformedHandoffShowsFailure(web: Bool) async throws"
+returns = "Void"
+notes = "An unparseable payment URI or expected origin raises the hand-off alert after approval."
 
 [[methods.common]]
 name = "model"
@@ -1292,6 +1330,37 @@ struct RenewalDetailViewModelTests {
         #expect(await effects.next() == .dismiss)
     }
 
+    @Test("an unreadable payment URI or web origin raises the hand-off alert", arguments: [
+        true, false,
+    ])
+    func malformedHandoffShowsFailure(web: Bool) async throws {
+        let review = try review()
+        let url = try #require(URL(string: "https://checkout.example/pay"))
+        let handoff = try CheckoutHandoff(
+            url: web ? url : nil,
+            paymentUri: web ? nil : "https://[",
+            expectedOrigin: web ? "https://[" : nil,
+            expectedPackage: web ? nil : "org.example.pay",
+            taskId: nil,
+        )
+        let model = model(
+            RenewalDetailSource(
+                read: { _ in review },
+                approve: { _ in (decision: .approved, handoff: handoff) },
+                deny: { _ in throw CancellationError() },
+            )
+        )
+        await model.onEvent(.appeared)
+        await model.onEvent(.reviewAcknowledged)
+        await model.onEvent(.approveConfirmed)
+        #expect(model.state == .decided(.approved))
+        await model.onEvent(.closeClicked)
+
+        var effects = model.effects().makeAsyncIterator()
+        try #require(await effects.next() == .handoffFailed)
+        #expect(await effects.next() == .dismiss)
+    }
+
     @Test("a collector cancelled while it performs an effect takes no later one; the next does")
     func cancelledBusyCollectorTakesNoLaterEffect() async throws {
         let model = try model(source(FakeApprovals(), listed: false))
@@ -1381,11 +1450,17 @@ struct RenewalDetailRouteIdentityTests {
     }
 
     private struct Host: View {
-        let id: ApprovalId
+        let id: ApprovalId?
         let dependencies: RenewalsDependencies
 
         var body: some View {
-            RenewalsNavigation.view(for: .detail(id), dependencies: dependencies, callbacks: .noop)
+            if let id {
+                RenewalsNavigation.view(
+                    for: .detail(id), dependencies: dependencies, callbacks: .noop,
+                )
+            } else {
+                Text(verbatim: "Library")
+            }
         }
     }
 
@@ -1417,6 +1492,39 @@ struct RenewalDetailRouteIdentityTests {
             messages: ErrorMessageMapper(),
             logger: RecordingLogger(),
         )
+    }
+
+    @Test("a mounted approval protects sharing and restores the ordinary window's title")
+    func approvalChromeEndsWithTheRoute() async throws {
+        let dependencies = try dependencies(ReadLog())
+        let host = SwiftUI.NSHostingView(
+            rootView: Host(id: RenewalFixtures.approvalId, dependencies: dependencies)
+        )
+        let window = NSWindow(
+            contentRect: CGRect(x: 0, y: 0, width: 1100, height: 720),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: true,
+        )
+        let publicTitle = "Library"
+        window.title = publicTitle
+        window.sharingType = .readOnly
+        window.contentView = host
+        defer { window.contentView = nil }
+        for _ in 0..<100 where window.sharingType != .none || window.title == publicTitle {
+            host.layoutSubtreeIfNeeded()
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        try #require(window.sharingType == .none)
+        try #require(!window.title.isEmpty && window.title != publicTitle)
+
+        host.rootView = Host(id: nil, dependencies: dependencies)
+        for _ in 0..<100 where window.sharingType != .readOnly || window.title != publicTitle {
+            host.layoutSubtreeIfNeeded()
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(window.sharingType == .readOnly)
+        #expect(window.title == publicTitle)
     }
 
     @Test("switching from approval A to B builds a new model that reads B")

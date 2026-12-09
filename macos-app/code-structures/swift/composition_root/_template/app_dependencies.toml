@@ -812,54 +812,43 @@ struct ShellLifecycleTests {
         #expect(state.showMenuBarExtra)
     }
 
-    @Test("a preference another writer stores reaches the running shell, again after a restart")
-    func externalPreferenceWriteReachesTheShell() async throws {
-        let preferences = FakePreferencesRepository()
+    @Test("Settings writes reach the menu bar after the main window task ends")
+    func preferencesOutliveMainWindow() async throws {
+        let preferences = FakePreferencesRepository(value: .defaults.with(firstRun: false))
         let dependencies = graph(.fixed(.ready), preferences: preferences)
         let state = AppState(dependencies: dependencies)
-        let observation = Task { await state.observePreferences(dependencies) }
-        for _ in 0..<200 where !state.showMenuBarExtra {
-            _ = preferences.update { $0.with(showMenuBarExtra: true) }
-            try await Task.sleep(for: .milliseconds(10))
-        }
-        observation.cancel()
-        await observation.value
-        #expect(state.showMenuBarExtra)
+        let windowTask = Task { await state.observe(dependencies) }
+        windowTask.cancel()
+        await windowTask.value
+        state.resolveGate(.ready)
+        let settings = SwiftUI.NSHostingView(rootView: RootView(
+            state: state, dependencies: dependencies, routeOverride: .settings(.list),
+        ))
+        settings.layoutSubtreeIfNeeded()
 
-        let restarted = Task { await state.observePreferences(dependencies) }
-        for _ in 0..<200 where state.showMenuBarExtra {
-            _ = preferences.update { $0.with(showMenuBarExtra: false) }
-            try await Task.sleep(for: .milliseconds(10))
+        for requested in [true, false] {
+            _ = dependencies.preferences.preferences.update { $0.with(showMenuBarExtra: requested) }
+            for _ in 0..<200 where state.showMenuBarExtra != requested {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            #expect(state.showMenuBarExtra == requested)
         }
-        restarted.cancel()
-        await restarted.value
-        #expect(!state.showMenuBarExtra)
-        #expect(!preferences.value.showMenuBarExtra)
     }
 
-    @Test("a preference written before observation starts, or while it is stopped, is adopted")
+    @Test("attaching observes the new repository snapshot and drops pending old writes")
     func preferenceWrittenBetweenSubscriptionsIsAdopted() async throws {
-        let preferences = FakePreferencesRepository()
-        let dependencies = graph(.fixed(.ready), preferences: preferences)
-        let state = AppState(dependencies: dependencies)
-        _ = preferences.update { $0.with(showMenuBarExtra: true) }
-        #expect(!state.showMenuBarExtra)
-        let observation = Task { await state.observePreferences(dependencies) }
-        for _ in 0..<200 where !state.showMenuBarExtra {
-            try await Task.sleep(for: .milliseconds(10))
-        }
-        observation.cancel()
-        await observation.value
-        #expect(state.showMenuBarExtra)
-
-        let stored = preferences.update { $0.with(firstRun: !$0.firstRun) }
-        #expect(state.preferences != stored)
-        let restarted = Task { await state.observePreferences(dependencies) }
+        let original = FakePreferencesRepository()
+        let state = AppState(preferencesRepository: original)
+        _ = original.update { $0.with(lastRoute: "fines") }
+        let current = FakePreferencesRepository(value: .defaults.with(showMenuBarExtra: true))
+        let dependencies = graph(.fixed(.ready), preferences: current)
+        state.attach(dependencies: dependencies)
+        #expect(state.preferences == current.value)
+        let stored = current.update { $0.with(firstRun: false) }
+        _ = original.update { $0.with(showMenuBarExtra: false) }
         for _ in 0..<200 where state.preferences != stored {
             try await Task.sleep(for: .milliseconds(10))
         }
-        restarted.cancel()
-        await restarted.value
         #expect(state.preferences == stored)
     }
 
@@ -913,11 +902,12 @@ struct ShellLifecycleTests {
         let menus = [
             AppMenuStrings.open, AppMenuStrings.viewMenu, AppMenuStrings.menuBarExtra,
             AppMenuStrings.help, AppMenuStrings.openMainWindow, AppMenuStrings.quit,
+            AppMenuStrings.exportDiagnostics, AppMenuStrings.privacyNotice,
         ]
         let labels = gates.map(\.menuBarLabel) + menus
         let english = try #require(Self.catalog("en"))
         let welsh = try #require(Self.catalog("cy"))
-        #expect(labels.count == 13)
+        #expect(labels.count == 15)
         for label in labels {
             guard case .resource(let resource) = label else {
                 Issue.record("a shell label must be a catalog entry")
@@ -1018,6 +1008,38 @@ struct ShellLifecycleTests {
         state.consumePendingPanel { seen.append($0) }
         state.consumePendingPanel { _ in Issue.record("panel opened twice") }
         #expect(seen == [.openFile, .help])
+        #expect(state.pendingPanel == nil)
+    }
+
+    @Test("notification and File requests raise the main window when only Settings is mounted")
+    func requestsFromSettings() {
+        let dependencies = graph(.fixed(.ready))
+        let state = AppState(dependencies: dependencies)
+        state.resolveGate(.ready)
+        let settings = SwiftUI.NSHostingView(rootView: RootView(
+            state: state, dependencies: dependencies, routeOverride: .settings(.list),
+        ))
+        settings.layoutSubtreeIfNeeded()
+
+        let opens = CloseCount()
+        var presented: [AppPanel] = []
+        state.installWindowOpener { [weak state] in
+            guard let state else { return }
+            opens.count += 1
+            state.consumePendingPanel { presented.append($0) }
+            let main = SwiftUI.NSHostingView(rootView: RootView(
+                state: state, dependencies: dependencies, routeOverride: nil,
+            ))
+            main.layoutSubtreeIfNeeded()
+        }
+        state.enqueueNotification(.fines(.list))
+        #expect(state.route == .fines(.list))
+        #expect(state.pendingNotification == nil)
+        state.presentOpenPanel()
+        state.requestPanel(.exportDiagnostics)
+        state.requestPanel(.privacyNotice)
+        #expect(opens.count == 4)
+        #expect(presented == [.openFile, .exportDiagnostics, .privacyNotice])
         #expect(state.pendingPanel == nil)
     }
 

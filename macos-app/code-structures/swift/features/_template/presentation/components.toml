@@ -483,7 +483,7 @@ struct RootView: View {
 
     @Environment(\\.theme) private var theme
     @Environment(\\.dismissWindow) private var dismissWindow
-    @State private var showingHelp = false
+    @State private var helpPage: HelpPage?
     @State private var showingFileError = false
 
     var body: some View {
@@ -514,11 +514,11 @@ struct RootView: View {
                         .onChange(of: state.pendingPanel, initial: true) {
                             state.consumePendingPanel(present)
                         }
-                        .sheet(isPresented: $showingHelp) {
+                        .sheet(item: $helpPage) { page in
                             VStack {
-                                Text(AppMenuStrings.help).font(theme.typography.headline)
-                                Text(UiText("app_help_file_and_settings", bundle: .module))
-                                Button(action: { showingHelp = false }) {
+                                Text(page.title).font(theme.typography.headline)
+                                Text(page.message)
+                                Button(action: { helpPage = nil }) {
                                     Text(CoreUIStrings.close)
                                 }
                             }
@@ -549,10 +549,36 @@ struct RootView: View {
         inSettingsWindow ? PreferencesCallbacks(onBack: closeWindow) : shared
     }
 
+    private enum HelpPage: String, Identifiable {
+        case help
+        case privacyNotice
+
+        var id: Self { self }
+
+        var title: UiText {
+            self == .help ? AppMenuStrings.help : AppMenuStrings.privacyNotice
+        }
+
+        var message: UiText {
+            switch self {
+            case .help: UiText("app_help_file_and_settings", bundle: .module)
+            case .privacyNotice: UiText("app_privacy_notice_body", bundle: .module)
+            }
+        }
+    }
+
     private func present(_ panel: AppPanel) {
         switch panel {
         case .help:
-            showingHelp = true
+            helpPage = .help
+        case .privacyNotice:
+            helpPage = .privacyNotice
+        case .exportDiagnostics:
+            do {
+                _ = try PreferencesNavigation.exportDiagnostics(using: dependencies.preferences)
+            } catch {
+                showingFileError = true
+            }
         case .openFile:
             do {
                 if let bookmark = try FilePanelLauncher.chooseReceiptsFolder() {
@@ -1277,7 +1303,7 @@ public final class EventTasks {
 /// screen.
 ///
 /// State: none of its own; the scene phase is the environment value it reads, and the per-window
-/// count and saved type live in the file's main-actor `SecureSharing`.
+/// sharing type and temporary titles live in the file's main-actor `SecureSharing`.
 ///
 /// Created_on: 5th-Nov-2026
 /// Created_by: Rusty
@@ -1289,12 +1315,13 @@ public final class EventTasks {
 /// Related_tickets: N/A
 public struct SecureWindow: ViewModifier {
     @Environment(\\.scenePhase) private var scenePhase
+    private let title: String?
 
-    public init() {}
+    public init(title: String? = nil) { self.title = title }
 
     public func body(content: Content) -> some View {
         content
-            .background(SharingGuard())
+            .background(SharingGuard(title: title))
             .overlay {
                 if scenePhase != .active {
                     Rectangle().fill(.regularMaterial)
@@ -1303,69 +1330,97 @@ public struct SecureWindow: ViewModifier {
     }
 }
 
-/// Holds its window's sharing type at `.none` while its view is in that window.
+/// Holds the sharing restriction and optional approval title while attached to the window.
 private struct SharingGuard: NSViewRepresentable {
-    func makeNSView(context: Context) -> NSView {
-        GuardView()
+    let title: String?
+
+    func makeNSView(context: Context) -> GuardView {
+        let view = GuardView()
+        view.approvalTitle = title
+        return view
     }
 
-    func updateNSView(_ nsView: NSView, context: Context) {}
-
-    static func dismantleNSView(_ nsView: NSView, coordinator: ()) {
-        (nsView as? GuardView)?.leave()
+    func updateNSView(_ view: GuardView, context: Context) {
+        view.approvalTitle = title
     }
 
-    /// Joins the window it moves into and leaves the one it moves out of.
-    private final class GuardView: NSView {
+    static func dismantleNSView(_ view: GuardView, coordinator: ()) {
+        view.leave()
+    }
+
+    final class GuardView: NSView {
+        private let id = UUID()
         private weak var joined: NSWindow?
+        var approvalTitle: String? {
+            didSet {
+                if approvalTitle != oldValue, let joined {
+                    SecureSharing.attach(id, to: joined, title: approvalTitle)
+                }
+            }
+        }
 
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
             guard window !== joined else { return }
             leave()
             if let window {
-                SecureSharing.join(window)
                 joined = window
+                SecureSharing.attach(id, to: window, title: approvalTitle)
             }
         }
 
         func leave() {
-            if let joined {
-                SecureSharing.leave(joined)
-            }
+            if let joined { SecureSharing.detach(id, from: joined) }
             joined = nil
         }
     }
 }
 
-/// Counts the secure views in each window and keeps the sharing type the window had before the
-/// first of them joined, so it is restored only when the last one leaves.
+/// Saves each window's sharing type and any title temporarily replaced by secure content.
 @MainActor
-private enum SecureSharing {
-    /// One window's secure views and its own sharing type.
-    private struct Hold {
-        weak var window: NSWindow?
-        var count: Int
-        let previous: NSWindow.SharingType
+private final class SecureSharing {
+    private static let windows = NSMapTable<NSWindow, SecureSharing>.weakToStrongObjects()
+    private let previousSharing: NSWindow.SharingType
+    private var previousTitle: String?
+    private var displayedTitle: String?
+    private var views: [(id: UUID, title: String?)] = []
+
+    private init(_ window: NSWindow) {
+        previousSharing = window.sharingType
+        window.sharingType = .none
     }
 
-    private static var holds: [Hold] = []
-
-    static func join(_ window: NSWindow) {
-        holds.removeAll { $0.window == nil }
-        if let index = holds.firstIndex(where: { $0.window === window }) {
-            holds[index].count += 1
+    static func attach(_ id: UUID, to window: NSWindow, title: String?) {
+        let sharing = windows.object(forKey: window) ?? SecureSharing(window)
+        windows.setObject(sharing, forKey: window)
+        if let index = sharing.views.firstIndex(where: { $0.id == id }) {
+            sharing.views[index].title = title
         } else {
-            holds.append(Hold(window: window, count: 1, previous: window.sharingType))
-            window.sharingType = .none
+            sharing.views.append((id, title))
+        }
+        sharing.updateTitle(in: window)
+    }
+
+    static func detach(_ id: UUID, from window: NSWindow) {
+        guard let sharing = windows.object(forKey: window) else { return }
+        sharing.views.removeAll { $0.id == id }
+        sharing.updateTitle(in: window)
+        if sharing.views.isEmpty {
+            window.sharingType = sharing.previousSharing
+            windows.removeObject(forKey: window)
         }
     }
 
-    static func leave(_ window: NSWindow) {
-        guard let index = holds.firstIndex(where: { $0.window === window }) else { return }
-        holds[index].count -= 1
-        guard holds[index].count == 0 else { return }
-        window.sharingType = holds.remove(at: index).previous
+    private func updateTitle(in window: NSWindow) {
+        if let title = views.last(where: { $0.title != nil })?.title {
+            if previousTitle == nil { previousTitle = window.title }
+            window.title = title
+            displayedTitle = title
+        } else if let previousTitle {
+            if window.title == displayedTitle { window.title = previousTitle }
+            displayedTitle = nil
+            self.previousTitle = nil
+        }
     }
 }
 """

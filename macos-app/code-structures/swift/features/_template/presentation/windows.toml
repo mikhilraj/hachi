@@ -15,8 +15,8 @@ layer = "presentation"
 description = """
 The Route/Screen pair of one window, and the panel variant of the same category. The Route is the
 only stateful view: it owns the model with @State(initialValue:), collects the model's one effect
-stream in a .task, runs the launchers, sets the window chrome and toolbar through
-{Project}CoreUI's WindowAccessor, and wires the navigation callbacks. The Screen is stateless: it
+stream in a .task, runs the launchers and wires the navigation callbacks. WindowAccessor sets the
+toolbar and SecureWindow owns the approval title while the Route is mounted. The stateless Screen
 renders {Screen}UiState, raises {Screen}UiEvent through onEvent and calls the callbacks; it never
 touches a view model, the SDK or a URL. macOS calls the unit a window because it has chrome, a
 toolbar and a size, not a phone screen.
@@ -83,9 +83,10 @@ struct {Screen}Route: View {
             callbacks: callbacks,
         )
             .background(WindowAccessor { window in
-                window.title = title
                 window.toolbarStyle = .unifiedCompact
             })
+            .privacySensitive()
+            .modifier(SecureWindow(title: title))
             .task { await model.load() }
             .modifier(ObserveEffects(model.effects) { effect in
                 await run(effect)
@@ -116,6 +117,8 @@ struct {Screen}Route: View {
             {
                 handoffFailed = true
             }
+        case .handoffFailed:
+            handoffFailed = true
         case .showMessage(let message):
             await model.onEvent(.bannerShown(message))
         case .signInRequired:
@@ -638,7 +641,7 @@ separately from its content.
 """
 
 [window]
-chrome = "the Route sets title, subtitle and toolbar through {Project}CoreUI's WindowAccessor once in .onAppear, never in body"
+chrome = "WindowAccessor configures the toolbar. The sign-off Route passes its current title to SecureWindow(title:), which restores the ordinary title when the approval leaves."
 toolbar = "a .toolbar with primary and secondary actions; a destructive action is never the primary toolbar item"
 size = "none on the Route: the hosting Window scene applies `.defaultSize` and `.windowResizability(.contentMinSize)` from theme tokens"
 focus = "@FocusState on the first editable control: the review checkbox takes focus when an unacknowledged review appears, and after a failure focus moves to Retry, or to Report when the failure offers no Retry; the Screen sets it when the state changes, so it returns after every failure"
@@ -774,7 +777,7 @@ import {Project}Sdk
 ///
 /// Window Chrome: the reviewed kind's title (`renewals_detail_title` for a renewal and before the
 /// approval is read, `renewals_detail_title_fine_waiver` for a fine waiver), unified compact
-/// toolbar.
+/// toolbar. SecureWindow restores the ordinary title when the approval leaves.
 ///
 /// Toolbar: none; the two decisions are held controls in the content, disabled until the review
 /// step, and neither is destructive.
@@ -850,11 +853,10 @@ struct RenewalDetailRoute: View {
             callbacks: callbacks,
         )
             .background(WindowAccessor { window in
-                window.title = title
                 window.toolbarStyle = .unifiedCompact
             })
             .privacySensitive()
-            .modifier(SecureWindow())
+            .modifier(SecureWindow(title: title))
             .task { await model.load() }
             .modifier(ObserveEffects(model.effects) { effect in
                 await run(effect)
@@ -887,6 +889,8 @@ struct RenewalDetailRoute: View {
             {
                 handoffFailed = true
             }
+        case .handoffFailed:
+            handoffFailed = true
         case .showMessage(let message):
             await model.onEvent(.bannerShown(message))
         case .signInRequired:
@@ -1586,11 +1590,11 @@ struct SignInScreen: View {
 preferences_output_example = """
 //
 // # Settings Route
-// The Settings destination: the account section with the sign-in form, then the support section
-// with the redacted diagnostics export that Report leads to.
+// The account, launch-at-login and diagnostics sections of Settings.
 //
 // ## Provides
 // - `SettingsRoute`: the stateful entry the preferences builder renders for both destinations
+// - `LoginItemSection`: the launch-at-login request, system status and approval action
 // - `SupportExportSection`: the support section and its export action
 //
 // ## Related Files
@@ -1613,7 +1617,9 @@ preferences_output_example = """
 // Related_tickets: N/A
 //
 import SwiftUI
+import {Project}CoreCommon
 import {Project}CoreDesignSystem
+import {Project}CorePreferences
 import {Project}CoreUI
 import {Project}Sdk
 
@@ -1650,8 +1656,13 @@ struct SettingsRoute: View {
                     SignInRoute(dependencies: dependencies, callbacks: callbacks)
                         .id(PreferencesDestination.list)
                     Divider()
+                    LoginItemSection(
+                        loginItem: dependencies.loginItem,
+                        preferences: dependencies.preferences,
+                    )
+                    Divider()
                     SupportExportSection(
-                        diagnostics: dependencies.diagnostics,
+                        dependencies: dependencies,
                         isFocused: destination == .support,
                     )
                     .id(PreferencesDestination.support)
@@ -1664,6 +1675,90 @@ struct SettingsRoute: View {
     }
 }
 
+/// The person's request and the system's current launch-at-login status.
+struct LoginItemSettings {
+    private let service: LoginItemPort
+    private let preferences: PreferencesRepository
+    private(set) var requested: Bool
+    private(set) var status: LoginItemStatus
+    private(set) var failed: Bool = false
+
+    init(service: LoginItemPort, preferences: PreferencesRepository) {
+        self.service = service
+        self.preferences = preferences
+        self.requested = preferences.value.loginItemRequested
+        self.status = service.status
+    }
+
+    mutating func refresh() {
+        requested = preferences.value.loginItemRequested
+        status = service.status
+    }
+
+    mutating func setRequested(_ value: Bool) {
+        requested = preferences.update { $0.with(loginItemRequested: value) }.loginItemRequested
+        switch value ? service.register() : service.unregister() {
+        case .updated(let current):
+            status = current
+            failed = false
+        case .registrationFailed, .unregistrationFailed:
+            status = service.status
+            failed = true
+        }
+    }
+
+    func openApprovalSettings() {
+        if status == .requiresApproval { service.openSystemSettingsLoginItems() }
+    }
+
+    var statusLabel: UiText {
+        switch status {
+        case .enabled: UiText("preferences_login_enabled", bundle: .module)
+        case .requiresApproval: UiText("preferences_login_approval", bundle: .module)
+        case .notRegistered: UiText("preferences_login_off", bundle: .module)
+        case .notFound: UiText("preferences_login_missing", bundle: .module)
+        case .unknown: UiText("preferences_login_unknown", bundle: .module)
+        }
+    }
+}
+
+/// The login item changes only on an explicit toggle. Returning to Settings refreshes its status.
+struct LoginItemSection: View {
+    @SwiftUI.Environment(\\.theme) private var theme
+    @SwiftUI.Environment(\\.scenePhase) private var scenePhase
+    @State private var settings: LoginItemSettings
+
+    init(loginItem: LoginItemPort, preferences: PreferencesRepository) {
+        _settings = State(initialValue: LoginItemSettings(
+            service: loginItem, preferences: preferences,
+        ))
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: theme.spacing.sm) {
+            Toggle(isOn: Binding(
+                get: { settings.requested }, set: { settings.setRequested($0) },
+            )) {
+                Text("preferences_login_title", bundle: .module)
+            }
+            Text(settings.statusLabel)
+            if settings.status == .requiresApproval {
+                Button(action: settings.openApprovalSettings) {
+                    Text("preferences_login_settings", bundle: .module)
+                }
+            }
+            if settings.failed {
+                Text(CoreUIStrings.genericError)
+            }
+        }
+        .padding(theme.spacing.lg)
+        .frame(maxWidth: .infinity, alignment: .topLeading)
+        .onChange(of: scenePhase, initial: true) {
+            if scenePhase == .active { settings.refresh() }
+        }
+    }
+}
+
 /// The support section: saves the redacted diagnostics a support request needs.
 ///
 /// Purpose: Reads the SDK's redacted log bundle once per export and saves its lines where the
@@ -1672,7 +1767,7 @@ struct SettingsRoute: View {
 /// the confirmation, and a failed write shows the generic error.
 ///
 /// Parameters:
-/// - `diagnostics: Diagnostics`: the SDK's redacted log surface
+/// - `dependencies: PreferencesDependencies`: provides the redacted log surface
 /// - `isFocused: Bool`: whether the export action takes keyboard focus, as it does after Report
 ///
 /// Strings & Tokens: `preferences_support_title`, `preferences_support_body`,
@@ -1690,7 +1785,7 @@ struct SettingsRoute: View {
 /// Domain_expert: Security Lead
 /// Related_tickets: N/A
 struct SupportExportSection: View {
-    let diagnostics: Diagnostics
+    let dependencies: PreferencesDependencies
     let isFocused: Bool
 
     @SwiftUI.Environment(\\.theme) private var theme
@@ -1724,16 +1819,23 @@ struct SupportExportSection: View {
 
     /// Saves the SDK's redacted lines, oldest first, where the person chooses.
     private func export() {
-        let text = diagnostics.exportRedactedLogs().lines.joined(separator: "\\n")
-        let fileName = UiText("preferences_support_file_name", bundle: .module).string
         do {
-            guard try FilePanelLauncher.saveDiagnostics(text, suggestedName: fileName) else {
-                return
-            }
+            guard try PreferencesNavigation.exportDiagnostics(using: dependencies) else { return }
             message = UiText("preferences_support_exported", bundle: .module)
         } catch {
             message = CoreUIStrings.genericError
         }
+    }
+}
+
+extension PreferencesNavigation {
+    /// Exports the SDK's redacted bundle for the File menu and the Settings support section.
+    @MainActor public static func exportDiagnostics(
+        using dependencies: PreferencesDependencies,
+    ) throws -> Bool {
+        let text = dependencies.diagnostics.exportRedactedLogs().lines.joined(separator: "\\n")
+        let name = UiText("preferences_support_file_name", bundle: .module).string
+        return try FilePanelLauncher.saveDiagnostics(text, suggestedName: name)
     }
 }
 """

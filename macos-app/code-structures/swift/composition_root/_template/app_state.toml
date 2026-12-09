@@ -57,6 +57,7 @@ public final class AppState {
     private(set) var connectivity: ConnectivityState = .online
     private(set) var pendingNotification: AppRoute?
     private(set) var pendingPanel: AppPanel?
+    @ObservationIgnored private var openMainWindow: (@MainActor () -> Void)?
 
     var isReady: Bool {
         dependencies != nil && gate == .ready
@@ -72,6 +73,7 @@ public final class AppState {
     /// The shell's one wiring of the features' cross-feature callbacks.
     var callbacks: AppCallbacks { AppCallbacks(state: self) }
 
+    @ObservationIgnored private var preferenceTask: Task<Void, Never>?
     @ObservationIgnored private var preferencesRepository: PreferencesRepository
     @ObservationIgnored private var logger: Logger?
     @ObservationIgnored private let sdkVersion: String?
@@ -90,6 +92,7 @@ public final class AppState {
         self.logger = logger
         self.sdkVersion = sdkVersion
         if let arguments { apply(arguments) }
+        startObservingPreferences()
     }
 
     init(
@@ -104,18 +107,21 @@ public final class AppState {
         self.logger = dependencies.logger
         self.sdkVersion = sdkVersion
         if let arguments { apply(arguments) }
+        startObservingPreferences()
     }
 
     func attach(dependencies: AppDependencies) {
         self.dependencies = dependencies
         self.preferencesRepository = dependencies.preferencesRepository
-        self.preferences = dependencies.preferencesRepository.value
         self.capability = Self.snapshot(
             dependencies.capabilities,
             permission: capability.permission,
         )
         self.logger = dependencies.logger
+        startObservingPreferences()
     }
+
+    deinit { preferenceTask?.cancel() }
 
     func markStartFailed(_ error: SdkError?) {
         guard let error else {
@@ -140,13 +146,9 @@ public final class AppState {
     }
 
     func observe(_ dependencies: AppDependencies) async {
-        await withTaskGroup(of: Void.self) { group in
-            group.addTask { await self.observePreferences(dependencies) }
-            await withDiscardingTaskGroup { sources in
-                sources.addTask { await self.observeLifecycle(dependencies) }
-                sources.addTask { await self.observeEvents(dependencies) }
-            }
-            group.cancelAll()
+        await withDiscardingTaskGroup { sources in
+            sources.addTask { await self.observeLifecycle(dependencies) }
+            sources.addTask { await self.observeEvents(dependencies) }
         }
     }
 
@@ -158,13 +160,16 @@ public final class AppState {
         await dependencies.events.observe { apply($0) }
     }
 
-    func observePreferences(_ dependencies: AppDependencies) async {
-        guard !Task.isCancelled else { return }
-        let changes = dependencies.preferencesRepository.changes
-        adopt(dependencies.preferencesRepository.value)
-        for await preferences in changes {
-            guard !Task.isCancelled else { return }
-            adopt(preferences)
+    private func startObservingPreferences() {
+        preferenceTask?.cancel()
+        let repository = preferencesRepository
+        let changes = repository.changes
+        adopt(repository.value)
+        preferenceTask = Task { [weak self] in
+            for await _ in changes {
+                guard !Task.isCancelled, let self else { return }
+                self.adopt(repository.value)
+            }
         }
     }
 
@@ -185,7 +190,7 @@ public final class AppState {
     }
 
     func presentOpenPanel() {
-        pendingPanel = .openFile
+        requestPanel(.openFile)
     }
 
     /// Called by the ready main window, including on its first appearance.
@@ -209,10 +214,22 @@ public final class AppState {
     }
 
     func openHelp() {
-        pendingPanel = .help
+        requestPanel(.help)
     }
 
     var canOpenFile: Bool { isReady }
+
+    func requestPanel(_ panel: AppPanel) {
+        pendingPanel = panel
+        openMainWindow?()
+    }
+
+    /// Binds the scene's opener and replays a request that arrived before scene installation.
+    func installWindowOpener(_ open: @escaping @MainActor () -> Void) {
+        guard openMainWindow == nil else { return }
+        openMainWindow = open
+        if pendingNotification != nil || pendingPanel != nil { open() }
+    }
 
     private func apply(_ arguments: LaunchArguments) {
         guard arguments.resetsPreferences, arguments.fixture == nil else { return }
@@ -249,6 +266,7 @@ public final class AppState {
 
     func enqueueNotification(_ route: AppRoute) {
         pendingNotification = route
+        openMainWindow?()
         logger?.log(.notificationRouted, [.notificationRoute(route.storageValue)])
     }
 
@@ -276,7 +294,8 @@ nonisolated enum AppTags {
 ///
 /// Cases:
 /// - `openFile`: the file chooser the Open command names
-/// - `help`: the help destination the Help command names
+/// - `exportDiagnostics`: the File menu’s redacted diagnostics save panel
+/// - `help`, `privacyNotice`: the two Help menu destinations
 ///
 /// Invariants: a panel is consumed once by RootView and cleared; it is not persisted.
 ///
@@ -290,7 +309,9 @@ nonisolated enum AppTags {
 /// Related_tickets: N/A
 nonisolated enum AppPanel: Equatable, Sendable {
     case openFile
+    case exportDiagnostics
     case help
+    case privacyNotice
 }
 
 /// The latest connectivity value the SDK reports.
@@ -395,7 +416,7 @@ name = "init"
 visibility = "internal"
 signature = "init(preferencesRepository: PreferencesRepository = UserDefaultsPreferencesRepository(), logger: Logger? = nil, arguments: LaunchArguments? = nil, sdkVersion: String? = nil)"
 returns = "AppState"
-notes = "Constructs the observable launch state synchronously in `.loading` with non-SDK defaults, the delegate's pre-start logger and the SDK's version, and applies DEBUG launch switches; it starts no task."
+notes = "Constructs the observable launch state synchronously in `.loading` with non-SDK defaults, the delegate's pre-start logger and the SDK's version, and applies DEBUG launch switches; it subscribes to preferences for the shell lifetime."
 
 [[methods.common]]
 name = "attach"
@@ -423,7 +444,7 @@ name = "observe"
 visibility = "internal"
 signature = "func observe(_ dependencies: AppDependencies) async"
 returns = "Void"
-notes = "The one observation loop RootScene's window task awaits: the SDK state stream resolves the gate, the SDK-reported events replace connectivity or the permission, and the preference repository's writes replace the cached preferences, all until the task is cancelled."
+notes = "The window task observes SDK state and events; AppState observes its preferences independently, including while the main window is closed."
 
 [[methods.common]]
 name = "apply(_ event:)"
@@ -490,12 +511,12 @@ and asserts the gate and the route; no view is involved.
 
 [concurrency]
 isolation = "@MainActor; the SDK's state and event stream are observed on the main actor"
-cancellation = "the observation task is owned by RootScene's lifecycle; AppState starts none"
+cancellation = "the window owns SDK observation; AppState cancels its preference task on repository replacement and deinitialisation"
 sendable = "the class is main-actor isolated; the gate and route are Sendable"
 notes = """
 Every write to the gate or the route is a main-actor write. The SDK's state and event stream are
-observed on the main actor, so a gate change is one assignment, not a hop. `AppState` holds no task
-and no cancellation token; RootScene owns the `.task` that observes and cancels it.
+observed on the main actor. The shell keeps its preference subscription when the main window
+closes. The window task observes the SDK sources.
 """
 
 [imports]
@@ -649,9 +670,8 @@ import {Project}Sdk
 /// the permission state the SDK reports; replaced whole, never mutated.
 ///
 /// Observation: RootScene's one window task runs `observe(_:)`, which observes the SDK state
-/// stream, the SDK-reported connectivity and permission events and the preference repository's
-/// writes, so a preference another writer stores, such as `showMenuBarExtra` from Settings,
-/// reaches the running shell; this class starts no unstructured task.
+/// stream and connectivity and permission events. The shell owns the preference task so writes
+/// from Settings also update the menu bar extra while the main window is closed.
 ///
 /// Created_on: 5th-Nov-2026
 /// Created_by: Rusty
@@ -671,6 +691,7 @@ public final class AppState {
     private(set) var connectivity: ConnectivityState = .online
     private(set) var pendingNotification: AppRoute?
     private(set) var pendingPanel: AppPanel?
+    @ObservationIgnored private var openMainWindow: (@MainActor () -> Void)?
 
     /// Whether the live dependency graph is attached and the app is past its blocking gates.
     var isReady: Bool {
@@ -687,6 +708,7 @@ public final class AppState {
     /// The shell's one wiring of the features' cross-feature callbacks.
     var callbacks: AppCallbacks { AppCallbacks(state: self) }
 
+    @ObservationIgnored private var preferenceTask: Task<Void, Never>?
     @ObservationIgnored private var preferencesRepository: PreferencesRepository
     @ObservationIgnored private var logger: Logger?
     @ObservationIgnored private let sdkVersion: String?
@@ -705,6 +727,7 @@ public final class AppState {
         self.logger = logger
         self.sdkVersion = sdkVersion
         if let arguments { apply(arguments) }
+        startObservingPreferences()
     }
 
     init(
@@ -719,19 +742,22 @@ public final class AppState {
         self.logger = dependencies.logger
         self.sdkVersion = sdkVersion
         if let arguments { apply(arguments) }
+        startObservingPreferences()
     }
 
     /// Attaches the graph after SDK initialisation succeeds, with the SDK's capability set.
     func attach(dependencies: AppDependencies) {
         self.dependencies = dependencies
         self.preferencesRepository = dependencies.preferencesRepository
-        self.preferences = dependencies.preferencesRepository.value
         self.capability = Self.snapshot(
             dependencies.capabilities,
             permission: capability.permission,
         )
         self.logger = dependencies.logger
+        startObservingPreferences()
     }
+
+    deinit { preferenceTask?.cancel() }
 
     /// Resolves a launch failure without a dependency graph: an SDK refusal goes through the
     /// gate resolver, so an incompatible core or a required update renders its blocking gate.
@@ -759,18 +785,11 @@ public final class AppState {
         if gate == .ready { restoreRouteOnce() }
     }
 
-    /// The one observation loop RootScene's window task runs: the SDK lifecycle resolves the gate,
-    /// each SDK-reported event replaces connectivity or the permission, and each preference write
-    /// replaces the cached preferences; it ends when the SDK's two sources end, which stops the
-    /// preference observation too, or when the task is cancelled.
+    /// Observes the SDK lifecycle, connectivity and permission until the window closes.
     func observe(_ dependencies: AppDependencies) async {
-        await withTaskGroup(of: Void.self) { group in
-            group.addTask { await self.observePreferences(dependencies) }
-            await withDiscardingTaskGroup { sources in
-                sources.addTask { await self.observeLifecycle(dependencies) }
-                sources.addTask { await self.observeEvents(dependencies) }
-            }
-            group.cancelAll()
+        await withDiscardingTaskGroup { sources in
+            sources.addTask { await self.observeLifecycle(dependencies) }
+            sources.addTask { await self.observeEvents(dependencies) }
         }
     }
 
@@ -784,19 +803,18 @@ public final class AppState {
         await dependencies.events.observe { apply($0) }
     }
 
-    /// Adopts every write the shared preference repository publishes, from this state or from
-    /// another writer such as Settings, until the task is cancelled; each run opens its own
-    /// subscription, so a restarted window task keeps receiving writes, and then adopts the
-    /// repository's current value, so a write made before this run subscribed, after the state's
-    /// first read or while a previous run was stopped, is not missed. `observe(_:)` runs it for as
-    /// long as the SDK's sources last.
-    func observePreferences(_ dependencies: AppDependencies) async {
-        guard !Task.isCancelled else { return }
-        let changes = dependencies.preferencesRepository.changes
-        adopt(dependencies.preferencesRepository.value)
-        for await preferences in changes {
-            guard !Task.isCancelled else { return }
-            adopt(preferences)
+    /// Subscribes before reading the snapshot, including when launch installs a new repository.
+    /// The task follows the shell lifetime and reads the latest committed value on each change.
+    private func startObservingPreferences() {
+        preferenceTask?.cancel()
+        let repository = preferencesRepository
+        let changes = repository.changes
+        adopt(repository.value)
+        preferenceTask = Task { [weak self] in
+            for await _ in changes {
+                guard !Task.isCancelled, let self else { return }
+                self.adopt(repository.value)
+            }
         }
     }
 
@@ -822,7 +840,7 @@ public final class AppState {
 
     /// Asks the shell to present the file panel the Open command named.
     func presentOpenPanel() {
-        pendingPanel = .openFile
+        requestPanel(.openFile)
     }
 
     /// Called by the ready main window, including on its first appearance.
@@ -847,11 +865,23 @@ public final class AppState {
 
     /// Asks the shell to present the help destination.
     func openHelp() {
-        pendingPanel = .help
+        requestPanel(.help)
     }
 
     /// Whether the Open command can run; enabled once the live graph is ready.
     var canOpenFile: Bool { isReady }
+
+    func requestPanel(_ panel: AppPanel) {
+        pendingPanel = panel
+        openMainWindow?()
+    }
+
+    /// Binds the scene's opener and replays a request that arrived before scene installation.
+    func installWindowOpener(_ open: @escaping @MainActor () -> Void) {
+        guard openMainWindow == nil else { return }
+        openMainWindow = open
+        if pendingNotification != nil || pendingPanel != nil { open() }
+    }
 
     /// Applies the DEBUG launch switches. A fixture launch gets an emptied, isolated preference
     /// store from its graph, so the reset never touches the user's own store then.
@@ -899,6 +929,7 @@ public final class AppState {
 
     func enqueueNotification(_ route: AppRoute) {
         pendingNotification = route
+        openMainWindow?()
         logger?.log(.notificationRouted, [.notificationRoute(route.storageValue)])
     }
 
@@ -925,7 +956,7 @@ nonisolated enum AppTags {
 
 /// A panel the shell presents once, from a menu command.
 ///
-/// Cases: `openFile` for the Open command and `help` for the Help command.
+/// Cases: File requests `openFile` or `exportDiagnostics`; Help requests `help` or `privacyNotice`.
 ///
 /// Invariants: a panel is consumed once by RootView and cleared; it is not persisted.
 ///
@@ -939,7 +970,9 @@ nonisolated enum AppTags {
 /// Related_tickets: N/A
 nonisolated enum AppPanel: Equatable, Sendable {
     case openFile
+    case exportDiagnostics
     case help
+    case privacyNotice
 }
 
 /// The latest connectivity value the SDK reports.

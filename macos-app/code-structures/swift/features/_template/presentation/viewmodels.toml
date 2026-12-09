@@ -37,8 +37,8 @@ comment_style = "docc"
 comment_before_each_property = true
 comment_before_each_case = true
 notes = """
-Order inside the class: the public state, the effects stream, the injected dependencies, the
-private stream machinery, then init, onEvent, the one method per intent and the private helpers.
+Declare the public state, injected dependencies, effect queue and read generation before init,
+onEvent, the methods for each intent and the private helpers.
 Every stored dependency is `private let`; only `state` is `private(set) var`. Each method takes one
 DocC paragraph: what it calls, what it assigns and which effect it emits. A `switch` over the event
 enum has no `default`, so a new intent is a compile error.
@@ -138,7 +138,9 @@ final class {Screen}ViewModel {
         do {
             let outcome = try await call()
             state = .decided(mapper.status(for: outcome.decision))
-            openHandoff(outcome.handoff)
+            if let handoff = outcome.handoff {
+                emit(.init(handoff: handoff))
+            }
         } catch let error as SdkError where error.code == ErrorCodes.renewalTimeBoxEnded {
             state = .expired
         } catch let error as SdkError where error.code == ErrorCodes.renewalRequestAlreadyDecided {
@@ -150,16 +152,6 @@ final class {Screen}ViewModel {
             }
             state = .loading
             emit(.reconcile)
-        }
-    }
-
-    private func openHandoff(_ handoff: CheckoutHandoff?) {
-        if let url = handoff?.url,
-            let origin = handoff?.expectedOrigin.flatMap({ URL(string: $0) }) {
-            emit(.openLink(url, expectedOrigin: origin))
-        } else if let uri = handoff?.paymentUri.flatMap({ URL(string: $0) }),
-            let package = handoff?.expectedPackage {
-            emit(.openPaymentApp(uri, expectedPackage: package))
         }
     }
 
@@ -235,7 +227,7 @@ observation = ["@Observable"]
 sendable = ["Sendable"]
 notes = """
 `@Observable` is on the class so a SwiftUI view re-renders when `state` changes; `@ObservationIgnored`
-is on the stream and its continuation, which are not view state. `@MainActor` is on the class: every
+is on the read generation, a counter used to discard stale reads. `@MainActor` is on the class: every
 assignment to `state` happens on the main actor, and the SDK call is awaited from it without
 blocking the UI. The class is `final` so the observation macro's generated members are complete and
 no subclass can widen the state. No `@State` and no `@Binding`: those belong to the view. No
@@ -245,13 +237,13 @@ no subclass can widen the state. No `@State` and no `@Binding`: those belong to 
 [properties]
 visibility = "internal"
 state = "private(set) var state; written only by onEvent and its private helpers"
-effects = "one AsyncStream with a stated buffering policy; the continuation is stored once"
+effects = "one EffectQueue; effects() opens a fresh stream for each collector"
 dependencies = "let fields typed as surface protocols and app ports"
-observation = "@ObservationIgnored on the stream and continuation only"
+observation = "@ObservationIgnored on the read generation"
 notes = """
-`state` starts at the window's first case, never at an optional that a view unwraps. The one-shot
-effects stream uses `.unbounded` buffering and finishes its `Sendable` continuation in `deinit`, so
-no one-shot effect is silently dropped before the Route consumes it. A dependency is read once in
+`state` starts at the window's first case, never at an optional that a view unwraps. The model's
+`EffectQueue` keeps each effect until the current live collector takes it. A new call to `effects()`
+opens a fresh stream and ends the previous collector's stream. A dependency is read once in
 the method that needs it; the class does not cache a surface result, because a cache would have to
 be invalidated on an approval decision. The class holds no task: the Route owns the `.task` that
 calls `load()` and cancels it on disappear.
@@ -499,6 +491,7 @@ import {Project}Sdk
 ///   origin, opened by the Route
 /// - `openPaymentApp(URL, expectedPackage: String)`: a decision's payment-app hand-off with the
 ///   SDK's expected package, opened by the Route only in that application
+/// - `handoffFailed`: a malformed checkout destination raises the hand-off alert
 /// - `signInRequired`: an `UNAUTHENTICATED` or `TOKEN_EXPIRED` refusal
 /// - `report(CorrelationId?)`: Report on a non-retryable failure or an unknown code
 /// - `reconcile`: an interrupted decision; the Route's live effect task re-reads the approval
@@ -634,7 +627,9 @@ final class RenewalDetailViewModel {
         do {
             let receipt = try await call(id)
             state = .decided(mapper.status(for: receipt.decision))
-            openHandoff(receipt.handoff)
+            if let handoff = receipt.handoff {
+                emit(.init(handoff: handoff))
+            }
         } catch let error as SdkError where error.code == ErrorCodes.renewalTimeBoxEnded {
             state = .expired
         } catch let error as SdkError where error.code == ErrorCodes.renewalRequestAlreadyDecided {
@@ -646,19 +641,6 @@ final class RenewalDetailViewModel {
             }
             state = .loading
             emit(.reconcile)
-        }
-    }
-
-    /// Hands a decision's hand-off to the Route: a web page with the SDK's full expected origin,
-    /// or a payment-app URI with the SDK's expected package; a value that parses as neither opens
-    /// nothing.
-    private func openHandoff(_ handoff: CheckoutHandoff?) {
-        if let url = handoff?.url,
-            let origin = handoff?.expectedOrigin.flatMap({ URL(string: $0) }) {
-            emit(.openLink(url, expectedOrigin: origin))
-        } else if let uri = handoff?.paymentUri.flatMap({ URL(string: $0) }),
-            let package = handoff?.expectedPackage {
-            emit(.openPaymentApp(uri, expectedPackage: package))
         }
     }
 
