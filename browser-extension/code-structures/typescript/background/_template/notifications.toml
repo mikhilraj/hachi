@@ -16,7 +16,7 @@ message id and a formatted argument, and routes the click through the router. Th
 optional and absent on Safari.
 '''
 typescript_type = "notification module"
-file_pattern = "notify{Name}.ts"
+file_pattern = "notify{Name}.ts, setNotificationConsent.ts"
 primary_export = "notifyDueDate"
 owner = "web/extensions/browser-extension/src/background/notifications"
 
@@ -85,15 +85,23 @@ export async function notifyDueDate(dueAtMs: number, locale: SupportedLocale): P
 
   const notifications = {Project}ExtensionApi.notifications;
   if (notifications === undefined) return;
-  await notifications.create(notificationIds.dueDate, {
-    type: "basic",
-    iconUrl: {Project}ExtensionApi.runtime.getURL(NOTIFICATION_ICON_PATH),
-    title: t("notifications.dueDate.title", locale),
-    message: t("notifications.dueDate.body", locale, {
-      date: formatTimestamp(dueAtMs, locale),
-    }),
-    silent: true,
-  });
+  await notifications
+    .create(notificationIds.dueDate, {
+      type: "basic",
+      iconUrl: {Project}ExtensionApi.runtime.getURL(NOTIFICATION_ICON_PATH),
+      title: t("notifications.dueDate.title", locale),
+      message: t("notifications.dueDate.body", locale, {
+        date: formatTimestamp(dueAtMs, locale),
+      }),
+      silent: true,
+    })
+    .catch(async (error: unknown) => {
+      const denied = /permission.*(?:denied|not granted)|(?:not grant(?:ed)?|denied).*permission/i;
+      const nativeDenial =
+        error instanceof Error && (error.name === "NotAllowedError" || denied.test(error.message));
+      if (!nativeDenial && toExtensionError(error).code !== "PERMISSION_DENIED") throw error;
+      await setNotificationConsent(false);
+    });
 }
 '''
 
@@ -142,6 +150,8 @@ trust = "trusted"
 entry = "src/background/index.ts"
 may_import = [
   "shared/constants",
+  "shared/errors (toExtensionError)",
+  "background/alarms (ensureScheduledAlarms after a consent change)",
   "shared/storage",
   "shared/browser",
   "shared/i18n (the framework-free message and timestamp helpers)",
@@ -257,9 +267,11 @@ import {
   NOTIFICATION_ICON_PATH,
   notificationIds,
 } from "../../shared/constants/notificationConstants";
+import { toExtensionError } from "../../shared/errors/toExtensionError";
 import { formatTimestamp } from "../../shared/i18n/formatTimestamp";
 import { t } from "../../shared/i18n/t";
 import { preferenceStore } from "../../shared/storage/preferenceStore";
+import { setNotificationConsent } from "./setNotificationConsent";
 
 import type { SupportedLocale } from "@{project}/i18n/locale";
 
@@ -303,21 +315,117 @@ export async function notifyDueDate(dueAtMs: number, locale: SupportedLocale): P
 
   const notifications = {Project}ExtensionApi.notifications;
   if (notifications === undefined) return;
-  await notifications.create(notificationIds.dueDate, {
-    type: "basic",
-    iconUrl: {Project}ExtensionApi.runtime.getURL(NOTIFICATION_ICON_PATH),
-    title: t("notifications.dueDate.title", locale),
-    message: t("notifications.dueDate.body", locale, {
-      date: formatTimestamp(dueAtMs, locale),
-    }),
-    silent: true,
-  });
+  await notifications
+    .create(notificationIds.dueDate, {
+      type: "basic",
+      iconUrl: {Project}ExtensionApi.runtime.getURL(NOTIFICATION_ICON_PATH),
+      title: t("notifications.dueDate.title", locale),
+      message: t("notifications.dueDate.body", locale, {
+        date: formatTimestamp(dueAtMs, locale),
+      }),
+      silent: true,
+    })
+    .catch(async (error: unknown) => {
+      const denied = /permission.*(?:denied|not granted)|(?:not grant(?:ed)?|denied).*permission/i;
+      const nativeDenial =
+        error instanceof Error && (error.name === "NotAllowedError" || denied.test(error.message));
+      if (!nativeDenial && toExtensionError(error).code !== "PERMISSION_DENIED") throw error;
+      await setNotificationConsent(false);
+    });
+}
+'''
+
+consent_example = '''
+/*
+# Set Notification Consent
+
+Stores the reminder choice from Options and remembers a permission denial during delivery.
+After every change the alarm reconcile reads the stored opt-in before creating or clearing
+the daily due-date alarm.
+
+## Provides
+- `setNotificationConsent`: verifies an opt-in, saves the choice and reconciles the alarm
+
+## Architecture Layer: background
+
+## Extension Context: background
+
+## Bounded Context: notices
+
+## Team: Browser Extension Team
+
+Lifecycle: Reads the current browser grant on each opt-in and writes through the preference store.
+
+Registrations:
+- None - called by routePreferencesSet and the reminder delivery handler
+
+Created_on: 5th-Nov-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Tech Lead
+Related_tickets: N/A
+*/
+
+import { {Project}ExtensionApi } from "../../shared/browser/{Project}ExtensionApi";
+import { NOTIFICATIONS_PERMISSION } from "../../shared/constants/permissionConstants";
+import { toExtensionError } from "../../shared/errors/toExtensionError";
+import { preferenceStore } from "../../shared/storage/preferenceStore";
+import { ensureScheduledAlarms } from "../alarms/ensureScheduledAlarms";
+
+/**
+ * Purpose:
+ * Stores the member's reminder choice and reconciles the daily alarm with that preference.
+ *
+ * Parameters:
+ * - `enabled`: enable reminders after verifying the native grant or clear the opt-in
+ *
+ * Returns:
+ * Nothing once the preference write and alarm reconciliation have settled.
+ *
+ * Errors:
+ * An unsupported or denied grant rejects an opt-in. Storage and alarm failures reach the caller.
+ *
+ * Side Effects:
+ * Writes the preference, then updates the scheduled alarms from their persisted state.
+ *
+ * Type Parameters:
+ * None
+ *
+ * Execution Context:
+ * background, on a validated preferences.set request or a denied reminder delivery.
+ *
+ * Created_on: 5th-Nov-2026
+ * Created_by: Rusty
+ * Updated_on: N/A
+ * Updated_by: N/A
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Tech Lead
+ * Related_tickets: N/A
+ */
+export async function setNotificationConsent(enabled: boolean): Promise<void> {
+  if (enabled) {
+    const { notifications, permissions } = {Project}ExtensionApi;
+    if (notifications === undefined || permissions === undefined) {
+      throw toExtensionError({ code: "PERMISSION_UNSUPPORTED" });
+    }
+    if (!(await permissions.contains(NOTIFICATIONS_PERMISSION))) {
+      throw toExtensionError({ code: "PERMISSION_DENIED" });
+    }
+  }
+  await preferenceStore.setNotificationsEnabled(enabled);
+  // The serialized reconcile re-reads the stored opt-in, so the last stored value always wins.
+  await ensureScheduledAlarms();
 }
 '''
 
 [quick_check]
 check = '''
 ✅ Header: /* */ with bare lines, ## Architecture Layer, ## Extension Context, ## Team?
+✅ Does a denied delivery clear the opt-in and reconcile the reminder alarm?
 ✅ Is a notification shown only after the opt-in?
 ✅ Is the permission optional and absent on Safari?
 ✅ Is there no push subscription, FCM or push SDK?

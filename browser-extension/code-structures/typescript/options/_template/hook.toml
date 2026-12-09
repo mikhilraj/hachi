@@ -474,6 +474,7 @@ Related_tickets: N/A
 */
 
 import { useMutation, useQuery } from "@tanstack/react-query";
+import { useRef, useState } from "react";
 
 import { {Project}ExtensionApi } from "../../shared/browser/{Project}ExtensionApi";
 import { NOTIFICATIONS_PERMISSION } from "../../shared/constants/permissionConstants";
@@ -509,7 +510,7 @@ type PreferencesWrite = PreferencesSetRequest["payload"];
  * Mutation:
  * `preferences.set` sends only the changed preference fields. Each write gets a new request id
  * and retry is disabled. `setTheme` saves one ThemePreference, and the notification toggle saves
- * the permission result as the opt-in.
+ * only the latest choice. Saves run in order once their permission prompts have settled.
  *
  * Errors:
  * `VALIDATION_FAILED`, `PERMISSION_DENIED` and `PERMISSION_UNSUPPORTED` arrive as an
@@ -531,6 +532,8 @@ type PreferencesWrite = PreferencesSetRequest["payload"];
  */
 export function usePreferences() {
   const client = useMessageClient();
+  const latestChoice = useRef(0);
+  const [pendingPrompts, setPendingPrompts] = useState(0);
 
   const preferences = useQuery<PreferencesGetResponse, ExtensionError>({
     queryKey: [messageTypes.preferencesGet],
@@ -543,6 +546,7 @@ export function usePreferences() {
   });
 
   const save = useMutation<PreferencesSetResponse, ExtensionError, PreferencesWrite>({
+    scope: { id: messageTypes.preferencesSet },
     mutationFn: (payload) =>
       client.request<PreferencesSetResponse>({
         type: messageTypes.preferencesSet,
@@ -555,15 +559,21 @@ export function usePreferences() {
 
   /** Called from the reminder toggle's click: the prompt runs inside that user activation. */
   const setNotifications = (enabled: boolean): void => {
+    const choice = ++latestChoice.current;
     const permissions = {Project}ExtensionApi.permissions;
-    const granted =
-      enabled && permissions !== undefined
-        ? permissions.request(NOTIFICATIONS_PERMISSION)
-        : Promise.resolve(false);
-    void granted.then(
-      (notificationsEnabled) => save.mutate({ notificationsEnabled }),
-      () => save.mutate({ notificationsEnabled: false }),
-    );
+    if (!enabled || permissions === undefined) {
+      save.mutate({ notificationsEnabled: false });
+      return;
+    }
+
+    setPendingPrompts((count) => count + 1);
+    void permissions
+      .request(NOTIFICATIONS_PERMISSION)
+      .catch(() => false)
+      .then((notificationsEnabled) => {
+        if (choice === latestChoice.current) save.mutate({ notificationsEnabled });
+        setPendingPrompts((count) => count - 1);
+      });
   };
 
   /** Called from a theme button's click: stores the chosen theme and nothing else. */
@@ -571,7 +581,13 @@ export function usePreferences() {
 
   const theme: ThemePreference = preferences.data?.theme ?? DEFAULT_THEME_PREFERENCE;
 
-  return { ...preferences, save, setNotifications, theme, setTheme } as const;
+  return {
+    ...preferences,
+    save: { ...save, isPending: pendingPrompts > 0 || save.isPending },
+    setNotifications,
+    theme,
+    setTheme,
+  } as const;
 }
 '''
 

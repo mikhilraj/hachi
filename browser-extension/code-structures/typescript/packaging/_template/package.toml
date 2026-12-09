@@ -858,49 +858,153 @@ async function redactorWasm(dir: string, browser: string): Promise<string> {
   if (worker === undefined || extraWorker !== undefined) {
     throw new Error(`dist/${browser}/assets/ must contain exactly one hashed redactor worker`);
   }
-  const source = await readRequired(dir, path.join("assets", worker), browser);
-  const script = ts.createSourceFile(worker, source, ts.ScriptTarget.Latest, true);
+  const workerPath = path.resolve(dir, "assets", worker);
+  const program = ts.createProgram([workerPath], {
+    allowJs: true,
+    noLib: true,
+    noResolve: true,
+    types: [],
+  });
+  const script = program.getSourceFile(workerPath);
+  if (!script) throw new Error(`Cannot read ${workerPath}`);
+  const checker = program.getTypeChecker();
   const base = new URL(`file:///assets/${worker}`);
   const installed = new URL(path.basename(wasm), base);
+  const values = new Map<ts.Node, "url" | "path">();
+  let bindings = new Map<ts.Symbol, "url" | "path">();
+  const active = new Set<ts.Node>();
   let loadsWasm = false;
+  function bind(name: ts.Node, value: ts.Expression | undefined): void {
+    if (!ts.isIdentifier(name)) return;
+    const symbol = checker.getSymbolAtLocation(name);
+    if (!symbol) return;
+    const kind = value && values.get(value);
+    if (kind) bindings.set(symbol, kind);
+    else bindings.delete(symbol);
+  }
   function visit(node: ts.Node): void {
+    const outer = bindings;
+    if (ts.isFunctionLike(node)) bindings = new Map(outer);
+    ts.forEachChild(node, visit);
+    bindings = outer;
+    values.delete(node);
     if (ts.isStringLiteralLike(node) || ts.isTemplateLiteralToken(node)) {
       // Inspect URL tokens in diagnostics too, but only a load argument can establish the link.
-      const references: string[] = node.text.match(/[^\s"'`(){}[\],;?#]*?\.wasm\b/gi) ?? [];
-      const asset = node.text.split(/[?#]/, 1)[0] ?? "";
-      if (asset.endsWith(".wasm") && isWorkerAssetLoad(node)) {
-        references.push(asset);
-        loadsWasm = true;
-      }
+      const references = node.text.match(/[^\s"'`(){}[\],;?#]*?\.wasm\b/gi) ?? [];
       for (const reference of references) {
         const external = /^(?:[a-z][\w+.-]*:|\/\/)/i.test(reference);
         if (external || new URL(reference, base).href !== installed.href) {
           throw new Error(`dist/${browser}/assets/${worker} references missing WASM ${reference}`);
         }
       }
+      const asset = node.text.split(/[?#]/, 1)[0] ?? "";
+      if (ts.isStringLiteralLike(node) && asset.endsWith(".wasm")) {
+        if (new URL(asset, base).href === installed.href) values.set(node, "path");
+      }
+    } else if (ts.isIdentifier(node)) {
+      const symbol = checker.getSymbolAtLocation(node);
+      const kind = symbol && bindings.get(symbol);
+      if (kind) values.set(node, kind);
+    } else if (ts.isVariableDeclaration(node)) {
+      bind(node.name, node.initializer);
+    } else if (
+      ts.isBinaryExpression(node) &&
+      node.operatorToken.kind === ts.SyntaxKind.EqualsToken
+    ) {
+      bind(node.left, node.right);
+      const kind = values.get(node.right);
+      if (kind) values.set(node, kind);
+    } else if (ts.isParenthesizedExpression(node)) {
+      const kind = values.get(node.expression);
+      if (kind) values.set(node, kind);
+    } else if (ts.isPropertyAccessExpression(node) && node.name.text === "href") {
+      if (values.get(node.expression) === "url") values.set(node, "path");
+    } else if (
+      ts.isNewExpression(node) &&
+      node.expression.getText() === "URL" &&
+      !checker.getSymbolAtLocation(node.expression)?.declarations?.length
+    ) {
+      const args = node.arguments;
+      if (args?.[0] && values.has(args[0])) {
+        // Vite may coerce import.meta.url to a string with an empty string concatenation.
+        const origin = args[1]?.getText().replace(/^(?:""|''|``)\s*\+\s*/, "") ?? "";
+        if (!["import.meta.url", "self.location.href", "location.href"].includes(origin)) {
+          throw new Error(`Unresolved WASM URL base: ${origin}`);
+        }
+        values.set(node, "url");
+      }
+    } else if (ts.isCallExpression(node) && node.arguments[0]) {
+      inspectCall(node.expression, node.arguments[0]);
     }
-    ts.forEachChild(node, visit);
+  }
+  function inspectCall(callee: ts.Expression, input: ts.Expression): void {
+    const target = ts.isPropertyAccessExpression(callee) ? callee.expression : callee;
+    const symbol = checker.getSymbolAtLocation(target);
+    const name = callee.getText();
+    const fetches = ["fetch", "self.fetch", "globalThis.fetch", "WebAssembly.instantiateStreaming"];
+    if (!symbol?.declarations?.length && fetches.includes(name)) {
+      if (values.has(input)) loadsWasm = true;
+      return;
+    }
+    if (!ts.isIdentifier(callee)) return;
+    if (isWasmInitializer(name, symbol)) {
+      const argument = wasmInitializerInput(input);
+      if (argument && values.has(argument)) loadsWasm = true;
+      return;
+    }
+    // A bundled loader can have any local name. Follow its parameter to the actual native call.
+    const declaration = symbol?.valueDeclaration;
+    if (!declaration || !values.has(input)) return;
+    const fn = ts.isVariableDeclaration(declaration) ? declaration.initializer : declaration;
+    if (
+      !fn ||
+      !(ts.isFunctionDeclaration(fn) || ts.isFunctionExpression(fn) || ts.isArrowFunction(fn))
+    ) {
+      return;
+    }
+    const parameter = fn.parameters[0];
+    if (!parameter || !fn.body || active.has(fn)) return;
+    const outer = bindings;
+    bindings = new Map(outer);
+    bind(parameter.name, input);
+    active.add(fn);
+    visit(fn.body);
+    active.delete(fn);
+    bindings = outer;
   }
   visit(script);
   if (!loadsWasm) throw new Error(`dist/${browser}/assets/${worker} has no load URL for ${wasm}`);
   return wasm;
 }
 
-/** Recognizes literal fetch URLs and the local asset URLs emitted by Vite and wasm-bindgen. */
-function isWorkerAssetLoad(node: ts.Node): boolean {
-  const call = node.parent;
-  if (!ts.isCallExpression(call) && !ts.isNewExpression(call)) return false;
-  if (call.arguments?.[0] !== node) return false;
-  const callee = call.expression.getText();
-  if (ts.isCallExpression(call)) {
-    return ["fetch", "self.fetch", "globalThis.fetch"].includes(callee);
+/** Recognizes wasm-bindgen's generated entry or the default initializer imported from its glue. */
+function isWasmInitializer(name: string, symbol: ts.Symbol | undefined): boolean {
+  if (!symbol) return ["initWasm", "__wbg_init", "wasm_bindgen"].includes(name);
+  return (
+    symbol.declarations?.some((declaration) => {
+      if (!ts.isImportClause(declaration) && !ts.isImportSpecifier(declaration)) return false;
+      const statement = ts.findAncestor(declaration, ts.isImportDeclaration);
+      if (!statement || !ts.isStringLiteral(statement.moduleSpecifier)) return false;
+      if (!/(?:^|\/)shared_wasm_presentation(?:\.js)?$/.test(statement.moduleSpecifier.text)) {
+        return false;
+      }
+      return (
+        ts.isImportClause(declaration) ||
+        ["default", "__wbg_init"].includes((declaration.propertyName ?? declaration.name).text)
+      );
+    }) ?? false
+  );
+}
+
+/** Extracts wasm-bindgen's module_or_path option or its positional argument. */
+function wasmInitializerInput(input: ts.Expression): ts.Expression | undefined {
+  if (!ts.isObjectLiteralExpression(input)) return input;
+  for (const property of input.properties) {
+    if (ts.isPropertyAssignment(property) && property.name.getText() === "module_or_path") {
+      return property.initializer;
+    }
   }
-  if (callee !== "URL") return false;
-  // Vite may coerce import.meta.url to a string with an empty string concatenation.
-  const base = call.arguments[1]?.getText().replace(/^(?:""|''|``)\s*\+\s*/, "") ?? "";
-  const workerBases = ["import.meta.url", "self.location.href", "location.href"];
-  if (!workerBases.includes(base)) throw new Error(`Unresolved WASM URL base: ${base}`);
-  return true;
+  return undefined;
 }
 
 /** Reads one required file of a browser output; a browser or file that was not built fails. */

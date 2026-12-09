@@ -219,6 +219,66 @@ describe("validateCaptureSend", () => {
 });
 '''
 
+manifest_suite_example = '''
+/*
+# Browser Manifests
+
+Builds every browser's manifest through the release validator and compares the emitted JSON with
+its reviewed snapshot. A fixed version and keyless local build keep these fixtures reproducible.
+
+## Provides
+- The dedicated tests/manifest/manifest.test.ts suite required by manifest:check
+
+## Architecture Layer: tests
+
+## Extension Context: manifest
+
+## Bounded Context: manifest
+
+## Team: Browser Extension Team
+*/
+
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+
+import { EXTENSION_CSP } from "../../manifest/base";
+
+describe("browser manifests", () => {
+  beforeAll(() => {
+    vi.stubEnv("{PROJECT}_EXTENSION_RELEASE", "");
+    vi.stubEnv("{PROJECT}_CHROME_EXTENSION_KEY", "");
+  });
+  afterAll(() => vi.unstubAllEnvs());
+
+  const browsers = ["chrome", "edge", "firefox", "safari"] as const;
+  it.each(browsers)("validates the %s overlay", async (browser) => {
+    const { buildManifest } = await import("../../manifest/build");
+    const outDir = await mkdtemp(path.join(tmpdir(), "extension-manifest-"));
+    try {
+      await buildManifest(browser, "1.0.0", outDir);
+      const manifest = JSON.parse(await readFile(path.join(outDir, "manifest.json"), "utf8"));
+      const chromium = browser === "chrome" || browser === "edge";
+      const entry = "background/index.js";
+      expect(manifest.manifest_version).toBe(3);
+      expect(manifest.background).toEqual(
+        chromium ? { service_worker: entry, type: "module" } : { scripts: [entry], type: "module" },
+      );
+      const permissions = ["storage", "alarms", "scripting", "activeTab"];
+      expect(manifest.permissions).toEqual(chromium ? [...permissions, "offscreen"] : permissions);
+      expect(manifest.host_permissions).toEqual([]);
+      expect(manifest.content_security_policy).toEqual({ extension_pages: EXTENSION_CSP });
+      const snapshot = await readFile(`tests/manifest/${browser}.snapshot.json`, "utf8");
+      expect(manifest).toEqual(JSON.parse(snapshot));
+    } finally {
+      await rm(outDir, { recursive: true, force: true });
+    }
+  });
+});
+'''
+
 locale_parity_example = '''
 /*
 # Catalog Parity
@@ -267,7 +327,7 @@ describe("catalog parity", () => {
 
     const descriptors = Object.values(uiMessages);
     const requiredKeys = descriptors.map(({ id }) => id).sort();
-    const uiKey = /^[a-z][a-zA-Z0-9]*(\.[a-z][a-zA-Z0-9]*){2,3}$/;
+    const uiKey = /^[a-z][a-zA-Z0-9]*(\.[a-z][a-zA-Z0-9]*){2}$/;
     for (const { id, defaultMessage, description } of descriptors) {
       expect(id).toMatch(uiKey);
       validateLocaleMessage(defaultMessage, description, defaultMessage, `uiMessages.ts.${id}`);
@@ -1568,6 +1628,164 @@ describe("ensureScheduledAlarms", () => {
 });
 '''
 
+output_example_notification_choice = '''
+// @vitest-environment jsdom
+/*
+# usePreferences.test
+
+Starts the native notification prompt inside the click and changes the choice before it settles.
+The later opt-out is the only write even when the earlier grant succeeds.
+
+## Provides
+- The pending permission and superseding opt-out regression
+
+## Architecture Layer: tests
+
+## Extension Context: options
+
+## Bounded Context: preferences
+
+## Team: Browser Extension Team
+*/
+
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { act, renderHook, waitFor } from "@testing-library/react";
+import { expect, it, vi } from "vitest";
+
+import { usePreferences } from "./usePreferences";
+
+import type { PreferencesGetRequest, PreferencesSetRequest } from "../../shared/protocol";
+
+const { request } = vi.hoisted(() => ({ request: vi.fn() }));
+vi.mock("./useMessageClient", () => ({ useMessageClient: () => ({ request }) }));
+
+it("discards a pending notification grant after the member opts out", async () => {
+  const writes: PreferencesSetRequest["payload"][] = [];
+  request.mockImplementation(async (message: PreferencesGetRequest | PreferencesSetRequest) => {
+    if (message.type === "preferences.get") {
+      return {
+        patterns: [],
+        denied: [],
+        notificationsAvailable: true,
+        notificationsEnabled: false,
+      };
+    }
+    writes.push(message.payload);
+    return { saved: true };
+  });
+  let resolveGrant = (_granted: boolean): void => {};
+  const grant = new Promise<boolean>((resolve) => {
+    resolveGrant = resolve;
+  });
+  const prompt = vi.fn(() => grant);
+  vi.stubGlobal("browser", { permissions: { request: prompt } });
+
+  const client = new QueryClient();
+  const { result, unmount } = renderHook(() => usePreferences(), {
+    wrapper: ({ children }) => (
+      <QueryClientProvider client={client}>{children}</QueryClientProvider>
+    ),
+  });
+
+  try {
+    await waitFor(() => expect(result.current.isSuccess).toBe(true));
+    act(() => result.current.setNotifications(true));
+    expect(prompt).toHaveBeenCalledOnce();
+    expect(result.current.save.isPending).toBe(true);
+
+    act(() => result.current.setNotifications(false));
+    await waitFor(() => expect(writes).toEqual([{ notificationsEnabled: false }]));
+    await waitFor(() => expect(client.isMutating()).toBe(0));
+    expect(result.current.save.isPending).toBe(true);
+
+    await act(async () => resolveGrant(true));
+    await waitFor(() => expect(result.current.save.isPending).toBe(false));
+    expect(writes).toEqual([{ notificationsEnabled: false }]);
+  } finally {
+    resolveGrant(true);
+    unmount();
+    client.clear();
+    vi.unstubAllGlobals();
+  }
+});
+'''
+
+output_example_notification_denial = '''
+/*
+# notifyDueDate.test
+
+Exercises two successive reminders after the browser denies delivery and checks that an unrelated
+creation error leaves the member's opt-in intact.
+
+## Provides
+- Remembered delivery denials and propagation of unrelated failures
+
+## Architecture Layer: tests
+
+## Extension Context: background
+
+## Bounded Context: notices
+
+## Team: Browser Extension Team
+*/
+
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+
+import { defaultLocale } from "@{project}/i18n/locale";
+
+import { preferenceStore } from "../../shared/storage/preferenceStore";
+import { ensureScheduledAlarms } from "../alarms/ensureScheduledAlarms";
+import { notifyDueDate } from "./notifyDueDate";
+
+vi.mock("../alarms/ensureScheduledAlarms", () => ({ ensureScheduledAlarms: vi.fn() }));
+
+let enabled: boolean;
+const create = vi.fn();
+
+beforeEach(() => {
+  enabled = true;
+  vi.spyOn(preferenceStore, "notificationsEnabled").mockImplementation(async () => enabled);
+  vi.spyOn(preferenceStore, "setNotificationsEnabled").mockImplementation(async (value) => {
+    enabled = value;
+  });
+  vi.stubGlobal("browser", {
+    notifications: { create },
+    runtime: { getURL: (url: string) => url },
+  });
+});
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+  vi.clearAllMocks();
+});
+
+it.each([
+  new Error("The user did not grant permission."),
+  Object.assign(new Error(), { name: "NotAllowedError" }),
+  { code: "PERMISSION_DENIED" },
+])("remembers a denied delivery so the next reminder skips creation", async (denial) => {
+  create.mockRejectedValue(denial);
+  await notifyDueDate(0, defaultLocale);
+  await notifyDueDate(0, defaultLocale);
+
+  expect(create).toHaveBeenCalledOnce();
+  expect(vi.mocked(preferenceStore.setNotificationsEnabled).mock.calls).toEqual([[false]]);
+  expect(await preferenceStore.notificationsEnabled()).toBe(false);
+  expect(ensureScheduledAlarms).toHaveBeenCalledOnce();
+});
+
+it("propagates an unrelated creation failure and preserves consent", async () => {
+  const failure = new Error("Invalid icon URL");
+  create.mockRejectedValue(failure);
+  await expect(notifyDueDate(0, defaultLocale)).rejects.toBe(failure);
+
+  expect(preferenceStore.setNotificationsEnabled).not.toHaveBeenCalled();
+  expect(await preferenceStore.notificationsEnabled()).toBe(true);
+  expect(ensureScheduledAlarms).not.toHaveBeenCalled();
+});
+'''
+
 output_example_preferences_set_race = '''
 /*
 # routePreferencesSet.test
@@ -2050,6 +2268,47 @@ describe("redactor asset budgets", () => {
     const source = `console.info('new URL("/assets/${wasm}", import.meta.url)');`;
     await writeFile(path.join(assets, worker), source);
     await expect(checkBudgets(root, true)).rejects.toThrow("has no load URL");
+  });
+
+  it("requires a load even when a diagnostic constructs the installed URL", async () => {
+    const source = `console.log(new URL("./${wasm}", import.meta.url).href);`;
+    await writeFile(path.join(assets, worker), source);
+    await expect(checkBudgets(root, true)).rejects.toThrow("has no load URL");
+  });
+
+  it.each([
+    `const u = new URL("./${wasm}", import.meta.url); fetch(u);`,
+    `const u = "./${wasm}"; self.fetch(u);`,
+    `const u = new URL("./${wasm}", import.meta.url); globalThis.fetch(u.href);`,
+    `let u; u = "./${wasm}"; WebAssembly.instantiateStreaming(fetch(u));`,
+    `const u = new URL("./${wasm}", import.meta.url); __wbg_init({ module_or_path: u });`,
+  ])("recognizes a worker loading the URL through a binding: %s", async (source) => {
+    await writeFile(path.join(assets, worker), source);
+    const lines = await checkBudgets(root, true);
+    expect(lines.filter((line) => line.includes(" redactorWasm "))).toHaveLength(4);
+  });
+
+  it.each(["function init(p) { fetch(p); }", 'import init from "./shared_wasm_presentation.js";'])(
+    "accepts a loader that fetches its argument or imports the glue: %s",
+    async (loader) => {
+      await writeFile(path.join(assets, worker), `${loader} init("./${wasm}");`);
+      await expect(checkBudgets(root, true)).resolves.toBeDefined();
+    },
+  );
+
+  it.each([
+    `function init(p) { console.log(p); } init("./${wasm}");`,
+    `const fetch = console.log; fetch("./${wasm}");`,
+    `const u = "./${wasm}"; fetch(u.href);`,
+  ])("requires a real loader and URL value: %s", async (source) => {
+    await writeFile(path.join(assets, worker), source);
+    await expect(checkBudgets(root, true)).rejects.toThrow("has no load URL");
+  });
+
+  it("rejects a stale bound URL even when the installed URL also reaches fetch", async () => {
+    const source = `const u = "./stale.wasm"; fetch(u); fetch("./${wasm}");`;
+    await writeFile(path.join(assets, worker), source);
+    await expect(checkBudgets(root, true)).rejects.toThrow("references missing WASM ./stale.wasm");
   });
 
   it("rejects a second missing reference alongside a valid load", async () => {
