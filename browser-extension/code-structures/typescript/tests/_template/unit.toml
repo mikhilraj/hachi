@@ -245,6 +245,8 @@ import path from "node:path";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 
 import { EXTENSION_CSP } from "../../manifest/base";
+import { firefoxOverlay } from "../../manifest/overlays/firefox";
+import { validateManifest } from "../../manifest/validateManifest";
 
 describe("browser manifests", () => {
   beforeAll(() => {
@@ -252,6 +254,18 @@ describe("browser manifests", () => {
     vi.stubEnv("{PROJECT}_CHROME_EXTENSION_KEY", "");
   });
   afterAll(() => vi.unstubAllEnvs());
+
+  it("rejects a Firefox manifest claiming no data leaves the device", () => {
+    const { gecko } = firefoxOverlay.browser_specific_settings;
+    const manifest = {
+      ...firefoxOverlay,
+      version: "1.0.0",
+      browser_specific_settings: {
+        gecko: { ...gecko, data_collection_permissions: { required: ["none"] } },
+      },
+    };
+    expect(() => validateManifest(manifest, "firefox")).toThrow();
+  });
 
   const browsers = ["chrome", "edge", "firefox", "safari"] as const;
   it.each(browsers)("validates the %s overlay", async (browser) => {
@@ -270,6 +284,14 @@ describe("browser manifests", () => {
       expect(manifest.permissions).toEqual(chromium ? [...permissions, "offscreen"] : permissions);
       expect(manifest.host_permissions).toEqual([]);
       expect(manifest.content_security_policy).toEqual({ extension_pages: EXTENSION_CSP });
+      if (browser === "firefox") {
+        const data = manifest.browser_specific_settings.gecko.data_collection_permissions;
+        expect([...data.required].sort()).toEqual([
+          "authenticationInfo",
+          "personallyIdentifyingInfo",
+          "websiteContent",
+        ]);
+      }
       const snapshot = await readFile(`tests/manifest/${browser}.snapshot.json`, "utf8");
       expect(manifest).toEqual(JSON.parse(snapshot));
     } finally {
@@ -330,7 +352,8 @@ describe("catalog parity", () => {
     const uiKey = /^[a-z][a-zA-Z0-9]*(\.[a-z][a-zA-Z0-9]*){2}$/;
     for (const { id, defaultMessage, description } of descriptors) {
       expect(id).toMatch(uiKey);
-      validateLocaleMessage(defaultMessage, description, defaultMessage, `uiMessages.ts.${id}`);
+      const source = `uiMessages.ts.${id}`;
+      validateLocaleMessage(defaultMessage, description, defaultMessage, source, id);
     }
 
     type Catalog = Record<string, { defaultMessage: string; description: string }>;
@@ -353,7 +376,7 @@ describe("catalog parity", () => {
         const entry = catalog[id];
         const source = `src/messages/${locale}.json.${id}`;
         if (!entry) throw new Error(`${source}: missing message`);
-        validateLocaleMessage(entry.defaultMessage, entry.description, defaultMessage, source);
+        validateLocaleMessage(entry.defaultMessage, entry.description, defaultMessage, source, id);
       }
     }
   });
@@ -371,12 +394,18 @@ describe("catalog parity", () => {
 
   it("checks manifest source and committed messages against the manifest contract", async () => {
     const directories = await readdir("src/_locales", { withFileTypes: true });
-    const names = directories.filter((entry) => entry.isDirectory()).map((entry) => entry.name);
+    expect(directories.every((entry) => entry.isDirectory())).toBe(true);
+    const names = directories.map((entry) => entry.name);
     expect(names.sort()).toEqual(supportedLocales.map(toExtensionLocale).sort());
     parseManifestMessages(manifestMessages, "manifestMessages.ts");
     expect(Object.keys(manifestMessages).sort()).toEqual(Object.values(extensionMessageIds).sort());
     for (const locale of supportedLocales) {
-      const path = `src/_locales/${toExtensionLocale(locale)}/messages.json`;
+      const directory = `src/_locales/${toExtensionLocale(locale)}`;
+      const files = await readdir(directory, { withFileTypes: true });
+      const filenames = files.map((file) => file.name);
+      expect(filenames, directory).toEqual(["messages.json"]);
+      expect(files[0]?.isFile(), directory).toBe(true);
+      const path = `${directory}/messages.json`;
       const committed = parseManifestMessages(JSON.parse(await readFile(path, "utf8")), path);
       const source = `src/shared/i18n/translations/${locale}.json`;
       const expected =
@@ -424,6 +453,16 @@ describe("catalog parity", () => {
       const { description, id } = uiMessages.popupLoansUpdatedAt;
       expect(() => validateLocaleMessage(message, description, message, id)).toThrow(
         "must be a preformatted argument",
+      );
+    },
+  );
+
+  it.each(["{date, number}", "{date, plural, other {#}}", "{date, select, other {text}}"])(
+    "rejects %s when both catalogs and the due-date descriptor agree",
+    (message) => {
+      const { description, id } = uiMessages.notificationsDueDateBody;
+      expect(() => validateLocaleMessage(message, description, message, id, id)).toThrow(
+        "date:argument",
       );
     },
   );
@@ -1790,10 +1829,9 @@ output_example_preferences_set_race = '''
 /*
 # routePreferencesSet.test
 
-Pins the notification consent race: an opt-in whose stored true is already visible is paused while
-an opt-out stores false and clears the due-date alarm, then the opt-in resumes. Both calls resolve,
-and the due-date alarm must follow the last stored value, so it is absent while the stored opt-in
-is false. A lone opt-in still schedules the daily alarm behind the granted permission.
+Pauses an opt-in during its permission check or after its storage write is visible, then lets an
+opt-out finish. Resuming the opt-in must preserve the opt-out and leave the due-date alarm absent.
+A lone opt-in still schedules the daily alarm behind the granted permission.
 
 ## Provides
 - The paused opt-in against opt-out case that must never leave the due-date alarm scheduled
@@ -1822,6 +1860,7 @@ type Gate = {
 const scheduled = new Map<string, number>();
 let notificationsEnabled = false;
 let optInGate: Gate | undefined;
+let permissionGate: Gate | undefined;
 
 vi.mock("../../shared/browser/{Project}ExtensionApi", () => ({
   {Project}ExtensionApi: {
@@ -1840,6 +1879,7 @@ vi.mock("../../shared/browser/{Project}ExtensionApi", () => ({
     notifications: {},
     permissions: {
       async contains(): Promise<boolean> {
+        await permissionGate?.pass();
         return true;
       },
     },
@@ -1867,7 +1907,7 @@ vi.mock("../session/reconcileCursorStore", () => ({
   },
 }));
 
-/** Pauses the opt-in's storage write until the test releases it. */
+/** Signals the paused step and waits for the test to release it. */
 function gate(): Gate {
   let arrive = (): void => undefined;
   let release = (): void => undefined;
@@ -1894,23 +1934,27 @@ describe("routePreferencesSet", () => {
     scheduled.clear();
     notificationsEnabled = false;
     optInGate = undefined;
+    permissionGate = undefined;
   });
 
-  it("leaves no due-date alarm when an opt-out overtakes a paused opt-in", async () => {
-    const paused = gate();
-    optInGate = paused;
-    const optIn = routePreferencesSet({ notificationsEnabled: true }, "options");
-    await paused.entered;
+  it.each(["permission check", "storage write"])(
+    "preserves an opt-out that completes during the opt-in's %s",
+    async (step) => {
+      const paused = gate();
+      if (step === "permission check") permissionGate = paused;
+      else optInGate = paused;
+      const optIn = routePreferencesSet({ notificationsEnabled: true }, "options");
+      await paused.entered;
 
-    await expect(routePreferencesSet({ notificationsEnabled: false }, "options")).resolves.toEqual({
-      saved: true,
-    });
-    paused.open();
-    await expect(optIn).resolves.toEqual({ saved: true });
+      const optOut = await routePreferencesSet({ notificationsEnabled: false }, "options");
+      expect(optOut).toEqual({ saved: true });
+      paused.open();
+      await expect(optIn).resolves.toEqual({ saved: true });
 
-    expect(notificationsEnabled).toBe(false);
-    expect(scheduled.has(alarmNames.dueDate)).toBe(false);
-  });
+      expect(notificationsEnabled).toBe(false);
+      expect(scheduled.has(alarmNames.dueDate)).toBe(false);
+    },
+  );
 
   it("schedules the daily due-date alarm after a lone opt-in", async () => {
     await expect(routePreferencesSet({ notificationsEnabled: true }, "options")).resolves.toEqual({
@@ -2278,6 +2322,7 @@ describe("redactor asset budgets", () => {
 
   it.each([
     `const u = new URL("./${wasm}", import.meta.url); fetch(u);`,
+    `const u = new URL("./${wasm}", import.meta.url); fetch(new Request(u));`,
     `const u = "./${wasm}"; self.fetch(u);`,
     `const u = new URL("./${wasm}", import.meta.url); globalThis.fetch(u.href);`,
     `let u; u = "./${wasm}"; WebAssembly.instantiateStreaming(fetch(u));`,
@@ -2299,6 +2344,7 @@ describe("redactor asset budgets", () => {
   it.each([
     `function init(p) { console.log(p); } init("./${wasm}");`,
     `const fetch = console.log; fetch("./${wasm}");`,
+    `WebAssembly.instantiateStreaming("./${wasm}");`,
     `const u = "./${wasm}"; fetch(u.href);`,
   ])("requires a real loader and URL value: %s", async (source) => {
     await writeFile(path.join(assets, worker), source);

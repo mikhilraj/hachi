@@ -106,6 +106,9 @@ export async function packageTarget(
 ): Promise<PackagedArtefact> {
   const input = `dist/${target}`;
   const output = `dist/packages/${artifactName(target, version)}`;
+  if (target === "firefox") {
+    validateManifest(JSON.parse(await readFile(`${input}/manifest.json`, "utf8")), target);
+  }
 
   await writeDeterministicZip({
     input,
@@ -247,7 +250,7 @@ name = "manifest"
 dom = false
 trust = "build_time"
 entry = "packaging/package.ts"
-may_import = ["shared/constants"]
+may_import = ["shared/constants", "manifest/validateManifest.ts (build-time schema)"]
 must_never = [
   "a second packager",
   "a source map",
@@ -356,6 +359,7 @@ import { realpathSync } from "node:fs";
 import { readFile, stat } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 
+import { validateManifest } from "../manifest/validateManifest.ts";
 import { artifactName } from "./artifactName.ts";
 import { budgets } from "./budgets.ts";
 import {
@@ -428,6 +432,9 @@ export async function packageTarget(
 ): Promise<PackagedArtefact> {
   const input = `dist/${target}`;
   const output = `dist/packages/${artifactName(target, version)}`;
+  if (target === "firefox") {
+    validateManifest(JSON.parse(await readFile(`${input}/manifest.json`, "utf8")), target);
+  }
 
   await writeDeterministicZip({
     input,
@@ -870,8 +877,9 @@ async function redactorWasm(dir: string, browser: string): Promise<string> {
   const checker = program.getTypeChecker();
   const base = new URL(`file:///assets/${worker}`);
   const installed = new URL(path.basename(wasm), base);
-  const values = new Map<ts.Node, "url" | "path">();
-  let bindings = new Map<ts.Symbol, "url" | "path">();
+  type AssetValue = "url" | "path" | "request";
+  const values = new Map<ts.Node, AssetValue>();
+  let bindings = new Map<ts.Symbol, AssetValue>();
   const active = new Set<ts.Node>();
   let loadsWasm = false;
   function bind(name: ts.Node, value: ts.Expression | undefined): void {
@@ -921,13 +929,16 @@ async function redactorWasm(dir: string, browser: string): Promise<string> {
       if (values.get(node.expression) === "url") values.set(node, "path");
     } else if (
       ts.isNewExpression(node) &&
-      node.expression.getText() === "URL" &&
       !checker.getSymbolAtLocation(node.expression)?.declarations?.length
     ) {
       const args = node.arguments;
-      if (args?.[0] && values.has(args[0])) {
+      const kind = args?.[0] && values.get(args[0]);
+      const name = node.expression.getText();
+      if (name === "Request" && kind) {
+        values.set(node, "request");
+      } else if (name === "URL" && (kind === "path" || kind === "url")) {
         // Vite may coerce import.meta.url to a string with an empty string concatenation.
-        const origin = args[1]?.getText().replace(/^(?:""|''|``)\s*\+\s*/, "") ?? "";
+        const origin = args?.[1]?.getText().replace(/^(?:""|''|``)\s*\+\s*/, "") ?? "";
         if (!["import.meta.url", "self.location.href", "location.href"].includes(origin)) {
           throw new Error(`Unresolved WASM URL base: ${origin}`);
         }
@@ -941,7 +952,7 @@ async function redactorWasm(dir: string, browser: string): Promise<string> {
     const target = ts.isPropertyAccessExpression(callee) ? callee.expression : callee;
     const symbol = checker.getSymbolAtLocation(target);
     const name = callee.getText();
-    const fetches = ["fetch", "self.fetch", "globalThis.fetch", "WebAssembly.instantiateStreaming"];
+    const fetches = ["fetch", "self.fetch", "globalThis.fetch"];
     if (!symbol?.declarations?.length && fetches.includes(name)) {
       if (values.has(input)) loadsWasm = true;
       return;

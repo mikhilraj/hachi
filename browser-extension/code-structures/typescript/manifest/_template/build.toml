@@ -93,7 +93,7 @@ export async function buildManifest(
   const manifest = { ...baseManifest, ...overlay, version };
 
   assertReleaseKey(browser, manifest);
-  validateManifest(manifest);
+  validateManifest(manifest, browser);
   assertPermissionAllowlist(manifest);
   assertHostPermissionsEmpty(manifest);
 
@@ -135,8 +135,8 @@ style = "named"
 allowed_secondary = []
 barrel = '''
 The manifest context has no barrel; vite.config.ts loads build.ts through Vite's module runner and
-calls buildManifest once per browser output. packaging/package.ts imports nothing from manifest/:
-it reads the dist/{browser}/manifest.json that buildManifest wrote.
+calls buildManifest once per browser output. packaging/package.ts reuses validateManifest on the
+staged Firefox manifest before writing its ZIP.
 '''
 
 # ============================================================
@@ -358,7 +358,7 @@ export async function buildManifest(
   const manifest = { ...baseManifest, ...overlay, version };
 
   assertReleaseKey(browser, manifest);
-  validateManifest(manifest);
+  validateManifest(manifest, browser);
   assertPermissionAllowlist(manifest);
   assertHostPermissionsEmpty(manifest);
 
@@ -549,8 +549,8 @@ export async function writeLocales(root: string, uiOnly = false): Promise<readon
   for (const [relative, text] of files) {
     const target = path.join(root, relative);
     await mkdir(path.dirname(target), { recursive: true });
-    // Concurrent package checks may import the module while another check regenerates it.
-    const temporary = `${target}.${randomUUID()}.tmp`;
+    // Stage outside _locales so a concurrent export cannot prune another writer's pending file.
+    const temporary = path.join(root, "src", `.write-locales-${randomUUID()}.tmp`);
     try {
       await writeFile(temporary, text, "utf8");
       await rename(temporary, target);
@@ -578,13 +578,22 @@ async function readTranslation(root: string, locale: SupportedLocale): Promise<M
   return parseManifestMessages(JSON.parse(await readFile(file, "utf8")), file);
 }
 
-/** Removes each src/_locales entry that no product locale writes, such as a dropped locale's. */
+/** Keeps only the expected regular messages.json inside each supported locale directory. */
 async function removeStaleLocales(root: string, files: ReadonlyMap<string, string>): Promise<void> {
   const kept = new Set([...files.keys()].map((relative) => path.basename(path.dirname(relative))));
   const directory = path.join(root, LOCALES_DIR);
   await mkdir(directory, { recursive: true });
-  for (const entry of await readdir(directory)) {
-    if (!kept.has(entry)) await rm(path.join(directory, entry), { recursive: true });
+  for (const entry of await readdir(directory, { withFileTypes: true })) {
+    const locale = path.join(directory, entry.name);
+    if (!kept.has(entry.name) || !entry.isDirectory()) {
+      await rm(locale, { recursive: true, force: true });
+      continue;
+    }
+    for (const file of await readdir(locale, { withFileTypes: true })) {
+      if (file.name !== "messages.json" || !file.isFile()) {
+        await rm(path.join(locale, file.name), { recursive: true, force: true });
+      }
+    }
   }
 }
 
@@ -605,7 +614,7 @@ async function checkUiCatalogs(root: string): Promise<void> {
     if (!/^[a-z][a-zA-Z0-9]*(\.[a-z][a-zA-Z0-9]*){2}$/.test(id)) {
       throw new Error(`${source}: expected three lower camel UI key segments`);
     }
-    validateLocaleMessage(defaultMessage, description, defaultMessage, source);
+    validateLocaleMessage(defaultMessage, description, defaultMessage, source, id);
   }
 
   const catalogs = new Map<string, Record<string, Entry>>();
@@ -626,7 +635,7 @@ async function checkUiCatalogs(root: string): Promise<void> {
       const entry = catalog[id];
       const source = `${UI_CATALOGS_DIR}/${locale}.json.${id}`;
       if (!entry) throw new Error(`${source}: missing message`);
-      validateLocaleMessage(entry.defaultMessage, entry.description, defaultMessage, source);
+      validateLocaleMessage(entry.defaultMessage, entry.description, defaultMessage, source, id);
     }
   }
   if (!isDeepStrictEqual(extracted, catalogs.get(defaultLocale))) {
