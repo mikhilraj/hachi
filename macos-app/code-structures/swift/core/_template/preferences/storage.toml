@@ -38,8 +38,8 @@ comment_before_each_case = true
 notes = """
 The suite first, the subscriptions next, then init, the port's members, then the private key
 setters and getters. One method per key group, each on one line where it fits. Each read of
-`changes` registers one subscription that a write yields to, in commit order under the shared
-transaction lock, and that leaves the registry when its reader's task ends.
+`changes` registers one subscription. Each commit yields to its domain's subscribers under
+the access lock; subscriptions leave the domain when their readers' tasks end.
 """
 
 [template]
@@ -48,56 +48,124 @@ name_pattern = "UserDefaultsPreferencesRepository, UserDefaultsBookmarkStore, Is
 mutability = "a final class with immutable stored fields; the suite mutates"
 body = """
 nonisolated public final class UserDefaultsPreferencesRepository: PreferencesRepository {
-    private struct Subscription: Sendable {
-        let reader: UserDefaultsPreferencesRepository
-        let continuation: AsyncStream<AppPreferences>.Continuation
-        var last: AppPreferences
+    private typealias Continuation = AsyncStream<AppPreferences>.Continuation
+
+    private struct State: Sendable {
+        var subscribers: [UUID: Continuation] = [:]
+        var reportedFrameFallback = false
     }
 
-    // Foundation does not expose the domain of an injected handle. All handles therefore
-    // commit and notify under one lock, including those opened by name.
-    private static let transactions = OSAllocatedUnfairLock(initialState: [UUID: Subscription]())
+    private final class Domain: Sendable {
+        let writers = OSAllocatedUnfairLock()
+        let access = OSAllocatedUnfairLock(initialState: State())
+    }
+
+    private enum Key: Hashable {
+        case name(String)
+        case handle(UUID)
+    }
+
+    private struct Entry {
+        weak var domain: Domain?
+        let suite: UserDefaults
+    }
+
+    private struct Registry {
+        var entries: [Key: Entry] = [:]
+        var version = 0
+    }
+
+    private static let domains = OSAllocatedUnfairLock(uncheckedState: Registry())
+    private let domain: Domain
     private let defaults: OSAllocatedUnfairLock<UserDefaults>
-    private let domain: String?
+    /// Posted by a standalone store when it falls back without an application logger.
+    public static let windowFrameFallback = Notification.Name("preference.windowFrameFallback")
+    private let logger: {Project}CoreCommon.Logger?
 
-    public convenience init() {
-        self.init(.standard, domain: AppInfo.bundleIdentifier)
+    public convenience init(logger: {Project}CoreCommon.Logger? = nil) {
+        self.init(.standard, name: AppInfo.bundleIdentifier, logger: logger)
     }
 
-    public convenience init?(suiteName: String) {
+    public convenience init?(
+        suiteName: String, logger: {Project}CoreCommon.Logger? = nil,
+    ) {
         guard !suiteName.isEmpty else { return nil }
         if suiteName == AppInfo.bundleIdentifier {
-            self.init()
+            self.init(logger: logger)
             return
         }
         guard let defaults = UserDefaults(suiteName: suiteName) else { return nil }
-        self.init(defaults, domain: suiteName)
+        self.init(defaults, name: suiteName, logger: logger)
     }
 
-    public convenience init(suite: UserDefaults) {
-        self.init(suite, domain: nil)
+    public convenience init(
+        suite: UserDefaults, logger: {Project}CoreCommon.Logger? = nil,
+    ) {
+        self.init(suite, name: nil, logger: logger)
     }
 
-    private init(_ defaults: UserDefaults, domain: String?) {
-        self.defaults = OSAllocatedUnfairLock(uncheckedState: defaults)
-        self.domain = domain
+    private init(_ suite: UserDefaults, name: String?, logger: {Project}CoreCommon.Logger?) {
+        self.logger = logger
+        defaults = OSAllocatedUnfairLock(uncheckedState: suite)
+        domain = Self.domain(for: suite, name: name)
+    }
+
+    private static func domain(for suite: UserDefaults, name: String?) -> Domain {
+        let key = name.map(Key.name) ?? .handle(UUID())
+        while true {
+            let snapshot = domains.withLockUnchecked { $0 }
+            if let domain = snapshot.entries[key]?.domain { return domain }
+            // Foundation hides an injected handle's writable domain. Match it outside the lock.
+            let match = snapshot.entries.first { candidate, entry in
+                if case .name = candidate, name != nil { return false }
+                return entry.domain != nil && sameDomain(suite, entry.suite)
+            }
+            if name == nil, let domain = match?.value.domain { return domain }
+            let domain = match?.value.domain ?? Domain()
+            let installed = domains.withLockUnchecked { registry in
+                guard registry.version == snapshot.version else { return false }
+                registry.entries = registry.entries.filter { $0.value.domain != nil }
+                if let match { registry.entries.removeValue(forKey: match.key) }
+                registry.entries[key] = Entry(domain: domain, suite: suite)
+                registry.version += 1
+                return true
+            }
+            if installed { return domain }
+        }
+    }
+
+    private static func sameDomain(_ lhs: UserDefaults, _ rhs: UserDefaults) -> Bool {
+        if lhs === rhs { return true }
+        // A unique temporary key cannot overwrite a setting. Verify both directions to
+        // distinguish a shared writable domain from a suite on the other's search list.
+        let key = UUID().uuidString
+        lhs.set(1, forKey: key)
+        defer { lhs.removeObject(forKey: key) }
+        guard rhs.integer(forKey: key) == 1 else { return false }
+        rhs.set(2, forKey: key)
+        defer { rhs.removeObject(forKey: key) }
+        return lhs.integer(forKey: key) == 2
     }
 
     #if DEBUG
-    convenience init(clearing defaults: UserDefaults, fixtureDomain: String) {
-        self.init(defaults, domain: fixtureDomain)
-        Self.transactions.withLock { _ in
-            self.defaults.withLockUnchecked { $0.removePersistentDomain(forName: fixtureDomain) }
+    convenience init(
+        clearing defaults: UserDefaults, fixtureDomain: String, logger: {Project}CoreCommon.Logger?,
+    ) {
+        self.init(defaults, name: fixtureDomain, logger: logger)
+        domain.writers.withLock {
+            domain.access.withLock { _ in
+                self.defaults.withLockUnchecked {
+                    $0.removePersistentDomain(forName: fixtureDomain)
+                }
+            }
         }
     }
     #endif
 
     public var value: AppPreferences {
-        Self.transactions.withLock { _ in snapshot() }
-    }
-
-    private func snapshot() -> AppPreferences {
-        defaults.withLockUnchecked { read(from: $0) }
+        let current = snapshot()
+        if current.fallback { reportFrameFallback() }
+        return current.value
     }
 
     public var changes: AsyncStream<AppPreferences> {
@@ -106,11 +174,9 @@ nonisolated public final class UserDefaultsPreferencesRepository: PreferencesRep
             bufferingPolicy: .bufferingNewest(1),
         )
         let key = UUID()
-        Self.transactions.withLock {
-            $0[key] = Subscription(reader: self, continuation: continuation, last: snapshot())
-        }
-        continuation.onTermination = { _ in
-            Self.transactions.withLock { _ = $0.removeValue(forKey: key) }
+        domain.access.withLock { $0.subscribers[key] = continuation }
+        continuation.onTermination = { [domain] _ in
+            domain.access.withLock { _ = $0.subscribers.removeValue(forKey: key) }
         }
         return stream
     }
@@ -122,36 +188,50 @@ nonisolated public final class UserDefaultsPreferencesRepository: PreferencesRep
     public func update(
         _ transform: @Sendable (AppPreferences) -> AppPreferences,
     ) -> AppPreferences {
-        Self.transactions.withLock { subscriptions in
-            let value = defaults.withLockUnchecked { suite in
-                let value = transform(read(from: suite))
-                write(value, to: suite)
-                return value
+        let committed = domain.writers.withLock {
+            let current = snapshot()
+            let value = transform(current.value)
+            domain.access.withLock { state in
+                defaults.withLockUnchecked { write(value, to: $0) }
+                for subscriber in state.subscribers.values { subscriber.yield(value) }
             }
-            for (key, subscription) in subscriptions {
-                let reader = subscription.reader
-                if let domain, let other = reader.domain, domain != other { continue }
-                let same = reader === self || (domain != nil && domain == reader.domain)
-                let current = same ? value : reader.snapshot()
-                if same || current != subscription.last {
-                    subscriptions[key]?.last = current
-                    subscription.continuation.yield(current)
-                }
-            }
-            return value
+            return (value: value, fallback: current.fallback)
+        }
+        if committed.fallback { reportFrameFallback() }
+        return committed.value
+    }
+
+    private func snapshot() -> (value: AppPreferences, fallback: Bool) {
+        domain.access.withLock { state in
+            let alreadyReported = state.reportedFrameFallback
+            let value = defaults.withLockUnchecked { read(from: $0, state: &state) }
+            return (value, state.reportedFrameFallback && !alreadyReported)
         }
     }
 
-    private func read(from suite: UserDefaults) -> AppPreferences {
-        AppPreferences(
+    private func reportFrameFallback() {
+        if let logger {
+            logger.log(.preferenceFallback, [.preferenceKey(PreferenceKeys.windowFrame)])
+        } else {
+            NotificationCenter.default.post(name: Self.windowFrameFallback, object: self)
+        }
+    }
+
+    private func read(from suite: UserDefaults, state: inout State) -> AppPreferences {
+        var frame: WindowLayout?
+        if let stored = suite.object(forKey: PreferenceKeys.windowFrame) {
+            frame = (stored as? Data).flatMap {
+                try? JSONDecoder().decode(WindowLayout.self, from: $0)
+            }
+            if frame == nil { state.reportedFrameFallback = true }
+        }
+        return AppPreferences(
             theme: ThemeMode(rawValue: suite.string(forKey: PreferenceKeys.theme) ?? "") ?? .system,
             firstRun: suite.object(forKey: PreferenceKeys.firstRun) as? Bool ?? true,
             showMenuBarExtra: suite.bool(forKey: PreferenceKeys.showMenuBarExtra),
             loginItemRequested: suite.bool(forKey: PreferenceKeys.loginItemRequested),
             lastRoute: suite.string(forKey: PreferenceKeys.lastRoute),
-            windowFrame: suite.data(forKey: PreferenceKeys.windowFrame).flatMap { data in
-                try? JSONDecoder().decode(WindowLayout.self, from: data)
-            },
+            windowFrame: frame,
         )
     }
 
@@ -180,11 +260,13 @@ nonisolated public struct IsolatedPreferenceStores: Sendable {
     public let preferences: UserDefaultsPreferencesRepository
     public let bookmarks: UserDefaultsBookmarkStore
 
-    public init?(suiteName: String) {
+    public init?(suiteName: String, logger: {Project}CoreCommon.Logger? = nil) {
         guard !suiteName.isEmpty, suiteName != AppInfo.bundleIdentifier,
             let suite = UserDefaults(suiteName: suiteName)
         else { return nil }
-        preferences = UserDefaultsPreferencesRepository(clearing: suite, fixtureDomain: suiteName)
+        preferences = UserDefaultsPreferencesRepository(
+            clearing: suite, fixtureDomain: suiteName, logger: logger,
+        )
         bookmarks = UserDefaultsBookmarkStore(suite: suite)
     }
 }
@@ -256,18 +338,16 @@ store may be read from any actor.
 visibility = "public"
 suite = "the default, a named suite or an injected UserDefaults handle"
 keys = "PreferenceKeys and BookmarkKeys only; a string literal key is a finding"
-stream = "a write yields the new value to the store's AsyncStream; no polling and no notification observer"
-lock = "one transaction lock owns the shared subscription registry, including readers over injected handles whose suite names Foundation does not expose"
+stream = "every write yields to the domain's AsyncStream subscribers in commit order"
+lock = "a writer lock per domain serializes read-modify-write; its access lock protects snapshots, commits and subscribers"
 notes = """
-Every value read goes to the suite. Named repositories publish each write to their domain. When
-Foundation hides either handle's domain, each subscriber compares its own snapshot to its last
-value and receives changes in commit order. The stream buffers the newest value for a slow reader. A
-bookmark's Data is stored under its key and read back in the same accessor, so a partial write is
-never exposed.
+Every value read goes to the suite. Named and injected repositories publish each write, including
+an equal value, to their domain in commit order. The stream buffers the newest value for a slow
+reader. A bookmark's Data is stored under its key and read back in the same accessor.
 """
 
 [methods]
-constructor = "init(), init?(suiteName: String), or init(suite: UserDefaults) for preferences; init(suite: UserDefaults = .standard) for bookmarks"
+constructor = "init(logger:), init?(suiteName:logger:) or init(suite:logger:) for preferences, each with an optional logger; init(suite: UserDefaults = .standard) for bookmarks"
 constructor_pattern = "the live graph passes the app's suite; a test passes a fresh suite"
 
 [[methods.common]]
@@ -313,7 +393,7 @@ returns = "Void"
 notes = "Removes one grant; a missing key is not an error."
 
 [dependency_injection]
-style = "constructor parameter: the suite and, in a test, a fresh suite"
+style = "constructor parameters for the suite and the app logger; a test supplies a fresh suite"
 implementations = [
     "the live store with the app's suite",
     "a test store with a suite named per test",
@@ -321,7 +401,9 @@ implementations = [
 ]
 wiring = "AppDependencies builds the two live stores once and passes the ports"
 notes = """
-The suite is the store's only dependency. The app passes its own suite; a test passes a suite it
+The preference store takes its suite and structured logger. The app supplies the logger even
+before SDK startup. A standalone store without a logger posts windowFrameFallback once, after
+releasing its domain lock. The app passes its own suite; a test passes a suite it
 creates and removes, so no test reads another test's values. A feature never constructs a store: it
 receives the port.
 """
@@ -331,9 +413,10 @@ isolation = "nonisolated; OSAllocatedUnfairLock guards every read and write"
 cancellation = "a consumer cancels its own stream task; the store holds none"
 sendable = "the class is compiler-checked Sendable via OSAllocatedUnfairLock (no @unchecked Sendable)"
 notes = """
-`OSAllocatedUnfairLock` is the concurrency story. Every read and every write runs under it, and the
-stream yields inside the write's critical section, so the publication order is the storage order;
-`AsyncStream` delivers asynchronously, so a consumer that calls back cannot deadlock the store. A store lives for the app's lifetime; a store per view is a finding.
+The domain writer lock serializes transforms. Readers only take the short access lock, released
+before caller code runs. Two transforms on different suites can therefore read each other's last
+committed values. Writing all keys and yielding share the access lock so subscribers receive
+publications in commit order. A repository lives for the app's lifetime.
 """
 
 [imports]
@@ -375,7 +458,7 @@ yield. `Bookmark Lifetime:` is required on the bookmark store and states the sta
 responsibility = "the two ports' UserDefaults implementation"
 collaborators = "the injected suite, the key enums and the stream consumer"
 forbidden = "a business rule, an inline literal, a surface obtained from the SDK object and a second source of truth"
-state = "the suite and one continuation and last snapshot per open subscription"
+state = "the suite, shared domain writer and access locks, fallback flag and one continuation per subscription"
 error_handling = "an unreadable value falls back to the default and is logged once"
 test_double = "a fresh suite, or the app's fakes"
 
@@ -396,7 +479,9 @@ files = [
     "independent repositories over one domain preserve simultaneous route and menu changes",
     "a subscriber on a named suite receives updates through an injected handle to that domain",
     "a bookmark round-trip and a stale bookmark",
-    "a changed value reaches each open subscription to its domain once",
+    "an equal write reaches each open subscription to its domain once",
+    "independent updates can read each other's committed values",
+    "a corrupt frame logs its fallback once across readers of the domain",
     "a subscription opened after an earlier reader's task was cancelled still receives later writes",
 ]
 

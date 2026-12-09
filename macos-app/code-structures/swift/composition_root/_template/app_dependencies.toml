@@ -61,9 +61,9 @@ public struct AppDependencies: Sendable {
 
     @MainActor
     static func live(sdk: {Project}Sdk, arguments: LaunchArguments = .parse()) -> AppDependencies {
-        let preferencesRepository = UserDefaultsPreferencesRepository()
-        let bookmarkStore = UserDefaultsBookmarkStore()
         let logger = Self.logger(sdk: sdk)
+        let preferencesRepository = UserDefaultsPreferencesRepository(logger: logger)
+        let bookmarkStore = UserDefaultsBookmarkStore()
         let loginItem = Self.loginItem(arguments, logger: logger)
         return assemble(
             loans: sdk.loans, holds: sdk.holds, approvals: sdk.approvals, fines: sdk.fines,
@@ -464,9 +464,9 @@ public struct AppDependencies: Sendable {
     /// Builds the live graph from the SDK object and the launch's switches.
     @MainActor
     static func live(sdk: {Project}Sdk, arguments: LaunchArguments = .parse()) -> AppDependencies {
-        let preferencesRepository = UserDefaultsPreferencesRepository()
-        let bookmarkStore = UserDefaultsBookmarkStore()
         let logger = Self.logger(sdk: sdk)
+        let preferencesRepository = UserDefaultsPreferencesRepository(logger: logger)
+        let bookmarkStore = UserDefaultsBookmarkStore()
         let loginItem = Self.loginItem(arguments, logger: logger)
         return assemble(
             loans: sdk.loans, holds: sdk.holds, approvals: sdk.approvals, fines: sdk.fines,
@@ -667,6 +667,7 @@ extension AppDependencies {
 """
 
 shell_state_tests = '''
+import os
 import SwiftUI
 import Testing
 import {Project}CoreCommon
@@ -684,7 +685,8 @@ struct ShellLifecycleTests {
         func unregister() -> LoginItemOutcome { .updated(.notRegistered) }
         func openSystemSettingsLoginItems() {}
         func exportRedactedLogs() -> RedactedLogBundle { .init(lines: [], dropped: 0) }
-        func log(_ entry: HostLogEntry) {}
+        let entries = OSAllocatedUnfairLock(initialState: [HostLogEntry]())
+        func log(_ entry: HostLogEntry) { entries.withLock { $0.append(entry) } }
     }
 
     private func graph(
@@ -897,15 +899,23 @@ struct ShellLifecycleTests {
         #expect(state.preferences == stored)
     }
 
-    @Test("Report opens the Settings page at its support section")
-    func reportOpensTheSupportSection() throws {
-        let state = AppState(dependencies: graph(.fixed(.ready)))
+    @Test("Report opens Support and its signed-out Close returns to the main route")
+    func reportOpensTheSupportSection() async throws {
+        let dependencies = graph(.fixed(.ready))
+        let state = AppState(dependencies: dependencies)
+        state.resolveGate(.ready)
         let raw = "00000000-0000-4000-8000-000000000042"
         let reference = try #require(CorrelationId(rawValue: raw))
         state.report(reference)
         #expect(state.route == .settings(.support))
         #expect(state.route.storageValue == "settings")
         #expect(AppRoute(storageValue: "settings") == .settings(.list))
+        let view = RootView(state: state, dependencies: dependencies, routeOverride: nil)
+            .buttonStyle(PressOnAppear(cancelOnly: true))
+        let host = SwiftUI.NSHostingView(rootView: view)
+        host.layoutSubtreeIfNeeded()
+        try await waitUntil { state.route == .loans(.list) }
+        withExtendedLifetime(host) {}
     }
 
     @Test("Close in the Settings window closes that window and leaves the main window's route")
@@ -940,9 +950,22 @@ struct ShellLifecycleTests {
 
     /// Exercises the mounted SwiftUI button through the action its style receives.
     private struct PressOnAppear: PrimitiveButtonStyle {
+        var cancelOnly = false
+
         func makeBody(configuration: Configuration) -> some View {
-            configuration.label.onAppear { configuration.trigger() }
+            configuration.label.onAppear {
+                if !cancelOnly || configuration.role == .cancel { configuration.trigger() }
+            }
         }
+    }
+
+    @Test("release diagnostics forward the registry value under the error-code key")
+    func forwardsRawErrorCode() {
+        let diagnostics = TestPorts()
+        let logger = SDKForwardingLogger(diagnostics: diagnostics)
+        logger.log(.featureActionFailed, [.errorCode(ErrorCodes.storeLocked)])
+        let entries = diagnostics.entries.withLock { $0 }
+        #expect(entries.map(\.fields) == [[LogField("error_code"): "STORE_LOCKED"]])
     }
 
     @Test("the update gate opens the release page or App Store listing when configured")
@@ -956,14 +979,27 @@ struct ShellLifecycleTests {
             (["{Project}DownloadURL": "file:///tmp", "{Project}AppStoreID": "bad"], []),
             ([:], []),
         ]
-        let state = AppState(preferencesRepository: FakePreferencesRepository())
-        state.markStartFailed(
-            .updateRequired(code: ErrorCodes.appUpdateRequired, minAppVersion: "2.0"),
-        )
         for (configuration, expected) in configurations {
             var opened: [String] = []
-            let updateURL = AppInfo.updateURL(in: configuration)
-            let gate = BlockingGateView(state: state, updateURL: updateURL)
+            let logger = RecordingLogger()
+            let preferences = FakePreferencesRepository(value: .defaults.with(firstRun: false))
+            let state = AppState(
+                preferencesRepository: preferences,
+                logger: logger,
+                updateURL: AppInfo.updateURL(in: configuration),
+            )
+            state.resolveGate(.ready)
+            let refusal = SdkError.updateRequired(
+                code: ErrorCodes.appUpdateRequired, minAppVersion: "2.0",
+            )
+            state.resolveGate(.failed(refusal))
+            state.apply(.connectivityChanged(.offline))
+            #expect(state.gate == .updateRequired(minimumVersion: "2.0"))
+            #expect(logger.entries.allSatisfy { $0.event == .gateResolved })
+            let fields = logger.entries.map(\.fields)
+            let missing: [[AppLogField]] = [[.errorCode(ErrorCodes.appUpdateRequired)]]
+            #expect(fields == (expected.isEmpty ? missing : []))
+            let gate = BlockingGateView(state: state)
             let host = SwiftUI.NSHostingView(rootView: gate
                 .environment(\.openURL, OpenURLAction {
                     opened.append($0.absoluteString)
@@ -1271,8 +1307,12 @@ nonisolated enum AppLaunchFixture: String, Sendable {
     /// The fixture's own preference and bookmark stores over an emptied suite, opened by the
     /// storage layer, so the launch never reads or writes the user's store and the shell never
     /// touches `UserDefaults`; nil when the suite cannot be opened.
+    @MainActor
     func stores() -> IsolatedPreferenceStores? {
-        IsolatedPreferenceStores(suiteName: AppInfo.bundleIdentifier + Self.suiteSuffix)
+        IsolatedPreferenceStores(
+            suiteName: AppInfo.bundleIdentifier + Self.suiteSuffix,
+            logger: AppDependencies.preStartLogger(),
+        )
     }
 }
 

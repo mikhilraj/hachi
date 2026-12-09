@@ -77,22 +77,28 @@ public final class AppState {
     @ObservationIgnored private var eventTask: Task<Void, Never>?
     @ObservationIgnored private var preferenceTask: Task<Void, Never>?
     @ObservationIgnored private var preferencesRepository: PreferencesRepository
-    @ObservationIgnored private var logger: Logger?
+    @ObservationIgnored private var logger: Logger
+    let updateURL: URL?
     @ObservationIgnored private let sdkVersion: String?
     @ObservationIgnored private var sdkState: SdkState? = .idle
     @ObservationIgnored private var hasRestoredRoute = false
 
     init(
-        preferencesRepository: PreferencesRepository = UserDefaultsPreferencesRepository(),
+        preferencesRepository: PreferencesRepository? = nil,
         logger: Logger? = nil,
         arguments: LaunchArguments? = nil,
         sdkVersion: String? = nil,
+        updateURL: URL? = AppInfo.updateURL,
     ) {
+        let logger = logger ?? AppDependencies.preStartLogger()
+        let preferencesRepository = preferencesRepository ??
+            UserDefaultsPreferencesRepository(logger: logger)
         self.preferencesRepository = preferencesRepository
         self.preferences = preferencesRepository.value
         self.capability = .initial
         self.logger = logger
         self.sdkVersion = sdkVersion
+        self.updateURL = updateURL
         if let arguments { apply(arguments) }
         startObservingPreferences()
     }
@@ -101,6 +107,7 @@ public final class AppState {
         dependencies: AppDependencies,
         arguments: LaunchArguments? = nil,
         sdkVersion: String? = nil,
+        updateURL: URL? = AppInfo.updateURL,
     ) {
         self.dependencies = dependencies
         self.preferencesRepository = dependencies.preferencesRepository
@@ -108,6 +115,7 @@ public final class AppState {
         self.capability = Self.snapshot(dependencies.capabilities, permission: nil)
         self.logger = dependencies.logger
         self.sdkVersion = sdkVersion
+        self.updateURL = updateURL
         if let arguments { apply(arguments) }
         startObservingPreferences()
         startObservingSDK(dependencies)
@@ -133,23 +141,27 @@ public final class AppState {
 
     func markStartFailed(_ error: SdkError?) {
         guard let error else {
-            logger?.log(.sdkInitialiseFailed, [])
+            logger.log(.sdkInitialiseFailed, [])
             resolveGate(nil)
             return
         }
-        logger?.log(.sdkInitialiseFailed, [.errorCode(error.code)])
+        logger.log(.sdkInitialiseFailed, [.errorCode(error.code)])
         resolveGate(.failed(error))
     }
 
     func resolveGate(_ sdkState: SdkState?, connectivity: ConnectivityState? = nil) {
         self.sdkState = sdkState
         if let connectivity { self.connectivity = connectivity }
-        gate = AppGate.resolve(
+        let resolved = AppGate.resolve(
             sdkState: sdkState,
             connectivity: self.connectivity,
             preferences: preferences,
             sdkVersion: sdkVersion,
         )
+        if resolved != gate, case .updateRequired = resolved, updateURL == nil {
+            logger.log(.gateResolved, [.errorCode(ErrorCodes.appUpdateRequired)])
+        }
+        gate = resolved
         if gate == .ready { restoreRouteOnce() }
     }
 
@@ -245,11 +257,11 @@ public final class AppState {
         self.route = route
         let lastRoute = route.storageValue
         applyPreferences(preferencesRepository.update { $0.with(lastRoute: lastRoute) })
-        logger?.log(.routeOpened, [.route(lastRoute)])
+        logger.log(.routeOpened, [.route(lastRoute)])
     }
 
     func report(_ reference: CorrelationId?) {
-        logger?.log(.supportRequested, reference.map { [.correlationId($0)] } ?? [])
+        logger.log(.supportRequested, reference.map { [.correlationId($0)] } ?? [])
         open(.settings(.support))
     }
 
@@ -261,7 +273,7 @@ public final class AppState {
 
     func handleNotification(_ response: UNNotificationResponse) async {
         guard let route = NotificationRouting.route(for: response) else {
-            logger?.log(.notificationRejected, [])
+            logger.log(.notificationRejected, [])
             return
         }
         enqueueNotification(route)
@@ -270,7 +282,7 @@ public final class AppState {
     func enqueueNotification(_ route: AppRoute) {
         pendingNotification = route
         openMainWindow?()
-        logger?.log(.notificationRouted, [.notificationRoute(route.storageValue)])
+        logger.log(.notificationRouted, [.notificationRoute(route.storageValue)])
     }
 
     private static func snapshot(
@@ -415,12 +427,12 @@ RootView consumes; it is not persisted.
 """
 
 [methods]
-constructor = "init(preferencesRepository:logger:arguments:sdkVersion:) for launch and init(dependencies:arguments:sdkVersion:) for tests/previews"
+constructor = "init(preferencesRepository:logger:arguments:sdkVersion:updateURL:) for launch and init(dependencies:arguments:sdkVersion:updateURL:) for tests/previews"
 
 [[methods.common]]
 name = "init"
 visibility = "internal"
-signature = "init(preferencesRepository: PreferencesRepository = UserDefaultsPreferencesRepository(), logger: Logger? = nil, arguments: LaunchArguments? = nil, sdkVersion: String? = nil)"
+signature = "init(preferencesRepository: PreferencesRepository? = nil, logger: Logger? = nil, arguments: LaunchArguments? = nil, sdkVersion: String? = nil, updateURL: URL? = AppInfo.updateURL)"
 returns = "AppState"
 notes = "Constructs the observable launch state synchronously in `.loading` with non-SDK defaults, the delegate's pre-start logger and the SDK's version, and applies DEBUG launch switches; it subscribes to preferences for the shell lifetime."
 
@@ -443,7 +455,7 @@ name = "resolveGate"
 visibility = "internal"
 signature = "func resolveGate(_ sdkState: SdkState?, connectivity: ConnectivityState? = nil)"
 returns = "Void"
-notes = "Calls AppGate.resolve with the SDK state, the latest connectivity and the SDK version and assigns the gate; the only writer. The first ready gate restores the saved payload-free route once."
+notes = "Calls AppGate.resolve with the SDK state, the latest connectivity and the SDK version and assigns the gate; the only writer. Entering an update gate without a release destination logs gateResolved with the update-required error code. The first ready gate restores the saved payload-free route once."
 
 [[methods.common]]
 name = "startObservingSDK"
@@ -670,7 +682,7 @@ import {Project}Sdk
 /// Gates: `AppGate` cases, resolved in `AppGate.resolve`.
 ///
 /// Window State: the one window is `AppWindowID.main`; one route, persisted through the preference
-/// repository and restored once on the first ready gate; the window stack is not persisted (D6).
+/// repository and restored once on the first ready gate; the window stack is not persisted.
 ///
 /// Capability Snapshot: the build flag set, the SDK's capability set read after initialisation and
 /// the permission state the SDK reports; replaced whole, never mutated.
@@ -717,22 +729,28 @@ public final class AppState {
     @ObservationIgnored private var eventTask: Task<Void, Never>?
     @ObservationIgnored private var preferenceTask: Task<Void, Never>?
     @ObservationIgnored private var preferencesRepository: PreferencesRepository
-    @ObservationIgnored private var logger: Logger?
+    @ObservationIgnored private var logger: Logger
+    let updateURL: URL?
     @ObservationIgnored private let sdkVersion: String?
     @ObservationIgnored private var sdkState: SdkState? = .idle
     @ObservationIgnored private var hasRestoredRoute = false
 
     init(
-        preferencesRepository: PreferencesRepository = UserDefaultsPreferencesRepository(),
+        preferencesRepository: PreferencesRepository? = nil,
         logger: Logger? = nil,
         arguments: LaunchArguments? = nil,
         sdkVersion: String? = nil,
+        updateURL: URL? = AppInfo.updateURL,
     ) {
+        let logger = logger ?? AppDependencies.preStartLogger()
+        let preferencesRepository = preferencesRepository ??
+            UserDefaultsPreferencesRepository(logger: logger)
         self.preferencesRepository = preferencesRepository
         self.preferences = preferencesRepository.value
         self.capability = .initial
         self.logger = logger
         self.sdkVersion = sdkVersion
+        self.updateURL = updateURL
         if let arguments { apply(arguments) }
         startObservingPreferences()
     }
@@ -741,6 +759,7 @@ public final class AppState {
         dependencies: AppDependencies,
         arguments: LaunchArguments? = nil,
         sdkVersion: String? = nil,
+        updateURL: URL? = AppInfo.updateURL,
     ) {
         self.dependencies = dependencies
         self.preferencesRepository = dependencies.preferencesRepository
@@ -748,6 +767,7 @@ public final class AppState {
         self.capability = Self.snapshot(dependencies.capabilities, permission: nil)
         self.logger = dependencies.logger
         self.sdkVersion = sdkVersion
+        self.updateURL = updateURL
         if let arguments { apply(arguments) }
         startObservingPreferences()
         startObservingSDK(dependencies)
@@ -776,11 +796,11 @@ public final class AppState {
     /// gate resolver, so an incompatible core or a required update renders its blocking gate.
     func markStartFailed(_ error: SdkError?) {
         guard let error else {
-            logger?.log(.sdkInitialiseFailed, [])
+            logger.log(.sdkInitialiseFailed, [])
             resolveGate(nil)
             return
         }
-        logger?.log(.sdkInitialiseFailed, [.errorCode(error.code)])
+        logger.log(.sdkInitialiseFailed, [.errorCode(error.code)])
         resolveGate(.failed(error))
     }
 
@@ -789,12 +809,16 @@ public final class AppState {
     func resolveGate(_ sdkState: SdkState?, connectivity: ConnectivityState? = nil) {
         self.sdkState = sdkState
         if let connectivity { self.connectivity = connectivity }
-        gate = AppGate.resolve(
+        let resolved = AppGate.resolve(
             sdkState: sdkState,
             connectivity: self.connectivity,
             preferences: preferences,
             sdkVersion: sdkVersion,
         )
+        if resolved != gate, case .updateRequired = resolved, updateURL == nil {
+            logger.log(.gateResolved, [.errorCode(ErrorCodes.appUpdateRequired)])
+        }
+        gate = resolved
         if gate == .ready { restoreRouteOnce() }
     }
 
@@ -904,14 +928,14 @@ public final class AppState {
         self.route = route
         let lastRoute = route.storageValue
         applyPreferences(preferencesRepository.update { $0.with(lastRoute: lastRoute) })
-        logger?.log(.routeOpened, [.route(lastRoute)])
+        logger.log(.routeOpened, [.route(lastRoute)])
     }
 
     /// Hands a failure's full correlation reference to the support route: it is logged into the
     /// redacted diagnostics the Settings support export carries, then Settings opens at its
     /// support section with the export focused.
     func report(_ reference: CorrelationId?) {
-        logger?.log(.supportRequested, reference.map { [.correlationId($0)] } ?? [])
+        logger.log(.supportRequested, reference.map { [.correlationId($0)] } ?? [])
         open(.settings(.support))
     }
 
@@ -926,7 +950,7 @@ public final class AppState {
     /// Maps a notification response to a pending route; an unknown one is rejected and logged.
     func handleNotification(_ response: UNNotificationResponse) async {
         guard let route = NotificationRouting.route(for: response) else {
-            logger?.log(.notificationRejected, [])
+            logger.log(.notificationRejected, [])
             return
         }
         enqueueNotification(route)
@@ -935,7 +959,7 @@ public final class AppState {
     func enqueueNotification(_ route: AppRoute) {
         pendingNotification = route
         openMainWindow?()
-        logger?.log(.notificationRouted, [.notificationRoute(route.storageValue)])
+        logger.log(.notificationRouted, [.notificationRoute(route.storageValue)])
     }
 
     /// The capability snapshot from the build flag, the SDK's set and the reported permission.

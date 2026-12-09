@@ -186,7 +186,9 @@ struct {Screen}Screen: View {
     let state: {Screen}UiState
     let onEvent: ({Screen}UiEvent) -> Void
     let callbacks: {Feature}Callbacks
+    var announce: (String) -> Void = { AccessibilityNotification.Announcement($0).post() }
 
+    @SwiftUI.Environment(\\.locale) private var locale
     @SwiftUI.Environment(\\.theme) private var theme
 
     @FocusState private var errorAction: {Screen}ErrorAction?
@@ -240,10 +242,44 @@ struct {Screen}Screen: View {
                 )
             }
         }
-        .onChange(of: state, initial: true) {
+        .onChange(of: state, initial: true) { previous, current in
+            if previous.isSubmitting { announceOutcome(current) }
             if case .failed(_, let retryable, _, _) = state {
                 errorAction = retryable ? .retry : .report
             }
+        }
+    }
+
+    /// Posts the localized decision, including the SDK code when the approval was refused.
+    private func announceOutcome(_ state: {Screen}UiState) {
+        let label: UiText
+        let code: ErrorCode?
+        switch state {
+        case .decided(let status):
+            (label, code) = (status.label, nil)
+        case .expired:
+            (label, code) = ({Name}Display.expired.label, ErrorCodes.renewalTimeBoxEnded)
+        case .alreadyDecided:
+            label = UiText("{feature}_detail_already_decided", bundle: .module)
+            code = ErrorCodes.renewalRequestAlreadyDecided
+        default:
+            return
+        }
+        let message = if let code {
+            UiText(
+                "{feature}_detail_outcome_with_code",
+                bundle: .module,
+                arguments: [.nested(label), .text(code.rawValue)],
+            )
+        } else {
+            label
+        }
+        switch message {
+        case .resource(var resource):
+            resource.locale = locale
+            announce(String(localized: resource))
+        case .plain(let text):
+            announce(text)
         }
     }
 }
@@ -976,6 +1012,7 @@ struct RenewalHistoryRoute: View {
 /// - `onEvent: (RenewalDetailUiEvent) -> Void`: raises review, the two held decisions, retry,
 ///   report and close; Close is offered on every outcome, the empty state included
 /// - `callbacks: RenewalsCallbacks`: back and open-loan navigation
+/// - `announce`: posts the outcome in the window's locale when a submission finishes
 ///
 /// Window Chrome: none: the Route sets it.
 ///
@@ -995,6 +1032,7 @@ struct RenewalHistoryRoute: View {
 /// armed second step, and a default action that arms on the first activation and decides on the
 /// second, the VoiceOver and Switch Control equivalent; Space held for the hold while the control
 /// has keyboard focus is the keyboard equivalent. A disabled control states why through its value.
+/// Completion announces the decision once. Each terminal refusal includes the SDK's code.
 ///
 /// Strings & Tokens: `renewals_detail_approve`, `renewals_detail_deny`,
 /// `renewals_detail_review_hint`, the kind's checklist (`renewals_detail_review_acknowledge` or
@@ -1026,6 +1064,7 @@ struct RenewalDetailScreen: View {
     let state: RenewalDetailUiState
     let onEvent: (RenewalDetailUiEvent) -> Void
     let callbacks: RenewalsCallbacks
+    var announce: (String) -> Void = { AccessibilityNotification.Announcement($0).post() }
 
     /// The control a state gives keyboard focus to.
     enum Focus: Hashable {
@@ -1034,6 +1073,7 @@ struct RenewalDetailScreen: View {
         case report
     }
 
+    @SwiftUI.Environment(\\.locale) private var locale
     @SwiftUI.Environment(\\.theme) private var theme
     @FocusState private var focus: Focus?
 
@@ -1081,10 +1121,44 @@ struct RenewalDetailScreen: View {
             }
         }
         .frame(minWidth: theme.sizes.windowMinimumWidth)
-        .onChange(of: state, initial: true) {
+        .onChange(of: state, initial: true) { previous, current in
+            if previous.isSubmitting { announceOutcome(current) }
             if let target = Self.focus(for: state) {
                 focus = target
             }
+        }
+    }
+
+    /// Posts the localized decision, including the SDK code when the approval was refused.
+    private func announceOutcome(_ state: RenewalDetailUiState) {
+        let label: UiText
+        let code: ErrorCode?
+        switch state {
+        case .decided(let status):
+            (label, code) = (status.label, nil)
+        case .expired:
+            (label, code) = (RenewalStatusDisplay.expired.label, ErrorCodes.renewalTimeBoxEnded)
+        case .alreadyDecided:
+            label = UiText("renewals_detail_already_decided", bundle: .module)
+            code = ErrorCodes.renewalRequestAlreadyDecided
+        default:
+            return
+        }
+        let message = if let code {
+            UiText(
+                "renewals_detail_outcome_with_code",
+                bundle: .module,
+                arguments: [.nested(label), .text(code.rawValue)],
+            )
+        } else {
+            label
+        }
+        switch message {
+        case .resource(var resource):
+            resource.locale = locale
+            announce(String(localized: resource))
+        case .plain(let text):
+            announce(text)
         }
     }
 
@@ -1465,12 +1539,10 @@ import {Project}CoreUI
 ///
 /// Purpose: The account section of the Settings page the shell opens on `signInRequired`. It
 /// creates `SignInViewModel` from the feature's member surface and error table, runs each submit
-/// in its own `EventTasks` task, closed when the Route disappears, and returns through `onBack`
-/// once the person is signed in.
+/// in its own `EventTasks` task and cancels pending submits when the Route disappears.
 ///
 /// Parameters:
 /// - `dependencies: PreferencesDependencies`: the member surface and the error table
-/// - `callbacks: PreferencesCallbacks`: the way back after sign-in
 ///
 /// Created_on: 9th-Dec-2026
 /// Created_by: Rusty
@@ -1483,16 +1555,14 @@ import {Project}CoreUI
 struct SignInRoute: View {
     @State private var model: SignInViewModel
     @State private var events = EventTasks()
-    private let callbacks: PreferencesCallbacks
 
-    init(dependencies: PreferencesDependencies, callbacks: PreferencesCallbacks) {
+    init(dependencies: PreferencesDependencies) {
         _model = State(
             initialValue: SignInViewModel(
                 members: dependencies.members,
                 messages: dependencies.messages,
             ),
         )
-        self.callbacks = callbacks
     }
 
     var body: some View {
@@ -1505,7 +1575,6 @@ struct SignInRoute: View {
             onSendCode: { phone in events.run { await model.sendCode(to: phone) } },
             onVerify: { code in events.run { await model.verify(code) } },
             onStartOver: { model.startOver() },
-            onClose: { callbacks.onBack() },
         )
             .onAppear { events.open() }
             .onDisappear { events.close() }
@@ -1515,7 +1584,7 @@ struct SignInRoute: View {
 /// Renders one sign-in step.
 ///
 /// Purpose: The number field with Send code, then the secure code field with Verify and Send a
-/// new code, then the confirmation with Close; the inline message sits under the step. The typed
+/// new code, then the confirmation. The inline message sits under the step. The typed
 /// text stays in the form until a submit hands it to the model, and every step change empties the
 /// code field, so digits typed for one challenge are never submitted against the next.
 ///
@@ -1523,7 +1592,7 @@ struct SignInRoute: View {
 /// - `step: SignInStep`: the step to render
 /// - `isSubmitting: Bool`: disables the step's actions while a call is in flight
 /// - `message: UiText?`: the inline invalid-input, wrong-code or failure text
-/// - `onSendCode`, `onVerify`, `onStartOver`, `onClose`: the form's intents
+/// - `onSendCode`, `onVerify`, `onStartOver`: the form's intents
 ///
 /// Created_on: 9th-Dec-2026
 /// Created_by: Rusty
@@ -1540,7 +1609,6 @@ struct SignInScreen: View {
     let onSendCode: (String) -> Void
     let onVerify: (String) -> Void
     let onStartOver: () -> Void
-    let onClose: () -> Void
 
     @SwiftUI.Environment(\\.theme) private var theme
     @State private var phone = ""
@@ -1570,9 +1638,6 @@ struct SignInScreen: View {
                 }
             case .signedIn:
                 Text("preferences_sign_in_done", bundle: .module)
-                {Project}Button(role: .secondary, action: onClose) {
-                    Text(CoreUIStrings.close)
-                }
             }
             if let message {
                 Text(message)
@@ -1628,13 +1693,14 @@ import {Project}Sdk
 /// Purpose: The one Settings destination: the account section with the sign-in form an
 /// authentication refusal needs, then the support section whose export carries the redacted
 /// diagnostics a Report logged its reference into. `.list` leaves keyboard focus with the account
-/// section, and `.support`, the destination Report opens, focuses the export action.
+/// section, and `.support`, the destination Report opens, focuses the export action. Close
+/// stays visible below both sections at every sign-in step.
 ///
 /// Parameters:
 /// - `destination: PreferencesDestination`: the section to focus
 /// - `dependencies: PreferencesDependencies`: the member and diagnostics surfaces and the error
 ///   table
-/// - `callbacks: PreferencesCallbacks`: the way back after sign-in
+/// - `callbacks: PreferencesCallbacks`: returns to the main route or closes the Settings window
 ///
 /// Created_on: 9th-Dec-2026
 /// Created_by: Rusty
@@ -1649,11 +1715,13 @@ struct SettingsRoute: View {
     let dependencies: PreferencesDependencies
     let callbacks: PreferencesCallbacks
 
+    @SwiftUI.Environment(\\.theme) private var theme
+
     var body: some View {
         ScrollViewReader { reader in
             ScrollView {
                 VStack(alignment: .leading, spacing: 0) {
-                    SignInRoute(dependencies: dependencies, callbacks: callbacks)
+                    SignInRoute(dependencies: dependencies)
                         .id(PreferencesDestination.list)
                     Divider()
                     LoginItemSection(
@@ -1671,6 +1739,12 @@ struct SettingsRoute: View {
             .onChange(of: destination, initial: true) {
                 reader.scrollTo(destination, anchor: .top)
             }
+        }
+        .safeAreaInset(edge: .bottom, alignment: .trailing) {
+            Button(role: .cancel, action: callbacks.onBack) {
+                Text(CoreUIStrings.close)
+            }
+            .padding(theme.spacing.md)
         }
     }
 }

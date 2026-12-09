@@ -897,13 +897,13 @@ struct WindowRestorationTests {
 }
 """
 
-error_catalog_example = """
+error_catalog_example = '''
 //
 // # Error Catalog Tests
 // Every registered error code resolves to its own CoreUI catalog row in English and Welsh.
 //
 // ## Provides
-// - `ErrorCatalogTests`: the 51 codes of the stack and product registries each have an English
+// - `ErrorCatalogTests`: the codes of the stack and product registries each have an English
 //   and a Welsh `error_{code_lower}` row, so `ErrorMessageMapper.knows(_:)` holds for every one
 //
 // ## Related Files
@@ -933,23 +933,42 @@ import {Project}Sdk
 @Suite("Error catalog")
 @MainActor
 struct ErrorCatalogTests {
-    /// Every code of the `_cross_target` registry, then every code of the product registry.
-    private static let registered = [
-        "VALIDATION_FAILED", "UNAUTHENTICATED", "TOKEN_EXPIRED", "CONSENT_REQUIRED",
-        "IDEMPOTENCY_CONFLICT", "PAYLOAD_TOO_LARGE", "APP_UPDATE_REQUIRED", "PROTOCOL_UNSUPPORTED",
-        "RATE_LIMITED", "BACKEND_UNAVAILABLE", "DECISION_UNAVAILABLE", "INTERNAL", "POLICY_BLOCKED",
-        "BUDGET_EXHAUSTED", "DEVICE_UNAVAILABLE", "STORE_LOCKED", "STORE_SCHEMA_TOO_NEW", "OFFLINE",
-        "INTERNAL_PANIC", "SDK_API_MISMATCH", "CORE_ALREADY_CREATED", "REENTRANT_CALL", "SHUT_DOWN",
-        "INVALID_CONFIG", "RUN_NOT_FOUND", "NOT_INITIALISED", "PERMISSION_REQUIRED",
-        "CONFLICTING_HOST", "CAPABILITY_UNSUPPORTED", "NOT_FOUND", "LOAN_RECORD_NOT_FOUND",
-        "MEMBER_NOT_FOUND", "RENEWAL_REQUEST_NOT_FOUND", "RENEWAL_TIME_BOX_ENDED",
-        "RENEWAL_REQUEST_ALREADY_DECIDED", "INVALID_LOAN_TRANSITION", "LOAN_LIMIT_REACHED",
-        "ITEM_NOT_AVAILABLE", "FINE_ALREADY_PAID", "PICKUP_ROUTE_DENIED", "RECEIPT_NOT_FOUND",
-        "READING_NOTE_NOT_FOUND", "LOAN_PLAN_NOT_FOUND", "LOAN_PLAN_STEP_NOT_FOUND",
-        "LOAN_PLAN_STEP_SUPERSEDED", "LOAN_PLAN_STEP_DEADLINE_ENDED",
-        "LOAN_PLAN_REPLAN_LIMIT_REACHED", "DESK_ITEM_NOT_FOUND", "FINE_NOTICE_NOT_FOUND",
-        "ITEM_ALREADY_DISMISSED", "TILL_CLOSED",
-    ]
+    /// Reads the active product and stack registries with the configuration checker's TOML parser.
+    private func registeredCodes() throws -> [String] {
+        let reader = Process()
+        reader.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+        reader.arguments = ["python3", "-B", "-c", """
+            import json, os, subprocess, sys
+            from pathlib import Path
+            try:
+                import tomllib
+            except ModuleNotFoundError:
+                import tomli as tomllib
+            folders = (p / ".code-generation-config" for p in Path(sys.argv[1]).resolve().parents)
+            product = "product/contracts/error-codes.toml"
+            config = next(folder for folder in folders if folder.is_dir())
+            stack = config / "stack"
+            if override := os.environ.get("HACHI_STACK_ROOT"):
+                stack = config.parent / override
+            elif (config / "hachi.toml").is_file():
+                command = ["hachi", "fetch", "--offline", "--print-root"]
+                stack = Path(subprocess.check_output(command, cwd=config.parent, text=True).strip())
+            def codes(path):
+                with path.open("rb") as source:
+                    return [row["code"] for row in tomllib.load(source).get("registry", [])]
+            base = codes(stack / "_cross_target/design-rules/contracts/error-code-registry.toml")
+            if not base:
+                raise ValueError("Empty stack error registry")
+            print(json.dumps(base + codes(config / product)))
+            """, #filePath]
+        let output = Pipe()
+        reader.standardOutput = output
+        try reader.run()
+        let data = output.fileHandleForReading.readDataToEndOfFile()
+        reader.waitUntilExit()
+        try #require(reader.terminationStatus == 0, "Could not read the error registries")
+        return try JSONDecoder().decode([String].self, from: data)
+    }
 
     /// One language's compiled catalog inside the CoreUI bundle.
     private func catalog(_ language: String) throws -> Bundle {
@@ -962,19 +981,20 @@ struct ErrorCatalogTests {
         let english = try catalog("en")
         let welsh = try catalog("cy")
         let mapper = ErrorMessageMapper()
-        #expect(Set(Self.registered).count == 51)
-        for raw in Self.registered {
+        let registered = try registeredCodes()
+        #expect(Set(registered).count == registered.count)
+        for raw in registered {
             let key = "error_" + raw.lowercased()
             let englishRow = english.localizedString(forKey: key, value: nil, table: nil)
             let welshRow = welsh.localizedString(forKey: key, value: nil, table: nil)
-            #expect(englishRow != key, "\\(raw) has no English row")
-            #expect(welshRow != key && welshRow != englishRow, "\\(raw) has no Welsh row")
-            #expect(mapper.knows(ErrorCode(raw)), "\\(raw) is unknown to the error table")
+            #expect(englishRow != key, "\(raw) has no English row")
+            #expect(welshRow != key && welshRow != englishRow, "\(raw) has no Welsh row")
+            #expect(mapper.knows(ErrorCode(raw)), "\(raw) is unknown to the error table")
             #expect(mapper.map(.codeRefused(code: ErrorCode(raw))) != CoreUIStrings.genericError)
         }
     }
 }
-"""
+'''
 
 capability_output_example = """
 //
@@ -1040,13 +1060,16 @@ struct DeviceControlGateTests {
 
 preferences_output_example = """
 import Foundation
+import os
 import Testing
 import {Project}CorePreferences
+import {Project}CoreTesting
 
 @Suite("Preference transactions")
 struct PreferenceTransactionTests {
-    @Test("a named subscriber receives an injected write only from its own domain")
-    func changesAcrossInitializers() async throws {
+    @Test("a named subscriber receives equal and changed writes only from its domain",
+        arguments: [false, true])
+    func changesAcrossInitializers(equal: Bool) async throws {
         let name = "tests.preferences." + UUID().uuidString
         let otherName = name + ".other"
         let defaults = try #require(UserDefaults(suiteName: name))
@@ -1059,7 +1082,12 @@ struct PreferenceTransactionTests {
         let injected = UserDefaultsPreferencesRepository(suite: defaults)
         let unrelated = UserDefaultsPreferencesRepository(suite: other)
         let changes = named.changes
-        let expected = injected.update { $0.with(showMenuBarExtra: true) }
+        let expected = equal ? named.value : named.value.with(showMenuBarExtra: true)
+        if equal {
+            injected.set(expected)
+        } else {
+            _ = injected.update { _ in expected }
+        }
         unrelated.set(.defaults.with(lastRoute: "elsewhere"))
 
         let observed = await withTaskGroup(of: AppPreferences?.self) { group in
@@ -1076,6 +1104,85 @@ struct PreferenceTransactionTests {
         }
         #expect(observed == expected)
         #expect(named.value == expected)
+    }
+
+    @Test("an update can read a repository on an independent domain")
+    func updateReadsAnotherDomain() throws {
+        let sourceName = "tests.preferences." + UUID().uuidString
+        let targetName = "tests.preferences." + UUID().uuidString
+        let sourceSuite = try #require(UserDefaults(suiteName: sourceName))
+        let targetSuite = try #require(UserDefaults(suiteName: targetName))
+        defer {
+            sourceSuite.removePersistentDomain(forName: sourceName)
+            targetSuite.removePersistentDomain(forName: targetName)
+        }
+        let source = try #require(UserDefaultsPreferencesRepository(suiteName: sourceName))
+        let destination = try #require(UserDefaultsPreferencesRepository(suiteName: targetName))
+        source.set(.defaults.with(showMenuBarExtra: true))
+        let stored = destination.update { $0.with(showMenuBarExtra: source.value.showMenuBarExtra) }
+        #expect(stored.showMenuBarExtra)
+        #expect(destination.value == stored)
+
+        let entered = DispatchGroup()
+        let finished = DispatchGroup()
+        entered.enter()
+        entered.enter()
+        for (writer, reader) in [(destination, source), (source, destination)] {
+            DispatchQueue.global().async(group: finished) {
+                _ = writer.update { value in
+                    entered.leave()
+                    guard entered.wait(timeout: .now() + .seconds(2)) == .success else {
+                        return value
+                    }
+                    return value.with(firstRun: !reader.value.showMenuBarExtra)
+                }
+            }
+        }
+        guard finished.wait(timeout: .now() + .seconds(4)) == .success else {
+            Issue.record("Concurrent updates blocked while reading their opposite suites")
+            return
+        }
+        #expect(!source.value.firstRun && !destination.value.firstRun)
+    }
+
+    @Test("a corrupt frame logs one fallback across reads and an unrelated update")
+    func corruptFrameFallback() throws {
+        let name = "tests.preferences." + UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: name))
+        defer { defaults.removePersistentDomain(forName: name) }
+        let logger = RecordingLogger()
+        let writer = UserDefaultsPreferencesRepository(suite: defaults, logger: logger)
+        let reader = try #require(
+            UserDefaultsPreferencesRepository(suiteName: name, logger: logger)
+        )
+        #expect(reader.value.windowFrame == nil)
+        #expect(logger.entries.isEmpty)
+        defaults.set(Data([0, 1, 2]), forKey: PreferenceKeys.windowFrame)
+        #expect(reader.value.windowFrame == nil)
+        let stored = writer.update { $0.with(showMenuBarExtra: true) }
+        #expect(stored.showMenuBarExtra && stored.windowFrame == nil)
+        #expect(logger.entries.map { $0.event } == [.preferenceFallback])
+        #expect(logger.entries.first?.fields == [.preferenceKey(PreferenceKeys.windowFrame)])
+    }
+
+    @Test("a standalone store publishes its fallback after releasing the transaction")
+    func standaloneFrameDiagnostic() throws {
+        let name = "tests.preferences." + UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: name))
+        defer { defaults.removePersistentDomain(forName: name) }
+        let store = UserDefaultsPreferencesRepository(suite: defaults)
+        let count = OSAllocatedUnfairLock(initialState: 0)
+        let token = NotificationCenter.default.addObserver(
+            forName: UserDefaultsPreferencesRepository.windowFrameFallback,
+            object: store, queue: nil,
+        ) { _ in
+            #expect(store.value.showMenuBarExtra)
+            count.withLock { $0 += 1 }
+        }
+        defer { NotificationCenter.default.removeObserver(token) }
+        defaults.set(Data([0, 1, 2]), forKey: PreferenceKeys.windowFrame)
+        _ = store.update { $0.with(showMenuBarExtra: true) }
+        #expect(count.withLock { $0 } == 1)
     }
 
     @Test("repositories over the same domain preserve concurrent field changes")
@@ -1241,6 +1348,58 @@ struct EnrolmentValidatorTests {
             return
         }
         #expect(messages.map(\.field) == [.memberCode, .searchTerm])
+    }
+}
+'''
+
+button_size_example = '''
+import SwiftUI
+import Testing
+import {Project}CoreDesignSystem
+
+@Suite("Shared button control sizes")
+@MainActor
+struct ButtonControlSizeTests {
+    private struct Label: View {
+        @Environment(\.controlSize) private var size
+        let observe: (ControlSize) -> Void
+
+        var body: some View {
+            Text(verbatim: "Label").onAppear { observe(size) }
+        }
+    }
+
+    @Test("the label inherits the size the caller selects", arguments: [
+        ControlSize.regular, .small, .mini,
+    ])
+    func labelInheritsControlSize(_ size: ControlSize) {
+        var observed: ControlSize?
+        let button = {Project}Button(action: {}) {
+            Label { observed = $0 }
+        }
+        let host = SwiftUI.NSHostingView(rootView: button.controlSize(size))
+        host.layoutSubtreeIfNeeded()
+        #expect(observed == size)
+    }
+}
+'''
+
+clock_example = '''
+import Testing
+import {Project}CoreTesting
+
+@Suite("Fake clock")
+struct FakeClockTests {
+    @Test("a pre-cancelled sleep throws without advancing the clock")
+    func cancelledSleepPreservesInstant() async throws {
+        let clock = try FakeClock()
+        let start = clock.now()
+        let sleeper = Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            try await clock.sleep(for: .seconds(1))
+        }
+        await #expect(throws: CancellationError.self) { try await sleeper.value }
+        #expect(clock.now() == start)
     }
 }
 '''
