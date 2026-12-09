@@ -488,19 +488,49 @@ struct RenewalDetailViewModelTests {
                 deny: { _ in throw CancellationError() },
             )
         )
-        let effects = model.effects()
         await model.onEvent(.appeared)
         await model.onEvent(.reviewAcknowledged)
         await model.onEvent(.approveConfirmed)
         await model.onEvent(.closeClicked)
-        _ = model.effects()
-        var seen: [RenewalDetailUiEffect] = []
-        for await effect in effects {
-            seen.append(effect)
-        }
+        var effects = model.effects().makeAsyncIterator()
 
         let uri = try #require(URL(string: paymentUri))
-        #expect(seen == [.openPaymentApp(uri, expectedPackage: package), .dismiss])
+        #expect(await effects.next() == .openPaymentApp(uri, expectedPackage: package))
+        #expect(await effects.next() == .dismiss)
+    }
+
+    @Test("a collector cancelled while it performs an effect takes no later one; the next does")
+    func cancelledBusyCollectorTakesNoLaterEffect() async throws {
+        let model = try model(source(FakeApprovals(), listed: false))
+        await model.onEvent(.appeared)
+        let gate = ReadGate()
+        let history = EffectHistory()
+        let stream = model.effects()
+        let departed = Task {
+            for await effect in stream {
+                history.entries.append("old:\\(effect):\\(Task.isCancelled)")
+                if history.entries.count == 1 { await gate.read() }
+            }
+        }
+        await model.onEvent(.closeClicked)
+        while await !gate.isHolding() {
+            await Task.yield()
+        }
+        departed.cancel()
+        await model.onEvent(.closeClicked)
+        let replacement = model.effects()
+        await gate.release()
+        await departed.value
+
+        try #require(history.entries == ["old:dismiss:false"])
+        var effects = replacement.makeAsyncIterator()
+        #expect(await effects.next() == .dismiss)
+    }
+
+    /// The effects a collector performed, with whether its task was cancelled.
+    @MainActor
+    private final class EffectHistory {
+        var entries: [String] = []
     }
 }
 """
@@ -784,7 +814,7 @@ output_example = """
 //   an older read after a decision, a cancelled read, sign-in, Report for a non-retryable and an
 //   unknown retryable code, the empty Close, the approval kinds and their titles, a decision
 //   queued as the window closed, a read in flight during a failed decision, a reopened effect
-//   collector and a payment-app hand-off
+//   collector, a payment-app hand-off and a collector cancelled while it performed an effect
 //
 // ## Related Files
 // - `../../../Sources/{Project}Feature{Feature}/ViewModels/RenewalDetailViewModel.swift`: the model
@@ -1251,19 +1281,49 @@ struct RenewalDetailViewModelTests {
                 deny: { _ in throw CancellationError() },
             )
         )
-        let effects = model.effects()
         await model.onEvent(.appeared)
         await model.onEvent(.reviewAcknowledged)
         await model.onEvent(.approveConfirmed)
         await model.onEvent(.closeClicked)
-        _ = model.effects()
-        var seen: [RenewalDetailUiEffect] = []
-        for await effect in effects {
-            seen.append(effect)
-        }
+        var effects = model.effects().makeAsyncIterator()
 
         let uri = try #require(URL(string: paymentUri))
-        #expect(seen == [.openPaymentApp(uri, expectedPackage: package), .dismiss])
+        #expect(await effects.next() == .openPaymentApp(uri, expectedPackage: package))
+        #expect(await effects.next() == .dismiss)
+    }
+
+    @Test("a collector cancelled while it performs an effect takes no later one; the next does")
+    func cancelledBusyCollectorTakesNoLaterEffect() async throws {
+        let model = try model(source(FakeApprovals(), listed: false))
+        await model.onEvent(.appeared)
+        let gate = ReadGate()
+        let history = EffectHistory()
+        let stream = model.effects()
+        let departed = Task {
+            for await effect in stream {
+                history.entries.append("old:\\(effect):\\(Task.isCancelled)")
+                if history.entries.count == 1 { await gate.read() }
+            }
+        }
+        await model.onEvent(.closeClicked)
+        while await !gate.isHolding() {
+            await Task.yield()
+        }
+        departed.cancel()
+        await model.onEvent(.closeClicked)
+        let replacement = model.effects()
+        await gate.release()
+        await departed.value
+
+        try #require(history.entries == ["old:dismiss:false"])
+        var effects = replacement.makeAsyncIterator()
+        #expect(await effects.next() == .dismiss)
+    }
+
+    /// The effects a collector performed, with whether its task was cancelled.
+    @MainActor
+    private final class EffectHistory {
+        var entries: [String] = []
     }
 }
 """
@@ -1278,12 +1338,14 @@ route_identity_example = """
 //   reads, and therefore decides, the new approval
 // - `RenewalDetailFocusTests`: an unacknowledged review focuses the checkbox and a failure
 //   focuses Retry or Report
+// - `DecisionHoldControlTests`: a mounted Deny control whose Space release reaches another view
+//   after focus moved decides nothing, and a full hold decides once
 //
 // ## Related Files
 // - `../../../Sources/{Project}Feature{Feature}/Navigation/RenewalsNavigation.swift`: the builder
 //   that keys the Route with `.id(id)`
 // - `../../../Sources/{Project}Feature{Feature}/Windows/RenewalDetailRoute.swift`: the Route whose
-//   `@State` model the identity resets
+//   `@State` model the identity resets, and `DecisionHoldControl`
 //
 // ## Architecture Layer: Testing (feature)
 // ## Bounded Context: renewals
@@ -1300,6 +1362,7 @@ route_identity_example = """
 // Related_tickets: N/A
 //
 @testable import {Project}Feature{Feature}
+import AppKit
 import Foundation
 import SwiftUI
 import Testing
@@ -1412,6 +1475,124 @@ struct RenewalDetailFocusTests {
         #expect(RenewalDetailScreen.focus(for: .loading) == nil)
     }
 }
+
+@Suite("Decision hold control", .serialized)
+@MainActor
+struct DecisionHoldControlTests {
+    /// Another view in the same window that keyboard focus can move to; it counts its key-ups.
+    private final class OtherView: NSView {
+        private(set) var keyUps: Int = 0
+
+        override var acceptsFirstResponder: Bool { true }
+
+        override func keyUp(with event: NSEvent) {
+            keyUps += 1
+        }
+    }
+
+    /// The decisions a mounted control raised.
+    @MainActor
+    private final class Decisions {
+        var count: Int = 0
+    }
+
+    /// A Deny control mounted in a window beside another focusable view, with its hold focused.
+    private struct Mounted {
+        let window: NSWindow
+        let hold: HoldResponderView
+        let other: OtherView
+        let decisions: Decisions
+    }
+
+    private func mountDeny() async throws -> Mounted {
+        let decisions = Decisions()
+        let control = DecisionHoldControl(
+            label: .plain("Deny"),
+            isPrimary: false,
+            identifier: RenewalsTags.denyButton,
+            isEnabled: true,
+            onHoldCompleted: { decisions.count += 1 },
+        )
+        let window = NSWindow(
+            contentRect: CGRect(x: 0, y: 0, width: 400, height: 200),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: true,
+        )
+        let content = NSView(frame: CGRect(x: 0, y: 0, width: 400, height: 200))
+        let host = SwiftUI.NSHostingView(rootView: control)
+        host.frame = content.bounds
+        let other = OtherView(frame: CGRect(x: 0, y: 0, width: 10, height: 10))
+        content.addSubview(host)
+        content.addSubview(other)
+        window.contentView = content
+        var found: HoldResponderView?
+        for _ in 0..<200 where found == nil {
+            host.layoutSubtreeIfNeeded()
+            found = Self.holdView(in: host)
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let hold = try #require(found)
+        try #require(window.makeFirstResponder(hold))
+        return Mounted(window: window, hold: hold, other: other, decisions: decisions)
+    }
+
+    private static func holdView(in view: NSView) -> HoldResponderView? {
+        if let hold = view as? HoldResponderView {
+            return hold
+        }
+        return view.subviews.lazy.compactMap { holdView(in: $0) }.first
+    }
+
+    private func space(_ type: NSEvent.EventType, in window: NSWindow) throws -> NSEvent {
+        try #require(
+            NSEvent.keyEvent(
+                with: type,
+                location: .zero,
+                modifierFlags: [],
+                timestamp: ProcessInfo.processInfo.systemUptime,
+                windowNumber: window.windowNumber,
+                context: nil,
+                characters: " ",
+                charactersIgnoringModifiers: " ",
+                isARepeat: false,
+                keyCode: 49,
+            )
+        )
+    }
+
+    @Test("Space released at 191 ms after focus moved to another view decides nothing")
+    func focusMoveBeforeReleaseDecidesNothing() async throws {
+        let mounted = try await mountDeny()
+        defer { mounted.window.contentView = nil }
+        let pressed = ContinuousClock.now
+        mounted.window.sendEvent(try space(.keyDown, in: mounted.window))
+        #expect(mounted.hold.isHolding)
+        try await Task.sleep(for: .milliseconds(55))
+        #expect(mounted.window.makeFirstResponder(mounted.other))
+        try await Task.sleep(until: pressed + .milliseconds(191), clock: .continuous)
+        mounted.window.sendEvent(try space(.keyUp, in: mounted.window))
+        #expect(mounted.other.keyUps == 1)
+        #expect(!mounted.hold.isHolding)
+
+        try await Task.sleep(for: .milliseconds(700))
+        #expect(mounted.decisions.count == 0)
+    }
+
+    @Test("Space held past the hold on the focused Deny control decides once, never sooner")
+    func fullHoldDecidesOnce() async throws {
+        let mounted = try await mountDeny()
+        defer { mounted.window.contentView = nil }
+        let pressed = ContinuousClock.now
+        mounted.window.sendEvent(try space(.keyDown, in: mounted.window))
+        for _ in 0..<300 where mounted.decisions.count == 0 {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(ContinuousClock.now - pressed >= .milliseconds(600))
+        mounted.window.sendEvent(try space(.keyUp, in: mounted.window))
+        #expect(mounted.decisions.count == 1)
+    }
+}
 """
 
 sign_in_tests_example = """
@@ -1421,8 +1602,10 @@ sign_in_tests_example = """
 //
 // ## Provides
 // - `SignInViewModelTests`: a valid number and code sign in; an invalid number or code makes no
-//   call; a refused code stays on the code step with its own text; Send a new code returns to the
-//   number; the Settings destination renders the sign-in form
+//   call; a refused code stays on the code step with its own text, and any other refusal shows
+//   the error table's text; a call cancelled in flight changes nothing; Send a new code returns
+//   to the number; both Settings destinations render the Settings page, Report's at its support
+//   section
 //
 // ## Related Files
 // - `../../../Sources/{Project}FeaturePreferences/ViewModels/SignInViewModel.swift`: the model
@@ -1502,8 +1685,82 @@ struct SignInViewModelTests {
         #expect(model.message == nil)
     }
 
-    @Test("the Settings destination an authentication refusal opens renders the sign-in form")
-    func settingsDestinationIsTheSignInForm() {
+    @Test("a refusal other than a wrong or expired code shows the error table's text")
+    func otherRefusalIsNotAWrongCode() async {
+        let members = FakeMembers()
+        let model = model(members)
+        await model.sendCode(to: "+447700900123")
+        await members.failNextVerifyWithCodeRefused()
+        await model.verify("123456")
+        let wrongCode = model.message
+
+        let storeLocked = SdkError.codeRefused(code: ErrorCodes.storeLocked)
+        await members.failNext(with: storeLocked)
+        await model.verify("123456")
+        guard case .code = model.step else {
+            Issue.record("A refused verification must stay on the code step")
+            return
+        }
+        #expect(model.message == ErrorMessageMapper().map(storeLocked))
+        #expect(model.message != wrongCode)
+    }
+
+    @Test(
+        "a sign-in cancelled in flight changes nothing when it returns or throws",
+        arguments: [nil, ErrorCodes.storeLocked, ErrorCodes.unauthenticated] as [ErrorCode?],
+    )
+    func cancelledSignInChangesNothing(failure: ErrorCode?) async {
+        let members = HeldMembers()
+        if let failure { await members.failNext(with: failure) }
+        let model = SignInViewModel(members: members, messages: ErrorMessageMapper())
+        let send = Task { await model.sendCode(to: "+447700900123") }
+        while await !members.isHolding {
+            await Task.yield()
+        }
+        send.cancel()
+        await members.release()
+        await send.value
+        #expect(model.step == .phone)
+        #expect(model.message == nil)
+        #expect(!model.isSubmitting)
+    }
+
+    @Test(
+        "a verification cancelled in flight changes nothing when it returns or throws",
+        arguments: [nil, ErrorCodes.storeLocked, ErrorCodes.unauthenticated] as [ErrorCode?],
+    )
+    func cancelledVerificationChangesNothing(failure: ErrorCode?) async {
+        let members = HeldMembers()
+        let model = SignInViewModel(members: members, messages: ErrorMessageMapper())
+        let send = Task { await model.sendCode(to: "+447700900123") }
+        while await !members.isHolding {
+            await Task.yield()
+        }
+        await members.release()
+        await send.value
+        guard case .code = model.step else {
+            Issue.record("Expected the code step")
+            return
+        }
+
+        if let failure { await members.failNext(with: failure) }
+        let verify = Task { await model.verify("123456") }
+        while await !members.isHolding {
+            await Task.yield()
+        }
+        verify.cancel()
+        await members.release()
+        await verify.value
+        guard case .code = model.step else {
+            Issue.record("A cancelled verification must not sign the person in")
+            return
+        }
+        #expect(model.message == nil)
+        #expect(!model.isSubmitting)
+    }
+
+    @Test("both Settings destinations render the Settings page, and .support focuses its export")
+    func settingsDestinationsRenderTheSettingsPage() throws {
         let ports = Ports()
         let dependencies = PreferencesDependencies(
             diagnostics: ports,
@@ -1515,12 +1772,51 @@ struct SignInViewModelTests {
             messages: ErrorMessageMapper(),
             logger: RecordingLogger(),
         )
-        let view = PreferencesNavigation.view(
-            for: .list,
-            dependencies: dependencies,
-            callbacks: PreferencesCallbacks(),
-        )
-        #expect(String(describing: type(of: view)).contains("SignInRoute"))
+        for destination in [PreferencesDestination.list, .support] {
+            let view = PreferencesNavigation.view(
+                for: destination,
+                dependencies: dependencies,
+                callbacks: PreferencesCallbacks(),
+            )
+            let settings = try #require(view as? SettingsRoute)
+            #expect(settings.destination == destination)
+        }
+    }
+
+    /// Holds each member call until the test releases it, then answers like the SDK's fake.
+    private actor HeldMembers: Members {
+        private let fake = FakeMembers()
+        private var held: CheckedContinuation<Void, Never>?
+        private(set) var isHolding: Bool = false
+
+        func failNext(with code: ErrorCode) async {
+            await fake.failNext(with: .codeRefused(code: code))
+        }
+
+        func language() async -> LanguageTag { await fake.language() }
+
+        func setLanguage(tag: LanguageTag) async throws { try await fake.setLanguage(tag: tag) }
+
+        func signIn(phone: PhoneNumber) async throws -> OtpChallenge {
+            await hold()
+            return try await fake.signIn(phone: phone)
+        }
+
+        func verifyOtp(challenge: OtpChallenge, code: OtpCode) async throws {
+            await hold()
+            try await fake.verifyOtp(challenge: challenge, code: code)
+        }
+
+        func release() {
+            isHolding = false
+            held?.resume()
+            held = nil
+        }
+
+        private func hold() async {
+            isHolding = true
+            await withCheckedContinuation { held = $0 }
+        }
     }
 
     /// The inert diagnostics and login-item ports the destination needs and never calls.

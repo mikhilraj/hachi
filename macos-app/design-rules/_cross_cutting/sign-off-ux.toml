@@ -39,13 +39,13 @@ one_feature = "all sign-off kinds render through one feature; the per-kind check
 one_case_per_kind = "the UiState has one content case per kind; a new kind is a case, not a second window"
 kind_kept = "the review keeps the SDK's approval kind: each kind the build knows renders its own title and checklist, and a kind it does not know is the unsupported state with Close only, never another kind's review"
 two_step = "the review is acknowledged first, then the hold completes the decision; a single click is never a decision"
-hold = "600 ms, a {Feature}PresentationConstants constant; the control shows progress while it is held and cancels on release"
+hold = "600 ms, a {Feature}PresentationConstants constant; the control shows progress while it is held, and {Project}CoreUI's HoldResponder ends a hold without a decision on release, whichever view receives the release, when focus moves to another view, when the window resigns key or when the control leaves its window, and checks again that the control still has focus before it decides"
 never_preselected = "no control is pre-selected or auto-approved; the initial state has no chosen decision"
 disabled_while_busy = "the decision controls are disabled while a call is in flight or the item is not pending"
 no_second_click = "after the hold completes the window keeps the result on screen until Close; a second confirm click is a finding"
 interrupted = "a decision interrupted by cancellation never leaves the window submitting: the model moves to loading and emits reconcile, and the Route's live effect task re-reads the authoritative approval before any decision control is enabled again, even when the decision's own task was cancelled"
 stale_read = "only the newest read assigns, and never over a decision in flight or a decision outcome, so an older Retry cannot reopen a decided window; a decision takes a read generation too, so a read in flight when it starts never replaces its outcome or its failure, on the success path and the error path alike"
-departed_window = "a hold, a keyboard hold or an assistive activation that completes after its window disappeared decides nothing: the control's key task ends on disappearance, the Route's event sink refuses every later event, and a decision already queued when the sink closes is cancelled before it starts; the model also checks its task's cancellation before the SDK call, so a queued decision never reaches the next approval's window"
+departed_window = "a hold, a keyboard hold or an assistive activation that completes after its window disappeared decides nothing: the hold ends when the control leaves its window, the Route's event sink refuses every later event, and a decision already queued when the sink closes is cancelled before it starts; the model also checks its task's cancellation before the SDK call, so a queued decision never reaches the next approval's window"
 history = "the history is read-only across kinds; it never offers the decision control"
 
 [idempotency]
@@ -66,14 +66,14 @@ never_block = "a failed or unavailable credential never blocks the sign-off perm
 site = "the sign-off feature's Components/DeviceCredentialGate.swift is the only LocalAuthentication importer"
 
 [accessibility]
-keyboard = "Space held for 600 ms is the keyboard equivalent; while it is held the control's accessibilityValue reports the progress in the feature's announced steps"
+keyboard = "Space held for 600 ms while the control has keyboard focus is the keyboard equivalent; a release before then, focus moving to another view or the window resigning key ends it without a decision, so an early release never decides; while it is held the control's accessibilityValue reports the progress in the feature's announced steps"
 voiceover = "VoiceOver gets the two-tap equivalent: the first activation arms the control and its value announces the second step, and a second activation completes it"
 switch_control = "the same two-tap equivalent works with Switch Control; a hold-only control is a finding"
 announcement = "the result and the terminal code are announced once"
 
 [handoff]
 model = "a decision that returns a hand-off carries the SDK's value; it is not a URL the app builds"
-open = "the model passes the SDK's full expected origin with a web hand-off, and the Route opens it through {Project}CoreUI's launcher only when the scheme, host and effective port match; a payment-app hand-off (a payment URI and an expected package, no web URL) is passed with the expected package, and the launcher opens it only in the application whose bundle identifier is that package; neither result is proof of payment (app-review-policy.toml [mas_rules] payments)"
+open = "the model passes the SDK's full expected origin with a web hand-off, and the Route opens it through {Project}CoreUI's launcher only when the scheme, host and effective port match; a payment-app hand-off (a payment URI and an expected package, no web URL) is passed with the expected package, and the launcher finds the application by that bundle identifier and opens the URI only there, whether or not it is the URI's default handler; a hand-off the launcher could not open raises an alert, never a silent stop; neither result is proof of payment (app-review-policy.toml [mas_rules] payments)"
 no_field = "the app renders no card, PIN or payment-secret field"
 
 [invariant]
@@ -116,9 +116,8 @@ final class RenewalDetailViewModel {
     private let mapper: RenewalReviewUiMapper
     private let messages: ErrorMessageMapper
     private let logger: Logger
+    private let effectQueue = EffectQueue<RenewalDetailUiEffect>()
 
-    @ObservationIgnored private var continuation: AsyncStream<RenewalDetailUiEffect>.Continuation?
-    @ObservationIgnored private var undelivered: [RenewalDetailUiEffect] = []
     @ObservationIgnored private var readGeneration = 0
 
     init(
@@ -135,20 +134,8 @@ final class RenewalDetailViewModel {
         self.logger = logger
     }
 
-    deinit {
-        continuation?.finish()
-    }
-
     func effects() -> AsyncStream<RenewalDetailUiEffect> {
-        continuation?.finish()
-        let (stream, continuation) = AsyncStream.makeStream(
-            of: RenewalDetailUiEffect.self,
-            bufferingPolicy: .unbounded,
-        )
-        undelivered.forEach { continuation.yield($0) }
-        undelivered.removeAll()
-        self.continuation = continuation
-        return stream
+        effectQueue.stream()
     }
 
     func onEvent(_ event: RenewalDetailUiEvent) async {
@@ -203,7 +190,9 @@ final class RenewalDetailViewModel {
     private func decide(
         _ call: @Sendable (ApprovalId) async throws -> RenewalDetailSource.Receipt,
     ) async {
-        guard case .review(_, true) = state, !Task.isCancelled else { return }
+        guard case .review(let model, true) = state, model.status == .pending,
+            !Task.isCancelled
+        else { return }
         readGeneration += 1
         state = .submitting
         do {
@@ -235,10 +224,7 @@ final class RenewalDetailViewModel {
     }
 
     private func emit(_ effect: RenewalDetailUiEffect) {
-        if let continuation, case .enqueued = continuation.yield(effect) {
-            return
-        }
-        undelivered.append(effect)
+        effectQueue.send(effect)
     }
 
     private func report() {

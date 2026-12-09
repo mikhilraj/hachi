@@ -371,21 +371,28 @@ struct MoneyFormatterTests {
 route_support_example = """
 //
 // # Route Support Tests
-// The Route event sink, the link launcher's destination checks and the secure window's sharing.
+// The Route event sink and effect queue, the hold responder, the link launcher's destination
+// checks, the secure window's sharing and the window restoration.
 //
 // ## Provides
 // - `EventTasksTests`: a finished task drops its handle, `close()` cancels the running task, an
 //   event raised after `close()` never runs, and an event queued before `close()` never starts,
 //   so a late hold timer or a queued decision decides nothing
+// - `EffectQueueTests`: a collector cancelled while it performs an effect takes no later one, and
+//   an effect no live collector took goes to the next collector once
+// - `HoldResponderTests`: an early release, the window resigning key, the control leaving its
+//   window or a key-up another responder receives ends a hold unfinished; a full hold completes
 // - `LinkLauncherOriginTests`: a web hand-off opens only with the expected scheme, host and
-//   effective port, and a payment-app hand-off only in the expected package's application
+//   effective port, and a payment-app hand-off only in the expected package's application, found
+//   by its bundle identifier when it is not the default handler
 // - `SecureWindowSharingTests`: a mounted secure view turns sharing off, and the window gets its
 //   own sharing type back only when the last secure view leaves
 // - `WindowPlacementTests`: an off-screen restored frame is clamped onto a visible screen
+// - `WindowRestorationTests`: a repeated update preserves the manual position of each window
 //
 // ## Related Files
-// - `../../Sources/{Project}CoreUI/Components/WindowAccessor.swift`: `EventTasks`,
-//   `LinkLauncher`, `SecureWindow` and `WindowPlacement`
+// - `../../Sources/{Project}CoreUI/Components/WindowAccessor.swift`: `EventTasks`, `EffectQueue`,
+//   `HoldResponder`, `LinkLauncher`, `SecureWindow`, `WindowAccessor` and `WindowPlacement`
 //
 // ## Architecture Layer: Testing (unit)
 // ## Bounded Context: presentation support
@@ -477,6 +484,214 @@ struct EventTasksTests {
     }
 }
 
+@Suite("Effect queue")
+@MainActor
+struct EffectQueueTests {
+    /// Holds a collector inside the effect it performs until the test releases it.
+    private actor Gate {
+        private var held: CheckedContinuation<Void, Never>?
+        private(set) var isHolding: Bool = false
+
+        func hold() async {
+            isHolding = true
+            await withCheckedContinuation { held = $0 }
+        }
+
+        func release() {
+            held?.resume()
+            held = nil
+        }
+    }
+
+    /// The effects a collector performed, with whether its task was cancelled.
+    @MainActor
+    private final class History {
+        var entries: [String] = []
+    }
+
+    @Test("a collector cancelled while it performs an effect takes no later one; the next does")
+    func cancelledBusyCollectorTakesNoLaterEffect() async throws {
+        let queue = EffectQueue<String>()
+        let gate = Gate()
+        let history = History()
+        let stream = queue.stream()
+        let departed = Task {
+            for await effect in stream {
+                history.entries.append("old:\\(effect):\\(Task.isCancelled)")
+                if history.entries.count == 1 { await gate.hold() }
+            }
+        }
+        queue.send("dismiss")
+        while await !gate.isHolding {
+            await Task.yield()
+        }
+        departed.cancel()
+        queue.send("dismiss")
+        let replacement = queue.stream()
+        await gate.release()
+        await departed.value
+
+        try #require(history.entries == ["old:dismiss:false"])
+        var effects = replacement.makeAsyncIterator()
+        #expect(await effects.next() == "dismiss")
+    }
+
+    @Test("a waiting collector that is cancelled ends, and the next collector takes every effect")
+    func cancelledWaitingCollectorLeavesTheEffects() async {
+        let queue = EffectQueue<Int>()
+        let first = queue.stream()
+        let waiting = Task {
+            var effects = first.makeAsyncIterator()
+            return await effects.next()
+        }
+        for _ in 0..<10 {
+            await Task.yield()
+        }
+        waiting.cancel()
+        #expect(await waiting.value == nil)
+        queue.send(1)
+        queue.send(2)
+        var effects = queue.stream().makeAsyncIterator()
+        #expect(await effects.next() == 1)
+        #expect(await effects.next() == 2)
+    }
+}
+
+@Suite("Hold responder", .serialized)
+@MainActor
+struct HoldResponderTests {
+    /// What the mounted responder reported.
+    @MainActor
+    private final class Report {
+        var completions: Int = 0
+        var unfinished: Int = 0
+    }
+
+    /// Consumes key-up before the focused view can receive it.
+    private final class ReleaseInterceptingWindow: NSWindow {
+        override func sendEvent(_ event: NSEvent) {
+            if event.type != .keyUp { super.sendEvent(event) }
+        }
+    }
+
+    private func mount(in window: NSWindow = NSWindow()) throws
+        -> (NSWindow, HoldResponderView, Report)
+    {
+        let report = Report()
+        let hold = HoldResponderView(frame: CGRect(x: 0, y: 0, width: 120, height: 28))
+        hold.duration = .milliseconds(600)
+        hold.steps = 4
+        hold.onProgress = { percent in
+            if percent == nil {
+                report.unfinished += 1
+            }
+        }
+        hold.onComplete = { report.completions += 1 }
+        hold.isEnabled = true
+        let content = NSView(frame: CGRect(x: 0, y: 0, width: 200, height: 100))
+        window.contentView = content
+        content.addSubview(hold)
+        try #require(window.makeFirstResponder(hold))
+        return (window, hold, report)
+    }
+
+    private func space(_ type: NSEvent.EventType, windowNumber: Int) throws -> NSEvent {
+        try #require(
+            NSEvent.keyEvent(
+                with: type,
+                location: .zero,
+                modifierFlags: [],
+                timestamp: ProcessInfo.processInfo.systemUptime,
+                windowNumber: windowNumber,
+                context: nil,
+                characters: " ",
+                charactersIgnoringModifiers: " ",
+                isARepeat: false,
+                keyCode: 49,
+            )
+        )
+    }
+
+    @Test("Space released on the control before the hold ends it unfinished")
+    func earlyReleaseEndsTheHold() async throws {
+        let (window, hold, report) = try mount()
+        window.sendEvent(try space(.keyDown, windowNumber: window.windowNumber))
+        #expect(hold.isHolding)
+        try await Task.sleep(for: .milliseconds(191))
+        window.sendEvent(try space(.keyUp, windowNumber: window.windowNumber))
+        #expect(!hold.isHolding)
+        try await Task.sleep(for: .milliseconds(700))
+        #expect(report.completions == 0)
+        #expect(report.unfinished == 1)
+    }
+
+    @Test("a Space release another responder receives ends the hold through the key-up monitor")
+    func releaseElsewhereEndsTheHold() async throws {
+        let (window, hold, report) = try mount(in: ReleaseInterceptingWindow())
+        window.sendEvent(try space(.keyDown, windowNumber: window.windowNumber))
+        #expect(hold.isHolding)
+        NSApplication.shared.sendEvent(try space(.keyUp, windowNumber: window.windowNumber))
+        #expect(!hold.isHolding)
+        try await Task.sleep(for: .milliseconds(700))
+        #expect(report.completions == 0)
+        #expect(window.firstResponder === hold)
+    }
+
+    @Test("the window resigning key ends the hold")
+    func windowResigningKeyEndsTheHold() async throws {
+        let (window, hold, report) = try mount()
+        window.sendEvent(try space(.keyDown, windowNumber: window.windowNumber))
+        NotificationCenter.default.post(name: NSWindow.didResignKeyNotification, object: window)
+        #expect(!hold.isHolding)
+        try await Task.sleep(for: .milliseconds(700))
+        #expect(report.completions == 0)
+    }
+
+    @Test("the control leaving its window ends the hold")
+    func leavingTheWindowEndsTheHold() async throws {
+        let (window, hold, report) = try mount()
+        window.sendEvent(try space(.keyDown, windowNumber: window.windowNumber))
+        hold.removeFromSuperview()
+        #expect(!hold.isHolding)
+        try await Task.sleep(for: .milliseconds(700))
+        #expect(report.completions == 0)
+    }
+
+    @Test("a press held past the hold completes once, and a press released early never does")
+    func pressHoldCompletesOnlyWhenHeld() async throws {
+        let (window, hold, report) = try mount()
+        let press = { (type: NSEvent.EventType) in
+            NSEvent.mouseEvent(
+                with: type,
+                location: CGPoint(x: 10, y: 10),
+                modifierFlags: [],
+                timestamp: ProcessInfo.processInfo.systemUptime,
+                windowNumber: window.windowNumber,
+                context: nil,
+                eventNumber: 0,
+                clickCount: 1,
+                pressure: 1,
+            )
+        }
+        let down = try #require(press(.leftMouseDown))
+        let up = try #require(press(.leftMouseUp))
+        hold.mouseDown(with: down)
+        try await Task.sleep(for: .milliseconds(191))
+        hold.mouseUp(with: up)
+        try await Task.sleep(for: .milliseconds(700))
+        #expect(report.completions == 0)
+
+        let pressed = ContinuousClock.now
+        hold.mouseDown(with: down)
+        for _ in 0..<300 where report.completions == 0 {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(ContinuousClock.now - pressed >= .milliseconds(600))
+        hold.mouseUp(with: up)
+        #expect(report.completions == 1)
+    }
+}
+
 @Suite("Link launcher origin")
 @MainActor
 struct LinkLauncherOriginTests {
@@ -498,11 +713,89 @@ struct LinkLauncherOriginTests {
     }
 
     @Test("a payment-app URI opens nothing without the expected package's application")
-    func paymentAppNeedsTheExpectedPackage() throws {
+    func paymentAppNeedsTheExpectedPackage() async throws {
         let unhandled = try #require(URL(string: "{project}-unregistered-pay://checkout"))
         let otherApplication = try #require(URL(string: "https://pay.example.org/checkout"))
-        #expect(!LinkLauncher.openPaymentApp(unhandled, expectedPackage: "org.example.pay"))
-        #expect(!LinkLauncher.openPaymentApp(otherApplication, expectedPackage: "org.example.pay"))
+        for url in [unhandled, otherApplication] {
+            let opened = await LinkLauncher.openPaymentApp(url, expectedPackage: "org.example.pay")
+            #expect(!opened)
+        }
+    }
+
+    /// The URL and the application each launch asked for.
+    @MainActor
+    private final class Launches {
+        var opened: [[URL]] = []
+    }
+
+    @Test("a payment-app URI opens in the expected application when another is the default")
+    func paymentAppOpensTheExpectedNonDefaultHandler() async throws {
+        let uri = try #require(URL(string: "examplepay://checkout?reference=LN-1042"))
+        let expected = URL(fileURLWithPath: "/Applications/Example Pay.app")
+        let other = URL(fileURLWithPath: "/Applications/Other Pay.app")
+        let launches = Launches()
+        let workspace = ApplicationWorkspace(
+            applicationURL: { $0 == "org.example.pay" ? expected : nil },
+            handlers: { _ in [other, expected] },
+            open: { url, application in
+                launches.opened.append([url, application])
+                return true
+            },
+        )
+        let opened = await LinkLauncher.openPaymentApp(
+            uri,
+            expectedPackage: "org.example.pay",
+            workspace: workspace,
+        )
+        #expect(opened)
+        #expect(launches.opened == [[uri, expected]])
+    }
+
+    @Test("a payment-app URI opens nothing when the expected application is missing or declines it")
+    func paymentAppMissingOrUnhandledOpensNothing() async throws {
+        let uri = try #require(URL(string: "examplepay://checkout?reference=LN-1042"))
+        let expected = URL(fileURLWithPath: "/Applications/Example Pay.app")
+        let other = URL(fileURLWithPath: "/Applications/Other Pay.app")
+        let launches = Launches()
+        let missing = ApplicationWorkspace(
+            applicationURL: { _ in nil },
+            handlers: { _ in [other] },
+            open: { url, application in
+                launches.opened.append([url, application])
+                return true
+            },
+        )
+        let declining = ApplicationWorkspace(
+            applicationURL: { _ in expected },
+            handlers: { _ in [other] },
+            open: { url, application in
+                launches.opened.append([url, application])
+                return true
+            },
+        )
+        for workspace in [missing, declining] {
+            let opened = await LinkLauncher.openPaymentApp(
+                uri,
+                expectedPackage: "org.example.pay",
+                workspace: workspace,
+            )
+            #expect(!opened)
+        }
+        #expect(launches.opened.isEmpty)
+
+        let failed = ApplicationWorkspace(
+            applicationURL: { _ in expected },
+            handlers: { _ in [expected] },
+            open: { url, application in
+                launches.opened.append([url, application])
+                return false
+            },
+        )
+        let opened = await LinkLauncher.openPaymentApp(
+            uri, expectedPackage: "org.example.pay", workspace: failed,
+        )
+        #expect(!opened)
+        #expect(launches.opened == [[uri, expected]])
     }
 }
 
@@ -578,6 +871,28 @@ struct WindowPlacementTests {
         let oversized = CGRect(x: -100, y: -100, width: 5000, height: 4000)
         #expect(WindowPlacement.clamp(oversized, to: [main]) == main)
         #expect(WindowPlacement.clamp(oversized, to: []) == nil)
+    }
+}
+
+@Suite("Window restoration")
+@MainActor
+struct WindowRestorationTests {
+    @Test("a once-per-window restoration never moves back a window the person moved later")
+    func restorationRunsOncePerWindow() {
+        let screen = CGRect(x: 0, y: 0, width: 1200, height: 800)
+        let stored = CGRect(x: 200, y: 200, width: 400, height: 300)
+        let moved = CGPoint(x: -40, y: 100)
+        for _ in 0..<2 {
+            let window = NSWindow(
+                contentRect: stored, styleMask: [.borderless], backing: .buffered, defer: true,
+            )
+            window.setFrameOrigin(moved)
+            WindowPlacement.keepVisible(window, fallback: stored, on: [screen])
+            #expect(window.frame == stored)
+            window.setFrameOrigin(moved)
+            WindowPlacement.keepVisible(window, fallback: stored, on: [screen])
+            #expect(window.frame.origin == moved)
+        }
     }
 }
 """

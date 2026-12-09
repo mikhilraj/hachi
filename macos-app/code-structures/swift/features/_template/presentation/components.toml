@@ -442,6 +442,10 @@ import {Project}FeatureRenewals
 /// - `dependencies: AppDependencies`: the graph the feature builders receive
 /// - `routeOverride: AppRoute?`: the Settings scene's fixed route, or nil for the current route
 ///
+/// Settings Window: the fixed Settings route belongs to the separate Settings window. It
+/// consumes no main-window request, and its Close closes that window and never moves the main
+/// window's route.
+///
 /// Window Chrome: none: `RootScene` and the feature Route own the chrome and the size.
 ///
 /// State: the window owns its help sheet and file error alert. AppState holds pending requests.
@@ -478,6 +482,7 @@ struct RootView: View {
     let routeOverride: AppRoute?
 
     @Environment(\\.theme) private var theme
+    @Environment(\\.dismissWindow) private var dismissWindow
     @State private var showingHelp = false
     @State private var showingFileError = false
 
@@ -498,7 +503,7 @@ struct RootView: View {
             case .updateRequired, .coreIncompatible, .startFailed:
                 BlockingGateView(state: state)
             case .ready:
-                if routeOverride == .settings {
+                if isSettingsWindow {
                     routedContent
                 } else {
                     ZStack { routedContent }
@@ -526,6 +531,22 @@ struct RootView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    /// Whether this view is the separate Settings window's content.
+    private var isSettingsWindow: Bool {
+        if case .settings = routeOverride { return true }
+        return false
+    }
+
+    /// The preferences callbacks: the main window's shared ones, or, in the separate Settings
+    /// window, a Close that closes that window and leaves the main window's route as it is.
+    static func preferencesCallbacks(
+        shared: PreferencesCallbacks,
+        inSettingsWindow: Bool,
+        closeWindow: @escaping @MainActor () -> Void,
+    ) -> PreferencesCallbacks {
+        inSettingsWindow ? PreferencesCallbacks(onBack: closeWindow) : shared
     }
 
     private func present(_ panel: AppPanel) {
@@ -563,11 +584,15 @@ struct RootView: View {
                 dependencies: dependencies.fines,
                 callbacks: state.callbacks.fines,
             )
-        case .settings:
+        case .settings(let destination):
             PreferencesNavigation.view(
-                for: .list,
+                for: destination,
                 dependencies: dependencies.preferences,
-                callbacks: state.callbacks.preferences,
+                callbacks: Self.preferencesCallbacks(
+                    shared: state.callbacks.preferences,
+                    inSettingsWindow: isSettingsWindow,
+                    closeWindow: { dismissWindow() },
+                ),
             )
         }
     }
@@ -583,12 +608,17 @@ coreui_output_example = """
 // - `StatusDisplayPresenting`: the label, symbol and tone a display status exposes
 // - `SecureWindow`: the wrapper that turns the sharing type off while it is in a window, restores
 //   the window's own type when the last secure view leaves, and covers the snapshot
-// - `WindowAccessor`: the AppKit bridge that gives a Route its hosting window
+// - `WindowAccessor`: the AppKit bridge that gives a Route its hosting window on each update
 // - `WindowPlacement`: the restoration path's clamp that keeps a window on a visible screen
-// - `FilePanelLauncher`: the receipts-folder picker and bookmark builder
+// - `FilePanelLauncher`: the receipts-folder picker and bookmark builder, and the save panel the
+//   diagnostics export writes through
 // - `LinkLauncher`: the expected-origin HTTPS URL opener and the expected-package payment-app
 //   opener
+// - `ApplicationWorkspace`: the application lookup and launch the payment-app opener uses
+// - `HoldResponder`, `HoldResponderView`: the AppKit responder that runs a hold-to-decide
+//   control's pointer and Space holds
 // - `ObserveEffects`: the modifier that opens and consumes a ViewModel's one-shot effect stream
+// - `EffectQueue`: a ViewModel's one-shot effects, kept until a live collector takes each one
 // - `EventTasks`: a Route's event sink, closed when the Route disappears
 //
 // ## Related Files
@@ -694,11 +724,18 @@ public struct WindowAccessor: NSViewRepresentable {
 /// Domain_expert: macOS Platform Lead
 /// Related_tickets: N/A
 public enum WindowPlacement {
+    @MainActor private static let restoredWindows = NSHashTable<NSWindow>.weakObjects()
+
     /// Clamps a window that is not wholly on a visible screen; the fallback, a validated stored
     /// frame, replaces the window's own frame when there is one.
     @MainActor
-    public static func keepVisible(_ window: NSWindow, fallback: CGRect?) {
-        let screens = NSScreen.screens.map(\\.visibleFrame)
+    public static func keepVisible(
+        _ window: NSWindow,
+        fallback: CGRect?,
+        on screens: [CGRect] = NSScreen.screens.map(\\.visibleFrame),
+    ) {
+        guard !screens.isEmpty, !restoredWindows.contains(window) else { return }
+        restoredWindows.add(window)
         guard !isVisible(window.frame, on: screens),
             let frame = clamp(fallback ?? window.frame, to: screens)
         else {
@@ -737,7 +774,8 @@ public enum WindowPlacement {
     }
 }
 
-/// Selects and immediately bookmarks the folder used for receipts.
+/// Selects and immediately bookmarks the folder used for receipts, and saves the redacted
+/// diagnostics export where the person chooses.
 public enum FilePanelLauncher {
     @MainActor
     public static func chooseReceiptsFolder() throws -> SecurityScopedBookmark? {
@@ -748,11 +786,23 @@ public enum FilePanelLauncher {
         let data = try url.bookmarkData(options: .withSecurityScope)
         return SecurityScopedBookmark(data: data, isStale: false)
     }
+
+    /// Asks where to save already-redacted diagnostics text and writes it there in one atomic
+    /// write; false when the person cancels the panel.
+    @MainActor
+    public static func saveDiagnostics(_ text: String, suggestedName: String) throws -> Bool {
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = suggestedName
+        guard panel.runModal() == .OK, let url = panel.url else { return false }
+        try Data(text.utf8).write(to: url, options: .atomic)
+        return true
+    }
 }
 
 /// Opens an `https` URL via `NSWorkspace` only when it has the expected origin: the same scheme,
 /// host and effective port, where an absent port is the scheme's default; and a payment-app URI
-/// only in the application whose bundle identifier is the expected package.
+/// only in the application whose bundle identifier is the expected package, whether or not that
+/// application is the URI's default handler.
 public enum LinkLauncher {
     private static let secureScheme = "https"
     private static let secureDefaultPort = 443
@@ -778,30 +828,302 @@ public enum LinkLauncher {
         return (url.port ?? secureDefaultPort) == (expectedOrigin.port ?? secureDefaultPort)
     }
 
-    /// Opens a payment-app URI only in the installed application whose bundle identifier is the
-    /// SDK's expected package; a URI no application handles, or one another application would
-    /// open, opens nothing. The result is never proof of payment.
+    /// Opens a payment-app URI in the installed application whose bundle identifier is the SDK's
+    /// expected package, found by that identifier, so another default handler never takes the
+    /// URI and an expected application that is not the default still opens it. False, with
+    /// nothing opened, when no such application is installed, it does not handle the URI, or the
+    /// workspace fails to launch it. The caller reports failure. Opening the URI never confirms
+    /// payment.
     @MainActor
-    @discardableResult
-    public static func openPaymentApp(_ uri: URL, expectedPackage: String) -> Bool {
-        guard let application = NSWorkspace.shared.urlForApplication(toOpen: uri),
-            Bundle(url: application)?.bundleIdentifier == expectedPackage
+    public static func openPaymentApp(
+        _ uri: URL,
+        expectedPackage: String,
+        workspace: ApplicationWorkspace = .shared,
+    ) async -> Bool {
+        guard let application = workspace.applicationURL(expectedPackage),
+            workspace.handlers(uri).contains(where: { $0.path == application.path })
         else {
             return false
         }
-        NSWorkspace.shared.open(
-            [uri],
-            withApplicationAt: application,
-            configuration: NSWorkspace.OpenConfiguration(),
-            completionHandler: nil,
-        )
-        return true
+        return await workspace.open(uri, application)
+    }
+}
+
+/// The application lookup and launch the payment-app opener uses.
+///
+/// Purpose: `shared` asks `NSWorkspace` for the application with a bundle identifier, for the
+/// applications that handle a URL and to open a URL in one chosen application; a test supplies
+/// its own installed applications, so the choice is checked without launching anything.
+///
+/// Created_on: 9th-Dec-2026
+/// Created_by: Rusty
+/// Updated_on: N/A
+/// Updated_by: N/A
+/// Reviewed_by: Tech Lead
+/// Review_date: N/A
+/// Domain_expert: macOS Platform Lead
+/// Related_tickets: N/A
+public struct ApplicationWorkspace: Sendable {
+    /// The installed application with a bundle identifier, or nil when none is installed.
+    public let applicationURL: @MainActor @Sendable (String) -> URL?
+    /// Every installed application that handles a URL, the default first.
+    public let handlers: @MainActor @Sendable (URL) -> [URL]
+    /// Opens a URL in the given application.
+    public let open: @MainActor @Sendable (URL, URL) async -> Bool
+
+    public init(
+        applicationURL: @escaping @MainActor @Sendable (String) -> URL?,
+        handlers: @escaping @MainActor @Sendable (URL) -> [URL],
+        open: @escaping @MainActor @Sendable (URL, URL) async -> Bool,
+    ) {
+        self.applicationURL = applicationURL
+        self.handlers = handlers
+        self.open = open
+    }
+
+    /// The workspace of this Mac.
+    public static let shared = ApplicationWorkspace(
+        applicationURL: { NSWorkspace.shared.urlForApplication(withBundleIdentifier: $0) },
+        handlers: { NSWorkspace.shared.urlsForApplications(toOpen: $0) },
+        open: { url, application in
+            do {
+                _ = try await NSWorkspace.shared.open(
+                    [url],
+                    withApplicationAt: application,
+                    configuration: NSWorkspace.OpenConfiguration(),
+                )
+                return true
+            } catch {
+                return false
+            }
+        },
+    )
+}
+
+/// The one AppKit responder behind a hold-to-decide control.
+///
+/// Purpose: Runs both holds of a decision control. A press on the control, or Space while the
+/// control has keyboard focus, starts a hold that completes after `duration` and reports its
+/// progress in `steps` steps; nil reports a hold that ended without completing. A hold ends
+/// without completing at the first boundary that takes the input away from the control: the
+/// press or Space released, whichever responder receives the key-up, because a local key-up
+/// monitor watches while a hold runs; the control resigning first responder, such as focus
+/// moving to another view in the same window; its window resigning key; or the control leaving
+/// its window. Before it completes, the hold checks again that the control is still its window's
+/// first responder, so a release this responder never received cannot leave a decision behind.
+///
+/// Parameters:
+/// - `isEnabled: Bool`: whether the control takes focus and starts a hold
+/// - `duration: Duration`: the hold's length
+/// - `steps: Int`: the number of progress reports, the last at completion
+/// - `cornerRadius: Double`: the radius of the keyboard focus ring
+/// - `onProgress: (Int?) -> Void`: the percent held so far, or nil once a hold ended unfinished
+/// - `onComplete: () -> Void`: the completed hold
+///
+/// Created_on: 9th-Dec-2026
+/// Created_by: Rusty
+/// Updated_on: N/A
+/// Updated_by: N/A
+/// Reviewed_by: Tech Lead
+/// Review_date: N/A
+/// Domain_expert: macOS Platform Lead
+/// Related_tickets: N/A
+public struct HoldResponder: NSViewRepresentable {
+    private let isEnabled: Bool
+    private let duration: Duration
+    private let steps: Int
+    private let cornerRadius: Double
+    private let onProgress: @MainActor (Int?) -> Void
+    private let onComplete: @MainActor () -> Void
+
+    public init(
+        isEnabled: Bool,
+        duration: Duration,
+        steps: Int,
+        cornerRadius: Double,
+        onProgress: @escaping @MainActor (Int?) -> Void,
+        onComplete: @escaping @MainActor () -> Void,
+    ) {
+        self.isEnabled = isEnabled
+        self.duration = duration
+        self.steps = steps
+        self.cornerRadius = cornerRadius
+        self.onProgress = onProgress
+        self.onComplete = onComplete
+    }
+
+    public func makeNSView(context: Context) -> HoldResponderView {
+        let view = HoldResponderView()
+        configure(view)
+        return view
+    }
+
+    public func updateNSView(_ nsView: HoldResponderView, context: Context) {
+        configure(nsView)
+    }
+
+    public static func dismantleNSView(_ nsView: HoldResponderView, coordinator: ()) {
+        nsView.endHold()
+    }
+
+    private func configure(_ view: HoldResponderView) {
+        view.onProgress = onProgress
+        view.onComplete = onComplete
+        view.duration = duration
+        view.steps = max(steps, 1)
+        view.cornerRadius = cornerRadius
+        view.isEnabled = isEnabled
+    }
+}
+
+/// The responder `HoldResponder` places over a decision control; see `HoldResponder`.
+public final class HoldResponderView: NSView {
+    /// The virtual key code of Space.
+    private static let spaceKeyCode: UInt16 = 49
+
+    var onProgress: @MainActor (Int?) -> Void = { _ in }
+    var onComplete: @MainActor () -> Void = {}
+    var duration: Duration = .zero
+    var steps: Int = 1
+    var cornerRadius: Double = 0
+    var isEnabled: Bool = false {
+        didSet {
+            guard !isEnabled, isHolding else { return }
+            endHold()
+            let report = onProgress
+            Task { report(nil) }
+        }
+    }
+
+    private var hold: Task<Void, Never>?
+    private var keyUpMonitor: Any?
+
+    /// Whether a hold is running.
+    public var isHolding: Bool { hold != nil }
+
+    public override var acceptsFirstResponder: Bool { isEnabled }
+
+    public override var canBecomeKeyView: Bool { isEnabled }
+
+    public override var focusRingMaskBounds: CGRect { bounds }
+
+    public override func drawFocusRingMask() {
+        NSBezierPath(roundedRect: bounds, xRadius: cornerRadius, yRadius: cornerRadius).fill()
+    }
+
+    public override func mouseDown(with event: NSEvent) {
+        guard isEnabled else { return super.mouseDown(with: event) }
+        window?.makeFirstResponder(self)
+        beginHold()
+    }
+
+    public override func mouseDragged(with event: NSEvent) {
+        if !bounds.contains(convert(event.locationInWindow, from: nil)) {
+            cancelHold()
+        }
+    }
+
+    public override func mouseUp(with event: NSEvent) {
+        cancelHold()
+    }
+
+    public override func keyDown(with event: NSEvent) {
+        guard event.keyCode == Self.spaceKeyCode else { return super.keyDown(with: event) }
+        if !event.isARepeat {
+            beginHold()
+        }
+    }
+
+    public override func keyUp(with event: NSEvent) {
+        guard event.keyCode == Self.spaceKeyCode else { return super.keyUp(with: event) }
+        cancelHold()
+    }
+
+    public override func resignFirstResponder() -> Bool {
+        cancelHold()
+        return super.resignFirstResponder()
+    }
+
+    public override func viewWillMove(toWindow newWindow: NSWindow?) {
+        super.viewWillMove(toWindow: newWindow)
+        guard newWindow !== window else { return }
+        cancelHold()
+        let center = NotificationCenter.default
+        if let window {
+            center.removeObserver(self, name: NSWindow.didResignKeyNotification, object: window)
+        }
+        if let newWindow {
+            center.addObserver(
+                self,
+                selector: #selector(windowDidResignKey(_:)),
+                name: NSWindow.didResignKeyNotification,
+                object: newWindow,
+            )
+        }
+    }
+
+    @objc private func windowDidResignKey(_ notification: Notification) {
+        cancelHold()
+    }
+
+    /// Starts a hold while this view is its window's first responder; a running hold continues.
+    private func beginHold() {
+        guard isEnabled, !isHolding, window?.firstResponder === self else { return }
+        keyUpMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyUp) { [weak self] event in
+            if let self, event.keyCode == Self.spaceKeyCode,
+                event.window == nil || event.window === self.window
+            {
+                self.cancelHold()
+            }
+            return event
+        }
+        onProgress(0)
+        let count = steps
+        let interval = duration / count
+        hold = Task { [weak self] in
+            for step in 1...count {
+                try? await Task.sleep(for: interval)
+                guard !Task.isCancelled, let self else { return }
+                self.onProgress(step * 100 / count)
+            }
+            self?.completeHold()
+        }
+    }
+
+    /// Completes a hold that ran its whole length, only while this view is still its window's
+    /// first responder; otherwise the hold ends unfinished.
+    private func completeHold() {
+        guard isHolding else { return }
+        guard window?.firstResponder === self else {
+            cancelHold()
+            return
+        }
+        endHold()
+        onComplete()
+    }
+
+    /// Ends a running hold without completing it and reports the reset.
+    func cancelHold() {
+        guard isHolding else { return }
+        endHold()
+        onProgress(nil)
+    }
+
+    /// Stops the hold's timer and removes its key-up monitor.
+    func endHold() {
+        hold?.cancel()
+        hold = nil
+        if let keyUpMonitor {
+            NSEvent.removeMonitor(keyUpMonitor)
+        }
+        keyUpMonitor = nil
     }
 }
 
 /// Consumes a ViewModel's one-shot effects inside a single structured `.task`, opening the stream
 /// when the task starts, so a Route that disappears and reappears collects the same model's
-/// effects again instead of a stream its cancelled task ended.
+/// effects again instead of a stream its cancelled task ended. A collector whose task was
+/// cancelled performs nothing more, so an effect never acts on a departed Route.
 public struct ObserveEffects<Effect: Sendable>: ViewModifier {
     private let effects: @MainActor () -> AsyncStream<Effect>
     private let perform: @MainActor (Effect) async -> Void
@@ -816,10 +1138,74 @@ public struct ObserveEffects<Effect: Sendable>: ViewModifier {
 
     public func body(content: Content) -> some View {
         content.task {
+            guard !Task.isCancelled else { return }
             for await effect in effects() {
+                guard !Task.isCancelled else { return }
                 await perform(effect)
             }
         }
+    }
+}
+
+/// A ViewModel's one-shot effects, kept in order until a live collector takes each one.
+///
+/// Purpose: The delivery half of a model's `effects()`. `stream()` opens the stream for one
+/// collector and ends the previous collector's stream; `send(_:)` keeps an effect until the
+/// current collector asks for its next one. A collector takes an effect only while its stream is
+/// the current one and its task is not cancelled, so a collector cancelled while it performed an
+/// earlier effect ends without taking a later one, and that effect waits for the next collector;
+/// an effect raised while no collector is live waits the same way and is taken once.
+///
+/// State: the effects not yet taken, the current collector and its waiting request; main-actor
+/// isolated.
+///
+/// Created_on: 9th-Dec-2026
+/// Created_by: Rusty
+/// Updated_on: N/A
+/// Updated_by: N/A
+/// Reviewed_by: Tech Lead
+/// Review_date: N/A
+/// Domain_expert: macOS Platform Lead
+/// Related_tickets: N/A
+@MainActor
+public final class EffectQueue<Effect: Sendable> {
+    private var pending: [Effect] = []
+    private var current = 0
+    private var signal: AsyncStream<Void>.Continuation?
+
+    public init() {}
+
+    deinit { signal?.finish() }
+
+    /// Wakes one collector to take queued effects. A wake-up never owns an effect.
+    public func stream() -> AsyncStream<Effect> {
+        signal?.finish()
+        current += 1
+        let collector = current
+        let (changes, signal) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        self.signal = signal
+        signal.yield(())
+        return AsyncStream(unfolding: { [weak self] in
+            for await _ in changes {
+                if let effect = await self?.take(for: collector) {
+                    return effect
+                }
+            }
+            return nil
+        })
+    }
+
+    /// Keeps one effect for the next live collector, including while its predecessor is busy.
+    public func send(_ effect: Effect) {
+        pending.append(effect)
+        signal?.yield(())
+    }
+
+    private func take(for collector: Int) -> Effect? {
+        guard collector == current, !Task.isCancelled, !pending.isEmpty else { return nil }
+        let effect = pending.removeFirst()
+        if !pending.isEmpty { signal?.yield(()) }
+        return effect
     }
 }
 

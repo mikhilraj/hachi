@@ -180,13 +180,19 @@ nonisolated enum AppEventSource: Sendable {
         }
     }
 
+    static let deviceControlPermissions: Set<String> = [
+        "accessibility", "screen_recording", "automation",
+    ]
+
     static func events(for read: Loadable<[PendingApproval]>) -> [AppEvent] {
         switch read {
         case .loaded:
             return [.connectivityChanged(.online)]
         case .failed(let error) where error.code == ErrorCodes.offline:
             return [.connectivityChanged(.offline)]
-        case .failed(let error) where error.code == ErrorCodes.permissionRequired:
+        case .failed(.policyBlocked(let code, let reason))
+            where code == ErrorCodes.permissionRequired
+                && deviceControlPermissions.contains(reason):
             return [.permissionChanged(.denied)]
         case .loading, .failed:
             return []
@@ -570,7 +576,9 @@ public struct AppDependencies: Sendable {
 /// Purpose: The live source the offline gate and the capability snapshot need. The SDK publishes
 /// no separate connectivity or permission stream, so the shell reads the approvals surface it
 /// already holds: a loaded read is online, a read refused with `OFFLINE` is offline, and a read
-/// refused with `PERMISSION_REQUIRED` is the SDK's report that the permission is denied. An
+/// refused with `PERMISSION_REQUIRED` whose reason names a device-control permission is the SDK's
+/// report that device control is denied. A refusal for any other permission, such as the
+/// microphone or local notifications, says nothing about device control and changes nothing. An
 /// approvals read carries no device TCC state, so a loaded read reports no permission at all: it
 /// never grants device control and never replaces a denial the SDK reported. A test or a DEBUG
 /// UI-test fixture scripts the events instead.
@@ -604,16 +612,27 @@ nonisolated enum AppEventSource: Sendable {
         }
     }
 
+    /// The `PERMISSION_REQUIRED` reasons that name a device-control permission: the macOS privacy
+    /// permissions behind the SDK's device-control capability. The SDK puts the refused
+    /// permission's stable token in the refusal's reason; any other token, such as `microphone` or
+    /// `local_notifications`, names another permission.
+    static let deviceControlPermissions: Set<String> = [
+        "accessibility", "screen_recording", "automation",
+    ]
+
     /// The events one pending-approvals read reports: a loaded read is online and says nothing
-    /// about the permission, a `PERMISSION_REQUIRED` refusal is a denial, and a read that reports
-    /// neither input yields none.
+    /// about the permission, a `PERMISSION_REQUIRED` refusal of a device-control permission is a
+    /// denial, any other refusal reports no permission, and a read that reports neither input
+    /// yields none.
     static func events(for read: Loadable<[PendingApproval]>) -> [AppEvent] {
         switch read {
         case .loaded:
             return [.connectivityChanged(.online)]
         case .failed(let error) where error.code == ErrorCodes.offline:
             return [.connectivityChanged(.offline)]
-        case .failed(let error) where error.code == ErrorCodes.permissionRequired:
+        case .failed(.policyBlocked(let code, let reason))
+            where code == ErrorCodes.permissionRequired
+                && deviceControlPermissions.contains(reason):
             return [.permissionChanged(.denied)]
         case .loading, .failed:
             return []
@@ -737,13 +756,46 @@ struct ShellLifecycleTests {
 
     @Test("a loaded live read reports no permission and keeps an earlier denial")
     func loadedReadKeepsTheDenial() async {
-        let denied = SdkError.unavailable(code: ErrorCodes.permissionRequired)
+        let denied = SdkError.policyBlocked(
+            code: ErrorCodes.permissionRequired,
+            reason: "accessibility",
+        )
         let reads = AppEventSource.events(for: .failed(denied))
             + AppEventSource.events(for: .loaded([]))
         #expect(reads == [.permissionChanged(.denied), .connectivityChanged(.online)])
         let dependencies = graph(.fixed(.ready), events: .fixed(reads), capabilities: [.appControl])
         let state = AppState(dependencies: dependencies)
         await state.observe(dependencies)
+        #expect(state.capability.permission == .denied)
+        #expect(!DeviceControlGate.isEnabled(state.capability))
+    }
+
+    @Test("only a device-control refusal denies device control; a microphone refusal leaves it")
+    func onlyDeviceControlRefusalsDeny() async {
+        let microphone = SdkError.policyBlocked(
+            code: ErrorCodes.permissionRequired,
+            reason: "microphone",
+        )
+        let accessibility = SdkError.policyBlocked(
+            code: ErrorCodes.permissionRequired,
+            reason: "accessibility",
+        )
+        let microphoneEvents = AppEventSource.events(for: .failed(microphone))
+        #expect(microphoneEvents.isEmpty)
+        let dependencies = graph(
+            .fixed(.ready),
+            events: .fixed(microphoneEvents),
+            capabilities: [.appControl],
+        )
+        let state = AppState(dependencies: dependencies)
+        let before = state.capability.permission
+        await state.observe(dependencies)
+        #expect(state.capability.permission == before)
+        #expect(state.capability.permission != .denied)
+
+        let denial = AppEventSource.events(for: .failed(accessibility))
+        #expect(denial == [.permissionChanged(.denied)])
+        denial.forEach(state.apply)
         #expect(state.capability.permission == .denied)
         #expect(!DeviceControlGate.isEnabled(state.capability))
     }
@@ -783,6 +835,73 @@ struct ShellLifecycleTests {
         await restarted.value
         #expect(!state.showMenuBarExtra)
         #expect(!preferences.value.showMenuBarExtra)
+    }
+
+    @Test("a preference written before observation starts, or while it is stopped, is adopted")
+    func preferenceWrittenBetweenSubscriptionsIsAdopted() async throws {
+        let preferences = FakePreferencesRepository()
+        let dependencies = graph(.fixed(.ready), preferences: preferences)
+        let state = AppState(dependencies: dependencies)
+        _ = preferences.update { $0.with(showMenuBarExtra: true) }
+        #expect(!state.showMenuBarExtra)
+        let observation = Task { await state.observePreferences(dependencies) }
+        for _ in 0..<200 where !state.showMenuBarExtra {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        observation.cancel()
+        await observation.value
+        #expect(state.showMenuBarExtra)
+
+        let stored = preferences.update { $0.with(firstRun: !$0.firstRun) }
+        #expect(state.preferences != stored)
+        let restarted = Task { await state.observePreferences(dependencies) }
+        for _ in 0..<200 where state.preferences != stored {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        restarted.cancel()
+        await restarted.value
+        #expect(state.preferences == stored)
+    }
+
+    @Test("Report opens the Settings page at its support section")
+    func reportOpensTheSupportSection() throws {
+        let state = AppState(dependencies: graph(.fixed(.ready)))
+        let raw = "00000000-0000-4000-8000-000000000042"
+        let reference = try #require(CorrelationId(rawValue: raw))
+        state.report(reference)
+        #expect(state.route == .settings(.support))
+        #expect(state.route.storageValue == "settings")
+        #expect(AppRoute(storageValue: "settings") == .settings(.list))
+    }
+
+    @Test("Close in the Settings window closes that window and leaves the main window's route")
+    func settingsWindowCloseLeavesTheMainRoute() {
+        let state = AppState(dependencies: graph(.fixed(.ready)))
+        state.open(.fines(.list))
+        let closes = CloseCount()
+        let settings = RootView.preferencesCallbacks(
+            shared: state.callbacks.preferences,
+            inSettingsWindow: true,
+            closeWindow: { closes.count += 1 },
+        )
+        settings.onBack()
+        #expect(closes.count == 1)
+        #expect(state.route == .fines(.list))
+
+        let main = RootView.preferencesCallbacks(
+            shared: state.callbacks.preferences,
+            inSettingsWindow: false,
+            closeWindow: { closes.count += 1 },
+        )
+        main.onBack()
+        #expect(closes.count == 1)
+        #expect(state.route == .loans(.list))
+    }
+
+    /// Counts the Settings window closes a callback asked for.
+    @MainActor
+    private final class CloseCount {
+        var count: Int = 0
     }
 
     @Test("every gate and menu label has its own AppShell catalog row in English and Welsh")
@@ -912,7 +1031,7 @@ struct ShellLifecycleTests {
             state: state, dependencies: dependencies, routeOverride: nil,
         ))
         let settings = SwiftUI.NSHostingView(rootView: RootView(
-            state: state, dependencies: dependencies, routeOverride: .settings,
+            state: state, dependencies: dependencies, routeOverride: .settings(.list),
         ))
         settings.layoutSubtreeIfNeeded()
         main.layoutSubtreeIfNeeded()

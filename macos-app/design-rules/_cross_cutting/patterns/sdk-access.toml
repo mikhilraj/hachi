@@ -91,12 +91,16 @@ import {Project}Sdk
 final class RenewalDetailViewModel {
     private(set) var state: RenewalDetailUiState = .loading
     private(set) var banner: UiText?
+    private(set) var title: UiText?
 
     private let renewal: Approvals
     private let id: ApprovalId
     private let mapper: RenewalReviewUiMapper
     private let messages: ErrorMessageMapper
     private let logger: Logger
+    private let effectQueue = EffectQueue<RenewalDetailUiEffect>()
+
+    @ObservationIgnored private var readGeneration = 0
 
     init(
         id: ApprovalId,
@@ -110,6 +114,10 @@ final class RenewalDetailViewModel {
         self.mapper = mapper
         self.messages = messages
         self.logger = logger
+    }
+
+    func effects() -> AsyncStream<RenewalDetailUiEffect> {
+        effectQueue.stream()
     }
 
     func onEvent(_ event: RenewalDetailUiEvent) async {
@@ -130,29 +138,46 @@ final class RenewalDetailViewModel {
     }
 
     private func load() async {
-        guard !state.isSubmitting else { return }
+        guard !state.isSubmitting, !state.isOutcome else { return }
+        readGeneration += 1
+        let generation = readGeneration
         do {
             try Task.checkCancellation()
             let approvals = try await renewal.listApprovals()
             try Task.checkCancellation()
+            guard isCurrentRead(generation) else { return }
             guard let approval = approvals.first(where: { $0.approvalId == id }) else {
                 state = .empty
                 return
             }
             let review = (
+                kind: approval.kind,
                 amount: approval.amount,
                 summary: approval.summary,
                 requestedAt: approval.requestedAt,
             )
-            state = .review(mapper.map(review, id: id), acknowledged: false)
+            guard let model = mapper.map(review, id: id) else {
+                state = .unsupported
+                return
+            }
+            title = model.title
+            state = .review(model, acknowledged: false)
         } catch {
             guard !Task.isCancelled, !(error is CancellationError) else { return }
+            guard isCurrentRead(generation) else { return }
             fail(error, event: .featureActionFailed)
         }
     }
 
+    private func isCurrentRead(_ generation: Int) -> Bool {
+        generation == readGeneration && !state.isSubmitting && !state.isOutcome
+    }
+
     private func decide(_ call: () async throws -> ApprovalOutcome) async {
-        guard case .review(_, true) = state else { return }
+        guard case .review(let model, true) = state, model.status == .pending,
+            !Task.isCancelled
+        else { return }
+        readGeneration += 1
         state = .submitting
         do {
             let outcome = try await call()
@@ -167,7 +192,7 @@ final class RenewalDetailViewModel {
                 return
             }
             state = .loading
-            await load()
+            effectQueue.send(.reconcile)
         }
     }
 

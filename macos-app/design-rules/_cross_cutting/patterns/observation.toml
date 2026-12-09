@@ -19,9 +19,9 @@ name = "Observation is the view-model mechanism"
 description = """
 A view model is @Observable @MainActor final class. It owns private(set) var state, exposes one
 func onEvent(_:) as the mutating entry point and one func effects() -> AsyncStream<{Screen}UiEffect>,
-which opens the stream for one collector: a new collector replaces the previous one, and an effect
-raised while no collector is live waits for the next one, so a window that reappears keeps its
-effects.
+which opens the stream for one collector through {Project}CoreUI's EffectQueue: a new collector
+replaces the previous one, and an effect waits in the queue until a live collector takes it, so a
+window that reappears keeps its effects and a cancelled collector never performs a later one.
 The Route owns the model with @State and rebuilds nothing. Observation is the only change
 mechanism: no ObservableObject, no @Published, no @EnvironmentObject, no objectWillChange and no
 Combine pipeline. The state is Equatable so a re-render skips an equal value.
@@ -38,7 +38,7 @@ must_read = [
 class_form = "@Observable @MainActor final class {Screen}ViewModel"
 state = "private(set) var state: {Screen}UiState"
 event = "func onEvent(_ event: {Screen}UiEvent) async; the only mutating entry point"
-effects = "func effects() -> AsyncStream<{Screen}UiEffect>; one live continuation and one collector at a time: a new collector finishes the previous stream, and an effect raised while none is live is delivered to the next one, once"
+effects = "func effects() -> AsyncStream<{Screen}UiEffect> over {Project}CoreUI's EffectQueue; one collector at a time: a new collector ends the previous stream, and an effect raised while none is live, or after the collector's task was cancelled, is delivered to the next one, once"
 init = "every surface and port is a let set in init; no property wrapper and no service locator"
 no_business_state = "the model holds no surface's internal state; the SDK's state is read, not copied"
 equatable = "the state is Equatable and Sendable"
@@ -71,7 +71,7 @@ check = """
 ✅ Is every view model @Observable @MainActor final class?
 ✅ Is state private(set) var and Equatable?
 ✅ Is onEvent the only mutating entry point?
-✅ Does effects() open one stream per collector and keep an effect raised while none is live?
+✅ Does effects() open one stream per collector and keep an effect no live collector took?
 ✅ Is ObservableObject absent?
 """
 
@@ -87,13 +87,14 @@ import {Project}Sdk
 final class RenewalDetailViewModel {
     private(set) var state: RenewalDetailUiState = .loading
     private(set) var banner: UiText?
-    @ObservationIgnored private var continuation: AsyncStream<RenewalDetailUiEffect>.Continuation?
-    @ObservationIgnored private var undelivered: [RenewalDetailUiEffect] = []
+    private(set) var title: UiText?
     private let id: ApprovalId
     private let renewal: Approvals
     private let mapper: RenewalReviewUiMapper
     private let messages: ErrorMessageMapper
     private let logger: Logger
+    private let effectQueue = EffectQueue<RenewalDetailUiEffect>()
+    @ObservationIgnored private var readGeneration = 0
 
     init(
         id: ApprovalId,
@@ -109,27 +110,12 @@ final class RenewalDetailViewModel {
         self.logger = logger
     }
 
-    deinit {
-        continuation?.finish()
-    }
-
     func effects() -> AsyncStream<RenewalDetailUiEffect> {
-        continuation?.finish()
-        let (stream, continuation) = AsyncStream.makeStream(
-            of: RenewalDetailUiEffect.self,
-            bufferingPolicy: .unbounded,
-        )
-        undelivered.forEach { continuation.yield($0) }
-        undelivered.removeAll()
-        self.continuation = continuation
-        return stream
+        effectQueue.stream()
     }
 
     private func emit(_ effect: RenewalDetailUiEffect) {
-        if let continuation, case .enqueued = continuation.yield(effect) {
-            return
-        }
-        undelivered.append(effect)
+        effectQueue.send(effect)
     }
 
     func onEvent(_ event: RenewalDetailUiEvent) async {
@@ -145,7 +131,7 @@ final class RenewalDetailViewModel {
         case .reportClicked:
             return
         case .closeClicked:
-            guard case .decided = state else { return }
+            guard state.isOutcome else { return }
             emit(.dismiss)
         case .bannerShown(let message):
             banner = message
@@ -153,29 +139,46 @@ final class RenewalDetailViewModel {
     }
 
     private func load() async {
-        guard !state.isSubmitting else { return }
+        guard !state.isSubmitting, !state.isOutcome else { return }
+        readGeneration += 1
+        let generation = readGeneration
         do {
             try Task.checkCancellation()
             let approvals = try await renewal.listApprovals()
             try Task.checkCancellation()
+            guard isCurrentRead(generation) else { return }
             guard let approval = approvals.first(where: { $0.approvalId == id }) else {
                 state = .empty
                 return
             }
             let review = (
+                kind: approval.kind,
                 amount: approval.amount,
                 summary: approval.summary,
                 requestedAt: approval.requestedAt,
             )
-            state = .review(mapper.map(review, id: id), acknowledged: false)
+            guard let model = mapper.map(review, id: id) else {
+                state = .unsupported
+                return
+            }
+            title = model.title
+            state = .review(model, acknowledged: false)
         } catch {
             guard !Task.isCancelled, !(error is CancellationError) else { return }
+            guard isCurrentRead(generation) else { return }
             fail(error, event: .featureActionFailed)
         }
     }
 
+    private func isCurrentRead(_ generation: Int) -> Bool {
+        generation == readGeneration && !state.isSubmitting && !state.isOutcome
+    }
+
     private func decide(_ call: () async throws -> ApprovalOutcome) async {
-        guard case .review(_, true) = state else { return }
+        guard case .review(let model, true) = state, model.status == .pending,
+            !Task.isCancelled
+        else { return }
+        readGeneration += 1
         state = .submitting
         do {
             let outcome = try await call()
@@ -190,7 +193,7 @@ final class RenewalDetailViewModel {
                 return
             }
             state = .loading
-            await load()
+            emit(.reconcile)
         }
     }
 
@@ -205,7 +208,11 @@ final class RenewalDetailViewModel {
             emit(.signInRequired)
             return
         }
-        state = .failed(message: messages.map(sdkError), retryable: sdkError.retryable)
+        state = .failed(
+            message: messages.map(sdkError),
+            retryable: sdkError.retryable,
+            unknownCode: !messages.knows(sdkError.code),
+        )
     }
 }
 '''

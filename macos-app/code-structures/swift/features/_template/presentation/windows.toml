@@ -56,6 +56,7 @@ body = """
 struct {Screen}Route: View {
     @State private var model: {Screen}ViewModel
     @State private var events = EventTasks()
+    @State private var handoffFailed = false
     @SwiftUI.Environment(\\.theme) private var theme
     private let callbacks: {Feature}Callbacks
 
@@ -89,6 +90,12 @@ struct {Screen}Route: View {
             .modifier(ObserveEffects(model.effects) { effect in
                 await run(effect)
             })
+            .alert(
+                Text("{feature}_detail_handoff_failed", bundle: .module),
+                isPresented: $handoffFailed,
+            ) {
+                Button(action: {}) { Text(CoreUIStrings.close) }
+            }
             .onAppear { events.open() }
             .onDisappear { events.close() }
     }
@@ -100,9 +107,15 @@ struct {Screen}Route: View {
         case .openLoan(let loanId):
             callbacks.onLoan(loanId)
         case .openLink(let url, let expectedOrigin):
-            LinkLauncher.open(url, expectedOrigin: expectedOrigin)
+            if !LinkLauncher.open(url, expectedOrigin: expectedOrigin) {
+                handoffFailed = true
+            }
         case .openPaymentApp(let uri, let expectedPackage):
-            LinkLauncher.openPaymentApp(uri, expectedPackage: expectedPackage)
+            if await !LinkLauncher.openPaymentApp(uri, expectedPackage: expectedPackage),
+                !Task.isCancelled
+            {
+                handoffFailed = true
+            }
         case .showMessage(let message):
             await model.onEvent(.bannerShown(message))
         case .signInRequired:
@@ -173,6 +186,8 @@ struct {Screen}Screen: View {
 
     @SwiftUI.Environment(\\.theme) private var theme
 
+    @FocusState private var errorAction: {Screen}ErrorAction?
+
     var body: some View {
         Group {
             switch state {
@@ -204,10 +219,12 @@ struct {Screen}Screen: View {
                 {Screen}Outcome(onEvent: onEvent) {
                     {Name}StatusBadge(status: .expired, identifier: {Feature}Tags.statusBadge)
                     Text("{feature}_error_renewal_time_box_ended", bundle: .module)
+                        .accessibilityIdentifier({Feature}Tags.outcomeMessage)
                 }
             case .alreadyDecided:
                 {Screen}Outcome(onEvent: onEvent) {
                     Text("{feature}_detail_already_decided", bundle: .module)
+                        .accessibilityIdentifier({Feature}Tags.outcomeMessage)
                 }
             case .failed(let message, let retryable, let reference, let unknownCode):
                 {Screen}ErrorState(
@@ -215,11 +232,22 @@ struct {Screen}Screen: View {
                     retryable: retryable,
                     reference: reference,
                     unknownCode: unknownCode,
+                    action: $errorAction,
                     onEvent: onEvent,
                 )
             }
         }
+        .onChange(of: state, initial: true) {
+            if case .failed(_, let retryable, _, _) = state {
+                errorAction = retryable ? .retry : .report
+            }
+        }
     }
+}
+
+private enum {Screen}ErrorAction: Hashable {
+    case retry
+    case report
 }
 
 private struct {Screen}Content: View {
@@ -283,11 +311,14 @@ struct DecisionHoldControl: View {
     @SwiftUI.Environment(\\.theme) private var theme
     @State private var progress = 0.0
     @State private var isArmed = false
-    @State private var keyHold: Task<Void, Never>?
-    @State private var keyHoldPercent: Int?
+    @State private var holdPercent: Int?
 
     private var holdSeconds: Double {
         Double({Feature}PresentationConstants.holdDurationMilliseconds) / 1_000
+    }
+
+    private var holdDuration: Duration {
+        .milliseconds({Feature}PresentationConstants.holdDurationMilliseconds)
     }
 
     var body: some View {
@@ -306,16 +337,15 @@ struct DecisionHoldControl: View {
             .background(isPrimary ? theme.colors.accent : theme.colors.surface)
             .clipShape(RoundedRectangle(cornerRadius: theme.shapes.control))
             .opacity(isEnabled ? 1 : theme.opacity.disabled)
-            .onLongPressGesture(minimumDuration: holdSeconds, perform: complete) { pressing in
-                guard isEnabled else { return }
-                withAnimation(pressing ? .linear(duration: holdSeconds) : .default) {
-                    progress = pressing ? 1 : 0
-                }
-            }
-            .focusable(isEnabled)
-            .onKeyPress(.space, phases: [.down, .up]) { press in
-                if press.phase == .down { startKeyHold() } else { cancelKeyHold() }
-                return .handled
+            .overlay {
+                HoldResponder(
+                    isEnabled: isEnabled,
+                    duration: holdDuration,
+                    steps: {Feature}PresentationConstants.holdProgressSteps,
+                    cornerRadius: theme.shapes.control,
+                    onProgress: holdChanged,
+                    onComplete: complete,
+                )
             }
             .accessibilityElement(children: .ignore)
             .accessibilityAddTraits(.isButton)
@@ -324,16 +354,15 @@ struct DecisionHoldControl: View {
             .accessibilityAction { activate() }
             .accessibilityIdentifier(identifier)
             .disabled(!isEnabled)
-            .onDisappear { cancelKeyHold() }
     }
 
     private var accessibleValue: Text {
-        if let keyHoldPercent {
+        if let holdPercent {
             Text(
                 UiText(
                     "{feature}_detail_hold_progress",
                     bundle: .module,
-                    arguments: [.count(Int64(keyHoldPercent))],
+                    arguments: [.count(Int64(holdPercent))],
                 )
             )
         } else if isArmed {
@@ -352,32 +381,17 @@ struct DecisionHoldControl: View {
         }
     }
 
-    private func startKeyHold() {
-        guard isEnabled, keyHold == nil else { return }
-        let steps = {Feature}PresentationConstants.holdProgressSteps
-        let stepSeconds = holdSeconds / Double(steps)
-        withAnimation(.linear(duration: holdSeconds)) { progress = 1 }
-        keyHoldPercent = 0
-        keyHold = Task {
-            for step in 1...steps {
-                try? await Task.sleep(for: .seconds(stepSeconds))
-                guard !Task.isCancelled else { return }
-                keyHoldPercent = step * 100 / steps
-            }
-            complete()
+    private func holdChanged(_ percent: Int?) {
+        if percent == 0 {
+            withAnimation(.linear(duration: holdSeconds)) { progress = 1 }
+        } else if percent == nil {
+            withAnimation { progress = 0 }
         }
-    }
-
-    private func cancelKeyHold() {
-        keyHold?.cancel()
-        keyHold = nil
-        keyHoldPercent = nil
-        withAnimation { progress = 0 }
+        holdPercent = percent
     }
 
     private func complete() {
-        keyHold = nil
-        keyHoldPercent = nil
+        holdPercent = nil
         progress = 0
         isArmed = false
         guard isEnabled else { return }
@@ -415,15 +429,10 @@ private struct {Screen}ErrorState: View {
     let retryable: Bool
     let reference: CorrelationId?
     let unknownCode: Bool
+    let action: FocusState<{Screen}ErrorAction?>.Binding
     let onEvent: ({Screen}UiEvent) -> Void
 
     @SwiftUI.Environment(\\.theme) private var theme
-    @FocusState private var action: ErrorAction?
-
-    private enum ErrorAction: Hashable {
-        case retry
-        case report
-    }
 
     var body: some View {
         VStack(spacing: theme.spacing.sm) {
@@ -438,19 +447,18 @@ private struct {Screen}ErrorState: View {
                     {Project}Button(role: .secondary, action: { onEvent(.retryClicked) }) {
                         Text(CoreUIStrings.retry)
                     }
-                    .focused($action, equals: .retry)
+                    .focused(action, equals: .retry)
                 }
                 if !retryable || unknownCode {
                     {Project}Button(role: .secondary, action: { onEvent(.reportClicked) }) {
                         Text(CoreUIStrings.report)
                     }
-                    .focused($action, equals: .report)
+                    .focused(action, equals: .report)
                 }
             }
         }
         .padding(theme.spacing.lg)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .onAppear { action = retryable ? .retry : .report }
     }
 }
 """
@@ -462,8 +470,13 @@ Screen takes values and closures only, so it renders from a preview or a snapsho
 A panel is a third file: `{Name}Panel.swift` is a stateless view the Route presents with
 `.sheet(item:)` or `{Project}CoreUI`'s PanelController; it is never a second window. A decision
 control is `DecisionHoldControl`, shared by the Screen and the decision panel: the review
-checkbox enables it, a 600 ms hold (Space held, or two activations from an assistive technology)
-raises the intent, a click alone never does, and its key task ends when the control disappears.
+checkbox enables it, a 600 ms hold (a press or Space held, or two activations from an assistive
+technology) raises the intent, and a click alone never does. `{Project}CoreUI`'s `HoldResponder`
+runs both holds and ends one without a decision when the input leaves the control: the release,
+whichever view receives it, focus moving away, the window resigning key or the control leaving
+its window. The error view moves focus with its actions, so a retried read that fails without
+a Retry focuses Report, and a hand-off that opens nothing raises an alert instead of leaving the
+person on the outcome without a reason.
 The Route runs each event in its own task through `{Project}CoreUI`'s `EventTasks`, never cancels
 an earlier event's task and drops a finished task's handle; when the window disappears it cancels
 the running tasks and refuses every later event, so a timer that outlives its window never
@@ -775,9 +788,13 @@ import {Project}Sdk
 /// Restoration: the frame and the last route are restored; the acknowledgement is not, because a
 /// sign-off always starts unacknowledged.
 ///
-/// State: the model and the event sink are `@State`; the UiState is the model's, and the effect
-/// loop is the only subscription this view owns. The builder keys the Route with `.id(argument)`,
-/// so another approval gets a new Route, model and sink, never the previous approval's.
+/// Hand-off: a web page or payment application the launcher could not open raises the
+/// `renewals_detail_handoff_failed` alert; the decision itself is already recorded.
+///
+/// State: the model, the event sink and the hand-off alert are `@State`; the UiState is the
+/// model's, and the effect loop is the only subscription this view owns. The builder keys the
+/// Route with `.id(argument)`, so another approval gets a new Route, model and sink, never the
+/// previous approval's.
 ///
 /// Concurrency: main-actor isolated; each event runs in its own `EventTasks` task, a new event
 /// never cancels an earlier one (the model's state guard ignores a duplicate decision), and a
@@ -789,8 +806,9 @@ import {Project}Sdk
 /// Accessibility: the Route renders nothing itself; the Screen owns semantics. `privacySensitive`
 /// redacts the approval in the app switcher.
 ///
-/// Strings & Tokens: `renewals_detail_title` and the model's kind title for the window title; no
-/// theme tokens.
+/// Strings & Tokens: `renewals_detail_title` and the model's kind title for the window title,
+/// `renewals_detail_handoff_failed` and `CoreUIStrings.close` for the hand-off alert; no theme
+/// tokens.
 ///
 /// Previews: the previews render the Screen, never the Route.
 ///
@@ -805,6 +823,7 @@ import {Project}Sdk
 struct RenewalDetailRoute: View {
     @State private var model: RenewalDetailViewModel
     @State private var events = EventTasks()
+    @State private var handoffFailed = false
     @SwiftUI.Environment(\\.theme) private var theme
     private let callbacks: RenewalsCallbacks
 
@@ -840,11 +859,18 @@ struct RenewalDetailRoute: View {
             .modifier(ObserveEffects(model.effects) { effect in
                 await run(effect)
             })
+            .alert(
+                Text("renewals_detail_handoff_failed", bundle: .module),
+                isPresented: $handoffFailed,
+            ) {
+                Button(action: {}) { Text(CoreUIStrings.close) }
+            }
             .onAppear { events.open() }
             .onDisappear { events.close() }
     }
 
-    /// Performs one effect; the switch is exhaustive over the effect cases.
+    /// Performs one effect; the switch is exhaustive over the effect cases. A hand-off the
+    /// launcher could not open raises the alert, so the person is never left without a reason.
     private func run(_ effect: RenewalDetailUiEffect) async {
         switch effect {
         case .dismiss:
@@ -852,9 +878,15 @@ struct RenewalDetailRoute: View {
         case .openLoan(let loanId):
             callbacks.onLoan(loanId)
         case .openLink(let url, let expectedOrigin):
-            LinkLauncher.open(url, expectedOrigin: expectedOrigin)
+            if !LinkLauncher.open(url, expectedOrigin: expectedOrigin) {
+                handoffFailed = true
+            }
         case .openPaymentApp(let uri, let expectedPackage):
-            LinkLauncher.openPaymentApp(uri, expectedPackage: expectedPackage)
+            if await !LinkLauncher.openPaymentApp(uri, expectedPackage: expectedPackage),
+                !Task.isCancelled
+            {
+                handoffFailed = true
+            }
         case .showMessage(let message):
             await model.onEvent(.bannerShown(message))
         case .signInRequired:
@@ -944,8 +976,9 @@ struct RenewalHistoryRoute: View {
 /// Window Chrome: none: the Route sets it.
 ///
 /// State: stateless apart from the keyboard focus, a `@FocusState` the state's changes move. The
-/// hold's progress, its arming and its key task are `@State` inside `DecisionHoldControl`, which
-/// ends its key task when it disappears; the renewal and the review gate are hoisted in the model.
+/// hold's progress and its arming are `@State` inside `DecisionHoldControl`, whose `HoldResponder`
+/// ends a hold when the input leaves the control; the renewal and the review gate are hoisted in
+/// the model.
 ///
 /// Focus: an unacknowledged review focuses the review checkbox; a retryable failure focuses Retry
 /// and any other failure Report, so focus comes back to an action after every failure.
@@ -954,10 +987,10 @@ struct RenewalHistoryRoute: View {
 /// `.unsupported`, `.empty` and `.failed`, in that order.
 ///
 /// Accessibility: the review checkbox carries `RenewalsTags.reviewButton`; each decision control
-/// is one button element with its label, a value that states the hint, the keyboard hold's
-/// progress or the armed second step, and a default action that arms on the first activation and
-/// decides on the second, the VoiceOver and Switch Control equivalent; Space held for the hold is
-/// the keyboard equivalent. A disabled control states why through its value.
+/// is one button element with its label, a value that states the hint, the hold's progress or the
+/// armed second step, and a default action that arms on the first activation and decides on the
+/// second, the VoiceOver and Switch Control equivalent; Space held for the hold while the control
+/// has keyboard focus is the keyboard equivalent. A disabled control states why through its value.
 ///
 /// Strings & Tokens: `renewals_detail_approve`, `renewals_detail_deny`,
 /// `renewals_detail_review_hint`, the kind's checklist (`renewals_detail_review_acknowledge` or
@@ -1165,12 +1198,16 @@ struct RenewalDetailScreen: View {
 /// A decision control that raises its intent only after the hold or its accessible equivalent.
 ///
 /// Purpose: A press held for `RenewalsPresentationConstants.holdDurationMilliseconds` completes the
-/// decision and a release before then cancels it; the fill shows the progress while it is held.
-/// Space held for the same time is the keyboard equivalent, and its progress is the accessible
-/// value in `holdProgressSteps` steps. For VoiceOver and Switch Control the default action arms
-/// the control on the first activation and decides on the second, and the value announces the
-/// armed step. A click alone never decides, and the key task ends when the control disappears, so
-/// a hold started on one approval never decides another after the window switches.
+/// decision, and Space held for the same time while the control has keyboard focus is the
+/// keyboard equivalent; the fill shows the progress, which is also the accessible value in
+/// `holdProgressSteps` steps. `{Project}CoreUI`'s `HoldResponder` runs both holds and ends one
+/// without a decision when the input leaves the control: the release, whichever view receives
+/// it, focus moving to another view, the window resigning key or the control leaving its window,
+/// and it checks again before completing that the control still has focus. For VoiceOver and
+/// Switch Control the default action arms the control on the first activation and decides on the
+/// second, and the value announces the armed step. A click alone never decides, so an early
+/// release never leaves a decision behind and a hold started on one approval never decides
+/// another after the window switches.
 ///
 /// Created_on: 5th-Nov-2026
 /// Created_by: Rusty
@@ -1190,11 +1227,14 @@ struct DecisionHoldControl: View {
     @SwiftUI.Environment(\\.theme) private var theme
     @State private var progress = 0.0
     @State private var isArmed = false
-    @State private var keyHold: Task<Void, Never>?
-    @State private var keyHoldPercent: Int?
+    @State private var holdPercent: Int?
 
     private var holdSeconds: Double {
         Double(RenewalsPresentationConstants.holdDurationMilliseconds) / 1_000
+    }
+
+    private var holdDuration: Duration {
+        .milliseconds(RenewalsPresentationConstants.holdDurationMilliseconds)
     }
 
     var body: some View {
@@ -1213,16 +1253,15 @@ struct DecisionHoldControl: View {
             .background(isPrimary ? theme.colors.accent : theme.colors.surface)
             .clipShape(RoundedRectangle(cornerRadius: theme.shapes.control))
             .opacity(isEnabled ? 1 : theme.opacity.disabled)
-            .onLongPressGesture(minimumDuration: holdSeconds, perform: complete) { pressing in
-                guard isEnabled else { return }
-                withAnimation(pressing ? .linear(duration: holdSeconds) : .default) {
-                    progress = pressing ? 1 : 0
-                }
-            }
-            .focusable(isEnabled)
-            .onKeyPress(.space, phases: [.down, .up]) { press in
-                if press.phase == .down { startKeyHold() } else { cancelKeyHold() }
-                return .handled
+            .overlay {
+                HoldResponder(
+                    isEnabled: isEnabled,
+                    duration: holdDuration,
+                    steps: RenewalsPresentationConstants.holdProgressSteps,
+                    cornerRadius: theme.shapes.control,
+                    onProgress: holdChanged,
+                    onComplete: complete,
+                )
             }
             .accessibilityElement(children: .ignore)
             .accessibilityAddTraits(.isButton)
@@ -1231,17 +1270,16 @@ struct DecisionHoldControl: View {
             .accessibilityAction { activate() }
             .accessibilityIdentifier(identifier)
             .disabled(!isEnabled)
-            .onDisappear { cancelKeyHold() }
     }
 
-    /// The keyboard hold's progress while Space is held, the armed second step, or the hint.
+    /// The hold's progress while it is held, the armed second step, or the hint.
     private var accessibleValue: Text {
-        if let keyHoldPercent {
+        if let holdPercent {
             Text(
                 UiText(
                     "renewals_detail_hold_progress",
                     bundle: .module,
-                    arguments: [.count(Int64(keyHoldPercent))],
+                    arguments: [.count(Int64(holdPercent))],
                 )
             )
         } else if isArmed {
@@ -1261,35 +1299,20 @@ struct DecisionHoldControl: View {
         }
     }
 
-    /// Starts the keyboard hold: the progress steps are the accessible value, and only a task
-    /// that was never cancelled decides once the last step completes.
-    private func startKeyHold() {
-        guard isEnabled, keyHold == nil else { return }
-        let steps = RenewalsPresentationConstants.holdProgressSteps
-        let stepSeconds = holdSeconds / Double(steps)
-        withAnimation(.linear(duration: holdSeconds)) { progress = 1 }
-        keyHoldPercent = 0
-        keyHold = Task {
-            for step in 1...steps {
-                try? await Task.sleep(for: .seconds(stepSeconds))
-                guard !Task.isCancelled else { return }
-                keyHoldPercent = step * 100 / steps
-            }
-            complete()
+    /// Mirrors the hold: its start runs the fill for the hold's length, each step is the
+    /// accessible value, and nil ends a hold that did not complete.
+    private func holdChanged(_ percent: Int?) {
+        if percent == 0 {
+            withAnimation(.linear(duration: holdSeconds)) { progress = 1 }
+        } else if percent == nil {
+            withAnimation { progress = 0 }
         }
+        holdPercent = percent
     }
 
-    /// Ends the keyboard hold without a decision: Space released, or the control disappeared.
-    private func cancelKeyHold() {
-        keyHold?.cancel()
-        keyHold = nil
-        keyHoldPercent = nil
-        withAnimation { progress = 0 }
-    }
-
+    /// Decides once the hold completed or the assistive two-step confirmed.
     private func complete() {
-        keyHold = nil
-        keyHoldPercent = nil
+        holdPercent = nil
         progress = 0
         isArmed = false
         guard isEnabled else { return }
@@ -1405,15 +1428,16 @@ struct RenewalDecisionPanel: View {
 sign_in_output_example = """
 //
 // # Sign-In Route and Form
-// The Settings destination an authentication refusal opens: the number, then the one-time code.
+// The Settings page's account section, which an authentication refusal opens: the number, then
+// the one-time code.
 //
 // ## Provides
-// - `SignInRoute`: the stateful entry the preferences builder renders for Settings
+// - `SignInRoute`: the stateful account section the Settings page renders
 // - `SignInScreen`: the stateless form rendered from `SignInStep`
 //
 // ## Related Files
 // - `../ViewModels/SignInViewModel.swift`: the steps and the member calls
-// - `../Navigation/PreferencesNavigation.swift`: builds the Route for the Settings destination
+// - `SettingsRoute.swift`: the Settings page that renders this section
 //
 // ## Architecture Layer: Presentation (feature)
 // ## Bounded Context: preferences
@@ -1435,10 +1459,10 @@ import {Project}CoreUI
 
 /// Binds the Settings sign-in form to its model.
 ///
-/// Purpose: The destination the shell opens on `signInRequired`. It creates `SignInViewModel`
-/// from the feature's member surface and error table, runs each submit in its own `EventTasks`
-/// task, closed when the Route disappears, and returns through `onBack` once the person is
-/// signed in.
+/// Purpose: The account section of the Settings page the shell opens on `signInRequired`. It
+/// creates `SignInViewModel` from the feature's member surface and error table, runs each submit
+/// in its own `EventTasks` task, closed when the Route disappears, and returns through `onBack`
+/// once the person is signed in.
 ///
 /// Parameters:
 /// - `dependencies: PreferencesDependencies`: the member surface and the error table
@@ -1488,7 +1512,8 @@ struct SignInRoute: View {
 ///
 /// Purpose: The number field with Send code, then the secure code field with Verify and Send a
 /// new code, then the confirmation with Close; the inline message sits under the step. The typed
-/// text stays in the form until a submit hands it to the model.
+/// text stays in the form until a submit hands it to the model, and every step change empties the
+/// code field, so digits typed for one challenge are never submitted against the next.
 ///
 /// Parameters:
 /// - `step: SignInStep`: the step to render
@@ -1552,7 +1577,163 @@ struct SignInScreen: View {
             }
         }
         .padding(theme.spacing.lg)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .frame(maxWidth: .infinity, alignment: .topLeading)
+        .onChange(of: step) { code = "" }
+    }
+}
+"""
+
+preferences_output_example = """
+//
+// # Settings Route
+// The Settings destination: the account section with the sign-in form, then the support section
+// with the redacted diagnostics export that Report leads to.
+//
+// ## Provides
+// - `SettingsRoute`: the stateful entry the preferences builder renders for both destinations
+// - `SupportExportSection`: the support section and its export action
+//
+// ## Related Files
+// - `SignInRoute.swift`: the account section's form
+// - `../Navigation/PreferencesNavigation.swift`: builds the Route for `.list` and `.support`
+// - `../Dependencies/PreferencesDependencies.swift`: the member and diagnostics surfaces
+//
+// ## Architecture Layer: Presentation (feature)
+// ## Bounded Context: preferences
+// ## Swift Package: {Project}FeaturePreferences
+// ## Team: AI Developer
+//
+// Created_on: 9th-Dec-2026
+// Created_by: Rusty
+// Updated_on: N/A
+// Updated_by: N/A
+// Reviewed_by: Tech Lead
+// Review_date: N/A
+// Domain_expert: Security Lead
+// Related_tickets: N/A
+//
+import SwiftUI
+import {Project}CoreDesignSystem
+import {Project}CoreUI
+import {Project}Sdk
+
+/// The Settings page.
+///
+/// Purpose: The one Settings destination: the account section with the sign-in form an
+/// authentication refusal needs, then the support section whose export carries the redacted
+/// diagnostics a Report logged its reference into. `.list` leaves keyboard focus with the account
+/// section, and `.support`, the destination Report opens, focuses the export action.
+///
+/// Parameters:
+/// - `destination: PreferencesDestination`: the section to focus
+/// - `dependencies: PreferencesDependencies`: the member and diagnostics surfaces and the error
+///   table
+/// - `callbacks: PreferencesCallbacks`: the way back after sign-in
+///
+/// Created_on: 9th-Dec-2026
+/// Created_by: Rusty
+/// Updated_on: N/A
+/// Updated_by: N/A
+/// Reviewed_by: Tech Lead
+/// Review_date: N/A
+/// Domain_expert: Security Lead
+/// Related_tickets: N/A
+struct SettingsRoute: View {
+    let destination: PreferencesDestination
+    let dependencies: PreferencesDependencies
+    let callbacks: PreferencesCallbacks
+
+    var body: some View {
+        ScrollViewReader { reader in
+            ScrollView {
+                VStack(alignment: .leading, spacing: 0) {
+                    SignInRoute(dependencies: dependencies, callbacks: callbacks)
+                        .id(PreferencesDestination.list)
+                    Divider()
+                    SupportExportSection(
+                        diagnostics: dependencies.diagnostics,
+                        isFocused: destination == .support,
+                    )
+                    .id(PreferencesDestination.support)
+                }
+            }
+            .onChange(of: destination, initial: true) {
+                reader.scrollTo(destination, anchor: .top)
+            }
+        }
+    }
+}
+
+/// The support section: saves the redacted diagnostics a support request needs.
+///
+/// Purpose: Reads the SDK's redacted log bundle once per export and saves its lines where the
+/// person chooses through `{Project}CoreUI`'s save panel. The SDK redacts the bundle, so the
+/// section neither filters nor adds a line. A cancelled panel changes nothing, a saved file shows
+/// the confirmation, and a failed write shows the generic error.
+///
+/// Parameters:
+/// - `diagnostics: Diagnostics`: the SDK's redacted log surface
+/// - `isFocused: Bool`: whether the export action takes keyboard focus, as it does after Report
+///
+/// Strings & Tokens: `preferences_support_title`, `preferences_support_body`,
+/// `preferences_support_export`, `preferences_support_file_name`, `preferences_support_exported`,
+/// `CoreUIStrings.genericError`; tokens `theme.spacing.sm`, `theme.spacing.lg`,
+/// `theme.typography.headline`, `theme.typography.body`, `theme.typography.caption`,
+/// `theme.colors.textMuted`.
+///
+/// Created_on: 9th-Dec-2026
+/// Created_by: Rusty
+/// Updated_on: N/A
+/// Updated_by: N/A
+/// Reviewed_by: Tech Lead
+/// Review_date: N/A
+/// Domain_expert: Security Lead
+/// Related_tickets: N/A
+struct SupportExportSection: View {
+    let diagnostics: Diagnostics
+    let isFocused: Bool
+
+    @SwiftUI.Environment(\\.theme) private var theme
+    @FocusState private var exportFocused: Bool
+    @State private var message: UiText?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: theme.spacing.sm) {
+            Text("preferences_support_title", bundle: .module)
+                .font(theme.typography.headline)
+            Text("preferences_support_body", bundle: .module)
+                .font(theme.typography.body)
+            {Project}Button(role: .secondary, action: export) {
+                Text("preferences_support_export", bundle: .module)
+            }
+                .focused($exportFocused)
+            if let message {
+                Text(message)
+                    .font(theme.typography.caption)
+                    .foregroundStyle(theme.colors.textMuted)
+            }
+        }
+        .padding(theme.spacing.lg)
+        .frame(maxWidth: .infinity, alignment: .topLeading)
+        .onChange(of: isFocused, initial: true) {
+            if isFocused {
+                exportFocused = true
+            }
+        }
+    }
+
+    /// Saves the SDK's redacted lines, oldest first, where the person chooses.
+    private func export() {
+        let text = diagnostics.exportRedactedLogs().lines.joined(separator: "\\n")
+        let fileName = UiText("preferences_support_file_name", bundle: .module).string
+        do {
+            guard try FilePanelLauncher.saveDiagnostics(text, suggestedName: fileName) else {
+                return
+            }
+            message = UiText("preferences_support_exported", bundle: .module)
+        } catch {
+            message = CoreUIStrings.genericError
+        }
     }
 }
 """

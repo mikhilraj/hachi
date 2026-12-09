@@ -60,9 +60,8 @@ final class {Screen}ViewModel {
     private let mapper: {Name}UiMapper
     private let messages: ErrorMessageMapper
     private let logger: Logger
+    private let effectQueue = EffectQueue<{Screen}UiEffect>()
 
-    @ObservationIgnored private var effectContinuation: AsyncStream<{Screen}UiEffect>.Continuation?
-    @ObservationIgnored private var undeliveredEffects: [{Screen}UiEffect] = []
     @ObservationIgnored private var readGeneration = 0
 
     init(
@@ -79,20 +78,8 @@ final class {Screen}ViewModel {
         self.logger = logger
     }
 
-    deinit {
-        effectContinuation?.finish()
-    }
-
     func effects() -> AsyncStream<{Screen}UiEffect> {
-        effectContinuation?.finish()
-        let (stream, continuation) = AsyncStream.makeStream(
-            of: {Screen}UiEffect.self,
-            bufferingPolicy: .unbounded,
-        )
-        undeliveredEffects.forEach { continuation.yield($0) }
-        undeliveredEffects.removeAll()
-        effectContinuation = continuation
-        return stream
+        effectQueue.stream()
     }
 
     func onEvent(_ event: {Screen}UiEvent) async {
@@ -177,10 +164,7 @@ final class {Screen}ViewModel {
     }
 
     private func emit(_ effect: {Screen}UiEffect) {
-        if let effectContinuation, case .enqueued = effectContinuation.yield(effect) {
-            return
-        }
-        undeliveredEffects.append(effect)
+        effectQueue.send(effect)
     }
 
     private func report() {
@@ -234,11 +218,12 @@ acknowledgement. A decision whose task was cancelled before it reached the surfa
 queued as its window closed, sends nothing, and a decision invalidates every read still in flight,
 so an older read never replaces its outcome or its failure. The returned hand-off is kept: a web
 page with its expected origin, or a payment-app URI with its expected package.
-`effects()` opens the stream for one collector with `.unbounded` buffering: a new collector, such
-as the Route's effect task when the same window reappears, replaces the previous stream, and an
-effect raised while no collector is live waits for the next one, so cancelling a collector never
-ends the model's effects. The continuation is finished in `deinit` so an inactive observer
-terminates cleanly. The injected
+`effects()` opens the stream for one collector through `{Project}CoreUI`'s `EffectQueue`: a new
+collector, such as the Route's effect task when the same window reappears, replaces the previous
+one, whose stream ends. An effect stays in the queue until a live collector takes it, so an
+effect raised while no collector is live, or after the collector's task was cancelled while it
+performed an earlier effect, waits for the next collector and never acts on a departed Route;
+cancelling a collector never ends the model's effects. The injected
 fields are `private let` and typed as the surface protocol, the error table and the logger; no field
 is optional and no field is a singleton.
 """
@@ -532,7 +517,8 @@ import {Project}Sdk
 /// such as one queued as the window closed, sends nothing and leaves the review as it was. An
 /// interrupted decision moves to `.loading` and emits `.reconcile`, so the re-read runs in the
 /// Route's live effect task even when the decision's own task was cancelled. `effects()` opens a
-/// new stream for each collector, so a window that reappears keeps receiving its effects.
+/// new stream for each collector, so a window that reappears keeps receiving its effects, and a
+/// collector cancelled while it performed one effect takes no later one.
 ///
 /// Error Handling: `RENEWAL_TIME_BOX_ENDED` is `.expired` and `RENEWAL_REQUEST_ALREADY_DECIDED` is
 /// `.alreadyDecided`, never a failure; every other `SdkError` maps through `ErrorMessageMapper`,
@@ -559,9 +545,8 @@ final class RenewalDetailViewModel {
     private let mapper: RenewalReviewUiMapper
     private let messages: ErrorMessageMapper
     private let logger: Logger
+    private let effectQueue = EffectQueue<RenewalDetailUiEffect>()
 
-    @ObservationIgnored private var continuation: AsyncStream<RenewalDetailUiEffect>.Continuation?
-    @ObservationIgnored private var undelivered: [RenewalDetailUiEffect] = []
     @ObservationIgnored private var readGeneration = 0
 
     init(
@@ -578,23 +563,11 @@ final class RenewalDetailViewModel {
         self.logger = logger
     }
 
-    deinit {
-        continuation?.finish()
-    }
-
     /// Opens the effect stream for one collector: a new collector, such as the Route's effect task
-    /// when the window reappears, replaces the previous stream and first receives the effects
-    /// raised while no collector was live.
+    /// when the window reappears, replaces the previous one and first receives the effects no live
+    /// collector took, including one raised after the previous collector's task was cancelled.
     func effects() -> AsyncStream<RenewalDetailUiEffect> {
-        continuation?.finish()
-        let (stream, continuation) = AsyncStream.makeStream(
-            of: RenewalDetailUiEffect.self,
-            bufferingPolicy: .unbounded,
-        )
-        undelivered.forEach { continuation.yield($0) }
-        undelivered.removeAll()
-        self.continuation = continuation
-        return stream
+        effectQueue.stream()
     }
 
     func onEvent(_ event: RenewalDetailUiEvent) async {
@@ -653,7 +626,9 @@ final class RenewalDetailViewModel {
     private func decide(
         _ call: @Sendable (ApprovalId) async throws -> RenewalDetailSource.Receipt,
     ) async {
-        guard case .review(_, true) = state, !Task.isCancelled else { return }
+        guard case .review(let model, true) = state, model.status == .pending,
+            !Task.isCancelled
+        else { return }
         readGeneration += 1
         state = .submitting
         do {
@@ -687,13 +662,11 @@ final class RenewalDetailViewModel {
         }
     }
 
-    /// Sends one effect to the live collector, or keeps it for the next collector when none is
-    /// live, so an effect raised while the window was away is not lost.
+    /// Queues one effect until a live collector takes it, so an effect raised while the window
+    /// was away, or after its collector was cancelled, is neither lost nor performed by the
+    /// departed Route.
     private func emit(_ effect: RenewalDetailUiEffect) {
-        if let continuation, case .enqueued = continuation.yield(effect) {
-            return
-        }
-        undelivered.append(effect)
+        effectQueue.send(effect)
     }
 
     private func report() {
@@ -803,8 +776,12 @@ nonisolated enum SignInStep: Equatable, Sendable {
 ///
 /// Error Handling: a number that is not E.164 or a code that is not
 /// `KernelConstants.otpCodeLength` digits stays on its step with the inline text and makes no
-/// call; a refused code stays on the code step with the wrong-code text and is never a sign-out;
-/// any other `SdkError` maps through `ErrorMessageMapper`; a cancelled call changes nothing.
+/// call; a code the SDK refused as wrong or expired (`UNAUTHENTICATED` or `TOKEN_EXPIRED`) stays
+/// on the code step with the wrong-code text and is never a sign-out; any other `SdkError`,
+/// including any other refusal such as `STORE_LOCKED`, maps through `ErrorMessageMapper`.
+///
+/// Cancellation: a call whose task was cancelled changes nothing, whether it returns or throws,
+/// so a Settings window that closed mid-call never moves to the code step or to signed in.
 ///
 /// Created_on: 9th-Dec-2026
 /// Created_by: Rusty
@@ -823,6 +800,12 @@ final class SignInViewModel {
     private let members: Members
     private let messages: ErrorMessageMapper
 
+    /// The refusal codes that mean the typed code was wrong or has expired.
+    private static let wrongCodeRefusals: Set<ErrorCode> = [
+        ErrorCodes.unauthenticated,
+        ErrorCodes.tokenExpired,
+    ]
+
     init(members: Members, messages: ErrorMessageMapper) {
         self.members = members
         self.messages = messages
@@ -839,6 +822,7 @@ final class SignInViewModel {
         defer { isSubmitting = false }
         do {
             let challenge = try await members.signIn(phone: number)
+            guard !Task.isCancelled else { return }
             message = nil
             step = .code(challenge)
         } catch {
@@ -846,8 +830,8 @@ final class SignInViewModel {
         }
     }
 
-    /// Verifies the typed code against the current challenge; an invalid code makes no call and a
-    /// refused code stays on the code step.
+    /// Verifies the typed code against the current challenge; an invalid code makes no call, a
+    /// wrong or expired code stays on the code step, and any other refusal shows its own text.
     func verify(_ code: String) async {
         guard case .code(let challenge) = step, !isSubmitting else { return }
         guard let otp = try? OtpCode(validating: code.filter { !$0.isWhitespace }) else {
@@ -858,9 +842,11 @@ final class SignInViewModel {
         defer { isSubmitting = false }
         do {
             try await members.verifyOtp(challenge: challenge, code: otp)
+            guard !Task.isCancelled else { return }
             message = nil
             step = .signedIn
-        } catch SdkError.codeRefused {
+        } catch SdkError.codeRefused(let code) where Self.wrongCodeRefusals.contains(code) {
+            guard !Task.isCancelled else { return }
             message = UiText("preferences_sign_in_code_refused", bundle: .module)
         } catch {
             fail(error)

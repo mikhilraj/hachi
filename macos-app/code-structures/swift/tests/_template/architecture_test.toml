@@ -77,28 +77,54 @@ struct SourceTree {
             .path
     }
 
-    /// Every Swift file under `Sources/` and `App/`. A missing root, a Swift file that cannot be
-    /// read as UTF-8 or a scan that finds no file throws, so an unreadable tree never passes as a
+    /// Every Swift file under `Sources/` and `App/`. A root that is missing or is not a
+    /// directory, a directory the scan cannot list, a Swift file that cannot be read as UTF-8 or a
+    /// scan that finds no file throws, so a tree the scan could not see whole never passes as a
     /// clean one.
     func swiftFiles() throws -> [File] {
         let files = try ["Sources", "App"].flatMap { directory -> [File] in
             let folder = URL(fileURLWithPath: root).appendingPathComponent(directory)
-            guard FileManager.default.fileExists(atPath: folder.path),
-                let entries = FileManager.default.enumerator(atPath: folder.path)
-            else {
-                throw ScanError.missingRoot(directory)
-            }
-            return try entries.compactMap { entry -> File? in
-                guard let name = entry as? String, name.hasSuffix(".swift") else { return nil }
-                let file = folder.appendingPathComponent(name)
-                guard let text = try? String(contentsOf: file, encoding: .utf8) else {
-                    throw ScanError.unreadable(directory + "/" + name)
-                }
-                return File(path: directory + "/" + name, text: text)
-            }
+            guard Self.isDirectory(folder) else { throw ScanError.missingRoot(directory) }
+            return try swiftFiles(under: directory)
         }
         guard !files.isEmpty else { throw ScanError.empty }
         return files
+    }
+
+    /// The Swift files below one directory, named from the tree's root; a directory that cannot
+    /// be listed fails the scan instead of being skipped.
+    private func swiftFiles(under directory: String) throws -> [File] {
+        let folder = URL(fileURLWithPath: root).appendingPathComponent(directory)
+        let names: [String]
+        do {
+            names = try FileManager.default.contentsOfDirectory(atPath: folder.path)
+        } catch {
+            throw ScanError.unreadable(directory)
+        }
+        return try names.sorted().flatMap { name -> [File] in
+            let path = directory + "/" + name
+            let entry = folder.appendingPathComponent(name)
+            let values: URLResourceValues
+            do {
+                values = try entry.resourceValues(forKeys: [.isDirectoryKey])
+            } catch {
+                throw ScanError.unreadable(path)
+            }
+            guard let isDirectory = values.isDirectory else { throw ScanError.unreadable(path) }
+            if isDirectory {
+                return try swiftFiles(under: path)
+            }
+            guard name.hasSuffix(".swift") else { return [] }
+            guard let text = try? String(contentsOf: entry, encoding: .utf8) else {
+                throw ScanError.unreadable(path)
+            }
+            return [File(path: path, text: text)]
+        }
+    }
+
+    /// Whether a URL names a directory; a missing item, a file or a link is not one.
+    private static func isDirectory(_ url: URL) -> Bool {
+        (try? url.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory == true
     }
 }
 
@@ -148,6 +174,35 @@ struct AppKitSeamTests {
         )
         try Data([0xFF, 0xFE, 0x00, 0xC3]).write(to: invalid)
         #expect(throws: SourceTree.ScanError.unreadable("Sources/Feature/Invalid.swift")) {
+            try SourceTree(root: root.path).swiftFiles()
+        }
+    }
+
+    @Test("a subdirectory the scan cannot list, or a root that is a file, fails the scan")
+    func unlistedDirectoryFails() throws {
+        let files = FileManager.default
+        let root = files.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try files.createDirectory(at: root, withIntermediateDirectories: false)
+        defer { try? files.removeItem(at: root) }
+        let closed = root.appendingPathComponent("Sources/Closed")
+        let app = root.appendingPathComponent("App")
+        try files.createDirectory(at: closed, withIntermediateDirectories: true)
+        try files.createDirectory(at: app, withIntermediateDirectories: true)
+        try Data("import Foundation".utf8).write(to: closed.appendingPathComponent("Unseen.swift"))
+        try Data("import Foundation".utf8).write(to: app.appendingPathComponent("Readable.swift"))
+        let readable = try SourceTree(root: root.path).swiftFiles().map(\\.path).sorted()
+        #expect(readable == ["App/Readable.swift", "Sources/Closed/Unseen.swift"])
+
+        try files.setAttributes([.posixPermissions: 0o000], ofItemAtPath: closed.path)
+        defer { try? files.setAttributes([.posixPermissions: 0o755], ofItemAtPath: closed.path) }
+        #expect(throws: SourceTree.ScanError.unreadable("Sources/Closed")) {
+            try SourceTree(root: root.path).swiftFiles()
+        }
+        try files.setAttributes([.posixPermissions: 0o755], ofItemAtPath: closed.path)
+
+        try files.removeItem(at: app)
+        try Data("App".utf8).write(to: app)
+        #expect(throws: SourceTree.ScanError.missingRoot("App")) {
             try SourceTree(root: root.path).swiftFiles()
         }
     }
@@ -324,8 +379,8 @@ output_example = """
 //
 // ## Provides
 // - `AppKitSeamTests`: the seam suite
-// - `SourceTree`: the file reader every suite shares; a missing root, an unreadable file or an
-//   empty scan fails instead of passing
+// - `SourceTree`: the file reader every suite shares; a root that is missing or not a directory,
+//   a directory it cannot list, an unreadable file or an empty scan fails instead of passing
 //
 // ## Related Files
 // - `../../Sources/{Project}CoreUI/Components/WindowAccessor.swift`
@@ -379,28 +434,54 @@ struct SourceTree {
             .path
     }
 
-    /// Every Swift file under `Sources/` and `App/`. A missing root, a Swift file that cannot be
-    /// read as UTF-8 or a scan that finds no file throws, so an unreadable tree never passes as a
+    /// Every Swift file under `Sources/` and `App/`. A root that is missing or is not a
+    /// directory, a directory the scan cannot list, a Swift file that cannot be read as UTF-8 or a
+    /// scan that finds no file throws, so a tree the scan could not see whole never passes as a
     /// clean one.
     func swiftFiles() throws -> [File] {
         let files = try ["Sources", "App"].flatMap { directory -> [File] in
             let folder = URL(fileURLWithPath: root).appendingPathComponent(directory)
-            guard FileManager.default.fileExists(atPath: folder.path),
-                let entries = FileManager.default.enumerator(atPath: folder.path)
-            else {
-                throw ScanError.missingRoot(directory)
-            }
-            return try entries.compactMap { entry -> File? in
-                guard let name = entry as? String, name.hasSuffix(".swift") else { return nil }
-                let file = folder.appendingPathComponent(name)
-                guard let text = try? String(contentsOf: file, encoding: .utf8) else {
-                    throw ScanError.unreadable(directory + "/" + name)
-                }
-                return File(path: directory + "/" + name, text: text)
-            }
+            guard Self.isDirectory(folder) else { throw ScanError.missingRoot(directory) }
+            return try swiftFiles(under: directory)
         }
         guard !files.isEmpty else { throw ScanError.empty }
         return files
+    }
+
+    /// The Swift files below one directory, named from the tree's root; a directory that cannot
+    /// be listed fails the scan instead of being skipped.
+    private func swiftFiles(under directory: String) throws -> [File] {
+        let folder = URL(fileURLWithPath: root).appendingPathComponent(directory)
+        let names: [String]
+        do {
+            names = try FileManager.default.contentsOfDirectory(atPath: folder.path)
+        } catch {
+            throw ScanError.unreadable(directory)
+        }
+        return try names.sorted().flatMap { name -> [File] in
+            let path = directory + "/" + name
+            let entry = folder.appendingPathComponent(name)
+            let values: URLResourceValues
+            do {
+                values = try entry.resourceValues(forKeys: [.isDirectoryKey])
+            } catch {
+                throw ScanError.unreadable(path)
+            }
+            guard let isDirectory = values.isDirectory else { throw ScanError.unreadable(path) }
+            if isDirectory {
+                return try swiftFiles(under: path)
+            }
+            guard name.hasSuffix(".swift") else { return [] }
+            guard let text = try? String(contentsOf: entry, encoding: .utf8) else {
+                throw ScanError.unreadable(path)
+            }
+            return [File(path: path, text: text)]
+        }
+    }
+
+    /// Whether a URL names a directory; a missing item, a file or a link is not one.
+    private static func isDirectory(_ url: URL) -> Bool {
+        (try? url.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory == true
     }
 }
 
@@ -470,6 +551,35 @@ struct AppKitSeamTests {
         )
         try Data([0xFF, 0xFE, 0x00, 0xC3]).write(to: invalid)
         #expect(throws: SourceTree.ScanError.unreadable("Sources/Feature/Invalid.swift")) {
+            try SourceTree(root: root.path).swiftFiles()
+        }
+    }
+
+    @Test("a subdirectory the scan cannot list, or a root that is a file, fails the scan")
+    func unlistedDirectoryFails() throws {
+        let files = FileManager.default
+        let root = files.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try files.createDirectory(at: root, withIntermediateDirectories: false)
+        defer { try? files.removeItem(at: root) }
+        let closed = root.appendingPathComponent("Sources/Closed")
+        let app = root.appendingPathComponent("App")
+        try files.createDirectory(at: closed, withIntermediateDirectories: true)
+        try files.createDirectory(at: app, withIntermediateDirectories: true)
+        try Data("import Foundation".utf8).write(to: closed.appendingPathComponent("Unseen.swift"))
+        try Data("import Foundation".utf8).write(to: app.appendingPathComponent("Readable.swift"))
+        let readable = try SourceTree(root: root.path).swiftFiles().map(\\.path).sorted()
+        #expect(readable == ["App/Readable.swift", "Sources/Closed/Unseen.swift"])
+
+        try files.setAttributes([.posixPermissions: 0o000], ofItemAtPath: closed.path)
+        defer { try? files.setAttributes([.posixPermissions: 0o755], ofItemAtPath: closed.path) }
+        #expect(throws: SourceTree.ScanError.unreadable("Sources/Closed")) {
+            try SourceTree(root: root.path).swiftFiles()
+        }
+        try files.setAttributes([.posixPermissions: 0o755], ofItemAtPath: closed.path)
+
+        try files.removeItem(at: app)
+        try Data("App".utf8).write(to: app)
+        #expect(throws: SourceTree.ScanError.missingRoot("App")) {
             try SourceTree(root: root.path).swiftFiles()
         }
     }
