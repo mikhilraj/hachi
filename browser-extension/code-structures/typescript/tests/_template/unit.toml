@@ -1773,7 +1773,9 @@ it.each([false, true])(
   "discards a pending notification grant after an opt-out (remount before opt-out: %s)",
   async (remount) => {
     const writes: PreferencesSetRequest["payload"][] = [];
+    const events: string[] = [];
     request.mockImplementation(async (message: PreferencesGetRequest | PreferencesSetRequest) => {
+      events.push(message.type);
       if (message.type === "preferences.get") {
         return {
           patterns: [],
@@ -1790,7 +1792,10 @@ it.each([false, true])(
     const grant = new Promise<boolean>((resolve) => {
       resolveGrant = resolve;
     });
-    const prompt = vi.fn(() => grant);
+    const prompt = vi.fn(() => {
+      events.push("prompt");
+      return grant;
+    });
     vi.stubGlobal("browser", { permissions: { request: prompt } });
 
     const client = new QueryClient();
@@ -1798,8 +1803,9 @@ it.each([false, true])(
 
     try {
       await waitFor(() => expect(hook.result.current.isSuccess).toBe(true));
+      events.length = 0;
       act(() => hook.result.current.setNotifications(true));
-      expect(prompt).toHaveBeenCalledOnce();
+      expect(events).toEqual(["preferences.get", "prompt"]);
       expect(hook.result.current.save.isPending).toBe(true);
 
       if (remount) {
@@ -1853,6 +1859,27 @@ it("reads preferences and sends an opt-out while offline", async () => {
     page.unmount();
     client.clear();
     onlineManager.setOnline(wasOnline);
+  }
+});
+
+it.each(["STORAGE_UNAVAILABLE", "VALIDATION_FAILED"])("refuses consent on %s", async (code) => {
+  request.mockReset().mockResolvedValue({ consentRevision: null, notificationsEnabled: false });
+  vi.stubGlobal("browser", { permissions: { request: async () => true } });
+  const client = new QueryClient();
+  const page = mountPreferences(client);
+  try {
+    await waitFor(() => expect(page.result.current.isSuccess).toBe(true));
+    request.mockClear();
+    if (code === "STORAGE_UNAVAILABLE") request.mockRejectedValueOnce({ code });
+    else request.mockResolvedValueOnce({ notificationsEnabled: false });
+    act(() => page.result.current.setNotifications(true));
+    await waitFor(() => expect(page.result.current.save.error?.code).toBe(code));
+    expect(page.result.current.save.isPending).toBe(false);
+    expect(request.mock.calls.map(([message]) => message.type)).toEqual(["preferences.get"]);
+  } finally {
+    page.unmount();
+    client.clear();
+    vi.unstubAllGlobals();
   }
 });
 '''
@@ -2109,7 +2136,7 @@ describe("routePreferencesSet", () => {
       const optOut = await routePreferencesSet({ notificationsEnabled: false }, "options");
       expect(optOut).toEqual({ saved: true });
       paused.open();
-      await expect(optIn).resolves.toEqual({ saved: true });
+      await expect(optIn).resolves.toEqual({ saved: step === "storage write" });
 
       expect(notificationsEnabled).toBe(false);
       expect(scheduled.has(alarmNames.dueDate)).toBe(false);
@@ -2120,7 +2147,7 @@ describe("routePreferencesSet", () => {
     const oldGrant = { notificationsEnabled: true, expectedConsentRevision: revision };
     await routePreferencesSet({ notificationsEnabled: false }, "options");
     const afterOptOut = revision;
-    await routePreferencesSet(oldGrant, "options");
+    await expect(routePreferencesSet(oldGrant, "options")).resolves.toEqual({ saved: false });
 
     expect(notificationsEnabled).toBe(false);
     expect(revision).toBe(afterOptOut);
@@ -2530,6 +2557,13 @@ describe("store packaging", () => {
     `const u = new URL("./${wasm}", import.meta.url); globalThis.fetch(u.href);`,
     `let u; u = "./${wasm}"; WebAssembly.instantiateStreaming(fetch(u));`,
     `const u = new URL("./${wasm}", import.meta.url); fetch(u.toString());`,
+    `const path = "./${wasm}"; const p = await Promise.resolve(path); fetch(p);`,
+    `const p = Promise.resolve("./${wasm}"); fetch(await p);`,
+    `fetch(self.name ? "./${wasm}" : "/assets/${wasm}");`,
+    `let p; self.name ? (p = "./${wasm}") : (p = "/assets/${wasm}"); fetch(p);`,
+    `const a = Promise.resolve("./${wasm}"); const b = Promise.resolve("/assets/${wasm}"); ` +
+      `fetch(await (self.name ? a : b));`,
+    `for (fetch("./${wasm}"); false; ) {}`,
     `function asset() { return new URL("./${wasm}", import.meta.url); } fetch(asset());`,
     `const asset = () => new URL("./${wasm}", import.meta.url); fetch(asset());`,
     `function load(p) { fetch(p); } load("./${wasm}");`,
@@ -2562,6 +2596,12 @@ describe("store packaging", () => {
     `async function asset() { return new URL("./${wasm}", import.meta.url); } fetch(asset());`,
     `false && fetch("./${wasm}");`,
     `if (false) fetch("./${wasm}");`,
+    `for (; false; ) fetch("./${wasm}");`,
+    `for (; false; fetch("./${wasm}")) {}`,
+    `fetch(Promise.resolve("./${wasm}"));`,
+    `const Promise = { resolve: () => "other" }; fetch(await Promise.resolve("./${wasm}"));`,
+    `fetch(self.name ? "./${wasm}" : "./other");`,
+    `let p = "./other"; fetch(self.name ? (p = "./${wasm}") : p);`,
     `function load() { return; fetch("./${wasm}"); } load();`,
     `function init(p) { console.log(p); } init("./${wasm}");`,
     `const fetch = console.log; fetch("./${wasm}");`,
@@ -2591,8 +2631,8 @@ output_example_notification_consent = '''
 /*
 # notificationConsent.test
 
-Routes two independent Options pages through the same background preference handlers. A grant
-from the first page's outstanding prompt must preserve the second page's completed opt-out.
+Routes two independent Options pages through the same background preference handlers. A prompt
+opened after the other page opted out can enable reminders; a prompt opened before it cannot.
 
 ## Provides
 - The cross-page consent regression through the request validator, routes and storage adapter
@@ -2616,7 +2656,15 @@ import { usePreferences } from "../../src/options/hooks/usePreferences";
 import { storageKeys } from "../../src/shared/constants/storageKeys";
 import { operations } from "../../src/shared/protocol/operations";
 
-import type { PreferencesGetRequest, PreferencesSetRequest } from "../../src/shared/protocol";
+import type {
+  PreferencesGetRequest,
+  PreferencesGetResponse,
+  PreferencesSetRequest,
+} from "../../src/shared/protocol";
+
+const { deliverRead } = vi.hoisted(() => ({
+  deliverRead: vi.fn((reply: Promise<PreferencesGetResponse>) => reply),
+}));
 
 vi.mock("../../src/background/alarms/ensureScheduledAlarms", () => ({
   ensureScheduledAlarms: vi.fn(),
@@ -2625,7 +2673,7 @@ vi.mock("../../src/options/hooks/useMessageClient", () => ({
   useMessageClient: () => ({
     async request(message: PreferencesGetRequest | PreferencesSetRequest) {
       if (message.type === "preferences.get")
-        return routePreferencesGet(message.payload, "options");
+        return deliverRead(routePreferencesGet(message.payload, "options"));
       const validated = operations[message.type].validate(message.payload);
       if (validated.kind === "invalid") throw validated.error;
       return routePreferencesSet(validated.value, "options");
@@ -2633,11 +2681,11 @@ vi.mock("../../src/options/hooks/useMessageClient", () => ({
   }),
 }));
 
-it("preserves another Options page's opt-out when an older prompt grants permission", async () => {
+it.each(["before", "after"])("opens a prompt %s the other page opts out", async (when) => {
   // Separate documents have independent hook modules and QueryClients.
   vi.resetModules();
   const { usePreferences: usePageB } = await import("../../src/options/hooks/usePreferences");
-  const stored: Record<string, unknown> = { [storageKeys.NOTIFICATION_OPT_IN]: true };
+  const stored: Record<string, unknown> = { [storageKeys.NOTIFICATION_OPT_IN]: false };
   const sync = {
     get: async () => ({ ...stored }),
     set: vi.fn(async (items: Record<string, unknown>) => {
@@ -2645,12 +2693,7 @@ it("preserves another Options page's opt-out when an older prompt grants permiss
     }),
   };
   let grant = (_granted: boolean): void => {};
-  const prompt = vi.fn(
-    () =>
-      new Promise<boolean>((resolve) => {
-        grant = resolve;
-      }),
-  );
+  const prompt = vi.fn(async () => true);
   vi.stubGlobal("browser", {
     notifications: {},
     permissions: { request: prompt, contains: async () => true },
@@ -2667,21 +2710,57 @@ it("preserves another Options page's opt-out when an older prompt grants permiss
   };
   const pageA = mount(usePreferences);
   const pageB = mount(usePageB);
-  try {
-    await waitFor(() => expect(pageA.result.current.data?.notificationsEnabled).toBe(true));
-    await waitFor(() => expect(pageB.result.current.data?.notificationsEnabled).toBe(true));
+  let releaseRead = (): void => {};
+  const openPromptA = () => {
+    prompt.mockImplementationOnce(
+      () =>
+        new Promise<boolean>((resolve) => {
+          grant = resolve;
+        }),
+    );
     act(() => pageA.result.current.setNotifications(true));
-    expect(prompt).toHaveBeenCalledOnce();
-    act(() => pageB.result.current.setNotifications(false));
-    await waitFor(() => expect(pageB.result.current.save.isSuccess).toBe(true));
+    expect(pageA.result.current.save.isPending).toBe(true);
+  };
+  try {
+    await waitFor(() => expect(pageA.result.current.data?.notificationsEnabled).toBe(false));
+    await waitFor(() => expect(pageB.result.current.data?.notificationsEnabled).toBe(false));
+    if (when === "before") {
+      let captured: string | null | undefined;
+      const held = new Promise<void>((resolve) => {
+        releaseRead = resolve;
+      });
+      deliverRead.mockImplementationOnce(async (reply) => {
+        const snapshot = await reply;
+        captured = snapshot.consentRevision;
+        await held;
+        return snapshot;
+      });
+      openPromptA();
+      await waitFor(() => expect(captured).toBe(null));
+    }
 
+    act(() => pageB.result.current.setNotifications(true));
+    await waitFor(() => expect(pageB.result.current.data?.notificationsEnabled).toBe(true));
+    act(() => pageB.result.current.setNotifications(false));
+    await waitFor(() => expect(pageB.result.current.data?.notificationsEnabled).toBe(false));
+    expect(pageA.result.current.data?.consentRevision).toBe(null);
+
+    if (when === "after") openPromptA();
     await act(async () => grant(true));
-    await waitFor(() => expect(pageA.result.current.save.isSuccess).toBe(true));
-    expect(sync.set.mock.calls.map(([items]) => items[storageKeys.NOTIFICATION_OPT_IN])).toEqual([
-      false,
-    ]);
-    expect(stored[storageKeys.NOTIFICATION_OPT_IN]).toBe(false);
+    const fresh = when === "after";
+    if (!fresh) {
+      expect(pageA.result.current.save.isPending).toBe(true);
+      expect(pageA.result.current.save.data).toBeUndefined();
+      await act(async () => releaseRead());
+    }
+    await waitFor(() => expect(pageA.result.current.save.data).toEqual({ saved: fresh }));
+    expect(sync.set.mock.calls.map(([items]) => items[storageKeys.NOTIFICATION_OPT_IN])).toEqual(
+      fresh ? [true, false, true] : [true, false],
+    );
+    expect(stored[storageKeys.NOTIFICATION_OPT_IN]).toBe(fresh);
+    expect(pageA.result.current.data?.notificationsEnabled).toBe(fresh);
   } finally {
+    releaseRead();
     grant(true);
     pageA.unmount();
     pageB.unmount();

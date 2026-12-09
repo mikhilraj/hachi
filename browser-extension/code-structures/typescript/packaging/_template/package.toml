@@ -882,6 +882,7 @@ async function redactorWasm(dir: string, browser: string): Promise<string> {
   const workerPath = path.resolve(dir, "assets", worker);
   const program = ts.createProgram([workerPath], {
     allowJs: true,
+    moduleDetection: ts.ModuleDetectionKind.Force,
     noLib: true,
     noResolve: true,
     types: [],
@@ -892,11 +893,14 @@ async function redactorWasm(dir: string, browser: string): Promise<string> {
   const base = new URL(`file:///assets/${worker}`);
   const installed = new URL(path.basename(wasm), base);
   type Loader = ts.ArrowFunction | ts.FunctionDeclaration | ts.FunctionExpression;
-  type Scope = ReadonlyMap<ts.Node, Map<ts.Symbol, Value>>;
+  type Frame = Map<ts.Symbol, Value>;
+  type Scope = ReadonlyMap<ts.Node, Frame>;
   type Closure = { readonly fn: Loader; readonly scope: Scope };
-  type Value = "url" | "path" | "request" | Closure;
+  type Pending = { readonly resolved: Value };
+  type Value = "url" | "path" | "request" | "fetchable" | Closure | Pending;
   const paths = new Set<ts.Node>();
   const values = new Map<ts.Node, Value>();
+  const branches = new Set<Map<Frame, Frame | null>>();
   let scope: Scope = new Map([[script, new Map()]]);
   const active = new Set<Loader>();
   let listeners = new Map<string, ReadonlySet<Closure>>();
@@ -921,7 +925,14 @@ async function redactorWasm(dir: string, browser: string): Promise<string> {
   }
 
   // Each invocation owns its locals. Assignments to outer symbols update their original frame.
-  function frame(symbol: ts.Symbol): Map<ts.Symbol, Value> | undefined {
+  function newFrame(): Frame {
+    const locals: Frame = new Map();
+    // A closure created on one arm retains that invocation's locals.
+    for (const branch of branches) branch.set(locals, null);
+    return locals;
+  }
+
+  function frame(symbol: ts.Symbol): Frame | undefined {
     const owner = ts.findAncestor(
       symbol.valueDeclaration?.parent,
       (node) => ts.isFunctionLike(node) || ts.isSourceFile(node),
@@ -933,8 +944,13 @@ async function redactorWasm(dir: string, browser: string): Promise<string> {
     if (!ts.isIdentifier(name)) return;
     const symbol = checker.getSymbolAtLocation(name);
     if (!symbol) return;
-    if (value) frame(symbol)?.set(symbol, value);
-    else frame(symbol)?.delete(symbol);
+    const locals = frame(symbol);
+    if (!locals) return;
+    for (const branch of branches) {
+      if (!branch.has(locals)) branch.set(locals, new Map(locals));
+    }
+    if (value) locals.set(symbol, value);
+    else locals.delete(symbol);
   }
 
   // A worker global can be bare or qualified; a local binding with the same name is distinct.
@@ -951,11 +967,32 @@ async function redactorWasm(dir: string, browser: string): Promise<string> {
     return undefined;
   }
 
+  function isClosure(value: Value | undefined): value is Closure {
+    return typeof value === "object" && "fn" in value;
+  }
+
+  function isPending(value: Value | undefined): value is Pending {
+    return typeof value === "object" && "resolved" in value;
+  }
+
+  function promiseOf(value: Value | undefined): Value | undefined {
+    return value && !isPending(value) ? { resolved: value } : value;
+  }
+
+  function commonValue(left: Value | undefined, right: Value | undefined): Value | undefined {
+    if (left === right) return left;
+    if (typeof left === "string" && typeof right === "string") return "fetchable";
+    if (isPending(left) && isPending(right)) {
+      return promiseOf(commonValue(left.resolved, right.resolved));
+    }
+    return undefined;
+  }
+
   function invoke(closure: Closure, args: readonly ts.Expression[]): Value | undefined {
     const { fn } = closure;
     if (!fn.body || fn.asteriskToken || active.has(fn)) return;
     const outer = scope;
-    scope = new Map(closure.scope).set(fn, new Map());
+    scope = new Map(closure.scope).set(fn, newFrame());
     active.add(fn);
     for (const [index, parameter] of fn.parameters.entries()) {
       const arg = args[index];
@@ -967,9 +1004,9 @@ async function redactorWasm(dir: string, browser: string): Promise<string> {
     active.delete(fn);
     scope = outer;
     // An async call produces a promise, even when its body returns an asset URL.
-    if (!fn.modifiers?.some((modifier) => modifier.kind === ts.SyntaxKind.AsyncKeyword)) {
-      return values.get(fn.body);
-    }
+    const value = values.get(fn.body);
+    const async = fn.modifiers?.some((modifier) => modifier.kind === ts.SyntaxKind.AsyncKeyword);
+    return async ? promiseOf(value) : value;
   }
 
   function literalTruth(node: ts.Expression): boolean | undefined {
@@ -1002,12 +1039,37 @@ async function redactorWasm(dir: string, browser: string): Promise<string> {
 
   // A handler is reachable if it survives setup on either arm of an unknown condition.
   function visitAlternatives(yes: ts.Node, no?: ts.Node): boolean {
+    // Each arm starts with the same bindings, including locals retained by closures.
+    const snapshots = new Map<Frame, Frame | null>();
+    branches.add(snapshots);
     const before = listeners;
     listeners = new Map(before);
     const yesStops = visit(yes);
     const afterYes = listeners;
+    const yesBindings = new Map<Frame, Frame>();
+    for (const [locals, saved] of snapshots) {
+      if (!saved) continue;
+      yesBindings.set(locals, new Map(locals));
+      locals.clear();
+      for (const [symbol, value] of saved) locals.set(symbol, value);
+    }
     listeners = before;
     const noStops = no ? visit(no) : false;
+    branches.delete(snapshots);
+    for (const [locals, saved] of snapshots) {
+      if (!saved || (yesStops && !noStops)) continue;
+      const other = yesBindings.get(locals) ?? saved;
+      if (noStops && !yesStops) {
+        locals.clear();
+        for (const [symbol, value] of other) locals.set(symbol, value);
+        continue;
+      }
+      for (const [symbol, value] of locals) {
+        const agreed = commonValue(value, other.get(symbol));
+        if (agreed) locals.set(symbol, agreed);
+        else locals.delete(symbol);
+      }
+    }
     for (const [key, handlers] of afterYes) {
       const other = listeners.get(key);
       if (other !== handlers) listeners.set(key, new Set([...(other ?? []), ...handlers]));
@@ -1025,15 +1087,29 @@ async function redactorWasm(dir: string, browser: string): Promise<string> {
       return false;
     }
     if (ts.isBlock(node) || ts.isSourceFile(node)) return node.statements.some(visit);
-    if (ts.isIfStatement(node) || ts.isConditionalExpression(node)) {
-      const yes = ts.isIfStatement(node) ? node.thenStatement : node.whenTrue;
-      const no = ts.isIfStatement(node) ? node.elseStatement : node.whenFalse;
-      const condition = ts.isIfStatement(node) ? node.expression : node.condition;
+    if (ts.isIfStatement(node)) {
+      const { expression: condition, thenStatement: yes, elseStatement: no } = node;
       visit(condition);
       const truth = literalTruth(condition);
       if (truth === true) return visit(yes);
       if (truth === false) return no ? visit(no) : false;
       return visitAlternatives(yes, no);
+    }
+    if (ts.isConditionalExpression(node)) {
+      const { condition, whenTrue, whenFalse } = node;
+      visit(condition);
+      const truth = literalTruth(condition);
+      let value: Value | undefined;
+      if (truth === undefined) {
+        visitAlternatives(whenTrue, whenFalse);
+        value = commonValue(values.get(whenTrue), values.get(whenFalse));
+      } else {
+        const selected = truth ? whenTrue : whenFalse;
+        visit(selected);
+        value = values.get(selected);
+      }
+      if (value) values.set(node, value);
+      return false;
     }
     if (ts.isBinaryExpression(node)) {
       const op = node.operatorToken.kind;
@@ -1045,6 +1121,10 @@ async function redactorWasm(dir: string, browser: string): Promise<string> {
       }
     }
     if (ts.isWhileStatement(node) && literalTruth(node.expression) === false) return false;
+    if (ts.isForStatement(node) && node.condition && literalTruth(node.condition) === false) {
+      if (node.initializer) visit(node.initializer);
+      return false;
+    }
     ts.forEachChild(node, (child) => {
       visit(child);
     });
@@ -1070,7 +1150,7 @@ async function redactorWasm(dir: string, browser: string): Promise<string> {
       bind(node.left, value);
       if (value) values.set(node, value);
       if (globalName(node.left) === "onmessage") {
-        if (typeof value === "object") listeners.set("onmessage", new Set([value]));
+        if (isClosure(value)) listeners.set("onmessage", new Set([value]));
         else listeners.delete("onmessage");
       }
     } else if (ts.isReturnStatement(node) && node.expression) {
@@ -1080,8 +1160,9 @@ async function redactorWasm(dir: string, browser: string): Promise<string> {
       );
       const value = values.get(node.expression);
       if (body && value) values.set(body, value);
-    } else if (ts.isParenthesizedExpression(node)) {
-      const value = values.get(node.expression);
+    } else if (ts.isParenthesizedExpression(node) || ts.isAwaitExpression(node)) {
+      const inner = values.get(node.expression);
+      const value = ts.isAwaitExpression(node) && isPending(inner) ? inner.resolved : inner;
       if (value) values.set(node, value);
     } else if (ts.isPropertyAccessExpression(node) && node.name.text === "href") {
       if (values.get(node.expression) === "url") values.set(node, "path");
@@ -1109,7 +1190,7 @@ async function redactorWasm(dir: string, browser: string): Promise<string> {
       } else if (name === "addEventListener" || name === "removeEventListener") {
         const callback = handler && values.get(handler);
         const capture = captureOption(options);
-        if (input && typeof callback === "object") {
+        if (input && isClosure(callback)) {
           const event = checker.getTypeAtLocation(input);
           const type = event.isStringLiteral() ? JSON.stringify(event.value) : "*";
           const key = `${type}:${capture}`;
@@ -1122,9 +1203,16 @@ async function redactorWasm(dir: string, browser: string): Promise<string> {
             listeners.set(key, handlers);
           }
         }
-      } else if (typeof fn === "object") {
+      } else if (isClosure(fn)) {
         const result = invoke(fn, node.arguments);
         if (result) values.set(node, result);
+      } else if (
+        ts.isPropertyAccessExpression(callee) &&
+        callee.name.text === "resolve" &&
+        globalName(callee.expression) === "Promise"
+      ) {
+        const value = promiseOf(input && values.get(input));
+        if (value) values.set(node, value);
       } else if (
         ts.isPropertyAccessExpression(callee) &&
         callee.name.text === "toString" &&
