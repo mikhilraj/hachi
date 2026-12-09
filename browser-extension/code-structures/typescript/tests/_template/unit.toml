@@ -225,8 +225,8 @@ locale_parity_example = '''
 
 Checks the extracted UI catalogs and the committed manifest catalogs against their references.
 The first case requires exactly one UI catalog per supported locale with the same message fields
-and ICU arguments as the default locale; the second requires one _locales directory per locale,
-the manifest message keys of extensionMessageIds and the same ICU arguments as manifestMessages.ts,
+and ICU argument kinds as the default source. The manifest case checks both translations and the
+committed _locales entries against extensionMessageIds and manifestMessages.ts,
 so a missing or drifted translation fails the build. The per-locale case requires the generated
 compiledCatalogs.ts, which i18n:build writes, to hold each UI catalog's keys as compiled ASTs and
 never as extraction descriptors, because react-intl cannot format a descriptor.
@@ -252,10 +252,11 @@ import { checkLocaleParity, extensionMessageIds } from "@{project}/i18n/extensio
 import { defaultLocale, supportedLocales } from "@{project}/i18n/locale";
 
 import { uiMessages } from "../../src/messages/uiMessages";
-import { MIN_DESCRIPTION_CHARS } from "../../src/shared/constants/appConstants";
 import { compiledCatalogs } from "../../src/shared/i18n/compiledCatalogs";
 import { manifestMessages } from "../../src/shared/i18n/manifestMessages";
+import { parseManifestMessages } from "../../src/shared/i18n/parseManifestMessages";
 import { toExtensionLocale } from "../../src/shared/i18n/toExtensionLocale";
+import { validateLocaleMessage } from "../../src/shared/i18n/validateLocaleMessage";
 
 describe("catalog parity", () => {
   it("checks the exact UI locale set, message fields and ICU arguments", async () => {
@@ -284,35 +285,86 @@ describe("catalog parity", () => {
     ).toEqual([]);
     for (const [locale, catalog] of catalogs) {
       expect(Object.keys(catalog).sort(), locale).toEqual(requiredKeys);
-      for (const [id, entry] of Object.entries(catalog)) {
-        const key = `${locale}.${id}`;
-        expect(entry.defaultMessage.trim().length, key).toBeGreaterThan(0);
-        const length = Array.from(entry.description.trim()).length;
-        expect(length, key).toBeGreaterThanOrEqual(MIN_DESCRIPTION_CHARS);
+      for (const { id, defaultMessage } of Object.values(uiMessages)) {
+        const entry = catalog[id];
+        const source = `src/messages/${locale}.json.${id}`;
+        if (!entry) throw new Error(`${source}: missing message`);
+        validateLocaleMessage(entry.defaultMessage, entry.description, defaultMessage, source);
       }
     }
   });
 
-  it("checks committed manifest keys and ICU arguments", async () => {
+  it("checks manifest source and committed messages against the manifest contract", async () => {
     const directories = await readdir("src/_locales", { withFileTypes: true });
     const names = directories.filter((entry) => entry.isDirectory()).map((entry) => entry.name);
     expect(names.sort()).toEqual(supportedLocales.map(toExtensionLocale).sort());
+    parseManifestMessages(manifestMessages, "manifestMessages.ts");
     expect(Object.keys(manifestMessages).sort()).toEqual(Object.values(extensionMessageIds).sort());
-
-    const referenceLocale = "manifestMessages.ts";
-    const catalogs = new Map<string, unknown>([[referenceLocale, manifestMessages]]);
     for (const locale of supportedLocales) {
       const path = `src/_locales/${toExtensionLocale(locale)}/messages.json`;
-      catalogs.set(locale, JSON.parse(await readFile(path, "utf8")));
+      parseManifestMessages(JSON.parse(await readFile(path, "utf8")), path);
+      if (locale !== defaultLocale) {
+        const source = `src/shared/i18n/translations/${locale}.json`;
+        parseManifestMessages(JSON.parse(await readFile(source, "utf8")), source);
+      }
     }
-    expect(
-      checkLocaleParity(catalogs, {
-        locales: [referenceLocale, ...supportedLocales],
-        referenceLocale,
-        requiredFields: ["message", "description"],
-        messageField: "message",
-      }),
-    ).toEqual([]);
+  });
+
+  it("names the translation file and the missing required manifest key", () => {
+    const entries = Object.fromEntries(
+      Object.entries(manifestMessages).filter(([key]) => key !== "extName"),
+    );
+    expect(() => parseManifestMessages(entries, "fr-FR.json")).toThrow(/fr-FR\.json.*extName/s);
+  });
+
+  it.each(["", "   "])("rejects blank manifest text %j", (message) => {
+    const extDescription = { ...manifestMessages.extDescription, message };
+    const entries = { ...manifestMessages, extDescription };
+    expect(() => parseManifestMessages(entries, "fr-FR.json")).toThrow(
+      /fr-FR\.json.*extDescription/s,
+    );
+  });
+
+  it("rejects a short committed manifest description", () => {
+    const extName = { ...manifestMessages.extName, description: "x" };
+    const entries = { ...manifestMessages, extName };
+    expect(() => parseManifestMessages(entries, "_locales/fr_FR/messages.json")).toThrow(
+      /messages\.json.*extName/s,
+    );
+  });
+
+  it.each(["{date, date, medium}", "{date, time, short}", "{date} {date, date, medium}"])(
+    "rejects a formatter on the preformatted date in %s",
+    (translation) => {
+      const { defaultMessage, description, id } = uiMessages.notificationsDueDateBody;
+      expect(() => validateLocaleMessage(translation, description, defaultMessage, id)).toThrow(id);
+    },
+  );
+
+  it.each(["", "   "])("rejects blank UI text %j", (message) => {
+    const { defaultMessage, description, id } = uiMessages.optionsThemeDark;
+    expect(() => validateLocaleMessage(message, description, defaultMessage, id)).toThrow(id);
+  });
+
+  it("rejects a blank reference when the locale still has text", () => {
+    const { description, id } = uiMessages.optionsThemeDark;
+    expect(() => validateLocaleMessage("Translated", description, "   ", id)).toThrow(
+      "blank reference message",
+    );
+  });
+
+  it("allows reordered and repeated arguments, mixed uses and translated plural categories", () => {
+    const source = "{n} {n, number} {count, plural, one {one item} other {# items}}";
+    const text = "{count, plural, few {#} other {#}} {n, number} {n} {n}";
+    const { description } = uiMessages.notificationsDueDateBody;
+    expect(() => validateLocaleMessage(text, description, source, "plural")).not.toThrow();
+  });
+
+  it("checks each use inside nested plurals and tags even when the argument also selects", () => {
+    const source = "{n, plural, other {<item>{n}</item>}}";
+    const text = "{n, plural, other {<item>{n, date, medium}</item>}}";
+    const { description } = uiMessages.notificationsDueDateBody;
+    expect(() => validateLocaleMessage(text, description, source, "nested")).toThrow("n:date");
   });
 
   it.each(supportedLocales)(
@@ -795,11 +847,9 @@ output_example_sign_in_form = '''
 /*
 # SignInForm.test
 
-Checks the signed-out popup with synthetic router replies and a controlled second login. For an
-update-required error and for an expired-token error from session.verify, the form must render the
-message id and the reference id inside one alert, show the code-refused notice only for the auth
-error, return to the phone step and clear every alert as soon as a new login starts, while the
-request sequence stays login, verify, login.
+Checks that verification uses the submitted challenge number even if the phone field receives
+another input event before login resolves. A refused code, expired token or update-required error
+renders one alert with its reference id. Starting a fresh login clears that alert.
 
 ## Provides
 - Verification error, code-refusal notice and next-login reset regression cases for the sign-in form
@@ -815,9 +865,9 @@ request sequence stays login, verify, login.
 
 // @vitest-environment jsdom
 
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { render, screen } from "@testing-library/react";
+import { cleanup, render, screen, waitFor } from "@testing-library/react";
 
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { flushSync } from "react-dom";
@@ -825,35 +875,63 @@ import { flushSync } from "react-dom";
 import { IntlProvider } from "@{project}/i18n";
 import { defaultLocale } from "@{project}/i18n/locale";
 
+import { toExtensionError } from "../../shared/errors/toExtensionError";
 import { FIXTURE_ONE_TIME_CODE, FIXTURE_PHONE_NUMBER } from "../../shared/testing/fixtures";
 import { SignInForm } from "./SignInForm";
 
-import type { ExtensionError } from "../../shared/errors/ExtensionError";
 import type { SessionLoginRequest, SessionVerifyRequest } from "../../shared/protocol";
 import type { RouterResponse } from "../../shared/protocol/types";
 
+type SignInRequest = SessionLoginRequest | SessionVerifyRequest;
+
+const loginData = { otpExpiresAtMs: Date.now() + 60_000, resendAfterMs: 30_000 };
+
 const verificationCases = [
+  { code: "APP_UPDATE_REQUIRED", message: "Update the extension to continue.", expired: false },
+  { code: "TOKEN_EXPIRED", message: "Your session has expired.", expired: false },
   {
-    error: {
-      kind: "version",
-      code: "APP_UPDATE_REQUIRED",
-      messageId: "error.APP_UPDATE_REQUIRED",
-      correlationId: "corr-verify-9999",
-    },
-    uiId: "common.error.appUpdateRequired",
-    codeRefused: false,
+    code: "UNAUTHENTICATED",
+    message: "That code was refused. Request a new code.",
+    expired: false,
   },
-  {
-    error: {
-      kind: "auth",
-      code: "TOKEN_EXPIRED",
-      messageId: "error.TOKEN_EXPIRED",
-      correlationId: "fixture-verify-auth",
-    },
-    uiId: "common.error.tokenExpired",
-    codeRefused: true,
-  },
-] as const satisfies readonly { error: ExtensionError; uiId: string; codeRefused: boolean }[];
+  { code: "UNAUTHENTICATED", message: "That code was refused. Request a new code.", expired: true },
+] as const;
+
+afterEach(() => {
+  cleanup();
+  vi.unstubAllGlobals();
+});
+
+function renderSignIn(
+  sendMessage: (request: SignInRequest) => Promise<RouterResponse>,
+  expired = false,
+): void {
+  vi.stubGlobal("browser", { runtime: { sendMessage } });
+  const queryClient = new QueryClient({ defaultOptions: { mutations: { gcTime: Infinity } } });
+  render(
+    <IntlProvider
+      locale={defaultLocale}
+      messages={{
+        "popup.session.signIn": "Sign in",
+        "popup.session.expired": "Your session has expired. Sign in again.",
+        "popup.session.phone": "Phone",
+        "popup.session.code": "Code",
+        "popup.session.sendCode": "Send code",
+        "popup.session.verify": "Verify",
+        "popup.session.resendCode": "Resend code",
+        "popup.session.codeRefused": "That code was refused. Request a new code.",
+        "common.error.appUpdateRequired": "Update the extension to continue.",
+        "common.error.tokenExpired": "Your session has expired.",
+        "common.error.unauthenticated": "Sign in to continue.",
+        "common.error.referenceId": "Reference ID: {referenceId}",
+      }}
+    >
+      <QueryClientProvider client={queryClient}>
+        <SignInForm expired={expired} />
+      </QueryClientProvider>
+    </IntlProvider>,
+  );
+}
 
 function changeInput(input: HTMLElement, value: string): void {
   const setValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
@@ -865,94 +943,89 @@ function changeInput(input: HTMLElement, value: string): void {
 }
 
 describe("SignInForm", () => {
+  it("verifies the submitted phone when an edit is attempted during login", async () => {
+    const requests: SignInRequest[] = [];
+    let finishLogin = (): void => {};
+    const pendingLogin = new Promise<void>((resolve) => {
+      finishLogin = resolve;
+    });
+    renderSignIn(async (request) => {
+      requests.push(request);
+      if (request.type === "session.login") {
+        await pendingLogin;
+        return { ok: true, requestId: request.requestId, data: loginData };
+      }
+      return { ok: true, requestId: request.requestId, data: { member: { userId: "member" } } };
+    });
+
+    const phone = screen.getByLabelText<HTMLInputElement>("Phone");
+    changeInput(phone, FIXTURE_PHONE_NUMBER);
+    screen.getByRole("button", { name: "Send code" }).click();
+    try {
+      await waitFor(() => expect(requests).toHaveLength(1));
+      expect(phone.readOnly).toBe(true);
+      changeInput(phone, "+12025550172");
+    } finally {
+      finishLogin();
+    }
+    changeInput(await screen.findByLabelText("Code"), FIXTURE_ONE_TIME_CODE);
+    expect(phone.value).toBe(FIXTURE_PHONE_NUMBER);
+    screen.getByRole("button", { name: "Verify" }).click();
+    await waitFor(() =>
+      expect(requests.map(({ type, payload }) => ({ type, payload }))).toEqual([
+        { type: "session.login", payload: { phoneNumber: FIXTURE_PHONE_NUMBER } },
+        {
+          type: "session.verify",
+          payload: { phoneNumber: FIXTURE_PHONE_NUMBER, otp: FIXTURE_ONE_TIME_CODE },
+        },
+      ]),
+    );
+  });
+
   it.each(verificationCases)(
-    "renders $error.code and clears it when a new login starts",
-    async ({ error, uiId, codeRefused }) => {
-      const translatedError = `Localized ${error.code}`;
-      const requests: (SessionLoginRequest | SessionVerifyRequest)[] = [];
-      let finishNextLogin = (): void => {};
+    "renders one alert for $code (previous session expiry: $expired) and clears it on login",
+    async ({ code, message, expired }) => {
+      const requests: SignInRequest[] = [];
+      const correlationId = "fixture-verify-reference";
+      let finishLogin = (): void => {};
       const nextLogin = new Promise<void>((resolve) => {
-        finishNextLogin = resolve;
+        finishLogin = resolve;
       });
-      const sendMessage = async (
-        request: SessionLoginRequest | SessionVerifyRequest,
-      ): Promise<RouterResponse> => {
+      renderSignIn(async (request) => {
         requests.push(request);
         if (request.type === "session.verify") {
+          const error = toExtensionError({ code }, correlationId);
           return { ok: false, requestId: request.requestId, error };
         }
         if (requests.length > 1) await nextLogin;
-        return {
-          ok: true,
-          requestId: request.requestId,
-          data: { otpExpiresAtMs: 60_000, resendAfterMs: 30_000 },
-        };
-      };
+        return { ok: true, requestId: request.requestId, data: loginData };
+      }, expired);
 
-      const browser = Object.getOwnPropertyDescriptor(globalThis, "browser");
-      Object.defineProperty(globalThis, "browser", {
-        configurable: true,
-        value: { runtime: { sendMessage } },
-      });
-      const queryClient = new QueryClient({ defaultOptions: { mutations: { gcTime: Infinity } } });
       try {
-        const { container, unmount } = render(
-          <IntlProvider
-            locale={defaultLocale}
-            messages={{
-              "popup.session.signIn": "popup.session.signIn",
-              "popup.session.phone": "popup.session.phone",
-              "popup.session.code": "popup.session.code",
-              "popup.session.sendCode": "popup.session.sendCode",
-              "popup.session.verify": "popup.session.verify",
-              "popup.session.resendCode": "popup.session.resendCode",
-              "popup.session.codeRefused": "popup.session.codeRefused",
-              [uiId]: translatedError,
-              "common.error.referenceId": "Reference ID: {referenceId}",
-            }}
-          >
-            <QueryClientProvider client={queryClient}>
-              <SignInForm />
-            </QueryClientProvider>
-          </IntlProvider>,
+        expect(screen.queryByRole("status")?.textContent).toBe(
+          expired ? "Your session has expired. Sign in again." : undefined,
         );
+        changeInput(screen.getByLabelText("Phone"), FIXTURE_PHONE_NUMBER);
+        screen.getByRole("button", { name: "Send code" }).click();
+        changeInput(await screen.findByLabelText("Code"), FIXTURE_ONE_TIME_CODE);
+        screen.getByRole("button", { name: "Verify" }).click();
 
-        try {
-          changeInput(screen.getByLabelText("popup.session.phone"), FIXTURE_PHONE_NUMBER);
-          screen.getByRole("button", { name: "popup.session.sendCode" }).click();
-          changeInput(await screen.findByLabelText("popup.session.code"), FIXTURE_ONE_TIME_CODE);
-          screen.getByRole("button", { name: "popup.session.verify" }).click();
+        const alert = await screen.findByRole("alert");
+        expect(screen.getAllByRole("alert")).toHaveLength(1);
+        expect(screen.queryByRole("status")).toBeNull();
+        expect(alert.textContent).toBe(message + `Reference ID: ${correlationId}`);
+        expect(screen.queryByLabelText("Code")).toBeNull();
 
-          const message = await screen.findByText(translatedError);
-          const referenceText = `Reference ID: ${error.correlationId}`;
-          const alert = message.closest('[role="alert"]');
-          expect(alert).not.toBeNull();
-          expect(screen.getByText(referenceText).closest('[role="alert"]')).toBe(alert);
-          expect(screen.queryByText("popup.session.codeRefused")?.getAttribute("role")).toBe(
-            codeRefused ? "alert" : undefined,
-          );
-          expect(screen.queryByLabelText("popup.session.code")).toBeNull();
-
-          screen.getByRole("button", { name: "popup.session.sendCode" }).click();
-          await screen.findByRole("form", { name: "popup.session.signIn", busy: true });
-          expect(screen.queryByRole("alert")).toBeNull();
-          expect(screen.queryByText(translatedError)).toBeNull();
-          expect(screen.queryByText(referenceText)).toBeNull();
-          expect(screen.queryByText("popup.session.codeRefused")).toBeNull();
-          expect(requests.map(({ type }) => type)).toEqual([
-            "session.login",
-            "session.verify",
-            "session.login",
-          ]);
-        } finally {
-          unmount();
-          container.remove();
-        }
+        screen.getByRole("button", { name: "Send code" }).click();
+        await screen.findByRole("form", { name: "Sign in", busy: true });
+        expect(screen.queryByRole("alert")).toBeNull();
+        expect(requests.map(({ type }) => type)).toEqual([
+          "session.login",
+          "session.verify",
+          "session.login",
+        ]);
       } finally {
-        finishNextLogin();
-        queryClient.clear();
-        if (browser === undefined) Reflect.deleteProperty(globalThis, "browser");
-        else Object.defineProperty(globalThis, "browser", browser);
+        finishLogin();
       }
     },
   );
@@ -1098,9 +1171,8 @@ describe("captureReconcileAlarm", () => {
       stage: "storage",
       code: "STORAGE_UNAVAILABLE",
       kind: "storage",
-      logged: "STORAGE_UNAVAILABLE",
     },
-    { stage: "reconcile", code: "UNAUTHENTICATED", kind: "auth", logged: "TOKEN_EXPIRED" },
+    { stage: "reconcile", code: "UNAUTHENTICATED", kind: "auth" },
   ] as const)("logs a $stage rejection and can retry next period", async (testCase) => {
     failure = { stage: testCase.stage, code: testCase.code };
     reconciledCursors.length = 0;
@@ -1111,8 +1183,8 @@ describe("captureReconcileAlarm", () => {
     expect(loggedErrors).toEqual([
       {
         kind: testCase.kind,
-        code: testCase.logged,
-        messageId: `error.${testCase.logged}`,
+        code: testCase.code,
+        messageId: `error.${testCase.code}`,
         correlationId,
       },
     ]);
@@ -1730,6 +1802,106 @@ describe("popup main locale", () => {
     reply = testCase.answer;
 
     await expect(openPopup()).resolves.toBe("en-GB");
+  });
+});
+'''
+
+budget_regression_example = '''
+/*
+# Redactor Asset Budget Tests
+
+Exercise the release budget gate against four small browser outputs and one archive. A changed
+worker URL or a renamed or extra WASM file must fail the same gate that measures their sizes.
+
+## Provides
+- the redactor asset checks against the emitted worker and the files present on disk
+
+## Architecture Layer: tests
+
+## Extension Context: manifest
+
+## Bounded Context: release
+
+## Team: Browser Extension Team
+
+Created_on: 5th-Nov-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Tech Lead
+Related_tickets: N/A
+*/
+
+import { mkdir, mkdtemp, rename, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+
+import { checkBudgets } from "./checkBudgets";
+
+const wasm = "shared_wasm_presentation_bg-testHash.wasm";
+const worker = "redactor.worker-testHash.js";
+
+describe("redactor asset budgets", () => {
+  let root: string;
+  let assets: string;
+
+  beforeEach(async () => {
+    root = await mkdtemp(path.join(tmpdir(), "extension-budgets-"));
+    assets = path.join(root, "dist", "edge", "assets");
+    for (const browser of ["chrome", "edge", "firefox", "safari"]) {
+      const dir = path.join(root, "dist", browser);
+      const files = {
+        ".vite/manifest.json": JSON.stringify({
+          "popup/index.html": { file: "popup/index.js" },
+          "background/index.ts": { file: "background/index.js" },
+        }),
+        "manifest.json": "{}",
+        "popup/index.js": "",
+        "background/index.js": "",
+        "content/index.js": "",
+        [`assets/${worker}`]: `new URL("/assets/${wasm}", import.meta.url);`,
+        [`assets/${wasm}`]: Buffer.from([0, 97, 115, 109, 1, 0, 0, 0]),
+      };
+      for (const [file, data] of Object.entries(files)) {
+        const target = path.join(dir, file);
+        await mkdir(path.dirname(target), { recursive: true });
+        await writeFile(target, data);
+      }
+    }
+    const packages = path.join(root, "dist", "packages");
+    await mkdir(packages);
+    const zip = Buffer.alloc(22);
+    zip.writeUInt32LE(0x06054b50);
+    await writeFile(path.join(packages, "release.zip"), zip);
+  });
+
+  afterEach(async () => {
+    await rm(root, { recursive: true, force: true });
+  });
+
+  it("measures the hashed WASM named by each worker", async () => {
+    const lines = await checkBudgets(root, true);
+    expect(lines.filter((line) => line.includes(" redactorWasm "))).toHaveLength(4);
+  });
+
+  it("rejects a renamed WASM module", async () => {
+    await rename(path.join(assets, wasm), path.join(assets, "unrelated.wasm"));
+    await expect(checkBudgets(root, true)).rejects.toThrow("exactly one hashed redactor .wasm");
+  });
+
+  it("rejects an extra WASM module anywhere in the output", async () => {
+    await writeFile(path.join(assets, "..", "extra.wasm"), "");
+    await expect(checkBudgets(root, true)).rejects.toThrow("exactly one hashed redactor .wasm");
+  });
+
+  it("rejects a stale hash in the worker URL", async () => {
+    const stale = wasm.replace("testHash", "staleHash");
+    await writeFile(path.join(assets, worker), `new URL("/assets/${stale}", import.meta.url);`);
+    await expect(checkBudgets(root, true)).rejects.toThrow(`${worker} does not reference`);
   });
 });
 '''

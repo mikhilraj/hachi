@@ -679,12 +679,10 @@ output_example_check_budgets = '''
 
 The one budget gate over the real build outputs: it requires every release browser output, and for
 each dist/{browser}/ it gzips the popup and background entry chunks with their static imports (from
-the Vite manifest), the injected classic content bundle, every CSS file and every .wasm it finds
-under the output (the redactor's hashed assets/shared_wasm_presentation_bg-<hash>.wasm), and it
-checks the raw size of each dist/packages/*.zip that exists, or requires them under --zip. A
-missing browser output, Vite manifest, extension manifest or redactor .wasm fails the run, a
-script or HTML file that names a remote script or a URL import fails it, and a breach throws
-BudgetBreach.
+the Vite manifest), the injected classic content bundle, every CSS file and the single hashed
+.wasm referenced by the redactor worker. It checks the raw size of each dist/packages/*.zip
+that exists and requires an archive under --zip. A missing build input, an extra .wasm, a broken
+worker asset reference or a remote script import fails the run. A size breach throws BudgetBreach.
 
 ## Provides
 - `checkBudgets`: measures every budget against budgets and returns one line per check
@@ -722,7 +720,7 @@ import { BudgetBreach } from "./types.ts";
  * The browser outputs every release requires; Edge's output is byte-identical to Chrome's.
  * Used by: checkBudgets, which fails when any one of them was not built
  */
-const BROWSER_OUTPUTS = ["chrome", "firefox", "safari"] as const;
+const BROWSER_OUTPUTS = ["chrome", "edge", "firefox", "safari"] as const;
 
 /**
  * The Vite manifest entries whose chunk and static imports each initial-JS budget measures.
@@ -786,8 +784,9 @@ type ViteChunk = {
  *
  * Errors:
  * `BudgetBreach` naming the first breach; an Error naming the missing browser output, Vite
- * manifest, extension manifest, entry or redactor .wasm, the first built file that names a remote
- * script or a URL import, or --zip finding no archive; and any read failure.
+ * manifest, extension manifest or entry, a redactor worker or WASM count, name or reference
+ * mismatch, the first built file that names a remote script or URL import, or a missing archive
+ * under --zip; and any read failure.
  *
  * Side Effects:
  * Reads dist/ and dist/packages/ only; it writes nothing and changes no build output.
@@ -826,12 +825,9 @@ export async function checkBudgets(root: string, requireZips: boolean): Promise<
     // Every stylesheet in the output counts, one copied from public/ that no chunk names included.
     const stylesheets = await filesEndingWith(dir, ".css");
     lines.push(verdict(`${browser} css`, await gzipBytes(dir, stylesheets), budgets.css));
-    const wasms = await filesEndingWith(dir, ".wasm");
-    if (wasms.length === 0) throw new Error(`dist/${browser}/ has no redactor .wasm`);
-    for (const wasm of wasms) {
-      const bytes = await gzipBytes(dir, [wasm]);
-      lines.push(verdict(`${browser} redactorWasm ${wasm}`, bytes, budgets.redactorWasm));
-    }
+    const wasm = await redactorWasm(dir, browser);
+    const bytes = await gzipBytes(dir, [wasm]);
+    lines.push(verdict(`${browser} redactorWasm ${wasm}`, bytes, budgets.redactorWasm));
   }
   const packages = path.join(root, "dist", "packages");
   const zips = await filesEndingWith(packages, ".zip");
@@ -841,6 +837,30 @@ export async function checkBudgets(root: string, requireZips: boolean): Promise<
     lines.push(verdict(`packageZip ${zip}`, bytes, budgets.packageZip));
   }
   return lines;
+}
+
+/** Finds the single emitted WASM and verifies the worker's local asset URL against it. */
+async function redactorWasm(dir: string, browser: string): Promise<string> {
+  const [wasm, extraWasm] = await filesEndingWith(dir, ".wasm");
+  if (
+    wasm === undefined ||
+    extraWasm !== undefined ||
+    path.dirname(wasm) !== "assets" ||
+    !/^shared_wasm_presentation_bg-[\w-]+\.wasm$/.test(path.basename(wasm))
+  ) {
+    throw new Error(`dist/${browser}/ must contain exactly one hashed redactor .wasm in assets/`);
+  }
+  const assets = await readdir(path.join(dir, "assets"));
+  const [worker, extraWorker] = assets.filter((file) => /^redactor\.worker-[\w-]+\.js$/.test(file));
+  if (worker === undefined || extraWorker !== undefined) {
+    throw new Error(`dist/${browser}/assets/ must contain exactly one hashed redactor worker`);
+  }
+  const source = await readRequired(dir, path.join("assets", worker), browser);
+  const urls = source.matchAll(/(["'`])(?:\/assets\/|\.\/)?([\w.-]+\.wasm)\1/g);
+  if (!Array.from(urls, (match) => match[2]).includes(path.basename(wasm))) {
+    throw new Error(`dist/${browser}/assets/${worker} does not reference ${wasm}`);
+  }
+  return wasm;
 }
 
 /** Reads one required file of a browser output; a browser or file that was not built fails. */

@@ -21,7 +21,8 @@ DOM-free files use @{project}/i18n/locale and @{project}/i18n/extension.
 typescript_type = "locale message source"
 file_pattern = """\
   manifestMessages.ts, buildLocales.ts, toExtensionLocale.ts, parseManifestMessages.ts, \
-  formatTimestamp.ts, t.ts, compiledCatalogs.ts, src/messages/{uiMessage,uiMessages}.ts\
+  validateLocaleMessage.ts, formatTimestamp.ts, t.ts, compiledCatalogs.ts, \
+  src/messages/{uiMessage,uiMessages}.ts\
   """
 primary_export = "manifestMessages"
 owner = "web/extensions/browser-extension/src/shared/i18n"
@@ -157,6 +158,7 @@ may_import = [
   "@{project}/i18n (defineMessages in the build-time src/messages/uiMessages.ts source only)",
   "@{project}/i18n/locale (the worker-safe locale list and type)",
   "@{project}/i18n/extension (the DOM-free manifest ids, union and parity check)",
+  "@formatjs/icu-messageformat-parser (build-time validateLocaleMessage.ts only)",
   "@{project}/generated-types (types only)",
   "the generated shared/i18n/compiledCatalogs.ts (the UI catalogs as compiled ASTs)",
 ]
@@ -347,9 +349,9 @@ Related_tickets: N/A
 
 import { checkLocaleParity, extensionMessageIds } from "@{project}/i18n/extension";
 
-import { MIN_DESCRIPTION_CHARS } from "../constants/appConstants.ts";
 import { manifestMessages } from "./manifestMessages.ts";
 import { toExtensionLocale } from "./toExtensionLocale.ts";
+import { validateLocaleMessage } from "./validateLocaleMessage.ts";
 
 import type { ManifestMessages } from "./manifestMessages.ts";
 import type { SupportedLocale } from "@{project}/i18n/locale";
@@ -398,15 +400,16 @@ export function buildLocales(
 ): ReadonlyMap<string, string> {
   const referenceLocale = "manifestMessages.ts";
   const catalogs = new Map<string, unknown>(translations).set(referenceLocale, manifestMessages);
+  const keys = Object.values(extensionMessageIds);
   const problems = checkLocaleParity(catalogs, {
     locales: [referenceLocale, ...locales],
     referenceLocale,
+    requiredKeys: keys,
     requiredFields: ["message", "description"],
     messageField: "message",
   });
   if (problems.length > 0) throw new Error(problems.join("\n"));
 
-  const keys = Object.values(extensionMessageIds);
   const files = new Map<string, string>();
   for (const locale of locales) {
     const entries = translations.get(locale);
@@ -418,11 +421,8 @@ export function buildLocales(
         throw new Error(`${locale}.${key} must own its message and description`);
       }
       const { message, description } = entry;
-      if (Array.from(description.trim()).length < MIN_DESCRIPTION_CHARS) {
-        throw new Error(
-          `${locale}.${key} description must be at least ${MIN_DESCRIPTION_CHARS} characters`,
-        );
-      }
+      const reference = manifestMessages[key].message;
+      validateLocaleMessage(message, description, reference, `${locale}.${key}`);
       ordered[key] = { message, description };
     }
     const path = `src/_locales/${toExtensionLocale(locale)}/messages.json`;
@@ -548,6 +548,7 @@ Related_tickets: N/A
 import { checkLocaleParity, extensionMessageIds } from "@{project}/i18n/extension";
 
 import { manifestMessages } from "./manifestMessages.ts";
+import { validateLocaleMessage } from "./validateLocaleMessage.ts";
 
 import type { ManifestMessages } from "./manifestMessages.ts";
 
@@ -596,6 +597,7 @@ export function parseManifestMessages(data: unknown, source: string): ManifestMe
   const problems = checkLocaleParity(catalogs, {
     locales: [referenceLocale, locale],
     referenceLocale,
+    requiredKeys: Object.values(extensionMessageIds),
     requiredFields: ["message", "description"],
     messageField: "message",
   });
@@ -609,9 +611,115 @@ export function parseManifestMessages(data: unknown, source: string): ManifestMe
         throw new Error(`${source}.${key} must own its message and description`);
       }
       const { message, description } = entry;
+      const reference = manifestMessages[key].message;
+      validateLocaleMessage(message, description, reference, `${source}.${key}`);
       return [key, { message, description }];
     }),
   ) as ManifestMessages;
+}
+'''
+
+message_validation_example = '''
+/*
+# Locale Message Validation
+
+Checks one manifest or UI message at build time. A translation can reorder arguments and use its
+own plural categories, but each argument must accept the value supplied by the caller.
+
+## Provides
+- `validateLocaleMessage`: checks nonblank text, translator context and ICU argument types
+
+## Architecture Layer: shared
+
+## Extension Context: shared
+
+## Bounded Context: i18n
+
+## Team: Browser Extension Team
+
+Created_on: 5th-Nov-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Tech Lead
+Related_tickets: N/A
+*/
+
+import { parse, TYPE } from "@formatjs/icu-messageformat-parser";
+
+import { MIN_DESCRIPTION_CHARS } from "../constants/appConstants.ts";
+
+/**
+ * Purpose:
+ * Validates the human-readable fields and compares ICU argument kinds with the default source.
+ *
+ * Parameters:
+ * - `message`: the locale's message or defaultMessage field
+ * - `description`: the translator context for this entry
+ * - `reference`: the default source's ICU message
+ * - `source`: the file or locale and message key to identify in diagnostics
+ *
+ * Returns:
+ * No value when the entry satisfies the catalog contract.
+ *
+ * Errors:
+ * Throws for blank text, short descriptions, invalid ICU syntax or mismatched arguments.
+ *
+ * Side Effects:
+ * None.
+ *
+ * Type Parameters:
+ * None.
+ *
+ * Execution Context:
+ * Build-time locale generation and parity tests.
+ *
+ * Created_on: 5th-Nov-2026
+ * Created_by: Rusty
+ * Updated_on: N/A
+ * Updated_by: N/A
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Tech Lead
+ * Related_tickets: N/A
+ */
+export function validateLocaleMessage(
+  message: string,
+  description: string,
+  reference: string,
+  source: string,
+): void {
+  if (!message.trim()) throw new Error(`${source}: blank message`);
+  if (!reference.trim()) throw new Error(`${source}: blank reference message`);
+  if (Array.from(description.trim()).length < MIN_DESCRIPTION_CHARS) {
+    throw new Error(`${source}: description shorter than ${MIN_DESCRIPTION_CHARS} characters`);
+  }
+  try {
+    const expected = argumentKinds(parse(reference));
+    const actual = argumentKinds(parse(message));
+    if (actual.size !== expected.size || [...actual].some((kind) => !expected.has(kind))) {
+      throw new Error(`ICU argument kinds [${[...actual]}] differ from [${[...expected]}]`);
+    }
+  } catch (cause) {
+    const detail = cause instanceof Error ? cause.message : String(cause);
+    throw new Error(`${source}: ${detail}`, { cause });
+  }
+}
+
+/** Collects each use, including nested branches and tags, independent of order or repetition. */
+function argumentKinds(elements: ReturnType<typeof parse>, kinds = new Set<string>()): Set<string> {
+  for (const element of elements) {
+    if (element.type === TYPE.literal || element.type === TYPE.pound) continue;
+    kinds.add(`${element.value}:${TYPE[element.type]}`);
+    if (element.type === TYPE.plural || element.type === TYPE.select) {
+      for (const option of Object.values(element.options)) argumentKinds(option.value, kinds);
+    } else if (element.type === TYPE.tag) {
+      argumentKinds(element.children, kinds);
+    }
+  }
+  return kinds;
 }
 '''
 
@@ -829,6 +937,11 @@ export const uiMessages = defineMessages({
     defaultMessage: "Your session has expired.",
     description: "Shown when an authenticated request fails because the member’s token expired.",
   },
+  errorUnauthenticated: {
+    id: "common.error.unauthenticated",
+    defaultMessage: "Sign in to continue.",
+    description: "Shown when the service requires authentication to complete a request.",
+  },
   errorUnknownOperation: {
     id: "common.error.unknownOperation",
     defaultMessage: "This action is unavailable.",
@@ -1033,6 +1146,7 @@ const errorIds = {
   SDK_API_MISMATCH: "common.error.sdkApiMismatch",
   STORAGE_UNAVAILABLE: "common.error.storageUnavailable",
   TOKEN_EXPIRED: "common.error.tokenExpired",
+  UNAUTHENTICATED: "common.error.unauthenticated",
   UNKNOWN_OPERATION: "common.error.unknownOperation",
   VALIDATION_FAILED: "common.error.validationFailed",
 } as const satisfies Readonly<Record<ExtensionError["code"], UiMessageId>>;

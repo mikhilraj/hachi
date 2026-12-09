@@ -554,6 +554,7 @@ import type { ReactElement } from "react";
  *
  * Props:
  * - `error`: the typed ExtensionError returned by the router or message client
+ * - `message`: an optional localized descriptor specific to the action that failed
  *
  * State:
  * Stateless; it renders the same message on every call and is unmounted when the list query
@@ -584,11 +585,11 @@ import type { ReactElement } from "react";
  * Domain_expert: Design Lead
  * Related_tickets: N/A
  */
-export function ErrorPanel({ error }: ErrorPanelProps): ReactElement {
+export function ErrorPanel({ error, message = uiMessage(error) }: ErrorPanelProps): ReactElement {
   return (
     <div role="alert">
       <p>
-        <FormattedMessage {...uiMessage(error)} />
+        <FormattedMessage {...message} />
       </p>
       {error.correlationId === undefined ? null : (
         <p>
@@ -609,6 +610,7 @@ export function ErrorPanel({ error }: ErrorPanelProps): ReactElement {
  *
  * Properties:
  * - `error`: the typed ExtensionError to display, from the router or the message client
+ * - `message`: a catalog descriptor for an action with a more specific failure message
  *
  * Invariants:
  * Never accepts a raw string, stack trace or token; the error's kind and code come from the closed
@@ -625,6 +627,7 @@ export function ErrorPanel({ error }: ErrorPanelProps): ReactElement {
  */
 export interface ErrorPanelProps {
   readonly error: ExtensionError;
+  readonly message?: ReturnType<typeof uiMessage>;
 }
 '''
 
@@ -793,6 +796,7 @@ import { ErrorPanel } from "./ErrorPanel";
 import type {
   ExtensionError,
   SessionLoginResponse,
+  SessionVerifyRequest,
   SessionVerifyResponse,
 } from "../../shared/protocol";
 import type { ReactElement } from "react";
@@ -810,10 +814,9 @@ import type { ReactElement } from "react";
  * - `expired`: true when the prior session expired and the notice should be displayed
  *
  * State:
- * The phone number, the code and the current step; the OTP window from the last login response
- * (the code's otpExpiresAtMs and a resend deadline of Date.now() + resendAfterMs taken when the
- * response arrived) and whether the resend action is due. The refused-code notice comes from the
- * verification error. The form never sees or stores the bearer token.
+ * The editable phone number and code, and the accepted challenge with its submitted phone number,
+ * code expiry and resend deadline. The challenge selects the code step and supplies the number
+ * for verification and resend. The form never sees or stores the bearer token.
  *
  * Rendering:
  * One semantic form with a labelled tel input, a labelled one-time-code input and a resend button
@@ -854,11 +857,11 @@ export function SignInForm({ expired = false }: SignInFormProps): ReactElement {
   const codeId = useId();
   const [phoneNumber, setPhoneNumber] = useState("");
   const [otp, setOtp] = useState("");
-  const [step, setStep] = useState<"phone" | "code">("phone");
-  const [otpWindow, setOtpWindow] = useState<{
-    readonly expiresAtMs: number;
-    readonly resendAtMs: number;
+  const [challenge, setChallenge] = useState<{
+    readonly challengePhone: string;
+    readonly window?: { readonly expiresAtMs: number; readonly resendAtMs: number };
   } | null>(null);
+  const otpWindow = challenge?.window;
   const [resendDue, setResendDue] = useState(false);
 
   const login = useMutation<SessionLoginResponse, ExtensionError, string>({
@@ -869,31 +872,38 @@ export function SignInForm({ expired = false }: SignInFormProps): ReactElement {
         payload: { phoneNumber: phone },
       }),
     retry: false,
-    onSuccess: (response) => {
+    onSuccess: (response, challengePhone) => {
       setOtp("");
-      setStep("code");
       setResendDue(false);
-      setOtpWindow({
-        expiresAtMs: response.otpExpiresAtMs,
-        resendAtMs: Date.now() + response.resendAfterMs,
+      setChallenge({
+        challengePhone,
+        window: {
+          expiresAtMs: response.otpExpiresAtMs,
+          resendAtMs: Date.now() + response.resendAfterMs,
+        },
       });
     },
+    onError: () => setChallenge((current) => (current?.window === undefined ? null : current)),
   });
 
-  const verify = useMutation<SessionVerifyResponse, ExtensionError, string>({
-    mutationFn: (code) =>
+  const verify = useMutation<
+    SessionVerifyResponse,
+    ExtensionError,
+    SessionVerifyRequest["payload"]
+  >({
+    mutationFn: (payload) =>
       client.request<SessionVerifyResponse>({
         type: messageTypes.sessionVerify,
         requestId: newRequestId(),
-        payload: { phoneNumber, otp: code },
+        payload,
       }),
     retry: false,
     onSuccess: () => queryClient.invalidateQueries({ queryKey: [messageTypes.sessionStatus] }),
-    onError: () => setStep("phone"),
+    onError: () => setChallenge(null),
   });
 
   useEffect(() => {
-    if (otpWindow === null) return undefined;
+    if (otpWindow === undefined) return undefined;
     // A resend is due after the server's delay, or earlier once the code itself has expired.
     const dueAtMs = Math.min(otpWindow.resendAtMs, otpWindow.expiresAtMs);
     const timer = setTimeout(() => setResendDue(true), Math.max(0, dueAtMs - Date.now()));
@@ -901,6 +911,8 @@ export function SignInForm({ expired = false }: SignInFormProps): ReactElement {
   }, [otpWindow]);
 
   const pending = login.isPending || verify.isPending;
+  const error = verify.error ?? login.error;
+  const showExpiryNotice = expired && challenge === null && login.isIdle && verify.isIdle;
 
   return (
     <form
@@ -909,26 +921,22 @@ export function SignInForm({ expired = false }: SignInFormProps): ReactElement {
       onSubmit={(event) => {
         event.preventDefault();
         if (pending) return;
-        if (step === "phone") {
+        if (challenge === null) {
           verify.reset();
+          setChallenge({ challengePhone: phoneNumber });
           login.mutate(phoneNumber);
-        } else {
+        } else if (otpWindow !== undefined) {
           login.reset();
-          verify.mutate(otp);
+          verify.mutate({ phoneNumber: challenge.challengePhone, otp });
         }
       }}
     >
       <h1 id={headingId}>
         <FormattedMessage {...uiMessage("popup.session.signIn")} />
       </h1>
-      {expired ? (
+      {showExpiryNotice ? (
         <p role="status">
           <FormattedMessage {...uiMessage("popup.session.expired")} />
-        </p>
-      ) : null}
-      {verify.error?.kind === "auth" ? (
-        <p role="alert">
-          <FormattedMessage {...uiMessage("popup.session.codeRefused")} />
         </p>
       ) : null}
       <label htmlFor={phoneId}>
@@ -939,11 +947,11 @@ export function SignInForm({ expired = false }: SignInFormProps): ReactElement {
         type="tel"
         autoComplete="tel"
         required
-        readOnly={step === "code"}
-        value={phoneNumber}
+        readOnly={challenge !== null}
+        value={challenge?.challengePhone ?? phoneNumber}
         onChange={(event) => setPhoneNumber(event.currentTarget.value)}
       />
-      {step === "code" ? (
+      {challenge?.window !== undefined ? (
         <>
           <label htmlFor={codeId}>
             <FormattedMessage {...uiMessage("popup.session.code")} />
@@ -962,18 +970,26 @@ export function SignInForm({ expired = false }: SignInFormProps): ReactElement {
             disabled={pending || !resendDue}
             onClick={() => {
               verify.reset();
-              login.mutate(phoneNumber);
+              login.mutate(challenge.challengePhone);
             }}
           >
             <FormattedMessage {...uiMessage("popup.session.resendCode")} />
           </Button>
         </>
       ) : null}
-      {login.isError ? <ErrorPanel error={login.error} /> : null}
-      {verify.isError ? <ErrorPanel error={verify.error} /> : null}
+      {error ? (
+        <ErrorPanel
+          error={error}
+          message={uiMessage(
+            verify.error?.code === "UNAUTHENTICATED" ? "popup.session.codeRefused" : error,
+          )}
+        />
+      ) : null}
       <Button type="submit" variant="primary" disabled={pending}>
         <FormattedMessage
-          {...uiMessage(step === "phone" ? "popup.session.sendCode" : "popup.session.verify")}
+          {...uiMessage(
+            otpWindow === undefined ? "popup.session.sendCode" : "popup.session.verify",
+          )}
         />
       </Button>
     </form>
@@ -1111,13 +1127,14 @@ export function LoanDetail({ loan, locale, onBack }: LoanDetailProps): ReactElem
       </p>
       <Button
         variant="primary"
+        data-testid="capture-selection"
         disabled={capture.isPending}
         onClick={() => capture.mutate(loan.id)}
       >
         <FormattedMessage {...uiMessage("popup.capture.start")} />
       </Button>
       {capture.isSuccess ? (
-        <p role="status">
+        <p role="status" data-outcome={capture.data.kind}>
           <FormattedMessage
             {...uiMessage("popup.capture.outcome")}
             values={{ outcome: capture.data.kind === "mounted" ? "mounted" : capture.data.reason }}
