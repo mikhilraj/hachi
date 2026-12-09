@@ -1,39 +1,43 @@
+<div align="center">
+
 # hachi
 
-**Multi-platform Hexagonal DDD code-generation stack, mechanical validators, CLI, and scoped MCP server (`v0.10.0`).**
+**Multi-platform Hexagonal DDD code-generation stack, target-scoped MCP server, and mechanical architecture gates.**
 
 Created and maintained by **Rusty**.
 
-`hachi` is a single versioned architectural source of truth for multi-target software products. It unifies cross-target wire/security/error contracts, per-platform design rules, folder/code/comment structures, compliance checklists, mechanical boundary and naming gates, a standalone Rust CLI (`hachi`), a target-scoped stdio MCP server (`hachi mcp`), reusable coding-agent instructions, starter templates, and a checked reference product ([`examples/library/`](examples/library/)).
+[![Release v0.10.0](https://img.shields.io/badge/release-v0.10.0-111827?style=flat-square)](https://github.com/mikhilraj/hachi/releases/tag/v0.10.0)
+[![License Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-2563eb?style=flat-square)](LICENSE)
+[![Rust >= 1.89](https://img.shields.io/badge/rust-%3E%3D%201.89-dea584?style=flat-square)](cli/Cargo.toml)
+[![16 Targets](https://img.shields.io/badge/targets-16-059669?style=flat-square)](#supported-targets)
+[![MCP 2025-11-25](https://img.shields.io/badge/MCP-2025--11--25-7c3aed?style=flat-square)](#connect-your-coding-agent-hachi-mcp)
 
-Consumer repositories pin a release via `.code-generation-config/hachi.toml` (backed by a shared read-only versioned local cache) or vendor the stack as a pinned `git subtree`. Every target rule, code skeleton, and comment template reads the product's own configuration (`config/` and `product/`) and is gated mechanically before review.
+[Why `hachi`](#why-hachi) · [How It Works](#how-it-works) · [Quick Start](#quick-start) · [MCP Setup](#connect-your-coding-agent-hachi-mcp) · [Targets](#supported-targets) · [Docs](#documentation--explorers) · [License](#license--attribution)
+
+</div>
 
 ---
 
-## Target Coverage
+## Why `hachi`?
 
-**16 generated target folders** (`_cross_target` arbiter + 15 target platforms) totaling **4,606** files across the stack targets and **4,649** TOML files repository-wide:
+- **Versioned architectural source of truth**: Consumer repositories pin a stack release in `.code-generation-config/hachi.toml` (backed by a shared, read-only local cache) or vendor it via `git subtree`, keeping `config/` and `product/` cleanly separated from stack upgrades.
+- **Target-scoped MCP context**: Instead of loading every platform rule into an agent's context window, `hachi mcp` filters rules, templates, folder maps, and checklists strictly to `product/product.toml [targets] active` (plus `_cross_target`).
+- **Unified cross-target contracts**: `_cross_target/` acts as the single arbiter for wire schemas, error codes, C ABI / UniFFI boundaries, naming, observability, security, and comment rendering across all 15 platforms.
+- **Four mechanical gates**: Architecture drift is blocked before review by deterministic checks across configuration consistency (`hachi check`), dependency boundaries (`hachi boundaries`), module-file hygiene (`hachi module-files`), and project naming (`hachi rename --check`).
 
-| Target | Files | Generated Workspace | Scope |
-|---|---:|---|---|
-| [`_cross_target`](_cross_target/) | 34 | `contracts/` | Cross-target arbiter: target registry, wire/error-code/C-ABI/UniFFI contracts, naming, observability, security, comment rendering |
-| [`rust-backend`](rust-backend/) | 782 | `backend/` | Axum 4-layer DDD server (`domain`, `application`, `infrastructure`, `presentation`), layered shared capabilities, `xtask` |
-| [`rust-sdk`](rust-sdk/) | 614 | `sdk/` | On-device Rust core library, UniFFI + C ABI + `wasm-bindgen` exports, SQLite/HTTP/crypto capabilities, `xtask` |
-| [`kotlin-sdk`](kotlin-sdk/) | 493 | `android/sdk/` | Android Kotlin library wrapping the Rust core (`runtime`, `kernel`, layered modules, FFI bridge, test fixtures) |
-| [`kotlin-app`](kotlin-app/) | 254 | `android/app/`, `android/feature/`, `android/core/`, `android/baselineprofile/` | Jetpack Compose Android application |
-| [`c-lib`](c-lib/) | 176 | `c/` | C header (`#include`), C/C++ ABI verification suites, and examples |
-| [`python-worker`](python-worker/) | 72 | `workers/` | Backend-owned Python media worker behind the internal worker contract |
-| [`react-web`](react-web/) | 296 | `web/` | React + TypeScript web workspace |
-| [`graphics`](graphics/) | 144 | `graphics/`, `android/graphics/` | Optional heavy-graphics native runtime, shaders, and Android graphics bridge |
-| [`swift-sdk`](swift-sdk/) | 451 | `ios/swift-sdk/` | Swift package wrapping the Rust core for Apple platforms |
-| [`swift-app`](swift-app/) | 302 | `ios/swift-app/` | SwiftUI iOS application |
-| [`browser-extension`](browser-extension/) | 149 | `web/extensions/browser-extension/` | Manifest V3 browser extension |
-| [`desktop`](desktop/) | 137 | `desktop/` | Tauri 2 desktop shell |
-| [`macos-app`](macos-app/) | 287 | `macos/macos-app/` | SwiftUI macOS application |
-| [`watchos-app`](watchos-app/) | 198 | `ios/watchos-app/` | SwiftUI watchOS companion application |
-| [`wear-app`](wear-app/) | 217 | `android/wear/` | Compose for Wear OS companion application |
+---
 
-See [`_blueprints/structures/README.md`](_blueprints/structures/README.md) for the complete per-target breakdown and monorepo layout map.
+## How It Works
+
+```mermaid
+flowchart LR
+    S["hachi Release (16 Targets + _cross_target)"] --> C["Shared Cache (~/.cache/hachi)"]
+    C --> P["Consumer Repo (hachi.toml + product.toml)"]
+    P --> M["hachi mcp (Active-Target Scoped)"]
+    M --> A["Coding Agent (Claude · Codex · Cursor · agy)"]
+    A --> G["Mechanical Gates (check · boundaries · module-files · rename)"]
+    G --> P
+```
 
 ---
 
@@ -41,21 +45,16 @@ See [`_blueprints/structures/README.md`](_blueprints/structures/README.md) for t
 
 ### 1. Install the `hachi` CLI
 
-Requires **Rust >= 1.89** (`cargo` 2024 edition) and **Python >= 3.11** (only needed for `hachi check`, `hachi upgrade`, and `hachi_run_gates` `check`/`todo`):
+Requires **Rust >= 1.89** (`2024` edition) and **Python >= 3.11** (only needed for `hachi check`, `hachi upgrade` unless `--no-check`, and `hachi_run_gates` `check`/`todo`).
 
 ```sh
 cargo install --git https://github.com/mikhilraj/hachi.git --locked hachi
-```
-
-Verify the binary:
-
-```sh
 hachi --version
 ```
 
-### 2. Initialize and Fill a Consumer Repository
+### 2. Initialize and Verify a Consumer Repository
 
-Inside an application repository:
+Inside a product repository:
 
 ```sh
 git init
@@ -63,7 +62,7 @@ git commit --allow-empty -m "chore: start the app repository"
 hachi init --version v0.10.0
 ```
 
-This caches the pinned stack release in `${XDG_CACHE_HOME:-~/.cache}/hachi/<version>-<hash>/stack/`, copies starter templates into `.code-generation-config/config/` and `.code-generation-config/product/`, and writes `.code-generation-config/hachi.toml`.
+`hachi init` caches the pinned stack release in `${XDG_CACHE_HOME:-~/.cache}/hachi/<version>-<hash>/stack/`, copies starter skeletons into `.code-generation-config/config/` and `.code-generation-config/product/`, and writes `.code-generation-config/hachi.toml`.
 
 Work through the guided onboarding checklist until zero `[fill]` markers remain:
 
@@ -71,47 +70,125 @@ Work through the guided onboarding checklist until zero `[fill]` markers remain:
 hachi check --todo
 ```
 
-Stage all changes and run all four mechanical gates:
+Stage your files and run all four mechanical gates:
 
 ```sh
 git add -A
 hachi check
-hachi module-files
 hachi boundaries
+hachi module-files
 hachi rename --check
 ```
 
-To fetch, verify offline, or upgrade pins later:
+Manage pinned stack versions later with:
 
 ```sh
 hachi fetch
-hachi upgrade --version <tag>
+hachi upgrade <tag>
 ```
 
-### 3. Register the Scoped MCP Server & Agent Skill
+<a id="connect-your-coding-agent-hachi-mcp"></a>
 
-`hachi mcp` exposes a scoped stdio Model Context Protocol server (`2025-11-25`, `2025-06-18`, `2025-03-26`, `2024-11-05`) that restricts queries to a project's `product/product.toml [targets] active` (plus `_cross_target`) rather than pulling unrelated platforms into context:
+### 3. Connect Your Coding Agent (`hachi mcp`)
 
-- **MCP tools**: `hachi_project_context`, `hachi_list_rules`, `hachi_get_rule`, `hachi_get_folder_structure`, `hachi_get_template`, `hachi_get_compliance_checklist`, and `hachi_run_gates`.
-- **Client setup guides** (Claude Code, Antigravity `agy`, Codex, Cursor): [`skills/hachi/mcp-setup.md`](skills/hachi/mcp-setup.md)
-- **Reusable coding-agent skill**: [`skills/hachi/SKILL.md`](skills/hachi/SKILL.md)
+Register `hachi mcp` once per coding-agent tool; every query resolves the consumer repository's active pin via `repo_path`:
 
-Legacy `git subtree` setups under `.code-generation-config/stack/` remain supported alongside `hachi.toml`; see [`STACK.md`](STACK.md) for both workflows.
+```sh
+# Claude Code (user scope, or use `-s project` for team .mcp.json)
+claude mcp add -s user hachi -- hachi mcp
+
+# Codex
+codex mcp add hachi -- hachi mcp
+
+# Antigravity (agy)
+agy mcp add hachi -- hachi mcp
+```
+
+For **Cursor**, add `~/.cursor/mcp.json` (or `.cursor/mcp.json`):
+
+```json
+{
+  "mcpServers": {
+    "hachi": {
+      "command": "hachi",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+<details>
+<summary><strong>MCP tools &amp; protocol details (7 tools)</strong></summary>
+
+`hachi mcp` speaks stdio JSON-RPC 2.0 across MCP revisions `2025-11-25`, `2025-06-18`, `2025-03-26`, and `2024-11-05` and exposes seven target-scoped tools:
+
+| Tool | Read-Only | Purpose |
+|---|---|---|
+| `hachi_project_context` | Yes | Active target list plus the consumer's `config/` and `product/` files |
+| `hachi_list_rules` | Yes | Lists design-rule specs for one active target (or `_cross_target`) |
+| `hachi_get_rule` | Yes | Reads design-rule specs, comment conventions, or examples |
+| `hachi_get_folder_structure` | Yes | Reads generated workspace folder specs |
+| `hachi_get_template` | Yes | Reads code-structure and comment-structure templates |
+| `hachi_get_compliance_checklist` | Yes | Reads compliance prompt checklists for active targets |
+| `hachi_run_gates` | No | Runs `todo`, `check`, `boundaries`, `module-files`, or `rename` against `repo_path` |
+
+- Client setup, cache locks, offline mode (`HACHI_OFFLINE=1`), and security guarantees: [`skills/hachi/mcp-setup.md`](skills/hachi/mcp-setup.md)
+- Reusable coding-agent workflow skill: [`skills/hachi/SKILL.md`](skills/hachi/SKILL.md)
+- Legacy `git subtree` workflow (`.code-generation-config/stack/`): [`STACK.md`](STACK.md)
+
+</details>
 
 ---
 
-## Interactive Structure Explorer & Documentation
+<a id="supported-targets"></a>
 
-- **Stack Architecture & Rules**: [`STACK.md`](STACK.md)
-- **Interactive Structure Explorer**: [`_blueprints/structures/explorer.html`](_blueprints/structures/explorer.html) and [`_blueprints/structures/index.html`](_blueprints/structures/index.html) (generated maps: [`_blueprints/structures/README.md`](_blueprints/structures/README.md))
-- **Design Decisions Ledger**: [`_blueprints/DECISIONS.md`](_blueprints/DECISIONS.md)
-- **Generation Overview**: [`_blueprints/GENERATION.md`](_blueprints/GENERATION.md)
-- **Bootstrap Templates & Onboarding Order**: [`templates/`](templates/) (`templates/onboarding.toml`)
-- **Checked Example Product**: [`examples/library/`](examples/library/)
+## Supported Targets
+
+**16 stack scopes** (`_cross_target` arbiter + 15 target platforms):
+
+| Group | Target | Generated Workspace | Scope |
+|---|---|---|---|
+| **Arbiter** | [`_cross_target`](_cross_target/) | `contracts/` | Cross-target registry, wire/error/C-ABI/UniFFI contracts, naming, security, observability, comments |
+| **Backend &amp; Workers** | [`rust-backend`](rust-backend/) | `backend/` | Axum 4-layer DDD server (`domain`, `application`, `infrastructure`, `presentation`), shared capabilities, `xtask` |
+| | [`python-worker`](python-worker/) | `workers/` | Backend-owned Python media worker behind the internal worker contract |
+| **Native Core, C &amp; Graphics** | [`rust-sdk`](rust-sdk/) | `sdk/` | On-device Rust core library, UniFFI + C ABI + `wasm-bindgen` exports, SQLite/HTTP/crypto, `xtask` |
+| | [`c-lib`](c-lib/) | `c/` | Standalone C header (`#include`), C/C++ ABI layout verification suites, and host examples |
+| | [`graphics`](graphics/) | `graphics/`, `android/graphics/` | Heavy-graphics native runtime, shaders, and Android JNI graphics bridge |
+| **Apple Platforms** | [`swift-sdk`](swift-sdk/) | `ios/swift-sdk/` | Swift package wrapping the Rust core for Apple platforms |
+| | [`swift-app`](swift-app/) | `ios/swift-app/` | SwiftUI iOS application |
+| | [`macos-app`](macos-app/) | `macos/macos-app/` | SwiftUI macOS application |
+| | [`watchos-app`](watchos-app/) | `ios/watchos-app/` | SwiftUI watchOS companion application |
+| **Android Platforms** | [`kotlin-sdk`](kotlin-sdk/) | `android/sdk/` | Android Kotlin SDK wrapping the Rust core (`runtime`, `kernel`, modules, FFI bridge, test fixtures) |
+| | [`kotlin-app`](kotlin-app/) | `android/app/`, `android/feature/`, `android/core/`, `android/baselineprofile/` | Jetpack Compose Android application |
+| | [`wear-app`](wear-app/) | `android/wear/` | Compose for Wear OS companion application |
+| **Web, Extension &amp; Desktop** | [`react-web`](react-web/) | `web/` | React + TypeScript web workspace |
+| | [`browser-extension`](browser-extension/) | `web/extensions/browser-extension/` | Manifest V3 browser extension |
+| | [`desktop`](desktop/) | `desktop/` | Tauri 2 desktop shell |
+
+See [`_blueprints/structures/README.md`](_blueprints/structures/README.md) for the complete per-target directory index and monorepo layout map.
 
 ---
 
-## Repository Layout
+<a id="documentation--explorers"></a>
+
+## Documentation & Explorers
+
+| Resource | Link |
+|---|---|
+| Stack architecture, workflow & legacy `git subtree` guide | [`STACK.md`](STACK.md) |
+| Interactive Structure Explorer (UI / HTML index) | [`_blueprints/structures/explorer.html`](_blueprints/structures/explorer.html) · [`_blueprints/structures/index.html`](_blueprints/structures/index.html) |
+| Architectural Decisions Ledger | [`_blueprints/DECISIONS.md`](_blueprints/DECISIONS.md) |
+| Code-Generation Specification | [`_blueprints/GENERATION.md`](_blueprints/GENERATION.md) |
+| Bootstrap Templates & Onboarding Order | [`templates/`](templates/) · [`templates/onboarding.toml`](templates/onboarding.toml) |
+| Checked Reference Product | [`examples/library/`](examples/library/) |
+| Coding-Agent Skill & MCP Client Setup | [`skills/hachi/SKILL.md`](skills/hachi/SKILL.md) · [`skills/hachi/mcp-setup.md`](skills/hachi/mcp-setup.md) |
+
+---
+
+## Reference & Maintenance
+
+<details>
+<summary><strong>Repository Layout</strong></summary>
 
 | Path | Purpose |
 |---|---|
@@ -122,12 +199,47 @@ Legacy `git subtree` setups under `.code-generation-config/stack/` remain suppor
 | `repo-scripts/` | Mechanical shell gates (`check_boundaries.sh`, `check_module_files.sh`, `rename.sh`) invoked directly or via `hachi` |
 | `skills/` | Reusable coding-agent skill (`skills/hachi/SKILL.md`) and MCP client registration guide (`skills/hachi/mcp-setup.md`) |
 | `templates/` | Starter `config/` and `product/` skeletons plus `onboarding.toml` fill order |
-| `examples/` | Checked example product (`examples/library/`) validated on every `check_config.py` run |
+| `examples/` | Checked reference product (`examples/library/`) validated on every `check_config.py` run |
 | `_blueprints/` | Generation specifications, architectural decision records (`DECISIONS.md`), and generated structure explorers |
 
----
+</details>
 
-## Local Stack Validation
+<details>
+<summary><strong>CLI Command Reference &amp; CI Caching</strong></summary>
+
+| Command | Purpose |
+|---|---|
+| `hachi init [--version <tag>] [--repo <url>] [--force]` | Pin stack release in `.code-generation-config/hachi.toml` and copy starter `config/` + `product/` templates |
+| `hachi fetch [--print-sha256 \| --print-root]` | Cache and verify the pinned stack release in `${XDG_CACHE_HOME:-~/.cache}/hachi/` |
+| `hachi check [--todo \| --all \| --binds <target>]` | Run all 19 `check_config.py` checks, guided onboarding todo list, or target bindings report |
+| `hachi boundaries` | Run `check_boundaries.sh` across tracked workspace files |
+| `hachi module-files` | Run `check_module_files.sh` (L-148 module-file rule) |
+| `hachi rename [--check]` | Run `rename.sh` to enforce project-identity conventions |
+| `hachi upgrade <version> [--sha256 <hash>] [--no-check]` | Bump `hachi.toml` to a new stack tag/commit, print `STACK.md` upgrade notes, and run `hachi check --todo` |
+| `hachi mcp` | Start the target-scoped stdio MCP JSON-RPC 2.0 server |
+
+**GitHub Actions offline gate example:**
+
+```yaml
+- name: Cache hachi stack
+  uses: actions/cache@v4
+  with:
+    path: ~/.cache/hachi
+    key: hachi-${{ hashFiles('.code-generation-config/hachi.toml') }}
+
+- name: Fetch pinned stack and run gates
+  run: |
+    hachi fetch
+    hachi check --offline
+    hachi boundaries --offline
+    hachi module-files --offline
+    hachi rename --check --offline
+```
+
+</details>
+
+<details>
+<summary><strong>Local Stack Validation (Contributors)</strong></summary>
 
 When working inside a clone of this repository:
 
@@ -135,8 +247,7 @@ When working inside a clone of this repository:
 # 1. Run all 19 stack, template, cross-reference, mirror, and declaration checks
 PYTHONDONTWRITEBYTECODE=1 python3 scripts/check_config.py --stack-root . --app-root examples/library
 
-# 2. Run the boundary-checker self-test suite (HACHI_STACK_ROOT=. points it at this clone's
-#    stack tables) and the module-file check
+# 2. Run the boundary-checker self-test suite and module-file check
 HACHI_STACK_ROOT=. bash repo-scripts/check_boundaries.sh --self-test
 bash repo-scripts/check_module_files.sh
 
@@ -144,9 +255,13 @@ bash repo-scripts/check_module_files.sh
 cargo test --manifest-path cli/Cargo.toml
 ```
 
-For testing uncommitted local stack changes against a separate consumer repository without creating a tag, set `HACHI_LOCAL_PATH=/path/to/hachi` (see [`skills/hachi/mcp-setup.md`](skills/hachi/mcp-setup.md)).
+For testing uncommitted local stack changes against a consumer repository without creating a tag, set `HACHI_LOCAL_PATH=/path/to/hachi` (see [`skills/hachi/mcp-setup.md`](skills/hachi/mcp-setup.md)).
+
+</details>
 
 ---
+
+<a id="license--attribution"></a>
 
 ## License & Attribution
 
