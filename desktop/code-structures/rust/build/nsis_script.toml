@@ -51,6 +51,7 @@ arch = "x64 | arm64"
 executable = "{project}-desktop.exe"
 install_dir = "$LOCALAPPDATA\\{display_name}"
 uninstall_key = "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{project}.desktop"
+mutex = "{project}.desktop.instance (MUTEX_NAME in platform/single_instance.rs)"
 licence = "packaging/nsis/licence.rtf (product data)"
 output = "..\\out\\{project}-desktop_{version}_{arch}-setup.exe (relative to packaging/nsis/)"
 
@@ -70,6 +71,8 @@ app_id = "the one app id; the uninstall entry and the shortcut use it"
 shortcut = "the Start-menu shortcut is the one required entry; the installer creates no desktop shortcut"
 startup = "the app creates the Startup-folder entry only when the user enables it; the installer never does"
 uninstall = "removes the Start-menu shortcut, the optional Startup shortcut and the app files; keeps the user's data unless the user asks"
+running_instance = "close-to-tray keeps the app and its exe running after the window closes, so Install (before the first File) and Uninstall (before the first Delete) wait while the session mutex APP_MUTEX exists, asking the user to quit the app and retry; Cancel, or a silent run, aborts with nothing replaced or removed"
+locked_exe = "AllowSkipFiles off, so a locked file is retried or the install cancelled, never skipped; the uninstaller deletes the exe first and aborts before any other removal if it stays locked (an instance in another session of the same user), keeping the uninstall entry for a retry"
 notification = "no package identity, so tray balloons or in-app toasts; no Windows toast"
 no_service = "no Windows service, no Task Scheduler job and no MSIX background task"
 outputs = "packaging/out/ is gitignored; the installer is never committed"
@@ -120,6 +123,8 @@ Unicode true
 !define APP_PUBLISHER "[confirm] (S-25): the product's publisher name"
 !define INSTALL_DIR "$LOCALAPPDATA\{display_name}"
 !define UNINSTALL_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\{project}.desktop"
+; The session-local mutex a running instance holds (MUTEX_NAME in platform/single_instance.rs).
+!define APP_MUTEX "{project}.desktop.instance"
 ; Relative to packaging/nsis/, matching LicenseData and File "licence.rtf".
 !define OUTPUT "..\out\{project}-desktop_{version}_{arch}-setup.exe"
 
@@ -128,6 +133,8 @@ OutFile "${OUTPUT}"
 InstallDir "${INSTALL_DIR}"
 RequestExecutionLevel user
 SetCompressor /SOLID lzma
+; A file that stays locked is retried or the install is cancelled; it is never skipped.
+AllowSkipFiles off
 
 LicenseData "licence.rtf"
 Page license
@@ -136,7 +143,25 @@ Page instfiles
 UninstPage uninstConfirm
 UninstPage instfiles
 
+; Close-to-tray keeps the app, and so its exe, running after the window closes. While the
+; mutex exists the user is asked to quit the app; Cancel, or a silent run, aborts with nothing
+; replaced or removed.
+!macro WAIT_FOR_APP_EXIT
+  app_running_check:
+    ; SYNCHRONIZE (0x00100000) is enough to open the mutex, which exists only while the app runs.
+    System::Call 'kernel32::OpenMutexW(i 0x00100000, i 0, w "${APP_MUTEX}") p .r0'
+    IntCmp $0 0 app_not_running
+    System::Call 'kernel32::CloseHandle(p r0)'
+    MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION \
+      "${APP_NAME} is still running. Choose Quit from its tray icon, then select Retry." \
+      /SD IDCANCEL IDRETRY app_running_check
+    Abort
+  app_not_running:
+!macroend
+
 Section "Install"
+  ; A running instance holds the exe, so it quits before any file is replaced.
+  !insertmacro WAIT_FOR_APP_EXIT
   SetOutPath "$INSTDIR"
   File "${APP_BIN_DIR}\${APP_EXE}"
   File "licence.rtf"
@@ -158,7 +183,15 @@ Section "Install"
 SectionEnd
 
 Section "Uninstall"
+  ; A running instance holds the exe, so it quits before anything is removed.
+  !insertmacro WAIT_FOR_APP_EXIT
+  ; The exe goes first: if it is still locked (an instance in another session of this user),
+  ; nothing else has been removed and the uninstall entry stays for a retry.
+  ClearErrors
   Delete "$INSTDIR\${APP_EXE}"
+  IfErrors 0 exe_removed
+  Abort "${APP_NAME} is still in use; nothing was removed."
+  exe_removed:
   Delete "$INSTDIR\licence.rtf"
   Delete "$INSTDIR\uninstall.exe"
   RMDir "$INSTDIR"
@@ -175,6 +208,7 @@ check = """
 - Is the installer per-user, with no machine-wide install and no service?
 - Is there one app id and one uninstall entry?
 - Does the installer leave the Startup-folder entry to the app?
+- Do Install and Uninstall wait for a running instance (APP_MUTEX) before touching a file?
 - Does the unpackaged build avoid Windows toasts?
 - Is the output under packaging/out/ and uncommitted?
 - Are the publisher, version and architecture [confirm] (S-25) or release-filled?

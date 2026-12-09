@@ -45,7 +45,7 @@ thread_rule = "every C ABI call runs on shared_tauri_infrastructure::async_runti
 no_callback_into_abi = "the adapter never calls a verb from a callback; a re-entrant call is refused by the core (CONFLICT)"
 abi_version = "CabiCore::new compares {c_prefix}_abi_version() with EXPECTED_ABI_VERSION before _core_new. A mismatch is CORE_INCOMPATIBLE. hello returns state.expected_abi_version()."
 error_detail = "read {c_prefix}_last_error_detail on the same spawn_blocking thread before it returns; the status name is a fallback only"
-json = "json.rs is the one record codec over shared_json_infrastructure; an unknown enum value becomes INVALID_ARGUMENT for a command and a dropped event for an event, never a panic"
+json = "json.rs is the one record codec over shared_json_infrastructure; an unknown enum value in a decoded record (a read's out buffer or a completion's result) becomes INTERNAL and one in an event drops that event with one log line, never a panic; INVALID_ARGUMENT is only the adapter's own input check, such as an unknown decision passed to decide_approval"
 unsafe = "#![deny(unsafe_code)] outside core/{adapter,callbacks,handle,json}.rs; every unsafe block carries // SAFETY:"
 
 [rules]
@@ -74,14 +74,22 @@ let request = {c_prefix}_str_t {
     ptr: request_json.as_ptr(),
     len: request_json.len(),
 };
-let status = unsafe { {c_prefix}_core_list_tasks(handle.as_ptr(), request, &mut out) };'''
+// SAFETY: handle is live, request borrows request_json for the call and buf is a valid out slot.
+let status = unsafe { {c_prefix}_core_list_tasks(handle.as_ptr(), request, &mut buf) };'''
 decode = '''
-let result = if status == {C_PREFIX}_STATUS_OK && !buf.ptr.is_null() {
+let result = if status != {C_PREFIX}_STATUS_OK {
+    // The thread-local detail is read before _buf_free, the next ABI call on this thread, so the
+    // cleanup can never clear the failure's registry code and field.
+    Self::map_status(status).and(Err(CoreError::internal("INTERNAL")))
+} else if buf.ptr.is_null() {
+    Err(CoreError::internal("INTERNAL"))
+} else {
+    // SAFETY: buf.ptr was verified non-null and written by the library; the slice is valid until
+    // _buf_free.
     let bytes = unsafe { std::slice::from_raw_parts(buf.ptr, buf.len) };
     json::decode_loan_list(bytes)
-} else {
-    Err(CoreError::internal("INTERNAL"))
 };
+// SAFETY: buf came from the library and is released exactly once, zeroing first.
 unsafe { {c_prefix}_buf_free(&mut buf) };
 let outcome = result?;'''
 rule = "design-rules/core/port-and-adapter.toml"
