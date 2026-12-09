@@ -499,6 +499,57 @@ struct RenewalDetailViewModelTests {
         #expect(await effects.next() == .dismiss)
     }
 
+    @Test("a payment receipt returned after the window closes never opens a payment app")
+    func cancelledPaymentIsDropped() async throws {
+        let gate = ReadGate()
+        let reads = ReadCount()
+        let review = try review()
+        let handoff = try CheckoutHandoff(
+            url: nil,
+            paymentUri: "examplepay://checkout",
+            expectedOrigin: nil,
+            expectedPackage: "org.example.pay",
+            taskId: nil,
+        )
+        let model = model(
+            RenewalDetailSource(
+                read: { _ in
+                    await reads.record()
+                    return await reads.count == 1 ? review : nil
+                },
+                approve: { _ in
+                    await gate.read()
+                    return (decision: .approved, handoff: handoff)
+                },
+                deny: { _ in throw CancellationError() },
+            )
+        )
+        let events = EventTasks()
+        let stream = model.effects()
+        let collector = Task { for await _ in stream {} }
+        await model.onEvent(.appeared)
+        await model.onEvent(.reviewAcknowledged)
+        let (finished, completion) = AsyncStream<Void>.makeStream()
+        events.run {
+            await model.onEvent(.approveConfirmed)
+            completion.finish()
+        }
+        while await !gate.isHolding() { await Task.yield() }
+        events.close()
+        collector.cancel()
+        await collector.value
+        await gate.release()
+        for await _ in finished {}
+
+        events.open()
+        var reopened = model.effects().makeAsyncIterator()
+        await model.load()
+        try #require(model.state == .empty)
+        await model.onEvent(.closeClicked)
+        try #require(await reopened.next() == .reconcile)
+        #expect(await reopened.next() == .dismiss)
+    }
+
     @Test("an unreadable payment URI or web origin raises the hand-off alert", arguments: [
         true, false,
     ])
@@ -729,6 +780,13 @@ visibility = "internal"
 signature = "@Test func paymentAppHandoffIsKept() async throws"
 returns = "Void"
 notes = "A hand-off built with the SDK's validating initialiser from a payment URI and an expected package, with no web URL, becomes the openPaymentApp effect before Close's dismiss; opening a new collector ends the first stream, so the test drains it without waiting forever."
+
+[[methods.common]]
+name = "cancelledPaymentIsDropped"
+visibility = "internal"
+signature = "@Test func cancelledPaymentIsDropped() async throws"
+returns = "Void"
+notes = "Close cancels an approval suspended in the SDK. The next collector gets only reconciliation and dismissal after the payment receipt returns."
 
 [[methods.common]]
 name = "malformedHandoffShowsFailure"
@@ -1328,6 +1386,57 @@ struct RenewalDetailViewModelTests {
         let uri = try #require(URL(string: paymentUri))
         #expect(await effects.next() == .openPaymentApp(uri, expectedPackage: package))
         #expect(await effects.next() == .dismiss)
+    }
+
+    @Test("a payment receipt returned after the window closes never opens a payment app")
+    func cancelledPaymentIsDropped() async throws {
+        let gate = ReadGate()
+        let reads = ReadCount()
+        let review = try review()
+        let handoff = try CheckoutHandoff(
+            url: nil,
+            paymentUri: "examplepay://checkout",
+            expectedOrigin: nil,
+            expectedPackage: "org.example.pay",
+            taskId: nil,
+        )
+        let model = model(
+            RenewalDetailSource(
+                read: { _ in
+                    await reads.record()
+                    return await reads.count == 1 ? review : nil
+                },
+                approve: { _ in
+                    await gate.read()
+                    return (decision: .approved, handoff: handoff)
+                },
+                deny: { _ in throw CancellationError() },
+            )
+        )
+        let events = EventTasks()
+        let stream = model.effects()
+        let collector = Task { for await _ in stream {} }
+        await model.onEvent(.appeared)
+        await model.onEvent(.reviewAcknowledged)
+        let (finished, completion) = AsyncStream<Void>.makeStream()
+        events.run {
+            await model.onEvent(.approveConfirmed)
+            completion.finish()
+        }
+        while await !gate.isHolding() { await Task.yield() }
+        events.close()
+        collector.cancel()
+        await collector.value
+        await gate.release()
+        for await _ in finished {}
+
+        events.open()
+        var reopened = model.effects().makeAsyncIterator()
+        await model.load()
+        try #require(model.state == .empty)
+        await model.onEvent(.closeClicked)
+        try #require(await reopened.next() == .reconcile)
+        #expect(await reopened.next() == .dismiss)
     }
 
     @Test("an unreadable payment URI or web origin raises the hand-off alert", arguments: [

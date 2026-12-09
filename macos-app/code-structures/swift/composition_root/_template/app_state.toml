@@ -15,7 +15,7 @@ description = """
 @Observable @MainActor final class AppState: the app route, the gate, the preferences, the
 capability snapshot, the connectivity value and the pending notification route; the one window's
 id is AppWindowID.main, which RootScene owns. It also owns AppGate, the exclusive gate enum, and its
-resolve order. Through observe(_:), run by RootScene's window task, it observes the SDK state stream
+resolve order. While a graph is attached it observes the SDK state stream
 and the SDK-reported connectivity and permission events, and it reads the SDK capability set from
 the attached graph (the third sanctioned use), never a poll. It holds no screen and no business
 rule; AppDelegate creates it, AppState.attach installs the graph and RootView renders it.
@@ -66,18 +66,20 @@ public final class AppState {
     var showMenuBarExtra: Bool {
         get { preferences.showMenuBarExtra }
         set {
-            preferences = preferencesRepository.update { $0.with(showMenuBarExtra: newValue) }
+            applyPreferences(preferencesRepository.update { $0.with(showMenuBarExtra: newValue) })
         }
     }
 
     /// The shell's one wiring of the features' cross-feature callbacks.
     var callbacks: AppCallbacks { AppCallbacks(state: self) }
 
+    @ObservationIgnored private var lifecycleTask: Task<Void, Never>?
+    @ObservationIgnored private var eventTask: Task<Void, Never>?
     @ObservationIgnored private var preferenceTask: Task<Void, Never>?
     @ObservationIgnored private var preferencesRepository: PreferencesRepository
     @ObservationIgnored private var logger: Logger?
     @ObservationIgnored private let sdkVersion: String?
-    @ObservationIgnored private var sdkState: SdkState = .idle
+    @ObservationIgnored private var sdkState: SdkState? = .idle
     @ObservationIgnored private var hasRestoredRoute = false
 
     init(
@@ -108,6 +110,7 @@ public final class AppState {
         self.sdkVersion = sdkVersion
         if let arguments { apply(arguments) }
         startObservingPreferences()
+        startObservingSDK(dependencies)
     }
 
     func attach(dependencies: AppDependencies) {
@@ -119,21 +122,26 @@ public final class AppState {
         )
         self.logger = dependencies.logger
         startObservingPreferences()
+        startObservingSDK(dependencies)
     }
 
-    deinit { preferenceTask?.cancel() }
+    deinit {
+        preferenceTask?.cancel()
+        lifecycleTask?.cancel()
+        eventTask?.cancel()
+    }
 
     func markStartFailed(_ error: SdkError?) {
         guard let error else {
             logger?.log(.sdkInitialiseFailed, [])
-            gate = .startFailed(message: UiText("app_gate_start_failed", bundle: .module))
+            resolveGate(nil)
             return
         }
         logger?.log(.sdkInitialiseFailed, [.errorCode(error.code)])
         resolveGate(.failed(error))
     }
 
-    func resolveGate(_ sdkState: SdkState, connectivity: ConnectivityState? = nil) {
+    func resolveGate(_ sdkState: SdkState?, connectivity: ConnectivityState? = nil) {
         self.sdkState = sdkState
         if let connectivity { self.connectivity = connectivity }
         gate = AppGate.resolve(
@@ -145,39 +153,36 @@ public final class AppState {
         if gate == .ready { restoreRouteOnce() }
     }
 
-    func observe(_ dependencies: AppDependencies) async {
-        await withDiscardingTaskGroup { sources in
-            sources.addTask { await self.observeLifecycle(dependencies) }
-            sources.addTask { await self.observeEvents(dependencies) }
+    private func startObservingSDK(_ dependencies: AppDependencies) {
+        lifecycleTask?.cancel()
+        eventTask?.cancel()
+        let lifecycle = dependencies.sdkState
+        let events = dependencies.events
+        lifecycleTask = Task { [weak self] in
+            await lifecycle.observe { self?.resolveGate($0) }
         }
-    }
-
-    private func observeLifecycle(_ dependencies: AppDependencies) async {
-        await dependencies.sdkState.observe { resolveGate($0) }
-    }
-
-    private func observeEvents(_ dependencies: AppDependencies) async {
-        await dependencies.events.observe { apply($0) }
+        eventTask = Task { [weak self] in
+            await events.observe { self?.apply($0) }
+        }
     }
 
     private func startObservingPreferences() {
         preferenceTask?.cancel()
         let repository = preferencesRepository
         let changes = repository.changes
-        adopt(repository.value)
+        applyPreferences(repository.value)
         preferenceTask = Task { [weak self] in
             for await _ in changes {
                 guard !Task.isCancelled, let self else { return }
-                self.adopt(repository.value)
+                self.applyPreferences(repository.value)
             }
         }
     }
 
-    func adopt(_ preferences: AppPreferences) {
+    private func applyPreferences(_ preferences: AppPreferences) {
         guard preferences != self.preferences else { return }
-        let firstRunChanged = preferences.firstRun != self.preferences.firstRun
         self.preferences = preferences
-        if firstRunChanged { resolveGate(sdkState) }
+        resolveGate(sdkState)
     }
 
     func apply(_ event: AppEvent) {
@@ -209,8 +214,7 @@ public final class AppState {
 
     func completeFirstRun() {
         guard gate == .firstRun else { return }
-        preferences = preferencesRepository.update { $0.with(firstRun: false) }
-        resolveGate(.ready)
+        applyPreferences(preferencesRepository.update { $0.with(firstRun: false) })
     }
 
     func openHelp() {
@@ -233,15 +237,14 @@ public final class AppState {
 
     private func apply(_ arguments: LaunchArguments) {
         guard arguments.resetsPreferences, arguments.fixture == nil else { return }
-        preferencesRepository.set(.defaults)
-        preferences = .defaults
+        applyPreferences(preferencesRepository.update { _ in .defaults })
     }
 
     func open(_ route: AppRoute) {
         hasRestoredRoute = true
         self.route = route
         let lastRoute = route.storageValue
-        preferences = preferencesRepository.update { $0.with(lastRoute: lastRoute) }
+        applyPreferences(preferencesRepository.update { $0.with(lastRoute: lastRoute) })
         logger?.log(.routeOpened, [.route(lastRoute)])
     }
 
@@ -339,11 +342,14 @@ enum AppGate: Equatable, Sendable {
     case coreIncompatible(sdkVersion: String?)
 
     static func resolve(
-        sdkState: SdkState,
+        sdkState: SdkState?,
         connectivity: ConnectivityState,
         preferences: AppPreferences,
         sdkVersion: String?,
     ) -> AppGate {
+        guard let sdkState else {
+            return .startFailed(message: UiText("app_gate_start_failed", bundle: .module))
+        }
         switch sdkState {
         case .idle, .starting:
             return .loading
@@ -435,16 +441,16 @@ notes = "Logs `.sdkInitialiseFailed` once through the pre-start logger and resol
 [[methods.common]]
 name = "resolveGate"
 visibility = "internal"
-signature = "func resolveGate(_ sdkState: SdkState, connectivity: ConnectivityState? = nil)"
+signature = "func resolveGate(_ sdkState: SdkState?, connectivity: ConnectivityState? = nil)"
 returns = "Void"
 notes = "Calls AppGate.resolve with the SDK state, the latest connectivity and the SDK version and assigns the gate; the only writer. The first ready gate restores the saved payload-free route once."
 
 [[methods.common]]
-name = "observe"
-visibility = "internal"
-signature = "func observe(_ dependencies: AppDependencies) async"
+name = "startObservingSDK"
+visibility = "private"
+signature = "private func startObservingSDK(_ dependencies: AppDependencies)"
 returns = "Void"
-notes = "The window task observes SDK state and events; AppState observes its preferences independently, including while the main window is closed."
+notes = "AppState observes SDK state and events for the lifetime of the attached graph, including while the main window is closed."
 
 [[methods.common]]
 name = "apply(_ event:)"
@@ -511,12 +517,12 @@ and asserts the gate and the route; no view is involved.
 
 [concurrency]
 isolation = "@MainActor; the SDK's state and event stream are observed on the main actor"
-cancellation = "the window owns SDK observation; AppState cancels its preference task on repository replacement and deinitialisation"
+cancellation = "AppState cancels observation on dependency replacement and deinitialisation"
 sendable = "the class is main-actor isolated; the gate and route are Sendable"
 notes = """
 Every write to the gate or the route is a main-actor write. The SDK's state and event stream are
-observed on the main actor. The shell keeps its preference subscription when the main window
-closes. The window task observes the SDK sources.
+observed on the main actor. The shell keeps its preference and SDK subscriptions when the main
+window closes.
 """
 
 [imports]
@@ -535,7 +541,7 @@ sdk = "import {Project}Sdk for SdkState, the SDK-reported events and the capabil
 foundation = "import Foundation for the value types the state stores; import Observation for @Observable and @ObservationIgnored"
 notifications = "import UserNotifications for UNNotificationResponse"
 first_party = "{Project}CoreCommon for Logger, {Project}CorePreferences for AppPreferences, {Project}CoreUI for UiText, the shell's own types"
-forbidden = "SwiftUI in this file, AppKit, a surface call and a second observation task"
+forbidden = "SwiftUI in this file, AppKit, a surface call and a duplicate SDK subscription"
 
 [documentation]
 comment_structure_ref = "comment-structures/composition_root/"
@@ -547,12 +553,12 @@ sections = [
     "Gates (the gate cases and the resolve order)",
     "Window State (the route, the window id and the restoration rule)",
     "Capability Snapshot (the three inputs and who replaces it)",
-    "Observation (the SDK state, the event stream and the connectivity value, and the one task)",
+    "Observation (the SDK state, the event stream and the connectivity value, and who subscribes)",
 ]
 notes = """
 `Gates` names every case and the resolve order; `Window State` names the one window and the one
 persisted route. `Capability Snapshot` states the three inputs and the replacement rule.
-`Observation` states the one observation task, the connectivity value and its owner, which is the
+`Observation` states the SDK subscriptions, the connectivity value and its owner, which is the
 review question for a second stream.
 """
 
@@ -568,7 +574,7 @@ test_double = "the shell's test factory and a fake SDK state"
 unit = "AppGateTests covers the resolve order and every case; AppStateTests covers the route and the notification"
 snapshot = "RootSceneTests renders each gate case"
 architecture = "SdkAccessTests checks SDK access at the app boundary"
-review = "a second observation task or a surface call in the state is a finding"
+review = "a duplicate SDK subscription or a surface call in the state is a finding"
 
 [verification]
 architecture_test = "SdkAccessTests in {Project}ArchitectureTests"
@@ -634,7 +640,7 @@ output_example = """
 // The build flag, the SDK's capability set and the reported permission, replaced whole.
 //
 // ## Observation
-// RootScene's window task runs `observe(_:)`: the SDK state and the SDK-reported events.
+// AppState observes SDK state and SDK-reported events while the dependency graph is attached.
 //
 // Created_on: 5th-Nov-2026
 // Created_by: Rusty
@@ -669,9 +675,8 @@ import {Project}Sdk
 /// Capability Snapshot: the build flag set, the SDK's capability set read after initialisation and
 /// the permission state the SDK reports; replaced whole, never mutated.
 ///
-/// Observation: RootScene's one window task runs `observe(_:)`, which observes the SDK state
-/// stream and connectivity and permission events. The shell owns the preference task so writes
-/// from Settings also update the menu bar extra while the main window is closed.
+/// Observation: AppState owns the preference, SDK lifecycle and event subscriptions. Settings and
+/// the menu bar keep receiving changes after the main window closes.
 ///
 /// Created_on: 5th-Nov-2026
 /// Created_by: Rusty
@@ -701,18 +706,20 @@ public final class AppState {
     var showMenuBarExtra: Bool {
         get { preferences.showMenuBarExtra }
         set {
-            preferences = preferencesRepository.update { $0.with(showMenuBarExtra: newValue) }
+            applyPreferences(preferencesRepository.update { $0.with(showMenuBarExtra: newValue) })
         }
     }
 
     /// The shell's one wiring of the features' cross-feature callbacks.
     var callbacks: AppCallbacks { AppCallbacks(state: self) }
 
+    @ObservationIgnored private var lifecycleTask: Task<Void, Never>?
+    @ObservationIgnored private var eventTask: Task<Void, Never>?
     @ObservationIgnored private var preferenceTask: Task<Void, Never>?
     @ObservationIgnored private var preferencesRepository: PreferencesRepository
     @ObservationIgnored private var logger: Logger?
     @ObservationIgnored private let sdkVersion: String?
-    @ObservationIgnored private var sdkState: SdkState = .idle
+    @ObservationIgnored private var sdkState: SdkState? = .idle
     @ObservationIgnored private var hasRestoredRoute = false
 
     init(
@@ -743,6 +750,7 @@ public final class AppState {
         self.sdkVersion = sdkVersion
         if let arguments { apply(arguments) }
         startObservingPreferences()
+        startObservingSDK(dependencies)
     }
 
     /// Attaches the graph after SDK initialisation succeeds, with the SDK's capability set.
@@ -755,16 +763,21 @@ public final class AppState {
         )
         self.logger = dependencies.logger
         startObservingPreferences()
+        startObservingSDK(dependencies)
     }
 
-    deinit { preferenceTask?.cancel() }
+    deinit {
+        preferenceTask?.cancel()
+        lifecycleTask?.cancel()
+        eventTask?.cancel()
+    }
 
     /// Resolves a launch failure without a dependency graph: an SDK refusal goes through the
     /// gate resolver, so an incompatible core or a required update renders its blocking gate.
     func markStartFailed(_ error: SdkError?) {
         guard let error else {
             logger?.log(.sdkInitialiseFailed, [])
-            gate = .startFailed(message: UiText("app_gate_start_failed", bundle: .module))
+            resolveGate(nil)
             return
         }
         logger?.log(.sdkInitialiseFailed, [.errorCode(error.code)])
@@ -773,7 +786,7 @@ public final class AppState {
 
     /// Resolves the gate from the SDK state and the latest connectivity; the first ready gate
     /// restores the saved route once.
-    func resolveGate(_ sdkState: SdkState, connectivity: ConnectivityState? = nil) {
+    func resolveGate(_ sdkState: SdkState?, connectivity: ConnectivityState? = nil) {
         self.sdkState = sdkState
         if let connectivity { self.connectivity = connectivity }
         gate = AppGate.resolve(
@@ -785,22 +798,18 @@ public final class AppState {
         if gate == .ready { restoreRouteOnce() }
     }
 
-    /// Observes the SDK lifecycle, connectivity and permission until the window closes.
-    func observe(_ dependencies: AppDependencies) async {
-        await withDiscardingTaskGroup { sources in
-            sources.addTask { await self.observeLifecycle(dependencies) }
-            sources.addTask { await self.observeEvents(dependencies) }
+    /// Observes the attached graph until it is replaced or the shell is released.
+    private func startObservingSDK(_ dependencies: AppDependencies) {
+        lifecycleTask?.cancel()
+        eventTask?.cancel()
+        let lifecycle = dependencies.sdkState
+        let events = dependencies.events
+        lifecycleTask = Task { [weak self] in
+            await lifecycle.observe { self?.resolveGate($0) }
         }
-    }
-
-    /// Resolves the gate for each SDK state until the stream ends or the task is cancelled.
-    private func observeLifecycle(_ dependencies: AppDependencies) async {
-        await dependencies.sdkState.observe { resolveGate($0) }
-    }
-
-    /// Applies each SDK-reported event until the source ends or the task is cancelled.
-    private func observeEvents(_ dependencies: AppDependencies) async {
-        await dependencies.events.observe { apply($0) }
+        eventTask = Task { [weak self] in
+            await events.observe { self?.apply($0) }
+        }
     }
 
     /// Subscribes before reading the snapshot, including when launch installs a new repository.
@@ -809,22 +818,20 @@ public final class AppState {
         preferenceTask?.cancel()
         let repository = preferencesRepository
         let changes = repository.changes
-        adopt(repository.value)
+        applyPreferences(repository.value)
         preferenceTask = Task { [weak self] in
             for await _ in changes {
                 guard !Task.isCancelled, let self else { return }
-                self.adopt(repository.value)
+                self.applyPreferences(repository.value)
             }
         }
     }
 
-    /// Adopts preferences a writer stored, so a cached field such as `showMenuBarExtra` never goes
-    /// stale; a changed first-run flag re-resolves the gate.
-    func adopt(_ preferences: AppPreferences) {
+    /// Publishes the committed preferences and resolves the gate from the same snapshot.
+    private func applyPreferences(_ preferences: AppPreferences) {
         guard preferences != self.preferences else { return }
-        let firstRunChanged = preferences.firstRun != self.preferences.firstRun
         self.preferences = preferences
-        if firstRunChanged { resolveGate(sdkState) }
+        resolveGate(sdkState)
     }
 
     /// Applies one SDK-reported event: connectivity re-resolves the gate, a permission replaces
@@ -859,8 +866,7 @@ public final class AppState {
 
     func completeFirstRun() {
         guard gate == .firstRun else { return }
-        preferences = preferencesRepository.update { $0.with(firstRun: false) }
-        resolveGate(.ready)
+        applyPreferences(preferencesRepository.update { $0.with(firstRun: false) })
     }
 
     /// Asks the shell to present the help destination.
@@ -887,8 +893,7 @@ public final class AppState {
     /// store from its graph, so the reset never touches the user's own store then.
     private func apply(_ arguments: LaunchArguments) {
         guard arguments.resetsPreferences, arguments.fixture == nil else { return }
-        preferencesRepository.set(.defaults)
-        preferences = .defaults
+        applyPreferences(preferencesRepository.update { _ in .defaults })
     }
 
     /// Opens one route and persists it; an explicit route supersedes the saved one. The write is
@@ -898,7 +903,7 @@ public final class AppState {
         hasRestoredRoute = true
         self.route = route
         let lastRoute = route.storageValue
-        preferences = preferencesRepository.update { $0.with(lastRoute: lastRoute) }
+        applyPreferences(preferencesRepository.update { $0.with(lastRoute: lastRoute) })
         logger?.log(.routeOpened, [.route(lastRoute)])
     }
 
@@ -1040,11 +1045,14 @@ enum AppGate: Equatable, Sendable {
 
     /// The one resolve order.
     static func resolve(
-        sdkState: SdkState,
+        sdkState: SdkState?,
         connectivity: ConnectivityState,
         preferences: AppPreferences,
         sdkVersion: String?,
     ) -> AppGate {
+        guard let sdkState else {
+            return .startFailed(message: UiText("app_gate_start_failed", bundle: .module))
+        }
         switch sdkState {
         case .idle, .starting:
             return .loading

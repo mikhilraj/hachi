@@ -161,11 +161,18 @@ extension SourceTree.File {
     }
 }
 
-/// Reads identifiers and punctuation while treating comments as whitespace and strings as values.
+/// Reads Swift tokens, skipping comments and treating string and regex literals as values.
 private struct SwiftSourceTokens {
     var source: Substring
+    var previous: Substring?
 
     mutating func next() -> Substring? {
+        let token = readToken()
+        previous = token
+        return token
+    }
+
+    private mutating func readToken() -> Substring? {
         while let first = source.first {
             if first.isWhitespace {
                 source.removeFirst()
@@ -181,7 +188,10 @@ private struct SwiftSourceTokens {
                     skipString(quote: quote, hashes: hashes)
                     return "\\""
                 }
+                if !hashes.isEmpty, consumeRegex(hashes: hashes) { return "/" }
                 return "#"
+            } else if first == "/", canOpenBareRegex, consumeRegex(hashes: "") {
+                return "/"
             } else if first.isLetter || first.isNumber || first == "_" {
                 let word = source.prefix(while: { $0.isLetter || $0.isNumber || $0 == "_" })
                 source = source[word.endIndex...]
@@ -199,6 +209,45 @@ private struct SwiftSourceTokens {
         guard source.hasPrefix(prefix) else { return false }
         source.removeFirst(prefix.count)
         return true
+    }
+
+    /// A bare literal can open at an expression boundary; a tight infix slash is division.
+    private var canOpenBareRegex: Bool {
+        guard previous != "operator" else { return false }
+        let before = source.base[..<source.startIndex]
+        guard let last = before.last else { return true }
+        return last.isWhitespace || "([{,:;=".contains(last) || before.hasSuffix("*/")
+    }
+
+    private mutating func consumeRegex(hashes: String) -> Bool {
+        guard source.first == "/" else { return false }
+        let bare = hashes.isEmpty
+        let end = "/" + hashes
+        let body = source.dropFirst()
+        var cursor = body
+        if bare, cursor.first?.isWhitespace != false { return false }
+        var canClose = false
+        while let first = cursor.first {
+            if bare && first.isNewline { return false }
+            if cursor.hasPrefix(end) {
+                if bare {
+                    // An operator reference such as (/) can precede another slash on this line.
+                    let pattern = body[..<cursor.startIndex]
+                    guard canClose, (try? Regex(String(pattern))) != nil else { return false }
+                }
+                source = cursor.dropFirst(end.count)
+                return true
+            }
+            cursor.removeFirst()
+            if first == "\\\\" {
+                guard let escaped = cursor.first, !bare || !escaped.isNewline else { return false }
+                cursor.removeFirst()
+                canClose = true
+            } else {
+                canClose = !first.isWhitespace
+            }
+        }
+        return false
     }
 
     private mutating func skipBlockComment() {
@@ -342,6 +391,32 @@ struct AppKitSeamTests {
         #expect(!SourceTree.File(path: path, text: source).violatesAppKitSeam)
         let declaration = "\\n@preconcurrency import /* module */ class AppKit.NSWindow"
         #expect(SourceTree.File(path: path, text: source + declaration).violatesAppKitSeam)
+    }
+
+    @Test("regex text is ignored and a following AppKit import is detected")
+    func appKitRegexLiterals() {
+        let path = "Sources/Reader/Patterns.swift"
+        let source = ####\"\"\"
+        let pattern = #/import AppKit/#
+        let extended = ##/a/#import AppKit/##
+        let escaped = #/a\\/#import AppKit/#
+        let multiline = #/
+          import AppKit
+        /#
+        let bare = /import AppKit/
+        let escapedSlash = /a\\/import AppKit/
+        let ratio = 120/3/2
+        \"\"\"####
+        #expect(!SourceTree.File(path: path, text: source).violatesAppKitSeam)
+        let declaration = "\\nimport AppKit"
+        #expect(SourceTree.File(path: path, text: source + declaration).violatesAppKitSeam)
+        let operators = [
+            "let divide: (Int, Int) -> Int = (/); import AppKit; let ratio = 4/2",
+            "prefix operator /+; import AppKit; let ratio = 4/2",
+        ]
+        for program in operators {
+            #expect(SourceTree.File(path: path, text: program).violatesAppKitSeam)
+        }
     }
 
     @Test("AppKit imports occur only at the listed CoreUI and shell sites")
@@ -641,11 +716,18 @@ extension SourceTree.File {
     }
 }
 
-/// Reads identifiers and punctuation while treating comments as whitespace and strings as values.
+/// Reads Swift tokens, skipping comments and treating string and regex literals as values.
 private struct SwiftSourceTokens {
     var source: Substring
+    var previous: Substring?
 
     mutating func next() -> Substring? {
+        let token = readToken()
+        previous = token
+        return token
+    }
+
+    private mutating func readToken() -> Substring? {
         while let first = source.first {
             if first.isWhitespace {
                 source.removeFirst()
@@ -661,7 +743,10 @@ private struct SwiftSourceTokens {
                     skipString(quote: quote, hashes: hashes)
                     return "\\""
                 }
+                if !hashes.isEmpty, consumeRegex(hashes: hashes) { return "/" }
                 return "#"
+            } else if first == "/", canOpenBareRegex, consumeRegex(hashes: "") {
+                return "/"
             } else if first.isLetter || first.isNumber || first == "_" {
                 let word = source.prefix(while: { $0.isLetter || $0.isNumber || $0 == "_" })
                 source = source[word.endIndex...]
@@ -679,6 +764,45 @@ private struct SwiftSourceTokens {
         guard source.hasPrefix(prefix) else { return false }
         source.removeFirst(prefix.count)
         return true
+    }
+
+    /// A bare literal can open at an expression boundary; a tight infix slash is division.
+    private var canOpenBareRegex: Bool {
+        guard previous != "operator" else { return false }
+        let before = source.base[..<source.startIndex]
+        guard let last = before.last else { return true }
+        return last.isWhitespace || "([{,:;=".contains(last) || before.hasSuffix("*/")
+    }
+
+    private mutating func consumeRegex(hashes: String) -> Bool {
+        guard source.first == "/" else { return false }
+        let bare = hashes.isEmpty
+        let end = "/" + hashes
+        let body = source.dropFirst()
+        var cursor = body
+        if bare, cursor.first?.isWhitespace != false { return false }
+        var canClose = false
+        while let first = cursor.first {
+            if bare && first.isNewline { return false }
+            if cursor.hasPrefix(end) {
+                if bare {
+                    // An operator reference such as (/) can precede another slash on this line.
+                    let pattern = body[..<cursor.startIndex]
+                    guard canClose, (try? Regex(String(pattern))) != nil else { return false }
+                }
+                source = cursor.dropFirst(end.count)
+                return true
+            }
+            cursor.removeFirst()
+            if first == "\\\\" {
+                guard let escaped = cursor.first, !bare || !escaped.isNewline else { return false }
+                cursor.removeFirst()
+                canClose = true
+            } else {
+                canClose = !first.isWhitespace
+            }
+        }
+        return false
     }
 
     private mutating func skipBlockComment() {
@@ -842,6 +966,32 @@ struct AppKitSeamTests {
         #expect(!SourceTree.File(path: path, text: source).violatesAppKitSeam)
         let declaration = "\\n@preconcurrency import /* module */ class AppKit.NSWindow"
         #expect(SourceTree.File(path: path, text: source + declaration).violatesAppKitSeam)
+    }
+
+    @Test("regex text is ignored and a following AppKit import is detected")
+    func appKitRegexLiterals() {
+        let path = "Sources/Reader/Patterns.swift"
+        let source = ####\"\"\"
+        let pattern = #/import AppKit/#
+        let extended = ##/a/#import AppKit/##
+        let escaped = #/a\\/#import AppKit/#
+        let multiline = #/
+          import AppKit
+        /#
+        let bare = /import AppKit/
+        let escapedSlash = /a\\/import AppKit/
+        let ratio = 120/3/2
+        \"\"\"####
+        #expect(!SourceTree.File(path: path, text: source).violatesAppKitSeam)
+        let declaration = "\\nimport AppKit"
+        #expect(SourceTree.File(path: path, text: source + declaration).violatesAppKitSeam)
+        let operators = [
+            "let divide: (Int, Int) -> Int = (/); import AppKit; let ratio = 4/2",
+            "prefix operator /+; import AppKit; let ratio = 4/2",
+        ]
+        for program in operators {
+            #expect(SourceTree.File(path: path, text: program).violatesAppKitSeam)
+        }
     }
 
     @Test("AppKit imports occur only at the listed CoreUI and shell sites")

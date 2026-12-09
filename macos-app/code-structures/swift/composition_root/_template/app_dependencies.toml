@@ -704,6 +704,13 @@ struct ShellLifecycleTests {
         )
     }
 
+    private func waitUntil(_ condition: () -> Bool) async throws {
+        for _ in 0..<200 where !condition() {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        try #require(condition())
+    }
+
     @Test("the shell and every feature can replay the same lifecycle without a live SDK")
     func scriptedGates() async throws {
         let sequence: [SdkState] = [.idle, .starting, .ready, .failed(.coreIncompatible), .shutDown]
@@ -737,11 +744,11 @@ struct ShellLifecycleTests {
     }
 
     @Test("SDK-reported connectivity reaches the gate through the one observation loop")
-    func reportedConnectivity() async {
+    func reportedConnectivity() async throws {
         let offline = AppEventSource.fixed([.connectivityChanged(.offline)])
         let dependencies = graph(.fixed(.ready), firstRun: true, events: offline)
         let state = AppState(dependencies: dependencies)
-        await state.observe(dependencies)
+        try await waitUntil { state.gate == .firstRun && state.connectivity == .offline }
         #expect(state.gate == .firstRun)
         state.completeFirstRun()
         #expect(!dependencies.preferencesRepository.value.firstRun)
@@ -755,7 +762,7 @@ struct ShellLifecycleTests {
     }
 
     @Test("a loaded live read reports no permission and keeps an earlier denial")
-    func loadedReadKeepsTheDenial() async {
+    func loadedReadKeepsTheDenial() async throws {
         let denied = SdkError.policyBlocked(
             code: ErrorCodes.permissionRequired,
             reason: "accessibility",
@@ -765,13 +772,13 @@ struct ShellLifecycleTests {
         #expect(reads == [.permissionChanged(.denied), .connectivityChanged(.online)])
         let dependencies = graph(.fixed(.ready), events: .fixed(reads), capabilities: [.appControl])
         let state = AppState(dependencies: dependencies)
-        await state.observe(dependencies)
+        try await waitUntil { state.capability.permission == .denied }
         #expect(state.capability.permission == .denied)
         #expect(!DeviceControlGate.isEnabled(state.capability))
     }
 
     @Test("only a device-control refusal denies device control; a microphone refusal leaves it")
-    func onlyDeviceControlRefusalsDeny() async {
+    func onlyDeviceControlRefusalsDeny() async throws {
         let microphone = SdkError.policyBlocked(
             code: ErrorCodes.permissionRequired,
             reason: "microphone",
@@ -789,7 +796,7 @@ struct ShellLifecycleTests {
         )
         let state = AppState(dependencies: dependencies)
         let before = state.capability.permission
-        await state.observe(dependencies)
+        try await waitUntil { state.isReady }
         #expect(state.capability.permission == before)
         #expect(state.capability.permission != .denied)
 
@@ -812,27 +819,65 @@ struct ShellLifecycleTests {
         #expect(state.showMenuBarExtra)
     }
 
-    @Test("Settings writes reach the menu bar after the main window task ends")
-    func preferencesOutliveMainWindow() async throws {
-        let preferences = FakePreferencesRepository(value: .defaults.with(firstRun: false))
-        let dependencies = graph(.fixed(.ready), preferences: preferences)
+    @Test("the menu bar toggle resolves the gate from the preferences its write merged")
+    func toggleAdoptsFirstRun() {
+        let dependencies = graph(.fixed(.ready))
         let state = AppState(dependencies: dependencies)
-        let windowTask = Task { await state.observe(dependencies) }
-        windowTask.cancel()
-        await windowTask.value
         state.resolveGate(.ready)
+        #expect(state.canOpenFile)
+        _ = dependencies.preferencesRepository.update { $0.with(firstRun: true) }
+        state.showMenuBarExtra.toggle()
+        #expect(state.preferences.firstRun)
+        #expect(state.gate == .firstRun)
+        #expect(!state.canOpenFile)
+    }
+
+    @Test("an untyped launch failure stays visible when preferences change")
+    func preferencesPreserveStartupFailure() {
+        let state = AppState(preferencesRepository: FakePreferencesRepository())
+        state.markStartFailed(nil)
+        let failure = state.gate
+        state.showMenuBarExtra.toggle()
+        #expect(state.gate == failure)
+    }
+
+    @Test("Settings and the menu bar receive updates after the main window task ends")
+    func observationsOutliveMainWindow() async throws {
+        let preferences = FakePreferencesRepository(value: .defaults.with(firstRun: false))
+        let lifecycle = AsyncStream<SdkState>.makeStream()
+        defer { lifecycle.continuation.finish() }
+        let dependencies = graph(.changes { lifecycle.stream }, preferences: preferences)
+        let state = AppState(dependencies: dependencies)
+        let lifetime = AsyncStream<Void>.makeStream()
+        defer { lifetime.continuation.finish() }
+        var mounted = false
+        var cancelled = false
+        let content = RootView(state: state, dependencies: dependencies, routeOverride: nil)
+            .task {
+                mounted = true
+                for await _ in lifetime.stream {}
+                cancelled = Task.isCancelled
+            }
+        let main = SwiftUI.NSHostingView(rootView: Optional(content))
+        main.layoutSubtreeIfNeeded()
+        lifecycle.continuation.yield(.ready)
+        try await waitUntil { mounted && state.isReady }
         let settings = SwiftUI.NSHostingView(rootView: RootView(
             state: state, dependencies: dependencies, routeOverride: .settings(.list),
         ))
         settings.layoutSubtreeIfNeeded()
+        main.rootView = nil
+        main.layoutSubtreeIfNeeded()
+        try await waitUntil { cancelled }
+        lifecycle.continuation.yield(.failed(.coreIncompatible))
+        try await waitUntil { state.gate == .coreIncompatible(sdkVersion: nil) }
+        #expect(!state.canOpenFile)
 
         for requested in [true, false] {
             _ = dependencies.preferences.preferences.update { $0.with(showMenuBarExtra: requested) }
-            for _ in 0..<200 where state.showMenuBarExtra != requested {
-                try await Task.sleep(for: .milliseconds(10))
-            }
-            #expect(state.showMenuBarExtra == requested)
+            try await waitUntil { state.showMenuBarExtra == requested }
         }
+        withExtendedLifetime(settings) {}
     }
 
     @Test("attaching observes the new repository snapshot and drops pending old writes")
@@ -893,6 +938,43 @@ struct ShellLifecycleTests {
         var count: Int = 0
     }
 
+    /// Exercises the mounted SwiftUI button through the action its style receives.
+    private struct PressOnAppear: PrimitiveButtonStyle {
+        func makeBody(configuration: Configuration) -> some View {
+            configuration.label.onAppear { configuration.trigger() }
+        }
+    }
+
+    @Test("the update gate opens the release page or App Store listing when configured")
+    func configuredUpdateAction() {
+        let download = "https://example.org/releases"
+        let listing = "https://apps.apple.com/app/id1234567"
+        let configurations: [([String: String], [String])] = [
+            (["{Project}DownloadURL": download], [download]),
+            (["{Project}AppStoreID": "1234567"], [listing]),
+            (["{Project}DownloadURL": download, "{Project}AppStoreID": "1234567"], [download]),
+            (["{Project}DownloadURL": "file:///tmp", "{Project}AppStoreID": "bad"], []),
+            ([:], []),
+        ]
+        let state = AppState(preferencesRepository: FakePreferencesRepository())
+        state.markStartFailed(
+            .updateRequired(code: ErrorCodes.appUpdateRequired, minAppVersion: "2.0"),
+        )
+        for (configuration, expected) in configurations {
+            var opened: [String] = []
+            let updateURL = AppInfo.updateURL(in: configuration)
+            let gate = BlockingGateView(state: state, updateURL: updateURL)
+            let host = SwiftUI.NSHostingView(rootView: gate
+                .environment(\.openURL, OpenURLAction {
+                    opened.append($0.absoluteString)
+                    return .handled
+                })
+                .buttonStyle(PressOnAppear()))
+            host.layoutSubtreeIfNeeded()
+            #expect(opened == expected)
+        }
+    }
+
     @Test("every gate and menu label has its own AppShell catalog row in English and Welsh")
     func shellCatalogIsComplete() throws {
         let gates: [AppGate] = [
@@ -908,6 +990,9 @@ struct ShellLifecycleTests {
         let english = try #require(Self.catalog("en"))
         let welsh = try #require(Self.catalog("cy"))
         #expect(labels.count == 15)
+        let update = "app_gate_update"
+        #expect(english.localizedString(forKey: update, value: nil, table: nil) == "Update")
+        #expect(welsh.localizedString(forKey: update, value: nil, table: nil) == "Diweddaru")
         for label in labels {
             guard case .resource(let resource) = label else {
                 Issue.record("a shell label must be a catalog entry")
@@ -966,12 +1051,12 @@ struct ShellLifecycleTests {
     #endif
 
     @Test("the SDK capability set and a reported permission reach the device-control gate")
-    func reportedCapability() async {
+    func reportedCapability() async throws {
         let granted = AppEventSource.fixed([.permissionChanged(.granted)])
         let dependencies = graph(.fixed(.ready), events: granted, capabilities: [.appControl])
         let state = AppState(dependencies: dependencies)
         #expect(state.capability.sdkCapabilities == [.appControl])
-        await state.observe(dependencies)
+        try await waitUntil { state.capability.permission == .granted }
         #expect(state.capability.permission == .granted)
         let compiledIn = AppCapability.compiledIn.contains(.deviceControl)
         #expect(DeviceControlGate.isEnabled(state.capability) == compiledIn)

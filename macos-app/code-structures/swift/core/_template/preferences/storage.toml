@@ -38,8 +38,8 @@ comment_before_each_case = true
 notes = """
 The suite first, the subscriptions next, then init, the port's members, then the private key
 setters and getters. One method per key group, each on one line where it fits. Each read of
-`changes` registers one subscription that a write yields to, in write order under the suite's
-lock, and that leaves the registry when its reader's task ends.
+`changes` registers one subscription that a write yields to, in commit order under the shared
+transaction lock, and that leaves the registry when its reader's task ends.
 """
 
 [template]
@@ -48,30 +48,17 @@ name_pattern = "UserDefaultsPreferencesRepository, UserDefaultsBookmarkStore, Is
 mutability = "a final class with immutable stored fields; the suite mutates"
 body = """
 nonisolated public final class UserDefaultsPreferencesRepository: PreferencesRepository {
-    private struct Subscriptions: Sendable {
-        var next = 0
-        var continuations: [Int: AsyncStream<AppPreferences>.Continuation] = [:]
+    private struct Subscription: Sendable {
+        let reader: UserDefaultsPreferencesRepository
+        let continuation: AsyncStream<AppPreferences>.Continuation
+        var last: AppPreferences
     }
 
-    private final class Suite: Sendable {
-        let defaults: OSAllocatedUnfairLock<UserDefaults>
-        let subscriptions = OSAllocatedUnfairLock(initialState: Subscriptions())
-
-        init(_ defaults: UserDefaults) {
-            self.defaults = OSAllocatedUnfairLock(uncheckedState: defaults)
-        }
-    }
-
-    private struct WeakSuite: Sendable {
-        weak var suite: Suite?
-    }
-
-    private static let namedSuites = OSAllocatedUnfairLock(initialState: [String: WeakSuite]())
-    private static let admission = NSLock()
-    private static let namedTransactions = DispatchGroup()
-
-    private let suite: Suite
-    private let domainIsKnown: Bool
+    // Foundation does not expose the domain of an injected handle. All handles therefore
+    // commit and notify under one lock, including those opened by name.
+    private static let transactions = OSAllocatedUnfairLock(initialState: [UUID: Subscription]())
+    private let defaults: OSAllocatedUnfairLock<UserDefaults>
+    private let domain: String?
 
     public convenience init() {
         self.init(.standard, domain: AppInfo.bundleIdentifier)
@@ -92,43 +79,25 @@ nonisolated public final class UserDefaultsPreferencesRepository: PreferencesRep
     }
 
     private init(_ defaults: UserDefaults, domain: String?) {
-        domainIsKnown = domain != nil
-        guard let domain else {
-            suite = Suite(defaults)
-            return
-        }
-        suite = Self.namedSuites.withLockUnchecked { registry in
-            if let existing = registry[domain]?.suite { return existing }
-            registry = registry.filter { $0.value.suite != nil }
-            let opened = Suite(defaults)
-            registry[domain] = WeakSuite(suite: opened)
-            return opened
-        }
-    }
-
-    // Named domains can run independently under their own locks. Foundation hides the domain of
-    // an injected defaults object, so it waits for admitted transactions and excludes new ones.
-    private func transaction<T>(_ body: (UserDefaults) -> T) -> T {
-        if domainIsKnown {
-            Self.admission.withLock { Self.namedTransactions.enter() }
-            defer { Self.namedTransactions.leave() }
-            return suite.defaults.withLockUnchecked { body($0) }
-        }
-        return Self.admission.withLock {
-            Self.namedTransactions.wait()
-            return suite.defaults.withLockUnchecked { body($0) }
-        }
+        self.defaults = OSAllocatedUnfairLock(uncheckedState: defaults)
+        self.domain = domain
     }
 
     #if DEBUG
     convenience init(clearing defaults: UserDefaults, fixtureDomain: String) {
         self.init(defaults, domain: fixtureDomain)
-        transaction { $0.removePersistentDomain(forName: fixtureDomain) }
+        Self.transactions.withLock { _ in
+            self.defaults.withLockUnchecked { $0.removePersistentDomain(forName: fixtureDomain) }
+        }
     }
     #endif
 
     public var value: AppPreferences {
-        transaction { read(from: $0) }
+        Self.transactions.withLock { _ in snapshot() }
+    }
+
+    private func snapshot() -> AppPreferences {
+        defaults.withLockUnchecked { read(from: $0) }
     }
 
     public var changes: AsyncStream<AppPreferences> {
@@ -136,38 +105,41 @@ nonisolated public final class UserDefaultsPreferencesRepository: PreferencesRep
             of: AppPreferences.self,
             bufferingPolicy: .bufferingNewest(1),
         )
-        let subscriptions = suite.subscriptions
-        let key = subscriptions.withLock { subscriptions in
-            subscriptions.next += 1
-            subscriptions.continuations[subscriptions.next] = continuation
-            return subscriptions.next
+        let key = UUID()
+        Self.transactions.withLock {
+            $0[key] = Subscription(reader: self, continuation: continuation, last: snapshot())
         }
-        continuation.onTermination = { [subscriptions] _ in
-            subscriptions.withLock { _ = $0.continuations.removeValue(forKey: key) }
+        continuation.onTermination = { _ in
+            Self.transactions.withLock { _ = $0.removeValue(forKey: key) }
         }
         return stream
     }
 
     public func set(_ value: AppPreferences) {
-        transaction { suite in
-            write(value, to: suite)
-            publish(value)
-        }
+        _ = update { _ in value }
     }
 
     public func update(
         _ transform: @Sendable (AppPreferences) -> AppPreferences,
     ) -> AppPreferences {
-        transaction { suite in
-            let value = transform(read(from: suite))
-            write(value, to: suite)
-            publish(value)
+        Self.transactions.withLock { subscriptions in
+            let value = defaults.withLockUnchecked { suite in
+                let value = transform(read(from: suite))
+                write(value, to: suite)
+                return value
+            }
+            for (key, subscription) in subscriptions {
+                let reader = subscription.reader
+                if let domain, let other = reader.domain, domain != other { continue }
+                let same = reader === self || (domain != nil && domain == reader.domain)
+                let current = same ? value : reader.snapshot()
+                if same || current != subscription.last {
+                    subscriptions[key]?.last = current
+                    subscription.continuation.yield(current)
+                }
+            }
             return value
         }
-    }
-
-    private func publish(_ value: AppPreferences) {
-        suite.subscriptions.withLock { $0.continuations.values.forEach { $0.yield(value) } }
     }
 
     private func read(from suite: UserDefaults) -> AppPreferences {
@@ -282,13 +254,14 @@ store may be read from any actor.
 
 [properties]
 visibility = "public"
-suite = "the default or named suite shares a lock across preference repositories; a caller may also inject a UserDefaults object"
+suite = "the default, a named suite or an injected UserDefaults handle"
 keys = "PreferenceKeys and BookmarkKeys only; a string literal key is a finding"
 stream = "a write yields the new value to the store's AsyncStream; no polling and no notification observer"
-lock = "one shared lock and subscription registry per named suite; an injected UserDefaults with an unknown domain waits for other transactions and runs exclusively"
+lock = "one transaction lock owns the shared subscription registry, including readers over injected handles whose suite names Foundation does not expose"
 notes = """
-The store holds no cache: every read goes to the suite, so an external change is visible. The
-stream's buffer is one element, so a slow observer sees the latest preference and not a backlog. A
+Every value read goes to the suite. Named repositories publish each write to their domain. When
+Foundation hides either handle's domain, each subscriber compares its own snapshot to its last
+value and receives changes in commit order. The stream buffers the newest value for a slow reader. A
 bookmark's Data is stored under its key and read back in the same accessor, so a partial write is
 never exposed.
 """
@@ -366,7 +339,7 @@ stream yields inside the write's critical section, so the publication order is t
 [imports]
 ordering = "alphabetical; Foundation and os, then {Project}CoreCommon"
 notes = """
-The store imports Foundation for `UserDefaults` and `NSLock`, and `os` for `OSAllocatedUnfairLock`.
+The store imports Foundation for `UserDefaults` and `UUID`, and `os` for `OSAllocatedUnfairLock`.
 `{Project}CoreCommon` supplies `AppInfo` and `SecurityScopedBookmark`. The
 bookmark Data comes from the caller and is not encrypted by the app. It never imports SwiftUI or
 AppKit.
@@ -402,7 +375,7 @@ yield. `Bookmark Lifetime:` is required on the bookmark store and states the sta
 responsibility = "the two ports' UserDefaults implementation"
 collaborators = "the injected suite, the key enums and the stream consumer"
 forbidden = "a business rule, an inline literal, a surface obtained from the SDK object and a second source of truth"
-state = "the suite and one continuation per open subscription; no cache"
+state = "the suite and one continuation and last snapshot per open subscription"
 error_handling = "an unreadable value falls back to the default and is logged once"
 test_double = "a fresh suite, or the app's fakes"
 
@@ -421,8 +394,9 @@ review = "a non-atomic bookmark or an agent value is a blocking finding"
 files = [
     "a preference round-trip and a missing key default",
     "independent repositories over one domain preserve simultaneous route and menu changes",
+    "a subscriber on a named suite receives updates through an injected handle to that domain",
     "a bookmark round-trip and a stale bookmark",
-    "a write yields the new value exactly once to every open subscription",
+    "a changed value reaches each open subscription to its domain once",
     "a subscription opened after an earlier reader's task was cancelled still receives later writes",
 ]
 
