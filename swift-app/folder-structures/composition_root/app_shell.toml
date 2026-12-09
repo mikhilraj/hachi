@@ -28,9 +28,9 @@ isolation = "defaultIsolation(MainActor.self); a Platform adapter that must run 
 [[files]]
 file = "AppDelegate.swift"
 role = "app_delegate"
-declares = "final class {Project}AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCenterDelegate; didFinishLaunchingWithOptions launches one shell-owned task calling await {Project}Sdk.shared.initialize(config:) unless a DEBUG UI-test fixture is active (S-9)"
+declares = "final class {Project}AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCenterDelegate; didFinishLaunchingWithOptions launches one shell-owned task calling await {Project}Sdk.shared.initialize(config:) unless a DEBUG UI-test fixture is active (S-9); final class SdkStartup, the latched start-up failure AppState reads"
 header_sections = ["SDK Initialisation", "Process Start-up", "Notification Delegate"]
-rule = "an initialisation failure is logged once; the delegate holds no UI and registers no APNs push delegate"
+rule = "an initialisation failure is logged once; a configuration that cannot be built never reaches initialize(config:), so the delegate raises SdkStartup and AppState shows the start-failure gate instead of loading; the delegate holds no UI and registers no APNs push delegate"
 
 [[files]]
 file = "AppDependencies.swift"
@@ -77,9 +77,9 @@ rule = "identifiers only; no visible string and no behaviour"
 [[files]]
 file = "AppText.swift"
 role = "app_text"
-declares = "enum AppText: the shell's catalog keys for the tab labels, the gate copy and the unavailable-feature notices"
+declares = "enum AppText: the shell's catalog keys for the tab labels, the gate copy and the unavailable-feature notices, each a deferred UiText resource"
 header_sections = ["Catalog Keys"]
-rule = "every user-visible string is a catalog key resolved from the shell's bundle; no literal in a view"
+rule = "every user-visible string is a catalog key in the shell's bundle, resolved by Text with the environment's locale at display time, never a String resolved at launch; no literal in a view"
 
 [[files]]
 file = "RootScene.swift"
@@ -154,7 +154,7 @@ rule = "DEBUG-only inert data for -uiTestFixture <name>; the file is the one SDK
 [[files]]
 file = "Platform/WatchRelay.swift"
 role = "technical_adapter"
-declares = "final class WatchRelay: WCSessionDelegate, the one WatchConnectivity adapter"
+declares = "final class WatchRelay: WCSessionDelegate, the one WatchConnectivity adapter, with the WatchSnapshotSource and WatchDecisionPort ports it reads and the WatchSessionTransport it sends through"
 header_sections = ["Implements", "Isolation", "Background Completion"]
 rule = "the one importer of WatchConnectivity and the only file that writes a relay envelope; it reads the WatchSnapshotSource port and no SDK surface (S-20)"
 
@@ -163,7 +163,7 @@ file = "Platform/WatchRelayCodec.swift"
 role = "technical_adapter"
 declares = "struct WatchRelayCodec, the envelope framing and the five kinds"
 header_sections = ["Implements", "Isolation"]
-rule = "encodes and decodes the relay envelope and carries RELAY_CONTRACT_VERSION; it names no {Project}Sdk type (S-20)"
+rule = "encodes the snapshot, event and reply envelopes and decodes the request and action envelopes, carries RELAY_CONTRACT_VERSION and refuses an envelope over 16 KiB; it names no {Project}Sdk type (S-20)"
 
 # ============================================================
 # THE FOUR SANCTIONED SDK USES: section 2.6
@@ -178,13 +178,16 @@ not_a_use = "the settings feature's redacted-log export calls Diagnostics.export
 enforced_by = "folder-structures/composition_root/app_target.toml and {Project}ArchitectureTests SdkAccessTests allow exactly these four"
 
 [watch_relay]
-port = "AppDependencies builds the WatchSnapshotSource port over the approvals surface (live) or leaves it nil (a fixture or test graph); the relay reads only that port and never a surface"
+port = "AppDependencies builds the WatchSnapshotSource and WatchDecisionPort ports over the approvals surface (live) or leaves them nil (a fixture or test graph); the relay reads only those ports and never a surface"
+deadline = "the SDK projects no approval deadline (requestedAt is when the desk asked), so every snapshot row carries WatchRelayCodec.noDeadline and a new approval never reads as due; a snapshot carries at most five rows and pending_count counts them all"
+actions = "an action arrives by sendMessage (answered through its reply handler once applied) or by transferUserInfo (answered with a queued reply envelope); the relay applies an action_id at most once and answers a repeat with the first reply, already_applied for an applied one; the decision port refuses a watch approval of a priced request as not_permitted (POLICY_BLOCKED), because the device credential runs only on the phone (D18), and keeps an SDK refusal's registry code"
+complication = "a refresh whose snapshot carries a high-value approval the last publication did not sends that envelope through transferCurrentComplicationUserInfo, within the system's daily budget"
 dedupe = "the applied action_id set is bounded to 64 per app session"
 version = "RELAY_CONTRACT_VERSION is carried in every envelope, both directions"
-fixture = "the contract test reads product/contracts/watch-relay.json; the phone encodes a snapshot/event/reply and decodes an action/request"
+fixture = "the contract test reads product/contracts/watch-relay.json, found by walking up from the test file, as one snapshot envelope or a multi-kind object keyed by kind; the phone decodes every request and action row and re-encodes every snapshot, event and reply row field for field; a snapshot without pending_count, which the contract makes optional, counts its rows, as the watch decodes it"
 activation = "AppState creates the one WatchRelay from AppDependencies' WatchSnapshotSource the first time the SDK reports ready, after initialize(config:) returned, keeps it for the process lifetime and calls activate(), which returns at once where WCSession is unsupported; a DEBUG fixture or test graph has no source, so no relay starts (S-9)"
-signed_out = "a sign-out clears the cached snapshot, so a later request gets an empty reply, and queues kind = \"event\" with event_kind = \"signed_out\" and no approval_id when the session is supported and activated; WatchRelayTests asserts that body and the cleared reply"
-request = "every watch message gets exactly one reply: a request with the latest snapshot envelope the WatchSnapshotSource published, anything else (or no cached snapshot) with an empty dictionary"
+signed_out = "a sign-out bumps the session generation, clears the cached snapshot, so a later request gets an empty reply, and, when the session is supported and activated, replaces the application context with an empty list and queues kind = \"event\" with event_kind = \"signed_out\" and no approval_id; a snapshot read in flight across the sign-out is discarded under the same lock, never cached or published; WatchRelayTests asserts the body, the cleared reply and the fenced read"
+request = "every watch message gets exactly one reply: a request with the latest snapshot envelope the WatchSnapshotSource published, anything else (or no cached snapshot) with an empty dictionary; a request always triggers a fresh read (one the watch queued with transferUserInfo is answered through the refreshed application context), and a finished sign-in refreshes the relay, so an empty cache recovers"
 
 # ============================================================
 # FACTORIES AND TESTS: section 3.3
@@ -199,5 +202,6 @@ feature = "make{Feature}Dependencies() on AppDependencies builds the one struct 
 [tests]
 app_state_tests = "Tests/{Project}AppShellTests/AppStateTests.swift covers the gate precedence and the path"
 notification_tests = "Tests/{Project}AppShellTests/NotificationRoutingTests.swift covers ids-only routing"
-watch_relay_tests = "Tests/{Project}AppShellTests/Platform/WatchRelayTests.swift decodes product/contracts/watch-relay.json through the app-side fixture reader and asserts every kind and body"
+watch_relay_tests = "Tests/{Project}AppShellTests/Platform/WatchRelayTests.swift decodes product/contracts/watch-relay.json through the app-side fixture reader and asserts every kind and body, the fenced sign-out, the refreshing request, the applied-once actions, the reply envelopes and the complication transfer"
+app_state_tests_more = "Tests/{Project}AppShellTests/AppStateTests.swift also covers the sign-in clean slate, the start-failure gate, the applied appearance, the watch list and decisions and the Call Directory adapter's lookup"
 no_snapshot = "the shell has no snapshot test: RootScene and RootView are covered through the UI smoke test"

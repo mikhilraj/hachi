@@ -254,6 +254,7 @@ import {Project}CoreCommon
 import {Project}CorePreferences
 import {Project}CoreSurface
 import {Project}CoreUI
+import {Project}FeatureRenewalsExtension
 import {Project}Sdk
 
 /// Reads the data displayed by renewal detail and returns the result of one decision.
@@ -507,6 +508,9 @@ public struct RenewalsDependencies: Sendable {
     /// The loan renewal count the history screen reads.
     public let history: RenewalHistorySource
 
+    /// The writer of both extension snapshots; nil where the graph has none, such as a fixture.
+    public let holdSettings: HoldSettingsStore?
+
     /// Builds the live value from the shell's graph.
     ///
     /// Parameters:
@@ -521,6 +525,7 @@ public struct RenewalsDependencies: Sendable {
     /// - `checkout`: the payment destination the product approves.
     /// - `credential`: the device-credential check.
     /// - `history`: the loan renewal count source.
+    /// - `holdSettings`: the hold-desk snapshot writer; nil hides the hold-settings entry.
     ///
     /// Created_on: 8th-Dec-2026
     /// Created_by: Rusty
@@ -541,7 +546,8 @@ public struct RenewalsDependencies: Sendable {
         time: RelativeTimeFormatter = .live,
         checkout: CheckoutPolicy = CheckoutPolicy(paymentScheme: "", paymentPackage: ""),
         credential: DeviceCredentialGate = .live,
-        history: RenewalHistorySource = RenewalHistorySource { _ in nil }
+        history: RenewalHistorySource = RenewalHistorySource { _ in nil },
+        holdSettings: HoldSettingsStore? = nil
     ) {
         self.detail = detail ?? RenewalDetailSource(circulation: circulation)
         self.list = list ?? RenewalsListSource(circulation: circulation)
@@ -553,6 +559,7 @@ public struct RenewalsDependencies: Sendable {
         self.checkout = checkout
         self.credential = credential
         self.history = history
+        self.holdSettings = holdSettings
     }
 
     /// Returns a copy with a different logger, for a test that records log lines.
@@ -582,7 +589,8 @@ public struct RenewalsDependencies: Sendable {
             time: mapper.dates,
             checkout: checkout,
             credential: credential,
-            history: history
+            history: history,
+            holdSettings: holdSettings
         )
     }
 
@@ -756,10 +764,12 @@ public struct PreferencesDependencies: Sendable {
 loans_output_example = """
 // Sources/{Project}FeatureLoans/Dependencies/LoansDependencies.swift
 // # LoansDependencies.swift
-// Declares `LoanDeskSource` and `LoansDependencies` for {Project}FeatureLoans: the loans feature's
-// narrow graph: the desk's loan rows, the approvals surface for pending renewals and the mapper.
+// Declares `LoanDeskUpdate`, `LoanDeskSource` and `LoansDependencies` for {Project}FeatureLoans:
+// the loans feature's narrow graph: the desk's loan rows, the approvals surface for pending
+// renewals and the mapper.
 //
 // ## Provides
+// - `LoanDeskUpdate`: one desk value the list shows: its rows or the failure that replaced them
 // - `LoanDeskSource`: the loan rows the list shows, live from the SDK or scripted for a fixture
 // - `LoansDependencies`: the loans feature's narrow graph, built by AppDependencies
 //
@@ -788,6 +798,22 @@ import {Project}CoreSurface
 import {Project}CoreUI
 import {Project}Sdk
 
+/// One desk value the list shows: the mapped rows, or the failure that replaced them, which is
+/// never shown as an empty desk.
+///
+/// Created_on: 9th-Dec-2026
+/// Created_by: Rusty
+/// Updated_on: N/A
+/// Updated_by: N/A
+/// Reviewed_by: Tech Lead
+/// Review_date: N/A
+/// Domain_expert: Product Owner
+/// Related_tickets: N/A
+enum LoanDeskUpdate: Equatable {
+    case rows([LoanRowUiModel])
+    case failed(SdkError)
+}
+
 /// The loan rows the list shows: live from the SDK's desk, or scripted ids for a fixture launch.
 ///
 /// Purpose: the list never reads the SDK object; the shell hands it this source. The live case
@@ -809,11 +835,12 @@ public enum LoanDeskSource: Sendable {
     /// Scripted loan ids for a fixture launch (S-9).
     case rows([LoanId])
 
-    /// Delivers mapped rows until the observing task is cancelled.
+    /// Delivers each mapped desk value until the observing task is cancelled.
     ///
     /// Parameters:
     /// - `mapper`: the loans mapper that formats each row once.
-    /// - `apply`: receives each mapped list; a failed desk delivers an empty list.
+    /// - `apply`: receives the mapped rows, or the desk's failure as it is, so a failed read is
+    ///   never shown as an empty desk.
     ///
     /// Created_on: 8th-Dec-2026
     /// Created_by: Rusty
@@ -824,22 +851,47 @@ public enum LoanDeskSource: Sendable {
     /// Domain_expert: Product Owner
     /// Related_tickets: N/A
     @MainActor
-    func observe(mapper: LoanUiMapper, _ apply: ([LoanRowUiModel]) -> Void) async {
+    func observe(mapper: LoanUiMapper, _ apply: (LoanDeskUpdate) -> Void) async {
         switch self {
         case .rows(let ids):
-            apply(ids.map { mapper.row(id: $0) })
+            apply(.rows(ids.map { mapper.row(id: $0) }))
         case .live(let loans):
             for await desk in loans.desk.changes() {
                 guard !Task.isCancelled else { return }
-                switch desk {
-                case .loading:
-                    break
-                case .loaded(let summaries):
-                    apply(summaries.map { mapper.row(for: $0) })
-                case .failed:
-                    apply([])
-                }
+                if let update = Self.update(for: desk, mapper: mapper) { apply(update) }
             }
+        }
+    }
+
+    /// The value one desk snapshot gives the list.
+    ///
+    /// Parameters:
+    /// - `desk`: the SDK's desk value.
+    /// - `mapper`: the loans mapper that formats each row once.
+    ///
+    /// Returns: nil while the desk loads, so the rows already shown stay; the mapped rows once
+    /// loaded; and the failure itself, never an empty list, when the read failed.
+    ///
+    /// Created_on: 9th-Dec-2026
+    /// Created_by: Rusty
+    /// Updated_on: N/A
+    /// Updated_by: N/A
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: Product Owner
+    /// Related_tickets: N/A
+    @MainActor
+    static func update(
+        for desk: Loadable<[LoanSummary]>,
+        mapper: LoanUiMapper
+    ) -> LoanDeskUpdate? {
+        switch desk {
+        case .loading:
+            nil
+        case .loaded(let summaries):
+            .rows(summaries.map { mapper.row(for: $0) })
+        case .failed(let error):
+            .failed(error)
         }
     }
 }

@@ -182,7 +182,7 @@ struct AppDependencies {
 live = "reads the {Project}Sdk object once, builds the app-owned ApprovalsSurface from sdk.approvals, the SDK's ports and the app's ports, and constructs every shared formatter"
 fixture = "under #if DEBUG only, fixture(_:) builds scripted lending surface doubles (UITestApprovalsSurface and UITestMembers) for -uiTestFixture launches and leaves the unused loan gate uninitialised (S-9)"
 test = "test(...) lives in Tests/{Project}AppShellTests/AppDependenciesTests.swift and takes one defaulted parameter per field, so a test replaces only the field it names (S-9)"
-rule = "a factory returns a complete graph; a nil or optional field is a missing dependency, not a runtime choice, with one named exception: watchSnapshots is nil in the fixture and test graphs, which start no watch relay (S-9); main code has no preview factory (S-9)"
+rule = "a factory returns a complete graph; a nil or optional field is a missing dependency, not a runtime choice, with two named exceptions: watchSnapshots and watchDecisions are nil in the fixture and test graphs, which start no watch relay, and holdSettings is nil there, which shows no hold-settings entry (S-9); main code has no preview factory (S-9)"
 
 [lifetimes]
 app = "live() is called once by RootScene and kept in @State for the process"
@@ -192,7 +192,7 @@ repository = "a repository is a value holding the UserDefaults suite; no singlet
 formatter = "a formatter is immutable and shared; a feature does not build a second one"
 
 [test_overrides]
-shape = "test(circulation:account:preferences:logger:sdkState:events:now:watchSnapshots:) with every parameter defaulting to its fake, a fixed instant or nil"
+shape = "test(circulation:account:preferences:logger:sdkState:events:now:watchSnapshots:watchDecisions:) with every parameter defaulting to its fake, a fixed instant or nil; the hold-settings store is nil in a test graph"
 example = "AppDependencies.test(circulation: surface) drives a retry path after the test scripts the surface failure"
 no_live = "a test never calls live(): it would start the SDK and read the real store"
 architecture = "inline literal tests and the firewall scan run against this file too"
@@ -238,6 +238,7 @@ import {Project}FeatureOnboarding
 import {Project}FeaturePreferences
 import {Project}FeatureReceipts
 import {Project}FeatureRenewals
+import {Project}FeatureRenewalsExtension
 import {Project}Sdk
 
 /// The app's one assembled dependency value.
@@ -300,6 +301,13 @@ public struct AppDependencies: Sendable {
     /// no relay.
     let watchSnapshots: WatchSnapshotSource?
 
+    /// Applies a decision the watch sent; nil wherever `watchSnapshots` is.
+    let watchDecisions: WatchDecisionPort?
+
+    /// The app's one writer of both extension snapshots; nil in a fixture or test graph, which
+    /// shows no hold-settings entry.
+    let holdSettings: HoldSettingsStore?
+
     /// Builds the live graph. The only reader of the {Project}Sdk object.
     ///
     /// Created_on: 31st-Oct-2026
@@ -320,6 +328,12 @@ public struct AppDependencies: Sendable {
         #endif
         let circulation = LiveApprovalsSurface(approvals: sdk.approvals)
         let now: @Sendable () -> Date = { Date.now }
+        let holdSettings = HoldSettingsStore(
+            container: FileManager.default.containerURL(
+                forSecurityApplicationGroupIdentifier: AppGroupKeys.suiteName
+            ),
+            reloader: CallDirectoryReloader(logger: logger)
+        )
         return AppDependencies(
             renewalDetail: RenewalDetailSource(circulation: circulation),
             renewalList: RenewalsListSource(circulation: circulation),
@@ -335,7 +349,9 @@ public struct AppDependencies: Sendable {
             timeFormatter: RelativeTimeFormatter(locale: Locale.autoupdatingCurrent, now: now),
             checkout: BuildInfo.checkoutPolicy,
             now: now,
-            watchSnapshots: makeWatchSnapshots(circulation: circulation, now: now)
+            watchSnapshots: makeWatchSnapshots(circulation: circulation, now: now),
+            watchDecisions: makeWatchDecisions(circulation: circulation, now: now),
+            holdSettings: holdSettings
         )
     }
 
@@ -366,17 +382,22 @@ public struct AppDependencies: Sendable {
             timeFormatter: RelativeTimeFormatter(locale: Locale.autoupdatingCurrent),
             checkout: BuildInfo.checkoutPolicy,
             now: { Date.now },
-            watchSnapshots: nil
+            watchSnapshots: nil,
+            watchDecisions: nil,
+            holdSettings: nil
         )
     }
     #endif
 
-    /// Builds the snapshot port the watch relay reads: the pending approvals, each with its
-    /// kind's label and whether the SDK priced it, the high-value flag the watch shows (D18).
+    /// Builds the snapshot port the watch relay reads: the first five pending approvals, each with
+    /// its kind's label and whether the SDK priced it, the high-value flag the watch shows (D18),
+    /// and the count of every pending approval.
     ///
     /// Purpose: the relay names no SDK type, so the shell maps the approvals surface to the relay
     /// codec here. The closure reads nothing until the relay asks, which `AppState` lets happen
-    /// only after the SDK reported ready.
+    /// only after the SDK reported ready. The SDK projects no deadline: `requestedAt` is when the
+    /// desk asked for the decision, the request time `RenewalsUiMapper` shows, never a due date,
+    /// so every row carries `WatchRelayCodec.noDeadline` and a new approval never reads as due.
     ///
     /// Parameters:
     /// - `circulation`: the app-owned approvals surface.
@@ -399,22 +420,114 @@ public struct AppDependencies: Sendable {
         WatchSnapshotSource {
             let pending = try await circulation.listApprovals()
             let renewals = await MainActor.run {
-                pending.map { approval in
+                pending.prefix(WatchRelayCodec.maxPendingApprovals).map { approval in
                     WatchRelayCodec.Renewal(
                         approvalId: approval.approvalId.rawValue,
-                        label: RenewalKindText(approval.kind).text.string,
-                        deadline: Date(
-                            timeIntervalSince1970: Double(approval.requestedAt.unixMillis) / 1_000
+                        label: String(
+                            RenewalKindText(approval.kind).text.string
+                                .prefix(WatchRelayCodec.maxLabelCharacters)
                         ),
+                        deadline: WatchRelayCodec.noDeadline,
                         status: "pending",
                         highValue: approval.amount != nil
                     )
                 }
             }
             return WatchRelayCodec.Snapshot(
-                pendingCount: renewals.count, pending: renewals, correlationId: nil,
+                pendingCount: pending.count, pending: Array(renewals), correlationId: nil,
                 generatedAt: now()
             )
+        }
+    }
+
+    /// Builds the decision port the watch relay calls for one action.
+    ///
+    /// Purpose: maps a watch decision to the approvals surface and its result to the relay's
+    /// reply. A decline is applied as sent. An approval of a priced (high-value) request is
+    /// refused as not permitted: on the phone that sign-off asks for the device credential (D18),
+    /// which the watch path cannot run, so the member approves it on the phone. An SDK refusal
+    /// keeps its registry code, with the relay reason its code names.
+    ///
+    /// Parameters:
+    /// - `circulation`: the app-owned approvals surface.
+    /// - `now`: the shell's clock, which stamps each reply.
+    ///
+    /// Returns: the port `AppState` hands to the relay it starts.
+    ///
+    /// Created_on: 9th-Dec-2026
+    /// Created_by: Rusty
+    /// Updated_on: N/A
+    /// Updated_by: N/A
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: Security Lead
+    /// Related_tickets: N/A
+    static func makeWatchDecisions(
+        circulation: ApprovalsSurface,
+        now: @escaping @Sendable () -> Date
+    ) -> WatchDecisionPort {
+        WatchDecisionPort { action in
+            func reply(
+                _ outcome: WatchRelayCodec.Outcome, _ correlation: String?
+            ) -> WatchRelayCodec.Reply {
+                WatchRelayCodec.Reply(
+                    actionId: action.actionId, outcome: outcome,
+                    correlationId: correlation ?? UUID().uuidString.lowercased(),
+                    decidedAt: now()
+                )
+            }
+            let refused = { (reason: WatchRelayCodec.Reason, code: ErrorCode) in
+                reply(.rejected(reason: reason, code: code.rawValue), nil)
+            }
+            guard let approvalId = ApprovalId(rawValue: action.approvalId),
+                  action.decision != .unknown
+            else { return refused(.unknown, ErrorCodes.validationFailed) }
+            do {
+                let outcome: ApprovalOutcome
+                if action.decision == .approved {
+                    let pending = try await circulation.listApprovals()
+                    let approval = pending.first { $0.approvalId == approvalId }
+                    guard let approval else {
+                        return refused(.alreadyDecided, ErrorCodes.renewalRequestAlreadyDecided)
+                    }
+                    guard approval.amount == nil else {
+                        return refused(.notPermitted, ErrorCodes.policyBlocked)
+                    }
+                    outcome = try await circulation.approveStep(approvalId)
+                } else {
+                    outcome = try await circulation.denyStep(approvalId)
+                }
+                return reply(.applied, outcome.correlationId.rawValue)
+            } catch let error as SdkError {
+                return refused(watchReason(for: error.code), error.code)
+            } catch {
+                return refused(.unknown, ErrorCodes.internal)
+            }
+        }
+    }
+
+    /// The relay reason a refused decision's registry code names.
+    ///
+    /// Parameters:
+    /// - `code`: the registry code the surface raised.
+    ///
+    /// Returns: expired for an ended time box, alreadyDecided for a decided request, notPermitted
+    /// for a session that must sign in again, and unknown for any other failure.
+    ///
+    /// Created_on: 9th-Dec-2026
+    /// Created_by: Rusty
+    /// Updated_on: N/A
+    /// Updated_by: N/A
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: Security Lead
+    /// Related_tickets: N/A
+    nonisolated static func watchReason(for code: ErrorCode) -> WatchRelayCodec.Reason {
+        switch code {
+        case ErrorCodes.renewalTimeBoxEnded: .expired
+        case ErrorCodes.renewalRequestAlreadyDecided: .alreadyDecided
+        case ErrorCodes.unauthenticated, ErrorCodes.tokenExpired: .notPermitted
+        default: .unknown
         }
     }
 
@@ -440,7 +553,8 @@ public struct AppDependencies: Sendable {
             time: timeFormatter,
             checkout: checkout,
             credential: .live,
-            history: renewalHistory
+            history: renewalHistory,
+            holdSettings: holdSettings
         )
     }
 
@@ -681,7 +795,8 @@ extension AppDependencies {
         sdkState: AppSdkState = .fixed(.ready),
         events: AppEventSource = .fixed([]),
         now: @escaping @Sendable () -> Date = { Date(timeIntervalSince1970: 1_793_404_800) },
-        watchSnapshots: WatchSnapshotSource? = nil
+        watchSnapshots: WatchSnapshotSource? = nil,
+        watchDecisions: WatchDecisionPort? = nil
     ) -> AppDependencies {
         AppDependencies(
             renewalDetail: RenewalDetailSource(circulation: circulation),
@@ -698,7 +813,9 @@ extension AppDependencies {
             timeFormatter: RelativeTimeFormatter(locale: Locale(identifier: "en_GB"), now: now),
             checkout: CheckoutPolicy(paymentScheme: "none://", paymentPackage: ""),
             now: now,
-            watchSnapshots: watchSnapshots
+            watchSnapshots: watchSnapshots,
+            watchDecisions: watchDecisions,
+            holdSettings: nil
         )
     }
 }
@@ -754,8 +871,9 @@ logger = "the release forwarding logger; the test factory replaces it with a rec
 money = "one MoneyFormatter at the en-GB formatting locale"
 time = "one RelativeTimeFormatter at the en-GB formatting locale"
 clock = "now: the shell's one clock; live() reads the system time and passes the same closure to the time formatter, and a test injects a fixed instant"
-watch = "watchSnapshots: the pending list the watch relay publishes, built over circulation by makeWatchSnapshots(circulation:now:); AppState starts the relay with it once the SDK reports ready, and it is nil in a fixture or test graph"
-renewals = "makeRenewalsDependencies: circulation, messages, preferences, logger"
+watch = "watchSnapshots and watchDecisions: the pending list the watch relay publishes (the first five approvals, the full count and no deadline, since the SDK projects none) and the decision port its actions reach, built over circulation by makeWatchSnapshots(circulation:now:) and makeWatchDecisions(circulation:now:); a watch approval of a priced request is refused as not permitted, because the device credential runs only on the phone (D18); AppState starts the relay with both once the SDK reports ready, and both are nil in a fixture or test graph"
+hold_settings = "holdSettings: the HoldSettingsStore over the App Group container and CallDirectoryReloader; the renewals feature saves both extension snapshots through it, and it is nil in a fixture or test graph"
+renewals = "makeRenewalsDependencies: circulation, messages, preferences, logger and the hold-settings store"
 loans = "makeLoansDependencies: circulation, mapper, logger"
 fines = "makeFinesDependencies: circulation, mapper, logger"
 receipts = "makeReceiptsDependencies: circulation"

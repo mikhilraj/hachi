@@ -108,11 +108,23 @@ nonisolated public struct AppGroupStore: Sendable {
 
     public func write<Value: Codable & Sendable>(_ value: Value, for key: String) throws {
         let data = try encodeSnapshot(value)
-        var url = container.appending(path: key)
-        try data.write(to: url, options: [.atomic, .completeFileProtection])
-        var values = URLResourceValues()
-        values.isExcludedFromBackup = true
-        try url.setResourceValues(values)
+        let url = container.appending(path: key)
+        var staged = container.appending(path: ".\\(key).\\(UUID().uuidString).staged")
+        try data.write(to: staged, options: [.withoutOverwriting, .completeFileProtection])
+        do {
+            // The staged file is excluded before it becomes visible, so a failed exclusion
+            // leaves the previous snapshot in place; rename(2) then swaps it in atomically.
+            var values = URLResourceValues()
+            values.isExcludedFromBackup = true
+            try staged.setResourceValues(values)
+            let from = staged.path(percentEncoded: false)
+            guard rename(from, url.path(percentEncoded: false)) == 0 else {
+                throw CocoaError(.fileWriteUnknown)
+            }
+        } catch {
+            try? FileManager.default.removeItem(at: staged)
+            throw error
+        }
     }
 
     public func read<Value: Codable & Sendable>(
@@ -150,8 +162,9 @@ The store takes the container URL, never a file path: the App Group container is
 the composition root through `FileManager.containerURL(forSecurityApplicationGroupIdentifier:)`.
 The write is atomic because an extension may read the file while the app rewrites it, and the
 `.completeFileProtection` option means the file is unreadable while the device is locked. The
-backup exclusion is set as a resource value on the URL, because it is not a `Data.WritingOptions`
-member.
+backup exclusion is set as a resource value, because it is not a `Data.WritingOptions` member; it
+is set on the staged file before the rename, so the new snapshot is never visible without it and a
+failed exclusion leaves the previous snapshot in place.
 
 `write` and `read` are typed: the store wraps and unwraps the envelope itself, so no caller handles
 raw bytes and every reader passes the schema check. The reader accepts schema 1 only, the one
@@ -196,7 +209,7 @@ constructor = "init(container:)"
 name = "write"
 signature = "func write<Value: Codable & Sendable>(_ value: Value, for key: String) throws"
 returns = "Void"
-notes = "wraps the value in AppGroupSnapshot at the current schema, encodes it with sorted keys and millisecond ISO 8601 dates, writes atomically with complete file protection, then excludes the newly replaced file from iCloud backup immediately after the atomic rename (S-6 Q9)"
+notes = "wraps the value in AppGroupSnapshot at the current schema, encodes it with sorted keys and millisecond ISO 8601 dates, writes a staged file beside the snapshot with complete file protection, excludes that staged file from iCloud backup and only then renames it over the snapshot (rename(2), atomic), so a failed write or a failed exclusion deletes the staged file and leaves the previous snapshot as it was (S-6 Q9)"
 
 [[methods.common]]
 name = "read"
@@ -323,14 +336,14 @@ cases = [
     "the file exists but cannot be read (permission or lock); read throws instead of returning nil, so the Call Directory target keeps its last good directory",
     "a date was written with milliseconds by this build or without them by an earlier one; both decode",
     "the device is locked; a .complete file cannot be read, and the extension retries on the next refresh",
-    "a write is interrupted; the atomic write leaves the old file intact",
+    "a write is interrupted, or the backup exclusion fails; the staged file is removed and the previous snapshot stays intact",
     "the user disables sharing; remove deletes the file and a second remove is a no-op",
 ]
 notes = """
 The newer-schema case is why the envelope exists: an extension must never guess at a field it does
 not know. The lock case is the one that surprises a test on a simulator, where file protection is
-not enforced; the device test covers it. The interrupted-write case is the reason for `.atomic`
-rather than a plain `Data.write`.
+not enforced; the device test covers it. The interrupted-write case is the reason for the staged
+file and the rename rather than a plain `Data.write` over the snapshot.
 """
 
 [examples]
@@ -514,8 +527,9 @@ nonisolated public struct AppGroupStore: Sendable {
         self.container = container
     }
 
-    /// Writes one payload atomically, then marks the newly written file excluded from iCloud
-    /// backup.
+    /// Writes one payload to a staged file, marks that file excluded from iCloud backup and only
+    /// then renames it over the snapshot, so a failure at any step leaves the previous snapshot
+    /// intact and the new one never becomes visible unprotected.
     ///
     /// Parameters:
     /// - `value`: the configuration to share.
@@ -531,11 +545,23 @@ nonisolated public struct AppGroupStore: Sendable {
     /// Related_tickets: N/A
     public func write<Value: Codable & Sendable>(_ value: Value, for key: String) throws {
         let data = try encodeSnapshot(value)
-        var url = container.appending(path: key)
-        try data.write(to: url, options: [.atomic, .completeFileProtection])
-        var values = URLResourceValues()
-        values.isExcludedFromBackup = true
-        try url.setResourceValues(values)
+        let url = container.appending(path: key)
+        var staged = container.appending(path: ".\\(key).\\(UUID().uuidString).staged")
+        try data.write(to: staged, options: [.withoutOverwriting, .completeFileProtection])
+        do {
+            // The staged file is excluded before it becomes visible, so a failed exclusion
+            // leaves the previous snapshot in place; rename(2) then swaps it in atomically.
+            var values = URLResourceValues()
+            values.isExcludedFromBackup = true
+            try staged.setResourceValues(values)
+            let from = staged.path(percentEncoded: false)
+            guard rename(from, url.path(percentEncoded: false)) == 0 else {
+                throw CocoaError(.fileWriteUnknown)
+            }
+        } catch {
+            try? FileManager.default.removeItem(at: staged)
+            throw error
+        }
     }
 
     /// Reads one payload, accepting schema 1 only.
@@ -597,27 +623,6 @@ nonisolated public struct AppGroupStore: Sendable {
     }
 }
 
-/// The device-activity snapshot payload; user configuration only (S-10).
-///
-/// Created_on: 31st-Oct-2026
-/// Created_by: Rusty
-/// Updated_on: N/A
-/// Updated_by: N/A
-/// Reviewed_by: Tech Lead
-/// Review_date: N/A
-/// Domain_expert: iOS Platform Lead
-/// Related_tickets: N/A
-nonisolated public struct HoldReminderConfiguration: Codable, Sendable {
-    public static let currentSchema = 1
-    public let enabled: Bool
-    public let reminderMinutes: Int
-
-    public init(enabled: Bool, reminderMinutes: Int) {
-        self.enabled = enabled
-        self.reminderMinutes = reminderMinutes
-    }
-}
-
 /// Reads one stored snapshot payload and rejects an unknown schema version.
 ///
 /// Created_on: 31st-Oct-2026
@@ -640,3 +645,89 @@ nonisolated public struct SnapshotReader: Sendable {
     }
 }
 """
+
+[test_example]
+path = "Tests/{Project}CorePreferencesTests/AppGroupStoreTests.swift"
+rule = "the store round-trips a payload, leaves the written snapshot excluded from backup with no staged file beside it, and a write that fails before the rename leaves the previous snapshot readable"
+code = '''
+// Tests/{Project}CorePreferencesTests/AppGroupStoreTests.swift
+// # AppGroupStoreTests.swift
+// Declares `AppGroupStoreTests` and `StoreProbe` for {Project}CorePreferencesTests: the staged,
+// excluded, atomic write and the rollback a failed write leaves.
+//
+// ## Provides
+// - `AppGroupStoreTests`: the App Group store's write and rollback suite
+// - `StoreProbe`: a one-field payload the suite writes
+//
+// ## Related Files
+// - `Sources/{Project}CorePreferences/AppGroup/AppGroupStore.swift`: the code under test
+// - `folder-structures/preferences/app_group.toml`: the folder rule of the store
+//
+// ## Architecture Layer: Testing
+// ## Bounded Context: app preferences
+// ## Swift Package: {Project}CorePreferencesTests
+// ## Team: AI Developer
+//
+// Created_on: 9th-Dec-2026
+// Created_by: Rusty
+// Updated_on: N/A
+// Updated_by: N/A
+// Reviewed_by: Tech Lead
+// Review_date: N/A
+// Domain_expert: iOS Platform Lead
+// Related_tickets: N/A
+//
+import Foundation
+import Testing
+@testable import {Project}CorePreferences
+
+/// A one-field payload the suite writes; nonisolated so the store's generic write accepts it.
+nonisolated struct StoreProbe: Codable, Sendable, Equatable {
+    let value: Int
+}
+
+@Suite("AppGroupStore")
+struct AppGroupStoreTests {
+    /// A fresh temporary folder in place of the App Group container, removed by the caller.
+    func makeContainer() throws -> URL {
+        let container = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        try FileManager.default.createDirectory(at: container, withIntermediateDirectories: true)
+        return container
+    }
+
+    @Test("a write is readable, excluded from backup and leaves no staged file")
+    func writeIsExcludedAndClean() throws {
+        let container = try makeContainer()
+        defer { try? FileManager.default.removeItem(at: container) }
+        let store = AppGroupStore(container: container)
+        try store.write(StoreProbe(value: 1), for: "probe.json")
+        try store.write(StoreProbe(value: 2), for: "probe.json")
+        #expect(try store.read(StoreProbe.self, for: "probe.json") == StoreProbe(value: 2))
+        let values = try container.appending(path: "probe.json")
+            .resourceValues(forKeys: [.isExcludedFromBackupKey])
+        #expect(values.isExcludedFromBackup == true)
+        let names = try FileManager.default.contentsOfDirectory(
+            atPath: container.path(percentEncoded: false)
+        )
+        #expect(names == ["probe.json"])
+    }
+
+    @Test("a write that fails before the rename keeps the previous snapshot")
+    func failedWriteKeepsThePreviousSnapshot() throws {
+        let container = try makeContainer()
+        let path = container.path(percentEncoded: false)
+        defer {
+            try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: path)
+            try? FileManager.default.removeItem(at: container)
+        }
+        let store = AppGroupStore(container: container)
+        try store.write(StoreProbe(value: 1), for: "probe.json")
+        try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: path)
+        #expect(throws: (any Error).self) {
+            try store.write(StoreProbe(value: 2), for: "probe.json")
+        }
+        #expect(try store.read(StoreProbe.self, for: "probe.json") == StoreProbe(value: 1))
+        #expect(try FileManager.default.contentsOfDirectory(atPath: path) == ["probe.json"])
+    }
+}
+'''

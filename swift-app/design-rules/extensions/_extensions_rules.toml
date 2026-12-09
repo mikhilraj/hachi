@@ -90,11 +90,12 @@ notification_service = "not generated: no push transport and no service extensio
 other = "a capability the product companion does not name generates no target; an extension is never added speculatively"
 
 [snapshot_contract]
-writer = "{Project}CorePreferences' AppGroupStore writes the envelope when the user changes the setting"
+writer = "{Project}Feature{Feature}Extension's HoldSettingsStore writes the envelope through {Project}CorePreferences' AppGroupStore when the user saves the setting on the feature's hold-settings screen, and asks the shell's CallDirectoryReloader to reload the directory after a directory save"
 envelope = "schema_version and the configuration payload; the payload is Codable. No writtenOn and no checksum are carried: the version is the only envelope metadata"
 content = "user configuration only: numbers, limits, choices and toggles the user entered and, for a device-activity snapshot, the user's own label for a chosen app, category or domain and the opaque Family Activity selection the extension applies; for a call-directory snapshot, the blocklist numbers the user entered for this directory and, when identification is enabled, the identification labels described in allowed_call_directory_entries"
 allowed_call_directory_entries = "a call-directory snapshot may carry the phone numbers the user explicitly entered on the directory screen for blocking or identification, each normalized to E.164 digits (CallKit's CXCallDirectoryPhoneNumber, sorted ascending and de-duplicated before they are added), because CallKit cannot block or label a call without the number. When identification is enabled, each identified number carries the label the user typed for it in the same screen; that typed label is the only label source. The numbers and labels stay in the App Group, are never logged and never leave the device. The app never imports a number or a label from Contacts, the call history, a notification, the SDK or the backend"
 allowed_selection_tokens = "for a device-activity extension, an opaque, device-scoped Family Activity selection (application, category and web-domain tokens) is allowed because the extension cannot shield a chosen app without it; it is encoded in the payload, is meaningless outside this device, is never logged, never sent to the backend and never leaves the App Group; a call-directory extension stores no selection token"
+selection_scope = "the shield covers exactly the stored selection: the chosen apps by token, each chosen category for its apps and its web domains (.specific), and the chosen web domains by token; a disabled snapshot or an empty selection shields nothing, and no path writes .all()"
 allowed_labels = "for a device-activity extension, the user's own label for a chosen app, category or domain is allowed because it names the rule the user created; for a call-directory extension with identification enabled, the label the user typed for an identified number is allowed because CallKit shows it on the incoming call; either label stays in the App Group and is never sent off the device, and a label is never copied from a contact"
 never = ["a loan, renewal, receipt or plan", "a transcript, a notice body or an agent message", "a member card number", "a phone number the user did not enter for this directory, or any number or name imported from Contacts or the call history", "a key, a credential, an access token or a secret"]
 rule_id = "each stored rule may carry an optional stable ruleID, additive in schema version 1: a payload written before the field existed decodes without it, the id is derived from the rule's logical key, and the app writes the derived id back on the next save"
@@ -242,10 +243,15 @@ public struct HoldReminderSchedule: Sendable {
         )
     }
 
-    /// One named store per activity, so ending one activity never lifts another's shield.
-    private func shield(_ configuration: HoldReminderConfiguration, activityName: String) {
+    /// One named store per activity, so ending one activity never lifts another's shield; the
+    /// shield is exactly the member's selection, a category through `.specific`, never `.all()`.
+    private func shield(_ shield: HoldReminderShield, activityName: String) {
         let store = ManagedSettings.ManagedSettingsStore(named: .init(activityName))
-        store.shield.applicationCategories = .all()
+        let categories = shield.categories
+        store.shield.applications = shield.applications.isEmpty ? nil : shield.applications
+        store.shield.applicationCategories = categories.isEmpty ? nil : .specific(categories)
+        store.shield.webDomains = shield.webDomains.isEmpty ? nil : shield.webDomains
+        store.shield.webDomainCategories = categories.isEmpty ? nil : .specific(categories)
     }
 
     private func clear(activityName: String) {
@@ -253,16 +259,34 @@ public struct HoldReminderSchedule: Sendable {
     }
 }
 
-/// Applies the user's enabled configuration at an interval start or a threshold. A failed read or
-/// a disabled configuration applies nothing (S-10): no network, no loan data and no agent message,
-/// only the user's own configuration.
+/// The one scope rule: an enabled configuration shields exactly the member's selection, never
+/// every category; a disabled one or an empty selection shields nothing.
+public func holdReminderShield(
+    for configuration: HoldReminderConfiguration
+) -> HoldReminderShield? {
+    let applications = configuration.applications
+    let categories = configuration.categories
+    let webDomains = configuration.webDomains
+    guard configuration.enabled,
+          !(applications.isEmpty && categories.isEmpty && webDomains.isEmpty)
+    else { return nil }
+    return HoldReminderShield(
+        applications: applications, categories: categories, webDomains: webDomains
+    )
+}
+
+/// Applies the user's enabled configuration at an interval start or a threshold. A failed read, a
+/// disabled configuration or an empty selection applies nothing (S-10): no network, no loan data
+/// and no agent message, only the user's own configuration, scoped by `holdReminderShield`.
 public func applyHoldReminder(
     activityName: String,
     read: () throws -> HoldReminderConfiguration?,
-    shield: (HoldReminderConfiguration, String) -> Void
+    shield: (HoldReminderShield, String) -> Void
 ) {
-    guard let configuration = try? read(), configuration.enabled else { return }
-    shield(configuration, activityName)
+    guard let configuration = try? read(),
+          let scoped = holdReminderShield(for: configuration)
+    else { return }
+    shield(scoped, activityName)
 }
 
 /// Lifts the activity's own shield at the interval end, even when the snapshot has since become
@@ -272,6 +296,7 @@ public func liftHoldReminder(activityName: String, clear: (String) -> Void) {
 }
 
 // Tests/{Project}FeatureRenewalsExtensionTests/HoldReminderScheduleTests.swift
+import Foundation
 import Testing
 import {Project}CorePreferences
 import {Project}CoreTesting
@@ -284,13 +309,18 @@ import {Project}FeatureRenewalsExtension
     }
 }
 
-@Test func startAndThresholdApplyAnEnabledConfiguration() async {
-    let enabled = HoldReminderConfiguration(enabled: true, reminderMinutes: 30)
+// `reminder(_:)` decodes one payload, as HoldReminderScheduleTests.swift does, so the opaque
+// tokens are scripted through their own Codable form.
+@Test func startAndThresholdApplyAnEnabledConfiguration() async throws {
+    let enabled = try reminder(
+        #"{"enabled":true,"reminderMinutes":30,"applications":[{"data":"AQ=="}]}"#
+    )
     await confirmation(expectedCount: 2) { applied in
         // The start and the threshold transitions apply through the same rule.
         for _ in ["start", "threshold"] {
-            applyHoldReminder(activityName: "reading", read: { enabled }) { configuration, name in
-                #expect(configuration.reminderMinutes == 30)
+            applyHoldReminder(activityName: "reading", read: { enabled }) { shield, name in
+                #expect(shield.applications == enabled.applications)
+                #expect(shield.categories.isEmpty)
                 #expect(name == "reading")
                 applied()
             }
@@ -307,8 +337,10 @@ import {Project}FeatureRenewalsExtension
     }
 }
 
-@Test func aDisabledOrUnreadableConfigurationAppliesNothing() async {
-    let disabled = HoldReminderConfiguration(enabled: false, reminderMinutes: 30)
+@Test func aDisabledOrUnreadableConfigurationAppliesNothing() async throws {
+    let disabled = try reminder(
+        #"{"enabled":false,"reminderMinutes":30,"applications":[{"data":"AQ=="}]}"#
+    )
     await confirmation(expectedCount: 0) { applied in
         applyHoldReminder(activityName: "reading", read: { disabled }) { _, _ in applied() }
         applyHoldReminder(activityName: "reading", read: {

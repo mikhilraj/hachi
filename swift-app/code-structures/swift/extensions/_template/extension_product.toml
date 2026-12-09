@@ -16,12 +16,16 @@ The logic an extension target runs, in a library product that depends only on
 {Project}CorePreferences and {Project}CoreCommon, so its whole closure is the two core products
 and {Project}SdkKernel (S-10). For the renewals feature the product holds HoldReminderSchedule,
 which binds the Device Activity callbacks to the user's reminder snapshot through applyHoldReminder
-and liftHoldReminder, and HoldDirectory, which turns the user's typed hold-desk numbers into the
-sorted, de-duplicated Call Directory entries. It takes raw String and Int64 values, never a
-DeviceActivity or CallKit type, so its decisions are tested without an extension host.
+and liftHoldReminder and shields exactly the apps, categories and web domains the member chose
+(holdReminderShield, never every category); HoldDirectory, which turns the user's typed hold-desk
+numbers into the sorted, de-duplicated Call Directory entries; and HoldSettingsStore, the app's
+one writer of both snapshots, which reloads the directory through the CallDirectoryReloading port
+the shell's CallKit adapter implements. It takes raw String and Int64 values and opaque
+ManagedSettings tokens, never a DeviceActivity or CallKit type, so its decisions are tested without
+an extension host.
 """
 swift_type = "public structs and free functions, nonisolated"
-file_pattern = "HoldReminderSchedule.swift and HoldDirectory.swift"
+file_pattern = "HoldReminderSchedule.swift, HoldDirectory.swift and HoldSettingsStore.swift"
 source_set = "main"
 
 [formatting]
@@ -53,17 +57,21 @@ public struct {Name}Schedule: Sendable {
 public func apply{Name}(
     activityName: String,
     read: () throws -> {Name}Configuration?,
-    shield: ({Name}Configuration, String) -> Void
+    shield: ({Name}Shield, String) -> Void
 ) {
-    guard let configuration = try? read(), configuration.enabled else { return }
-    shield(configuration, activityName)
+    guard let configuration = try? read(),
+          let scoped = {name}Shield(for: configuration)
+    else { return }
+    shield(scoped, activityName)
 }
 """
 notes = """
 A decision is a free function over closures: `applyHoldReminder` reads the configuration and
-calls the shield only for an enabled one, and `liftHoldReminder` clears the activity's own store.
-The schedule wires the real App Group read and the real ManagedSettings store into those
-closures, so a test passes its own and asserts the decision with no extension host.
+writes the shield `holdReminderShield` scopes to the member's selection, only for an enabled one
+with something chosen, and `liftHoldReminder` clears the activity's own store. The schedule wires
+the real App Group read and the real ManagedSettings store into those closures; its internal
+initialiser takes the store writers, so a test drives the live read and scope with no extension
+host and records exactly what would be written.
 """
 
 [attributes]
@@ -78,17 +86,23 @@ extension callback runs on the queue the system chose, so nothing here may assum
 
 [properties]
 visibility = "public: the extension target is another module"
-stored = "the App Group container URL only; no cached snapshot"
-inputs = "raw String activity names and Int64 phone numbers, never a platform type"
+stored = "the App Group container URL and the store writers only; no cached snapshot"
+inputs = "raw String activity names, Int64 phone numbers and the opaque ManagedSettings tokens of the member's selection, never a DeviceActivity or CallKit type"
 
 [methods]
 constructor = "init(container:) with the App Group container as its default"
 
 [[methods.common]]
 name = "applyHoldReminder"
-signature = "public func applyHoldReminder(activityName: String, read: () throws -> HoldReminderConfiguration?, shield: (HoldReminderConfiguration, String) -> Void)"
+signature = "public func applyHoldReminder(activityName: String, read: () throws -> HoldReminderConfiguration?, shield: (HoldReminderShield, String) -> Void)"
 returns = "Void"
-notes = "a failed read or a disabled configuration applies nothing (S-10)"
+notes = "a failed read, a disabled configuration or an empty selection applies nothing (S-10); an enabled one writes only the member's chosen apps, categories and web domains, never .all()"
+
+[[methods.common]]
+name = "holdReminderShield"
+signature = "public func holdReminderShield(for configuration: HoldReminderConfiguration) -> HoldReminderShield?"
+returns = "HoldReminderShield?"
+notes = "the one scope rule: chosen apps by token, chosen categories as .specific for apps and web domains, chosen web domains by token; nil when disabled or nothing is chosen"
 
 [[methods.common]]
 name = "liftHoldReminder"
@@ -114,7 +128,7 @@ ordering = "alphabetical; Foundation, the one capability framework, then the cor
 same_target = "no import: a declaration in the same target is visible if internal"
 other_target = "{Project}CorePreferences for AppGroupStore, AppGroupKeys and the snapshot types"
 sdk = "never: the product's closure is CorePreferences, CoreCommon and {Project}SdkKernel (S-10)"
-frameworks = "ManagedSettings for the device-activity shield; CallKit stays in the extension target"
+frameworks = "ManagedSettings for the device-activity shield and the selection tokens; CallKit stays in the extension target and the shell's CallDirectoryReloader"
 forbidden = "SwiftUI, UIKit, DeviceActivity, CallKit, {Project}Sdk and {Project}CoreSurface"
 
 [documentation]
@@ -128,7 +142,7 @@ contract = "Decode the snapshot, refuse an unknown schema version and test each 
 
 [testing]
 verification = "Decode the snapshot, refuse an unknown schema version and test each decision with closures."
-unit = "{Project}FeatureRenewalsExtensionTests: the schema guard, start and threshold apply an enabled configuration, end lifts the shield, a disabled or unreadable configuration applies nothing, and the directory entries are sorted, de-duplicated and label-free while identification is off"
+unit = "{Project}FeatureRenewalsExtensionTests: the schema guard, the shield covers exactly the chosen apps, categories and web domains and never .all(), an empty selection or an older payload shields nothing, the live schedule writes the scoped shield at start and threshold and clears at end, a disabled or unreadable configuration applies nothing, the directory entries are sorted, de-duplicated and label-free while identification is off, and HoldSettingsStore writes both snapshots, reloads only after a directory write and refuses both saves without a container"
 architecture = "{Project}ArchitectureTests FirewallTests walks the product's closure"
 review = "a test that launches the real extension host is out of scope"
 
@@ -144,12 +158,16 @@ checks = ["Decode the snapshot, refuse an unknown schema version and test each d
 output_example = '''
 // Sources/{Project}FeatureRenewalsExtension/HoldReminderSchedule.swift
 // # HoldReminderSchedule.swift
-// Declares `HoldReminderSchedule`, `applyHoldReminder` and `liftHoldReminder` for
+// Declares `HoldReminderConfiguration`, `HoldReminderShield`, `HoldReminderSchedule`,
+// `holdReminderShield`, `applyHoldReminder` and `liftHoldReminder` for
 // {Project}FeatureRenewalsExtension: the device-activity decisions the HoldReminderExtension target
 // hands its callbacks to, over the user's reminder snapshot in the App Group.
 //
 // ## Provides
+// - `HoldReminderConfiguration`: the member's reminder snapshot with the selection to shield
+// - `HoldReminderShield`: the shield one enabled configuration puts on its activity's store
 // - `HoldReminderSchedule`: binds the device-activity transitions to the snapshot and the store
+// - `holdReminderShield`: the one scope rule: exactly the member's selection, never every category
 // - `applyHoldReminder`: applies an enabled configuration's shield at a start or a threshold
 // - `liftHoldReminder`: lifts the activity's own shield at the interval's end
 //
@@ -176,12 +194,110 @@ import Foundation
 import ManagedSettings
 import {Project}CorePreferences
 
+/// The member's hold-reminder snapshot, schema version 1: whether the reminder is on, after how
+/// many minutes, and exactly the apps, categories and web domains the member chose.
+///
+/// Purpose: user configuration only (S-10). The three token sets are the opaque, device-scoped
+/// Family Activity selection the member made in the app's picker; they mean nothing off this
+/// device, are never logged and never leave the App Group. A payload written before the
+/// selection existed decodes with three empty sets, so it shields nothing.
+///
+/// Concurrency: ManagedSettings declares its tokens without `Sendable`; each token is an
+/// immutable value over opaque bytes and every property is a `let`, so the value crosses
+/// isolation unchecked.
+///
+/// Created_on: 9th-Dec-2026
+/// Created_by: Rusty
+/// Updated_on: N/A
+/// Updated_by: N/A
+/// Reviewed_by: Tech Lead
+/// Review_date: N/A
+/// Domain_expert: iOS Platform Lead
+/// Related_tickets: N/A
+nonisolated public struct HoldReminderConfiguration: Codable, Equatable, @unchecked Sendable {
+    /// The snapshot's schema version.
+    public static let currentSchema = 1
+
+    /// Whether the member turned the reminder on.
+    public let enabled: Bool
+
+    /// The minutes of use the member allowed before the reminder.
+    public let reminderMinutes: Int
+
+    /// The apps the member chose.
+    public let applications: Set<ManagedSettings.ApplicationToken>
+
+    /// The categories the member chose; each covers its apps and its web domains.
+    public let categories: Set<ManagedSettings.ActivityCategoryToken>
+
+    /// The web domains the member chose.
+    public let webDomains: Set<ManagedSettings.WebDomainToken>
+
+    private enum CodingKeys: String, CodingKey {
+        case enabled
+        case reminderMinutes
+        case applications
+        case categories
+        case webDomains
+    }
+
+    public init(
+        enabled: Bool,
+        reminderMinutes: Int,
+        applications: Set<ManagedSettings.ApplicationToken>,
+        categories: Set<ManagedSettings.ActivityCategoryToken>,
+        webDomains: Set<ManagedSettings.WebDomainToken>
+    ) {
+        self.enabled = enabled
+        self.reminderMinutes = reminderMinutes
+        self.applications = applications
+        self.categories = categories
+        self.webDomains = webDomains
+    }
+
+    /// Reads a payload; the selection is additive in schema 1, so an older payload has none.
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        enabled = try container.decode(Bool.self, forKey: .enabled)
+        reminderMinutes = try container.decode(Int.self, forKey: .reminderMinutes)
+        applications = try container.decodeIfPresent(
+            Set<ManagedSettings.ApplicationToken>.self, forKey: .applications) ?? []
+        categories = try container.decodeIfPresent(
+            Set<ManagedSettings.ActivityCategoryToken>.self, forKey: .categories) ?? []
+        webDomains = try container.decodeIfPresent(
+            Set<ManagedSettings.WebDomainToken>.self, forKey: .webDomains) ?? []
+    }
+}
+
+/// The shield one enabled configuration puts on its activity's store: exactly the member's
+/// chosen apps, categories and web domains, and nothing else.
+///
+/// Created_on: 9th-Dec-2026
+/// Created_by: Rusty
+/// Updated_on: N/A
+/// Updated_by: N/A
+/// Reviewed_by: Tech Lead
+/// Review_date: N/A
+/// Domain_expert: iOS Platform Lead
+/// Related_tickets: N/A
+nonisolated public struct HoldReminderShield: Equatable, @unchecked Sendable {
+    /// The chosen apps; an empty set shields no app by token.
+    public let applications: Set<ManagedSettings.ApplicationToken>
+
+    /// The chosen categories; each is shielded for its apps and its web domains.
+    public let categories: Set<ManagedSettings.ActivityCategoryToken>
+
+    /// The chosen web domains; an empty set shields no domain by token.
+    public let webDomains: Set<ManagedSettings.WebDomainToken>
+}
+
 /// Binds the device-activity transitions to the user's snapshot and the activity's own store.
 ///
 /// Purpose: the HoldReminderExtension target hands each callback here with the activity's raw
-/// name. A start and a threshold apply the enabled configuration's shield through one rule, and
-/// an end lifts the shield of that activity's named store only, so ending one activity never lifts
-/// another's. It imports no DeviceActivity: the target unwraps every platform type.
+/// name. A start and a threshold apply the shield `holdReminderShield` computes from the enabled
+/// configuration, so only the member's chosen apps, categories and web domains are shielded, and
+/// an end lifts the shield of that activity's named store only, so ending one activity never
+/// lifts another's. It imports no DeviceActivity: the target unwraps every platform type.
 ///
 /// Created_on: 31st-Oct-2026
 /// Created_by: Rusty
@@ -198,7 +314,13 @@ public struct HoldReminderSchedule: Sendable {
     /// The App Group container, or nil where the entitlement is missing.
     private let container: URL?
 
-    /// Builds the schedule over one App Group container.
+    /// Writes a shield to the activity's store.
+    private let shield: @Sendable (HoldReminderShield, String) -> Void
+
+    /// Clears the activity's store.
+    private let clear: @Sendable (String) -> Void
+
+    /// Builds the schedule over one App Group container and the ManagedSettings stores.
     ///
     /// Parameters:
     /// - `container`: the App Group container; the app's group by default.
@@ -214,7 +336,32 @@ public struct HoldReminderSchedule: Sendable {
     public init(container: URL? = FileManager.default.containerURL(
         forSecurityApplicationGroupIdentifier: AppGroupKeys.suiteName
     )) {
+        self.init(container: container, shield: Self.write, clear: Self.clearStore)
+    }
+
+    /// Builds the schedule over explicit store writers; a test records what the live path writes.
+    ///
+    /// Parameters:
+    /// - `container`: the App Group container the snapshot is read from.
+    /// - `shield`: writes one shield to the named activity's store.
+    /// - `clear`: clears the named activity's store.
+    ///
+    /// Created_on: 9th-Dec-2026
+    /// Created_by: Rusty
+    /// Updated_on: N/A
+    /// Updated_by: N/A
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: iOS Platform Lead
+    /// Related_tickets: N/A
+    init(
+        container: URL?,
+        shield: @escaping @Sendable (HoldReminderShield, String) -> Void,
+        clear: @escaping @Sendable (String) -> Void
+    ) {
         self.container = container
+        self.shield = shield
+        self.clear = clear
     }
 
     /// An interval started: applies the enabled configuration's shield.
@@ -241,27 +388,67 @@ public struct HoldReminderSchedule: Sendable {
         )
     }
 
-    /// One named store per activity, so ending one activity never lifts another's shield.
-    private func shield(_ configuration: HoldReminderConfiguration, activityName: String) {
+    /// One named store per activity, so ending one activity never lifts another's shield. Each
+    /// kind is written from the shield's own set: a category covers its apps and its web domains
+    /// through `.specific`, an empty set leaves its kind unset, and no kind is ever `.all()`.
+    private static func write(_ shield: HoldReminderShield, activityName: String) {
         let store = ManagedSettings.ManagedSettingsStore(named: .init(activityName))
-        store.shield.applicationCategories = .all()
+        let categories = shield.categories
+        store.shield.applications = shield.applications.isEmpty ? nil : shield.applications
+        store.shield.applicationCategories = categories.isEmpty ? nil : .specific(categories)
+        store.shield.webDomains = shield.webDomains.isEmpty ? nil : shield.webDomains
+        store.shield.webDomainCategories = categories.isEmpty ? nil : .specific(categories)
     }
 
     /// Clears the activity's own named store.
-    private func clear(activityName: String) {
+    private static func clearStore(activityName: String) {
         ManagedSettings.ManagedSettingsStore(named: .init(activityName)).clearAllSettings()
     }
 }
 
+/// The one scope rule: an enabled configuration shields exactly the member's selection.
+///
+/// Purpose: the shield carries exactly the member's chosen apps, categories and web domains, which
+/// the store writes as tokens and as `.specific` category policies. Nothing is shielded for a
+/// disabled configuration or an empty selection, so no path ever shields every category.
+///
+/// Parameters:
+/// - `configuration`: the member's snapshot.
+///
+/// Returns: the shield to write, or nil when there is nothing to shield.
+///
+/// Created_on: 9th-Dec-2026
+/// Created_by: Rusty
+/// Updated_on: N/A
+/// Updated_by: N/A
+/// Reviewed_by: Tech Lead
+/// Review_date: N/A
+/// Domain_expert: iOS Platform Lead
+/// Related_tickets: N/A
+public func holdReminderShield(
+    for configuration: HoldReminderConfiguration
+) -> HoldReminderShield? {
+    let applications = configuration.applications
+    let categories = configuration.categories
+    let webDomains = configuration.webDomains
+    guard configuration.enabled,
+          !(applications.isEmpty && categories.isEmpty && webDomains.isEmpty)
+    else { return nil }
+    return HoldReminderShield(
+        applications: applications, categories: categories, webDomains: webDomains
+    )
+}
+
 /// Applies the user's enabled configuration at an interval start or a threshold.
 ///
-/// Purpose: the one apply rule. A failed read or a disabled configuration applies nothing (S-10):
-/// no network, no loan data and no agent message, only the user's own configuration.
+/// Purpose: the one apply rule. A failed read, a disabled configuration or an empty selection
+/// applies nothing (S-10): no network, no loan data and no agent message, only the user's own
+/// configuration, scoped by `holdReminderShield`.
 ///
 /// Parameters:
 /// - `activityName`: the activity's raw name.
 /// - `read`: reads the configuration; nil when no snapshot was written.
-/// - `shield`: applies the shield for the configuration and the activity.
+/// - `shield`: writes the shield for the activity.
 ///
 /// Created_on: 31st-Oct-2026
 /// Created_by: Rusty
@@ -274,10 +461,12 @@ public struct HoldReminderSchedule: Sendable {
 public func applyHoldReminder(
     activityName: String,
     read: () throws -> HoldReminderConfiguration?,
-    shield: (HoldReminderConfiguration, String) -> Void
+    shield: (HoldReminderShield, String) -> Void
 ) {
-    guard let configuration = try? read(), configuration.enabled else { return }
-    shield(configuration, activityName)
+    guard let configuration = try? read(),
+          let scoped = holdReminderShield(for: configuration)
+    else { return }
+    shield(scoped, activityName)
 }
 
 /// Lifts the activity's own shield at the interval's end, even when the snapshot has since become
@@ -297,6 +486,142 @@ public func applyHoldReminder(
 /// Related_tickets: N/A
 public func liftHoldReminder(activityName: String, clear: (String) -> Void) {
     clear(activityName)
+}
+
+// Sources/{Project}FeatureRenewalsExtension/HoldSettingsStore.swift
+// # HoldSettingsStore.swift
+// Declares `CallDirectoryReloading` and `HoldSettingsStore` for {Project}FeatureRenewalsExtension:
+// the app's one writer of both extension snapshots and the reload port it calls.
+//
+// ## Provides
+// - `CallDirectoryReloading`: asks the system to reload the embedded Call Directory extension
+// - `HoldSettingsStore`: writes the directory and reminder snapshots the extensions read
+//
+// ## Related Files
+// - `Sources/{Project}AppShell/Platform/CallDirectoryReloader.swift`: the port's CallKit adapter
+// - `Sources/{Project}FeatureRenewals/Screens/HoldSettingsScreen.swift`: the screen that saves
+// - `folder-structures/composition_root/app_extensions.toml`: the rule that places this file
+//
+// ## Architecture Layer: Extensions
+// ## Bounded Context: renewals
+// ## Swift Package: {Project}FeatureRenewalsExtension
+// ## Team: AI Developer
+//
+// Created_on: 9th-Dec-2026
+// Created_by: Rusty
+// Updated_on: N/A
+// Updated_by: N/A
+// Reviewed_by: Tech Lead
+// Review_date: N/A
+// Domain_expert: Security Lead
+// Related_tickets: N/A
+//
+import Foundation
+import {Project}CorePreferences
+
+/// Asks the system to reload the embedded Call Directory extension, so CallKit reads the
+/// snapshot the app just wrote; the shell's one CallKit adapter implements it (S-3).
+///
+/// Created_on: 9th-Dec-2026
+/// Created_by: Rusty
+/// Updated_on: N/A
+/// Updated_by: N/A
+/// Reviewed_by: Tech Lead
+/// Review_date: N/A
+/// Domain_expert: Security Lead
+/// Related_tickets: N/A
+public protocol CallDirectoryReloading: Sendable {
+    /// Reloads the directory; throws when the extension is missing or CallKit refused.
+    func reloadDirectory() async throws
+}
+
+/// The renewals feature's snapshot store: the app's one writer of both extension snapshots.
+///
+/// Purpose: the hold-settings screen hands it what the member typed or picked. A directory save
+/// writes the snapshot atomically through `AppGroupStore` and then asks CallKit to reload the
+/// extension; a reminder save writes the snapshot the monitor reads at its next callback. A
+/// missing App Group container refuses both saves, and a failed write never reloads.
+///
+/// Created_on: 9th-Dec-2026
+/// Created_by: Rusty
+/// Updated_on: N/A
+/// Updated_by: N/A
+/// Reviewed_by: Tech Lead
+/// Review_date: N/A
+/// Domain_expert: Security Lead
+/// Related_tickets: N/A
+nonisolated public struct HoldSettingsStore: Sendable {
+    /// The App Group container, or nil where the entitlement is missing.
+    private let container: URL?
+
+    /// Reloads the Call Directory extension after a directory save.
+    private let reloader: any CallDirectoryReloading
+
+    /// Builds the store over one App Group container and the reload port.
+    ///
+    /// Parameters:
+    /// - `container`: the App Group container; nil refuses every save.
+    /// - `reloader`: the shell's CallKit adapter, or a recording double in a test.
+    ///
+    /// Created_on: 9th-Dec-2026
+    /// Created_by: Rusty
+    /// Updated_on: N/A
+    /// Updated_by: N/A
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: Security Lead
+    /// Related_tickets: N/A
+    public init(container: URL?, reloader: any CallDirectoryReloading) {
+        self.container = container
+        self.reloader = reloader
+    }
+
+    /// Writes the member's directory, then reloads the Call Directory extension.
+    ///
+    /// Parameters:
+    /// - `configuration`: the numbers the member typed, with their labels and block choices.
+    ///
+    /// Throws: `AppGroupStoreError.containerUnavailable`, a write failure (the previous snapshot
+    /// stays and nothing is reloaded) or the reload's failure.
+    ///
+    /// Created_on: 9th-Dec-2026
+    /// Created_by: Rusty
+    /// Updated_on: N/A
+    /// Updated_by: N/A
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: Security Lead
+    /// Related_tickets: N/A
+    public func saveDirectory(_ configuration: HoldDirectoryConfiguration) async throws {
+        try store().write(configuration, for: AppGroupKeys.callDirectorySnapshot)
+        try await reloader.reloadDirectory()
+    }
+
+    /// Writes the member's reminder; the monitor reads it at its next callback.
+    ///
+    /// Parameters:
+    /// - `configuration`: the switch, the minutes and the selection the member picked.
+    ///
+    /// Throws: `AppGroupStoreError.containerUnavailable` or a write failure; the previous
+    /// snapshot stays.
+    ///
+    /// Created_on: 9th-Dec-2026
+    /// Created_by: Rusty
+    /// Updated_on: N/A
+    /// Updated_by: N/A
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: Security Lead
+    /// Related_tickets: N/A
+    public func saveReminder(_ configuration: HoldReminderConfiguration) throws {
+        try store().write(configuration, for: AppGroupKeys.snapshotFileName)
+    }
+
+    /// The store over the container, or the container error.
+    private func store() throws -> AppGroupStore {
+        guard let container else { throw AppGroupStoreError.containerUnavailable }
+        return AppGroupStore(container: container)
+    }
 }
 
 // Sources/{Project}FeatureRenewalsExtension/HoldDirectory.swift
@@ -491,13 +816,20 @@ code = '''
 // Tests/{Project}FeatureRenewalsExtensionTests/HoldReminderScheduleTests.swift
 // # HoldReminderScheduleTests.swift
 // Declares the hold-reminder decision tests for {Project}FeatureRenewalsExtensionTests: the
-// schema guard and the apply and lift rules, driven through closures with no extension host.
+// schema guard, the selection-scoped shield and the apply and lift rules, driven through the
+// live schedule's composition and through closures, with no extension host.
 //
 // ## Provides
 // - `unknownSnapshotVersionThrows`: a newer schema is refused
+// - `theShieldCoversExactlyTheSelection`: only the chosen apps, categories and domains are shielded
+// - `anEmptySelectionShieldsNothing`: an enabled reminder with no selection shields nothing
+// - `aPayloadWithoutASelectionDecodesEmpty`: an older schema-1 payload decodes with no selection
+// - `theLiveScheduleWritesTheSelectedShield`: start and threshold write the scoped shield
 // - `startAndThresholdApplyAnEnabledConfiguration`: both transitions apply one shield each
 // - `endLiftsTheActivityShield`: the end clears the activity's own store
 // - `aDisabledOrUnreadableConfigurationAppliesNothing`: nothing is applied without a usable rule
+// - `ShieldRecorder`: records what the schedule writes to its stores
+// - `reminder(_:)`, `selection()`: decode the payloads the suite scripts
 //
 // ## Related Files
 // - `Sources/{Project}FeatureRenewalsExtension/HoldReminderSchedule.swift`: the code under test
@@ -517,10 +849,47 @@ code = '''
 // Domain_expert: iOS Platform Lead
 // Related_tickets: N/A
 //
+import Foundation
+import ManagedSettings
 import Testing
+import struct os.OSAllocatedUnfairLock
 import {Project}CorePreferences
 import {Project}CoreTesting
-import {Project}FeatureRenewalsExtension
+@testable import {Project}FeatureRenewalsExtension
+
+/// Decodes one reminder payload, so a test scripts the opaque tokens through their own Codable
+/// form (`{"data": base64}`) and never builds a token itself.
+func reminder(_ json: String) throws -> HoldReminderConfiguration {
+    try JSONDecoder().decode(HoldReminderConfiguration.self, from: Data(json.utf8))
+}
+
+/// An enabled reminder with one app, one category and one web domain chosen.
+func selection() throws -> HoldReminderConfiguration {
+    try reminder(#"{"enabled":true,"reminderMinutes":30,"applications":[{"data":"AQ=="}],"#
+        + #""categories":[{"data":"Ag=="}],"webDomains":[{"data":"Aw=="}]}"#)
+}
+
+/// Records what the schedule writes to its stores, in order; the schedule calls it from any
+/// isolation, so it is nonisolated behind one lock.
+nonisolated final class ShieldRecorder: Sendable {
+    private let state = OSAllocatedUnfairLock(
+        initialState: (written: [HoldReminderShield](), log: [String]())
+    )
+
+    var written: [HoldReminderShield] { state.withLock { $0.written } }
+    var log: [String] { state.withLock { $0.log } }
+
+    func shield(_ shield: HoldReminderShield, _ activity: String) {
+        state.withLock {
+            $0.written.append(shield)
+            $0.log.append("shield \(activity)")
+        }
+    }
+
+    func clear(_ activity: String) {
+        state.withLock { $0.log.append("clear \(activity)") }
+    }
+}
 
 @Test func unknownSnapshotVersionThrows() {
     let reader = SnapshotReader(data: Fixtures.futureSchema)
@@ -529,13 +898,59 @@ import {Project}FeatureRenewalsExtension
     }
 }
 
-@Test func startAndThresholdApplyAnEnabledConfiguration() async {
-    let enabled = HoldReminderConfiguration(enabled: true, reminderMinutes: 30)
+@Test func theShieldCoversExactlyTheSelection() throws {
+    let selected = try selection()
+    let shield = try #require(holdReminderShield(for: selected))
+    #expect(shield.applications.count == 1 && shield.applications == selected.applications)
+    #expect(shield.categories.count == 1 && shield.categories == selected.categories)
+    #expect(shield.webDomains.count == 1 && shield.webDomains == selected.webDomains)
+    let appsOnly = try reminder(
+        #"{"enabled":true,"reminderMinutes":30,"applications":[{"data":"AQ=="}]}"#
+    )
+    let scoped = try #require(holdReminderShield(for: appsOnly))
+    #expect(scoped.applications == appsOnly.applications)
+    #expect(scoped.categories.isEmpty && scoped.webDomains.isEmpty)
+}
+
+@Test func anEmptySelectionShieldsNothing() throws {
+    let nothingChosen = try reminder(
+        #"{"enabled":true,"reminderMinutes":30,"applications":[],"categories":[],"webDomains":[]}"#
+    )
+    #expect(holdReminderShield(for: nothingChosen) == nil)
+}
+
+@Test func aPayloadWithoutASelectionDecodesEmpty() throws {
+    let older = Data(#"{"schemaVersion":1,"value":{"enabled":true,"reminderMinutes":30}}"#.utf8)
+    let configuration = try SnapshotReader(data: older).read(HoldReminderConfiguration.self)
+    #expect(configuration.applications.isEmpty && configuration.categories.isEmpty)
+    #expect(holdReminderShield(for: configuration) == nil)
+}
+
+@Test func theLiveScheduleWritesTheSelectedShield() throws {
+    let selected = try selection()
+    let container = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+    try FileManager.default.createDirectory(at: container, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: container) }
+    try AppGroupStore(container: container).write(selected, for: AppGroupKeys.snapshotFileName)
+    let recorder = ShieldRecorder()
+    let schedule = HoldReminderSchedule(
+        container: container, shield: recorder.shield, clear: recorder.clear
+    )
+    schedule.start(activityName: "reading")
+    schedule.thresholdReached(eventName: "limit", activityName: "reading")
+    schedule.end(activityName: "reading")
+    let expected = try #require(holdReminderShield(for: selected))
+    #expect(recorder.written == [expected, expected])
+    #expect(recorder.log == ["shield reading", "shield reading", "clear reading"])
+}
+
+@Test func startAndThresholdApplyAnEnabledConfiguration() async throws {
+    let selected = try selection()
     await confirmation(expectedCount: 2) { applied in
         // The start and the threshold transitions apply through the same rule.
         for _ in ["start", "threshold"] {
-            applyHoldReminder(activityName: "reading", read: { enabled }) { configuration, name in
-                #expect(configuration.reminderMinutes == 30)
+            applyHoldReminder(activityName: "reading", read: { selected }) { shield, name in
+                #expect(shield.applications == selected.applications)
                 #expect(name == "reading")
                 applied()
             }
@@ -552,14 +967,115 @@ import {Project}FeatureRenewalsExtension
     }
 }
 
-@Test func aDisabledOrUnreadableConfigurationAppliesNothing() async {
-    let disabled = HoldReminderConfiguration(enabled: false, reminderMinutes: 30)
+@Test func aDisabledOrUnreadableConfigurationAppliesNothing() async throws {
+    let disabled = try reminder(
+        #"{"enabled":false,"reminderMinutes":30,"applications":[{"data":"AQ=="}]}"#
+    )
     await confirmation(expectedCount: 0) { applied in
         applyHoldReminder(activityName: "reading", read: { disabled }) { _, _ in applied() }
         applyHoldReminder(activityName: "reading", read: {
             try SnapshotReader(data: Fixtures.futureSchema).read(HoldReminderConfiguration.self)
         }) { _, _ in applied() }
         applyHoldReminder(activityName: "reading", read: { nil }) { _, _ in applied() }
+    }
+}
+
+// Tests/{Project}FeatureRenewalsExtensionTests/HoldSettingsStoreTests.swift
+// # HoldSettingsStoreTests.swift
+// Declares `HoldSettingsStoreTests` and `RecordingReloader` for
+// {Project}FeatureRenewalsExtensionTests: both saves write the snapshot the extensions read, and
+// only a written directory is reloaded.
+//
+// ## Provides
+// - `HoldSettingsStoreTests`: the snapshot writer's suite
+// - `RecordingReloader`: counts reloads and fails on request
+//
+// ## Related Files
+// - `Sources/{Project}FeatureRenewalsExtension/HoldSettingsStore.swift`: the code under test
+// - `folder-structures/composition_root/app_extensions.toml`: the test files the rule requires
+//
+// ## Architecture Layer: Testing
+// ## Bounded Context: renewals
+// ## Swift Package: {Project}FeatureRenewalsExtensionTests
+// ## Team: AI Developer
+//
+// Created_on: 9th-Dec-2026
+// Created_by: Rusty
+// Updated_on: N/A
+// Updated_by: N/A
+// Reviewed_by: Tech Lead
+// Review_date: N/A
+// Domain_expert: Security Lead
+// Related_tickets: N/A
+//
+import Foundation
+import Testing
+import {Project}CorePreferences
+@testable import {Project}FeatureRenewalsExtension
+
+/// Counts reloads; the shell's CallKit adapter stands here in a test.
+actor RecordingReloader: CallDirectoryReloading {
+    private(set) var reloads: Int = 0
+
+    func reloadDirectory() async throws {
+        reloads += 1
+    }
+}
+
+@Suite("HoldSettingsStore")
+struct HoldSettingsStoreTests {
+    let directory = HoldDirectoryConfiguration(
+        identificationEnabled: true,
+        entries: [HoldDirectoryEntry(number: 44_1632_960_002, label: "Hold desk", blocked: false)]
+    )
+
+    /// A fresh temporary folder in place of the App Group container, removed by the caller.
+    func makeContainer() throws -> URL {
+        let container = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        try FileManager.default.createDirectory(at: container, withIntermediateDirectories: true)
+        return container
+    }
+
+    @Test("a directory save writes the snapshot the extension reads, then reloads it once")
+    func directorySaveWritesThenReloads() async throws {
+        let container = try makeContainer()
+        defer { try? FileManager.default.removeItem(at: container) }
+        let reloader = RecordingReloader()
+        let store = HoldSettingsStore(container: container, reloader: reloader)
+        try await store.saveDirectory(directory)
+        let entries = try HoldDirectory(container: container).entries()
+        #expect(entries.identified.map(\.number) == [44_1632_960_002])
+        #expect(await reloader.reloads == 1)
+    }
+
+    @Test("a reminder save writes the selection the monitor shields")
+    func reminderSaveWritesTheSelection() async throws {
+        let container = try makeContainer()
+        defer { try? FileManager.default.removeItem(at: container) }
+        let reloader = RecordingReloader()
+        let store = HoldSettingsStore(container: container, reloader: reloader)
+        let selected = try selection()
+        try store.saveReminder(selected)
+        let recorder = ShieldRecorder()
+        HoldReminderSchedule(container: container, shield: recorder.shield, clear: recorder.clear)
+            .start(activityName: "reading")
+        let expected = try #require(holdReminderShield(for: selected))
+        #expect(recorder.written == [expected])
+        #expect(await reloader.reloads == 0)
+    }
+
+    @Test("a missing App Group container refuses both saves and reloads nothing")
+    func missingContainerRefusesBothSaves() async throws {
+        let reloader = RecordingReloader()
+        let store = HoldSettingsStore(container: nil, reloader: reloader)
+        await #expect(throws: AppGroupStoreError.containerUnavailable) {
+            try await store.saveDirectory(directory)
+        }
+        let selected = try selection()
+        #expect(throws: AppGroupStoreError.containerUnavailable) {
+            try store.saveReminder(selected)
+        }
+        #expect(await reloader.reloads == 0)
     }
 }
 
@@ -638,7 +1154,8 @@ struct HoldDirectoryTests {
 checklist = [
   "the product's closure is {Project}CorePreferences, {Project}CoreCommon and {Project}SdkKernel",
   "no public signature names a DeviceActivity or CallKit type",
-  "a failed read or a disabled configuration applies nothing",
+  "a failed read, a disabled configuration or an empty selection applies nothing, and an enabled one shields only the chosen apps, categories and web domains",
+  "both snapshots are written only through HoldSettingsStore, and a directory write is followed by a reload",
   "the directory entries are ascending and unique, with no label while identification is off",
 ]
 finding = "report the import, the platform type in a signature or the decision the target makes itself"

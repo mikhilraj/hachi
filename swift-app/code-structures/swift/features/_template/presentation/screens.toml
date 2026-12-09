@@ -360,7 +360,9 @@ import {Project}Sdk
 /// Checkout: an `.openCheckout` hand-off is verified by `CheckoutLauncher` against the product's
 /// `CheckoutPolicy` before anything is presented: a web page opens in the in-app browser, whose
 /// sheet dismisses the completed detail when it closes; a payment-app URI opens through the
-/// system; a hand-off that fails verification is never presented and the user is told why.
+/// system, and the detail leaves only once the system accepted it: when no installed app takes
+/// the URI the detail stays, says so and offers a retry; a hand-off that fails verification is
+/// never presented and the user is told why.
 ///
 /// Accessibility: the Route renders nothing itself; the Screen owns semantics. `privacySensitive`
 /// redacts the approval in the app switcher.
@@ -381,6 +383,7 @@ struct RenewalDetailRoute: View {
     @State private var model: RenewalDetailViewModel
     @State private var toast: UiText?
     @State private var checkout: CheckoutLauncher?
+    @State private var refusedPayment: URL?
     @SwiftUI.Environment(\\.dismiss) private var dismiss
     @SwiftUI.Environment(\\.openURL) private var openURL
     private let id: ApprovalId
@@ -423,6 +426,26 @@ struct RenewalDetailRoute: View {
             .alert(Text(toast ?? .plain("")), isPresented: Binding(
                 get: { toast != nil }, set: { if !$0 { toast = nil } }
             )) {}
+            .alert(
+                Text(UiText.resource("renewals_checkout_app_missing", bundle: .module)),
+                isPresented: Binding(
+                    get: { refusedPayment != nil }, set: { if !$0 { refusedPayment = nil } }
+                ),
+                presenting: refusedPayment
+            ) { url in
+                Button {
+                    openPaymentApp(url)
+                } label: {
+                    Text(UiText.resource("renewals_checkout_app_retry", bundle: .module))
+                }
+                Button(role: .cancel) {
+                    refusedPayment = nil
+                } label: {
+                    Text(UiText.resource("renewals_checkout_app_cancel", bundle: .module))
+                }
+            } message: { _ in
+                Text(UiText.resource("renewals_checkout_app_missing_body", bundle: .module))
+            }
             .task { await observeEffects(model.effects) }
     }
 
@@ -467,10 +490,34 @@ struct RenewalDetailRoute: View {
         case .web(let url)?:
             checkout = .web(url)
         case .paymentApp(let url)?:
-            openURL(url)
-            dismiss()
+            openPaymentApp(url)
         case nil:
             toast = .resource("renewals_checkout_unverified", bundle: .module)
+        }
+    }
+
+    /// Hands the payment to the installed app; the detail leaves only once the system accepted
+    /// the URI, and a refusal keeps it open with the retry alert.
+    ///
+    /// Parameters:
+    /// - `url`: the verified payment-app URI.
+    ///
+    /// Created_on: 9th-Dec-2026
+    /// Created_by: Rusty
+    /// Updated_on: N/A
+    /// Updated_by: N/A
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: Security Lead
+    /// Related_tickets: N/A
+    private func openPaymentApp(_ url: URL) {
+        refusedPayment = nil
+        openURL(url) { accepted in
+            if accepted {
+                dismiss()
+            } else {
+                refusedPayment = url
+            }
         }
     }
 }
@@ -533,13 +580,30 @@ struct RenewalDetailScreen: View {
 /// Related_tickets: N/A
 struct RenewalsListRoute: View {
     @State private var model: RenewalsListViewModel
+    private let callbacks: RenewalsCallbacks
+    private let offersHoldSettings: Bool
 
     init(dependencies: RenewalsDependencies, callbacks: RenewalsCallbacks) {
         _model = State(initialValue: dependencies.makeListViewModel(callbacks: callbacks))
+        self.callbacks = callbacks
+        offersHoldSettings = dependencies.holdSettings != nil
     }
 
     var body: some View {
         RenewalsListScreen(state: model.state, onEvent: { model.onEvent($0) })
+            .safeAreaInset(edge: .bottom) {
+                // The hold-desk settings save both extension snapshots; a graph without the
+                // store, such as a UI-test fixture, offers no entry.
+                if offersHoldSettings {
+                    Button {
+                        callbacks.onOpenHoldSettings()
+                    } label: {
+                        Text(UiText.resource("renewals_hold_open", bundle: .module))
+                    }
+                    .buttonStyle(.bordered)
+                    .accessibilityIdentifier(RenewalsTags.holdSettingsOpen)
+                }
+            }
             .task(id: model.attempt) { await model.observe() }
     }
 }
@@ -783,6 +847,247 @@ struct RenewalContent: View {
     }
 }
 """
+
+hold_desk_output_example = '''
+// Sources/{Project}FeatureRenewals/Screens/HoldSettingsScreen.swift
+// # HoldSettingsScreen.swift
+// Declares `HoldNumberDraft` and `HoldSettingsScreen` for {Project}FeatureRenewals: the member's
+// hold-desk numbers and reminder selection, the host's one place that saves both extension
+// snapshots.
+//
+// ## Provides
+// - `HoldNumberDraft`: turns a typed international number into the E.164 digits CallKit takes
+// - `HoldSettingsScreen`: the directory numbers and the reminder selection the member saves
+//
+// ## Related Files
+// - `Sources/{Project}FeatureRenewalsExtension/HoldSettingsStore.swift`: the writer it calls
+// - `folder-structures/composition_root/app_extensions.toml`: the snapshot rules it follows
+// - `comment-structures/features/_template/presentation/screens/`: the comment schema of its
+//   declarations
+//
+// ## Architecture Layer: Presentation (feature)
+// ## Bounded Context: renewals
+// ## Swift Package: {Project}FeatureRenewals
+// ## Team: AI Developer
+//
+// Created_on: 9th-Dec-2026
+// Created_by: Rusty
+// Updated_on: N/A
+// Updated_by: N/A
+// Reviewed_by: Tech Lead
+// Review_date: N/A
+// Domain_expert: Security Lead
+// Related_tickets: N/A
+//
+import FamilyControls
+import SwiftUI
+import {Project}CoreUI
+import {Project}FeatureRenewalsExtension
+
+/// Turns the number the member typed into the E.164 digits CallKit takes.
+///
+/// Purpose: the directory accepts only a number the member typed in international form, a
+/// leading plus and its country code; spaces and hyphens are ignored, and anything else is
+/// refused before it reaches the snapshot.
+///
+/// Created_on: 9th-Dec-2026
+/// Created_by: Rusty
+/// Updated_on: N/A
+/// Updated_by: N/A
+/// Reviewed_by: Tech Lead
+/// Review_date: N/A
+/// Domain_expert: Security Lead
+/// Related_tickets: N/A
+enum HoldNumberDraft {
+    /// The digits after the plus sign, or nil when the text is not an international number.
+    ///
+    /// Parameters:
+    /// - `text`: what the member typed.
+    ///
+    /// Returns: the E.164 digits as CallKit's number, or nil.
+    static func digits(from text: String) -> Int64? {
+        let typed = text.filter { $0 != " " && $0 != "-" }
+        guard typed.first == "+" else { return nil }
+        let digits = typed.dropFirst()
+        guard RenewalsPresentationConstants.holdNumberDigits.contains(digits.count),
+              digits.allSatisfy({ $0.isASCII && $0.isNumber })
+        else { return nil }
+        return Int64(digits)
+    }
+}
+
+/// The member's hold-desk settings: the numbers the Call Directory extension blocks or names,
+/// and the apps, categories and web domains the hold reminder pauses.
+///
+/// Purpose: the host's one call site for both extension snapshots. The member types each number
+/// and the name it shows, or picks the reminder's selection in the system picker, and a save
+/// hands the draft to `HoldSettingsStore`, which writes the snapshot and reloads the directory.
+/// The screen keeps its own draft and never renders a stored snapshot (S-10).
+///
+/// Accessibility: every control has a visible label; the status line is read after a save.
+///
+/// Strings & Tokens: the `renewals_hold_*` keys of the feature catalog; no inline literal.
+///
+/// Created_on: 9th-Dec-2026
+/// Created_by: Rusty
+/// Updated_on: N/A
+/// Updated_by: N/A
+/// Reviewed_by: Tech Lead
+/// Review_date: N/A
+/// Domain_expert: Security Lead
+/// Related_tickets: N/A
+struct HoldSettingsScreen: View {
+    let store: HoldSettingsStore
+
+    @State private var number = ""
+    @State private var name = ""
+    @State private var blocked = false
+    @State private var entries: [HoldDirectoryEntry] = []
+    @State private var identification = true
+    @State private var reminderEnabled = false
+    @State private var reminderMinutes = RenewalsPresentationConstants.holdReminderDefaultMinutes
+    @State private var selection = FamilyControls.FamilyActivitySelection()
+    @State private var choosing = false
+    @State private var isSaving = false
+    @State private var status: UiText?
+
+    var body: some View {
+        Form {
+            Section {
+                ForEach(entries, id: \.number) { entry in
+                    LabeledContent {
+                        Text(verbatim: entry.label)
+                    } label: {
+                        Text(verbatim: "+\(entry.number)")
+                    }
+                }
+                .onDelete { entries.remove(atOffsets: $0) }
+                TextField(text: $number) {
+                    Text(UiText.resource("renewals_hold_number", bundle: .module))
+                }
+                .keyboardType(.phonePad)
+                TextField(text: $name) {
+                    Text(UiText.resource("renewals_hold_label", bundle: .module))
+                }
+                Toggle(isOn: $blocked) {
+                    Text(UiText.resource("renewals_hold_block", bundle: .module))
+                }
+                Button(action: add) {
+                    Text(UiText.resource("renewals_hold_add", bundle: .module))
+                }
+                Toggle(isOn: $identification) {
+                    Text(UiText.resource("renewals_hold_identify", bundle: .module))
+                }
+                Button {
+                    Task { await saveDirectory() }
+                } label: {
+                    Text(UiText.resource("renewals_hold_save_numbers", bundle: .module))
+                }
+                .disabled(isSaving)
+            } header: {
+                Text(UiText.resource("renewals_hold_directory_header", bundle: .module))
+            } footer: {
+                Text(UiText.resource("renewals_hold_directory_footer", bundle: .module))
+            }
+            Section {
+                Toggle(isOn: $reminderEnabled) {
+                    Text(UiText.resource("renewals_hold_reminder_enabled", bundle: .module))
+                }
+                Stepper(
+                    value: $reminderMinutes,
+                    in: RenewalsPresentationConstants.holdReminderMinutes,
+                    step: RenewalsPresentationConstants.holdReminderStep
+                ) {
+                    LabeledContent {
+                        Text(reminderMinutes, format: .number)
+                    } label: {
+                        Text(UiText.resource("renewals_hold_reminder_minutes", bundle: .module))
+                    }
+                }
+                Button {
+                    Task { await choose() }
+                } label: {
+                    Text(UiText.resource("renewals_hold_reminder_choose", bundle: .module))
+                }
+                Button(action: saveReminder) {
+                    Text(UiText.resource("renewals_hold_reminder_save", bundle: .module))
+                }
+                .disabled(isSaving)
+            } header: {
+                Text(UiText.resource("renewals_hold_reminder_header", bundle: .module))
+            } footer: {
+                Text(UiText.resource("renewals_hold_reminder_footer", bundle: .module))
+            }
+            if let status {
+                Section {
+                    Text(status)
+                }
+            }
+        }
+        .navigationTitle(Text(UiText.resource("renewals_hold_title", bundle: .module)))
+        .familyActivityPicker(isPresented: $choosing, selection: $selection)
+    }
+
+    /// Adds the typed number to the draft, replacing an earlier entry for the same number.
+    private func add() {
+        guard let digits = HoldNumberDraft.digits(from: number) else {
+            status = .resource("renewals_hold_number_invalid", bundle: .module)
+            return
+        }
+        entries.removeAll { $0.number == digits }
+        entries.append(HoldDirectoryEntry(number: digits, label: name, blocked: blocked))
+        number = ""
+        name = ""
+        blocked = false
+        status = nil
+    }
+
+    /// Saves the draft numbers; one save runs at a time.
+    private func saveDirectory() async {
+        guard !isSaving else { return }
+        isSaving = true
+        defer { isSaving = false }
+        let configuration = HoldDirectoryConfiguration(
+            identificationEnabled: identification, entries: entries
+        )
+        do {
+            try await store.saveDirectory(configuration)
+            status = .resource("renewals_hold_saved", bundle: .module)
+        } catch {
+            status = .resource("renewals_hold_save_failed", bundle: .module)
+        }
+    }
+
+    /// Asks for Screen Time access, then shows the system picker of apps and websites.
+    private func choose() async {
+        do {
+            try await FamilyControls.AuthorizationCenter.shared.requestAuthorization(
+                for: .individual
+            )
+            choosing = true
+        } catch {
+            status = .resource("renewals_hold_choose_denied", bundle: .module)
+        }
+    }
+
+    /// Saves the reminder with exactly the selection the member picked.
+    private func saveReminder() {
+        let configuration = HoldReminderConfiguration(
+            enabled: reminderEnabled,
+            reminderMinutes: reminderMinutes,
+            applications: selection.applicationTokens,
+            categories: selection.categoryTokens,
+            webDomains: selection.webDomainTokens
+        )
+        do {
+            try store.saveReminder(configuration)
+            status = .resource("renewals_hold_saved", bundle: .module)
+        } catch {
+            status = .resource("renewals_hold_save_failed", bundle: .module)
+        }
+    }
+}
+'''
 
 receipts_output_example = """
 // Sources/{Project}FeatureReceipts/Screens/ReceiptDetailScreen.swift

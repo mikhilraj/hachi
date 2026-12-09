@@ -67,20 +67,20 @@ public final class {Project}AppDelegate: NSObject, UIApplicationDelegate,
 
     private func startSdk() {
         startupTask = Task {
+            let config: SdkConfig
             do {
-                let config = try sdkConfiguration()
+                config = try sdkConfiguration()
+            } catch {
+                SdkStartup.shared.configurationDidFail()
+                logStartFailure(error)
+                return
+            }
+            do {
                 try await {Project}Sdk.shared.initialize(config: config)
             } catch is CancellationError {
                 return
             } catch {
-                #if DEBUG
-                let logger = OSLogLogger()
-                #else
-                let logger = NoopLogger()
-                #endif
-                logger.error(LogEvents.sdkInitializationFailed, [
-                    .errorCode((error as? SdkError)?.code ?? ErrorCodes.internal)
-                ])
+                logStartFailure(error)
             }
         }
     }
@@ -90,7 +90,9 @@ notes = """
 The class conforms to the two framework protocols the app needs and holds no UI state. `didFinish`
 starts one shell-owned `Task` calling `await {Project}Sdk.shared.initialize(config:)` unless a
 DEBUG UI-test fixture launch (`AppLaunch.fixture() != nil`, S-9) is active, and logs any failure
-once; the shell's `AppState` observes the first `ready` or `failed` state and renders the gate. The
+once; the shell's `AppState` observes the first `ready` or `failed` state and renders the gate. A
+configuration that cannot be built never reaches `initialize(config:)`, so the SDK stays idle; the
+delegate raises `SdkStartup` instead, and `AppState` shows the start-failure gate. The
 notification centre delegate is assigned here, before any scene exists, so a tap that launches the
 app is not lost.
 
@@ -277,6 +279,7 @@ output_example = """
 // ## Provides
 // - `{Project}AppDelegate`: the UIApplicationDelegate
 // - the notification centre delegate and the route stream the shell observes
+// - `SdkStartup`: the start-up failure the SDK never saw, latched for `AppState`
 //
 // ## Related Files
 // - `folder-structures/composition_root/app_shell.toml`: the folder rule that places this file
@@ -315,13 +318,17 @@ import {Project}Sdk
 /// {Project}Sdk.shared.initialize(config:)`. The watch relay is not the delegate's: `AppState`
 /// starts it from `AppDependencies` once the SDK reports ready.
 /// 2. An initialization failure is logged once; the app continues and the shell renders the gate.
+/// A configuration that cannot be built is also sent to `SdkStartup`, because the SDK never
+/// receives `initialize(config:)` and would stay idle.
 /// 3. The notification centre delegate is assigned here, before the first scene.
 /// 4. A tap is mapped by `NotificationRouting` and sent into the route stream; a dismissal is
 /// dropped and a repeat delivery of the same request is opened once.
 ///
 /// Failure Handling: an `initialize` failure is logged as one event and is not fatal.
-/// The SDK's own state reports a failure to `AppState`, which gates the shell; the delegate does
-/// not retry, does not block the launch and does not show an alert of its own.
+/// The SDK's own state reports a failure to `AppState`, which gates the shell. A configuration
+/// failure happens before the SDK is called, so the delegate latches it in `SdkStartup` and
+/// `AppState` maps it to the start-failure gate. The delegate does not retry, does not block the
+/// launch and does not show an alert of its own.
 ///
 /// Created_on: 31st-Oct-2026
 /// Created_by: Rusty
@@ -336,9 +343,10 @@ public final class {Project}AppDelegate: NSObject, UIApplicationDelegate,
 {
     private let routing = NotificationRouting()
     private let routes: NotificationRouteStream
+    private let startup: SdkStartup
     private var startupTask: Task<Void, Never>?
 
-    /// Creates the delegate with the process route stream.
+    /// Creates the delegate with the process route stream and start-up signal.
     ///
     /// Created_on: 31st-Oct-2026
     /// Created_by: Rusty
@@ -350,6 +358,7 @@ public final class {Project}AppDelegate: NSObject, UIApplicationDelegate,
     /// Related_tickets: N/A
     public override init() {
         routes = .shared
+        startup = .shared
         super.init()
     }
 
@@ -396,25 +405,50 @@ public final class {Project}AppDelegate: NSObject, UIApplicationDelegate,
     /// Related_tickets: N/A
     private func startSdk() {
         startupTask = Task {
+            let config: SdkConfig
             do {
-                let config = try sdkConfiguration()
+                config = try sdkConfiguration()
+            } catch {
+                // The SDK never receives `initialize(config:)` and stays idle, so the shell is
+                // told here and shows the start-failure gate instead of loading forever.
+                startup.configurationDidFail()
+                logStartFailure(error)
+                return
+            }
+            do {
                 try await {Project}Sdk.shared.initialize(config: config)
             } catch is CancellationError {
                 return
             } catch {
-                // Debug writes the failure to OSLog. Release has no sink before the SDK is ready
-                // (its diagnostics gate takes no pre-ready entry): the SDK's `.failed` state
-                // reports the failure and gates the shell instead.
-                #if DEBUG
-                let logger = OSLogLogger()
-                #else
-                let logger = NoopLogger()
-                #endif
-                logger.error(LogEvents.sdkInitializationFailed, [
-                    .errorCode((error as? SdkError)?.code ?? ErrorCodes.internal)
-                ])
+                // The SDK's `.failed` state reports an initialization failure and gates the shell.
+                logStartFailure(error)
             }
         }
+    }
+
+    /// Logs one start failure. Debug writes it to OSLog; Release has no sink before the SDK is
+    /// ready (its diagnostics gate takes no pre-ready entry), so the gate is the only report.
+    ///
+    /// Parameters:
+    /// - `error`: the configuration or initialization failure.
+    ///
+    /// Created_on: 9th-Dec-2026
+    /// Created_by: Rusty
+    /// Updated_on: N/A
+    /// Updated_by: N/A
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: iOS Platform Lead
+    /// Related_tickets: N/A
+    private func logStartFailure(_ error: any Error) {
+        #if DEBUG
+        let logger = OSLogLogger()
+        #else
+        let logger = NoopLogger()
+        #endif
+        logger.error(LogEvents.sdkInitializationFailed, [
+            .errorCode((error as? SdkError)?.code ?? ErrorCodes.internal)
+        ])
     }
 
     /// Builds the launch configuration from the hand-written build info.
@@ -529,6 +563,43 @@ final class NotificationRouteStream {
         delivered.append(notification.requestId)
         if delivered.count > Self.rememberedRequests { delivered.removeFirst() }
         channel.send(notification.route)
+    }
+}
+
+/// The one process holder of a start failure the SDK never saw, from the delegate to AppState.
+///
+/// Purpose: when the launch configuration cannot be built, `initialize(config:)` never runs and
+/// the SDK's state stays idle, which the gate would read as loading for ever. The delegate raises
+/// this signal instead. It is latched, so a scene that subscribes after the failure still sees
+/// it, and `AppState` maps it to the start-failure gate.
+///
+/// Created_on: 9th-Dec-2026
+/// Created_by: Rusty
+/// Updated_on: N/A
+/// Updated_by: N/A
+/// Reviewed_by: Tech Lead
+/// Review_date: N/A
+/// Domain_expert: iOS Platform Lead
+/// Related_tickets: N/A
+final class SdkStartup {
+    static let shared = SdkStartup()
+
+    private let channel = EffectChannel<Void>()
+
+    /// True once the configuration failed; it never resets within a process.
+    private(set) var configurationFailed: Bool = false
+
+    /// A new subscription; a failure raised before it is delivered first.
+    var failures: AsyncStream<Void> { channel.subscribe() }
+
+    /// Builds an unraised signal; the app uses `shared`, a test its own.
+    init() {}
+
+    /// Latches the configuration failure and tells the current subscriber once.
+    func configurationDidFail() {
+        guard !configurationFailed else { return }
+        configurationFailed = true
+        channel.send(())
     }
 }
 """

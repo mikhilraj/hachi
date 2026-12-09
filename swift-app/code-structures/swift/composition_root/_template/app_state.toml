@@ -58,6 +58,7 @@ final class AppState {
     private(set) var onboardingPath: [OnboardingDestination] = []
 
     private let dependencies: AppDependencies
+    private let startup: SdkStartup
     private var isObserving = false
     private var hasPreferences = false
     private var hasChosenTab = false
@@ -66,8 +67,9 @@ final class AppState {
     private var signInRequired = false
     private var connectivityGate: AppGate = .ready
 
-    init(dependencies: AppDependencies) {
+    init(dependencies: AppDependencies, startup: SdkStartup = .shared) {
         self.dependencies = dependencies
+        self.startup = startup
         self.preferences = .init()
     }
 
@@ -78,8 +80,16 @@ final class AppState {
         async let sdk: Void = dependencies.sdkState.observe { self.apply(sdkState: $0) }
         async let events: Void = dependencies.events.observe { self.apply(event: $0) }
         async let routes: Void = observeRoutes()
+        async let start: Void = observeStartup()
         await observePreferences()
-        _ = await (sdk, events, routes)
+        _ = await (sdk, events, routes, start)
+    }
+
+    private func observeStartup() async {
+        for await _ in startup.failures {
+            guard !Task.isCancelled else { return }
+            apply(sdkState: dependencies.sdkState.value)
+        }
     }
 
     private func observeRoutes() async {
@@ -327,7 +337,7 @@ double_observe = "a second observe() while one is running returns at once; the f
 scene = "RootScene owns the state and the dependencies, injects both, calls observe() in .task and recheck() when the scene becomes active"
 root_view = "RootView reads the state through @Environment and binds only selectedTab"
 gates = "RootScene switches on state.gate; every gate screen reads the same environment"
-notifications = "the app delegate hands the opened URL or notification route to handleNotification"
+notifications = "the app delegate sends a tapped notification's route through NotificationRouteStream, and observe() hands it to handleNotification; the app opens no URL (notification-only entry, app_route.toml [navigation_flow] external)"
 features = "a feature route is built from the route enum and pushes onto state.path"
 
 [review_checklist]
@@ -379,8 +389,13 @@ import {Project}Sdk
 /// selected tab, the gate, the preference mirror and the route a notification opened. A screen's
 /// own state stays in its view model; this class never holds a feature model.
 ///
-/// Observation: the preference stream and the SDK's state and event streams. Each yield is
-/// assigned on the main actor; a stream failure raises the offline gate.
+/// Observation: the preference stream, the SDK's state and event streams and the start-up signal
+/// the app delegate raises when the SDK configuration could not be built. Each yield is assigned
+/// on the main actor; a stream failure raises the offline gate, and a configuration failure the
+/// start-failure gate, since the SDK that never received `initialize(config:)` stays idle.
+///
+/// Sign-in: `requireSignIn()` drops the stack, the onboarding stack and the pending route of the
+/// session that ended, and a finished sign-in asks the watch relay for the new member's list.
 ///
 /// Navigation: `path` is the app's only stack. A feature pushes a typed route through `open(_:)`;
 /// a notification stores its route until the shell is active, and `consumePendingRoute()` clears it
@@ -418,6 +433,7 @@ final class AppState {
     var isOffline: Bool { gate == .offline }
 
     private let dependencies: AppDependencies
+    private let startup: SdkStartup
     private var isObserving = false
     private var hasPreferences = false
     private var hasChosenTab = false
@@ -434,6 +450,7 @@ final class AppState {
     ///
     /// Parameters:
     /// - `dependencies`: The one dependency value the shell created.
+    /// - `startup`: the delegate's start-up signal; the process holder unless a test owns one.
     ///
     /// Created_on: 31st-Oct-2026
     /// Created_by: Rusty
@@ -443,13 +460,15 @@ final class AppState {
     /// Review_date: N/A
     /// Domain_expert: iOS Platform Lead
     /// Related_tickets: N/A
-    init(dependencies: AppDependencies) {
+    init(dependencies: AppDependencies, startup: SdkStartup = .shared) {
         self.dependencies = dependencies
+        self.startup = startup
         self.preferences = .init()
     }
 
     /// The shell's one long-lived observer: the SDK state, the SDK's connectivity events, the
-    /// notification routes and the preference stream, each applied on the main actor.
+    /// start-up signal, the notification routes and the preference stream, each applied on the
+    /// main actor.
     ///
     /// Created_on: 31st-Oct-2026
     /// Created_by: Rusty
@@ -466,8 +485,16 @@ final class AppState {
         async let sdk: Void = dependencies.sdkState.observe { self.apply(sdkState: $0) }
         async let events: Void = dependencies.events.observe { self.apply(event: $0) }
         async let routes: Void = observeRoutes()
+        async let start: Void = observeStartup()
         await observePreferences()
-        _ = await (sdk, events, routes)
+        _ = await (sdk, events, routes, start)
+    }
+
+    private func observeStartup() async {
+        for await _ in startup.failures {
+            guard !Task.isCancelled else { return }
+            apply(sdkState: dependencies.sdkState.value)
+        }
     }
 
     private func observeRoutes() async {
@@ -686,7 +713,9 @@ final class AppState {
     private func apply(sdkState: SdkState) {
         switch sdkState {
         case .idle, .starting:
-            sdkGate = .loading
+            // An SDK that never received `initialize(config:)` stays idle; the delegate's
+            // configuration failure is the only report of it, so it blocks instead of loading.
+            sdkGate = startup.configurationFailed ? .startFailed : .loading
         case .ready:
             sdkGate = .ready
             startWatchRelay()
@@ -714,13 +743,20 @@ final class AppState {
     /// Domain_expert: iOS Platform Lead
     /// Related_tickets: N/A
     private func startWatchRelay() {
-        guard watchRelay == nil, let source = dependencies.watchSnapshots else { return }
-        let relay = WatchRelay(source: source)
+        guard watchRelay == nil,
+              let source = dependencies.watchSnapshots,
+              let decisions = dependencies.watchDecisions
+        else { return }
+        let relay = WatchRelay(source: source, decisions: decisions, now: dependencies.now)
         relay.activate()
         watchRelay = relay
     }
 
     /// Marks the session as needing sign-in and tells the watch, stamped by the injected clock.
+    ///
+    /// Purpose: the next member must not inherit the previous session's navigation, so the
+    /// stack, the onboarding stack and any route a notification queued for that session are
+    /// dropped before the gate moves to sign-in.
     ///
     /// Created_on: 8th-Dec-2026
     /// Created_by: Rusty
@@ -732,13 +768,17 @@ final class AppState {
     /// Related_tickets: N/A
     func requireSignIn() {
         signInRequired = true
+        path = []
+        onboardingPath = []
+        pendingRoute = nil
         watchRelay?.signedOut(at: dependencies.now())
         recomputeGate()
     }
 
     /// The callbacks the onboarding destination builder needs: each step is pushed onto the
-    /// shell's onboarding stack, and a verified code marks onboarding complete and clears the
-    /// sign-in requirement, which moves the gate to the tabs.
+    /// shell's onboarding stack, and a verified code marks onboarding complete, clears the
+    /// sign-in requirement, which moves the gate to the tabs, and asks the watch relay for the
+    /// new member's list.
     var onboardingCallbacks: OnboardingCallbacks {
         OnboardingCallbacks(
             onNavigate: { self.onboardingPath.append($0) },
@@ -748,6 +788,7 @@ final class AppState {
                     self.signInRequired = false
                     self.onboardingPath = []
                     self.recomputeGate()
+                    self.watchRelay?.signedIn()
                 }
             }
         )
@@ -802,3 +843,199 @@ enum AppEvent: Sendable {
     case connectivityChanged(Bool)
 }
 """
+
+[test_example]
+path = "Tests/{Project}AppShellTests/AppStateTests.swift"
+rule = "requireSignIn leaves no path, onboarding path or pending route of the ended session; a configuration failure before initialize shows the start-failure gate and a recheck keeps it; the stored appearance maps to the scene's color scheme; the watch list carries no deadline, five rows at most and the full count; a watch approval of a priced request is refused while a free one and a decline apply; an SDK refusal keeps its code; the Call Directory adapter finds its extension by the extension point and logs one line when it is missing"
+code = '''
+// Tests/{Project}AppShellTests/AppStateTests.swift
+// # AppStateTests.swift
+// Declares `AppStateTests` for {Project}AppShellTests: the sign-in gate's clean slate, the
+// start-failure gate, the applied appearance, the watch list and decisions the shell builds, and
+// the Call Directory adapter's extension lookup.
+//
+// ## Provides
+// - `AppStateTests`: the shell state and shell adapter suite
+//
+// ## Related Files
+// - `Sources/{Project}AppShell/AppState.swift`: the state under test
+// - `Sources/{Project}AppShell/AppDependencies.swift`: the watch ports under test
+// - `Sources/{Project}AppShell/Platform/CallDirectoryReloader.swift`: the adapter under test
+//
+// ## Architecture Layer: Testing
+// ## Bounded Context: application
+// ## Swift Package: {Project}AppShellTests
+// ## Team: AI Developer
+//
+// Created_on: 9th-Dec-2026
+// Created_by: Rusty
+// Updated_on: N/A
+// Updated_by: N/A
+// Reviewed_by: Tech Lead
+// Review_date: N/A
+// Domain_expert: iOS Platform Lead
+// Related_tickets: N/A
+//
+import Foundation
+import SwiftUI
+import Testing
+import {Project}CoreCommon
+import {Project}CoreSurface
+import {Project}CoreTesting
+import {Project}Sdk
+import {Project}SdkTestingSurfaces
+@testable import {Project}AppShell
+
+@Suite("App state and shell adapters")
+struct AppStateTests {
+    let instant = Date(timeIntervalSince1970: 1_793_404_800)
+    let requested = Timestamp(unixMillis: 1_793_404_800_000)
+
+    /// Waits, a bounded number of short turns, until the condition holds.
+    func eventually(_ condition: () -> Bool) async throws {
+        for _ in 0..<200 where !condition() {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+    }
+
+    @Test("a sign-in requirement drops the previous session's stacks and pending route")
+    func signInRequirementClearsNavigation() throws {
+        let state = AppState(dependencies: .test())
+        let loan = try LoanFixtures.id()
+        state.open(.loans(.detail(loanId: loan)))
+        state.setOnboardingPath([.signIn])
+        state.handleNotification(.loans(.detail(loanId: loan)))
+        state.requireSignIn()
+        #expect(state.path.isEmpty)
+        #expect(state.onboardingPath.isEmpty)
+        #expect(state.pendingRoute == nil)
+    }
+
+    @Test("a configuration failure before initialize shows the start-failure gate, not loading")
+    func aConfigurationFailureBlocksTheGate() async throws {
+        let startup = SdkStartup()
+        let state = AppState(dependencies: .test(sdkState: .fixed(.idle)), startup: startup)
+        let observer = Task { await state.observe() }
+        defer { observer.cancel() }
+        try await eventually { state.gate == .loading }
+        startup.configurationDidFail()
+        try await eventually { state.gate == .startFailed }
+        #expect(state.gate == .startFailed)
+        await state.recheck()
+        #expect(state.gate == .startFailed)
+    }
+
+    @Test("the stored appearance is applied: light and dark are fixed, system follows the device")
+    func theThemeModeMapsToAColorScheme() {
+        #expect(RootScene.colorScheme(for: .light) == .light)
+        #expect(RootScene.colorScheme(for: .dark) == .dark)
+        #expect(RootScene.colorScheme(for: .system) == nil)
+    }
+
+    @Test("the watch list carries no deadline, at most five rows and the full count")
+    func theWatchSnapshotHasNoFalseDeadline() async throws {
+        let approvals = FakeApprovals()
+        for index in 0..<7 {
+            await approvals.emitApproval(
+                approvalId: try ApprovalId(validating: "renewal_\(index)"), runId: nil,
+                kind: .renew, amount: index == 0 ? LoanFixtures.amount : nil,
+                summary: "Renewal", requestedAt: requested
+            )
+        }
+        let now = instant
+        let source = AppDependencies.makeWatchSnapshots(
+            circulation: LiveApprovalsSurface(approvals: approvals), now: { now }
+        )
+        let snapshot = try await source.snapshot()
+        #expect(snapshot.pendingCount == 7)
+        #expect(snapshot.pending.count == WatchRelayCodec.maxPendingApprovals)
+        #expect(snapshot.pending.allSatisfy { $0.deadline == WatchRelayCodec.noDeadline })
+        #expect(snapshot.pending.allSatisfy { $0.deadline > now })
+        #expect(snapshot.pending.first?.highValue == true)
+    }
+
+    @Test("a watch approval of a priced request is refused; a free one and a decline apply")
+    func watchDecisionsKeepTheCredentialRule() async throws {
+        let approvals = FakeApprovals()
+        let priced = try ApprovalId(validating: "renewal_priced")
+        let free = try ApprovalId(validating: "renewal_free")
+        await approvals.emitApproval(
+            approvalId: priced, runId: nil, kind: .renew, amount: LoanFixtures.amount,
+            summary: "Renewal", requestedAt: requested
+        )
+        await approvals.emitApproval(
+            approvalId: free, runId: nil, kind: .renew, amount: nil, summary: "Renewal",
+            requestedAt: requested
+        )
+        let now = instant
+        let port = AppDependencies.makeWatchDecisions(
+            circulation: LiveApprovalsSurface(approvals: approvals), now: { now }
+        )
+        let refused = await port.decide(
+            .init(actionId: "a-1", approvalId: priced.rawValue, decision: .approved)
+        )
+        #expect(refused.outcome == .rejected(reason: .notPermitted, code: "POLICY_BLOCKED"))
+        let approved = await port.decide(
+            .init(actionId: "a-2", approvalId: free.rawValue, decision: .approved)
+        )
+        #expect(approved.outcome == .applied)
+        let declined = await port.decide(
+            .init(actionId: "a-3", approvalId: priced.rawValue, decision: .declined)
+        )
+        #expect(declined.outcome == .applied)
+        #expect(await approvals.approveCalls == [free])
+        #expect(await approvals.denyCalls == [priced])
+    }
+
+    @Test("an SDK refusal keeps its registry code with the reason it names")
+    func anSdkRefusalKeepsItsCode() async throws {
+        let approvals = FakeApprovals()
+        let id = try ApprovalId(validating: "renewal_free")
+        await approvals.emitApproval(
+            approvalId: id, runId: nil, kind: .renew, amount: nil, summary: "Renewal",
+            requestedAt: requested
+        )
+        await approvals.failNextWithConflict(code: ErrorCodes.renewalTimeBoxEnded)
+        let now = instant
+        let port = AppDependencies.makeWatchDecisions(
+            circulation: LiveApprovalsSurface(approvals: approvals), now: { now }
+        )
+        let reply = await port.decide(
+            .init(actionId: "a-4", approvalId: id.rawValue, decision: .declined)
+        )
+        #expect(reply.outcome == .rejected(reason: .expired, code: "RENEWAL_TIME_BOX_ENDED"))
+    }
+
+    @Test("the reloader finds the Call Directory extension by its extension point")
+    func theReloaderFindsTheDirectoryByItsPoint() async throws {
+        let plugIns = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: plugIns) }
+        try makeAppex(in: plugIns, name: "Reminder", identifier: "com.example.reminder",
+                      point: "com.apple.deviceactivity.monitor-extension")
+        try makeAppex(in: plugIns, name: "Directory", identifier: "com.example.directory",
+                      point: CallDirectoryReloader.extensionPoint)
+        #expect(CallDirectoryReloader.extensionIdentifier(in: plugIns) == "com.example.directory")
+        let logger = RecordingLogger()
+        let empty = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        let reloader = CallDirectoryReloader(logger: logger, plugIns: empty)
+        await #expect(throws: (any Error).self) { try await reloader.reloadDirectory() }
+        #expect(logger.entries.map(\.event) == [LogEvents.callDirectoryReloadFailed])
+    }
+
+    /// Writes one minimal extension bundle declaring an extension point.
+    func makeAppex(in folder: URL, name: String, identifier: String, point: String) throws {
+        let bundle = folder.appending(path: "\(name).appex")
+        try FileManager.default.createDirectory(at: bundle, withIntermediateDirectories: true)
+        let info = """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <plist version="1.0"><dict>
+            <key>CFBundleIdentifier</key><string>\(identifier)</string>
+            <key>CFBundlePackageType</key><string>XPC!</string>
+            <key>NSExtension</key><dict>
+            <key>NSExtensionPointIdentifier</key><string>\(point)</string>
+            </dict></dict></plist>
+            """
+        try Data(info.utf8).write(to: bundle.appending(path: "Info.plist"))
+    }
+}
+'''
