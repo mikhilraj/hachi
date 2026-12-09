@@ -104,14 +104,23 @@ nonisolated public final class FakePreferencesRepository: PreferencesRepository 
     public func update(
         _ transform: @Sendable (AppPreferences) -> AppPreferences,
     ) -> AppPreferences {
-        state.withLock { state in
-            if state.failure != nil {
-                state.failure = nil
-                return state.value
+        let start = state.withLock { state in
+            defer { state.failure = nil }
+            return (value: state.value, failed: state.failure != nil)
+        }
+        guard !start.failed else { return start.value }
+        var snapshot = start.value
+        while true {
+            let expected = snapshot
+            let updated = transform(expected)
+            let conflict = state.withLock { state -> AppPreferences? in
+                guard state.value == expected else { return state.value }
+                state.value = updated
+                state.publish()
+                return nil
             }
-            state.value = transform(state.value)
-            state.publish()
-            return state.value
+            guard let conflict else { return updated }
+            snapshot = conflict
         }
     }
 
@@ -178,6 +187,7 @@ nonisolated public final class FakeClock: Clock {
 
     public func sleep(for duration: Duration) async throws {
         try Task.checkCancellation()
+        guard duration > .zero else { return }
         let components = duration.components
         let seconds = TimeInterval(components.seconds) + TimeInterval(components.attoseconds) / 1e18
         try advance(by: seconds)
@@ -300,9 +310,9 @@ sendable = "compiler-checked Sendable via OSAllocatedUnfairLock (no @unchecked S
 notes = """
 Every fake guards its mutable state inside `OSAllocatedUnfairLock`, so a fake is safe from both
 `@MainActor` tests and background tasks without `@unchecked Sendable`. The preference fake yields
-inside the same critical section as its write, so concurrent writes publish in storage order, and
-its one-shot failure skips both the write and the yield; the stream is single-consumer, so an
-effect is recorded once.
+inside the same critical section as its write, so concurrent writes publish in storage order.
+Its update transforms a snapshot outside the lock and retries against the latest committed value
+if a concurrent write changed that snapshot. A one-shot failure skips the transform and the yield.
 """
 
 [imports]

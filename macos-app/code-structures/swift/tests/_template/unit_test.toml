@@ -1118,6 +1118,17 @@ struct PreferenceTransactionTests {
         }
         let source = try #require(UserDefaultsPreferencesRepository(suiteName: sourceName))
         let destination = try #require(UserDefaultsPreferencesRepository(suiteName: targetName))
+        checkCrossReads(source, destination)
+    }
+
+    @Test("updates on independent fakes can read each other's committed values")
+    func fakeUpdatesReadEachOther() {
+        checkCrossReads(FakePreferencesRepository(), FakePreferencesRepository())
+    }
+
+    private func checkCrossReads(
+        _ source: any PreferencesRepository, _ destination: any PreferencesRepository,
+    ) {
         source.set(.defaults.with(showMenuBarExtra: true))
         let stored = destination.update { $0.with(showMenuBarExtra: source.value.showMenuBarExtra) }
         #expect(stored.showMenuBarExtra)
@@ -1165,6 +1176,28 @@ struct PreferenceTransactionTests {
         #expect(logger.entries.first?.fields == [.preferenceKey(PreferenceKeys.windowFrame)])
     }
 
+    @Test("an invalid theme falls back once across readers and an update")
+    func invalidThemeFallback() throws {
+        let name = "tests.preferences." + UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: name))
+        defer { defaults.removePersistentDomain(forName: name) }
+        let logger = RecordingLogger()
+        let reader = UserDefaultsPreferencesRepository(suite: defaults, logger: logger)
+        let writer = try #require(
+            UserDefaultsPreferencesRepository(suiteName: name, logger: logger)
+        )
+        #expect(reader.value.theme == .system)
+        defaults.set(ThemeMode.dark.rawValue, forKey: PreferenceKeys.theme)
+        #expect(reader.value.theme == .dark)
+        #expect(logger.entries.isEmpty)
+        defaults.set("not-a-theme", forKey: PreferenceKeys.theme)
+        #expect(reader.value.theme == .system)
+        #expect(writer.value.theme == .system)
+        #expect(writer.update { $0.with(showMenuBarExtra: true) }.theme == .system)
+        #expect(logger.entries.map { $0.event } == [.preferenceFallback])
+        #expect(logger.entries.first?.fields == [.preferenceKey(PreferenceKeys.theme)])
+    }
+
     @Test("a standalone store publishes its fallback after releasing the transaction")
     func standaloneFrameDiagnostic() throws {
         let name = "tests.preferences." + UUID().uuidString
@@ -1195,7 +1228,11 @@ struct PreferenceTransactionTests {
         let second = UserDefaultsPreferencesRepository(suite: otherHandle)
         let named = try #require(UserDefaultsPreferencesRepository(suiteName: name))
         let anotherNamed = try #require(UserDefaultsPreferencesRepository(suiteName: name))
-        for (a, b) in [(first, second), (first, named), (named, anotherNamed)] {
+        let fake = FakePreferencesRepository()
+        let pairs: [(any PreferencesRepository, any PreferencesRepository)] = [
+            (first, second), (first, named), (named, anotherNamed), (fake, fake),
+        ]
+        for (a, b) in pairs {
             a.set(.defaults)
             let entered = DispatchSemaphore(value: 0)
             let attempting = DispatchSemaphore(value: 0)
@@ -1204,9 +1241,11 @@ struct PreferenceTransactionTests {
             writers.maxConcurrentOperationCount = 2
             writers.addOperation {
                 _ = a.update { value in
-                    entered.signal()
-                    attempting.wait()
-                    _ = committed.wait(timeout: .now() + .milliseconds(100))
+                    if !value.showMenuBarExtra {
+                        entered.signal()
+                        attempting.wait()
+                        _ = committed.wait(timeout: .now() + .milliseconds(100))
+                    }
                     return value.with(lastRoute: "fines")
                 }
             }
@@ -1369,6 +1408,25 @@ struct ButtonControlSizeTests {
         }
     }
 
+    @Test("Deny has 4.5:1 label contrast at rest and throughout a hold", arguments: [
+        ColorScheme.light, .dark,
+    ])
+    func denyContrast(_ scheme: ColorScheme) {
+        var environment = EnvironmentValues()
+        environment.colorScheme = scheme
+        func luminance(_ color: Color) -> Float {
+            let rgb = color.resolve(in: environment)
+            #expect(rgb.opacity == 1)
+            return 0.2126 * rgb.linearRed + 0.7152 * rgb.linearGreen + 0.0722 * rgb.linearBlue
+        }
+        let colors = environment.theme.colors
+        let text = luminance(colors.textOnAccent)
+        for background in [colors.destructiveControl, colors.destructiveHoldFill] {
+            let surface = luminance(background)
+            #expect((max(text, surface) + 0.05) / (min(text, surface) + 0.05) >= 4.5)
+        }
+    }
+
     @Test("the label inherits the size the caller selects", arguments: [
         ControlSize.regular, .small, .mini,
     ])
@@ -1390,13 +1448,24 @@ import {Project}CoreTesting
 
 @Suite("Fake clock")
 struct FakeClockTests {
-    @Test("a pre-cancelled sleep throws without advancing the clock")
-    func cancelledSleepPreservesInstant() async throws {
+    @Test("non-positive sleeps preserve the current instant", arguments: [Duration.zero,
+        .seconds(-1)])
+    func nonPositiveSleep(duration: Duration) async throws {
+        let clock = try FakeClock()
+        try clock.advance(by: 2)
+        let start = clock.now()
+        try await clock.sleep(for: duration)
+        #expect(clock.now() == start)
+    }
+
+    @Test("a pre-cancelled sleep throws without advancing the clock", arguments: [Duration.zero,
+        .seconds(-1), .seconds(1)])
+    func cancelledSleepPreservesInstant(duration: Duration) async throws {
         let clock = try FakeClock()
         let start = clock.now()
         let sleeper = Task {
             withUnsafeCurrentTask { $0?.cancel() }
-            try await clock.sleep(for: .seconds(1))
+            try await clock.sleep(for: duration)
         }
         await #expect(throws: CancellationError.self) { try await sleeper.value }
         #expect(clock.now() == start)

@@ -52,7 +52,7 @@ nonisolated public final class UserDefaultsPreferencesRepository: PreferencesRep
 
     private struct State: Sendable {
         var subscribers: [UUID: Continuation] = [:]
-        var reportedFrameFallback = false
+        var reportedFallbacks: Set<String> = []
     }
 
     private final class Domain: Sendable {
@@ -78,8 +78,10 @@ nonisolated public final class UserDefaultsPreferencesRepository: PreferencesRep
     private static let domains = OSAllocatedUnfairLock(uncheckedState: Registry())
     private let domain: Domain
     private let defaults: OSAllocatedUnfairLock<UserDefaults>
-    /// Posted by a standalone store when it falls back without an application logger.
-    public static let windowFrameFallback = Notification.Name("preference.windowFrameFallback")
+    /// Posted by a standalone store when a stored window frame is unreadable.
+    public static let windowFrameFallback = fallbackNotification(for: PreferenceKeys.windowFrame)
+    /// Posted by a standalone store when its stored theme is unrecognized.
+    public static let themeFallback = fallbackNotification(for: PreferenceKeys.theme)
     private let logger: {Project}CoreCommon.Logger?
 
     public convenience init(logger: {Project}CoreCommon.Logger? = nil) {
@@ -164,7 +166,7 @@ nonisolated public final class UserDefaultsPreferencesRepository: PreferencesRep
 
     public var value: AppPreferences {
         let current = snapshot()
-        if current.fallback { reportFrameFallback() }
+        reportFallbacks(current.fallbacks)
         return current.value
     }
 
@@ -195,38 +197,50 @@ nonisolated public final class UserDefaultsPreferencesRepository: PreferencesRep
                 defaults.withLockUnchecked { write(value, to: $0) }
                 for subscriber in state.subscribers.values { subscriber.yield(value) }
             }
-            return (value: value, fallback: current.fallback)
+            return (value: value, fallbacks: current.fallbacks)
         }
-        if committed.fallback { reportFrameFallback() }
+        reportFallbacks(committed.fallbacks)
         return committed.value
     }
 
-    private func snapshot() -> (value: AppPreferences, fallback: Bool) {
+    private func snapshot() -> (value: AppPreferences, fallbacks: Set<String>) {
         domain.access.withLock { state in
-            let alreadyReported = state.reportedFrameFallback
+            let alreadyReported = state.reportedFallbacks
             let value = defaults.withLockUnchecked { read(from: $0, state: &state) }
-            return (value, state.reportedFrameFallback && !alreadyReported)
+            return (value, state.reportedFallbacks.subtracting(alreadyReported))
         }
     }
 
-    private func reportFrameFallback() {
-        if let logger {
-            logger.log(.preferenceFallback, [.preferenceKey(PreferenceKeys.windowFrame)])
-        } else {
-            NotificationCenter.default.post(name: Self.windowFrameFallback, object: self)
+    private static func fallbackNotification(for key: String) -> Notification.Name {
+        Notification.Name(key + "Fallback")
+    }
+
+    private func reportFallbacks(_ keys: Set<String>) {
+        for key in keys {
+            if let logger {
+                logger.log(.preferenceFallback, [.preferenceKey(key)])
+            } else {
+                NotificationCenter.default.post(name: Self.fallbackNotification(for: key),
+                    object: self)
+            }
         }
     }
 
     private func read(from suite: UserDefaults, state: inout State) -> AppPreferences {
+        var theme: ThemeMode?
+        if let stored = suite.object(forKey: PreferenceKeys.theme) {
+            theme = (stored as? String).flatMap(ThemeMode.init(rawValue:))
+            if theme == nil { state.reportedFallbacks.insert(PreferenceKeys.theme) }
+        }
         var frame: WindowLayout?
         if let stored = suite.object(forKey: PreferenceKeys.windowFrame) {
             frame = (stored as? Data).flatMap {
                 try? JSONDecoder().decode(WindowLayout.self, from: $0)
             }
-            if frame == nil { state.reportedFrameFallback = true }
+            if frame == nil { state.reportedFallbacks.insert(PreferenceKeys.windowFrame) }
         }
         return AppPreferences(
-            theme: ThemeMode(rawValue: suite.string(forKey: PreferenceKeys.theme) ?? "") ?? .system,
+            theme: theme ?? .system,
             firstRun: suite.object(forKey: PreferenceKeys.firstRun) as? Bool ?? true,
             showMenuBarExtra: suite.bool(forKey: PreferenceKeys.showMenuBarExtra),
             loginItemRequested: suite.bool(forKey: PreferenceKeys.loginItemRequested),
@@ -402,8 +416,8 @@ implementations = [
 wiring = "AppDependencies builds the two live stores once and passes the ports"
 notes = """
 The preference store takes its suite and structured logger. The app supplies the logger even
-before SDK startup. A standalone store without a logger posts windowFrameFallback once, after
-releasing its domain lock. The app passes its own suite; a test passes a suite it
+before SDK startup. A standalone store posts windowFrameFallback or themeFallback once per key,
+after releasing its domain lock. The app passes its own suite; a test passes a suite it
 creates and removes, so no test reads another test's values. A feature never constructs a store: it
 receives the port.
 """
@@ -458,7 +472,7 @@ yield. `Bookmark Lifetime:` is required on the bookmark store and states the sta
 responsibility = "the two ports' UserDefaults implementation"
 collaborators = "the injected suite, the key enums and the stream consumer"
 forbidden = "a business rule, an inline literal, a surface obtained from the SDK object and a second source of truth"
-state = "the suite, shared domain writer and access locks, fallback flag and one continuation per subscription"
+state = "the suite, shared domain writer and access locks, reported fallback keys and one continuation per subscription"
 error_handling = "an unreadable value falls back to the default and is logged once"
 test_double = "a fresh suite, or the app's fakes"
 
@@ -481,7 +495,7 @@ files = [
     "a bookmark round-trip and a stale bookmark",
     "an equal write reaches each open subscription to its domain once",
     "independent updates can read each other's committed values",
-    "a corrupt frame logs its fallback once across readers of the domain",
+    "a corrupt frame and an unrecognized theme each log one fallback across readers of the domain",
     "a subscription opened after an earlier reader's task was cancelled still receives later writes",
 ]
 
