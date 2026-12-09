@@ -201,12 +201,14 @@ stdlib = [
   "import ipaddress",
   "import itertools",
   "import json",
+  "import logging",
   "import os",
   "import re",
   "import selectors",
   "import signal",
   "import socket",
   "import string",
+  "import subprocess",
   "import sys",
   "import threading",
   "import time",
@@ -235,6 +237,7 @@ first_party = [
   "from {worker_package}.constants.worker_contract import CONTROL_PATH_TOOL_EXTRACT, CONTROL_PATH_TOOL_OCR, CONTROL_PATH_TOOL_RENDER",
   "from {worker_package}.infrastructure.config.settings import child_environment",
   "from {worker_package}.infrastructure.ocr.constants import TESSERACT_ARGV",
+  "from {worker_package}.observability.logging_setup import log_event",
 ]
 
 [imports.rules]
@@ -242,7 +245,7 @@ layer = "api imports application and the contract constants; application imports
 never = "no heavy library at module level, no httpx in a tool module, no api import from application or infrastructure, no model-provider import"
 egress_proxy = "the render adapter's egress proxy is standard library only: socket, selectors and threading, with re and time for its bounded request-head parse"
 host_mapping = "the render adapter maps a host with idna.uts46_remap (the UTS 46 IDNA mapping table, nontransitional, no STD3 rules), as WHATWG and the browser do, checks an xn-- label by decoding it and remapping the result unchanged, and reads a host ending in a number as WHATWG IPv4 with unicodedata and the standard library only; idna is the HTTP client's own dependency, declared in pyproject.toml and owned by infrastructure/browser/playwright_renderer.py alone"
-helper = "the render helper is this interpreter started with asyncio.create_subprocess_exec and a fixed argv; it speaks one ensure_ascii=False UTF-8 JSON line per message over its stdin and stdout, and its environment is infrastructure/config/settings.py child_environment() (the seven CHILD_ENV_NAMES, the one environment read beside Settings, configuration/env.toml) plus its own PYTHONPATH import root; its browser and the OCR CLI get child_environment() alone. The Docling helper is started the same way, with the same environment, and reads one ASCII JSON head line and the document's bytes from stdin and answers one ASCII JSON object on stdout"
+helper = "the render helper is this interpreter started with asyncio.create_subprocess_exec and a fixed argv; it speaks one ensure_ascii=False UTF-8 JSON line per message over its stdin and stdout, and its environment is infrastructure/config/settings.py child_environment() (the seven CHILD_ENV_NAMES, the one environment read beside Settings, configuration/env.toml) plus its own PYTHONPATH import root; its browser, the render cleanup's ps listing and the OCR CLI get child_environment() alone. The Docling helper is started the same way, with the same environment, and reads one ASCII JSON head line and the document's bytes from stdin and answers one ASCII JSON object on stdout"
 cross_layer = "absolute imports from the {worker_package} package root"
 
 [forbidden]
@@ -253,7 +256,7 @@ shell = "shell=True, a caller-controlled argv or an unbounded subprocess"
 download = "accept_downloads=True, a media/font request allowed, or a navigation to a URL other than the checked one"
 page_egress = "a rendered page left a non-HTTP network API, a worker, a new window or a payment request: a global of _DISABLE_BROWSER_APIS_SCRIPT kept (WebSocket, WebSocketStream, WebTransport, RTCPeerConnection, webkitRTCPeerConnection, Worker, SharedWorker, open, PaymentRequest), the init script registered before route_web_socket, the WebRTC UDP policy flag missing, or a WebSocket route handler that calls close() or connect_to_server()"
 browser_egress = "a Chromium launched around the egress proxy: any of the five _launch_args flags missing (--proxy-server on the per-render loopback port, --proxy-bypass-list=<-loopback>, --disable-quic, the WebRTC UDP policy flag, --host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1), a host or address written into a launch flag, a proxy left listening after its render, or a proxy connection left open after it"
-helper = "a render or a Docling conversion run in the worker process or one of its threads, a helper, a browser or an OCR CLI that inherits the worker's environment (a {PROJECT}_ key or a signing secret in it), a page evaluated without the supervisor's bound, or a helper left running past its bound, after a cancelled render or extraction, or past the lifespan's DoclingExtractor.close(), instead of killed and reaped"
+helper = "a render or a Docling conversion run in the worker process or one of its threads, a helper, a browser, a process-table listing or an OCR CLI that inherits the worker's environment (a {PROJECT}_ key or a signing secret in it), a page evaluated without the supervisor's bound, or a helper left running past its bound, after a cancelled render or extraction, or past the lifespan's DoclingExtractor.close(), instead of killed and reaped"
 unbounded_output = "a tool output read whole before its cap applies: OCR stdout captured to its end or stderr piped and kept, a page's text or outline transferred out of the browser uncapped, or every table of a document copied before the shared cell and text budget applies"
 proxy_egress = "an egress proxy that reaches anything but the checked upstream: a bind other than 127.0.0.1 port 0, an upstream taken from the request instead of (checked_address, or the URL's own IP literal, and the checked port), a DNS name resolved anywhere in the render, a refused request that opened an upstream socket, a CONNECT accepted on an http render or a plain request on an https render, a prefetch, prerender, Upgrade or chunked request forwarded, a hop-by-hop field or a field a Connection header names forwarded, a header value with a control byte accepted, a second request relayed on one connection, an answer dropped after the browser half-closed a complete request, or a request head read without its byte and time bounds"
 model = "any model call, summary or classification of extracted text (L-111)"
@@ -1209,6 +1212,7 @@ import contextlib
 import importlib
 import ipaddress
 import json
+import logging
 import os
 import re
 import selectors
@@ -1253,6 +1257,7 @@ from {worker_package}.constants.tools import (
     RENDER_PROXY_SHUTDOWN_SECONDS,
 )
 from {worker_package}.infrastructure.config.settings import child_environment
+from {worker_package}.observability.logging_setup import log_event
 
 _HTTP_SCHEME: Final[str] = "http"
 _HTTPS_SCHEME: Final[str] = "https"
@@ -2712,13 +2717,15 @@ async def _await_reply(
     return reply
 
 
-async def _reap(process: asyncio.subprocess.Process) -> None:
-    """Waits until the killed child is reaped, a cancellation included.
+async def _reap(helper: asyncio.subprocess.Process) -> None:
+    """Kills and reaps the helper as one task that holds back a cancellation.
 
-    The wait runs as its own task, and a cancellation that arrives while it runs is held and
-    raised again only once the child has exited, so no caller hears of it before the reap.
+    The kill and the wait run as one task of their own, and a cancellation that arrives while it
+    runs, a second one included, is held and raised again only once the helper has exited. So no
+    cancellation cuts the kill between its SIGSTOP and its SIGKILL, and no caller hears of one
+    before the reap.
     """
-    reaping = asyncio.create_task(process.wait())
+    reaping = asyncio.create_task(_kill_and_wait(helper))
     held: asyncio.CancelledError | None = None
     while not reaping.done():
         try:
@@ -2732,6 +2739,11 @@ async def _reap(process: asyncio.subprocess.Process) -> None:
 
 def _process_table() -> list[tuple[int, int, int]]:
     """Reads each process's id, parent id and group id, skipping what it cannot read.
+
+    It runs in a worker thread, never on the event loop. The ps child gets child_environment()
+    alone, as every child the worker starts does, so no worker key or secret reaches it. A table
+    that cannot be read is logged as render_process_table_unavailable, since the groups it would
+    have shown are then left running.
 
     Returns:
         One (pid, ppid, pgid) row per process: from /proc where Linux mounts it, else from one ps
@@ -2753,10 +2765,17 @@ def _process_table() -> list[tuple[int, int, int]]:
             _PS_COMMAND,
             capture_output=True,
             check=True,
+            env=child_environment(),
             text=True,
             timeout=RENDER_HELPER_TREE_TIMEOUT_SECONDS,
         ).stdout
     except (OSError, subprocess.SubprocessError):
+        log_event(
+            "render_process_table_unavailable",
+            level=logging.WARNING,
+            status="failed",
+            error_code=ToolUnavailableError.CODE,
+        )
         return rows
     for line in listing.splitlines():
         try:
@@ -2822,16 +2841,19 @@ def _kill_groups(group: int) -> bool:
     return True
 
 
-def _kill(helper: asyncio.subprocess.Process) -> None:
-    """Kills the helper's POSIX session and each process group it started, then reaps.
+async def _kill(helper: asyncio.subprocess.Process) -> None:
+    """Kills the helper's POSIX session and each process group reachable from it.
 
     Playwright's driver starts Chromium in a session of its own, outside the helper's group, so
-    a forced cleanup kills every group a member of the helper's group started before it kills
-    the helper's group. The session is killed even when the helper itself has exited, since a
-    descendant can still hold its stdout open, and its id stays reserved while any member lives.
-    A helper already reaped whose stdout has ended is never signalled, as its id may be reused,
-    and _end_helper kills each helper once. A double, a platform without process groups or a
-    refused group signal falls back to killing the helper alone, and only while it runs.
+    a forced cleanup kills every group the process table shows a member of the helper's group
+    started, then the helper's group; the table is read in a worker thread, off the event loop.
+    A group the table cannot show is not reached: the table itself unreadable (logged), or a
+    driver that exited first, so its browser has no parent link left to follow. The session is
+    killed even when the helper itself has exited, since a descendant can still hold its stdout,
+    and its id stays reserved while any member lives. A helper already reaped whose stdout has
+    ended is never signalled, as its id may be reused, and _end_helper kills each helper once. A
+    double, a platform without process groups or a refused group signal falls back to killing
+    the helper alone, and only while it runs.
 
     Args:
         helper: The helper process the supervisor started in its own POSIX session.
@@ -2843,7 +2865,7 @@ def _kill(helper: asyncio.subprocess.Process) -> None:
         and isinstance(helper, asyncio.subprocess.Process)  # type: ignore[redundant-expr]
         and helper.pid > 0
         and hasattr(os, "killpg")
-        and _kill_groups(helper.pid)
+        and await asyncio.to_thread(_kill_groups, helper.pid)
     ):
         return
     if helper.returncode is None:
@@ -2851,21 +2873,40 @@ def _kill(helper: asyncio.subprocess.Process) -> None:
             helper.kill()
 
 
-async def _end_helper(helper: asyncio.subprocess.Process, *, answered: bool) -> None:
-    """Reaps the helper; an answered one gets a bounded wait to exit.
+async def _kill_and_wait(helper: asyncio.subprocess.Process) -> None:
+    """Kills the helper's groups, then waits for the helper's own exit.
 
-    The kill and the reap run in finally, and the reap holds back a cancellation until the
-    helper has exited, so a render cancelled at any point still kills and reaps its helper before
-    the cancellation goes on. The kill reaches the helper's session, descendants holding its pipes
-    included, and the browser's own process group, even once the helper itself has exited.
+    Only the helper is this process's child to reap; a killed driver or browser is reparented
+    to the init process, which reaps it, so a container runs an init as its PID 1.
+
+    Args:
+        helper: The helper process the supervisor started in its own POSIX session.
+    """
+    await _kill(helper)
+    await helper.wait()
+
+
+async def _end_helper(helper: asyncio.subprocess.Process, *, answered: bool) -> None:
+    """Reaps the helper; an answered one gets a bounded wait to exit and close stdout.
+
+    An answered helper gets RENDER_HELPER_EXIT_SECONDS to exit and close its stdout, so a normal
+    exit is seen whole and the kill then signals no group whose id may already be free. The kill
+    and the reap run in finally as one task that holds a cancellation back until the helper has
+    exited, so a render cancelled at any point still kills and reaps its helper before the
+    cancellation goes on. The kill reaches the helper's session, descendants holding its pipes
+    included, and each group reachable from it, even once the helper itself has exited; the
+    helper is reaped here, and the init process reaps the descendants the kill orphaned.
     """
     try:
-        if answered and helper.returncode is None:
-            with contextlib.suppress(TimeoutError):
+        if answered:
+            # The bound passed (TimeoutError) or the pipe's read failed: either way, the kill.
+            with contextlib.suppress(OSError):
                 async with asyncio.timeout(RENDER_HELPER_EXIT_SECONDS):
                     await helper.wait()
+                    if helper.stdout is not None:
+                        while await helper.stdout.read(RENDER_HELPER_MAX_REPLY_BYTES):
+                            pass
     finally:
-        _kill(helper)
         await _reap(helper)
 
 
@@ -3965,7 +4006,9 @@ check = """
 ✅ ports are Protocols named for the capability; models are frozen dataclasses
 ✅ each adapter lazy-imports its one heavy library or runs its one fixed CLI
 ✅ every render runs in a fresh helper process whose environment holds no {PROJECT}_ key or secret, and so does the OCR CLI
-✅ the worker bounds the helper's launch and then its page time (script plus wait), then kills and reaps its whole POSIX session in finally, with every process group a member of it started (Chromium's own session included), so descendants cannot hold stdout open, no browser outlives a forced cleanup and a cancelled render reaps it too
+✅ the worker bounds the helper's launch and then its page time (script plus wait), then in finally kills the helper's POSIX session and each process group the process table shows a member of it started (Chromium's own session included) and reaps the helper, so descendants cannot hold stdout open and a cancelled render reaps it too; the killed driver and browser are reaped by the container's init as PID 1, and a table that cannot be read (logged as render_process_table_unavailable) or a driver that exited first leaves a browser the table cannot reach, which the container's PID namespace and cgroup bound
+✅ the process table is read in a worker thread, never on the event loop, inside the one task that kills and reaps the helper and holds back every cancellation until the reap; its ps listing gets child_environment() alone and RENDER_HELPER_TREE_TIMEOUT_SECONDS
+✅ an answered helper gets RENDER_HELPER_EXIT_SECONDS to exit and close its stdout, so a normal exit is never signalled after its reap
 ✅ helper messages are ensure_ascii=False UTF-8 JSON, and RENDER_HELPER_MAX_REQUEST_BYTES/REPLY_BYTES hold the worst case of every capped field
 ✅ the page's title, text and outline are capped in an isolated world before transfer; the final URL is read once, checked and answered
 ✅ OCR stdout is read within TESSERACT_MAX_OUTPUT_BYTES and stderr discarded; a document's tables share one cell and text budget

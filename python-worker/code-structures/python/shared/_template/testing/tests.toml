@@ -12,7 +12,7 @@
 [metadata]
 category = "tests"
 layer = "shared"
-description = "The test modules that exercise these failure paths: a retried start while STARTING, a stop while STOPPING and while STARTING, a speech failure after the media leg attached, a detach failure during stop, an opened webhook that still lets start succeed, the webhook 5xx/429/4xx retry rules, a backend base URL with a path, the 401/401/503 control answers through the real app factory, a speech stream that closes cleanly versus errors or ends unexpectedly while LIVE, a lifecycle body with call_id, the polling speech adapter, the telephony adapter's two posts through the one HTTP owner, the render adapter's CDP guard, loopback egress proxy and supervised helper process, the three tool routes, ToolService and the OCR adapter, and the contract tests. The signing vector, product log-field allow-list and inline-source backend_string_constants parser units are worker-only. Protocol-version and tool-path parity modules are emitted only when rust-backend is active. HTTP shutdown races use local socket pairs and loopback listeners, the render egress-proxy tests use loopback sockets, and the lifespan module's SIGTERM test runs the real uvicorn CLI as a child process on a 127.0.0.1 port. The render supervisor and OCR adapter use stand-in child processes of the test interpreter."
+description = "The test modules that exercise these failure paths: a retried start while STARTING, a stop while STOPPING and while STARTING, a speech failure after the media leg attached, a detach failure during stop, a provider outage whose stale legs a start at the session limit releases once the provider recovers, an opened webhook that still lets start succeed, the webhook 5xx/429/4xx retry rules, a backend base URL with a path, the 401/401/503 control answers through the real app factory, a speech stream that closes cleanly versus errors or ends unexpectedly while LIVE, a lifecycle body with call_id, the polling speech adapter, the telephony adapter's two posts through the one HTTP owner, the render adapter's CDP guard, loopback egress proxy and supervised helper process, the three tool routes, ToolService and the OCR adapter, and the contract tests. The signing vector, product log-field allow-list and inline-source backend_string_constants parser units are worker-only. Protocol-version and tool-path parity modules are emitted only when rust-backend is active. HTTP shutdown races use local socket pairs and loopback listeners, the render egress-proxy tests use loopback sockets, and the lifespan module's SIGTERM test runs the real uvicorn CLI as a child process on a 127.0.0.1 port. The render supervisor and OCR adapter use stand-in child processes of the test interpreter."
 language = "python"
 python_kind = "module"
 
@@ -190,6 +190,61 @@ async def _start_second(service: MediaSessionService) -> MediaSession:
         ),
         1,
     )
+
+
+async def _start_call(service: MediaSessionService, call: str) -> MediaSession:
+    """Starts a session for one named synthetic call, bounded so no gated leg hangs.
+
+    Args:
+        service: The service under test.
+        call: The synthetic call id; the correlation id is derived from it.
+
+    Returns:
+        The session the service returns.
+    """
+    return await asyncio.wait_for(
+        service.start_session(
+            call_id=CallSessionId(call),
+            correlation_id=CorrelationId(f"corr-{call}"),
+            language="en-GB",
+            stream_url=_STREAM_URL,
+        ),
+        1,
+    )
+
+
+async def _fail_starts_in_an_outage(
+    service: MediaSessionService, count: int
+) -> set[MediaSessionId]:
+    """Starts calls while the transport refuses every attach and detach.
+
+    Args:
+        service: The service under test, over a transport refusing both calls.
+        count: How many calls to start; each start fails.
+
+    Returns:
+        The failed sessions' ids; each rollback was refused, so each media leg stays tracked.
+    """
+    for index in range(count):
+        with pytest.raises(MediaLegFailedError):
+            await _start_call(service, f"call-down-{index}")
+    return set(service._media_attached)
+
+
+async def _stop_with_a_refused_detach(service: MediaSessionService, call: str) -> MediaSessionId:
+    """Starts one call and stops it while the transport refuses its detach.
+
+    Args:
+        service: The service under test, over a transport refusing every detach.
+        call: The synthetic call id.
+
+    Returns:
+        The FAILED session's id; its media leg stays tracked and holds a slot.
+    """
+    session = await _start_call(service, call)
+    failed = await service.stop_session(session_id=session.media_session_id)
+    assert failed.state is MediaSessionState.FAILED
+    return session.media_session_id
 
 
 def _relay_of(service: MediaSessionService, session: MediaSession) -> asyncio.Task[None]:
@@ -876,6 +931,59 @@ async def test_stop_drain_timeout_does_not_cancel_the_failure_release(
     assert registry.live_count == 0
 
 
+async def test_a_draining_stop_answers_failed_after_64_later_ends_evict_others(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """L-127(1): a stop draining while its session fails keeps the record it answers.
+
+    The post the stop drains fails, so the relay fails the session, and sixty-four later sessions
+    end before the stop reads it again; the stop retains that record, so it answers FAILED, never
+    SessionNotFoundError, and the record is evicted only once the stop has answered.
+    """
+    monkeypatch.setattr(media_session_service, "RELAY_DRAIN_SECONDS", 5.0)
+    speech = FakeSpeech(
+        segments=[TranscriptSegment(step_index=0, text="invented", is_final=True)],
+    )
+    sink = _FailingSink()
+    registry = SessionRegistry()
+    service = _service(
+        transport=FakeMediaTransport(),
+        speech=speech,
+        sink=sink,
+        registry=registry,
+        clock=FrozenClock(),
+    )
+    drain_started = asyncio.Event()
+    original_drain = service._drain_relay
+
+    async def _observed_drain(session_id: MediaSessionId) -> int:
+        drain_started.set()
+        return await original_drain(session_id)
+
+    monkeypatch.setattr(service, "_drain_relay", _observed_drain)
+    session = await _start(service)
+    await asyncio.wait_for(sink.segment_started.wait(), 1)
+    stop_task = asyncio.create_task(service.stop_session(session_id=session.media_session_id))
+    await asyncio.wait_for(drain_started.wait(), 1)
+    sink.release.set()
+    await asyncio.wait_for(sink.failed_event.wait(), 1)
+    assert not stop_task.done()
+    for index in range(MAX_REMEMBERED_TERMINAL_SESSIONS):
+        later = registry.open(
+            call_id=CallSessionId(f"call-later-{index:04d}"),
+            correlation_id=CorrelationId(f"corr-later-{index:04d}"),
+            language="en-GB",
+            at_ms=2 + index,
+        )
+        registry.mark_failed(session_id=later.media_session_id, at_ms=2 + index)
+
+    answered = await asyncio.wait_for(stop_task, 1)
+
+    assert answered.media_session_id == session.media_session_id
+    assert answered.state is MediaSessionState.FAILED
+    assert registry.find(session_id=session.media_session_id) is None
+
+
 async def test_shutdown_fails_every_non_terminal_session() -> None:
     """L-127(4): shutdown releases legs, marks FAILED, sends failed best-effort."""
     transport = FakeMediaTransport()
@@ -1524,6 +1632,205 @@ async def test_a_failed_release_holds_its_admission_slot_until_it_is_released() 
         )
     assert stopped.state is MediaSessionState.CLOSED
     assert [task for task in asyncio.all_tasks() if task is not asyncio.current_task()] == []
+
+
+async def test_a_start_at_the_limit_reclaims_the_slots_an_outage_left_held() -> None:
+    """L-126(3): once the provider recovers, a start at the limit frees stale slots.
+
+    Four starts fail while the provider refuses every call, and each refused rollback leaves its
+    media leg tracked and its slot held; once the provider is back, three starts go live and no
+    failed session holds a slot.
+    """
+    transport = FakeMediaTransport(fail_attach=True, fail_detach=True)
+    service = _service(
+        transport=transport,
+        speech=FakeSpeech(),
+        sink=RecordingTranscriptSink(),
+        registry=SessionRegistry(),
+        clock=FrozenClock(),
+        session_limit=4,
+    )
+    stale = await _fail_starts_in_an_outage(service, 4)
+    assert len(stale) == 4
+    assert service._held_count() == 4
+    assert transport.open_legs == set()
+
+    transport._fail_attach = False
+    transport._fail_detach = False
+    live = [await _start_call(service, f"call-up-{index}") for index in range(3)]
+
+    live_ids = {session.media_session_id for session in live}
+    try:
+        assert [session.state for session in live] == [MediaSessionState.LIVE] * 3
+        assert sorted(transport.detached) == sorted(stale)
+        assert set(service._media_attached) == live_ids
+        assert set(service._speech_started) == live_ids
+        assert service._held_count() == 3
+    finally:
+        await asyncio.wait_for(service.shutdown(), 1)
+
+
+async def test_a_start_at_the_limit_in_an_outage_is_refused_and_keeps_the_legs(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """While the provider is down, the retried releases fail and the start is refused.
+
+    The start at the limit retries each stale leg's release once and logs one allow-listed
+    release failure per session; every leg stays tracked for a later release.
+    """
+    caplog.set_level(logging.INFO)
+    transport = FakeMediaTransport(fail_attach=True, fail_detach=True)
+    registry = SessionRegistry()
+    service = _service(
+        transport=transport,
+        speech=FakeSpeech(),
+        sink=RecordingTranscriptSink(),
+        registry=registry,
+        clock=FrozenClock(),
+        session_limit=4,
+    )
+    stale = await _fail_starts_in_an_outage(service, 4)
+    detaches = transport.detach_calls
+    caplog.clear()
+
+    with pytest.raises(SessionLimitReachedError):
+        await _start_call(service, "call-0005")
+
+    assert transport.detach_calls == detaches + 4
+    assert set(service._media_attached) == stale
+    assert service._held_count() == 4
+    assert registry.find_by_call(call_id=CallSessionId("call-0005")) is None
+    records = [r for r in caplog.records if r.getMessage() == "media_session_release_failed"]
+    assert len(records) == 4
+    for record in records:
+        fields = getattr(record, "fields", {})
+        assert set(fields) == {"correlation_id", "status", "error_code"}
+        assert fields["error_code"] == MediaLegFailedError.CODE
+    transport._fail_detach = False
+    await asyncio.wait_for(service.shutdown(), 1)
+    assert service._held_count() == 0
+
+
+async def test_concurrent_starts_of_one_call_at_the_limit_share_each_release() -> None:
+    """Two starts of one call at the limit share each stale release and one session.
+
+    Both starts wait on the same gated detach of each stale leg; once it lands, the first opens
+    the call's session and the second, reading the call again after its wait, answers that
+    session, so no stale leg is detached twice and the call is attached once.
+    """
+    transport = FakeMediaTransport(fail_detach=True)
+    service = _service(
+        transport=transport,
+        speech=FakeSpeech(),
+        sink=RecordingTranscriptSink(),
+        registry=SessionRegistry(),
+        clock=FrozenClock(),
+        session_limit=2,
+    )
+    for index in range(2):
+        await _stop_with_a_refused_detach(service, f"call-old-{index}")
+    transport._fail_detach = False
+    gate = asyncio.Event()
+    transport.detach_gate = gate
+    detaches = transport.detach_calls
+    first = asyncio.create_task(_start_call(service, "call-0003"))
+    second = asyncio.create_task(_start_call(service, "call-0003"))
+    try:
+        for _ in range(10):
+            await asyncio.sleep(0)
+        assert transport.detach_calls == detaches + 2
+        assert not first.done()
+        assert not second.done()
+    finally:
+        gate.set()
+    first_view, second_view = await asyncio.gather(first, second)
+
+    try:
+        assert second_view.media_session_id == first_view.media_session_id
+        assert transport.detach_calls == detaches + 2
+        assert len(transport.attached) == 3
+        assert service._held_count() == 1
+    finally:
+        await asyncio.wait_for(service.shutdown(), 1)
+
+
+async def test_a_start_waiting_on_stale_releases_opens_nothing_once_shutdown_began() -> None:
+    """L-127(4): a start whose retried releases outlast a shutdown's start is refused.
+
+    The shutdown never saw that start, so the start opens no leg once its wait ends: the call
+    gets no session, nothing stays open and no slot is held after the shutdown.
+    """
+    transport = FakeMediaTransport(fail_detach=True)
+    registry = SessionRegistry()
+    service = _service(
+        transport=transport,
+        speech=FakeSpeech(),
+        sink=RecordingTranscriptSink(),
+        registry=registry,
+        clock=FrozenClock(),
+        session_limit=1,
+    )
+    await _stop_with_a_refused_detach(service, "call-old")
+    transport._fail_detach = False
+    gate = asyncio.Event()
+    transport.detach_gate = gate
+    transport.detach_started.clear()
+    start = asyncio.create_task(_start_call(service, "call-0002"))
+    await asyncio.wait_for(transport.detach_started.wait(), 1)
+    shutdown = asyncio.create_task(service.shutdown())
+    try:
+        for _ in range(5):
+            await asyncio.sleep(0)
+        assert not start.done()
+        assert not shutdown.done()
+    finally:
+        gate.set()
+
+    with pytest.raises(SessionLimitReachedError):
+        await start
+    await asyncio.wait_for(shutdown, 1)
+
+    assert registry.find_by_call(call_id=CallSessionId("call-0002")) is None
+    assert len(transport.attached) == 1
+    assert transport.open_legs == set()
+    assert service._held_count() == 0
+
+
+async def test_a_start_at_the_limit_reclaims_the_leg_of_an_evicted_failed_session() -> None:
+    """A failed session evicted past 64 closes still frees its slot at the limit.
+
+    Its record leaves the registry, but its media leg stays tracked with the session it belongs
+    to, so the start that next meets the limit detaches that leg and is admitted.
+    """
+    transport = FakeMediaTransport(fail_detach=True)
+    registry = SessionRegistry()
+    service = _service(
+        transport=transport,
+        speech=FakeSpeech(),
+        sink=RecordingTranscriptSink(),
+        registry=registry,
+        clock=FrozenClock(),
+        session_limit=2,
+    )
+    evicted = await _stop_with_a_refused_detach(service, "call-old")
+    transport._fail_detach = False
+    for index in range(MAX_REMEMBERED_TERMINAL_SESSIONS):
+        later = await _start_call(service, f"call-{index:04d}")
+        closed = await service.stop_session(session_id=later.media_session_id)
+        assert closed.state is MediaSessionState.CLOSED
+    assert registry.find(session_id=evicted) is None
+    assert evicted in service._media_attached
+    await _start_call(service, "call-live")
+
+    admitted = await _start_call(service, "call-next")
+
+    try:
+        assert admitted.state is MediaSessionState.LIVE
+        assert evicted not in service._media_attached
+        assert transport.detached.count(evicted) == 1
+        assert service._held_count() == 2
+    finally:
+        await asyncio.wait_for(service.shutdown(), 1)
 
 
 async def test_a_start_stopped_mid_attach_holds_its_slot_until_its_late_leg_is_released() -> None:
@@ -2963,8 +3270,9 @@ class _LossyLegs:
     """An idempotent provider double that can lose an answer or refuse a call.
 
     A call named in lost is applied and then its answer is dropped, as when the provider acted
-    but the reply never arrived; a call named in unreachable is refused before it is applied.
-    Each name is consumed by the first such call.
+    but the reply never arrived; the first such call consumes the name. A call named in
+    unreachable is refused before it is applied, every time until the test removes the name, as
+    while the provider is down.
     """
 
     def __init__(self) -> None:
@@ -2984,7 +3292,6 @@ class _LossyLegs:
             PortUnavailableError: the call was scripted as unreachable.
         """
         if call in self.unreachable:
-            self.unreachable.discard(call)
             raise PortUnavailableError()
 
     def _answer(self, call: str) -> None:
@@ -3104,10 +3411,11 @@ async def test_shutdown_releases_a_leg_whose_open_answer_and_rollback_were_lost(
     open_call: str,
     release_call: str,
 ) -> None:
-    """L-127(4): a lost open answer and a failed rollback leave the leg to shutdown.
+    """L-127(4): a lost open answer and a failed rollback leave the leg tracked.
 
-    The leg stays tracked and holds the only slot after the failed start, and shutdown's
-    release closes it at the provider.
+    The leg stays tracked and holds the only slot after the failed start, a start at the limit
+    meets the provider still down and is refused, and shutdown's release closes the leg once the
+    provider is back.
     """
     provider = _LossyLegs()
     provider.lost.add(open_call)
@@ -3124,6 +3432,8 @@ async def test_shutdown_releases_a_leg_whose_open_answer_and_rollback_were_lost(
     assert service._held_count() == 1
     with pytest.raises(SessionLimitReachedError):
         await _start_second(service)
+    assert service._held_count() == 1
+    provider.unreachable.clear()
     await asyncio.wait_for(service.shutdown(), 1)
     assert provider.media == set()
     assert provider.speech == set()
@@ -7096,9 +7406,11 @@ import contextlib
 import importlib
 import io
 import json
+import logging
 import os
 import signal
 import socket
+import subprocess
 import sys
 import threading
 from collections.abc import Callable, Iterator, Mapping, Sequence
@@ -7729,6 +8041,16 @@ def _recorded_tree(pid_file: Path) -> tuple[int, int, int, int]:
     """Reads the recorded helper, driver and browser pids and the browser's group."""
     helper_pid, driver, browser, browser_group = pid_file.read_text().split()
     return int(helper_pid), int(driver), int(browser), int(browser_group)
+
+
+async def _wait_until_spawned(
+    spawned: list[asyncio.subprocess.Process],
+) -> asyncio.subprocess.Process:
+    """Waits by event-loop turns until the supervisor has started its one helper."""
+    while not spawned:  # noqa: ASYNC110  # the spawn recorder exposes no event
+        await asyncio.sleep(0)
+    [helper] = spawned
+    return helper
 
 
 def _recorded_pids(pid_file: Path) -> tuple[int, int]:
@@ -9661,10 +9983,11 @@ async def test_a_helper_that_exited_after_answering_has_its_session_killed_once(
 ) -> None:
     """An answered helper that exited 0 while a child holds stdout still loses it.
 
-    _end_helper runs only once the helper's exit is seen, so the kill meets a helper that already
-    has a return code: it still stops and then kills the session once, or the child outlives the
-    render.
+    _end_helper runs only once the helper's exit is seen, and the child keeps stdout open past
+    the exit grace, so the kill meets a helper that already has a return code but no ended
+    output: it still stops and then kills the session once, or the child outlives the render.
     """
+    monkeypatch.setattr(playwright_renderer, "RENDER_HELPER_EXIT_SECONDS", 0.2)
     pid_file = tmp_path / "helper.pids"
     monkeypatch.setattr(
         playwright_renderer,
@@ -9758,23 +10081,59 @@ def test_the_process_table_reads_proc_stat_rows(
 
 
 @pytest.mark.parametrize(
-    ("script", "expected"),
-    [
-        ("print(' 7  1  7'); print('junk'); print('8 7 9')", [(7, 1, 7), (8, 7, 9)]),
-        ("raise SystemExit(1)", []),
-    ],
+    ("status", "expected", "warnings"),
+    [(0, [(7, 1, 7), (8, 7, 9)], 0), (1, [], 1)],
 )
 def test_the_process_table_falls_back_to_one_ps_listing(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
-    script: str,
+    caplog: pytest.LogCaptureFixture,
+    settings: Settings,
+    status: int,
     expected: list[tuple[int, int, int]],
+    warnings: int,
 ) -> None:
-    """Without /proc the table is one ps listing; bad rows and a failed run add none."""
+    """Without /proc the table is one ps listing, run with child_environment() alone.
+
+    Bad rows and a failed run add none, and a failed run is logged with allow-listed fields
+    only. The stand-in listing is a shell that records its environment: it equals that of a
+    shell given child_environment(), so no worker key, secret or coverage hook reaches it, and
+    the bound is generous because the stand-in, not the bound, is under test here.
+    """
+    caplog.set_level(logging.WARNING)
+    monkeypatch.setenv("UNRELATED_SERVICE_TOKEN", "unrelated-token-value")
+    listing, control = tmp_path / "listing.env", tmp_path / "control.env"
+    script = f"/usr/bin/env > \"$1\"; printf '%s\\n' ' 7  1  7' junk '8 7 9'; exit {status}"
     monkeypatch.setattr(playwright_renderer, "_PROC_ROOT", tmp_path / "absent")
-    monkeypatch.setattr(playwright_renderer, "_PS_COMMAND", (sys.executable, "-c", script))
+    monkeypatch.setattr(
+        playwright_renderer, "_PS_COMMAND", ("/bin/sh", "-c", script, "sh", str(listing))
+    )
+    monkeypatch.setattr(playwright_renderer, "RENDER_HELPER_TREE_TIMEOUT_SECONDS", _PROMPT_SECONDS)
 
     assert playwright_renderer._process_table() == expected
+
+    subprocess.run(  # noqa: S603  # a fixed argv with an absolute path
+        ("/bin/sh", "-c", '/usr/bin/env > "$1"', "sh", str(control)),
+        check=True,
+        env=child_environment(),
+        timeout=_PROMPT_SECONDS,
+    )
+    seen = set(listing.read_text().splitlines())
+    assert seen == set(control.read_text().splitlines())
+    secrets = {
+        settings.worker_webhook_secret.get_secret_value(),
+        settings.worker_control_secret.get_secret_value(),
+        "unrelated-token-value",
+    }
+    assert not [line for line in seen if line.startswith(("{PROJECT}_", "COV_CORE_"))]
+    assert not [line for line in seen if any(secret in line for secret in secrets)]
+    records = [r for r in caplog.records if r.getMessage() == "render_process_table_unavailable"]
+    assert len(records) == warnings
+    for record in records:
+        assert getattr(record, "fields", {}) == {
+            "status": "failed",
+            "error_code": ToolUnavailableError.CODE,
+        }
 
 
 def test_started_groups_follow_each_child_group_but_never_the_workers_own(
@@ -9794,6 +10153,148 @@ def test_started_groups_follow_each_child_group_but_never_the_workers_own(
     monkeypatch.setattr(playwright_renderer, "_process_table", lambda: table)
 
     assert playwright_renderer._started_groups(100) == [200, 300]
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX process-group regression")
+async def test_an_answered_helper_whose_output_ends_after_its_exit_is_never_signalled(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An answered helper whose output ends after its exit is never signalled.
+
+    The exit grace waits for the end of the helper's output too, so the kill finds the helper
+    reaped with its output ended and sends no signal to a group whose id may already be free.
+    """
+    helper = await asyncio.create_subprocess_exec(
+        sys.executable,
+        "-I",
+        "-S",
+        "-c",
+        "pass",
+        stdin=asyncio.subprocess.DEVNULL,
+        stdout=asyncio.subprocess.PIPE,
+        start_new_session=True,
+    )
+    assert helper.stdout is not None
+    assert await asyncio.wait_for(helper.stdout.read(), _PROMPT_SECONDS) == b""
+    assert await asyncio.wait_for(helper.wait(), _PROMPT_SECONDS) == 0
+    late_end = asyncio.StreamReader()
+    helper.stdout = late_end
+    ending = asyncio.get_running_loop().call_later(0.05, late_end.feed_eof)
+    sent: list[tuple[int, int]] = []
+    monkeypatch.setattr(
+        os, "killpg", lambda pgid, signal_number: sent.append((pgid, signal_number))
+    )
+
+    try:
+        await asyncio.wait_for(
+            playwright_renderer._end_helper(helper, answered=True), _PROMPT_SECONDS
+        )
+    finally:
+        ending.cancel()
+
+    assert late_end.at_eof()
+    assert sent == []
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX process-group regression")
+async def test_the_kill_reads_the_table_off_the_loop_and_outlasts_two_cancellations(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The kill reads the table in a worker thread and no cancellation cuts it short.
+
+    While the read is held in its thread the event loop keeps running and the render is
+    cancelled twice; the helper's group still gets its SIGKILL after its SIGSTOP, and the
+    render reports its cancellation only once the helper is reaped.
+    """
+    monkeypatch.setattr(playwright_renderer, "_HELPER_BOOTSTRAP", _stand_in(hang=True))
+    spawned = _record_spawns(monkeypatch)
+    group_kills = _record_group_kills(monkeypatch)
+    reading = threading.Event()
+    release = threading.Event()
+    read_threads: list[int] = []
+    started_groups = playwright_renderer._started_groups
+
+    def _held_read(group: int) -> list[int]:
+        read_threads.append(threading.get_ident())
+        reading.set()
+        release.wait(_PROMPT_SECONDS)
+        return started_groups(group)
+
+    monkeypatch.setattr(playwright_renderer, "_started_groups", _held_read)
+    monkeypatch.setattr(playwright_renderer, "RENDER_LAUNCH_TIMEOUT_SECONDS", _NEVER_SECONDS)
+    render = asyncio.create_task(PlaywrightRenderer().render(_ALLOWED))
+    try:
+        helper = await asyncio.wait_for(_wait_until_spawned(spawned), _PROMPT_SECONDS)
+        render.cancel()
+        assert await asyncio.to_thread(reading.wait, _PROMPT_SECONDS)
+        render.cancel()
+        for _ in range(5):
+            await asyncio.sleep(0)
+
+        assert not render.done()
+        assert len(read_threads) == 1
+        assert threading.get_ident() not in read_threads
+        assert group_kills == [(helper.pid, signal.SIGSTOP)]
+    finally:
+        release.set()
+    done, _ = await asyncio.wait([render], timeout=_PROMPT_SECONDS)
+
+    assert done == {render}
+    assert render.cancelled()
+    assert group_kills == [(helper.pid, signal.SIGSTOP), (helper.pid, signal.SIGKILL)]
+    assert helper.returncode == -signal.SIGKILL
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX process-group regression")
+async def test_a_hung_ps_listing_ends_at_its_bound_and_the_helper_group_still_dies(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A hung ps listing ends at its bound, and the helper's group is still killed.
+
+    The stand-in listing blocks on an event; the outer wait_for is the test's watchdog, and a
+    timed release ends the listing only well past it, so a listing run without a positive bound
+    fails the test instead of hanging the suite. A table that cannot be read is logged, and the
+    helper's own group is still killed and reaped.
+    """
+    caplog.set_level(logging.WARNING)
+    pid_file = tmp_path / "listing.pid"
+    hung = (
+        "import os, pathlib, sys, threading;"
+        " pathlib.Path(sys.argv[1]).write_text(str(os.getpid())); threading.Event().wait()"
+    )
+    monkeypatch.setattr(playwright_renderer, "_PROC_ROOT", tmp_path / "absent")
+    monkeypatch.setattr(playwright_renderer, "RENDER_HELPER_TREE_TIMEOUT_SECONDS", 0.2)
+    monkeypatch.setattr(
+        playwright_renderer,
+        "_PS_COMMAND",
+        (sys.executable, "-I", "-S", "-c", hung, str(pid_file)),
+    )
+    monkeypatch.setattr(playwright_renderer, "_HELPER_BOOTSTRAP", _stand_in(_NAVIGATING, hang=True))
+    spawned = _record_spawns(monkeypatch)
+    stuck = RenderInput(
+        url=_ALLOWED_URL,
+        wait_ms=0,
+        script_time_ms=10,
+        checked_address=_CHECKED_ADDRESS,
+    )
+
+    def _end_listing() -> None:
+        with contextlib.suppress(OSError, ValueError):
+            os.kill(int(pid_file.read_text()), signal.SIGKILL)
+
+    release = asyncio.get_running_loop().call_later(_PROMPT_SECONDS * 2, _end_listing)
+    try:
+        with pytest.raises(ToolTimeoutError):
+            await asyncio.wait_for(PlaywrightRenderer().render(stuck), _PROMPT_SECONDS)
+    finally:
+        release.cancel()
+
+    [helper] = spawned
+    assert helper.returncode == -signal.SIGKILL
+    messages = [record.getMessage() for record in caplog.records]
+    assert messages.count("render_process_table_unavailable") == 1
 
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX process-group regression")
@@ -9817,7 +10318,7 @@ async def test_the_kill_never_signals_a_helper_reaped_with_its_stdout_ended(
     assert await asyncio.wait_for(helper.wait(), _PROMPT_SECONDS) == 0
     group_kills = _record_group_kills(monkeypatch)
 
-    playwright_renderer._kill(helper)
+    await playwright_renderer._kill(helper)
 
     assert group_kills == []
 
@@ -9829,7 +10330,7 @@ async def test_the_direct_kill_reaches_a_helper_double_only_while_it_runs(state:
     if state == "exited":
         helper.returncode = 0
 
-    playwright_renderer._kill(cast(asyncio.subprocess.Process, helper))
+    await playwright_renderer._kill(cast(asyncio.subprocess.Process, helper))
 
     assert helper.kills == (0 if state == "exited" else 1)
 
