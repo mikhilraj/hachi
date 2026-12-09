@@ -743,7 +743,7 @@ fn publish_entry(
     // cache's own file, rewritten under the exclusive lock) is made writable first, and the new
     // one is made read-only once in place.
     #[cfg(unix)]
-    make_file_read_only(&staging_root, &meta_tmp_name)?;
+    require_read_only(&meta_tmp, staging.make_file_read_only(&meta_tmp_name)?)?;
     #[cfg(not(unix))]
     let _ = Dir::open(&entry.meta_dir).and_then(|dir| dir.make_file_writable(&entry.meta_name));
     if let Err(err) = replace_file(&meta_tmp, meta_path) {
@@ -2016,6 +2016,7 @@ fn make_dir_read_only(path: &Path) -> Result<()> {
 
 /// Make the regular file `name` of the directory at `dir` read-only (see
 /// [`Dir::make_file_read_only`]).
+#[cfg(any(not(unix), test))]
 fn make_file_read_only(dir: &Path, name: &str) -> Result<()> {
     require_read_only(&dir.join(name), Dir::open(dir)?.make_file_read_only(name)?)
 }
@@ -2055,70 +2056,12 @@ fn move_aside(version_dir: &Path, backup: &Path) {
 
 /// Delete a (potentially read-only) tree, or a single file, without following symlinks.
 ///
-/// On Unix the tree is walked through directory descriptors and only the directories being
-/// emptied get the owner write and search permission that needs: no file or symlink has its
-/// permissions changed, so a hard link elsewhere keeps its mode (see [`dir::remove_tree`]).
-/// Elsewhere every directory is first made writable for this user (see [`Dir::make_writable`])
-/// and every file loses its read-only attribute, which older Windows releases need to delete it,
-/// unless the file has other names (hard links), which would all change with it. A symlink
-/// (on Windows also a junction) is removed itself: a directory link as a directory, which is how
-/// Windows removes one.
+/// Delegates to [`dir::remove_tree`] uniformly across Unix and Windows so every directory is
+/// walked through opened directory handles, multi-hard-link read-only files are deleted via
+/// `FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE` without changing their other hard links,
+/// and symlinks (or Windows junctions) are removed without following their targets.
 pub fn remove_read_only_tree(root: &Path) -> Result<()> {
-    #[cfg(unix)]
-    {
-        dir::remove_tree(root)
-    }
-    #[cfg(not(unix))]
-    {
-        let meta = match fs::symlink_metadata(root) {
-            Ok(m) => m,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(err) => return Err(HachiError::io(root, err)),
-        };
-        if meta.file_type().is_symlink() {
-            #[cfg(windows)]
-            if std::os::windows::fs::FileTypeExt::is_symlink_dir(&meta.file_type()) {
-                return fs::remove_dir(root).map_err(|e| HachiError::io(root, e));
-            }
-            return fs::remove_file(root).map_err(|e| HachiError::io(root, e));
-        }
-        if meta.is_dir() {
-            make_tree_writable(&Dir::open(root)?)?;
-            fs::remove_dir_all(root).map_err(|e| HachiError::io(root, e))
-        } else {
-            if let Some(name) = root.file_name().and_then(|name| name.to_str()) {
-                let parent = root
-                    .parent()
-                    .filter(|parent| !parent.as_os_str().is_empty())
-                    .unwrap_or(Path::new("."));
-                Dir::open(parent)?.make_file_writable(name)?;
-            }
-            fs::remove_file(root).map_err(|e| HachiError::io(root, e))
-        }
-    }
-}
-
-/// Make the opened directory `dir` and every directory below it writable for this user, and
-/// clear the read-only attribute of every file inside (see [`remove_read_only_tree`]); a symlink
-/// is never followed.
-#[cfg(not(unix))]
-fn make_tree_writable(dir: &Dir) -> Result<()> {
-    dir.make_writable()?;
-    for raw in dir.entry_names()? {
-        let Some(name) = raw.to_str() else {
-            continue;
-        };
-        match dir.kind(name)? {
-            Some(EntryKind::Dir) => {
-                if let Some(sub) = dir.open_dir(name)? {
-                    make_tree_writable(&sub)?;
-                }
-            }
-            Some(EntryKind::File) => dir.make_file_writable(name)?,
-            Some(EntryKind::Symlink | EntryKind::Other) | None => {}
-        }
-    }
-    Ok(())
+    dir::remove_tree(root)
 }
 
 /// An advisory lock held on an open lock file until dropped (the kernel also releases it when the

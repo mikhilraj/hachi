@@ -399,15 +399,48 @@ pub(crate) fn is_writable(file: &File) -> std::io::Result<bool> {
 /// Remove `path` and, when it is a directory, everything below it.
 ///
 /// The parent of `path` is resolved by path; from there every directory is opened without
-/// following a symlink, listed and emptied through its own descriptor, and every entry is removed
-/// relative to the directory holding it (`unlinkat`). Nothing is ever followed or changed outside
-/// the tree: a symlink inside is removed itself, and no file, symlink or hard link has its
-/// permissions changed. Only a directory being emptied whose owner lacks write or search
-/// permission on it gets them, through its verified descriptor (`fchmod`). A missing `path` is not
-/// an error.
-#[cfg(unix)]
+/// following a symlink and emptied through its own handle or descriptor. On Unix, entries are
+/// removed with `unlinkat`, no file or symlink has its permissions changed, and only directories
+/// being emptied get owner write/search bits through `fchmod`. Elsewhere, [`Dir::remove_tree`]
+/// empties directories through opened directory handles, on Windows deleting read-only files
+/// (including multi-hard-link files) via `FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE` without
+/// modifying any other link. A symlink (or Windows junction) at or inside `path` is removed itself
+/// without following its target, and a missing `path` or missing parent is not an error.
 pub(crate) fn remove_tree(path: &Path) -> Result<()> {
-    imp::remove_tree(path)
+    #[cfg(unix)]
+    {
+        imp::remove_tree(path)
+    }
+    #[cfg(not(unix))]
+    {
+        let (Some(parent), Some(raw_name)) = (path.parent(), path.file_name()) else {
+            return Err(HachiError::io(
+                path,
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "refusing to remove a file system root or a path ending in '..'",
+                ),
+            ));
+        };
+        let Some(name) = raw_name.to_str() else {
+            return Err(HachiError::io(
+                path,
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "cannot remove an entry whose name is not valid Unicode",
+                ),
+            ));
+        };
+        let parent = if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        };
+        let Some(parent_dir) = imp::open_parent_for_remove(parent)? else {
+            return Ok(());
+        };
+        parent_dir.remove_tree(name)
+    }
 }
 
 /// [`Dir::remove_tree`] off Unix, built on the other [`Dir`] operations, so it reaches every
@@ -1673,6 +1706,33 @@ mod imp {
         }
     }
 
+    /// Open `path` as the parent directory for [`remove_tree`], returning `Ok(None)` when `path`
+    /// does not exist and resolving symlinks/junctions in `path` (unlike [`open`]) just as Unix
+    /// `remove_tree` resolves parent path components.
+    pub(super) fn open_parent_for_remove(path: &Path) -> Result<Option<Dir>> {
+        let io_err = |e| HachiError::io(path, e);
+        let handle = match OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path)
+        {
+            Ok(handle) => handle,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(io_err(err)),
+        };
+        if info(&handle).map_err(io_err)?.attributes & FILE_ATTRIBUTE_DIRECTORY != 0 {
+            Ok(Some(Dir {
+                path: path.to_path_buf(),
+                handle,
+            }))
+        } else {
+            Err(io_err(io::Error::new(
+                io::ErrorKind::NotADirectory,
+                "not a directory",
+            )))
+        }
+    }
+
     pub(super) fn try_clone(dir: &Dir) -> Result<Dir> {
         Ok(Dir {
             path: dir.path.clone(),
@@ -2533,6 +2593,20 @@ mod imp {
         }
     }
 
+    pub(super) fn open_parent_for_remove(path: &Path) -> Result<Option<Dir>> {
+        match fs::metadata(path) {
+            Ok(meta) if meta.is_dir() => Ok(Some(Dir {
+                path: fs::canonicalize(path).map_err(|e| HachiError::io(path, e))?,
+            })),
+            Ok(_) => Err(HachiError::io(
+                path,
+                io::Error::new(io::ErrorKind::NotADirectory, "not a directory"),
+            )),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(HachiError::io(path, err)),
+        }
+    }
+
     pub(super) fn try_clone(dir: &Dir) -> Result<Dir> {
         Ok(Dir {
             path: dir.path.clone(),
@@ -3164,6 +3238,48 @@ mod tests {
         fs::remove_file(outside.join("writable")).expect("unlink");
         assert!(sub.make_file_read_only("writable").expect("one name"));
         assert_eq!(mode(&root.join("sub/writable")), 0o444);
+        fs::remove_dir_all(&base).expect("cleanup");
+    }
+
+    #[test]
+    fn remove_tree_handles_missing_parent_root_symlink_and_hard_linked_read_only_file() {
+        let base = scratch("remove-tree");
+        let mode = |path: &Path| fs::symlink_metadata(path).expect("stat").mode() & 0o777;
+
+        remove_tree(&base.join("no-such-parent/leaf")).expect("missing parent");
+        remove_tree(&base.join("missing")).expect("missing leaf");
+
+        for bad in [Path::new("/"), &base.join("..")] {
+            let err = remove_tree(bad).expect_err("root or parent component");
+            assert!(
+                matches!(&err, HachiError::Io { source, .. } if source.kind() == io::ErrorKind::InvalidInput),
+                "{err}"
+            );
+        }
+
+        let victim = base.join("victim");
+        fs::create_dir_all(&victim).expect("mkdir");
+        fs::write(victim.join("keep"), "keep").expect("write");
+        let sym = base.join("sym");
+        symlink(&victim, &sym).expect("symlink");
+        remove_tree(&sym).expect("remove symlink");
+        assert!(!sym.is_symlink());
+        assert_eq!(
+            fs::read_to_string(victim.join("keep")).expect("read"),
+            "keep"
+        );
+
+        let link_a = base.join("link-a");
+        let link_b = base.join("link-b");
+        fs::write(&link_a, "shared").expect("write");
+        fs::hard_link(&link_a, &link_b).expect("hard link");
+        fs::set_permissions(&link_a, fs::Permissions::from_mode(0o444)).expect("chmod");
+        remove_tree(&link_a).expect("remove read-only hard-linked file");
+        assert!(!link_a.exists());
+        assert_eq!(fs::read_to_string(&link_b).expect("read sibling"), "shared");
+        assert_eq!(mode(&link_b), 0o444);
+
+        fs::set_permissions(&link_b, fs::Permissions::from_mode(0o644)).expect("chmod");
         fs::remove_dir_all(&base).expect("cleanup");
     }
 }
