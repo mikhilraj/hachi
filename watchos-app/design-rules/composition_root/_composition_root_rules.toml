@@ -20,8 +20,9 @@ The composition root is App/ + {Project}WatchShell + the widget target's one fil
 one WatchDependencies value, applies the theme, owns the one navigation stack and switches on
 the gate. Its four sanctioned reads are activation, assembly, application and background-task
 completion. The extension delegate completes every non-connectivity refresh task once and hands each
-connectivity task to WatchSessionClient, which completes it; the plists and entitlements carry
-only their allow-lists, and the app target holds no logic.
+connectivity task to WatchSessionClient, which completes it, keeping a task that arrives before the
+client attaches; the plists and entitlements carry only their allow-lists, and the app target
+holds no logic.
 """
 
 [cross_cutting]
@@ -40,10 +41,12 @@ must_read = [
 [composition_rules]
 wiring_only = "the shell builds the graph, owns the path and switches on the gate; it holds no screen beyond RootView and no business rule"
 four_reads = "activate in WatchSessionClient, assemble in WatchDependencies, apply in WatchAppState, complete in WatchSessionClient"
-gate_order = "loading, contractMismatch, signedOut, noPhone, stale, ready; the order is a tested invariant"
+gate_order = "loading, contractMismatch, signedOut, noPhone, stale, ready; the order is a tested invariant, and a missing snapshot resolves loading (reachable phone) or noPhone, never ready"
 dependencies = "WatchDependencies.live() is the one graph; the extension delegate and the app target never build their own"
-background = "the extension delegate hands every WKWatchConnectivityRefreshBackgroundTask to the shell, which completes it exactly once (D17)"
-plist = "App/Info.plist carries only the allow-listed keys; no usage description and no background mode"
+background = "the extension delegate hands every WKWatchConnectivityRefreshBackgroundTask to the shell, which completes it exactly once (D17); a task that arrives before the client attaches is kept and handed over, or completed with no snapshot at its budget's deadline"
+sign_out = "the phone's signed_out event runs the one sign-out path before any data, and a snapshot generated at or before the last sign-out is refused; after a contract mismatch no snapshot is applied or saved"
+scene_phase = "RootScene's one scenePhase callback calls setActive and queues .reloadStore on .active (lifecycle.toml)"
+plist = "App/Info.plist and Widgets/{Project}WatchWidget/Info.plist carry only their allow-listed keys, each with its bundle keys (APPL for the app, XPC! for the widget) because GENERATE_INFOPLIST_FILE = NO; no usage description and no background mode"
 entitlements = "the watch App Group is the only entitlement in both targets"
 privacy = "App/PrivacyInfo.xcprivacy is the aggregate; the widget ships none"
 no_logic = "the app target is the @main file, the delegate adaptor and the manifests; a business rule there is a finding"
@@ -134,6 +137,7 @@ public struct RootScene: View {
                 pendingGateEvent = nil
             }
             .onChange(of: scenePhase) { _, phase in
+                state.setActive(phase == .active)
                 guard phase == .active else { return }
                 pendingGateEvent = .reloadStore
             }
@@ -162,12 +166,57 @@ public struct RootScene: View {
     }
 }
 
-// ✅ the delegate hands the task to the shell, or completes it if no client is attached yet
-func handle(_ task: WKWatchConnectivityRefreshBackgroundTask) {
-    guard let sessionClient else {
-        task.setTaskCompletedWithSnapshot(false)
-        return
+// ✅ the delegate hands the task to the shell, or retains it until the client attaches; only
+// the budget's deadline completes a retained task with no snapshot
+final class WatchExtensionDelegate: NSObject, WKExtensionDelegate {
+    private struct EarlyTask {
+        let task: WKWatchConnectivityRefreshBackgroundTask
+        let deadline: ContinuousClock.Instant
+        let timeout: Task<Void, Never>
     }
-    sessionClient.handle(task)
+
+    weak var sessionClient: WatchSessionClient? {
+        didSet { handOffEarlyTasks() }
+    }
+
+    private var earlyTasks: [UUID: EarlyTask] = [:]
+
+    func handle(_ backgroundTasks: Set<WKRefreshBackgroundTask>) {
+        for task in backgroundTasks {
+            guard let connectivity = task as? WKWatchConnectivityRefreshBackgroundTask else {
+                task.setTaskCompletedWithSnapshot(false)
+                continue
+            }
+            if let sessionClient {
+                sessionClient.handle(connectivity)
+            } else {
+                retain(connectivity)
+            }
+        }
+    }
+
+    private func retain(_ task: WKWatchConnectivityRefreshBackgroundTask) {
+        let id = UUID()
+        let deadline = ContinuousClock.now.advanced(by: WatchSessionClient.backgroundTaskBudget)
+        let timeout = Task { [weak self] in
+            try? await Task.sleep(until: deadline, clock: .continuous)
+            self?.earlyTasks.removeValue(forKey: id)?.task.setTaskCompletedWithSnapshot(false)
+        }
+        earlyTasks[id] = EarlyTask(task: task, deadline: deadline, timeout: timeout)
+    }
+
+    private func handOffEarlyTasks() {
+        guard let sessionClient else { return }
+        let waiting = earlyTasks.values
+        earlyTasks.removeAll()
+        for early in waiting {
+            early.timeout.cancel()
+            sessionClient.handle(early.task, deadline: early.deadline)
+        }
+    }
 }
+
+// ❌ completing a task because no client is attached yet drops a delivery the launch
+// would have applied
+guard let sessionClient else { task.setTaskCompletedWithSnapshot(false); return }
 '''

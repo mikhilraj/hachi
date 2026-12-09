@@ -14,10 +14,11 @@
 category = "unit_test"
 layer = "testing"
 description = """
-A pure Swift Testing suite for a mapper, a formatter, a store or an app port. The locale and the
-calendar are explicit, a table of inputs is a parameterised `@Test`, and fixtures come from
-`{Project}WatchTesting`. A unit test needs no renderer, no phone and no device: the one timing it may
-measure is the snapshot's encode and the store's write, with a generous bound (S-13).
+A pure Swift Testing suite for a mapper, a formatter, a store, an app port or the shell's state
+object. The locale and the calendar are explicit, a table of inputs is a parameterised `@Test`,
+and fixtures come from `{Project}WatchTesting`. A unit test needs no renderer, no phone and no
+device: the one timing it may measure is the snapshot's encode and the store's write, with a
+generous bound (S-13).
 """
 swift_type = "Swift Testing @Suite with parameterised @Test"
 file_pattern = "{Name}MapperTests.swift, {Name}FormatterTests.swift, {Name}StoreTests.swift, {Name}Tests.swift"
@@ -143,7 +144,7 @@ detached task or waits on a predicate.
 """
 
 [imports]
-ordering = "alphabetical; `Testing` first, then the module under test, then {Project}WatchTesting."
+ordering = "lexicographic by the rendered module name, as swift-format OrderedImports checks it, after the // file header. Worked order: Foundation, {Project}WatchTesting and Testing, then the `@testable import` of the module under test in its own group."
 reasoning = """
 A unit test imports the module it tests and the testing support. It must not import the shell in a
 UI test or the UI in a relay test: the dependency direction is the test target's one module.
@@ -193,6 +194,7 @@ review = "a test without an assertion or with a copied fixture is a blocking fin
 
 [test_expectations]
 files = ["every public behaviour has a test and every boundary value has a row"]
+shell_state = "WatchAppStateTests (shell_state_example) asserts the no-snapshot gate, the sign-out watermark (a snapshot generated at or before the sign-out stays refused and a fresh one signs back in) and the contract-mismatch refusal"
 review = "each table row has a positive case and a failure case"
 
 [edge_cases]
@@ -354,6 +356,147 @@ struct ErrorMessageMapperTests {
     )
     func registryCode(code: String, expectedKey: String) {
         #expect(ErrorMessageMapper.live.text(for: code).key == expectedKey)
+    }
+}
+"""
+
+shell_state_example = """
+//
+// # Watch App State Tests
+// Asserts the shell state's gate and the snapshots it must refuse, driven through its public apply
+// and handle entry points with the testing fakes. A cold start with an empty store waits in loading
+// while the phone is reachable, a snapshot generated at or before a sign-out never undoes it, a
+// fresh one signs back in, and a contract mismatch applies and saves nothing later.
+//
+// ## Provides
+// - `WatchAppStateTests`: the no-snapshot gate, the sign-out watermark and the mismatch refusal
+//
+// ## Related Files
+// - `WatchAppState.swift`: the type under test
+// - `WatchGate.swift`: the gate order the state applies
+//
+// ## Architecture Layer: Testing (unit)
+// ## Bounded Context: application
+// ## Swift Package: {Project}WatchShellTests
+// ## Team: AI Developer
+//
+// Created_on: 9th-Dec-2026
+// Created_by: Rusty
+// Updated_on: N/A
+// Updated_by: N/A
+// Reviewed_by: Tech Lead
+// Review_date: N/A
+// Domain_expert: watchOS Platform Lead
+// Related_tickets: N/A
+//
+import Foundation
+import {Project}WatchRelay
+import {Project}WatchShell
+import {Project}WatchTesting
+import Testing
+
+/// Verifies `WatchAppState`'s gate and the snapshots it refuses after a sign-out or a mismatch.
+@Suite("Watch app state")
+@MainActor
+struct WatchAppStateTests {
+    private let base = Date(timeIntervalSince1970: 1_800_000_000)
+
+    @Test("given an empty store and a reachable phone when started then the gate waits")
+    func coldStartWaits() async throws {
+        let state = makeState(store: FakeSnapshotStore())
+        await state.start()
+        state.setReachability(true)
+        #expect(state.gate == .loading)
+        state.apply(try snapshot(at: base))
+        #expect(state.gate == .ready)
+    }
+
+    @Test("given the phone's sign-out when an older snapshot arrives then it stays signed out")
+    func delayedSnapshotAfterSignOut() async throws {
+        let store = FakeSnapshotStore(stored: try snapshot(at: base.addingTimeInterval(-60)))
+        let state = makeState(store: store)
+        await state.start()
+        state.handle(signedOut(at: base))
+        state.apply(try snapshot(at: base.addingTimeInterval(-3_600)))
+        state.apply(try snapshot(at: base))
+        #expect(state.gate == .signedOut)
+        #expect(state.snapshot == nil)
+        #expect(store.stored == nil)
+        let fresh = try snapshot(at: base.addingTimeInterval(60))
+        state.apply(fresh)
+        #expect(state.gate == .ready)
+        #expect(state.snapshot == fresh)
+    }
+
+    @Test("given the gate's sign-out when an older snapshot arrives then it is refused")
+    func gateSignOutRefusesOlder() async throws {
+        let state = makeState(store: FakeSnapshotStore())
+        await state.start()
+        state.apply(try snapshot(at: base.addingTimeInterval(-60)))
+        await state.onGateEvent(.signOut)
+        state.apply(try snapshot(at: base.addingTimeInterval(-1)))
+        #expect(state.gate == .signedOut)
+        state.apply(try snapshot(at: base.addingTimeInterval(1)))
+        #expect(state.gate == .ready)
+    }
+
+    @Test("given a contract mismatch when a valid snapshot arrives then nothing is saved")
+    func mismatchRefusesSnapshots() async throws {
+        let store = FakeSnapshotStore(stored: try snapshot(at: base))
+        let reloader = FakeComplicationReloader()
+        let state = makeState(store: store, reloader: reloader)
+        await state.start()
+        state.handle(RelayError.versionMismatch(found: 2))
+        let reloads = reloader.reloads
+        state.apply(try snapshot(at: base.addingTimeInterval(60)))
+        #expect(state.gate == .contractMismatch)
+        #expect(state.snapshot == nil)
+        #expect(store.stored == nil)
+        #expect(reloader.reloads == reloads)
+    }
+
+    private func makeState(
+        store: FakeSnapshotStore,
+        reloader: FakeComplicationReloader = FakeComplicationReloader(),
+    ) -> WatchAppState {
+        WatchAppState(
+            dependencies: WatchDependencies(
+                relay: FakeRelaySession(),
+                store: store,
+                clock: FakeAppClock(now: base),
+                logger: RecordingLogger(),
+                reloader: reloader,
+            ),
+        )
+    }
+
+    private func snapshot(at date: Date) throws -> WatchSnapshot {
+        let renewal = WatchRenewal(
+            id: ApprovalId("renewal-1"),
+            label: "Book renewal",
+            deadline: date.addingTimeInterval(86_400),
+            status: .pending,
+        )
+        return try WatchSnapshot(
+            pendingCount: 1,
+            renewals: [renewal],
+            correlationId: CorrelationId("phone-ref-1"),
+            generatedAt: date,
+        )
+    }
+
+    private func signedOut(at date: Date) -> RelayEnvelope {
+        let event = WatchEvent(
+            eventKind: WatchEvent.signedOutEventKind,
+            approvalId: nil,
+            correlationId: CorrelationId("phone-ref-2"),
+            occurredAt: date,
+        )
+        return RelayEnvelope(
+            contractVersion: RelayContract.contractVersion,
+            kind: .event,
+            body: .event(event),
+        )
     }
 }
 """

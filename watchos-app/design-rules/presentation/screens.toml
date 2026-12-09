@@ -17,11 +17,12 @@ version = "1.0.0"
 name = "The Route/Screen split"
 description = """
 A screen is a pair. The Route is the stateful entry: it builds the model with
-@State(initialValue:), starts the one .task, forwards the reply and passes the navigation
-callbacks. The Screen is stateless: it renders one {Screen}UiState and reports events. The split
-keeps SwiftUI code testable and keeps the session, the store and the navigation path out of the
-Screen. The category also owns `WatchRoute`, the one public typed destination enum the shell's
-`[WatchRoute]` path carries; the shell owns the path, not the enum.
+@State(initialValue:), starts the one .task(id:) keyed on the shell's snapshot, forwards the
+reply and passes the navigation callbacks. The Screen is stateless: it renders one
+{Screen}UiState and reports events. The split keeps SwiftUI code testable and keeps the session,
+the store and the navigation path out of the Screen. The category also owns `WatchRoute`, the one
+public typed destination enum the shell's `[WatchRoute]` path carries; the shell owns the path, not
+the enum.
 """
 
 [cross_cutting]
@@ -42,7 +43,7 @@ must_read = [
 route_screen_split = "{Screen}Route.swift holds the stateful view and {Screen}Screen.swift the stateless one; one pair per surface"
 route_home = "WatchRoute.swift holds the public WatchRoute enum; the shell carries [WatchRoute] and declares no case, so presentation never imports Shell"
 route_owns_model = "the Route creates the model with @State(initialValue:) from the ports the builder passes; the Screen receives a value"
-task_on_appear = "the Route's one .task asks for the snapshot on appear and is cancelled with the view; a second .task is a finding"
+task_on_appear = "the Route's one .task(id: snapshot) reads the snapshot on appear, re-runs when the shell applies a new snapshot and is cancelled with the view; the glance also forwards each reachability change, and a second .task is a finding"
 screen_is_stateless = "the Screen holds no model, no store and no session; every value comes from the state and every action leaves through onEvent or a callback"
 callbacks_not_path = "navigation callbacks are parameters; a screen never holds a NavigationPath or pushes a WatchRoute itself"
 four_states = "every screen switches over its declared state and renders loading, content, empty where it applies, and a failure with Retry when retryable (and not in reduced luminance); an unconditional ProgressView is a finding, every model's load() reads the snapshot, and the glance's list and About buttons call onNavigate(.renewals) and onNavigate(.about)"
@@ -66,7 +67,7 @@ compliance_scan = "Scan every {Screen}Route.swift and {Screen}Screen.swift. Chec
 check = """
 ✅ Is the Route stateful and the Screen stateless?
 ✅ Does the Route own the model with @State?
-✅ Is there exactly one .task on the Route?
+✅ Is there exactly one .task(id:) on the Route, keyed on the shell's snapshot?
 ✅ Are navigation callbacks used instead of a path in a screen?
 ✅ Are loading, content, empty and failure rendered?
 ✅ Is the reply forwarded to onReply(_:)?
@@ -81,6 +82,7 @@ code = '''
 // Sources/{Project}WatchUI/Screens/RenewalDetailRoute.swift
 public struct RenewalDetailRoute: View {
     @State private var model: RenewalDetailViewModel
+    private let snapshot: WatchSnapshot?
     private let lastReply: WatchReply?
     private let onNavigate: (WatchRoute) -> Void
     private let onBack: () -> Void
@@ -90,6 +92,8 @@ public struct RenewalDetailRoute: View {
         relay: any WatchRelaying,
         clock: any AppClock,
         logger: any Logger,
+        reservations: ActionReservations,
+        snapshot: WatchSnapshot?,
         lastReply: WatchReply?,
         onNavigate: @escaping WatchNavigation,
         onBack: @escaping () -> Void,
@@ -100,8 +104,10 @@ public struct RenewalDetailRoute: View {
                 relay: relay,
                 clock: clock,
                 logger: logger,
+                reservations: reservations,
             ),
         )
+        self.snapshot = snapshot
         self.lastReply = lastReply
         self.onNavigate = onNavigate
         self.onBack = onBack
@@ -113,17 +119,18 @@ public struct RenewalDetailRoute: View {
             onEvent: { event in Task { await model.onEvent(event) } },
             onNavigate: onNavigate,
         )
-            .task { await model.load() }
-            .onChange(of: lastReply) { _, reply in
-                guard let reply else { return }
-                Task { await model.onReply(reply) }
-            }
+        .task(id: snapshot) { await model.load() }  // ✅ the one task, re-run on a new snapshot
+        .onChange(of: lastReply) { _, reply in
+            guard let reply else { return }
+            Task { await model.onReply(reply) }
+        }
     }
 }
 
 // Sources/{Project}WatchUI/Screens/RenewalDetailScreen.swift
 struct RenewalDetailScreen: View {
     @Environment(\.watchTheme) private var theme
+    @Environment(\.isLuminanceReduced) private var isLuminanceReduced
     let state: RenewalDetailUiState
     let onEvent: (RenewalDetailUiEvent) -> Void
     let onNavigate: (WatchRoute) -> Void
@@ -131,16 +138,29 @@ struct RenewalDetailScreen: View {
     var body: some View {
         VStack(alignment: .leading, spacing: theme.spacing.sm) {
             switch state {
-            case .loading: ProgressView()
+            case .loading:
+                ProgressView()
+                    .accessibilityLabel(Text(.coreLoading))
             case .content(let renewal):
                 Text(renewal.label).font(theme.typography.body)
                 Text(renewal.deadline).font(theme.typography.caption)
-            case .empty: EmptyState(message: .detailEmpty)
-            case .waiting: ProgressView()
-            case .decided(let outcome): Text(ErrorMessageMapper.live.text(for: outcome))
-            case .failed(let message, let retryable):
+            case .empty:
+                EmptyState(message: .detailEmpty)
+            case .waiting:
+                VStack(spacing: theme.spacing.sm) {  // ✅ its own branch and VoiceOver label
+                    ProgressView()
+                    Text(.detailWaiting).font(theme.typography.caption)
+                }
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(Text(.detailWaiting))
+            case .decided(let outcome):
+                Text(ErrorMessageMapper.live.text(for: outcome))
+            case .failed(let message, let retryable, let reference):
                 Text(message)
-                if retryable {
+                if let reference {
+                    Text(.coreReference(reference)).font(theme.typography.caption)
+                }
+                if retryable && !isLuminanceReduced {  // ✅ no Retry in Always-On
                     {Project}WatchButton(title: .coreRetry) { onEvent(.retryTapped) }
                 }
             }

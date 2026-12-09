@@ -42,9 +42,10 @@ comment_before_each_case = true
 notes = """
 Order inside the class: `state`, the injected ports, the one pending-action fact, then `init`,
 `load()`, `onEvent(_:)`, `onReply(_:)` and the private per-intent methods. Every stored dependency
-is `private let`; only `state` is `private(set) var`. Each method takes one DocC paragraph: what it
-sends, what it assigns and which reply moves the state. A `switch` over the event enum has no
-`default`, so a new intent is a compile error.
+is `private let`; only `state` is `private(set) var`, and a shell value the Route forwards (the
+glance's reachability) is a `private var` written only through its update method. Each method takes
+one DocC paragraph: what it sends, what it assigns and which reply moves the state. A `switch` over
+the event enum has no `default`, so a new intent is a compile error.
 """
 
 [template]
@@ -87,6 +88,7 @@ final class {Screen}ViewModel {
             awaitReply(to: reserved.action.actionId, until: reserved.deadline)
             return
         }
+        guard !hasReplyOutcome else { return }
         let owner = claimState()
         let previous = state
         state = .loading
@@ -194,6 +196,14 @@ final class {Screen}ViewModel {
         return owner
     }
 
+    private var hasReplyOutcome: Bool {
+        switch state {
+        case .decided: true
+        case .failed(_, _, let reference): reference != nil
+        case .loading, .content, .empty, .waiting: false
+        }
+    }
+
     @discardableResult
     private func claimState() -> Int {
         stateOwner += 1
@@ -233,15 +243,17 @@ deadline starts on entering `waiting`, before the send is awaited, and the match
 failure, a cancellation or the deadline releases it. A late send completion checks that its
 action still owns the state before it changes anything.
 
-`load()` first consults the reservation: an action in flight for this renewal puts the model back
-in `waiting` with the reservation's own deadline. Otherwise it reads the shell's latest applied
-snapshot once and maps it into the screen's branch. Every load and decision claims the state with
-a new owner token, so an older suspended read cannot overwrite a newer one, and a cancelled read or
-send restores the state it replaced only while it still owns it. A read failure is mapped through
-`ErrorMessageMapper`, logged once with the code and correlation id, and rendered as a failed state
-with Retry when the error is retryable. A rejected reply carries the phone's correlation reference
-into the failed state and is logged once with the registry code and that id. `CancellationError`
-ends the nonthrowing operation: it is not an error the screen shows.
+`load()` first consults the reservation: an action in flight for this renewal puts the model back in
+`waiting` with the reservation's own deadline. A reply's outcome (`decided`, or a rejected or
+unknown reply's failure with its reference) stays, because the Route re-runs `load()` whenever the
+shell applies a new snapshot and the outcome must be shown before the screen closes. Otherwise it
+reads the shell's latest applied snapshot once and maps it into the screen's branch. Every load and
+decision claims the state with a new owner token, so an older suspended read cannot overwrite a
+newer one, and a cancelled read or send restores the state it replaced only while it still owns it.
+A read failure is mapped through `ErrorMessageMapper`, logged once with the code and correlation id,
+and rendered as a failed state with Retry when the error is retryable. A rejected reply carries the
+phone's correlation reference into the failed state and is logged once with the registry code and
+that id. `CancellationError` ends the nonthrowing operation: it is not an error the screen shows.
 """
 
 [attributes]
@@ -271,7 +283,8 @@ snapshot is the relay's and the store's, and a copy here would have to be invali
 The argument is a typed id (`ApprovalId`), never a String and never a display label.
 
 A dependency is read in the method that needs it; the class does not cache a relay result. The
-model holds no task: the Route owns the `.task` that calls `load()` and cancels it on disappear.
+model holds no task: the Route owns the `.task(id:)` that calls `load()`, re-runs it when the
+shell's snapshot changes and cancels it on disappear.
 """
 
 [methods]
@@ -282,10 +295,11 @@ name = "load"
 signature = "func load() async"
 returns = "Void"
 notes = """
-Waits for a reserved action when one is in flight for the argument; otherwise claims the state,
-reads the shell's latest applied snapshot once, records its correlation id on the mapper, maps it to
-the screen's branch and assigns `state` only if it still owns the state. A cancelled read restores
-the state it replaced, while it still owns it, and reports nothing.
+Waits for a reserved action when one is in flight for the argument and leaves a reply's outcome on
+screen; otherwise claims the state, reads the shell's latest applied snapshot once, records its
+correlation id on the mapper, maps it to the screen's branch and assigns `state` only if it still
+owns the state. A cancelled read restores the state it replaced, while it still owns it, and reports
+nothing.
 """
 
 [[methods.common]]
@@ -342,7 +356,7 @@ one_send = "the action is reserved in the shell's ActionReservations and pending
 isolation = "the model is main-actor isolated; the enums are Sendable values"
 
 [relay_operations]
-snapshot_read = "load() reads the snapshot once; the model renders it and keeps no copy"
+snapshot_read = "load() reads the snapshot once; the model renders it and keeps no copy, and the Route's .task(id:) calls it again whenever the shell applies a new snapshot"
 send_action = "decide() sends one WatchAction with a watch-minted action id"
 never = ["a store read", "a session activation", "a request envelope from a screen model", "an automatic retry"]
 one_at_a_time = "a second confirm, a reload or a rebuilt Route while an action is reserved waits for that action; one tap is one action and one action_id"
@@ -435,6 +449,7 @@ second_model = "a second model for the same renewal, or a reload of the first, f
 overlapping_loads = "an older suspended read that finishes after a newer one changes nothing: each load claims the state"
 timeout = "no reply within ten seconds of entering waiting moves to a retryable failure; the action is not re-sent"
 cancelled_load = "a cancelled load or send restores the previous state and emits nothing"
+refresh = "a new shell snapshot re-runs load(): the glance, the list and About render it, the glance's update(reachability:) renders a reachability change, and the detail keeps a reply's outcome and a reserved action"
 unknown_outcome = "a reply outcome the watch does not know renders the generic text and no retry"
 already_applied = "an alreadyApplied reply is a success, not an error: the rendered outcome is the same"
 
@@ -488,7 +503,8 @@ import {Project}WatchRelay
 /// renewal may be approved: the phone applies the rule.
 ///
 /// UI State: `loading`, `content`, `empty`, `waiting`, `decided` and `failed`, with `.loading` as
-/// the first case.
+/// the first case. A reply's outcome (`decided`, or a rejected or unknown reply's `failed` with its
+/// reference) stays: the Route's reload after a new snapshot never replaces it.
 ///
 /// Events Handled: `approveConfirmed` and `declineConfirmed` send one action each;
 /// `retryTapped` re-reads the snapshot.
@@ -548,12 +564,14 @@ final class RenewalDetailViewModel {
         self.messages = messages
     }
 
-    /// Waits for an action already in flight, or reads the snapshot and renders this renewal.
+    /// Waits for an action already in flight, keeps a reply's outcome, or reads the snapshot and
+    /// renders this renewal.
     func load() async {
         if let reserved = reservations.reservation(for: argument) {
             awaitReply(to: reserved.action.actionId, until: reserved.deadline)
             return
         }
+        guard !hasReplyOutcome else { return }
         let owner = claimState()
         let previous = state
         state = .loading
@@ -665,6 +683,15 @@ final class RenewalDetailViewModel {
         return owner
     }
 
+    /// True once a reply settled this renewal; a later load never replaces that outcome.
+    private var hasReplyOutcome: Bool {
+        switch state {
+        case .decided: true
+        case .failed(_, _, let reference): reference != nil
+        case .loading, .content, .empty, .waiting: false
+        }
+    }
+
     @discardableResult
     private func claimState() -> Int {
         stateOwner += 1
@@ -733,9 +760,11 @@ pairing_example = """
 // # The Other Three View Models
 // Snapshot, renewals and about share the one view-model shape: an @Observable, @MainActor model
 // with one state enum, one event entry point and one load that reads the shell's latest applied
-// snapshot through the relay port. Each load claims a generation, so an older suspended read never
-// overwrites a newer one, and a cancelled read restores the state it replaced. None of the three
-// sends an action; only the detail model decides.
+// snapshot through the relay port; each Route re-runs the load when the shell's snapshot changes,
+// and the glance's update(reachability:) re-renders the phone's latest reachability. Each load
+// claims a generation, so an older suspended read never overwrites a newer one, and a cancelled
+// read restores the state it replaced. None of the three sends an action; only the detail model
+// decides.
 //
 // ## Provides
 // - `SnapshotViewModel`, `RenewalsViewModel` and `AboutViewModel` with their state and event enums
@@ -769,7 +798,7 @@ final class SnapshotViewModel {
     private let relay: any WatchRelaying
     private let clock: any AppClock
     private let logger: any Logger
-    private let reachability: Reachability
+    private var reachability: Reachability
     @ObservationIgnored private var generation = 0
 
     init(
@@ -812,6 +841,11 @@ final class SnapshotViewModel {
             logger.error(LogEvents.snapshotRequestFailed, [.errorCode(error.code)])
             state = .failed(message: ErrorMessageMapper.live.text(for: error), retryable: true)
         }
+    }
+
+    func update(reachability: Reachability) async {
+        self.reachability = reachability
+        await load()
     }
 
     func onEvent(_ event: SnapshotUiEvent) async {
