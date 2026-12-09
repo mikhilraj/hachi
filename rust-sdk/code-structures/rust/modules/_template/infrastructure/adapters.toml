@@ -302,7 +302,9 @@ impl EncryptedDatabaseAdapter {
     Returns:
     Ok(T) with the closure's value, or Err(E) when the mutex is poisoned or the blocking task is
     cancelled. The mapper owns that conversion; there is no `From<SqliteError>` impl, so the orphan
-    rule never applies to a foreign repository error.
+    rule never applies to a foreign repository error. A panic in the closure is not an error
+    value: it resumes in the awaiting task, so the export seam that spawned that task reports
+    INTERNAL_PANIC (C status PANIC), never Unavailable.
 
     Side Effects: Those of the closure; one transaction per aggregate save.
 
@@ -310,11 +312,12 @@ impl EncryptedDatabaseAdapter {
 
     Thread Safety: Any thread may call it; the mutex serializes the connection.
 
-    Testing Support: Tests run a SELECT 1 closure and assert the value.
+    Testing Support: Tests run a SELECT 1 closure and assert the value, and a panicking closure
+    and assert that the task awaiting it ends as a panicked join.
 
     Visibility: pub - every repository calls it.
 
-    Panics: None
+    Panics: Resumes the closure's own panic in the awaiting task; it raises none of its own.
 
     Generics: F: FnOnce(&Connection) -> Result<T, E> + Send,
     M: Fn(SqliteError) -> E + Send + Sync, T: Send, E: Send
@@ -340,7 +343,7 @@ impl EncryptedDatabaseAdapter {
         let connection = Arc::clone(&self.connection);
         let map_error = Arc::new(map_error);
         let mapper = Arc::clone(&map_error);
-        shared_async_infrastructure::tokio::task::spawn_blocking(move || {
+        let joined = shared_async_infrastructure::tokio::task::spawn_blocking(move || {
             let guard = connection
                 .lock()
                 .map_err(|_| {
@@ -349,9 +352,16 @@ impl EncryptedDatabaseAdapter {
                 .map_err(|error| (*mapper)(error))?;
             work(&guard)
         })
-        .await
-        .map_err(|_| SqliteError::Engine(shared_sqlite_infrastructure::SqliteError::InvalidQuery))
-        .map_err(|error| (*map_error)(error))?
+        .await;
+        match joined {
+            Ok(result) => result,
+            // Invariant: a panic stays a panic, so the seam that spawned the awaiting task
+            // reports INTERNAL_PANIC (C status PANIC), never a mapped Unavailable.
+            Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
+            Err(_) => Err((*map_error)(SqliteError::Engine(
+                shared_sqlite_infrastructure::SqliteError::InvalidQuery,
+            ))),
+        }
     }
 
     /// Checks each recorded module independently before applying pending migrations; an unknown
@@ -396,6 +406,31 @@ impl EncryptedDatabaseAdapter {
         drop(connection);
         shared_sqlite_infrastructure::migrate(&self.connection, crate::constants::MIGRATIONS)
             .map_err(SqliteError::Engine)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_panic_in_the_store_work_reaches_the_awaiting_task_as_a_panic()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let runtime = shared_async_infrastructure::tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let adapter = EncryptedDatabaseAdapter {
+            connection: Arc::new(Mutex::new(Connection::open_in_memory()?)),
+        };
+        let task = runtime.spawn(async move {
+            let work = |_: &Connection| -> Result<(), SqliteError> {
+                std::panic::resume_unwind(Box::new("store work panicked"))
+            };
+            adapter.with_connection(work, |error| error).await
+        });
+        let joined = runtime.block_on(task);
+        assert!(joined.is_err_and(|error| error.is_panic()), "the panic became an error value");
+        Ok(())
     }
 }
 
@@ -551,9 +586,12 @@ Request Rules:
 - The bearer token is the client's Secret<String>; this adapter never holds, reads or clears it
 - The three decision calls run under DECISION_TIMEOUT_MS, selected by the client's path
 - The device id and app version come from the client's config, never from the token
-- A 401, 426, 429, 5xx or transport failure reaches this adapter already as GatewayError; a
-  401 outside PATH_SESSION_VERIFY was cleared by the client, a 401 on PATH_SESSION_VERIFY is
-  CodeRefused, and a 426 is UpdateRequired or ProtocolMismatch by the client's one fallthrough
+- A 401, 426, 429, 5xx or transport failure reaches this adapter already as GatewayError; a 401
+  on an authenticated route cleared the credential that request carried, a 401 on one of the
+  seven unauthenticated routes cleared nothing (on PATH_SESSION_VERIFY it is CodeRefused), and a
+  426 is UpdateRequired or ProtocolMismatch by the client's one fallthrough
+- A queued upload goes through the client's post_in_session with the session the flush read
+  before the row, never through post, so it never leaves under another account's bearer
 - A non-2xx 4xx body is Rejected with the body's registry code; a device-only code in a body is
   MalformedResponse, never a device error
 
@@ -612,7 +650,8 @@ impl HttpsGatewayAdapter {
     Rejected { code, retry_after_s }, MalformedResponse or Unavailable.
 
     Error Handling: The client retries the keyed call under MAX_ATTEMPTS on 429, 503 and
-    connection loss; it clears the token on a 401 outside PATH_SESSION_VERIFY; it maps a 426
+    connection loss; on a 401 it clears only the credential an authenticated request carried
+    (an unauthenticated route clears nothing); it maps a 426
     with APP_UPDATE_REQUIRED to UpdateRequired and anything else to ProtocolMismatch; a final
     429 keeps Retry-After; a body code that is not a registered wire code is MalformedResponse
     (BACKEND_UNAVAILABLE at the application edge); this adapter only decodes the 2xx body.

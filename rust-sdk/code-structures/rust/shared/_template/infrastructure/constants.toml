@@ -226,34 +226,87 @@ pub const MAX_RESPONSE_BYTES: usize = 1_048_576;
 
 // crates/catalogue/infrastructure/src/constants/received_route_sql_constants.rs
 /// The current route store, keyed by task and step. MIGRATION_0001_ROUTES creates it with the
-/// columns loan_id, step_id, route_id, body, verdict, version and received_at_ms, the primary
-/// key (loan_id, step_id) and an index on route_id: the signed body's id, which a revocation
-/// names, kept in its own column beside the canonical body that carries it.
+/// columns admission, loan_id, step_id, route_id, body, verdict, version and received_at_ms:
+/// admission INTEGER PRIMARY KEY AUTOINCREMENT, a number SQLite never hands out twice in this
+/// table, not even after a delete; UNIQUE (loan_id, step_id); and an index on route_id, the signed
+/// body's id, which a revocation names, kept in its own column beside the body that carries it.
 pub const TABLE_RECEIVED_ROUTE: &str = "received_route";
 
-/// Reads exactly the route bound to one scope, its route_id and version columns included.
+/// Reads exactly the route bound to one scope, its admission, route_id and version included.
 pub const SELECT_RECEIVED_ROUTE: &str =
-    "SELECT loan_id, step_id, route_id, body, verdict, version, received_at_ms
+    "SELECT admission, loan_id, step_id, route_id, body, verdict, version, received_at_ms
      FROM received_route WHERE loan_id = ?1 AND step_id = ?2";
 
-/// Stores one newly admitted route at version 0. A row already stored for the scope makes this
-/// change zero rows: a second route for one scope is refused, never replaced.
+/// Stores one newly admitted route at version 0, under a fresh admission number. A row already
+/// stored for the scope makes this change zero rows: a second route for one scope is refused,
+/// never replaced.
 pub const INSERT_RECEIVED_ROUTE: &str =
     "INSERT INTO received_route
          (loan_id, step_id, route_id, body, verdict, version, received_at_ms)
      VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6)
      ON CONFLICT(loan_id, step_id) DO NOTHING";
 
-/// Writes a changed verdict only while the row still holds the version that was read, and bumps
-/// it. Zero rows changed means a newer write or a delete came first: nothing is overwritten and
-/// no deleted row is recreated.
+/// Writes a changed verdict only while the row is still the admission that was read, at the
+/// version that was read, and bumps the version. Zero rows changed means a newer write, a delete,
+/// or a delete and a new admission of the same signed route came first: a copy read from an
+/// earlier admission matches no row, so nothing is overwritten and no deleted row is recreated.
 pub const UPDATE_RECEIVED_ROUTE_VERDICT: &str =
     "UPDATE received_route SET verdict = ?1, version = version + 1
-     WHERE loan_id = ?2 AND step_id = ?3 AND route_id = ?4 AND version = ?5";
+     WHERE loan_id = ?2 AND step_id = ?3 AND route_id = ?4 AND admission = ?5 AND version = ?6";
 
 /// Deletes only the row bound to the supplied scope; absence is success.
 pub const DELETE_RECEIVED_ROUTE: &str =
     "DELETE FROM received_route WHERE loan_id = ?1 AND step_id = ?2";
+
+#[cfg(test)]
+mod tests {
+    use shared_sqlite_infrastructure::rusqlite::{self, params, Connection};
+
+    use super::*;
+
+    /// The received_route table as MIGRATION_0001_ROUTES creates it.
+    const CREATE_RECEIVED_ROUTE: &str = "CREATE TABLE received_route (
+         admission INTEGER PRIMARY KEY AUTOINCREMENT,
+         loan_id TEXT NOT NULL, step_id TEXT NOT NULL, route_id TEXT NOT NULL,
+         body BLOB NOT NULL, verdict TEXT NOT NULL, version INTEGER NOT NULL,
+         received_at_ms INTEGER NOT NULL, UNIQUE (loan_id, step_id))";
+
+    fn admit(connection: &Connection) -> rusqlite::Result<usize> {
+        let body = b"signed body".to_vec();
+        connection.execute(INSERT_RECEIVED_ROUTE, params!["loan", "step", "route", body, "used", 7])
+    }
+
+    /// The admission and version a reader holds.
+    fn read(connection: &Connection) -> rusqlite::Result<(i64, i64)> {
+        connection.query_row(SELECT_RECEIVED_ROUTE, params!["loan", "step"], |row| {
+            Ok((row.get("admission")?, row.get("version")?))
+        })
+    }
+
+    fn write_verdict(connection: &Connection, read: (i64, i64)) -> rusqlite::Result<usize> {
+        let (admission, version) = read;
+        let changed = params!["diverged", "loan", "step", "route", admission, version];
+        connection.execute(UPDATE_RECEIVED_ROUTE_VERDICT, changed)
+    }
+
+    #[test]
+    fn a_copy_from_an_earlier_admission_never_overwrites_the_new_one()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let connection = Connection::open_in_memory()?;
+        connection.execute_batch(CREATE_RECEIVED_ROUTE)?;
+        assert_eq!(admit(&connection)?, 1);
+        let stale = read(&connection)?;
+        // The step ends, and the same signed route is admitted again for the same scope.
+        connection.execute(DELETE_RECEIVED_ROUTE, params!["loan", "step"])?;
+        assert_eq!(admit(&connection)?, 1);
+        let fresh = read(&connection)?;
+        assert_eq!(stale.1, fresh.1, "both admissions start at version 0");
+        assert_eq!(write_verdict(&connection, stale)?, 0, "a stale copy overwrote the new route");
+        assert_eq!(write_verdict(&connection, fresh)?, 1);
+        assert_eq!(admit(&connection)?, 0, "a second route replaced an admitted scope");
+        Ok(())
+    }
+}
 
 """
 

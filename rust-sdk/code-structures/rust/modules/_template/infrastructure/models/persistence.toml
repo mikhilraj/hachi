@@ -144,14 +144,16 @@ use crate::adapters::route_storage_codec::RouteStorageCodec;
 Purpose: ReceivedRouteModel is the row of one verified route per task and step. The canonical
 body blob keeps its signed step order; it is never decoded as learned step rows or rebuilt by an
 alternative encoder. The route_id column copies the id inside that body, so a revocation can
-find the row by index, and a row whose column disagrees with its body is corrupt. The version
-column guards every verdict update.
+find the row by index, and a row whose column disagrees with its body is corrupt. The admission
+and version columns guard every verdict update: admission is the store's never-reused number for
+this admission of the route, and version counts its verdict writes.
 
 Fields:
 - loan_id, step_id: the scope, hyphenated
 - route_id: the copy of the signed id
 - body: the canonical body bytes
 - verdict: the codec's verdict text
+- admission: the store's AUTOINCREMENT number for this admission, never reused
 - version: the optimistic-concurrency version, 0 on insert
 - received_at_ms: the admission time
 
@@ -169,6 +171,7 @@ Related_tickets: N/A
 */
 #[derive(Clone)]
 pub struct ReceivedRouteModel {
+    pub admission: i64,
     pub loan_id: String,
     pub step_id: String,
     pub route_id: String,
@@ -179,8 +182,11 @@ pub struct ReceivedRouteModel {
 }
 
 impl ReceivedRouteModel {
+    /// The row for `route`. An insert ignores admission, which SQLite assigns; a copy never
+    /// stored (admission 0) or out of range matches no row, because the numbers start at 1.
     pub fn from_domain(route: &ReceivedRoute, codec: &impl RouteStorageCodec) -> Self {
         Self {
+            admission: i64::try_from(route.admission()).unwrap_or(0),
             loan_id: route.scope().loan_id().to_hyphenated(),
             step_id: route.scope().step_id().to_hyphenated(),
             route_id: shared_id_infrastructure::to_hyphenated(route.id().as_bytes()),
@@ -193,6 +199,7 @@ impl ReceivedRouteModel {
 
     pub fn try_from_row(row: &Row<'_>) -> rusqlite::Result<Self> {
         Ok(Self {
+            admission: row.get("admission")?,
             loan_id: row.get("loan_id")?,
             step_id: row.get("step_id")?,
             route_id: row.get("route_id")?,
@@ -213,6 +220,8 @@ impl ReceivedRouteModel {
             LoanId::from_hyphenated(&self.loan_id).ok_or(RepositoryError::Unavailable)?;
         let step_id =
             PlanStepId::from_hyphenated(&self.step_id).ok_or(RepositoryError::Unavailable)?;
+        let admission =
+            u64::try_from(self.admission).map_err(|_| RepositoryError::Unavailable)?;
         let version = u32::try_from(self.version).map_err(|_| RepositoryError::Unavailable)?;
         let body = codec.decode_route_body(&self.body)?;
         if RouteBody::canonical_bytes(&body).to_vec() != self.body {
@@ -228,6 +237,7 @@ impl ReceivedRouteModel {
             RouteScope::new(loan_id, step_id),
             device,
             codec.decode_route_verdict(&self.verdict)?,
+            admission,
             version,
             Timestamp::from_unix_millis(self.received_at_ms),
         )

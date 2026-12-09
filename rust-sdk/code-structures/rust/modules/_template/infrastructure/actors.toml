@@ -362,6 +362,7 @@ Methods Overview:
 `flush_once_and_update()`: the one guarded flush path, with the attempt and pause bookkeeping
 `flush_racing_cancel()`: races one flush against the token
 `delay_for()`: the next delay from the queue's attempt count through BackoffPolicy
+`idle()`: the policy's non-zero idle cadence, for an empty or paused queue
 
 Generics: Q: UploadQueueRepository, G: ReportGateway, C: Clock (all Send + Sync + 'static)
 Lifetimes: None
@@ -450,10 +451,11 @@ where
     Foregrounded schedule a flush when online and not paused; SessionRestored and an accepting
     HandshakeAccepted clear the pause and flush. Shutdown breaks the loop. Every flush races the
     cancellation token, and the loop drains the channel on exit, answering every pending FlushNow
-    with ShutDown. The delay is `BackoffPolicy::delay_for(attempt)` where attempt is the queue's
-    own stored count from the last flush; an empty successful flush keeps the normal cadence
-    instead of resetting to the base backoff, and a success resets the count to zero. The queue
-    itself is owned by the use case, so its rows stay pending.
+    with ShutDown. After a failure the delay is `BackoffPolicy::delay_for(attempt, sample)` for the
+    queue's own stored count from the last flush and a fresh random sample; a start, an empty
+    successful flush and a paused queue wait `BackoffPolicy::idle()`, the policy's non-zero base,
+    so a zero jitter draw never leaves the timer at zero, and a success resets the count to zero.
+    The queue itself is owned by the use case, so its rows stay pending.
 
     Parameters:
     - `rx: mpsc::Receiver<UploadFlushMsg>`: the actor's channel
@@ -488,7 +490,7 @@ where
     */
     async fn run(self, mut rx: mpsc::Receiver<UploadFlushMsg>, cancel: CancellationToken) {
         let mut attempt: u32 = 0;
-        let mut delay = self.backoff.delay_for(attempt);
+        let mut delay = self.backoff.idle();
         let mut paused: Option<PauseReason> = None;
         loop {
             tokio::select! {
@@ -541,7 +543,7 @@ where
                             if clears {
                                 paused = None;
                                 attempt = 0;
-                                delay = self.backoff.delay_for(attempt);
+                                delay = self.backoff.idle();
                                 let _ = self.flush_once_and_update(
                                     &cancel,
                                     &mut paused,
@@ -560,7 +562,7 @@ where
                             if clears {
                                 paused = None;
                                 attempt = 0;
-                                delay = self.backoff.delay_for(attempt);
+                                delay = self.backoff.idle();
                                 let _ = self
                                     .flush_once_and_update(
                                         &cancel,
@@ -584,9 +586,9 @@ where
                         )
                         .await;
                     } else {
-                        // Edge case: a paused queue stays paused without spinning and keeps the
-                        // normal cadence.
-                        delay = self.backoff.delay_for(0);
+                        // Edge case: a paused queue stays paused without spinning: it waits the
+                        // idle cadence, never a zero jitter draw.
+                        delay = self.backoff.idle();
                     }
                 }
             }
@@ -619,14 +621,14 @@ where
             .await
             .unwrap_or(Err(ApplicationError::ShutDown));
         match &result {
-            // Edge case: an empty success keeps the normal cadence and does not reset to the base
-            // backoff.
-            Ok(None) => {}
+            // Edge case: an empty queue waits the non-zero idle cadence, so a zero jitter draw left
+            // by an earlier retry never makes it poll the store in a loop.
+            Ok(None) => *delay = self.backoff.idle(),
             Ok(Some(next_attempt)) => {
                 // Invariant: the queue's own stored count drives the timer, not the actor's
                 // counter.
                 *attempt = *next_attempt;
-                *delay = self.backoff.delay_for(*attempt);
+                *delay = self.backoff.delay_for(*attempt, jitter_sample());
             }
             Err(error) => {
                 if let Some(reason) = PauseReason::from_error(error) {
@@ -635,7 +637,7 @@ where
                     // Edge case: retryable failures arrive as Ok(Some(count)); this terminal one
                     // backs off locally until the next report resyncs the count.
                     *attempt = (*attempt).saturating_add(1);
-                    *delay = self.backoff.delay_for(*attempt);
+                    *delay = self.backoff.delay_for(*attempt, jitter_sample());
                 }
             }
         }
@@ -651,8 +653,97 @@ where
         tokio::select! {
             biased;
             _ = cancel.cancelled() => None,
-            result = self.flush.flush_once() => Some(result),
+            result = self.flush.flush_once(jitter_sample()) => Some(result),
         }
+    }
+}
+
+/// One uniformly random 64-bit sample from the shared random source for one backoff draw:
+/// BackoffPolicy and the flush use case stay pure, so every draw's randomness comes from here.
+fn jitter_sample() -> u64 {
+    let [a, b, c, d, e, f, g, h, ..] = shared_id_infrastructure::new_random_bytes();
+    u64::from_le_bytes([a, b, c, d, e, f, g, h])
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use replication_domain::errors::RepositoryError;
+    use shared_common_domain::models::value_objects::QueuedUpload;
+    use shared_gateway_domain::errors::GatewayError;
+    use shared_gateway_domain::models::value_objects::SessionGeneration;
+    use shared_kernel_domain::Timestamp;
+
+    use super::*;
+
+    /// A queue with nothing ever due.
+    struct Empty;
+
+    impl UploadQueueRepository for Empty {
+        async fn next_due(&self, _: Timestamp) -> Result<Option<QueuedUpload>, RepositoryError> {
+            Ok(None)
+        }
+
+        async fn mark_sent(&self, _: [u8; 16], _: Timestamp) -> Result<(), RepositoryError> {
+            Ok(())
+        }
+
+        async fn reschedule(&self, _: [u8; 16], _: u32, _: Timestamp)
+            -> Result<(), RepositoryError> {
+            Ok(())
+        }
+
+        async fn mark_failed(&self, _: [u8; 16], _: Timestamp) -> Result<(), RepositoryError> {
+            Ok(())
+        }
+
+        async fn remove(&self, _: [u8; 16]) -> Result<(), RepositoryError> {
+            Ok(())
+        }
+    }
+
+    /// A gateway the empty queue never reaches.
+    struct Unreached;
+
+    impl ReportGateway for Unreached {
+        fn session(&self) -> SessionGeneration {
+            SessionGeneration::new(0)
+        }
+
+        async fn deliver(&self, _: &QueuedUpload, _: SessionGeneration)
+            -> Result<(), GatewayError> {
+            Err(GatewayError::Unavailable)
+        }
+    }
+
+    /// A clock stopped at one second.
+    struct Stopped;
+
+    impl Clock for Stopped {
+        fn now(&self) -> Timestamp {
+            Timestamp::from_unix_millis(1_000)
+        }
+    }
+
+    #[test]
+    fn an_empty_flush_waits_the_idle_cadence_after_a_zero_draw()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let backoff = BackoffPolicy::new(1_000, 900_000);
+        let actor = UploadFlushActor {
+            flush: FlushQueueApplicationService::new(Empty, Unreached, Stopped, backoff),
+            backoff,
+        };
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+        let (mut paused, mut attempt) = (None, 0_u32);
+        // A full-jitter draw may be zero; an empty flush must not keep it as the idle timer.
+        let mut delay = Duration::ZERO;
+        let cancel = CancellationToken::new();
+        let flushed = actor.flush_once_and_update(&cancel, &mut paused, &mut attempt, &mut delay);
+        assert!(runtime.block_on(flushed).is_ok());
+        assert_eq!(delay, backoff.idle());
+        assert!(!delay.is_zero());
+        Ok(())
     }
 }
 """

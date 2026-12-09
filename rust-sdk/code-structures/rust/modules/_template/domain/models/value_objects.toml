@@ -146,7 +146,7 @@ output_example = """
 // store, the gateway or a clock.
 
 use shared_api_domain::{
-    ElementRole, FieldClass, OutlineEntry, ShelfListing, UntrustedText,
+    Bounds, ElementRole, FieldClass, OutlineEntry, ShelfListing, UntrustedText,
 };
 
 use crate::constants::{DEVICE_MAX_OUTLINE_BYTES, DEVICE_MAX_OUTLINE_ENTRIES};
@@ -157,15 +157,19 @@ use crate::models::entities::UiNode;
 /*
 Purpose: OutlineBuilder turns a bounded accessibility tree into the compact ShelfListing the
 decision request carries: at most DEVICE_MAX_OUTLINE_ENTRIES entries and DEVICE_MAX_OUTLINE_BYTES
-of text, each entry labelled with its ElementRole and FieldClass. It is the screen module's pure
-computation, called once per step after the tree is read. It copies a short line per node, never
-the node's whole text, and it stops at the byte cap instead of truncating a line mid-character.
+of serialized entries, each entry labelled with its ElementRole and FieldClass. It is the screen
+module's pure computation, called once per step after the tree is read. It copies a short line
+per node, never the node's whole text, and it stops at the byte cap instead of truncating a line
+mid-character.
 The [api] ShelfListing and OutlineEntry are imported; the builder only fills them.
 
 Computation Rules:
 - One entry per included node, in tree order, so the label is deterministic
 - A line is the node's text, trimmed and bounded to MAX_OUTLINE_TEXT_CHARS
-- The byte cap is checked before a line is appended; the entry that would cross it is skipped
+- The byte cap counts each entry as it travels: its compact OutlineEntryDto JSON (keys, quotes,
+  escaped text, snake_case role and class, bound digits, flags) and its separator, plus the
+  array's brackets; it is checked before an entry is appended, and the walk stops at the first
+  entry that would cross it
 - A node with no text is still included when it is actionable, so its target stays addressable
 
 Business Implications:
@@ -268,10 +272,10 @@ impl OutlineBuilder {
 
     Pre/Post Conditions:
     Pre: the snapshot's tree is within DEVICE_MAX_TREE_NODES and DEVICE_MAX_TREE_DEPTH
-    Post: the outline's entries and bytes are within the device caps
+    Post: the outline's entries and serialized bytes are within the device caps
 
-    Performance: O(nodes) with at most 120 entries and 6 KiB of text; no allocation beyond the
-    outline itself
+    Performance: O(nodes) with at most 120 entries and 6 KiB of serialized entries; no allocation
+    beyond the outline itself
 
     Thread Safety: Takes &self and &ScreenSnapshot; safe to call concurrently
 
@@ -295,7 +299,8 @@ impl OutlineBuilder {
     */
     pub fn build(&self, snapshot: &ScreenSnapshot) -> Result<ShelfListing, ScreenSnapshotError> {
         let mut entries = Vec::with_capacity(DEVICE_MAX_OUTLINE_ENTRIES);
-        let mut bytes = 0_usize;
+        // Budget: the cap counts the serialized entries array, its two brackets included.
+        let mut bytes = OUTLINE_ARRAY_BYTES;
 
         for node in snapshot.tree().iter_in_tree_order() {
             if entries.len() >= DEVICE_MAX_OUTLINE_ENTRIES {
@@ -303,13 +308,13 @@ impl OutlineBuilder {
             }
 
             let line = copy_line(node);
-            let line_bytes = line.expose_for_projection().len();
-            if bytes.saturating_add(line_bytes) > DEVICE_MAX_OUTLINE_BYTES {
+            let role: ElementRole = node.role();
+            let field_class: FieldClass = snapshot.field_class(node.id());
+            let entry_bytes = serialized_len(role, &line, field_class, node.bounds());
+            if bytes.saturating_add(entry_bytes) > DEVICE_MAX_OUTLINE_BYTES {
                 break;
             }
 
-            let role: ElementRole = node.role();
-            let field_class: FieldClass = snapshot.field_class(node.id());
             entries.push(OutlineEntry::new(
                 node.id(),
                 role,
@@ -317,11 +322,80 @@ impl OutlineBuilder {
                 field_class,
                 node.bounds(),
             ));
-            bytes = bytes.saturating_add(line_bytes);
+            bytes = bytes.saturating_add(entry_bytes);
         }
 
         ShelfListing::new(entries, snapshot.fingerprint())
             .map_err(|_| ScreenSnapshotError::OutlineOverflow)
+    }
+}
+
+/// The bytes of the serialized entries array outside its entries: the two brackets.
+const OUTLINE_ARRAY_BYTES: usize = 2;
+
+/// The bytes of one serialized OutlineEntryDto (contracts api_presentation.toml
+/// [wire_shape.dtos.OutlineEntryDto], compact JSON) outside its text, role, class and bounds: 114
+/// bytes of keys, quotes and punctuation, the comma before it, the widest u16 id (5 digits) and
+/// both flags at their longer spelling, false.
+const OUTLINE_ENTRY_FRAMING_BYTES: usize = 130;
+
+/// The bytes one entry adds to the serialized outline: its framing, the snake_case wire names of
+/// its role and field class, its JSON-escaped text and the decimal digits of its four bounds.
+fn serialized_len(role: ElementRole, line: &UntrustedText, class: FieldClass, bounds: Bounds)
+    -> usize {
+    [
+        OUTLINE_ENTRY_FRAMING_BYTES,
+        wire_name_len(&role),
+        wire_name_len(&class),
+        json_escaped_len(line.expose_for_projection()),
+        decimal_len(bounds.left),
+        decimal_len(bounds.top),
+        decimal_len(bounds.right),
+        decimal_len(bounds.bottom),
+    ]
+    .into_iter()
+    .fold(0, usize::saturating_add)
+}
+
+/// The bytes of `text` as the body of a JSON string: a quote, a backslash, backspace, form feed,
+/// newline, carriage return and tab take two bytes, any other control character six, and every
+/// other character its UTF-8 length.
+fn json_escaped_len(text: &str) -> usize {
+    text.chars()
+        .map(|ch| match u32::from(ch) {
+            0x22 | 0x5c | 0x08 | 0x0c | 0x0a | 0x0d | 0x09 => 2,
+            0x00..=0x1f => 6,
+            _ => ch.len_utf8(),
+        })
+        .fold(0, usize::saturating_add)
+}
+
+/// The length of an i32's decimal JSON form, its sign included.
+fn decimal_len(value: i32) -> usize {
+    let digits = value.unsigned_abs().checked_ilog10().map_or(1, |log| log.saturating_add(1));
+    usize::try_from(digits).unwrap_or(usize::MAX).saturating_add(usize::from(value < 0))
+}
+
+/// The length of a unit variant's snake_case wire name (the DTO enums' rename_all =
+/// "snake_case"), counted from its derived Debug name without allocating.
+fn wire_name_len(variant: &impl std::fmt::Debug) -> usize {
+    let mut length = SnakeCaseLength(0);
+    // Edge case: the counting sink never fails, so the write's result carries nothing.
+    let _ = std::fmt::write(&mut length, format_args!("{variant:?}"));
+    length.0
+}
+
+/// A formatting sink that counts snake_case bytes: each character, plus the underscore snake_case
+/// puts before every capital but the first.
+struct SnakeCaseLength(usize);
+
+impl std::fmt::Write for SnakeCaseLength {
+    fn write_str(&mut self, text: &str) -> std::fmt::Result {
+        for ch in text.chars() {
+            let underscore = usize::from(ch.is_ascii_uppercase() && self.0 > 0);
+            self.0 = self.0.saturating_add(ch.len_utf8()).saturating_add(underscore);
+        }
+        Ok(())
     }
 }
 
@@ -346,6 +420,55 @@ fn role_name(role: ElementRole) -> &'static str {
         ElementRole::Switch => "switch",
         ElementRole::Spinner => "spinner",
         ElementRole::Other => "element",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    use shared_api_domain::{ElementId, ScreenFingerprint};
+    use shared_common_domain::UiNodeFlags;
+
+    use crate::models::types::collections::UiNodeTree;
+
+    use super::*;
+
+    /// A snapshot of `count` Normal buttons labelled Renew, each at bounds (0, 0, 100, 50).
+    fn renew_buttons(count: u16) -> Result<ScreenSnapshot, ScreenSnapshotError> {
+        let mut tree = UiNodeTree::new();
+        let mut classes = BTreeMap::new();
+        for index in 0..count {
+            let id = ElementId::new(index);
+            let label = Some(UntrustedText::new("Renew".to_owned()));
+            let bounds = Bounds { left: 0, top: 0, right: 100, bottom: 50 };
+            let flags = UiNodeFlags::default();
+            tree.add_root(UiNode::new(id, ElementRole::Button, label, bounds, flags, Vec::new()))?;
+            classes.insert(id, FieldClass::Normal);
+        }
+        let fingerprint = ScreenFingerprint::from_bytes([0; 32]);
+        Ok(ScreenSnapshot::new(tree, ElementId::new(0), fingerprint, classes, BTreeSet::new()))
+    }
+
+    #[test]
+    fn the_byte_cap_counts_serialized_entries_not_labels() -> Result<(), ScreenSnapshotError> {
+        // One entry serializes to 154 bytes: 130 of framing, button, normal, Renew and the seven
+        // bound digits. The labels' 500 bytes fit easily; 39 entries and the brackets fill the cap.
+        let outline = OutlineBuilder::new().build(&renew_buttons(100)?)?;
+        assert_eq!(outline.entries().len(), 39);
+        Ok(())
+    }
+
+    #[test]
+    fn a_line_counts_its_json_escapes_and_its_bounds_count_their_digits() {
+        let quote_control_letter: String =
+            [char::from(0x22_u8), char::from(0x01_u8), 'a'].iter().collect();
+        // Two bytes for the escaped quote, six for the control character, one for the letter.
+        assert_eq!(json_escaped_len(&quote_control_letter), 9);
+        assert_eq!(decimal_len(i32::MIN), 11);
+        assert_eq!(decimal_len(0), 1);
+        assert_eq!(wire_name_len(&ElementRole::EditText), "edit_text".len());
+        assert_eq!(wire_name_len(&FieldClass::Normal), "normal".len());
     }
 }
 
@@ -979,6 +1102,57 @@ impl DeviceToken {
 impl std::fmt::Debug for DeviceToken {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("DeviceToken(<redacted>)")
+    }
+}
+
+// crates/shared/gateway/domain/src/models/value_objects/session_generation.rs
+
+/*
+Purpose: SessionGeneration is the opaque generation of the installed device credential: every
+install and every clear of the token advances it. A queue flush reads it before it reads a row
+and delivers the row under it, and the client attaches the bearer only while that generation is
+still the active one, so a row read under one account never leaves under the next account's
+bearer. It is a comparison value only: it orders nothing and survives no restart.
+
+Fields:
+- 0: the generation counter, private
+
+Business Implications:
+- An account switch between a row's read and its send stops the send
+- A row read after the switch is sent under the new session as usual
+
+Usage Context:
+- ReportGateway::session and ReportGateway::deliver
+- HttpsBackendClient::session and post_in_session
+
+Methods Overview:
+`new()`: wraps one generation
+`value()`: the generation the client compares
+
+Generics: None
+Lifetimes: None
+
+Created_on: 9th-Dec-2026
+Created_by: {developer.name}
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Platform Engineer
+Related_tickets: N/A
+*/
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SessionGeneration(u64);
+
+impl SessionGeneration {
+    /// Wraps one credential generation.
+    pub const fn new(generation: u64) -> Self {
+        Self(generation)
+    }
+
+    /// The generation the client compares with its active credential's.
+    pub const fn value(self) -> u64 {
+        self.0
     }
 }
 """
@@ -1934,7 +2108,7 @@ impl DeviceStepResult {
 }
 
 // crates/replication/domain/src/models/value_objects/backoff_policy.rs
-use std::hash::{BuildHasher, RandomState};
+use std::time::Duration;
 
 use crate::constants::BACKOFF_CAP_MS;
 use crate::errors::OfflineQueueError;
@@ -1946,22 +2120,23 @@ const PER_MILLE: u64 = 1_000;
 const FULL_JITTER_PER_MILLE: u16 = 1_000;
 
 /*
-Purpose: BackoffPolicy is the flush actor's exponential backoff: a base delay, a cap, a jitter
-band and an attempt count. The delay of one attempt is drawn at random below its ceiling,
-min(cap, base * 2^attempt): by default anywhere in 0..=ceiling (full jitter), so devices that lost
-connectivity together spread their retries out. The wiring builds it once from the two constants;
-the builder is the checked path for any other value.
+Purpose: BackoffPolicy is the flush actor's exponential backoff: a base delay, a cap and a jitter
+band. One attempt's ceiling is min(cap, base * 2^attempt), doubling until the cap with no other
+limit, and its delay is drawn below that ceiling: by default anywhere in 0..=ceiling (full
+jitter), so devices that lost connectivity together spread their retries out. The policy is
+pure: the caller passes the uniformly random sample each draw uses, so the domain owns no random
+source. The wiring builds it once from the two constants; the builder is the checked path for any
+other value.
 
 Fields:
-- base_ms: the first retry delay
+- base_ms: the first retry delay and the idle cadence
 - cap_ms: the ceiling
 - jitter_per_mille: the jitter band, the whole delay (full jitter) by default
-- max_attempts: the attempt count
 
 Business Implications:
-- A retry never waits longer than the cap
+- A retry never waits longer than the cap, and the default reaches it at the tenth attempt
 - Devices that reconnect together do not retry together
-- A critical row is never evicted because of a backoff mistake
+- An empty or paused queue wakes at the base cadence, never in a loop
 
 Usage Context:
 - UploadFlushActor and the offline queue's attempt count
@@ -1969,7 +2144,8 @@ Usage Context:
 
 Methods Overview:
 `new()`: builds the default policy from the two constants
-`delay_for()`: draws one attempt's jittered delay
+`delay_for()`: one attempt's jittered delay for the caller's random sample
+`idle()`: the un-jittered base delay an empty or paused queue waits
 
 Generics: None
 Lifetimes: None
@@ -1985,7 +2161,7 @@ Related_tickets: N/A
 */
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BackoffPolicy {
-    /// The first retry delay
+    /// The first retry delay and the idle cadence
     base_ms: u32,
 
     /// The ceiling
@@ -1993,9 +2169,6 @@ pub struct BackoffPolicy {
 
     /// The jitter band in per mille
     jitter_per_mille: u16,
-
-    /// The attempt count
-    max_attempts: u8,
 }
 
 impl BackoffPolicy {
@@ -2005,19 +2178,17 @@ impl BackoffPolicy {
             base_ms,
             cap_ms,
             jitter_per_mille: FULL_JITTER_PER_MILLE,
-            max_attempts: 8,
         }
     }
 
-    /// Draws one attempt's delay: uniformly from the jitter band below the ceiling
-    /// min(cap, base * 2^attempt), which with full jitter is anywhere in 0..=ceiling. The draw
-    /// comes from std's per-process random hash keys, so two calls rarely agree and the domain
-    /// needs no random-number crate. Every step saturates or is checked, so no value wraps.
-    pub fn delay_for(&self, attempt: u32) -> std::time::Duration {
-        let shift = attempt.min(u32::from(self.max_attempts));
+    /// One attempt's delay for one draw. `sample` is a uniformly random 64-bit value the caller
+    /// takes from its random source; the delay is its place in the jitter band below the ceiling
+    /// min(cap, base * 2^attempt), anywhere in 0..=ceiling with full jitter. One attempt and one
+    /// sample always give one delay. Every step saturates or is checked, so no value wraps.
+    pub fn delay_for(&self, attempt: u32, sample: u64) -> Duration {
         let ceiling = u64::from(
             1_u32
-                .checked_shl(shift)
+                .checked_shl(attempt)
                 .map_or(u32::MAX, |factor| self.base_ms.saturating_mul(factor))
                 .min(self.cap_ms),
         );
@@ -2025,22 +2196,26 @@ impl BackoffPolicy {
             .saturating_mul(u64::from(self.jitter_per_mille).min(PER_MILLE))
             .checked_div(PER_MILLE)
             .unwrap_or(0);
-        let draw = RandomState::new().hash_one(attempt);
-        let jitter = draw.checked_rem(band.saturating_add(1)).unwrap_or(0);
-        std::time::Duration::from_millis(ceiling.saturating_sub(jitter))
+        let jitter = sample.checked_rem(band.saturating_add(1)).unwrap_or(0);
+        Duration::from_millis(ceiling.saturating_sub(jitter))
+    }
+
+    /// The idle cadence: the un-jittered base delay an empty or paused queue waits. It is never
+    /// zero, so an idle actor never wakes in a loop.
+    pub fn idle(&self) -> Duration {
+        Duration::from_millis(u64::from(self.base_ms.max(1)))
     }
 }
 
 /*
 Purpose: BackoffPolicyBuilder is the checked construction path for a BackoffPolicy: base is the
-one required field and the cap, jitter and attempt count default to the sdk values. It lives in
-the same file as the type it builds.
+one required field and the cap and jitter default to the sdk values. It lives in the same file as
+the type it builds.
 
 Fields:
 - base_ms: the required first retry delay
 - cap_ms: the optional ceiling
 - jitter_per_mille: the optional jitter band
-- max_attempts: the optional attempt count
 
 Business Implications:
 - A policy built here is checked before the actor uses it
@@ -2053,7 +2228,7 @@ Usage Context:
 Methods Overview:
 `new()` and `Default`: the sdk defaults
 `with_*()`: sets one field and returns self
-`build()`: checks base <= cap, jitter <= 1000 and a non-zero attempt count
+`build()`: checks a non-zero base, base <= cap and jitter <= 1000
 
 Generics: None
 Lifetimes: None
@@ -2077,9 +2252,6 @@ pub struct BackoffPolicyBuilder {
 
     /// The optional jitter band
     jitter_per_mille: Option<u16>,
-
-    /// The optional attempt count
-    max_attempts: Option<u8>,
 }
 
 impl Default for BackoffPolicyBuilder {
@@ -2089,7 +2261,6 @@ impl Default for BackoffPolicyBuilder {
             base_ms: None,
             cap_ms: Some(BACKOFF_CAP_MS),
             jitter_per_mille: Some(FULL_JITTER_PER_MILLE),
-            max_attempts: Some(8),
         }
     }
 }
@@ -2118,18 +2289,11 @@ impl BackoffPolicyBuilder {
         self
     }
 
-    /// Sets the attempt count.
-    pub fn with_max_attempts(mut self, attempts: u8) -> Self {
-        self.max_attempts = Some(attempts);
-        self
-    }
-
     /// Checks the policy bounds and returns the policy.
     pub fn build(self) -> Result<BackoffPolicy, OfflineQueueError> {
         let base_ms = self.base_ms.ok_or(OfflineQueueError::BackoffMissingBase)?;
         let cap_ms = self.cap_ms.unwrap_or(BACKOFF_CAP_MS);
         let jitter = self.jitter_per_mille.unwrap_or(FULL_JITTER_PER_MILLE);
-        let attempts = self.max_attempts.unwrap_or(8);
 
         if base_ms == 0 {
             return Err(OfflineQueueError::BackoffZeroBase);
@@ -2140,14 +2304,10 @@ impl BackoffPolicyBuilder {
         if jitter > 1_000 {
             return Err(OfflineQueueError::BackoffJitterOutOfRange { jitter });
         }
-        if attempts == 0 {
-            return Err(OfflineQueueError::BackoffNoAttempts);
-        }
         Ok(BackoffPolicy {
             base_ms,
             cap_ms,
             jitter_per_mille: jitter,
-            max_attempts: attempts,
         })
     }
 }
@@ -2155,7 +2315,6 @@ impl BackoffPolicyBuilder {
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
-    use std::time::Duration;
 
     use super::*;
 
@@ -2163,17 +2322,41 @@ mod tests {
     fn full_jitter_spreads_one_attempt_across_its_whole_range() {
         let policy = BackoffPolicy::new(1_000, 900_000);
         // Attempt one's ceiling is 1 000 ms * 2 = 2 000 ms; every draw stays inside 0..=2 000.
-        let draws: BTreeSet<Duration> = (0..64).map(|_| policy.delay_for(1)).collect();
+        let draws: BTreeSet<Duration> =
+            (0_u64..64).map(|sample| policy.delay_for(1, sample.saturating_mul(31))).collect();
         assert!(draws.iter().all(|delay| *delay <= Duration::from_millis(2_000)));
-        assert!(draws.len() > 1, "64 draws gave one delay: {draws:?}");
+        assert!(draws.len() > 1, "64 samples gave one delay: {draws:?}");
         assert!(draws.iter().any(|delay| *delay < Duration::from_millis(1_000)), "{draws:?}");
+    }
+
+    #[test]
+    fn one_sample_always_gives_one_delay() {
+        let policy = BackoffPolicy::new(1_000, 900_000);
+        assert_eq!(policy.delay_for(3, 12_345), policy.delay_for(3, 12_345));
+        // A zero sample keeps the whole ceiling, 1 000 ms * 2^3.
+        assert_eq!(policy.delay_for(3, 0), Duration::from_millis(8_000));
+    }
+
+    #[test]
+    fn the_delay_doubles_until_the_cap() -> Result<(), OfflineQueueError> {
+        let policy = BackoffPolicyBuilder::new()
+            .with_base_ms(1_000)
+            .with_cap_ms(900_000)
+            .with_jitter_per_mille(0)
+            .build()?;
+        assert_eq!(policy.delay_for(8, 0), Duration::from_millis(256_000));
+        assert_eq!(policy.delay_for(9, 0), Duration::from_millis(512_000));
+        // min(900 000 ms, 1 000 ms * 2^10): the tenth attempt reaches the cap.
+        assert_eq!(policy.delay_for(10, 0), Duration::from_millis(900_000));
+        Ok(())
     }
 
     #[test]
     fn the_cap_bounds_every_draw() {
         let policy = BackoffPolicy::new(1_000, 4_000);
-        assert!((0..64).all(|_| policy.delay_for(30) <= Duration::from_millis(4_000)));
-        assert!((0..64).all(|_| policy.delay_for(u32::MAX) <= Duration::from_millis(4_000)));
+        let cap = Duration::from_millis(4_000);
+        assert!((0..64).all(|sample| policy.delay_for(30, sample) <= cap));
+        assert!((0..64).all(|sample| policy.delay_for(u32::MAX, sample) <= cap));
     }
 
     #[test]
@@ -2183,8 +2366,14 @@ mod tests {
             .with_cap_ms(1_000)
             .with_jitter_per_mille(0)
             .build()?;
-        assert_eq!(policy.delay_for(2), Duration::from_millis(400));
+        assert_eq!(policy.delay_for(2, u64::MAX), Duration::from_millis(400));
         Ok(())
+    }
+
+    #[test]
+    fn the_idle_cadence_is_the_base_and_never_zero() {
+        assert_eq!(BackoffPolicy::new(1_000, 900_000).idle(), Duration::from_millis(1_000));
+        assert!(!BackoffPolicy::new(0, 0).idle().is_zero());
     }
 }
 

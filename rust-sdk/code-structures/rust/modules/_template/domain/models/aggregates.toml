@@ -187,7 +187,8 @@ Invariants:
   are at most MAX_ROUTE_PAYLOAD_BYTES
 - the body's task, step and device equal the scope it was received for and this device
 - the body never changes after admission; the verdict only moves from Used to Diverged
-- `version` is the stored row's version, so a stale copy never overwrites a newer row
+- `admission` and `version` are the stored row's, so a stale copy never overwrites a newer row
+  or a later admission of the same signed route
 
 Business Implications:
 - A route replays only the steps the backend signed for this task, step and device
@@ -204,6 +205,8 @@ Fields:
 - scope: the task and step it was received for
 - body: the verified signed body
 - verdict: Used until the first mismatch, then Diverged
+- admission: the store's never-reused admission number this copy was read from, 0 before the first
+  insert
 - version: the stored version this copy was read with, 0 before the first insert
 - received_at: when it was admitted
 
@@ -232,6 +235,10 @@ pub struct ReceivedRoute {
     /// Used until the first mismatch, then Diverged
     verdict: RouteVerdict,
 
+    /// The store's never-reused admission number this copy was read from, 0 before the first
+    /// insert
+    admission: u64,
+
     /// The stored version this copy was read with, 0 before the first insert
     version: u32,
 
@@ -248,20 +255,21 @@ impl ReceivedRoute {
         device: DeviceId,
         received_at: Timestamp,
     ) -> Result<Self, RouteError> {
-        Self::admit(body, scope, device, RouteVerdict::Used, 0, received_at)
+        Self::admit(body, scope, device, RouteVerdict::Used, 0, 0, received_at)
     }
 
-    /// Restores a stored row through the same limits and binding, with its stored verdict and
-    /// version; a row that fails them is refused, never repaired.
+    /// Restores a stored row through the same limits and binding, with its stored verdict,
+    /// admission and version; a row that fails them is refused, never repaired.
     pub fn rehydrate(
         body: RouteBody,
         scope: RouteScope,
         device: DeviceId,
         verdict: RouteVerdict,
+        admission: u64,
         version: u32,
         received_at: Timestamp,
     ) -> Result<Self, RouteError> {
-        Self::admit(body, scope, device, verdict, version, received_at)
+        Self::admit(body, scope, device, verdict, admission, version, received_at)
     }
 
     /// The one admission check shared by both constructors.
@@ -270,6 +278,7 @@ impl ReceivedRoute {
         scope: RouteScope,
         device: DeviceId,
         verdict: RouteVerdict,
+        admission: u64,
         version: u32,
         received_at: Timestamp,
     ) -> Result<Self, RouteError> {
@@ -294,6 +303,7 @@ impl ReceivedRoute {
             scope,
             body,
             verdict,
+            admission,
             version,
             received_at,
         })
@@ -302,6 +312,7 @@ impl ReceivedRoute {
     pub fn id(&self) -> RouteId { self.id }
     pub fn body(&self) -> &RouteBody { &self.body }
     pub fn verdict(&self) -> &RouteVerdict { &self.verdict }
+    pub fn admission(&self) -> u64 { self.admission }
     pub fn version(&self) -> u32 { self.version }
     pub fn received_at(&self) -> Timestamp { self.received_at }
 
@@ -383,7 +394,8 @@ Fields:
 - current_step: the index of the step in flight, or None before the first
 - approval: the pending approval request while AwaitingApproval, cleared when the run leaves it
 - pending_action: the exact action the pending approval covers, kept beside the request
-- decision_key: the decision and IdempotencyKey sent for the pending approval, reused on a retry
+- approved_key, denied_key: the IdempotencyKey each decision on the pending approval was sent
+  with, reused by that decision's retry
 - grant: the acknowledged ApprovalGrant for one step and one exact action, consumed on use
 - started_at, updated_at: Clock-supplied times
 
@@ -425,8 +437,11 @@ pub struct CirculationRun {
     /// The exact action the pending approval covers, or None when nothing is pending
     pending_action: Option<Action>,
 
-    /// The decision being sent for the pending approval and its one idempotency key
-    decision_key: Option<(ApprovalDecision, IdempotencyKey)>,
+    /// The idempotency key an Approved decision on the pending approval was sent with
+    approved_key: Option<IdempotencyKey>,
+
+    /// The idempotency key a Denied decision on the pending approval was sent with
+    denied_key: Option<IdempotencyKey>,
 
     /// Backend-acknowledged sign-off for one step and one exact action; single use
     grant: Option<ApprovalGrant>,
@@ -455,7 +470,7 @@ Methods Overview:
 `transition()`: moves to a new status when the graph allows it and clears the pending approval
 `park_on_approval()`: stores the pending request and the exact action, and enters
 AwaitingApproval
-`decision_key()`: returns the one idempotency key of a decision on the pending approval
+`decision_key()`: returns the one idempotency key of each decision on the pending approval
 `acknowledge_approval()`: resumes with a grant bound to the approved step and action
 `grant_for()`: the sign-off for one action at one step, only when both are the approved ones
 `status()`, `budget()`, `placeholders()`, `loan_id()`, `current_step()`, `approval()`, `grant()`:
@@ -518,7 +533,8 @@ impl CirculationRun {
             current_step: None,
             approval: None,
             pending_action: None,
-            decision_key: None,
+            approved_key: None,
+            denied_key: None,
             grant: None,
             started_at: now,
             updated_at: now,
@@ -652,7 +668,8 @@ impl CirculationRun {
         self.status = next;
         self.approval = None;
         self.pending_action = None;
-        self.decision_key = None;
+        self.approved_key = None;
+        self.denied_key = None;
         self.grant = None;
         self.updated_at = now;
         Ok(())
@@ -722,15 +739,18 @@ impl CirculationRun {
         self.status = RunStatus::AwaitingApproval;
         self.updated_at = now;
         self.grant = None;
-        self.decision_key = None;
+        self.approved_key = None;
+        self.denied_key = None;
         self.approval = Some(approval);
         self.pending_action = Some(action);
         Ok(())
     }
 
-    /// Returns the one idempotency key of `decision` on the pending approval: the stored key when
-    /// the same decision was attempted before, else `mint()`, kept for a retry. The caller saves
-    /// the run before it sends the decision, so a retry after a local failure sends the same key.
+    /// Returns the one idempotency key of `decision` on the pending approval: the key that
+    /// decision was sent with before, else `mint()`, kept for its retry. Each decision keeps its
+    /// own key while the approval is pending, so Approved, Denied, then Approved again resends the
+    /// first Approved key. The caller saves the run before it sends the decision, so a retry after
+    /// a local failure sends the same key.
     pub fn decision_key(
         &mut self,
         id: ApprovalId,
@@ -740,12 +760,11 @@ impl CirculationRun {
         if self.approval.as_ref().is_none_or(|request| request.approval_id() != id) {
             return Err(CirculationRunError::InvalidApproval);
         }
-        if let Some((_, key)) = self.decision_key.filter(|(stored, _)| *stored == decision) {
-            return Ok(key);
-        }
-        let key = mint();
-        self.decision_key = Some((decision, key));
-        Ok(key)
+        let stored = match decision {
+            ApprovalDecision::Approved => &mut self.approved_key,
+            ApprovalDecision::Denied => &mut self.denied_key,
+        };
+        Ok(*stored.get_or_insert_with(mint))
     }
 
     /// Returns the run's identity.
@@ -978,6 +997,21 @@ mod tests {
         assert!(refused.is_err());
         Ok(())
     }
+
+    #[test]
+    fn each_decision_keeps_its_own_key_while_the_approval_is_pending() -> TestResult {
+        let mut run = run()?;
+        let pending = request(&run, ApprovalKind::MoneyMoving);
+        let id = pending.approval_id();
+        run.park_on_approval(pending, pay(7)?, at(100))?;
+        let key = |byte| move || IdempotencyKey::from_bytes([byte; 16]);
+        let approved = run.decision_key(id, ApprovalDecision::Approved, key(1))?;
+        let denied = run.decision_key(id, ApprovalDecision::Denied, key(2))?;
+        let approved_again = run.decision_key(id, ApprovalDecision::Approved, key(3))?;
+        assert_ne!(approved, denied);
+        assert_eq!(approved, approved_again, "a second Approved minted a new key");
+        Ok(())
+    }
 }
 """
 
@@ -988,8 +1022,8 @@ route for one (loan_id, step_id) on this device. There is no learned Route, no R
 append, record or learn method: the device never builds, extends, edits or shares a route. It is
 stored after RouteVerifier admits it and deleted at step end, task end, expiry and wipe. Its id is
 the route_id inside the signed body, so construction and rehydration read it from the verified
-body, and the store keeps a copy in its own column beside the canonical bytes and a version that
-guards every verdict update.
+body, and the store keeps a copy in its own column beside the canonical bytes, with the
+never-reused admission number and the version that together guard every verdict update.
 """
 
 # ============================================================

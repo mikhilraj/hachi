@@ -95,7 +95,10 @@ so two identical bodies are still two operations.
 
 [routing]
 step_report = "`UploadKind::StepReport` -> `ReportGateway::report_step` (`PATH_STEPS_REPORT`)"
-device_step_result = "`UploadKind::DeviceStepResult` -> `PlanGateway::report_device_step` (`PATH_DEVICE_STEP_RESULT`); the result is one row, critical, idempotency-keyed and at most `MAX_JSON_BODY_BYTES`"
+device_step_result = """\
+    `UploadKind::DeviceStepResult` -> `PlanGateway::report_device_step` \
+    (`PATH_DEVICE_STEP_RESULT`); the result is one row, critical, idempotency-keyed and at most \
+    `MAX_JSON_BODY_BYTES`"""
 audio = "`UploadKind::Audio` -> `ReportGateway::upload_audio` (`PATH_COVERS`, multipart, chunked)"
 telemetry = "`UploadKind::Telemetry` -> `ReportGateway::upload_telemetry` (`PATH_TELEMETRY`)"
 consent_decision = """
@@ -104,8 +107,11 @@ consent_decision = """
 rule = """
 The flush actor matches every `UploadKind` explicitly; there is no wildcard arm and no default
 gateway. A new kind adds its port method and its row here before it adds a handler. A
-`DeviceStepResult` row that answers 409 LOAN_PLAN_STEP_SUPERSEDED or 404 LOAN_PLAN_STEP_NOT_FOUND is recorded locally
-as late/dropped and removed from the queue; it is never retried and never marks the run failed.
+`DeviceStepResult` row that answers 409 LOAN_PLAN_STEP_SUPERSEDED or 404 LOAN_PLAN_STEP_NOT_FOUND
+is recorded locally
+as late/dropped and removed from the queue; it is never retried and never marks the run failed:
+`FlushQueueApplicationService::flush_once` removes the row and reports it as done (`Some(0)`), and
+the same answer to another kind's row is an ordinary rejection.
 """
 one_call = """
 One client call per row per attempt: a step report is one row, a device-step result is one row, an
@@ -155,19 +161,27 @@ The adapter checks the free space the host can spare before a large body write a
 [backoff]
 base = "`BACKOFF_BASE_MS` is the first delay; the delay doubles per attempt"
 cap = """
-`BACKOFF_CAP_MS = 15 min` (900 000); a delay is `min(cap, base * 2^attempt)` with full jitter.
+`BACKOFF_CAP_MS = 15 min` (900 000); a delay is `min(cap, base * 2^attempt)` with full jitter, and
+the exponent has no other limit: the default reaches the cap at the tenth attempt (1 000 ms *
+2^10 > 900 000 ms).
 """
 jitter = """
-The jitter is a random fraction of the computed delay: `BackoffPolicy::delay_for` draws each
-delay uniformly from `0..=min(cap, base * 2^attempt)` (full jitter, `jitter_per_mille = 1 000`, the
-default), so two evaluations of one attempt differ and the devices that lost connectivity
-together spread out. A deterministic floor is not jitter. A unit test draws one attempt many times
-and asserts both the bounds and more than one distinct delay.
+The jitter is a random fraction of the computed delay: `BackoffPolicy::delay_for(attempt,
+sample)` places a uniformly random 64-bit sample in `0..=min(cap, base * 2^attempt)` (full jitter,
+`jitter_per_mille = 1 000`, the default). The policy stays a pure value object
+(domain/models/value_objects.toml pure_computation): the caller draws the sample from the
+shared-id-infrastructure random source, as UploadFlushActor does for its timer and for the sample
+it passes to `flush_once`, so two draws of one attempt differ and the devices that lost
+connectivity together spread out. A deterministic floor, or a value read from a clock, is not
+jitter. A unit test feeds one attempt many samples and asserts both the bounds and more than one
+distinct delay.
 """
 retry_after = """
 The gateway client turns a 429's `Retry-After` into `GatewayError::Rejected { code, retry_after_s:
 Option<u32> }` after its own bounded attempts. The queue stores the larger of `retry_after_s` and
-the computed jittered delay; a server answer with no header leaves the computed delay.
+the computed jittered delay; a server answer with no header leaves the computed delay. The client
+reads a 429's status and Retry-After from the head before its body, so a body that is unreadable,
+oversized or cut by the call's deadline never drops them.
 """
 retryable = """
 The gateway client retries every idempotency-keyed call on 429, 503 and connection loss with
@@ -179,8 +193,11 @@ The queue then retries the item on its own schedule across flushes: it retries 4
 with `retry_after_s`), 503 and connection loss (`Unavailable`). One queued attempt is one client
 call, so the client's internal attempts do not advance the queue's attempt count or multiply its
 delay inside a flush. A 401 clears the token and pauses the queue (`Unauthenticated`); a 426
-(`UpdateRequired` or `ProtocolMismatch`) also pauses the queue, exactly like 401, because retrying an
-old build or protocol cannot succeed until the host updates (L-137). The paused state is real
+(`UpdateRequired` or `ProtocolMismatch`) also pauses the queue, exactly like 401, because retrying
+an
+old build or protocol cannot succeed until the host updates (L-137); the status alone decides it,
+so a 426 whose body cannot be read is `ProtocolMismatch`, never a read error. The paused state is
+real
 ([pause] above): the actor skips every flush, and only `SessionRestored` clears an auth pause while
 only `HandshakeAccepted { allowed: true }` clears an update or protocol pause. Neither 401 nor 426
 ever marks a row `Failed`, and a critical row is never moved out of `Pending` by either. A
@@ -203,7 +220,7 @@ The attempt count and the next-attempt time are on the row, so a restart resumes
 instead of resetting it. `attempts` counts queued client calls, not the client's internal wire
 attempts. `FlushQueueApplicationService::flush_once` writes a retryable failure through
 `UploadQueueRepository::reschedule(id, attempts, next_due_at)` before it reports: the new count
-and a next-due time that is the larger of `BackoffPolicy::delay_for(attempts)` and the
+and a next-due time that is the larger of `BackoffPolicy::delay_for(attempts, sample)` and the
 response's `Retry-After`, counted from the moment the answer arrived (the clock is read after the
 delivery returns), so neither the persisted schedule nor the delivery's own duration ever undercuts
 the backend's wait.
@@ -228,8 +245,9 @@ other message never clears the pause: a handshake that does not admit the build 
 pause in place, and an accepting handshake does not clear an auth pause.
 """
 not_failed = """
-The pause never marks a row `Failed` and never drops one, and an empty successful flush keeps
-the normal cadence instead of resetting to the base backoff.
+The pause never marks a row `Failed` and never drops one. A start, an empty successful flush and
+a paused queue wait `BackoffPolicy::idle()`, the non-zero base delay, never a zero jitter draw, so
+an idle actor never polls the store in a loop.
 """
 
 [flush]
@@ -246,6 +264,16 @@ flush instead of starting another.
 shutdown = """
 `shutdown` stops the flush actor's token, lets the in-flight row finish or time out and leaves
 the rest pending.
+"""
+session_binding = """
+`flush_once` reads the session (`ReportGateway::session`, the client's credential generation)
+before it reads the row, and delivers the row under it: the client's `post_in_session` attaches
+the bearer only while that generation is still the active one. A sign-out, sign-in or account
+switch between the read and the send therefore answers `Unauthenticated` (the auth pause, which
+the new session's `SessionRestored` clears) and the row never leaves under the next account's
+bearer. A boundary wipes the previous account's rows before it installs the next credential
+(application/orchestration/services.toml wear_sign_in_install), so a row read under the new
+generation belongs to the new account.
 """
 
 # ============================================================
@@ -275,7 +303,8 @@ cancel_task = """
 the user already stopped; it is online-only and idempotency-keyed.
 """
 draft_reply = """
-❌ `DraftReplyHandler` (the drafting feature of `product/features/feature-scope.toml`). A reply draft creates a backend task and binds the item's
+❌ `DraftReplyHandler` (the drafting feature of `product/features/feature-scope.toml`). A reply
+draft creates a backend task and binds the item's
 notification key only after the task exists; offline it fails with `Unavailable` and nothing is
 bound (`_cross_target` §4.2).
 """
@@ -355,7 +384,7 @@ check = """
 command = "Run from the repo root; scan roots sdk/crates/replication and every handler crate."
 must_not_match = [
     "grep -rn 'decide_approval' sdk/crates/replication",
-    "grep -rnE 'top_up|request_data_export|request_data_erasure|cancel_task' sdk/crates/replication",
+"grep -rnE 'top_up|request_data_export|request_data_erasure|cancel_task' sdk/crates/replication",
     "grep -rnE 'IdempotencyKey::new|new_idempotency_key' sdk/crates/replication",
     "grep -rnE 'Uuid::new_v4|thread_rng' sdk/crates/replication",
 ]
@@ -437,7 +466,9 @@ When reviewing a retry path:
 must_read = [
   ".code-generation-config/stack/_cross_target/design-rules/contracts/wire-contract.toml",
   ".code-generation-config/stack/_cross_target/design-rules/security/security-privacy.toml",
-  ".code-generation-config/stack/_cross_target/design-rules/observability/observability-correlation.toml",
+  """\
+      .code-generation-config/stack/_cross_target/design-rules/observability/\
+      observability-correlation.toml""",
   ".code-generation-config/stack/_cross_target/design-rules/contracts/error-code-registry.toml",
 ]
 

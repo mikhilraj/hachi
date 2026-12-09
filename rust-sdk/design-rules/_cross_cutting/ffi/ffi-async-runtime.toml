@@ -17,7 +17,8 @@ description = """
 The sdk builds exactly one multi-thread tokio runtime, in `src/bootstrap/runtime.rs`, from
 the `RUNTIME_*` constants, and `CoreState` owns it for the life of the core. Exported
 `async fn` bodies hand their work to that runtime; they never ask UniFFI to build one
-(the exported implementation omits the `async_runtime` attribute), never call `block_on`, and never spawn an OS thread. Every
+(the exported implementation omits the `async_runtime` attribute), never call `block_on`, and
+never spawn an OS thread. Every
 exported call is in exactly one of two dispatch classes (`_cross_target` §9.2.3 Async, D28,
 L-29; rust-sdk decision 30): queries and reads are ABANDON-SAFE, spawned and awaited through
 `AbortOnDrop` so a cancelled Kotlin coroutine loses only the reply; `create`, `shutdown` and
@@ -33,25 +34,59 @@ synchronous and never dispatched.
 
 [runtime]
 builder = "`tokio::runtime::Builder::new_multi_thread()`, built once in `src/bootstrap/runtime.rs`"
-constants = { RUNTIME_WORKER_THREADS = 2, RUNTIME_MAX_BLOCKING_THREADS = 4, RUNTIME_THREAD_KEEP_ALIVE_MS = 60_000, RUNTIME_THREAD_STACK_BYTES = 1048576 }
-thread_names = "Worker threads are named `{project}-rt-{n}`, blocking threads `{project}-blocking-{n}`, so a native stack dump names the core"
-enable_all = "`enable_all()`: time, I/O and sync are all needed by the flush actor, the instruction stream and the decision timeouts"
-one_per_process = "Exactly one runtime exists; `CoreState` owns it as `Arc<Runtime>` (through `shared_async_infrastructure`), and a second `create` returns `CoreError::Conflict { code: \"CORE_ALREADY_CREATED\" }` before any runtime is built"
-owners_only = "`shared_async_infrastructure` owns `tokio`; no crate outside it names `tokio` (dependency firewall)"
-no_host_runtime = "The export never uses `#[uniffi::export(async_runtime = \"tokio\")]`: that would build a second runtime inside UniFFI and ignore the one `CoreState` owns"
-process_globals = "The panic hook, the tracing subscriber and the TLS crypto provider are installed once behind `OnceLock` in `src/bootstrap/observability.rs`; no export re-installs one and a second `create` does not run them again"
-shutdown = "`{Project}Core::shutdown` cancels the actors' `CancellationToken`s, awaits their join handles with `shutdown_timeout`, then drops the runtime; every later call returns `ShutDown { code: \"SHUT_DOWN\" }`"
+constants.RUNTIME_WORKER_THREADS = 2
+constants.RUNTIME_MAX_BLOCKING_THREADS = 4
+constants.RUNTIME_THREAD_KEEP_ALIVE_MS = 60_000
+constants.RUNTIME_THREAD_STACK_BYTES = 1048576
+thread_names = """\
+    Worker threads are named `{project}-rt-{n}`, blocking threads `{project}-blocking-{n}`, so a \
+    native stack dump names the core"""
+enable_all = """\
+    `enable_all()`: time, I/O and sync are all needed by the flush actor, the instruction stream \
+    and the decision timeouts"""
+one_per_process = """\
+    Exactly one runtime exists; `CoreState` owns it as `Arc<Runtime>` (through \
+    `shared_async_infrastructure`), and a second `create` returns `CoreError::Conflict { code: \
+    \"CORE_ALREADY_CREATED\" }` before any runtime is built"""
+owners_only = """\
+    `shared_async_infrastructure` owns `tokio`; no crate outside it names `tokio` (dependency \
+    firewall)"""
+no_host_runtime = """\
+    The export never uses `#[uniffi::export(async_runtime = \"tokio\")]`: that would build a \
+    second runtime inside UniFFI and ignore the one `CoreState` owns"""
+process_globals = """\
+    The panic hook, the tracing subscriber and the TLS crypto provider are installed once behind \
+    `OnceLock` in `src/bootstrap/observability.rs`; no export re-installs one and a second \
+    `create` does not run them again"""
+shutdown = """\
+    `{Project}Core::shutdown` cancels the actors' `CancellationToken`s, awaits their join handles \
+    with `shutdown_timeout`, then drops the runtime; every later call returns `ShutDown { code: \
+    \"SHUT_DOWN\" }`"""
 
 # ============================================================
 # DISPATCH CLASSES (the per-method source)
 # ============================================================
 
 [dispatch_classes]
-rule = "Every exported async method is named in exactly one list below; a method added to the exports row is added here in the same change"
-abandon_safe_rule = "Queries and reads: `AbortOnDrop::new(self.runtime.spawn(fut)).await`. A cancelled coroutine aborts the task and loses only the reply; no state changes, no run is cancelled"
-run_to_completion_rule = "State changes: `self.runtime.spawn(fut).await`, the `JoinHandle` awaited WITHOUT abort-on-drop. Abandoning the call drops only the reply; the operation completes and its outcome reaches the host through `AgentEventSink`. A run ends only through `cancel_run` or the backend's cancellation over the task stream"
-sync_rule = "The free version functions and the object accessors are synchronous, return once (`create` has already built the runtime), are never dispatched, and a synchronous export returns within 50 ms or becomes async"
-sync_budget = "A synchronous method that cannot answer within 50 ms is a blueprint error: it becomes async and joins one of the two dispatch classes. A method in none of the three lists is likewise a blueprint error"
+rule = """\
+    Every exported async method is named in exactly one list below; a method added to the exports \
+    row is added here in the same change"""
+abandon_safe_rule = """\
+    Queries and reads: `AbortOnDrop::new(self.runtime.spawn(fut)).await`. A cancelled coroutine \
+    aborts the task and loses only the reply; no state changes, no run is cancelled"""
+run_to_completion_rule = """\
+    State changes: `self.runtime.spawn(fut).await`, the `JoinHandle` awaited WITHOUT \
+    abort-on-drop. Abandoning the call drops only the reply; the operation completes and its \
+    outcome reaches the host through `AgentEventSink`. A run ends only through `cancel_run` or the \
+    backend's cancellation over the task stream"""
+sync_rule = """\
+    The free version functions and the object accessors are synchronous, return once (`create` has \
+    already built the runtime), are never dispatched, and a synchronous export returns within 50 \
+    ms or becomes async"""
+sync_budget = """\
+    A synchronous method that cannot answer within 50 ms is a blueprint error: it becomes async \
+    and joins one of the two dispatch classes. A method in none of the three lists is likewise a \
+    blueprint error"""
 
 [dispatch_classes.abandon_safe]
 methods = [
@@ -79,8 +114,14 @@ methods = [
     "has_session",
     "task_plan",
 ]
-rationale = "Each answers a query or a bounded local read; none mutates the store, spends money, sends a message or starts a run"
-task_plan_note = "`task_plan` moved here from the sync class: a read through the SQLite plan cache cannot promise the 50 ms `sync_budget`, and `sync_budget` says a synchronous method that cannot answer within 50 ms is a blueprint error that becomes async in one of the two dispatch classes. It is a query with no state change, so it joins the abandon-safe class"
+rationale = """\
+    Each answers a query or a bounded local read; none mutates the store, spends money, sends a \
+    message or starts a run"""
+task_plan_note = """\
+    `task_plan` moved here from the sync class: a read through the SQLite plan cache cannot \
+    promise the 50 ms `sync_budget`, and `sync_budget` says a synchronous method that cannot \
+    answer within 50 ms is a blueprint error that becomes async in one of the two dispatch \
+    classes. It is a query with no state change, so it joins the abandon-safe class"""
 
 [dispatch_classes.run_to_completion]
 methods = [
@@ -158,15 +199,23 @@ lifecycle scenario in `sdk/tests/main.rs` exercises the direct `shutdown`.
 
 [dispatch_classes.sync]
 methods = ["sdk_version", "sdk_api_version"]
-methods_note = "plus one object accessor per exported rust-sdk module row of product/product.toml [[modules]]; the product's accessor list is product/contracts/rust-sdk-modules.toml [accessors]"
-note = "The object accessors (one per exported module row of product/product.toml [[modules]]) are the sync exports; `create` is the constructor, so it is not an accessor. `task_plan` is not sync: its SQLite cache read cannot promise the 50 ms `sync_budget`, so it is abandon-safe"
+methods_note = """\
+    plus one object accessor per exported rust-sdk module row of product/product.toml [[modules]]; \
+    the product's accessor list is product/contracts/rust-sdk-modules.toml [accessors]"""
+note = """\
+    The object accessors (one per exported module row of product/product.toml [[modules]]) are the \
+    sync exports; `create` is the constructor, so it is not an accessor. `task_plan` is not sync: \
+    its SQLite cache read cannot promise the 50 ms `sync_budget`, so it is abandon-safe"""
 
 # ============================================================
 # HOW EACH CLASS IS WRITTEN
 # ============================================================
 
 [dispatch_impl]
-host_lock = "No lock is held across an `.await` that calls the host: the callback adapters release every core lock before a foreign call and reacquire nothing until it returns (`threading-send-sync.toml`)"
+host_lock = """\
+    No lock is held across an `.await` that calls the host: the callback adapters release every \
+    core lock before a foreign call and reacquire nothing until it returns \
+    (`threading-send-sync.toml`)"""
 abandon_safe = """
 ```rust
 let handle = self.runtime.spawn(async move {
@@ -185,11 +234,27 @@ handle.await.map_err(|_| CirculationError::Internal {
 })?
 ```
 """
-join_error = "A `JoinError` (the task panicked) is `{Object}Error::Internal { code: \"INTERNAL_PANIC\" }` in both classes (`ffi-panic-safety.toml`)"
-conversion = "Each method converts record → command, dispatches on the owned runtime, converts DTO → record and `?`s into `{Object}Error`; the conversion runs on the runtime worker, never on the host's calling thread for more than the record copy"
-no_locks_across_await = "No `std::sync::MutexGuard` is held across `.await`; clippy's `await_holding_lock` is denied"
-no_block_on = "`block_on` appears in the async infrastructure owner and is called by `src/bootstrap/runtime.rs`: the session restore before `create` and one `run_sync` helper that `src/wiring/cabi_wiring.rs` calls for a synchronous C verb. `CoreState` owns `Arc<shared_async_infrastructure::Runtime>` (built once in `src/bootstrap/runtime.rs`), and `run_sync` calls `runtime.block_on(...)` on the host's calling thread — never on a runtime worker, never via `RuntimeHandle` (which exposes `spawn` only), and the C export's `IN_CALLBACK` check refuses it on a delivering sdk thread; no domain, application, other infrastructure consumer, presentation or other root file calls `block_on`"
-blocking_pool = "Blocking work (SQLite, a foreign callback) goes through `spawn_blocking` with the 1 MiB stack of `RUNTIME_THREAD_STACK_BYTES`; it is never run on a worker thread"
+join_error = """\
+    A `JoinError` (the task panicked) is `{Object}Error::Internal { code: \"INTERNAL_PANIC\" }` in \
+    both classes (`ffi-panic-safety.toml`)"""
+conversion = """\
+    Each method converts record → command, dispatches on the owned runtime, converts DTO → record \
+    and `?`s into `{Object}Error`; the conversion runs on the runtime worker, never on the host's \
+    calling thread for more than the record copy"""
+no_locks_across_await = """\
+    No `std::sync::MutexGuard` is held across `.await`; clippy's `await_holding_lock` is denied"""
+no_block_on = """\
+    `block_on` appears in the async infrastructure owner and is called by \
+    `src/bootstrap/runtime.rs`: the session restore before `create` and one `run_sync` helper that \
+    `src/wiring/cabi_wiring.rs` calls for a synchronous C verb. `CoreState` owns \
+    `Arc<shared_async_infrastructure::Runtime>` (built once in `src/bootstrap/runtime.rs`), and \
+    `run_sync` calls `runtime.block_on(...)` on the host's calling thread — never on a runtime \
+    worker, never via `RuntimeHandle` (which exposes `spawn` only), and the C export's \
+    `IN_CALLBACK` check refuses it on a delivering sdk thread; no domain, application, other \
+    infrastructure consumer, presentation or other root file calls `block_on`"""
+blocking_pool = """\
+    Blocking work (SQLite, a foreign callback) goes through `spawn_blocking` with the 1 MiB stack \
+    of `RUNTIME_THREAD_STACK_BYTES`; it is never run on a worker thread"""
 
 # ============================================================
 # CANCELLATION AND THE RUN
@@ -197,10 +262,18 @@ blocking_pool = "Blocking work (SQLite, a foreign callback) goes through `spawn_
 
 [cancellation]
 abandon_safe = "Dropping the future aborts the one task; the operation has no side effect to lose"
-run_to_completion = "Dropping the future removes only the caller's reply; the task keeps running to its end and reports through `AgentEventSink`"
-run = "A run is cancelled only by `cancel_run(run_id)` or the backend's cancellation over the task stream (`_cross_target` §9.2.3); dropping a Kotlin coroutine never cancels it"
-shutdown = "`shutdown` cancels actor tokens and awaits them; a run in flight ends as `RunFinished { status: Cancelled }` before the runtime is dropped"
-callback = "A foreign callback that misses `CALLBACK_TIMEOUT_MS` is abandoned (the adapter stops waiting and reports `TimedOut`); its late result is discarded and never resurrects a cancelled call"
+run_to_completion = """\
+    Dropping the future removes only the caller's reply; the task keeps running to its end and \
+    reports through `AgentEventSink`"""
+run = """\
+    A run is cancelled only by `cancel_run(run_id)` or the backend's cancellation over the task \
+    stream (`_cross_target` §9.2.3); dropping a Kotlin coroutine never cancels it"""
+shutdown = """\
+    `shutdown` cancels actor tokens and awaits them; a run in flight ends as `RunFinished { \
+    status: Cancelled }` before the runtime is dropped"""
+callback = """\
+    A foreign callback that misses `CALLBACK_TIMEOUT_MS` is abandoned (the adapter stops waiting \
+    and reports `TimedOut`); its late result is discarded and never resurrects a cancelled call"""
 
 # ============================================================
 # QUICK CHECK
@@ -208,12 +281,15 @@ callback = "A foreign callback that misses `CALLBACK_TIMEOUT_MS` is abandoned (t
 
 [quick_check]
 check = """
-✅ Is the runtime still built once, in `src/bootstrap/runtime.rs`, from the `RUNTIME_*` constants, and owned by `CoreState`?
+✅ Is the runtime still built once, in `src/bootstrap/runtime.rs`, from the `RUNTIME_*` constants,
+and owned by `CoreState`?
 ✅ Does the export carry no `async_runtime = "tokio"` (and no `async_runtime =` at all)?
 ✅ Is every exported async method named in exactly one `[dispatch_classes]` list?
-✅ Is every query/read `AbortOnDrop::new(runtime.spawn(..)).await` and every state change a detached spawn awaited without abort?
+✅ Is every query/read `AbortOnDrop::new(runtime.spawn(..)).await` and every state change a
+detached spawn awaited without abort?
 ✅ Are `sdk_version`, `sdk_api_version` and the ten accessors synchronous and never dispatched?
-✅ No `block_on` outside the async runtime owner and `src/bootstrap/`, no `std::thread::spawn` outside `shared-async-infrastructure`, no `tokio::main`?
+✅ No `block_on` outside the async runtime owner and `src/bootstrap/`, no `std::thread::spawn`
+outside `shared-async-infrastructure`, no `tokio::main`?
 ✅ Does `shutdown` cancel, await and drop in that order, and every later call return `ShutDown`?
 """
 
@@ -222,8 +298,12 @@ command = "Run from the repo root; `sdk/` is the scan root."
 must_not_match = [
     "grep -rnE 'async_runtime[[:space:]]*=' sdk/crates sdk/src --include='*.rs'",
     "grep -rn 'tokio::main' sdk/",
-    "grep -rn 'std::thread::spawn' sdk/crates sdk/src --include='*.rs' | grep -v 'shared/async/infrastructure'",
-    "grep -rnE 'block_on[[:space:]]*[(]' sdk/crates sdk/src/core.rs sdk/src/wiring --include='*.rs' | grep -v 'shared/async/infrastructure'",
+    """\
+        grep -rn 'std::thread::spawn' sdk/crates sdk/src --include='*.rs' | grep -v \
+        'shared/async/infrastructure'""",
+    """\
+        grep -rnE 'block_on[[:space:]]*[(]' sdk/crates sdk/src/core.rs sdk/src/wiring \
+        --include='*.rs' | grep -v 'shared/async/infrastructure'""",
     "grep -rnE 'Runtime::new[[:space:]]*[(]' sdk/crates sdk/src --include='*.rs'",
 ]
 must_match = [
@@ -233,7 +313,9 @@ must_match = [
     "grep -rn 'CORE_ALREADY_CREATED' sdk/src/",
     "grep -rn 'run_sync' sdk/src/bootstrap/runtime.rs sdk/src/wiring/cabi_wiring.rs",
 ]
-counts = "One `new_multi_thread`; one `Runtime` value; zero UniFFI `async_runtime` attributes; every `#[uniffi::export] async fn` appears in one dispatch list"
+counts = """\
+    One `new_multi_thread`; one `Runtime` value; zero UniFFI `async_runtime` attributes; every \
+    `#[uniffi::export] async fn` appears in one dispatch list"""
 
 # ============================================================
 # EXAMPLES
@@ -328,16 +410,18 @@ must_read = [
     ".code-generation-config/stack/_cross_target/design-rules/contracts/uniffi-contract.toml",
     ".code-generation-config/stack/_cross_target/design-rules/contracts/c-abi-contract.toml",
     ".code-generation-config/stack/_cross_target/design-rules/contracts/wire-contract.toml",
-    ".code-generation-config/stack/_cross_target/design-rules/contracts/versioning-compatibility.toml",
+".code-generation-config/stack/_cross_target/design-rules/contracts/versioning-compatibility.toml",
 ]
 
 [local_notes]
 where = """
 The constants live in `src/bootstrap/runtime.rs` (the root owns the runtime); the class of
-each method is also carried in `presentation/exports.toml` and in the C verbs row; `shared-async-application`
+each method is also carried in `presentation/exports.toml` and in the C verbs row;
+`shared-async-application`
 exposes `RuntimeHandle`, `TaskHandle`, `JoinError` and `AbortOnDrop` (implementing both `Future` and
 `Drop`) to presentation crates so they never import `shared-async-infrastructure` or `tokio`, while
-`shared-async-infrastructure` re-exports `tokio`, `Runtime`, `Handle`, `CancellationToken` and `AbortOnDrop`
+`shared-async-infrastructure` re-exports `tokio`, `Runtime`, `Handle`, `CancellationToken` and
+`AbortOnDrop`
 so no other crate names `tokio` (S-65).
 """
 

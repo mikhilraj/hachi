@@ -7,7 +7,7 @@ layer = "infrastructure"
 description = """
 Clients for the backend transport: HttpsBackendClient (the one reqwest client, timeouts, the
 bounded retry of an idempotency-keyed call, the token as a Secret<String> and the
-DeviceTokenRepository port) and BackendWsClient (the instruction stream through \
+DeviceTokenRepository port) and BackendWsClient (the instruction stream through
 shared-websocket-infrastructure,
 reconnect, ping, idle close, delegating the token to HttpsBackendClient).
 """
@@ -91,7 +91,8 @@ visibility = "pub"
 signature = "pub async fn install_token(&self, token: DeviceToken) -> Result<(), GatewayError>"
 description = """\
     Stores a fresh device token: writes the DeviceTokenRepository row first, then the in-memory \
-    Secret; the SessionGateway adapter calls it after a successful PATH_SESSION_VERIFY"""
+    Secret; only the account service's install step calls it, under the SessionGate write side \
+    after the session-generation check, the account transition and any wipe"""
 
 [[methods.common]]
 name = "forget_token"
@@ -166,7 +167,9 @@ output_example = """
 
 use std::time::Duration;
 
-use shared_api_application::constants::{HEADER_PROTOCOL_VERSION, PROTOCOL_VERSION};
+use shared_api_application::constants::{
+    HEADER_PROTOCOL_VERSION, MAX_WS_FRAME_BYTES, PROTOCOL_VERSION,
+};
 use shared_async_infrastructure::tokio::time::timeout;
 use shared_websocket_infrastructure::{ws_connect, WsError, WsMessage, WsStream};
 
@@ -193,6 +196,9 @@ Connection Rules:
   a 426 returns UpdateRequired or ProtocolMismatch through that client's one fallthrough; no
   failure is flattened with map_err(|_| Unavailable)
 - No acknowledgement frame is sent: the server protocol has none
+- A frame over MAX_WS_FRAME_BYTES is refused before it is buffered or parsed: the read fails,
+  next_frame answers Unavailable, and the actor closes and reconnects; the reconnect's task
+  refresh and pending pull refetch what the frame carried
 - A frame body is never logged; only its type name and the correlation id are
 
 Business Implications:
@@ -312,7 +318,8 @@ impl BackendWsClient {
     - `stream: &mut WsStream`: the open stream
 
     Returns:
-    Ok(Some(WsMessage)), Ok(None) on a clean close, or Err(GatewayError::Unavailable).
+    Ok(Some(WsMessage)), Ok(None) on a clean close, or Err(GatewayError::Unavailable), a frame
+    over MAX_WS_FRAME_BYTES included, which the stream refused before reading it whole.
 
     Side Effects: One read; it never writes a frame.
 
@@ -357,7 +364,7 @@ async fn upgrade_within(
     url: &str,
     headers: &[(String, String)],
 ) -> Option<Result<WsStream, WsError>> {
-    timeout(limit, ws_connect(url, headers)).await.ok()
+    timeout(limit, ws_connect(url, headers, MAX_WS_FRAME_BYTES)).await.ok()
 }
 
 #[cfg(test)]
@@ -406,7 +413,7 @@ use shared_async_infrastructure::tokio::sync::Mutex;
 use shared_async_infrastructure::tokio::time::{sleep, timeout};
 use shared_gateway_domain::errors::GatewayError;
 use shared_gateway_domain::interfaces::repositories::DeviceTokenRepository;
-use shared_gateway_domain::models::value_objects::DeviceToken;
+use shared_gateway_domain::models::value_objects::{DeviceToken, SessionGeneration};
 use shared_http_infrastructure::reqwest;
 use shared_observability_infrastructure::tracing;
 use shared_secrets_infrastructure::Secret;
@@ -427,8 +434,11 @@ one write lock, each across both copies, and each advances the generation; a req
 generation of the credential it was sent with, so a late 401 clears both token copies only while
 that credential is still the active one. A call is bound to the credential its first attempt
 carried: a retry after an install or a clear replaced it stops with Unauthenticated, so one
-account's body and Idempotency-Key never travel under another account's bearer. Tests substitute
-a fake repository without changing a caller.
+account's body and Idempotency-Key never travel under another account's bearer. A queued upload
+is bound earlier still, to the session its flush read before the row (post_in_session): a
+boundary between that read and the first attempt answers Unauthenticated before anything is
+sent. No redirect is followed, so one attempt is one request. Tests substitute a fake repository
+without changing a caller.
 
 Fields:
 - client: the one reqwest client with its timeouts
@@ -444,6 +454,8 @@ Business Implications:
 - A 401 clears the in-memory and the persisted token together, and never a newer install
 - An install and a clear never interleave, so memory and the store agree when each returns
 - A retry never crosses an account boundary: a sign-out or sign-in during its backoff ends it
+- A queued row never leaves under the bearer of an account that replaced its own
+- A 307 or 308 is answered, never followed, so a keyed POST is never resent inside one send
 - A sign-in route never needs, and never clears, an existing credential
 - A credential-response route or a token poll is never resent under its key
 - A token is never logged and never leaves through a Debug
@@ -458,6 +470,9 @@ Methods Overview:
 `forget_token()`: under the write lock, clears the in-memory Secret first, then the row
 `authorization()`: the Authorization value and the generation of the credential it carries
 `attempt_authorization()`: one attempt's bearer, bound to the generation the call started with
+`session()`: the active credential's generation, read by a queue flush before its row
+`post()`: one keyed call, bound to the credential its first attempt carries
+`post_in_session()`: one queued upload, sent only under the session read before its row
 `on_unauthorized()`: the one 401 clear for one generation, still answering Unauthenticated
 `store_handshake_min_app_version()`: records the handshake's minimum version
 
@@ -514,9 +529,7 @@ where
         device_id: String,
         app_version: String,
     ) -> Result<Self, GatewayError> {
-        let client = shared_http_infrastructure::client_builder()
-            .build()
-            .map_err(|_| GatewayError::Unavailable)?;
+        let client = http_client()?;
         Ok(Self {
             client,
             base_url: config.base_url().to_owned(),
@@ -595,6 +608,12 @@ where
             .generation
     }
 
+    /// The session a queue flush binds its next row to: the active credential's generation, read
+    /// before the row is, and checked again when post_in_session attaches the bearer.
+    pub fn session(&self) -> SessionGeneration {
+        SessionGeneration::new(self.generation())
+    }
+
     /// Records the handshake's minimum version for a later 426.
     pub fn store_handshake_min_app_version(&self, version: String) {
         if let Ok(mut guard) = self.min_app_version.write() {
@@ -650,6 +669,37 @@ where
         idempotency_key: &shared_common_domain::models::types::primitives::IdempotencyKey,
         body: RequestBody<'_>,
     ) -> Result<Vec<u8>, GatewayError> {
+        self.send(None, route_template, path, correlation_id, idempotency_key, body).await
+    }
+
+    /// Sends one queued upload only under `session`, the generation its flush read before the
+    /// row: the first attempt attaches the bearer only while that credential is still the active
+    /// one, so a sign-out, sign-in or account switch since the read answers Unauthenticated and
+    /// the row never leaves under the next account's bearer.
+    pub async fn post_in_session(
+        &self,
+        session: SessionGeneration,
+        route_template: &str,
+        path: &str,
+        correlation_id: &shared_kernel_domain::CorrelationId,
+        idempotency_key: &shared_common_domain::models::types::primitives::IdempotencyKey,
+        body: RequestBody<'_>,
+    ) -> Result<Vec<u8>, GatewayError> {
+        let bound = Some(session.value());
+        self.send(bound, route_template, path, correlation_id, idempotency_key, body).await
+    }
+
+    /// The one send loop of post and post_in_session. `bound` is the generation every attempt
+    /// must carry: the queued row's session, or None until the first attempt binds its own.
+    async fn send(
+        &self,
+        mut bound: Option<u64>,
+        route_template: &str,
+        path: &str,
+        correlation_id: &shared_kernel_domain::CorrelationId,
+        idempotency_key: &shared_common_domain::models::types::primitives::IdempotencyKey,
+        body: RequestBody<'_>,
+    ) -> Result<Vec<u8>, GatewayError> {
         // Budget: one retry budget and one absolute deadline per call bound every send, read and
         // wait; only the three decision calls add CONNECT_MARGIN_MS to DECISION_TIMEOUT_MS.
         let budget_start = std::time::Instant::now();
@@ -665,7 +715,6 @@ where
             .checked_add(std::time::Duration::from_millis(timeout_ms))
             .ok_or(GatewayError::Unavailable)?;
         let attempts = attempt_limit(route_template);
-        let mut bound = None;
         for attempt in 1..=attempts {
             let mut request = self
                 .client
@@ -681,7 +730,8 @@ where
                     HEADER_IDEMPOTENCY_KEY,
                     shared_id_infrastructure::to_hyphenated(idempotency_key.as_bytes()),
                 );
-            // Invariant: a retry carries the credential the first attempt carried, or never leaves.
+            // Invariant: every attempt carries the bound credential (the queued row's session or
+            // the first attempt's own), or it never leaves.
             if let Some((authorization, generation)) =
                 self.attempt_authorization(route_template, bound)?
             {
@@ -733,7 +783,9 @@ where
                     });
                 }
                 426 => {
-                    let bytes = read_body(deadline, response).await?;
+                    // Edge case: the status alone pauses the queue; an unreadable, oversized or
+                    // late body decodes as an empty one, which is ProtocolMismatch.
+                    let bytes = read_body(deadline, response).await.unwrap_or_default();
                     return Err(self.upgrade_error(&bytes));
                 }
                 503 => match next_attempt(attempt, attempts, budget_start.elapsed(), None) {
@@ -743,16 +795,15 @@ where
                 200..=299 => return read_body(deadline, response).await,
                 500..=599 => return Err(GatewayError::Unavailable),
                 _ => {
-                    let retry_after_s = retry_after_seconds(&response);
-                    // Edge case: an unreadable or oversized rejection body decodes as an empty one.
-                    let bytes = match read_body(deadline, response).await {
-                        Err(GatewayError::Unavailable) => return Err(GatewayError::Unavailable),
-                        read => read.unwrap_or_default(),
+                    let error = rejection(deadline, response).await;
+                    // Business rule: only a 429 the registry accepts is retried, never sooner than
+                    // its Retry-After.
+                    let retry_after_s = match &error {
+                        GatewayError::Rejected { retry_after_s, .. } if status == 429 => {
+                            *retry_after_s
+                        }
+                        _ => return Err(error),
                     };
-                    let error = decode_rejection(status, &bytes, retry_after_s);
-                    if status != 429 || !matches!(error, GatewayError::Rejected { .. }) {
-                        return Err(error);
-                    }
                     let elapsed = budget_start.elapsed();
                     let Some(wait) = next_attempt(attempt, attempts, elapsed, retry_after_s) else {
                         return Err(error);
@@ -776,6 +827,16 @@ struct Credential {
 
     /// Advanced by every install and every clear
     generation: u64,
+}
+
+/// The one reqwest client: the owner's mobile defaults, and no redirect followed. A followed 307
+/// or 308 would resend a keyed POST inside one send(), past attempt_limit, so a redirect is
+/// answered as the status it is.
+fn http_client() -> Result<reqwest::Client, GatewayError> {
+    shared_http_infrastructure::client_builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|_| GatewayError::Unavailable)
 }
 
 /// Runs one step of a call, a send or a body read, under the call's absolute deadline: None
@@ -853,6 +914,17 @@ async fn read_body(
     Ok(body)
 }
 
+/// The error one rejection answer ends with (a status other than 2xx, 401, 426 and 5xx). The
+/// status and Retry-After come from the head, read before the body, so a body that is unreadable,
+/// oversized or cut by the deadline decodes as an empty one: a 429 still answers Rejected with its
+/// Retry-After (RATE_LIMITED when no code was read), and any other status is Unavailable.
+async fn rejection(deadline: Instant, response: reqwest::Response) -> GatewayError {
+    let status = response.status().as_u16();
+    let retry_after_s = retry_after_seconds(&response);
+    let bytes = read_body(deadline, response).await.unwrap_or_default();
+    decode_rejection(status, &bytes, retry_after_s)
+}
+
 /// Sleeps before a retry, then answers whether the retry budget still has room: a retry never
 /// starts once RETRY_BUDGET_MS is spent, even when its wait was admitted before the sleep.
 async fn backoff(wait: Duration, budget_start: Instant) -> bool {
@@ -920,7 +992,8 @@ fn rate_limited_code(text: &str, status: u16) -> Result<ErrorCode, GatewayError>
     }
 }
 
-/// Returns the jittered delay of one attempt, capped by RETRY_CAP_MS and the remaining budget.
+/// Returns the jittered delay of one attempt: a uniform draw from the shared random source below
+/// its ceiling, the smallest of RETRY_CAP_MS, the doubled RETRY_BASE_MS and the remaining budget.
 /// Every step is saturating or checked, so no value wraps.
 fn retry_delay(attempt: u32, elapsed: Duration) -> Duration {
     let elapsed_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
@@ -929,10 +1002,15 @@ fn retry_delay(attempt: u32, elapsed: Duration) -> Duration {
         .checked_shl(attempt.saturating_sub(1))
         .map_or(u64::MAX, |factor| RETRY_BASE_MS.saturating_mul(factor));
     let ceiling_ms = RETRY_CAP_MS.min(backoff_ms).min(remaining_ms);
-    // Workaround: the monotonic clock supplies this example's jitter; production draws it from
-    // the shared-id-infrastructure random source, which this file does not depend on.
-    let jitter_ms = elapsed_ms.checked_rem(ceiling_ms).unwrap_or(0);
+    let jitter_ms = random_sample().checked_rem(ceiling_ms).unwrap_or(0);
     Duration::from_millis(jitter_ms)
+}
+
+/// One uniformly random 64-bit sample from the shared random source, so clients that failed
+/// together do not retry together.
+fn random_sample() -> u64 {
+    let [a, b, c, d, e, f, g, h, ..] = shared_id_infrastructure::new_random_bytes();
+    u64::from_le_bytes([a, b, c, d, e, f, g, h])
 }
 
 /// Decides whether another attempt starts and how long to wait first, `elapsed` into the retry
@@ -1058,11 +1136,20 @@ pub struct TaskWireMapper;
 #[cfg(test)]
 mod tests {
     use std::cell::Cell;
+    use std::collections::BTreeSet;
+    use std::io::{Read, Write};
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::task::Poll;
 
+    use shared_common_domain::models::types::primitives::IdempotencyKey;
     use shared_gateway_domain::errors::RepositoryError;
+    use shared_kernel_domain::CorrelationId;
 
     use super::*;
+
+    /// A 200 answer with an empty JSON object; the listener closes the connection after it.
+    const ACCEPTED: &str =
+        "HTTP/1.1 200 OK\\r\\nContent-Length: 2\\r\\nConnection: close\\r\\n\\r\\n{}";
 
     fn budget() -> Duration {
         Duration::from_millis(RETRY_BUDGET_MS)
@@ -1100,6 +1187,78 @@ mod tests {
             app_version: String::new(),
             min_app_version: RwLock::new(String::new()),
         }
+    }
+
+    /// A client of `base_url`, built with the reqwest client `new` builds, holding `token`.
+    fn client_at(
+        token: Option<&str>,
+        base_url: &str,
+    ) -> Result<HttpsBackendClient<Store>, GatewayError> {
+        let mut client = client_with(token);
+        client.client = http_client()?;
+        client.base_url = base_url.to_owned();
+        Ok(client)
+    }
+
+    /// A current-thread runtime for one test's calls.
+    fn runtime() -> std::io::Result<shared_async_infrastructure::tokio::runtime::Runtime> {
+        shared_async_infrastructure::tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+    }
+
+    /// One keyed call's correlation id and idempotency key.
+    fn ids() -> (CorrelationId, IdempotencyKey) {
+        (CorrelationId::from_bytes([3; 16]), IdempotencyKey::from_bytes([4; 16]))
+    }
+
+    /// A local HTTP/1.1 listener: it counts every request it reads, answers it with one fixed
+    /// answer and closes the connection.
+    struct Scripted {
+        /// The listener's base URL
+        url: String,
+
+        /// The requests read so far
+        requests: Arc<AtomicUsize>,
+    }
+
+    impl Scripted {
+        fn answering(answer: &'static str) -> std::io::Result<Self> {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+            let url = format!("http://{}", listener.local_addr()?);
+            let requests = Arc::new(AtomicUsize::new(0));
+            let counted = Arc::clone(&requests);
+            std::thread::spawn(move || {
+                for mut stream in listener.incoming().flatten() {
+                    if read_request(&mut stream).is_ok() {
+                        counted.fetch_add(1, Ordering::SeqCst);
+                        let _ = stream.write_all(answer.as_bytes());
+                    }
+                }
+            });
+            Ok(Self { url, requests })
+        }
+
+        fn requests(&self) -> usize {
+            self.requests.load(Ordering::SeqCst)
+        }
+    }
+
+    /// Reads one request: its head, then the Content-Length bytes of its body.
+    fn read_request(stream: &mut std::net::TcpStream) -> std::io::Result<()> {
+        let mut head = Vec::new();
+        let mut byte = [0_u8; 1];
+        while !head.ends_with(b"\\r\\n\\r\\n") {
+            stream.read_exact(&mut byte)?;
+            head.extend_from_slice(&byte);
+        }
+        let head = String::from_utf8_lossy(&head).to_ascii_lowercase();
+        let length = head
+            .lines()
+            .find_map(|line| line.strip_prefix("content-length:"))
+            .and_then(|value| value.trim().parse::<usize>().ok())
+            .unwrap_or(0);
+        stream.read_exact(&mut vec![0_u8; length])
     }
 
     #[test]
@@ -1200,6 +1359,90 @@ mod tests {
         assert!(!runtime.block_on(backoff(Duration::from_millis(40), started)));
         assert!(runtime.block_on(backoff(Duration::ZERO, Instant::now())));
         Ok(())
+    }
+
+    #[test]
+    fn a_queued_row_is_never_sent_under_the_next_accounts_bearer()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let server = Scripted::answering(ACCEPTED)?;
+        let client = client_at(Some("account-a"), &server.url)?;
+        let (correlation_id, key) = ids();
+        let runtime = runtime()?;
+
+        // The flush read account A's session, then its row; account B signed in before the send.
+        let session = client.session();
+        client.replace_credential(None);
+        client.replace_credential(Some(Secret::new("account-b".to_owned())));
+        let body = RequestBody::Json(b"{}");
+        let stale =
+            client.post_in_session(session, PATH_STEPS_DECIDE, "/", &correlation_id, &key, body);
+        assert_eq!(runtime.block_on(stale), Err(GatewayError::Unauthenticated));
+        assert_eq!(server.requests(), 0, "account A's row left under account B's bearer");
+
+        // A row read under account B's own session is sent.
+        let body = RequestBody::Json(b"{}");
+        let session = client.session();
+        let fresh =
+            client.post_in_session(session, PATH_STEPS_DECIDE, "/", &correlation_id, &key, body);
+        assert_eq!(runtime.block_on(fresh), Ok(b"{}".to_vec()));
+        assert_eq!(server.requests(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn a_redirect_is_answered_and_never_followed() -> Result<(), Box<dyn std::error::Error>> {
+        let server = Scripted::answering(concat!(
+            "HTTP/1.1 307 Temporary Redirect\\r\\nLocation: /again\\r\\n",
+            "Content-Length: 0\\r\\n\\r\\n",
+        ))?;
+        let client = client_at(None, &server.url)?;
+        let (correlation_id, key) = ids();
+        // The one attempt of a credential route: a followed 307 would resend it under its key.
+        let body = RequestBody::Json(b"{}");
+        let verify = client.post(PATH_SESSION_VERIFY, "/", &correlation_id, &key, body);
+        assert!(runtime()?.block_on(verify).is_err());
+        assert_eq!(server.requests(), 1, "a redirect resent the keyed POST");
+        Ok(())
+    }
+
+    #[test]
+    fn an_unreadable_426_body_still_pauses_for_the_update()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // A declared body over MAX_RESPONSE_BYTES is refused before a byte of it is read.
+        let server = Scripted::answering(
+            "HTTP/1.1 426 Upgrade Required\\r\\nContent-Length: 2000000\\r\\n\\r\\n",
+        )?;
+        let client = client_at(Some("account-a"), &server.url)?;
+        let (correlation_id, key) = ids();
+        let body = RequestBody::Json(b"{}");
+        let call = client.post(PATH_STEPS_DECIDE, "/", &correlation_id, &key, body);
+        let paused = GatewayError::ProtocolMismatch { min_app_version: String::new() };
+        assert_eq!(runtime()?.block_on(call), Err(paused));
+        Ok(())
+    }
+
+    #[test]
+    fn a_429_body_cut_by_the_deadline_keeps_its_retry_after()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let server = Scripted::answering(concat!(
+            "HTTP/1.1 429 Too Many Requests\\r\\nRetry-After: 30\\r\\n",
+            "Content-Length: 64\\r\\n\\r\\n",
+        ))?;
+        let runtime = runtime()?;
+        let response = runtime.block_on(http_client()?.post(server.url.clone()).send())?;
+        let expired = Instant::now().checked_sub(Duration::from_secs(1)).ok_or("clock too young")?;
+        let throttled = GatewayError::Rejected { code: ERR_RATE_LIMITED, retry_after_s: Some(30) };
+        assert_eq!(runtime.block_on(rejection(expired, response)), throttled);
+        Ok(())
+    }
+
+    #[test]
+    fn two_draws_of_one_retry_delay_differ() {
+        let draws: BTreeSet<Duration> = (0..64).map(|_| retry_delay(2, Duration::ZERO)).collect();
+        // Attempt two's ceiling: RETRY_CAP_MS or twice RETRY_BASE_MS, whichever is smaller.
+        let ceiling = Duration::from_millis(RETRY_CAP_MS.min(RETRY_BASE_MS.saturating_mul(2)));
+        assert!(draws.iter().all(|delay| *delay < ceiling), "{draws:?}");
+        assert!(draws.len() > 1, "64 draws gave one delay: {draws:?}");
     }
 }
 """
