@@ -259,7 +259,7 @@ through BootstrapError.toSdkError, the one place a start-up failure becomes a pu
 - 2. ObservabilityPhase: installs the SdkLog sinks and the uncaught-exception hook (caller's thread)
 - 3. ScopePhase: creates the SDK scope and its SdkDispatchers (caller's thread)
 - 4. ComponentsPhase: registers each module's component service (caller's thread)
-- 5. KeystorePhase: obtains the database key through KeyProvider (SDK scope)
+- 5. KeystorePhase: obtains the database key through KeyProvider (SDK scope, io dispatcher)
 - 6. NativeLibraryPhase: loads the core library and checks its API version (SDK scope)
 - 7. CorePhase: creates the core and builds the SdkGraph; Bootstrap then starts EventsWiring and
   publishes Ready (SDK scope)
@@ -337,15 +337,15 @@ import {project_package}.sdk.wiring.SdkGraph
  * `ObservabilityPhase` (the sinks and the uncaught-exception hook), `ScopePhase` (the SDK scope and
  * its `SdkDispatchers`) and `ComponentsPhase` (each module's component service), then launches
  * `ConfigPhase.coreConfig` (the data directory and the `CoreConfig`, on the io dispatcher),
- * `KeystorePhase` (the database key through `KeyProvider`), `NativeLibraryPhase`
- * (`UniffiCoreFactory.load()` and the API-version check) and `CorePhase`
+ * `KeystorePhase` (the database key through `KeyProvider`, on the io dispatcher),
+ * `NativeLibraryPhase` (`UniffiCoreFactory.load()` and the API-version check) and `CorePhase`
  * (`UniffiCoreFactory.create(...)` and the `SdkGraph`); `publish` then starts the event fan-out and
  * sets `Ready`.
  *
  * Threading: `start` runs on the caller's (main) thread and does no disk I/O and no blocking work;
- * the launched phases run on the SDK scope's default dispatcher, and the data-directory step on its
- * io dispatcher. Every state change happens under this object's monitor, so `start`, `shutdown`, a
- * failure and the publication never interleave.
+ * the launched phases run on the SDK scope's default dispatcher, and the data-directory step and
+ * the keystore read on its io dispatcher. Every state change happens under this object's monitor,
+ * so `start`, `shutdown`, a failure and the publication never interleave.
  *
  * Lifecycle: A process-lifetime object: `start` runs once per process, and a second call answers
  * `AlreadyInitialised` even after a failed start. `shutdown` is terminal and idempotent; after it
@@ -733,10 +733,13 @@ internal object Bootstrap {
                 is Outcome.Ok -> result.value
                 is Outcome.Err -> return failAsync(result.error)
             }
-            val databaseKey: ByteArray = when (val result = KeystorePhase.run(config)) {
-                is Outcome.Ok -> result.value
-                is Outcome.Err -> return failAsync(result.error)
-            }
+            // Business rule: the Keystore unwrap and the blob read block, so KeystorePhase reads
+            // the key on the injected io dispatcher, never on default (threading.toml).
+            val databaseKey: ByteArray =
+                when (val result = KeystorePhase.run(config, components.dispatchers.io)) {
+                    is Outcome.Ok -> result.value
+                    is Outcome.Err -> return failAsync(result.error)
+                }
             try {
                 when (val result = NativeLibraryPhase.run()) {
                     is Outcome.Ok -> Unit
@@ -1480,22 +1483,23 @@ internal object ComponentsPhase : BootstrapPhase {
 # KeystorePhase
 Declares KeystorePhase, the first asynchronous start-up phase, which Bootstrap launches on the SDK
 scope once the synchronous phases passed. It obtains the database key through the keystore
-capability's KeyProvider, which unwraps the Keystore-wrapped key off the main thread, and returns
-the plaintext bytes in BootstrapOutcome<ByteArray>. Bootstrap owns that one buffer from then on:
-CorePhase borrows it for create, and Bootstrap zeroes it in a finally whatever happens. An unusable
-Keystore becomes KeystoreUnavailable, which ends the start-up in Failed; the phase writes the one
-INFO line through SdkLog and never logs a byte of the key.
+capability's KeyProvider on the injected io dispatcher, which unwraps the Keystore-wrapped key off
+the main thread, and returns the plaintext bytes in BootstrapOutcome<ByteArray>. Bootstrap owns that
+one buffer from then on: CorePhase borrows it for create, and Bootstrap zeroes it in a finally
+whatever happens. An unusable Keystore becomes KeystoreUnavailable, which ends the start-up in
+Failed; the phase writes the one INFO line through SdkLog and never logs a byte of the key.
 
 ## Provides
 - The database key bytes for CorePhase, zeroed by Bootstrap after use
 - KeystoreUnavailable when the Keystore cannot supply the key
 
 ## Phases
-- 5. KeystorePhase: obtains the database key (SDK scope)
+- 5. KeystorePhase: obtains the database key (SDK scope, io dispatcher)
 
 ## Thread
-Runs on the SDK scope's default dispatcher inside the start-up coroutine, because the Keystore calls
-block; it never runs on the main thread.
+Called from the start-up coroutine on the SDK scope; the KeyProvider read runs inside
+withContext(io) on the injected io dispatcher, because the Keystore unwrap and the blob read block.
+It never runs on the main thread or the default dispatcher.
 
 ## Architecture Layer: composition root
 ## Bounded Context: runtime
@@ -1504,7 +1508,7 @@ block; it never runs on the main thread.
 
 Created_on: 22nd-Oct-2026
 Created_by: Rusty
-Updated_on: 8th-Dec-2026
+Updated_on: 9th-Dec-2026
 Updated_by: Rusty
 Reviewed_by: Tech Lead
 Review_date: N/A
@@ -1513,25 +1517,30 @@ Related_tickets: N/A
 */
 package {project_package}.sdk.bootstrap
 
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.withContext
+
 import {project_package}.sdk.shared.common.api.params.SdkConfig
 
 /**
  * The fifth start-up phase: obtains the database key.
  *
- * Purpose: Obtains the database key through the keystore capability's KeyProvider, which unwraps
- * the Keystore-wrapped key off the main thread, and returns the plaintext bytes. Bootstrap owns
- * that one buffer from then on: CorePhase borrows it for create, and Bootstrap zeroes it in a
- * finally whatever happens. An unusable Keystore becomes KeystoreUnavailable, which ends the
- * start-up in Failed; the phase never logs a byte of the key.
+ * Purpose: Obtains the database key through the keystore capability's KeyProvider on the injected
+ * io dispatcher, which unwraps the Keystore-wrapped key off the main thread, and returns the
+ * plaintext bytes. Bootstrap owns that one buffer from then on: CorePhase borrows it for create,
+ * and Bootstrap zeroes it in a finally whatever happens. An unusable Keystore becomes
+ * KeystoreUnavailable, which ends the start-up in Failed; the phase never logs a byte of the key.
  *
  * Responsibilities:
- * - Obtain the database key through KeyProvider
+ * - Obtain the database key through KeyProvider, inside withContext(io)
  * - Report an unusable Keystore
  *
  * Properties: `phaseName`, the stable diagnostic name of the phase; the object keeps no other state
  * between calls.
  *
- * Threading: Runs on the SDK scope inside the start-up coroutine, never on the main thread.
+ * Threading: Called from the start-up coroutine on the SDK scope; the KeyProvider read runs inside
+ * withContext(io) on the io dispatcher Bootstrap passes (threading.toml [dispatchers].io), never on
+ * the main thread or the default dispatcher.
  *
  * Lifecycle: A process-lifetime object: `run` executes once per process inside the start-up
  * sequence, and nothing it built is kept here except what the phase documents.
@@ -1554,8 +1563,11 @@ internal object KeystorePhase : BootstrapPhase {
     /** "keystore", the phase's diagnostic name. */
     public override val phaseName: String = "keystore"
 
-    /** Obtains the database key; Bootstrap zeroes the buffer. */
-    public suspend fun run(config: SdkConfig): BootstrapOutcome<ByteArray> { ... }
+    /** Obtains the database key on `io`, the SDK scope's io dispatcher; Bootstrap zeroes it. */
+    public suspend fun run(
+        config: SdkConfig,
+        io: CoroutineDispatcher,
+    ): BootstrapOutcome<ByteArray> = withContext(io) { ... }
 }
 
 // android/sdk/runtime/src/main/kotlin/{project_package_path}/sdk/bootstrap/NativeLibraryPhase.kt
@@ -1777,7 +1789,7 @@ module. It is internal, declares no run and holds no state.
 - 2. ObservabilityPhase: installs the SdkLog sinks and the uncaught-exception hook (caller's thread)
 - 3. ScopePhase: creates the SDK scope and its SdkDispatchers (caller's thread)
 - 4. ComponentsPhase: registers each module's component service (caller's thread)
-- 5. KeystorePhase: obtains the database key through KeyProvider (SDK scope)
+- 5. KeystorePhase: obtains the database key through KeyProvider (SDK scope, io dispatcher)
 - 6. NativeLibraryPhase: loads the core library and checks its API version (SDK scope)
 - 7. CorePhase: creates the core and builds the SdkGraph; Bootstrap then starts EventsWiring and
   publishes Ready (SDK scope)

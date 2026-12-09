@@ -190,9 +190,9 @@ The JNA `@aar`, the `jniLibs` packaging under `src/main/jniLibs/{abi}/` with the
 from packaging, `explicitApi()` **off** (generated code), the `checkNativeLibraries` task (each
 ABI's `lib{project}_core.so` against its own `artefacts.toml [android] so_size_budget_bytes` entry;
 every `jni/{abi}/*.so` of a dependency AAR inside the budget table's ABIs unless `STRIPPED_ABIS`
-strips it, the failure naming the AAR entry; and an ELF of every packaged `.so`, JNA's AAR included,
-with at least one LOAD segment and every LOAD segment aligned to `page_alignment_bytes`) and
-`checkBindingsDrift`
+strips it, the failure naming the AAR entry; the budget table's ABIs equal to `BUDGETED_ABIS`, the
+host filter; and an ELF of every packaged `.so`, JNA's AAR included, with at least one LOAD segment
+and every LOAD segment aligned to `page_alignment_bytes`) and `checkBindingsDrift`
 (`cargo xtask export-bindings --language kotlin` into `build/`, then a byte diff with every
 committed generated file). It is excluded from ABI validation and from `Since:`.
 """
@@ -241,9 +241,12 @@ class = "{Project}SdkFixturePlugin"
 applies = "com.android.application (AGP 9 built-in Kotlin, L-146)"
 configures = """
 `namespace` and `applicationId` `{project_package}.sdk.fixture`, the shared
-`minSdk`/`compileSdk`/`targetSdk`, `jvmTarget`, AndroidX test in `androidTest`,
-`{project}.sdk.firewall` (so `checkLayerEdges` refuses any fixture edge but `:sdk:runtime`), and no
-publishing. It is the one application project and hosts the SDK exactly as a partner app does.
+`minSdk`/`compileSdk`/`targetSdk`, `jvmTarget`, the host ABI filter of native-libraries.toml
+`host_filter` (`ndk.abiFilters` of `BUDGETED_ABIS` for the APK and the `STRIPPED_ABIS` packaging
+excludes, so `mergeDebugNativeLibs` holds only the three budgeted ABIs), AndroidX test in
+`androidTest`, `{project}.sdk.firewall` (so `checkLayerEdges` refuses any fixture edge but
+`:sdk:runtime`), and no publishing. It is the one application project and hosts the SDK exactly as
+a partner app does.
 """
 consumers = ":sdk:fixture only"
 
@@ -903,7 +906,8 @@ and fails on any difference from the committed files, so drift never ships.
 - The JNA @aar and the jniLibs packaging, with explicitApi() OFF for the generated bindings and
   the STRIPPED_ABIS excluded from packaging
 - checkNativeLibraries: each ABI's core library against its own budget, the budgeted ABI set of
-  every dependency AAR, and a loadable, page-aligned ELF for every packaged .so, JNA's included
+  every dependency AAR, the budget table's ABIs against the host filter BUDGETED_ABIS, and a
+  loadable, page-aligned ELF for every packaged .so, JNA's included
 - checkBindingsDrift: regenerates the Kotlin bindings under build/ and diffs the committed ones
 
 ## Architecture Layer: build logic
@@ -913,7 +917,7 @@ and fails on any difference from the committed files, so drift never ships.
 
 Created_on: 22nd-Oct-2026
 Created_by: Rusty
-Updated_on: 8th-Dec-2026
+Updated_on: 9th-Dec-2026
 Updated_by: Rusty
 Reviewed_by: Tech Lead
 Review_date: N/A
@@ -951,9 +955,11 @@ import org.jetbrains.kotlin.gradle.dsl.KotlinAndroidProjectExtension
  *
  * Responsibilities:
  * - The Android plugin with explicit API mode off for the generated bindings
- * - checkNativeLibraries: budgets, the exact ABI set of jniLibs and of every dependency AAR, and a
- *   loadable ELF whose every LOAD segment is 16 KB aligned
+ * - checkNativeLibraries: budgets, the exact ABI set of jniLibs and of every dependency AAR, the
+ *   budget table's ABIs equal to the host filter BUDGETED_ABIS, and a loadable ELF whose every
+ *   LOAD segment is 16 KB aligned
  * - The packaging excludes of STRIPPED_ABIS, the ABIs a dependency AAR carries without a core
+ *   library
  * - checkBindingsDrift: regenerate and compare the committed bindings
  *
  * Properties:
@@ -975,7 +981,7 @@ import org.jetbrains.kotlin.gradle.dsl.KotlinAndroidProjectExtension
  *
  * Created_on: 22nd-Oct-2026
  * Created_by: Rusty
- * Updated_on: 8th-Dec-2026
+ * Updated_on: 9th-Dec-2026
  * Updated_by: Rusty
  * Reviewed_by: Tech Lead
  * Review_date: N/A
@@ -1093,12 +1099,20 @@ private const val PHDR32_BYTES: Int = 32
 /**
  * The ABIs a dependency AAR may carry without a core library, excluded from packaging and skipped
  * by checkNativeLibraries; JNA's AAR carries all four, and a new one fails until it is added here.
+ * The fixture plugin repeats the same excludes, because a library's excludes never reach a host.
  */
-private val STRIPPED_ABIS: Set<String> = setOf("armeabi", "mips", "mips64", "x86")
+internal val STRIPPED_ABIS: Set<String> = setOf("armeabi", "mips", "mips64", "x86")
+
+/**
+ * The ABIs that have a core library, the keys of so_size_budget_bytes: the host filter the fixture
+ * plugin sets as abiFilters. checkNativeLibraries fails when the budget table names other ABIs.
+ */
+internal val BUDGETED_ABIS: Set<String> = setOf("arm64-v8a", "armeabi-v7a", "x86_64")
 
 /**
  * Every size, ABI, ELF or alignment failure of the packaged native libraries against the per-ABI
- * budget and page size of `generated/artefacts.toml`, skipping a `stripped` ABI; empty on a pass.
+ * budget and page size of `generated/artefacts.toml`, skipping a `stripped` ABI, and a budget table
+ * whose ABIs differ from the host filter BUDGETED_ABIS; empty on a pass.
  */
 private fun nativeLibraryFailures(
     artefacts: String,
@@ -1116,6 +1130,11 @@ private fun nativeLibraryFailures(
         }
     val page: Long = tomlValue(android, "page_alignment_bytes").toLong()
     val failures: MutableList<String> = mutableListOf()
+    // Invariant: the host filter keeps exactly the budgeted ABIs, so a re-budget updates both.
+    if (budgets.keys != BUDGETED_ABIS) {
+        failures += "so_size_budget_bytes names ${budgets.keys.sorted()}, but the host filter " +
+            "BUDGETED_ABIS keeps ${BUDGETED_ABIS.sorted()}"
+    }
     budgets.forEach { (abi: String, budget: Long) ->
         val core = File(jniLibs, "$abi/lib{project}_core.so")
         when {
@@ -1170,7 +1189,11 @@ private fun loadAlignmentFailure(name: String, elf: ByteArray, page: Long): Stri
     val entries: Int = buffer.getShort(if (is64) 0x38 else 0x2C).toInt() and 0xFFFF
     if (entries == 0) return "$name has no program header, so the loader cannot map it"
     val minimum: Int = if (is64) PHDR64_BYTES else PHDR32_BYTES
-    if (entrySize < minimum || table < 0 || table + entries.toLong() * entrySize > elf.size) {
+    val size: Long = elf.size.toLong()
+    val tableBytes: Long = entries.toLong() * entrySize
+    // Invariant: compared without adding to the 64-bit offset, so an offset near Long.MAX_VALUE
+    // cannot overflow past the check; every header read below then lies inside the file.
+    if (entrySize < minimum || table < 0L || table > size || tableBytes > size - table) {
         return "$name has a program header table outside the file"
     }
     var loads = 0
@@ -2226,14 +2249,17 @@ private fun layeredEdgeFailure(from: String, to: String): String? {
 The {project}.sdk.fixture convention plugin of :build-logic:convention, applied by the one
 instrumented fixture app, :sdk:fixture. It turns on STRICT dependency locking, applies the Android
 application plugin with explicit API mode, reads compileSdk, minSdk, targetSdk, the JVM toolchain
-and target from the catalog, configures the Robolectric test home, adds the AndroidX test runner and
-JUnit extension for instrumented tests, and applies the firewall so the fixture depends on
-:sdk:runtime alone. The fixture is never published, so it applies no publishing plugin at all.
+and target from the catalog, sets the host ABI filter, configures the Robolectric test home, adds
+the AndroidX test runner and JUnit extension for instrumented tests, and applies the firewall so
+the fixture depends on :sdk:runtime alone. The fixture is never published, so it applies no
+publishing plugin at all.
 
 ## Provides
 - Strict dependency locking and Robolectric test-home configuration
 - com.android.application with {project_package}.sdk.fixture as namespace and applicationId
 - The shared SDK levels and jvmTarget
+- The host ABI filter: abiFilters of BUDGETED_ABIS and the packaging excludes of STRIPPED_ABIS,
+  because a library's excludes never reach the app that consumes it
 - {project}.sdk.firewall, so checkLayerEdges refuses any fixture edge but :sdk:runtime
 - AndroidX test in androidTest; no publishing
 
@@ -2244,7 +2270,7 @@ JUnit extension for instrumented tests, and applies the firewall so the fixture 
 
 Created_on: 22nd-Oct-2026
 Created_by: Rusty
-Updated_on: 8th-Dec-2026
+Updated_on: 9th-Dec-2026
 Updated_by: Rusty
 Reviewed_by: Tech Lead
 Review_date: N/A
@@ -2264,11 +2290,14 @@ import org.jetbrains.kotlin.gradle.dsl.KotlinAndroidProjectExtension
  *
  * Purpose: Configures :sdk:fixture as an Android application with strict dependency locking,
  * explicit API mode, catalog SDK levels and JVM target, the isolated Robolectric test home and the
- * AndroidX instrumented-test runner. It applies the firewall so the fixture depends on
- * :sdk:runtime alone and never applies publishing.
+ * AndroidX instrumented-test runner. It sets the host ABI filter, so the fixture never installs
+ * JNA for an ABI without a core library, applies the firewall so the fixture depends on
+ * :sdk:runtime alone, and never applies publishing.
  *
  * Responsibilities:
  * - Apply com.android.application and configure the fixture namespace and applicationId
+ * - Keep only BUDGETED_ABIS: abiFilters for the APK and the STRIPPED_ABIS excludes for the merged
+ *   native libraries, which abiFilters alone leave untouched
  * - Configure AndroidX instrumented tests and the per-project test home
  * - Apply the dependency-owner and layer-edge firewall to the fixture host
  *
@@ -2316,6 +2345,15 @@ public class {Project}SdkFixturePlugin : Plugin<Project> {
                     applicationId = "{project_package}.sdk.fixture"
                     minSdk = libs.requiredVersion("minSdk").toInt()
                     targetSdk = libs.requiredVersion("targetSdk").toInt()
+                    // Business rule: a library's excludes never reach a host, so the fixture,
+                    // like any host, keeps only the ABIs with a core library (native-libraries.toml
+                    // host_filter).
+                    ndk { abiFilters += BUDGETED_ABIS }
+                }
+                // AGP applies abiFilters only when it packages the APK, so the merged native
+                // libraries drop JNA's ABIs without a core library through the FFI excludes.
+                packaging {
+                    jniLibs { excludes += STRIPPED_ABIS.map { abi: String -> "**/$abi/*.so" } }
                 }
                 compileOptions {
                     sourceCompatibility = javaVersion
