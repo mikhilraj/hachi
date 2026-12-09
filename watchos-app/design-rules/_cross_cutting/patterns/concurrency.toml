@@ -102,7 +102,7 @@ public struct RenewalsRoute: View {
     }
 }
 
-// ✅ one send in flight, with a bounded wait for the matching reply
+// ✅ one reserved send per renewal, with a deadline that starts before the send is awaited
 func onEvent(_ event: RenewalDetailUiEvent) async {
     switch event {
     case .approveConfirmed:
@@ -116,10 +116,15 @@ func onEvent(_ event: RenewalDetailUiEvent) async {
 
 private func decide(_ decision: RelayDecision) async {
     guard pendingActionId == nil else { return }
-    let actionId = UUID()
-    let action = WatchAction(actionId: actionId, approvalId: argument, decision: decision)
-    pendingActionId = actionId
-    state = .waiting
+    if let reserved = reservations.reservation(for: argument) {
+        awaitReply(to: reserved.action.actionId, until: reserved.deadline)
+        return
+    }
+    let action = WatchAction(actionId: UUID(), approvalId: argument, decision: decision)
+    let deadline = ContinuousClock.now.advanced(by: RelayContract.replyTimeout)
+    guard reservations.reserve(action, until: deadline) else { return }
+    let previous = state
+    let owner = awaitReply(to: action.actionId, until: deadline)
     do {
         try await relay.send(
             RelayEnvelope(
@@ -128,24 +133,36 @@ private func decide(_ decision: RelayDecision) async {
                 body: .action(action),
             ),
         )
-        guard pendingActionId == actionId else { return }
-        replyTimeoutTask = Task { [weak self] in
-            try? await Task.sleep(for: RelayContract.replyTimeout)
-            guard !Task.isCancelled, let self, self.pendingActionId == actionId else { return }
-            self.clearPendingAction()
-            self.fail(RelayError.unreachable)
-        }
     } catch is CancellationError {
-        guard pendingActionId == actionId else { return }
+        guard pendingActionId == action.actionId else { return }
         clearPendingAction()
+        if owner == stateOwner { state = previous }
     } catch {
-        guard pendingActionId == actionId else { return }
+        guard pendingActionId == action.actionId else { return }
         clearPendingAction()
         fail(error)
     }
 }
 
+@discardableResult
+private func awaitReply(to actionId: UUID, until deadline: ContinuousClock.Instant) -> Int {
+    let owner = claimState()
+    pendingActionId = actionId
+    state = .waiting
+    replyTimeoutTask?.cancel()
+    replyTimeoutTask = Task { [weak self] in
+        try? await Task.sleep(until: deadline, clock: .continuous)
+        guard !Task.isCancelled, let self, self.pendingActionId == actionId else { return }
+        self.clearPendingAction()
+        self.fail(RelayError.unreachable)
+    }
+    return owner
+}
+
 private func clearPendingAction() {
+    if let pendingActionId {
+        reservations.release(pendingActionId)
+    }
     pendingActionId = nil
     replyTimeoutTask?.cancel()
     replyTimeoutTask = nil

@@ -62,13 +62,18 @@ public struct SnapshotWidget: Widget {
 
 private struct SnapshotWidgetView: View {
     @Environment(\\.widgetFamily) private var family
+    @Environment(\\.isLuminanceReduced) private var isLuminanceReduced
+    @Environment(\\.redactionReasons) private var redactionReasons
     let entry: SnapshotEntry
 
     @ViewBuilder
     var body: some View {
+        let snapshot =
+            isLuminanceReduced || redactionReasons.contains(.privacy)
+            ? ComplicationPlaceholder.snapshot : entry.snapshot
         switch family {
-        case .accessoryCircular: CircularComplicationView(snapshot: entry.snapshot)
-        case .accessoryRectangular: RectangularComplicationView(snapshot: entry.snapshot)
+        case .accessoryCircular: CircularComplicationView(snapshot: snapshot)
+        case .accessoryRectangular: RectangularComplicationView(snapshot: snapshot)
         default: EmptyView()
         }
     }
@@ -86,15 +91,22 @@ public struct SnapshotTimelineProvider: TimelineProvider {
     }
 
     public func getSnapshot(in context: Context, completion: @escaping (SnapshotEntry) -> Void) {
-        let snapshot = context.isPreview ? ComplicationPlaceholder.snapshot : load()
-        completion(SnapshotEntry(date: .now, snapshot: snapshot))
+        guard !context.isPreview else {
+            completion(SnapshotEntry(date: .now, snapshot: ComplicationPlaceholder.snapshot))
+            return
+        }
+        completion(entry(for: load()))
     }
 
     public func getTimeline(
         in context: Context,
         completion: @escaping (Timeline<SnapshotEntry>) -> Void,
     ) {
-        completion(Timeline(entries: [SnapshotEntry(date: .now, snapshot: load())], policy: .never))
+        completion(Timeline(entries: [entry(for: load())], policy: .never))
+    }
+
+    private func entry(for snapshot: WatchSnapshot?) -> SnapshotEntry {
+        SnapshotEntry(date: snapshot?.generatedAt ?? .now, snapshot: snapshot)
     }
 
     private func load() -> WatchSnapshot? {
@@ -145,15 +157,19 @@ public struct RectangularComplicationView: View {
 
     public var body: some View {
         VStack(alignment: .leading, spacing: theme.spacing.xs) {
-            Text(.compPendingCount(snapshot?.pendingCount ?? 0))
-                .font(theme.typography.count)
-            if let renewal = snapshot?.renewals.first {
-                Text(renewal.label)
+            HStack(spacing: theme.spacing.xs) {
+                Text(.compPendingCount(snapshot?.pendingCount ?? 0))
+                    .font(theme.typography.count)
+                if let renewal = snapshot?.nearestRenewal {
+                    Text(renewal.deadline, style: .relative)
+                        .font(theme.typography.caption)
+                        .foregroundStyle(theme.colors.textMuted)
+                }
+            }
+            if let renewal = snapshot?.nearestRenewal {
+                Text(renewal.cappedLabel)
                     .font(theme.typography.caption)
                     .lineLimit(1)
-                Text(renewal.deadline, style: .relative)
-                    .font(theme.typography.caption)
-                    .foregroundStyle(theme.colors.textMuted)
             }
         }
         .containerBackground(for: .widget) { theme.colors.surface }
@@ -161,11 +177,9 @@ public struct RectangularComplicationView: View {
 }
 
 public struct ComplicationPlaceholder: View {
-    public static let snapshot = WatchSnapshot(
-        pendingCount: 0,
-        renewals: [],
-        correlationId: CorrelationId("placeholder"),
+    public static let snapshot = WatchSnapshot.empty(
         generatedAt: .now,
+        correlationId: CorrelationId("placeholder"),
     )
 
     @Environment(\\.watchTheme) private var theme
@@ -231,13 +245,13 @@ notes = "the redacted sample, never a real snapshot"
 name = "getSnapshot"
 signature = "public func getSnapshot(in context: Context, completion: @escaping (SnapshotEntry) -> Void)"
 returns = "Void"
-notes = "one entry carrying ComplicationPlaceholder.snapshot when context.isPreview is true, else load() (nil when no file exists, rendering the empty family view)"
+notes = "reads once per call: one entry carrying ComplicationPlaceholder.snapshot dated now when context.isPreview is true, else the stored snapshot dated with its generatedAt (nil when no file exists, dated now and rendering the empty family view)"
 
 [[methods.common]]
 name = "getTimeline"
 signature = "public func getTimeline(in context: Context, completion: @escaping (Timeline<SnapshotEntry>) -> Void)"
 returns = "Void"
-notes = "one entry and .never; it reads the store once per call"
+notes = "one entry and .never; it reads the store once per call and dates a live entry with the snapshot's generatedAt, so the entry exposes the source age"
 
 [[methods.common]]
 name = "body"
@@ -248,7 +262,7 @@ notes = "StaticConfiguration, two families, the provider and the display name"
 [families]
 supported = ["accessoryCircular", "accessoryRectangular"]
 circular = "the pending count as a Gauge over the pending cap, with .accessoryWidgetBackground"
-rectangular = "the count, the nearest label and the relative deadline in two lines"
+rectangular = "two lines: the count and the nearest renewal's relative deadline on the first, its label (capped at RelayContract.maxLabelCharacters) on the second; the nearest renewal is WatchSnapshot.nearestRenewal, the earliest deadline"
 later = ["accessoryInline", "accessoryCorner", "Smart Stack relevance"]
 rule = "a third family at launch is a finding; the two families cover the face and the Smart Stack"
 
@@ -256,7 +270,8 @@ rule = "a third family at launch is a finding; the two families cover the face a
 entry = "SnapshotEntry: date plus WatchSnapshot?"
 policy = ".never; a new entry arrives only through a reload"
 get_timeline = "reads SnapshotStore once, returns one entry and .never"
-get_snapshot = "ComplicationPlaceholder.snapshot when context.isPreview is true, else load() (nil when no file exists, rendering the empty family view)"
+get_snapshot = "ComplicationPlaceholder.snapshot dated now when context.isPreview is true, else one store read dated with the snapshot's generatedAt (nil and dated now when no file exists)"
+entry_date = "a live entry's date is its snapshot's generatedAt; only a preview or an empty store uses the current date"
 placeholder = "the redacted sample the system shows before the first entry"
 reload_triggers = "WatchAppState after every applied snapshot, event and completed reply, through the ComplicationReloading port"
 no_polling = "no .after, no timer and no background refresh"
@@ -264,7 +279,7 @@ no_polling = "no .after, no timer and no background refresh"
 [placeholder]
 source = "ComplicationPlaceholder"
 content = "a count of zero and the generic label; no real renewal, person or amount"
-redaction = "it is also the always-on rendering and the widget's redacted state"
+redaction = "the widget root selects it, before it switches on the family, whenever luminance is reduced (Always-On) or privacy redaction applies, so neither state renders a real renewal"
 test = "ComplicationTests asserts the placeholder's sample is redacted: zero count and no real renewal"
 
 [limits]
@@ -328,12 +343,14 @@ sections = [
     "Policy (timeline provider only: why .never and what triggers a reload)",
     "Snapshot (timeline provider only: the getSnapshot behaviour)",
     "Reload Triggers (timeline provider only: who calls reloadTimelines)",
+    "Isolation (timeline provider only: the value's isolation and its one completion per call)",
     "File (entry only: the TimelineEntry conformance and the two fields)",
 ]
 notes = """
 The widget's header carries `Kind`, `Families`, `Configuration`, `Timeline`, `Placeholders` and
-`Previews`; the provider's carries `Entries`, `Policy`, `Snapshot`, `Placeholders` and
-`Reload Triggers`. The two element rows are the target's addition to the element map, so their
+`Previews`; the provider's carries `Entries`, `Policy`, `Snapshot`, `Placeholders`,
+`Reload Triggers` and `Isolation`, each at the length `comment-structures/complications/
+timeline_provider.toml` requires. The two element rows are the target's addition to the element map, so their
 section names are fixed here and in `comment-structures/complications/`.
 """
 
@@ -380,9 +397,15 @@ late_reload = "a reload that arrives while the widget is not visible is applied 
 
 [examples]
 output_example = """
+import {Project}WatchCommon
+import {Project}WatchDesignSystem
+import {Project}WatchRelay
 //
 // # Snapshot Widget and Timeline Provider
-// The widget's kind, two families and one-entry snapshot timeline.
+// Declares the one widget, its two accessory families and the one-entry timeline provider. The
+// provider reads the App Group store once per call and dates a live entry with the snapshot's
+// generation time, and the widget root shows the zero-count placeholder in Always-On or privacy
+// redaction. It never sends, polls or imports WatchConnectivity.
 //
 // ## Provides
 // - `SnapshotWidget`: the one Widget, kind WidgetKind.snapshot
@@ -409,9 +432,6 @@ output_example = """
 //
 import SwiftUI
 import WidgetKit
-import {Project}WatchCommon
-import {Project}WatchDesignSystem
-import {Project}WatchRelay
 
 /// The snapshot widget.
 ///
@@ -461,13 +481,18 @@ public struct SnapshotWidget: Widget {
 
 private struct SnapshotWidgetView: View {
     @Environment(\\.widgetFamily) private var family
+    @Environment(\\.isLuminanceReduced) private var isLuminanceReduced
+    @Environment(\\.redactionReasons) private var redactionReasons
     let entry: SnapshotEntry
 
     @ViewBuilder
     var body: some View {
+        let snapshot =
+            isLuminanceReduced || redactionReasons.contains(.privacy)
+            ? ComplicationPlaceholder.snapshot : entry.snapshot
         switch family {
-        case .accessoryCircular: CircularComplicationView(snapshot: entry.snapshot)
-        case .accessoryRectangular: RectangularComplicationView(snapshot: entry.snapshot)
+        case .accessoryCircular: CircularComplicationView(snapshot: snapshot)
+        case .accessoryRectangular: RectangularComplicationView(snapshot: snapshot)
         default: EmptyView()
         }
     }
@@ -479,19 +504,28 @@ private struct SnapshotWidgetView: View {
 /// `.never`, because the phone's next delivery is the only trigger and the app reloads the timeline
 /// explicitly; the provider never polls, never starts a session and never builds a second entry.
 ///
-/// Entries: `SnapshotEntry`, a date plus the last `WatchSnapshot?`; a nil snapshot renders the
-/// empty family view.
+/// Entries: one `SnapshotEntry` per call, a date plus the last `WatchSnapshot?`. A live entry is
+/// dated with the snapshot's `generatedAt`, so the widget shows its true age; a nil snapshot
+/// renders the empty family view and carries no action, session or display string.
 ///
-/// Policy: `.never`; `WatchAppState` calls the `ComplicationReloading` port after every applied
-/// snapshot, event and reply, which reaches
-/// `WidgetCenter.shared.reloadTimelines(ofKind: WidgetKind.snapshot)`.
+/// Policy: `.never`, because the watch cannot know when the phone's next snapshot arrives and a
+/// guessed interval would show stale data as fresh; `WatchAppState` calls the
+/// `ComplicationReloading` port after every saved snapshot, event and matched reply, which
+/// reaches `WidgetCenter.shared.reloadTimelines(ofKind: WidgetKind.snapshot)`.
 ///
-/// Snapshot: `getSnapshot` returns `ComplicationPlaceholder.snapshot` when `context.isPreview` is
-/// true, and otherwise `load()` (`nil` when no file exists, rendering the empty family view).
+/// Snapshot: `getSnapshot` returns `ComplicationPlaceholder.snapshot` dated now when
+/// `context.isPreview` is true. Otherwise it reads the store once and dates the live entry with the
+/// snapshot's `generatedAt`, so a stale snapshot shows its true age; only an empty store is dated
+/// now.
 ///
-/// Placeholders: the redacted sample from `ComplicationPlaceholder`.
+/// Placeholders: the redacted sample from `ComplicationPlaceholder`, a zero count with no renewal.
 ///
-/// Reload Triggers: the app's one port call, never the widget.
+/// Reload Triggers: `WatchAppState` calls the `ComplicationReloading` port after it saves an
+/// applied snapshot, event or matched reply, after a sign-out or a contract mismatch deletes the
+/// stored file, and never from a timer; the widget itself never asks for a reload.
+///
+/// Isolation: a `Sendable` value with no mutable state; WidgetKit calls both callbacks, each reads
+/// the store once synchronously and calls its completion handler exactly once.
 ///
 /// Created_on: 5th-Nov-2026
 /// Created_by: Rusty
@@ -513,15 +547,22 @@ public struct SnapshotTimelineProvider: TimelineProvider {
     }
 
     public func getSnapshot(in context: Context, completion: @escaping (SnapshotEntry) -> Void) {
-        let snapshot = context.isPreview ? ComplicationPlaceholder.snapshot : load()
-        completion(SnapshotEntry(date: .now, snapshot: snapshot))
+        guard !context.isPreview else {
+            completion(SnapshotEntry(date: .now, snapshot: ComplicationPlaceholder.snapshot))
+            return
+        }
+        completion(entry(for: load()))
     }
 
     public func getTimeline(
         in context: Context,
-        completion: @escaping (Timeline<SnapshotEntry>) -> Void
+        completion: @escaping (Timeline<SnapshotEntry>) -> Void,
     ) {
-        completion(Timeline(entries: [SnapshotEntry(date: .now, snapshot: load())], policy: .never))
+        completion(Timeline(entries: [entry(for: load())], policy: .never))
+    }
+
+    private func entry(for snapshot: WatchSnapshot?) -> SnapshotEntry {
+        SnapshotEntry(date: snapshot?.generatedAt ?? .now, snapshot: snapshot)
     }
 
     private func load() -> WatchSnapshot? {

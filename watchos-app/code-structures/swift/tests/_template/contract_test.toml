@@ -50,7 +50,12 @@ struct RelayContractFixtureTests {
     func everyKindDecodes() throws {
         let codec = RelayCodec()
         let rows = try FixtureLoader.rows(fixture)
-        #expect(!rows.isEmpty)
+        let kinds = RelayKind.allCases.filter { $0 != .unknown }.map(\\.rawValue)
+        if try FixtureLoader.isKeyed(fixture) {
+            #expect(Set(rows.map(\\.kind)) == Set(kinds))
+        } else {
+            #expect(rows.map(\\.kind) == [RelayKind.snapshot.rawValue])
+        }
         for row in rows {
             let envelope = try codec.decode(row.data)
             #expect(envelope.kind != .unknown)
@@ -235,10 +240,13 @@ dates = "a non-ISO 8601 date is malformed, not a defaulted Date"
 output_example = """
 //
 // # Relay Contract Fixture Tests
-// Decodes every kind in the one committed relay fixture.
+// Decodes every kind in the one committed relay fixture and tells its two sanctioned shapes
+// apart: a keyed fixture must carry all five kinds, and the standalone snapshot envelope is the
+// one single-kind shape. Each of the five bodies also round-trips independently in code, and the
+// encoder refuses a mismatched kind and the local unknown sentinel its own decoder would refuse.
 //
 // ## Provides
-// - `RelayContractFixtureTests`: the fixture decode and the action round-trip
+// - `RelayContractFixtureTests`: the fixture shape, the decode and the five body round-trips
 //
 // ## Related Files
 // - `RelayCodec.swift`: the decoder under test
@@ -259,9 +267,10 @@ output_example = """
 // Related_tickets: N/A
 //
 import Foundation
-import Testing
-@testable import {Project}WatchRelay
 import {Project}WatchTesting
+import Testing
+
+@testable import {Project}WatchRelay
 
 @Suite("Relay contract fixture")
 struct RelayContractFixtureTests {
@@ -271,7 +280,12 @@ struct RelayContractFixtureTests {
     func everyKindDecodes() throws {
         let codec = RelayCodec()
         let rows = try FixtureLoader.rows(fixture)
-        #expect(!rows.isEmpty)
+        let kinds = RelayKind.allCases.filter { $0 != .unknown }.map(\\.rawValue)
+        if try FixtureLoader.isKeyed(fixture) {
+            #expect(Set(rows.map(\\.kind)) == Set(kinds))
+        } else {
+            #expect(rows.map(\\.kind) == [RelayKind.snapshot.rawValue])
+        }
         for row in rows {
             let envelope = try codec.decode(row.data)
             #expect(envelope.kind != .unknown)
@@ -304,6 +318,134 @@ struct RelayContractFixtureTests {
     func unknownKindIsNotAnError() throws {
         let data = Data(#"{"contract_version":1,"kind":"refresh","body":{}}"#.utf8)
         #expect(try RelayCodec().decode(data).kind == .unknown)
+    }
+
+    @Test("given each of the five bodies when encoded then it round-trips independently")
+    func everyBodyRoundTrips() throws {
+        let codec = RelayCodec()
+        let actionId = UUID(uuidString: "a1000000-0000-0000-0000-000000000002")!
+        let decidedAt = Date(timeIntervalSince1970: 1_798_761_600.5)
+        let bodies: [RelayBody] = [
+            .snapshot(try SnapshotFixtures.pending),
+            .event(
+                WatchEvent(
+                    eventKind: WatchEvent.signedOutEventKind,
+                    approvalId: nil,
+                    correlationId: CorrelationId("phone-ref-1"),
+                    occurredAt: decidedAt,
+                ),
+            ),
+            .action(
+                WatchAction(actionId: actionId, approvalId: ApprovalId("7f1c"), decision: .declined)
+            ),
+            .reply(
+                WatchReply(
+                    actionId: actionId,
+                    outcome: .rejected(reason: .expired, code: "RATE_LIMITED"),
+                    correlationId: CorrelationId("phone-ref-2"),
+                    decidedAt: decidedAt,
+                ),
+            ),
+            .request(WatchRequest(requestId: "r-1", kind: .snapshot)),
+        ]
+        for body in bodies {
+            let envelope = RelayEnvelope(
+                contractVersion: RelayContract.contractVersion,
+                kind: body.kind,
+                body: body,
+            )
+            #expect(try codec.decode(codec.encode(envelope)) == envelope)
+        }
+    }
+
+    @Test("given a mismatched kind or the local unknown when encoded then encoding throws")
+    func encodeRefusesWhatDecodeRefuses() {
+        let request = RelayBody.request(WatchRequest(requestId: "r-2", kind: .snapshot))
+        let mismatched = RelayEnvelope(contractVersion: 1, kind: .snapshot, body: request)
+        let unknown = RelayEnvelope(contractVersion: 1, kind: .unknown, body: .unknown)
+        #expect(throws: RelayError.malformed(kind: .snapshot)) {
+            try RelayCodec().encode(mismatched)
+        }
+        #expect(throws: RelayError.unsupportedKind(.unknown)) { try RelayCodec().encode(unknown) }
+    }
+}
+"""
+
+log_field_parity_example = """
+//
+// # LogFieldParityTests.swift (the log allow-list parity suite)
+// Reads the product's log allow-list from product/contracts/observability.toml through the
+// one fixture loader and asserts that every key an AppLogField case can emit is listed there.
+// The case list is exhaustive by construction, so a new case fails to compile until the suite
+// names it, and a case whose key the product omits, such as action_kind for the library, fails.
+//
+// ## Provides
+// - `LogFieldParityTests`: the emitted-key subset assertion
+//
+// ## Related Files
+// - `AppLogField.swift`: the closed field set under test
+// - `observability.toml`: the product allow-list the suite reads
+//
+// ## Architecture Layer: Testing (contract)
+// ## Bounded Context: observability
+// ## Swift Package: {Project}WatchCommonTests
+// ## Team: AI Developer
+//
+// Created_on: 9th-Dec-2026
+// Created_by: Rusty
+// Updated_on: N/A
+// Updated_by: N/A
+// Reviewed_by: Tech Lead
+// Review_date: N/A
+// Domain_expert: Security Lead
+// Related_tickets: N/A
+//
+import Foundation
+import {Project}WatchCommon
+import {Project}WatchTesting
+import Testing
+
+/// Asserts that every emitted log key is in the product's allow-list.
+@Suite("Log field parity")
+struct LogFieldParityTests {
+    @Test("given the product allow-list when every field is emitted then every key is allowed")
+    func everyKeyIsAllowed() throws {
+        let allowed = try Self.allowList()
+        #expect(!allowed.isEmpty)
+        for field in Self.everyField() {
+            #expect(allowed.contains(field.key), "\\(field.key) is not in the product allow-list")
+        }
+    }
+
+    private static func everyField() -> [AppLogField] {
+        let fields: [AppLogField] = [
+            .correlationId("c"), .status("s"), .errorCode("E"), .durationMillis(1),
+        ]
+        for field in fields {
+            switch field {
+            case .correlationId, .status, .errorCode, .durationMillis:
+                continue
+            }
+        }
+        return fields
+    }
+
+    private static func allowList() throws -> Set<String> {
+        let text = String(decoding: try FixtureLoader.load("observability.toml"), as: UTF8.self)
+        guard let start = text.range(of: "fields = ["),
+            let end = text[start.upperBound...].firstIndex(of: "]")
+        else { return [] }
+        var keys: Set<String> = []
+        for line in text[start.upperBound..<end].split(separator: "\\n") {
+            let code =
+                line.split(separator: "#", maxSplits: 1, omittingEmptySubsequences: false).first
+                ?? ""
+            let parts = code.split(separator: "\\"", omittingEmptySubsequences: false)
+            for (index, part) in parts.enumerated() where index % 2 == 1 {
+                keys.insert(String(part))
+            }
+        }
+        return keys
     }
 }
 """

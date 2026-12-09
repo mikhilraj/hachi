@@ -92,6 +92,8 @@ public struct RelayEnvelope: Codable, Sendable, Equatable {
     }
 
     public func encode(to encoder: any Encoder) throws {
+        guard kind != .unknown else { throw RelayError.unsupportedKind(kind) }
+        guard body.kind == kind else { throw RelayError.malformed(kind: kind) }
         var container = encoder.container(keyedBy: CodingKeys.self)
         try container.encode(contractVersion, forKey: .contractVersion)
         try container.encode(kind, forKey: .kind)
@@ -107,7 +109,7 @@ public struct RelayEnvelope: Codable, Sendable, Equatable {
         case .request(let value):
             try container.encode(value, forKey: .body)
         case .unknown:
-            try container.encode([String: String](), forKey: .body)
+            throw RelayError.unsupportedKind(.unknown)
         }
     }
 }
@@ -144,6 +146,17 @@ public enum RelayBody: Sendable, Equatable {
     case reply(WatchReply)
     case request(WatchRequest)
     case unknown
+
+    public var kind: RelayKind {
+        switch self {
+        case .snapshot: .snapshot
+        case .event: .event
+        case .action: .action
+        case .reply: .reply
+        case .request: .request
+        case .unknown: .unknown
+        }
+    }
 }
 
 public struct ApprovalId: Codable, Hashable, Sendable {
@@ -269,11 +282,17 @@ public struct WatchRenewal: Codable, Sendable, Identifiable, Equatable {
         status = try container.decode(RelayStatus.self, forKey: .status)
         highValue = try container.decodeIfPresent(Bool.self, forKey: .highValue) ?? false
     }
+
+    public var cappedLabel: String {
+        String(label.prefix(RelayContract.maxLabelCharacters))
+    }
 }
 
 public struct WatchEvent: Codable, Sendable, Equatable {
+    public static let signedOutEventKind = "signed_out"
+
     public let eventKind: String
-    public let approvalId: ApprovalId
+    public let approvalId: ApprovalId?
     public let correlationId: CorrelationId
     public let occurredAt: Date
 
@@ -286,7 +305,7 @@ public struct WatchEvent: Codable, Sendable, Equatable {
 
     public init(
         eventKind: String,
-        approvalId: ApprovalId,
+        approvalId: ApprovalId?,
         correlationId: CorrelationId,
         occurredAt: Date,
     ) {
@@ -367,10 +386,11 @@ public struct WatchReply: Codable, Sendable, Equatable {
         case "already_applied":
             outcome = .alreadyApplied
         case "rejected":
-            let reason = try container.decodeIfPresent(
-                RelayReason.self,
-                forKey: .reason,
-            ) ?? .unknown
+            let reason =
+                try container.decodeIfPresent(
+                    RelayReason.self,
+                    forKey: .reason,
+                ) ?? .unknown
             let code = try container.decodeIfPresent(String.self, forKey: .code) ?? "INTERNAL"
             outcome = .rejected(reason: reason, code: code)
         default:
@@ -410,8 +430,14 @@ public struct WatchRequest: Codable, Sendable, Equatable {
 }
 
 public struct WatchSnapshot: Codable, Sendable, Equatable {
-    public var pendingCount: Int
-    public var renewals: [WatchRenewal]
+    public enum EventEffect: Sendable, Equatable {
+        case ignored
+        case removed
+        case needsSnapshot
+    }
+
+    public private(set) var pendingCount: Int
+    public private(set) var renewals: [WatchRenewal]
     public let correlationId: CorrelationId?
     public let generatedAt: Date
 
@@ -427,8 +453,25 @@ public struct WatchSnapshot: Codable, Sendable, Equatable {
         renewals: [WatchRenewal],
         correlationId: CorrelationId? = nil,
         generatedAt: Date,
+    ) throws {
+        guard Self.isValid(pendingCount: pendingCount, renewals: renewals) else {
+            throw RelayError.malformed(kind: .snapshot)
+        }
+        self.init(
+            validCount: pendingCount,
+            renewals: renewals,
+            correlationId: correlationId,
+            generatedAt: generatedAt,
+        )
+    }
+
+    private init(
+        validCount: Int,
+        renewals: [WatchRenewal],
+        correlationId: CorrelationId?,
+        generatedAt: Date,
     ) {
-        self.pendingCount = pendingCount
+        pendingCount = validCount
         self.renewals = renewals
         self.correlationId = correlationId
         self.generatedAt = generatedAt
@@ -436,14 +479,30 @@ public struct WatchSnapshot: Codable, Sendable, Equatable {
 
     public init(from decoder: any Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
-        let decodedRenewals = try container.decode([WatchRenewal].self, forKey: .renewals)
-        renewals = decodedRenewals
-        pendingCount = try container.decodeIfPresent(
-            Int.self,
-            forKey: .pendingCount,
-        ) ?? decodedRenewals.count
-        correlationId = try container.decodeIfPresent(CorrelationId.self, forKey: .correlationId)
-        generatedAt = try container.decode(Date.self, forKey: .generatedAt)
+        let rows = try container.decode([WatchRenewal].self, forKey: .renewals)
+        let count = try container.decodeIfPresent(Int.self, forKey: .pendingCount) ?? rows.count
+        guard Self.isValid(pendingCount: count, renewals: rows) else {
+            throw RelayError.malformed(kind: .snapshot)
+        }
+        let correlationId = try container.decodeIfPresent(
+            CorrelationId.self,
+            forKey: .correlationId,
+        )
+        let generatedAt = try container.decode(Date.self, forKey: .generatedAt)
+        self.init(
+            validCount: count,
+            renewals: rows,
+            correlationId: correlationId,
+            generatedAt: generatedAt,
+        )
+    }
+
+    public static func empty(generatedAt: Date, correlationId: CorrelationId? = nil) -> Self {
+        Self(validCount: 0, renewals: [], correlationId: correlationId, generatedAt: generatedAt)
+    }
+
+    public var nearestRenewal: WatchRenewal? {
+        renewals.min { $0.deadline < $1.deadline }
     }
 
     public func encode(to encoder: any Encoder) throws {
@@ -454,12 +513,21 @@ public struct WatchSnapshot: Codable, Sendable, Equatable {
         try container.encode(generatedAt, forKey: .generatedAt)
     }
 
-    public mutating func apply(_ event: WatchEvent) {
-        let previousCount = renewals.count
-        renewals.removeAll { $0.id == event.approvalId }
-        // An off-page decision still removes one renewal from the total.
-        let removedCount = max(1, previousCount - renewals.count)
-        pendingCount = max(renewals.count, max(0, pendingCount) - removedCount)
+    @discardableResult
+    public mutating func apply(_ event: WatchEvent) -> EventEffect {
+        guard let approvalId = event.approvalId, event.occurredAt > generatedAt else {
+            return .ignored
+        }
+        guard let index = renewals.firstIndex(where: { $0.id == approvalId }) else {
+            return .needsSnapshot
+        }
+        renewals.remove(at: index)
+        pendingCount -= 1
+        return .removed
+    }
+
+    private static func isValid(pendingCount: Int, renewals: [WatchRenewal]) -> Bool {
+        renewals.count <= RelayContract.maxPendingApprovals && pendingCount >= renewals.count
     }
 }
 
@@ -480,6 +548,25 @@ wire form stays `contract_version`, `kind` and `body`.
 `ApprovalId` and `CorrelationId` are the watch-local typed ids: each wraps one lowercased string in
 a single-value `Codable` container, so the boundary is typed and the JSON stays text. They are the
 watch's own structs, never an imported SDK or kernel type.
+
+`RelayEnvelope.encode(to:)` refuses what its decoder would refuse: a kind that differs from the
+body's `RelayBody.kind` throws `malformed(kind:)`, and the local `.unknown` sentinel throws
+`unsupportedKind(.unknown)`, so the encoder never writes a sixth spelling. Decoding stays forward
+compatible: an unrecognised kind still decodes to `.unknown`.
+
+`WatchSnapshot` validates at construction and at decoding: at most
+`RelayContract.maxPendingApprovals` visible rows and a `pending_count` that covers them (a total
+above five is valid). The throwing initialiser and the decoder refuse anything else, and
+`empty(generatedAt:correlationId:)` builds the one value that is valid by construction.
+`nearestRenewal` (the earliest deadline) and `WatchRenewal.cappedLabel` (the label at the
+contract's cap) are the one display projection the glance and the rectangular complication share.
+`apply(_:)` removes a visible row once, ignores an event the snapshot already covers
+(`occurred_at` not after `generated_at`) and returns `.needsSnapshot` for an off-page or repeated
+decision, so the shell asks the phone for the total instead of decrementing twice.
+
+`WatchEvent.signedOutEventKind` (`"signed_out"`) is the phone's sign-out event: the same `event`
+kind with no `approval_id` (Ruling 38). The shell dispatches it to its one sign-out path before it
+applies any snapshot or renewal data, and the five kind spellings stay unchanged.
 
 Every relay enum decodes an unrecognised raw value to `.unknown` in a custom `init(from:)`; a throw
 is never the unknown handling (D18). The five kinds are the only kind spellings: a sixth is a
@@ -504,7 +591,7 @@ redesigned or made a value.
 """
 
 [properties]
-visibility = "public let, except WatchSnapshot's pendingCount and renewals, which apply(_:) mutates; no other settable property"
+visibility = "public let, except WatchSnapshot's pendingCount and renewals, which are public private(set) because only apply(_:) mutates them; no other settable property"
 identity = "a body struct carries its typed id (`action_id`, `approval_id`), never an Int; ApprovalId and CorrelationId decode from one string"
 dates = "an ISO 8601 date decoded as Date; the JSON spelling is explicit in CodingKeys"
 envelope = "contractVersion, kind and body; no metadata dictionary and no second envelope"
@@ -517,8 +604,8 @@ cap, encoded under `pending`), the optional phone-minted correlation id and the 
 `WatchRenewal` holds the typed id, the short label (`short_label`), the status, the due date and
 the `high_value` flag; `WatchAction` holds the watch-minted lowercased-UUID action id, the approval
 id and the decision; `WatchReply` holds the action id, the outcome, the correlation id and the
-decided-at date; `WatchEvent` holds the event kind, the affected approval id, the correlation id
-and the occurred-at date; `WatchRequest` holds the request id, the kind and the optional last
+decided-at date; `WatchEvent` holds the event kind, the affected approval id (absent on the
+`signed_out` event), the correlation id and the occurred-at date; `WatchRequest` holds the request id, the kind and the optional last
 phone-minted correlation id (the watch never mints a correlation id).
 """
 
@@ -569,12 +656,12 @@ notes = "the one request the UI may make; it encodes a `request` envelope and wa
 name = "apply"
 signature = "public mutating func apply(_ event: WatchEvent)"
 returns = "Void"
-notes = "the snapshot's one pure merge: the event names the renewal that is no longer pending, and the next snapshot restores the full list"
+notes = "the snapshot's one pure merge: a newer event removes its visible renewal once and returns .removed; an event the snapshot already covers, or one with no approval id, is .ignored; an off-page or repeated decision is .needsSnapshot, so the count never drops twice"
 
 [envelope]
 keys = ["contract_version", "kind", "body"]
 contract_version = "RelayContract.contractVersion = 1; any other value throws versionMismatch and shows the mismatch gate"
-kind = "one of snapshot, event, action, reply and request"
+kind = "one of snapshot, event, action, reply and request; encoding refuses .unknown and a kind that differs from the body"
 body = "the kind's body object; no second envelope field"
 coding_keys = "explicit in RelayEnvelope; a synthesised key is not accepted"
 
@@ -587,7 +674,7 @@ request = "watch -> phone; a one-shot ask for a fresh snapshot; sendMessage when
 
 [body_schemas]
 snapshot = "WatchSnapshot: pending (array of WatchRenewal), generated_at, optional pending_count (defaults to pending.count) and optional correlation_id"
-event = "WatchEvent: event_kind, approval_id, correlation_id, occurred_at"
+event = "WatchEvent: event_kind, optional approval_id (omitted on the signed_out sign-out event), correlation_id, occurred_at"
 action = "WatchAction: action_id (lowercased UUID), approval_id, decision"
 reply = "WatchReply: action_id (lowercased UUID), outcome, correlation_id, decided_at"
 request = "WatchRequest: request_id, kind, optional correlation_id (last phone-minted id, never watch-minted)"
@@ -600,12 +687,12 @@ pending_count = "WatchSnapshot.pendingCount (optional on decode; defaults to pen
 pending = "WatchSnapshot.renewals (up to RelayContract.maxPendingApprovals items)"
 correlation_id = "WatchSnapshot.correlationId (optional), WatchEvent.correlationId, WatchReply.correlationId and WatchRequest.correlationId (optional)"
 generated_at = "WatchSnapshot.generatedAt"
-approval_id = "WatchRenewal.id, WatchEvent.approvalId and WatchAction.approvalId"
+approval_id = "WatchRenewal.id, WatchEvent.approvalId (optional; absent on signed_out) and WatchAction.approvalId"
 short_label = "WatchRenewal.label; at most RelayContract.maxLabelCharacters characters"
 high_value = "WatchRenewal.highValue (optional on decode; defaults to false)"
 status = "WatchRenewal.status; the relay's closed spelling"
 deadline = "WatchRenewal.deadline"
-event_kind = "WatchEvent.eventKind"
+event_kind = "WatchEvent.eventKind; WatchEvent.signedOutEventKind = \"signed_out\" is the phone's sign-out"
 occurred_at = "WatchEvent.occurredAt"
 action_id = "WatchAction.actionId and WatchReply.actionId; a lowercased UUID string"
 decision = "WatchAction.decision; approved or declined"
@@ -700,7 +787,7 @@ review = "each field has a JSON key row and a fixture example"
 unknown_raw = "an unrecognised status, decision, outcome or kind decodes to .unknown and renders the generic text"
 version = "a version other than 1 throws versionMismatch and decodes nothing"
 label_cap = "a 65-character label is a contract violation the phone enforces; the watch displays at most 64"
-pending_cap = "a snapshot with six renewals is invalid; the list renders at most five and the count may be larger"
+pending_cap = "a snapshot with six renewals, or a pending_count below its visible rows, throws at construction and is malformed at decode; a total above five is valid"
 missing_field = "a missing required field is malformed, never a defaulted value"
 duplicate_key = "a second envelope key is a malformed envelope, not a field to ignore"
 
@@ -709,7 +796,10 @@ excerpt_note = "Multi-declaration excerpts show collaborating types together. Ap
 output_example = """
 //
 // # Relay Envelope and Watch Action
-// The relay's three-key envelope, its five kinds and the watch's one action body.
+// The relay's three-key envelope, its five kinds and the watch's one action body, plus the snapshot
+// and its one merge. Encoding refuses a kind that differs from its body and the local unknown
+// sentinel; a snapshot validates its row cap and count at construction and decoding, and an event
+// removes a renewal at most once.
 //
 // ## Provides
 // - `RelayEnvelope`: contract_version, kind and body
@@ -744,8 +834,9 @@ import Foundation
 ///
 /// Fields: `contractVersion` (`contract_version`), `kind` and `body`.
 ///
-/// Invariants: the version is `RelayContract.contractVersion`; the body matches the kind; the
-/// encoded form is at most `RelayContract.maxEnvelopeBytes`.
+/// Invariants: the version is `RelayContract.contractVersion`; the body matches the kind, and
+/// encoding a mismatched pair or the local `.unknown` throws instead of writing a sixth spelling;
+/// the encoded form is at most `RelayContract.maxEnvelopeBytes`.
 ///
 /// JSON Keys: `contract_version`, `kind` and `body`, written explicitly so a rename is reviewed
 /// here and in the fixture.
@@ -798,6 +889,8 @@ public struct RelayEnvelope: Codable, Sendable, Equatable {
     }
 
     public func encode(to encoder: any Encoder) throws {
+        guard kind != .unknown else { throw RelayError.unsupportedKind(kind) }
+        guard body.kind == kind else { throw RelayError.malformed(kind: kind) }
         var container = encoder.container(keyedBy: CodingKeys.self)
         try container.encode(contractVersion, forKey: .contractVersion)
         try container.encode(kind, forKey: .kind)
@@ -813,7 +906,7 @@ public struct RelayEnvelope: Codable, Sendable, Equatable {
         case .request(let value):
             try container.encode(value, forKey: .body)
         case .unknown:
-            try container.encode([String: String](), forKey: .body)
+            throw RelayError.unsupportedKind(.unknown)
         }
     }
 }
@@ -912,13 +1005,18 @@ public struct WatchAction: Codable, Sendable, Equatable {
 /// The pending list a snapshot carries, and its one merge.
 ///
 /// Purpose: Holds the pending count, the renewals, the optional correlation id and the generated-at
-/// date. An event names one renewal that is no longer pending, so the snapshot removes it; the next
-/// snapshot restores the full list. The type carries no request and no view.
+/// date. An event newer than the snapshot names one renewal that is no longer pending, so the
+/// snapshot removes that visible row once; an older or repeated event changes nothing, and an
+/// off-page decision asks for the phone's authoritative total instead of guessing a decrement.
+/// The type carries no request and no view.
 ///
 /// Fields: `pendingCount` (`pending_count`), `renewals` (`pending`), `correlationId`
 /// (`correlation_id`) and `generatedAt` (`generated_at`).
 ///
-/// Invariants: the count may exceed the list; the list renders at most the pending cap.
+/// Invariants: at most `RelayContract.maxPendingApprovals` visible rows and a count that covers
+/// them; a total above five is valid. The throwing initialiser and the decoder both refuse a value
+/// that breaks either rule, `empty(generatedAt:correlationId:)` is valid by construction, and
+/// `nearestRenewal` is the one row the glance and the complication show.
 ///
 /// JSON Keys: `pending`, `generated_at`, optional `pending_count` and optional `correlation_id`.
 ///
@@ -933,8 +1031,14 @@ public struct WatchAction: Codable, Sendable, Equatable {
 /// Domain_expert: Security Lead
 /// Related_tickets: N/A
 public struct WatchSnapshot: Codable, Sendable, Equatable {
-    public var pendingCount: Int
-    public var renewals: [WatchRenewal]
+    public enum EventEffect: Sendable, Equatable {
+        case ignored
+        case removed
+        case needsSnapshot
+    }
+
+    public private(set) var pendingCount: Int
+    public private(set) var renewals: [WatchRenewal]
     public let correlationId: CorrelationId?
     public let generatedAt: Date
 
@@ -950,8 +1054,25 @@ public struct WatchSnapshot: Codable, Sendable, Equatable {
         renewals: [WatchRenewal],
         correlationId: CorrelationId? = nil,
         generatedAt: Date,
+    ) throws {
+        guard Self.isValid(pendingCount: pendingCount, renewals: renewals) else {
+            throw RelayError.malformed(kind: .snapshot)
+        }
+        self.init(
+            validCount: pendingCount,
+            renewals: renewals,
+            correlationId: correlationId,
+            generatedAt: generatedAt,
+        )
+    }
+
+    private init(
+        validCount: Int,
+        renewals: [WatchRenewal],
+        correlationId: CorrelationId?,
+        generatedAt: Date,
     ) {
-        self.pendingCount = pendingCount
+        pendingCount = validCount
         self.renewals = renewals
         self.correlationId = correlationId
         self.generatedAt = generatedAt
@@ -959,14 +1080,30 @@ public struct WatchSnapshot: Codable, Sendable, Equatable {
 
     public init(from decoder: any Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
-        let decodedRenewals = try container.decode([WatchRenewal].self, forKey: .renewals)
-        renewals = decodedRenewals
-        pendingCount = try container.decodeIfPresent(
-            Int.self,
-            forKey: .pendingCount,
-        ) ?? decodedRenewals.count
-        correlationId = try container.decodeIfPresent(CorrelationId.self, forKey: .correlationId)
-        generatedAt = try container.decode(Date.self, forKey: .generatedAt)
+        let rows = try container.decode([WatchRenewal].self, forKey: .renewals)
+        let count = try container.decodeIfPresent(Int.self, forKey: .pendingCount) ?? rows.count
+        guard Self.isValid(pendingCount: count, renewals: rows) else {
+            throw RelayError.malformed(kind: .snapshot)
+        }
+        let correlationId = try container.decodeIfPresent(
+            CorrelationId.self,
+            forKey: .correlationId,
+        )
+        let generatedAt = try container.decode(Date.self, forKey: .generatedAt)
+        self.init(
+            validCount: count,
+            renewals: rows,
+            correlationId: correlationId,
+            generatedAt: generatedAt,
+        )
+    }
+
+    public static func empty(generatedAt: Date, correlationId: CorrelationId? = nil) -> Self {
+        Self(validCount: 0, renewals: [], correlationId: correlationId, generatedAt: generatedAt)
+    }
+
+    public var nearestRenewal: WatchRenewal? {
+        renewals.min { $0.deadline < $1.deadline }
     }
 
     public func encode(to encoder: any Encoder) throws {
@@ -977,12 +1114,21 @@ public struct WatchSnapshot: Codable, Sendable, Equatable {
         try container.encode(generatedAt, forKey: .generatedAt)
     }
 
-    public mutating func apply(_ event: WatchEvent) {
-        let previousCount = renewals.count
-        renewals.removeAll { $0.id == event.approvalId }
-        // An off-page decision still removes one renewal from the total.
-        let removedCount = max(1, previousCount - renewals.count)
-        pendingCount = max(renewals.count, max(0, pendingCount) - removedCount)
+    @discardableResult
+    public mutating func apply(_ event: WatchEvent) -> EventEffect {
+        guard let approvalId = event.approvalId, event.occurredAt > generatedAt else {
+            return .ignored
+        }
+        guard let index = renewals.firstIndex(where: { $0.id == approvalId }) else {
+            return .needsSnapshot
+        }
+        renewals.remove(at: index)
+        pendingCount -= 1
+        return .removed
+    }
+
+    private static func isValid(pendingCount: Int, renewals: [WatchRenewal]) -> Bool {
+        renewals.count <= RelayContract.maxPendingApprovals && pendingCount >= renewals.count
     }
 }
 """

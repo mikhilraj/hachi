@@ -15,10 +15,11 @@ category = "viewmodels"
 layer = "presentation"
 description = """
 One screen's `@Observable @MainActor final class`: `private(set) var state`, one `onEvent` and one
-`onReply`. It receives the `WatchRelaying` port, an `AppClock` and a `Logger` in `init` and never
-reaches a global, a session implementation or the store. It sends one action at a time: while the
-state is `waiting` a second confirm is ignored, so one tap is one action and one `action_id`
-(D19). It decides no business rule: the phone applies the rule and answers applied, alreadyApplied
+`onReply`. It receives the `WatchRelaying` port, an `AppClock`, a `Logger` and the shell's
+app-lifetime `ActionReservations` in `init` and never reaches a global, a session implementation or
+the store. It sends one action per renewal at a time: the action is reserved in
+`ActionReservations` before the relay transfers it, so a second confirm, a reload or a second model
+for the same renewal waits for that action, and one tap is one action and one `action_id` (D19). It decides no business rule: the phone applies the rule and answers applied, alreadyApplied
 or rejected. The `{Screen}UiState` and `{Screen}UiEvent` enums live in the same folder, one file
 each, because a watch screen has one small state machine (D7).
 """
@@ -59,8 +60,10 @@ final class {Screen}ViewModel {
     private let relay: any WatchRelaying
     private let clock: any AppClock
     private let logger: any Logger
+    private let reservations: ActionReservations
     private var messages: ErrorMessageMapper
     private var pendingActionId: UUID?
+    @ObservationIgnored private var stateOwner = 0
     @ObservationIgnored private var replyTimeoutTask: Task<Void, Never>?
 
     init(
@@ -68,20 +71,28 @@ final class {Screen}ViewModel {
         relay: any WatchRelaying,
         clock: any AppClock,
         logger: any Logger,
+        reservations: ActionReservations,
         messages: ErrorMessageMapper = .live,
     ) {
         self.argument = argument
         self.relay = relay
         self.clock = clock
         self.logger = logger
+        self.reservations = reservations
         self.messages = messages
     }
 
     func load() async {
-        clearPendingAction()
+        if let reserved = reservations.reservation(for: argument) {
+            awaitReply(to: reserved.action.actionId, until: reserved.deadline)
+            return
+        }
+        let owner = claimState()
+        let previous = state
         state = .loading
         do {
             let snapshot = try await relay.snapshot()
+            guard owner == stateOwner else { return }
             messages = ErrorMessageMapper(
                 correlationId: snapshot.correlationId?.rawValue ?? "unknown",
             )
@@ -96,41 +107,59 @@ final class {Screen}ViewModel {
                 ).model(for: renewal),
             )
         } catch is CancellationError {
-            return
+            guard owner == stateOwner else { return }
+            state = previous
         } catch {
+            guard owner == stateOwner else { return }
             fail(error)
         }
     }
 
     func onEvent(_ event: {Screen}UiEvent) async {
         switch event {
-        case .approveConfirmed: await decide(.approved)
-        case .declineConfirmed: await decide(.declined)
-        case .retryTapped: await load()
+        case .approveConfirmed:
+            await decide(.approved)
+        case .declineConfirmed:
+            await decide(.declined)
+        case .retryTapped:
+            await load()
         }
     }
 
     func onReply(_ reply: WatchReply) async {
-        guard reply.actionId == pendingActionId else { return }
+        guard let pendingActionId, reply.actionId == pendingActionId else { return }
         clearPendingAction()
+        claimState()
+        let reference = reply.correlationId.rawValue
         switch reply.outcome {
-        case .applied:
-            state = .decided(reply.outcome)
-        case .alreadyApplied:
+        case .applied, .alreadyApplied:
             state = .decided(reply.outcome)
         case .rejected(let reason, let code):
-            state = .failed(message: messages.text(for: reason, code: code), retryable: false)
+            logger.error(
+                LogEvents.approvalDecisionFailed,
+                [.errorCode(code), .correlationId(reference)],
+            )
+            state = .failed(
+                message: messages.text(for: reason, code: code),
+                retryable: false,
+                reference: reference,
+            )
         case .unknown:
-            state = .failed(message: .coreErrorGeneric, retryable: false)
+            state = .failed(message: .coreErrorGeneric, retryable: false, reference: reference)
         }
     }
 
     private func decide(_ decision: RelayDecision) async {
         guard pendingActionId == nil else { return }
-        let actionId = UUID()
-        let action = WatchAction(actionId: actionId, approvalId: argument, decision: decision)
-        pendingActionId = actionId
-        state = .waiting
+        if let reserved = reservations.reservation(for: argument) {
+            awaitReply(to: reserved.action.actionId, until: reserved.deadline)
+            return
+        }
+        let action = WatchAction(actionId: UUID(), approvalId: argument, decision: decision)
+        let deadline = ContinuousClock.now.advanced(by: RelayContract.replyTimeout)
+        guard reservations.reserve(action, until: deadline) else { return }
+        let previous = state
+        let owner = awaitReply(to: action.actionId, until: deadline)
         do {
             try await relay.send(
                 RelayEnvelope(
@@ -139,24 +168,42 @@ final class {Screen}ViewModel {
                     body: .action(action),
                 ),
             )
-            guard pendingActionId == actionId else { return }
-            replyTimeoutTask = Task { [weak self] in
-                try? await Task.sleep(for: RelayContract.replyTimeout)
-                guard !Task.isCancelled, let self, self.pendingActionId == actionId else { return }
-                self.clearPendingAction()
-                self.fail(RelayError.unreachable)
-            }
         } catch is CancellationError {
-            guard pendingActionId == actionId else { return }
+            guard pendingActionId == action.actionId else { return }
             clearPendingAction()
+            if owner == stateOwner { state = previous }
         } catch {
-            guard pendingActionId == actionId else { return }
+            guard pendingActionId == action.actionId else { return }
             clearPendingAction()
             fail(error)
         }
     }
 
+    @discardableResult
+    private func awaitReply(to actionId: UUID, until deadline: ContinuousClock.Instant) -> Int {
+        let owner = claimState()
+        pendingActionId = actionId
+        state = .waiting
+        replyTimeoutTask?.cancel()
+        replyTimeoutTask = Task { [weak self] in
+            try? await Task.sleep(until: deadline, clock: .continuous)
+            guard !Task.isCancelled, let self, self.pendingActionId == actionId else { return }
+            self.clearPendingAction()
+            self.fail(RelayError.unreachable)
+        }
+        return owner
+    }
+
+    @discardableResult
+    private func claimState() -> Int {
+        stateOwner += 1
+        return stateOwner
+    }
+
     private func clearPendingAction() {
+        if let pendingActionId {
+            reservations.release(pendingActionId)
+        }
         pendingActionId = nil
         replyTimeoutTask?.cancel()
         replyTimeoutTask = nil
@@ -179,12 +226,22 @@ notes = """
 One class per screen, one file, plus one enum file each for the state and the event. `state` is
 `private(set)`: the view reads it and only the model writes it, so a state change has one cause.
 The three ports are `private let` and typed as protocols; the concrete session, store, clock and
-logger stay in the shell. `pendingActionId` is the one-send rule: it is set before the send and
-cleared by the matching reply, cancellation or a send failure.
+logger stay in the shell. `ActionReservations` is the one concrete collaborator: the shell owns the
+instance for the app's lifetime, so the reservation outlives a reload and a rebuilt Route.
+`pendingActionId` mirrors this model's reservation: the action is reserved and the ten-second
+deadline starts on entering `waiting`, before the send is awaited, and the matching reply, a send
+failure, a cancellation or the deadline releases it. A late send completion checks that its
+action still owns the state before it changes anything.
 
-`load()` reads the relay's snapshot once and maps it into the screen's branch. A read failure is
-mapped through `ErrorMessageMapper`, logged once with the code and correlation id, and rendered as
-a failed state with Retry when the error is retryable. `CancellationError` ends the nonthrowing operation: it is not an error the screen shows.
+`load()` first consults the reservation: an action in flight for this renewal puts the model back
+in `waiting` with the reservation's own deadline. Otherwise it reads the shell's latest applied
+snapshot once and maps it into the screen's branch. Every load and decision claims the state with
+a new owner token, so an older suspended read cannot overwrite a newer one, and a cancelled read or
+send restores the state it replaced only while it still owns it. A read failure is mapped through
+`ErrorMessageMapper`, logged once with the code and correlation id, and rendered as a failed state
+with Retry when the error is retryable. A rejected reply carries the phone's correlation reference
+into the failed state and is logged once with the registry code and that id. `CancellationError`
+ends the nonthrowing operation: it is not an error the screen shows.
 """
 
 [attributes]
@@ -205,7 +262,7 @@ never crosses an isolation boundary.
 [properties]
 visibility = "internal"
 state = "private(set) var state; written only by load, onEvent, onReply and the private helpers"
-ports = "the relay port, the clock, the logger and the error mapper, all private let"
+ports = "the relay port, the clock, the logger, the shared ActionReservations and the error mapper, all private let"
 pending = "the one action id in flight, or nil; the one-send rule and the reply match"
 argument = "the typed route id; the model never keeps the whole snapshot"
 notes = """
@@ -218,16 +275,17 @@ model holds no task: the Route owns the `.task` that calls `load()` and cancels 
 """
 
 [methods]
-constructor = "init(argument:relay:clock:logger:messages:) with every port injected; the error mapper has a live default"
+constructor = "init(argument:relay:clock:logger:reservations:messages:) with every port and the shared reservations injected; the error mapper has a live default"
 
 [[methods.common]]
 name = "load"
 signature = "func load() async"
 returns = "Void"
 notes = """
-Reads the relay's snapshot once, records its correlation id on the mapper, maps it to the screen's
-branch and assigns `state`. A second call replaces the state; the Route's `.task` calls it once. A
-cancelled read leaves the previous state and reports nothing.
+Waits for a reserved action when one is in flight for the argument; otherwise claims the state,
+reads the shell's latest applied snapshot once, records its correlation id on the mapper, maps it to
+the screen's branch and assigns `state` only if it still owns the state. A cancelled read restores
+the state it replaced, while it still owns it, and reports nothing.
 """
 
 [[methods.common]]
@@ -263,9 +321,10 @@ name = "decide"
 signature = "private func decide(_ decision: RelayDecision) async"
 returns = "Void"
 notes = """
-Mints the action id, sets `pendingActionId`, moves the state to `waiting` and sends one
-`WatchAction` through the relay port. A send error clears the pending action and maps the error;
-the model never retries automatically.
+Mints the action id, reserves it in `ActionReservations` (or waits for the action already reserved
+for the renewal), enters `waiting` and starts the reply deadline, then sends one `WatchAction`
+through the relay port. A send error releases the reservation and maps the error; a cancelled send
+releases it and restores the previous state; the model never retries automatically.
 """
 
 [[methods.common]]
@@ -276,24 +335,24 @@ notes = "maps one error to a localised message, logs code and correlation id onc
 
 [ui_state]
 state = "private(set) var state: {Screen}UiState, starting at .loading"
-cases = ["loading", "content(UiModel)", "empty", "waiting", "decided(RelayOutcome)", "failed(message, retryable)"]
+cases = ["loading", "content(UiModel)", "empty", "waiting", "decided(RelayOutcome)", "failed(message, retryable, reference)"]
 events = ["approveConfirmed", "declineConfirmed", "retryTapped"]
 reply = "onReply matches the pending action id and renders the outcome"
-one_send = "pendingActionId is set before the send and cleared by a matching reply, timeout, reload, cancellation or send failure"
+one_send = "the action is reserved in the shell's ActionReservations and pendingActionId is set before the send; a matching reply, the deadline, a cancellation or a send failure releases both, and a reload or a second model for the same renewal waits for the reserved action"
 isolation = "the model is main-actor isolated; the enums are Sendable values"
 
 [relay_operations]
 snapshot_read = "load() reads the snapshot once; the model renders it and keeps no copy"
 send_action = "decide() sends one WatchAction with a watch-minted action id"
 never = ["a store read", "a session activation", "a request envelope from a screen model", "an automatic retry"]
-one_at_a_time = "a second confirm while waiting is ignored; one tap is one action and one action_id"
-timeout = "a missing reply at RelayContract.replyTimeout clears the pending action and moves to retryable failed; a late reply is ignored"
+one_at_a_time = "a second confirm, a reload or a rebuilt Route while an action is reserved waits for that action; one tap is one action and one action_id"
+timeout = "the deadline starts on entering waiting, before the send is awaited; a missing reply at RelayContract.replyTimeout releases the reservation and moves to retryable failed; a late reply or a late send completion is ignored"
 
 [error_mapping]
 relay_error = "a RelayError becomes a localised message through ErrorMessageMapper"
-reply_code = "a rejected reply's registry code becomes the message's reference, never a new code (D19)"
+reply_code = "a rejected reply's registry code selects the message and its correlation id becomes the rendered reference; one log line carries both; never a new code (D19)"
 retryable = "a retryable error offers Retry; a rejected decision does not"
-cancellation = "CancellationError is not rendered: the task ends and the previous state stays"
+cancellation = "CancellationError is not rendered: the cancelled read or send restores the state it replaced while it still owns the state"
 logging = "one line with the correlation id and the error code; no free-text message"
 
 [concurrency]
@@ -372,8 +431,10 @@ review = "each event has a test and each reply outcome has an assertion"
 [edge_cases]
 double_confirm = "a second confirm while waiting is ignored: pendingActionId is already set"
 stale_reply = "a reply for another action id is ignored and leaves the pending action in place"
-timeout = "no reply within ten seconds returns the state to content with Retry; the action is not re-sent"
-cancelled_load = "a cancelled load leaves the previous state and emits nothing"
+second_model = "a second model for the same renewal, or a reload of the first, finds the reservation and waits for the same action id; it never sends a second one"
+overlapping_loads = "an older suspended read that finishes after a newer one changes nothing: each load claims the state"
+timeout = "no reply within ten seconds of entering waiting moves to a retryable failure; the action is not re-sent"
+cancelled_load = "a cancelled load or send restores the previous state and emits nothing"
 unknown_outcome = "a reply outcome the watch does not know renders the generic text and no retry"
 already_applied = "an alreadyApplied reply is a success, not an error: the rendered outcome is the same"
 
@@ -382,7 +443,11 @@ excerpt_note = "Multi-declaration excerpts show collaborating types together. Ap
 output_example = """
 //
 // # Renewal Detail View Model
-// Owns the renewal detail screen's state and turns one intent into one relay action.
+// Owns the renewal detail screen's state and turns one confirmed intent into one relay action.
+// It reads the shell's latest applied snapshot through the relay port, reserves the decision in
+// the app-lifetime ActionReservations before it sends, keeps the waiting state across a reload or
+// a rebuilt Route, and maps every reply, failure and timeout to one rendered branch. It decides no
+// business rule: the phone applies the decision and answers.
 //
 // ## Provides
 // - `RenewalDetailViewModel`: the screen's only mutating entry point
@@ -391,6 +456,7 @@ output_example = """
 // ## Related Files
 // - `RenewalDetailUiState.swift`: the branches this model assigns
 // - `RenewalDetailUiEvent.swift`: the intents it handles
+// - `ActionReservations.swift`: the app-lifetime record of the action in flight
 //
 // ## Architecture Layer: Presentation (watch)
 // ## Bounded Context: renewals
@@ -413,11 +479,13 @@ import {Project}WatchRelay
 
 /// The renewal detail screen's state machine.
 ///
-/// Purpose: Reads one renewal from the relay's snapshot, renders its label, deadline and status,
-/// and sends one decision when the user confirms. A confirm mints one action id and moves the
-/// state to `waiting`; the shell forwards the reply to `onReply(_:)`, which moves the state to
-/// `decided` or `failed`. A second confirm while waiting is ignored, and the model never decides
-/// whether the renewal may be approved: the phone applies the rule.
+/// Purpose: Reads one renewal from the shell's latest applied snapshot, renders its label,
+/// deadline and status, and sends one decision when the user confirms. A confirm reserves the
+/// action in `ActionReservations`, moves the state to `waiting` and starts the reply deadline
+/// before it sends; the shell forwards the matching reply to `onReply(_:)`, which moves the state
+/// to `decided` or `failed`. A second confirm, a reload or a second model for the same renewal
+/// finds the reservation and waits for the same action, and the model never decides whether the
+/// renewal may be approved: the phone applies the rule.
 ///
 /// UI State: `loading`, `content`, `empty`, `waiting`, `decided` and `failed`, with `.loading` as
 /// the first case.
@@ -425,18 +493,20 @@ import {Project}WatchRelay
 /// Events Handled: `approveConfirmed` and `declineConfirmed` send one action each;
 /// `retryTapped` re-reads the snapshot.
 ///
-/// Relay Operations: one snapshot read in `load()` and one action per decision. There is no
-/// request envelope, no store read and no automatic retry; a second confirm while waiting sends
-/// nothing.
+/// Relay Operations: one snapshot read in `load()` and one action per decision, reserved before
+/// the send and released on the matching reply, a send failure, a cancellation or the deadline.
+/// There is no request envelope, no store read and no automatic retry.
 ///
 /// Isolation: main actor; the relay call is awaited from the model and the reply is forwarded by
-/// the Route.
+/// the Route. Each load or decision claims the state, so an older suspended read never overwrites
+/// a newer one.
 ///
-/// Cancellation: the Route's `.task` cancels `load()`, and a cancelled read leaves the previous
-/// state with no message.
+/// Cancellation: the Route's `.task` cancels `load()`; a cancelled read or send restores the state
+/// it replaced, but only while it still owns the state, and reports nothing.
 ///
 /// Error Handling: a `RelayError` becomes a localised message; a rejected reply carries a registry
-/// code and no retry; an unknown outcome shows the generic text.
+/// code, its correlation reference and no retry, and is logged once; an unknown outcome shows the
+/// generic text.
 ///
 /// Created_on: 5th-Nov-2026
 /// Created_by: Rusty
@@ -455,31 +525,41 @@ final class RenewalDetailViewModel {
     private let relay: any WatchRelaying
     private let clock: any AppClock
     private let logger: any Logger
+    private let reservations: ActionReservations
     private var messages: ErrorMessageMapper
     private var pendingActionId: UUID?
+    @ObservationIgnored private var stateOwner = 0
     @ObservationIgnored private var replyTimeoutTask: Task<Void, Never>?
 
-    /// Builds the model over the three ports and the typed route id.
+    /// Builds the model over the three ports, the shared reservations and the typed route id.
     init(
         argument: ApprovalId,
         relay: any WatchRelaying,
         clock: any AppClock,
         logger: any Logger,
+        reservations: ActionReservations,
         messages: ErrorMessageMapper = .live,
     ) {
         self.argument = argument
         self.relay = relay
         self.clock = clock
         self.logger = logger
+        self.reservations = reservations
         self.messages = messages
     }
 
-    /// Reads the snapshot once and renders this renewal's branch.
+    /// Waits for an action already in flight, or reads the snapshot and renders this renewal.
     func load() async {
-        clearPendingAction()
+        if let reserved = reservations.reservation(for: argument) {
+            awaitReply(to: reserved.action.actionId, until: reserved.deadline)
+            return
+        }
+        let owner = claimState()
+        let previous = state
         state = .loading
         do {
             let snapshot = try await relay.snapshot()
+            guard owner == stateOwner else { return }
             messages = ErrorMessageMapper(
                 correlationId: snapshot.correlationId?.rawValue ?? "unknown",
             )
@@ -494,8 +574,10 @@ final class RenewalDetailViewModel {
                 ).model(for: renewal),
             )
         } catch is CancellationError {
-            return
+            guard owner == stateOwner else { return }
+            state = previous
         } catch {
+            guard owner == stateOwner else { return }
             fail(error)
         }
     }
@@ -514,25 +596,40 @@ final class RenewalDetailViewModel {
 
     /// Applies the reply the shell forwarded; a reply for another action is ignored.
     func onReply(_ reply: WatchReply) async {
-        guard reply.actionId == pendingActionId else { return }
+        guard let pendingActionId, reply.actionId == pendingActionId else { return }
         clearPendingAction()
+        claimState()
+        let reference = reply.correlationId.rawValue
         switch reply.outcome {
         case .applied, .alreadyApplied:
             state = .decided(reply.outcome)
         case .rejected(let reason, let code):
-            state = .failed(message: messages.text(for: reason, code: code), retryable: false)
+            logger.error(
+                LogEvents.approvalDecisionFailed,
+                [.errorCode(code), .correlationId(reference)],
+            )
+            state = .failed(
+                message: messages.text(for: reason, code: code),
+                retryable: false,
+                reference: reference,
+            )
         case .unknown:
-            state = .failed(message: .coreErrorGeneric, retryable: false)
+            state = .failed(message: .coreErrorGeneric, retryable: false, reference: reference)
         }
     }
 
-    /// Mints one action id and sends one decision.
+    /// Reserves one decision, starts its deadline and sends it once.
     private func decide(_ decision: RelayDecision) async {
         guard pendingActionId == nil else { return }
-        let actionId = UUID()
-        let action = WatchAction(actionId: actionId, approvalId: argument, decision: decision)
-        pendingActionId = actionId
-        state = .waiting
+        if let reserved = reservations.reservation(for: argument) {
+            awaitReply(to: reserved.action.actionId, until: reserved.deadline)
+            return
+        }
+        let action = WatchAction(actionId: UUID(), approvalId: argument, decision: decision)
+        let deadline = ContinuousClock.now.advanced(by: RelayContract.replyTimeout)
+        guard reservations.reserve(action, until: deadline) else { return }
+        let previous = state
+        let owner = awaitReply(to: action.actionId, until: deadline)
         do {
             try await relay.send(
                 RelayEnvelope(
@@ -541,24 +638,43 @@ final class RenewalDetailViewModel {
                     body: .action(action),
                 ),
             )
-            guard pendingActionId == actionId else { return }
-            replyTimeoutTask = Task { [weak self] in
-                try? await Task.sleep(for: RelayContract.replyTimeout)
-                guard !Task.isCancelled, let self, self.pendingActionId == actionId else { return }
-                self.clearPendingAction()
-                self.fail(RelayError.unreachable)
-            }
         } catch is CancellationError {
-            guard pendingActionId == actionId else { return }
+            guard pendingActionId == action.actionId else { return }
             clearPendingAction()
+            if owner == stateOwner { state = previous }
         } catch {
-            guard pendingActionId == actionId else { return }
+            guard pendingActionId == action.actionId else { return }
             clearPendingAction()
             fail(error)
         }
     }
 
+    /// Enters `waiting` for one action and starts its deadline before any send is awaited.
+    @discardableResult
+    private func awaitReply(to actionId: UUID, until deadline: ContinuousClock.Instant) -> Int {
+        let owner = claimState()
+        pendingActionId = actionId
+        state = .waiting
+        replyTimeoutTask?.cancel()
+        replyTimeoutTask = Task { [weak self] in
+            try? await Task.sleep(until: deadline, clock: .continuous)
+            guard !Task.isCancelled, let self, self.pendingActionId == actionId else { return }
+            self.clearPendingAction()
+            self.fail(RelayError.unreachable)
+        }
+        return owner
+    }
+
+    @discardableResult
+    private func claimState() -> Int {
+        stateOwner += 1
+        return stateOwner
+    }
+
     private func clearPendingAction() {
+        if let pendingActionId {
+            reservations.release(pendingActionId)
+        }
         pendingActionId = nil
         replyTimeoutTask?.cancel()
         replyTimeoutTask = nil
@@ -586,15 +702,16 @@ ui_state_example = """
 ///
 /// Purpose: every branch the Screen switches over, with `.loading` as the first case. `content`
 /// carries the display model the mapper built; `waiting` is the one-send rule's state while the
-/// phone has the action; `decided` carries the relay outcome; `failed` carries the localised text
-/// and whether Retry is offered. The enum is a value so a preview and a test construct it.
+/// phone has the action; `decided` carries the relay outcome; `failed` carries the localised text,
+/// whether Retry is offered and, for a reply, the phone's correlation reference. The enum is a
+/// value so a preview and a test construct it.
 enum RenewalDetailUiState: Equatable, Sendable {
     case loading
     case content(PendingRenewalUiModel)
     case empty
     case waiting
     case decided(RelayOutcome)
-    case failed(message: LocalizedStringResource, retryable: Bool)
+    case failed(message: LocalizedStringResource, retryable: Bool, reference: String? = nil)
 }
 
 // Sources/{Project}WatchUI/ViewModels/RenewalDetailUiEvent.swift
@@ -614,8 +731,11 @@ enum RenewalDetailUiEvent: Equatable, Sendable {
 pairing_example = """
 //
 // # The Other Three View Models
-// Snapshot, renewals and about share the one view-model shape: @Observable, @MainActor, one state
-// enum and one event entry point.
+// Snapshot, renewals and about share the one view-model shape: an @Observable, @MainActor model
+// with one state enum, one event entry point and one load that reads the shell's latest applied
+// snapshot through the relay port. Each load claims a generation, so an older suspended read never
+// overwrites a newer one, and a cancelled read restores the state it replaced. None of the three
+// sends an action; only the detail model decides.
 //
 // ## Provides
 // - `SnapshotViewModel`, `RenewalsViewModel` and `AboutViewModel` with their state and event enums
@@ -638,6 +758,7 @@ pairing_example = """
 // Related_tickets: N/A
 //
 import Foundation
+import Observation
 import {Project}WatchCommon
 import {Project}WatchRelay
 
@@ -648,16 +769,57 @@ final class SnapshotViewModel {
     private let relay: any WatchRelaying
     private let clock: any AppClock
     private let logger: any Logger
+    private let reachability: Reachability
+    @ObservationIgnored private var generation = 0
 
-    init(argument: Void, relay: any WatchRelaying, clock: any AppClock, logger: any Logger) {
+    init(
+        argument: Void,
+        relay: any WatchRelaying,
+        clock: any AppClock,
+        logger: any Logger,
+        reachability: Reachability,
+    ) {
         self.relay = relay
         self.clock = clock
         self.logger = logger
+        self.reachability = reachability
     }
 
-    func load() async {}
+    func load() async {
+        generation += 1
+        let current = generation
+        let previous = state
+        state = .loading
+        do {
+            let snapshot = try await relay.snapshot()
+            guard current == generation else { return }
+            guard snapshot.pendingCount > 0 else {
+                state = .empty
+                return
+            }
+            state = .content(
+                SnapshotUiMapper(
+                    clock: clock,
+                    deadline: DeadlineFormatter(locale: AppInfo.current.locale, calendar: .current),
+                    reachability: reachability,
+                ).model(for: snapshot),
+            )
+        } catch is CancellationError {
+            guard current == generation else { return }
+            state = previous
+        } catch {
+            guard current == generation else { return }
+            logger.error(LogEvents.snapshotRequestFailed, [.errorCode(error.code)])
+            state = .failed(message: ErrorMessageMapper.live.text(for: error), retryable: true)
+        }
+    }
 
-    func onEvent(_ event: SnapshotUiEvent) async {}
+    func onEvent(_ event: SnapshotUiEvent) async {
+        switch event {
+        case .appeared, .retryTapped:
+            await load()
+        }
+    }
 
     func onReply(_ reply: WatchReply) async {}
 }
@@ -681,6 +843,7 @@ final class RenewalsViewModel {
     private let relay: any WatchRelaying
     private let clock: any AppClock
     private let logger: any Logger
+    @ObservationIgnored private var generation = 0
 
     init(argument: Void, relay: any WatchRelaying, clock: any AppClock, logger: any Logger) {
         self.relay = relay
@@ -688,9 +851,36 @@ final class RenewalsViewModel {
         self.logger = logger
     }
 
-    func load() async {}
+    func load() async {
+        generation += 1
+        let current = generation
+        let previous = state
+        state = .loading
+        do {
+            let snapshot = try await relay.snapshot()
+            guard current == generation else { return }
+            let mapper = RenewalUiMapper(
+                clock: clock,
+                deadline: DeadlineFormatter(locale: AppInfo.current.locale, calendar: .current),
+            )
+            let rows = snapshot.renewals.prefix(RelayContract.maxPendingApprovals)
+            state = rows.isEmpty ? .empty : .content(rows.map(mapper.model(for:)))
+        } catch is CancellationError {
+            guard current == generation else { return }
+            state = previous
+        } catch {
+            guard current == generation else { return }
+            logger.error(LogEvents.snapshotRequestFailed, [.errorCode(error.code)])
+            state = .failed(message: ErrorMessageMapper.live.text(for: error), retryable: true)
+        }
+    }
 
-    func onEvent(_ event: RenewalsUiEvent) async {}
+    func onEvent(_ event: RenewalsUiEvent) async {
+        switch event {
+        case .appeared, .retryTapped:
+            await load()
+        }
+    }
 
     func onReply(_ reply: WatchReply) async {}
 }
@@ -714,6 +904,7 @@ final class AboutViewModel {
     private let relay: any WatchRelaying
     private let clock: any AppClock
     private let logger: any Logger
+    @ObservationIgnored private var generation = 0
 
     init(argument: Void, relay: any WatchRelaying, clock: any AppClock, logger: any Logger) {
         self.relay = relay
@@ -721,21 +912,148 @@ final class AboutViewModel {
         self.logger = logger
     }
 
-    func load() async {}
+    func load() async {
+        generation += 1
+        let current = generation
+        let reference: String?
+        do {
+            reference = try await relay.snapshot().correlationId?.rawValue
+        } catch is CancellationError {
+            return
+        } catch {
+            reference = nil
+        }
+        guard current == generation else { return }
+        state = .content(
+            version: AppInfo.current.version,
+            build: AppInfo.current.build,
+            reference: reference,
+        )
+    }
 
-    func onEvent(_ event: AboutUiEvent) async {}
+    func onEvent(_ event: AboutUiEvent) async {
+        switch event {
+        case .appeared, .retryTapped:
+            await load()
+        }
+    }
 
     func onReply(_ reply: WatchReply) async {}
 }
 
 enum AboutUiState: Equatable, Sendable {
     case loading
-    case content(version: String, build: String)
+    case content(version: String, build: String, reference: String?)
     case failed(message: LocalizedStringResource)
 }
 
 enum AboutUiEvent: Equatable, Sendable {
     case appeared
     case retryTapped
+}
+"""
+
+reservations_example = """
+//
+// # Action Reservations
+// The app-lifetime record of the one decision in flight for each renewal. A detail model reserves
+// its action here before it sends, so a second tap, a reload or a second detail model for the
+// same renewal waits for that action instead of minting another action id. The shell owns the one
+// instance for the app's lifetime and releases a reservation when the matching reply arrives.
+//
+// ## Provides
+// - `ActionReservations`: reserve, read and release the action in flight per approval
+//
+// ## Related Files
+// - `RenewalDetailViewModel.swift`: the model that reserves before it sends
+// - `../../{Project}WatchShell/WatchAppState.swift`: the owner that releases on a matched reply
+//
+// ## Architecture Layer: Presentation (watch)
+// ## Bounded Context: renewals
+// ## Swift Package: {Project}WatchUI
+// ## Team: AI Developer
+//
+// Created_on: 9th-Dec-2026
+// Created_by: Rusty
+// Updated_on: N/A
+// Updated_by: N/A
+// Reviewed_by: Tech Lead
+// Review_date: N/A
+// Domain_expert: Product Owner
+// Related_tickets: N/A
+//
+import Foundation
+import {Project}WatchRelay
+
+/// The one action in flight for each renewal, kept for the app's lifetime.
+///
+/// Purpose: Records a watch-minted action before the relay transfers it, so the same approval
+/// cannot dispatch two action ids. A detail model reads the reservation on every load, a rebuilt
+/// Route finds it again, and the record lapses at its deadline even when no model is left to
+/// release it. It holds no snapshot, sends nothing and decides nothing.
+///
+/// Fields: one dictionary from `ApprovalId` to the reserved `WatchAction` and its deadline.
+///
+/// Invariants: at most one live reservation per approval; a reservation past its deadline reads as
+/// absent; the matching reply, a send failure, a cancellation or the deadline releases it.
+///
+/// Isolation: main actor; the detail models and `WatchAppState` call it from the main actor.
+///
+/// Created_on: 9th-Dec-2026
+/// Created_by: Rusty
+/// Updated_on: N/A
+/// Updated_by: N/A
+/// Reviewed_by: Tech Lead
+/// Review_date: N/A
+/// Domain_expert: Product Owner
+/// Related_tickets: N/A
+@MainActor
+public final class ActionReservations {
+    private var reserved: [ApprovalId: (action: WatchAction, deadline: ContinuousClock.Instant)] =
+        [:]
+
+    /// Builds an empty record; the shell keeps one for the app's lifetime.
+    public init() {}
+
+    /// The live reservation for one approval, or nil when none is in flight.
+    public func reservation(
+        for approvalId: ApprovalId,
+    ) -> (action: WatchAction, deadline: ContinuousClock.Instant)? {
+        guard let entry = reserved[approvalId] else { return nil }
+        guard entry.deadline > .now else {
+            reserved[approvalId] = nil
+            return nil
+        }
+        return entry
+    }
+
+    /// Reserves one action until its deadline; false when the approval already has one in flight.
+    public func reserve(_ action: WatchAction, until deadline: ContinuousClock.Instant) -> Bool {
+        guard reservation(for: action.approvalId) == nil else { return false }
+        reserved[action.approvalId] = (action, deadline)
+        return true
+    }
+
+    /// Releases the reservation of one action after a failure, a cancellation or its deadline.
+    public func release(_ actionId: UUID) {
+        guard let entry = reserved.first(where: { $0.value.action.actionId == actionId }) else {
+            return
+        }
+        reserved[entry.key] = nil
+    }
+
+    /// Releases the reservation a reply answers; false when the reply matches no live action.
+    public func release(matching reply: WatchReply) -> Bool {
+        guard let entry = reserved.first(where: { $0.value.action.actionId == reply.actionId }),
+            entry.value.deadline > .now
+        else { return false }
+        reserved[entry.key] = nil
+        return true
+    }
+
+    /// Clears every reservation; the shell calls it on sign-out.
+    public func releaseAll() {
+        reserved.removeAll()
+    }
 }
 """

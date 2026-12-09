@@ -69,6 +69,7 @@ public struct {Screen}Route: View {
         relay: any WatchRelaying,
         clock: any AppClock,
         logger: any Logger,
+        reservations: ActionReservations,
         lastReply: WatchReply?,
         onNavigate: @escaping WatchNavigation,
         onBack: @escaping () -> Void,
@@ -79,6 +80,7 @@ public struct {Screen}Route: View {
                 relay: relay,
                 clock: clock,
                 logger: logger,
+                reservations: reservations,
             ),
         )
         self.lastReply = lastReply
@@ -92,11 +94,11 @@ public struct {Screen}Route: View {
             onEvent: { event in Task { await model.onEvent(event) } },
             onNavigate: onNavigate,
         )
-            .task { await model.load() }
-            .onChange(of: lastReply) { _, reply in
-                guard let reply else { return }
-                Task { await model.onReply(reply) }
-            }
+        .task { await model.load() }
+        .onChange(of: lastReply) { _, reply in
+            guard let reply else { return }
+            Task { await model.onReply(reply) }
+        }
     }
 }
 
@@ -105,18 +107,21 @@ struct {Screen}Screen: View {
     let onEvent: ({Screen}UiEvent) -> Void
     let onNavigate: (WatchRoute) -> Void
 
+    @Environment(\\.isLuminanceReduced) private var isLuminanceReduced
+
     var body: some View {
         switch state {
-        case .loading: ProgressView()
+        case .loading: ProgressView().accessibilityLabel(Text(.coreLoading))
         case .content(let model): content(model)
         case .empty: EmptyState(message: .{screen}Empty)
-        case .waiting: ProgressView()
+        case .waiting: ProgressView().accessibilityLabel(Text(.detailWaiting))
         case .decided(let outcome): Text(ErrorMessageMapper.live.text(for: outcome))
-        case .failed(let message, let retryable):
+        case .failed(let message, let retryable, let reference):
             EmptyState(
                 message: message,
-                actionTitle: retryable ? .coreRetry : nil,
-                action: retryable ? { onEvent(.retryTapped) } : nil,
+                reference: reference,
+                actionTitle: retryable && !isLuminanceReduced ? .coreRetry : nil,
+                action: retryable && !isLuminanceReduced ? { onEvent(.retryTapped) } : nil,
             )
         }
     }
@@ -129,7 +134,13 @@ start the load in `.task`, forward the shell's last reply once, hand the navigat
 and compose the Screen. It never computes a display value and never formats a deadline.
 
 The Screen takes the state, the event sink and the navigation closure; it renders one branch per
-UiState case. `EmptyState` is a `{Project}WatchUI` component; a screen that needs a new visual
+UiState case, never an unconditional spinner. The glance's content and empty branches carry the two
+navigation buttons (`onNavigate(.renewals)` and `onNavigate(.about)`), the list pushes
+`onNavigate(.renewalDetail(id))`, and About shows the version and the last correlation reference.
+A failure offers Retry only when it is retryable and the screen is not in reduced luminance, and
+its message stays visible either way. The detail Screen renders the localised status beside the
+deadline, a dedicated "waiting for your iPhone" branch with its own VoiceOver label, a rejected
+reply's correlation reference, and the five `RenewalDetailTags` identifiers. `EmptyState` is a `{Project}WatchUI` component; a screen that needs a new visual
 primitive adds it to the design system or the components category, never inline. The four pairs
 are Snapshot, Renewals, RenewalDetail and About; there is no fifth and no per-feature container.
 
@@ -178,11 +189,11 @@ The Route holds no `NavigationPath`: the path is `WatchAppState`'s and RootView'
 """
 
 [methods]
-constructor = "the Route takes its argument, the three ports, the last reply and two closures; the Screen takes state, onEvent and onNavigate"
+constructor = "the Route takes its argument, the three ports, the shell's ActionReservations (the detail Route), the reachability (the glance Route), the last reply and two closures; the Screen takes state, onEvent and onNavigate"
 
 [[methods.common]]
-name = "init(argument:relay:clock:logger:lastReply:onNavigate:onBack:)"
-signature = "init(argument: {Arg}, relay: any WatchRelaying, clock: any AppClock, logger: any Logger, lastReply: WatchReply?, onNavigate: @escaping WatchNavigation, onBack: @escaping () -> Void)"
+name = "init(argument:relay:clock:logger:reservations:lastReply:onNavigate:onBack:)"
+signature = "init(argument: {Arg}, relay: any WatchRelaying, clock: any AppClock, logger: any Logger, reservations: ActionReservations, lastReply: WatchReply?, onNavigate: @escaping WatchNavigation, onBack: @escaping () -> Void)"
 returns = "{Screen}Route"
 notes = """
 Builds the model once into `@State(initialValue:)` and stores the closures. It performs no I/O and
@@ -330,7 +341,9 @@ review = "each UiState case has a preview and a snapshot; each event has a model
 cases = [
     "the first render shows loading and never an empty content state",
     "the empty state appears only when the loaded snapshot has no pending item",
-    "a retryable failure shows Retry; a non-retryable failure shows no retry affordance",
+    "a retryable failure shows Retry; a non-retryable failure, or any failure in reduced luminance, shows the message with no retry affordance",
+    "the waiting branch reads 'Waiting for your iPhone' to VoiceOver, never the loading label",
+    "a rejected reply shows its correlation reference beside the message",
     "a reply arrives after the Route left the hierarchy and is ignored by the model's action id",
     "a long label wraps to two lines in the detail and truncates in the row",
     "Reduce Motion removes a transition but never changes the state",
@@ -346,9 +359,16 @@ right.
 excerpt_note = "Multi-declaration excerpts show collaborating types together. Apply the element comment template and stakeholder include to each emitted declaration."
 route_example = "ios/watchos-app/Sources/{Project}WatchUI/Screens/WatchRoute.swift -> public enum WatchRoute: Hashable, Sendable with snapshot, renewals, renewalDetail(ApprovalId) and about"
 output_example = """
+import {Project}WatchCommon
+import {Project}WatchDesignSystem
+import {Project}WatchRelay
 //
 // # Renewal Detail Route and Screen
-// Renders one renewal and collects one explicit decision on the wrist.
+// Renders one renewal and collects one explicit decision on the wrist. The Route owns the model,
+// starts its load and forwards the shell's matched reply; the Screen renders the label, the
+// deadline beside the localised status, a dedicated waiting state, the decided outcome and a
+// failure with its correlation reference, and offers Retry only when the failure is retryable and
+// the watch is not in Always-On. Every element a test locates carries its RenewalDetailTags value.
 //
 // ## Provides
 // - `RenewalDetailRoute`: the stateful entry RootView builds
@@ -373,9 +393,6 @@ output_example = """
 // Related_tickets: N/A
 //
 import SwiftUI
-import {Project}WatchCommon
-import {Project}WatchDesignSystem
-import {Project}WatchRelay
 
 /// Purpose:
 /// Carries a request to open a typed destination from a watch screen such as renewal detail.
@@ -428,7 +445,8 @@ public typealias WatchNavigation = (WatchRoute) -> Void
 /// - `relay: any WatchRelaying`: the relay port the model sends through
 /// - `clock: any AppClock`: the model's one clock
 /// - `logger: any Logger`: the model's one logger
-/// - `lastReply: WatchReply?`: the shell's last reply, forwarded to the model
+/// - `reservations: ActionReservations`: the shell's app-lifetime record of the action in flight
+/// - `lastReply: WatchReply?`: the shell's last matched reply, forwarded to the model
 /// - `onNavigate: (WatchRoute) -> Void`: a cross-surface push
 /// - `onBack: () -> Void`: the pop the shell's path owns
 ///
@@ -461,6 +479,7 @@ public struct RenewalDetailRoute: View {
         relay: any WatchRelaying,
         clock: any AppClock,
         logger: any Logger,
+        reservations: ActionReservations,
         lastReply: WatchReply?,
         onNavigate: @escaping WatchNavigation,
         onBack: @escaping () -> Void,
@@ -471,6 +490,7 @@ public struct RenewalDetailRoute: View {
                 relay: relay,
                 clock: clock,
                 logger: logger,
+                reservations: reservations,
             ),
         )
         self.lastReply = lastReply
@@ -484,40 +504,47 @@ public struct RenewalDetailRoute: View {
             onEvent: { event in Task { await model.onEvent(event) } },
             onNavigate: onNavigate,
         )
-            .task { await model.load() }
-            .onChange(of: lastReply) { _, reply in
-                guard let reply else { return }
-                Task { await model.onReply(reply) }
-            }
+        .task { await model.load() }
+        .onChange(of: lastReply) { _, reply in
+            guard let reply else { return }
+            Task { await model.onReply(reply) }
+        }
     }
 }
 
 /// Renders one renewal and collects an explicit decision.
 ///
 /// Purpose: The stateless half of the screen. One branch per `RenewalDetailUiState` case: the
-/// loading indicator, the content with the label, the deadline and the two decisions, the empty
-/// state, and the failure with Retry when the error is retryable. The approve control is disabled
-/// until the decision has been reviewed, so no renewal is a single accidental tap.
+/// loading indicator, the content with the label, the deadline beside the localised status and the
+/// two decisions, the empty state, a dedicated waiting state while the phone has the action, the
+/// decided outcome, and the failure with its correlation reference and Retry when the error is
+/// retryable. The approve control needs a second confirming tap, so no renewal is a single
+/// accidental tap.
 ///
 /// Parameters:
 /// - `state: RenewalDetailUiState`: the whole rendering input
 /// - `onEvent: (RenewalDetailUiEvent) -> Void`: raises approve, decline and retry
 /// - `onNavigate: (WatchRoute) -> Void`: a cross-surface push
 ///
-/// State: stateless. A pressed state is `@State` inside the Screen; the decision is hoisted in the
-/// model.
+/// State: stateless. The pending confirmation is `@State` inside the Screen; the decision is
+/// hoisted in the model.
 ///
-/// Body: loading shows a progress view; content shows the label, the deadline and the two controls;
-/// empty shows the generic no-item text; failed shows the mapped message and Retry only when the
-/// error is retryable.
+/// Body: loading shows a progress view; content shows the label, the deadline beside the status
+/// and the two controls; empty shows the generic no-item text; waiting shows a progress view with
+/// "Waiting for your iPhone"; decided shows the outcome; failed shows the mapped message, the
+/// reply's reference when it has one, and Retry only when the error is retryable and the screen is
+/// not in reduced luminance.
 ///
-/// Accessibility: the card merges the label and the deadline into one element; the approve control
-/// has a 44 pt target and a label; a disabled control states why.
+/// Accessibility: the screen container is `RenewalDetailTags.screen`; approve, decline, retry and
+/// the status carry their tags; the waiting state reads "Waiting for your iPhone", not the loading
+/// label; the deadline and status stack vertically from `.accessibility2`; each control has a 44 pt
+/// target and a label; reduced luminance hides the controls and keeps the failure text.
 ///
 /// Strings & Tokens: `detail_title`, `detail_approve`, `detail_decline`, `detail_confirm_approve`,
 /// `detail_confirm_decline`, `detail_cancel`, `detail_outcome_applied`, `detail_already_decided`,
-/// `detail_empty`, `core_loading`, `core_retry`; tokens `theme.spacing.md`,
-/// `theme.colors.textMuted`.
+/// `detail_empty`, `detail_waiting`, `core_loading`, `core_retry`, `core_reference`; tokens
+/// `theme.spacing.xs`, `theme.spacing.sm`, `theme.spacing.md`, `theme.spacing.lg`,
+/// `theme.typography.body`, `theme.typography.caption`, `theme.colors.textMuted`.
 ///
 /// Previews: `RenewalDetailPreviews` covers every branch at 45 mm and 41 mm.
 ///
@@ -536,6 +563,7 @@ struct RenewalDetailScreen: View {
 
     @Environment(\\.watchTheme) private var theme
     @Environment(\\.isLuminanceReduced) private var isLuminanceReduced
+    @Environment(\\.dynamicTypeSize) private var dynamicTypeSize
     @State private var pendingDecision: RelayDecision?
 
     var body: some View {
@@ -549,24 +577,27 @@ struct RenewalDetailScreen: View {
             case .empty:
                 EmptyState(message: .detailEmpty)
             case .waiting:
-                ProgressView()
-                    .accessibilityLabel(Text(.coreLoading))
+                VStack(spacing: theme.spacing.sm) {
+                    ProgressView()
+                    Text(.detailWaiting)
+                        .font(theme.typography.caption)
+                }
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(Text(.detailWaiting))
             case .decided(let outcome):
                 Text(ErrorMessageMapper.live.text(for: outcome))
                     .font(theme.typography.body)
-            case .failed(let message, let retryable):
-                EmptyState(
-                    message: message,
-                    actionTitle: retryable ? .coreRetry : nil,
-                    action: retryable ? { onEvent(.retryTapped) } : nil,
-                )
+            case .failed(let message, let retryable, let reference):
+                failure(message: message, retryable: retryable, reference: reference)
             }
         }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier(RenewalDetailTags.screen)
         .navigationTitle(Text(.detailTitle))
     }
 
-    /// The content branch: the label, the deadline and two-tap confirmation controls (hidden on
-    /// Always-On).
+    /// The content branch: the label, the deadline beside the status and two-tap confirmation
+    /// controls (hidden on Always-On).
     @ViewBuilder
     private func content(_ model: PendingRenewalUiModel) -> some View {
         VStack(alignment: .leading, spacing: theme.spacing.md) {
@@ -575,9 +606,7 @@ struct RenewalDetailScreen: View {
                     Text(model.label)
                         .font(theme.typography.body)
                         .lineLimit(2)
-                    Text(model.deadline)
-                        .font(theme.typography.caption)
-                        .foregroundStyle(theme.colors.textMuted)
+                    deadlineAndStatus(model)
                 }
             }
             if !isLuminanceReduced {
@@ -592,6 +621,10 @@ struct RenewalDetailScreen: View {
                             onEvent(decision == .approved ? .approveConfirmed : .declineConfirmed)
                         },
                     )
+                    .accessibilityIdentifier(
+                        decision == .approved
+                            ? RenewalDetailTags.approve : RenewalDetailTags.decline,
+                    )
                     {Project}WatchButton(
                         title: .detailCancel,
                         style: .secondary,
@@ -603,12 +636,55 @@ struct RenewalDetailScreen: View {
                         style: .primary,
                         action: { pendingDecision = .approved },
                     )
+                    .accessibilityIdentifier(RenewalDetailTags.approve)
                     {Project}WatchButton(
                         title: .detailDecline,
                         style: .secondary,
                         action: { pendingDecision = .declined },
                     )
+                    .accessibilityIdentifier(RenewalDetailTags.decline)
                 }
+            }
+        }
+        .padding(theme.spacing.lg)
+    }
+
+    /// The deadline and the localised status, side by side until the accessibility sizes.
+    private func deadlineAndStatus(_ model: PendingRenewalUiModel) -> some View {
+        let layout =
+            dynamicTypeSize >= .accessibility2
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: theme.spacing.xs))
+            : AnyLayout(HStackLayout(spacing: theme.spacing.sm))
+        return layout {
+            Text(model.deadline)
+                .foregroundStyle(theme.colors.textMuted)
+            Text(model.status)
+                .accessibilityIdentifier(RenewalDetailTags.status)
+        }
+        .font(theme.typography.caption)
+    }
+
+    /// The failure branch: the message, the reply's reference and Retry only when it can help.
+    private func failure(
+        message: LocalizedStringResource,
+        retryable: Bool,
+        reference: String?,
+    ) -> some View {
+        VStack(spacing: theme.spacing.md) {
+            Text(message)
+                .font(theme.typography.body)
+            if let reference {
+                Text(.coreReference(reference))
+                    .font(theme.typography.caption)
+                    .foregroundStyle(theme.colors.textMuted)
+            }
+            if retryable && !isLuminanceReduced {
+                {Project}WatchButton(
+                    title: .coreRetry,
+                    style: .secondary,
+                    action: { onEvent(.retryTapped) },
+                )
+                .accessibilityIdentifier(RenewalDetailTags.retry)
             }
         }
         .padding(theme.spacing.lg)
@@ -617,10 +693,16 @@ struct RenewalDetailScreen: View {
 """
 
 pairing_example = """
+import {Project}WatchCommon
+import {Project}WatchDesignSystem
+import {Project}WatchRelay
 //
 // # The Other Three Route/Screen Pairs
-// Snapshot, renewals and about use the one pair shape: a stateful Route that owns its model and a
-// stateless Screen that renders one state.
+// Snapshot, renewals and about use the one pair shape: a stateful Route that owns its model and
+// starts its load in one task, and a stateless Screen that switches over its declared state. The
+// glance shows the pending count, the nearest renewal and the phone's reachability with two
+// navigation buttons; the list pushes one renewal's detail; About shows the version and the last
+// correlation reference. Every Screen renders loading, content, empty and a retryable failure.
 //
 // ## Provides
 // - `SnapshotRoute`, `SnapshotScreen`, `RenewalsRoute`, `RenewalsScreen`, `AboutRoute`,
@@ -644,9 +726,6 @@ pairing_example = """
 // Related_tickets: N/A
 //
 import SwiftUI
-import {Project}WatchCommon
-import {Project}WatchDesignSystem
-import {Project}WatchRelay
 
 public struct SnapshotRoute: View {
     @State private var model: SnapshotViewModel
@@ -659,6 +738,7 @@ public struct SnapshotRoute: View {
         relay: any WatchRelaying,
         clock: any AppClock,
         logger: any Logger,
+        reachability: Reachability,
         lastReply: WatchReply?,
         onNavigate: @escaping WatchNavigation,
         onBack: @escaping () -> Void,
@@ -669,6 +749,7 @@ public struct SnapshotRoute: View {
                 relay: relay,
                 clock: clock,
                 logger: logger,
+                reachability: reachability,
             ),
         )
         self.lastReply = lastReply
@@ -682,7 +763,7 @@ public struct SnapshotRoute: View {
             onEvent: { event in Task { await model.onEvent(event) } },
             onNavigate: onNavigate,
         )
-            .task { await model.load() }
+        .task { await model.load() }
     }
 }
 
@@ -691,8 +772,57 @@ struct SnapshotScreen: View {
     let onEvent: (SnapshotUiEvent) -> Void
     let onNavigate: WatchNavigation
 
+    @Environment(\\.watchTheme) private var theme
+    @Environment(\\.isLuminanceReduced) private var isLuminanceReduced
+
     var body: some View {
-        ProgressView()
+        switch state {
+        case .loading:
+            ProgressView()
+                .accessibilityLabel(Text(.coreLoading))
+        case .content(let model):
+            VStack(alignment: .leading, spacing: theme.spacing.sm) {
+                Text(.snapshotPendingCount(model.pendingCount))
+                    .font(theme.typography.title)
+                Text(model.nearestLabel)
+                    .font(theme.typography.body)
+                    .lineLimit(1)
+                Text(model.nearestDeadline)
+                    .font(theme.typography.caption)
+                    .foregroundStyle(theme.colors.textMuted)
+                Text(model.reachabilityText)
+                    .font(theme.typography.caption)
+                    .foregroundStyle(theme.colors.textMuted)
+                navigation
+            }
+            .navigationTitle(Text(.snapshotTitle))
+        case .empty:
+            VStack(spacing: theme.spacing.md) {
+                EmptyState(message: .renewalsEmpty)
+                navigation
+            }
+        case .failed(let message, let retryable):
+            EmptyState(
+                message: message,
+                actionTitle: retryable && !isLuminanceReduced ? .coreRetry : nil,
+                action: retryable && !isLuminanceReduced ? { onEvent(.retryTapped) } : nil,
+            )
+        }
+    }
+
+    private var navigation: some View {
+        HStack(spacing: theme.spacing.sm) {
+            {Project}WatchButton(
+                title: .renewalsTitle,
+                style: .primary,
+                action: { onNavigate(.renewals) },
+            )
+            {Project}WatchButton(
+                title: .aboutTitle,
+                style: .secondary,
+                action: { onNavigate(.about) },
+            )
+        }
     }
 }
 
@@ -730,7 +860,7 @@ public struct RenewalsRoute: View {
             onEvent: { event in Task { await model.onEvent(event) } },
             onNavigate: onNavigate,
         )
-            .task { await model.load() }
+        .task { await model.load() }
     }
 }
 
@@ -739,8 +869,27 @@ struct RenewalsScreen: View {
     let onEvent: (RenewalsUiEvent) -> Void
     let onNavigate: WatchNavigation
 
+    @Environment(\\.isLuminanceReduced) private var isLuminanceReduced
+
     var body: some View {
-        ProgressView()
+        switch state {
+        case .loading:
+            ProgressView()
+                .accessibilityLabel(Text(.coreLoading))
+        case .content(let rows):
+            List(rows) { row in
+                RenewalRow(model: row, onSelect: { onNavigate(.renewalDetail(row.id)) })
+            }
+            .navigationTitle(Text(.renewalsTitle))
+        case .empty:
+            EmptyState(message: .renewalsEmpty)
+        case .failed(let message, let retryable):
+            EmptyState(
+                message: message,
+                actionTitle: retryable && !isLuminanceReduced ? .coreRetry : nil,
+                action: retryable && !isLuminanceReduced ? { onEvent(.retryTapped) } : nil,
+            )
+        }
     }
 }
 
@@ -778,7 +927,7 @@ public struct AboutRoute: View {
             onEvent: { event in Task { await model.onEvent(event) } },
             onNavigate: onNavigate,
         )
-            .task { await model.load() }
+        .task { await model.load() }
     }
 }
 
@@ -787,8 +936,27 @@ struct AboutScreen: View {
     let onEvent: (AboutUiEvent) -> Void
     let onNavigate: WatchNavigation
 
+    @Environment(\\.watchTheme) private var theme
+
     var body: some View {
-        ProgressView()
+        switch state {
+        case .loading:
+            ProgressView()
+                .accessibilityLabel(Text(.coreLoading))
+        case .content(let version, let build, let reference):
+            VStack(alignment: .leading, spacing: theme.spacing.sm) {
+                Text(.aboutVersion(version, build))
+                    .font(theme.typography.body)
+                if let reference {
+                    Text(.coreReference(reference))
+                        .font(theme.typography.caption)
+                        .foregroundStyle(theme.colors.textMuted)
+                }
+            }
+            .navigationTitle(Text(.aboutTitle))
+        case .failed(let message):
+            EmptyState(message: message)
+        }
     }
 }
 """

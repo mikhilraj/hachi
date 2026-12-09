@@ -53,8 +53,8 @@ public nonisolated enum WatchCoreStrings {
     public static var loading: LocalizedStringResource { .coreLoading }
     public static var retry: LocalizedStringResource { .coreRetry }
     public static var genericError: LocalizedStringResource { .coreErrorGeneric }
-    public static var sessionError: LocalizedStringResource { .coreErrorSession }
-    public static var offlineError: LocalizedStringResource { .coreErrorOffline }
+    public static var sessionError: LocalizedStringResource { .errorUnauthenticated }
+    public static var offlineError: LocalizedStringResource { .errorOffline }
 }
 
 nonisolated enum RenewalStatusTone: Equatable, Sendable {
@@ -98,7 +98,7 @@ nonisolated struct RenewalUiMapper {
     func model(for renewal: WatchRenewal) -> PendingRenewalUiModel {
         PendingRenewalUiModel(
             id: renewal.id,
-            label: String(renewal.label.prefix(RelayContract.maxLabelCharacters)),
+            label: renewal.cappedLabel,
             deadline: deadline.string(until: renewal.deadline, from: clock.now),
             status: statusText(for: renewal.status),
             statusTone: statusTone(for: renewal.status),
@@ -129,13 +129,15 @@ nonisolated struct RenewalUiMapper {
 nonisolated struct SnapshotUiModel: Equatable, Sendable {
     let pendingCount: Int
     let nearestLabel: String
+    let nearestDeadline: String
     let ageText: String
     let reachabilityText: LocalizedStringResource
 
     static let preview = SnapshotUiModel(
         pendingCount: 3,
         nearestLabel: "Renewal due",
-        ageText: "just now",
+        nearestDeadline: "today",
+        ageText: "2 minutes ago",
         reachabilityText: .snapshotReachabilityConnected,
     )
 }
@@ -146,10 +148,13 @@ nonisolated struct SnapshotUiMapper {
     let reachability: Reachability
 
     func model(for snapshot: WatchSnapshot) -> SnapshotUiModel {
-        SnapshotUiModel(
+        let nearest = snapshot.nearestRenewal
+        return SnapshotUiModel(
             pendingCount: snapshot.pendingCount,
-            nearestLabel: snapshot.renewals.first?.label ?? "",
-            ageText: deadline.string(until: snapshot.generatedAt, from: clock.now),
+            nearestLabel: nearest?.cappedLabel ?? "",
+            nearestDeadline: nearest.map { deadline.string(until: $0.deadline, from: clock.now) }
+                ?? "",
+            ageText: deadline.age(of: snapshot.generatedAt, at: clock.now),
             reachabilityText: reachability.isReachable
                 ? .snapshotReachabilityConnected
                 : .snapshotReachabilityNoPhone,
@@ -162,15 +167,25 @@ nonisolated struct DeadlineFormatter: Sendable {
     let calendar: Calendar
 
     func string(until date: Date, from now: Date) -> String {
-        let offset = date.timeIntervalSince(now)
-        return Date.now.addingTimeInterval(offset).formatted(
-            Date.RelativeFormatStyle(
-                presentation: .numeric,
-                unitsStyle: .wide,
-                locale: locale,
-                calendar: calendar,
-            ),
-        )
+        let formatter = relativeFormatter()
+        guard !calendar.isDate(date, inSameDayAs: now) else {
+            formatter.dateTimeStyle = .named
+            return formatter.localizedString(from: DateComponents(day: 0))
+        }
+        return formatter.localizedString(for: date, relativeTo: now)
+    }
+
+    func age(of date: Date, at now: Date) -> String {
+        relativeFormatter().localizedString(for: date, relativeTo: now)
+    }
+
+    private func relativeFormatter() -> RelativeDateTimeFormatter {
+        let formatter = RelativeDateTimeFormatter()
+        formatter.locale = locale
+        formatter.calendar = calendar
+        formatter.unitsStyle = .full
+        formatter.dateTimeStyle = .numeric
+        return formatter
     }
 }
 
@@ -209,19 +224,20 @@ nonisolated struct ErrorMessageMapper: Sendable {
     func text(for error: RelayError) -> LocalizedStringResource {
         switch error {
         case .malformed: .coreErrorGeneric
-        case .tooLarge: .coreErrorTooLarge
+        case .tooLarge: .errorPayloadTooLarge
         case .versionMismatch: .coreErrorGeneric
         case .unsupportedKind: .coreErrorGeneric
-        case .unreachable: .coreErrorOffline
+        case .unreachable: .errorOffline
         }
     }
 
     func text(for code: String) -> LocalizedStringResource {
         switch code {
-        case "OFFLINE": .coreErrorOffline
-        case "UNAUTHENTICATED", "TOKEN_EXPIRED": .coreErrorSession
-        case "RATE_LIMITED": .coreErrorRateLimited
-        case "PAYLOAD_TOO_LARGE": .coreErrorTooLarge
+        case "OFFLINE": .errorOffline
+        case "UNAUTHENTICATED": .errorUnauthenticated
+        case "TOKEN_EXPIRED": .errorTokenExpired
+        case "RATE_LIMITED": .errorRateLimited
+        case "PAYLOAD_TOO_LARGE": .errorPayloadTooLarge
         default: .coreErrorGeneric
         }
     }
@@ -260,12 +276,20 @@ no `Date`: the date became a String in the mapper, because the view must not for
 display fact the view uses for a dimmed treatment; `status` and `statusTone` are mapped exhaustively
 from `RelayStatus` to generated catalog symbols and semantic tones.
 
-A mapper is the only builder of its UiModel. It takes the relay model and the ONE clock, clamps
-the label to the contract cap and asks the formatter for the deadline. A formatter owns its locale
-and calendar and uses `FormatStyle`; it never builds a date format pattern at a call site.
+A mapper is the only builder of its UiModel. It takes the relay model and the ONE clock, reads the
+label through `WatchRenewal.cappedLabel` (the contract's 64-character cap) and asks the formatter
+for the deadline. The glance mapper and the rectangular complication both select
+`WatchSnapshot.nearestRenewal` (the earliest deadline, not the newest row) and both show its capped
+label, so the two surfaces can never disagree. A formatter owns its locale and calendar and formats
+relative to the `now` it is given with `RelativeDateTimeFormatter`, with "today" for a deadline on
+the same calendar day; it never reads `Date.now` and never builds a date format pattern at a call
+site.
 
 `ErrorMessageMapper` is the one error table: it maps a `RelayError`, a registry code and a reply
-reason to a `LocalizedStringResource`, and exposes the registry `code` and the correlation id the log
+reason to a `LocalizedStringResource`. A registry code resolves through its generated
+`error_{code_lower}` symbol (`errorOffline`, `errorUnauthenticated`, `errorTokenExpired`,
+`errorRateLimited`, `errorPayloadTooLarge`), as the shared registry contract requires, and an
+unrecognised code falls back to `core_error_generic`. It and exposes the registry `code` and the correlation id the log
 line carries. Its `live` value is the default a view model takes; `load()` replaces it with the
 snapshot's correlation id, so a failure after the first read logs the real one. It calls no
 formatter and renders no view.
@@ -313,13 +337,13 @@ notes = "the one builder: clamps the label, formats the deadline and maps the st
 name = "model"
 signature = "func model(for snapshot: WatchSnapshot) -> SnapshotUiModel"
 returns = "SnapshotUiModel"
-notes = "the glance's builder: the count, the nearest label and the snapshot's age"
+notes = "the glance's builder: the count, the capped label and relative deadline of nearestRenewal (the earliest deadline), and the snapshot's age"
 
 [[methods.common]]
 name = "string"
 signature = "func string(until date: Date, from now: Date) -> String"
 returns = "String"
-notes = "the deadline as a relative string in the app locale; no pattern and no concatenation"
+notes = "the deadline relative to the supplied now (never Date.now) in the app locale and calendar; a deadline on the same calendar day is today; no pattern and no concatenation"
 
 [[methods.common]]
 name = "text"
@@ -355,7 +379,7 @@ notes = "the five error cases to their catalog keys; an unknown kind or a malfor
 name = "text"
 signature = "func text(for code: String) -> LocalizedStringResource"
 returns = "LocalizedStringResource"
-notes = "a registry code to its catalog key; an unrecognised code is the generic text, never the raw code"
+notes = "a registry code to its generated error_{code_lower} symbol; an unrecognised code is core_error_generic, never the raw code"
 
 [[methods.common]]
 name = "text"
@@ -376,8 +400,9 @@ returns = "String"
 notes = "the snapshot's correlation id the mapper holds; the view model sets it on load"
 
 [mapping]
-label = "the relay label is displayed verbatim, capped at RelayContract.maxLabelCharacters"
-deadline = "a relative string from DeadlineFormatter, with the app locale"
+label = "the relay label is displayed verbatim through WatchRenewal.cappedLabel (RelayContract.maxLabelCharacters) on every path: the row, the detail, the glance and the complication"
+nearest = "the glance and the rectangular complication both show WatchSnapshot.nearestRenewal: the renewal with the earliest deadline"
+deadline = "a relative string from DeadlineFormatter, measured from the injected now with the app locale and calendar; today for the same calendar day"
 status = "the relay's status mapped exhaustively to a catalog LocalizedStringResource and semantic RenewalStatusTone"
 count = "a localised plural string; the gauge clamps at the pending cap, the text does not"
 age = "the snapshot's generatedAt as a relative age for the glance and About"
@@ -386,7 +411,7 @@ no_money = "no amount, receipt or free text is mapped; the watch renders none (D
 
 [formatting_rules]
 locale = "the app locale, read once and passed in; a test fixes it"
-relative = "FormatStyle.relative for a deadline and an age; the calendar is explicit"
+relative = "RelativeDateTimeFormatter.localizedString(for:relativeTo:) for a deadline and an age, relative to the injected now; the calendar is explicit and the same day reads today"
 cap = "the label cap is RelayContract.maxLabelCharacters, never a copied 64"
 plural = "a count uses a String Catalog plural variation, never a ternary (localization)"
 no_concat = "a sentence is one catalog key with positional placeholders; the formatter returns a value, not a sentence built from pieces"
@@ -457,21 +482,26 @@ review = "a copied label cap or a formatter pattern is a blocking finding"
 
 [test_expectations]
 files = ["ModelTests.swift, FormatterTests.swift and ErrorMessageMapperTests.swift cover the table", "the snapshot tests consume the same fixtures"]
-unit = "a 70-character label is clamped to 64; a non-default locale (for example cy) renders the deadline in Welsh (\"ymhen 3 diwrnod\")"
+unit = "a 70-character label is clamped to 64 on the row, the glance and the complication; the nearest deadline wins over the newest row; a non-default locale (for example cy) renders the deadline in Welsh (\"ymhen 3 diwrnod\"); the DST, month-end and same-day strings are exact"
 review = "every field has a mapping assertion"
 
 [edge_cases]
 long_label = "a label longer than 64 characters is clamped, never truncated mid-grapheme"
 past_deadline = "a deadline in the past renders as overdue, not as a negative interval"
 missing_deadline = "a renewal without a due date shows the generic no-deadline text"
-locale = "a non-default shipped locale (for example cy) uses localised relative wording via Date.RelativeFormatStyle"
+locale = "a non-default shipped locale (for example cy) uses localised relative wording via RelativeDateTimeFormatter"
+boundaries = "a New York daylight-saving day is in 1 day, January 31 to February 28 is in 1 month, and a deadline later the same day is today"
 stale = "isStale is true after the deadline and the view dims the row without colour alone"
 
 [examples]
 output_example = """
 //
 // # Deadline Formatter
-// Formats a due date as a relative string in the app locale.
+// Formats a due date relative to the moment the caller supplies, in the app locale and calendar.
+// A deadline on the same calendar day reads "today"; any other deadline is the calendar
+// difference from that moment, so a daylight-saving day is one day and January 31 to February 28
+// is one month. The formatter never reads the machine clock, and the snapshot age uses the same
+// formatter without the same-day wording.
 //
 // ## Provides
 // - `DeadlineFormatter`: the one deadline string a view renders
@@ -498,19 +528,23 @@ import Foundation
 
 /// Formats a due date as a relative string in the app locale.
 ///
-/// Purpose: Turns one `Date` into the one short relative string a row or the detail shows. It
-/// stores the locale and the calendar, never a `DateFormatter`, so the value is `Sendable` and a
-/// test can fix both. It builds no pattern and concatenates nothing: `Date.RelativeFormatStyle`
-/// uses the explicit locale and calendar a test fixes, and a plural count is the String Catalog's
-/// job.
+/// Purpose: Turns one `Date` into the one short relative string a row or the detail shows,
+/// measured from the `now` the caller passes, never from the machine clock. It stores the locale
+/// and the calendar, never a formatter, so the value is `Sendable` and a test can fix both. It
+/// builds no pattern and concatenates nothing: `RelativeDateTimeFormatter` formats the deadline
+/// relative to `now` with the explicit locale and calendar, and a plural count is the String
+/// Catalog's job.
 ///
-/// Fields: `locale` and `calendar`, both values; there is no cached formatter.
+/// Fields: `locale` and `calendar`, both values; a formatter is built per call and never cached.
 ///
-/// Mapping: a future date renders as "in 2 days" and a past date as "1 day ago" in `en` (or
-/// "ymhen 3 diwrnod" in `cy`); the caller decides whether the past date is stale.
+/// Mapping: a deadline on the same calendar day as `now` renders as "today" ("heddiw" in `cy`);
+/// any other renders the calendar difference, "in 2 days", "1 day ago", "in 1 day" across a
+/// daylight-saving day and "in 1 month" from January 31 to February 28 in `en` (or
+/// "ymhen 3 diwrnod" in `cy`). `age(of:at:)` renders the snapshot's age without the same-day
+/// wording; the caller decides whether a past date is stale.
 ///
-/// Invariants: the app locale is passed in, never read from the environment here; the result is a
-/// value, not a sentence assembled from fragments.
+/// Invariants: the app locale and the reference moment are passed in, never read from the
+/// environment or the clock here; the result is a value, not a sentence assembled from fragments.
 ///
 /// Stability: the type is a `Sendable` value with an `Equatable`-free body; it has no identity.
 ///
@@ -529,17 +563,29 @@ nonisolated struct DeadlineFormatter: Sendable {
     /// The calendar the relative style uses; explicit so a test is deterministic.
     let calendar: Calendar
 
-    /// Formats one due date relative to the moment the caller names.
+    /// Formats one due date relative to the moment the caller names; the same day is "today".
     func string(until date: Date, from now: Date) -> String {
-        let offset = date.timeIntervalSince(now)
-        return Date.now.addingTimeInterval(offset).formatted(
-            Date.RelativeFormatStyle(
-                presentation: .numeric,
-                unitsStyle: .wide,
-                locale: locale,
-                calendar: calendar,
-            ),
-        )
+        let formatter = relativeFormatter()
+        guard !calendar.isDate(date, inSameDayAs: now) else {
+            formatter.dateTimeStyle = .named
+            return formatter.localizedString(from: DateComponents(day: 0))
+        }
+        return formatter.localizedString(for: date, relativeTo: now)
+    }
+
+    /// Formats how long ago a snapshot was generated, relative to the moment the caller names.
+    func age(of date: Date, at now: Date) -> String {
+        relativeFormatter().localizedString(for: date, relativeTo: now)
+    }
+
+    /// One numeric formatter over the stored locale and calendar; built per call, never shared.
+    private func relativeFormatter() -> RelativeDateTimeFormatter {
+        let formatter = RelativeDateTimeFormatter()
+        formatter.locale = locale
+        formatter.calendar = calendar
+        formatter.unitsStyle = .full
+        formatter.dateTimeStyle = .numeric
+        return formatter
     }
 }
 """

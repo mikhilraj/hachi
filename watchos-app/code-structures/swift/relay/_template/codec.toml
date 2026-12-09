@@ -65,9 +65,9 @@ public struct RelayCodec: Sendable {
 
     public init() {
         decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .iso8601
+        decoder.dateDecodingStrategy = .custom(Self.decodeDate)
         encoder = JSONEncoder()
-        encoder.dateEncodingStrategy = .iso8601
+        encoder.dateEncodingStrategy = .custom(Self.encodeDate)
         encoder.outputFormatting = [.sortedKeys]
     }
 
@@ -95,6 +95,30 @@ public struct RelayCodec: Sendable {
         }
         return data
     }
+
+    func decodeSnapshot(_ data: Data) throws -> WatchSnapshot {
+        try decoder.decode(WatchSnapshot.self, from: data)
+    }
+
+    func encodeSnapshot(_ snapshot: WatchSnapshot) throws -> Data {
+        try encoder.encode(snapshot)
+    }
+
+    private static func decodeDate(_ decoder: any Decoder) throws -> Date {
+        let text = try decoder.singleValueContainer().decode(String.self)
+        if let date = try? Date.ISO8601FormatStyle(includingFractionalSeconds: true).parse(text) {
+            return date
+        }
+        if let date = try? Date.ISO8601FormatStyle().parse(text) {
+            return date
+        }
+        throw RelayError.malformed(kind: .unknown)
+    }
+
+    private static func encodeDate(_ date: Date, _ encoder: any Encoder) throws {
+        var container = encoder.singleValueContainer()
+        try container.encode(Date.ISO8601FormatStyle(includingFractionalSeconds: true).format(date))
+    }
 }
 
 public enum RelayError: Error, Sendable, Equatable {
@@ -120,14 +144,17 @@ public enum RelayError: Error, Sendable, Equatable {
     }
 }
 
-public extension Error {
-    var code: String { (self as? RelayError)?.code ?? "INTERNAL" }
-    var isRetryable: Bool { (self as? RelayError)?.isRetryable ?? false }
+extension Error {
+    public var code: String { (self as? RelayError)?.code ?? "INTERNAL" }
+    public var isRetryable: Bool { (self as? RelayError)?.isRetryable ?? false }
 }
 """
 notes = """
-The codec is one struct with one decoder and one encoder, built in `init` with ISO 8601 dates and
-sorted keys. `decode` checks the byte count first, reads `contract_version` through the private
+The codec is one struct with one decoder and one encoder, built in `init` with one ISO 8601 date
+strategy and sorted keys: encoding writes milliseconds, so a fractional wire time survives a round
+trip, and decoding accepts a fractional or a whole-second time, so existing whole-second data still
+decodes. The store reads and writes its file through `decodeSnapshot(_:)` and `encodeSnapshot(_:)`,
+so the wire and the disk share the one strategy and the relay keeps one JSONDecoder. `decode` checks the byte count first, reads `contract_version` through the private
 `RelayVersionProbe`, refuses a version the watch does not know, and only then decodes the envelope:
 a too-large payload is refused before it is decoded, and an unknown version decodes no body.
 
@@ -154,7 +181,7 @@ the decoder is confined to the value.
 
 [properties]
 visibility = "the decoder and the encoder are private let"
-dates = "ISO 8601 on both sides; the fixture uses the same spelling"
+dates = "one ISO 8601 strategy for the wire and the store: encode writes milliseconds; decode accepts fractional and whole seconds"
 keys = "stable field names on decode; sorted keys on encode, so two encodings compare byte for byte"
 state = "none: the codec is a value and holds no cache"
 notes = """
@@ -164,7 +191,7 @@ does not build a coder per delivery.
 """
 
 [methods]
-constructor = "init() builds the one decoder and encoder with ISO 8601 and sorted keys"
+constructor = "init() builds the one decoder and encoder with the fractional-second ISO 8601 strategy and sorted keys"
 
 [[methods.common]]
 name = "decode"
@@ -182,7 +209,7 @@ and no body is decoded. An unknown enum raw value never reaches this throw: the 
 name = "encode"
 signature = "public func encode(_ envelope: RelayEnvelope) throws -> Data"
 returns = "Data"
-notes = "encodes once and refuses to produce a payload over the cap"
+notes = "encodes once and refuses to produce a payload over the cap; RelayEnvelope refuses a kind that differs from its body and the local .unknown"
 
 [[methods.common]]
 name = "code"
@@ -279,7 +306,7 @@ oversized = "a payload one byte over the cap is refused before decoding"
 version = "a version the watch does not know decodes nothing and shows the contractMismatch gate"
 unknown = "an unrecognised status, decision or outcome decodes to .unknown, never a throw"
 malformed = "a missing body key is malformed; the shell logs the correlation id if it decoded one"
-dates = "a non-ISO 8601 date is malformed, not a silently defaulted Date"
+dates = "a non-ISO 8601 date is malformed, not a silently defaulted Date; 2027-01-01T00:00:00.500Z keeps its half second through a decode, an encode and a decode"
 empty = "an empty Data is malformed, not an empty envelope"
 
 [examples]
@@ -287,7 +314,10 @@ excerpt_note = "Multi-declaration excerpts show collaborating types together. Ap
 output_example = """
 //
 // # Relay Codec and Error
-// The relay's one encoder and decoder, and the layer's one error type.
+// The relay's one encoder and decoder, and the layer's one error type. The codec enforces the 16
+// KiB envelope cap, refuses an unknown contract version before any body decodes, keeps fractional
+// seconds in its one ISO 8601 date strategy and serves the store's file, so the relay has exactly
+// one JSON decoder.
 //
 // ## Provides
 // - `RelayCodec`: the 16 KiB-capped encode and decode over Data
@@ -358,12 +388,12 @@ public struct RelayCodec: Sendable {
         }
     }
 
-    /// Builds the one ISO 8601 coder pair.
+    /// Builds the one coder pair with the fractional-second ISO 8601 strategy and sorted keys.
     public init() {
         decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .iso8601
+        decoder.dateDecodingStrategy = .custom(Self.decodeDate)
         encoder = JSONEncoder()
-        encoder.dateEncodingStrategy = .iso8601
+        encoder.dateEncodingStrategy = .custom(Self.encodeDate)
         encoder.outputFormatting = [.sortedKeys]
     }
 
@@ -392,6 +422,35 @@ public struct RelayCodec: Sendable {
             throw RelayError.tooLarge(actualBytes: data.count)
         }
         return data
+    }
+
+    /// Decodes the store's one file with the wire's date strategy; the store's only decoder.
+    func decodeSnapshot(_ data: Data) throws -> WatchSnapshot {
+        try decoder.decode(WatchSnapshot.self, from: data)
+    }
+
+    /// Encodes the store's one file with the wire's date strategy; the store's only encoder.
+    func encodeSnapshot(_ snapshot: WatchSnapshot) throws -> Data {
+        try encoder.encode(snapshot)
+    }
+
+    /// Reads an ISO 8601 date with or without fractional seconds, so whole-second data still
+    /// decodes.
+    private static func decodeDate(_ decoder: any Decoder) throws -> Date {
+        let text = try decoder.singleValueContainer().decode(String.self)
+        if let date = try? Date.ISO8601FormatStyle(includingFractionalSeconds: true).parse(text) {
+            return date
+        }
+        if let date = try? Date.ISO8601FormatStyle().parse(text) {
+            return date
+        }
+        throw RelayError.malformed(kind: .unknown)
+    }
+
+    /// Writes an ISO 8601 date with milliseconds, so a fractional wire time survives a round trip.
+    private static func encodeDate(_ date: Date, _ encoder: any Encoder) throws {
+        var container = encoder.singleValueContainer()
+        try container.encode(Date.ISO8601FormatStyle(includingFractionalSeconds: true).format(date))
     }
 }
 
@@ -434,8 +493,8 @@ public enum RelayError: Error, Sendable, Equatable {
 }
 
 /// The UI's one code and retry read for an error of any type.
-public extension Error {
-    var code: String { (self as? RelayError)?.code ?? "INTERNAL" }
-    var isRetryable: Bool { (self as? RelayError)?.isRetryable ?? false }
+extension Error {
+    public var code: String { (self as? RelayError)?.code ?? "INTERNAL" }
+    public var isRetryable: Bool { (self as? RelayError)?.isRetryable ?? false }
 }
 """

@@ -38,7 +38,7 @@ must_read = [
 [store_rules]
 protocol = "SnapshotStoring is the read/save/delete port; SnapshotStore is its one live implementation and FakeSnapshotStore the test one"
 one_file = "one file, group.{bundle_id}.watchkitapp/snapshot.json; no second file, manifest or index"
-atomic = "a temporary file in the same container, then replace; a reader never sees a partial snapshot"
+atomic = "a unique staging file in the same container, written with .complete protection and excluded from backup, then moved over the destination in one step; any failure deletes the staging file, so a failed first save leaves no snapshot.json and a failed overwrite keeps the old bytes"
 protection = ".completeFileProtection, set at creation; a device without the capability is a store error, not a silent downgrade"
 backup = "excluded from backup; the snapshot is a cache of the phone's state"
 deletion = "deleted on sign-out; a read after deletion is nil"
@@ -61,7 +61,7 @@ no_network = "the store never fetches and never syncs"
 [unknown_rules]
 version = "the store writes a WatchSnapshot with no contract_version field; a version mismatch is RelayError.versionMismatch on the envelope, decided by the codec before a body is decoded"
 decode = "a malformed stored file throws SnapshotStoreError.readFailed and leaves the file in place; the shell treats the read as nil and never renders a corrupt snapshot"
-test = "SnapshotStoreTests asserts atomic replace, protection, backup exclusion, sign-out deletion and the missing-file nil"
+test = "SnapshotStoreTests asserts atomic replace, protection, backup exclusion, sign-out deletion, the missing-file nil, a failed first save that leaves no file and a fractional-second round trip"
 
 [invariant]
 statement = """
@@ -101,6 +101,7 @@ public protocol SnapshotStoring: Sendable {
 // Sources/{Project}WatchRelay/Store/SnapshotStore.swift
 public struct SnapshotStore: SnapshotStoring, Sendable {
     private let containerURL: URL?
+    private let codec = RelayCodec()
 
     public init(containerURL: URL) {
         self.containerURL = containerURL
@@ -127,10 +128,7 @@ public struct SnapshotStore: SnapshotStoring, Sendable {
         let url = try fileURL()
         guard FileManager.default.fileExists(atPath: url.path) else { return nil }
         do {
-            let data = try Data(contentsOf: url)
-            let decoder = JSONDecoder()
-            decoder.dateDecodingStrategy = .iso8601
-            return try decoder.decode(WatchSnapshot.self, from: data)
+            return try codec.decodeSnapshot(Data(contentsOf: url))
         } catch {
             throw SnapshotStoreError.readFailed
         }
@@ -138,16 +136,26 @@ public struct SnapshotStore: SnapshotStoring, Sendable {
 
     public func save(_ snapshot: WatchSnapshot) throws {
         let url = try fileURL()
+        let fileManager = FileManager.default
+        var staging = url.deletingLastPathComponent()
+            .appending(path: "snapshot.json.\(UUID().uuidString).tmp")
         do {
-            let encoder = JSONEncoder()
-            encoder.dateEncodingStrategy = .iso8601
-            let data = try encoder.encode(snapshot)
-            try data.write(to: url, options: [.atomic, .completeFileProtection])
+            let data = try codec.encodeSnapshot(snapshot)
+            try data.write(to: staging, options: [.withoutOverwriting, .completeFileProtection])
             var values = URLResourceValues()
             values.isExcludedFromBackup = true
-            var resourceURL = url
-            try resourceURL.setResourceValues(values)
+            try staging.setResourceValues(values)
+            if fileManager.fileExists(atPath: url.path) {
+                _ = try fileManager.replaceItemAt(
+                    url,
+                    withItemAt: staging,
+                    options: [.usingNewMetadataOnly],
+                )
+            } else {
+                try fileManager.moveItem(at: staging, to: url)
+            }
         } catch {
+            try? fileManager.removeItem(at: staging)
             throw SnapshotStoreError.writeFailed
         }
     }

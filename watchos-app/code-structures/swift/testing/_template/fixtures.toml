@@ -46,7 +46,7 @@ body = """
 public nonisolated final class FakeRelaySession: WatchRelaying {
     private struct Storage: Sendable {
         var sent: [RelayEnvelope] = []
-        var snapshotValue: WatchSnapshot = SnapshotFixtures.pending
+        var snapshotValue: WatchSnapshot?
         var error: RelayError?
     }
 
@@ -56,7 +56,7 @@ public nonisolated final class FakeRelaySession: WatchRelaying {
         storage.withLock { $0.sent }
     }
 
-    public var snapshotValue: WatchSnapshot {
+    public var snapshotValue: WatchSnapshot? {
         get { storage.withLock { $0.snapshotValue } }
         set { storage.withLock { $0.snapshotValue = newValue } }
     }
@@ -73,7 +73,8 @@ public nonisolated final class FakeRelaySession: WatchRelaying {
     public func snapshot() async throws -> WatchSnapshot {
         try storage.withLock { state in
             if let error = state.error { throw error }
-            return state.snapshotValue
+            guard let value = state.snapshotValue else { throw RelayError.unreachable }
+            return value
         }
     }
 
@@ -175,20 +176,24 @@ public nonisolated final class FakeComplicationReloader: ComplicationReloading {
 }
 
 public nonisolated enum SnapshotFixtures {
-    public static let pending = WatchSnapshot(
-        pendingCount: 1,
-        renewals: [
-            WatchRenewal(
-                id: ApprovalId("7f1c"),
-                label: "Renewal due",
-                deadline: Date(timeIntervalSince1970: 1_800_086_400),
-                status: .pending,
-                highValue: true,
-            ),
-        ],
-        correlationId: CorrelationId("fixture-0000"),
-        generatedAt: Date(timeIntervalSince1970: 1_800_000_000),
-    )
+    public static var pending: WatchSnapshot {
+        get throws {
+            try WatchSnapshot(
+                pendingCount: 1,
+                renewals: [
+                    WatchRenewal(
+                        id: ApprovalId("7f1c"),
+                        label: "Renewal due",
+                        deadline: Date(timeIntervalSince1970: 1_800_086_400),
+                        status: .pending,
+                        highValue: true,
+                    )
+                ],
+                correlationId: CorrelationId("fixture-0000"),
+                generatedAt: Date(timeIntervalSince1970: 1_800_000_000),
+            )
+        }
+    }
 }
 
 public nonisolated enum FixtureLoader {
@@ -209,6 +214,13 @@ public nonisolated enum FixtureLoader {
             .deletingLastPathComponent().deletingLastPathComponent()
         let file = root.appending(path: ".code-generation-config/product/contracts/\\(name)")
         return try Data(contentsOf: file)
+    }
+
+    public static func isKeyed(_ data: Data) throws -> Bool {
+        guard let object = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return false
+        }
+        return object["kind"] == nil || object["contract_version"] == nil
     }
 
     public static func rows(_ data: Data) throws -> [Row] {
@@ -253,7 +265,7 @@ property wrapper and no `@Observable`: a double is not view state.
 [properties]
 visibility = "public in {Project}WatchTesting; internal in a local fixture"
 sent = "FakeRelaySession.sent: the envelopes the test sent, in order"
-values = "FakeRelaySession.snapshotValue and error: the answer the test set"
+values = "FakeRelaySession.snapshotValue (nil throws RelayError.unreachable) and error: the answer the test set"
 store = "FakeSnapshotStore.stored: the one snapshot the fake holds"
 recorded = "RecordingLogger.events and fields: one entry per call"
 reloads = "FakeComplicationReloader.reloads: the count the shell test asserts"
@@ -329,7 +341,7 @@ test_double = "this category is the test double"
 
 [testing]
 unit = "the suite that uses the double asserts the recorded calls"
-snapshot = "SnapshotFixtures.pending is the canonical sample the snapshot suites render"
+snapshot = "SnapshotFixtures.pending (a throwing static property, because WatchSnapshot validates at construction) is the canonical sample the snapshot suites render"
 architecture = "PlacementTests asserts no main target declares {Project}WatchTesting"
 review = "a fake with logic or a copied fixture is a finding"
 
@@ -359,7 +371,10 @@ excerpt_note = "Multi-declaration excerpts show collaborating types together. Ap
 output_example = """
 //
 // # Fixtures
-// The five doubles and the one canonical sample every watch test shares.
+// The relay, store, clock, logger and reloader doubles, the canonical snapshot fixture and the one
+// fixture reader. Each double is a nonisolated lock-backed class that records what a test asserts;
+// the fixture reader tells the keyed fixture from the standalone snapshot, and the snapshot fixture
+// goes through the validating initialiser.
 //
 // ## Provides
 // - `FakeRelaySession`, `FakeSnapshotStore`, `FakeAppClock`, `RecordingLogger`
@@ -384,10 +399,10 @@ output_example = """
 // Related_tickets: N/A
 //
 import Foundation
-import os.lock
 import {Project}WatchCommon
 import {Project}WatchRelay
 import {Project}WatchUI
+import os.lock
 
 /// The relay's test double.
 ///
@@ -396,7 +411,8 @@ import {Project}WatchUI
 ///
 /// Implements: `activate()`, `snapshot()`, `send(_:)` and `requestSnapshot()`.
 ///
-/// Records: `sent`, in order; `snapshotValue` and `error` are the test's answer.
+/// Records: `sent`, in order; `snapshotValue` (nil reads as unreachable) and `error` are the
+/// test's answer.
 ///
 /// Never: an assertion, a decode or a conditional answer.
 ///
@@ -411,7 +427,7 @@ import {Project}WatchUI
 public nonisolated final class FakeRelaySession: WatchRelaying {
     private struct Storage: Sendable {
         var sent: [RelayEnvelope] = []
-        var snapshotValue: WatchSnapshot = SnapshotFixtures.pending
+        var snapshotValue: WatchSnapshot?
         var error: RelayError?
     }
 
@@ -422,8 +438,8 @@ public nonisolated final class FakeRelaySession: WatchRelaying {
         storage.withLock { $0.sent }
     }
 
-    /// The snapshot `snapshot()` returns.
-    public var snapshotValue: WatchSnapshot {
+    /// The snapshot `snapshot()` returns; nil makes `snapshot()` throw `RelayError.unreachable`.
+    public var snapshotValue: WatchSnapshot? {
         get { storage.withLock { $0.snapshotValue } }
         set { storage.withLock { $0.snapshotValue = newValue } }
     }
@@ -441,7 +457,8 @@ public nonisolated final class FakeRelaySession: WatchRelaying {
     public func snapshot() async throws -> WatchSnapshot {
         try storage.withLock { state in
             if let error = state.error { throw error }
-            return state.snapshotValue
+            guard let value = state.snapshotValue else { throw RelayError.unreachable }
+            return value
         }
     }
 
@@ -461,21 +478,26 @@ public nonisolated final class FakeRelaySession: WatchRelaying {
 
 /// The canonical fixture set and the one fixture reader row.
 public nonisolated enum SnapshotFixtures {
-    /// The pending sample every snapshot and reply fixture wraps.
-    public static let pending = WatchSnapshot(
-        pendingCount: 1,
-        renewals: [
-            WatchRenewal(
-                id: ApprovalId("7f1c"),
-                label: "Renewal due",
-                deadline: Date(timeIntervalSince1970: 1_800_086_400),
-                status: .pending,
-                highValue: true,
-            ),
-        ],
-        correlationId: CorrelationId("fixture-0000"),
-        generatedAt: Date(timeIntervalSince1970: 1_800_000_000),
-    )
+    /// The pending sample every snapshot and reply fixture wraps, built through the validating
+    /// initialiser.
+    public static var pending: WatchSnapshot {
+        get throws {
+            try WatchSnapshot(
+                pendingCount: 1,
+                renewals: [
+                    WatchRenewal(
+                        id: ApprovalId("7f1c"),
+                        label: "Renewal due",
+                        deadline: Date(timeIntervalSince1970: 1_800_086_400),
+                        status: .pending,
+                        highValue: true,
+                    )
+                ],
+                correlationId: CorrelationId("fixture-0000"),
+                generatedAt: Date(timeIntervalSince1970: 1_800_000_000),
+            )
+        }
+    }
 }
 
 /// The one reader of the committed relay fixture.
@@ -499,6 +521,14 @@ public nonisolated enum FixtureLoader {
             .deletingLastPathComponent().deletingLastPathComponent()
         let file = root.appending(path: ".code-generation-config/product/contracts/\\(name)")
         return try Data(contentsOf: file)
+    }
+
+    /// True for a fixture keyed by kind; false for the sanctioned standalone snapshot envelope.
+    public static func isKeyed(_ data: Data) throws -> Bool {
+        guard let object = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return false
+        }
+        return object["kind"] == nil || object["contract_version"] == nil
     }
 
     /// Yields one row per kind (or the single envelope row), skipping `_comments`.
@@ -592,7 +622,8 @@ public struct SnapshotHarness {
     ) throws -> CGImage {
         let url = directory.appending(path: "__Snapshots__/\(size.folder)/\(named).png")
         guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
-              let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
+            let image = CGImageSourceCreateImageAtIndex(source, 0, nil)
+        else {
             throw SnapshotHarnessError.missingReference(named: named)
         }
         return image
@@ -605,11 +636,12 @@ public struct SnapshotHarness {
     private static func rgbaBytes(_ image: CGImage) throws -> Data {
         let stride = image.width * 4
         guard let space = CGColorSpace(name: CGColorSpace.sRGB),
-              let context = CGContext(
-                  data: nil, width: image.width, height: image.height,
-                  bitsPerComponent: 8, bytesPerRow: stride, space: space,
-                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue,
-              ), let bytes = context.data else { throw SnapshotHarnessError.renderFailed }
+            let context = CGContext(
+                data: nil, width: image.width, height: image.height,
+                bitsPerComponent: 8, bytesPerRow: stride, space: space,
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue,
+            ), let bytes = context.data
+        else { throw SnapshotHarnessError.renderFailed }
         let bounds = CGRect(x: 0, y: 0, width: image.width, height: image.height)
         context.draw(image, in: bounds)
         return Data(bytes: bytes, count: stride * image.height)

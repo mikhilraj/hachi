@@ -42,10 +42,10 @@ never = ["a new RENEWAL_* code", "a raw English error string", "a provider, mode
 
 [mapping]
 table = "ErrorMessageMapper, one table from RelayError and code to a catalog key"
-known_code = "a registry code maps explicitly through ErrorMessageMapper to core_error_offline, core_error_session, core_error_rate_limited, core_error_too_large or core_error_generic; there is no error_* key"
-unknown_code = "the generic error text plus the correlation reference; the code is logged, never shown raw"
+known_code = "a registry code maps explicitly through ErrorMessageMapper to its generated error_{code_lower} symbol (error_offline, error_unauthenticated, error_token_expired, error_rate_limited, error_payload_too_large), the shared registry contract's key family (_cross_target error-code-registry.toml clients_render); each shipped locale carries every error_ key with a translator comment, and the UI catalog owns them"
+unknown_code = "an unrecognised code falls back to core_error_generic plus the correlation reference; the code is logged, never shown raw"
 reason = "expired, alreadyDecided and notPermitted map to detail_expired, detail_already_decided and detail_not_permitted; they are outcomes, not errors"
-terminal = "a rejected sign-off shows the reason and the correlation reference; it does not retry"
+terminal = "a rejected sign-off shows the reason and the reply's correlation reference (core_reference) and does not retry; the detail model logs it once with the registry code and that correlation id"
 retryable = "a network, timeout or offline failure offers Retry; a rejected decision does not"
 cancellation = "CancellationError ends the operation and renders nothing: the screen is gone"
 
@@ -108,19 +108,20 @@ nonisolated struct ErrorMessageMapper: Sendable {
     func text(for error: RelayError) -> LocalizedStringResource {
         switch error {
         case .malformed: .coreErrorGeneric
-        case .tooLarge: .coreErrorTooLarge
+        case .tooLarge: .errorPayloadTooLarge
         case .versionMismatch: .coreErrorGeneric
         case .unsupportedKind: .coreErrorGeneric
-        case .unreachable: .coreErrorOffline
+        case .unreachable: .errorOffline
         }
     }
 
     func text(for code: String) -> LocalizedStringResource {
         switch code {
-        case "OFFLINE": .coreErrorOffline
-        case "UNAUTHENTICATED", "TOKEN_EXPIRED": .coreErrorSession
-        case "RATE_LIMITED": .coreErrorRateLimited
-        case "PAYLOAD_TOO_LARGE": .coreErrorTooLarge
+        case "OFFLINE": .errorOffline
+        case "UNAUTHENTICATED": .errorUnauthenticated
+        case "TOKEN_EXPIRED": .errorTokenExpired
+        case "RATE_LIMITED": .errorRateLimited
+        case "PAYLOAD_TOO_LARGE": .errorPayloadTooLarge
         default: .coreErrorGeneric
         }
     }
@@ -155,10 +156,15 @@ nonisolated struct ErrorMessageMapper: Sendable {
 // Sources/{Project}WatchUI/ViewModels/RenewalDetailViewModel.swift
 private func decide(_ decision: RelayDecision) async {
     guard pendingActionId == nil else { return }
-    let actionId = UUID()
-    let action = WatchAction(actionId: actionId, approvalId: argument, decision: decision)
-    pendingActionId = actionId
-    state = .waiting
+    if let reserved = reservations.reservation(for: argument) {
+        awaitReply(to: reserved.action.actionId, until: reserved.deadline)
+        return
+    }
+    let action = WatchAction(actionId: UUID(), approvalId: argument, decision: decision)
+    let deadline = ContinuousClock.now.advanced(by: RelayContract.replyTimeout)
+    guard reservations.reserve(action, until: deadline) else { return }
+    let previous = state
+    let owner = awaitReply(to: action.actionId, until: deadline)
     do {
         try await relay.send(
             RelayEnvelope(
@@ -167,24 +173,36 @@ private func decide(_ decision: RelayDecision) async {
                 body: .action(action),
             ),
         )
-        guard pendingActionId == actionId else { return }
-        replyTimeoutTask = Task { [weak self] in
-            try? await Task.sleep(for: RelayContract.replyTimeout)
-            guard !Task.isCancelled, let self, self.pendingActionId == actionId else { return }
-            self.clearPendingAction()
-            self.fail(RelayError.unreachable)
-        }
     } catch is CancellationError {
-        guard pendingActionId == actionId else { return }
+        guard pendingActionId == action.actionId else { return }
         clearPendingAction()
+        if owner == stateOwner { state = previous }
     } catch {
-        guard pendingActionId == actionId else { return }
+        guard pendingActionId == action.actionId else { return }
         clearPendingAction()
         fail(error)
     }
 }
 
+@discardableResult
+private func awaitReply(to actionId: UUID, until deadline: ContinuousClock.Instant) -> Int {
+    let owner = claimState()
+    pendingActionId = actionId
+    state = .waiting
+    replyTimeoutTask?.cancel()
+    replyTimeoutTask = Task { [weak self] in
+        try? await Task.sleep(until: deadline, clock: .continuous)
+        guard !Task.isCancelled, let self, self.pendingActionId == actionId else { return }
+        self.clearPendingAction()
+        self.fail(RelayError.unreachable)
+    }
+    return owner
+}
+
 private func clearPendingAction() {
+    if let pendingActionId {
+        reservations.release(pendingActionId)
+    }
     pendingActionId = nil
     replyTimeoutTask?.cancel()
     replyTimeoutTask = nil

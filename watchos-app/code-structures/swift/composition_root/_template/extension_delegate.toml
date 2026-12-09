@@ -44,7 +44,17 @@ name_pattern = "WatchExtensionDelegate"
 mutability = "immutable references; no stored mutable state"
 body = """
 final class WatchExtensionDelegate: NSObject, WKExtensionDelegate {
-    weak var sessionClient: WatchSessionClient?
+    private struct EarlyTask {
+        let task: WKWatchConnectivityRefreshBackgroundTask
+        let deadline: ContinuousClock.Instant
+        let timeout: Task<Void, Never>
+    }
+
+    weak var sessionClient: WatchSessionClient? {
+        didSet { handOffEarlyTasks() }
+    }
+
+    private var earlyTasks: [UUID: EarlyTask] = [:]
 
     func applicationDidFinishLaunching() {
         // The shell builds WatchDependencies; the delegate holds no graph of its own.
@@ -56,11 +66,31 @@ final class WatchExtensionDelegate: NSObject, WKExtensionDelegate {
                 task.setTaskCompletedWithSnapshot(false)
                 continue
             }
-            guard let sessionClient else {
-                connectivity.setTaskCompletedWithSnapshot(false)
-                continue
+            if let sessionClient {
+                sessionClient.handle(connectivity)
+            } else {
+                retain(connectivity)
             }
-            sessionClient.handle(connectivity)
+        }
+    }
+
+    private func retain(_ task: WKWatchConnectivityRefreshBackgroundTask) {
+        let id = UUID()
+        let deadline = ContinuousClock.now.advanced(by: WatchSessionClient.backgroundTaskBudget)
+        let timeout = Task { [weak self] in
+            try? await Task.sleep(until: deadline, clock: .continuous)
+            self?.earlyTasks.removeValue(forKey: id)?.task.setTaskCompletedWithSnapshot(false)
+        }
+        earlyTasks[id] = EarlyTask(task: task, deadline: deadline, timeout: timeout)
+    }
+
+    private func handOffEarlyTasks() {
+        guard let sessionClient else { return }
+        let waiting = earlyTasks.values
+        earlyTasks.removeAll()
+        for early in waiting {
+            early.timeout.cancel()
+            sessionClient.handle(early.task, deadline: early.deadline)
         }
     }
 }
@@ -69,13 +99,17 @@ notes = """
 The delegate is a message pump, not an owner. It is constructed by
 `@WKExtensionDelegateAdaptor` with its no-argument initialiser, so it cannot take
 WatchDependencies in `init`; the app target attaches the shell's public session client through
-the one weak property before the first delivery can arrive (`WatchSessionClient` is public for
-this reference, and `handle(_:)` is public for the hand-off). A strong reference would keep the
-client alive past the scene and is a finding.
+the one weak property when RootScene starts (`WatchSessionClient` is public for this reference,
+and `handle(_:deadline:)` is public for the hand-off). A strong reference would keep the client
+alive past the scene and is a finding.
 
-Every background task ends in exactly one completion. A connectivity task goes to the shell,
-which completes it after the last pending delivery or at the timeout (D17); any other refresh kind
-is completed immediately and does nothing, because the watch requests no background refresh.
+Every background task ends in exactly one completion. A connectivity task goes to the shell, which
+completes it once the session and its inbound queue drain or at the deadline (D17). A cold
+background wake can deliver a connectivity task before RootScene attaches the client, so the
+delegate keeps that task with its original deadline (`WatchSessionClient.backgroundTaskBudget`
+from arrival) and hands it over in the property's `didSet`; only a deadline that passes before
+attachment completes it here, with no snapshot. Any other refresh kind is completed immediately
+and does nothing, because the watch requests no background refresh.
 """
 
 [attributes]
@@ -233,7 +267,10 @@ foreground read takes the store's snapshot.
 output_example = """
 //
 // # Watch Extension Delegate
-// Hands every WatchConnectivity background task to the shell and completes it once.
+// Hands every WatchConnectivity background task to the shell's session client and completes any
+// other refresh kind at once. A task that arrives on a cold wake before RootScene attaches the
+// client is kept with its original deadline and handed over on attachment, so no task is completed
+// early and none is completed twice.
 //
 // ## Provides
 // - `WatchExtensionDelegate`: the app's WKExtensionDelegate
@@ -258,24 +295,25 @@ output_example = """
 // Related_tickets: N/A
 //
 import Foundation
-import WatchKit
 import {Project}WatchShell
+import WatchKit
 
 /// The app's extension delegate: a message pump for background tasks.
 ///
 /// Purpose: Owns the watch app's one background contract. A
 /// `WKWatchConnectivityRefreshBackgroundTask` is handed unchanged to `WatchSessionClient`, which
-/// completes it after the last pending delivery or at the reply timeout; every other refresh kind
-/// is completed immediately. The delegate holds no graph, reads no payload, decodes nothing and
-/// renders nothing.
+/// completes it once the session and its inbound queue drain or at the task's deadline; a task
+/// that arrives on a cold wake before RootScene attaches the client is kept, with its original
+/// deadline, and handed over on attachment. Every other refresh kind is completed immediately.
+/// The delegate holds no graph, reads no payload, decodes nothing and renders nothing.
 ///
 /// Background Tasks: exactly one kind is handled, `WKWatchConnectivityRefreshBackgroundTask`. The
 /// watch requests no background refresh, so an application-refresh task cannot be one the app
 /// asked for and is completed with no snapshot.
 ///
 /// Completion: `WatchSessionClient` is the one owner. It completes the task exactly once, after
-/// the last pending delivery or at the timeout, and never twice. The delegate never completes a
-/// task it handed on.
+/// the last pending delivery or at the deadline, and never twice. The delegate completes only a
+/// retained task whose deadline passes before the client attaches, and never one it handed on.
 ///
 /// Time Budget: the system grants a short budget. The client completes at the timeout rather than
 /// holding the task open; the pending delivery is applied later if the app returns to the
@@ -291,27 +329,61 @@ import {Project}WatchShell
 /// Related_tickets: N/A
 @MainActor
 final class WatchExtensionDelegate: NSObject, WKExtensionDelegate {
-    /// Attached by the app target before the first delivery; the framework creates the delegate
-    /// first.
-    weak var sessionClient: WatchSessionClient?
+    private struct EarlyTask {
+        let task: WKWatchConnectivityRefreshBackgroundTask
+        let deadline: ContinuousClock.Instant
+        let timeout: Task<Void, Never>
+    }
+
+    /// Attached by the app target when RootScene starts; attaching hands over every early task.
+    weak var sessionClient: WatchSessionClient? {
+        didSet { handOffEarlyTasks() }
+    }
+
+    /// Connectivity tasks that arrived before the client attached, each with its own deadline.
+    private var earlyTasks: [UUID: EarlyTask] = [:]
 
     /// The one launch hook; it starts no work.
     func applicationDidFinishLaunching() {
         // The graph and the gate belong to RootScene.
     }
 
-    /// Hands one connectivity task to the shell; completes any other kind at once.
+    /// Hands one connectivity task to the shell, or keeps it until the client attaches; completes
+    /// any other kind at once.
     func handle(_ backgroundTasks: Set<WKRefreshBackgroundTask>) {
         for task in backgroundTasks {
             guard let connectivity = task as? WKWatchConnectivityRefreshBackgroundTask else {
                 task.setTaskCompletedWithSnapshot(false)
                 continue
             }
-            guard let sessionClient else {
-                connectivity.setTaskCompletedWithSnapshot(false)
-                continue
+            if let sessionClient {
+                sessionClient.handle(connectivity)
+            } else {
+                retain(connectivity)
             }
-            sessionClient.handle(connectivity)
+        }
+    }
+
+    /// Keeps a task that arrived before the client, completing it with no snapshot at its
+    /// deadline if the client never attaches.
+    private func retain(_ task: WKWatchConnectivityRefreshBackgroundTask) {
+        let id = UUID()
+        let deadline = ContinuousClock.now.advanced(by: WatchSessionClient.backgroundTaskBudget)
+        let timeout = Task { [weak self] in
+            try? await Task.sleep(until: deadline, clock: .continuous)
+            self?.earlyTasks.removeValue(forKey: id)?.task.setTaskCompletedWithSnapshot(false)
+        }
+        earlyTasks[id] = EarlyTask(task: task, deadline: deadline, timeout: timeout)
+    }
+
+    /// Hands every retained task to the attached client with the deadline it arrived with.
+    private func handOffEarlyTasks() {
+        guard let sessionClient else { return }
+        let waiting = earlyTasks.values
+        earlyTasks.removeAll()
+        for early in waiting {
+            early.timeout.cancel()
+            sessionClient.handle(early.task, deadline: early.deadline)
         }
     }
 }

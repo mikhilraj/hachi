@@ -46,11 +46,18 @@ mutability = "WatchSessionClient is a public final class; the other two are immu
 body = """
 @MainActor
 public final class WatchSessionClient: NSObject, WCSessionDelegate, WatchRelaying {
+    private var activationWaiters: [CheckedContinuation<Void, Never>] = []
+
     public func activate() async {
         guard WCSession.isSupported() else { return }
         let session = WCSession.default
-        session.delegate = self
-        session.activate()
+        guard session.activationState != .activated else { return }
+        await withCheckedContinuation { continuation in
+            activationWaiters.append(continuation)
+            guard activationWaiters.count == 1 else { return }
+            session.delegate = self
+            session.activate()
+        }
     }
 
     // See the output example for the remaining relay methods and session delegate callbacks.
@@ -91,7 +98,23 @@ An adapter is a translator, not a layer. WidgetCenterReloader has one method and
 call; OSLogLogger renders the closed AppLogField set and writes one line. WatchSessionClient is the
 largest adapter because WatchConnectivity has a delegate, a reachability change and a background
 task. Its inbound callbacks decode through the relay target's codec on the delegate queue and
-hand the result to WatchAppState on the main actor.
+yield the result into one ordered `AsyncStream`; a single main-actor consumer hands each result to
+WatchAppState in arrival order, so the stream is the application queue the background completion
+waits for. Both `sendMessage` handlers are explicitly `@Sendable`: WatchConnectivity calls them on
+a background queue, so they decode there and reach the main actor only through that stream or one
+`Task { @MainActor in … }` hop, never by inheriting main-actor isolation (which would trap with
+`swift_task_reportUnexpectedExecutor`).
+
+The send matrix is the watch's half of the relay: every send waits for activation, an `action`
+goes through `transferUserInfo`, and a snapshot `request` goes through `sendMessage` when the phone
+is reachable or is queued through `transferUserInfo` when it is not. A `snapshot`, `event`, `reply`
+or `.unknown` envelope is the phone's to send and throws `RelayError.unsupportedKind`. An
+interactive request has one exactly-once completion on the main actor: the reply, the error, task
+cancellation and the ten-second timeout race for one table entry, success requires a reply whose
+body decodes to a snapshot, and `WCError.Code.notReachable` (7007) becomes
+`RelayError.unreachable`. `snapshot()` returns the shell's latest applied snapshot through
+`snapshotSource`, never the stale `receivedApplicationContext`, and the first request carries the
+restored snapshot's phone-minted correlation id.
 
 Each adapter lives under `Platform/` and is named for the framework it hides. The architecture
 tests enforce the exact import sites, including the shell session client and the app extension
@@ -105,9 +128,10 @@ observation = []
 sendable = []
 notes = """
 WidgetCenterReloader and OSLogLogger are nonisolated synchronous adapters. WatchSessionClient
-uses the main actor. Its explicitly nonisolated inbound callbacks
-decode once and hop to the main actor with `Task { @MainActor in … }`. No `@unchecked Sendable`
-anywhere (section 5.3): a type that cannot be checked is redesigned, not silenced.
+uses the main actor. Its explicitly nonisolated inbound callbacks decode once and yield into the
+ordered inbound stream; the `sendMessage` reply and error handlers and the `hasContentPending`
+observation are explicitly `@Sendable`. No `@unchecked Sendable` anywhere (section 5.3): a type that
+cannot be checked is redesigned, not silenced.
 
 No `@Observable`: an adapter publishes nothing. No `@State`: an adapter is a value or a
 long-lived object owned by WatchDependencies.
@@ -115,12 +139,14 @@ long-lived object owned by WatchDependencies.
 
 [properties]
 visibility = "private on every stored property"
-session = "WatchSessionClient holds WCSession.default and the one continuation for a send reply"
+session = "WatchSessionClient holds the codec, the inbound stream, the pending background tasks, the pending request continuations, the activation waiters and the drain observation; never a snapshot"
 logger = "OSLogLogger holds one os.Logger built from AppInfo.current.subsystem"
 state = "none: an adapter holds no gate, no snapshot and no pending action"
 notes = """
-The only stored values are framework handles. The session client keeps the in-flight reply
-continuation so a late reply can be dropped after the timeout; it never keeps the snapshot. The
+The only stored values are framework handles. The session client keeps each in-flight request
+continuation in one table so the reply, the error, the cancellation and the timeout complete it
+exactly once and a late callback is dropped; it never keeps the snapshot: `snapshotSource` reads
+the shell's latest applied value. The
 logger keeps one `os.Logger`, whose subsystem is read from AppInfo and whose category is the
 adapter's one string. A stored product value in an adapter is a finding.
 """
@@ -131,7 +157,7 @@ kind = "public final class, NSObject and WCSessionDelegate"
 implements = "the session side of WatchRelaying plus the background-task hand-off"
 imports = ["Foundation", "WatchConnectivity", "WatchKit", "{Project}WatchRelay"]
 sections = ["Implements", "Isolation", "Background Completion"]
-notes = "activation, sends, deliveries and the completion of every connectivity task; the app target's delegate calls the public handle(_:), and there is no UI and no second decoder"
+notes = "activation, sends, deliveries and the completion of every connectivity task; the app target's delegate calls the public handle(_:deadline:), and there is no UI and no second decoder"
 
 [[adapters]]
 name = "WidgetCenterReloader"
@@ -157,43 +183,49 @@ name = "activate"
 signature = "func activate() async"
 returns = "Void"
 notes = """
-Checks `WCSession.isSupported()`, sets the delegate and calls `activate()`. It is idempotent: a
-second call does nothing while the session is active. No snapshot is requested here; the state
-object asks.
+Checks `WCSession.isSupported()`, sets the delegate, observes `hasContentPending`, calls
+`activate()` and waits for the activation callback. It is idempotent: a second call while
+activation is in flight waits for the same callback, and a call after activation returns at once.
+No snapshot is requested here; the state object asks, after activation.
 """
 
 [[methods.common]]
 name = "snapshot"
 signature = "func snapshot() async throws -> WatchSnapshot"
 returns = "WatchSnapshot"
-notes = "reads the last application context and decodes it once; an absent or non-snapshot context throws RelayError"
+notes = "returns the shell's latest applied snapshot through snapshotSource (events and interactive replies included); with no snapshot it throws RelayError.unreachable and never reads the stale application context"
 
 [[methods.common]]
 name = "send"
 signature = "func send(_ envelope: RelayEnvelope) async throws"
 returns = "Void"
 notes = """
-Encodes once through the relay codec and chooses one transport: updateApplicationContext for a
-snapshot, transferUserInfo for an event, action or reply, sendMessage with a reply handler when
-reachable. The one-send-at-a-time rule lives in WatchAppState; the client refuses a second
-concurrent send.
+Sends only the watch's two outbound kinds. It encodes once through the relay codec, waits for
+activation, then sends an action through transferUserInfo and a request through sendMessage when
+the phone is reachable or through transferUserInfo when it is not. A snapshot, event, reply or
+.unknown envelope throws RelayError.unsupportedKind. The one-action-per-approval reservation lives
+in the shell's ActionReservations, taken before the send.
 """
 
 [[methods.common]]
 name = "requestSnapshot"
 signature = "func requestSnapshot() async throws"
 returns = "Void"
-notes = "builds one request envelope and sends it through the same one send path"
+notes = "builds one request envelope with the last phone-minted correlation id (or the restored snapshot's) and sends it through the same one send path"
 
 [[methods.common]]
 name = "handle"
-signature = "public func handle(_ task: WKWatchConnectivityRefreshBackgroundTask)"
+signature = "public func handle(_ task: WKWatchConnectivityRefreshBackgroundTask, deadline: ContinuousClock.Instant? = nil)"
 returns = "Void"
 notes = """
-Stores the task until the last pending delivery is applied, then calls
-`setTaskCompletedWithSnapshot(true)` exactly once. The reply timeout completes it with false
-rather than holding it open (D17). It is public because `WatchExtensionDelegate` lives in the app
-target, which links the shell product.
+Stores the task and queues a drain check behind every delivery already handed to the inbound
+stream. The task completes exactly once, when the session is activated with no content pending
+and the stream has applied everything before the check, with `true` when a delivery was applied
+while it waited; the key-value observation of `hasContentPending` queues the check when the flag
+drops after the last application. `deadline` (by default `backgroundTaskBudget` from now; the
+delegate passes the original deadline of a task it retained before the client attached) completes
+it with false rather than holding it open (D17). It is public because `WatchExtensionDelegate`
+lives in the app target, which links the shell product.
 """
 
 [[methods.common]]
@@ -232,13 +264,17 @@ cancellation = "a reply continuation is resumed or timed out; a task is never le
 sendable = "the structs are Sendable; the client is main-actor isolated and owns the session"
 notes = """
 WatchConnectivity delivers on a delegate queue, so the delegate methods are `nonisolated`: each
-decodes once, then hands the Sendable value to WatchAppState inside `Task { @MainActor in … }`.
-The codec is pure and does not need the actor. The client never blocks the delegate queue and
-never calls a view.
+decodes once, then yields the Sendable result into the ordered inbound stream that one main-actor
+consumer drains into WatchAppState. The `sendMessage` handlers and the `hasContentPending`
+observation are explicitly `@Sendable`, so a background-queue callback never runs as main-actor
+code. The codec is pure and does not need the actor. The client never blocks the delegate queue
+and never calls a view.
 
-A reply has a ten-second timeout (`RelayContract.replyTimeout`); the continuation is resumed with
-a timeout error or dropped, and the action is not re-sent. A background task is completed once,
-after the last pending delivery, and its completion is the only reason the client holds a task.
+An interactive request has a ten-second timeout (`RelayContract.replyTimeout`); the reply, the
+error, task cancellation and the timeout complete its one continuation exactly once on the main
+actor, success requires a decodable snapshot reply, and a later callback is ignored. A background
+task is completed once, when the session and the inbound stream have drained or at its deadline,
+and its completion is the only reason the client holds a task.
 """
 
 [imports]
@@ -302,9 +338,11 @@ review = "the adapters stay translation-only; a rule added here belongs in the l
 [edge_cases]
 cases = [
     "activation on a watch with no paired phone leaves isSupported false and the noPhone gate applies",
-    "a send while unreachable queues one transfer and never starts a second",
-    "a reply arrives after the ten-second timeout and is dropped, not applied to a later action",
-    "a background task is completed after the last delivery and never twice",
+    "a snapshot request while unreachable queues one transferUserInfo and never throws; a phone-owned kind throws unsupportedKind",
+    "a request sent before activation completes waits for the activation callback, then picks sendMessage or transferUserInfo",
+    "a reply, an error, a cancellation and the timeout race for one request; the first completes it and the rest are ignored",
+    "an empty or non-snapshot reply fails the request; WCError.Code.notReachable (7007) becomes RelayError.unreachable",
+    "a background task is completed once the session and the inbound stream drain, after every queued delivery, and never twice",
     "a log call with no fields writes the event name only; a free-text value is never logged",
 ]
 notes = """
@@ -317,11 +355,15 @@ the real pairing. The completion rule is D17's whole point.
 output_example = """
 //
 // # Watch Session Client
-// The app's only WatchConnectivity importer: activation, sends, deliveries and task completion.
+// The app's only WatchConnectivity importer. It activates the session before any send, sends only
+// the watch's two outbound kinds (an action and a snapshot request), hands every inbound delivery
+// to the shell in arrival order and completes each connectivity background task exactly once,
+// after the session and the application queue have drained or at the task's deadline. It holds
+// no product state: the shell's state supplies the latest applied snapshot.
 //
 // ## Provides
 // - `WatchSessionClient`: the relay's session implementation
-// - `handle(_:)`: the one background-task hand-off
+// - `handle(_:deadline:)`: the one background-task hand-off
 //
 // ## Related Files
 // - `WidgetCenterReloader.swift`: the other Platform adapter
@@ -342,28 +384,33 @@ output_example = """
 // Related_tickets: N/A
 //
 import Foundation
+import {Project}WatchRelay
 import WatchConnectivity
 import WatchKit
-import {Project}WatchRelay
 
 /// The app's one WatchConnectivity importer.
 ///
-/// Purpose: Activates the session, sends the relay's envelopes, receives the three inbound kinds
-/// and completes every connectivity background task. It decodes once through `RelayCodec` on the
-/// delegate queue, hands the value to `WatchAppState` on the main actor and holds no product
-/// state. A second importer of WatchConnectivity in the app target is an architecture failure.
+/// Purpose: Activates the session, sends the watch's two outbound kinds, receives the three
+/// inbound kinds and completes every connectivity background task. It decodes once through
+/// `RelayCodec` on the delegate queue, hands each result to `WatchAppState` in arrival order on
+/// the main actor and holds no product state; `snapshot()` reads the shell's latest applied
+/// snapshot through `snapshotSource`. A second importer of WatchConnectivity is a failure.
 ///
 /// Implements: the session side of `WatchRelaying` and the background hand-off
-/// `WatchExtensionDelegate` calls. `updateApplicationContext` carries a snapshot,
-/// `transferUserInfo` carries an event, an action and a reply, and `sendMessage` carries a request
-/// when the phone is reachable.
+/// `WatchExtensionDelegate` calls. Every send waits for activation; an action goes through
+/// `transferUserInfo`, and a snapshot request goes through `sendMessage` when the phone is
+/// reachable or is queued through `transferUserInfo` when it is not. A snapshot, an event, a
+/// reply or `.unknown` is the phone's to send and throws `unsupportedKind`.
 ///
-/// Isolation: main-actor isolated; the four `WCSessionDelegate` callbacks are `nonisolated` and
-/// hop to the actor once with the decoded value.
+/// Isolation: main-actor isolated. The `WCSessionDelegate` callbacks and both `sendMessage`
+/// handlers are `nonisolated` or `@Sendable`; they decode off the actor and reach the actor only
+/// through the ordered inbound stream or one `Task { @MainActor in … }` hop.
 ///
-/// Background Completion: a `WKWatchConnectivityRefreshBackgroundTask` is held until the last
-/// pending delivery is applied and completed exactly once; the ten-second timeout completes it
-/// with no snapshot rather than holding it open (D17).
+/// Background Completion: a `WKWatchConnectivityRefreshBackgroundTask` is held until the session
+/// is activated with no content pending and every delivery already handed to the inbound stream
+/// has been applied; a drain check queued behind those deliveries, and the key-value observation
+/// of `hasContentPending`, decide the moment. The task's deadline completes it with no snapshot
+/// rather than holding it open, and each task is completed exactly once (D17).
 ///
 /// Created_on: 5th-Nov-2026
 /// Created_by: Rusty
@@ -375,81 +422,105 @@ import {Project}WatchRelay
 /// Related_tickets: N/A
 @MainActor
 public final class WatchSessionClient: NSObject, WCSessionDelegate, WatchRelaying {
+    private nonisolated enum Inbound: Sendable {
+        case delivery(Result<RelayEnvelope, RelayError>)
+        case drainCheck
+    }
+
     private struct PendingBackgroundTask {
         let id: UUID
         let task: WKWatchConnectivityRefreshBackgroundTask
         let timeout: Task<Void, Never>
+        var applied: Bool
     }
 
+    private struct PendingRequest {
+        let continuation: CheckedContinuation<Void, any Error>
+        let timeout: Task<Void, Never>
+    }
+
+    /// The longest a connectivity background task is held before it completes with no snapshot.
+    public static let backgroundTaskBudget = RelayContract.replyTimeout
+
+    /// `WCError.Code.notReachable`, the code `sendMessage` reports when the phone drops away.
+    private nonisolated static let notReachableCode = 7007
+
     private nonisolated let codec: RelayCodec
-    var onActionSent: ((WatchAction) -> Void)?
+    private nonisolated let inbound: AsyncStream<Inbound>.Continuation
     public var onEnvelope: ((RelayEnvelope) -> Void)?
     public var onError: ((RelayError) -> Void)?
     public var onReachabilityChange: ((Bool) -> Void)?
+    public var snapshotSource: (() -> WatchSnapshot?)?
     private var pendingTasks: [PendingBackgroundTask] = []
+    private var pendingRequests: [UUID: PendingRequest] = [:]
+    private var activationWaiters: [CheckedContinuation<Void, Never>] = []
     private var lastCorrelationId: CorrelationId?
+    private var drainObservation: NSObject?
 
+    /// Builds the client and starts the one consumer of the ordered inbound stream.
     public init(codec: RelayCodec = RelayCodec()) {
+        let (stream, continuation) = AsyncStream.makeStream(of: Inbound.self)
         self.codec = codec
+        inbound = continuation
         super.init()
+        Task { [weak self] in
+            for await item in stream {
+                guard let self else { return }
+                self.process(item)
+            }
+        }
     }
 
-    /// Activates the session once; a second call does nothing while active.
+    deinit {
+        inbound.finish()
+    }
+
+    /// Activates the session once and waits for the activation callback; later calls return.
     public func activate() async {
         guard WCSession.isSupported() else { return }
         let session = WCSession.default
-        session.delegate = self
-        session.activate()
+        guard session.activationState != .activated else { return }
+        await withCheckedContinuation { continuation in
+            activationWaiters.append(continuation)
+            guard activationWaiters.count == 1 else { return }
+            session.delegate = self
+            drainObservation = session.observe(\\.hasContentPending) { @Sendable [inbound] _, _ in
+                inbound.yield(.drainCheck)
+            }
+            session.activate()
+        }
     }
 
-    /// Reads the last snapshot the phone put in the application context.
-    @concurrent public nonisolated func snapshot() async throws -> WatchSnapshot {
-        guard let data = WCSession.default.receivedApplicationContext["body"] as? Data else {
-            throw RelayError.unreachable
-        }
-        let envelope = try codec.decode(data)
-        guard case .snapshot(let snapshot) = envelope.body else {
-            throw RelayError.malformed(kind: envelope.kind)
-        }
+    /// Returns the shell's latest applied snapshot, never a stale application context.
+    public func snapshot() async throws -> WatchSnapshot {
+        guard let snapshot = snapshotSource?() else { throw RelayError.unreachable }
         return snapshot
     }
 
-    /// Sends one envelope over the transport its kind requires.
+    /// Sends one of the watch's two outbound kinds after the session has activated.
     public func send(_ envelope: RelayEnvelope) async throws {
-        let data = try codec.encode(envelope)
-        let session = WCSession.default
         switch envelope.kind {
-        case .snapshot:
-            try session.updateApplicationContext(["body": data])
-        case .event, .action, .reply:
-            session.transferUserInfo(["body": data])
-            if case .action(let action) = envelope.body { onActionSent?(action) }
-        case .request:
-            guard session.isReachable else {
-                throw RelayError.unreachable
+        case .action, .request:
+            let data = try codec.encode(envelope)
+            await activate()
+            let session = WCSession.default
+            guard session.activationState == .activated else { throw RelayError.unreachable }
+            if envelope.kind == .request, session.isReachable {
+                try await sendMessage(data, through: session)
+            } else {
+                session.transferUserInfo(["body": data])
             }
-            try await withCheckedThrowingContinuation {
-                (continuation: CheckedContinuation<Void, Error>) in
-                session.sendMessage(["body": data], replyHandler: { reply in
-                    if let replyData = reply["body"] as? Data {
-                        self.receive(replyData)
-                    }
-                    continuation.resume(returning: ())
-                }, errorHandler: { error in
-                    continuation.resume(throwing: error)
-                })
-            }
-        case .unknown:
-            throw RelayError.unsupportedKind(.unknown)
+        case .snapshot, .event, .reply, .unknown:
+            throw RelayError.unsupportedKind(envelope.kind)
         }
     }
 
-    /// Asks the phone for a fresh snapshot with one request envelope; never mints a correlation id.
+    /// Asks the phone for a fresh snapshot; the correlation id is the phone's, never minted here.
     public func requestSnapshot() async throws {
         let request = WatchRequest(
             requestId: UUID().uuidString.lowercased(),
             kind: .snapshot,
-            correlationId: lastCorrelationId,
+            correlationId: lastCorrelationId ?? snapshotSource?()?.correlationId,
         )
         try await send(
             RelayEnvelope(
@@ -460,36 +531,39 @@ public final class WatchSessionClient: NSObject, WCSessionDelegate, WatchRelayin
         )
     }
 
-    /// Queues one connectivity task until `!hasContentPending` or `RelayContract.replyTimeout`.
-    public func handle(_ task: WKWatchConnectivityRefreshBackgroundTask) {
-        guard WCSession.default.hasContentPending else {
-            task.setTaskCompletedWithSnapshot(false)
-            return
-        }
+    /// Holds one connectivity task until the session and the inbound queue drain or `deadline`.
+    public func handle(
+        _ task: WKWatchConnectivityRefreshBackgroundTask,
+        deadline: ContinuousClock.Instant? = nil,
+    ) {
         let id = UUID()
-        let timeout = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: RelayContract.replyTimeout)
-            self?.completeTask(id: id, snapshot: false)
+        let limit = deadline ?? ContinuousClock.now.advanced(by: Self.backgroundTaskBudget)
+        let timeout = Task { [weak self] in
+            try? await Task.sleep(until: limit, clock: .continuous)
+            self?.completeTask(id: id)
         }
-        pendingTasks.append(PendingBackgroundTask(id: id, task: task, timeout: timeout))
+        pendingTasks.append(
+            PendingBackgroundTask(id: id, task: task, timeout: timeout, applied: false),
+        )
+        inbound.yield(.drainCheck)
     }
 
-    /// Receives one application context (a snapshot) and hands it to the state.
+    /// Receives one application context (a snapshot) and queues it for the state.
     public nonisolated func session(
         _ session: WCSession,
         didReceiveApplicationContext applicationContext: [String: Any],
     ) {
         guard let data = applicationContext["body"] as? Data else { return }
-        receive(data)
+        inbound.yield(.delivery(decode(data)))
     }
 
-    /// Receives one user-info transfer (an event or a reply) and hands it to the state.
+    /// Receives one user-info transfer (an event or a reply) and queues it for the state.
     public nonisolated func session(
         _ session: WCSession,
         didReceiveUserInfo userInfo: [String: Any],
     ) {
         guard let data = userInfo["body"] as? Data else { return }
-        receive(data)
+        inbound.yield(.delivery(decode(data)))
     }
 
     /// Forwards reachability changes from WatchConnectivity to the app state.
@@ -498,42 +572,129 @@ public final class WatchSessionClient: NSObject, WCSessionDelegate, WatchRelayin
         Task { @MainActor in onReachabilityChange?(reachable) }
     }
 
-    /// The activation callback: reports reachability from `session.isReachable`.
+    /// The activation callback: releases the waiting sends and reports reachability.
     public nonisolated func session(
         _ session: WCSession,
         activationDidCompleteWith activationState: WCSessionActivationState,
-        error: Error?,
+        error: (any Error)?,
     ) {
         let reachable = activationState == .activated && session.isReachable
-        Task { @MainActor in onReachabilityChange?(reachable) }
-    }
-
-    private nonisolated func receive(_ data: Data) {
-        let result: Result<RelayEnvelope, RelayError>
-        do {
-            result = .success(try codec.decode(data))
-        } catch let error as RelayError {
-            result = .failure(error)
-        } catch {
-            result = .failure(.malformed(kind: .unknown))
+        Task { @MainActor in
+            finishActivation()
+            onReachabilityChange?(reachable)
         }
-        Task { @MainActor in apply(result) }
+        inbound.yield(.drainCheck)
     }
 
-    private func apply(_ result: Result<RelayEnvelope, RelayError>) {
-        let applied: Bool
-        switch result {
+    private func sendMessage(_ data: Data, through session: WCSession) async throws {
+        let id = UUID()
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                let timeout = Task { [weak self] in
+                    try? await Task.sleep(for: RelayContract.replyTimeout)
+                    self?.finishRequest(id, with: .failure(RelayError.unreachable))
+                }
+                pendingRequests[id] = PendingRequest(continuation: continuation, timeout: timeout)
+                guard !Task.isCancelled else {
+                    finishRequest(id, with: .failure(CancellationError()))
+                    return
+                }
+                session.sendMessage(
+                    ["body": data],
+                    replyHandler: { @Sendable [weak self] reply in
+                        guard let self else { return }
+                        let result = self.replyResult(reply)
+                        Task { @MainActor in self.finishRequest(id, with: result) }
+                    },
+                    errorHandler: { @Sendable [weak self] error in
+                        let failure = Self.relayError(for: error)
+                        Task { @MainActor in self?.finishRequest(id, with: .failure(failure)) }
+                    },
+                )
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                self?.finishRequest(id, with: .failure(CancellationError()))
+            }
+        }
+    }
+
+    private nonisolated func decode(_ data: Data) -> Result<RelayEnvelope, RelayError> {
+        do {
+            return .success(try codec.decode(data))
+        } catch let error as RelayError {
+            return .failure(error)
+        } catch {
+            return .failure(.malformed(kind: .unknown))
+        }
+    }
+
+    private nonisolated func replyResult(_ reply: [String: Any]) -> Result<Void, any Error> {
+        guard let data = reply["body"] as? Data else {
+            return .failure(RelayError.malformed(kind: .unknown))
+        }
+        let delivery = decode(data)
+        inbound.yield(.delivery(delivery))
+        switch delivery {
+        case .success(let envelope) where envelope.kind == .snapshot:
+            return .success(())
         case .success(let envelope):
+            return .failure(RelayError.malformed(kind: envelope.kind))
+        case .failure(let error):
+            return .failure(error)
+        }
+    }
+
+    private nonisolated static func relayError(for error: any Error) -> any Error {
+        let failure = error as NSError
+        guard failure.domain == WCErrorDomain, failure.code == notReachableCode else {
+            return error
+        }
+        return RelayError.unreachable
+    }
+
+    private func finishRequest(_ id: UUID, with result: Result<Void, any Error>) {
+        guard let pending = pendingRequests.removeValue(forKey: id) else { return }
+        pending.timeout.cancel()
+        pending.continuation.resume(with: result)
+    }
+
+    private func finishActivation() {
+        let waiters = activationWaiters
+        activationWaiters.removeAll()
+        for waiter in waiters {
+            waiter.resume()
+        }
+    }
+
+    private func process(_ item: Inbound) {
+        switch item {
+        case .delivery(.success(let envelope)):
             recordCorrelationId(from: envelope)
             onEnvelope?(envelope)
-            applied = true
-        case .failure(let error):
+            for index in pendingTasks.indices {
+                pendingTasks[index].applied = true
+            }
+            scheduleDrainCheck()
+        case .delivery(.failure(let error)):
             onError?(error)
-            applied = false
+            scheduleDrainCheck()
+        case .drainCheck:
+            guard isDrained else { return }
+            for entry in pendingTasks {
+                completeTask(id: entry.id)
+            }
         }
-        if !WCSession.default.hasContentPending {
-            completeAllPendingTasks(snapshot: applied)
-        }
+    }
+
+    private var isDrained: Bool {
+        let session = WCSession.default
+        return session.activationState == .activated && !session.hasContentPending
+    }
+
+    private func scheduleDrainCheck() {
+        guard !pendingTasks.isEmpty, isDrained else { return }
+        inbound.yield(.drainCheck)
     }
 
     private func recordCorrelationId(from envelope: RelayEnvelope) {
@@ -549,20 +710,11 @@ public final class WatchSessionClient: NSObject, WCSessionDelegate, WatchRelayin
         }
     }
 
-    private func completeTask(id: UUID, snapshot: Bool) {
+    private func completeTask(id: UUID) {
         guard let index = pendingTasks.firstIndex(where: { $0.id == id }) else { return }
         let entry = pendingTasks.remove(at: index)
         entry.timeout.cancel()
-        entry.task.setTaskCompletedWithSnapshot(snapshot)
-    }
-
-    private func completeAllPendingTasks(snapshot: Bool) {
-        let entries = pendingTasks
-        pendingTasks.removeAll()
-        for entry in entries {
-            entry.timeout.cancel()
-            entry.task.setTaskCompletedWithSnapshot(snapshot)
-        }
+        entry.task.setTaskCompletedWithSnapshot(entry.applied)
     }
 }
 """

@@ -53,6 +53,7 @@ public protocol SnapshotStoring: Sendable {
 
 public struct SnapshotStore: SnapshotStoring, Sendable {
     private let containerURL: URL?
+    private let codec = RelayCodec()
 
     public init(containerURL: URL) {
         self.containerURL = containerURL
@@ -79,10 +80,7 @@ public struct SnapshotStore: SnapshotStoring, Sendable {
         let url = try fileURL()
         guard FileManager.default.fileExists(atPath: url.path) else { return nil }
         do {
-            let data = try Data(contentsOf: url)
-            let decoder = JSONDecoder()
-            decoder.dateDecodingStrategy = .iso8601
-            return try decoder.decode(WatchSnapshot.self, from: data)
+            return try codec.decodeSnapshot(Data(contentsOf: url))
         } catch {
             throw SnapshotStoreError.readFailed
         }
@@ -90,16 +88,26 @@ public struct SnapshotStore: SnapshotStoring, Sendable {
 
     public func save(_ snapshot: WatchSnapshot) throws {
         let url = try fileURL()
+        let fileManager = FileManager.default
+        var staging = url.deletingLastPathComponent()
+            .appending(path: "snapshot.json.\\(UUID().uuidString).tmp")
         do {
-            let encoder = JSONEncoder()
-            encoder.dateEncodingStrategy = .iso8601
-            let data = try encoder.encode(snapshot)
-            try data.write(to: url, options: [.atomic, .completeFileProtection])
+            let data = try codec.encodeSnapshot(snapshot)
+            try data.write(to: staging, options: [.withoutOverwriting, .completeFileProtection])
             var values = URLResourceValues()
             values.isExcludedFromBackup = true
-            var resourceURL = url
-            try resourceURL.setResourceValues(values)
+            try staging.setResourceValues(values)
+            if fileManager.fileExists(atPath: url.path) {
+                _ = try fileManager.replaceItemAt(
+                    url,
+                    withItemAt: staging,
+                    options: [.usingNewMetadataOnly],
+                )
+            } else {
+                try fileManager.moveItem(at: staging, to: url)
+            }
         } catch {
+            try? fileManager.removeItem(at: staging)
             throw SnapshotStoreError.writeFailed
         }
     }
@@ -125,13 +133,17 @@ public enum SnapshotStoreError: Error, Sendable, Equatable {
 notes = """
 One protocol, one file, one codec, three methods. `SnapshotStoring` is the port the shell injects,
 so a test substitutes `FakeSnapshotStore` without touching the file system. The container URL
-comes from the App Group; the file name is `snapshot.json`. `save` uses `.atomic` and
-`.completeFileProtection` and sets `isExcludedFromBackup`, so a reader never sees a partial file,
-the file is unreadable while the watch is locked and it is not copied to a backup. `load` returns
+comes from the App Group; the file name is `snapshot.json`. `save` writes the encoded snapshot to
+a unique sibling staging file with `.completeFileProtection`, marks that file excluded from backup,
+then replaces (or moves onto) the destination in one rename; any failure removes the staging file
+and throws `writeFailed`. A reader therefore never sees a partial or a zero-byte file, a failed
+first save leaves no file (the next `load` is still nil), a failed overwrite keeps the old bytes,
+the file is unreadable while the watch is locked and it is not copied to a backup. The store reads
+and writes through `RelayCodec`, so the disk uses the wire's one date strategy. `load` returns
 nil for a missing file; it never creates one.
 
 The store has no cache and no second file: no manifest, no index and no second store. A sign-out
-deletes the file. A contract version mismatch is `RelayError.versionMismatch` on the envelope; the
+and a contract version mismatch delete the file (D20). A contract version mismatch is `RelayError.versionMismatch` on the envelope; the
 codec refuses it before a body is decoded and the shell shows the mismatch gate. The store never
 fetches, retries or syncs.
 """
@@ -173,7 +185,7 @@ notes = "a missing file is nil; a corrupt file is SnapshotStoreError.readFailed,
 name = "save"
 signature = "public func save(_ snapshot: WatchSnapshot) throws"
 returns = "Void"
-notes = "atomic, complete-protected and excluded from backup; a write failure is SnapshotStoreError.writeFailed"
+notes = "stages a unique sibling file with complete protection and backup exclusion, then replaces the destination in one step; a failure removes the staging file and throws SnapshotStoreError.writeFailed, so a failed first save leaves no snapshot.json"
 
 [[methods.common]]
 name = "delete"
@@ -185,10 +197,10 @@ notes = "sign-out; a missing file is a no-op, never an error"
 container = "group.{bundle_id}.watchkitapp"
 file = "snapshot.json"
 path = "group.{bundle_id}.watchkitapp/snapshot.json"
-write = "atomic: a temporary file in the same container, then replace"
+write = "atomic: a unique staging file in the same container, protected and excluded from backup before it replaces the destination; the staging file is deleted on any failure"
 protection = ".completeFileProtection: unreadable while the watch is locked"
 backup = "excluded from backup; the snapshot is a cache of the phone's state"
-deletion = "on sign-out; a read after deletion is nil"
+deletion = "on sign-out and on a contract version mismatch (D20); a read after deletion is nil"
 missing_file = "nil, never an error; the app opens on the empty snapshot state"
 size = "one file; the 16 KiB envelope cap is RelayCodec's, not the store's"
 no_userdefaults = "no UserDefaults, Keychain or database: this is the watch's only persisted value"
@@ -264,7 +276,7 @@ review = "every error case has a test"
 missing = "load returns nil and the app shows the empty state, not an error"
 corrupt = "a truncated file throws readFailed; the shell treats the read as nil and shows the empty state"
 locked = "a complete-protected file is unreadable while locked; the read throws and the app waits for the next unlock"
-mismatch = "a version mismatch is RelayError.versionMismatch on the envelope and shows contractMismatch; the store holds no version"
+mismatch = "a version mismatch is RelayError.versionMismatch on the envelope; the shell shows contractMismatch, drops its held snapshot and deletes this file (D20); the store holds no version"
 sign_out = "delete removes the file; a second delete is a no-op"
 container = "a missing App Group is containerUnavailable, never a silently different directory"
 
@@ -273,7 +285,10 @@ excerpt_note = "Multi-declaration excerpts show collaborating types together. Ap
 output_example = """
 //
 // # Snapshot Store
-// The watch's one persisted value: the last snapshot, in the App Group file.
+// The watch's one persisted value: the last snapshot, in the App Group file. A save stages a
+// protected, backup-excluded sibling file and replaces the destination in one step, so a failed
+// save never leaves a corrupt file; sign-out and a contract mismatch delete it, and a missing file
+// reads as nil.
 //
 // ## Provides
 // - `SnapshotStore`: load, save and delete over one file
@@ -312,8 +327,10 @@ import Foundation
 ///
 /// Isolation: none; the caller decides the actor and the call is synchronous.
 ///
-/// File: `group.{bundle_id}.watchkitapp/snapshot.json`, written atomically with
-/// `.completeFileProtection`, ISO-8601 dates and excluded from backup.
+/// File: `group.{bundle_id}.watchkitapp/snapshot.json`. A save writes a unique sibling
+/// staging file with `.completeFileProtection` and backup exclusion, then moves it over the
+/// destination in one step, so a failed first save leaves no file and a failed overwrite keeps the
+/// old bytes. The dates use `RelayCodec`'s one fractional-second ISO 8601 strategy.
 ///
 /// Deletion: sign-out deletes the file; deleting a missing file is a no-op.
 ///
@@ -327,6 +344,7 @@ import Foundation
 /// Related_tickets: N/A
 public struct SnapshotStore: SnapshotStoring, Sendable {
     private let containerURL: URL?
+    private let codec = RelayCodec()
 
     /// Builds the store over the watch App Group, or over a test's temporary directory.
     public init(containerURL: URL) {
@@ -356,28 +374,36 @@ public struct SnapshotStore: SnapshotStoring, Sendable {
         let url = try fileURL()
         guard FileManager.default.fileExists(atPath: url.path) else { return nil }
         do {
-            let data = try Data(contentsOf: url)
-            let decoder = JSONDecoder()
-            decoder.dateDecodingStrategy = .iso8601
-            return try decoder.decode(WatchSnapshot.self, from: data)
+            return try codec.decodeSnapshot(Data(contentsOf: url))
         } catch {
             throw SnapshotStoreError.readFailed
         }
     }
 
-    /// Writes the one snapshot atomically, under complete protection and excluded from backup.
+    /// Stages the snapshot in a unique sibling file, protects it and excludes it from backup, then
+    /// moves it over the destination; a failed save removes the staging file and keeps the old one.
     public func save(_ snapshot: WatchSnapshot) throws {
         let url = try fileURL()
+        let fileManager = FileManager.default
+        var staging = url.deletingLastPathComponent()
+            .appending(path: "snapshot.json.\\(UUID().uuidString).tmp")
         do {
-            let encoder = JSONEncoder()
-            encoder.dateEncodingStrategy = .iso8601
-            let data = try encoder.encode(snapshot)
-            try data.write(to: url, options: [.atomic, .completeFileProtection])
+            let data = try codec.encodeSnapshot(snapshot)
+            try data.write(to: staging, options: [.withoutOverwriting, .completeFileProtection])
             var values = URLResourceValues()
             values.isExcludedFromBackup = true
-            var resourceURL = url
-            try resourceURL.setResourceValues(values)
+            try staging.setResourceValues(values)
+            if fileManager.fileExists(atPath: url.path) {
+                _ = try fileManager.replaceItemAt(
+                    url,
+                    withItemAt: staging,
+                    options: [.usingNewMetadataOnly],
+                )
+            } else {
+                try fileManager.moveItem(at: staging, to: url)
+            }
         } catch {
+            try? fileManager.removeItem(at: staging)
             throw SnapshotStoreError.writeFailed
         }
     }
