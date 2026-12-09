@@ -212,6 +212,10 @@ Publishes `.shutDown` first, before it awaits anything, so every surface answers
 
 `shutdown` is safe before `initialize`: it publishes `.shutDown`, so a surface called afterwards answers `shutDown` rather than `notInitialised`, and a later `initialize` starts a new generation. After a failed start it publishes `.shutDown` and releases the lifecycle for a retry. While a phase runs it cancels the start, waits until the start has stopped what it built, transitions to `.shutDown`, and returns (`CancellationError` propagates untouched to the cancelled `initialize` caller). It never throws: a close that fails is logged with the core's registry code and the surface is dropped anyway.
 
+Once the start task has returned, `initialize` owns what it built and stops it once itself when
+its caller was cancelled or no graph was built; a `shutdown` that arrives during that stop has no
+start to cancel and returns at once, as a second call does, instead of closing the core again.
+
 A host calls it from the teardown task, not from `deinit`; an actor's `deinit` cannot await. A test calls it in `tearDown`, so the next test starts from `.idle` in a fresh instance.
 '''
 
@@ -461,6 +465,9 @@ public actor {swift_module_prefix} {
                 task.cancel()
             }
             guard startID == id, !isStopping else { throw CancellationError() }
+            // This call owns `context` from here: clearing `startup` before either stop below
+            // keeps a concurrent `shutdown()` from closing the same core a second time.
+            startup = nil
             guard !task.isCancelled, !Task.isCancelled else {
                 await Bootstrap().stop(context)
                 throw CancellationError()
@@ -470,7 +477,6 @@ public actor {swift_module_prefix} {
                 throw BootstrapError.coreStartFailed(code: ErrorCodes.internal)
             }
             activeContext = context
-            startup = nil
             lifecycle = .ready
         } catch is CancellationError {
             if startID == id, !isStopping {
