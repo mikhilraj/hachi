@@ -33,6 +33,7 @@ enforces_invariants = "Business rules enforced in methods"
 single_entry_point = "All changes go through root methods"
 reference_by_id_only = "Reference other aggregates by ID, not by embedding"
 domain_events = "An aggregate may return the domain events its state change raises; it is not required to, and the application may build events from its results (an application factory)"
+one_change_per_save = "Every change goes through one root method that records it once: the time and one more version, so the save that follows updates the row the aggregate was loaded from (and a new aggregate, version 0, is inserted). A status change checks the aggregate's state machine, a pure predicate (Loan::allows), and only the transition methods (confirm, mark_overdue, mark_returned, close, cancel) act on it"
 
 # ============================================================
 # STRUCTURE
@@ -40,7 +41,7 @@ domain_events = "An aggregate may return the domain events its state change rais
 
 [structure]
 identity_field = "Private ID field with getter only (an aggregate identified by a natural key keeps its key values the same way)"
-internal_entities = "Can contain entities (LoanItem within Loan)"
+internal_entities = "Can contain entities (LoanItem within Loan, the [example]'s items)"
 value_objects = "Contains value objects (Money, Address, etc.)"
 private_fields = "All fields private"
 public_methods = "Domain methods only (add_item, confirm, etc.)"
@@ -64,54 +65,330 @@ transactional_boundary = "Yes - saved/loaded as unit"
 
 [example]
 code = """
-// crates/{module}/domain/src/models/aggregates/loan.rs
-use shared_kernel_domain::Money;
+// crates/lending/domain/src/models/aggregates/loan.rs
+// The lending module's one Loan aggregate, whole: the constructor and the transitions of
+// business-validation.toml, the reconstitution LoanPersistenceFactory calls, and the getters the
+// mappers, the services and the repository read.
+use std::collections::HashSet;
 
+use shared_kernel_domain::{KernelError, Money, Timestamp, UserId};
+
+use crate::constants::{MAX_LOAN_ITEMS, PRINT_BOOK_TITLE};
 use crate::errors::LoanError;
 use crate::models::entities::LoanItem;
-use crate::models::types::enums::LoanStatus;
-use crate::models::types::identifiers::{AccountId, BookId, ItemId, LoanId};
-use crate::models::types::primitives::Copies;
-use crate::models::value_objects::Address;
+use crate::models::types::enums::{LoanKind, LoanStatus};
+use crate::models::types::identifiers::LoanId;
 
+#[derive(Debug, Clone)]
 pub struct Loan {
-    id: LoanId,             // ✅ Private identity
-    account_id: AccountId,  // ✅ Reference by ID
-    lines: Vec<LoanItem>,   // ✅ Contains entities
-    member_branch: Address, // ✅ Contains value objects
+    // ✅ Private identity
+    id: LoanId,
+    // ✅ Reference by ID: the owner every read and save is scoped to (L-138)
+    user_id: UserId,
+    kind: LoanKind,
+    title: String,
+    // ✅ Contains entities: the primary book first, then the extra items
+    items: Vec<LoanItem>,
+    note: Option<String>,
     status: LoanStatus,
-    total: Money, // ✅ shared_kernel_domain::Money (integer minor units)
+    cancellation_reason: Option<String>,
+    // ✅ shared_kernel_domain::Money (integer minor units), derived from the items
+    total: Money,
+    // ✅ One more per change, so the save that follows updates the row the loan was loaded from
+    version: u64,
+    created_at: Timestamp,
+    updated_at: Timestamp,
 }
 
 impl Loan {
-    // ✅ All access through root methods
-    pub fn add_line(
-        &mut self,
-        line_id: ItemId, // ✅ Minted by the caller via shared_kernel_domain::IdFactory
-        book_id: BookId,
-        copies: Copies,
-        fine_amount: Money,
-    ) -> Result<(), LoanError> {
+    const MAX_TOTAL_MINOR: i64 = 100_000_000;
+
+    // ✅ The one constructor (business-validation.toml in_aggregate_constructor)
+    pub fn new(
+        id: LoanId,
+        user_id: UserId,
+        items: Vec<LoanItem>,
+        note: Option<String>,
+        now: Timestamp,
+    ) -> Result<Self, LoanError> {
+        let total = Self::validated_total(&items)?;
+
+        Ok(Self {
+            id,
+            user_id,
+            kind: LoanKind::PrintBook,
+            title: PRINT_BOOK_TITLE.to_string(),
+            items,
+            note,
+            status: LoanStatus::Requested,
+            cancellation_reason: None,
+            total,
+            version: 0,
+            created_at: now,
+            updated_at: now,
+        })
+    }
+
+    // ✅ A stored loan rebuilt whole (LoanPersistenceFactory::from_persistence): the total is
+    // derived from its items again, never read from a column, and a row the domain cannot hold
+    // is refused
+    // reason: a stored loan has eleven columns of its own; a struct would only rename them
+    #[allow(clippy::too_many_arguments)]
+    pub fn reconstitute(
+        id: LoanId,
+        user_id: UserId,
+        kind: LoanKind,
+        title: String,
+        status: LoanStatus,
+        items: Vec<LoanItem>,
+        note: Option<String>,
+        cancellation_reason: Option<String>,
+        version: u64,
+        created_at: Timestamp,
+        updated_at: Timestamp,
+    ) -> Result<Self, LoanError> {
+        let total = Self::validated_total(&items)?;
+        Ok(Self {
+            id,
+            user_id,
+            kind,
+            title,
+            items,
+            note,
+            status,
+            cancellation_reason,
+            total,
+            version,
+            created_at,
+            updated_at,
+        })
+    }
+
+    // ✅ All changes through root methods: a requested loan takes one more item, keeping its
+    // invariants (business-validation.toml in_aggregate_methods)
+    pub fn add_item(&mut self, item: LoanItem, now: Timestamp) -> Result<(), LoanError> {
+        // Business rule: only a requested loan changes its items
         if self.status != LoanStatus::Requested {
-            // ✅ Business error, per-aggregate enum
             return Err(LoanError::InvalidStatus {
                 status: self.status,
             });
         }
-        let line = LoanItem::new(line_id, book_id, copies, fine_amount);
-        self.lines.push(line);
-        self.recalculate_total(); // ✅ Maintain invariants
+
+        let mut items = self.items.clone();
+        items.push(item);
+        let total = Self::validated_total(&items)?;
+        self.items = items;
+        self.total = total;
+        self.record_change(now);
         Ok(())
     }
 
+    // ✅ The state machine as a pure predicate (business-validation.toml
+    // state_transition_validation): it changes nothing; the transition methods below are the
+    // only way a status changes
+    pub fn allows(from: LoanStatus, to: LoanStatus) -> bool {
+        use LoanStatus::*;
+
+        matches!(
+            (from, to),
+            (Requested, Active)
+                | (Active, Overdue)
+                | (Active, Returned)
+                | (Overdue, Returned)
+                | (Returned, Closed)
+                | (Requested | Active | Overdue, Cancelled)
+        )
+    }
+
+    /// Whether the loan is still open (requested, active or overdue): one the table lets cancel.
+    pub fn is_open(&self) -> bool {
+        Self::allows(self.status, LoanStatus::Cancelled)
+    }
+
+    pub fn confirm(&mut self, now: Timestamp) -> Result<(), LoanError> {
+        self.advance(LoanStatus::Active, now)
+    }
+
+    pub fn mark_overdue(&mut self, now: Timestamp) -> Result<(), LoanError> {
+        self.advance(LoanStatus::Overdue, now)
+    }
+
+    pub fn mark_returned(&mut self, now: Timestamp) -> Result<(), LoanError> {
+        self.advance(LoanStatus::Returned, now)
+    }
+
+    pub fn close(&mut self, now: Timestamp) -> Result<(), LoanError> {
+        self.advance(LoanStatus::Closed, now)
+    }
+
+    // ✅ The cancellation records its reason with the one status change
+    pub fn cancel(&mut self, reason: Option<String>, now: Timestamp) -> Result<(), LoanError> {
+        self.advance(LoanStatus::Cancelled, now)?;
+        self.cancellation_reason = reason;
+        Ok(())
+    }
+
+    /// The one status change: checks the table, then sets the status and records the change.
+    fn advance(&mut self, to: LoanStatus, now: Timestamp) -> Result<(), LoanError> {
+        if !Self::allows(self.status, to) {
+            return Err(LoanError::InvalidStatus {
+                status: self.status,
+            });
+        }
+        self.status = to;
+        self.record_change(now);
+        Ok(())
+    }
+
+    /// Records one change: its time and one more version, so the save that follows updates the
+    /// row the loan was loaded from and never takes the insert of a new loan (one change per load
+    /// and save).
+    fn record_change(&mut self, now: Timestamp) {
+        self.updated_at = now;
+        self.version += 1;
+    }
+
+    /// Checks the same item invariants on creation, modification and reconstruction.
+    fn validated_total(items: &[LoanItem]) -> Result<Money, LoanError> {
+        // Business rule: Loan must have at least one item (the primary book comes first)
+        if items.is_empty() {
+            return Err(LoanError::ItemNotFound);
+        }
+
+        // Business rule: At most MAX_LOAN_ITEMS items, the primary book included
+        if items.len() > MAX_LOAN_ITEMS {
+            return Err(LoanError::TooManyItems(MAX_LOAN_ITEMS));
+        }
+
+        // Business rule: Total must not exceed maximum (integer minor units, one currency)
+        let total = Self::checked_total(items)?;
+        if total.minor_units() > Self::MAX_TOTAL_MINOR {
+            return Err(LoanError::TotalExceedsLimit {
+                total_minor: total.minor_units(),
+                limit_minor: Self::MAX_TOTAL_MINOR,
+            });
+        }
+
+        // Business rule: Cannot have duplicate books
+        let mut book_ids = HashSet::new();
+        for item in items {
+            if !book_ids.insert(item.book_id()) {
+                return Err(LoanError::DuplicateItem);
+            }
+        }
+
+        Ok(total)
+    }
+
+    /// The items' fines summed in the first item's currency. A fine is per copy, so an item adds
+    /// copies times its fine, multiplied with overflow checked (input-validation.toml): three
+    /// copies at 250 and two at 75 total 900. A second currency is refused, and an overflow is
+    /// over any limit.
+    fn checked_total(items: &[LoanItem]) -> Result<Money, LoanError> {
+        let Some(first) = items.first() else {
+            return Err(LoanError::ItemNotFound);
+        };
+        let mut total = Money::new(0, first.fine_amount().currency()).map_err(Self::total_error)?;
+        for item in items {
+            let line = item
+                .fine_amount()
+                .checked_mul(item.copies().value())
+                .map_err(Self::total_error)?;
+            total = total.add(&line).map_err(Self::total_error)?;
+        }
+        Ok(total)
+    }
+
+    /// A kernel money error as the loan's: a second currency, or a total past i64 (over any
+    /// limit).
+    fn total_error(error: KernelError) -> LoanError {
+        if matches!(error, KernelError::CurrencyMismatch) {
+            return LoanError::CurrencyMismatch;
+        }
+        LoanError::TotalExceedsLimit {
+            total_minor: i64::MAX,
+            limit_minor: Self::MAX_TOTAL_MINOR,
+        }
+    }
+
+    // ✅ Getters only: every field stays private
     pub fn id(&self) -> LoanId {
-        // ✅ Getter for ID
         self.id
     }
 
-    pub fn lines(&self) -> &[LoanItem] {
-        // ✅ Immutable access
-        &self.lines
+    pub fn user_id(&self) -> UserId {
+        self.user_id
+    }
+
+    pub fn kind(&self) -> LoanKind {
+        self.kind
+    }
+
+    pub fn title(&self) -> &str {
+        &self.title
+    }
+
+    // ✅ Immutable access to the entities
+    pub fn items(&self) -> &[LoanItem] {
+        &self.items
+    }
+
+    pub fn note(&self) -> Option<&str> {
+        self.note.as_deref()
+    }
+
+    pub fn status(&self) -> LoanStatus {
+        self.status
+    }
+
+    pub fn cancellation_reason(&self) -> Option<&str> {
+        self.cancellation_reason.as_deref()
+    }
+
+    pub fn total(&self) -> Money {
+        self.total
+    }
+
+    pub fn version(&self) -> u64 {
+        self.version
+    }
+
+    pub fn created_at(&self) -> Timestamp {
+        self.created_at
+    }
+
+    pub fn updated_at(&self) -> Timestamp {
+        self.updated_at
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::constants::DEFAULT_CURRENCY;
+    use crate::models::types::identifiers::{BookId, ItemId};
+    use crate::models::types::primitives::Copies;
+
+    #[test]
+    fn total_counts_every_copy() -> Result<(), Box<dyn std::error::Error>> {
+        let mut items = Vec::new();
+        for (id, copies, fine) in [(1, 3, 250), (2, 2, 75)] {
+            items.push(LoanItem::new(
+                ItemId::from_bytes([id; 16]),
+                BookId::from_bytes([id; 16]),
+                Copies::new(copies)?,
+                Money::new(fine, DEFAULT_CURRENCY)?,
+            ));
+        }
+        let loan = Loan::new(
+            LoanId::from_bytes([3; 16]),
+            UserId::from_bytes([4; 16]),
+            items,
+            None,
+            Timestamp::from_unix_millis(0),
+        )?;
+        assert_eq!(loan.total().minor_units(), 900);
+        Ok(())
     }
 }
 """
@@ -138,7 +415,7 @@ check = """
 [anti_patterns]
 public_fields = "❌ pub lines: Vec<LoanItem> → ✅ Private with getter"
 primitive_id = "❌ id: Uuid → ✅ id: LoanId"
-embedding_aggregates = "❌ user: Account → ✅ account_id: AccountId"
+embedding_aggregates = "❌ user: Account → ✅ user_id: UserId (the owner, by id)"
 no_invariant_enforcement = "❌ Direct field access → ✅ Methods with validation"
 generic_error = "❌ Result<(), DomainError> → ✅ Result<(), LoanError>"
 id_generation_in_domain = "❌ ItemId::new() calling Uuid::new_v4() → ✅ line_id passed in, minted via shared_kernel_domain::IdFactory"

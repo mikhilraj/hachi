@@ -38,8 +38,9 @@ mutability = "immutable"
 [imports]
 std = ["std::net::SocketAddr"]
 external = [
-    "shared_common_infrastructure::constants::{DEFAULT_BIND_ADDR, DEFAULT_LOG, ENV_BIND_ADDR, ENV_LOG}",
+    "shared_common_infrastructure::constants::{DEFAULT_BIND_ADDR, DEFAULT_LOG, ENV_BIND_ADDR, ENV_CORS_ALLOWED_ORIGINS, ENV_LOG, ENV_TRUSTED_PROXY_HOPS}",
     "shared_common_infrastructure::models::config::DatabaseConfig",
+    "user_presentation::constants::server_constants::CORS_DEVELOPMENT_ORIGIN",
 ]
 
 [imports.rules]
@@ -70,22 +71,26 @@ output_example = """
 use std::net::SocketAddr;
 
 use shared_common_infrastructure::constants::{
-    DEFAULT_BIND_ADDR, DEFAULT_LOG, ENV_BIND_ADDR, ENV_LOG, ENV_TRUSTED_PROXY_HOPS,
+    DEFAULT_BIND_ADDR, DEFAULT_LOG, ENV_BIND_ADDR, ENV_CORS_ALLOWED_ORIGINS, ENV_LOG,
+    ENV_TRUSTED_PROXY_HOPS,
 };
 use shared_common_infrastructure::models::config::DatabaseConfig;
+use user_presentation::constants::server_constants::CORS_DEVELOPMENT_ORIGIN;
 
 use crate::bootstrap::BootstrapError;
 
 /*
 Purpose: Loads the process-wide configuration once at start-up: the bind address (the
-{PROJECT}_BIND_ADDR key, default DEFAULT_BIND_ADDR), the log filter (the {PROJECT}_LOG key, default
+{PROJECT}_BIND_ADDR key, default DEFAULT_BIND_ADDR), the trusted proxy hops, the CORS origin
+allow-list ({PROJECT}_CORS_ALLOWED_ORIGINS), the log filter (the {PROJECT}_LOG key, default
 DEFAULT_LOG) and the database configuration (the DatabaseConfig of shared-common-infrastructure,
 which reads its own ENV_* keys). It does not open a
 connection, install logging or migrate; the later phases do that. A missing or malformed required
 value returns BootstrapError::Config, so main prints one message and never panics.
 
-Fields: `server` (the bind address), `log_filter` (the filter the observability phase installs)
-and `database` (the DatabaseConfig the state and migrate phases take).
+Fields: `server` (the bind address, the proxy hops and the CORS origins), `log_filter` (the filter
+the observability phase installs) and `database` (the DatabaseConfig the state and migrate phases
+take).
 
 Generics: None
 Lifetimes: None
@@ -101,7 +106,7 @@ Related_tickets: N/A
 */
 #[derive(Debug, Clone)]
 pub struct AppConfig {
-    /// The server's bind address.
+    /// The server's bind address, proxy hops and CORS origins.
     pub server: ServerConfig,
     /// The log filter ({PROJECT}_LOG, default DEFAULT_LOG) bootstrap/observability.rs installs.
     pub log_filter: String,
@@ -110,10 +115,12 @@ pub struct AppConfig {
 }
 
 /*
-Purpose: Holds the address the serve phase binds. The address is a deployment value, never a
-compiled-in host, and a malformed value refuses start-up instead of falling back silently.
+Purpose: Holds the address the serve phase binds, the trusted proxy hops the rate limiter reads
+and the browser origins the CORS layer echoes. Each is a deployment value, never a compiled-in
+host, and a malformed value refuses start-up instead of falling back silently.
 
-Fields: `bind_addr` (the parsed socket address).
+Fields: `bind_addr` (the parsed socket address), `trusted_proxy_hops` and
+`cors_allowed_origins` (bootstrap/state.rs builds the CorsConfig from it).
 
 Generics: None
 Lifetimes: None
@@ -127,19 +134,22 @@ Review_date: N/A
 Domain_expert: Platform Architect
 Related_tickets: N/A
 */
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServerConfig {
     /// The address the listener binds.
     pub bind_addr: SocketAddr,
     /// {PROJECT}_TRUSTED_PROXY_HOPS: None when unset (the socket peer is the client IP).
     pub trusted_proxy_hops: Option<usize>,
+    /// {PROJECT}_CORS_ALLOWED_ORIGINS: the browser origins CORS echoes, never a wildcard.
+    pub cors_allowed_origins: Vec<String>,
 }
 
 impl AppConfig {
     /*
     Description: Loads AppConfig from the environment. The bind address falls back to
     DEFAULT_BIND_ADDR, the log filter to DEFAULT_LOG and the trusted proxy hops to None (a malformed
-    value is refused); the database keys are read and validated through DatabaseConfig::from_env and
+    value is refused); the CORS origins come from cors_origins_from_env; the database keys are
+    read and validated through DatabaseConfig::from_env and
     DatabaseConfig::validate, and a bad value becomes BootstrapError::Config. The filter's syntax is
     checked when the observability phase installs it.
 
@@ -148,7 +158,8 @@ impl AppConfig {
     Returns: Ok(AppConfig) with a validated database and a parsed bind address; Err(BootstrapError)
     naming the failed key or value.
 
-    Errors: BootstrapError::Config on an unparsable bind address or a database configuration error.
+    Errors: BootstrapError::Config on an unparsable bind address, a malformed proxy hop count, a
+    wildcard CORS origin or a database configuration error.
 
     Side Effects: Reads the process environment.
 
@@ -175,6 +186,7 @@ impl AppConfig {
             .map(|hops| hops.parse::<usize>())
             .transpose()
             .map_err(|_| BootstrapError::Config("invalid trusted proxy hops".to_string()))?;
+        let cors_allowed_origins = cors_origins_from_env()?;
         let log_filter = log_filter_from_env();
         let database = DatabaseConfig::from_env()
             .map_err(|error| BootstrapError::Config(error.to_string()))?;
@@ -185,6 +197,7 @@ impl AppConfig {
             server: ServerConfig {
                 bind_addr,
                 trusted_proxy_hops,
+                cors_allowed_origins,
             },
             log_filter,
             database,
@@ -220,5 +233,50 @@ Related_tickets: N/A
 */
 pub fn log_filter_from_env() -> String {
     std::env::var(ENV_LOG).unwrap_or_else(|_| DEFAULT_LOG.to_string())
+}
+
+/*
+Description: Reads the CORS origin allow-list: the comma-separated {PROJECT}_CORS_ALLOWED_ORIGINS
+key, each origin trimmed and empty entries dropped. A wildcard is refused, because the client
+requests carry Authorization (B3, L-149). With the key unset, a debug build seeds the development
+origin CORS_DEVELOPMENT_ORIGIN, its only constant seed, and a release build allows no origin.
+
+Parameters: None.
+
+Returns: Ok with the origins CorsConfig echoes; Err(BootstrapError::Config) for a wildcard.
+
+Errors: BootstrapError::Config when an origin holds a wildcard.
+
+Side Effects: Reads the process environment.
+
+Generics: None
+Lifetimes: None
+
+Created_on: 9th-Dec-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Platform Architect
+Related_tickets: N/A
+*/
+pub fn cors_origins_from_env() -> Result<Vec<String>, BootstrapError> {
+    let Ok(listed) = std::env::var(ENV_CORS_ALLOWED_ORIGINS) else {
+        let seed = cfg!(debug_assertions).then(|| CORS_DEVELOPMENT_ORIGIN.to_string());
+        return Ok(seed.into_iter().collect());
+    };
+    let origins: Vec<String> = listed
+        .split(',')
+        .map(str::trim)
+        .filter(|origin| !origin.is_empty())
+        .map(str::to_string)
+        .collect();
+    if origins.iter().any(|origin| origin.contains('*')) {
+        return Err(BootstrapError::Config(
+            "a CORS origin is never a wildcard".to_string(),
+        ));
+    }
+    Ok(origins)
 }
 """

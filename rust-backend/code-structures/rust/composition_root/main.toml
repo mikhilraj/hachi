@@ -291,9 +291,11 @@ impl From<LoanWiringError> for CliError {
 }
 
 // src/server/account_wiring.rs (excerpt): the account module implements SessionVerifier over its
-// session store (account-application). Its for_server(config) builds that verifier once over the
-// database pool, like UserWiring::for_server, and the wiring shares the one verifier with every
-// module router that needs a signed-in user.
+// session store (account-application). Its for_server(config, limiter) builds that verifier once
+// over the database pool, like UserWiring::for_server, layers the account routes that need a
+// signed-in user with the per-user limiter over the RateLimiter it is given (the one
+// bootstrap/state.rs builds first and hands to every module wiring), and the wiring shares the one
+// verifier with every module router that needs a signed-in user.
 use std::sync::Arc;
 
 use shared_identity_application::ports::SessionVerifier;
@@ -320,9 +322,11 @@ impl AccountWiring {
 // builds the module's adapters from the configuration, specializes UserApplicationService and
 // UserController with them (the concrete R, I and C of the generic presentation types), puts the
 // user routes behind the bearer check over the shared session verifier and, inside it, the
-// per-user rate limiter over the process's one RateLimiter, and hands out the module's router.
+// per-user rate limiter over the process's one RateLimiter and the idempotency check of every
+// POST, and hands out the module's router.
 use std::sync::Arc;
 
+use shared_common_infrastructure::adapters::PostgresIdempotencyStore;
 use shared_identity_application::ports::SessionVerifier;
 use shared_identity_infrastructure::adapters::PostgresRateLimitBucketStore;
 use shared_web_presentation::axum::Router;
@@ -334,7 +338,9 @@ use user_infrastructure::repositories::PostgresUserRepository;
 use user_infrastructure::services::factories::DatabaseConnectionFactory;
 use user_presentation::endpoints::controllers::UserController;
 use user_presentation::endpoints::handlers::{AppState, create_router};
-use user_presentation::middleware::{AuthMiddleware, RateLimitMiddleware, RateLimiter};
+use user_presentation::middleware::{
+    AuthMiddleware, IdempotencyMiddleware, RateLimitMiddleware, RateLimiter, ReplayPolicy,
+};
 
 use crate::bootstrap::config::AppConfig;
 
@@ -363,8 +369,14 @@ impl UserWiring {
         };
         // Every user route sits behind auth_middleware over the account module's verifier and,
         // inside it, the per-user limiter: the shared in-process counters, the configured proxy
-        // hops, the logger, the SHA-256 hasher and the persisted bucket store
+        // hops, the logger, the SHA-256 hasher and the persisted bucket store; innermost, every
+        // POST runs once per (device, Idempotency-Key) over the shared idempotency records
         let auth = AuthMiddleware::new(session_verifier);
+        let idempotency = Arc::new(IdempotencyMiddleware::new(
+            Arc::new(PostgresIdempotencyStore::new(pool.clone())),
+            Arc::new(shared_crypto_infrastructure::Sha256Hasher),
+            ReplayPolicy::Replay,
+        ));
         let rate_limit = Arc::new(RateLimitMiddleware::new(
             limiter,
             config.server.trusted_proxy_hops,
@@ -373,7 +385,7 @@ impl UserWiring {
             Arc::new(PostgresRateLimitBucketStore::new(pool)),
         ));
         Ok(Self {
-            router: create_router(state, auth, rate_limit),
+            router: create_router(state, auth, rate_limit, idempotency),
         })
     }
 

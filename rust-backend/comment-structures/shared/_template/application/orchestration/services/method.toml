@@ -32,9 +32,10 @@ description = "Method parameters with their purpose in use case execution. For e
 allow_none = true
 none_meaning = "This method takes no parameters"
 example = """
-- `request: CreateLoanCommand`: DTO from presentation layer containing loan creation data -
-  validated for required fields (account_id, items, loan_period), format correctness (UUID formats,
-  positive copies), used to invoke loan_factory.create_loan() after validation passes
+- `request: CreateLoanCommand`: DTO from presentation layer containing loan creation data
+  (owner_id, the primary book_id, the optional note, the extra items) - validated for the item
+  limit and each extra item's copies, used to invoke loan_factory.create_loan() after validation
+  passes
 - `idempotency_key: IdempotencyKey`: Unique key for request deduplication preventing duplicate loans
   on retry - checked via repository.find_by_idempotency_key() before loan creation, stored with loan
   on successful creation
@@ -47,7 +48,7 @@ name = "Workflow Orchestration"
 required = true
 type = "text"
 description = "Step-by-step workflow this method orchestrates. Explain the sequence of operations, decision points, transaction boundaries, domain coordination, infrastructure orchestration, and error handling flow. This is the 'HOW' - the workflow execution strategy."
-example = "Workflow orchestration: (1) Validate request DTO via validate_request() checking required fields, format correctness, returning ValidationError on failures, (2) Check idempotency via loan_repository.find_by_idempotency_key() returning existing loan if duplicate request, (3) Check account eligibility via shared-contracts-application AccountSummaryPort (read model, never another module's repository) returning NotFound if absent or LoanError::InvalidBranch if ineligible, (4) Begin transaction via transaction_manager.begin(), (5) Create Loan aggregate via loan_factory.create_loan(request.owner_id, request.items, request.loan_period) delegating business rule enforcement to domain, (6) Validate Loan via loan.validate() ensuring all invariants satisfied, (7) Persist Loan via loan_repository.save(request.owner_id, &loan) within transaction (L-138), (8) Publish LoanCreated event via event_publisher.publish(LoanCreated::from(&loan)) within transaction, (9) Store idempotency mapping via loan_repository.save_idempotency(idempotency_key, loan.id()), (10) Commit transaction via transaction_manager.commit(), (11) Transform Loan to LoanDto via map_to_dto(), (12) Return LoanDto. Error handling: any step failure triggers transaction rollback via transaction_manager.rollback() and error propagation to caller."
+example = "Workflow orchestration: (1) Validate request DTO via validate_request() checking required fields, format correctness, returning ValidationError on failures, (2) Check idempotency via loan_repository.find_by_idempotency_key() returning existing loan if duplicate request, (3) Check account eligibility via shared-contracts-application AccountSummaryPort (read model, never another module's repository) returning NotFound if absent or LoanError::InvalidBranch if ineligible, (4) Begin transaction via transaction_manager.begin(), (5) Create Loan aggregate via loan_factory.create_loan(request.owner_id, request.book_id, request.note, request.items) delegating business rule enforcement to domain (Loan::new(id, user_id, items, note, now)), (6) Validate Loan via loan.validate() ensuring all invariants satisfied, (7) Persist Loan via loan_repository.save(request.owner_id, &loan) within transaction (L-138), (8) Publish LoanCreated event within transaction: LoanCreated::from_loan(&loan), encoded through EventSerializerPort and sent with event_publisher.publish(event.event_type(), &payload), (9) Store idempotency mapping via loan_repository.save_idempotency(idempotency_key, loan.id()), (10) Commit transaction via transaction_manager.commit(), (11) Transform Loan to LoanDto via map_to_dto(), (12) Return LoanDto. Error handling: any step failure triggers transaction rollback via transaction_manager.rollback() and error propagation to caller."
 
 # Section 4: Domain Coordination
 [[sections]]
@@ -119,7 +120,7 @@ common_values = [
     "Application validates input format, domain validates business rules",
     "N/A - no input validation required (domain object inputs)"
 ]
-example = "Validates CreateLoanCommand before domain operations: (1) Validates owner_id / account_id field present (presentation already decoded the UUID string with shared_id_application::parse - the application never touches the uuid crate), (2) Validates items collection non-empty (business cannot create loan without borrowed items), (3) For each item validates: book_id present, copies positive integer (> 0), fine_amount_minor positive integer (> 0 minor units), (4) Validates loan_period present and recognized enum value (Standard, Extended). Application validation focuses on input format and technical constraints - NOT business rules. Business rules validated by domain: Loan aggregate checks the minimum loan items (at least one borrowed item), account eligibility, loan period eligibility with the account. Returns ValidationError { field: 'items[0].copies', message: 'must be positive integer' } (application/errors/validation_error.rs), wrapped as ApplicationError::Validation via #[from]. Prevents malformed inputs from reaching domain reducing domain complexity."
+example = "Validates CreateLoanCommand before domain operations: (1) Validates owner_id / account_id field present (presentation already decoded the UUID string with shared_id_application::parse - the application never touches the uuid crate), (2) Validates the extra items stay within the item limit with the primary book counted, (3) For each extra item validates: book_id present, copies in 1..=MAX_COPIES, and the copies times fine_amount_minor total fits integer minor units. Application validation focuses on input format and technical constraints - NOT business rules. Business rules validated by domain: Loan aggregate checks the item limit, duplicate books, the total limit and account eligibility through its specification. Returns ValidationError { field: 'items[0].copies', message: 'must be positive integer' } (application/errors/validation_error.rs), wrapped as ApplicationError::Validation via #[from]. Prevents malformed inputs from reaching domain reducing domain complexity."
 
 # Section 8: Return Value
 [[sections]]
@@ -243,10 +244,9 @@ let service = CreateLoanService::new(
 // Ids were decoded from UUID strings by presentation via shared_id_application::parse
 let request = CreateLoanCommand {
     owner_id,
-    items: vec![
-        LoanItemDto { book_id, copies: 2, fine_amount_minor: 1_000 },
-    ],
-    loan_period: LoanPeriod::Standard,
+    book_id,
+    note: Some("Hold it at the front desk".to_string()),
+    items: vec![LoanItemDto { book_id: second_book_id, copies: 2, fine_amount_minor: 1_000 }],
 };
 
 // Minted through the shared_kernel_domain IdFactory contract (no generate())

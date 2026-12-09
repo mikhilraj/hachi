@@ -39,8 +39,9 @@ mutability = "immutable"
 std = ["std::sync::Arc"]
 external = [
     "shared_id_application::IdFactory",
+    "shared_identity_presentation::middleware::CorrelationIdMiddleware",
     "shared_web_presentation::axum::Router",
-    "user_presentation::middleware::RateLimiter",
+    "user_presentation::middleware::{CorsConfig, LoggingMiddleware, RateLimiter}",
 ]
 
 [imports.rules]
@@ -71,8 +72,9 @@ output_example = """
 use std::sync::Arc;
 
 use shared_id_application::IdFactory;
+use shared_identity_presentation::middleware::CorrelationIdMiddleware;
 use shared_web_presentation::axum::Router;
-use user_presentation::middleware::RateLimiter;
+use user_presentation::middleware::{CorsConfig, LoggingMiddleware, RateLimiter};
 
 use crate::bootstrap::BootstrapError;
 use crate::bootstrap::config::AppConfig;
@@ -82,21 +84,24 @@ use crate::server::user_wiring::UserWiring;
 /*
 Purpose: Builds the composed application state the router phase consumes. The module wiring in
 src/server/ constructs each module's adapters, services and router; this phase holds the merged
-router and the id factory the correlation middleware mints with, and hands both to
-bootstrap/router.rs. It builds no adapter itself and holds no business rule.
+router and the state of the three global layers bootstrap/router.rs wraps it in: the correlation
+middleware (the IdFactory a missing X-Correlation-Id is minted with and the RequestSpan the request
+runs inside), the request logger and the CORS allow-list. It builds no module adapter itself and
+holds no business rule.
 
 Fields: `router` (the merged module routers ready for bootstrap/router.rs to wrap with global
 middleware; client routes carry full wire PATH_* constants and backend-only staff/hooks routers
-nest their own SCOPE_*); `ids` (the Arc<dyn IdFactory> correlation_id_middleware mints a missing
-X-Correlation-Id with).
+nest their own SCOPE_*); `correlation` (the CorrelationIdMiddleware over the IdFactory and
+RequestSpan adapters); `request_logger` (the LoggingMiddleware over the StructuredLogger adapter);
+`cors` (the CorsConfig of the configured origins).
 
 Generics: None
 Lifetimes: None
 
 Created_on: 26th-Oct-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 9th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tech Lead
 Review_date: N/A
 Domain_expert: Platform Architect
@@ -105,13 +110,25 @@ Related_tickets: N/A
 #[derive(Clone)]
 pub struct AppState {
     router: Router,
-    ids: Arc<dyn IdFactory>,
+    correlation: Arc<CorrelationIdMiddleware>,
+    request_logger: Arc<LoggingMiddleware>,
+    cors: Arc<CorsConfig>,
 }
 
 impl AppState {
-    /// Wraps the router the server wiring assembled and the correlation id factory.
-    pub fn new(router: Router, ids: Arc<dyn IdFactory>) -> Self {
-        Self { router, ids }
+    /// Wraps the router the server wiring assembled and the state of the three global layers.
+    pub fn new(
+        router: Router,
+        correlation: Arc<CorrelationIdMiddleware>,
+        request_logger: Arc<LoggingMiddleware>,
+        cors: Arc<CorsConfig>,
+    ) -> Self {
+        Self {
+            router,
+            correlation,
+            request_logger,
+            cors,
+        }
     }
 
     /// Returns a clone of the merged router for bootstrap/router.rs.
@@ -119,23 +136,36 @@ impl AppState {
         self.router.clone()
     }
 
-    /// The id factory correlation_id_middleware mints a missing X-Correlation-Id with.
-    pub fn ids(&self) -> Arc<dyn IdFactory> {
-        Arc::clone(&self.ids)
+    /// The state of correlation_id_middleware, the outermost layer.
+    pub fn correlation(&self) -> Arc<CorrelationIdMiddleware> {
+        Arc::clone(&self.correlation)
+    }
+
+    /// The state of logging_middleware, registered just inside the correlation layer.
+    pub fn request_logger(&self) -> Arc<LoggingMiddleware> {
+        Arc::clone(&self.request_logger)
+    }
+
+    /// The state of cors_middleware, outside every module's bearer check.
+    pub fn cors(&self) -> Arc<CorsConfig> {
+        Arc::clone(&self.cors)
     }
 }
 
 /*
-Description: Builds the application state from the server/ wiring: it invokes the wiring of every
-module the product enables with the loaded configuration and merges the routers they hand out. The
-wiring builds the infrastructure adapters and application services; this phase only collects their
-routers, so a failure from a module wiring becomes BootstrapError::State and start-up stops before
-the listener binds. A product that enables more modules adds one wiring call and one merge each.
+Description: Builds the application state from the server/ wiring: it builds the process's one
+RateLimiter first and hands an Arc clone of it to every module wiring, so the account and user
+routes charge the same per-user buckets (one 120-per-minute budget per user, whichever module
+answers); it invokes the wiring of every module the product enables with the loaded configuration
+and merges the routers they hand out; and it builds the global layers' state from the
+observability and id adapters and the configured CORS origins. A failure from a module wiring
+becomes BootstrapError::State and start-up stops before the listener binds. A product that enables
+more modules adds one wiring call, given the same limiter, and one merge each.
 
 Parameters:
 `config` - the loaded configuration the module wirings receive
 
-Returns: Ok(AppState) with the merged router and the correlation id factory;
+Returns: Ok(AppState) with the merged router and the global layers' state;
 Err(BootstrapError::State) when a wiring fails.
 
 Errors: BootstrapError::State when a module's infrastructure cannot be built.
@@ -147,32 +177,48 @@ Lifetimes: None
 
 Created_on: 26th-Oct-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 9th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tech Lead
 Review_date: N/A
 Domain_expert: Platform Architect
 Related_tickets: N/A
 */
 pub async fn build(config: &AppConfig) -> Result<AppState, BootstrapError> {
+    // One in-process rate-limit store for the process (presentation/middleware.toml
+    // rate_limiting), built before any module wiring: each receives an Arc clone, so every
+    // module router's limiter charges the same per-user buckets
+    let limiter = Arc::new(RateLimiter::new());
     // One wiring per enabled module builds its adapters from the configuration and hands out its
     // router; the phase adds no route of its own. The account wiring comes first: its session
     // verifier is the bearer check of every authenticated module router.
-    let accounts = AccountWiring::for_server(config)
+    let accounts = AccountWiring::for_server(config, Arc::clone(&limiter))
         .await
         .map_err(|error| BootstrapError::State(error.to_string()))?;
-    // One in-process rate-limit store for the process (presentation/middleware.toml
-    // rate_limiting): every module router's limiter charges the same per-user buckets
-    let limiter = Arc::new(RateLimiter::new());
-    let users = UserWiring::for_server(config, accounts.session_verifier(), limiter)
+    let users = UserWiring::for_server(config, accounts.session_verifier(), Arc::clone(&limiter))
         .await
         .map_err(|error| BootstrapError::State(error.to_string()))?;
-    // The one IdFactory implementation (shared-id-infrastructure), for correlation ids
+    // The one IdFactory implementation (shared-id-infrastructure), for correlation ids, and the
+    // request span over tracing (shared-observability-infrastructure)
     let ids: Arc<dyn IdFactory> = Arc::new(shared_id_infrastructure::UuidIdFactory);
+    let correlation = Arc::new(CorrelationIdMiddleware::new(
+        ids,
+        Arc::new(shared_observability_infrastructure::TracingRequestSpan),
+    ));
+    // The request logger, over the StructuredLogger adapter
+    let request_logger = Arc::new(LoggingMiddleware::new(Arc::new(
+        shared_observability_infrastructure::TracingStructuredLogger,
+    )));
+    // The browser origins CORS echoes ({PROJECT}_CORS_ALLOWED_ORIGINS, bootstrap/config.rs)
+    let cors = Arc::new(CorsConfig {
+        allowed_origins: config.server.cors_allowed_origins.clone(),
+    });
 
     Ok(AppState::new(
         Router::new().merge(accounts.router()).merge(users.router()),
-        ids,
+        correlation,
+        request_logger,
+        cors,
     ))
 }
 """

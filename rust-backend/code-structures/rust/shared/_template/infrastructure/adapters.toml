@@ -80,7 +80,8 @@ provider = "The provider behind each tool port is product data (`product/contrac
 # IMPORTS
 # ============================================================
 # Dependency firewall: external crates only through their owner crates
-# (shared_http_infrastructure for reqwest, shared_id_infrastructure for uuid, shared_observability_infrastructure for
+# (shared_http_infrastructure for reqwest, shared_id_infrastructure for uuid,
+# shared_observability_infrastructure for
 # tracing, ...). Adapters implement domain contracts and map technical
 # failures onto the contract's error type ({Aggregate}Error business variant
 # or RepositoryError) - logging the technical detail through
@@ -1285,4 +1286,160 @@ fn retry_after_s(remaining_ms: i64) -> u32 {
 
 /// Log: the shared rate-limit bucket store could not be read or written
 pub const LOG_RATE_LIMIT_BUCKET_FAILURE: &str = "rate limit bucket store failure";
+"""
+
+
+idempotency_store_adapter_example = """
+// crates/shared/common/infrastructure/src/adapters/postgres_idempotency_store.rs
+// The idempotency_keys rows (design-rules/infrastructure/models/persistence.toml
+// idempotency_keys_schema): one INSERT ... ON CONFLICT claims a key atomically on the database
+// clock and reclaims a record older than the window in the same statement; only the claiming
+// request completes or releases its record.
+use shared_common_domain::errors::RepositoryError;
+use shared_common_domain::interfaces::technical_contracts::{IdempotencyClaim, IdempotencyStore};
+use shared_kernel_domain::{BoxFuture, DeviceId};
+use shared_observability_infrastructure::tracing;
+use shared_persistence_infrastructure::sqlx::{self, PgPool, Row};
+
+use crate::constants::{IDEMPOTENCY_WINDOW_HOURS, LOG_IDEMPOTENCY_STORE_FAILURE};
+
+/// $1 the device, $2 the key, $3 the body hash, $4 the window in hours: a row comes back only
+/// when this request claimed the key (a new key, or a record older than the window)
+const CLAIM_KEY: &str = "
+    INSERT INTO idempotency_keys AS record (device_id, idempotency_key, body_hash, created_at)
+    VALUES ($1, $2, $3, statement_timestamp())
+    ON CONFLICT (device_id, idempotency_key) DO UPDATE SET
+        claim_id = DEFAULT,
+        body_hash = EXCLUDED.body_hash,
+        status_code = NULL,
+        response_body = NULL,
+        created_at = EXCLUDED.created_at
+    WHERE record.created_at <= statement_timestamp() - make_interval(hours => $4)
+    RETURNING record.claim_id";
+
+/// What an unclaimable key holds: its body hash and, once answered, the answer
+const READ_KEY: &str = "
+    SELECT body_hash, status_code, response_body FROM idempotency_keys
+    WHERE device_id = $1 AND idempotency_key = $2";
+
+/// The answer of the claiming request; a record already answered is never overwritten
+const COMPLETE_KEY: &str = "
+    UPDATE idempotency_keys SET status_code = $4, response_body = $5
+    WHERE device_id = $1 AND idempotency_key = $2 AND claim_id = $3 AND status_code IS NULL";
+
+/// A claimed key given back: only a record still waiting for its answer is removed
+const RELEASE_KEY: &str = "
+    DELETE FROM idempotency_keys
+    WHERE device_id = $1 AND idempotency_key = $2 AND claim_id = $3 AND status_code IS NULL";
+
+#[derive(Clone)]
+pub struct PostgresIdempotencyStore {
+    pool: PgPool,
+}
+
+impl PostgresIdempotencyStore {
+    pub fn new(pool: PgPool) -> Self {
+        Self { pool }
+    }
+}
+
+/// Only the operation is logged, never the key, the body or the driver's error text.
+fn unavailable(operation: &'static str) -> impl Fn(sqlx::Error) -> RepositoryError {
+    move |_| {
+        tracing::error!(operation, "{}", LOG_IDEMPOTENCY_STORE_FAILURE);
+        RepositoryError::Unavailable
+    }
+}
+
+impl IdempotencyStore for PostgresIdempotencyStore {
+    fn claim<'a>(
+        &'a self,
+        device: DeviceId,
+        key: &'a str,
+        body_hash: [u8; 32],
+    ) -> BoxFuture<'a, Result<IdempotencyClaim, RepositoryError>> {
+        Box::pin(async move {
+            let device = shared_id_infrastructure::to_uuid(*device.as_bytes());
+            let claimed = sqlx::query_scalar::<_, i64>(CLAIM_KEY)
+                .bind(device)
+                .bind(key)
+                .bind(body_hash.as_slice())
+                .bind(IDEMPOTENCY_WINDOW_HOURS)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(unavailable("claim"))?;
+            if let Some(claim_id) = claimed {
+                return Ok(IdempotencyClaim::Claimed { claim_id });
+            }
+            let held = sqlx::query(READ_KEY)
+                .bind(device)
+                .bind(key)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(unavailable("claim_read"))?;
+            // Released meanwhile, a different body, or the same body still running: a conflict
+            let Some(row) = held else {
+                return Ok(IdempotencyClaim::Conflict);
+            };
+            let stored_hash: Vec<u8> = row.try_get("body_hash").map_err(unavailable("claim"))?;
+            let status: Option<i32> = row.try_get("status_code").map_err(unavailable("claim"))?;
+            let body: Option<Vec<u8>> =
+                row.try_get("response_body").map_err(unavailable("claim"))?;
+            match status.and_then(|status| u16::try_from(status).ok()) {
+                Some(status) if stored_hash == body_hash => {
+                    Ok(IdempotencyClaim::Answered { status, body })
+                }
+                _ => Ok(IdempotencyClaim::Conflict),
+            }
+        })
+    }
+
+    fn complete<'a>(
+        &'a self,
+        device: DeviceId,
+        key: &'a str,
+        claim_id: i64,
+        status: u16,
+        body: Option<&'a [u8]>,
+    ) -> BoxFuture<'a, Result<(), RepositoryError>> {
+        Box::pin(async move {
+            sqlx::query(COMPLETE_KEY)
+                .bind(shared_id_infrastructure::to_uuid(*device.as_bytes()))
+                .bind(key)
+                .bind(claim_id)
+                .bind(i32::from(status))
+                .bind(body)
+                .execute(&self.pool)
+                .await
+                .map_err(unavailable("complete"))?;
+            Ok(())
+        })
+    }
+
+    fn release<'a>(
+        &'a self,
+        device: DeviceId,
+        key: &'a str,
+        claim_id: i64,
+    ) -> BoxFuture<'a, Result<(), RepositoryError>> {
+        Box::pin(async move {
+            sqlx::query(RELEASE_KEY)
+                .bind(shared_id_infrastructure::to_uuid(*device.as_bytes()))
+                .bind(key)
+                .bind(claim_id)
+                .execute(&self.pool)
+                .await
+                .map_err(unavailable("release"))?;
+            Ok(())
+        })
+    }
+}
+
+// crates/shared/common/infrastructure/src/constants/idempotency_constants.rs
+
+/// The idempotency window in hours (_cross_target wire-contract.toml [idempotency] window_hours)
+pub const IDEMPOTENCY_WINDOW_HOURS: i32 = 24;
+
+/// Log: the idempotency store could not be read or written
+pub const LOG_IDEMPOTENCY_STORE_FAILURE: &str = "idempotency store failure";
 """

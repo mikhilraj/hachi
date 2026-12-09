@@ -18,7 +18,7 @@ inherit_from = ["../_presentation_layer_rules.toml"]
 command_line_input = "The command line of ONE command (a binary under src/bin/, or one sub-command of a binary): its flags and positional values, held as raw text and switches exactly as a {Name}Request holds raw JSON fields. It is the command-line twin of requests/"
 one_per_file = "One {CommandName}Args per file: commands/args/{command_name}_args.rs, re-exported from commands/args/mod.rs (pub use list_loans_args::ListLoansArgs;)"
 command_name = "{command_name} is the command as the user types it: the binary name without the workspace prefix (bin lending-list-loans -> list_loans) or the sub-command (loans list -> list_loans). The handler of the same command is {CommandName}CliHandler"
-parse = "One inherent parser: pub fn parse<I: IntoIterator<Item = String>>(arguments: I) -> Result<Self, CliError>, over the arguments AFTER the program name (the binary passes std::env::args().skip(1)). It checks SYNTAX only: every argument is a known flag or an expected positional, a flag that takes a value has one, a switch has none, flags that exclude each other are not combined. Both --flag value and --flag=value are accepted"
+parse = "One inherent parser: pub fn parse<I: IntoIterator<Item = String>>(arguments: I) -> Result<Self, CliError>, over the arguments AFTER the program name (the binary passes std::env::args().skip(1)). It checks SYNTAX only: every argument is a known flag or an expected positional, a flag that takes a value has one, a switch has none, flags that exclude each other are not combined. Both --flag value and --flag=value are accepted; a separate value is never one of the command's own flags (--reason --loan=ID is Err(CliError::Usage), so a missing value never turns the next flag into text and a malformed one-loan command never runs account-wide), and text that looks like a flag travels inline (--reason=--loan)"
 shared_command = "A command shared by several binaries (the same flags, a different mode per binary) takes the binary's mode as a leading plain value: pub fn parse<I: IntoIterator<Item = String>>(mode: {Mode}, arguments: I) -> Result<Self, CliError>. {Mode} is an application boundary type of the module (or re-exported by {module}-application). parse fills the usage text from a USAGE_TEMPLATE constant with the mode's program name and keeps the mode as a field of the args, so the handler reads it from the args; the binary passes its own const MODE (folder-structure-rules bin_folder, Command-line binaries)"
 help_and_usage = "-h/--help returns Err(CliError::Help(usage)) (exit 0, usage on stdout); a syntax failure returns Err(CliError::Usage(message)) (exit 2). parse never prints and never exits the process"
 convert = "One inherent conversion per args type, mirroring requests: pub fn into_command(self) -> Result<{Action}Command, Vec<ValidationError>> (queries: into_query(self) -> Result<{Name}Query, Vec<ValidationError>>). VALUES are checked here: ids with shared_id_application::parse wrapped with {Name}Id::from_bytes (imported from {module}_application::dtos, never *_domain; S-65), numbers with str::parse, ranges, required values. Every rejected value is collected as the single ValidationError { field, message } whose field is the flag spelling (\"--limit\"); the handler propagates it with ? through CliError: From<Vec<ValidationError>> (exit 2). There is no conversion trait"
@@ -32,7 +32,8 @@ placement = "Never define an args struct in a handler, in a binary under src/bin
 [quick_check]
 check = """
 ✅ Lives in commands/args/{command_name}_args.rs and named {CommandName}Args?
-✅ parse(arguments) (a shared command: parse(mode, arguments)) -> Result<Self, CliError> checks syntax only (Help / Usage), prints nothing?
+✅ parse(arguments) (a shared command: parse(mode, arguments)) -> Result<Self, CliError> checks
+   syntax only (Help / Usage), never takes a flag as a separate value, prints nothing?
 ✅ into_command / into_query -> Result<_, Vec<ValidationError>> checks values, field = flag spelling?
 ✅ Flags, usage text and defaults come from constants/ (shared flags from cli_constants.rs)?
 ✅ Hand-written on std (no clap or other parser crate), no I/O, no environment variables?
@@ -72,10 +73,11 @@ impl ListLoansArgs {
                 Some((flag, value)) => (flag.to_owned(), Some(value.to_owned())),
                 None => (argument, None),
             };
+            // ✅ A separate value is never one of the flags: flag-shaped text travels inline
             let mut value = |name: &str| {
                 inline
                     .clone()
-                    .or_else(|| arguments.next())
+                    .or_else(|| arguments.next().filter(|next| !is_flag(next)))
                     .ok_or_else(|| CliError::Usage(format!("{name}{MSG_EXPECTS_A_VALUE}")))
             };
             match flag.as_str() {
@@ -124,6 +126,18 @@ impl ListLoansArgs {
         }
         Ok(ListLoansQuery::new(account_id, limit))
     }
+}
+
+/// True when `argument` names one of the flags, with or without an inline value: a separate
+/// value is never one (--account --jsonl is a usage error, never an account named --jsonl).
+fn is_flag(argument: &str) -> bool {
+    let flag = argument
+        .split_once(INLINE_VALUE_SEPARATOR)
+        .map_or(argument, |(flag, _)| flag);
+    matches!(
+        flag,
+        FLAG_ACCOUNT | FLAG_LIMIT | FLAG_JSONL | FLAG_HELP | FLAG_HELP_SHORT
+    )
 }
 
 // A command shared by several binaries takes the binary's mode first

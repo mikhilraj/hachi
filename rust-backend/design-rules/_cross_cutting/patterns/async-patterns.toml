@@ -102,7 +102,7 @@ pub trait LoanRepository: Send + Sync {
         &self,
         owner: UserId,
         after: Option<LoanId>,
-        limit: u32,
+        limit: usize,
     ) -> impl Future<Output = Result<Vec<Loan>, RepositoryError>> + Send;
 }
 """
@@ -284,37 +284,41 @@ handler_example = """
 // crates/lending/application/src/orchestration/handlers/create_loan_handler.rs
 use lending_domain::events::LoanCreated;
 use lending_domain::interfaces::repositories::LoanRepository;
-use lending_domain::interfaces::technical_contracts::EventPublisherPort;
+use lending_domain::interfaces::technical_contracts::{EventPublisherPort, EventSerializerPort};
 use lending_domain::models::aggregates::Loan;
 use lending_domain::models::types::identifiers::LoanId;
 use shared_kernel_domain::{Clock, IdFactory};
 
 use crate::errors::ApplicationError;
 use crate::messages::commands::CreateLoanCommand;
+use crate::transformation::mappers::LoanItemMapper;
 
 // ✅ Use generics - compiler generates specialized code for each repository type
-pub struct CreateLoanHandler<R, E, I, C>
+pub struct CreateLoanHandler<R, E, S, I, C>
 where
     R: LoanRepository,
     E: EventPublisherPort,
+    S: EventSerializerPort<LoanCreated>,
     I: IdFactory,
     C: Clock,
 {
     repository: R,
     event_publisher: E,
+    events: S,
     ids: I,
     clock: C,
 }
 
-impl<R, E, I, C> CreateLoanHandler<R, E, I, C>
+impl<R, E, S, I, C> CreateLoanHandler<R, E, S, I, C>
 where
     R: LoanRepository,
     E: EventPublisherPort,
+    S: EventSerializerPort<LoanCreated>,
     I: IdFactory,
     C: Clock,
 {
-    pub fn new(repository: R, event_publisher: E, ids: I, clock: C) -> Self {
-        Self { repository, event_publisher, ids, clock }
+    pub fn new(repository: R, event_publisher: E, events: S, ids: I, clock: C) -> Self {
+        Self { repository, event_publisher, events, ids, clock }
     }
 
     pub async fn handle(&self, cmd: CreateLoanCommand) -> Result<LoanId, ApplicationError> {
@@ -325,8 +329,12 @@ where
 
         // These calls are inlined - no dynamic dispatch
         self.repository.save(cmd.owner_id, &loan).await?;
-        // RepositoryError (the module's one port error) -> ApplicationError::Repository via #[from]
-        self.event_publisher.publish(LoanCreated::from(&loan)).await?;
+        // RepositoryError (the module's one port error) -> ApplicationError::Repository via
+        // #[from]; the event is encoded by the infrastructure serializer and published under its
+        // type
+        let event = LoanCreated::from_loan(&loan);
+        let payload = self.events.serialize(&event)?;
+        self.event_publisher.publish(event.event_type(), &payload).await?;
 
         Ok(loan.id())
     }

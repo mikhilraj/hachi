@@ -337,7 +337,8 @@ impl Copies {
     /*
     Purpose: Returns the copy count as a plain u32, for fine calculation (multiplying a unit
     fine_amount in minor units) and for the mapper that persists the copies. The value always lies
-    in MIN..=MAX, because new is the only way to build a Copies.
+    in MIN..=MAX, because new is the only way to build a Copies. Three copies at 250 minor units
+    and two at 75 contribute 900 to the loan total.
 
     Business Rules Applied: None
 
@@ -526,6 +527,10 @@ primitive_wrapper_examples = """
 // The opaque bearer token and the sanitiser-built tool input the backend rules name
 // (design-rules/presentation/middleware.toml,
 // design-rules/_cross_cutting/boundaries/server-tools.toml).
+use std::sync::Arc;
+
+use shared_regex_domain::PatternMatcher;
+
 pub struct BearerToken(String);
 
 impl BearerToken {
@@ -538,13 +543,55 @@ impl BearerToken {
     }
 }
 
+/// Why a free-text input may not reach a third-party tool (server-tools.toml [sanitizer]
+/// refuses); the refused text is dropped, never logged and never rewritten into a token.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum ToolInputRefused {
+    /// The text carries a device placeholder (<PHONE_1>, <PLACE_1>, <NAME_1>)
+    #[error("the input carries a device placeholder")]
+    Placeholder,
+    /// The text matches a never-send pattern: a phone number, a member card number, a loan id,
+    /// a person name or an address (server-tools.toml [sanitizer])
+    #[error("the input matches a never-send pattern")]
+    NeverSend,
+}
+
 // Clone: SearchQuery carries it by value and a test double records copies of the query
 #[derive(Clone)]
 pub struct SanitisedToolInput(String);
 
 impl SanitisedToolInput {
+    /// The one way to build it, called by ToolInputSanitizer: the text is refused when it carries
+    /// a device placeholder or matches a never-send pattern the sanitizer screens (L-139, L-166).
+    /// The field stays private, so no other path builds an unchecked input.
+    pub fn new(
+        text: String,
+        never_send: &[Arc<dyn PatternMatcher>],
+    ) -> Result<Self, ToolInputRefused> {
+        if has_placeholder(&text) {
+            return Err(ToolInputRefused::Placeholder);
+        }
+        if never_send.is_empty() || never_send.iter().any(|pattern| pattern.is_match(&text)) {
+            return Err(ToolInputRefused::NeverSend);
+        }
+        Ok(Self(text))
+    }
+
     pub fn as_str(&self) -> &str {
         &self.0
     }
+}
+
+/// True when `text` holds a device placeholder: `<`, an upper-case letter, then upper-case
+/// letters, digits or underscores, then `>` (the device's placeholder vocabulary).
+fn has_placeholder(text: &str) -> bool {
+    text.split('<').skip(1).any(|rest| {
+        rest.split_once('>').is_some_and(|(inner, _)| {
+            inner.starts_with(|first: char| first.is_ascii_uppercase())
+                && inner
+                    .chars()
+                    .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+        })
+    })
 }
 """

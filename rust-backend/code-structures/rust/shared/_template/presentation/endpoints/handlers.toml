@@ -55,7 +55,8 @@ accessor_pattern = "pub_field"
 # ============================================================
 # IMPORTS
 # ============================================================
-# Dependency firewall: axum only through shared_web_presentation (use shared_web_presentation::axum::...).
+# Dependency firewall: axum only through shared_web_presentation (use
+# shared_web_presentation::axum::...).
 [imports]
 std = ["std::sync::Arc"]
 external = ["shared_web_presentation::axum::{extract::State, http::StatusCode, Json, Router, routing}"]
@@ -109,7 +110,8 @@ use crate::constants::server_constants::READINESS_CHECK_PATH;
 use crate::endpoints::controllers::UserController;
 use crate::extractors::{AuthenticatedUser, Pagination};
 use crate::middleware::{
-    AuthMiddleware, RateLimitMiddleware, auth_middleware, rate_limit_middleware,
+    AuthMiddleware, IdempotencyMiddleware, RateLimitMiddleware, auth_middleware,
+    idempotency_middleware, rate_limit_middleware,
 };
 use crate::requests::{CreateUserRequest, ListUsersRequest, UpdateUserRequest};
 use crate::responses::errors::ApiError;
@@ -629,8 +631,10 @@ Description: Builds the module router: user_routes behind auth_middleware (regis
 from_fn_with_state over the AuthMiddleware the composition root built around the session
 verifier) and, inside it, rate_limit_middleware, which runs after the bearer check and so reads
 the verified Principal to charge the per-user bucket (RATE_LIMIT_AUTHENTICATED_PER_MINUTE, 429
-with Retry-After past it); merged at root with health_routes, which stay outside both layers so
-orchestrators probe without a bearer (no .nest("/api/v1", ...): every client route already
+with Retry-After past it), and innermost idempotency_middleware, which runs every POST once per
+(device, Idempotency-Key): the same key and body replay the stored answer, another body answers
+409 IDEMPOTENCY_CONFLICT (D14); merged at root with health_routes, which stay outside the layers
+so orchestrators probe without a bearer (no .nest("/api/v1", ...): every client route already
 registers its full PATH_* wire constant). A request with a valid bearer reaches the controller with
 its Principal inserted once its user is within budget, and one without answers 401 before any
 handler runs. The composition root builds it (src/server/user_wiring.rs) and
@@ -641,6 +645,8 @@ Parameters:
 `state` - the AppState passed on to user_routes
 `auth` - the AuthMiddleware holding the Arc<dyn SessionVerifier>, the state of auth_middleware
 `rate_limit` - the process's one RateLimitMiddleware, the state of rate_limit_middleware
+`idempotency` - the IdempotencyMiddleware over the idempotency store (ReplayPolicy::Replay), the
+state of idempotency_middleware
 
 Returns: The Router of the user module: the authenticated full-path user routes and the two
 probes.
@@ -666,6 +672,7 @@ pub fn create_router<R, I, C>(
     state: AppState<R, I, C>,
     auth: AuthMiddleware,
     rate_limit: Arc<RateLimitMiddleware>,
+    idempotency: Arc<IdempotencyMiddleware>,
 ) -> Router
 where
     R: UserRepository + 'static,
@@ -673,8 +680,10 @@ where
     C: Clock + 'static,
 {
     // The last layer added runs first: the bearer check, then the per-user limiter, which reads
-    // the Principal the check inserted. Both wrap the user routes only; the probes stay outside.
+    // the Principal the check inserted, then the idempotency check, which scopes every POST's key
+    // to that Principal's device. All wrap the user routes only; the probes stay outside.
     let authenticated = user_routes(state)
+        .layer(from_fn_with_state(idempotency, idempotency_middleware))
         .layer(from_fn_with_state(rate_limit, rate_limit_middleware))
         .layer(from_fn_with_state(auth, auth_middleware));
     Router::new().merge(authenticated).merge(health_routes())

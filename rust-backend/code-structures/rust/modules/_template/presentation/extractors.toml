@@ -101,7 +101,7 @@ use_comment_structure = true
 output_example = """
 // crates/user/presentation/src/extractors/authenticated_user.rs
 use shared_api_application::constants::{DEFAULT_PAGE_SIZE, ERR_UNAUTHENTICATED, MAX_PAGE_SIZE};
-use shared_api_application::dtos::{CorrelationId, UserId};
+use shared_api_application::dtos::{CorrelationId, DeviceId, UserId};
 use shared_api_presentation::dtos::PageQueryDto;
 use shared_identity_application::dtos::Principal;
 use shared_identity_application::dtos::Role;
@@ -122,7 +122,8 @@ use crate::responses::errors::ApiError;
 Purpose: Extractor for the signed-in user of a request (extractors/authenticated_user.rs; in this
 backend the principal_extractor.rs of crates/shared/identity/presentation follows the same pattern):
 a handler that lists AuthenticatedUser among its parameters only runs for a request that
-auth_middleware authenticated, and receives the user's id, role and verified session. It reads the
+auth_middleware authenticated, and receives the user's id, role, verified session and verified
+device. It reads the
 Principal that the middleware verified through the SessionVerifier port and inserted into the
 request extensions, the way the Correlation extractor reads the CorrelationId of
 correlation_id_middleware; it never parses a header or a token. A request without that Principal is
@@ -138,8 +139,8 @@ never read here.
 Validation: Presence only: the Principal must exist. The token itself was verified by the
 middleware (one lookup of its SHA-256), never by the extractor.
 
-Type Conversion: The Principal's user id (a UserId), role (a Role) and session (a SessionId) are
-copied into the extractor's fields.
+Type Conversion: The Principal's user id (a UserId), role (a Role), session (a SessionId) and
+device (a DeviceId) are copied into the extractor's fields.
 
 Default Values: None
 
@@ -147,20 +148,20 @@ Error Handling: A missing Principal is ApiError::Unauthorized { code: ERR_UNAUTH
 rendered as 401 with the UNAUTHENTICATED code; nothing of the token is echoed.
 
 Field Mappings: user_id from Principal::user_id(), role from Principal::role(), session_id from
-Principal::session_id().
+Principal::session_id(), device_id from Principal::device_id().
 
 Size Limits: None
 
 Content Type Support: Independent of the Content-Type: only the request extensions are read, so it
 works for GET requests and JSON bodies alike.
 
-Thread Safety: The extractor holds only owned data (UserId, Role, SessionId) and extraction keeps
-no shared state, so it runs concurrently for any number of requests.
+Thread Safety: The extractor holds only owned data (UserId, Role, SessionId, DeviceId) and
+extraction keeps no shared state, so it runs concurrently for any number of requests.
 
 Testing Support: Tests insert a Principal into the extensions of request Parts (or leave it out),
 call AuthenticatedUser::from_request_parts(&mut parts, &()).await and assert the user or
-ApiError::Unauthorized; handler tests construct AuthenticatedUser { user_id, role, session_id }
-directly.
+ApiError::Unauthorized; handler tests construct AuthenticatedUser { user_id, role, session_id,
+device_id } directly.
 
 Usage in Handlers: `async fn me(user: AuthenticatedUser) -> Result<Json<ApiResponse<UserResponse>>,
 ApiError>`; as a FromRequestParts extractor it may appear anywhere before a trailing Json body
@@ -173,7 +174,9 @@ ERR_UNAUTHENTICATED } otherwise.
 
 Fields Overview: user_id: UserId, the signed-in user's id; role: Role, the principal's role (User or
 Staff); session_id: SessionId, the verified session, which a companion-token mint and a device
-approval record (two sessions of one user on one device stay apart).
+approval record (two sessions of one user on one device stay apart); device_id: DeviceId, the
+session's verified device, which the plan handlers read with the user id (the device that owns a
+task's dispatch, design-rules/presentation/endpoints/handlers.toml plan_handlers).
 
 Generics: None
 
@@ -196,6 +199,9 @@ pub struct AuthenticatedUser {
 
     /// The verified session the bearer resolved to (recorded by a mint or an approval)
     pub session_id: SessionId,
+
+    /// The verified session's device (the plan handlers scope device steps to it)
+    pub device_id: DeviceId,
 }
 
 impl AuthenticatedUser {
@@ -213,13 +219,18 @@ impl AuthenticatedUser {
     pub fn session_id(&self) -> SessionId {
         self.session_id
     }
+
+    /// Returns the device of the verified session.
+    pub fn device_id(&self) -> DeviceId {
+        self.device_id
+    }
 }
 
 /*
 Purpose: Trait impl of FromRequestParts that makes AuthenticatedUser an axum extractor: axum calls
 from_request_parts before the handler, and the handler only runs when it returns Ok. The impl looks
 up the Principal that auth_middleware inserted into the request extensions and copies its user id,
-role and session into the extractor; when the Principal is missing, the result is
+role, session and device into the extractor; when the Principal is missing, the result is
 ApiError::Unauthorized { code: ERR_UNAUTHENTICATED }, which axum renders as 401 through ApiError's
 IntoResponse.
 
@@ -228,7 +239,8 @@ by shared_web_presentation; the trait declares from_request_parts as returning i
 (RPITIT), so the impl writes a native async fn, without async-trait.
 
 Extraction Method: (1) parts.extensions.get::<Principal>(), or Unauthorized { code:
-ERR_UNAUTHENTICATED }; (2) Ok(Self { user_id, role, session_id }) from the Principal's getters.
+ERR_UNAUTHENTICATED }; (2) Ok(Self { user_id, role, session_id, device_id }) from the Principal's
+getters.
 
 Validation Logic: None beyond presence: the middleware already verified the token through the
 SessionVerifier port, so the extractor never sees the token.
@@ -239,7 +251,7 @@ without calling the handler.
 
 Helper Methods: None
 
-Type Conversions: The Principal's UserId, Role and SessionId are copied into the fields.
+Type Conversions: The Principal's UserId, Role, SessionId and DeviceId are copied into the fields.
 
 Associated Types: type Rejection = ApiError, so a failed extraction is rendered like every other API
 error.
@@ -288,6 +300,7 @@ where
             user_id: principal.user_id(),
             role: principal.role(),
             session_id: principal.session_id(),
+            device_id: principal.device_id(),
         })
     }
 }

@@ -37,11 +37,9 @@ in_aggregate_constructor = """
 Validate business rules in aggregate constructor:
 
 // crates/lending/domain/src/models/aggregates/loan.rs
-use std::collections::HashSet;
-
 use shared_kernel_domain::{Timestamp, UserId};
 
-use crate::constants::{MAX_LOAN_ITEMS, PRINT_BOOK_TITLE};
+use crate::constants::PRINT_BOOK_TITLE;
 use crate::errors::LoanError;
 use crate::models::entities::LoanItem;
 use crate::models::types::enums::{LoanKind, LoanStatus};
@@ -57,32 +55,8 @@ impl Loan {
         note: Option<String>,
         now: Timestamp,
     ) -> Result<Self, LoanError> {
-        // Business rule: Loan must have at least one item (the primary book comes first)
-        if items.is_empty() {
-            return Err(LoanError::ItemNotFound);
-        }
-
-        // Business rule: At most MAX_LOAN_ITEMS items, the primary book included
-        if items.len() > MAX_LOAN_ITEMS {
-            return Err(LoanError::TooManyItems(MAX_LOAN_ITEMS));
-        }
-
-        // Business rule: Total must not exceed maximum (integer minor units, one currency)
-        let total = Self::checked_total(&items)?;
-        if total.minor_units() > Self::MAX_TOTAL_MINOR {
-            return Err(LoanError::TotalExceedsLimit {
-                total_minor: total.minor_units(),
-                limit_minor: Self::MAX_TOTAL_MINOR,
-            });
-        }
-
-        // Business rule: Cannot have duplicate books
-        let mut book_ids = HashSet::new();
-        for item in &items {
-            if !book_ids.insert(item.book_id()) {
-                return Err(LoanError::DuplicateItem);
-            }
-        }
+        // Shared with reconstitution: item count, distinct books, currency and total limit.
+        let total = Self::validated_total(&items)?;
 
         Ok(Self {
             id,
@@ -108,72 +82,44 @@ impl Loan {
 """
 
 in_aggregate_methods = """
-Validate business rules in domain methods:
+Validate business rules in domain methods (the worked aggregate's, domain/models/aggregates.toml
+[example]):
 
 impl Loan {
     pub fn confirm(&mut self, now: Timestamp) -> Result<(), LoanError> {
-        // Business rule: Can only confirm requested loans
-        if self.status != LoanStatus::Requested {
-            return Err(LoanError::InvalidStatus {
-                status: self.status,
-            });
-        }
-
-        self.status = LoanStatus::Active;
-        self.updated_at = now;
-        self.version += 1;
-        Ok(())
+        // Business rule: only a requested loan is confirmed (the state machine, Loan::allows)
+        self.advance(LoanStatus::Active, now)
     }
 
     pub fn cancel(&mut self, reason: Option<String>, now: Timestamp) -> Result<(), LoanError> {
         // Business rule: only an open loan (requested, active or overdue) can be cancelled; a
-        // returned, closed or already cancelled loan cannot
-        if !matches!(
-            self.status,
-            LoanStatus::Requested | LoanStatus::Active | LoanStatus::Overdue
-        ) {
-            return Err(LoanError::InvalidStatus {
-                status: self.status,
-            });
-        }
-
-        // One timestamped transition that advances the version once, so the save updates the
-        // row the loan was loaded from and never takes the insert of a new loan
-        self.status = LoanStatus::Cancelled;
+        // returned, closed or already cancelled loan cannot. The one status change records the
+        // time and advances the version once, so the save updates the row the loan was loaded
+        // from and never takes the insert of a new loan
+        self.advance(LoanStatus::Cancelled, now)?;
         self.cancellation_reason = reason;
-        self.updated_at = now;
-        self.version += 1;
         Ok(())
     }
 
-    pub fn add_item(&mut self, item: LoanItem) -> Result<(), LoanError> {
-        // Business rule: Cannot modify active loans
+    pub fn add_item(&mut self, item: LoanItem, now: Timestamp) -> Result<(), LoanError> {
+        // Business rule: only a requested loan changes its items
         if self.status != LoanStatus::Requested {
             return Err(LoanError::InvalidStatus {
                 status: self.status,
             });
         }
 
-        // Business rule: Maximum number of items, the primary book included
-        if self.items.len() >= MAX_LOAN_ITEMS {
-            return Err(LoanError::TooManyItems(MAX_LOAN_ITEMS));
-        }
-
-        // Business rule: No duplicate books
-        if self
-            .items
-            .iter()
-            .any(|existing| existing.book_id() == item.book_id())
-        {
-            return Err(LoanError::DuplicateItem);
-        }
-
-        self.items.push(item);
+        let mut items = self.items.clone();
+        items.push(item);
+        let total = Self::validated_total(&items)?;
+        self.items = items;
+        self.total = total;
+        self.record_change(now);
         Ok(())
     }
 }
 
-✅ State transitions validated
+✅ State transitions validated, through the one status change (state_transition_validation)
 ✅ Business rules enforced on modification
 ✅ Clear error when rule violated
 """
@@ -181,7 +127,8 @@ impl Loan {
 [common_business_validations]
 
 state_transition_validation = """
-Validate that state transitions are allowed:
+Validate that state transitions are allowed: the table is a pure predicate that changes nothing,
+and one private method is the only place a status changes (the time and the version with it):
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LoanStatus {
@@ -194,33 +141,36 @@ pub enum LoanStatus {
 }
 
 impl Loan {
-    pub fn transition_to(&mut self, new_status: LoanStatus) -> Result<(), LoanError> {
+    pub fn allows(from: LoanStatus, to: LoanStatus) -> bool {
         use LoanStatus::*;
 
-        let valid_transition = matches!(
-            (self.status, new_status),
+        matches!(
+            (from, to),
             (Requested, Active)
                 | (Active, Overdue)
                 | (Active, Returned)
                 | (Overdue, Returned)
                 | (Returned, Closed)
                 | (Requested | Active | Overdue, Cancelled)
-        );
+        )
+    }
 
-        if !valid_transition {
+    fn advance(&mut self, to: LoanStatus, now: Timestamp) -> Result<(), LoanError> {
+        if !Self::allows(self.status, to) {
             return Err(LoanError::InvalidStatus {
                 status: self.status,
             });
         }
-
-        self.status = new_status;
+        self.status = to;
+        self.record_change(now);
         Ok(())
     }
 }
 
-✅ State machine enforced
-✅ Invalid transitions prevented
-✅ Explicit allowed paths
+✅ State machine enforced, as a predicate that changes nothing
+✅ Invalid transitions prevented, and a refused one changes nothing
+✅ Every status change through confirm, mark_overdue, mark_returned, close or cancel, each of
+   which calls advance, so the status, the time and the version change once
 """
 
 invariant_enforcement = """
@@ -228,44 +178,27 @@ Enforce aggregate invariants that must always hold:
 
 impl Loan {
     pub fn new(/* ... */) -> Result<Self, LoanError> {
-        // Invariant: Loan always has non-negative total (Money::new enforces >= 0)
-        let total = Self::calculate_total(&lines)?;
+        // Invariant: Loan always has at least one item
+        if items.is_empty() {
+            return Err(LoanError::ItemNotFound);
+        }
+
+        // Invariant: Loan always has a non-negative total (Money::new enforces >= 0), derived
+        // from the items (copies times each per-copy fine)
+        let total = Self::checked_total(&items)?;
         if total.minor_units() < 0 {
             return Err(LoanError::NegativeTotal(total.minor_units()));
         }
 
-        // Invariant: Loan always has at least one line
-        if lines.is_empty() {
-            return Err(LoanError::ItemNotFound);
-        }
-
-        // Invariant: All lines have positive copies
-        for line in &lines {
-            if line.copies() == 0 {
-                return Err(LoanError::InvalidCopies(line.copies()));
-            }
-        }
+        // Invariant: every item has 1..=MAX copies: Copies::new refused any other count before
+        // the item existed, so the aggregate never sees one
 
         Ok(Self { /* ... */ })
     }
 
-    // Ensure invariants maintained when modifying
-    pub fn add_line(&mut self, line: LoanItem) -> Result<(), LoanError> {
-        if line.copies() == 0 {
-            return Err(LoanError::InvalidCopies(line.copies()));
-        }
-
-        self.lines.push(line);
-
-        // Re-check total invariant before rolling back so the error carries the rejected total
-        let attempted_minor = self.calculate_current_total_minor();
-        if attempted_minor < 0 {
-            self.lines.pop();  // Rollback
-            return Err(LoanError::NegativeTotal(attempted_minor));
-        }
-
-        Ok(())
-    }
+    // Ensure invariants maintained when modifying: add_item derives the total of the new item
+    // list and checks it before anything changes, so a refused item leaves the loan as it was
+    // (aggregates.toml [example])
 }
 
 ✅ Invariants always maintained
@@ -276,18 +209,17 @@ business_rule_constraints = """
 Enforce domain-specific business rules:
 
 impl Loan {
-    const MAX_LINES: usize = 100;
-    const MAX_TOTAL_MINOR: i64 = 100_000_000;            // $1M in minor units
-    const MIN_TOTAL_FOR_FREE_RETURN_MINOR: i64 = 5_000;  // $50 in minor units
+    const MAX_TOTAL_MINOR: i64 = 100_000_000; // 1M in minor units
+    const MIN_TOTAL_FOR_FREE_RETURN_MINOR: i64 = 5_000; // 50 in minor units
 
     pub fn new(/* ... */) -> Result<Self, LoanError> {
-        // Business rule: Loan cannot exceed maximum lines
-        if lines.len() > Self::MAX_LINES {
-            return Err(LoanError::TooManyItems(Self::MAX_LINES));
+        // Business rule: Loan cannot exceed the maximum number of items (a domain constant)
+        if items.len() > MAX_LOAN_ITEMS {
+            return Err(LoanError::TooManyItems(MAX_LOAN_ITEMS));
         }
 
         // Business rule: Loan cannot exceed the maximum total (integer minor units)
-        let total = Self::calculate_total(&lines)?;
+        let total = Self::checked_total(&items)?;
         if total.minor_units() > Self::MAX_TOTAL_MINOR {
             return Err(LoanError::TotalExceedsLimit {
                 total_minor: total.minor_units(),
@@ -299,7 +231,7 @@ impl Loan {
     }
 
     pub fn is_eligible_for_free_return(&self) -> bool {
-        self.calculate_current_total().minor_units() >= Self::MIN_TOTAL_FOR_FREE_RETURN_MINOR
+        self.total().minor_units() >= Self::MIN_TOTAL_FOR_FREE_RETURN_MINOR
     }
 }
 
@@ -375,48 +307,17 @@ using_specifications = """
 Use Specification pattern for complex business rules:
 
 // crates/lending/domain/src/specifications/loan_can_be_returned_spec.rs
-use crate::constants::{MSG_ITEMS_OUT_OF_AVAILABILITY, MSG_NO_BRANCH_ADDRESS};
-
 pub struct LoanCanBeReturnedSpec;
 
 impl LoanCanBeReturnedSpec {
     pub fn is_satisfied_by(&self, loan: &Loan) -> bool {
-        loan.status() == LoanStatus::Active
-            && loan.has_member_branch()
-            && loan.all_items_in_availability()
-    }
-
-    pub fn why_not_satisfied(&self, loan: &Loan) -> Option<String> {
-        if loan.status() != LoanStatus::Active {
-            return Some(format!("Loan status is {}, not Active", loan.status()));
-        }
-
-        if !loan.has_member_branch() {
-            return Some(MSG_NO_BRANCH_ADDRESS.to_string());
-        }
-
-        if !loan.all_items_in_availability() {
-            return Some(MSG_ITEMS_OUT_OF_AVAILABILITY.to_string());
-        }
-
-        None
+        Loan::allows(loan.status(), LoanStatus::Returned)
     }
 }
 
-// Usage:
-impl Loan {
-    pub fn mark_returned(&mut self, now: Timestamp) -> Result<(), LoanError> {
-        let spec = LoanCanBeReturnedSpec;
-
-        if !spec.is_satisfied_by(self) {
-            return Err(LoanError::InvalidStatus { status: self.status });
-        }
-
-        self.status = LoanStatus::Returned;
-        self.handed_off_at = Some(now);
-        Ok(())
-    }
-}
+// A read-only caller can report eligibility. The changing operation enforces the same table,
+// then records the timestamp and version once (domain/models/aggregates.toml).
+let eligible = LoanCanBeReturnedSpec.is_satisfied_by(&loan);
 
 ✅ Complex rules encapsulated
 ✅ Reusable across aggregates
@@ -518,10 +419,11 @@ mod tests {
     fn test_cannot_add_duplicate_book() {
         let mut loan = Loan::test_default();
         let book_id = BookId::from_bytes([3; 16]);
+        let now = Timestamp::from_unix_millis(0);
 
-        loan.add_item(LoanItem::test_with_book(book_id)).unwrap();
+        loan.add_item(LoanItem::test_with_book(book_id), now).unwrap();
 
-        let result = loan.add_item(LoanItem::test_with_book(book_id));
+        let result = loan.add_item(LoanItem::test_with_book(book_id), now);
 
         assert!(result.is_err());
         assert_eq!(result.unwrap_err(), LoanError::DuplicateItem);
@@ -531,10 +433,12 @@ mod tests {
     fn test_state_transition_validation() {
         let mut loan = Loan::test_with_status(LoanStatus::Closed);
 
-        // Cannot transition from Closed to Active
-        let result = loan.transition_to(LoanStatus::Active);
+        // Cannot move from Closed to Active, and the refused change leaves the loan as it was
+        assert!(!Loan::allows(LoanStatus::Closed, LoanStatus::Active));
+        let result = loan.confirm(Timestamp::from_unix_millis(0));
 
         assert!(result.is_err());
+        assert_eq!(loan.status(), LoanStatus::Closed);
     }
 }
 
@@ -569,25 +473,28 @@ LoanError::InvalidStatus
 document_business_rules = """
 ✅ Document business rules in code:
 
-impl Loan {
-    /// Maximum number of borrowed items allowed in a loan.
-    ///
-    /// Business rule: Loans are limited to 100 lines to prevent
-    /// performance issues and ensure reasonable loan sizes.
-    const MAX_LINES: usize = 100;
+// crates/lending/domain/src/constants/loan_constants.rs
+/// Maximum number of borrowed items allowed in a loan, the primary book included.
+///
+/// Business rule: Loans are limited to 100 items to prevent
+/// performance issues and ensure reasonable loan sizes.
+pub const MAX_LOAN_ITEMS: usize = 100;
 
+// crates/lending/domain/src/models/aggregates/loan.rs
+impl Loan {
     /// Adds a borrowed item to the loan.
     ///
     /// # Business Rules
     ///
     /// - Loan must be in Requested status
-    /// - Cannot exceed MAX_LINES (100 lines)
+    /// - Cannot exceed MAX_LOAN_ITEMS (100 items, the primary book included)
     /// - Cannot add duplicate books
+    /// - The new total (copies times each per-copy fine) stays within MAX_TOTAL_MINOR
     ///
     /// # Errors
     ///
-    /// Returns error if any business rule is violated.
-    pub fn add_line(&mut self, line: LoanItem) -> Result<(), LoanError> {
+    /// Returns error if any business rule is violated; the loan is then unchanged.
+    pub fn add_item(&mut self, item: LoanItem, now: Timestamp) -> Result<(), LoanError> {
         // ...
     }
 }
@@ -622,15 +529,11 @@ pub async fn handle(&self, cmd: CreateLoanCommand) -> Result<LoanId, Application
 // crates/lending/domain/src/models/aggregates/loan.rs
 impl Loan {
     pub fn new(/* ... */) -> Result<Self, LoanError> {
-        if lines.len() > Self::MAX_LINES {
-            return Err(LoanError::TooManyItems(Self::MAX_LINES));
+        if items.len() > MAX_LOAN_ITEMS {
+            return Err(LoanError::TooManyItems(MAX_LOAN_ITEMS));
         }
 
-        for line in &lines {
-            if line.copies() == 0 {
-                return Err(LoanError::InvalidCopies(line.copies()));
-            }
-        }
+        // Each item's copies passed Copies::new (1..=MAX) before the item existed
 
         Ok(Self { /* ... */ })
     }
@@ -657,24 +560,32 @@ let mut loan = Loan {
     lines: vec![],  // ← Invalid!
 };
 
-✅ Make invalid state impossible:
+✅ Make invalid state impossible (the worked aggregate, domain/models/aggregates.toml [example]):
 
 pub struct Loan {
     id: LoanId,
-    lines: Vec<LoanItem>,  // ← Private
+    items: Vec<LoanItem>, // ← Private, like every other field
+    // ...
 }
 
 impl Loan {
-    pub fn new(id: LoanId, lines: Vec<LoanItem>) -> Result<Self, LoanError> {
-        if lines.is_empty() {
+    pub fn new(
+        id: LoanId,
+        user_id: UserId,
+        items: Vec<LoanItem>,
+        note: Option<String>,
+        now: Timestamp,
+    ) -> Result<Self, LoanError> {
+        if items.is_empty() {
             return Err(LoanError::ItemNotFound);
         }
+        // ... the other rules of in_aggregate_constructor
 
-        Ok(Self { id, lines })  // ← Guaranteed valid
+        Ok(Self { /* ... */ }) // ← Guaranteed valid
     }
 
-    pub fn lines(&self) -> &[LoanItem] {
-        &self.lines
+    pub fn items(&self) -> &[LoanItem] {
+        &self.items
     }
 }
 

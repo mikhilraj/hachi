@@ -29,11 +29,11 @@ type = "list"
 item_prefix = "- "
 description = "Overview of database operations and query patterns used in this implementation. List the types of SQL operations (INSERT, UPDATE, SELECT, DELETE), any special query techniques (JOINs, CTEs, window functions), and the overall approach to database interaction."
 example = """
-- INSERT operations for new loans with RETURNING clause
-- UPDATE operations with optimistic locking using version field
-- SELECT operations with JOIN for efficient loan item loading
-- Soft DELETE operations preserving audit trail
-- Batch operations for loan items to reduce database round-trips
+- INSERT operations for new loans (version 0 only; an existing id is a Conflict)
+- UPDATE operations filtered by id, owner and the loaded version (optimistic locking)
+- SELECT of the roots, then of their loan_lines, inside one read snapshot
+- DELETE of the owner's loan, its loan_lines cascading
+- Line rows replaced inside the save transaction, in the aggregate's order
 """
 
 # Section 3: Transaction Management
@@ -43,7 +43,7 @@ name = "Transaction Management"
 required = true
 type = "text"
 description = "Explanation of how transactions are handled and when they are used. Describe which operations are transactional, how transactions are scoped, how rollback is handled, what isolation levels are used, and how optimistic or pessimistic locking is implemented."
-example = "save() uses explicit transactions for atomic loan + items persistence. find operations use connection pool without transactions (read-only). Optimistic locking prevents concurrent update conflicts using version field. Automatic rollback on errors within transactional methods. All loan modifications are atomic - either all changes commit together or all rollback."
+example = "save() uses explicit transactions for atomic loan + lines persistence. Every read (find_by_id, find_by_account, find_by_status, list) opens one REPEATABLE READ, READ ONLY snapshot through read_snapshot and loads the root rows and their loan_lines inside it through reconstitute(&mut tx, root), so a save committed in between is seen whole or not at all; reads never split across pool statements. Optimistic locking prevents concurrent update conflicts using the version field. Automatic rollback on errors within transactional methods. All loan modifications are atomic - either all changes commit together or all rollback."
 
 # Section 4: Data Mapping Strategy
 [[sections]]
@@ -52,7 +52,7 @@ name = "Data Mapping Strategy"
 required = true
 type = "text"
 description = "Detailed approach for converting between domain and persistence models. Explain the mapping pattern used (e.g., TryFrom traits), how errors during mapping are handled, what intermediate representations exist, and how nested objects and collections are mapped."
-example = "LoanEntityModel as intermediate representation between domain and database. TryFrom trait for domain Loan → LoanEntityModel conversion. TryFrom trait for database Row → LoanEntityModel → domain Loan conversion. Separate mapping for nested loan items collection. Error propagation during mapping failures with proper error context."
+example = "LoanPersistenceModel (the loans row) and LoanLineModel (each loan_lines row) as intermediate representations between domain and database, each with a hand-written FromRow. LoanPersistenceFactory::to_persistence(owner, &loan) for domain → row, and the fallible root.to_domain(lines) (LoanPersistenceFactory::from_persistence) for rows → domain Loan, the lines first rebuilt with item_from_persistence. A row the domain cannot read is logged and reported as RepositoryError::Unavailable."
 
 # Section 5: Connection Management
 [[sections]]
@@ -110,10 +110,10 @@ item_format = "`{method_name}`: {database_operation_summary}"
 description = "Summary of implemented methods focusing on their database operations and technical implementation approach. Describe what database operations each method performs and key technical aspects."
 example = """
 `new`: Initializes repository with connection pool
-`save`: Transactional insert/update with batch item handling
-`find_by_id`: Single query with JOIN for loan and items
-`find_by_account_id`: Indexed query with pagination support
-`delete`: Soft delete with timestamp and status update
+`save`: Transactional insert or owner- and version-filtered update, then the line rows
+`find_by_id`: The root and its lines from one read snapshot
+`find_by_account`: The owner's roots and their lines from one read snapshot
+`delete`: Owner-scoped delete; the line rows cascade
 `exists`: Lightweight query checking only existence
 """
 

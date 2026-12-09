@@ -80,7 +80,7 @@ external = [
     "shared_identity_application::errors::SessionError",
     "shared_identity_application::ports::SessionVerifier",
     "shared_identity_application::ports::RateLimitBucketStore",
-    "shared_observability_application::StructuredLogger",
+    "shared_observability_application::{RequestSpan, StructuredLogger}",
     "shared_web_presentation::axum::{extract::{ConnectInfo, Request, State}, http::{header, HeaderName, HeaderValue, StatusCode}, middleware::Next, response::Response}",
 ]
 
@@ -133,7 +133,7 @@ use shared_id_application::IdFactory;
 use shared_identity_application::dtos::{BearerToken, Principal};
 use shared_identity_application::errors::SessionError;
 use shared_identity_application::ports::{RateLimitBucketStore, SessionVerifier};
-use shared_observability_application::StructuredLogger;
+use shared_observability_application::{RequestSpan, StructuredLogger};
 use shared_serialization_presentation::from_json;
 use shared_web_presentation::axum::{
     body::{Body, to_bytes},
@@ -639,94 +639,106 @@ pub async fn auth_middleware(
 }
 
 /*
-Purpose: Unit type naming the correlation-id middleware (in this backend
+Purpose: State of the correlation-id middleware (in this backend
 crates/shared/identity/presentation/src/middleware/correlation_id_middleware.rs,
-observability-correlation.toml [correlation_id_rules]). The per-request work is done by
-correlation_id_middleware, registered with
-shared_web_presentation::axum::middleware::from_fn_with_state over the
-IdFactory port: it reads the HEADER_CORRELATION_ID request header (X-Correlation-Id, which rust-sdk
-mints once per operation and keeps across retries), mints an id through IdFactory only when the
-header is absent or is not hyphenated uuid text, stores the kernel's CorrelationId in the request
-extensions, and sets the same id on every response, success or error, so the client, the logs and
-every layer of the server share one id per operation. The struct holds no configuration.
+observability-correlation.toml [correlation_id_rules] and [span_rules]). The per-request work is
+done by correlation_id_middleware, registered with
+shared_web_presentation::axum::middleware::from_fn_with_state over this state: it reads the
+HEADER_CORRELATION_ID request header (X-Correlation-Id, which rust-sdk mints once per operation and
+keeps across retries), mints an id through the IdFactory port only when the header is absent or is
+not hyphenated uuid text, stores the kernel's CorrelationId in the request extensions, runs the
+rest of the chain inside the request span (the RequestSpan port, whose correlation_id field every
+log line of the request carries), and sets the same id on every response, success or error, so the
+client, the logs and every layer of the server share one id per operation.
 
-Middleware Type: Correlation middleware - correlation id propagation, minting only as a fallback (a
-webhook, the staff console, a health probe).
+Middleware Type: Correlation middleware - correlation id propagation and the request span, minting
+only as a fallback (a webhook, the staff console, a health probe).
 
 Execution Order: Outermost: it runs before logging and every other layer, so all of them, the
-request span the logging middleware opens, and the handler see the id.
+request logger registered just inside it, and the handler run inside the span and see the id.
 
 Request Processing: correlation_id_middleware parses HEADER_CORRELATION_ID with
-shared_id_application::parse
-into CorrelationId::from_bytes; a missing or malformed header gets
-CorrelationId::from_bytes(ids.new_id()). It inserts the CorrelationId into the request extensions.
+shared_id_application::parse into CorrelationId::from_bytes; a missing or malformed header gets
+CorrelationId::from_bytes(ids.new_id()). It inserts the CorrelationId into the request extensions
+and runs next.run(request) through RequestSpan::instrument with the id's hyphenated text.
 
 Response Processing: Sets HEADER_CORRELATION_ID to the id's hyphenated uuid text on the response.
 
 Error Handling: Nothing is rejected: a missing or malformed header just gets a minted id, and the
 header is set only when its name and value convert, so the middleware never panics.
 
-Configuration: None
+Configuration: ids, the IdFactory port, and spans, the RequestSpan port, both built by the
+composition root (bootstrap/state.rs).
 
-State Management: Stateless: a unit struct; the IdFactory port comes from the router state, and the
-id lives in the request extensions for the duration of the request.
+State Management: Immutable after construction: two shared ports; the id lives in the request
+extensions and the span for the duration of the request.
 
-Thread Safety: A unit struct is Send + Sync; the IdFactory port is Send + Sync and shared by Arc.
+Thread Safety: Both ports are Send + Sync and shared by Arc, so the state is Send + Sync and cheap
+to clone into the router.
 
 Testing Support: With a fixed IdFactory, send a request without the header and assert the response
 carries the minted id; send one with a valid X-Correlation-Id and assert the response echoes it and
 a stub handler read the same CorrelationId; send a malformed one and assert the minted id replaces
-it.
+it; with a recording tracing subscriber and TracingRequestSpan, assert an event the handler logs
+carries the same correlation_id.
 
-Usage Context: Applied to the whole application router as the outermost layer; the Correlation
-extractor (extractors) reads what it stores.
+Usage Context: Applied to the whole application router as the outermost layer (bootstrap/router.rs);
+the Correlation extractor (extractors) reads what it stores.
 
 Security Considerations: Only hyphenated uuid text is taken from the client, so no free client text
-reaches the logs through this header; a correlation id carries no personal data and is never derived
-from one.
+reaches the logs or the span through this header; a correlation id carries no personal data and is
+never derived from one.
 
-Fields Overview: No fields: CorrelationIdMiddleware is a unit struct.
+Fields Overview: ids: Arc<dyn IdFactory>, the port a missing id is minted with; spans:
+Arc<dyn RequestSpan<Response>>, the port the rest of the chain runs inside.
 
 Generics: None
 Lifetimes: None
 
 Created_on: 29th-Sep-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 9th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tech Lead
 Review_date: N/A
 Domain_expert: Platform Architect
 Related_tickets: N/A
 */
-#[derive(Clone, Default)]
-pub struct CorrelationIdMiddleware;
+#[derive(Clone)]
+pub struct CorrelationIdMiddleware {
+    /// The IdFactory port a missing or malformed correlation id is minted with
+    ids: Arc<dyn IdFactory>,
+
+    /// The RequestSpan port the rest of the chain runs inside (correlation_id on every log line)
+    spans: Arc<dyn RequestSpan<Response>>,
+}
 
 /*
-Purpose: Inherent impl of CorrelationIdMiddleware providing its only method, the constructor new().
-The middleware carries no configuration, so new() returns the unit value; the composition root calls
-it when it assembles the middleware stack. The correlation handling itself is not a method of this
-impl: it is the free correlation_id_middleware function, because axum's from_fn_with_state takes a
-plain async function of (State, Request, Next).
+Purpose: Inherent impl of CorrelationIdMiddleware providing its only method, the constructor
+new(ids, spans). The composition root calls it with the IdFactory and RequestSpan adapters when it
+assembles the middleware stack. The correlation handling itself is not a method of this impl: it is
+the free correlation_id_middleware function, because axum's from_fn_with_state takes a plain async
+function of (State, Request, Next).
 
-Implementation Type: Inherent impl - provides the constructor new().
+Implementation Type: Inherent impl - provides the constructor new(ids, spans).
 
 Methods Overview:
-- `new()`: returns the middleware value; there is no configuration to take
+- `new(ids, spans)`: stores the two injected ports
 
-Constructor Pattern: new() takes nothing and returns Self; there is nothing to validate.
+Constructor Pattern: new(ids, spans) takes the two ports and returns Self; there is nothing to
+validate.
 
 Trait Implementation: N/A - inherent impl, no trait
 
-State Management: Stateless: new() builds a unit value.
+State Management: Immutable shared handles to the two ports.
 
-Error Handling: new() cannot fail; the impl has no other method.
+Error Handling: new(ids, spans) cannot fail; the impl has no other method.
 
 Async Implementation: N/A - synchronous implementation only
 
-Testing Support: CorrelationIdMiddleware::new() needs no setup, so tests construct it directly.
+Testing Support: new(Arc::new(FixedIds), Arc::new(TracingRequestSpan)) in a test.
 
-Thread Safety: new() touches no shared state and can be called from any thread.
+Thread Safety: new touches no shared mutable state and can be called from any thread.
 
 Generics: None
 Lifetimes: None
@@ -735,16 +747,16 @@ Associated Types: None
 
 Trait Bounds: None
 
-Related Traits: Clone is derived on the struct, so the value can be copied into every router that
-needs it.
+Related Traits: Clone is derived on the struct, so the Arc handles can be copied into router state.
 
-Usage Example: `let middleware = CorrelationIdMiddleware::new();` in the composition root, next to
-`router.layer(from_fn_with_state(id_factory.clone(), correlation_id_middleware))`.
+Usage Example: `let correlation = Arc::new(CorrelationIdMiddleware::new(ids, spans));` in the
+composition root, next to
+`router.layer(from_fn_with_state(correlation, correlation_id_middleware))`.
 
 Created_on: 29th-Sep-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 9th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tech Lead
 Review_date: N/A
 Domain_expert: Platform Architect
@@ -752,14 +764,13 @@ Related_tickets: N/A
 */
 impl CorrelationIdMiddleware {
     /*
-    Purpose: Creates the CorrelationIdMiddleware value. The struct is a unit struct with no
-    settings, so new() returns Self without reading configuration or doing any I/O; it exists so the
-    composition root constructs every middleware the same way, and so settings can be added later
-    without changing the call sites that build the middleware stack.
+    Purpose: Creates the CorrelationIdMiddleware around the injected IdFactory and RequestSpan
+    ports, so the composition root wires every middleware with explicit dependencies and
+    presentation never imports tracing directly (S-65).
 
     Middleware Operation: No request or response processing: construction only.
 
-    Algorithm: Straightforward implementation: returns Self.
+    Algorithm: Straightforward implementation: stores ids and spans in Self.
 
     Request Inspection: N/A - constructor; it inspects no request
 
@@ -777,17 +788,19 @@ impl CorrelationIdMiddleware {
 
     Side Effects: None
 
-    Pre/Post Conditions: Pre: none. Post: a CorrelationIdMiddleware value.
+    Pre/Post Conditions: Pre: both ports are wired. Post: a CorrelationIdMiddleware holding them.
 
     Thread Safety: Pure; callable from any thread.
 
-    Idempotency: Idempotent: every call returns an equal value.
+    Idempotency: Idempotent for the same port handles.
 
-    Testing Support: No setup: `CorrelationIdMiddleware::new()` in a test.
+    Testing Support: Pass a fixed IdFactory and a RequestSpan adapter.
 
-    Parameters: None
+    Parameters:
+    - `ids`: Arc<dyn IdFactory>, the port a missing correlation id is minted with
+    - `spans`: Arc<dyn RequestSpan<Response>>, the port the rest of the chain runs inside
 
-    Returns: Self, the unit CorrelationIdMiddleware.
+    Returns: Self, the configured CorrelationIdMiddleware.
 
     Panics: None
 
@@ -798,27 +811,29 @@ impl CorrelationIdMiddleware {
 
     Created_on: 29th-Sep-2026
     Created_by: Rusty
-    Updated_on: N/A
-    Updated_by: N/A
+    Updated_on: 9th-Dec-2026
+    Updated_by: Rusty
     Reviewed_by: Tech Lead
     Review_date: N/A
     Domain_expert: Platform Architect
     Related_tickets: N/A
     */
-    pub fn new() -> Self {
-        Self
+    pub fn new(ids: Arc<dyn IdFactory>, spans: Arc<dyn RequestSpan<Response>>) -> Self {
+        Self { ids, spans }
     }
 }
 
 /*
-Description: Gives every request its correlation id: it parses the HEADER_CORRELATION_ID request
-header into the kernel's CorrelationId, mints one through the IdFactory port when the header is
-absent or is not hyphenated uuid text, inserts it into the request extensions for the extractors,
-the request span and the handlers, runs the rest of the chain, and sets the same id, as hyphenated
-uuid text, on the response.
+Description: Gives every request its correlation id and its span: it parses the
+HEADER_CORRELATION_ID request header into the kernel's CorrelationId, mints one through the
+IdFactory port when the header is absent or is not hyphenated uuid text, inserts it into the
+request extensions for the extractors and the handlers, runs the rest of the chain inside the
+request span through the RequestSpan port (so the request logger, the services and the adapters
+log with the same correlation_id), and sets the same id, as hyphenated uuid text, on the response.
 
 Parameters:
-`ids` - the IdFactory port from the router state (from_fn_with_state)
+`state` - the CorrelationIdMiddleware holding the IdFactory and RequestSpan ports
+(from_fn_with_state)
 `request` - the incoming request; its extensions receive the CorrelationId
 `next` - the rest of the middleware chain and the handler
 
@@ -828,23 +843,23 @@ Errors: None - infallible: a missing or malformed header gets a minted id, and t
 is set only when its name and value convert (HeaderName::from_static takes lowercase names only, so
 the mixed-case wire constant goes through TryFrom)
 
-Side Effects: None - builds values only (it changes only the request it owns and the response it
-returns)
+Side Effects: Opens the request span through the RequestSpan port for the duration of the chain;
+otherwise builds values only (it changes only the request it owns and the response it returns)
 
 Generics: None
 Lifetimes: None
 
 Created_on: 29th-Sep-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 9th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tech Lead
 Review_date: N/A
 Domain_expert: Platform Architect
 Related_tickets: N/A
 */
 pub async fn correlation_id_middleware(
-    State(ids): State<Arc<dyn IdFactory>>,
+    State(state): State<Arc<CorrelationIdMiddleware>>,
     mut request: Request,
     next: Next,
 ) -> Response {
@@ -855,13 +870,19 @@ pub async fn correlation_id_middleware(
         .and_then(|value| value.to_str().ok())
         .and_then(|text| shared_id_application::parse(text).ok())
         .map(CorrelationId::from_bytes)
-        .unwrap_or_else(|| CorrelationId::from_bytes(ids.new_id()));
+        .unwrap_or_else(|| CorrelationId::from_bytes(state.ids.new_id()));
     let header_text = shared_id_application::to_hyphenated(correlation_id.as_bytes());
 
-    // Hand the id to the extractors, the request span and the handler
+    // Hand the id to the extractors and the handler
     request.extensions_mut().insert(correlation_id);
 
-    let mut response = next.run(request).await;
+    // The rest of the chain runs inside the request span: every log line of the request, the
+    // request logger's included, carries this correlation_id (observability-correlation.toml
+    // [span_rules] backend)
+    let mut response = state
+        .spans
+        .instrument(&header_text, Box::pin(next.run(request)))
+        .await;
 
     // Echo the id on every response, success or error
     if let (Ok(name), Ok(value)) = (
@@ -1612,6 +1633,168 @@ pub async fn compression_middleware(request: Request, next: Next) -> Response {
     // Compression is a tower-http layer at the router; this function stays a
     // pass-through so the stack has one named seam.
 
+    response
+}
+"""
+
+
+idempotency_middleware_example = """
+// crates/user/presentation/src/middleware/idempotency_middleware.rs
+// The POST de-duplication of the client routes (wire-contract.toml [errors] idempotency,
+// _cross_target wire-contract.toml [idempotency]; in this backend the file is
+// shared-identity-presentation's middleware/idempotency_middleware.rs). It runs inside the bearer
+// check and the rate limiter, so every key is scoped to the verified session's device.
+use std::sync::Arc;
+
+use shared_api_application::constants::{
+    ERR_BACKEND_UNAVAILABLE, ERR_IDEMPOTENCY_CONFLICT, ERR_UNAUTHENTICATED, HEADER_IDEMPOTENCY_KEY,
+    MAX_JSON_BODY_BYTES,
+};
+use shared_common_application::ports::{IdempotencyClaim, IdempotencyStore};
+use shared_crypto_application::Hasher;
+use shared_identity_application::dtos::Principal;
+use shared_web_presentation::axum::{
+    body::{Body, to_bytes},
+    extract::{Request, State},
+    http::{HeaderValue, Method, StatusCode, header},
+    middleware::Next,
+    response::{IntoResponse, Response},
+};
+use user_application::errors::ValidationError;
+
+use crate::constants::server_constants::{JSON_CONTENT_TYPE, MSG_INVALID_IDEMPOTENCY_KEY};
+use crate::responses::errors::ApiError;
+
+/// Whether a route group's answers may be replayed (_cross_target wire-contract.toml
+/// [idempotency] credential_responses).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReplayPolicy {
+    /// The same key and body replay the stored answer
+    Replay,
+    /// A route that answers with a one-time credential: no copy is kept, and the same key and
+    /// body answer 409 IDEMPOTENCY_CONFLICT, as another body does
+    NoCopy,
+}
+
+/// The state of idempotency_middleware: the record store, the hasher of the request fingerprint
+/// and the route group's replay policy, built by the composition root (src/server/ wiring).
+#[derive(Clone)]
+pub struct IdempotencyMiddleware {
+    /// The (device, Idempotency-Key) records of the window
+    store: Arc<dyn IdempotencyStore>,
+    /// The SHA-256 of the route path and the body (shared_crypto_application::Hasher)
+    hasher: Arc<dyn Hasher>,
+    /// Replay for an ordinary POST, NoCopy for a credential route
+    policy: ReplayPolicy,
+}
+
+impl IdempotencyMiddleware {
+    pub fn new(
+        store: Arc<dyn IdempotencyStore>,
+        hasher: Arc<dyn Hasher>,
+        policy: ReplayPolicy,
+    ) -> Self {
+        Self {
+            store,
+            hasher,
+            policy,
+        }
+    }
+}
+
+/// Runs every POST once per (device, Idempotency-Key): the first request claims the key and its
+/// answer is recorded; the same key and body replay that answer (Replay), and a different body,
+/// another route, a request still running, or a repeat on a credential route (NoCopy) answer 409
+/// IDEMPOTENCY_CONFLICT without running the handler. A 5xx is no answer: the key is given back,
+/// so a retry runs again. A missing or malformed key is 400 VALIDATION_FAILED, a store outage 503.
+pub async fn idempotency_middleware(
+    State(state): State<Arc<IdempotencyMiddleware>>,
+    request: Request,
+    next: Next,
+) -> Result<Response, ApiError> {
+    // Only a POST is an operation the client retries under its key
+    if request.method() != Method::POST {
+        return Ok(next.run(request).await);
+    }
+    // The key belongs to the verified session's device: auth_middleware ran first
+    let device = request
+        .extensions()
+        .get::<Principal>()
+        .map(Principal::device_id)
+        .ok_or(ApiError::Unauthorized {
+            code: ERR_UNAUTHENTICATED,
+        })?;
+    // The uuid the sdk minted once for the operation, in its canonical hyphenated text
+    let key = request
+        .headers()
+        .get(HEADER_IDEMPOTENCY_KEY)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|text| shared_id_application::parse(text).ok())
+        .map(|bytes| shared_id_application::to_hyphenated(&bytes))
+        .ok_or_else(|| ValidationError::new(HEADER_IDEMPOTENCY_KEY, MSG_INVALID_IDEMPOTENCY_KEY))?;
+
+    // The body is read once, within the JSON limit, and handed on unchanged; the fingerprint
+    // covers the route path and the body, so another route or body under the key is a conflict
+    let (parts, body) = request.into_parts();
+    let bytes = to_bytes(body, MAX_JSON_BODY_BYTES).await.map_err(|_| {
+        ApiError::PayloadTooLarge(u64::try_from(MAX_JSON_BODY_BYTES).unwrap_or(u64::MAX))
+    })?;
+    let route = state.hasher.sha256(parts.uri.path().as_bytes());
+    let body_hash = state.hasher.sha256(&[route.as_slice(), &bytes].concat());
+
+    let unavailable = |_| ApiError::ServiceUnavailable {
+        code: ERR_BACKEND_UNAVAILABLE,
+    };
+    let claim = state.store.claim(device, &key, body_hash).await;
+    let claim_id = match claim.map_err(unavailable)? {
+        IdempotencyClaim::Claimed { claim_id } => claim_id,
+        IdempotencyClaim::Answered {
+            status,
+            body: Some(body),
+        } if state.policy == ReplayPolicy::Replay => return Ok(replay(status, body)),
+        IdempotencyClaim::Answered { .. } | IdempotencyClaim::Conflict => {
+            return Err(ApiError::Conflict {
+                code: ERR_IDEMPOTENCY_CONFLICT,
+            });
+        }
+    };
+
+    let response = next
+        .run(Request::from_parts(parts, Body::from(bytes)))
+        .await;
+    if response.status().is_server_error() {
+        // No answer: the key is given back so a retry runs again. A failed release is logged by
+        // the store and leaves the key held until its window ends; the 5xx still reaches the
+        // client
+        let _released = state.store.release(device, &key, claim_id).await;
+        return Ok(response);
+    }
+
+    // The answer is recorded: its status always, its body only where it may be replayed. A failed
+    // record is logged by the store and leaves the key held, so a retry answers 409 and never
+    // runs the operation twice, while this answer still reaches the client
+    let (parts, body) = response.into_parts();
+    let bytes = to_bytes(body, MAX_JSON_BODY_BYTES)
+        .await
+        .map_err(|_| ApiError::InternalServerError)?;
+    let stored = match state.policy {
+        ReplayPolicy::Replay => Some(bytes.as_ref()),
+        ReplayPolicy::NoCopy => None,
+    };
+    let _recorded = state
+        .store
+        .complete(device, &key, claim_id, parts.status.as_u16(), stored)
+        .await;
+    Ok(Response::from_parts(parts, Body::from(bytes)))
+}
+
+/// The stored answer as the first request received it: its status and its JSON envelope.
+fn replay(status: u16, body: Vec<u8>) -> Response {
+    let status = StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    let mut response = (status, body).into_response();
+    if let Ok(value) = HeaderValue::try_from(JSON_CONTENT_TYPE) {
+        response.headers_mut().insert(header::CONTENT_TYPE, value);
+    }
     response
 }
 """

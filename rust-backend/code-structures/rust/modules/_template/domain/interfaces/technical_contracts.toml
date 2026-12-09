@@ -55,7 +55,11 @@ accessor_pattern = "pub_field"
 [[methods.common]]
 name = "{operation}"
 visibility = "pub"
-signature = "fn {operation}(&self, {params}) -> impl std::future::Future<Output = Result<{ReturnType}, RepositoryError>> + Send"
+signature = """
+fn {operation}(
+    &self,
+    {params},
+) -> impl std::future::Future<Output = Result<{ReturnType}, RepositoryError>> + Send"""
 description = "Performs technical operation"
 
 [[methods.common]]
@@ -669,6 +673,106 @@ pub trait EventPublisherPort: Send + Sync {
 }
 
 /*
+Description: Technical contract that encodes one kind of domain event into the payload text
+EventPublisherPort sends. Neither domain events nor application code carry serde (S-65), so the
+handler that raised an event passes it to this port, implemented in infrastructure over
+shared_serialization_infrastructure, and publishes the returned text under the event's own
+event_type(). One implementation encodes one event type; the payload's shape is the contract its
+subscribers read.
+
+Technical Requirements:
+- The payload holds the event's fields only, in the encoding every subscriber of its type reads
+- A value the encoder cannot represent is RepositoryError::Unavailable, never a partial payload
+- The serializer is reached through its dependency owner (shared_serialization_infrastructure)
+
+Contract Guarantees:
+- The same event always encodes to the same payload
+- A payload carries ids, money and times only: no personal text and no credential
+- Failures are RepositoryError variants only, never technical strings
+
+Implementation Responsibilities:
+- Encode through shared_serialization_infrastructure, never a serialization crate directly
+- Log the technical cause of a failure through shared_observability_infrastructure
+
+Usage Context:
+- Command handlers that save an aggregate and then publish the event its change raised
+  (design-rules/application/orchestration/handlers.toml [example])
+- Tests, which use an in-memory implementation that records the events instead
+
+Methods:
+- serialize: Encodes one event into its payload text
+
+Generics: E - the domain event one implementation encodes (LoanCreated)
+Lifetimes: None
+
+Created_on: 9th-Dec-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+pub trait EventSerializerPort<E>: Send + Sync {
+    /*
+    Description: Encode one domain event into the payload text EventPublisherPort::publish sends
+    under the event's type, before anything is published, so a failed encoding publishes nothing.
+
+    Algorithm: Encode the event's fields and return the text
+    1. Map the event's typed fields to their encoded values (ids as text, money in minor units)
+    2. Encode them through shared_serialization_infrastructure and return the text
+
+    Technical Requirements:
+    - The payload is the encoding its subscribers read, field for field
+    - The same event always gives the same text
+
+    Validation Steps:
+    1. Check that every field encodes, else return RepositoryError::Unavailable
+
+    Side Effects:
+    - A failed encoding is logged through shared_observability_infrastructure
+
+    Technical Errors:
+    - RepositoryError::Unavailable - The event could not be encoded; the cause is logged via
+      shared_observability_infrastructure
+
+    Pre-conditions:
+    - event is a domain event the module raised for a change it has stored
+
+    Post-conditions:
+    - On Ok, the text is ready for EventPublisherPort::publish under event.event_type()
+
+    Performance: O(n) in the size of the event
+
+    Thread Safety: Thread-safe (can be called concurrently); it holds no mutable state
+
+    Technical Impact: The one place an event becomes text, so the application stays serde-free
+
+    Technical Standards: The serialization facade of the infrastructure layer (S-65)
+
+    Parameters:
+    - self: Reference to the serializer implementation
+    - event: The domain event to encode
+
+    Returns: The payload text, or RepositoryError::Unavailable when the event cannot be encoded
+
+    Generics: None
+    Lifetimes: None
+
+    Created_on: 9th-Dec-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Product Owner
+    Related_tickets: N/A
+    */
+    fn serialize(&self, event: &E) -> Result<String, RepositoryError>;
+}
+
+/*
 Description: Technical contract for storing files as bytes under keys, together with their content
 type: object storage (S3 or a compatible service) or the local filesystem behind one trait. The
 domain names files by key only and never sees buckets, paths or credentials, which stay in the
@@ -941,5 +1045,61 @@ pub trait WebSearch: Send + Sync {
 
 pub trait DynPlugin: Send + Sync {
     fn run<'a>(&'a self, input: &'a PluginInput) -> BoxFuture<'a, Result<(), PluginError>>;
+}
+"""
+
+
+idempotency_store_port_example = """
+// crates/shared/common/domain/src/interfaces/technical_contracts/idempotency_store.rs
+// The idempotency records of every POST (design-rules/_cross_cutting/boundaries/wire-contract.toml
+// [errors] idempotency, D14): one per (device, Idempotency-Key) for the window of _cross_target
+// wire-contract.toml [idempotency], holding the request's body hash and, once its first request
+// answered, that answer. Object-safe (BoxFuture) because IdempotencyMiddleware holds it as
+// Arc<dyn IdempotencyStore>; shared_common_application::ports re-exports it for presentation.
+use shared_kernel_domain::{BoxFuture, DeviceId};
+
+use crate::errors::RepositoryError;
+
+/// What claiming a key finds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IdempotencyClaim {
+    /// The key is new, or its record outlived the window: the request runs, then complete records
+    /// its answer, or release gives the key back when it did not answer
+    Claimed { claim_id: i64 },
+    /// The same key with the same body answered before: its status, and its body unless the route
+    /// keeps no copy of a one-time credential (None)
+    Answered { status: u16, body: Option<Vec<u8>> },
+    /// The key is held by a different body, or by the same body still running
+    Conflict,
+}
+
+pub trait IdempotencyStore: Send + Sync {
+    /// Claims (device, key) for body_hash in one atomic statement, so of two concurrent requests
+    /// with one key only one runs; otherwise reports what the key holds.
+    fn claim<'a>(
+        &'a self,
+        device: DeviceId,
+        key: &'a str,
+        body_hash: [u8; 32],
+    ) -> BoxFuture<'a, Result<IdempotencyClaim, RepositoryError>>;
+
+    /// Records the answer of a claimed key: its status, and its body unless the route answers
+    /// with a one-time credential (None keeps no copy).
+    fn complete<'a>(
+        &'a self,
+        device: DeviceId,
+        key: &'a str,
+        claim_id: i64,
+        status: u16,
+        body: Option<&'a [u8]>,
+    ) -> BoxFuture<'a, Result<(), RepositoryError>>;
+
+    /// Gives a claimed key back when its request did not answer (a 5xx), so a retry runs again.
+    fn release<'a>(
+        &'a self,
+        device: DeviceId,
+        key: &'a str,
+        claim_id: i64,
+    ) -> BoxFuture<'a, Result<(), RepositoryError>>;
 }
 """

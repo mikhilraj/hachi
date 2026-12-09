@@ -145,8 +145,8 @@ reason length and builds a CancelLoansCommand. --yes (skip the confirmation) and
 output) steer the terminal and are read by CancelLoansCliHandler before the conversion; --config is
 read by the binary.
 Command: bin cancel_loans (src/bin/cancel_loans.rs), e.g.
-cancel_loans --account 7c9e6679-7425-40de-944b-e07fc1f90ae7
---loan 550e8400-e29b-41d4-a716-446655440000 --reason 'account request'
+cancel_loans --account 7c9e6679-7425-40de-944b-e07fc1f90ae7 \\
+    --loan 550e8400-e29b-41d4-a716-446655440000 --reason 'account request'
 cancel_loans --account 7c9e6679-7425-40de-944b-e07fc1f90ae7 --yes --jsonl
 
 Target Message: CancelLoansCommand, built by CancelLoansCommand::new(loan_id, account_id,
@@ -222,8 +222,10 @@ collecting every rejected value as a ValidationError named by its flag.
 Implementation Type: Inherent impl: parse(arguments) and into_command(self)
 
 Parse Method: parse(arguments): (1) split each argument at INLINE_VALUE_SEPARATOR into flag and
-inline value, (2) read a value flag from the inline value or the next argument (missing: Usage
-with MSG_EXPECTS_A_VALUE), (3) reject a value on a switch (Usage with MSG_TAKES_NO_VALUE), (4)
+inline value, (2) read a value flag from the inline value or the next argument, which is never one
+of the command's own flags (missing, or a flag such as --reason --loan=ID: Usage with
+MSG_EXPECTS_A_VALUE; flag-shaped text goes inline, --reason=--loan), (3) reject a value on a
+switch (Usage with MSG_TAKES_NO_VALUE), (4)
 return Help(USAGE) on a bare -h/--help, which is a switch too, so --help=x is that same Usage,
 (5) reject any other argument (Usage with MSG_UNKNOWN_ARGUMENT), (6) after the loop require
 --account (Usage with MSG_ACCOUNT_REQUIRED).
@@ -238,11 +240,14 @@ returns Vec<ValidationError>; CancelLoansCliHandler propagates it with ? through
 From<Vec<ValidationError>> (exit 2, one 'error: <flag>: <message>' line per rejected flag).
 
 Helper Methods: parse_id(flag, raw, errors) -> Option<[u8; 16]>, a private free function of this
-file wrapping shared_id_application::parse and recording a ValidationError named by the flag
+file wrapping shared_id_application::parse and recording a ValidationError named by the flag;
+is_flag(argument) -> bool, true for one of the command's flags, so parse never takes one as a
+separate value
 
 Testing Support: Unit tests in the same file: parse of --loan without --account is Usage
 (MSG_ACCOUNT_REQUIRED); parse of --account <id> --loan=<id> --yes sets account, loan and yes;
-into_command on a malformed id returns one ValidationError for --loan.
+parse of --account <id> --yes --reason --loan=<id> is Usage (MSG_EXPECTS_A_VALUE), never an
+account-wide run; into_command on a malformed id returns one ValidationError for --loan.
 
 Generics: None
 
@@ -269,16 +274,18 @@ impl CancelLoansArgs {
     Algorithm:
     1. Start from Self::default()
     2. For each argument, split flag and inline value at INLINE_VALUE_SEPARATOR
-    3. Match the flag: read its value, set its switch, or return Help / Usage (unknown flag)
+    3. Match the flag: read its value (inline, or the next argument unless that is one of the
+       command's flags), set its switch, or return Help / Usage (unknown flag)
     4. Require --account (the owner the run is scoped to)
     5. Return the parsed args
 
-    Accepted Input: --flag value and --flag=value for value flags; bare switches; a bare -h or
-    --help anywhere
+    Accepted Input: --flag value and --flag=value for value flags (a separate value is never one
+    of the command's flags); bare switches; a bare -h or --help anywhere
 
     Rejected Input:
     - Unknown argument -> CliError::Usage(MSG_UNKNOWN_ARGUMENT and the argument)
-    - Value flag last -> CliError::Usage(the flag and MSG_EXPECTS_A_VALUE)
+    - Value flag last, or followed by one of the command's flags (--reason --loan=ID) ->
+      CliError::Usage(the flag and MSG_EXPECTS_A_VALUE); flag-shaped text goes inline
     - Value on a switch, -h and --help included -> CliError::Usage(the flag and MSG_TAKES_NO_VALUE)
     - No --account -> CliError::Usage(MSG_ACCOUNT_REQUIRED)
 
@@ -314,10 +321,13 @@ impl CancelLoansArgs {
                 Some((flag, value)) => (flag.to_owned(), Some(value.to_owned())),
                 None => (argument, None),
             };
+            // A separate value is never one of this command's flags: --reason --loan=ID is a usage
+            // error, so a missing value never turns the next flag into text; text that looks like
+            // a flag travels inline (--reason=--loan)
             let mut value = |name: &str| {
                 inline
                     .clone()
-                    .or_else(|| arguments.next())
+                    .or_else(|| arguments.next().filter(|next| !is_flag(next)))
                     .ok_or_else(|| CliError::Usage(format!("{name}{MSG_EXPECTS_A_VALUE}")))
             };
             let switch = |name: &str| match &inline {
@@ -414,6 +424,25 @@ impl CancelLoansArgs {
     }
 }
 
+/// True when `argument` names one of this command's flags, with or without an inline value: a
+/// separate value is never one, so a malformed one-loan command can never run account-wide.
+fn is_flag(argument: &str) -> bool {
+    let flag = argument
+        .split_once(INLINE_VALUE_SEPARATOR)
+        .map_or(argument, |(flag, _)| flag);
+    matches!(
+        flag,
+        FLAG_LOAN
+            | FLAG_ACCOUNT
+            | FLAG_REASON
+            | FLAG_YES
+            | FLAG_JSONL
+            | FLAG_CONFIG
+            | FLAG_HELP
+            | FLAG_HELP_SHORT
+    )
+}
+
 /// Parses an optional id flag through shared_id_application; a malformed id is recorded
 /// as the single ValidationError shape named by the flag.
 fn parse_id(flag: &str, raw: Option<&str>, errors: &mut Vec<ValidationError>) -> Option<[u8; 16]> {
@@ -476,10 +505,11 @@ impl ListLoansArgs {
                 Some((flag, value)) => (flag.to_owned(), Some(value.to_owned())),
                 None => (argument, None),
             };
+            // A separate value is never one of the flags: flag-shaped text travels inline
             let mut value = |name: &str| {
                 inline
                     .clone()
-                    .or_else(|| arguments.next())
+                    .or_else(|| arguments.next().filter(|next| !is_flag(next)))
                     .ok_or_else(|| CliError::Usage(format!("{name}{MSG_EXPECTS_A_VALUE}")))
             };
             match flag.as_str() {
@@ -528,5 +558,17 @@ impl ListLoansArgs {
         }
         Ok(ListLoansQuery::new(account_id, limit))
     }
+}
+
+/// True when `argument` names one of the flags, with or without an inline value: a separate
+/// value is never one (--account --jsonl is a usage error, never an account named --jsonl).
+fn is_flag(argument: &str) -> bool {
+    let flag = argument
+        .split_once(INLINE_VALUE_SEPARATOR)
+        .map_or(argument, |(flag, _)| flag);
+    matches!(
+        flag,
+        FLAG_ACCOUNT | FLAG_LIMIT | FLAG_JSONL | FLAG_HELP | FLAG_HELP_SHORT
+    )
 }
 """

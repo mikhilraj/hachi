@@ -595,6 +595,9 @@ impl PostgresLoanRepository {
 ✅ Loads aggregate as a unit (including entities): every read path, find_by_status and list
 included, reads the root and its lines in one REPEATABLE READ, READ ONLY snapshot
 ✅ Stores each line's fine with its own currency code and the note and cancellation reason
+(infrastructure/models/persistence.toml loans_schema; a database of the earlier schema is
+upgraded by its loans_upgrade_migration, which backfills the line currency before the line
+constraint)
 """
 
 [query_patterns]
@@ -746,28 +749,42 @@ async fn save(&self, owner: UserId, loan: &Loan) -> Result<(), RepositoryError> 
 
 loading_aggregate_as_unit = """
 When loading an aggregate:
-1. Load aggregate root
-2. Load all entities within aggregate
-3. Reconstitute complete aggregate
-4. Return fully-formed aggregate (never partial)
+1. Open one read snapshot (read_snapshot: REPEATABLE READ, READ ONLY)
+2. Load aggregate root inside it
+3. Load all entities within aggregate inside the same snapshot and reconstitute the complete
+   aggregate (reconstitute(&mut tx, root): the lines and LoanPersistenceFactory)
+4. Return fully-formed aggregate (never partial, never two committed versions)
 
 async fn find_by_id(&self, owner: UserId, id: LoanId) -> Result<Option<Loan>, RepositoryError> {
-    // 1. Load root (filtered by owner in the query, L-138)
-    let Some(loan_row) = self.load_loan_root(owner, id).await? else {
-        return Ok(None);
+    // 1. One snapshot: the root and its lines see the same committed state
+    let mut tx = Self::read_snapshot(&self.pool, "find_by_id").await?;
+
+    // 2. Load root (filtered by owner in the query, L-138)
+    let row: Option<LoanPersistenceModel> = sqlx::query_as(
+        "SELECT id, account_id, kind, title, note, status, cancellation_reason, version,
+                created_at_ms, updated_at_ms
+         FROM loans WHERE id = $1 AND account_id = $2",
+    )
+    .bind(db_id(id.as_bytes()))
+    .bind(db_id(owner.as_bytes()))
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|error| map_sqlx_error("find_by_id", error))?;
+
+    // 3. Load the entities in the same snapshot and reconstitute the aggregate
+    let loan = match row {
+        None => None,
+        Some(model) => Some(Self::reconstitute(&mut tx, model).await?),
     };
+    Self::end_snapshot(tx, "find_by_id").await?;
 
-    // 2. Load entities
-    let lines = self.load_loan_lines(loan_row.id).await?;
-
-    // 3. Reconstitute aggregate
-    let loan = LoanPersistenceFactory::from_persistence(loan_row, lines)?;
-
-    Ok(Some(loan))
+    Ok(loan)
 }
 
-✅ Always return complete aggregate
+✅ Always return complete aggregate, from one snapshot
 ❌ Never return aggregate without its entities
+❌ Never read the root and the entities through the pool in separate statements: a save committed
+   between them mixes two versions
 """
 
 [cross_aggregate_references]
@@ -884,17 +901,47 @@ pub struct InMemoryLoanRepository {
 #[cfg(test)]
 impl LoanRepository for InMemoryLoanRepository {
     async fn save(&self, owner: UserId, loan: &Loan) -> Result<(), RepositoryError> {
-        let mut loans = self.loans.lock().map_err(|_| RepositoryError::Unavailable)?;
+        // The PostgreSQL save's rules, checked and applied under one lock
+        let mut loans = self
+            .loans
+            .lock()
+            .map_err(|_| RepositoryError::Unavailable)?;
+        let not_found = || RepositoryError::NotFound {
+            resource: NotFoundResource::Loan,
+        };
         if loan.user_id() != owner {
-            return Err(RepositoryError::NotFound { resource: NotFoundResource::Loan });
+            return Err(not_found());
+        }
+        if loan.version() == 0 {
+            // A new loan is inserted once: an id that exists already is a Conflict
+            if loans.contains_key(&loan.id()) {
+                return Err(RepositoryError::Conflict);
+            }
+        } else {
+            // An update needs the owner's stored loan at the version the caller loaded: a
+            // deleted or foreign loan is NotFound (never recreated), a stale one is a Conflict
+            let stored = loans
+                .get(&loan.id())
+                .filter(|stored| stored.user_id() == owner)
+                .ok_or_else(not_found)?;
+            if stored.version() != loan.version() - 1 {
+                // version > 0 on this branch, so no overflow
+                return Err(RepositoryError::Conflict);
+            }
         }
         loans.insert(loan.id(), loan.clone());
         Ok(())
     }
 
     async fn find_by_id(&self, owner: UserId, id: LoanId) -> Result<Option<Loan>, RepositoryError> {
-        let loans = self.loans.lock().map_err(|_| RepositoryError::Unavailable)?;
-        Ok(loans.get(&id).filter(|loan| loan.user_id() == owner).cloned())
+        let loans = self
+            .loans
+            .lock()
+            .map_err(|_| RepositoryError::Unavailable)?;
+        Ok(loans
+            .get(&id)
+            .filter(|loan| loan.user_id() == owner)
+            .cloned())
     }
 
     // ... implement other methods
@@ -923,7 +970,12 @@ anti_pattern_2 = """
 fn find_by_id(&self, id: LoanId) -> impl Future<Output = Result<LoanDto, RepositoryError>> + Send;  // ❌ NO!
 
 ✅ Repository returns domain objects:
-fn find_by_id(&self, owner: UserId, id: LoanId) -> impl Future<Output = Result<Option<Loan>, RepositoryError>> + Send;  // ✅ YES
+// ✅ YES
+fn find_by_id(
+    &self,
+    owner: UserId,
+    id: LoanId,
+) -> impl Future<Output = Result<Option<Loan>, RepositoryError>> + Send;
 """
 
 anti_pattern_3 = """

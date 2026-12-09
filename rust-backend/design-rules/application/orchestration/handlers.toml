@@ -29,7 +29,10 @@ note = "Use generics for compile-time monomorphization (RPITIT traits are not dy
 
 [example]
 code = """
+// crates/lending/application/src/orchestration/handlers/create_loan_handler.rs
+use lending_domain::events::LoanCreated;
 use lending_domain::interfaces::repositories::LoanRepository;
+use lending_domain::interfaces::technical_contracts::{EventPublisherPort, EventSerializerPort};
 use lending_domain::models::aggregates::Loan;
 use lending_domain::models::types::identifiers::LoanId;
 use shared_kernel_domain::{Clock, IdFactory};
@@ -40,31 +43,35 @@ use crate::transformation::mappers::LoanItemMapper;
 use crate::transformation::validators::CreateLoanValidator;
 
 // Uses generics for zero-cost abstraction (compile-time monomorphization)
-pub struct CreateLoanHandler<R, E, F, C>
+pub struct CreateLoanHandler<R, E, S, F, C>
 where
     R: LoanRepository,
     E: EventPublisherPort,
+    S: EventSerializerPort<LoanCreated>,
     F: IdFactory,
     C: Clock,
 {
     repository: R,
     event_bus: E,
+    events: S,
     id_factory: F,
     clock: C,
     item_mapper: LoanItemMapper,
 }
 
-impl<R, E, F, C> CreateLoanHandler<R, E, F, C>
+impl<R, E, S, F, C> CreateLoanHandler<R, E, S, F, C>
 where
     R: LoanRepository,
     E: EventPublisherPort,
+    S: EventSerializerPort<LoanCreated>,
     F: IdFactory,
     C: Clock,
 {
-    pub fn new(repository: R, event_bus: E, id_factory: F, clock: C) -> Self {
+    pub fn new(repository: R, event_bus: E, events: S, id_factory: F, clock: C) -> Self {
         Self {
             repository,
             event_bus,
+            events,
             id_factory,
             clock,
             item_mapper: LoanItemMapper::new(),
@@ -84,7 +91,11 @@ where
         let loan = Loan::new(loan_id, command.owner_id, items, command.note, now)?;
         // RepositoryError -> ApplicationError (#[from])
         self.repository.save(command.owner_id, &loan).await?;
-        self.event_bus.publish(LoanCreated::from(&loan)).await?;
+        // The event the stored change raised, encoded by the infrastructure serializer (the
+        // application carries no serde, S-65) and published under its own type
+        let event = LoanCreated::from_loan(&loan);
+        let payload = self.events.serialize(&event)?;
+        self.event_bus.publish(event.event_type(), &payload).await?;
         Ok(loan.id())
     }
 }

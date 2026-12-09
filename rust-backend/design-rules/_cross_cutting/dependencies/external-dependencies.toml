@@ -281,28 +281,31 @@ When to use Arc<dyn Trait>:
 - Code size is more important than performance
 
 // ✅ PREFERRED: Generics for compile-time optimization
-pub struct LoanHandler<R, E, I, C>
+pub struct LoanHandler<R, E, S, I, C>
 where
     R: LoanRepository,
     E: EventPublisherPort,
+    S: EventSerializerPort<LoanCreated>,
     I: IdFactory,
     C: Clock,
 {
     repository: R,
     event_bus: E,
+    events: S,
     ids: I,
     clock: C,
 }
 
-impl<R, E, I, C> LoanHandler<R, E, I, C>
+impl<R, E, S, I, C> LoanHandler<R, E, S, I, C>
 where
     R: LoanRepository,
     E: EventPublisherPort,
+    S: EventSerializerPort<LoanCreated>,
     I: IdFactory,
     C: Clock,
 {
-    pub fn new(repository: R, event_bus: E, ids: I, clock: C) -> Self {
-        Self { repository, event_bus, ids, clock }
+    pub fn new(repository: R, event_bus: E, events: S, ids: I, clock: C) -> Self {
+        Self { repository, event_bus, events, ids, clock }
     }
 
     pub async fn handle(&self, cmd: CreateLoanCommand) -> Result<LoanId, ApplicationError> {
@@ -311,7 +314,9 @@ where
         let id = LoanId::from_bytes(self.ids.new_id());
         let loan = Loan::new(id, cmd.owner_id, items, cmd.note.clone(), self.clock.now())?;
         self.repository.save(cmd.owner_id, &loan).await?;
-        self.event_bus.publish(LoanCreated::from(&loan)).await?;
+        let event = LoanCreated::from_loan(&loan);
+        let payload = self.events.serialize(&event)?;
+        self.event_bus.publish(event.event_type(), &payload).await?;
         Ok(loan.id())
     }
 }
@@ -517,17 +522,23 @@ members = [
 ]
 
 [workspace.dependencies]
-# tokio's features are the shared_async_infrastructure list (external-dependency-wrapping.toml [owner_facades]); never "full", which adds process
-tokio = { version = "1", features = ["rt", "rt-multi-thread", "fs", "io-util", "io-std", "net", "sync", "time", "signal", "macros", "test-util"] }
+# tokio's features are the shared_async_infrastructure list (external-dependency-wrapping.toml
+# [owner_facades]); never "full", which adds process
+tokio.version = "1"
+tokio.features = [
+    "rt", "rt-multi-thread", "fs", "io-util", "io-std", "net", "sync", "time",
+    "signal", "macros", "test-util",
+]
 # "uuid" decodes UUID columns into shared_id_infrastructure::Uuid, "chrono" TIMESTAMPTZ columns into
 # DateTime<Utc>, "migrate" is sqlx::migrate for bootstrap/migrate.rs
 sqlx = { version = "0.8", features = ["postgres", "runtime-tokio", "uuid", "chrono", "migrate"] }
 thiserror = "2"
 # The seven contracts crates: path dependencies from ../contracts/, never members here
-# (serde and serde_json are pinned in contracts/Cargo.toml and gated in serialization/{presentation,infrastructure})
+# (serde and serde_json are pinned in contracts/Cargo.toml and gated in
+# serialization/{presentation,infrastructure})
 shared-kernel-domain                = { path = "../contracts/crates/shared/kernel/domain" }
-shared-serialization-presentation   = { path = "../contracts/crates/shared/serialization/presentation" }
-shared-serialization-infrastructure = { path = "../contracts/crates/shared/serialization/infrastructure" }
+shared-serialization-presentation.path = "../contracts/crates/shared/serialization/presentation"
+shared-serialization-infrastructure.path = "../contracts/crates/shared/serialization/infrastructure"
 shared-api-domain                   = { path = "../contracts/crates/shared/api/domain" }
 shared-api-application              = { path = "../contracts/crates/shared/api/application" }
 shared-api-infrastructure           = { path = "../contracts/crates/shared/api/infrastructure" }
@@ -661,8 +672,10 @@ Test dependencies separate from main dependencies — the firewall applies to te
 thiserror = "2"
 
 [dev-dependencies]
-shared-async-infrastructure = { path = "../../shared/async/infrastructure" }       # tokio test runtime via its infrastructure gate
-shared-testing-infrastructure = { path = "../../shared/testing/infrastructure" }   # test helpers gated in infrastructure
+# tokio test runtime via its infrastructure gate
+shared-async-infrastructure.path = "../../shared/async/infrastructure"
+# test helpers gated in infrastructure
+shared-testing-infrastructure.path = "../../shared/testing/infrastructure"
 
 ✅ Test deps don't bloat production binary
 ✅ Test-only crates still enter through a DDD capability infrastructure crate
@@ -689,8 +702,10 @@ pub struct Loan {
 }
 
 // crates/lending/infrastructure/src/models/persistence/loan_persistence_model.rs
-use shared_persistence_infrastructure::sqlx::{postgres::PgRow, FromRow, Row};  // ✅ sqlx through its infrastructure gate
-use shared_id_infrastructure::Uuid;                                            // ✅ uuid through its infrastructure gate (persistence seam)
+// ✅ sqlx through its infrastructure gate
+use shared_persistence_infrastructure::sqlx::{postgres::PgRow, FromRow, Row};
+// ✅ uuid through its infrastructure gate (persistence seam)
+use shared_id_infrastructure::Uuid;
 
 pub struct LoanPersistenceModel {
     id: Uuid,
@@ -718,8 +733,16 @@ pub async fn fetch_loan(&self) -> reqwest::Response {  // ❌ Exposing reqwest!
 ✅ Wrap or convert:
 
 pub async fn fetch_loan(&self) -> Result<Loan, RepositoryError> {
-    let response = self.http_client.get(url).send().await.map_err(|_| RepositoryError::Unavailable)?;
-    let loan = response.json::<LoanWireDto>().await.map_err(|_| RepositoryError::Unavailable)?;
+    let response = self
+        .http_client
+        .get(url)
+        .send()
+        .await
+        .map_err(|_| RepositoryError::Unavailable)?;
+    let loan = response
+        .json::<LoanWireDto>()
+        .await
+        .map_err(|_| RepositoryError::Unavailable)?;
     Ok(loan.into())
 }
 

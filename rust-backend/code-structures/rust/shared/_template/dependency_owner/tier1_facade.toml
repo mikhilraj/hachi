@@ -1,15 +1,19 @@
 # Shared DDD capability crate — TIER 1 (re-export facade + domain ports). The DEFAULT (S-65).
-# Every crate under crates/ is strictly enclosed in {domain, application, infrastructure, presentation}
+# Every crate under crates/ is strictly enclosed in {domain, application, infrastructure,
+# presentation}
 # with strict non-skipping layer edges (presentation -> application -> domain <- infrastructure).
 # See design-rules/_cross_cutting/dependencies/external-dependency-wrapping.toml
 #
 # Shape:
-# - Driven capabilities: crates/shared/{capability}/domain/ (first-party ports, std + thiserror only)
-#   + crates/shared/{capability}/infrastructure/ (the ONLY crate naming the wrapped external crate(s))
+# - Driven capabilities: crates/shared/{capability}/domain/ (first-party ports, std + thiserror
+# only)
+#   + crates/shared/{capability}/infrastructure/ (the ONLY crate naming the wrapped external
+# crate(s))
 #   + optional crates/shared/{capability}/application/ when presentation consumes that capability.
 # - HTTP presentation framework: crates/shared/web/presentation/ (axum, tower, tower-http).
 # - Wire / infra serialization: contracts/crates/shared/serialization/presentation/ and
-#   contracts/crates/shared/serialization/infrastructure/ (domain and application NEVER touch serde).
+#   contracts/crates/shared/serialization/infrastructure/ (domain and application NEVER touch
+# serde).
 # Single named exception: thiserror has NO owner — any crate in any layer may depend on it directly.
 # anyhow and async-trait are not used anywhere.
 
@@ -34,11 +38,14 @@ owner_of = "the external crate(s) this capability's infrastructure/ or presentat
 #   infra serde & driven capabilities: shared_serialization_infrastructure::{Encode, Decode, ...},
 #     shared_async_infrastructure::tokio, shared_persistence_infrastructure::sqlx,
 #     shared_http_infrastructure::reqwest, shared_cache_infrastructure::redis,
-#     shared_observability_infrastructure::tracing, shared_regex_infrastructure::regex,
+#     shared_observability_infrastructure::{tracing, TracingStructuredLogger, TracingRequestSpan},
+#     shared_crypto_infrastructure::Sha256Hasher, shared_regex_infrastructure::regex,
 #     shared_supervision_infrastructure::ractor,
-#     shared_id_domain::{parse, to_hyphenated, IdParseError} (re-exported via shared_id_application for presentation),
+#     shared_id_domain::{parse, to_hyphenated, IdParseError} (re-exported via shared_id_application
+# for presentation),
 #     shared_id_infrastructure::{new_random_bytes, to_uuid, from_uuid, Uuid, UuidIdFactory},
-#     shared_time_infrastructure::{to_datetime, from_datetime, to_rfc3339, DateTime, Utc, SystemClock}
+#     shared_time_infrastructure::{to_datetime, from_datetime, to_rfc3339, DateTime, Utc,
+# SystemClock}
 
 [when_to_use]
 use_when = "Default. A stable, heavily-used crate you will not realistically swap, gated inside its DDD capability layer crate behind first-party domain ports."
@@ -52,7 +59,8 @@ examples = [
 ]
 
 [imports]
-# The ONLY place the wrapped crate is named is inside this capability's infrastructure/ or presentation/ crate.
+# The ONLY place the wrapped crate is named is inside this capability's infrastructure/ or
+# presentation/ crate.
 external = ["the wrapped crate (e.g. serde, serde_json) — here (Cargo.toml [dependencies] + src/lib.rs) and nowhere else"]
 
 [examples.owner_module]
@@ -177,6 +185,17 @@ pub trait StructuredLogger: Send + Sync {
     fn error(&self, event: &str, detail: &str);
 }
 
+/// Runs one request inside the backend's request span, whose correlation_id field every log line
+/// of the request carries (observability-correlation.toml [span_rules] backend). Generic over the
+/// request's output, so presentation holds Arc<dyn RequestSpan<Response>> and never names tracing.
+pub trait RequestSpan<T>: Send + Sync {
+    fn instrument<'a>(
+        &self,
+        correlation_id: &str,
+        request: Pin<Box<dyn Future<Output = T> + Send + 'a>>,
+    ) -> Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+}
+
 pub trait PatternMatcher: Send + Sync {
     fn is_match(&self, input: &str) -> bool;
 }
@@ -204,11 +223,94 @@ pub enum RaceOutcome<A, B> {
 }
 
 pub trait Hasher: Send + Sync {
+    /// The SHA-256 digest of `input`, as bytes: the binary key of a poll bucket
+    /// (rate_limit_buckets.bucket_key) and an idempotency record's body_hash
+    fn sha256(&self, input: &[u8]) -> [u8; 32];
+
+    /// The same digest as 64 lowercase hex digits (a stored token or code hash)
     fn sha256_hex(&self, input: &[u8]) -> String;
 }
 
 pub trait MacVerifier: Send + Sync {
     fn verify_hmac_sha256(&self, secret: &[u8], message: &[u8], signature_hex: &str) -> bool;
+}
+'''
+
+[examples.capability_adapters]
+example = '''
+// The capability adapters the composition root injects into the ports above (S-65): each is a
+// unit struct exported at its infrastructure crate's root, and these crates are the only code
+// that names the wrapped crate.
+
+// crates/shared/crypto/infrastructure/src/lib.rs (excerpt)
+use sha2::{Digest, Sha256};
+use shared_crypto_domain::Hasher;
+
+/// The Hasher port on sha2 (src/server/ wiring passes Arc::new(Sha256Hasher))
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Sha256Hasher;
+
+impl Hasher for Sha256Hasher {
+    fn sha256(&self, input: &[u8]) -> [u8; 32] {
+        Sha256::digest(input).into()
+    }
+
+    fn sha256_hex(&self, input: &[u8]) -> String {
+        self.sha256(input)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
+    }
+}
+
+// crates/shared/observability/infrastructure/src/lib.rs (excerpt)
+use std::future::Future;
+use std::pin::Pin;
+
+use shared_observability_domain::{RequestSpan, StructuredLogger};
+use tracing::Instrument;
+
+/// The StructuredLogger port on tracing: one event per call, with allow-listed fields only
+/// (src/server/ wiring passes Arc::new(TracingStructuredLogger))
+#[derive(Debug, Clone, Copy, Default)]
+pub struct TracingStructuredLogger;
+
+impl StructuredLogger for TracingStructuredLogger {
+    fn info_request(&self, correlation_id: Option<&str>, status: u16, duration_ms: u64) {
+        tracing::info!(correlation_id, status, duration_ms, "request");
+    }
+
+    fn error_rate_limit(&self, reason: &str) {
+        tracing::error!(reason, "rate limit");
+    }
+
+    fn info(&self, event: &str, detail: &str) {
+        tracing::info!(event, detail);
+    }
+
+    fn warn(&self, event: &str, detail: &str) {
+        tracing::warn!(event, detail);
+    }
+
+    fn error(&self, event: &str, detail: &str) {
+        tracing::error!(event, detail);
+    }
+}
+
+/// The RequestSpan port on tracing: the request runs instrumented with one info-level span whose
+/// correlation_id field each event inside it carries (bootstrap/state.rs passes
+/// Arc::new(TracingRequestSpan) to correlation_id_middleware)
+#[derive(Debug, Clone, Copy, Default)]
+pub struct TracingRequestSpan;
+
+impl<T: 'static> RequestSpan<T> for TracingRequestSpan {
+    fn instrument<'a>(
+        &self,
+        correlation_id: &str,
+        request: Pin<Box<dyn Future<Output = T> + Send + 'a>>,
+    ) -> Pin<Box<dyn Future<Output = T> + Send + 'a>> {
+        Box::pin(request.instrument(tracing::info_span!("request", correlation_id)))
+    }
 }
 '''
 
