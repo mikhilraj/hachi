@@ -7,13 +7,15 @@ generator reads the current tree on disk and the active rows of
 and writes no app display name. These pages are documentation, not generation inputs.
 
 `stack/scripts/make_structures.py` writes `README.md` and the per-target `*.md` pages;
-`stack/scripts/make_structures_html.py` writes `index.html` from the same tree.
+`stack/scripts/make_structures_html.py` writes `index.html` from the same tree, and
+`stack/scripts/make_explorer.py` writes `explorer.html`, whose viewer fetches each file's content.
 
-Regenerate both after any config change, from `.code-generation-config/`:
+Regenerate all three after any config change, from `.code-generation-config/`:
 
 ```sh
 python3 stack/scripts/make_structures.py
 python3 stack/scripts/make_structures_html.py
+python3 stack/scripts/make_explorer.py
 ```
 
 | Target | Total | folder-structures | design-rules | code-structures | comment-structures | compliance |
@@ -384,15 +386,16 @@ Module names from the phase-1 sets; file names from the element rules.
 From `stack/_blueprints/python-worker.md` §2:
 
 ```text
-workers/{worker}/
-├── pyproject.toml      # project metadata, deps, ruff, mypy (strict), pytest
-├── ruff.toml           # the lint/format rule set
+workers/{worker_package}/
+├── pyproject.toml          # project metadata, deps, ruff, mypy (strict), pytest
+├── ruff.toml               # the lint/format rule set
 ├── README.md
-├── src/{worker}/
+├── src/{worker_package}/
 │   ├── __init__.py
-│   ├── main.py         # app factory + uvicorn entry (api layer)
-│   ├── api/            # FastAPI routers, pydantic schemas, dependencies
-│   ├── application/    # session orchestration, ports, errors
-│   └── infrastructure/ # telephony, speech, http, config, signing
-└── tests/              # pytest suites, conftest, fakes
+│   ├── main.py             # the app factory and uvicorn entry (api layer)
+│   ├── api/                # FastAPI routers, pydantic schemas, dependencies
+│   ├── application/        # session orchestration, ports, errors
+│   ├── constants/          # worker_contract.py and errors.py, the shared spellings
+│   └── infrastructure/     # telephony, speech, http, config, signing
+└── tests/                  # pytest suites, conftest, fakes
 ```

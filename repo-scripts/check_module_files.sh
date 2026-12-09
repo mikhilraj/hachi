@@ -6,10 +6,13 @@
 #          same, plus one `uniffi::setup_scaffolding!` line. Thin single-file capability
 #          facade layer crates at `<workspace>/crates/shared/<capability>/<layer>/src/lib.rs`
 #          (strict 4-layer DDD, S-65) stay single-file facades and are exempt.
-# Python:  `__init__.py` holds imports, `__all__ = [...]`, a module docstring and comments.
+# Python:  `__init__.py` holds imports, `__all__ = [...]` of string literals, a module docstring
+#          and comments. A docstring is a plain, r- or u-prefixed string: an f-string or a
+#          bytes literal is code, not a docstring.
 # Kotlin:  a `.kt` file declares at most one top-level non-private class/interface/object/enum,
 #          whatever letters its name starts with. A typealias and a private helper may share
-#          the file. Generated UniFFI banners and files under a `generated/` folder, the
+#          the file. A file whose first line is the UniFFI generator's banner (the test
+#          rename.sh applies to the bindings) and files under a `generated/` folder, the
 #          repository-root one included, are excluded.
 #
 # Runs over `git ls-files -z`, so a path is read verbatim (plain output quotes a non-ASCII
@@ -278,6 +281,31 @@ check_python() {
             return 0
         }
 
+        # The inside of an __all__ list: string literals (an r or u prefix at most), commas
+        # and blanks. A call, a name or an f-string there is code (__all__ = [print(1)]).
+        function all_items_ok(s,    i, n, c, q, ql) {
+            n = length(s)
+            i = 1
+            while (i <= n) {
+                c = substr(s, i, 1)
+                if (c == " " || c == "\t" || c == ",") { i++; continue }
+                if (c ~ /[rRuU]/) { i++; c = substr(s, i, 1) }
+                if (c != "\"" && c != "\047") { return 0 }
+                q = substr(s, i, 3)
+                if (q != "\"\"\"" && q != "\047\047\047") { q = c }
+                ql = length(q)
+                i += ql
+                while (1) {
+                    if (i > n) { return 0 }
+                    c = substr(s, i, 1)
+                    if (c == "\\") { i += 2; continue }
+                    if (substr(s, i, ql) == q) { i += ql; break }
+                    i++
+                }
+            }
+            return 1
+        }
+
         function find_close_delim(s, delim,    i, n, c) {
             n = length(s)
             for (i = 1; i <= n; i++) {
@@ -308,9 +336,12 @@ check_python() {
                 next
             }
             raw = trim(line)
+            # A docstring is a str literal: no prefix, or one r or u (Python 3 has no ur). An
+            # f-string runs code and a bytes literal is no docstring. No {n,m} interval: the
+            # mawk 1.3.4 of Debian 12 and Ubuntu 22.04 reads one as literal text.
             if (seen == 0 && !inimport && !inall &&
-                (raw ~ /^[rRuUbBfF]{0,2}\"\"\"/ || raw ~ /^[rRuUbBfF]{0,2}\047\047\047/)) {
-                if (raw ~ /^[rRuUbBfF]{0,2}\"\"\"/) { delim = "\"\"\"" } else { delim = "\047\047\047" }
+                (raw ~ /^[rRuU]?\"\"\"/ || raw ~ /^[rRuU]?\047\047\047/)) {
+                if (raw ~ /^[rRuU]?\"\"\"/) { delim = "\"\"\"" } else { delim = "\047\047\047" }
                 pos = index(raw, delim)
                 rest = substr(raw, pos + 3)
                 cpos = find_close_delim(rest, delim)
@@ -347,8 +378,11 @@ check_python() {
                 cpos = find_unquoted_char(l, "]")
                 if (cpos > 0) {
                     inall = 0
+                    if (!all_items_ok(substr(l, 1, cpos - 1))) { fail_line(l); next }
                     tail = trim(substr(l, cpos + 1))
                     if (tail != "") { fail_line(tail) }
+                } else if (!all_items_ok(l)) {
+                    fail_line(l)
                 }
                 next
             }
@@ -372,9 +406,13 @@ check_python() {
                 next
             }
             if (l ~ /^__all__[ \t]*=[ \t]*\[/) {
+                bpos = index(l, "[")
                 cpos = find_unquoted_char(l, "]")
                 if (cpos == 0) {
                     inall = 1
+                    if (!all_items_ok(substr(l, bpos + 1))) { fail_line(l) }
+                } else if (!all_items_ok(substr(l, bpos + 1, cpos - bpos - 1))) {
+                    fail_line(l)
                 } else {
                     tail = trim(substr(l, cpos + 1))
                     if (tail != "") { fail_line(tail) }
@@ -395,14 +433,15 @@ check_python() {
 # Kotlin .kt file: at most one top-level non-private type declaration.
 check_kotlin() {
     local file=$1
-    # Generated artefacts: the UniFFI banner files and any generated/ folder.
+    # Generated artefacts: any generated/ folder, and a file whose first line is the UniFFI
+    # generator's own banner, the test rename.sh applies before it skips the Kotlin bindings.
+    # A comment that merely names uniffi and a generator is no banner.
     case "$file" in
         generated/*|*/generated/*) return 0 ;;
     esac
     local header
-    header=$(head -n 12 "./$file")
-    if grep -qiE 'uniffi' <<<"$header" &&
-       grep -qiE 'autogenerated|automatically generated|generated by' <<<"$header"; then
+    header=$(head -n 1 "./$file")
+    if LC_ALL=C grep -q "autogenerated by some hot garbage in the .uniffi. crate" <<<"$header"; then
         return 0
     fi
 

@@ -195,7 +195,12 @@ if [ -z "$NAME" ] || [ -z "$DISPLAY_NAME" ] || [ -z "$ENV_PREFIX" ] || [ -z "$C_
 fi
 
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/rename-check.XXXXXX")"
-trap 'rm -rf "$TMP"' EXIT HUP INT TERM
+trap 'rm -rf "$TMP"' EXIT
+# A trapped signal would only run the cleanup and let the scan go on without its lists,
+# ending in a false OK, so remove the folder, then end with the same signal.
+for signal in HUP INT TERM; do
+  trap 'rm -rf "$TMP"; trap - '"$signal"' EXIT; kill -'"$signal"' $$' "$signal"
+done
 
 add_value() {
   if [ -n "$1" ]; then

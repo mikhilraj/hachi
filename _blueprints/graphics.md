@@ -168,7 +168,7 @@ The outputs are committed rather than built in `build.rs`, so `cargo build`, `ca
 | `work/` | the GPU-free description of compute work (§10.3): `ComputeKind`, `ComputeJob`, `BufferDesc`, `BufferId`, `BufferUsage`, `WorkList`, `Readback`; workgroup-size constants per kind | a `bin_2d` job that bins 50,000 host-supplied records into the 7×24 heatmap |
 | `compute/` | `compute/reference/` (feature `cpu-reference`, never in a release artefact): one CPU function per `ComputeKind` with the kernel's exact semantics, used by tests and golden comparison; plus the small CPU preparation a job needs (packing inputs, choosing workgroup counts) | `reference::bin_2d` |
 | `frame/` | `Engine` (scene + timelines + layout state), `FrameTime`, `FrameOutput`, `DrawList`, `DirtyRegion`, idle detection | `Engine::step` |
-| `render/` | the renderer contract: `Renderer`, `RendererCaps`, `SurfaceSize`, `PipelineKind` (`Render(RenderKind)`, `Compute(ComputeKind)`), `FrameStatus`, `Vertex`, `VertexSource`, `ResourceDelta` | `trait Renderer` |
+| `render/` | the renderer contract: `Renderer`, `RendererCaps`, `SurfaceSize`, `SurfaceRotation`, `PipelineKind` (`Render(RenderKind)`, `Compute(ComputeKind)`), `FrameStatus`, `Vertex`, `VertexSource`, `ResourceDelta` | `trait Renderer` |
 | `codec/` | the scene codec: `SCENE_CODEC_VERSION`, `decode_scene_update`, `encode_scene_update` (tests and fixtures) | |
 | `errors/` | `CoreError` (codec, limits) | `CoreError::CodecVersion` |
 | `constants/` | caps: `MAX_NODES`, `MAX_VERTICES_PER_FRAME`, `MAX_FRAME_UPLOAD_BYTES`, `MAX_SCENE_UPDATE_BYTES`, `GRAPHICS_API_VERSION` | |
@@ -255,9 +255,13 @@ uploads it and draws it with its own API (Vulkan on Android, WebGPU on the web).
 no GPU type, so a host's borrowing heatmap renders from the same DrawList on both.
 
 Contract:
-- resize is called before the first render and after every surface size or rotation change
+- resize is called before the first render and after every surface size change
+- surface_size is the target's own size and pre-rotation, which a resize or a render that
+  recreated the target may change: the binding lays each frame out on it, so the projection and
+  the scissor turn by the rotation the target was created with
 - render never blocks longer than one acquire timeout; a lost surface or device is a FrameStatus
-- upload receives only the resources that changed since the previous frame
+- upload receives every resource change queued since the last submitted frame: a frame the
+  renderer did not submit is delivered again with the same changes first
 
 Errors:
 - Self::Error carries the backend's own failure; FrameStatus::DeviceLost and SurfaceLost are not
@@ -420,7 +424,8 @@ pub struct FrameOutput<'a> { pub work: &'a WorkList, pub draw_list: &'a DrawList
 pub trait Renderer {
     type Error: std::error::Error + 'static;
     fn capabilities(&self) -> RendererCaps;                    // max texture size, msaa samples, timestamp support
-    fn resize(&mut self, size: SurfaceSize) -> Result<(), Self::Error>;   // physical pixels + rotation
+    fn resize(&mut self, size: SurfaceSize) -> Result<(), Self::Error>;   // the host's physical pixels, no turn
+    fn surface_size(&self) -> Option<SurfaceSize>;             // the next frame's target: its pixels and pre-rotation
     fn upload(&mut self, delta: &ResourceDelta<'_>) -> Result<(), Self::Error>;
     fn render(&mut self, frame: &FrameOutput<'_>) -> Result<FrameStatus, Self::Error>;  // the frame's compute jobs, then its draws
     fn compute(&mut self, work: &WorkList) -> Result<(), Self::Error>;                    // compute only, no surface
@@ -429,6 +434,8 @@ pub trait Renderer {
 }
 pub enum FrameStatus { Presented, Skipped, SurfaceLost, DeviceLost }
 ```
+
+`resize` passes the host's physical pixels and never a turn (`SurfaceRotation::Identity`); the backend recreates its target at that size with its own transform. `surface_size` is the surface the next frame is laid out for: the target's physical pixels as the user sees them and the clockwise turn its content is pre-rotated by (the swapchain's `preTransform` on Vulkan, §12.2; always `Identity` on WebGPU), `None` while no target can be drawn. A `resize`, or a `render` that recreated the target (a suboptimal or out-of-date swapchain, which is how a half turn arrives), changes it, so the binding passes it to `Engine::step` for every frame, its last `resize` size while it is `None`. `SurfaceSize::clip_transform()` turns every draw and `Rect::scissor` every clip by that rotation: a pre-rotated target receives its content already turned, and a layout never turns its own geometry.
 
 ```rust
 // render/ and work/ (plain data; L-154: compute work is described, never executed, by graphics-core)
@@ -491,7 +498,8 @@ UniFFI's Kotlin bindings go through JNA and cannot pass an `android.view.Surface
 | Event | Kotlin source | Native call | Renderer effect |
 |---|---|---|---|
 | surface created | `SurfaceHolder.Callback.surfaceCreated` | `nativeSurfaceCreated` | window acquired, `VkSurfaceKHR`, swapchain |
-| size or rotation | `surfaceChanged` | `nativeSurfaceChanged` | swapchain recreated (`oldSwapchain` passed), pre-transform updated |
+| size or quarter turn | `surfaceChanged` | `nativeSurfaceChanged` | `resize` to the host's physical pixels: swapchain recreated (`oldSwapchain` passed) at the new size with the current transform; `surface_size` reports the new turn |
+| half turn | none: the size does not change | `nativeFrame` | the present returns `VK_SUBOPTIMAL_KHR` (or the acquire `VK_ERROR_OUT_OF_DATE_KHR`); the swapchain is recreated with the new transform and the next frame is laid out on the new `surface_size` |
 | surface destroyed | `surfaceDestroyed` (blocks until the render thread confirms) | `nativeSurfaceDestroyed` | `vkDeviceWaitIdle`, swapchain and surface destroyed, window released, then the callback returns |
 | pause | lifecycle `ON_STOP` | none: the Choreographer callback is removed | no frames; device and pipelines kept |
 | resume | lifecycle `ON_START` | `nativeFrame` on the next vsync | frames resume; an out-of-date swapchain is recreated on acquire |
@@ -519,7 +527,7 @@ UniFFI's Kotlin bindings go through JNA and cannot pass an `android.view.Surface
 
 ### 12.2 Swapchain
 
-Format: the first supported of `R8G8B8A8_SRGB`, `B8G8R8A8_SRGB` with `SRGB_NONLINEAR`; present mode `FIFO` (always available; vsync; battery); image count `max(minImageCount + 1, 3)` clamped to `maxImageCount`; `preTransform = currentTransform`, with the rotation applied in the projection, so the compositor does no extra rotation pass; `compositeAlpha` `INHERIT` when supported, else `OPAQUE`. `VK_ERROR_OUT_OF_DATE_KHR` on acquire recreates before drawing; `VK_SUBOPTIMAL_KHR` presents and recreates after.
+Format: the first supported of `R8G8B8A8_SRGB`, `B8G8R8A8_SRGB` with `SRGB_NONLINEAR`; present mode `FIFO` (always available; vsync; battery); image count `max(minImageCount + 1, 3)` clamped to `maxImageCount`; `preTransform = currentTransform`, with the rotation applied in the projection, so the compositor does no extra rotation pass: the images keep the display's natural orientation, `Renderer::surface_size` reports the surface with that turn, and `SurfaceSize::clip_transform` and `Rect::scissor` turn every draw and clip by it; `compositeAlpha` `INHERIT` when supported, else `OPAQUE`. `VK_ERROR_OUT_OF_DATE_KHR` on acquire recreates before drawing; `VK_SUBOPTIMAL_KHR` presents and recreates after.
 
 ### 12.3 Synchronisation
 

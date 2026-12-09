@@ -330,7 +330,7 @@ not part of the stack.
 2. Run `--todo` from the new repository root:
 
 ```sh
-/opt/homebrew/bin/python3 .code-generation-config/stack/scripts/check_config.py --todo
+python3 .code-generation-config/stack/scripts/check_config.py --todo
 ```
 
 It prints the fill order and then every check failure under the step that owns the app file.
@@ -348,7 +348,7 @@ value in tracked product text.
 
 ```sh
 git add -A
-/opt/homebrew/bin/python3 .code-generation-config/stack/scripts/check_config.py
+python3 .code-generation-config/stack/scripts/check_config.py
 bash scripts/check_module_files.sh
 bash scripts/check_boundaries.sh
 bash scripts/rename.sh --check

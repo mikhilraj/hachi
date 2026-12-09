@@ -92,8 +92,10 @@ def folder_counts(base: Path):
     return data
 
 
-def repo_tree() -> str:
-    text = (CFG / "_blueprints" / "_cross_target.md").read_text(encoding="utf-8")
+def layout_block(blueprint: str) -> str:
+    """The code block of a blueprint's "## 2. Project layout" section, quoted verbatim so the
+    page cannot drift from the blueprint it names."""
+    text = (CFG / "_blueprints" / f"{blueprint}.md").read_text(encoding="utf-8")
     start = text.index("## 2. Project layout")
     end = text.index("## 3.", start)
     body = text[start:end]
@@ -134,13 +136,15 @@ index = [
     "and writes no app display name. These pages are documentation, not generation inputs.",
     "",
     "`stack/scripts/make_structures.py` writes `README.md` and the per-target `*.md` pages;",
-    "`stack/scripts/make_structures_html.py` writes `index.html` from the same tree.",
+    "`stack/scripts/make_structures_html.py` writes `index.html` from the same tree, and",
+    "`stack/scripts/make_explorer.py` writes `explorer.html`, whose viewer fetches each file's content.",
     "",
-    "Regenerate both after any config change, from `.code-generation-config/`:",
+    "Regenerate all three after any config change, from `.code-generation-config/`:",
     "",
     "```sh",
     "python3 stack/scripts/make_structures.py",
     "python3 stack/scripts/make_structures_html.py",
+    "python3 stack/scripts/make_explorer.py",
     "```",
     "",
     "| Target | Total | folder-structures | design-rules | code-structures | comment-structures | compliance |",
@@ -158,24 +162,13 @@ sample_tree = _m.group(1).rstrip() if _m else "(sample tree missing)"
 index += ["", f"**{total} files across the {len(rows)} generated target folders.**", "",
           "## Planned repository layout", "",
           "From `stack/_blueprints/_cross_target.md` §2.1 — what the config generates into:", "",
-          "```text", repo_tree(), "```", "",
+          "```text", layout_block("_cross_target"), "```", "",
           "## Sample generated project", "",
           "Module names from the phase-1 sets; file names from the element rules.", "",
           "```text", sample_tree, "```", "",
           "## The Python worker's layout", "",
-          "From `stack/_blueprints/python-worker.md` §2:", "", "```text",
-          "workers/{worker}/",
-          "├── pyproject.toml      # project metadata, deps, ruff, mypy (strict), pytest",
-          "├── ruff.toml           # the lint/format rule set",
-          "├── README.md",
-          "├── src/{worker}/",
-          "│   ├── __init__.py",
-          "│   ├── main.py         # app factory + uvicorn entry (api layer)",
-          "│   ├── api/            # FastAPI routers, pydantic schemas, dependencies",
-          "│   ├── application/    # session orchestration, ports, errors",
-          "│   └── infrastructure/ # telephony, speech, http, config, signing",
-          "└── tests/              # pytest suites, conftest, fakes",
-          "```", ""]
+          "From `stack/_blueprints/python-worker.md` §2:", "",
+          "```text", layout_block("python-worker"), "```", ""]
 (OUT / "README.md").write_text("\n".join(index), encoding="utf-8")
 print("wrote", len(rows) + 1, "files to", OUT)
 print("totals:", [(t, c["total"]) for t, c in rows], "sum:", total)

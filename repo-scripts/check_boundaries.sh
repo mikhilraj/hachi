@@ -40,10 +40,28 @@
 # package.json exports entries and tsconfig extends/references are not resolved, because
 # a lexical scan cannot follow node_modules or symlinks.
 #
+# C includes: every tracked .c, .h, .cc, .hpp, .cxx and .cpp file is read byte for byte (a NUL
+# byte is dropped, as clang ignores it, and a UTF-8 byte order mark may open the first line), and
+# a line is a directive when it starts, after blanks, with # include and a <...> or "..." spelling.
+# The compiler's -I folders are not known, so after any leading ./ is dropped a spelling resolves
+# in this order: an absolute path as written; a spelling that starts with ../ from the including
+# file's folder; a quoted spelling to a tracked file beside the including file; the repo-root
+# path, when it is tracked or starts with a registry root folder (web/ only through web/apps/,
+# web/packages/ and web/extensions/) or .code-generation-config/, unless it lies in another
+# target and a tracked file of the source target's own tree ends in the spelling, which keeps the
+# include in that target (c/src/graphics/x.h for "graphics/x.h" under -Ic/src); then, from the
+# including file's folder, a spelling whose .. climbs out of the repository root and a quoted
+# spelling found nowhere else. Any other angle spelling is a system or vendored header
+# (<android/log.h>, <ios/x.h>). An include from ios/swift-sdk/ into rust-sdk fails, because that
+# edge is artefact-only. Not read: a directive after a comment on its line
+# (/* c */ #include), one split by a backslash continuation, a macro spelling (#include HEADER),
+# #include_next and #import, files ending .hh, .hxx, .inc, .ipp, .m or .mm, and a header reached
+# only through an -I folder that none of these rules names.
+#
 # --self-test builds throwaway fixture repositories in a mktemp -d tree and asserts that
 # each rule fails on a bad fixture and passes on a good one. It touches no repo file.
 #
-# Updated_on: 8th-Dec-2026
+# Updated_on: 9th-Dec-2026
 # Updated_by: Rusty
 set -euo pipefail
 
@@ -88,7 +106,12 @@ for file in "$REPO_TOML" "$LAYOUT_TOML"; do
 done
 
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/check-boundaries.XXXXXX")"
-trap 'rm -rf "$TMP"' EXIT HUP INT TERM
+trap 'rm -rf "$TMP"' EXIT
+# A trapped signal would only run the cleanup and let the scans go on without their lists,
+# ending in a false OK or bogus violations, so remove the folder, then end with the same signal.
+for signal in HUP INT TERM; do
+  trap 'rm -rf "$TMP"; trap - '"$signal"' EXIT; kill -'"$signal"' $$' "$signal"
+done
 
 SELF_TEST=0
 if [ "$#" -gt 0 ]; then
@@ -161,9 +184,10 @@ section_array() {
   ' "$file"
 }
 
-# Normalise a possibly non-existent path without touching the filesystem.
+# Normalise a possibly non-existent path without touching the filesystem. Byte mode: a path
+# can hold bytes that are not UTF-8, which awk cannot split in a UTF-8 locale (towc failure).
 normalize_path() {
-  NORMALIZE_INPUT="$1" awk 'BEGIN {
+  NORMALIZE_INPUT="$1" LC_ALL=C awk 'BEGIN {
     p = ENVIRON["NORMALIZE_INPUT"]
     abs = (substr(p, 1, 1) == "/")
     # A literal slash regex keeps embedded newlines within their path segment on BSD awk.
@@ -4549,7 +4573,137 @@ EOF
 #include "backend/crates/x.h"
 EOF
   self_test_seal
-  self_test_run "quoted include prefers existing local header over repo root" 0 "check-boundaries: OK"
+  self_test_run "quoted include prefers a tracked local header over repo root" 0 "check-boundaries: OK"
+  self_test_new_case c-include-untracked-shadow
+  self_test_add_file c/tests/a.c <<'EOF'
+#include "backend/crates/x.h"
+EOF
+  self_test_seal
+  # Written after the index is sealed: only the working tree holds the shadow.
+  self_test_add_file c/tests/backend/crates/x.h <<<'/* untracked shadow */'
+  self_test_run "an untracked local shadow does not hide a repo-root include" 1 \
+    "include edge c-lib -> rust-backend"
+  self_test_one_file c/tests/a.c "dot-prefixed angle include to backend fails" 1 \
+    "include edge c-lib -> rust-backend" <<'EOF'
+#include <./backend/crates/x.h>
+EOF
+  self_test_one_file c/tests/a.c "dot-prefixed quoted include to backend fails" 1 \
+    "include edge c-lib -> rust-backend" <<'EOF'
+#include "./backend/crates/x.h"
+EOF
+  self_test_one_file c/tests/a.c "repeated dot prefixes and slashes still reach backend" 1 \
+    "include edge c-lib -> rust-backend" <<'EOF'
+#include <././/backend/crates/x.h>
+EOF
+  # A top-level name alone is no repo-root path: <android/...> is the NDK's, from any native source.
+  self_test_new_case c-include-ndk-headers
+  self_test_add_file c/src/jni/a.c <<'EOF'
+#include <android/log.h>
+#include <android/native_window_jni.h>
+#include "android/log.h"
+EOF
+  self_test_add_file graphics/crates/android/presentation/native/a.c <<'EOF'
+#include <android/log.h>
+#include <android/native_window_jni.h>
+EOF
+  self_test_add_file android/graphics/src/main/cpp/a.c <<'EOF'
+#include <android/log.h>
+#include "android/native_window_jni.h"
+EOF
+  self_test_add_file android/sdk/shared/ffi/infrastructure/src/main/cpp/a.c <<'EOF'
+#include <android/log.h>
+#include <android/native_window_jni.h>
+EOF
+  self_test_seal
+  self_test_run "NDK headers pass from c, graphics, android/graphics and android/sdk sources" 0 \
+    "check-boundaries: OK"
+  self_test_one_file c/src/a.c "bare ios/, macos/ and web/ spellings are no repo-root paths" 0 \
+    "check-boundaries: OK" <<'EOF'
+#include <ios/x.h>
+#include <macos/x.h>
+#include <web/x.h>
+#include "ios/y.h"
+EOF
+  self_test_new_case c-include-tracked-bare-root-file
+  self_test_add_file ios/x.h <<<'/* a stray tracked header */'
+  self_test_add_file c/src/a.c <<'EOF'
+#include <ios/x.h>
+EOF
+  self_test_seal
+  self_test_run "a tracked file under a bare top-level name is still a repo-root include" 1 \
+    "c/src/a.c:1: include 'ios/x.h' resolves under no registry root"
+  # c-lib's own convention: a feature header under -Ic/src, its folder named like a registry root.
+  self_test_new_case c-include-feature-named-like-root
+  self_test_add_file c/src/graphics/cx_native_graphics.h <<<'/* graphics feature */'
+  self_test_add_file c/src/web/cx_native_web.h <<<'/* web feature */'
+  self_test_add_file c/src/vad/x.c <<'EOF'
+#include "graphics/cx_native_graphics.h"
+#include <graphics/cx_native_graphics.h>
+#include "web/cx_native_web.h"
+#include <web/cx_native_web.h>
+EOF
+  self_test_seal
+  self_test_run "a tracked c-lib feature header named like a root stays in c-lib" 0 \
+    "check-boundaries: OK"
+  self_test_one_file c/src/vad/x.c "the same spelling without the tracked c-lib header reaches graphics" 1 \
+    "include edge c-lib -> graphics" <<'EOF'
+#include "graphics/cx_native_graphics.h"
+EOF
+  self_test_new_case c-include-suffix-in-other-target
+  self_test_add_file desktop/vendor/backend/crates/x.h <<<'/* desktop vendored copy */'
+  self_test_add_file c/src/a.c <<'EOF'
+#include "backend/crates/x.h"
+EOF
+  self_test_seal
+  self_test_run "a header that ends in the spelling inside another target does not count" 1 \
+    "include edge c-lib -> rust-backend"
+  # Bytes: a NUL byte, a byte that is not UTF-8 and a byte order mark never hide a directive.
+  self_test_one_file c/tests/a.c "a NUL byte earlier in the file does not hide an include" 1 \
+    "include edge c-lib -> rust-backend" < <(printf 'int x;\0\n#include <backend/crates/x.h>\n')
+  self_test_one_file c/tests/a.c "a NUL byte after the directive does not hide it" 1 \
+    "include edge c-lib -> rust-backend" < <(printf '#include <backend/crates/x.h> /* \0 */\n')
+  self_test_one_file c/tests/a.c "a non-UTF-8 byte after the directive does not hide it" 1 \
+    "include edge c-lib -> rust-backend" < <(printf '#include <backend/crates/x.h> // \377\n')
+  self_test_one_file c/tests/a.c "a non-UTF-8 byte inside the spelling does not hide it" 1 \
+    "include edge c-lib -> rust-backend" < <(printf '#include "backend/crates/caf\351.h"\n')
+  self_test_one_file c/tests/a.c "a byte order mark before a first-line include does not hide it" 1 \
+    "include edge c-lib -> rust-backend" < <(printf '\357\273\277#include <backend/crates/x.h>\n')
+  self_test_one_file ios/swift-app/Sources/a.swift "a NUL byte does not hide an ios reference" 1 \
+    "an ios file reaches another workspace" < <(printf 'let a = "\0"\nlet p = "../backend/x"\n')
+  self_test_one_file ios/swift-app/Sources/a.swift "a non-UTF-8 byte does not hide an ios reference" 1 \
+    "an ios file reaches another workspace" < <(printf 'let p = "../backend/x" // \377\n')
+  # swift-sdk -> rust-sdk is artefact-only: a C directive is no comment, and no include reaches sdk/.
+  self_test_one_file ios/swift-sdk/Sources/CoreShim/include/a.h "a relative swift-sdk include into sdk/crates fails" 1 \
+    "an ios file reaches another workspace" <<'EOF'
+#include "../../../../../sdk/crates/shared/x.h"
+EOF
+  self_test_one_file ios/swift-sdk/Sources/CoreShim/include/a.h "a repo-root swift-sdk include into sdk/crates fails" 1 \
+    "include 'sdk/crates/shared/x.h' reaches a rust-sdk source path" <<'EOF'
+#include <sdk/crates/shared/x.h>
+EOF
+  self_test_one_file ios/swift-sdk/Sources/CoreShim/shim.c "a doubled slash does not hide a swift-sdk include into sdk/" 1 \
+    "reaches a rust-sdk source path" <<'EOF'
+#include <sdk//crates/shared/x.h>
+EOF
+  self_test_one_file ios/swift-app/Sources/a.swift "a Swift # directive is no comment" 1 \
+    "an ios file reaches another workspace" <<'EOF'
+#sourceLocation(file: "../backend/x.swift", line: 1)
+EOF
+  self_test_new_case ios-comments-by-language
+  self_test_add_file ios/swift-sdk/Sources/CoreShim/shim.c <<'EOF'
+// see ../sdk/crates/shared for the Rust side
+#include <stdint.h>
+EOF
+  self_test_add_file ios/swift-sdk/Scripts/tool.py <<'EOF'
+# reads nothing from ../backend
+EOF
+  self_test_add_file ios/swift-sdk/Package.toml <<'EOF'
+# ../contracts/crates stays out of the package
+EOF
+  self_test_add_file ios/swift-app/Sources/a.swift < <(printf '\357\273\277// ../backend is reached only through the SDK\n')
+  self_test_seal
+  self_test_run "ios comments by their language's marker pass, after a byte order mark too" 0 \
+    "check-boundaries: OK"
 
   self_test_lexer_cases
 
@@ -7366,7 +7520,7 @@ sort -u -o "$TMP/gradle_literals" "$TMP/gradle_literals"
 : > "$TMP/gradle_api_expanded"
 # The pattern is literal Gradle source, not a shell expansion.
 # shellcheck disable=SC2016
-if [ -f "$GRADLE_SETTINGS" ] && grep -Fq -- 'include(":sdk:$module:$layer")' "$GRADLE_SETTINGS"; then
+if [ -f "$GRADLE_SETTINGS" ] && LC_ALL=C grep -a -Fq -- 'include(":sdk:$module:$layer")' "$GRADLE_SETTINGS"; then
   awk '
     function emit_layers(text,   layer) {
       while (match(text, /"[^"]+"/)) {
@@ -7802,81 +7956,117 @@ while IFS=$'\t' read -r src_proj file; do
 done < "$TMP/gradle_projects"
 
 # ------------------------------------------------------------- C includes ----
-# Every tracked C source and header; the loop is empty only when the repo has none.
-is_repo_root_include() {
-  local rel="$1"
-  case "$rel" in
-    sdk/*|backend/*|contracts/*|android/*|c/*|workers/*|graphics/*|desktop/*|web/*|ios/*|macos/*|scripts/*|.code-generation-config/*)
-      return 0
-      ;;
+# Every tracked C source and header; the loop is empty only when the repo has none. The header
+# states the resolution order and the limits of this lexical scan.
+
+# The folders a repo-root spelling may name: every registry root folder, the react-web root web/
+# only through its three source trees (the web_internal_edge categories), and the config root,
+# which no registry row owns. A bare top-level name is not one: <android/log.h> is the NDK's.
+while IFS=$'\t' read -r root target; do
+  case "$root" in
+    web/) printf '%s\n' web/apps/ web/packages/ web/extensions/ ;;
+    */) printf '%s\n' "$root" ;;
   esac
-  [ -n "$(target_for_path "$rel")" ]
+done < "$TMP/roots" > "$TMP/include_prefixes"
+printf '%s/\n' "$CFG" >> "$TMP/include_prefixes"
+
+is_tracked() {
+  LC_ALL=C grep -Fxq -- "$1" "$TMP/files"
 }
 
-re_c_angle='^[[:space:]]*#[[:space:]]*include[[:space:]]*<([^>]+)>'
-re_c_quote='^[[:space:]]*#[[:space:]]*include[[:space:]]*"([^"]+)"'
+# A repo-root path is tracked or lies under an include prefix, so a header that a build
+# generates there (an untracked file) still counts.
+is_repo_root_include() {
+  local rel="$1" prefix
+  is_tracked "$rel" && return 0
+  while IFS= read -r prefix; do
+    case "$rel" in
+      "$prefix"*) return 0 ;;
+    esac
+  done < "$TMP/include_prefixes"
+  return 1
+}
+
+# A tracked file of the source target whose path ends in /$1: the spelling names that target's
+# own header through one of its -I folders (c/src/graphics/x.h for "graphics/x.h").
+own_target_header() {
+  local spelled="$1" src="$2" match
+  while IFS= read -r match; do
+    [ "$(target_for_path "$match")" = "$src" ] && return 0
+  done < <(INCLUDE_SUFFIX="/$spelled" LC_ALL=C awk '
+    BEGIN { suffix = ENVIRON["INCLUDE_SUFFIX"]; n = length(suffix) }
+    length($0) > n && substr($0, length($0) - n + 1) == suffix
+  ' "$TMP/files")
+  return 1
+}
+
+# One "line<TAB>delimiter<TAB>spelling" row per directive, read byte for byte in the C locale:
+# NUL bytes are dropped first (clang ignores them, and awk and read would end the line there),
+# and a UTF-8 byte order mark may open the first line.
+c_includes() {
+  LC_ALL=C tr -d '\000' < "./$1" | LC_ALL=C awk '
+    {
+      line = $0
+      if (FNR == 1) sub(/^\357\273\277/, "", line)
+      if (!match(line, /^[[:space:]]*#[[:space:]]*include[[:space:]]*[<"]/)) next
+      opener = substr(line, RLENGTH, 1)
+      closer = (opener == "<") ? ">" : "\""
+      rest = substr(line, RLENGTH + 1)
+      end = index(rest, closer)
+      if (end > 1) print FNR "\t" opener "\t" substr(rest, 1, end - 1)
+    }'
+}
+
 while IFS= read -r file; do
+  # A tracked file deleted from the working tree has no directives to read.
+  [ -f "$file" ] || continue
   src_target="$(target_for_path "$file")"
   file_dir="$(dirname "$file")"
-  while IFS=: read -r lineno line; do
-    [ -n "$lineno" ] || continue
-    delim=""
-    inc=""
-    if [[ "$line" =~ $re_c_angle ]]; then
-      delim="<"
-      inc="${BASH_REMATCH[1]}"
-    elif [[ "$line" =~ $re_c_quote ]]; then
-      delim='"'
-      inc="${BASH_REMATCH[1]}"
-    fi
+  while IFS=$'\t' read -r lineno delim inc; do
     [ -n "$inc" ] || continue
+    # A leading ./ (and any slash after it) names the path the bare spelling names: clang
+    # searches <./x.h> and "./x.h" as it searches <x.h> and "x.h".
+    spelled="$inc"
+    while [ "${spelled#./}" != "$spelled" ]; do
+      spelled="${spelled#./}"
+      spelled="${spelled#"${spelled%%[!/]*}"}"
+    done
     resolved=""
-    case "$inc" in
+    case "$spelled" in
       /*)
-        resolved="$(normalize_path "$inc")"
+        resolved="$(normalize_path "$spelled")"
         ;;
-      ..|../*|.|./*)
-        resolved="$(normalize_path "$ROOT_ABS/$file_dir/$inc")"
+      ..|../*)
+        resolved="$(normalize_path "$ROOT_ABS/$file_dir/$spelled")"
         ;;
       *)
-        root_resolved="$(normalize_path "$ROOT_ABS/$inc")"
-        if [ "$delim" = "<" ]; then
-          case "$root_resolved" in
-            "$ROOT_ABS"/*)
-              root_rel="${root_resolved#"$ROOT_ABS"/}"
-              if is_repo_root_include "$root_rel"; then
-                resolved="$root_resolved"
-              fi
-              ;;
-            *)
-              case "$inc" in
-                *../*)
-                  resolved="$(normalize_path "$ROOT_ABS/$file_dir/$inc")"
-                  ;;
-              esac
-              ;;
-          esac
-          [ -n "$resolved" ] || continue
-        else
-          local_resolved="$(normalize_path "$ROOT_ABS/$file_dir/$inc")"
-          if [ -e "$local_resolved" ]; then
-            resolved="$local_resolved"
-          else
-            case "$root_resolved" in
-              "$ROOT_ABS"/*)
-                root_rel="${root_resolved#"$ROOT_ABS"/}"
-                if is_repo_root_include "$root_rel"; then
-                  resolved="$root_resolved"
-                else
-                  resolved="$local_resolved"
-                fi
-                ;;
-              *)
-                resolved="$local_resolved"
-                ;;
-            esac
+        local_resolved="$(normalize_path "$ROOT_ABS/$file_dir/$spelled")"
+        local_rel=""
+        case "$local_resolved" in
+          "$ROOT_ABS"/*) local_rel="${local_resolved#"$ROOT_ABS"/}" ;;
+        esac
+        root_resolved="$(normalize_path "$ROOT_ABS/$spelled")"
+        root_rel=""
+        case "$root_resolved" in
+          "$ROOT_ABS"/*) root_rel="${root_resolved#"$ROOT_ABS"/}" ;;
+        esac
+        if [ "$delim" = '"' ] && [ -n "$local_rel" ] && is_tracked "$local_rel"; then
+          # The compiler reads a quoted spelling beside the including file first. Only a
+          # tracked file counts, so an untracked shadow cannot hide a repo-root include.
+          resolved="$local_resolved"
+        elif [ -n "$root_rel" ] && is_repo_root_include "$root_rel"; then
+          dep_target="$(target_for_path "$root_rel")"
+          if [ -n "$src_target" ] && [ "$dep_target" != "$src_target" ] &&
+             own_target_header "$root_rel" "$src_target"; then
+            continue
           fi
+          resolved="$root_resolved"
+        elif [ -z "$root_rel" ] || [ "$delim" = '"' ]; then
+          # A spelling whose .. climbs out of the repository root is read from the including
+          # file's folder, and so is a quoted header found nowhere else.
+          resolved="$local_resolved"
         fi
+        # Any other angle spelling is a system or vendored header.
         ;;
     esac
     case "$resolved" in
@@ -7887,11 +8077,14 @@ while IFS= read -r file; do
     [ "$src_target" = "$dep_target" ] && continue
     if [ -z "$dep_target" ]; then
       violation "$file:$lineno: include '$inc' resolves under no registry root"
+    elif [ "$src_target" = "swift-sdk" ] && [ "$dep_target" = "rust-sdk" ]; then
+      violation "$file:$lineno: include '$inc' reaches a rust-sdk source path (the swift-sdk" \
+        "edge is artefact-only: [dependency_flow.edges])"
     elif ! edge_allowed "$src_target" "$dep_target"; then
       violation "$file:$lineno: include edge $src_target -> $dep_target is not in" \
         "[dependency_flow.edges]"
     fi
-  done < <(grep -nE '^[[:space:]]*#[[:space:]]*include[[:space:]]*[<"]' "$file" || true)
+  done < <(c_includes "$file")
 done < <(LC_ALL=C grep -E '\.(c|h|cc|hpp|cxx|cpp)$' "$TMP/files" || true)
 
 # ------------------------------------------------------------------- web ------
@@ -9453,24 +9646,36 @@ fi
 # [dependency_flow.edges] swift-sdk -> rust-sdk is artefact-only: the package consumes the built
 # XCFramework and the generated bindings, never a source path. The package-level checker reads
 # Package.swift through `swift package dump-package` and fails an edge the target table does not
-# allow; this loop fails a text reference to another workspace from an ios/ file.
+# allow; this loop fails a text reference to another workspace from an ios/ file, and the C
+# include scan above fails an include from ios/swift-sdk/ into rust-sdk. A line is a comment only
+# by its own language's marker: // in .swift, .c and .h (where a # line is a directive such as
+# #include), # in .toml, .py and .sh. The grep reads bytes (-a, C locale), so a NUL byte or a
+# byte that is not UTF-8 never turns a match into a silent binary-file skip.
 if [ -f "ios/swift-sdk/Scripts/check_boundaries.py" ]; then
   if ! python3 ios/swift-sdk/Scripts/check_boundaries.py; then
     violation "ios/swift-sdk/Scripts/check_boundaries.py failed (swift-sdk package graph)"
   fi
 fi
 
+utf8_bom="$(printf '\357\273\277')"
 while IFS= read -r file; do
   [ -n "$file" ] || continue
+  [ -f "$file" ] || continue
+  case "$file" in
+    *.swift|*.c|*.h) comment_marker="//" ;;
+    *) comment_marker="#" ;;
+  esac
   while IFS=: read -r lineno line; do
     [ -n "$lineno" ] || continue
+    # A UTF-8 byte order mark can open only the first line.
+    [ "$lineno" != 1 ] || line="${line#"$utf8_bom"}"
     trimmed="${line#"${line%%[![:space:]]*}"}"
     case "$trimmed" in
-      "//"*|"#"*) continue ;;
+      "$comment_marker"*) continue ;;
     esac
     violation "$file:$lineno: an ios file reaches another workspace" \
       "(the swift-sdk edge is artefact-only: [dependency_flow.edges])"
-  done < <(grep -nE '\.\./backend|(^|[^A-Za-z0-9_])backend/|\.\./contracts|(^|[^A-Za-z0-9_])contracts/crates|\.\./sdk|(^|[^A-Za-z0-9_])sdk/crates' "$file" || true)
+  done < <(LC_ALL=C grep -a -nE '\.\./backend|(^|[^A-Za-z0-9_])backend/|\.\./contracts|(^|[^A-Za-z0-9_])contracts/crates|\.\./sdk|(^|[^A-Za-z0-9_])sdk/crates' "./$file" || true)
 done < <(LC_ALL=C grep -E '^ios/.*\.(swift|c|h|toml|py|sh)$' "$TMP/files" || true)
 
 # --------------------------------------------------------------- verdict ----
