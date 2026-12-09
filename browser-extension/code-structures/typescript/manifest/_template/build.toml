@@ -97,7 +97,7 @@ export async function buildManifest(
   assertPermissionAllowlist(manifest);
   assertHostPermissionsEmpty(manifest);
 
-  // JSON has no multi-line string, so a release key line is the one line over 100 columns.
+  // A generated manifest may exceed 100 columns on its Chromium release key line.
   await writeFile(
     path.join(outDir, "manifest.json"),
     `${JSON.stringify(manifest, null, 2)}\n`,
@@ -260,7 +260,7 @@ an invalid manifest. A Chrome or Edge release build ({PROJECT}_EXTENSION_RELEASE
 public key throws the same way, so no keyless release manifest is written. The gate reads that flag,
 never NODE_ENV, which vite build sets to production for every build, so a local or CI build stays
 keyless. RFC 8259 JSON has no multi-line string, so the release key line of dist/chrome and
-dist/edge is the one generated line over 100 columns.
+dist/edge may exceed 100 columns in the generated manifest.
 
 ## Provides
 - `buildManifest`: the one builder vite.config.ts calls once per browser output
@@ -362,7 +362,7 @@ export async function buildManifest(
   assertPermissionAllowlist(manifest);
   assertHostPermissionsEmpty(manifest);
 
-  // JSON has no multi-line string, so a release key line is the one line over 100 columns.
+  // A generated manifest may exceed 100 columns on its Chromium release key line.
   await writeFile(
     path.join(outDir, "manifest.json"),
     `${JSON.stringify(manifest, null, 2)}\n`,
@@ -404,8 +404,8 @@ src/_locales/{toExtensionLocale(locale)}/messages.json and writes only those pac
 paths, after it removes every other _locales entry, so a locale dropped from the market leaves no
 generated file behind. Both validation steps use checkLocaleParity from @{project}/i18n/extension
 for keys, fields and ICU arguments, and every check and compile finishes before the first write.
-just export-extension-locales and just check-drift run the same build; a hand edit of _locales is
-drift. It runs under Node at build time only.
+just export-extension-locales and just check-drift run the same build. The --ui flag compiles only
+the ignored TypeScript module so test and lint commands inspect the committed _locales files.
 
 ## Provides
 - `writeLocales`: compiles the UI catalogs, then writes compiledCatalogs.ts and the _locales tree
@@ -434,8 +434,9 @@ Related_tickets: N/A
 */
 
 import { execFileSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { realpathSync } from "node:fs";
-import { mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
@@ -508,6 +509,7 @@ const GENERATED_HEADER = [
  * Parameters:
  * - `root`: the extension package directory that holds src/messages, the translation files and
  *   src/_locales
+ * - `uiOnly`: compile the UI module and leave the committed manifest catalogs for lint to check
  *
  * Returns:
  * The package-relative paths it wrote: the _locales files in locale order, then
@@ -537,25 +539,37 @@ const GENERATED_HEADER = [
  * Domain_expert: Tech Lead
  * Related_tickets: N/A
  */
-export async function writeLocales(root: string): Promise<readonly string[]> {
+export async function writeLocales(root: string, uiOnly = false): Promise<readonly string[]> {
+  const files = uiOnly ? new Map<string, string>() : await manifestLocaleFiles(root);
+  await checkUiCatalogs(root);
+  const compiled = await compiledCatalogsModule(root);
+  // Every parity check and every compile above finished before this first change to the tree.
+  if (!uiOnly) await removeStaleLocales(root, files);
+  files.set(COMPILED_CATALOGS_FILE, compiled);
+  for (const [relative, text] of files) {
+    const target = path.join(root, relative);
+    await mkdir(path.dirname(target), { recursive: true });
+    // Concurrent package checks may import the module while another check regenerates it.
+    const temporary = `${target}.${randomUUID()}.tmp`;
+    try {
+      await writeFile(temporary, text, "utf8");
+      await rename(temporary, target);
+    } finally {
+      await rm(temporary, { force: true });
+    }
+  }
+  return [...files.keys()];
+}
+
+/** Builds the committed manifest locale files for a full locale export. */
+async function manifestLocaleFiles(root: string): Promise<Map<string, string>> {
   const translations = new Map<SupportedLocale, ManifestMessages>();
   for (const locale of supportedLocales) {
     const messages =
       locale === defaultLocale ? manifestMessages : await readTranslation(root, locale);
     translations.set(locale, messages);
   }
-  const files = new Map(buildLocales(supportedLocales, translations));
-  await checkUiCatalogs(root);
-  const compiled = await compiledCatalogsModule(root);
-  // Every parity check and every compile above finished before this first change to the tree.
-  await removeStaleLocales(root, files);
-  files.set(COMPILED_CATALOGS_FILE, compiled);
-  for (const [relative, text] of files) {
-    const target = path.join(root, relative);
-    await mkdir(path.dirname(target), { recursive: true });
-    await writeFile(target, text, "utf8");
-  }
-  return [...files.keys()];
+  return new Map(buildLocales(supportedLocales, translations));
 }
 
 /** Loads translated manifest messages and checks key, field and ICU parity. */
@@ -586,6 +600,10 @@ async function checkUiCatalogs(root: string): Promise<void> {
   );
   const requiredKeys = Object.keys(extracted);
   if (requiredKeys.length === 0) throw new Error(`No UI messages in ${UI_MESSAGES_SOURCE}`);
+  for (const [id, { defaultMessage, description }] of Object.entries(extracted)) {
+    const source = `${UI_MESSAGES_SOURCE}.${id}`;
+    validateLocaleMessage(defaultMessage, description, defaultMessage, source);
+  }
 
   const catalogs = new Map<string, Record<string, Entry>>();
   for (const locale of supportedLocales) {
@@ -654,7 +672,8 @@ if (
   process.argv[1] !== undefined &&
   realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url))
 ) {
-  for (const file of await writeLocales(process.cwd())) process.stdout.write(`${file}\n`);
+  const files = await writeLocales(process.cwd(), process.argv.includes("--ui"));
+  for (const file of files) process.stdout.write(`${file}\n`);
 }
 '''
 

@@ -215,7 +215,7 @@ checkBudgets.ts directly, and both import budgets from budgets.ts and BudgetBrea
 # IMPORTS
 # ============================================================
 [imports]
-order = ["node", "relative", "types"]
+order = ["node", "packages", "relative", "types"]
 blank_line_between_groups = true
 sort_within_group = true
 type_imports = "separate (verbatimModuleSyntax)"
@@ -224,6 +224,7 @@ node = """\
   node:fs (realpathSync for the CLI guard), node:fs/promises, node:path, node:url, node:zlib and \
   node:crypto only; every relative import names its .ts file so `node` runs the tool directly\
   """
+packages = "checkBudgets.ts uses the package's TypeScript parser for emitted worker JavaScript"
 
 [imports.forbidden]
 paths = [
@@ -712,6 +713,8 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { gzipSync } from "node:zlib";
 
+import ts from "typescript";
+
 import { CONTENT_SCRIPT_PATH } from "../src/shared/constants/appConstants.ts";
 import { budgets } from "./budgets.ts";
 import { BudgetBreach } from "./types.ts";
@@ -856,11 +859,48 @@ async function redactorWasm(dir: string, browser: string): Promise<string> {
     throw new Error(`dist/${browser}/assets/ must contain exactly one hashed redactor worker`);
   }
   const source = await readRequired(dir, path.join("assets", worker), browser);
-  const urls = source.matchAll(/(["'`])(?:\/assets\/|\.\/)?([\w.-]+\.wasm)\1/g);
-  if (!Array.from(urls, (match) => match[2]).includes(path.basename(wasm))) {
-    throw new Error(`dist/${browser}/assets/${worker} does not reference ${wasm}`);
+  const script = ts.createSourceFile(worker, source, ts.ScriptTarget.Latest, true);
+  const base = new URL(`file:///assets/${worker}`);
+  const installed = new URL(path.basename(wasm), base);
+  let loadsWasm = false;
+  function visit(node: ts.Node): void {
+    if (ts.isStringLiteralLike(node) || ts.isTemplateLiteralToken(node)) {
+      // Inspect URL tokens in diagnostics too, but only a load argument can establish the link.
+      const references: string[] = node.text.match(/[^\s"'`(){}[\],;?#]*?\.wasm\b/gi) ?? [];
+      const asset = node.text.split(/[?#]/, 1)[0] ?? "";
+      if (asset.endsWith(".wasm") && isWorkerAssetLoad(node)) {
+        references.push(asset);
+        loadsWasm = true;
+      }
+      for (const reference of references) {
+        const external = /^(?:[a-z][\w+.-]*:|\/\/)/i.test(reference);
+        if (external || new URL(reference, base).href !== installed.href) {
+          throw new Error(`dist/${browser}/assets/${worker} references missing WASM ${reference}`);
+        }
+      }
+    }
+    ts.forEachChild(node, visit);
   }
+  visit(script);
+  if (!loadsWasm) throw new Error(`dist/${browser}/assets/${worker} has no load URL for ${wasm}`);
   return wasm;
+}
+
+/** Recognizes literal fetch URLs and the local asset URLs emitted by Vite and wasm-bindgen. */
+function isWorkerAssetLoad(node: ts.Node): boolean {
+  const call = node.parent;
+  if (!ts.isCallExpression(call) && !ts.isNewExpression(call)) return false;
+  if (call.arguments?.[0] !== node) return false;
+  const callee = call.expression.getText();
+  if (ts.isCallExpression(call)) {
+    return ["fetch", "self.fetch", "globalThis.fetch"].includes(callee);
+  }
+  if (callee !== "URL") return false;
+  // Vite may coerce import.meta.url to a string with an empty string concatenation.
+  const base = call.arguments[1]?.getText().replace(/^(?:""|''|``)\s*\+\s*/, "") ?? "";
+  const workerBases = ["import.meta.url", "self.location.href", "location.href"];
+  if (!workerBases.includes(base)) throw new Error(`Unresolved WASM URL base: ${base}`);
+  return true;
 }
 
 /** Reads one required file of a browser output; a browser or file that was not built fails. */

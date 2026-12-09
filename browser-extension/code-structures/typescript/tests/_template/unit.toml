@@ -244,7 +244,9 @@ never as extraction descriptors, because react-intl cannot format a descriptor.
 ## Team: Browser Extension Team
 */
 
+import { execFileSync } from "node:child_process";
 import { readFile, readdir } from "node:fs/promises";
+import { createRequire } from "node:module";
 
 import { describe, expect, it } from "vitest";
 
@@ -263,11 +265,13 @@ describe("catalog parity", () => {
     const files = (await readdir("src/messages")).filter((name) => name.endsWith(".json"));
     expect(files.sort()).toEqual(supportedLocales.map((locale) => `${locale}.json`).sort());
 
-    const requiredKeys = Object.values(uiMessages)
-      .map(({ id }) => id)
-      .sort();
+    const descriptors = Object.values(uiMessages);
+    const requiredKeys = descriptors.map(({ id }) => id).sort();
     const uiKey = /^[a-z][a-zA-Z0-9]*(\.[a-z][a-zA-Z0-9]*){2,3}$/;
-    for (const id of requiredKeys) expect(id).toMatch(uiKey);
+    for (const { id, defaultMessage, description } of descriptors) {
+      expect(id).toMatch(uiKey);
+      validateLocaleMessage(defaultMessage, description, defaultMessage, `uiMessages.ts.${id}`);
+    }
 
     type Catalog = Record<string, { defaultMessage: string; description: string }>;
     const catalogs = new Map<string, Catalog>();
@@ -285,13 +289,24 @@ describe("catalog parity", () => {
     ).toEqual([]);
     for (const [locale, catalog] of catalogs) {
       expect(Object.keys(catalog).sort(), locale).toEqual(requiredKeys);
-      for (const { id, defaultMessage } of Object.values(uiMessages)) {
+      for (const { id, defaultMessage } of descriptors) {
         const entry = catalog[id];
         const source = `src/messages/${locale}.json.${id}`;
         if (!entry) throw new Error(`${source}: missing message`);
         validateLocaleMessage(entry.defaultMessage, entry.description, defaultMessage, source);
       }
     }
+  });
+
+  it("matches the default UI catalog to the extracted text and descriptions", async () => {
+    const cli = createRequire(import.meta.url).resolve("@formatjs/cli/bin/formatjs");
+    const source = "src/messages/uiMessages.ts";
+    const extracted = execFileSync(process.execPath, [cli, "extract", source, "--throws"], {
+      encoding: "utf8",
+      maxBuffer: Infinity,
+    });
+    const committed = await readFile(`src/messages/${defaultLocale}.json`, "utf8");
+    expect(JSON.parse(committed)).toEqual(JSON.parse(extracted));
   });
 
   it("checks manifest source and committed messages against the manifest contract", async () => {
@@ -302,11 +317,13 @@ describe("catalog parity", () => {
     expect(Object.keys(manifestMessages).sort()).toEqual(Object.values(extensionMessageIds).sort());
     for (const locale of supportedLocales) {
       const path = `src/_locales/${toExtensionLocale(locale)}/messages.json`;
-      parseManifestMessages(JSON.parse(await readFile(path, "utf8")), path);
-      if (locale !== defaultLocale) {
-        const source = `src/shared/i18n/translations/${locale}.json`;
-        parseManifestMessages(JSON.parse(await readFile(source, "utf8")), source);
-      }
+      const committed = parseManifestMessages(JSON.parse(await readFile(path, "utf8")), path);
+      const source = `src/shared/i18n/translations/${locale}.json`;
+      const expected =
+        locale === defaultLocale
+          ? manifestMessages
+          : parseManifestMessages(JSON.parse(await readFile(source, "utf8")), source);
+      expect(committed, path).toEqual(expected);
     }
   });
 
@@ -338,6 +355,16 @@ describe("catalog parity", () => {
     (translation) => {
       const { defaultMessage, description, id } = uiMessages.notificationsDueDateBody;
       expect(() => validateLocaleMessage(translation, description, defaultMessage, id)).toThrow(id);
+    },
+  );
+
+  it.each(["{date, date, medium}", "{date, time, short}"])(
+    "rejects %s even when the source and translation agree",
+    (message) => {
+      const { description, id } = uiMessages.popupLoansUpdatedAt;
+      expect(() => validateLocaleMessage(message, description, message, id)).toThrow(
+        "must be a preformatted argument",
+      );
     },
   );
 
@@ -838,6 +865,115 @@ describe("onCaptureMount", () => {
       else Object.defineProperty(globalThis, slot, priorSlot);
       if (browser === undefined) Reflect.deleteProperty(globalThis, "browser");
       else Object.defineProperty(globalThis, "browser", browser);
+    }
+  });
+});
+'''
+
+output_example_app = '''
+/*
+# App.test
+
+Exercises the mounted popup as one member signs out and another signs in, and on a direct member
+switch. The next member gets a fresh list even when the previous page is cached and a previous
+loan detail has already rendered or its request resolves late.
+
+## Provides
+- Member changes with a completed or pending loans.get request
+
+## Architecture Layer: tests
+
+## Extension Context: popup
+
+## Bounded Context: session
+
+## Team: Browser Extension Team
+*/
+
+// @vitest-environment jsdom
+
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+import { cleanup, render, screen, waitFor } from "@testing-library/react";
+
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+
+import { IntlProvider } from "@{project}/i18n";
+import { defaultLocale } from "@{project}/i18n/locale";
+
+import { compiledCatalogs } from "../shared/i18n/compiledCatalogs";
+import { FIXTURE_LOAN_ID } from "../shared/testing/fixtures";
+import { App } from "./App";
+import { useSessionStatus } from "./hooks/useSessionStatus";
+
+import type { LoansGetRequest, LoansListRequest } from "../shared/protocol";
+import type { Messages } from "@{project}/i18n";
+
+vi.mock("./hooks/useSessionStatus", () => ({ useSessionStatus: vi.fn() }));
+
+afterEach(() => {
+  cleanup();
+  vi.unstubAllGlobals();
+});
+
+describe("App member changes", () => {
+  it.each([
+    { transition: "sign-out", pending: false },
+    { transition: "switch", pending: false },
+    { transition: "switch", pending: true },
+  ])("discards member A's loan on $transition (pending: $pending)", async (testCase) => {
+    let memberId = "A";
+    let finishGet = (): void => {};
+    const pendingGet = new Promise<void>((resolve) => {
+      finishGet = resolve;
+    });
+    const openedBy: string[] = [];
+    const sendMessage = async (request: LoansListRequest | LoansGetRequest) => {
+      const loan = { id: FIXTURE_LOAN_ID, title: `Loan of ${memberId}`, status: "active" };
+      if (request.type === "loans.get") {
+        openedBy.push(memberId);
+        if (testCase.pending) await pendingGet;
+      }
+      const data = request.type === "loans.get" ? { ...loan, updated_at_ms: 0 } : { items: [loan] };
+      return { ok: true, requestId: request.requestId, data };
+    };
+    vi.stubGlobal("browser", { runtime: { sendMessage } });
+
+    const session = vi.mocked(useSessionStatus);
+    session.mockReturnValue({ kind: "signedIn", member: { userId: memberId } });
+    const client = new QueryClient({ defaultOptions: { queries: { staleTime: Infinity } } });
+    const view = render(<App locale={defaultLocale} />, {
+      wrapper: ({ children }) => (
+        <IntlProvider locale={defaultLocale} messages={compiledCatalogs[defaultLocale] as Messages}>
+          <QueryClientProvider client={client}>{children}</QueryClientProvider>
+        </IntlProvider>
+      ),
+    });
+
+    try {
+      (await screen.findByRole("button", { name: /Loan of A/ })).click();
+      await waitFor(() => expect(openedBy).toEqual(["A"]));
+      if (!testCase.pending) await screen.findByRole("heading", { name: "Loan of A" });
+      if (testCase.transition === "sign-out") {
+        session.mockReturnValue({ kind: "signedOut" });
+        view.rerender(<App locale={defaultLocale} />);
+        expect(screen.getByRole("form")).toBeDefined();
+        expect(screen.queryByText("Loan of A")).toBeNull();
+      }
+
+      memberId = "B";
+      session.mockReturnValue({ kind: "signedIn", member: { userId: memberId } });
+      view.rerender(<App locale={defaultLocale} />);
+      expect(screen.queryByText("Loan of A")).toBeNull();
+      await screen.findByRole("button", { name: /Loan of B/ });
+      finishGet();
+      await waitFor(() => expect(client.isMutating()).toBe(0));
+      expect(screen.queryByRole("heading", { name: "Loan of A" })).toBeNull();
+      expect(openedBy).toEqual(["A"]);
+    } finally {
+      finishGet();
+      view.unmount();
+      client.clear();
     }
   });
 });
@@ -1863,7 +1999,7 @@ describe("redactor asset budgets", () => {
         "popup/index.js": "",
         "background/index.js": "",
         "content/index.js": "",
-        [`assets/${worker}`]: `new URL("/assets/${wasm}", import.meta.url);`,
+        [`assets/${worker}`]: `fetch(new URL("/assets/${wasm}", "" + import.meta.url));`,
         [`assets/${wasm}`]: Buffer.from([0, 97, 115, 109, 1, 0, 0, 0]),
       };
       for (const [file, data] of Object.entries(files)) {
@@ -1901,7 +2037,25 @@ describe("redactor asset budgets", () => {
   it("rejects a stale hash in the worker URL", async () => {
     const stale = wasm.replace("testHash", "staleHash");
     await writeFile(path.join(assets, worker), `new URL("/assets/${stale}", import.meta.url);`);
-    await expect(checkBudgets(root, true)).rejects.toThrow(`${worker} does not reference`);
+    await expect(checkBudgets(root, true)).rejects.toThrow(`/assets/${stale}`);
+  });
+
+  it("rejects a stale fetch URL even when a diagnostic names the installed module", async () => {
+    const source = `fetch("./stale.wasm"); console.info("${wasm}");`;
+    await writeFile(path.join(assets, worker), source);
+    await expect(checkBudgets(root, true)).rejects.toThrow("references missing WASM ./stale.wasm");
+  });
+
+  it("requires a load URL even when a diagnostic contains the exact URL syntax", async () => {
+    const source = `console.info('new URL("/assets/${wasm}", import.meta.url)');`;
+    await writeFile(path.join(assets, worker), source);
+    await expect(checkBudgets(root, true)).rejects.toThrow("has no load URL");
+  });
+
+  it("rejects a second missing reference alongside a valid load", async () => {
+    const source = `fetch("./${wasm}"); console.warn("fallback /old/${wasm} missing");`;
+    await writeFile(path.join(assets, worker), source);
+    await expect(checkBudgets(root, true)).rejects.toThrow(`references missing WASM /old/${wasm}`);
   });
 });
 '''
