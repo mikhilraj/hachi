@@ -58,8 +58,7 @@ The plugin reads the SDK levels and the toolchain from the shared catalog rows
 `_cross_target`'s (`monorepo-layout.toml [android_build]`, L-40). It sets `jvmToolchain` and
 `jvmTarget` to the same value on every project, so a JVM jar and an Android AAR agree on class-file
 level. It applies `explicitApi()` to every project but `:sdk:shared:ffi:infrastructure`. It never
-names a
-third-party library; a project's build script adds its catalog aliases.
+names a third-party library; a project's build script adds its catalog aliases.
 """
 
 # ============================================================
@@ -198,9 +197,9 @@ id = "{project}.sdk.publishing"
 class = "{Project}SdkPublishingPlugin"
 applies = "maven-publish"
 configures = """
-Publishes every project but the fixture: artifactId from `project.path`, never `project.name`; groupId
-`{project_package}`; the one version, the catalog's `sdk` row; sources jar; the six POM fields
-(`name` and `description` from the path, `url`, `licenses` and `scm` from the root
+Publishes every project but the fixture: artifactId from `project.path`, never `project.name`;
+groupId `{project_package}`; the one version, the catalog's `sdk` row; sources jar; the six POM
+fields (`name` and `description` from the path, `url`, `licenses` and `scm` from the root
 `gradle.properties` keys `sdkPomUrl`, `sdkPomLicenseName`, `sdkPomLicenseUrl` and `sdkPomScmUrl`,
 `developers` from the team), and a POM generated without one of the keys fails; no signing
 until a release process exists; no BOM. On public projects, `check` runs `checkKotlinAbi` and
@@ -235,10 +234,10 @@ id = "{project}.sdk.fixture"
 class = "{Project}SdkFixturePlugin"
 applies = "com.android.application (AGP 9 built-in Kotlin, L-146)"
 configures = """
-`namespace` and `applicationId` `{project_package}.sdk.fixture`, the shared `minSdk`/`compileSdk`/
-`targetSdk`, `jvmTarget`, AndroidX test in `androidTest`, `{project}.sdk.firewall` (so
-`checkLayerEdges` refuses any fixture edge but `:sdk:runtime`), and no publishing. It is the one
-application project and hosts the SDK exactly as a partner app does.
+`namespace` and `applicationId` `{project_package}.sdk.fixture`, the shared
+`minSdk`/`compileSdk`/`targetSdk`, `jvmTarget`, AndroidX test in `androidTest`,
+`{project}.sdk.firewall` (so `checkLayerEdges` refuses any fixture edge but `:sdk:runtime`), and no
+publishing. It is the one application project and hosts the SDK exactly as a partner app does.
 """
 consumers = ":sdk:fixture only"
 
@@ -340,15 +339,18 @@ output_example = """
 /*
 # SdkCatalog
 Shared catalog lookup helper for every SDK convention plugin in :build-logic:convention. It declares
-one internal extension property, Project.libs, which returns the build's version catalog named libs
-from the VersionCatalogsExtension, so each plugin reads its pins, versions and library aliases from
-android/gradle/libs.versions.toml instead of hard-coding a version or a coordinate. The file holds
-no other declaration, no plugin and no state; a plugin that needs a catalog value calls
-libs.findVersion or libs.findLibrary on the project it configures, so every plugin shares one
-lookup.
+the internal extension property Project.libs, which returns the build's version catalog named libs
+from the VersionCatalogsExtension, and two lookups on that catalog, requiredVersion and
+requiredLibrary, so each plugin reads its pins, versions and library aliases from
+android/gradle/libs.versions.toml instead of hard-coding a version or a coordinate. A missing row
+fails configuration with a GradleException naming the alias and its catalog table, never with
+Optional's bare NoSuchElementException. The file holds no plugin and no state, so every plugin
+shares one lookup.
 
 ## Provides
 - `Project.libs`: the shared `libs` version catalog every SDK convention plugin reads
+- `VersionCatalog.requiredVersion(alias)` and `VersionCatalog.requiredLibrary(alias)`: the
+  catalog lookups that name a missing row
 
 ## Architecture Layer: build logic
 ## Bounded Context: sdk (convention)
@@ -357,7 +359,7 @@ lookup.
 
 Created_on: 22nd-Oct-2026
 Created_by: Rusty
-Updated_on: 8th-Dec-2026
+Updated_on: 9th-Dec-2026
 Updated_by: Rusty
 Reviewed_by: Tech Lead
 Review_date: N/A
@@ -366,7 +368,15 @@ Related_tickets: N/A
 */
 package sdk
 
+import org.gradle.api.GradleException
 import org.gradle.api.Project
+import org.gradle.api.artifacts.MinimalExternalModuleDependency
+import org.gradle.api.artifacts.VersionCatalog
+import org.gradle.api.artifacts.VersionCatalogsExtension
+import org.gradle.api.provider.Provider
+
+/** The catalog file every alias is read from, named in each lookup failure. */
+private const val CATALOG: String = "android/gradle/libs.versions.toml"
 
 /**
  * Resolves the build's `libs` version catalog for every SDK convention plugin.
@@ -385,7 +395,8 @@ import org.gradle.api.Project
  * Visibility: Internal to :build-logic:convention; every SDK convention plugin is its caller.
  *
  * Usage Context:
- * - Plugins call `libs.findVersion` and `libs.findLibrary` while configuring a project or task
+ * - Plugins call `libs.requiredVersion` and `libs.requiredLibrary` while configuring a project or
+ *   task
  *
  * Created_on: 22nd-Oct-2026
  * Created_by: Rusty
@@ -396,10 +407,75 @@ import org.gradle.api.Project
  * Domain_expert: Product Owner
  * Related_tickets: N/A
  */
-internal val Project.libs: org.gradle.api.artifacts.VersionCatalog
+internal val Project.libs: VersionCatalog
     get() = extensions
-        .getByType(org.gradle.api.artifacts.VersionCatalogsExtension::class.java)
+        .getByType(VersionCatalogsExtension::class.java)
         .named("libs")
+
+/**
+ * Reads the required version of a `[versions]` row, naming the alias when the row is missing.
+ *
+ * Purpose: Replaces `findVersion(alias).get()`, whose `NoSuchElementException` names no row, so a
+ * renamed or missing pin stops configuration with the alias and the catalog table named, in the
+ * same `GradleException` style as the plugins' other checks.
+ *
+ * Parameters:
+ * - `alias`: the `[versions]` key of android/gradle/libs.versions.toml, such as `jvmTarget`
+ *
+ * Returns: The row's required version, unparsed; a caller converts an SDK level with `toInt()`.
+ *
+ * Exceptions:
+ * - `GradleException` naming the alias when the catalog has no such `[versions]` row
+ *
+ * Threading: Read during Gradle configuration on the target project's configuration thread.
+ *
+ * Visibility: Internal to :build-logic:convention; every SDK convention plugin is its caller.
+ *
+ * Created_on: 9th-Dec-2026
+ * Created_by: Rusty
+ * Updated_on: N/A
+ * Updated_by: N/A
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Product Owner
+ * Related_tickets: N/A
+ */
+internal fun VersionCatalog.requiredVersion(alias: String): String = findVersion(alias)
+    .orElseThrow { GradleException("$CATALOG [versions] has no $alias") }
+    .requiredVersion
+
+/**
+ * Reads a `[libraries]` row as a dependency provider, naming the alias when the row is missing.
+ *
+ * Purpose: Replaces `findLibrary(alias).get()` for the same reason as `requiredVersion`: a missing
+ * library row stops configuration with the alias and the catalog table named instead of an
+ * anonymous `NoSuchElementException`.
+ *
+ * Parameters:
+ * - `alias`: the `[libraries]` key of android/gradle/libs.versions.toml, such as `junit4`
+ *
+ * Returns: The row's dependency provider, which `dependencies.add` accepts as it is.
+ *
+ * Exceptions:
+ * - `GradleException` naming the alias when the catalog has no such `[libraries]` row
+ *
+ * Threading: Read during Gradle configuration on the target project's configuration thread.
+ *
+ * Visibility: Internal to :build-logic:convention; every SDK convention plugin is its caller.
+ *
+ * Created_on: 9th-Dec-2026
+ * Created_by: Rusty
+ * Updated_on: N/A
+ * Updated_by: N/A
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Product Owner
+ * Related_tickets: N/A
+ */
+internal fun VersionCatalog.requiredLibrary(
+    alias: String,
+): Provider<MinimalExternalModuleDependency> =
+    findLibrary(alias).orElseThrow { GradleException("$CATALOG [libraries] has no $alias") }
 
 // android/build-logic/convention/src/main/kotlin/sdk/RobolectricTestHome.kt
 /*
@@ -597,8 +673,8 @@ import org.jetbrains.kotlin.gradle.tasks.KotlinCompile
  * Lifecycle: Gradle instantiates the plugin once per project that applies it, during configuration;
  * it keeps no state of its own, and its tasks live for that build invocation only.
  *
- * Error Handling: A missing catalog version or library fails configuration with the catalog's own
- * error, naming the alias, so a renamed pin stops the build instead of defaulting.
+ * Error Handling: A missing catalog version or library fails configuration with a GradleException
+ * naming the alias, so a renamed pin stops the build instead of defaulting.
  *
  * Usage Context:
  * - Every pure Kotlin project of the SDK applies it: the kernel, domain and application projects,
@@ -627,19 +703,19 @@ public class {Project}SdkJvmPlugin : Plugin<Project> {
             }
             extensions.configure<KotlinJvmProjectExtension> {
                 explicitApi()
-                jvmToolchain(libs.findVersion("jvmToolchain").get().requiredVersion.toInt())
+                jvmToolchain(libs.requiredVersion("jvmToolchain").toInt())
             }
             tasks.withType(KotlinCompile::class.java).configureEach {
                 compilerOptions.jvmTarget.set(
                     org.jetbrains.kotlin.gradle.dsl.JvmTarget.fromTarget(
-                        libs.findVersion("jvmTarget").get().requiredVersion,
+                        libs.requiredVersion("jvmTarget"),
                     ),
                 )
             }
             tasks.withType(Test::class.java).configureEach { useJUnitPlatform() }
             dependencies.add(
                 "testRuntimeOnly",
-                libs.findLibrary("junit-platform-launcher").get(),
+                libs.requiredLibrary("junit-platform-launcher"),
             )
         }
     }
@@ -735,9 +811,9 @@ public class {Project}SdkAndroidPlugin : Plugin<Project> {
             pluginManager.apply("com.android.library")
             // AGP 9 provides built-in Kotlin support on Android projects (L-146); never apply
             // org.jetbrains.kotlin.android.
-            val jvmTargetVersion = libs.findVersion("jvmTarget").get().requiredVersion
+            val jvmTargetVersion = libs.requiredVersion("jvmTarget")
             val javaVersion = org.gradle.api.JavaVersion.toVersion(jvmTargetVersion)
-            val sdkVersion = libs.findVersion("sdk").get().requiredVersion
+            val sdkVersion = libs.requiredVersion("sdk")
             extensions.configure<LibraryExtension> {
                 namespace = if (path == ":sdk:testing-android") {
                     "{project_package}.sdk.testing.surfaces"
@@ -745,9 +821,9 @@ public class {Project}SdkAndroidPlugin : Plugin<Project> {
                     "{project_package}.sdk." +
                         path.removePrefix(":sdk:").replace(':', '.').replace('-', '.')
                 }
-                compileSdk = libs.findVersion("compileSdk").get().requiredVersion.toInt()
+                compileSdk = libs.requiredVersion("compileSdk").toInt()
                 defaultConfig {
-                    minSdk = libs.findVersion("minSdk").get().requiredVersion.toInt()
+                    minSdk = libs.requiredVersion("minSdk").toInt()
                     val rules = target.file("consumer-rules.pro")
                     if (rules.isFile) consumerProguardFiles(rules)
                 }
@@ -772,7 +848,7 @@ public class {Project}SdkAndroidPlugin : Plugin<Project> {
             }
             extensions.configure<KotlinAndroidProjectExtension> {
                 explicitApi()
-                jvmToolchain(libs.findVersion("jvmToolchain").get().requiredVersion.toInt())
+                jvmToolchain(libs.requiredVersion("jvmToolchain").toInt())
                 compilerOptions {
                     jvmTarget.set(
                         org.jetbrains.kotlin.gradle.dsl.JvmTarget.fromTarget(jvmTargetVersion),
@@ -786,8 +862,8 @@ public class {Project}SdkAndroidPlugin : Plugin<Project> {
                 }
             }
             RobolectricTestHome.configure(target)
-            dependencies.add("testImplementation", libs.findLibrary("junit4").get())
-            dependencies.add("testImplementation", libs.findLibrary("robolectric").get())
+            dependencies.add("testImplementation", libs.requiredLibrary("junit4"))
+            dependencies.add("testImplementation", libs.requiredLibrary("robolectric"))
         }
     }
 }
@@ -967,8 +1043,10 @@ private const val ELF_MAGIC: Int = 0x464C457F
 private const val PT_LOAD: Int = 1
 private const val ELF_HEADER_BYTES: Int = 64
 
-// [private_helpers] Every size, ABI or alignment failure of the packaged native libraries;
-// empty when they pass.
+/**
+ * Every size, ABI or alignment failure of the packaged native libraries, checked against the
+ * per-ABI budget and page size of `generated/artefacts.toml`; empty when they pass.
+ */
 private fun nativeLibraryFailures(
     artefacts: String,
     jniLibs: File,
@@ -1013,8 +1091,10 @@ private fun nativeLibraryFailures(
     return failures
 }
 
-// [private_helpers] The failure of one ELF file with a LOAD segment aligned below `page`, or
-// null.
+/**
+ * The failure of one ELF file with a LOAD segment aligned below `page`, or null; a file too
+ * short for a header or without the ELF magic is reported as not a library, never a crash.
+ */
 private fun loadAlignmentFailure(name: String, elf: ByteArray, page: Long): String? {
     val buffer: ByteBuffer = ByteBuffer.wrap(elf).order(ByteOrder.LITTLE_ENDIAN)
     if (elf.size < ELF_HEADER_BYTES || buffer.getInt(0) != ELF_MAGIC) {
@@ -1034,16 +1114,22 @@ private fun loadAlignmentFailure(name: String, elf: ByteArray, page: Long): Stri
     return null
 }
 
-// [private_helpers] A 32-bit ELF field read as the unsigned value it is.
+/** A 32-bit ELF field read as the unsigned value it is, so a large ELF32 offset stays positive. */
 private fun unsigned(value: Int): Long = value.toLong() and 0xFFFFFFFFL
 
-// [private_helpers] The lines of one `[table]` of a TOML file, up to the next table header.
+/**
+ * The lines of one `[table]` of a TOML file, up to the next table header: a small reader for
+ * the two `[android]` keys of `generated/artefacts.toml`, so no TOML library enters build-logic.
+ */
 private fun tomlTable(text: String, name: String): List<String> = text.lines()
     .dropWhile { it.trim() != "[$name]" }
     .drop(1)
     .takeWhile { !it.trim().startsWith("[") }
 
-// [private_helpers] The raw value of `key = value` in one table, without a trailing comment.
+/**
+ * The raw value of `key = value` in one table, without a trailing comment; a missing key fails
+ * the check with its name, so a renamed key stops the build instead of reading a default.
+ */
 private fun tomlValue(table: List<String>, key: String): String = table
     .firstOrNull { it.substringBefore('=').trim() == key }
     ?.substringAfter('=')
@@ -1051,8 +1137,10 @@ private fun tomlValue(table: List<String>, key: String): String = table
     ?.trim()
     ?: throw GradleException("generated/artefacts.toml [android] has no $key")
 
-// [private_helpers] The generated files that differ between the committed and the
-// regenerated bindings.
+/**
+ * The generated files that differ, byte for byte, between the committed and the regenerated
+ * bindings, added and removed files included; the hand-written `NativeCore.kt` is skipped.
+ */
 private fun bindingDrift(committed: File, regenerated: File): List<String> {
     fun generated(root: File): Map<String, File> = root.walkTopDown()
         .filter { it.isFile && it.extension == "kt" && it.name != HAND_WRITTEN }
@@ -1172,7 +1260,7 @@ public class {Project}SdkPublishingPlugin : Plugin<Project> {
     public override fun apply(target: Project) {
         with(target) {
             pluginManager.apply("maven-publish")
-            version = libs.findVersion("sdk").get().requiredVersion
+            version = libs.requiredVersion("sdk")
             val derivedArtifactId = if (path == ":sdk:runtime") {
                 "{project}-sdk"
             } else {
@@ -1208,8 +1296,10 @@ public class {Project}SdkPublishingPlugin : Plugin<Project> {
     }
 }
 
-// [private_helpers] The six POM fields of the publishing rule, set alike on the JVM and the
-// Android publication.
+/**
+ * The six POM fields of the publishing rule, set alike on the JVM and the Android publication
+ * from the four required `gradle.properties` keys; the scm connection derives from `sdkPomScmUrl`.
+ */
 private fun describePom(target: Project, publication: MavenPublication, artifact: String) {
     val scmUrl: Provider<String> = requiredPomValue(target, "sdkPomScmUrl")
     publication.pom {
@@ -1235,8 +1325,10 @@ private fun describePom(target: Project, publication: MavenPublication, artifact
     }
 }
 
-// [private_helpers] A root gradle.properties value, trimmed. Resolving the POM fails when
-// the key is missing or its
+/**
+ * A root gradle.properties value, trimmed, as a lazy `Provider` that fails only when a task
+ * resolves the POM with the key missing or blank, so `sdkPomUrl=` can never ship `<url></url>`.
+ */
 private fun requiredPomValue(target: Project, key: String): Provider<String> {
     val message: String = "gradle.properties must set a non-blank " + key + " for the release POM"
     return target.providers.gradleProperty(key)
@@ -1288,8 +1380,10 @@ internal fun isPublicProject(path: String): Boolean =
         (path.startsWith(":sdk:") && !path.startsWith(":sdk:shared:") &&
             path.endsWith(":api") && path.count { it == ':' } == 3)
 
-// [private_helpers] KGP's ABI validation, with the internal-API marker excluded from the
-// public dump. Since KGP
+/**
+ * KGP's ABI validation against the committed `api/` dump, with the internal-API marker excluded;
+ * since KGP 2.4 configuring `abiValidation { }` is what turns it on, with no `enabled` flag.
+ */
 @OptIn(ExperimentalAbiValidation::class)
 private fun enableAbiValidation(target: Project) {
     target.extensions.getByType(KotlinProjectExtension::class.java).abiValidation {
@@ -1304,8 +1398,10 @@ private fun enableAbiValidation(target: Project) {
     }
 }
 
-// [private_helpers] Connects AGP project classes to the pinned KGP 2.4.21 dump task's JVM
-// inputs.
+/**
+ * Connects the AGP release variant's project classes to the pinned KGP 2.4.21 dump task's JVM
+ * inputs, so an Android library gets the same ABI dump a JVM one does.
+ */
 private fun attachAndroidReleaseAbi(project: Project, release: LibraryVariant) {
     val dump = project.tasks.named("internalDumpKotlinAbi")
     val jars = project.objects.listProperty(RegularFile::class.java)
@@ -1433,7 +1529,7 @@ public class {Project}SdkFirewallPlugin : Plugin<Project> {
             }
             val catalog: Provider<Set<String>> = provider {
                 libs.libraryAliases
-                    .map { alias: String -> libs.findLibrary(alias).get().get().module.toString() }
+                    .map { alias: String -> libs.requiredLibrary(alias).get().module.toString() }
                     .toSet()
             }
             tasks.register("checkDependencyOwners") {
@@ -1488,8 +1584,10 @@ private val PLATFORM_STD: Set<String> = setOf(
 )
 private val ANDROID_ONLY: Set<String> = setOf("org.jetbrains.kotlinx:kotlinx-coroutines-android")
 
-// [private_helpers] Each effective dependency as `configuration|project|path`,
-// `configuration|module|g:a` or
+/**
+ * Each declared or inherited dependency as `configuration|project|path`, `configuration|module|g:a`
+ * or `configuration|files|local`; a test configuration keeps only edges no production one brings.
+ */
 private fun declaredDependencies(project: Project): List<String> {
     val entries: List<Pair<String, String>> = project.configurations
         .filter { DECLARABLE.matches(it.name) }
@@ -1520,8 +1618,10 @@ private fun declaredDependencies(project: Project): List<String> {
 private fun isTest(configuration: String): Boolean =
     configuration.startsWith("test") || configuration.startsWith("androidTest")
 
-// [private_helpers] Library failures: a second owner, a local file, a coordinate outside the
-// catalog, an
+/**
+ * Library failures: a second owner, a local file, a coordinate outside the catalog, an Android-only
+ * library in a JVM project, or a main coordinate without an owner; one diagnostic per message.
+ */
 private fun ownerFailures(
     projectPath: String,
     owners: String,
@@ -1632,8 +1732,10 @@ private sealed interface OwnerValue {
     }
 }
 
-// [private_helpers] `key` of `table` as a flat array of strings; absent is empty, any other
-// shape fails.
+/**
+ * `key` of `table` as a flat array of strings; absent is empty, and a scalar, a nested array or a
+ * table fails the check with the table and key it found.
+ */
 private fun stringArray(table: Map<String, OwnerValue>, key: String, where: String): List<String> {
     val failure = "dependency-owners.toml $where $key must be a flat array of strings"
     val value: OwnerValue = table[key] ?: return emptyList()
@@ -1644,7 +1746,10 @@ private fun stringArray(table: Map<String, OwnerValue>, key: String, where: Stri
     }
 }
 
-// [private_helpers] The `[[owner]]` row's `project`, which must be one string.
+/**
+ * The `[[owner]]` row's `project`, which must be one string: a row that names no project would
+ * silently own nothing, so any other shape fails the check with the key it found.
+ */
 private fun requiredString(row: Map<String, OwnerValue>, key: String): String =
     (row[key] as? OwnerValue.Text)?.value
         ?: throw GradleException("dependency-owners.toml [[owner]] $key must be a string")
@@ -1885,8 +1990,10 @@ private class OwnerTomlReader(private val text: String) {
     }
 }
 
-// [private_helpers] Edge failures of one project's main-code project dependencies, and its
-// own shared path.
+/**
+ * Edge failures of one project's main-code project dependencies and of its own shared path, each
+ * (configuration, edge) pair checked on its own and the list deduplicated.
+ */
 private fun edgeFailures(projectPath: String, declared: List<String>): List<String> {
     val failures: MutableList<String> = mutableListOf()
     sharedPathFailure(projectPath)?.let(failures::add)
@@ -1905,8 +2012,10 @@ private fun layerOf(path: String): String? = path.substringAfterLast(':').takeIf
 
 private fun moduleOf(path: String): String = path.substringBeforeLast(':')
 
-// [private_helpers] A code-bearing or depended-on :sdk:shared: project ends in a layer
-// (S-68).
+/**
+ * A code-bearing or depended-on :sdk:shared: project ends in a layer (S-68); checked for a project
+ * and each project it depends on, so a flat path is reported where it is declared and used.
+ */
 private fun sharedPathFailure(path: String): String? =
     if (path.startsWith(":sdk:shared:") && layerOf(path) == null) {
         "$path is a flat shared project; it must end in a layer (S-68)"
@@ -1914,8 +2023,10 @@ private fun sharedPathFailure(path: String): String? =
         null
     }
 
-// [private_helpers] Null when layer-dependencies.toml allows `from -> to`; otherwise the
-// reason it does not.
+/**
+ * Null when layer-dependencies.toml allows `from -> to`; otherwise the reason it does not. The
+ * special projects come first, and an `api` configuration must join two public projects.
+ */
 private fun layerEdgeFailure(from: String, to: String, configuration: String): String? {
     val toLayer: String? = layerOf(to)
     val sharedTo: Boolean = to.startsWith(":sdk:shared:")
@@ -1945,7 +2056,10 @@ private fun layerEdgeFailure(from: String, to: String, configuration: String): S
     }
 }
 
-// [private_helpers] The §3.1 rows for an edge between two layer projects.
+/**
+ * The §3.1 rows for an edge between two layer projects: an api project never reaches a domain or
+ * infrastructure project, and the shared projects have narrower rows than modules.
+ */
 private fun layeredEdgeFailure(from: String, to: String): String? {
     val fromLayer: String = layerOf(from) ?: return "$from is not a layer project"
     val toLayer: String = layerOf(to) ?: return "$to is not a layer project"
@@ -2041,8 +2155,8 @@ import org.jetbrains.kotlin.gradle.dsl.KotlinAndroidProjectExtension
  * Lifecycle: One plugin instance for the one fixture project, with no publication and no retained
  * state between invocations.
  *
- * Error Handling: Missing catalog entries fail configuration; the firewall rejects every fixture
- * main-code dependency other than :sdk:runtime.
+ * Error Handling: Missing catalog entries fail configuration with the alias named; the firewall
+ * rejects every fixture main-code dependency other than :sdk:runtime.
  *
  * Usage Context:
  * - Applied only by :sdk:fixture, the application used for release and instrumented smoke tests
@@ -2067,15 +2181,15 @@ public class {Project}SdkFixturePlugin : Plugin<Project> {
             pluginManager.apply("com.android.application")
             // AGP 9 provides built-in Kotlin support on Android projects (L-146); never apply
             // org.jetbrains.kotlin.android.
-            val jvmTargetVersion = libs.findVersion("jvmTarget").get().requiredVersion
+            val jvmTargetVersion = libs.requiredVersion("jvmTarget")
             val javaVersion = org.gradle.api.JavaVersion.toVersion(jvmTargetVersion)
             extensions.configure<ApplicationExtension> {
                 namespace = "{project_package}.sdk.fixture"
-                compileSdk = libs.findVersion("compileSdk").get().requiredVersion.toInt()
+                compileSdk = libs.requiredVersion("compileSdk").toInt()
                 defaultConfig {
                     applicationId = "{project_package}.sdk.fixture"
-                    minSdk = libs.findVersion("minSdk").get().requiredVersion.toInt()
-                    targetSdk = libs.findVersion("targetSdk").get().requiredVersion.toInt()
+                    minSdk = libs.requiredVersion("minSdk").toInt()
+                    targetSdk = libs.requiredVersion("targetSdk").toInt()
                 }
                 compileOptions {
                     sourceCompatibility = javaVersion
@@ -2084,7 +2198,7 @@ public class {Project}SdkFixturePlugin : Plugin<Project> {
             }
             extensions.configure<KotlinAndroidProjectExtension> {
                 explicitApi()
-                jvmToolchain(libs.findVersion("jvmToolchain").get().requiredVersion.toInt())
+                jvmToolchain(libs.requiredVersion("jvmToolchain").toInt())
                 compilerOptions {
                     jvmTarget.set(
                         org.jetbrains.kotlin.gradle.dsl.JvmTarget.fromTarget(jvmTargetVersion),
@@ -2094,11 +2208,11 @@ public class {Project}SdkFixturePlugin : Plugin<Project> {
             RobolectricTestHome.configure(target)
             dependencies.add(
                 "androidTestImplementation",
-                libs.findLibrary("androidx-test-ext-junit").get(),
+                libs.requiredLibrary("androidx-test-ext-junit"),
             )
             dependencies.add(
                 "androidTestImplementation",
-                libs.findLibrary("androidx-test-runner").get(),
+                libs.requiredLibrary("androidx-test-runner"),
             )
             // Business rule: the fixture is a host, so the firewall checks its edges too; only
             // :sdk:runtime is a legal main-code dependency (layer-dependencies.toml).
