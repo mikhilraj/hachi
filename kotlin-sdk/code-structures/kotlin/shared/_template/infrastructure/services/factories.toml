@@ -592,7 +592,9 @@ import {project_package}.sdk.kiosk.application.orchestration.services.OverlaySer
 @OptIn({Project}InternalApi::class)
 @{Project}InternalApi
 public class DeviceComponents @{Project}InternalApi constructor(
+    /** KioskControllerService, the device-control service the core drives. */
     public val controller: KioskControllerService,
+    /** OverlayService, the overlay service over the chosen overlay host. */
     public val overlayService: OverlayService,
 )
 
@@ -961,7 +963,7 @@ public object DeviceFactory {
     /**
      * Builds every internal kiosk adapter, the KioskControllerService the core drives and the
      * OverlayService, deciding once whether the device is a watch; the runtime's DeviceWiring is
-     * its only caller.
+     * its only caller, with the main and io dispatchers of the injected SdkDispatchers.
      */
     public fun create(
         scope: CoroutineScope,
@@ -971,6 +973,7 @@ public object DeviceFactory {
         isWear: Boolean,
         overlayConfig: OverlayConfig,
         mainDispatcher: CoroutineDispatcher,
+        ioDispatcher: CoroutineDispatcher,
     ): DeviceComponents {
         val screenReader = NodeTreeReaderAdapter(
             rootProvider = { accessibility()?.rootInActiveWindow },
@@ -1008,6 +1011,7 @@ public object DeviceFactory {
             reply = NotificationReplyAdapter(
                 context = context,
                 timeoutMs = DeviceInfrastructureConstants.GESTURE_TIMEOUT_MS,
+                io = ioDispatcher,
             ),
             textEntryAllowed = TextEntryAllowedSpec(),
             isWear = watch,
@@ -1018,6 +1022,7 @@ public object DeviceFactory {
         )
     }
 
+    /** Builds the per-entry text-input delegate over the live service. */
     private fun textInput(
         accessibility: () -> AccessibilityService?,
         screenReader: NodeTreeReaderAdapter,
@@ -1032,6 +1037,7 @@ public object DeviceFactory {
         declares(context, Manifest.permission.SYSTEM_ALERT_WINDOW) &&
             Settings.canDrawOverlays(context)
 
+    /** Whether the host app's manifest requests `permission`. */
     private fun declares(context: Context, permission: String): Boolean {
         val packageManager: PackageManager = context.packageManager
         val info: PackageInfo = try {
@@ -1060,14 +1066,20 @@ public object DeviceFactory {
      * dismisses the other, so a fallback window never stays up once the service connects.
      */
     private class DeferredOverlayHost(
+        /** The live accessibility service provider, read on every render. */
         private val accessibility: () -> AccessibilityService?,
+        /** The overlay drawn through the accessibility service. */
         private val serviceOverlay: OverlayHostContract,
+        /** The fallback overlay drawn as a system alert window. */
         private val alertWindow: OverlayHostContract,
+        /** Whether the host may draw an alert window right now. */
         private val alertWindowAllowed: () -> Boolean,
     ) : OverlayHostContract {
+        /** Whether either overlay is showing. */
         override val visible: Boolean
             get() = serviceOverlay.visible || alertWindow.visible
 
+        /** Renders through the service overlay, or the alert window. */
         override suspend fun render(state: OverlayState): Outcome<Unit, PortError> {
             if (accessibility() == null && alertWindowAllowed()) {
                 serviceOverlay.dismiss()
@@ -1077,6 +1089,7 @@ public object DeviceFactory {
             return serviceOverlay.render(state)
         }
 
+        /** Dismisses whichever overlay is showing. */
         override suspend fun dismiss(): Outcome<Unit, PortError> {
             alertWindow.dismiss()
             return serviceOverlay.dismiss()
@@ -1088,11 +1101,14 @@ public object DeviceFactory {
      * `PortError.Unsupported` as the watch's controller does, and `dismiss` has nothing to do.
      */
     private object WatchOverlay : OverlayHostContract {
+        /** Always false: a watch draws no overlay. */
         override val visible: Boolean = false
 
+        /** Draws nothing on a watch and answers Ok. */
         override suspend fun render(state: OverlayState): Outcome<Unit, PortError> =
             Outcome.Err(PortError.Unsupported)
 
+        /** Has nothing to dismiss on a watch and answers Ok. */
         override suspend fun dismiss(): Outcome<Unit, PortError> = Outcome.Ok(Unit)
     }
 
@@ -1103,10 +1119,14 @@ public object DeviceFactory {
      * Api Level: the input method is available from 33; older devices use ACTION_SET_TEXT.
      */
     private class DeferredTextInput(
+        /** The live accessibility service provider, read on every entry. */
         private val accessibility: () -> AccessibilityService?,
+        /** The shared screen reader that matched the approved target. */
         private val screenReader: NodeTreeReaderAdapter,
+        /** The main dispatcher every node call runs on. */
         private val mainDispatcher: CoroutineDispatcher,
     ) : TextInputContract {
+        /** Picks the input method or ACTION_SET_TEXT, then types. */
         override suspend fun enter(entry: TextEntry): Outcome<Unit, PortError> =
             withContext(mainDispatcher) {
                 val service = accessibility()
@@ -1203,13 +1223,77 @@ import {project_package}.sdk.kiosk.domain.constants.DeviceConstants
 import {project_package}.sdk.kiosk.domain.interfaces.technicalcontracts.ScreenReaderContract
 import {project_package}.sdk.shared.core.domain.models.valueobjects.ScreenTree
 
+/**
+ * The kiosk screen reader over the live accessibility root.
+ *
+ * Purpose: Copies the active window's node tree into the kernel ScreenTree within MAX_NODES and
+ * MAX_DEPTH, releases every platform node it read, and keeps only a text-free shape of the last
+ * copy, so a later tap or text entry can prove it still targets the node the core saw. It returns
+ * Unavailable without a connected service and chooses no action itself; the core and the
+ * application service decide, and this adapter only reads and clicks.
+ *
+ * Implements:
+ * - ScreenReaderContract, the kiosk domain's port for reading the screen tree
+ *
+ * Responsibilities:
+ * - Copy the active window into a bounded ScreenTree
+ * - Tap a node of the last copied tree
+ * - Prove a focused editor is still the approved input target
+ *
+ * Constructor Dependencies:
+ * - `rootProvider`: the live accessibility root, read on every call
+ *
+ * Properties: `lastTree`, the volatile text-free shape of the last copy, which tap and the input
+ * check read.
+ *
+ * Threading: Runs on the caller's dispatcher: the gesture adapter and the text-input delegate call
+ * it on main, where the node tree must be read; `lastTree` is volatile.
+ *
+ * Api Level: No API-level branch beyond the shared minSdk floor of min-sdk-and-api-levels.toml;
+ * every platform call it makes exists there.
+ *
+ * Error Handling:
+ * - No connected service is `PortError.Unavailable`
+ * - A vanished node is `Interrupted`
+ * - Every platform node is released in a finally
+ *
+ * Invariants:
+ * - No text or description of the last tree is retained
+ * - A tap targets only a node the core saw
+ *
+ * Lifecycle: Built once per graph by DeviceFactory.create and dropped with the graph at shutdown.
+ *
+ * Performance Characteristics: One bounded traversal per read; a tap walks the live tree once to
+ * find its node.
+ *
+ * Testing Support: Robolectric tests drive it over a shadowed accessibility root and assert the
+ * copy and tap.
+ *
+ * Usage Context:
+ * - DeviceFactory.create, the gesture adapter and the text-input delegate
+ *
+ * Related Types:
+ * - ScreenReaderContract, ScreenTree and TreeCopier
+ *
+ * Created_on: 9th-Dec-2026
+ * Created_by: Rusty
+ * Updated_on: N/A
+ * Updated_by: N/A
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Product Owner
+ * Related_tickets: N/A
+ */
 @OptIn({Project}InternalApi::class)
 internal class NodeTreeReaderAdapter(
+    /** The live accessibility root, read on every call. */
     private val rootProvider: () -> AccessibilityNodeInfo?,
 ) : ScreenReaderContract {
+    /** The text-free shape of the last copy, read by tap and the input check. */
     @Volatile
     private var lastTree: ScreenTree? = null
 
+    /** Copies the active window into a bounded ScreenTree. */
     public override suspend fun readTree(): Outcome<ScreenTree, PortError> {
         val root = rootProvider() ?: return Outcome.Err(PortError.Unavailable)
         return try {
@@ -1224,6 +1308,12 @@ internal class NodeTreeReaderAdapter(
         }
     }
 
+    /**
+     * Whether `focused` is still the editor the last copy recorded under `id`.
+     *
+     * Every recorded fact must match: the id, focus, editability, enablement, the password and
+     * secret input type, the window, package, class, resource id and bounds.
+     */
     internal fun matchesInputTarget(id: NodeId, focused: AccessibilityNodeInfo): Boolean {
         val expected = lastTree?.nodes?.getOrNull(id.value) ?: return false
         val bounds = android.graphics.Rect()
@@ -1240,6 +1330,12 @@ internal class NodeTreeReaderAdapter(
             bounds.right == expected.bounds.right && bounds.bottom == expected.bounds.bottom
     }
 
+    /**
+     * Clicks the node `id` of the last copied tree on the live screen.
+     *
+     * Interrupted when the node is gone or no longer matches, Unavailable without a root; the
+     * caller runs it on main.
+     */
     public fun tap(id: NodeId): Outcome<Unit, PortError> {
         val expected = lastTree?.nodes?.getOrNull(id.value)
             ?: return Outcome.Err(PortError.Interrupted)
@@ -1307,9 +1403,68 @@ import {project_package}.sdk.kernel.models.types.results.Outcome
 import {project_package}.sdk.kiosk.domain.interfaces.technicalcontracts.ScreenshotContract
 import {project_package}.sdk.shared.core.domain.models.valueobjects.ScreenCapture
 
+/**
+ * The kiosk screenshot adapter, downscaled raw pixels for the core.
+ *
+ * Purpose: Takes a screenshot through the platform, downscales it so its long edge is at most the
+ * requested Pixels and hands it across as raw pixels in a kernel ScreenCapture. The body is
+ * generated per product, so the template fixes only the contract, the constructor and the cap the
+ * caller passes. It stores no image, logs no pixel data and returns a PortError instead of throwing
+ * when the platform refuses the capture.
+ *
+ * Implements:
+ * - ScreenshotContract, the kiosk domain's port for one screen capture
+ *
+ * Responsibilities:
+ * - Take one screenshot and downscale it to the requested long edge
+ * - Answer a PortError for every platform refusal
+ *
+ * Constructor Dependencies:
+ * - `context`: the application context the platform screenshot call needs
+ *
+ * Properties: None beyond the context; no capture is kept between calls.
+ *
+ * Threading: The platform call runs on main and the copy and downscale on the screenReader thread,
+ * as threading.toml [main_thread_obligations].screenshot requires.
+ *
+ * Api Level: No API-level branch beyond the shared minSdk floor of min-sdk-and-api-levels.toml;
+ * every platform call it makes exists there.
+ *
+ * Error Handling:
+ * - A refused capture is `PortError.Denied` or `Unavailable`
+ * - Cancellation is rethrown
+ *
+ * Invariants:
+ * - No pixel data reaches a log line
+ * - The long edge never exceeds the requested cap
+ *
+ * Lifecycle: Built once per graph by DeviceFactory.create and dropped with the graph at shutdown.
+ *
+ * Performance Characteristics: One capture and one downscale per call; nothing is cached.
+ *
+ * Testing Support: A Robolectric test asserts the cap and the PortError mapping of a refused
+ * capture.
+ *
+ * Usage Context:
+ * - KioskControllerService, when the core asks for a screenshot
+ *
+ * Related Types:
+ * - ScreenshotContract, ScreenCapture and PixelFormat
+ *
+ * Created_on: 9th-Dec-2026
+ * Created_by: Rusty
+ * Updated_on: N/A
+ * Updated_by: N/A
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Product Owner
+ * Related_tickets: N/A
+ */
 internal class ScreenshotAdapter(
+    /** The application context the platform screenshot call needs. */
     private val context: Context,
 ) : ScreenshotContract {
+    /** Captures and downscales one screenshot. */
     public override suspend fun capture(
         maxLongEdge: Pixels,
     ): Outcome<ScreenCapture, PortError> { ... }
@@ -1363,10 +1518,68 @@ import {project_package}.sdk.kernel.models.types.results.Outcome
 import {project_package}.sdk.kiosk.domain.interfaces.technicalcontracts.TextInputContract
 import {project_package}.sdk.kiosk.domain.models.valueobjects.TextEntry
 
+/**
+ * The ACTION_SET_TEXT strategy of text entry, over one matched node.
+ *
+ * Purpose: The fallback text-entry path below API 33 or without an accessibility input method: the
+ * factory's text-input delegate builds it with the focused node it already matched against the
+ * approved target, and enter writes the whole text through performAction on the injected main
+ * dispatcher. It checks nothing itself, because the delegate and TextEntryAllowedSpec decided
+ * before it was built, and a fresh instance per entry never holds a stale node.
+ *
+ * Implements:
+ * - TextInputContract, the kiosk domain's port for typing approved text
+ *
+ * Responsibilities:
+ * - Write the approved text into the matched node through ACTION_SET_TEXT
+ * - Answer a PortError for every platform refusal
+ *
+ * Constructor Dependencies:
+ * - `focused`: the node the delegate matched
+ * - `mainDispatcher`: the main dispatcher
+ *
+ * Properties: None beyond the constructor values; one instance serves one entry.
+ *
+ * Threading: Every node call runs on the injected main dispatcher, as the node tree requires.
+ *
+ * Api Level: Used below API 33 or without an input method; ACTION_SET_TEXT exists on every level.
+ *
+ * Error Handling:
+ * - A refused action is `PortError.Denied`
+ * - Cancellation is rethrown
+ *
+ * Invariants:
+ * - It writes only into the node the delegate matched
+ * - The text never reaches a log line
+ *
+ * Lifecycle: Built by the delegate for one entry and dropped when the entry returns.
+ *
+ * Performance Characteristics: One performAction call per entry.
+ *
+ * Testing Support: A Robolectric test types into a shadowed editable node and asserts the set text.
+ *
+ * Usage Context:
+ * - DeviceFactory's text-input delegate, per entry
+ *
+ * Related Types:
+ * - TextInputContract, TextEntry and AccessibilityInputMethodAdapter
+ *
+ * Created_on: 9th-Dec-2026
+ * Created_by: Rusty
+ * Updated_on: N/A
+ * Updated_by: N/A
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Product Owner
+ * Related_tickets: N/A
+ */
 internal class SetTextInputAdapter(
+    /** The node the delegate matched against the approved target. */
     private val focused: AccessibilityNodeInfo,
+    /** The main dispatcher every node call runs on. */
     private val mainDispatcher: CoroutineDispatcher,
 ) : TextInputContract {
+    /** Writes the text through ACTION_SET_TEXT on main. */
     public override suspend fun enter(entry: TextEntry): Outcome<Unit, PortError> =
         withContext(mainDispatcher) {
             val args = Bundle().apply {
@@ -1427,10 +1640,70 @@ import {project_package}.sdk.kernel.models.types.primitives.NodeId
 import {project_package}.sdk.kernel.models.types.results.Outcome
 import {project_package}.sdk.kiosk.domain.interfaces.technicalcontracts.GestureContract
 
+/**
+ * The kiosk gesture adapter: taps a node of the last copied tree.
+ *
+ * Purpose: Switches to the injected main dispatcher and asks NodeTreeReaderAdapter to click the
+ * node of its last copied tree, so a tap always targets a node the core saw. A SecurityException
+ * from the platform becomes PortError.Denied and a vanished node becomes Interrupted. The adapter
+ * holds no node and no tree of its own; the screen reader owns both and releases every platform
+ * node it reads.
+ *
+ * Implements:
+ * - GestureContract, the kiosk domain's port for one tap
+ *
+ * Responsibilities:
+ * - Tap a node through the screen reader on main
+ * - Map every platform refusal to a PortError
+ *
+ * Constructor Dependencies:
+ * - `screenReader`: the shared screen reader
+ * - `main`: the main dispatcher
+ *
+ * Properties: None beyond the constructor values; the adapter is stateless.
+ *
+ * Threading: Each tap switches to the injected main dispatcher, where gestures must run.
+ *
+ * Api Level: No API-level branch beyond the shared minSdk floor of min-sdk-and-api-levels.toml;
+ * every platform call it makes exists there.
+ *
+ * Error Handling:
+ * - A SecurityException is `PortError.Denied`
+ * - A vanished node is `Interrupted`
+ *
+ * Invariants:
+ * - A tap targets only a node of the last copied tree
+ * - No platform node is held
+ *
+ * Lifecycle: Built once per graph by DeviceFactory.create and dropped with the graph at shutdown.
+ *
+ * Performance Characteristics: One main-thread hop and one click per tap.
+ *
+ * Testing Support: Robolectric tests tap a node of a shadowed tree and assert the click and the
+ * error mapping.
+ *
+ * Usage Context:
+ * - KioskControllerService, when the core asks for a tap
+ *
+ * Related Types:
+ * - GestureContract and NodeTreeReaderAdapter
+ *
+ * Created_on: 9th-Dec-2026
+ * Created_by: Rusty
+ * Updated_on: N/A
+ * Updated_by: N/A
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Product Owner
+ * Related_tickets: N/A
+ */
 internal class GestureAdapter(
+    /** The shared screen reader whose last tree a tap targets. */
     private val screenReader: NodeTreeReaderAdapter,
+    /** The main dispatcher every tap runs on. */
     private val main: CoroutineDispatcher,
 ) : GestureContract {
+    /** Taps the node on main through the screen reader. */
     public override suspend fun tap(target: NodeId): Outcome<Unit, PortError> = withContext(main) {
         try {
             screenReader.tap(target)
@@ -1576,21 +1849,30 @@ import {project_package}.sdk.kiosk.infrastructure.models.config.OverlayConfig
  */
 @OptIn({Project}InternalApi::class)
 internal class AccessibilityOverlayAdapter(
+    /** The live accessibility service provider, read on every render. */
     private val accessibility: () -> AccessibilityService?,
+    /** The alpha, the stop control, the block title and the locale. */
     private val config: OverlayConfig,
+    /** The main dispatcher every window call runs on. */
     private val main: CoroutineDispatcher,
+    /** The callback the stop control invokes. */
     private val stopRun: (RunId) -> Unit,
 ) : OverlayHostContract {
+    /** Whether the last render is still showing. */
     @Volatile
     public override var visible: Boolean = false
         private set
 
+    /** The live dialog, set only after a successful show. */
     private var dialog: AlertDialog? = null
 
+    /** The live view host, set only after a successful attach. */
     private var viewHost: android.view.SurfaceControlViewHost? = null
 
+    /** The attached surface, set only after a successful attach. */
     private var attachedSurface: android.view.SurfaceControlViewHost.SurfacePackage? = null
 
+    /** Draws the overlay state through the service on main. */
     public override suspend fun render(
         state: OverlayState,
     ): Outcome<Unit, PortError> = withContext(main) {
@@ -1629,6 +1911,7 @@ internal class AccessibilityOverlayAdapter(
         shown
     }
 
+    /** Removes the overlay window on main. */
     public override suspend fun dismiss(): Outcome<Unit, PortError> = withContext(main) {
         dismissWindow()
         Outcome.Ok(Unit)
@@ -1728,6 +2011,7 @@ internal class AccessibilityOverlayAdapter(
         return layout
     }
 
+    /** Releases the dialog, the view host and the surface, if any. */
     private fun dismissWindow() {
         val previous = dialog
         dialog = null
@@ -1899,20 +2183,27 @@ import {project_package}.sdk.kiosk.infrastructure.models.config.OverlayConfig
  */
 @OptIn({Project}InternalApi::class)
 internal class AlertWindowOverlayAdapter(
+    /** The application context the window context is derived from. */
     private val context: Context,
+    /** The alpha, the stop control, the block title and the locale. */
     private val config: OverlayConfig,
+    /** The main dispatcher every window call runs on. */
     private val main: CoroutineDispatcher,
+    /** The callback the stop control invokes. */
     private val stopRun: (RunId) -> Unit,
 ) : OverlayHostContract {
+    /** Whether the last fallback dialog is still showing. */
     @Volatile
     public override var visible: Boolean = false
         private set
 
+    /** The live fallback dialog, or null when none is showing. */
     private var dialog: AlertDialog? = null
 
     /** The default display's overlay window context, created on the first render. */
     private var windowContext: Context? = null
 
+    /** Draws the overlay state as an alert window on main. */
     public override suspend fun render(
         state: OverlayState,
     ): Outcome<Unit, PortError> = withContext(main) {
@@ -1962,6 +2253,7 @@ internal class AlertWindowOverlayAdapter(
         }
     }
 
+    /** Removes the alert window on main. */
     public override suspend fun dismiss(): Outcome<Unit, PortError> = withContext(main) {
         dismissWindow()
         Outcome.Ok(Unit)
@@ -1982,6 +2274,7 @@ internal class AlertWindowOverlayAdapter(
         return created
     }
 
+    /** Dismisses the dialog if it is showing and drops it. */
     private fun dismissWindow() {
         val previous = dialog
         dialog = null
@@ -2039,10 +2332,69 @@ import {project_package}.sdk.kernel.models.types.results.Outcome
 import {project_package}.sdk.kiosk.domain.interfaces.technicalcontracts.TextInputContract
 import {project_package}.sdk.kiosk.domain.models.valueobjects.TextEntry
 
+/**
+ * The API 33+ strategy of text entry, through the accessibility input method.
+ *
+ * Purpose: Commits the approved text through the accessibility service's input method and its
+ * current input connection, on the injected main dispatcher. The factory's delegate builds it only
+ * when the service exposes an input method and the focused editor matches the approved target, so
+ * it decides nothing; below API 33, without an input method or without a connection it answers
+ * Unsupported or Unavailable instead of falling back by itself.
+ *
+ * Implements:
+ * - TextInputContract, the kiosk domain's port for typing approved text
+ *
+ * Responsibilities:
+ * - Commit the approved text through the current input connection
+ * - Answer Unsupported or Unavailable rather than falling back
+ *
+ * Constructor Dependencies:
+ * - `service`: the live accessibility service
+ * - `mainDispatcher`: the main dispatcher
+ *
+ * Properties: None beyond the constructor values; one instance serves one entry.
+ *
+ * Threading: Every input-method call runs on the injected main dispatcher, as text entry requires.
+ *
+ * Api Level: API 33 (TIRAMISU) and up for getInputMethod; below it the call answers Unsupported.
+ *
+ * Error Handling:
+ * - No input method or connection is `PortError.Unavailable`
+ * - Cancellation is rethrown
+ *
+ * Invariants:
+ * - It types only into the editor the delegate matched
+ * - The text never reaches a log line
+ *
+ * Lifecycle: Built by the delegate for one entry and dropped when the entry returns.
+ *
+ * Performance Characteristics: One commitText call per entry.
+ *
+ * Testing Support: A Robolectric test on API 33 and up commits text through a shadowed input
+ * connection.
+ *
+ * Usage Context:
+ * - DeviceFactory's text-input delegate, per entry, on API 33 and up
+ *
+ * Related Types:
+ * - TextInputContract, TextEntry and SetTextInputAdapter
+ *
+ * Created_on: 9th-Dec-2026
+ * Created_by: Rusty
+ * Updated_on: N/A
+ * Updated_by: N/A
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Product Owner
+ * Related_tickets: N/A
+ */
 internal class AccessibilityInputMethodAdapter(
+    /** The live accessibility service whose input method commits the text. */
     private val service: AccessibilityService,
+    /** The main dispatcher every input-method call runs on. */
     private val mainDispatcher: CoroutineDispatcher,
 ) : TextInputContract {
+    /** Commits the text through the input method on main. */
     public override suspend fun enter(entry: TextEntry): Outcome<Unit, PortError> =
         withContext(mainDispatcher) {
             if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
@@ -2109,7 +2461,66 @@ import {project_package}.sdk.kiosk.infrastructure.components.DeviceComponentRegi
 import {project_package}.sdk.shared.core.domain.models.types.primitives.NotificationKey
 import {project_package}.sdk.shared.core.domain.models.valueobjects.NotificationSnapshot
 
+/**
+ * The kiosk notification source over the attached listener.
+ *
+ * Purpose: `snapshots` is a callback flow over the registry's notification observers and `current`
+ * lists the posted notifications of the attached listener, both converted at the boundary to the
+ * kernel NotificationSnapshot. A collector that cannot keep up closes the flow instead of dropping
+ * entries silently, a missing listener is Unavailable and a revoked grant is Denied, and the
+ * adapter keeps no platform notification after converting it.
+ *
+ * Implements:
+ * - NotificationSourceContract, the kiosk domain's port for notification snapshots
+ *
+ * Responsibilities:
+ * - Stream posted and removed notifications as snapshots
+ * - List the posted notifications
+ *
+ * Constructor Dependencies:
+ * - None: it reads the module's DeviceComponentRegistry
+ *
+ * Properties: `snapshots`, the callback flow over the registry's observers.
+ *
+ * Threading: The listener calls back on main and the flow forwards without blocking; `current`
+ * reads the listener on the caller's dispatcher.
+ *
+ * Api Level: No API-level branch beyond the shared minSdk floor of min-sdk-and-api-levels.toml;
+ * every platform call it makes exists there.
+ *
+ * Error Handling:
+ * - No attached listener is `PortError.Unavailable`
+ * - A revoked grant is `PortError.Denied`
+ *
+ * Invariants:
+ * - No platform notification outlives its conversion
+ * - No entry is dropped silently
+ *
+ * Lifecycle: Built once per graph behind the project boundary and dropped with the graph at
+ * shutdown.
+ *
+ * Performance Characteristics: One conversion per notification; nothing is cached.
+ *
+ * Testing Support: Robolectric tests post notifications through a shadowed listener and collect the
+ * snapshots.
+ *
+ * Usage Context:
+ * - The kiosk notification relay, which pushes the snapshots to the core
+ *
+ * Related Types:
+ * - NotificationSourceContract, NotificationSnapshot and DeviceComponentRegistry
+ *
+ * Created_on: 9th-Dec-2026
+ * Created_by: Rusty
+ * Updated_on: N/A
+ * Updated_by: N/A
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Product Owner
+ * Related_tickets: N/A
+ */
 internal class NotificationSnapshotAdapter : NotificationSourceContract {
+    /** Posted and removed notifications as snapshots, while collected. */
     public override val snapshots: Flow<NotificationSnapshot> = callbackFlow {
         val unregister = DeviceComponentRegistry.observe { live, removed ->
             val result = trySend(live.toSnapshot(removed))
@@ -2120,6 +2531,7 @@ internal class NotificationSnapshotAdapter : NotificationSourceContract {
         awaitClose { unregister() }
     }
 
+    /** The attached listener's posted notifications as snapshots. */
     public override suspend fun current(): Outcome<List<NotificationSnapshot>, PortError> = try {
         val posted = DeviceComponentRegistry.posted()
         if (posted == null) Outcome.Err(PortError.Unavailable)
@@ -2128,6 +2540,7 @@ internal class NotificationSnapshotAdapter : NotificationSourceContract {
         Outcome.Err(PortError.Denied)
     }
 
+    /** Converts one platform entry at the boundary. */
     private fun StatusBarNotification.toSnapshot(removed: Boolean): NotificationSnapshot =
         NotificationSnapshot(
             key = NotificationKey(key),

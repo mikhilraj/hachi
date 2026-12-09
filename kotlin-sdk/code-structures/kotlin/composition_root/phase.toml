@@ -51,8 +51,9 @@ notes = """
 A phase is an `object`: it has no state, and the thing it builds is passed to the next phase or
 stored in `Bootstrap`. It returns `Outcome.Ok(value)` or `Outcome.Err(BootstrapError)` and never
 throws for an expected failure; a programmer error (`check`) is the only exception. A synchronous
-phase does fast, local work (no store open, no network); an asynchronous phase does the blocking
-work on the SDK scope.
+phase does fast, local work (no store open, no network, no disk I/O, because `start` runs on the
+host's main thread); an asynchronous phase does the blocking work on the SDK scope, a file step on
+the injected io dispatcher.
 """
 
 # ============================================================
@@ -62,9 +63,9 @@ work on the SDK scope.
 standard = []
 opt_in = []
 notes = """
-None. A phase is internal, platform-free except `ConfigPhase` (which reads the package manager for
-the data directory) and `ComponentsPhase` (which registers the module services); neither needs an
-API-level marker above the minSdk floor in
+None. A phase is internal, platform-free except `ConfigPhase` (whose io-dispatched `coreConfig`
+step reads the files directory) and `ComponentsPhase` (which registers the module services); neither
+needs an API-level marker above the minSdk floor in
 `design-rules/_cross_cutting/android/min-sdk-and-api-levels.toml`.
 """
 
@@ -89,14 +90,15 @@ keeps a cache.
 notes = """
 One `run`. Its synchronous form returns `BootstrapOutcome<T>`; its asynchronous form is `suspend`
 and returns it too, so `Bootstrap` sets `state` in one place. The declared signatures are
-`ConfigPhase.run(context, config): BootstrapOutcome<BootstrapConfig>`,
+`ConfigPhase.run(config): BootstrapOutcome<BootstrapConfig>` with its io-dispatched
+`ConfigPhase.coreConfig(context, config): BootstrapOutcome<CoreConfig>`,
 `ObservabilityPhase.run(config): BootstrapOutcome<Unit>`,
 `ScopePhase.run(): BootstrapOutcome<ScopeComponents>` and `ScopePhase.shutdown()`,
 `ComponentsPhase.run(context, channels): BootstrapOutcome<Unit>` and `ComponentsPhase.detachAll()`,
 `KeystorePhase.run(config): BootstrapOutcome<ByteArray>`,
 `NativeLibraryPhase.run(): BootstrapOutcome<Unit>`, and
-`CorePhase.run(components, config, databaseKey, context): BootstrapOutcome<SdkGraph>`. A phase adds
-a private helper only when it builds more than one value.
+`CorePhase.run(components, config, coreConfig, databaseKey, context): BootstrapOutcome<SdkGraph>`.
+A phase adds a private helper only when it builds more than one value.
 """
 
 [[methods.common]]
@@ -175,25 +177,28 @@ output_example = """
 // android/sdk/runtime/src/main/kotlin/{project_package_path}/sdk/bootstrap/ConfigPhase.kt
 /*
 # ConfigPhase
-Declares ConfigPhase, the first synchronous start-up phase, which Bootstrap.start runs on the
-caller's thread before anything else. It validates the host's SdkConfig through SdkConfigValidator,
-creates the SDK's data directory under files/{project}_sdk/, and builds the BootstrapConfig the
-later phases read: the CoreConfig without the database key, the NotificationChannelConfig with the
-NotificationExtras keys and the host's foreground texts, the OverlayConfig and the watch flag. A
-refused field fails initialize synchronously with InvalidConfig before any scope or coroutine
-exists, so a refusal leaves nothing to clean up.
+Declares ConfigPhase, the first start-up phase. Bootstrap.start runs its run step on the caller's
+thread before anything else: it validates the host's SdkConfig through SdkConfigValidator and
+builds the BootstrapConfig the later phases read, the validated core values, the
+NotificationChannelConfig with the NotificationExtras keys and the host's foreground texts, the
+OverlayConfig and the watch flag, without touching the disk. A refused field fails initialize
+synchronously with InvalidConfig before any scope or coroutine exists. Its coreConfig step runs
+first on the SDK scope's io dispatcher: it creates the data directory under files/{project}_sdk/
+and builds the CoreConfig, so the caller's thread never performs disk I/O.
 
 ## Provides
-- BootstrapConfig with the core configuration, notification channels and resolved overlay options
-- CoreConfig's data directory under files/{project}_sdk/
+- BootstrapConfig with the validated core values, notification channels and overlay options
+- CoreConfig with its data directory under files/{project}_sdk/, built on the io dispatcher
 - NotificationChannelConfig with the NotificationExtras keys, so infrastructure never imports root
 
 ## Phases
-- 1. ConfigPhase: validates SdkConfig and builds BootstrapConfig (caller's thread)
+- 1. ConfigPhase: validates SdkConfig and builds BootstrapConfig (caller's thread); creates the data
+  directory and builds CoreConfig first on the SDK scope (io dispatcher)
 
 ## Thread
-Runs synchronously on the caller's (main) thread inside Bootstrap.start; it validates strings and
-creates one directory, and never opens a store or makes a network call.
+run runs synchronously on the caller's (main) thread inside Bootstrap.start and only validates
+strings; coreConfig runs on the injected io dispatcher of the SDK scope and is the phase's only
+filesystem work. Neither opens a store or makes a network call.
 
 ## Architecture Layer: composition root
 ## Bounded Context: runtime
@@ -202,7 +207,7 @@ creates one directory, and never opens a store or makes a network call.
 
 Created_on: 22nd-Oct-2026
 Created_by: Rusty
-Updated_on: 8th-Dec-2026
+Updated_on: 9th-Dec-2026
 Updated_by: Rusty
 Reviewed_by: Tech Lead
 Review_date: N/A
@@ -229,41 +234,46 @@ import {project_package}.sdk.shared.core.domain.models.valueobjects.CoreEnvironm
 /**
  * Derives the SDK's internal config from the host's `SdkConfig`.
  *
- * Purpose: The one place a public config becomes a core config and the internal config models. It
- * writes nothing on the platform but the data directory: it computes `dataDir` under
- * `files/{project}_sdk/` and creates it, copies the language, the host app version and the optional
- * device token, builds the notification channel config from `NotificationExtras` and the SDK's
- * defaults, and leaves the database key to `KeystorePhase` (it is not in the public config). It
- * returns the `BootstrapConfig` that `CorePhase` later reads, so `DeviceFactory` receives the
- * `Context` and the channels from the initialize call. Running before anything is launched is what
- * lets a bad config fail `initialize` synchronously with `SdkError.InvalidInput`.
+ * Purpose: The one place a public config becomes a core config and the internal config models.
+ * `run` validates the host's values and builds the `BootstrapConfig` without touching the disk: it
+ * maps the environment, copies the language, the host app version and the optional device token,
+ * and builds the notification channel config from `NotificationExtras` and the SDK's defaults.
+ * `coreConfig` runs later on the SDK scope's io dispatcher: it computes `dataDir` under
+ * `files/{project}_sdk/`, creates it and builds the `CoreConfig`, leaving the database key to
+ * `KeystorePhase` (it is not in the public config). Running `run` before anything is launched is
+ * what lets a bad config fail `initialize` synchronously with `SdkError.InvalidInput`, while the
+ * caller's (main) thread never performs disk I/O.
  *
  * Responsibilities:
  * - Validate the host's `SdkConfig` through `SdkConfigValidator` before anything is created
- * - Create the data directory and build `CoreConfig` without the database key
  * - Build the notification channel and overlay configuration from the host's values and the SDK's
  *   constants
+ * - Create the data directory and build `CoreConfig` without the database key, on the io
+ *   dispatcher
  *
  * Properties:
  * - `phaseName`: "config", the phase's diagnostic name
  *
- * Threading: Runs on the caller's (main) thread and does only validation, string work and one
- * `mkdirs` of the data directory; it never opens the store or touches the network.
+ * Threading: `run` runs on the caller's (main) thread and does only validation and string work;
+ * `coreConfig` runs on the injected io dispatcher of the SDK scope and does the one `mkdirs` of the
+ * data directory. Neither opens the store or touches the network.
  *
- * Lifecycle: A stateless object: `run` executes once per process inside `start`, and nothing it
- * built is kept here, because `Bootstrap` holds the returned bundle.
+ * Lifecycle: A stateless object: `run` executes once per process inside `start` and `coreConfig`
+ * once inside the start-up coroutine, and nothing either built is kept here, because `Bootstrap`
+ * holds the returned values.
  *
  * Error Handling: Every refusal is an `Err(InvalidConfig(field))` naming the field: an invalid
- * `SdkConfig` field from the validator, or `dataDir` when the directory cannot be made; nothing is
- * thrown.
+ * `SdkConfig` field from `run`, returned by `initialize`, or `dataDir` from `coreConfig` when the
+ * directory cannot be made, which ends the start-up in `Failed`; nothing is thrown.
  *
  * Usage Context:
- * - `Bootstrap.start`, which runs it first of the seven phases
+ * - `Bootstrap.start`, which runs `run` first of the seven phases
+ * - `Bootstrap.runAsync`, which runs `coreConfig` on the io dispatcher before `KeystorePhase`
  * - `Bootstrap.phases`, which lists it first
  *
  * Created_on: 22nd-Oct-2026
  * Created_by: Rusty
- * Updated_on: 8th-Dec-2026
+ * Updated_on: 9th-Dec-2026
  * Updated_by: Rusty
  * Reviewed_by: Tech Lead
  * Review_date: N/A
@@ -272,40 +282,39 @@ import {project_package}.sdk.shared.core.domain.models.valueobjects.CoreEnvironm
  */
 @OptIn({Project}InternalApi::class)
 internal object ConfigPhase : BootstrapPhase {
+    /** "config", the phase's diagnostic name. */
     public override val phaseName: String = "config"
 
     /**
-     * Builds the core config and the channel config.
+     * Validates the host's config and builds the bundle the later phases read.
      *
      * Purpose: The first phase of `Bootstrap.start`; its failure is the only one that fails
      * `initialize` synchronously, because a config the SDK cannot use should never start a scope.
-     * It launches no coroutine and opens no store, so a refusal leaves nothing to clean up.
+     * It launches no coroutine, opens no store and touches no file, so a refusal leaves nothing to
+     * clean up and the caller's thread performs no disk I/O.
      *
      * Parameters:
-     * - `context`: the application context, used only for the files directory
      * - `config`: the host's config, already constructible without user state
      *
      * Returns:
-     * `Outcome.Ok(BootstrapConfig)` with the derived values; `Outcome.Err(InvalidConfig(field))`
-     * when the host version is not SemVer, a present device token is blank, or `dataDir` is not a
-     * directory after the phase tried to create it. Validation runs before anything is created.
+     * `Outcome.Ok(BootstrapConfig)` with the validated values; `Outcome.Err(InvalidConfig(field))`
+     * when the host version is not SemVer or a present device token is blank. Validation runs
+     * before anything is built.
      *
-     * Exceptions: None for an expected failure: an invalid field or an unusable data directory is
-     * returned as an `Err`, never thrown.
+     * Exceptions: None for an expected failure: an invalid field is returned as an `Err`, never
+     * thrown.
      *
-     * Workflow Orchestration: Validates an `SdkConfigInput` built from the host's values, creates
-     * `files/{project}_sdk/` and checks that it is a directory, then builds `CoreConfig` with an
-     * empty key placeholder, the `NotificationChannelConfig` from the channel constants, the
+     * Workflow Orchestration: Validates an `SdkConfigInput` built from the host's values, then
+     * builds the `BootstrapConfig` with the mapped environment, the language, the host app version
+     * and the device token, the `NotificationChannelConfig` from the channel constants, the
      * `NotificationExtras` keys and the host's foreground texts, and the `OverlayConfig` from the
      * host's overlay options and language.
      *
-     * Error Handling: The validator's refused field becomes `InvalidConfig(field)`, and a data
-     * directory that is not a directory after `mkdirs` becomes `InvalidConfig("dataDir")`;
-     * `Bootstrap.start` maps either through `toSdkError()` to `InvalidInput`.
+     * Error Handling: The validator's refused field becomes `InvalidConfig(field)`;
+     * `Bootstrap.start` maps it through `toSdkError()` to `InvalidInput`.
      *
      * Threading: Runs synchronously on the caller's thread inside `Bootstrap.start`, under its
-     * monitor; the only filesystem work is one `mkdirs` and one `isDirectory` on the app's private
-     * files directory.
+     * monitor; it does string work only and never touches the filesystem.
      *
      * Cancellation: Not suspending and launches nothing, so there is nothing to cancel and nothing
      * to undo.
@@ -317,14 +326,14 @@ internal object ConfigPhase : BootstrapPhase {
      *
      * Created_on: 22nd-Oct-2026
      * Created_by: Rusty
-     * Updated_on: 8th-Dec-2026
+     * Updated_on: 9th-Dec-2026
      * Updated_by: Rusty
      * Reviewed_by: Tech Lead
      * Review_date: N/A
      * Domain_expert: Product Owner
      * Related_tickets: N/A
      */
-    public fun run(context: Context, config: SdkConfig): BootstrapOutcome<BootstrapConfig> {
+    public fun run(config: SdkConfig): BootstrapOutcome<BootstrapConfig> {
         val validation = SdkConfigValidator.validate(
             SdkConfigInput(
                 hostAppVersion = config.hostAppVersion,
@@ -336,24 +345,12 @@ internal object ConfigPhase : BootstrapPhase {
         if (validation is Outcome.Err) {
             return Outcome.Err(BootstrapError.InvalidConfig(validation.error.field))
         }
-        val dataDir: java.io.File = java.io.File(context.filesDir, "{project}_sdk")
-        // mkdirs() is false for an existing directory too, so the answer is isDirectory: a
-        // regular file at the path, or a directory that could not be made, refuses the config.
-        dataDir.mkdirs()
-        if (!dataDir.isDirectory) {
-            return Outcome.Err(BootstrapError.InvalidConfig("dataDir"))
-        }
-        val coreConfig = CoreConfig(
-            environment = config.environment.toCoreEnvironment(),
-            dataDir = dataDir.absolutePath,
-            databaseKey = ByteArray(0),
-            languageTag = config.languageTag,
-            hostAppVersion = config.hostAppVersion,
-            deviceToken = config.deviceToken,
-        )
         return Outcome.Ok(
             BootstrapConfig(
-                coreConfig = coreConfig,
+                environment = config.environment.toCoreEnvironment(),
+                languageTag = config.languageTag,
+                hostAppVersion = config.hostAppVersion,
+                deviceToken = config.deviceToken,
                 channels = NotificationChannelConfig(
                     runStatusChannelId = DeviceInfrastructureConstants.CHANNEL_RUN_STATUS,
                     renewalsChannelId = DeviceInfrastructureConstants.CHANNEL_RENEWALS,
@@ -375,6 +372,74 @@ internal object ConfigPhase : BootstrapPhase {
                     blockTitleOverride = config.overlay.blockTitleOverride,
                 ),
                 isWear = config.isWear,
+            ),
+        )
+    }
+
+    /**
+     * Creates the data directory and builds the core config, on the io dispatcher.
+     *
+     * Purpose: The phase's one filesystem step, moved off the caller's thread: `Bootstrap.runAsync`
+     * calls it first on the SDK scope's injected io dispatcher, before `KeystorePhase` reads its
+     * blob from the same directory. It resolves `files/{project}_sdk/`, creates it and builds the
+     * `CoreConfig` with an empty key placeholder that `CorePhase` replaces with the unwrapped key.
+     *
+     * Parameters:
+     * - `context`: the application context, used only for the files directory
+     * - `config`: the validated bundle `run` built
+     *
+     * Returns:
+     * `Outcome.Ok(CoreConfig)` with the absolute data directory; an `Err` carrying
+     * `InvalidConfig("dataDir")` when the path is not a directory after the phase tried to create
+     * it.
+     *
+     * Exceptions: None for an expected failure: an unusable data directory is returned as an
+     * `Err`, never thrown.
+     *
+     * Workflow Orchestration: Reads the application's files directory, creates `{project}_sdk/`
+     * under it, checks that the result is a directory, then copies the validated environment,
+     * language, host app version and device token into the `CoreConfig`.
+     *
+     * Error Handling: A data directory that is not a directory after `mkdirs` becomes
+     * `InvalidConfig("dataDir")`; `Bootstrap.runAsync` turns it into `Failed(InvalidInput)`
+     * through `failAsync`.
+     *
+     * Threading: The injected io dispatcher of the SDK scope (threading.toml [dispatchers].io);
+     * never the caller's thread inside `start`, so `Application.onCreate` performs no disk I/O.
+     *
+     * Cancellation: Not suspending; the start-up coroutine that calls it checks cancellation when
+     * the io hop returns, so a `shutdown` during the hop ends the start-up there.
+     *
+     * Visibility: A public member of an internal phase object; only `Bootstrap.runAsync` calls it.
+     *
+     * Lifecycle: Runs once per process, first in the start-up coroutine; a refusal ends the
+     * start-up before the keystore is read.
+     *
+     * Created_on: 9th-Dec-2026
+     * Created_by: Rusty
+     * Updated_on: N/A
+     * Updated_by: N/A
+     * Reviewed_by: Tech Lead
+     * Review_date: N/A
+     * Domain_expert: Product Owner
+     * Related_tickets: N/A
+     */
+    public fun coreConfig(context: Context, config: BootstrapConfig): BootstrapOutcome<CoreConfig> {
+        val dataDir: java.io.File = java.io.File(context.filesDir, "{project}_sdk")
+        // mkdirs() is false for an existing directory too, so the answer is isDirectory: a
+        // regular file at the path, or a directory that could not be made, refuses the config.
+        dataDir.mkdirs()
+        if (!dataDir.isDirectory) {
+            return Outcome.Err(BootstrapError.InvalidConfig("dataDir"))
+        }
+        return Outcome.Ok(
+            CoreConfig(
+                environment = config.environment,
+                dataDir = dataDir.absolutePath,
+                databaseKey = ByteArray(0),
+                languageTag = config.languageTag,
+                hostAppVersion = config.hostAppVersion,
+                deviceToken = config.deviceToken,
             ),
         )
     }

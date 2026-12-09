@@ -291,12 +291,19 @@ import {project_package}.sdk.shared.core.domain.models.valueobjects.ScreenTree
 @OptIn({Project}InternalApi::class)
 @{Project}InternalApi
 public class KioskControllerService(
+    /** The port that copies the screen tree. */
     private val screenReader: ScreenReaderContract,
+    /** The port that captures the screen. */
     private val screenshot: ScreenshotContract,
+    /** The port that taps a node. */
     private val gestures: GestureContract,
+    /** The port that types approved text. */
     private val textInput: TextInputContract,
+    /** The port that sends an approved notification reply. */
     private val reply: NotificationReplyContract,
+    /** The TextEntryAllowedSpec every text entry must pass. */
     private val textEntryAllowed: TextEntryAllowedSpec,
+    /** The one watch flag DeviceFactory computed. */
     private val isWear: Boolean = false,
 ) : KioskControllerContract {
     /**
@@ -454,9 +461,12 @@ Related_tickets: N/A
 */
 package {project_package}.sdk.members.application.orchestration.services
 
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 
 import {project_package}.sdk.kernel.annotations.{Project}InternalApi
 import {project_package}.sdk.kernel.models.types.results.Outcome
@@ -476,14 +486,15 @@ import {project_package}.sdk.shared.core.domain.models.valueobjects.Handshake
 /**
  * The members session: sign-in, language, pairing, the handshake facts and the feature flags.
  *
- * Purpose: Owns the flags and the handshake as observable state. `featureFlag` hands every reader
- * of one flag the same state, created on first read, and `publishFeatureFlags` (called whenever
- * the session reads the account's flags from the core, `readHandshake` included) updates every
- * state at once, so a collector that already holds a flag sees each later change; a flag the core
- * never named reads false. `readHandshake` is the one read of `AccountApi.handshake()`:
- * `AccountWiring` awaits it at Ready, and every successful read, an offline start's later one
- * included, replaces `handshake`, the state both `Account.handshake` and
- * `Account.supportedLanguages` derive from.
+ * Purpose: Owns the flags and the handshake as observable state. The enabled flags are one
+ * `StateFlow` of the set the core last listed; `featureFlag` hands a reader a read-only view of
+ * one name over that set, built per call and kept by nobody, so a read nobody collects leaves no
+ * entry behind, and `publishFeatureFlags` (called whenever the session reads the account's flags
+ * from the core, `readHandshake` included) replaces the set at once, so a collector that already
+ * holds a flag sees each later change; a flag the core never named reads false. `readHandshake` is
+ * the one read of `AccountApi.handshake()`: `AccountWiring` awaits it at Ready, and every
+ * successful read, an offline start's later one included, replaces `handshake`, the state both
+ * `Account.handshake` and `Account.supportedLanguages` derive from.
  *
  * Use Case Responsibilities:
  * - readHandshake: read the core handshake, publish it and derive the feature flags
@@ -505,15 +516,16 @@ import {project_package}.sdk.shared.core.domain.models.valueobjects.Handshake
  * Error Handling: A core failure becomes ApplicationError.from(error) and is returned, never
  * thrown; the published handshake and flags keep their last successful values.
  *
- * Ordering And Consistency: The flag set and every flag state change together under one lock, and
- * the flags are published before the handshake, so a collector of the handshake never sees flags
- * older than it.
+ * Ordering And Consistency: The flag set changes in one atomic `StateFlow` write that every flag
+ * view reads, and the flags are published before the handshake, so a collector of the handshake
+ * never sees flags older than it.
  *
  * Redaction: The service logs nothing; the handshake carries no credential and the account
  * operations return their results to DefaultAccount without writing them anywhere.
  *
- * Threading: Any caller thread: the flag map and set are guarded by flagLock, the handshake state
- * is a StateFlow, and the suspend members suspend only inside the core call.
+ * Threading: Any caller thread: the flag set and the handshake are StateFlows written atomically,
+ * a flag view runs in its collector's coroutine, and the suspend members suspend only inside the
+ * core call.
  *
  * Cancellation: Cooperative: every member suspends only inside the contract it calls, so a
  * cancelled caller stops at that call and the cancellation propagates unwrapped.
@@ -534,11 +546,13 @@ import {project_package}.sdk.shared.core.domain.models.valueobjects.Handshake
 @OptIn({Project}InternalApi::class)
 @{Project}InternalApi
 public class SessionService(
+    /** The one port to the core every account call and fact read goes through. */
     private val core: CirculationCoreContract,
 ) {
-    private val flagLock: Any = Any()
-    private var enabledFlags: Set<String> = emptySet()
-    private val flagStates: MutableMap<String, MutableStateFlow<Boolean>> = HashMap()
+    /** The flags the core last listed; every flag view reads this one state. */
+    private val enabledFlags: MutableStateFlow<Set<String>> = MutableStateFlow(emptySet())
+
+    /** The writable latest account facts behind the public state. */
     private val handshakeState: MutableStateFlow<HandshakeDto?> = MutableStateFlow(null)
 
     /**
@@ -552,18 +566,19 @@ public class SessionService(
      *
      * Purpose: Gives a surface a live view of one feature flag the handshake enabled: the returned
      * StateFlow starts at the current answer and changes whenever a later handshake read enables or
-     * disables the flag, so a screen can hide a feature without polling.
+     * disables the flag, so a screen can hide a feature without polling. The view is built per
+     * call over the one enabled set and nothing keeps it, so arbitrary names never accumulate.
      *
      * Parameters:
      * - flag: the feature name as the core's handshake lists it
      *
-     * Returns: A read-only StateFlow of whether the flag is enabled, one per name.
+     * Returns: A read-only StateFlow of whether the flag is enabled, a fresh view per call.
      *
-     * Exceptions: None: it reads or creates one state under a lock and cannot fail.
+     * Exceptions: None: it allocates one view and cannot fail.
      *
-     * Workflow Orchestration: It looks up the flag's state under flagLock, creating one from the
-     * current enabled set when the name is new, and returns its read-only view; publishFeatureFlags
-     * later updates every state it created.
+     * Workflow Orchestration: It wraps the enabled set in a view of `flag`: the view's value is
+     * whether the set holds the name, and a collector follows every later publishFeatureFlags write
+     * of the set, distinct values only.
      *
      * Domain Coordination: The flag set comes from the shared core domain Handshake through
      * readHandshake; this member only exposes it and applies no rule of its own, so a flag means
@@ -572,19 +587,20 @@ public class SessionService(
      * Infrastructure Coordination:
      * - None: no port or adapter is called; the state lives in the service
      *
-     * Ordering And Consistency: The state is created and updated under the same lock, so a flag
-     * created during a publish starts from the new set.
+     * Ordering And Consistency: Every view reads the same atomically replaced set, so a view
+     * created during a publish starts from the old or the new set, never a mix.
      *
      * Input Validation: None needed: any name is accepted and an unknown one simply reads false
      * until a handshake enables it.
      *
-     * Error Handling: Nothing can fail: the lookup and the creation are in-memory operations under
-     * one lock, so no error type is returned and no caller needs a fallback.
+     * Error Handling: Nothing can fail: the view is an in-memory wrapper, so no error type is
+     * returned and no caller needs a fallback.
      *
-     * Side Effects: Creates and keeps one state per new flag name.
+     * Side Effects: None: the service keeps nothing per name, so an uncollected read is garbage as
+     * soon as its caller drops it.
      *
-     * Threading: Any thread: the map and the enabled set are guarded by flagLock, and the returned
-     * StateFlow may be collected on any dispatcher.
+     * Threading: Any thread: the enabled set is a StateFlow, and the returned StateFlow may be
+     * collected on any dispatcher.
      *
      * Cancellation: Not a suspend function: it returns at once, so there is no suspension point a
      * cancellation could stop.
@@ -592,7 +608,7 @@ public class SessionService(
      * Visibility: Public and @{Project}InternalApi: DefaultAccount calls it, hosts cannot.
      *
      * Testing Support: A JVM test reads a flag before and after a handshake and asserts the state
-     * flips without a new subscription.
+     * flips without a new subscription, and that many uncollected reads retain nothing.
      *
      * Created_on: 22nd-Oct-2026
      * Created_by: Rusty
@@ -603,21 +619,43 @@ public class SessionService(
      * Domain_expert: Product Owner
      * Related_tickets: N/A
      */
-    public fun featureFlag(flag: String): StateFlow<Boolean> = synchronized(flagLock) {
-        flagStates.getOrPut(flag) { MutableStateFlow(flag in enabledFlags) }.asStateFlow()
-    }
+    public fun featureFlag(flag: String): StateFlow<Boolean> = FlagState(enabledFlags, flag)
 
     /**
      * Whether the account's last flag read enabled `flag`; a flag the core never named reads false.
      */
-    public fun isFeatureEnabled(flag: String): Boolean =
-        synchronized(flagLock) { flag in enabledFlags }
+    public fun isFeatureEnabled(flag: String): Boolean = flag in enabledFlags.value
 
-    /** Publishes the enabled flags the session last read to every flag state, under one lock. */
+    /** Publishes the enabled flags the session last read, in one write every flag view sees. */
     private fun publishFeatureFlags(enabled: Set<String>) {
-        synchronized(flagLock) {
-            enabledFlags = enabled.toSet()
-            flagStates.forEach { (name, state) -> state.value = name in enabledFlags }
+        enabledFlags.value = enabled.toSet()
+    }
+
+    /**
+     * A read-only view of one flag over the enabled set: no per-name state, so it is garbage once
+     * its caller drops it, and a collector follows every later publish.
+     */
+    private class FlagState(
+        /** The one enabled-flag set the view reads. */
+        private val enabled: StateFlow<Set<String>>,
+        /** The flag name the view answers for. */
+        private val flag: String,
+    ) : StateFlow<Boolean> {
+        /** Whether the current set holds the flag. */
+        public override val value: Boolean
+            get() = flag in enabled.value
+
+        /** The one current value, as a `StateFlow` replays it. */
+        public override val replayCache: List<Boolean>
+            get() = listOf(value)
+
+        /** Emits the flag's state now and on every change of the set, until cancelled. */
+        public override suspend fun collect(
+            collector: kotlinx.coroutines.flow.FlowCollector<Boolean>,
+        ): Nothing {
+            enabled.map { names: Set<String> -> flag in names }.distinctUntilChanged()
+                .collect(collector)
+            awaitCancellation()
         }
     }
 
@@ -660,8 +698,8 @@ public class SessionService(
      *
      * Side Effects: Publishes the feature flags and the handshake state on success.
      *
-     * Threading: Suspends on the caller's dispatcher inside the core call; the publish runs under
-     * flagLock and on the StateFlow.
+     * Threading: Suspends on the caller's dispatcher inside the core call; the publish is two
+     * atomic StateFlow writes, the enabled flags first and the handshake second.
      *
      * Cancellation: Cooperative: a cancelled caller stops at the core call and nothing is published
      * for that read.
@@ -691,6 +729,7 @@ public class SessionService(
             is Outcome.Err -> Outcome.Err(ApplicationError.from(result.error))
         }
 
+    /** The application DTO of the core's account facts. */
     private fun Handshake.toDto(): HandshakeDto = HandshakeDto(
         minAppVersion = minAppVersion,
         supportedLanguages = supportedLanguages.toList(),
@@ -817,6 +856,26 @@ import {project_package}.sdk.shared.core.domain.models.valueobjects.IncomingCall
  *
  * Threading: Main-safe suspend member; the class holds no state.
  *
+ * Use Case Responsibilities:
+ * - Screen an incoming call through the core
+ * - Answer the safe default when it cannot
+ *
+ * Domain Coordination: The core decides the CallVerdict; the service carries the IncomingCall and
+ * maps the answer, applying no rule of its own.
+ *
+ * Workflow Description: `screenCall` asks the core for a verdict and returns it, or ALLOW on a
+ * failure.
+ *
+ * Error Handling: A core failure becomes the safe default, ALLOW, so a call is never lost.
+ *
+ * Ordering And Consistency: Each call is screened on its own; nothing is shared between calls.
+ *
+ * Redaction: The service logs nothing about the caller; the number never reaches a log line.
+ *
+ * Cancellation: Cooperative: it suspends only inside the core call.
+ *
+ * Testing Support: A JVM test drives it over a fake core and asserts the verdict and the default.
+ *
  * Created_on: 22nd-Oct-2026
  * Created_by: Rusty
  * Updated_on: 9th-Dec-2026
@@ -829,6 +888,7 @@ import {project_package}.sdk.shared.core.domain.models.valueobjects.IncomingCall
 @OptIn({Project}InternalApi::class)
 @{Project}InternalApi
 public class DeviceComponentService(
+    /** The CirculationCoreContract that screens the call. */
     private val core: CirculationCoreContract,
 ) {
     /**
@@ -1222,26 +1282,55 @@ import {project_package}.sdk.shared.core.domain.models.valueobjects.CoreEvent
 @OptIn({Project}InternalApi::class)
 @{Project}InternalApi
 public class CoreEventRelayService(
+    /** The SDK scope the drain and background reads run on. */
     private val scope: CoroutineScope,
+    /** The Clock that stamps a requested approval. */
     private val clock: Clock,
 ) : AgentEventSinkContract, CirculationEventsContract {
+    /** One input of the drain's inbox, taken in order. */
     private sealed interface Input {
-        data class Event(val value: CoreEvent) : Input
-        class ReadStarted(val token: Any) : Input
-        class ReadFinished(
+        /** A core event, in core order. */
+        data class Event(
+            /** The core event to emit and record. */
+            val value: CoreEvent,
+        ) : Input
+        /** Opens a read window's change log. */
+        class ReadStarted(
+            /** The identity of the read window it opens. */
             val token: Any,
+        ) : Input
+        /** Closes a read window: publishes its answer and acknowledges it. */
+        class ReadFinished(
+            /** The identity of the read window it closes. */
+            val token: Any,
+            /** The read's answer, or null when the read failed. */
             val values: List<PendingApprovalDto>?,
+            /** Completed once the drain has published the answer. */
             val published: CompletableDeferred<Unit>,
         ) : Input
-        data class Resolved(val id: ApprovalId) : Input
+        /** A resolved approval to drop. */
+        data class Resolved(
+            /** The approval that was resolved. */
+            val id: ApprovalId,
+        ) : Input
     }
 
+    /** An approval change logged while a read is in flight. */
     private sealed interface Change {
-        data class Requested(val item: PendingApprovalDto) : Change
-        data class Resolved(val id: ApprovalId) : Change
+        /** A newly requested approval. */
+        data class Requested(
+            /** The approval that was requested. */
+            val item: PendingApprovalDto,
+        ) : Change
+        /** An approval resolved meanwhile. */
+        data class Resolved(
+            /** The approval that was resolved. */
+            val id: ApprovalId,
+        ) : Change
     }
 
     // Invariant: a read's end marker the drain never takes (it stopped) still releases the read.
+    /** The unlimited FIFO the core's callback and the read windows send into. */
     private val inbox: Channel<Input> = Channel(
         capacity = Channel.UNLIMITED,
         onUndeliveredElement = { input: Input ->
@@ -1249,6 +1338,7 @@ public class CoreEventRelayService(
         },
     )
 
+    /** Completed by startDelivery once the mandatory subscriber is registered. */
     private val delivery: CompletableDeferred<Unit> = CompletableDeferred()
 
     /** The changes drained since each in-flight read started; touched by the drain only. */
@@ -1257,18 +1347,21 @@ public class CoreEventRelayService(
     /** Serialises the read windows; `onEvent` and `onApprovalResolved` never take it. */
     private val readWindow: kotlinx.coroutines.sync.Mutex = kotlinx.coroutines.sync.Mutex()
 
+    /** The writable replay-zero event stream behind `coreEvents`. */
     private val _coreEvents: MutableSharedFlow<CoreEvent> = MutableSharedFlow(
         replay = 0,
         extraBufferCapacity = CirculationApplicationConstants.EVENT_BUFFER,
         onBufferOverflow = BufferOverflow.SUSPEND,
     )
 
+    /** The writable approval state behind `pendingApprovals`. */
     private val _pendingApprovals: MutableStateFlow<List<PendingApprovalDto>?> =
         MutableStateFlow(null)
 
     /** The core events in core order, replay 0; `EventsWiring` subscribes, then delivers. */
     public val coreEvents: SharedFlow<CoreEvent> = _coreEvents.asSharedFlow()
 
+    /** The core events mapped to application DTOs. */
     public override val events: Flow<CirculationEventDto> =
         coreEvents.map(CirculationEventMapper::toDto)
 
@@ -1391,7 +1484,7 @@ public class CoreEventRelayService(
 
     /**
      * One read window under `readWindow`: start marker, `read`, end marker, then a `NonCancellable`
-     * wait for the drain's acknowledgement, so a cancelled caller cannot release the window early.
+     * wait in `finally` for the drain's acknowledgement, so no caller releases the window early.
      */
     private suspend fun <E> readInWindow(
         read: suspend () -> Outcome<List<PendingApprovalDto>, E>,
@@ -1400,18 +1493,20 @@ public class CoreEventRelayService(
         val published: CompletableDeferred<Unit> = CompletableDeferred()
         inbox.trySend(Input.ReadStarted(token))
         var answer: List<PendingApprovalDto>? = null
-        val result: Outcome<List<PendingApprovalDto>, E> = try {
-            read().also { outcome -> if (outcome is Outcome.Ok) answer = outcome.value.toList() }
+        try {
+            return read().also { outcome ->
+                if (outcome is Outcome.Ok) answer = outcome.value.toList()
+            }
         } finally {
             // Closes the read on every path, cancellation included, so no change log outlives it.
             if (inbox.trySend(Input.ReadFinished(token, answer, published)).isFailure) {
                 published.complete(Unit)
             }
+            // Invariant: a failed or cancelled read still holds the window until the drain
+            // acknowledges its end marker, so the next reader never enters before the answer is
+            // published; the drain, or the inbox's cancellation on shutdown, always completes it.
+            withContext(NonCancellable) { published.await() }
         }
-        // Invariant: a cancelled caller still holds the window until the drain acknowledges the
-        // end marker; the drain, or the inbox's cancellation on shutdown, always completes it.
-        withContext(NonCancellable) { published.await() }
-        return result
     }
 
     /** Queues the removal of the resolved approval; refused after shutdown. */
@@ -1427,6 +1522,7 @@ public class CoreEventRelayService(
         inbox.trySend(Input.Event(event))
     }
 
+    /** Logs a change in every open read window. */
     private fun record(change: Change) {
         // Business rule: before the first answer nothing is published, a request included; the
         // reads in flight keep the change and apply it over their answer.
@@ -1436,6 +1532,7 @@ public class CoreEventRelayService(
         openReads.values.forEach { changes: MutableList<Change> -> changes += change }
     }
 
+    /** One approval change applied to a newest-first list. */
     private fun applyChange(
         items: List<PendingApprovalDto>,
         change: Change,
@@ -1489,6 +1586,29 @@ import {project_package}.sdk.lending.application.dtos.CirculationEventDto
  * Usage Context: the events wiring is its only caller; a host never calls it.
  *
  * Threading: Main-safe suspend member; the class holds no platform type and no state.
+ *
+ * Use Case Responsibilities:
+ * - Post the run and desk notifications for the events it receives
+ *
+ * Domain Coordination: It reads the event and posts through its port; the core decides what
+ * happened.
+ *
+ * Dependencies:
+ * - None at construction: its posting port arrives with the module rule
+ *
+ * Workflow Description: `onEvent` maps one event to the notification it needs, if any, and posts
+ * it.
+ *
+ * Error Handling: A refused post is dropped quietly; the event flow continues.
+ *
+ * Ordering And Consistency: Events arrive in core order, so notifications follow the same order.
+ *
+ * Redaction: Only the event kind and ids are used; no message text is logged.
+ *
+ * Cancellation: Cooperative: `onEvent` suspends only inside its posting port, so a cancelled
+ * collector stops there.
+ *
+ * Testing Support: A JVM test feeds events and asserts the posted notifications.
  *
  * Created_on: 22nd-Oct-2026
  * Created_by: Rusty
@@ -1560,6 +1680,26 @@ import {project_package}.sdk.shared.core.domain.models.valueobjects.CoreEvent
  *
  * Threading: Main-safe suspend member; the class holds no window and no platform type.
  *
+ * Use Case Responsibilities:
+ * - Render the overlay state for each run event
+ * - Report whether it is visible
+ *
+ * Domain Coordination: OverlayState.of validates every state before it is rendered; the run
+ * decides.
+ *
+ * Workflow Description: `onEvent` builds the next OverlayState and renders it through the host.
+ *
+ * Error Handling: A refused render or an invalid state leaves the overlay as it was.
+ *
+ * Ordering And Consistency: Renders run on the SDK scope in event order, so a newer state is never
+ * replaced by an older one.
+ *
+ * Redaction: The status text is shown and never logged.
+ *
+ * Cancellation: Cooperative: a cancelled scope stops a render at its next suspension.
+ *
+ * Testing Support: A JVM test renders through a fake host and asserts the state and `visible`.
+ *
  * Created_on: 22nd-Oct-2026
  * Created_by: Rusty
  * Updated_on: 9th-Dec-2026
@@ -1572,9 +1712,12 @@ import {project_package}.sdk.shared.core.domain.models.valueobjects.CoreEvent
 @OptIn({Project}InternalApi::class)
 @{Project}InternalApi
 public class OverlayService(
+    /** The OverlayHostContract that draws the overlay. */
     private val host: OverlayHostContract,
+    /** The SDK scope the rendering runs on. */
     private val scope: CoroutineScope,
 ) {
+    /** Whether the host's last render is still up. */
     public val visible: Boolean
         get() = host.visible
 

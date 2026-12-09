@@ -157,6 +157,7 @@ class = "{Project}SdkJvmPlugin"
 applies = "kotlin(\"jvm\")"
 configures = """
 `explicitApi()`, `jvmToolchain` from the catalog, `compilerOptions.jvmTarget` equal to it, the
+kotlinx inheritance opt-in the read-only flag views need (flows.toml [state_flow].derived_view), the
 `junit5` test task (`useJUnitPlatform()`) with the catalog's `junit-platform-launcher` on
 `testRuntimeOnly` (Gradle 9 supplies none), and the `checkLayerEdges` hook for a JVM project. It
 adds no Android dependency, so a domain project cannot compile against `android.*`.
@@ -170,9 +171,10 @@ applies = "com.android.library (AGP 9 built-in Kotlin, L-146)"
 configures = """
 `namespace = "{project_package}.sdk.{module}.{layer}"` from the project path, `minSdk`/
 `compileSdk` from the shared catalog rows (`targetSdk` is set only on `:sdk:fixture`),
-`jvmToolchain`, `compilerOptions.jvmTarget` and `compileOptions` equal to the toolchain,
-`resourcePrefix "{project}_sdk_"`, `explicitApi()`, JUnit 4 + Robolectric in
-`testOptions.unitTests`, `consumerProguardFiles("consumer-rules.pro")` where the project has one,
+`jvmToolchain`, `compilerOptions.jvmTarget` and `compileOptions` equal to the toolchain, the kotlinx
+inheritance opt-in of the read-only flag views, `resourcePrefix "{project}_sdk_"`, `explicitApi()`,
+JUnit 4 + Robolectric in `testOptions.unitTests`, `consumerProguardFiles("consumer-rules.pro")`
+where the project has one,
 and on `:sdk:runtime` only `buildFeatures.buildConfig` with `BuildConfig.SDK_VERSION` from the
 catalog's `sdk` row, the version `{project}.sdk.publishing` publishes.
 """
@@ -183,10 +185,14 @@ id = "{project}.sdk.ffi"
 class = "{Project}SdkFfiPlugin"
 applies = "com.android.library (AGP 9 built-in Kotlin, L-146)"
 configures = """
-The JNA `@aar`, the `jniLibs` packaging under `src/main/jniLibs/{abi}/`, `explicitApi()` **off**
-(generated code), the `checkNativeLibraries` task (each ABI's `lib{project}_core.so` against its
-own `artefacts.toml [android] so_size_budget_bytes` entry, and the ELF LOAD alignment of every
-packaged `.so`, JNA's AAR included, against `page_alignment_bytes`) and `checkBindingsDrift`
+The JNA `@aar`, the `jniLibs` packaging under `src/main/jniLibs/{abi}/` with the ABIs of
+`STRIPPED_ABIS` (JNA's `armeabi`, `mips`, `mips64` and `x86`, which have no core library) excluded
+from packaging, `explicitApi()` **off** (generated code), the `checkNativeLibraries` task (each
+ABI's `lib{project}_core.so` against its own `artefacts.toml [android] so_size_budget_bytes` entry;
+every `jni/{abi}/*.so` of a dependency AAR inside the budget table's ABIs unless `STRIPPED_ABIS`
+strips it, the failure naming the AAR entry; and an ELF of every packaged `.so`, JNA's AAR included,
+with at least one LOAD segment and every LOAD segment aligned to `page_alignment_bytes`) and
+`checkBindingsDrift`
 (`cargo xtask export-bindings --language kotlin` into `build/`, then a byte diff with every
 committed generated file). It is excluded from ABI validation and from `Since:`.
 """
@@ -377,6 +383,13 @@ import org.gradle.api.provider.Provider
 
 /** The catalog file every alias is read from, named in each lookup failure. */
 private const val CATALOG: String = "android/gradle/libs.versions.toml"
+
+/**
+ * The kotlinx opt-in that lets the SDK's read-only flag views implement StateFlow, granted by the
+ * JVM and Android plugins to every SDK project so no source file names the marker.
+ */
+internal const val COROUTINES_INHERITANCE_OPT_IN: String =
+    "kotlinx.coroutines.ExperimentalForInheritanceCoroutinesApi"
 
 /**
  * Resolves the build's `libs` version catalog for every SDK convention plugin.
@@ -711,6 +724,9 @@ public class {Project}SdkJvmPlugin : Plugin<Project> {
                         libs.requiredVersion("jvmTarget"),
                     ),
                 )
+                // The read-only flag views implement StateFlow, which kotlinx gates behind this
+                // opt-in; it is granted here so no source names the marker (flows.toml).
+                compilerOptions.optIn.add(COROUTINES_INHERITANCE_OPT_IN)
             }
             tasks.withType(Test::class.java).configureEach { useJUnitPlatform() }
             dependencies.add(
@@ -853,6 +869,9 @@ public class {Project}SdkAndroidPlugin : Plugin<Project> {
                     jvmTarget.set(
                         org.jetbrains.kotlin.gradle.dsl.JvmTarget.fromTarget(jvmTargetVersion),
                     )
+                    // The read-only flag views implement StateFlow, which kotlinx gates behind
+                    // this opt-in; it is granted here so no source names the marker (flows.toml).
+                    optIn.add(COROUTINES_INHERITANCE_OPT_IN)
                     if (target.path == ":sdk:testing-android") {
                         freeCompilerArgs.add(
                             "-opt-in={project_package}.sdk.kernel.annotations." +
@@ -875,14 +894,16 @@ The {project}.sdk.ffi convention plugin of :build-logic:convention, applied by t
 project, :sdk:shared:ffi:infrastructure. It applies the Android plugin with explicit API mode off
 for the generated code and adds two checks to check. checkNativeLibraries reads the per-ABI size
 budgets and the page alignment from generated/artefacts.toml, requires exactly the budgeted ABIs in
-jniLibs, and reads the ELF program headers of every packaged .so, JNA's included. checkBindingsDrift
-regenerates the bindings and fails on any difference from the committed files, so drift never ships.
+jniLibs and in every dependency AAR (an ABI the packaging strips excepted), and reads the ELF
+program headers of every packaged .so, JNA's included. checkBindingsDrift regenerates the bindings
+and fails on any difference from the committed files, so drift never ships.
 
 ## Provides
 - Strict dependency locking and Robolectric test-home configuration (via {project}.sdk.android)
-- The JNA @aar and the jniLibs packaging, with explicitApi() OFF for the generated bindings
-- checkNativeLibraries: each ABI's core library against its own budget, and the page alignment
-  of every packaged .so, JNA's included
+- The JNA @aar and the jniLibs packaging, with explicitApi() OFF for the generated bindings and
+  the STRIPPED_ABIS excluded from packaging
+- checkNativeLibraries: each ABI's core library against its own budget, the budgeted ABI set of
+  every dependency AAR, and a loadable, page-aligned ELF for every packaged .so, JNA's included
 - checkBindingsDrift: regenerates the Kotlin bindings under build/ and diffs the committed ones
 
 ## Architecture Layer: build logic
@@ -906,6 +927,7 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.zip.ZipFile
 
+import com.android.build.api.dsl.LibraryExtension
 import com.android.build.api.variant.LibraryAndroidComponentsExtension
 import org.gradle.api.GradleException
 import org.gradle.api.Plugin
@@ -920,14 +942,18 @@ import org.jetbrains.kotlin.gradle.dsl.KotlinAndroidProjectExtension
  * Purpose: Packages the committed bindings, the JNA `@aar` and the core libraries, and makes
  * `check` fail on the two facts no compiler sees. `checkNativeLibraries` reads the per-ABI
  * `so_size_budget_bytes` and `page_alignment_bytes` from generated/artefacts.toml [android]
- * (never a literal), measures each ABI's `lib{project}_core.so` against its own budget and reads
- * the ELF program headers of every packaged `.so`, JNA's from its AAR included, for a LOAD
- * alignment below the page. `checkBindingsDrift` runs the generator into `build/` and fails on
- * any generated file that differs from, or is missing next to, the committed bindings.
+ * (never a literal), measures each ABI's `lib{project}_core.so` against its own budget, refuses
+ * every `jni/{abi}/` library of a dependency AAR whose ABI has no core library unless the
+ * packaging strips that ABI, and reads the ELF program headers of every packaged `.so`, JNA's from
+ * its AAR included, for a missing LOAD segment or a LOAD alignment below the page.
+ * `checkBindingsDrift` runs the generator into `build/` and fails on any generated file that
+ * differs from, or is missing next to, the committed bindings.
  *
  * Responsibilities:
  * - The Android plugin with explicit API mode off for the generated bindings
- * - checkNativeLibraries: budgets, the exact ABI set and 16 KB LOAD alignment
+ * - checkNativeLibraries: budgets, the exact ABI set of jniLibs and of every dependency AAR, and a
+ *   loadable ELF whose every LOAD segment is 16 KB aligned
+ * - The packaging excludes of STRIPPED_ABIS, the ABIs a dependency AAR carries without a core
  * - checkBindingsDrift: regenerate and compare the committed bindings
  *
  * Properties:
@@ -965,6 +991,13 @@ public class {Project}SdkFfiPlugin : Plugin<Project> {
             extensions.configure<KotlinAndroidProjectExtension> {
                 explicitApi = org.jetbrains.kotlin.gradle.dsl.ExplicitApiMode.Disabled
             }
+            // Business rule: a dependency AAR's ABI without a core library is never packaged; a
+            // library's excludes do not reach a host, which repeats them (native-libraries.toml).
+            extensions.configure<LibraryExtension> {
+                packaging {
+                    jniLibs { excludes += STRIPPED_ABIS.map { abi: String -> "**/$abi/*.so" } }
+                }
+            }
             // The FFI owner's build.gradle.kts declares the catalog JNA dependency as an AAR.
             val artefacts: File = rootProject.file(ARTEFACTS_TOML)
             val jniLibs: File = file("src/main/jniLibs")
@@ -983,12 +1016,17 @@ public class {Project}SdkFfiPlugin : Plugin<Project> {
             }
             tasks.register("checkNativeLibraries") {
                 group = "verification"
-                description = "Checks the core library budgets and every packaged .so alignment."
+                description = "Checks the core budgets, the packaged ABIs and every .so's ELF."
                 inputs.file(artefacts)
                 inputs.files(jniLibs, packagedAars)
+                inputs.property("strippedAbis", STRIPPED_ABIS.sorted())
                 doLast {
-                    val failures: List<String> =
-                        nativeLibraryFailures(artefacts.readText(), jniLibs, packagedAars.files)
+                    val failures: List<String> = nativeLibraryFailures(
+                        artefacts.readText(),
+                        jniLibs,
+                        packagedAars.files,
+                        STRIPPED_ABIS,
+                    )
                     if (failures.isNotEmpty()) {
                         throw GradleException(failures.joinToString(System.lineSeparator()))
                     }
@@ -1038,19 +1076,35 @@ private const val AAR: String = "aar"
 /** The one hand-written file of the bindings package; every other `.kt` file is generated. */
 private const val HAND_WRITTEN: String = "NativeCore.kt"
 
-/** The ELF magic `0x7F 'E' 'L' 'F'` read as a little-endian `Int`, and `PT_LOAD`. */
+/** The ELF magic `0x7F 'E' 'L' 'F'` read as a little-endian `Int`. */
 private const val ELF_MAGIC: Int = 0x464C457F
+
+/** The program header type of a segment the loader maps. */
 private const val PT_LOAD: Int = 1
+
+/** The shortest file read as an ELF: the 64-bit header's size. */
 private const val ELF_HEADER_BYTES: Int = 64
 
+/** The size of one ELF64 and one ELF32 program header entry. */
+private const val PHDR64_BYTES: Int = 56
+/** The size of one ELF32 program header entry. */
+private const val PHDR32_BYTES: Int = 32
+
 /**
- * Every size, ABI or alignment failure of the packaged native libraries, checked against the
- * per-ABI budget and page size of `generated/artefacts.toml`; empty when they pass.
+ * The ABIs a dependency AAR may carry without a core library, excluded from packaging and skipped
+ * by checkNativeLibraries; JNA's AAR carries all four, and a new one fails until it is added here.
+ */
+private val STRIPPED_ABIS: Set<String> = setOf("armeabi", "mips", "mips64", "x86")
+
+/**
+ * Every size, ABI, ELF or alignment failure of the packaged native libraries against the per-ABI
+ * budget and page size of `generated/artefacts.toml`, skipping a `stripped` ABI; empty on a pass.
  */
 private fun nativeLibraryFailures(
     artefacts: String,
     jniLibs: File,
     aars: Set<File>,
+    stripped: Set<String>,
 ): List<String> {
     val android: List<String> = tomlTable(artefacts, "android")
     val budgets: Map<String, Long> = tomlValue(android, "so_size_budget_bytes")
@@ -1082,9 +1136,19 @@ private fun nativeLibraryFailures(
             zip.entries().asSequence()
                 .filter { it.name.startsWith("jni/") && it.name.endsWith(".so") }
                 .forEach { entry ->
-                    val bytes: ByteArray = zip.getInputStream(entry).use { it.readBytes() }
-                    loadAlignmentFailure("${aar.name}!${entry.name}", bytes, page)
-                        ?.let(failures::add)
+                    val path = "${aar.name}!${entry.name}"
+                    val abi: String = entry.name.removePrefix("jni/").substringBefore('/')
+                    // Business rule: a host would install a dependency's library for an ABI that
+                    // has no core library, so only the budgeted ABIs or a stripped one may appear.
+                    when {
+                        abi in stripped -> Unit
+                        abi !in budgets -> failures += "$path: ABI $abi has no " +
+                            "lib{project}_core.so (outside so_size_budget_bytes)"
+                        else -> {
+                            val bytes: ByteArray = zip.getInputStream(entry).use { it.readBytes() }
+                            loadAlignmentFailure(path, bytes, page)?.let(failures::add)
+                        }
+                    }
                 }
         }
     }
@@ -1092,8 +1156,8 @@ private fun nativeLibraryFailures(
 }
 
 /**
- * The failure of one ELF file with a LOAD segment aligned below `page`, or null; a file too
- * short for a header or without the ELF magic is reported as not a library, never a crash.
+ * The failure of one ELF the loader cannot map at the page size (no ELF magic, an empty or bad
+ * program header table, no LOAD segment, a LOAD segment below `page`), or null; it never throws.
  */
 private fun loadAlignmentFailure(name: String, elf: ByteArray, page: Long): String? {
     val buffer: ByteBuffer = ByteBuffer.wrap(elf).order(ByteOrder.LITTLE_ENDIAN)
@@ -1102,16 +1166,24 @@ private fun loadAlignmentFailure(name: String, elf: ByteArray, page: Long): Stri
     }
     val is64: Boolean = elf[4].toInt() == 2
     val table: Long = if (is64) buffer.getLong(0x20) else unsigned(buffer.getInt(0x1C))
-    val entrySize: Int = buffer.getShort(if (is64) 0x36 else 0x2A).toInt()
-    val entries: Int = buffer.getShort(if (is64) 0x38 else 0x2C).toInt()
+    val entrySize: Int = buffer.getShort(if (is64) 0x36 else 0x2A).toInt() and 0xFFFF
+    val entries: Int = buffer.getShort(if (is64) 0x38 else 0x2C).toInt() and 0xFFFF
+    if (entries == 0) return "$name has no program header, so the loader cannot map it"
+    val minimum: Int = if (is64) PHDR64_BYTES else PHDR32_BYTES
+    if (entrySize < minimum || table < 0 || table + entries.toLong() * entrySize > elf.size) {
+        return "$name has a program header table outside the file"
+    }
+    var loads = 0
     for (index in 0 until entries) {
         val header: Int = (table + index.toLong() * entrySize).toInt()
         if (buffer.getInt(header) != PT_LOAD) continue
+        loads += 1
         val align: Long =
             if (is64) buffer.getLong(header + 0x30) else unsigned(buffer.getInt(header + 0x1C))
         if (align < page) return "$name has a LOAD segment aligned to $align, below $page"
     }
-    return null
+    // Invariant: a library with no LOAD segment maps nothing, so it can never be a usable core.
+    return if (loads == 0) "$name has no LOAD segment, so the loader cannot map it" else null
 }
 
 /** A 32-bit ELF field read as the unsigned value it is, so a large ELF32 offset stays positive. */
@@ -1568,20 +1640,32 @@ public class {Project}SdkFirewallPlugin : Plugin<Project> {
     }
 }
 
+/** The runtime project, the only one a host or the fixture may depend on. */
 private const val RUNTIME: String = ":sdk:runtime"
+/** The kernel project every module may depend on. */
 private const val KERNEL: String = ":sdk:kernel"
+/** The one project that owns the JNA coordinate and the bindings. */
 private const val FFI_OWNER: String = ":sdk:shared:ffi:infrastructure"
+/** The one project that owns the Android Keystore capability. */
 private const val KEYSTORE_OWNER: String = ":sdk:shared:keystore:infrastructure"
+/** The instrumented fixture app, which depends on the runtime alone. */
 private const val FIXTURE: String = ":sdk:fixture"
+/** The path prefix of the shared observability projects. */
 private const val OBSERVABILITY: String = ":sdk:shared:observability:"
+/** The observability project that owns SdkLog. */
 private const val OBSERVABILITY_APPLICATION: String = ":sdk:shared:observability:application"
+/** The four layer names a module project path may end in. */
 private val LAYERS: Set<String> = setOf("domain", "application", "infrastructure", "api")
+/** The configurations whose dependencies the firewall reads. */
 private val DECLARABLE: Regex = Regex("(?i).*(api|implementation|compileOnly|runtimeOnly)")
+/** The two test-time projects, exempt from owner rows. */
 private val TEST_PROJECTS: Set<String> = setOf(":sdk:testing", ":sdk:testing-android")
+/** The AndroidX libraries every Android project may declare. */
 private val PLATFORM_STD: Set<String> = setOf(
     "androidx.annotation:annotation",
     "androidx.core:core-ktx",
 )
+/** The libraries that need an Android project. */
 private val ANDROID_ONLY: Set<String> = setOf("org.jetbrains.kotlinx:kotlinx-coroutines-android")
 
 /**
@@ -1615,6 +1699,7 @@ private fun declaredDependencies(project: Project): List<String> {
         .map { (configuration, edge) -> "$configuration|$edge" }
 }
 
+/** Whether the configuration belongs to a test source set. */
 private fun isTest(configuration: String): Boolean =
     configuration.startsWith("test") || configuration.startsWith("androidTest")
 
@@ -1693,7 +1778,9 @@ private fun ownerFailures(
  * Related_tickets: N/A
  */
 private class OwnerTables(
+    /** Every `[[owner]]` row, as typed values in file order. */
     val owners: List<Map<String, OwnerValue>>,
+    /** The `[exceptions]` table, as typed values. */
     val exceptions: Map<String, OwnerValue>,
 )
 
@@ -1718,16 +1805,26 @@ private class OwnerTables(
  */
 private sealed interface OwnerValue {
     /** A basic or literal string. */
-    data class Text(val value: String) : OwnerValue
+    data class Text(
+        /** The string's value, escapes decoded. */
+        val value: String,
+    ) : OwnerValue
 
     /** A bare boolean or number, kept as written. */
-    data class Bare(val value: String) : OwnerValue
+    data class Bare(
+        /** The value as written. */
+        val value: String,
+    ) : OwnerValue
 
     /** An array, its items in order and each with its own type. */
-    data class Items(val items: List<OwnerValue>) : OwnerValue
+    data class Items(
+        /** The items in order. */
+        val items: List<OwnerValue>,
+    ) : OwnerValue
 
     /** A table from a header, an `[[owner]]` row or a dotted key, its keys in file order. */
     class Table : OwnerValue {
+        /** The table's keys and values, in file order. */
         val entries: MutableMap<String, OwnerValue> = linkedMapOf()
     }
 }
@@ -1776,14 +1873,24 @@ private fun requiredString(row: Map<String, OwnerValue>, key: String): String =
  * Domain_expert: Product Owner
  * Related_tickets: N/A
  */
-private class OwnerTomlReader(private val text: String) {
+private class OwnerTomlReader(
+    /** The whole dependency-owners.toml text. */
+    private val text: String,
+) {
+    /** The read position in `text`. */
     private var index: Int = 0
+    /** The current line number, for error messages. */
     private var line: Int = 1
+    /** The root table the reader fills. */
     private val root: OwnerValue.Table = OwnerValue.Table()
+    /** Every table path a header declared, so a repeat fails. */
     private val declared: MutableSet<List<String>> = mutableSetOf()
+    /** Every path declared as an array of tables. */
     private val tableArrays: MutableSet<List<String>> = mutableSetOf()
+    /** The table the next key belongs to. */
     private var current: OwnerValue.Table = root
 
+    /** Parses the whole text into the owner rows and the exceptions table. */
     fun read(): OwnerTables {
         while (true) {
             skipBlank(newlines = true)
@@ -1813,6 +1920,7 @@ private class OwnerTomlReader(private val text: String) {
         return OwnerTables(rows, exceptions)
     }
 
+    /** Reads a `[[path]]` header and opens a new row. */
     private fun openArrayTable() {
         index += 2
         val path: List<String> = readKeyPath()
@@ -1828,6 +1936,7 @@ private class OwnerTomlReader(private val text: String) {
         parent.entries[key] = OwnerValue.Items(rows + current)
     }
 
+    /** Reads a `[path]` header and opens its table once. */
     private fun openTable() {
         index += 1
         val path: List<String> = readKeyPath()
@@ -1836,6 +1945,7 @@ private class OwnerTomlReader(private val text: String) {
         current = descend(path)
     }
 
+    /** Reads one `key = value` line into the current table. */
     private fun readKeyValue() {
         val path: List<String> = readKeyPath()
         skipBlank(newlines = false)
@@ -1872,6 +1982,7 @@ private class OwnerTomlReader(private val text: String) {
         return table
     }
 
+    /** Reads a dotted key path of bare or quoted keys. */
     private fun readKeyPath(): List<String> {
         val parts: MutableList<String> = mutableListOf()
         while (true) {
@@ -1883,6 +1994,7 @@ private class OwnerTomlReader(private val text: String) {
         }
     }
 
+    /** Reads a bare key or a bare value. */
     private fun readBare(): String {
         val start: Int = index
         while (index < text.length &&
@@ -1894,6 +2006,7 @@ private class OwnerTomlReader(private val text: String) {
         return text.substring(start, index)
     }
 
+    /** Reads a string, an array or a bare value. */
     private fun readValue(): OwnerValue = when {
         index >= text.length -> fail("expected a value")
         text[index] == '[' -> readArray()
@@ -1902,6 +2015,7 @@ private class OwnerTomlReader(private val text: String) {
         else -> OwnerValue.Bare(readBare())
     }
 
+    /** Reads an array, trailing commas and comments allowed. */
     private fun readArray(): OwnerValue.Items {
         index += 1
         val items: MutableList<OwnerValue> = mutableListOf()
@@ -1924,6 +2038,7 @@ private class OwnerTomlReader(private val text: String) {
         }
     }
 
+    /** Reads a basic or literal string on one line. */
     private fun readString(): String {
         val quote: Char = text[index]
         if (text.startsWith(quote.toString().repeat(3), index)) {
@@ -1943,6 +2058,7 @@ private class OwnerTomlReader(private val text: String) {
         }
     }
 
+    /** Decodes one escape of a basic string. */
     private fun readEscape(): Char {
         if (index >= text.length) fail("an unterminated escape")
         val char: Char = text[index]
@@ -1958,6 +2074,7 @@ private class OwnerTomlReader(private val text: String) {
         }
     }
 
+    /** Skips spaces, tabs and comments, and newlines when asked. */
     private fun skipBlank(newlines: Boolean) {
         while (index < text.length) {
             val char: Char = text[index]
@@ -1973,19 +2090,26 @@ private class OwnerTomlReader(private val text: String) {
         }
     }
 
+    /** Whether the character opens a string. */
     private fun isQuote(char: Char): Boolean = char == '"' || char == SINGLE_QUOTE
 
+    /** Consumes `char`, or fails with its position. */
     private fun expect(char: Char) {
         if (index >= text.length || text[index] != char) fail("expected '$char'")
         index += 1
     }
 
+    /** Throws a GradleException naming the line and the reason. */
     private fun fail(reason: String): Nothing =
         throw GradleException("dependency-owners.toml line $line: $reason")
 
+    /** The characters the reader compares against. */
     private companion object {
+        /** The line feed character. */
         val NEWLINE: Char = Char(10)
+        /** The backslash character. */
         val BACKSLASH: Char = Char(92)
+        /** The single quote character. */
         val SINGLE_QUOTE: Char = Char(39)
     }
 }
@@ -2008,8 +2132,10 @@ private fun edgeFailures(projectPath: String, declared: List<String>): List<Stri
     return failures.distinct()
 }
 
+/** The layer a module project path ends in, or null. */
 private fun layerOf(path: String): String? = path.substringAfterLast(':').takeIf { it in LAYERS }
 
+/** The module part of a project path. */
 private fun moduleOf(path: String): String = path.substringBeforeLast(':')
 
 /**

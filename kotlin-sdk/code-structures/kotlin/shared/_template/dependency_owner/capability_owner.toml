@@ -210,6 +210,14 @@ import {project_package}.sdk.kernel.models.types.results.Outcome
  * Threading: Blocking Keystore and file calls, off the main thread; `databaseKey` holds one
  * process-wide lock, so overlapping calls run one after the other.
  *
+ * Responsibilities:
+ * - Unwrap the database key from the sealed blob under one lock
+ * - Create and seal a fresh key when none exists
+ * - Recover once from a lost wrapping key
+ *
+ * Lifecycle: Built once per start by KeystorePhase and dropped when `databaseKey` returns; the blob
+ * it writes outlives the process, the key bytes never do.
+ *
  * Created_on: 22nd-Oct-2026
  * Created_by: Rusty
  * Updated_on: 5th-Nov-2026
@@ -221,7 +229,9 @@ import {project_package}.sdk.kernel.models.types.results.Outcome
  */
 @{Project}InternalApi
 public class AndroidKeystoreKeyProvider internal constructor(
+    /** The app-private file with the nonce and the sealed database key. */
     private val blobFile: File,
+    /** The KeyWrapper seam; production uses AndroidKeystoreKeyWrapper. */
     private val wrapper: KeyWrapper,
 ) : KeyProvider {
     /**
@@ -332,6 +342,7 @@ public class AndroidKeystoreKeyProvider internal constructor(
         }
     }
 
+    /** Unwraps the blob, or recovers with a fresh key. */
     private fun unwrapOrRecover(wrapped: ByteArray): Outcome<ByteArray, PortError> {
         val key: ByteArray? = try {
             wrapper.unwrap(wrapped).let { plain: ByteArray ->
@@ -364,6 +375,7 @@ public class AndroidKeystoreKeyProvider internal constructor(
         }
     }
 
+    /** Generates a fresh database key and seals it. */
     private fun createWrapped(): ByteArray {
         val key: ByteArray = ByteArray(KEY_BYTES)
         SecureRandom().nextBytes(key)
@@ -382,6 +394,7 @@ public class AndroidKeystoreKeyProvider internal constructor(
         return key
     }
 
+    /** Writes the sealed blob through a temporary file. */
     private fun writeAtomically(wrapped: ByteArray) {
         val parent: File = requireNotNull(blobFile.parentFile) { "blob file needs a directory" }
         parent.mkdirs()
@@ -574,6 +587,19 @@ import android.security.keystore.StrongBoxUnavailableException
  *
  * Threading: Blocking Keystore calls; never invoked on the main thread.
  *
+ * Responsibilities:
+ * - Seal and open the database key with an AES-GCM Keystore key
+ * - Prefer a StrongBox key and fall back to the TEE
+ *
+ * Lifecycle: Built by the provider for one key operation and dropped with it; the Keystore key it
+ * uses lives in the Android Keystore.
+ *
+ * Error Handling: A Keystore failure is thrown to the provider as a GeneralSecurityException, which
+ * the provider maps to KeystoreUnavailable or recovers from.
+ *
+ * Usage Context:
+ * - AndroidKeystoreKeyProvider, through the KeyWrapper seam
+ *
  * Created_on: 27th-Oct-2026
  * Created_by: Rusty
  * Updated_on: 5th-Nov-2026
@@ -584,7 +610,9 @@ import android.security.keystore.StrongBoxUnavailableException
  * Related_tickets: N/A
  */
 internal class AndroidKeystoreKeyWrapper(
+    /** Creates a replacement AES wrapping key. */
     private val freshKey: () -> SecretKey,
+    /** Loads the existing wrapping key for decryption. */
     private val currentKey: () -> SecretKey,
 ) : KeyWrapper {
     /** The production wrapper over the Android Keystore alias. */
@@ -681,15 +709,25 @@ internal class AndroidKeystoreKeyWrapper(
         }
     }
 
+    /** The Keystore names and the AES-GCM sizes the wrapper uses. */
     private companion object {
+        /** The Android Keystore provider name. */
         private const val ANDROID_KEYSTORE: String = "AndroidKeyStore"
+        /** The alias of the SDK's wrapping key. */
         private const val WRAPPING_ALIAS: String = "{project}_sdk_db_key"
+        /** The cipher transformation, AES-GCM without padding. */
         private const val TRANSFORMATION: String = "AES/GCM/NoPadding"
+        /** The wrapping key size, in bits. */
         private const val KEY_BITS: Int = 256
+        /** The GCM nonce size, in bytes. */
         private const val NONCE_BYTES: Int = 12
+        /** The GCM tag size, in bits. */
         private const val TAG_BITS: Int = 128
+        /** The GCM tag size, in bytes. */
         private const val TAG_BYTES: Int = 16
+        /** How many times a key load is tried before it fails. */
         private const val LOAD_ATTEMPTS: Int = 3
+        /** The pause between two key load attempts. */
         private const val LOAD_RETRY_MILLIS: Long = 100
 
         /** Tries StrongBox first, then the TEE, and reports one fallback. */
@@ -763,6 +801,7 @@ internal class AndroidKeystoreKeyWrapper(
             }
         }
 
+        /** Generates the wrapping key, in StrongBox when asked. */
         private fun generate(strongBox: Boolean): SecretKey {
             val generator: KeyGenerator =
                 KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, ANDROID_KEYSTORE)
@@ -825,6 +864,18 @@ package {project_package}.sdk.shared.keystore.infrastructure
  * the Keystore fails in a way that may pass.
  *
  * Threading: Blocking; called once by `KeystorePhase` off the main thread.
+ *
+ * Contract Obligations:
+ * - `wrap` seals the key and returns the nonce, the ciphertext and the tag in one array
+ * - `unwrap` opens exactly what `wrap` produced, or throws
+ *
+ * Methods:
+ * - `wrap(key)`: the sealed blob of `key`
+ * - `unwrap(wrapped)`: the key bytes
+ *
+ * Implementations:
+ * - AndroidKeystoreKeyWrapper in production
+ * - A test double in the keystore tests
  *
  * Created_on: 27th-Oct-2026
  * Created_by: Rusty

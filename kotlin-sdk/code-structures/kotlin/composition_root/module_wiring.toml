@@ -245,7 +245,7 @@ import {project_package}.sdk.shared.core.domain.interfaces.technicalcontracts.Ci
  *
  * Responsibilities:
  * - Call `DeviceFactory.create` once with the scope, core, context, accessibility provider, watch
- *   flag, overlay config and main dispatcher
+ *   flag, overlay config and the main and io dispatchers
  * - Call `DeviceSurfaceFactory.create` once around the overlay service
  * - Expose the controller, the overlay service and the overlay surface
  *
@@ -262,10 +262,11 @@ import {project_package}.sdk.shared.core.domain.interfaces.technicalcontracts.Ci
  *   component after `initialize`, so the wiring passes a provider and the factory's text-input
  *   delegate reads it on each entry, using a service that attached after wiring
  * - `isWear`: the host flag, OR-ed with `FEATURE_WATCH` in `DeviceFactory` for the W2 gate
+ * - `mainDispatcher` and `ioDispatcher`: the injected `SdkDispatchers.main` and `.io`
  *
  * Threading: Built on the SDK scope's default dispatcher inside `CorePhase`; its properties are
  * read-only afterwards, and the services it holds switch to the injected main dispatcher for every
- * platform call.
+ * main-thread platform call and to the io dispatcher for the reply adapter's blocking lookup.
  *
  * Lifecycle: Built once per start by `SdkGraph.build` after the core exists, and held by the graph
  * until `shutdown` drops the graph and cancels the scope its services run on.
@@ -290,13 +291,19 @@ import {project_package}.sdk.shared.core.domain.interfaces.technicalcontracts.Ci
  */
 @OptIn({Project}InternalApi::class)
 internal class DeviceWiring(
+    /** The SDK scope, for the services' lifetimes. */
     private val scope: CoroutineScope,
+    /** The CirculationCoreContract the capture service pushes into. */
     private val core: CirculationCoreContract,
+    /** The application context the platform adapters need. */
     private val context: Context,
+    /** The host flag, OR-ed with FEATURE_WATCH in DeviceFactory. */
     private val isWear: Boolean,
     overlayConfig: OverlayConfig,
     mainDispatcher: CoroutineDispatcher,
+    ioDispatcher: CoroutineDispatcher,
 ) {
+    /** The kiosk components DeviceFactory built for this graph. */
     private val components = DeviceFactory.create(
         scope = scope,
         core = core,
@@ -305,6 +312,7 @@ internal class DeviceWiring(
         isWear = isWear,
         overlayConfig = overlayConfig,
         mainDispatcher = mainDispatcher,
+        ioDispatcher = ioDispatcher,
     )
 
     /** The controller the core's callback calls. */
@@ -316,6 +324,22 @@ internal class DeviceWiring(
     /** The public overlay surface, built by the api project's factory. */
     public val overlay: Overlay = DeviceSurfaceFactory.create(components.overlayService)
 
+    /**
+     * The factory of the wiring.
+     *
+     * Purpose: Builds the kiosk wiring through DeviceFactory and the public Overlay through
+     * DeviceSurfaceFactory once the core exists, so the graph names one entry point per module.
+     *
+     * Construction Rules:
+     * - Takes the scope, core, context, watch flag, overlay config and the main and io dispatchers
+     * - Builds nothing before the core exists
+     *
+     * Visibility: Internal to `:sdk:runtime`; only `SdkGraph.build` calls it.
+     *
+     * Threading: Runs on the SDK scope inside `CorePhase`; it only constructs objects.
+     *
+     * Lifecycle: Called once per start; the wiring it returns lives as long as the graph.
+     */
     public companion object {
         /**
          * Builds the kiosk components through DeviceFactory and the public Overlay through
@@ -328,6 +352,7 @@ internal class DeviceWiring(
             isWear: Boolean,
             overlayConfig: OverlayConfig,
             mainDispatcher: CoroutineDispatcher,
+            ioDispatcher: CoroutineDispatcher,
         ): DeviceWiring = DeviceWiring(
             scope = scope,
             core = core,
@@ -335,6 +360,7 @@ internal class DeviceWiring(
             isWear = isWear,
             overlayConfig = overlayConfig,
             mainDispatcher = mainDispatcher,
+            ioDispatcher = ioDispatcher,
         )
     }
 }
@@ -437,7 +463,9 @@ import {project_package}.sdk.shared.core.domain.interfaces.technicalcontracts.Ci
  */
 @OptIn({Project}InternalApi::class)
 internal class AccountWiring(
+    /** The SDK scope the account surface's flows run on. */
     private val scope: CoroutineScope,
+    /** The session service the account surface delegates to. */
     private val session: SessionService,
     storedLanguage: LanguageTag,
 ) {
@@ -456,6 +484,22 @@ internal class AccountWiring(
         scope = scope,
     )
 
+    /**
+     * The factory of the wiring.
+     *
+     * Purpose: Builds the members session and the public Account surface, awaiting the core's
+     * language read first, so the account starts with the core's tag.
+     *
+     * Construction Rules:
+     * - Takes the scope, the core and the configured language as the fallback
+     * - Awaits one language read and one account-facts read before returning
+     *
+     * Visibility: Internal to `:sdk:runtime`; only `SdkGraph.build` calls it.
+     *
+     * Threading: Runs on the SDK scope inside `CorePhase`; it only constructs objects.
+     *
+     * Lifecycle: Called once per start; the wiring it returns lives as long as the graph.
+     */
     public companion object {
         /**
          * Builds the wiring once the core exists.
@@ -580,22 +624,91 @@ import {project_package}.sdk.lending.application.orchestration.services.Notifica
 import {project_package}.sdk.lending.infrastructure.models.config.NotificationChannelConfig
 import {project_package}.sdk.shared.core.domain.interfaces.technicalcontracts.CirculationCoreContract
 
+/**
+ * The lending module's wiring: its services and its nine public surfaces.
+ *
+ * Purpose: The one place the runtime reaches the lending module. It holds the CoreEventRelayService
+ * the core's callback feeds, the NotificationService that posts the run and desk notifications, and
+ * the nine `:sdk:lending:api` surfaces the gates delegate to while the SDK is Ready, each built by
+ * the lending factories from the same relay and core, so every surface observes the same ordered
+ * events and approval state.
+ *
+ * Responsibilities:
+ * - Build the lending services over the shared relay and core
+ * - Build the nine lending surfaces
+ * - Expose them to the graph and the gates
+ *
+ * Properties: `relay`, `notifications` and the nine surfaces, each a `val` set once at
+ * construction; `scope` and `core` are private.
+ *
+ * Threading: Built on the SDK scope's default dispatcher inside `CorePhase`; every property is a
+ * `val` read without a lock afterwards, and the services it holds choose their own dispatchers.
+ *
+ * Lifecycle: Built once per start by `SdkGraph.build` after the core exists, and held by the graph
+ * until `shutdown` drops the graph and cancels the scope its services run on.
+ *
+ * Error Handling: Construction cannot fail for an expected reason: every collaborator is built from
+ * validated values, and a programmer error propagates to `CorePhase`, which closes the core it
+ * owns.
+ *
+ * Usage Context:
+ * - `SdkGraph.build`, through the companion
+ * - The lending gates, while Ready
+ *
+ * Created_on: 9th-Dec-2026
+ * Created_by: Rusty
+ * Updated_on: N/A
+ * Updated_by: N/A
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Product Owner
+ * Related_tickets: N/A
+ */
 @OptIn({Project}InternalApi::class)
 internal class CirculationWiring(
+    /** The SDK scope the lending services run on. */
     private val scope: CoroutineScope,
+    /** The core every lending surface reaches through its handlers. */
     private val core: CirculationCoreContract,
+    /** The core event relay the callback feeds. */
     public val relay: CoreEventRelayService,
+    /** The service that posts the run and desk notifications. */
     public val notifications: NotificationService,
+    /** The real Circulation surface. */
     public val circulation: Circulation,
+    /** The real Tasks surface. */
     public val tasks: Tasks,
+    /** The real Notices surface. */
     public val notices: Notices,
+    /** The real Receipts surface. */
     public val receipts: Receipts,
+    /** The real Desk surface. */
     public val desk: Desk,
+    /** The real Fines surface. */
     public val fines: Fines,
+    /** The real Holds surface. */
     public val holds: Holds,
+    /** The real ReadingLog surface. */
     public val readingLog: ReadingLog,
+    /** The real Diagnostics surface. */
     public val diagnostics: Diagnostics,
 ) {
+    /**
+     * The factory of the wiring.
+     *
+     * Purpose: Builds the lending services and surfaces once the core exists, from the scope, the
+     * core, the context, the channel config and the same relay the core's callback feeds.
+     *
+     * Construction Rules:
+     * - Uses the one relay the callback was bound to before create
+     * - Builds every surface through the lending factories
+     *
+     * Visibility: Internal to `:sdk:runtime`; only `SdkGraph.build` calls it.
+     *
+     * Threading: Runs on the SDK scope inside `CorePhase`; it only constructs objects.
+     *
+     * Lifecycle: Called once per start; the wiring it returns lives as long as the graph.
+     */
     public companion object {
         /**
          * Calls the lending factories with the SDK scope, the core, the context, the channel
@@ -652,10 +765,63 @@ import {project_package}.sdk.entry.api.surface.Access
 import {project_package}.sdk.kernel.annotations.{Project}InternalApi
 import {project_package}.sdk.shared.core.domain.interfaces.technicalcontracts.CirculationCoreContract
 
+/**
+ * The entry module's wiring: its one public Access surface.
+ *
+ * Purpose: The one place the runtime reaches the entry module. It holds the real Access surface the
+ * Access gate delegates to while the SDK is Ready, built by the entry factory over the core, so the
+ * permission, consent and settings checks the surface answers come from the module and never from
+ * the runtime.
+ *
+ * Responsibilities:
+ * - Build the Access surface
+ * - Expose it to the graph and the gate
+ *
+ * Properties: `access`, the real Access surface, set once at construction.
+ *
+ * Threading: Built on the SDK scope's default dispatcher inside `CorePhase`; every property is a
+ * `val` read without a lock afterwards, and the services it holds choose their own dispatchers.
+ *
+ * Lifecycle: Built once per start by `SdkGraph.build` after the core exists, and held by the graph
+ * until `shutdown` drops the graph and cancels the scope its services run on.
+ *
+ * Error Handling: Construction cannot fail for an expected reason: every collaborator is built from
+ * validated values, and a programmer error propagates to `CorePhase`, which closes the core it
+ * owns.
+ *
+ * Usage Context:
+ * - `SdkGraph.build`, through the companion
+ * - The Access gate, while Ready
+ *
+ * Created_on: 9th-Dec-2026
+ * Created_by: Rusty
+ * Updated_on: N/A
+ * Updated_by: N/A
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Product Owner
+ * Related_tickets: N/A
+ */
 @OptIn({Project}InternalApi::class)
 internal class AccessWiring(
+    /** The real Access surface. */
     public val access: Access,
 ) {
+    /**
+     * The factory of the wiring.
+     *
+     * Purpose: Builds the entry module's Access surface once the core exists.
+     *
+     * Construction Rules:
+     * - Takes the scope, the core and the context
+     * - Builds the surface through the entry factory
+     *
+     * Visibility: Internal to `:sdk:runtime`; only `SdkGraph.build` calls it.
+     *
+     * Threading: Runs on the SDK scope inside `CorePhase`; it only constructs objects.
+     *
+     * Lifecycle: Called once per start; the wiring it returns lives as long as the graph.
+     */
     public companion object {
         /**
          * Calls the entry factories with the SDK scope, the core and the context and holds the one

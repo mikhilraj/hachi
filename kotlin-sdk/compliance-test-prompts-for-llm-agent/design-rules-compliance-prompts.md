@@ -39,8 +39,12 @@ The workspace root is the repo root. Every path below is relative to it and belo
 - **The Gradle projects**: `android/sdk/kernel/`, `android/sdk/runtime/`,
   `android/sdk/{module}/{layer}/` for the module and layer rows enabled for this target in `product/product.toml`, and
   `android/sdk/shared/{module}/{layer}/` for the shared DDD modules. Each has
-  `src/main/kotlin/`, `src/test/kotlin/`, and, when it is an Android project, `src/main/AndroidManifest.xml`,
-  `src/main/res/` and `consumer-rules.pro`.
+  `src/main/kotlin/`, `src/test/kotlin/`, and, when it is an Android project,
+  `src/main/AndroidManifest.xml` and `src/main/res/`. Only two projects own a `consumer-rules.pro`,
+  at the Gradle project root: `android/sdk/runtime/` (the manifest components) and
+  `android/sdk/shared/ffi/infrastructure/` (the bridge, the callbacks and JNA), as
+  `folder-structures/infrastructure/resources.toml` `consumer_rules_path` states; any other
+  project's `consumer-rules.pro` is a finding, and a missing one elsewhere is not.
 - **The shared capability modules (strict DDD layers, S-68)**: `android/sdk/shared/ffi/infrastructure/`
   (generated bindings, `NativeCore.kt`, `jniLibs/`), `android/sdk/shared/keystore/infrastructure/`, and
   `android/sdk/shared/observability/{domain,application,infrastructure}/`. Every project under

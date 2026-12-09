@@ -52,8 +52,13 @@ notes = """
 Every platform exception is caught at this boundary and mapped to `PortError`; no `android.*` type
 appears in the adapter's public signature, which is the contract's. A loop checks
 `ensureActive()` and every call that can hang is wrapped in `withTimeout`: the node copy, the
-gesture dispatch, the screenshot and the reply send. `@RequiresApi` sits on the member or the
-class that needs it, with a fallback or `PortError.Unsupported` on the lower API levels.
+gesture dispatch, the screenshot and the reply send. A `withTimeout` cannot interrupt blocking
+code, so a blocking lookup hops to the injected dispatcher that owns it and the adapter checks
+`ensureActive()` immediately before an irreversible platform call (the reply's
+`PendingIntent.send`): a deadline that passed earlier stops the call instead of letting it run
+late, while a binder transaction already in flight is never aborted. `@RequiresApi` sits on the
+member or the class that needs it, with a fallback or `PortError.Unsupported` on the lower API
+levels.
 """
 
 # ============================================================
@@ -125,7 +130,9 @@ owns the adapter's lifetime, never by a caller.
 kotlin = []
 kotlinx = [
     "kotlinx.coroutines.CancellationException",
+    "kotlinx.coroutines.CoroutineDispatcher",
     "kotlinx.coroutines.ensureActive",
+    "kotlinx.coroutines.withContext",
     "kotlinx.coroutines.withTimeout",
 ]
 android = [
@@ -199,7 +206,9 @@ line.
 
 ## Provides
 - The RemoteInput fill and PendingIntent send, the only SMS-reply path the Play policy allows
-- Live notification lookup through DeviceComponentRegistry; the domain holds no Android type
+- Live notification lookup through DeviceComponentRegistry on the injected io dispatcher; the
+  domain holds no Android type
+- A deadline checked immediately before the send, so a late reply is never delivered
 - TargetMissing for a gone notification, a missing action or a null key
 - No READ_SMS and no content logging
 
@@ -230,7 +239,10 @@ Related_tickets: N/A
 package {project_package}.sdk.kiosk.infrastructure.adapters
 
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 
 import android.app.Notification
@@ -278,9 +290,10 @@ import {project_package}.sdk.shared.core.domain.models.valueobjects.ActionOutcom
  * Constructor Dependencies:
  * - `context`: the application context `PendingIntent.send` needs
  * - `timeoutMs`: the send's deadline, `GESTURE_TIMEOUT_MS`
+ * - `io`: the injected `SdkDispatchers.io` the blocking listener lookup runs on
  *
  * Properties:
- * - None beyond the two constructor values; the adapter keeps no state between sends
+ * - None beyond the three constructor values; the adapter keeps no state between sends
  *
  * Api Level: `RemoteInput.addResultsToIntent` and `PendingIntent.send` are available on every
  * supported level (from the minSdk floor of `min-sdk-and-api-levels.toml`); no API branch is
@@ -289,8 +302,10 @@ import {project_package}.sdk.shared.core.domain.models.valueobjects.ActionOutcom
  * Platform Policy: Notification access is the only capability used; the reply leaves through the
  * notification's action, never through an SMS API (play-policy, `_cross_target` §1.3).
  *
- * Threading: Runs on the SDK scope's default dispatcher; the `PendingIntent.send` is a short
- * binder call and is not moved to main. The adapter holds no lock.
+ * Threading: Runs on the SDK scope's default dispatcher. The live-notification lookup is a
+ * blocking binder read, so it hops to the injected io dispatcher and the caller suspends; the
+ * `PendingIntent.send` is a short binder call on the caller's dispatcher, never moved to main. The
+ * adapter holds no lock.
  *
  * Error Handling:
  * - A timeout becomes `PortError.TimedOut` and a `SecurityException` becomes `PortError.Denied`
@@ -298,7 +313,9 @@ import {project_package}.sdk.shared.core.domain.models.valueobjects.ActionOutcom
  *
  * Invariants:
  * - `TargetMissing` is an outcome, never an exception: a gone notification is not a failure
- * - The send is bounded by `GESTURE_TIMEOUT_MS`; a hang becomes `PortError.TimedOut`
+ * - The send is bounded by `GESTURE_TIMEOUT_MS`: the deadline is checked again immediately before
+ * `PendingIntent.send`, so a lookup that ran past it ends in `PortError.TimedOut` and the reply is
+ * never delivered late; a send already handed to the binder is not aborted
  * - Every platform exception is caught and mapped; the caller never sees an `android.*` type
  * - The reply text and the key never reach a log line
  *
@@ -328,8 +345,12 @@ import {project_package}.sdk.shared.core.domain.models.valueobjects.ActionOutcom
  * Related_tickets: N/A
  */
 internal class NotificationReplyAdapter(
+    /** The application context `PendingIntent.send` needs. */
     private val context: Context,
+    /** The send's deadline, `GESTURE_TIMEOUT_MS`. */
     private val timeoutMs: Long,
+    /** The injected `SdkDispatchers.io` the blocking listener lookup runs on. */
+    private val io: CoroutineDispatcher,
 ) : NotificationReplyContract {
     /**
      * Sends the approved reply text through the notification's reply action.
@@ -348,8 +369,11 @@ internal class NotificationReplyAdapter(
      * .TargetMissing)` when the notification or its reply action is gone;
      * `Outcome.Err(PortError.TimedOut)` or `.Denied` when the platform refuses the send.
      *
-     * Cancellation: Cancelling before the send leaves the notification untouched; the send itself
-     * is not rolled back.
+     * Cancellation: Cancellation and the deadline stop delivery before `send`: the lookup's result
+     * is dropped when the caller is cancelled or the deadline passes while it runs, and
+     * `ensureActive` is checked immediately before `PendingIntent.send`, so a late reply is never
+     * sent. They do not abort a send already in flight: the binder transaction runs to completion
+     * and is not rolled back.
      *
      * Created_on: 22nd-Oct-2026
      * Created_by: Rusty
@@ -366,8 +390,9 @@ internal class NotificationReplyAdapter(
     ): Outcome<ActionOutcome, PortError> {
         return try {
             withTimeout(timeoutMs) {
+                // The listener lookup is a blocking binder read, so it never runs on the caller.
                 val sbn: StatusBarNotification =
-                    DeviceComponentRegistry.activeNotification(key.value)
+                    withContext(io) { DeviceComponentRegistry.activeNotification(key.value) }
                         ?: return@withTimeout Outcome.Ok(ActionOutcome.TargetMissing)
                 val action: Notification.Action = sbn.notification.actions
                     ?.firstOrNull { action ->
@@ -386,6 +411,9 @@ internal class NotificationReplyAdapter(
                     putCharSequence(replyInput.resultKey, text)
                 }
                 RemoteInput.addResultsToIntent(remoteInputs, intent, results)
+                // Invariant: a deadline that passed during the lookup ends the send here, before
+                // the reply leaves; a send already handed to the binder is never aborted.
+                ensureActive()
                 replyIntent.send(context, 0, intent)
                 Outcome.Ok(ActionOutcome.Done)
             }
@@ -526,6 +554,12 @@ import {project_package}.sdk.shared.core.domain.models.valueobjects.UiNode
  */
 @OptIn({Project}InternalApi::class)
 internal object TreeCopier {
+    /**
+     * Copies the live tree under `root` breadth first into a ScreenTree.
+     *
+     * Stops at `maxNodes` and `maxDepth`, leaves out the text of a secret field and releases every
+     * child handle it obtained.
+     */
     fun copy(root: AccessibilityNodeInfo, maxNodes: Int, maxDepth: Int): ScreenTree =
         withNodes(root, maxNodes, maxDepth) { nodes, children ->
             val bounds = android.graphics.Rect()
@@ -534,6 +568,11 @@ internal object TreeCopier {
             )
         }
 
+    /**
+     * Clicks the live node that matches `expected` under `root`.
+     *
+     * False when no live node matches the copied facts within the caps; every handle is released.
+     */
     fun click(
         root: AccessibilityNodeInfo,
         expected: UiNode,
@@ -555,6 +594,7 @@ internal object TreeCopier {
                 node.performAction(AccessibilityNodeInfo.ACTION_CLICK)
         }
 
+    /** Runs `block` over the nodes it walks, releasing each. */
     private fun <T> withNodes(
         root: AccessibilityNodeInfo,
         maxNodes: Int,
@@ -670,6 +710,7 @@ internal object TreeCopier {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) node.recycle()
     }
 
+    /** Copies one live node into its UiNode, text left out if secret. */
     private fun project(
         node: AccessibilityNodeInfo,
         index: Int,

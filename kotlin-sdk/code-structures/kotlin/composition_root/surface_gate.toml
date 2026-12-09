@@ -90,8 +90,10 @@ delegates once `Ready`; it never waits before `initialize`. A non-suspend member
 reads `real`. Before `initialize` a result-returning member answers
 `Outcome.Err(SdkError.NotInitialised)`; after a failed start it answers the failure's `SdkError`,
 and after `shutdown` it answers `Outcome.Err(SdkError.ShutDown)`, read from `SdkState.Failed`.
-An expected failure is never thrown. A flag read (`Account.isEnabled`) shares one gate flow per
-flag name in a `ConcurrentHashMap`, so repeated reads start no second sharing job. A `StateFlow`
+An expected failure is never thrown. A flag read (`Account.isEnabled`) returns a read-only view
+per call over `Bootstrap.state` and the real surface's flag: it holds no per-name cache entry and
+starts no sharing job, so a read nobody collects leaves nothing behind and an arbitrary flag name
+can never grow the process's retained state. A `StateFlow`
 member is one declared `flatMapLatest { state -> graph(state)?.surface?.flow ?: flowOf(idle) }`
 materialised with `stateIn(gateScope, SharingStarted.WhileSubscribed(5_000, replayExpirationMillis =
 0), idle)`; a plain `Flow` is the same `flatMapLatest` without `stateIn`. `replayExpirationMillis =
@@ -344,10 +346,45 @@ import {project_package}.sdk.lending.api.surface.Tasks
 import {project_package}.sdk.members.api.surface.Account
 import {project_package}.sdk.shared.common.api.models.SdkState
 
+/**
+ * The process-lifetime scope the gates share their StateFlows on.
+ *
+ * Property Meaning: A supervisor scope on the default dispatcher, named for diagnostics, that every
+ * gate's `stateIn` uses, so a shared flow outlives each start and `shutdown`.
+ *
+ * Exposure: Internal to `:sdk:runtime`; it is the one place outside `ScopePhase` that names
+ * `Dispatchers.*`, as threading.toml allows.
+ */
 internal val gateScope: CoroutineScope = CoroutineScope(
     SupervisorJob() + Dispatchers.Default + CoroutineName("{project}-sdk-gates"),
 )
 
+/**
+ * The published graph while `state` is Ready, or null.
+ *
+ * Purpose: The one read every gate uses to reach the real surfaces: it answers the graph only while
+ * the state it is given is `Ready`, so a gate never delegates to a graph that is still being built
+ * or was released by `shutdown`.
+ *
+ * Signature: `internal fun graph(state: SdkState): SdkGraph?`, a top-level function.
+ *
+ * Parameters:
+ * - `state`: the SdkState the caller read, from `Bootstrap.state`
+ *
+ * Returns: `Bootstrap.graph` when `state` is `Ready`; null for `Starting` and `Failed`.
+ *
+ * Exceptions: None; it compares a value and reads a volatile field.
+ *
+ * Mapping:
+ * - `Ready`: the published graph
+ * - `Starting` and `Failed`: null, which the gate turns into its refusal
+ *
+ * Side Effects: None; it only reads.
+ *
+ * Threading: Any thread; it never blocks or suspends.
+ *
+ * Visibility: Internal to `:sdk:runtime`; the gates and `awaitGraph` call it.
+ */
 internal fun graph(state: SdkState): SdkGraph? =
     if (state is SdkState.Ready) Bootstrap.graph else null
 
@@ -397,18 +434,67 @@ internal suspend fun awaitGraph(): SdkGraph? {
     return graph(Bootstrap.state.first { state: SdkState -> state !is SdkState.Starting })
 }
 
+/**
+ * The twelve stable surface gates the entry object returns.
+ *
+ * Purpose: Creates one gate per public surface on first use and never replaces it, so a host that
+ * reads `{Project}Sdk.agent` or any other surface before `initialize` holds the same object for the
+ * life of the process. Each gate switches between the real surface and a typed refusal by reading
+ * `Bootstrap.state` on every call; this holder only owns the twelve instances and adds no logic of
+ * its own, so the readiness rules live in the gates and in `awaitGraph`.
+ *
+ * Responsibilities:
+ * - Create each of the twelve gates exactly once
+ * - Hand the entry object the same gate on every read
+ *
+ * Properties: `agent`, `tasks`, `notices`, `receipts`, `desk`, `fines`, `holds`, `readingLog`,
+ * `access`, `account`, `overlay` and `diagnostics`, one gate each.
+ *
+ * Threading: Any thread: Kotlin initialises the object once under the class-loading lock, and every
+ * property is a `val` read without further locking.
+ *
+ * Lifecycle: Initialised on the first surface read of the process and kept until the process ends,
+ * across every start and `shutdown`.
+ *
+ * Error Handling: Nothing fails here: building a gate allocates it and starts its shared flows on
+ * `gateScope`; a gate's members answer every refusal themselves.
+ *
+ * Usage Context:
+ * - `{Project}Sdk`, whose every surface property returns one of these gates
+ *
+ * Created_on: 9th-Dec-2026
+ * Created_by: Rusty
+ * Updated_on: N/A
+ * Updated_by: N/A
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Product Owner
+ * Related_tickets: N/A
+ */
 internal object SurfaceGates {
+    /** The Circulation gate. */
     public val agent: Circulation = CirculationGate()
+    /** The Tasks gate. */
     public val tasks: Tasks = TasksGate()
+    /** The Notices gate. */
     public val notices: Notices = NoticesGate()
+    /** The Receipts gate. */
     public val receipts: Receipts = ReceiptsGate()
+    /** The Desk gate. */
     public val desk: Desk = DeskGate()
+    /** The Fines gate. */
     public val fines: Fines = FinesGate()
+    /** The Holds gate. */
     public val holds: Holds = HoldsGate()
+    /** The ReadingLog gate. */
     public val readingLog: ReadingLog = ReadingLogGate()
+    /** The Access gate. */
     public val access: Access = AccessGate()
+    /** The Account gate. */
     public val account: Account = AccountGate()
+    /** The Overlay gate. */
     public val overlay: Overlay = OverlayGate()
+    /** The Diagnostics gate. */
     public val diagnostics: Diagnostics = DiagnosticsGate()
 }
 """
@@ -534,15 +620,19 @@ import {project_package}.sdk.shared.common.api.models.SdkState
  */
 @OptIn(ExperimentalCoroutinesApi::class, {Project}InternalApi::class)
 internal class CirculationGate : Circulation {
+    /** The graph's real surface while Ready, read on every call; null otherwise. */
     private val real: Circulation? get() = graph(Bootstrap.state.value)?.lending?.circulation
 
+    /** The real surface after waiting for Ready or a final state; null when there is none. */
     private suspend fun ready(): Circulation? = awaitGraph()?.lending?.circulation
 
+    /** The event flow switched over `Bootstrap.state`, empty until Ready. */
     public override val events: Flow<AgentEvent> =
         Bootstrap.state.flatMapLatest { state ->
             graph(state)?.lending?.circulation?.events ?: emptyFlow()
         }
 
+    /** The `Loadable` state shared on `gateScope`, `Loading` until Ready. */
     public override val pendingApprovals: StateFlow<Loadable<List<PendingApproval>>> =
         Bootstrap.state
             .flatMapLatest { state ->
@@ -573,40 +663,51 @@ internal class CirculationGate : Circulation {
         }
     }
 
+    /** Waits for Ready while the SDK starts, then delegates to the real surface. */
     public override suspend fun startRun(
         goal: RunGoal,
         correlationId: CorrelationId?,
     ): SdkResult<RunStarted> = ready()?.startRun(goal, correlationId) ?: refusal()
 
+    /** Waits for Ready while the SDK starts, then delegates to the real surface. */
     public override suspend fun cancel(runId: RunId): SdkResult<Unit> =
         ready()?.cancel(runId) ?: refusal()
 
+    /** Waits for Ready while the SDK starts, then delegates to the real surface. */
     public override suspend fun approveStep(approvalId: ApprovalId): SdkResult<ApprovalOutcome> =
         ready()?.approveStep(approvalId) ?: refusal()
 
+    /** Waits for Ready while the SDK starts, then delegates to the real surface. */
     public override suspend fun denyStep(approvalId: ApprovalId): SdkResult<ApprovalOutcome> =
         ready()?.denyStep(approvalId) ?: refusal()
 
+    /** Waits for Ready while the SDK starts, then delegates to the real surface. */
     public override suspend fun listApprovals(): SdkResult<List<PendingApproval>> =
         ready()?.listApprovals() ?: refusal()
 
+    /** Waits for Ready while the SDK starts, then delegates to the real surface. */
     public override suspend fun answer(questionId: QuestionId, text: String): SdkResult<Unit> =
         ready()?.answer(questionId, text) ?: refusal()
 
+    /** Waits for Ready while the SDK starts, then delegates to the real surface. */
     public override suspend fun status(runId: RunId): SdkResult<RunProgress> =
         ready()?.status(runId) ?: refusal()
 
+    /** Reads the real surface at once; the refusal while it is absent. */
     public override fun plan(loanId: LoanId): SdkResult<PlanProgress> =
         real?.plan(loanId) ?: refusal()
 
+    /** Waits for Ready while the SDK starts, then delegates to the real surface. */
     public override suspend fun refreshPlan(loanId: LoanId): SdkResult<PlanProgress> =
         ready()?.refreshPlan(loanId) ?: refusal()
 
+    /** The plan flow switched over `Bootstrap.state`, empty until Ready. */
     public override fun planUpdates(loanId: LoanId): Flow<PlanProgress> =
         Bootstrap.state.flatMapLatest { state ->
             graph(state)?.lending?.circulation?.planUpdates(loanId) ?: emptyFlow()
         }
 
+    /** The readiness refusal: the start-up failure's SdkError, or NotInitialised. */
     private fun <T> refusal(): SdkResult<T> = Outcome.Err(
         (Bootstrap.state.value as? SdkState.Failed)?.error ?: SdkError.NotInitialised,
     )
@@ -700,19 +801,25 @@ import {project_package}.sdk.shared.common.api.models.SdkState
  * Related_tickets: N/A
  */
 internal class DiagnosticsGate : Diagnostics {
+    /** The graph's real surface while Ready, read on every call; null otherwise. */
     private val real: Diagnostics? get() = graph(Bootstrap.state.value)?.lending?.diagnostics
 
+    /** The real surface after waiting for Ready or a final state; null when there is none. */
     private suspend fun ready(): Diagnostics? = awaitGraph()?.lending?.diagnostics
 
+    /** Waits for Ready while the SDK starts, then delegates to the real surface. */
     public override suspend fun exportRedactedLogs(): SdkResult<RedactedLogBundle> =
         ready()?.exportRedactedLogs() ?: refusal()
 
+    /** Forwards the host entry to the real surface while Ready; dropped otherwise. */
     public override fun log(entry: HostLogEntry) {
         real?.log(entry)
     }
 
+    /** The real surface's last crash report while Ready; null otherwise. */
     public override fun lastCrash(): CrashReport? = real?.lastCrash()
 
+    /** The readiness refusal: the start-up failure's SdkError, or NotInitialised. */
     private fun <T> refusal(): SdkResult<T> = Outcome.Err(
         (Bootstrap.state.value as? SdkState.Failed)?.error ?: SdkError.NotInitialised,
     )
@@ -752,11 +859,11 @@ Related_tickets: N/A
 */
 package {project_package}.sdk.wiring
 
-import java.util.concurrent.ConcurrentHashMap
-
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.stateIn
@@ -791,8 +898,9 @@ import {project_package}.sdk.shared.common.api.models.SdkState
  * failure's `SdkError`, `SdkError.ShutDown` after `shutdown`. A refused code is the real surface's
  * `SdkError.CodeRefused`; the gate never rewrites it. SurfaceGates creates this object once. The
  * pairing calls use the same readiness check, and a suspend call made while the SDK starts waits
- * for `Ready`. `isEnabled` shares one gate flow per flag name, so a screen that reads a flag on
- * every recomposition leaks no job.
+ * for `Ready`. `isEnabled` returns a fresh read-only view per call that nobody retains, so a
+ * screen that reads a flag on every recomposition, or a caller that reads arbitrary names it never
+ * collects, leaks no job and no entry.
  *
  * Implements: `Account`, the members module's public sign-in, language, feature-flag, pairing and
  * device-authorization surface, whose every member the gate overrides.
@@ -802,16 +910,17 @@ import {project_package}.sdk.shared.common.api.models.SdkState
  * - Switch `handshake`, `supportedLanguages` and each flag flow over `Bootstrap.state`
  * - Delegate every suspend call to the real surface while `Ready`, waiting while `Starting`
  * - Forward a successful `setLanguage` to `Bootstrap.forwardLanguage`
- * - Share one gate flow per flag name
+ * - Answer each flag read with an unretained view over `Bootstrap.state`
  *
  * Properties:
  * - `language`: `Bootstrap.language`, current without a collector
  * - `handshake` and `supportedLanguages`: shared on `gateScope`, idle at `Handshake.NotReceived`
  *   and an empty list
- * - `flagGates`: one shared flag flow per flag name
+ * - No per-flag property: each `isEnabled` view is built per call and kept only by its caller
  *
- * Threading: Safe from any thread: the flag map is a `ConcurrentHashMap`, the shared flows run on
- * `gateScope`'s default dispatcher, and a suspend member waits by suspending, never by blocking.
+ * Threading: Safe from any thread: the gate keeps no per-flag state, the shared flows run on
+ * `gateScope`'s default dispatcher, a flag view runs in its collector's coroutine, and a suspend
+ * member waits by suspending, never by blocking.
  *
  * Lifecycle: Created once by `SurfaceGates` at first use and never replaced; its flows live on
  * `gateScope` for the process, each stopping five seconds after its last collector leaves.
@@ -835,11 +944,13 @@ import {project_package}.sdk.shared.common.api.models.SdkState
  */
 @OptIn(ExperimentalCoroutinesApi::class)
 internal class AccountGate : Account {
+    /** The real surface after waiting for Ready or a final state; null when there is none. */
     private suspend fun ready(): Account? = awaitGraph()?.members?.account
 
     /** The stable language state; current without a collector (Bootstrap.language). */
     public override val language: StateFlow<LanguageTag> = Bootstrap.language
 
+    /** Shared on `gateScope`, idle at `Handshake.NotReceived` until Ready. */
     public override val handshake: StateFlow<Handshake> =
         Bootstrap.state
             .flatMapLatest { state ->
@@ -852,6 +963,7 @@ internal class AccountGate : Account {
                 Handshake.NotReceived,
             )
 
+    /** Shared on `gateScope`, idle at an empty list until Ready. */
     public override val supportedLanguages: StateFlow<List<LanguageTag>> =
         Bootstrap.state
             .flatMapLatest { state ->
@@ -864,66 +976,92 @@ internal class AccountGate : Account {
                 emptyList(),
             )
 
-    /** One gate flow per flag name, built on first read and shared by every later read. */
-    private val flagGates: ConcurrentHashMap<String, StateFlow<Boolean>> = ConcurrentHashMap()
+    /**
+     * The gate view of one flag, built per call and kept by nobody, so it leaves no entry and no
+     * job; false until the real surface answers, and an unknown flag stays false.
+     */
+    public override fun isEnabled(flag: String): StateFlow<Boolean> = FlagGate(flag)
 
     /**
-     * The gate flow of one flag: shared per flag name, so repeated reads start no second sharing
-     * job on `gateScope`; it reads false until the real surface answers, and an unknown flag
-     * stays false.
+     * A read-only flag view over `Bootstrap.state`: `value` asks the real surface on every read and
+     * a collector follows `Ready` and every later flip, with no cache and no `gateScope` job.
      */
-    public override fun isEnabled(flag: String): StateFlow<Boolean> =
-        flagGates.computeIfAbsent(flag) { name: String ->
+    private class FlagGate(
+        /** The flag name this view answers for. */
+        private val flag: String,
+    ) : StateFlow<Boolean> {
+        /** The real surface's current answer; false before `Ready` and after `shutdown`. */
+        public override val value: Boolean
+            get() = graph(Bootstrap.state.value)?.members?.account?.isEnabled(flag)?.value ?: false
+
+        /** The one current value, as a `StateFlow` replays it. */
+        public override val replayCache: List<Boolean>
+            get() = listOf(value)
+
+        /** Follows the real surface's flag while `Ready` and false otherwise, until cancelled. */
+        public override suspend fun collect(
+            collector: kotlinx.coroutines.flow.FlowCollector<Boolean>,
+        ): Nothing {
             Bootstrap.state
                 .flatMapLatest { state ->
-                    graph(state)?.members?.account?.isEnabled(name) ?: flowOf(false)
+                    graph(state)?.members?.account?.isEnabled(flag) ?: flowOf(false)
                 }
-                .stateIn(
-                    gateScope,
-                    SharingStarted.WhileSubscribed(5_000, replayExpirationMillis = 0),
-                    false,
-                )
+                .distinctUntilChanged()
+                .collect(collector)
+            awaitCancellation()
         }
+    }
 
+    /** Waits for Ready while the SDK starts, then delegates to the real surface. */
     public override suspend fun signIn(phone: PhoneNumber): SdkResult<OtpChallenge> =
         ready()?.signIn(phone) ?: refusal()
 
+    /** Waits for Ready while the SDK starts, then delegates to the real surface. */
     public override suspend fun verifyOtp(
         challenge: OtpChallenge,
         code: OtpCode,
     ): SdkResult<Unit> = ready()?.verifyOtp(challenge, code) ?: refusal()
 
+    /** Waits for Ready, delegates, and forwards an accepted tag to Bootstrap. */
     public override suspend fun setLanguage(tag: LanguageTag): SdkResult<Unit> {
         val result: SdkResult<Unit> = ready()?.setLanguage(tag) ?: return refusal()
         if (result is Outcome.Ok) Bootstrap.forwardLanguage(tag)
         return result
     }
 
+    /** Waits for Ready while the SDK starts, then delegates to the real surface. */
     public override suspend fun adoptCompanionToken(token: CompanionToken): SdkResult<Unit> =
         ready()?.adoptCompanionToken(token) ?: refusal()
 
+    /** Waits for Ready while the SDK starts, then delegates to the real surface. */
     public override suspend fun createCompanionToken(): SdkResult<CompanionToken> =
         ready()?.createCompanionToken() ?: refusal()
 
+    /** Waits for Ready while the SDK starts, then delegates to the real surface. */
     public override suspend fun beginDeviceAuthorization(): SdkResult<DeviceAuthorization> =
         ready()?.beginDeviceAuthorization() ?: refusal()
 
+    /** Waits for Ready while the SDK starts, then delegates to the real surface. */
     public override suspend fun beginDeviceAuthorization(
         deviceLabel: String?,
     ): SdkResult<DeviceAuthorization> =
         ready()?.beginDeviceAuthorization(deviceLabel) ?: refusal()
 
+    /** Waits for Ready while the SDK starts, then delegates to the real surface. */
     public override suspend fun pollDeviceAuthorization(): SdkResult<DeviceAuthorizationState> =
         ready()?.pollDeviceAuthorization() ?: refusal()
 
+    /** Waits for Ready while the SDK starts, then delegates to the real surface. */
     public override suspend fun approveDeviceAuthorization(qrPayload: String): SdkResult<Unit> =
         ready()?.approveDeviceAuthorization(qrPayload) ?: refusal()
 
+    /** Waits for Ready while the SDK starts, then delegates to the real surface. */
     public override suspend fun describeDeviceAuthorization(
         qrPayload: String,
     ): SdkResult<DeviceAuthorizationRequest> =
         ready()?.describeDeviceAuthorization(qrPayload) ?: refusal()
 
+    /** The readiness refusal: the start-up failure's SdkError, or NotInitialised. */
     private fun <T> refusal(): SdkResult<T> = Outcome.Err(
         (Bootstrap.state.value as? SdkState.Failed)?.error ?: SdkError.NotInitialised,
     )
@@ -970,9 +1108,54 @@ package {project_package}.sdk.wiring
 import {project_package}.sdk.bootstrap.Bootstrap
 import {project_package}.sdk.lending.api.surface.Notices
 
+/**
+ * The one stable Notices gate the entry object returns before, during and after start-up.
+ *
+ * Purpose: Lets a host hold `{Project}Sdk.notices` from process start, before `initialize`, and
+ * keep the same instance for the life of the process. While the SDK is `Ready` every member
+ * delegates to the graph's real Notices surface of the lending module; a suspend result member
+ * called while a started SDK is `Starting` waits through `awaitGraph` and then runs on the real
+ * surface, any other result member reads the graph at once, and each flow is one switch over
+ * `Bootstrap.state`. Before `initialize` a result member answers `NotInitialised`, and after a
+ * failed start or `shutdown` it answers the failure's `SdkError`, so the host never sees an
+ * exception or a null surface.
+ *
+ * Responsibilities:
+ * - Delegate every Notices member to the real surface while the SDK is Ready
+ * - Wait for Ready in a suspend member while a started SDK is Starting
+ * - Answer the readiness refusal as an SdkError, never as an exception
+ *
+ * Properties: `real`, the graph's Notices surface read on every call, and `ready()`, the same
+ * surface after waiting for a final state; the gate keeps no cache of either.
+ *
+ * Threading: Any thread: the gate holds no mutable state, a suspend member waits by suspending on
+ * the caller's dispatcher, and a flow runs in its collector's coroutine.
+ *
+ * Lifecycle: Created once by `SurfaceGates` on first use and never replaced; it outlives every
+ * start and `shutdown` of the process, reading the current graph on every call.
+ *
+ * Error Handling: An expected failure is never thrown: `NotInitialised` before `initialize`, the
+ * start-up failure's `SdkError` after a failed start and `ShutDown` after `shutdown`, read from
+ * `SdkState.Failed`.
+ *
+ * Usage Context:
+ * - `SurfaceGates.notices`, which creates it once
+ * - A host screen that calls Notices before or after Ready
+ *
+ * Created_on: 9th-Dec-2026
+ * Created_by: Rusty
+ * Updated_on: N/A
+ * Updated_by: N/A
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Product Owner
+ * Related_tickets: N/A
+ */
 internal class NoticesGate : Notices {
+    /** The graph's real surface while Ready, read on every call; null otherwise. */
     private val real: Notices? get() = graph(Bootstrap.state.value)?.lending?.notices
 
+    /** The real surface after waiting for Ready or a final state; null when there is none. */
     private suspend fun ready(): Notices? = awaitGraph()?.lending?.notices
 
     // Generate the overrides from Notices with the patterns above: a suspend result member
@@ -1013,9 +1196,54 @@ package {project_package}.sdk.wiring
 import {project_package}.sdk.bootstrap.Bootstrap
 import {project_package}.sdk.lending.api.surface.Receipts
 
+/**
+ * The one stable Receipts gate the entry object returns before, during and after start-up.
+ *
+ * Purpose: Lets a host hold `{Project}Sdk.receipts` from process start, before `initialize`, and
+ * keep the same instance for the life of the process. While the SDK is `Ready` every member
+ * delegates to the graph's real Receipts surface of the lending module; a suspend result member
+ * called while a started SDK is `Starting` waits through `awaitGraph` and then runs on the real
+ * surface, any other result member reads the graph at once, and each flow is one switch over
+ * `Bootstrap.state`. Before `initialize` a result member answers `NotInitialised`, and after a
+ * failed start or `shutdown` it answers the failure's `SdkError`, so the host never sees an
+ * exception or a null surface.
+ *
+ * Responsibilities:
+ * - Delegate every Receipts member to the real surface while the SDK is Ready
+ * - Wait for Ready in a suspend member while a started SDK is Starting
+ * - Answer the readiness refusal as an SdkError, never as an exception
+ *
+ * Properties: `real`, the graph's Receipts surface read on every call, and `ready()`, the same
+ * surface after waiting for a final state; the gate keeps no cache of either.
+ *
+ * Threading: Any thread: the gate holds no mutable state, a suspend member waits by suspending on
+ * the caller's dispatcher, and a flow runs in its collector's coroutine.
+ *
+ * Lifecycle: Created once by `SurfaceGates` on first use and never replaced; it outlives every
+ * start and `shutdown` of the process, reading the current graph on every call.
+ *
+ * Error Handling: An expected failure is never thrown: `NotInitialised` before `initialize`, the
+ * start-up failure's `SdkError` after a failed start and `ShutDown` after `shutdown`, read from
+ * `SdkState.Failed`.
+ *
+ * Usage Context:
+ * - `SurfaceGates.receipts`, which creates it once
+ * - A host screen that calls Receipts before or after Ready
+ *
+ * Created_on: 9th-Dec-2026
+ * Created_by: Rusty
+ * Updated_on: N/A
+ * Updated_by: N/A
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Product Owner
+ * Related_tickets: N/A
+ */
 internal class ReceiptsGate : Receipts {
+    /** The graph's real surface while Ready, read on every call; null otherwise. */
     private val real: Receipts? get() = graph(Bootstrap.state.value)?.lending?.receipts
 
+    /** The real surface after waiting for Ready or a final state; null when there is none. */
     private suspend fun ready(): Receipts? = awaitGraph()?.lending?.receipts
 
     // Generate the overrides from Receipts with the patterns above: a suspend result member
@@ -1056,9 +1284,53 @@ package {project_package}.sdk.wiring
 import {project_package}.sdk.bootstrap.Bootstrap
 import {project_package}.sdk.lending.api.surface.Desk
 
+/**
+ * The one stable Desk gate the entry object returns before, during and after start-up.
+ *
+ * Purpose: Lets a host hold `{Project}Sdk.desk` from process start, before `initialize`, and keep
+ * the same instance for the life of the process. While the SDK is `Ready` every member delegates to
+ * the graph's real Desk surface of the lending module; a suspend result member called while a
+ * started SDK is `Starting` waits through `awaitGraph` and then runs on the real surface, any other
+ * result member reads the graph at once, and each flow is one switch over `Bootstrap.state`. Before
+ * `initialize` a result member answers `NotInitialised`, and after a failed start or `shutdown` it
+ * answers the failure's `SdkError`, so the host never sees an exception or a null surface.
+ *
+ * Responsibilities:
+ * - Delegate every Desk member to the real surface while the SDK is Ready
+ * - Wait for Ready in a suspend member while a started SDK is Starting
+ * - Answer the readiness refusal as an SdkError, never as an exception
+ *
+ * Properties: `real`, the graph's Desk surface read on every call, and `ready()`, the same surface
+ * after waiting for a final state; the gate keeps no cache of either.
+ *
+ * Threading: Any thread: the gate holds no mutable state, a suspend member waits by suspending on
+ * the caller's dispatcher, and a flow runs in its collector's coroutine.
+ *
+ * Lifecycle: Created once by `SurfaceGates` on first use and never replaced; it outlives every
+ * start and `shutdown` of the process, reading the current graph on every call.
+ *
+ * Error Handling: An expected failure is never thrown: `NotInitialised` before `initialize`, the
+ * start-up failure's `SdkError` after a failed start and `ShutDown` after `shutdown`, read from
+ * `SdkState.Failed`.
+ *
+ * Usage Context:
+ * - `SurfaceGates.desk`, which creates it once
+ * - A host screen that calls Desk before or after Ready
+ *
+ * Created_on: 9th-Dec-2026
+ * Created_by: Rusty
+ * Updated_on: N/A
+ * Updated_by: N/A
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Product Owner
+ * Related_tickets: N/A
+ */
 internal class DeskGate : Desk {
+    /** The graph's real surface while Ready, read on every call; null otherwise. */
     private val real: Desk? get() = graph(Bootstrap.state.value)?.lending?.desk
 
+    /** The real surface after waiting for Ready or a final state; null when there is none. */
     private suspend fun ready(): Desk? = awaitGraph()?.lending?.desk
 
     // Generate the overrides from Desk with the patterns above: a suspend result member
@@ -1099,9 +1371,53 @@ package {project_package}.sdk.wiring
 import {project_package}.sdk.bootstrap.Bootstrap
 import {project_package}.sdk.lending.api.surface.Fines
 
+/**
+ * The one stable Fines gate the entry object returns before, during and after start-up.
+ *
+ * Purpose: Lets a host hold `{Project}Sdk.fines` from process start, before `initialize`, and keep
+ * the same instance for the life of the process. While the SDK is `Ready` every member delegates to
+ * the graph's real Fines surface of the lending module; a suspend result member called while a
+ * started SDK is `Starting` waits through `awaitGraph` and then runs on the real surface, any other
+ * result member reads the graph at once, and each flow is one switch over `Bootstrap.state`. Before
+ * `initialize` a result member answers `NotInitialised`, and after a failed start or `shutdown` it
+ * answers the failure's `SdkError`, so the host never sees an exception or a null surface.
+ *
+ * Responsibilities:
+ * - Delegate every Fines member to the real surface while the SDK is Ready
+ * - Wait for Ready in a suspend member while a started SDK is Starting
+ * - Answer the readiness refusal as an SdkError, never as an exception
+ *
+ * Properties: `real`, the graph's Fines surface read on every call, and `ready()`, the same surface
+ * after waiting for a final state; the gate keeps no cache of either.
+ *
+ * Threading: Any thread: the gate holds no mutable state, a suspend member waits by suspending on
+ * the caller's dispatcher, and a flow runs in its collector's coroutine.
+ *
+ * Lifecycle: Created once by `SurfaceGates` on first use and never replaced; it outlives every
+ * start and `shutdown` of the process, reading the current graph on every call.
+ *
+ * Error Handling: An expected failure is never thrown: `NotInitialised` before `initialize`, the
+ * start-up failure's `SdkError` after a failed start and `ShutDown` after `shutdown`, read from
+ * `SdkState.Failed`.
+ *
+ * Usage Context:
+ * - `SurfaceGates.fines`, which creates it once
+ * - A host screen that calls Fines before or after Ready
+ *
+ * Created_on: 9th-Dec-2026
+ * Created_by: Rusty
+ * Updated_on: N/A
+ * Updated_by: N/A
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Product Owner
+ * Related_tickets: N/A
+ */
 internal class FinesGate : Fines {
+    /** The graph's real surface while Ready, read on every call; null otherwise. */
     private val real: Fines? get() = graph(Bootstrap.state.value)?.lending?.fines
 
+    /** The real surface after waiting for Ready or a final state; null when there is none. */
     private suspend fun ready(): Fines? = awaitGraph()?.lending?.fines
 
     // Generate the overrides from Fines with the patterns above: a suspend result member
@@ -1142,9 +1458,53 @@ package {project_package}.sdk.wiring
 import {project_package}.sdk.bootstrap.Bootstrap
 import {project_package}.sdk.lending.api.surface.Holds
 
+/**
+ * The one stable Holds gate the entry object returns before, during and after start-up.
+ *
+ * Purpose: Lets a host hold `{Project}Sdk.holds` from process start, before `initialize`, and keep
+ * the same instance for the life of the process. While the SDK is `Ready` every member delegates to
+ * the graph's real Holds surface of the lending module; a suspend result member called while a
+ * started SDK is `Starting` waits through `awaitGraph` and then runs on the real surface, any other
+ * result member reads the graph at once, and each flow is one switch over `Bootstrap.state`. Before
+ * `initialize` a result member answers `NotInitialised`, and after a failed start or `shutdown` it
+ * answers the failure's `SdkError`, so the host never sees an exception or a null surface.
+ *
+ * Responsibilities:
+ * - Delegate every Holds member to the real surface while the SDK is Ready
+ * - Wait for Ready in a suspend member while a started SDK is Starting
+ * - Answer the readiness refusal as an SdkError, never as an exception
+ *
+ * Properties: `real`, the graph's Holds surface read on every call, and `ready()`, the same surface
+ * after waiting for a final state; the gate keeps no cache of either.
+ *
+ * Threading: Any thread: the gate holds no mutable state, a suspend member waits by suspending on
+ * the caller's dispatcher, and a flow runs in its collector's coroutine.
+ *
+ * Lifecycle: Created once by `SurfaceGates` on first use and never replaced; it outlives every
+ * start and `shutdown` of the process, reading the current graph on every call.
+ *
+ * Error Handling: An expected failure is never thrown: `NotInitialised` before `initialize`, the
+ * start-up failure's `SdkError` after a failed start and `ShutDown` after `shutdown`, read from
+ * `SdkState.Failed`.
+ *
+ * Usage Context:
+ * - `SurfaceGates.holds`, which creates it once
+ * - A host screen that calls Holds before or after Ready
+ *
+ * Created_on: 9th-Dec-2026
+ * Created_by: Rusty
+ * Updated_on: N/A
+ * Updated_by: N/A
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Product Owner
+ * Related_tickets: N/A
+ */
 internal class HoldsGate : Holds {
+    /** The graph's real surface while Ready, read on every call; null otherwise. */
     private val real: Holds? get() = graph(Bootstrap.state.value)?.lending?.holds
 
+    /** The real surface after waiting for Ready or a final state; null when there is none. */
     private suspend fun ready(): Holds? = awaitGraph()?.lending?.holds
 
     // Generate the overrides from Holds with the patterns above: a suspend result member
@@ -1185,9 +1545,54 @@ package {project_package}.sdk.wiring
 import {project_package}.sdk.bootstrap.Bootstrap
 import {project_package}.sdk.lending.api.surface.ReadingLog
 
+/**
+ * The one stable ReadingLog gate the entry object returns before, during and after start-up.
+ *
+ * Purpose: Lets a host hold `{Project}Sdk.readingLog` from process start, before `initialize`, and
+ * keep the same instance for the life of the process. While the SDK is `Ready` every member
+ * delegates to the graph's real ReadingLog surface of the lending module; a suspend result member
+ * called while a started SDK is `Starting` waits through `awaitGraph` and then runs on the real
+ * surface, any other result member reads the graph at once, and each flow is one switch over
+ * `Bootstrap.state`. Before `initialize` a result member answers `NotInitialised`, and after a
+ * failed start or `shutdown` it answers the failure's `SdkError`, so the host never sees an
+ * exception or a null surface.
+ *
+ * Responsibilities:
+ * - Delegate every ReadingLog member to the real surface while the SDK is Ready
+ * - Wait for Ready in a suspend member while a started SDK is Starting
+ * - Answer the readiness refusal as an SdkError, never as an exception
+ *
+ * Properties: `real`, the graph's ReadingLog surface read on every call, and `ready()`, the same
+ * surface after waiting for a final state; the gate keeps no cache of either.
+ *
+ * Threading: Any thread: the gate holds no mutable state, a suspend member waits by suspending on
+ * the caller's dispatcher, and a flow runs in its collector's coroutine.
+ *
+ * Lifecycle: Created once by `SurfaceGates` on first use and never replaced; it outlives every
+ * start and `shutdown` of the process, reading the current graph on every call.
+ *
+ * Error Handling: An expected failure is never thrown: `NotInitialised` before `initialize`, the
+ * start-up failure's `SdkError` after a failed start and `ShutDown` after `shutdown`, read from
+ * `SdkState.Failed`.
+ *
+ * Usage Context:
+ * - `SurfaceGates.readingLog`, which creates it once
+ * - A host screen that calls ReadingLog before or after Ready
+ *
+ * Created_on: 9th-Dec-2026
+ * Created_by: Rusty
+ * Updated_on: N/A
+ * Updated_by: N/A
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Product Owner
+ * Related_tickets: N/A
+ */
 internal class ReadingLogGate : ReadingLog {
+    /** The graph's real surface while Ready, read on every call; null otherwise. */
     private val real: ReadingLog? get() = graph(Bootstrap.state.value)?.lending?.readingLog
 
+    /** The real surface after waiting for Ready or a final state; null when there is none. */
     private suspend fun ready(): ReadingLog? = awaitGraph()?.lending?.readingLog
 
     // Generate the overrides from ReadingLog with the patterns above: a suspend result member
@@ -1228,9 +1633,53 @@ package {project_package}.sdk.wiring
 import {project_package}.sdk.bootstrap.Bootstrap
 import {project_package}.sdk.entry.api.surface.Access
 
+/**
+ * The one stable Access gate the entry object returns before, during and after start-up.
+ *
+ * Purpose: Lets a host hold `{Project}Sdk.access` from process start, before `initialize`, and keep
+ * the same instance for the life of the process. While the SDK is `Ready` every member delegates to
+ * the graph's real Access surface of the entry module; a suspend result member called while a
+ * started SDK is `Starting` waits through `awaitGraph` and then runs on the real surface, any other
+ * result member reads the graph at once, and each flow is one switch over `Bootstrap.state`. Before
+ * `initialize` a result member answers `NotInitialised`, and after a failed start or `shutdown` it
+ * answers the failure's `SdkError`, so the host never sees an exception or a null surface.
+ *
+ * Responsibilities:
+ * - Delegate every Access member to the real surface while the SDK is Ready
+ * - Wait for Ready in a suspend member while a started SDK is Starting
+ * - Answer the readiness refusal as an SdkError, never as an exception
+ *
+ * Properties: `real`, the graph's Access surface read on every call, and `ready()`, the same
+ * surface after waiting for a final state; the gate keeps no cache of either.
+ *
+ * Threading: Any thread: the gate holds no mutable state, a suspend member waits by suspending on
+ * the caller's dispatcher, and a flow runs in its collector's coroutine.
+ *
+ * Lifecycle: Created once by `SurfaceGates` on first use and never replaced; it outlives every
+ * start and `shutdown` of the process, reading the current graph on every call.
+ *
+ * Error Handling: An expected failure is never thrown: `NotInitialised` before `initialize`, the
+ * start-up failure's `SdkError` after a failed start and `ShutDown` after `shutdown`, read from
+ * `SdkState.Failed`.
+ *
+ * Usage Context:
+ * - `SurfaceGates.access`, which creates it once
+ * - A host screen that calls Access before or after Ready
+ *
+ * Created_on: 9th-Dec-2026
+ * Created_by: Rusty
+ * Updated_on: N/A
+ * Updated_by: N/A
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Product Owner
+ * Related_tickets: N/A
+ */
 internal class AccessGate : Access {
+    /** The graph's real surface while Ready, read on every call; null otherwise. */
     private val real: Access? get() = graph(Bootstrap.state.value)?.entry?.access
 
+    /** The real surface after waiting for Ready or a final state; null when there is none. */
     private suspend fun ready(): Access? = awaitGraph()?.entry?.access
 
     // Generate the overrides from Access with the patterns above: a suspend result member
@@ -1272,9 +1721,54 @@ package {project_package}.sdk.wiring
 import {project_package}.sdk.bootstrap.Bootstrap
 import {project_package}.sdk.kiosk.api.surface.Overlay
 
+/**
+ * The one stable Overlay gate the entry object returns before, during and after start-up.
+ *
+ * Purpose: Lets a host hold `{Project}Sdk.overlay` from process start, before `initialize`, and
+ * keep the same instance for the life of the process. While the SDK is `Ready` every member
+ * delegates to the graph's real Overlay surface of the kiosk module; a suspend result member called
+ * while a started SDK is `Starting` waits through `awaitGraph` and then runs on the real surface,
+ * any other result member reads the graph at once, and each flow is one switch over
+ * `Bootstrap.state`. Before `initialize` a result member answers `NotInitialised`, and after a
+ * failed start or `shutdown` it answers the failure's `SdkError`, so the host never sees an
+ * exception or a null surface.
+ *
+ * Responsibilities:
+ * - Delegate every Overlay member to the real surface while the SDK is Ready
+ * - Wait for Ready in a suspend member while a started SDK is Starting
+ * - Answer the readiness refusal as an SdkError, never as an exception
+ *
+ * Properties: `real`, the graph's Overlay surface read on every call, and `ready()`, the same
+ * surface after waiting for a final state; the gate keeps no cache of either.
+ *
+ * Threading: Any thread: the gate holds no mutable state, a suspend member waits by suspending on
+ * the caller's dispatcher, and a flow runs in its collector's coroutine.
+ *
+ * Lifecycle: Created once by `SurfaceGates` on first use and never replaced; it outlives every
+ * start and `shutdown` of the process, reading the current graph on every call.
+ *
+ * Error Handling: An expected failure is never thrown: `NotInitialised` before `initialize`, the
+ * start-up failure's `SdkError` after a failed start and `ShutDown` after `shutdown`, read from
+ * `SdkState.Failed`.
+ *
+ * Usage Context:
+ * - `SurfaceGates.overlay`, which creates it once
+ * - A host screen that calls Overlay before or after Ready
+ *
+ * Created_on: 9th-Dec-2026
+ * Created_by: Rusty
+ * Updated_on: N/A
+ * Updated_by: N/A
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Product Owner
+ * Related_tickets: N/A
+ */
 internal class OverlayGate : Overlay {
+    /** The graph's real surface while Ready, read on every call; null otherwise. */
     private val real: Overlay? get() = graph(Bootstrap.state.value)?.kiosk?.overlay
 
+    /** The real surface after waiting for Ready or a final state; null when there is none. */
     private suspend fun ready(): Overlay? = awaitGraph()?.kiosk?.overlay
 
     // Generate the overrides from Overlay with the patterns above: a suspend result member
@@ -1315,9 +1809,53 @@ package {project_package}.sdk.wiring
 import {project_package}.sdk.bootstrap.Bootstrap
 import {project_package}.sdk.lending.api.surface.Tasks
 
+/**
+ * The one stable Tasks gate the entry object returns before, during and after start-up.
+ *
+ * Purpose: Lets a host hold `{Project}Sdk.tasks` from process start, before `initialize`, and keep
+ * the same instance for the life of the process. While the SDK is `Ready` every member delegates to
+ * the graph's real Tasks surface of the lending module; a suspend result member called while a
+ * started SDK is `Starting` waits through `awaitGraph` and then runs on the real surface, any other
+ * result member reads the graph at once, and each flow is one switch over `Bootstrap.state`. Before
+ * `initialize` a result member answers `NotInitialised`, and after a failed start or `shutdown` it
+ * answers the failure's `SdkError`, so the host never sees an exception or a null surface.
+ *
+ * Responsibilities:
+ * - Delegate every Tasks member to the real surface while the SDK is Ready
+ * - Wait for Ready in a suspend member while a started SDK is Starting
+ * - Answer the readiness refusal as an SdkError, never as an exception
+ *
+ * Properties: `real`, the graph's Tasks surface read on every call, and `ready()`, the same surface
+ * after waiting for a final state; the gate keeps no cache of either.
+ *
+ * Threading: Any thread: the gate holds no mutable state, a suspend member waits by suspending on
+ * the caller's dispatcher, and a flow runs in its collector's coroutine.
+ *
+ * Lifecycle: Created once by `SurfaceGates` on first use and never replaced; it outlives every
+ * start and `shutdown` of the process, reading the current graph on every call.
+ *
+ * Error Handling: An expected failure is never thrown: `NotInitialised` before `initialize`, the
+ * start-up failure's `SdkError` after a failed start and `ShutDown` after `shutdown`, read from
+ * `SdkState.Failed`.
+ *
+ * Usage Context:
+ * - `SurfaceGates.tasks`, which creates it once
+ * - A host screen that calls Tasks before or after Ready
+ *
+ * Created_on: 9th-Dec-2026
+ * Created_by: Rusty
+ * Updated_on: N/A
+ * Updated_by: N/A
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Product Owner
+ * Related_tickets: N/A
+ */
 internal class TasksGate : Tasks {
+    /** The graph's real surface while Ready, read on every call; null otherwise. */
     private val real: Tasks? get() = graph(Bootstrap.state.value)?.lending?.tasks
 
+    /** The real surface after waiting for Ready or a final state; null when there is none. */
     private suspend fun ready(): Tasks? = awaitGraph()?.lending?.tasks
 
     // Generate the overrides from Tasks with the patterns above: a suspend result member
