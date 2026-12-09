@@ -135,7 +135,7 @@ The package's strict-concurrency setting is a build flag, not an annotation on t
 [lifecycle]
 initialize = "async throws; awaits Config, Observability, Scope, Components, Keychain, NativeLibrary and Core in order"
 state = "`SdkStateStream<SdkState>`; `.idle`, `.starting`, `.ready`, `.failed(SdkError)`, `.shutDown`"
-shutdown = "idempotent; cancels the tree, stops capture, removes observers, closes the core"
+shutdown = "idempotent; cancels the tree, stops capture, removes observers, closes the core; returns only after every stop that runs when it is called has ended, its own, a concurrent call's or the rollback of a context `initialize` owns"
 second_call = "throws `conflict(code: ErrorCodes.coreAlreadyCreated)` while the SDK is running, starting, failed or shutting down"
 failed_start = "`.failed(SdkError)`; the host calls `shutdown()` before it retries, and a new instance may start"
 restart = "`initialize` after `shutdown()` starts a new generation with a fresh task tree"
@@ -148,7 +148,7 @@ phases = "Config reads `SdkConfig` first; Observability opens the log; Scope cre
 [rules]
 no_business = "no business condition and no switch over domain state"
 no_adapter = "the only adapter is `SettingsOpener`"
-no_task = "two unstructured `Task`s and no other: the start-up task `initialize` keeps in `startup`, bounded because `shutdown()` cancels it and awaits its rollback, and one forwarding task per `state` reader, cancelled when that reader's stream terminates; every service task is a child of `ScopePhase`'s tree"
+no_task = "two unstructured `Task`s and no other: the start-up task `initialize` keeps in `startup`, bounded because `shutdown()` cancels it and awaits its rollback, and one forwarding task per `state` reader, cancelled when that reader's stream terminates; every service task is a child of `ScopePhase`'s tree; a `shutdown()` that waits for a stop it did not start suspends on a `CheckedContinuation` in `cleanupWaiters`, never on a new task"
 storage = "no `UIApplication`, no `UIViewController`; only the data directory URL"
 no_global = "`shared` is the only `static`; every other member is an instance member"
 no_forwarding = "a surface is returned as built; the actor never wraps or re-implements a surface call"
@@ -208,13 +208,18 @@ signature = "public func shutdown() async"
 returns = "Void"
 throws = "never; `Bootstrap.stop` logs a refused close at error level with the core's registry code, and with the calling task's correlation id when it carries one"
 description = '''
-Publishes `.shutDown` first, before it awaits anything, so every surface answers `shutDown` from that moment; then it cancels an in-flight start and awaits the start task's own rollback, and stops the started tree in the reverse of start: close the core, zeroise the key, cancel `ScopePhase`'s task tree, detach the sinks. A second call while one runs returns at once, and a call after one finished changes nothing.
+Publishes `.shutDown` first, before it awaits anything, so every surface answers `shutDown` from that moment; then it cancels an in-flight start and awaits the start task's own rollback, and stops the started tree in the reverse of start: close the core, zeroise the key, cancel `ScopePhase`'s task tree, detach the sinks. A second call while one runs closes nothing itself and returns once that call has finished, and a call after one finished changes nothing.
 
 `shutdown` is safe before `initialize`: it publishes `.shutDown`, so a surface called afterwards answers `shutDown` rather than `notInitialised`, and a later `initialize` starts a new generation. After a failed start it publishes `.shutDown` and releases the lifecycle for a retry. While a phase runs it cancels the start, waits until the start has stopped what it built, transitions to `.shutDown`, and returns (`CancellationError` propagates untouched to the cancelled `initialize` caller). It never throws: a close that fails is logged with the core's registry code and the surface is dropped anyway.
 
 Once the start task has returned, `initialize` owns what it built and stops it once itself when
 its caller was cancelled or no graph was built; a `shutdown` that arrives during that stop has no
-start to cancel and returns at once, as a second call does, instead of closing the core again.
+start to cancel, so it publishes `.shutDown`, waits for that stop to end and closes nothing itself.
+The wait is actor state, `isCleaningUp` and a list of `CheckedContinuation`s, never a third
+`Task`; every waiter is resumed once when the stop ends, whether or not its caller was cancelled.
+So `shutdown` never returns while the previous generation's `stop` or `detachSinks` still runs:
+an `initialize` during that stop is refused with `coreAlreadyCreated`, and one called after
+`shutdown` returns starts a generation that never overlaps it.
 
 A host calls it from the teardown task, not from `deinit`; an actor's `deinit` cannot await. A test calls it in `tearDown`, so the next test starts from `.idle` in a fresh instance.
 '''
@@ -318,7 +323,7 @@ import {swift_module_prefix}SharedKeychainInfrastructure
 /// - Publishes `.starting`, `.ready`, `.failed` and `.shutDown` on `state`
 /// - Opens `SurfaceGates` after `CorePhase`, so a surface read after `.ready` is present
 /// - Publishes `.shutDown` first, then stops the tree in reverse order; a second `shutdown`
-///   is a no-op
+///   waits for the first and closes nothing
 ///
 /// Isolation:
 /// An actor; every surface is `Sendable` and `nonisolated`, so a call does not hop first.
@@ -409,9 +414,20 @@ public actor {swift_module_prefix} {
     /// The data directory a test passes; `nil` selects Application Support in `ConfigPhase`.
     private nonisolated let dataDirectory: URL?
 
+    /// The task of the start in flight; `nil` once `initialize` owns the context it returned.
     private var startup: Task<BootstrapContext, Error>?
-    private var isStopping = false
+
+    /// Identifies the start in flight, so a superseded `initialize` publishes no state.
     private var startID: UUID?
+
+    /// True while a `shutdown()` runs; `initialize` refuses and a later `shutdown()` waits.
+    private var isStopping = false
+
+    /// True while `initialize` stops a context it owns; a `shutdown()` waits for that stop.
+    private var isCleaningUp = false
+
+    /// The `shutdown()` calls suspended until a running stop ends; each is resumed once.
+    private var cleanupWaiters: [CheckedContinuation<Void, Never>] = []
 
     /// Creates an isolated facade instance with gated surfaces ready to bind on
     /// `initialize(config:)`.
@@ -439,7 +455,7 @@ public actor {swift_module_prefix} {
     ///
     /// Since: 1.0.0
     public func initialize(config: SdkConfig) async throws {
-        guard !isStopping, startup == nil, activeContext == nil else {
+        guard !isStopping, !isCleaningUp, startup == nil, activeContext == nil else {
             throw SdkError.conflict(code: ErrorCodes.coreAlreadyCreated)
         }
         switch lifecycle {
@@ -466,14 +482,15 @@ public actor {swift_module_prefix} {
             }
             guard startID == id, !isStopping else { throw CancellationError() }
             // This call owns `context` from here: clearing `startup` before either stop below
-            // keeps a concurrent `shutdown()` from closing the same core a second time.
+            // keeps a concurrent `shutdown()` from closing the same core a second time, and
+            // `rollBack` makes that `shutdown()` wait until the stop has finished.
             startup = nil
             guard !task.isCancelled, !Task.isCancelled else {
-                await Bootstrap().stop(context)
+                await rollBack(context)
                 throw CancellationError()
             }
             guard context.graph != nil else {
-                await Bootstrap().stop(context)
+                await rollBack(context)
                 throw BootstrapError.coreStartFailed(code: ErrorCodes.internal)
             }
             activeContext = context
@@ -501,14 +518,24 @@ public actor {swift_module_prefix} {
         }
     }
 
-    /// Stops the SDK and waits for in-flight bootstrap rollback; safe to call twice.
+    /// Stops the SDK and returns after every running stop or rollback; safe to call twice.
     ///
     /// Since: 1.0.0
     public func shutdown() async {
-        guard !isStopping else { return }
+        if isStopping {
+            // Another call owns the stop: this one closes nothing and returns after it ends.
+            while isStopping { await waitForCleanup() }
+            return
+        }
         isStopping = true
         lifecycle = .shutDown
-        defer { isStopping = false }
+        defer {
+            isStopping = false
+            resumeCleanupWaiters()
+        }
+        // `initialize` is stopping a context it owns: wait, so no later start overlaps that
+        // stop or its `detachSinks`.
+        while isCleaningUp { await waitForCleanup() }
         if let task = startup {
             task.cancel()
             // Bootstrap owns cleanup of its partial context before this task completes.
@@ -520,6 +547,28 @@ public actor {swift_module_prefix} {
         }
         startup = nil
         startID = nil
+    }
+
+    /// Stops a context `initialize` owns; a `shutdown()` meanwhile waits for the stop to end.
+    private func rollBack(_ context: BootstrapContext) async {
+        isCleaningUp = true
+        defer {
+            isCleaningUp = false
+            resumeCleanupWaiters()
+        }
+        await Bootstrap().stop(context)
+    }
+
+    /// Suspends the calling `shutdown()` until the next running stop ends; it never throws.
+    private func waitForCleanup() async {
+        await withCheckedContinuation { cleanupWaiters.append($0) }
+    }
+
+    /// Resumes every waiting `shutdown()` exactly once; each checks again what it waits for.
+    private func resumeCleanupWaiters() {
+        let waiters = cleanupWaiters
+        cleanupWaiters.removeAll()
+        for waiter in waiters { waiter.resume() }
     }
 
     /// The one sanctioned global of the SDK; Since: 1.0.0.
