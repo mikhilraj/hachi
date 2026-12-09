@@ -656,7 +656,7 @@ coreui_output_example = """
 // - `ApplicationWorkspace`: the application lookup and launch the payment-app opener uses
 // - `HoldResponder`, `HoldResponderView`: the AppKit responder that runs a hold-to-decide
 //   control's pointer and Space holds
-// - `ObserveEffects`: the modifier that opens and consumes a ViewModel's one-shot effect stream
+// - `ObserveEffects`: the modifier that collects one-shot effects while the Route is mounted
 // - `EffectQueue`: a ViewModel's one-shot effects, kept until a live collector takes each one
 // - `EventTasks`: a Route's event sink, closed when the Route disappears
 //
@@ -1159,41 +1159,31 @@ public final class HoldResponderView: NSView {
     }
 }
 
-/// Consumes a ViewModel's one-shot effects inside a single structured `.task`, opening the stream
-/// when the task starts, so a Route that disappears and reappears collects the same model's
-/// effects again instead of a stream its cancelled task ended. A collector whose task was
-/// cancelled performs nothing more, so an effect never acts on a departed Route.
+/// Collects a ViewModel's one-shot effects for the lifetime of the Route's structured `.task`.
+/// Each appearance starts a fresh subscription to the same model's queue.
 public struct ObserveEffects<Effect: Sendable>: ViewModifier {
-    private let effects: @MainActor () -> AsyncStream<Effect>
+    private let collect: @MainActor (@MainActor (Effect) async -> Void) async -> Void
     private let perform: @MainActor (Effect) async -> Void
 
     public init(
-        _ effects: @escaping @MainActor () -> AsyncStream<Effect>,
+        _ collect: @escaping @MainActor (@MainActor (Effect) async -> Void) async -> Void,
         perform: @escaping @MainActor (Effect) async -> Void,
     ) {
-        self.effects = effects
+        self.collect = collect
         self.perform = perform
     }
 
     public func body(content: Content) -> some View {
-        content.task {
-            guard !Task.isCancelled else { return }
-            for await effect in effects() {
-                guard !Task.isCancelled else { return }
-                await perform(effect)
-            }
-        }
+        content.task { await collect(perform) }
     }
 }
 
 /// A ViewModel's one-shot effects, kept in order until a live collector takes each one.
 ///
-/// Purpose: The delivery half of a model's `effects()`. `stream()` opens the stream for one
-/// collector and ends the previous collector's stream; `send(_:)` keeps an effect until the
-/// current collector asks for its next one. A collector takes an effect only while its stream is
-/// the current one and its task is not cancelled, so a collector cancelled while it performed an
-/// earlier effect ends without taking a later one, and that effect waits for the next collector;
-/// an effect raised while no collector is live waits the same way and is taken once.
+/// Purpose: `send(_:)` keeps effects in order. Both `stream()` and `collect(_:)` replace any
+/// previous subscription. The Route uses `collect(_:)` to start performing each effect in the
+/// same main-actor turn that takes it. Replacing or cancelling the collector leaves unclaimed
+/// effects in the queue for its successor.
 ///
 /// State: the effects not yet taken, the current collector and its waiting request; main-actor
 /// isolated.
@@ -1216,14 +1206,18 @@ public final class EffectQueue<Effect: Sendable> {
 
     deinit { signal?.finish() }
 
-    /// Wakes one collector to take queued effects. A wake-up never owns an effect.
-    public func stream() -> AsyncStream<Effect> {
+    private func subscribe() -> (Int, AsyncStream<Void>) {
         signal?.finish()
         current += 1
-        let collector = current
         let (changes, signal) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
         self.signal = signal
         signal.yield(())
+        return (current, changes)
+    }
+
+    /// Opens a stream for a caller that takes ownership of each returned effect.
+    public func stream() -> AsyncStream<Effect> {
+        let (collector, changes) = subscribe()
         return AsyncStream(unfolding: { [weak self] in
             for await _ in changes {
                 if let effect = await self?.take(for: collector) {
@@ -1232,6 +1226,17 @@ public final class EffectQueue<Effect: Sendable> {
             }
             return nil
         })
+    }
+
+    /// Waits for a wake-up, then claims and hands off one effect in the same main-actor turn.
+    public func collect(_ perform: @MainActor (Effect) async -> Void) async {
+        guard !Task.isCancelled else { return }
+        let (collector, changes) = subscribe()
+        for await _ in changes {
+            if let effect = take(for: collector) {
+                await perform(effect)
+            }
+        }
     }
 
     /// Keeps one effect for the next live collector, including while its predecessor is busy.
