@@ -37,12 +37,15 @@ must_read = [
 [mechanism]
 one_feature = "all sign-off kinds render through one feature; the per-kind checklist is product data"
 one_case_per_kind = "the UiState has one content case per kind; a new kind is a case, not a second window"
+kind_kept = "the review keeps the SDK's approval kind: each kind the build knows renders its own title and checklist, and a kind it does not know is the unsupported state with Close only, never another kind's review"
 two_step = "the review is acknowledged first, then the hold completes the decision; a single click is never a decision"
 hold = "600 ms, a {Feature}PresentationConstants constant; the control shows progress while it is held and cancels on release"
 never_preselected = "no control is pre-selected or auto-approved; the initial state has no chosen decision"
 disabled_while_busy = "the decision controls are disabled while a call is in flight or the item is not pending"
 no_second_click = "after the hold completes the window keeps the result on screen until Close; a second confirm click is a finding"
-interrupted = "a decision interrupted by cancellation never leaves the window submitting: the model re-reads the authoritative approval before any decision control is enabled again"
+interrupted = "a decision interrupted by cancellation never leaves the window submitting: the model moves to loading and emits reconcile, and the Route's live effect task re-reads the authoritative approval before any decision control is enabled again, even when the decision's own task was cancelled"
+stale_read = "only the newest read assigns, and never over a decision in flight or a decision outcome, so an older Retry cannot reopen a decided window"
+departed_window = "a hold, a keyboard hold or an assistive activation that completes after its window disappeared decides nothing: the control's key task ends on disappearance and the Route's event sink refuses every later event"
 history = "the history is read-only across kinds; it never offers the decision control"
 
 [idempotency]
@@ -53,7 +56,7 @@ replay = "a retried call carries the SDK's key; the app never retries a committe
 [terminal_codes]
 expired = "the app's expired-approval code renders the expired state with no Retry; the renewal is gone from the SDK's list"
 already_decided = "the app's already-decided-approval code renders the already-decided state with the existing outcome where the SDK supplies one (its refusal carries none, so the window says it was decided elsewhere and offers Close); it is not an error banner"
-retryable = "a retryable: true SdkError keeps the Retry affordance; a non-retryable one offers Report"
+retryable = "a retryable: true SdkError keeps the Retry affordance; a non-retryable one offers Report, and an unknown code offers Report beside Retry"
 unknown = "an unrecognised code shows the generic message and the short correlation reference (error-messages.toml)"
 
 [device_credential]
@@ -63,14 +66,14 @@ never_block = "a failed or unavailable credential never blocks the sign-off perm
 site = "the sign-off feature's Components/DeviceCredentialGate.swift is the only LocalAuthentication importer"
 
 [accessibility]
-keyboard = "Space held for 600 ms is the keyboard equivalent; the control's accessibilityValue reports the progress"
+keyboard = "Space held for 600 ms is the keyboard equivalent; while it is held the control's accessibilityValue reports the progress in the feature's announced steps"
 voiceover = "VoiceOver gets the two-tap equivalent: the first activation arms the control and its value announces the second step, and a second activation completes it"
 switch_control = "the same two-tap equivalent works with Switch Control; a hold-only control is a finding"
 announcement = "the result and the terminal code are announced once"
 
 [handoff]
 model = "a decision that returns a hand-off carries the SDK's value; it is not a URL the app builds"
-open = "the Route opens the hand-off through {Project}CoreUI's launcher and verifies the expected host; the result is never proof of payment"
+open = "the model passes the SDK's full expected origin with the hand-off, and the Route opens it through {Project}CoreUI's launcher only when the scheme, host and effective port match; the result is never proof of payment"
 no_field = "the app renders no card, PIN or payment-secret field"
 
 [invariant]
@@ -105,12 +108,18 @@ import {Project}Sdk
 @Observable @MainActor
 final class RenewalDetailViewModel {
     private(set) var state: RenewalDetailUiState = .loading
+    private(set) var banner: UiText?
+    var effects: AsyncStream<RenewalDetailUiEffect> { effectStream }
 
     private let id: ApprovalId
     private let source: RenewalDetailSource
     private let mapper: RenewalReviewUiMapper
     private let messages: ErrorMessageMapper
     private let logger: Logger
+
+    @ObservationIgnored private let effectStream: AsyncStream<RenewalDetailUiEffect>
+    @ObservationIgnored private let continuation: AsyncStream<RenewalDetailUiEffect>.Continuation
+    @ObservationIgnored private var readGeneration = 0
 
     init(
         id: ApprovalId,
@@ -124,6 +133,16 @@ final class RenewalDetailViewModel {
         self.mapper = mapper
         self.messages = messages
         self.logger = logger
+        let (stream, continuation) = AsyncStream.makeStream(
+            of: RenewalDetailUiEffect.self,
+            bufferingPolicy: .unbounded,
+        )
+        self.effectStream = stream
+        self.continuation = continuation
+    }
+
+    deinit {
+        continuation.finish()
     }
 
     func onEvent(_ event: RenewalDetailUiEvent) async {
@@ -136,21 +155,36 @@ final class RenewalDetailViewModel {
             await decide(source.approve)
         case .denyConfirmed:
             await decide(source.deny)
-        case .reportClicked, .closeClicked, .bannerShown:
-            return
+        case .reportClicked:
+            report()
+        case .closeClicked:
+            close()
+        case .bannerShown(let message):
+            banner = message
         }
     }
 
-    private func load() async {
-        guard !state.isSubmitting else { return }
+    func load() async {
+        guard !state.isSubmitting, !state.isOutcome else { return }
+        readGeneration += 1
+        let generation = readGeneration
         do {
-            guard let review = try await source.read(id) else {
+            let review = try await source.read(id)
+            guard generation == readGeneration, !state.isSubmitting, !state.isOutcome else {
+                return
+            }
+            guard let review else {
                 state = .empty
                 return
             }
-            state = .review(mapper.map(review, id: id), acknowledged: false)
+            guard let model = mapper.map(review, id: id) else {
+                state = .unsupported
+                return
+            }
+            state = .review(model, acknowledged: false)
         } catch {
             guard !Task.isCancelled, !(error is CancellationError) else { return }
+            guard generation == readGeneration else { return }
             fail(error, event: .featureActionFailed)
         }
     }
@@ -161,7 +195,12 @@ final class RenewalDetailViewModel {
         guard case .review(_, true) = state else { return }
         state = .submitting
         do {
-            state = .decided(mapper.status(for: try await call(id).decision))
+            let receipt = try await call(id)
+            state = .decided(mapper.status(for: receipt.decision))
+            if let url = receipt.handoff?.url,
+                let origin = receipt.handoff?.expectedOrigin.flatMap({ URL(string: $0) }) {
+                continuation.yield(.openLink(url, expectedOrigin: origin))
+            }
         } catch let error as SdkError where error.code == ErrorCodes.renewalTimeBoxEnded {
             state = .expired
         } catch let error as SdkError where error.code == ErrorCodes.renewalRequestAlreadyDecided {
@@ -172,7 +211,23 @@ final class RenewalDetailViewModel {
                 return
             }
             state = .loading
-            await load()
+            continuation.yield(.reconcile)
+        }
+    }
+
+    private func report() {
+        guard case .failed(_, let retryable, let reference, let unknownCode) = state,
+            !retryable || unknownCode
+        else { return }
+        continuation.yield(.report(reference))
+    }
+
+    private func close() {
+        switch state {
+        case .decided, .expired, .alreadyDecided, .unsupported, .empty:
+            continuation.yield(.dismiss)
+        case .loading, .review, .submitting, .failed:
+            return
         }
     }
 
@@ -182,7 +237,16 @@ final class RenewalDetailViewModel {
             return
         }
         logger.log(event, [.errorCode(sdkError.code)])
-        state = .failed(message: messages.map(sdkError), retryable: sdkError.retryable)
+        if sdkError.code == ErrorCodes.unauthenticated || sdkError.code == ErrorCodes.tokenExpired {
+            state = .loading
+            continuation.yield(.signInRequired)
+            return
+        }
+        state = .failed(
+            message: messages.map(sdkError),
+            retryable: sdkError.retryable,
+            unknownCode: !messages.knows(sdkError.code),
+        )
     }
 }
 '''

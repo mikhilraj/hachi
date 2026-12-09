@@ -584,8 +584,9 @@ coreui_output_example = """
 // - `SecureWindow`: the wrapper that turns the sharing type off and covers the snapshot
 // - `WindowAccessor`: the AppKit bridge that gives a Route its hosting window
 // - `FilePanelLauncher`: the receipts-folder picker and bookmark builder
-// - `LinkLauncher`: the expected-host HTTPS URL opener
+// - `LinkLauncher`: the expected-origin HTTPS URL opener
 // - `ObserveEffects`: the modifier that consumes a ViewModel's one-shot effect stream
+// - `EventTasks`: a Route's event sink, closed when the Route disappears
 //
 // ## Related Files
 // - `../../{Project}FeatureRenewals/UiModels/RenewalReviewUiModel.swift`: the display enum
@@ -686,18 +687,31 @@ public enum FilePanelLauncher {
     }
 }
 
-/// Opens only `https` URLs whose host matches the expected host, via `NSWorkspace`.
+/// Opens an `https` URL via `NSWorkspace` only when it has the expected origin: the same scheme,
+/// host and effective port, where an absent port is the scheme's default.
 public enum LinkLauncher {
+    private static let secureScheme = "https"
+    private static let secureDefaultPort = 443
+
     @MainActor
     @discardableResult
-    public static func open(_ url: URL, expectedHost: String) -> Bool {
-        guard url.scheme?.lowercased() == "https",
-              let host = url.host?.lowercased(),
-              host == expectedHost.lowercased()
+    public static func open(_ url: URL, expectedOrigin: URL) -> Bool {
+        guard isSameOrigin(url, expectedOrigin) else { return false }
+        return NSWorkspace.shared.open(url)
+    }
+
+    /// Whether both URLs are `https` with the same host and effective port; nothing is opened.
+    public static func isSameOrigin(_ url: URL, _ expectedOrigin: URL) -> Bool {
+        guard url.scheme?.lowercased() == secureScheme,
+            expectedOrigin.scheme?.lowercased() == secureScheme,
+            let host = url.host()?.lowercased(),
+            let expectedHost = expectedOrigin.host()?.lowercased(),
+            !host.isEmpty,
+            host == expectedHost
         else {
             return false
         }
-        return NSWorkspace.shared.open(url)
+        return (url.port ?? secureDefaultPort) == (expectedOrigin.port ?? secureDefaultPort)
     }
 }
 
@@ -720,6 +734,59 @@ public struct ObserveEffects<Effect: Sendable>: ViewModifier {
                 await perform(effect)
             }
         }
+    }
+}
+
+/// A Route's event sink: one task per event while the Route is on screen.
+///
+/// Purpose: Runs each event a Screen raises in its own task, so a new event never cancels an
+/// earlier one, and drops a task's handle once it finishes, so a long-lived window holds only the
+/// work still running. `close()` cancels every running task and refuses each later event until
+/// `open()`, so a control timer that completes after its window disappeared, such as a keyboard
+/// hold, never reaches the departed window's model.
+///
+/// State: the running tasks by key and whether the Route is on screen; main-actor isolated.
+///
+/// Created_on: 5th-Nov-2026
+/// Created_by: Rusty
+/// Updated_on: N/A
+/// Updated_by: N/A
+/// Reviewed_by: Tech Lead
+/// Review_date: N/A
+/// Domain_expert: macOS Platform Lead
+/// Related_tickets: N/A
+@MainActor
+public final class EventTasks {
+    private var running: [Int: Task<Void, Never>] = [:]
+    private var nextKey = 0
+    private var isOpen = true
+
+    public init() {}
+
+    /// The number of event tasks still running.
+    public var runningCount: Int { running.count }
+
+    /// Runs one event in its own task and drops the handle when it ends; ignored while closed.
+    public func run(_ work: @escaping @Sendable @MainActor () async -> Void) {
+        guard isOpen else { return }
+        let key = nextKey
+        nextKey += 1
+        running[key] = Task { [weak self] in
+            await work()
+            self?.running[key] = nil
+        }
+    }
+
+    /// Accepts events again when the same Route reappears.
+    public func open() {
+        isOpen = true
+    }
+
+    /// Cancels every running event task and refuses later events until `open()`.
+    public func close() {
+        isOpen = false
+        running.values.forEach { $0.cancel() }
+        running.removeAll()
     }
 }
 

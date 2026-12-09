@@ -83,6 +83,11 @@ public struct AppDependencies: Sendable {
         #endif
     }
 
+    @MainActor
+    static func preStartLogger() -> Logger {
+        OSLogLogger(subsystem: AppInfo.bundleIdentifier)
+    }
+
     /// Narrows the same injected ports and state to each feature.
     @MainActor
     static func assemble(
@@ -160,21 +165,21 @@ nonisolated enum AppEventSource: Sendable {
         case .live(let approvals):
             for await read in approvals.pendingApprovals().changes() {
                 guard !Task.isCancelled else { return }
-                if let event = Self.event(for: read) { apply(event) }
+                Self.events(for: read).forEach(apply)
             }
         }
     }
 
-    static func event(for read: Loadable<[PendingApproval]>) -> AppEvent? {
+    static func events(for read: Loadable<[PendingApproval]>) -> [AppEvent] {
         switch read {
         case .loaded:
-            return .connectivityChanged(.online)
+            return [.connectivityChanged(.online), .permissionChanged(.granted)]
         case .failed(let error) where error.code == ErrorCodes.offline:
-            return .connectivityChanged(.offline)
+            return [.connectivityChanged(.offline)]
         case .failed(let error) where error.code == ErrorCodes.permissionRequired:
-            return .permissionChanged(.denied)
+            return [.permissionChanged(.denied)]
         case .loading, .failed:
-            return nil
+            return []
         }
     }
 }
@@ -233,7 +238,14 @@ name = "logger"
 visibility = "internal"
 signature = "@MainActor static func logger(sdk: {Project}Sdk) -> Logger"
 returns = "the configuration's logger"
-notes = "OSLogLogger in DEBUG and SDKForwardingLogger in release; the delegate passes it to AppState before the graph exists, so a pre-graph start failure emits sdkInitialiseFailed in release too."
+notes = "OSLogLogger in DEBUG and SDKForwardingLogger in release; the graph's features and AppState use it once the SDK is ready."
+
+[[methods.common]]
+name = "preStartLogger"
+visibility = "internal"
+signature = "@MainActor static func preStartLogger() -> Logger"
+returns = "the logger AppState uses before the graph exists"
+notes = "OSLogLogger in every configuration: the SDK's diagnostics accept an entry only once the SDK is ready, so a release start failure forwarded there would be dropped exactly when initialisation failed; the delegate passes this logger to AppState, so sdkInitialiseFailed always reaches a sink."
 
 [dependency_injection]
 style = "one value built once and passed by value; no container"
@@ -342,7 +354,8 @@ output_example = """
 // ## Provides
 // - `AppDependencies`: the app's graph value
 // - `AppDependencies.live(sdk:)`: the live factory
-// - `AppDependencies.logger(sdk:)`: the configuration's logger, also used before the graph exists
+// - `AppDependencies.logger(sdk:)`: the configuration's logger once the SDK is ready
+// - `AppDependencies.preStartLogger()`: the OSLog logger used before the graph exists
 // - `AppDependencies.assemble(...)`: the one narrowing of the inputs to each feature
 // - `AppEventSource`: the SDK-reported connectivity and permission events
 //
@@ -448,8 +461,8 @@ public struct AppDependencies: Sendable {
         )
     }
 
-    /// The configuration's logger: `OSLogLogger` in DEBUG and the SDK-forwarding logger in
-    /// release. The delegate takes it before the graph exists, so a start failure is logged too.
+    /// The configuration's logger once the SDK is ready: `OSLogLogger` in DEBUG and the
+    /// SDK-forwarding logger in release.
     @MainActor
     static func logger(sdk: {Project}Sdk) -> Logger {
         #if DEBUG
@@ -457,6 +470,14 @@ public struct AppDependencies: Sendable {
         #else
         SDKForwardingLogger(diagnostics: sdk.diagnostics)
         #endif
+    }
+
+    /// The logger the delegate's state uses before the graph exists: `OSLogLogger` in every
+    /// configuration, because the SDK's diagnostics accept an entry only once the SDK is ready, so
+    /// a release start failure forwarded there would be dropped exactly when initialisation failed.
+    @MainActor
+    static func preStartLogger() -> Logger {
+        OSLogLogger(subsystem: AppInfo.bundleIdentifier)
     }
 
     /// Narrows the same injected ports and state to each feature.
@@ -525,9 +546,10 @@ public struct AppDependencies: Sendable {
 ///
 /// Purpose: The live source the offline gate and the capability snapshot need. The SDK publishes
 /// no separate connectivity or permission stream, so the shell reads the approvals surface it
-/// already holds: a loaded read is online, a read refused with `OFFLINE` is offline, and a read
-/// refused with `PERMISSION_REQUIRED` reports the permission denied. A test or a DEBUG UI-test
-/// fixture scripts the events instead.
+/// already holds: a loaded read is online and reports the permission granted, a read refused with
+/// `OFFLINE` is offline, and a read refused with `PERMISSION_REQUIRED` reports the permission
+/// denied, so a later loaded read replaces an earlier denial. A test or a DEBUG UI-test fixture
+/// scripts the events instead.
 ///
 /// Created_on: 5th-Nov-2026
 /// Created_by: Rusty
@@ -553,22 +575,23 @@ nonisolated enum AppEventSource: Sendable {
         case .live(let approvals):
             for await read in approvals.pendingApprovals().changes() {
                 guard !Task.isCancelled else { return }
-                if let event = Self.event(for: read) { apply(event) }
+                Self.events(for: read).forEach(apply)
             }
         }
     }
 
-    /// The event one pending-approvals read reports, or nil when it reports neither input.
-    static func event(for read: Loadable<[PendingApproval]>) -> AppEvent? {
+    /// The events one pending-approvals read reports: a loaded read is online with the permission
+    /// granted, and a read that reports neither input yields none.
+    static func events(for read: Loadable<[PendingApproval]>) -> [AppEvent] {
         switch read {
         case .loaded:
-            return .connectivityChanged(.online)
+            return [.connectivityChanged(.online), .permissionChanged(.granted)]
         case .failed(let error) where error.code == ErrorCodes.offline:
-            return .connectivityChanged(.offline)
+            return [.connectivityChanged(.offline)]
         case .failed(let error) where error.code == ErrorCodes.permissionRequired:
-            return .permissionChanged(.denied)
+            return [.permissionChanged(.denied)]
         case .loading, .failed:
-            return nil
+            return []
         }
     }
 }
@@ -679,10 +702,49 @@ struct ShellLifecycleTests {
         #expect(state.gate == .offline)
         state.apply(.connectivityChanged(.online))
         #expect(state.isReady)
-        #expect(AppEventSource.event(for: .loaded([])) == .connectivityChanged(.online))
+        let loaded = AppEventSource.events(for: .loaded([]))
+        #expect(loaded == [.connectivityChanged(.online), .permissionChanged(.granted)])
         let refused = SdkError.unavailable(code: ErrorCodes.offline)
-        #expect(AppEventSource.event(for: .failed(refused)) == .connectivityChanged(.offline))
+        #expect(AppEventSource.events(for: .failed(refused)) == [.connectivityChanged(.offline)])
     }
+
+    @Test("a loaded live read after a permission refusal grants the device-control permission")
+    func loadedReadGrantsPermission() async {
+        let denied = SdkError.unavailable(code: ErrorCodes.permissionRequired)
+        let reads = AppEventSource.events(for: .failed(denied))
+            + AppEventSource.events(for: .loaded([]))
+        let dependencies = graph(.fixed(.ready), events: .fixed(reads), capabilities: [.appControl])
+        let state = AppState(dependencies: dependencies)
+        await state.observe(dependencies)
+        #expect(state.capability.permission == .granted)
+        let compiledIn = AppCapability.compiledIn.contains(.deviceControl)
+        #expect(DeviceControlGate.isEnabled(state.capability) == compiledIn)
+    }
+
+    @Test("opening a route keeps a preference another writer stored since the state last read")
+    func routeWriteKeepsOtherFields() {
+        let dependencies = graph(.fixed(.ready))
+        let state = AppState(dependencies: dependencies)
+        _ = dependencies.preferencesRepository.update { $0.with(showMenuBarExtra: true) }
+        state.open(.fines(.list))
+        let stored = dependencies.preferencesRepository.value
+        #expect(stored.showMenuBarExtra)
+        #expect(stored.lastRoute == AppRoute.fines(.list).storageValue)
+        #expect(state.showMenuBarExtra)
+    }
+
+    #if DEBUG
+    @Test("the named UI fixture starts past onboarding, on its seeded route")
+    func fixtureSkipsOnboarding() {
+        let fixture = AppLaunchFixture.renewalPending
+        let dependencies = graph(.fixed(.ready), firstRun: fixture.preferences.firstRun)
+        let state = AppState(dependencies: dependencies)
+        state.resolveGate(.ready)
+        state.open(fixture.route)
+        #expect(state.gate == .ready)
+        #expect(state.route == fixture.route)
+    }
+    #endif
 
     @Test("the SDK capability set and a reported permission reach the device-control gate")
     func reportedCapability() async {
@@ -801,7 +863,8 @@ import {Project}Sdk
 /// this file, so an ordinary launch always takes the production path.
 ///
 /// Cases:
-/// - `renewalPending`: one pending, unpriced renewal, opened in its detail window
+/// - `renewalPending`: one pending, unpriced renewal, opened in its detail window with
+///   onboarding already completed, so the launch shows the window and not the first-run gate
 ///
 /// Created_on: 5th-Nov-2026
 /// Created_by: Rusty
@@ -816,7 +879,7 @@ nonisolated enum AppLaunchFixture: String, Sendable {
 
     private static let approvalId = "00000000-0000-4000-8000-000000000001"
     private static let summary = "LN-1042"
-    private static let requestedAt = Timestamp(unixMillis: 1_793_404_800_000)
+    private static let requestedAtMillis: Int64 = 1_793_404_800_000
     private static let suiteSuffix = ".ui-test"
 
     /// The route the fixture opens once its graph is attached.
@@ -824,13 +887,21 @@ nonisolated enum AppLaunchFixture: String, Sendable {
         ApprovalId(rawValue: Self.approvalId).map { .renewals(.detail($0)) } ?? .loans(.list)
     }
 
-    /// The scripted renewal calls: the seeded approval is pending and either decision records
-    /// without a hand-off.
+    /// The preferences the fixture's isolated suite starts from: onboarding completed, so the
+    /// gate resolves to the seeded route instead of first run.
+    var preferences: AppPreferences {
+        AppPreferences.defaults.with(firstRun: false)
+    }
+
+    /// The scripted renewal calls: the seeded approval is a pending renewal and either decision
+    /// records without a hand-off. The read builds its `Timestamp` through the SDK's validating,
+    /// throwing initialiser, inside the read's own throwing body.
     var renewalDetail: RenewalDetailSource {
         RenewalDetailSource(
             read: { id in
                 guard id.rawValue == Self.approvalId else { return nil }
-                return (amount: nil, summary: Self.summary, requestedAt: Self.requestedAt)
+                let requestedAt = try Timestamp(unixMillis: Self.requestedAtMillis)
+                return (kind: .renew, amount: nil, summary: Self.summary, requestedAt: requestedAt)
             },
             approve: { _ in (decision: .approved, handoff: nil) },
             deny: { _ in (decision: .denied, handoff: nil) },
@@ -847,17 +918,20 @@ nonisolated enum AppLaunchFixture: String, Sendable {
 }
 
 extension AppDependencies {
-    /// The fixture's graph: the scripted renewal calls, stores over the emptied suite, the inert
-    /// login item, a ready lifecycle and no SDK-reported event. The other surfaces are the SDK
-    /// object's, never initialised, so no SDK call is made; nil when the suite cannot be opened.
+    /// The fixture's graph: the scripted renewal calls, stores over the emptied suite seeded with
+    /// the fixture's preferences, the inert login item, a ready lifecycle and no SDK-reported
+    /// event. The other surfaces are the SDK object's, never initialised, so no SDK call is made;
+    /// nil when the suite cannot be opened.
     @MainActor
     static func fixture(_ fixture: AppLaunchFixture, sdk: {Project}Sdk) -> AppDependencies? {
         guard let suite = fixture.suite() else { return nil }
+        let preferences = UserDefaultsPreferencesRepository(suite: suite)
+        preferences.set(fixture.preferences)
         return assemble(
             loans: sdk.loans, holds: sdk.holds, approvals: sdk.approvals, fines: sdk.fines,
             receipts: sdk.receipts, diagnostics: sdk.diagnostics, sdkState: .fixed(.ready),
             events: .fixed([]), capabilities: [],
-            preferencesRepository: UserDefaultsPreferencesRepository(suite: suite),
+            preferencesRepository: preferences,
             bookmarkStore: UserDefaultsBookmarkStore(suite: suite),
             loginItem: UITestLoginItem(), logger: logger(sdk: sdk),
             renewalDetail: fixture.renewalDetail,

@@ -51,8 +51,13 @@ public final class TestLifetime {
     private var resets: [() -> Void] = []
     private var unconsumedEffects: [String] = []
 
-    public init(clock: FakeClock = FakeClock()) {
+    public init(clock: FakeClock) {
         self.clock = clock
+    }
+
+    /// A lifetime whose fake clock starts at the Unix epoch; the validating `Timestamp` throws.
+    public convenience init() throws {
+        self.init(clock: try FakeClock())
     }
 
     public func track(_ task: Task<Void, Never>) {
@@ -69,7 +74,8 @@ public final class TestLifetime {
     }
 
     public func effectConsumed(_ name: String) {
-        unconsumedEffects.removeAll { $0 == name }
+        guard let index = unconsumedEffects.firstIndex(of: name) else { return }
+        unconsumedEffects.remove(at: index)
     }
 
     public func registerReset(_ reset: @escaping () -> Void) {
@@ -77,8 +83,12 @@ public final class TestLifetime {
     }
 
     public func finish() async {
-        tasks.values.forEach { $0.cancel() }
+        let running = Array(tasks.values)
         tasks.removeAll()
+        running.forEach { $0.cancel() }
+        for task in running {
+            await task.value
+        }
         resets.forEach { $0() }
         resets.removeAll()
         if !unconsumedEffects.isEmpty {
@@ -118,7 +128,7 @@ helper's state is cleared by `finish`, so a second test starts from zero.
 """
 
 [methods]
-constructor = "init(clock:) with a fresh FakeClock by default"
+constructor = "init(clock:) with an explicit FakeClock, or the throwing init() whose fake clock starts at the Unix epoch, because the SDK's validating Timestamp initialiser throws"
 
 [[methods.common]]
 name = "track"
@@ -139,14 +149,14 @@ name = "effectConsumed"
 visibility = "public"
 signature = "func effectConsumed(_ name: String)"
 returns = "Void"
-notes = "Clears one expected effect; a second call with the same name is a no-op."
+notes = "Clears the first matching expectation only, so an effect expected twice must be consumed twice; a name with no expectation left is a no-op."
 
 [[methods.common]]
 name = "finish"
 visibility = "public"
 signature = "func finish() async"
 returns = "Void"
-notes = "Cancels every tracked task, runs every reset, then fails on an unconsumed effect."
+notes = "Cancels every tracked task and awaits its completion, then runs every reset, then fails on an unconsumed effect, so a reset never races a task that is still unwinding."
 
 [dependency_injection]
 style = "the test constructs the helper; the helper constructs the clock and takes reset closures"
@@ -284,8 +294,8 @@ import Testing
 ///
 /// Tracked State: the tasks, the `FakeClock` and the reset closures.
 ///
-/// Cleanup: cancels every tracked task, runs every reset, then records an issue for each unconsumed
-/// effect.
+/// Cleanup: cancels every tracked task and awaits its end, runs every reset, then records an issue
+/// for each unconsumed effect; consuming an effect clears one matching expectation.
 ///
 /// Never: a product assertion, a real sleep and a shared lifetime between tests.
 ///
@@ -304,8 +314,13 @@ public final class TestLifetime {
     private var resets: [() -> Void] = []
     private var unconsumedEffects: [String] = []
 
-    public init(clock: FakeClock = FakeClock()) {
+    public init(clock: FakeClock) {
         self.clock = clock
+    }
+
+    /// A lifetime whose fake clock starts at the Unix epoch; the validating `Timestamp` throws.
+    public convenience init() throws {
+        self.init(clock: try FakeClock())
     }
 
     /// Tracks a task so finish can cancel it.
@@ -323,9 +338,10 @@ public final class TestLifetime {
         unconsumedEffects.append(name)
     }
 
-    /// Clears one expected effect.
+    /// Clears one expected effect: the first matching expectation, never its duplicates.
     public func effectConsumed(_ name: String) {
-        unconsumedEffects.removeAll { $0 == name }
+        guard let index = unconsumedEffects.firstIndex(of: name) else { return }
+        unconsumedEffects.remove(at: index)
     }
 
     /// Registers a reset performed at finish.
@@ -333,10 +349,15 @@ public final class TestLifetime {
         resets.append(reset)
     }
 
-    /// Cancels the tasks, resets the graph and fails on an unconsumed effect.
+    /// Cancels the tasks and awaits their end, then resets the graph and fails on an unconsumed
+    /// effect, so no reset runs while a tracked task can still touch a fake.
     public func finish() async {
-        tasks.values.forEach { $0.cancel() }
+        let running = Array(tasks.values)
         tasks.removeAll()
+        running.forEach { $0.cancel() }
+        for task in running {
+            await task.value
+        }
         resets.forEach { $0() }
         resets.removeAll()
         if !unconsumedEffects.isEmpty {

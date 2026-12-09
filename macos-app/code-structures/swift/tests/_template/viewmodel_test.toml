@@ -54,12 +54,40 @@ import {Project}Sdk
 @Suite("Renewal detail view model")
 @MainActor
 struct RenewalDetailViewModelTests {
+    /// Holds the first read until the test releases it, so a later read can finish first.
+    private actor ReadGate {
+        private var reads = 0
+        private var held: CheckedContinuation<Void, Never>?
+
+        func read() async {
+            reads += 1
+            guard reads == 1 else { return }
+            await withCheckedContinuation { held = $0 }
+        }
+
+        func isHolding() -> Bool { held != nil }
+
+        func release() {
+            held?.resume()
+            held = nil
+        }
+    }
+
+    /// Counts the reads a model makes.
+    private actor ReadCount {
+        private(set) var count: Int = 0
+
+        func record() { count += 1 }
+    }
+
     private let id = RenewalFixtures.approvalId
-    private let review: RenewalDetailSource.Review = (
-        amount: nil,
-        summary: "Test renewal",
-        requestedAt: Timestamp(unixMillis: 1_793_404_800_000),
-    )
+
+    /// One pending approval; the SDK's validating `Timestamp` initialiser throws, so a test
+    /// builds the value inside its own throwing body.
+    private func review(kind: ApprovalKind = .renew) throws -> RenewalDetailSource.Review {
+        let requestedAt = try Timestamp(unixMillis: 1_793_404_800_000)
+        return (kind: kind, amount: nil, summary: "Test renewal", requestedAt: requestedAt)
+    }
 
     private func mapper() -> RenewalReviewUiMapper {
         RenewalReviewUiMapper.live(
@@ -70,9 +98,12 @@ struct RenewalDetailViewModelTests {
     }
 
     /// The read is scripted; each decision goes to the SDK's fake, which records it.
-    private func source(_ surface: FakeApprovals, listed: Bool = true) -> RenewalDetailSource {
+    private func source(
+        _ surface: FakeApprovals,
+        listed: Bool = true,
+    ) throws -> RenewalDetailSource {
         let live = RenewalDetailSource(approvals: surface)
-        let review = review
+        let review = try review()
         return RenewalDetailSource(
             read: { _ in listed ? review : nil },
             approve: live.approve,
@@ -92,9 +123,9 @@ struct RenewalDetailViewModelTests {
 
     @Test("approving an acknowledged review keeps the outcome until Close")
     func approveSucceeds() async throws {
-        let lifetime = TestLifetime()
+        let lifetime = try TestLifetime()
         let surface = FakeApprovals()
-        let model = model(source(surface))
+        let model = try model(source(surface))
         var effects = model.effects.makeAsyncIterator()
 
         await model.onEvent(.appeared)
@@ -111,7 +142,7 @@ struct RenewalDetailViewModelTests {
     @Test("a decision before the review is acknowledged is ignored")
     func decisionNeedsAcknowledgement() async throws {
         let surface = FakeApprovals()
-        let model = model(source(surface))
+        let model = try model(source(surface))
         await model.onEvent(.appeared)
         await model.onEvent(.denyConfirmed)
         await model.onEvent(.approveConfirmed)
@@ -148,32 +179,99 @@ struct RenewalDetailViewModelTests {
             (ErrorCodes.renewalRequestAlreadyDecided, RenewalDetailUiState.alreadyDecided),
         ],
     )
-    func terminalCodes(code: ErrorCode, expected: RenewalDetailUiState) async {
+    func terminalCodes(code: ErrorCode, expected: RenewalDetailUiState) async throws {
         let surface = FakeApprovals()
         await surface.failNext(with: .conflict(code: code))
-        let model = model(source(surface))
+        let model = try model(source(surface))
         await model.onEvent(.appeared)
         await model.onEvent(.reviewAcknowledged)
         await model.onEvent(.denyConfirmed)
         #expect(model.state == expected)
     }
 
-    @Test("an interrupted decision re-reads the approval instead of staying submitting")
-    func interruptedDecisionReconciles() async {
+    @Test("an interrupted decision asks the Route to re-read instead of staying submitting")
+    func interruptedDecisionReconciles() async throws {
+        let review = try review()
         let model = model(
             RenewalDetailSource(
-                read: { [review] _ in review },
+                read: { _ in review },
                 approve: { _ in throw CancellationError() },
                 deny: { _ in throw CancellationError() },
             )
         )
+        var effects = model.effects.makeAsyncIterator()
         await model.onEvent(.appeared)
         await model.onEvent(.reviewAcknowledged)
         await model.onEvent(.approveConfirmed)
+        #expect(model.state == .loading)
+        #expect(await effects.next() == .reconcile)
+
+        await model.load()
         guard case .review(_, false) = model.state else {
             Issue.record("Expected a fresh, unacknowledged review")
             return
         }
+    }
+
+    @Test("a decision whose own task is cancelled still reconciles in the Route's live task")
+    func cancelledDecisionTaskReconciles() async throws {
+        let review = try review()
+        let reads = ReadCount()
+        let model = model(
+            RenewalDetailSource(
+                read: { _ in
+                    await reads.record()
+                    return review
+                },
+                approve: { _ in
+                    withUnsafeCurrentTask { $0?.cancel() }
+                    throw CancellationError()
+                },
+                deny: { _ in throw CancellationError() },
+            )
+        )
+        var effects = model.effects.makeAsyncIterator()
+        await model.onEvent(.appeared)
+        await model.onEvent(.reviewAcknowledged)
+        await Task { await model.onEvent(.approveConfirmed) }.value
+        #expect(model.state == .loading)
+        #expect(await effects.next() == .reconcile)
+
+        await model.load()
+        #expect(await reads.count == 2)
+        guard case .review(_, false) = model.state else {
+            Issue.record("Expected the reconciled, unacknowledged review")
+            return
+        }
+    }
+
+    @Test("an older read that answers after a decision leaves the decision on screen")
+    func staleReadKeepsTheDecision() async throws {
+        let gate = ReadGate()
+        let review = try review()
+        let live = RenewalDetailSource(approvals: FakeApprovals())
+        let model = model(
+            RenewalDetailSource(
+                read: { _ in
+                    await gate.read()
+                    return review
+                },
+                approve: live.approve,
+                deny: live.deny,
+            )
+        )
+        let older = Task { await model.onEvent(.retryClicked) }
+        while await !gate.isHolding() {
+            await Task.yield()
+        }
+        await model.onEvent(.retryClicked)
+        await model.onEvent(.reviewAcknowledged)
+        await model.onEvent(.denyConfirmed)
+        #expect(model.state == .decided(.denied))
+
+        await gate.release()
+        await older.value
+        #expect(model.state == .decided(.denied))
     }
 
     @Test("a cancelled read that throws leaves the loading state")
@@ -208,10 +306,10 @@ struct RenewalDetailViewModelTests {
     }
 
     @Test("a non-retryable failure offers Report with its reference")
-    func nonRetryableFailureReports() async {
+    func nonRetryableFailureReports() async throws {
         let surface = FakeApprovals()
         await surface.failNext(with: .codeRefused(code: ErrorCodes.validationFailed))
-        let model = model(source(surface))
+        let model = try model(source(surface))
         var effects = model.effects.makeAsyncIterator()
         await model.onEvent(.appeared)
         await model.onEvent(.reviewAcknowledged)
@@ -219,6 +317,66 @@ struct RenewalDetailViewModelTests {
         #expect(!model.state.isRetryable)
         await model.onEvent(.reportClicked)
         #expect(await effects.next() == .report(nil))
+    }
+
+    @Test("an unknown retryable code offers Retry and Report")
+    func unknownRetryableCodeReports() async throws {
+        let surface = FakeApprovals()
+        let unknown = ErrorCode("CODE_FROM_A_NEWER_RELEASE")
+        await surface.failNext(with: .unavailable(code: unknown))
+        let model = model(RenewalDetailSource(approvals: surface))
+        var effects = model.effects.makeAsyncIterator()
+        await model.load()
+        #expect(model.state == .failed(
+            message: CoreUIStrings.genericError,
+            retryable: true,
+            unknownCode: true,
+        ))
+        await model.onEvent(.reportClicked)
+        #expect(await effects.next() == .report(nil))
+    }
+
+    @Test("an approval that is no longer listed offers Close")
+    func emptyOffersClose() async throws {
+        let model = try model(source(FakeApprovals(), listed: false))
+        var effects = model.effects.makeAsyncIterator()
+        await model.onEvent(.appeared)
+        #expect(model.state == .empty)
+        await model.onEvent(.closeClicked)
+        #expect(await effects.next() == .dismiss)
+    }
+
+    @Test("an approval kind this build does not know is unsupported, never a renewal")
+    func unknownKindIsUnsupported() async throws {
+        let surface = FakeApprovals()
+        let unknown = try review(kind: .unknown("kind_from_a_newer_release"))
+        let live = RenewalDetailSource(approvals: surface)
+        let model = model(
+            RenewalDetailSource(read: { _ in unknown }, approve: live.approve, deny: live.deny)
+        )
+        var effects = model.effects.makeAsyncIterator()
+        await model.onEvent(.appeared)
+        #expect(model.state == .unsupported)
+        await model.onEvent(.reviewAcknowledged)
+        await model.onEvent(.approveConfirmed)
+        #expect(await surface.approveCalls.isEmpty)
+        await model.onEvent(.closeClicked)
+        #expect(await effects.next() == .dismiss)
+    }
+
+    @Test("each known kind keeps its own kind and title, and an unknown kind maps to no model")
+    func kindsKeepTheirTitles() throws {
+        let mapper = mapper()
+        let renewalReview = try review(kind: .renew)
+        let waiverReview = try review(kind: .waiveFine)
+        let unknownReview = try review(kind: .unknown("kind_from_a_newer_release"))
+        let renewal = try #require(mapper.map(renewalReview, id: id))
+        let waiver = try #require(mapper.map(waiverReview, id: id))
+
+        #expect(renewal.kind == .renewal)
+        #expect(waiver.kind == .fineWaiver)
+        #expect(renewal.title != waiver.title)
+        #expect(mapper.map(unknownReview, id: id) == nil)
     }
 }
 """
@@ -278,16 +436,30 @@ notes = "Given an unacknowledged review, a deny and an approve are ignored with 
 [[methods.common]]
 name = "terminalCodes"
 visibility = "internal"
-signature = "@Test(arguments:) func terminalCodes(code: ErrorCode, expected: RenewalDetailUiState) async"
+signature = "@Test(arguments:) func terminalCodes(code: ErrorCode, expected: RenewalDetailUiState) async throws"
 returns = "Void"
 notes = "RENEWAL_TIME_BOX_ENDED becomes expired and RENEWAL_REQUEST_ALREADY_DECIDED becomes alreadyDecided, never failed."
 
 [[methods.common]]
 name = "interruptedDecisionReconciles"
 visibility = "internal"
-signature = "@Test func interruptedDecisionReconciles() async"
+signature = "@Test func interruptedDecisionReconciles() async throws"
 returns = "Void"
-notes = "A decision call that throws CancellationError re-reads the approval and leaves a fresh, unacknowledged review, never submitting."
+notes = "A decision call that throws CancellationError moves to loading and emits reconcile; the re-read the Route runs leaves a fresh, unacknowledged review, never submitting."
+
+[[methods.common]]
+name = "cancelledDecisionTaskReconciles"
+visibility = "internal"
+signature = "@Test func cancelledDecisionTaskReconciles() async throws"
+returns = "Void"
+notes = "A decision whose own task is cancelled still emits reconcile, and the re-read in a live task reads the approval a second time and leaves a fresh review."
+
+[[methods.common]]
+name = "staleReadKeepsTheDecision"
+visibility = "internal"
+signature = "@Test func staleReadKeepsTheDecision() async throws"
+returns = "Void"
+notes = "A Retry read held while a newer read, the acknowledgement and a deny complete answers last and leaves decided(.denied) on screen."
 
 [[methods.common]]
 name = "cancelledReadKeepsLoading"
@@ -306,9 +478,37 @@ notes = "An UNAUTHENTICATED refusal emits signInRequired and shows no failure te
 [[methods.common]]
 name = "nonRetryableFailureReports"
 visibility = "internal"
-signature = "@Test func nonRetryableFailureReports() async"
+signature = "@Test func nonRetryableFailureReports() async throws"
 returns = "Void"
 notes = "A non-retryable failure offers Report, which emits report with the failure's reference."
+
+[[methods.common]]
+name = "unknownRetryableCodeReports"
+visibility = "internal"
+signature = "@Test func unknownRetryableCodeReports() async throws"
+returns = "Void"
+notes = "A retryable error whose code the shared table does not know is failed with retryable and unknownCode, and Report emits report."
+
+[[methods.common]]
+name = "emptyOffersClose"
+visibility = "internal"
+signature = "@Test func emptyOffersClose() async throws"
+returns = "Void"
+notes = "An approval that is no longer listed becomes empty, and Close emits the one dismiss."
+
+[[methods.common]]
+name = "unknownKindIsUnsupported"
+visibility = "internal"
+signature = "@Test func unknownKindIsUnsupported() async throws"
+returns = "Void"
+notes = "An approval kind the build does not know becomes unsupported: no decision reaches the surface and Close emits dismiss."
+
+[[methods.common]]
+name = "kindsKeepTheirTitles"
+visibility = "internal"
+signature = "@Test func kindsKeepTheirTitles() throws"
+returns = "Void"
+notes = "The mapper keeps renewal and fine-waiver kinds with distinct titles and returns no model for an unknown kind."
 
 [[methods.common]]
 name = "model"
@@ -419,8 +619,9 @@ output_example = """
 //
 // ## Provides
 // - `RenewalDetailViewModelTests`: covers the acknowledged approve and deny, Close, the retryable
-//   load failure, the two terminal codes, an interrupted decision, a cancelled read, sign-in and
-//   Report
+//   load failure, the two terminal codes, an interrupted decision in a live or a cancelled task,
+//   an older read after a decision, a cancelled read, sign-in, Report for a non-retryable and an
+//   unknown retryable code, the empty Close and the approval kinds
 //
 // ## Related Files
 // - `../../../Sources/{Project}Feature{Feature}/ViewModels/RenewalDetailViewModel.swift`: the model
@@ -453,12 +654,40 @@ import {Project}Sdk
 @Suite("Renewal detail view model")
 @MainActor
 struct RenewalDetailViewModelTests {
+    /// Holds the first read until the test releases it, so a later read can finish first.
+    private actor ReadGate {
+        private var reads = 0
+        private var held: CheckedContinuation<Void, Never>?
+
+        func read() async {
+            reads += 1
+            guard reads == 1 else { return }
+            await withCheckedContinuation { held = $0 }
+        }
+
+        func isHolding() -> Bool { held != nil }
+
+        func release() {
+            held?.resume()
+            held = nil
+        }
+    }
+
+    /// Counts the reads a model makes.
+    private actor ReadCount {
+        private(set) var count: Int = 0
+
+        func record() { count += 1 }
+    }
+
     private let id = RenewalFixtures.approvalId
-    private let review: RenewalDetailSource.Review = (
-        amount: nil,
-        summary: "Test renewal",
-        requestedAt: Timestamp(unixMillis: 1_793_404_800_000),
-    )
+
+    /// One pending approval; the SDK's validating `Timestamp` initialiser throws, so a test
+    /// builds the value inside its own throwing body.
+    private func review(kind: ApprovalKind = .renew) throws -> RenewalDetailSource.Review {
+        let requestedAt = try Timestamp(unixMillis: 1_793_404_800_000)
+        return (kind: kind, amount: nil, summary: "Test renewal", requestedAt: requestedAt)
+    }
 
     private func mapper() -> RenewalReviewUiMapper {
         RenewalReviewUiMapper.live(
@@ -469,9 +698,12 @@ struct RenewalDetailViewModelTests {
     }
 
     /// The read is scripted; each decision goes to the SDK's fake, which records it.
-    private func source(_ surface: FakeApprovals, listed: Bool = true) -> RenewalDetailSource {
+    private func source(
+        _ surface: FakeApprovals,
+        listed: Bool = true,
+    ) throws -> RenewalDetailSource {
         let live = RenewalDetailSource(approvals: surface)
-        let review = review
+        let review = try review()
         return RenewalDetailSource(
             read: { _ in listed ? review : nil },
             approve: live.approve,
@@ -491,9 +723,9 @@ struct RenewalDetailViewModelTests {
 
     @Test("approving an acknowledged review keeps the outcome until Close")
     func approveSucceeds() async throws {
-        let lifetime = TestLifetime()
+        let lifetime = try TestLifetime()
         let surface = FakeApprovals()
-        let model = model(source(surface))
+        let model = try model(source(surface))
         var effects = model.effects.makeAsyncIterator()
 
         await model.onEvent(.appeared)
@@ -510,7 +742,7 @@ struct RenewalDetailViewModelTests {
     @Test("a decision before the review is acknowledged is ignored")
     func decisionNeedsAcknowledgement() async throws {
         let surface = FakeApprovals()
-        let model = model(source(surface))
+        let model = try model(source(surface))
         await model.onEvent(.appeared)
         await model.onEvent(.denyConfirmed)
         await model.onEvent(.approveConfirmed)
@@ -547,32 +779,99 @@ struct RenewalDetailViewModelTests {
             (ErrorCodes.renewalRequestAlreadyDecided, RenewalDetailUiState.alreadyDecided),
         ],
     )
-    func terminalCodes(code: ErrorCode, expected: RenewalDetailUiState) async {
+    func terminalCodes(code: ErrorCode, expected: RenewalDetailUiState) async throws {
         let surface = FakeApprovals()
         await surface.failNext(with: .conflict(code: code))
-        let model = model(source(surface))
+        let model = try model(source(surface))
         await model.onEvent(.appeared)
         await model.onEvent(.reviewAcknowledged)
         await model.onEvent(.denyConfirmed)
         #expect(model.state == expected)
     }
 
-    @Test("an interrupted decision re-reads the approval instead of staying submitting")
-    func interruptedDecisionReconciles() async {
+    @Test("an interrupted decision asks the Route to re-read instead of staying submitting")
+    func interruptedDecisionReconciles() async throws {
+        let review = try review()
         let model = model(
             RenewalDetailSource(
-                read: { [review] _ in review },
+                read: { _ in review },
                 approve: { _ in throw CancellationError() },
                 deny: { _ in throw CancellationError() },
             )
         )
+        var effects = model.effects.makeAsyncIterator()
         await model.onEvent(.appeared)
         await model.onEvent(.reviewAcknowledged)
         await model.onEvent(.approveConfirmed)
+        #expect(model.state == .loading)
+        #expect(await effects.next() == .reconcile)
+
+        await model.load()
         guard case .review(_, false) = model.state else {
             Issue.record("Expected a fresh, unacknowledged review")
             return
         }
+    }
+
+    @Test("a decision whose own task is cancelled still reconciles in the Route's live task")
+    func cancelledDecisionTaskReconciles() async throws {
+        let review = try review()
+        let reads = ReadCount()
+        let model = model(
+            RenewalDetailSource(
+                read: { _ in
+                    await reads.record()
+                    return review
+                },
+                approve: { _ in
+                    withUnsafeCurrentTask { $0?.cancel() }
+                    throw CancellationError()
+                },
+                deny: { _ in throw CancellationError() },
+            )
+        )
+        var effects = model.effects.makeAsyncIterator()
+        await model.onEvent(.appeared)
+        await model.onEvent(.reviewAcknowledged)
+        await Task { await model.onEvent(.approveConfirmed) }.value
+        #expect(model.state == .loading)
+        #expect(await effects.next() == .reconcile)
+
+        await model.load()
+        #expect(await reads.count == 2)
+        guard case .review(_, false) = model.state else {
+            Issue.record("Expected the reconciled, unacknowledged review")
+            return
+        }
+    }
+
+    @Test("an older read that answers after a decision leaves the decision on screen")
+    func staleReadKeepsTheDecision() async throws {
+        let gate = ReadGate()
+        let review = try review()
+        let live = RenewalDetailSource(approvals: FakeApprovals())
+        let model = model(
+            RenewalDetailSource(
+                read: { _ in
+                    await gate.read()
+                    return review
+                },
+                approve: live.approve,
+                deny: live.deny,
+            )
+        )
+        let older = Task { await model.onEvent(.retryClicked) }
+        while await !gate.isHolding() {
+            await Task.yield()
+        }
+        await model.onEvent(.retryClicked)
+        await model.onEvent(.reviewAcknowledged)
+        await model.onEvent(.denyConfirmed)
+        #expect(model.state == .decided(.denied))
+
+        await gate.release()
+        await older.value
+        #expect(model.state == .decided(.denied))
     }
 
     @Test("a cancelled read that throws leaves the loading state")
@@ -607,10 +906,10 @@ struct RenewalDetailViewModelTests {
     }
 
     @Test("a non-retryable failure offers Report with its reference")
-    func nonRetryableFailureReports() async {
+    func nonRetryableFailureReports() async throws {
         let surface = FakeApprovals()
         await surface.failNext(with: .codeRefused(code: ErrorCodes.validationFailed))
-        let model = model(source(surface))
+        let model = try model(source(surface))
         var effects = model.effects.makeAsyncIterator()
         await model.onEvent(.appeared)
         await model.onEvent(.reviewAcknowledged)
@@ -618,6 +917,66 @@ struct RenewalDetailViewModelTests {
         #expect(!model.state.isRetryable)
         await model.onEvent(.reportClicked)
         #expect(await effects.next() == .report(nil))
+    }
+
+    @Test("an unknown retryable code offers Retry and Report")
+    func unknownRetryableCodeReports() async throws {
+        let surface = FakeApprovals()
+        let unknown = ErrorCode("CODE_FROM_A_NEWER_RELEASE")
+        await surface.failNext(with: .unavailable(code: unknown))
+        let model = model(RenewalDetailSource(approvals: surface))
+        var effects = model.effects.makeAsyncIterator()
+        await model.load()
+        #expect(model.state == .failed(
+            message: CoreUIStrings.genericError,
+            retryable: true,
+            unknownCode: true,
+        ))
+        await model.onEvent(.reportClicked)
+        #expect(await effects.next() == .report(nil))
+    }
+
+    @Test("an approval that is no longer listed offers Close")
+    func emptyOffersClose() async throws {
+        let model = try model(source(FakeApprovals(), listed: false))
+        var effects = model.effects.makeAsyncIterator()
+        await model.onEvent(.appeared)
+        #expect(model.state == .empty)
+        await model.onEvent(.closeClicked)
+        #expect(await effects.next() == .dismiss)
+    }
+
+    @Test("an approval kind this build does not know is unsupported, never a renewal")
+    func unknownKindIsUnsupported() async throws {
+        let surface = FakeApprovals()
+        let unknown = try review(kind: .unknown("kind_from_a_newer_release"))
+        let live = RenewalDetailSource(approvals: surface)
+        let model = model(
+            RenewalDetailSource(read: { _ in unknown }, approve: live.approve, deny: live.deny)
+        )
+        var effects = model.effects.makeAsyncIterator()
+        await model.onEvent(.appeared)
+        #expect(model.state == .unsupported)
+        await model.onEvent(.reviewAcknowledged)
+        await model.onEvent(.approveConfirmed)
+        #expect(await surface.approveCalls.isEmpty)
+        await model.onEvent(.closeClicked)
+        #expect(await effects.next() == .dismiss)
+    }
+
+    @Test("each known kind keeps its own kind and title, and an unknown kind maps to no model")
+    func kindsKeepTheirTitles() throws {
+        let mapper = mapper()
+        let renewalReview = try review(kind: .renew)
+        let waiverReview = try review(kind: .waiveFine)
+        let unknownReview = try review(kind: .unknown("kind_from_a_newer_release"))
+        let renewal = try #require(mapper.map(renewalReview, id: id))
+        let waiver = try #require(mapper.map(waiverReview, id: id))
+
+        #expect(renewal.kind == .renewal)
+        #expect(waiver.kind == .fineWaiver)
+        #expect(renewal.title != waiver.title)
+        #expect(mapper.map(unknownReview, id: id) == nil)
     }
 }
 """
@@ -678,13 +1037,15 @@ struct RenewalDetailRouteIdentityTests {
         }
     }
 
-    private func dependencies(_ reads: ReadLog) -> RenewalsDependencies {
+    private func dependencies(_ reads: ReadLog) throws -> RenewalsDependencies {
         let surface = FakeApprovals()
         let live = RenewalDetailSource(approvals: surface)
+        let requestedAt = try Timestamp(unixMillis: 1_793_404_800_000)
         let review: RenewalDetailSource.Review = (
+            kind: .renew,
             amount: nil,
             summary: "Test renewal",
-            requestedAt: Timestamp(unixMillis: 1_793_404_800_000),
+            requestedAt: requestedAt,
         )
         return RenewalsDependencies(
             renewal: surface,
@@ -709,7 +1070,7 @@ struct RenewalDetailRouteIdentityTests {
     @Test("switching from approval A to B builds a new model that reads B")
     func switchingApprovalBuildsANewModel() async throws {
         let reads = ReadLog()
-        let dependencies = dependencies(reads)
+        let dependencies = try dependencies(reads)
         let first = try #require(ApprovalId(rawValue: "a"))
         let second = try #require(ApprovalId(rawValue: "b"))
         let host = SwiftUI.NSHostingView(rootView: Host(id: first, dependencies: dependencies))

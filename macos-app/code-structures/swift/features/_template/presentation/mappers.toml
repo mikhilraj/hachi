@@ -62,9 +62,11 @@ struct {Name}UiMapper: Sendable {
         )
     }
 
-    func map(_ model: {SdkModel}) -> {Name}UiModel {
-        {Name}UiModel(
-            title: UiText("{feature}_{screen}_title", bundle: .module),
+    func map(_ model: {SdkModel}) -> {Name}UiModel? {
+        guard let kind = Self.kind(model.kind) else { return nil }
+        return {Name}UiModel(
+            kind: kind,
+            title: Self.title(for: kind),
             summary: .plain(model.summary),
             amount: model.amount.map { UiText.plain(money.format($0)) }
                 ?? UiText("{feature}_{screen}_unpriced", bundle: .module),
@@ -101,6 +103,19 @@ struct {Name}UiMapper: Sendable {
         @unknown default: .unknown
         }
     }
+
+    private static func kind(_ kind: ApprovalKind) -> {Name}KindDisplay? {
+        if kind == .renew { return .renewal }
+        if kind == .waiveFine { return .fineWaiver }
+        return nil
+    }
+
+    private static func title(for kind: {Name}KindDisplay) -> UiText {
+        switch kind {
+        case .renewal: UiText("{feature}_{screen}_title", bundle: .module)
+        case .fineWaiver: UiText("{feature}_{screen}_title_fine_waiver", bundle: .module)
+        }
+    }
 }
 
 @MainActor
@@ -128,7 +143,9 @@ never builds a `DateFormatter` at a call site and never writes a format string. 
 source field under its true meaning: a request timestamp is presented as requested, never as a due
 date, the source's summary stays its own field, and an unpriced amount is the explicit unpriced
 label, never the summary in the amount's place. An SDK enum maps to
-a display enum in a private static function; the `unknown` case is mandatory. The error table
+a display enum in a private static function; the `unknown` case is mandatory. The approval's kind
+is kept: each kind the build knows has its own display kind and title, and a kind it does not know
+maps to nil, which the model shows as `unsupported`, never as a renewal. The error table
 delegates every code it does not own to the shared `ErrorMessageMapper`, so there is one full table.
 The mapper logs nothing: the view model logs once.
 """
@@ -162,16 +179,23 @@ constructor_pattern = "the feature dependencies build the live mapper; a test bu
 [[methods.common]]
 name = "map"
 visibility = "internal"
-signature = "func map(_ model: {SdkModel}) -> {Name}UiModel"
-returns = "the display model"
-notes = "One read model to one UiModel; every formatted field comes from a formatter, never from string interpolation, and a missing amount is the explicit unpriced label."
+signature = "func map(_ model: {SdkModel}) -> {Name}UiModel?"
+returns = "the display model, or nil for an approval kind the build does not know"
+notes = "One read model to one UiModel that keeps the approval's kind; every formatted field comes from a formatter, never from string interpolation, a missing amount is the explicit unpriced label, and an unknown kind returns nil so the model shows unsupported, never a renewal."
 
 [[methods.common]]
 name = "map"
 visibility = "internal"
 signature = "func map(_ error: SdkError, correlationId: CorrelationId? = nil) -> UiText"
 returns = "the user-facing text"
-notes = "The error table's entry: a registry code maps to error_{code_lower}, a feature override wins, and an unknown code maps to a generic sentence; the short correlation reference travels in the caption ErrorMessageMapper.caption(for:) builds, never in the sentence."
+notes = "The error table's entry: a feature override wins, every registry code has its default row error_{code_lower} in the shared catalog, and an unknown code maps to a generic sentence; the short correlation reference travels in the caption ErrorMessageMapper.caption(for:) builds, never in the sentence."
+
+[[methods.common]]
+name = "knows"
+visibility = "public"
+signature = "func knows(_ code: ErrorCode) -> Bool"
+returns = "true when the code has an override or a registry row"
+notes = "The model asks it once per failure: a code the table does not know offers Report beside any Retry, whatever its retryable flag."
 
 [[methods.common]]
 name = "status"
@@ -270,14 +294,16 @@ review = "a reverse mapping, an unhandled SDK case or a literal sentence is a bl
 [test_expectations]
 files = [
     "the mapper test covers every SDK status and the unknown case",
-    "the error test covers a known code, a feature override and an unknown code",
+    "the error test covers every registry code's row, a feature override and an unknown code",
+    "the mapper test covers each known approval kind and an unknown kind mapping to no model",
     "the hidden-backend-text test asserts the message never reaches the UiText",
 ]
 
 [edge_cases]
 cases = [
     "an SDK enum case added after this build maps to the display's unknown case",
-    "an unknown error code shows the generic message and a short correlation reference",
+    "an unknown error code shows the generic message, a short correlation reference and Report",
+    "an approval kind added after this build maps to no review model and the window shows unsupported",
     "a feature override exists for one code and the shared table covers the rest",
     "a zero amount formats as a zero value, not as an empty string",
     "an unpriced amount maps to the unpriced label; the summary keeps its own field",
@@ -327,24 +353,26 @@ import {Project}Sdk
 
 /// Maps one renewal read model to the review UiModel.
 ///
-/// Purpose: The only production constructor of `RenewalReviewUiModel`. It formats the fine through
-/// `MoneyFormatter`, presents the request time through the feature's date formatter as requested,
-/// keeps the source's summary separate, maps a recorded decision and a loan's renewal count to
-/// their display values and keeps the approval id as a display string. It is pure and holds no
-/// surface.
+/// Purpose: The only production constructor of `RenewalReviewUiModel`. It keeps the approval's
+/// kind, formats the fine through `MoneyFormatter`, presents the request time through the
+/// feature's date formatter as requested, keeps the source's summary separate, maps a recorded
+/// decision and a loan's renewal count to their display values and keeps the approval id as a
+/// display string. It is pure and holds no surface.
 ///
-/// Inputs: `RenewalDetailSource.Review`, the public fields of one pending renewal
-/// (`PendingApproval` carries no due date); `ApprovalDecision`; the desk's `LoanSummary`.
+/// Inputs: `RenewalDetailSource.Review`, the public fields of one pending approval, its kind
+/// included (`PendingApproval` carries no due date); `ApprovalDecision`; the desk's `LoanSummary`.
 ///
 /// Outputs:
-/// - `title`: a catalog key
+/// - `kind`: `RenewalKindDisplay`, or no model at all for a kind the build does not know
+/// - `title`: the kind's catalog key
 /// - `summary`: the source's summary as plain text
 /// - `amount`: `MoneyFormatter.format(_:)` output, or `renewals_detail_unpriced` when unpriced
 /// - `requestedAt`: `renewals_detail_requested_at` with `RenewalDateFormatter.format(_:)` output
 /// - `status`: `RenewalStatusDisplay`
 /// - `identifier`: the approval id's raw value
 ///
-/// Errors: none; a decision the build does not know maps to `.unknown`.
+/// Errors: none; a decision the build does not know maps to `.unknown`, and a kind it does not know
+/// maps to nil, which the model shows as `.unsupported`.
 ///
 /// Purity: no state, no I/O, no `Locale.current`.
 ///
@@ -377,10 +405,13 @@ struct RenewalReviewUiMapper: Sendable {
         )
     }
 
-    /// Maps one pending renewal to its display model.
-    func map(_ review: RenewalDetailSource.Review, id: ApprovalId) -> RenewalReviewUiModel {
-        RenewalReviewUiModel(
-            title: UiText("renewals_detail_title", bundle: .module),
+    /// Maps one pending approval to its display model, or nil for a kind this build cannot
+    /// present, which the model shows as unsupported rather than as a renewal.
+    func map(_ review: RenewalDetailSource.Review, id: ApprovalId) -> RenewalReviewUiModel? {
+        guard let kind = Self.kind(review.kind) else { return nil }
+        return RenewalReviewUiModel(
+            kind: kind,
+            title: Self.title(for: kind),
             summary: .plain(review.summary),
             amount: review.amount.map { UiText.plain(money.format($0)) }
                 ?? UiText("renewals_detail_unpriced", bundle: .module),
@@ -408,6 +439,21 @@ struct RenewalReviewUiMapper: Sendable {
             bundle: .module,
             arguments: [.count(Int64(loan.renewedCount))],
         )
+    }
+
+    /// The display kind of an SDK approval kind; nil for a kind this build does not know.
+    private static func kind(_ kind: ApprovalKind) -> RenewalKindDisplay? {
+        if kind == .renew { return .renewal }
+        if kind == .waiveFine { return .fineWaiver }
+        return nil
+    }
+
+    /// The window title of one kind, a catalog key.
+    private static func title(for kind: RenewalKindDisplay) -> UiText {
+        switch kind {
+        case .renewal: UiText("renewals_detail_title", bundle: .module)
+        case .fineWaiver: UiText("renewals_detail_title_fine_waiver", bundle: .module)
+        }
     }
 }
 
@@ -461,6 +507,7 @@ core_output_example = """
 // ## Provides
 // - `ErrorMessageMapper`: the registry-code table
 // - `ErrorMessageMapper.map(_:correlationId:)`: `SdkError` to `UiText`
+// - `ErrorMessageMapper.knows(_:)`: whether a code has an override or a registry row
 // - `ErrorMessageMapper.caption(for:)`: the short correlation reference caption
 //
 // ## Related Files
@@ -486,16 +533,19 @@ import {Project}Sdk
 
 /// The one registry-code-to-text table.
 ///
-/// Purpose: Turns an `SdkError` into the text a window shows. Every registry code has an
-/// `error_{code_lower}` entry; a feature override is consulted first; an unknown code maps to a
-/// generic sentence, while the short correlation reference is a separate caption beside the
-/// window's Report action. The backend's message is never used, logged or stored.
+/// Purpose: Turns an `SdkError` into the text a window shows. A feature override is consulted
+/// first; otherwise every code has its default row, the `error_{code_lower}` key the shared
+/// catalog holds for each code of the stack and product registries, so a registry code such as
+/// `VALIDATION_FAILED` never falls back to the generic text. A code with no row is unknown: it maps
+/// to a generic sentence, `knows(_:)` reports it so the window offers Report, and the short
+/// correlation reference is a separate caption beside that action. The backend's message is never
+/// used, logged or stored.
 ///
 /// Inputs: `SdkError`, with its code and retryable flag, and the correlation id the failing call
 /// supplied, when it supplied one.
 ///
-/// Outputs: `UiText`, a catalog key, and `caption(for:)`, the first six characters of the
-/// reference.
+/// Outputs: `UiText`, a catalog key; `knows(_:)`, whether a code has a row; and `caption(for:)`,
+/// the first six characters of the reference.
 ///
 /// Errors: none; an unmapped code is not a failure of the mapper.
 ///
@@ -513,26 +563,43 @@ import {Project}Sdk
 public struct ErrorMessageMapper: Sendable {
     private let overrides: [ErrorCode: UiText]
 
+    /// The catalog key prefix of a code's default row, `error_{code_lower}`.
+    private static let rowPrefix = "error_"
+
+    /// The value a catalog lookup returns for a key the catalog does not hold.
+    private static let missingRow = "#missing-error-row#"
+
     public init(overrides: [ErrorCode: UiText] = [:]) {
         self.overrides = overrides
     }
 
-    /// Maps one error to the text the window shows; an unknown code is a generic sentence, which
-    /// points at the reference caption when the failing call supplied a correlation id.
+    /// Maps one error to the text the window shows: the override, else the code's registry row;
+    /// an unknown code is a generic sentence, which points at the reference caption when the
+    /// failing call supplied a correlation id.
     public func map(_ error: SdkError, correlationId: CorrelationId? = nil) -> UiText {
         if let override = overrides[error.code] {
             return override
         }
-        switch error.code {
-        case ErrorCodes.renewalTimeBoxEnded:
-            return UiText("error_renewal_time_box_ended", bundle: CoreUIStrings.bundle)
-        case ErrorCodes.backendUnavailable:
-            return UiText("error_backend_unavailable", bundle: CoreUIStrings.bundle)
-        default:
-            return correlationId == nil
-                ? CoreUIStrings.genericError
-                : UiText("error_unknown", bundle: CoreUIStrings.bundle)
+        if let key = Self.registryRow(for: error.code) {
+            return UiText(key, bundle: CoreUIStrings.bundle)
         }
+        return correlationId == nil
+            ? CoreUIStrings.genericError
+            : UiText("error_unknown", bundle: CoreUIStrings.bundle)
+    }
+
+    /// Whether the table has a row for the code, an override or its registry row; a code it does
+    /// not know offers Report beside any Retry.
+    public func knows(_ code: ErrorCode) -> Bool {
+        overrides[code] != nil || Self.registryRow(for: code) != nil
+    }
+
+    /// The code's `error_{code_lower}` key when the shared catalog holds it, which it does for
+    /// every registry code; nil for a code no registry names.
+    private static func registryRow(for code: ErrorCode) -> String? {
+        let key = rowPrefix + code.rawValue.lowercased()
+        let value = CoreUIStrings.bundle.localizedString(forKey: key, value: missingRow, table: nil)
+        return value == missingRow ? nil : key
     }
 
     /// The caption beside an unknown error: the first six characters of its correlation id.

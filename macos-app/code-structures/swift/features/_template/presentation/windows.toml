@@ -55,7 +55,7 @@ mutability = "immutable"
 body = """
 struct {Screen}Route: View {
     @State private var model: {Screen}ViewModel
-    @State private var eventTasks: [Task<Void, Never>] = []
+    @State private var events = EventTasks()
     @SwiftUI.Environment(\\.theme) private var theme
     private let callbacks: {Feature}Callbacks
 
@@ -71,10 +71,12 @@ struct {Screen}Route: View {
     }
 
     var body: some View {
+        let model = self.model
+        let events = self.events
         {Screen}Screen(
             state: model.state,
             onEvent: { event in
-                eventTasks.append(Task { await model.onEvent(event) })
+                events.run { await model.onEvent(event) }
             },
             callbacks: callbacks,
         )
@@ -86,10 +88,8 @@ struct {Screen}Route: View {
             .modifier(ObserveEffects(model.effects) { effect in
                 await run(effect)
             })
-            .onDisappear {
-                eventTasks.forEach { $0.cancel() }
-                eventTasks.removeAll()
-            }
+            .onAppear { events.open() }
+            .onDisappear { events.close() }
     }
 
     private func run(_ effect: {Screen}UiEffect) async {
@@ -98,14 +98,16 @@ struct {Screen}Route: View {
             callbacks.onBack()
         case .openLoan(let loanId):
             callbacks.onLoan(loanId)
-        case .openLink(let url, let expectedHost):
-            LinkLauncher.open(url, expectedHost: expectedHost)
+        case .openLink(let url, let expectedOrigin):
+            LinkLauncher.open(url, expectedOrigin: expectedOrigin)
         case .showMessage(let message):
             await model.onEvent(.bannerShown(message))
         case .signInRequired:
             callbacks.onSignInRequired()
         case .report(let reference):
             callbacks.onReport(reference)
+        case .reconcile:
+            await model.load()
         }
     }
 }
@@ -181,7 +183,13 @@ struct {Screen}Screen: View {
                     onEvent: onEvent,
                 )
             case .empty:
-                {Screen}EmptyState()
+                {Screen}Outcome(onEvent: onEvent) {
+                    Text("{feature}_detail_empty", bundle: .module)
+                }
+            case .unsupported:
+                {Screen}Outcome(onEvent: onEvent) {
+                    Text("{feature}_detail_unsupported", bundle: .module)
+                }
             case .submitting:
                 ProgressView()
                     .controlSize(.small)
@@ -198,11 +206,12 @@ struct {Screen}Screen: View {
                 {Screen}Outcome(onEvent: onEvent) {
                     Text("{feature}_detail_already_decided", bundle: .module)
                 }
-            case .failed(let message, let retryable, let reference):
+            case .failed(let message, let retryable, let reference, let unknownCode):
                 {Screen}ErrorState(
                     message: message,
                     retryable: retryable,
                     reference: reference,
+                    unknownCode: unknownCode,
                     onEvent: onEvent,
                 )
             }
@@ -258,7 +267,7 @@ private struct {Screen}Content: View {
     }
 }
 
-private struct DecisionHoldControl: View {
+struct DecisionHoldControl: View {
     let label: UiText
     let isPrimary: Bool
     let identifier: String
@@ -269,6 +278,7 @@ private struct DecisionHoldControl: View {
     @State private var progress = 0.0
     @State private var isArmed = false
     @State private var keyHold: Task<Void, Never>?
+    @State private var keyHoldPercent: Int?
 
     private var holdSeconds: Double {
         Double({Feature}PresentationConstants.holdDurationMilliseconds) / 1_000
@@ -304,14 +314,27 @@ private struct DecisionHoldControl: View {
             .accessibilityElement(children: .ignore)
             .accessibilityAddTraits(.isButton)
             .accessibilityLabel(Text(label))
-            .accessibilityValue(
-                isArmed
-                    ? Text("{feature}_detail_hold_armed", bundle: .module)
-                    : Text("{feature}_detail_hold_hint", bundle: .module)
-            )
+            .accessibilityValue(accessibleValue)
             .accessibilityAction { activate() }
             .accessibilityIdentifier(identifier)
             .disabled(!isEnabled)
+            .onDisappear { cancelKeyHold() }
+    }
+
+    private var accessibleValue: Text {
+        if let keyHoldPercent {
+            Text(
+                UiText(
+                    "{feature}_detail_hold_progress",
+                    bundle: .module,
+                    arguments: [.count(Int64(keyHoldPercent))],
+                )
+            )
+        } else if isArmed {
+            Text("{feature}_detail_hold_armed", bundle: .module)
+        } else {
+            Text("{feature}_detail_hold_hint", bundle: .module)
+        }
     }
 
     private func activate() {
@@ -325,10 +348,16 @@ private struct DecisionHoldControl: View {
 
     private func startKeyHold() {
         guard isEnabled, keyHold == nil else { return }
+        let steps = {Feature}PresentationConstants.holdProgressSteps
+        let stepSeconds = holdSeconds / Double(steps)
         withAnimation(.linear(duration: holdSeconds)) { progress = 1 }
+        keyHoldPercent = 0
         keyHold = Task {
-            try? await Task.sleep(for: .seconds(holdSeconds))
-            guard !Task.isCancelled else { return }
+            for step in 1...steps {
+                try? await Task.sleep(for: .seconds(stepSeconds))
+                guard !Task.isCancelled else { return }
+                keyHoldPercent = step * 100 / steps
+            }
             complete()
         }
     }
@@ -336,11 +365,13 @@ private struct DecisionHoldControl: View {
     private func cancelKeyHold() {
         keyHold?.cancel()
         keyHold = nil
+        keyHoldPercent = nil
         withAnimation { progress = 0 }
     }
 
     private func complete() {
         keyHold = nil
+        keyHoldPercent = nil
         progress = 0
         isArmed = false
         guard isEnabled else { return }
@@ -377,6 +408,7 @@ private struct {Screen}ErrorState: View {
     let message: UiText
     let retryable: Bool
     let reference: CorrelationId?
+    let unknownCode: Bool
     let onEvent: ({Screen}UiEvent) -> Void
 
     @SwiftUI.Environment(\\.theme) private var theme
@@ -389,13 +421,16 @@ private struct {Screen}ErrorState: View {
                     .font(theme.typography.caption)
                     .foregroundStyle(theme.colors.textMuted)
             }
-            if retryable {
-                {Project}Button(role: .secondary, action: { onEvent(.retryClicked) }) {
-                    Text(CoreUIStrings.retry)
+            HStack(spacing: theme.spacing.sm) {
+                if retryable {
+                    {Project}Button(role: .secondary, action: { onEvent(.retryClicked) }) {
+                        Text(CoreUIStrings.retry)
+                    }
                 }
-            } else {
-                {Project}Button(role: .secondary, action: { onEvent(.reportClicked) }) {
-                    Text(CoreUIStrings.report)
+                if !retryable || unknownCode {
+                    {Project}Button(role: .secondary, action: { onEvent(.reportClicked) }) {
+                        Text(CoreUIStrings.report)
+                    }
                 }
             }
         }
@@ -411,10 +446,13 @@ the event sink to the Screen. It never computes a display value and never calls 
 Screen takes values and closures only, so it renders from a preview or a snapshot with no graph.
 A panel is a third file: `{Name}Panel.swift` is a stateless view the Route presents with
 `.sheet(item:)` or `{Project}CoreUI`'s PanelController; it is never a second window. A decision
-control is `DecisionHoldControl`: the review checkbox enables it, a 600 ms hold (Space held, or
-two activations from an assistive technology) raises the intent, and a click alone never does.
-The Route runs each event in its own task and never cancels an earlier event's task; it cancels
-them all when the window disappears.
+control is `DecisionHoldControl`, shared by the Screen and the decision panel: the review
+checkbox enables it, a 600 ms hold (Space held, or two activations from an assistive technology)
+raises the intent, a click alone never does, and its key task ends when the control disappears.
+The Route runs each event in its own task through `{Project}CoreUI`'s `EventTasks`, never cancels
+an earlier event's task and drops a finished task's handle; when the window disappears it cancels
+the running tasks and refuses every later event, so a timer that outlives its window never
+decides.
 """
 
 [attributes]
@@ -506,7 +544,7 @@ hierarchy. The effect loop never starts a second consumer; two loops would run a
 style = "constructor parameter: the destination builder passes the feature dependencies struct"
 model = "the Route creates its model; the model receives the feature dependencies and the route argument"
 launchers = [
-    "openLink: {Project}CoreUI's LinkLauncher.open(_:expectedHost:), which validates https and the expected host",
+    "openLink: {Project}CoreUI's LinkLauncher.open(_:expectedOrigin:), which validates https and the expected origin's scheme, host and effective port",
     "dismiss: the SwiftUI environment action or callback for a close effect",
     "no AppKit type: the window seam is {Project}CoreUI's WindowAccessor, LinkLauncher and PanelController",
 ]
@@ -635,7 +673,8 @@ cases = [
     "a retryable failure shows Retry; a non-retryable failure shows no retry affordance",
     "an empty state shows the one action that changes it, never a blank window",
     "a dismiss effect runs once, even if the view rebuilds",
-    "a link effect opens the system browser through {Project}CoreUI's LinkLauncher (verifying https and expectedHost) and never an in-app web view",
+    "a link effect opens the system browser through {Project}CoreUI's LinkLauncher (verifying https and the expected origin's scheme, host and effective port) and never an in-app web view",
+    "a hold or a timer that completes after the window disappeared decides nothing: the Route's EventTasks refuses every event once closed",
     "the Screen renders with no model and no graph, so a snapshot test needs only a state value",
     "a long loan title truncates at two lines in the list and wraps fully in the detail",
     "Reduce Motion removes the effect transition but not the state change",
@@ -659,7 +698,7 @@ output_example = """
 // - `RenewalDetailRoute`: the stateful entry wired by the renewals destination builder
 // - `RenewalHistoryRoute`: the read-only destination for one loan's renewal history
 // - `RenewalDetailScreen`: the stateless window content rendered from `RenewalDetailUiState`
-// - `DecisionHoldControl`: the private hold-to-decide control and its accessible equivalents
+// - `DecisionHoldControl`: the hold-to-decide control the screen and the decision panel share
 //
 // ## Related Files
 // - `../ViewModels/RenewalDetailViewModel.swift`: the state and intent entry point
@@ -718,13 +757,16 @@ import {Project}Sdk
 /// Restoration: the frame and the last route are restored; the acknowledgement is not, because a
 /// sign-off always starts unacknowledged.
 ///
-/// State: the model is `@State`; the UiState is the model's, and the effect loop is the only
-/// subscription this view owns. The builder keys the Route with `.id(argument)`, so another
-/// approval gets a new Route and a new model, never the previous approval's model.
+/// State: the model and the event sink are `@State`; the UiState is the model's, and the effect
+/// loop is the only subscription this view owns. The builder keys the Route with `.id(argument)`,
+/// so another approval gets a new Route, model and sink, never the previous approval's.
 ///
-/// Concurrency: main-actor isolated; each event runs in its own task, a new event never cancels an
-/// earlier one (the model's state guard ignores a duplicate decision), and every event task and
-/// the two `.task` modifiers are cancelled with the view.
+/// Concurrency: main-actor isolated; each event runs in its own `EventTasks` task, a new event
+/// never cancels an earlier one (the model's state guard ignores a duplicate decision), and a
+/// finished task drops its handle. On disappearance the sink cancels the running tasks and refuses
+/// every later event, so a hold timer that fires after the window left never reaches its model.
+/// The two `.task` modifiers end with the view; the effect loop also runs the re-read an
+/// interrupted decision asks for.
 ///
 /// Accessibility: the Route renders nothing itself; the Screen owns semantics. `privacySensitive`
 /// redacts the approval in the app switcher.
@@ -743,7 +785,7 @@ import {Project}Sdk
 /// Related_tickets: N/A
 struct RenewalDetailRoute: View {
     @State private var model: RenewalDetailViewModel
-    @State private var eventTasks: [Task<Void, Never>] = []
+    @State private var events = EventTasks()
     @SwiftUI.Environment(\\.theme) private var theme
     private let callbacks: RenewalsCallbacks
 
@@ -759,10 +801,12 @@ struct RenewalDetailRoute: View {
     }
 
     var body: some View {
+        let model = self.model
+        let events = self.events
         RenewalDetailScreen(
             state: model.state,
             onEvent: { event in
-                eventTasks.append(Task { await model.onEvent(event) })
+                events.run { await model.onEvent(event) }
             },
             callbacks: callbacks,
         )
@@ -776,10 +820,8 @@ struct RenewalDetailRoute: View {
             .modifier(ObserveEffects(model.effects) { effect in
                 await run(effect)
             })
-            .onDisappear {
-                eventTasks.forEach { $0.cancel() }
-                eventTasks.removeAll()
-            }
+            .onAppear { events.open() }
+            .onDisappear { events.close() }
     }
 
     /// Performs one effect; the switch is exhaustive over the effect cases.
@@ -789,14 +831,16 @@ struct RenewalDetailRoute: View {
             callbacks.onBack()
         case .openLoan(let loanId):
             callbacks.onLoan(loanId)
-        case .openLink(let url, let expectedHost):
-            LinkLauncher.open(url, expectedHost: expectedHost)
+        case .openLink(let url, let expectedOrigin):
+            LinkLauncher.open(url, expectedOrigin: expectedOrigin)
         case .showMessage(let message):
             await model.onEvent(.bannerShown(message))
         case .signInRequired:
             callbacks.onSignInRequired()
         case .report(let reference):
             callbacks.onReport(reference)
+        case .reconcile:
+            await model.load()
         }
     }
 }
@@ -862,35 +906,37 @@ struct RenewalHistoryRoute: View {
 /// Renders one renewal and collects an explicit, two-step decision.
 ///
 /// Purpose: The stateless half of the window. One branch per `RenewalDetailUiState` case: the
-/// loading indicator, the review with the summary, the amount or the unpriced label and the
-/// request date, the submitting indicator, the decided status, the expired and already-decided
-/// outcomes, the empty state and the failed state with Retry or Report. A decision takes the
-/// review checkbox first and then a 600 ms hold, or its keyboard or assistive equivalent, so no
-/// renewal is decided by a single accidental click.
+/// loading indicator, the review with the kind's title, the summary, the amount or the unpriced
+/// label and the request date, the submitting indicator, the decided status, the expired,
+/// already-decided, unsupported-kind and empty outcomes with Close, and the failed state with
+/// Retry, Report or both. A decision takes the review checkbox first and then a 600 ms hold, or
+/// its keyboard or assistive equivalent, so no sign-off is decided by a single accidental click.
 ///
 /// Parameters:
 /// - `state: RenewalDetailUiState`: the whole rendering input
 /// - `onEvent: (RenewalDetailUiEvent) -> Void`: raises review, the two held decisions, retry,
-///   report and close
+///   report and close; Close is offered on every outcome, the empty state included
 /// - `callbacks: RenewalsCallbacks`: back and open-loan navigation
 ///
 /// Window Chrome: none: the Route sets it.
 ///
-/// State: stateless. The hold's progress, its arming and its key task are `@State` inside the
-/// private `DecisionHoldControl`; the renewal and the review gate are hoisted in the model.
+/// State: stateless. The hold's progress, its arming and its key task are `@State` inside
+/// `DecisionHoldControl`, which ends its key task when it disappears; the renewal and the review
+/// gate are hoisted in the model.
 ///
 /// Rendering: `.loading`, `.review`, `.submitting`, `.decided`, `.expired`, `.alreadyDecided`,
-/// `.empty` and `.failed`, in that order.
+/// `.unsupported`, `.empty` and `.failed`, in that order.
 ///
 /// Accessibility: the review checkbox carries `RenewalsTags.reviewButton`; each decision control
-/// is one button element with its label, a value that states the hold or the armed second step,
-/// and a default action that arms on the first activation and decides on the second, the
-/// VoiceOver and Switch Control equivalent; Space held for the hold is the keyboard equivalent. A
-/// disabled control states why through its value.
+/// is one button element with its label, a value that states the hint, the keyboard hold's
+/// progress or the armed second step, and a default action that arms on the first activation and
+/// decides on the second, the VoiceOver and Switch Control equivalent; Space held for the hold is
+/// the keyboard equivalent. A disabled control states why through its value.
 ///
 /// Strings & Tokens: `renewals_detail_approve`, `renewals_detail_deny`,
 /// `renewals_detail_review_hint`, `renewals_detail_review_acknowledge`,
-/// `renewals_detail_hold_hint`, `renewals_detail_hold_armed`, `renewals_detail_already_decided`,
+/// `renewals_detail_hold_hint`, `renewals_detail_hold_progress`, `renewals_detail_hold_armed`,
+/// `renewals_detail_already_decided`, `renewals_detail_unsupported`,
 /// `renewals_error_renewal_time_box_ended`, `renewals_detail_empty`, `CoreUIStrings.retry`,
 /// `CoreUIStrings.report`, `CoreUIStrings.close`; tokens `theme.spacing.xs`, `theme.spacing.sm`,
 /// `theme.spacing.md`, `theme.spacing.lg`, `theme.typography.headline`, `theme.typography.body`,
@@ -901,7 +947,8 @@ struct RenewalHistoryRoute: View {
 ///
 /// Previews: `Previews/RenewalDetailPreviews.swift` (under `#if DEBUG`) renders every case:
 /// loading, review unacknowledged and acknowledged, submitting, decided, expired, already decided,
-/// empty, a retryable failure and a non-retryable failure with its reference.
+/// unsupported, empty, a retryable failure, a retryable unknown failure with Retry and Report, and
+/// a non-retryable failure with its reference.
 ///
 /// Created_on: 5th-Nov-2026
 /// Created_by: Rusty
@@ -942,10 +989,21 @@ struct RenewalDetailScreen: View {
                 outcome {
                     Text("renewals_detail_already_decided", bundle: .module)
                 }
+            case .unsupported:
+                outcome {
+                    Text("renewals_detail_unsupported", bundle: .module)
+                }
             case .empty:
-                Text("renewals_detail_empty", bundle: .module)
-            case .failed(let message, let retryable, let reference):
-                failure(message, retryable: retryable, reference: reference)
+                outcome {
+                    Text("renewals_detail_empty", bundle: .module)
+                }
+            case .failed(let message, let retryable, let reference, let unknownCode):
+                failure(
+                    message,
+                    retryable: retryable,
+                    reference: reference,
+                    unknownCode: unknownCode,
+                )
             }
         }
         .frame(minWidth: theme.sizes.windowMinimumWidth)
@@ -1001,7 +1059,7 @@ struct RenewalDetailScreen: View {
         .padding(theme.spacing.lg)
     }
 
-    /// A terminal outcome: its status or message, then the one Close action.
+    /// An outcome: its status or message, then the one Close action, which emits `.dismiss`.
     private func outcome<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
         VStack(spacing: theme.spacing.md) {
             content()
@@ -1012,12 +1070,15 @@ struct RenewalDetailScreen: View {
         .padding(theme.spacing.lg)
     }
 
-    /// The failed branch: the text, the short reference caption and Retry or Report.
+    /// The failed branch: the text, the short reference caption, Retry when the error is
+    /// retryable and Report when it is not or when its code is unknown, so an unknown retryable
+    /// error offers both.
     @ViewBuilder
     private func failure(
         _ message: UiText,
         retryable: Bool,
         reference: CorrelationId?,
+        unknownCode: Bool,
     ) -> some View {
         VStack(spacing: theme.spacing.sm) {
             Text(message)
@@ -1026,13 +1087,16 @@ struct RenewalDetailScreen: View {
                     .font(theme.typography.caption)
                     .foregroundStyle(theme.colors.textMuted)
             }
-            if retryable {
-                {Project}Button(role: .secondary, action: { onEvent(.retryClicked) }) {
-                    Text(CoreUIStrings.retry)
+            HStack(spacing: theme.spacing.sm) {
+                if retryable {
+                    {Project}Button(role: .secondary, action: { onEvent(.retryClicked) }) {
+                        Text(CoreUIStrings.retry)
+                    }
                 }
-            } else {
-                {Project}Button(role: .secondary, action: { onEvent(.reportClicked) }) {
-                    Text(CoreUIStrings.report)
+                if !retryable || unknownCode {
+                    {Project}Button(role: .secondary, action: { onEvent(.reportClicked) }) {
+                        Text(CoreUIStrings.report)
+                    }
                 }
             }
         }
@@ -1044,9 +1108,11 @@ struct RenewalDetailScreen: View {
 ///
 /// Purpose: A press held for `RenewalsPresentationConstants.holdDurationMilliseconds` completes the
 /// decision and a release before then cancels it; the fill shows the progress while it is held.
-/// Space held for the same time is the keyboard equivalent. For VoiceOver and Switch Control the
-/// default action arms the control on the first activation and decides on the second, and the
-/// value announces the armed step. A click alone never decides.
+/// Space held for the same time is the keyboard equivalent, and its progress is the accessible
+/// value in `holdProgressSteps` steps. For VoiceOver and Switch Control the default action arms
+/// the control on the first activation and decides on the second, and the value announces the
+/// armed step. A click alone never decides, and the key task ends when the control disappears, so
+/// a hold started on one approval never decides another after the window switches.
 ///
 /// Created_on: 5th-Nov-2026
 /// Created_by: Rusty
@@ -1056,7 +1122,7 @@ struct RenewalDetailScreen: View {
 /// Review_date: N/A
 /// Domain_expert: Product Owner
 /// Related_tickets: N/A
-private struct DecisionHoldControl: View {
+struct DecisionHoldControl: View {
     let label: UiText
     let isPrimary: Bool
     let identifier: String
@@ -1067,6 +1133,7 @@ private struct DecisionHoldControl: View {
     @State private var progress = 0.0
     @State private var isArmed = false
     @State private var keyHold: Task<Void, Never>?
+    @State private var keyHoldPercent: Int?
 
     private var holdSeconds: Double {
         Double(RenewalsPresentationConstants.holdDurationMilliseconds) / 1_000
@@ -1102,14 +1169,28 @@ private struct DecisionHoldControl: View {
             .accessibilityElement(children: .ignore)
             .accessibilityAddTraits(.isButton)
             .accessibilityLabel(Text(label))
-            .accessibilityValue(
-                isArmed
-                    ? Text("renewals_detail_hold_armed", bundle: .module)
-                    : Text("renewals_detail_hold_hint", bundle: .module)
-            )
+            .accessibilityValue(accessibleValue)
             .accessibilityAction { activate() }
             .accessibilityIdentifier(identifier)
             .disabled(!isEnabled)
+            .onDisappear { cancelKeyHold() }
+    }
+
+    /// The keyboard hold's progress while Space is held, the armed second step, or the hint.
+    private var accessibleValue: Text {
+        if let keyHoldPercent {
+            Text(
+                UiText(
+                    "renewals_detail_hold_progress",
+                    bundle: .module,
+                    arguments: [.count(Int64(keyHoldPercent))],
+                )
+            )
+        } else if isArmed {
+            Text("renewals_detail_hold_armed", bundle: .module)
+        } else {
+            Text("renewals_detail_hold_hint", bundle: .module)
+        }
     }
 
     /// The assistive two-step: the first activation arms, the second decides.
@@ -1122,24 +1203,35 @@ private struct DecisionHoldControl: View {
         }
     }
 
+    /// Starts the keyboard hold: the progress steps are the accessible value, and only a task
+    /// that was never cancelled decides once the last step completes.
     private func startKeyHold() {
         guard isEnabled, keyHold == nil else { return }
+        let steps = RenewalsPresentationConstants.holdProgressSteps
+        let stepSeconds = holdSeconds / Double(steps)
         withAnimation(.linear(duration: holdSeconds)) { progress = 1 }
+        keyHoldPercent = 0
         keyHold = Task {
-            try? await Task.sleep(for: .seconds(holdSeconds))
-            guard !Task.isCancelled else { return }
+            for step in 1...steps {
+                try? await Task.sleep(for: .seconds(stepSeconds))
+                guard !Task.isCancelled else { return }
+                keyHoldPercent = step * 100 / steps
+            }
             complete()
         }
     }
 
+    /// Ends the keyboard hold without a decision: Space released, or the control disappeared.
     private func cancelKeyHold() {
         keyHold?.cancel()
         keyHold = nil
+        keyHoldPercent = nil
         withAnimation { progress = 0 }
     }
 
     private func complete() {
         keyHold = nil
+        keyHoldPercent = nil
         progress = 0
         isArmed = false
         guard isEnabled else { return }
@@ -1159,6 +1251,8 @@ panel_output_example = """
 //
 // ## Related Files
 // - `../UiModels/RenewalReviewUiModel.swift`: the display values the panel renders
+// - `RenewalDetailScreen.swift`: the `DecisionHoldControl` the panel's Confirm reuses
+// - `../Constants/RenewalsTags.swift`: the identifier the Confirm control carries
 // - `../Previews/RenewalDetailPreviews.swift`: the confirm-enabled and confirm-disabled cells
 //
 // ## Architecture Layer: Presentation (feature)
@@ -1181,22 +1275,25 @@ import {Project}CoreUI
 
 /// Renders the second confirmation for one approval decision.
 ///
-/// Purpose: A sheet's worth of content: the decision, the renewal's due date and the two terminal
-/// actions. It owns no state and presents nothing else; a sheet inside a sheet is a finding, so
-/// the second step is a state of the parent window.
+/// Purpose: A sheet's worth of content: the decision, the kind's title and the two actions. It
+/// owns no state and presents nothing else; a sheet inside a sheet is a finding, so the second
+/// step is a state of the parent window. Confirm is the same `DecisionHoldControl` the detail
+/// screen uses: the acknowledged review enables it and only the 600 ms hold, Space held for the
+/// same time or the assistive two-step confirms, so neither a click nor Return decides.
 ///
 /// Parameters:
 /// - `model: RenewalReviewUiModel`: the display values
-/// - `isConfirmEnabled: Bool`: whether the review is acknowledged, so Confirm may act
-/// - `onConfirm: () -> Void`: the decision the user chose
+/// - `isConfirmEnabled: Bool`: whether the review is acknowledged, so the hold may confirm
+/// - `onConfirm: () -> Void`: the decision the user chose, raised only when the hold completes
 /// - `onCancel: () -> Void`: dismiss without a decision
 ///
 /// Window Chrome: none: the sheet inherits the parent window's chrome.
 ///
-/// State: stateless; the parent owns the presentation and the acknowledgement.
+/// State: stateless; the parent owns the presentation and the acknowledgement, and the hold's
+/// progress lives inside the control.
 ///
 /// Accessibility: the sheet's title is the heading and the two actions are the only focusable
-/// controls; Escape maps to cancel.
+/// controls; Escape maps to cancel, and no action is the default action.
 ///
 /// Strings & Tokens: `renewals_decision_title`, `renewals_decision_confirm`,
 /// `renewals_decision_cancel`; tokens `theme.typography.title`, `theme.typography.body`,
@@ -1232,10 +1329,13 @@ struct RenewalDecisionPanel: View {
                     Text("renewals_decision_cancel", bundle: .module)
                 }
                 .keyboardShortcut(.cancelAction)
-                {Project}Button(role: .primary, isEnabled: isConfirmEnabled, action: onConfirm) {
-                    Text("renewals_decision_confirm", bundle: .module)
-                }
-                .keyboardShortcut(.defaultAction)
+                DecisionHoldControl(
+                    label: UiText("renewals_decision_confirm", bundle: .module),
+                    isPrimary: true,
+                    identifier: RenewalsTags.confirmButton,
+                    isEnabled: isConfirmEnabled,
+                    onHoldCompleted: onConfirm,
+                )
             }
         }
         .padding(theme.spacing.lg)
