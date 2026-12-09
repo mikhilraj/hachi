@@ -104,7 +104,12 @@ codex mcp add hachi -- hachi mcp
 agy mcp add hachi -- hachi mcp
 ```
 
-For **Cursor**, add `~/.cursor/mcp.json` (or `.cursor/mcp.json`):
+Or edit your agent's MCP config file directly:
+
+- **Cursor**: `~/.cursor/mcp.json` (user) or `.cursor/mcp.json` (project)
+- **Claude Code**: `.mcp.json` (project) or `~/.claude.json` (user)
+- **Antigravity (`agy`)**: `~/.gemini/config/mcp_config.json` (global)
+- **Other stdio MCP clients** (Windsurf, Claude Desktop, Cline, etc.): merge the `"hachi"` entry into the client's `mcpServers` JSON config
 
 ```json
 {
@@ -116,6 +121,33 @@ For **Cursor**, add `~/.cursor/mcp.json` (or `.cursor/mcp.json`):
   }
 }
 ```
+
+<details>
+<summary><strong>File config for VS Code (<code>.vscode/mcp.json</code>) &amp; Codex (<code>~/.codex/config.toml</code>)</strong></summary>
+
+For **VS Code**, add `.vscode/mcp.json`:
+
+```json
+{
+  "servers": {
+    "hachi": {
+      "type": "stdio",
+      "command": "hachi",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+For **Codex**, add to `~/.codex/config.toml` (or `.codex/config.toml`):
+
+```toml
+[mcp_servers.hachi]
+command = "hachi"
+args = ["mcp"]
+```
+
+</details>
 
 <details>
 <summary><strong>MCP tools &amp; protocol details (7 tools)</strong></summary>
