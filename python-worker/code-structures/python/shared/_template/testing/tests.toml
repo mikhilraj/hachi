@@ -1206,8 +1206,15 @@ async def test_start_returns_the_stopping_view_and_starts_no_relay(
     assert closed.state is MediaSessionState.CLOSED
 
 
-async def test_start_losing_to_stop_returns_the_failed_view_when_late_detach_fails() -> None:
-    """L-127(2): a stop wins mid-attach; a failed late detach still answers its view."""
+async def test_start_losing_to_stop_returns_the_failed_view_when_late_detach_fails(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """L-127(2): a stop wins mid-attach; a failed late detach still answers its view.
+
+    The late detach's failure is logged once with allow-listed fields, never swallowed, and the
+    leg the late attach opened stays tracked, holding its slot until a release succeeds.
+    """
+    caplog.set_level(logging.INFO)
     transport = FakeMediaTransport(fail_detach=True)
     transport.attach_gate = asyncio.Event()
     registry = SessionRegistry()
@@ -1230,6 +1237,13 @@ async def test_start_losing_to_stop_returns_the_failed_view_when_late_detach_fai
     terminal = await asyncio.wait_for(start_task, 1)
     assert terminal.media_session_id == failed.media_session_id
     assert terminal.state is MediaSessionState.FAILED
+    records = [r for r in caplog.records if r.getMessage() == "media_session_release_failed"]
+    assert [getattr(record, "fields", {}) for record in records] == [
+        {"correlation_id": _CORRELATION, "status": "failed", "error_code": MediaLegFailedError.CODE}
+    ]
+    assert transport.open_legs == {failed.media_session_id}
+    assert failed.media_session_id in service._media_attached
+    assert service._held_count() == 1
 
 
 async def test_start_losing_to_stop_returns_the_failed_view_when_late_speech_stop_fails() -> None:
@@ -1794,6 +1808,65 @@ async def test_a_start_waiting_on_stale_releases_opens_nothing_once_shutdown_beg
     assert len(transport.attached) == 1
     assert transport.open_legs == set()
     assert service._held_count() == 0
+
+
+async def test_a_stale_release_whose_only_waiter_was_cancelled_still_logs_its_failure(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """L-126(3): a retried release outliving its cancelled start logs its own failure.
+
+    The start at the limit is cancelled while its retried detach is held, and the provider then
+    refuses that detach. The release, shielded from the cancellation, logs one allow-listed
+    release failure, its outcome is read so asyncio reports nothing unretrieved, and its leg
+    stays tracked until a later start, once the provider is back, reclaims the slot.
+    """
+    caplog.set_level(logging.INFO)
+    transport = FakeMediaTransport(fail_detach=True)
+    service = _service(
+        transport=transport,
+        speech=FakeSpeech(),
+        sink=RecordingTranscriptSink(),
+        registry=SessionRegistry(),
+        clock=FrozenClock(),
+        session_limit=1,
+    )
+    stale = await _stop_with_a_refused_detach(service, "call-old")
+    gate = asyncio.Event()
+    transport.detach_gate = gate
+    transport.detach_started.clear()
+    caplog.clear()
+    start = asyncio.create_task(_start_call(service, "call-0002"))
+    await asyncio.wait_for(transport.detach_started.wait(), 1)
+    release = service._leg_releases["media", stale]
+    start.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await start
+    gate.set()
+    await asyncio.wait([release], timeout=1)
+    assert release.done()
+    del release
+    gc.collect()
+
+    records = [r for r in caplog.records if r.getMessage() == "media_session_release_failed"]
+    assert [getattr(record, "fields", {}) for record in records] == [
+        {
+            "correlation_id": "corr-call-old",
+            "status": "failed",
+            "error_code": MediaLegFailedError.CODE,
+        }
+    ]
+    assert "never retrieved" not in caplog.text
+    assert stale in service._media_attached
+    assert service._leg_releases == {}
+    assert service._held_count() == 1
+    transport._fail_detach = False
+    try:
+        live = await _start_call(service, "call-0003")
+        assert live.state is MediaSessionState.LIVE
+        assert stale not in service._media_attached
+        assert service._held_count() == 1
+    finally:
+        await asyncio.wait_for(service.shutdown(), 1)
 
 
 async def test_a_start_at_the_limit_reclaims_the_leg_of_an_evicted_failed_session() -> None:
@@ -10136,6 +10209,43 @@ def test_the_process_table_falls_back_to_one_ps_listing(
         }
 
 
+@pytest.mark.parametrize(("status", "expected", "warnings"), [(0, [(7, 1, 7)], 0), (1, [], 1)])
+def test_a_proc_that_cannot_be_listed_falls_back_to_the_ps_listing(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    status: int,
+    expected: list[tuple[int, int, int]],
+    warnings: int,
+) -> None:
+    """A /proc whose directory cannot be listed falls back to the ps listing.
+
+    Read as a table it would show no process, so every started group would be left running
+    with nothing logged; the ps listing gives the table instead, and a listing that fails too
+    is logged as render_process_table_unavailable.
+    """
+    caplog.set_level(logging.WARNING)
+    proc = tmp_path / "proc"
+    (proc / "self").mkdir(parents=True)
+    (proc / "self" / "stat").write_bytes(b"1 (self) S 0 1 1 0")
+    iterdir = Path.iterdir
+
+    def _unlistable(path: Path) -> Iterator[Path]:
+        if path == proc:
+            raise PermissionError
+        return iterdir(path)
+
+    script = f"printf '%s\\n' '7 1 7'; exit {status}"
+    monkeypatch.setattr(Path, "iterdir", _unlistable)
+    monkeypatch.setattr(playwright_renderer, "_PROC_ROOT", proc)
+    monkeypatch.setattr(playwright_renderer, "_PS_COMMAND", ("/bin/sh", "-c", script))
+    monkeypatch.setattr(playwright_renderer, "RENDER_HELPER_TREE_TIMEOUT_SECONDS", _PROMPT_SECONDS)
+
+    assert playwright_renderer._process_table() == expected
+    messages = [record.getMessage() for record in caplog.records]
+    assert messages.count("render_process_table_unavailable") == warnings
+
+
 def test_started_groups_follow_each_child_group_but_never_the_workers_own(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -10242,6 +10352,48 @@ async def test_the_kill_reads_the_table_off_the_loop_and_outlasts_two_cancellati
     assert done == {render}
     assert render.cancelled()
     assert group_kills == [(helper.pid, signal.SIGSTOP), (helper.pid, signal.SIGKILL)]
+    assert helper.returncode == -signal.SIGKILL
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX process-group regression")
+async def test_a_helper_that_exits_during_the_kill_hand_off_gets_no_late_group_signal(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The helper's group is stopped before the kill waits for a worker thread.
+
+    The hand-off double holds the thread's work and, while it waits, ends a helper that still
+    can, as an exit of its own during a queued hand-off would; a group signalled only after that
+    exit and its reap may already belong to another process group. So each signal to the
+    helper's group reaches it before its reap, and the render still ends cancelled.
+    """
+    monkeypatch.setattr(playwright_renderer, "_HELPER_BOOTSTRAP", _stand_in(hang=True))
+    monkeypatch.setattr(playwright_renderer, "RENDER_LAUNCH_TIMEOUT_SECONDS", _NEVER_SECONDS)
+    spawned = _record_spawns(monkeypatch)
+    sent: list[tuple[int, int, int | None]] = []
+    killpg = os.killpg
+    hand_off = asyncio.to_thread
+
+    def _recording(pgid: int, signal_number: int) -> None:
+        sent.append((pgid, signal_number, spawned[0].returncode))
+        killpg(pgid, signal_number)
+
+    async def _held_hand_off(work: Callable[[int], object], group: int, /) -> object:
+        [helper] = spawned
+        if (group, signal.SIGSTOP, None) not in sent:
+            helper.terminate()
+            await asyncio.wait_for(helper.wait(), _PROMPT_SECONDS)
+        return await hand_off(work, group)
+
+    monkeypatch.setattr(os, "killpg", _recording)
+    monkeypatch.setattr(asyncio, "to_thread", _held_hand_off)
+    render = asyncio.create_task(PlaywrightRenderer().render(_ALLOWED))
+    helper = await asyncio.wait_for(_wait_until_spawned(spawned), _PROMPT_SECONDS)
+    render.cancel()
+    done, _ = await asyncio.wait([render], timeout=_PROMPT_SECONDS)
+
+    assert done == {render}
+    assert render.cancelled()
+    assert sent == [(helper.pid, signal.SIGSTOP, None), (helper.pid, signal.SIGKILL, None)]
     assert helper.returncode == -signal.SIGKILL
 
 

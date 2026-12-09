@@ -2737,6 +2737,31 @@ async def _reap(helper: asyncio.subprocess.Process) -> None:
     await reaping
 
 
+def _proc_rows() -> list[tuple[int, int, int]] | None:
+    """Reads the /proc stat rows, or None when /proc is absent or cannot be listed.
+
+    Returns:
+        The rows of the processes whose stat could still be read; None when Linux's /proc is not
+        mounted or its directory cannot be listed, so the caller falls back to one ps listing.
+    """
+    if not (_PROC_ROOT / "self" / "stat").exists():
+        return None
+    try:
+        names = [entry.name for entry in _PROC_ROOT.iterdir() if entry.name.isdigit()]
+    except OSError:
+        return None
+    rows: list[tuple[int, int, int]] = []
+    for name in names:
+        try:
+            data = (_PROC_ROOT / name / "stat").read_bytes()
+            # The command name may hold spaces and parentheses; the fields follow its last ).
+            _state, parent, group, *_ = data[data.rindex(b")") + 1 :].split()
+            rows.append((int(name), int(parent), int(group)))
+        except (OSError, ValueError):
+            continue  # the process ended while the table was read
+    return rows
+
+
 def _process_table() -> list[tuple[int, int, int]]:
     """Reads each process's id, parent id and group id, skipping what it cannot read.
 
@@ -2746,20 +2771,14 @@ def _process_table() -> list[tuple[int, int, int]]:
     have shown are then left running.
 
     Returns:
-        One (pid, ppid, pgid) row per process: from /proc where Linux mounts it, else from one ps
-        listing bounded by RENDER_HELPER_TREE_TIMEOUT_SECONDS; empty when neither can be read.
+        One (pid, ppid, pgid) row per process: from /proc where Linux mounts and lists it, else
+        from one ps listing bounded by RENDER_HELPER_TREE_TIMEOUT_SECONDS; empty when neither
+        can be read.
     """
+    proc_rows = _proc_rows()
+    if proc_rows is not None:
+        return proc_rows
     rows: list[tuple[int, int, int]] = []
-    if (_PROC_ROOT / "self" / "stat").exists():
-        for stat in _PROC_ROOT.glob("[0-9]*/stat"):
-            try:
-                data = stat.read_bytes()
-                # The command name may hold spaces and parentheses; the fields follow its last ).
-                _state, parent, group, *_ = data[data.rindex(b")") + 1 :].split()
-                rows.append((int(stat.parent.name), int(parent), int(group)))
-            except (OSError, ValueError):
-                continue  # the process ended while the table was read
-        return rows
     try:
         listing = subprocess.run(  # noqa: S603  # a fixed argv with an absolute path
             _PS_COMMAND,
@@ -2812,25 +2831,16 @@ def _started_groups(group: int) -> list[int]:
     return found
 
 
-def _kill_groups(group: int) -> bool:
-    """Stops group, kills each group its members started, then kills group itself.
+def _kill_groups(group: int) -> None:
+    """Kills each group the stopped group's members started, then group itself.
 
-    Stopped, no member of group can start another group while the table is read, and the kill
+    It runs in a worker thread once _kill has stopped group on the event loop. Stopped, no member
+    of group can exit, start another group or reap a child while the table is read, and the kill
     of group follows even when a started group's kill fails.
 
     Args:
-        group: The helper's process group id.
-
-    Returns:
-        True once the groups are killed or group has already gone; False when group refused
-        the signal, so the caller kills the helper alone.
+        group: The helper's process group id, already stopped.
     """
-    try:
-        os.killpg(group, signal.SIGSTOP)
-    except ProcessLookupError:
-        return True
-    except PermissionError:
-        return False
     try:
         for started in _started_groups(group):
             with contextlib.suppress(ProcessLookupError, PermissionError):
@@ -2838,7 +2848,6 @@ def _kill_groups(group: int) -> bool:
     finally:
         with contextlib.suppress(ProcessLookupError):
             os.killpg(group, signal.SIGKILL)
-    return True
 
 
 async def _kill(helper: asyncio.subprocess.Process) -> None:
@@ -2848,12 +2857,15 @@ async def _kill(helper: asyncio.subprocess.Process) -> None:
     a forced cleanup kills every group the process table shows a member of the helper's group
     started, then the helper's group; the table is read in a worker thread, off the event loop.
     A group the table cannot show is not reached: the table itself unreadable (logged), or a
-    driver that exited first, so its browser has no parent link left to follow. The session is
-    killed even when the helper itself has exited, since a descendant can still hold its stdout,
-    and its id stays reserved while any member lives. A helper already reaped whose stdout has
-    ended is never signalled, as its id may be reused, and _end_helper kills each helper once. A
-    double, a platform without process groups or a refused group signal falls back to killing
-    the helper alone, and only while it runs.
+    driver that exited first, so its browser has no parent link left to follow. The group is
+    stopped in the event-loop step that checks its id is still reserved, with no await and no
+    thread hand-off in between, so no wait for a worker thread lets the helper exit and be
+    reaped first; stopped, no member can exit while the thread kills. The session is killed even
+    when the helper itself has exited, since a descendant can still hold its stdout, and its id
+    stays reserved while any member lives. A helper already reaped whose stdout has ended is
+    never signalled, as its id may be reused, and _end_helper kills each helper once. A double,
+    a platform without process groups or a refused group signal falls back to killing the
+    helper alone, and only while it runs.
 
     Args:
         helper: The helper process the supervisor started in its own POSIX session.
@@ -2865,9 +2877,18 @@ async def _kill(helper: asyncio.subprocess.Process) -> None:
         and isinstance(helper, asyncio.subprocess.Process)  # type: ignore[redundant-expr]
         and helper.pid > 0
         and hasattr(os, "killpg")
-        and await asyncio.to_thread(_kill_groups, helper.pid)
     ):
-        return
+        try:
+            # No await or thread hand-off between the check above and this stop: a helper that
+            # exited and was reaped meanwhile would leave its group's id free for reuse.
+            os.killpg(helper.pid, signal.SIGSTOP)
+        except ProcessLookupError:
+            return
+        except PermissionError:
+            pass
+        else:
+            await asyncio.to_thread(_kill_groups, helper.pid)
+            return
     if helper.returncode is None:
         with contextlib.suppress(ProcessLookupError):
             helper.kill()

@@ -47,7 +47,7 @@ concurrency = "One speech stream per live media session, driven through SpeechPo
 bounds = "Settings.worker_session_limit feeds the service's constructor, so the deployment sets the open-session bound; the service checks it before opening a new leg and refuses with SessionLimitReachedError. The check counts every live session, every session whose start is still attaching (a stop that already made it terminal included, since its attach may still open a leg) and every session (an evicted one included) that still holds a leg whose release failed, so neither a pending attach nor a failed release frees its slot before its legs are released and none pile up past the bound. A start that finds the bound reached first retries, all at once, the release of every leg a terminal session still holds (an evicted one included) that no open call and no shutdown owns, joining a leg's release already in flight so concurrent starts never release a leg twice at once, logs each failed retry and leaves that leg tracked; it then reads the call again, answering a session a concurrent start opened meanwhile, and refuses while the bound is still reached or once a shutdown began during its wait (that shutdown never saw it, so it opens nothing), so capacity returns once the provider does instead of at shutdown. The segment queue bound (TRANSCRIPT_QUEUE_SIZE), the drain bound (RELAY_DRAIN_SECONDS, 2 s) and the shutdown grace (SHUTDOWN_GRACE_SECONDS) with its cancellation share (SHUTDOWN_CANCEL_SHARE) are code constants in application/sessions/transcript.py; the retry count is one in infrastructure/config/constants.py (L-136)."
 errors = "Every failure raised here is a class from application/errors.py with a WORKER_* code. No HTTP status, no string error, no None-on-failure."
 clock = "Time comes from ClockPort, never datetime.now(): a duration and a lifecycle event's at_ms are both testable."
-logging = "The service writes no transcript-shaped log line: it emits the lifecycle event (opened, closed, failed) on BackendEventPort and logs media_session_opened once only when a start actually opens a new session, so a retried start logs nothing; the route logs the stop outcome, while a stop logs media_session_closed with status completed and the segments still queued or in flight after the drain bound, and a provider close logs the same event with dropped_segments 0 (L-136). The other exceptions are the FAILED release path and the start's retry of stale releases at the bound, which log media_session_release_failed with correlation_id, status and error_code only, _run_relay, which logs one session_failed line with correlation_id, status and error_code when the relay marks a session failed (never the exception text), and _emit_lifecycle, which logs media_session_lifecycle_failed after an exhausted webhook, so a failing release is not swallowed (L-126(3), L-126(4), L-130(2), L-133(1))."
+logging = "The service writes no transcript-shaped log line: it emits the lifecycle event (opened, closed, failed) on BackendEventPort and logs media_session_opened once only when a start actually opens a new session, so a retried start logs nothing; the route logs the stop outcome, while a stop logs media_session_closed with status completed and the segments still queued or in flight after the drain bound, and a provider close logs the same event with dropped_segments 0 (L-136). The other exceptions are the leg releases, each of which logs media_session_release_failed with correlation_id, status and error_code only once it fails, whoever waits for it (the FAILED release path, a late release after a stop won the attach, the start's retry of stale releases at the bound and shutdown's retry alike), _run_relay, which logs one session_failed line with correlation_id, status and error_code when the relay marks a session failed (never the exception text), and _emit_lifecycle, which logs media_session_lifecycle_failed after an exhausted webhook, so a failing release is not swallowed (L-126(3), L-126(4), L-130(2), L-133(1))."
 
 [allowed]
 third_party = "none — the application layer imports no third-party package"
@@ -885,7 +885,8 @@ class MediaSessionService:
         terminal = self._terminal_view(session)
         if terminal is None:
             return None
-        # A failed late release must not turn the terminal view into a 500.
+        # A failed late release logs itself and keeps its slot; it must not turn the terminal
+        # view into a 500 (L-126(3)).
         with contextlib.suppress(PortError):
             await self._release_legs(terminal)
         return terminal
@@ -937,17 +938,9 @@ class MediaSessionService:
             *(self._release_legs(session) for session in stale.values()),
             return_exceptions=True,
         )
-        for session, outcome in zip(stale.values(), outcomes, strict=True):
-            if isinstance(outcome, PortError):
-                # L-126(3): a failed retry is logged like the first release; its slot stays held.
-                log_event(
-                    "media_session_release_failed",
-                    level=logging.ERROR,
-                    correlation_id=session.correlation_id,
-                    status="failed",
-                    error_code=outcome.CODE,
-                )
-            elif outcome is not None:
+        for outcome in outcomes:
+            # L-126(3): a failed retry was logged by its release, and its slot stays held.
+            if outcome is not None and not isinstance(outcome, PortError):
                 raise outcome
 
     def _terminal_view(self, session: MediaSession) -> MediaSession | None:
@@ -1041,7 +1034,10 @@ class MediaSessionService:
         *,
         release_error: PortError | None = None,
     ) -> None:
-        """Releases a failed session's legs, logs a failed release and waits for failed.
+        """Releases a failed session's legs, then waits for its failed delivery.
+
+        A failed release has already logged itself, so it only stops here: it never leaves the
+        session non-terminal (L-126(3)).
 
         Args:
             failed: The failed view.
@@ -1049,21 +1045,10 @@ class MediaSessionService:
             release_error: A release failure the caller already met; no release is retried.
         """
         if release_error is None:
-            try:
+            with contextlib.suppress(PortError):
                 await self._release_legs(failed)
-            except PortError as error:
-                release_error = error
         if delivery is None:
             return
-        if release_error is not None:
-            # L-126(3): a failing release is logged and never leaves a session non-terminal.
-            log_event(
-                "media_session_release_failed",
-                level=logging.ERROR,
-                correlation_id=failed.correlation_id,
-                status="failed",
-                error_code=release_error.CODE,
-            )
         # [confirm] (L-134): a stop of a STARTING session answers failed within the same bound;
         # a slower failed delivery stays tracked for shutdown (L-127(4)).
         await self._wait_lifecycle(delivery)
@@ -1163,17 +1148,25 @@ class MediaSessionService:
     def _forget_release(
         self, key: tuple[_Leg, MediaSessionId], release: asyncio.Task[None]
     ) -> None:
-        """Untracks a release that ended, only while its leg's entry is that release.
+        """Reads an ended release's outcome and untracks it while its leg's entry is it.
+
+        The release logged its own failure, so reading the outcome here loses nothing, and a
+        release whose every waiter was cancelled never leaves a failure unretrieved.
 
         Args:
             key: The leg and session id the release was tracked under.
             release: The release task that has just ended.
         """
+        _retrieve(release)
         if self._leg_releases.get(key) is release:
             del self._leg_releases[key]
 
     async def _release_leg(self, leg: _Leg, session: MediaSession) -> None:
         """Releases one leg and untracks it only once the release succeeded (L-126(3)).
+
+        A failure is logged here, once per failed release and whoever waits for it, so it is
+        never lost when the release outlives every waiter, a start cancelled at the limit
+        included.
 
         Args:
             leg: Which of the session's two legs to release.
@@ -1182,10 +1175,21 @@ class MediaSessionService:
         Raises:
             PortError: the speech stop or the media detach failed; the leg stays tracked.
         """
-        if leg == "speech":
-            await self._speech.stop(session)
-        else:
-            await self._transport.detach(session_id=session.media_session_id)
+        try:
+            if leg == "speech":
+                await self._speech.stop(session)
+            else:
+                await self._transport.detach(session_id=session.media_session_id)
+        except PortError as error:
+            # L-126(3): a failing release is logged, never swallowed; its leg keeps its slot.
+            log_event(
+                "media_session_release_failed",
+                level=logging.ERROR,
+                correlation_id=session.correlation_id,
+                status="failed",
+                error_code=error.CODE,
+            )
+            raise
         self._tracked(leg).pop(session.media_session_id, None)
 
     def _release_tracked_legs(self, *, until: float) -> list[asyncio.Task[None]]:
