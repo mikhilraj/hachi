@@ -581,11 +581,14 @@ coreui_output_example = """
 //
 // ## Provides
 // - `StatusDisplayPresenting`: the label, symbol and tone a display status exposes
-// - `SecureWindow`: the wrapper that turns the sharing type off and covers the snapshot
+// - `SecureWindow`: the wrapper that turns the sharing type off while it is in a window, restores
+//   the window's own type when the last secure view leaves, and covers the snapshot
 // - `WindowAccessor`: the AppKit bridge that gives a Route its hosting window
+// - `WindowPlacement`: the restoration path's clamp that keeps a window on a visible screen
 // - `FilePanelLauncher`: the receipts-folder picker and bookmark builder
-// - `LinkLauncher`: the expected-origin HTTPS URL opener
-// - `ObserveEffects`: the modifier that consumes a ViewModel's one-shot effect stream
+// - `LinkLauncher`: the expected-origin HTTPS URL opener and the expected-package payment-app
+//   opener
+// - `ObserveEffects`: the modifier that opens and consumes a ViewModel's one-shot effect stream
 // - `EventTasks`: a Route's event sink, closed when the Route disappears
 //
 // ## Related Files
@@ -674,6 +677,66 @@ public struct WindowAccessor: NSViewRepresentable {
     }
 }
 
+/// Keeps a window on a visible screen.
+///
+/// Purpose: The restoration path's clamp. A frame that lies wholly on a visible screen is left as
+/// the window system restored it; any other frame, such as one restored from a display that is
+/// gone, is replaced by the fallback frame when there is one, and either is moved, and shrunk if
+/// it is larger, onto the visible screen it overlaps most, or onto the main screen when it
+/// overlaps none.
+///
+/// Created_on: 5th-Nov-2026
+/// Created_by: Rusty
+/// Updated_on: N/A
+/// Updated_by: N/A
+/// Reviewed_by: Tech Lead
+/// Review_date: N/A
+/// Domain_expert: macOS Platform Lead
+/// Related_tickets: N/A
+public enum WindowPlacement {
+    /// Clamps a window that is not wholly on a visible screen; the fallback, a validated stored
+    /// frame, replaces the window's own frame when there is one.
+    @MainActor
+    public static func keepVisible(_ window: NSWindow, fallback: CGRect?) {
+        let screens = NSScreen.screens.map(\\.visibleFrame)
+        guard !isVisible(window.frame, on: screens),
+            let frame = clamp(fallback ?? window.frame, to: screens)
+        else {
+            return
+        }
+        window.setFrame(frame, display: true)
+    }
+
+    /// Whether one visible screen holds the whole frame.
+    public static func isVisible(_ frame: CGRect, on screens: [CGRect]) -> Bool {
+        screens.contains { $0.contains(frame) }
+    }
+
+    /// The frame moved, and shrunk to fit, onto the visible screen it overlaps most, or onto the
+    /// first screen, the main screen, when it overlaps none; nil when no screen is visible or the
+    /// frame has no size.
+    public static func clamp(_ frame: CGRect, to screens: [CGRect]) -> CGRect? {
+        let visible = screens.filter { !$0.isEmpty }
+        guard let main = visible.first, !frame.isEmpty else { return nil }
+        let best = visible.max { overlap($0, frame) < overlap($1, frame) } ?? main
+        let target = overlap(best, frame) > 0 ? best : main
+        let width = min(frame.width, target.width)
+        let height = min(frame.height, target.height)
+        return CGRect(
+            x: min(max(frame.minX, target.minX), target.maxX - width),
+            y: min(max(frame.minY, target.minY), target.maxY - height),
+            width: width,
+            height: height,
+        )
+    }
+
+    /// The area a screen and a frame share.
+    private static func overlap(_ screen: CGRect, _ frame: CGRect) -> Double {
+        let shared = screen.intersection(frame)
+        return shared.isNull ? 0 : shared.width * shared.height
+    }
+}
+
 /// Selects and immediately bookmarks the folder used for receipts.
 public enum FilePanelLauncher {
     @MainActor
@@ -688,7 +751,8 @@ public enum FilePanelLauncher {
 }
 
 /// Opens an `https` URL via `NSWorkspace` only when it has the expected origin: the same scheme,
-/// host and effective port, where an absent port is the scheme's default.
+/// host and effective port, where an absent port is the scheme's default; and a payment-app URI
+/// only in the application whose bundle identifier is the expected package.
 public enum LinkLauncher {
     private static let secureScheme = "https"
     private static let secureDefaultPort = 443
@@ -713,15 +777,37 @@ public enum LinkLauncher {
         }
         return (url.port ?? secureDefaultPort) == (expectedOrigin.port ?? secureDefaultPort)
     }
+
+    /// Opens a payment-app URI only in the installed application whose bundle identifier is the
+    /// SDK's expected package; a URI no application handles, or one another application would
+    /// open, opens nothing. The result is never proof of payment.
+    @MainActor
+    @discardableResult
+    public static func openPaymentApp(_ uri: URL, expectedPackage: String) -> Bool {
+        guard let application = NSWorkspace.shared.urlForApplication(toOpen: uri),
+            Bundle(url: application)?.bundleIdentifier == expectedPackage
+        else {
+            return false
+        }
+        NSWorkspace.shared.open(
+            [uri],
+            withApplicationAt: application,
+            configuration: NSWorkspace.OpenConfiguration(),
+            completionHandler: nil,
+        )
+        return true
+    }
 }
 
-/// Consumes a ViewModel's one-shot effect stream inside a single structured `.task`.
+/// Consumes a ViewModel's one-shot effects inside a single structured `.task`, opening the stream
+/// when the task starts, so a Route that disappears and reappears collects the same model's
+/// effects again instead of a stream its cancelled task ended.
 public struct ObserveEffects<Effect: Sendable>: ViewModifier {
-    private let effects: AsyncStream<Effect>
+    private let effects: @MainActor () -> AsyncStream<Effect>
     private let perform: @MainActor (Effect) async -> Void
 
     public init(
-        _ effects: AsyncStream<Effect>,
+        _ effects: @escaping @MainActor () -> AsyncStream<Effect>,
         perform: @escaping @MainActor (Effect) async -> Void,
     ) {
         self.effects = effects
@@ -730,7 +816,7 @@ public struct ObserveEffects<Effect: Sendable>: ViewModifier {
 
     public func body(content: Content) -> some View {
         content.task {
-            for await effect in effects {
+            for await effect in effects() {
                 await perform(effect)
             }
         }
@@ -743,7 +829,8 @@ public struct ObserveEffects<Effect: Sendable>: ViewModifier {
 /// earlier one, and drops a task's handle once it finishes, so a long-lived window holds only the
 /// work still running. `close()` cancels every running task and refuses each later event until
 /// `open()`, so a control timer that completes after its window disappeared, such as a keyboard
-/// hold, never reaches the departed window's model.
+/// hold, never reaches the departed window's model; a task `close()` cancelled before it started
+/// never runs its event, so a decision queued as the window closed never starts.
 ///
 /// State: the running tasks by key and whether the Route is on screen; main-actor isolated.
 ///
@@ -766,13 +853,16 @@ public final class EventTasks {
     /// The number of event tasks still running.
     public var runningCount: Int { running.count }
 
-    /// Runs one event in its own task and drops the handle when it ends; ignored while closed.
+    /// Runs one event in its own task and drops the handle when it ends; ignored while closed,
+    /// and skipped when `close()` cancelled the task before it started.
     public func run(_ work: @escaping @Sendable @MainActor () async -> Void) {
         guard isOpen else { return }
         let key = nextKey
         nextKey += 1
         running[key] = Task { [weak self] in
-            await work()
+            if !Task.isCancelled {
+                await work()
+            }
             self?.running[key] = nil
         }
     }
@@ -792,12 +882,16 @@ public final class EventTasks {
 
 /// The one secure-window wrapper.
 ///
-/// Purpose: Sets the hosting `NSWindow`'s sharing type to `.none` via `WindowAccessor` (never
-/// guessing `NSApp.keyWindow`) and covers the app-switcher snapshot while the app is inactive. A
+/// Purpose: Sets the hosting `NSWindow`'s sharing type to `.none` while the wrapped content is in
+/// that window (found from the content's own view, never by guessing `NSApp.keyWindow`) and covers
+/// the app-switcher snapshot while the app is inactive. When the last secure view leaves the
+/// window, such as a sign-off Route replaced by ordinary content, the window gets back the sharing
+/// type it had before the first one arrived; nested secure views share one count per window. A
 /// Route applies it once to the window's content; it is not a permission and never encrypts the
 /// screen.
 ///
-/// State: none; the scene phase is the environment value it reads.
+/// State: none of its own; the scene phase is the environment value it reads, and the per-window
+/// count and saved type live in the file's main-actor `SecureSharing`.
 ///
 /// Created_on: 5th-Nov-2026
 /// Created_by: Rusty
@@ -814,14 +908,78 @@ public struct SecureWindow: ViewModifier {
 
     public func body(content: Content) -> some View {
         content
-            .background(WindowAccessor { window in
-                window.sharingType = .none
-            })
+            .background(SharingGuard())
             .overlay {
                 if scenePhase != .active {
                     Rectangle().fill(.regularMaterial)
                 }
             }
+    }
+}
+
+/// Holds its window's sharing type at `.none` while its view is in that window.
+private struct SharingGuard: NSViewRepresentable {
+    func makeNSView(context: Context) -> NSView {
+        GuardView()
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {}
+
+    static func dismantleNSView(_ nsView: NSView, coordinator: ()) {
+        (nsView as? GuardView)?.leave()
+    }
+
+    /// Joins the window it moves into and leaves the one it moves out of.
+    private final class GuardView: NSView {
+        private weak var joined: NSWindow?
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            guard window !== joined else { return }
+            leave()
+            if let window {
+                SecureSharing.join(window)
+                joined = window
+            }
+        }
+
+        func leave() {
+            if let joined {
+                SecureSharing.leave(joined)
+            }
+            joined = nil
+        }
+    }
+}
+
+/// Counts the secure views in each window and keeps the sharing type the window had before the
+/// first of them joined, so it is restored only when the last one leaves.
+@MainActor
+private enum SecureSharing {
+    /// One window's secure views and its own sharing type.
+    private struct Hold {
+        weak var window: NSWindow?
+        var count: Int
+        let previous: NSWindow.SharingType
+    }
+
+    private static var holds: [Hold] = []
+
+    static func join(_ window: NSWindow) {
+        holds.removeAll { $0.window == nil }
+        if let index = holds.firstIndex(where: { $0.window === window }) {
+            holds[index].count += 1
+        } else {
+            holds.append(Hold(window: window, count: 1, previous: window.sharingType))
+            window.sharingType = .none
+        }
+    }
+
+    static func leave(_ window: NSWindow) {
+        guard let index = holds.firstIndex(where: { $0.window === window }) else { return }
+        holds[index].count -= 1
+        guard holds[index].count == 0 else { return }
+        window.sharingType = holds.remove(at: index).previous
     }
 }
 """

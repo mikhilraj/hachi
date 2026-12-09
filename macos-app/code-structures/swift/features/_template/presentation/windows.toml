@@ -73,6 +73,7 @@ struct {Screen}Route: View {
     var body: some View {
         let model = self.model
         let events = self.events
+        let title = (model.title ?? UiText("{feature}_detail_title", bundle: .module)).string
         {Screen}Screen(
             state: model.state,
             onEvent: { event in
@@ -81,7 +82,7 @@ struct {Screen}Route: View {
             callbacks: callbacks,
         )
             .background(WindowAccessor { window in
-                window.title = String(localized: "{feature}_detail_title", bundle: .module)
+                window.title = title
                 window.toolbarStyle = .unifiedCompact
             })
             .task { await model.load() }
@@ -100,6 +101,8 @@ struct {Screen}Route: View {
             callbacks.onLoan(loanId)
         case .openLink(let url, let expectedOrigin):
             LinkLauncher.open(url, expectedOrigin: expectedOrigin)
+        case .openPaymentApp(let uri, let expectedPackage):
+            LinkLauncher.openPaymentApp(uri, expectedPackage: expectedPackage)
         case .showMessage(let message):
             await model.onEvent(.bannerShown(message))
         case .signInRequired:
@@ -225,6 +228,7 @@ private struct {Screen}Content: View {
     let onEvent: ({Screen}UiEvent) -> Void
 
     @SwiftUI.Environment(\\.theme) private var theme
+    @FocusState private var reviewFocused: Bool
 
     var body: some View {
         VStack(alignment: .leading, spacing: theme.spacing.sm) {
@@ -240,10 +244,11 @@ private struct {Screen}Content: View {
                     set: { checked in if checked { onEvent(.reviewAcknowledged) } },
                 )
             ) {
-                Text("{feature}_detail_review_acknowledge", bundle: .module)
+                Text(model.checklist)
             }
                 .toggleStyle(.checkbox)
                 .disabled(acknowledged)
+                .focused($reviewFocused)
                 .accessibilityIdentifier({Feature}Tags.reviewButton)
             HStack(spacing: theme.spacing.sm) {
                 DecisionHoldControl(
@@ -264,6 +269,7 @@ private struct {Screen}Content: View {
         }
         .padding(theme.spacing.lg)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .onAppear { reviewFocused = !acknowledged }
     }
 }
 
@@ -412,6 +418,12 @@ private struct {Screen}ErrorState: View {
     let onEvent: ({Screen}UiEvent) -> Void
 
     @SwiftUI.Environment(\\.theme) private var theme
+    @FocusState private var action: ErrorAction?
+
+    private enum ErrorAction: Hashable {
+        case retry
+        case report
+    }
 
     var body: some View {
         VStack(spacing: theme.spacing.sm) {
@@ -426,16 +438,19 @@ private struct {Screen}ErrorState: View {
                     {Project}Button(role: .secondary, action: { onEvent(.retryClicked) }) {
                         Text(CoreUIStrings.retry)
                     }
+                    .focused($action, equals: .retry)
                 }
                 if !retryable || unknownCode {
                     {Project}Button(role: .secondary, action: { onEvent(.reportClicked) }) {
                         Text(CoreUIStrings.report)
                     }
+                    .focused($action, equals: .report)
                 }
             }
         }
         .padding(theme.spacing.lg)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .onAppear { action = retryable ? .retry : .report }
     }
 }
 """
@@ -545,6 +560,7 @@ style = "constructor parameter: the destination builder passes the feature depen
 model = "the Route creates its model; the model receives the feature dependencies and the route argument"
 launchers = [
     "openLink: {Project}CoreUI's LinkLauncher.open(_:expectedOrigin:), which validates https and the expected origin's scheme, host and effective port",
+    "openPaymentApp: {Project}CoreUI's LinkLauncher.openPaymentApp(_:expectedPackage:), which opens the URI only in the application whose bundle identifier is the expected package",
     "dismiss: the SwiftUI environment action or callback for a close effect",
     "no AppKit type: the window seam is {Project}CoreUI's WindowAccessor, LinkLauncher and PanelController",
 ]
@@ -612,11 +628,11 @@ separately from its content.
 chrome = "the Route sets title, subtitle and toolbar through {Project}CoreUI's WindowAccessor once in .onAppear, never in body"
 toolbar = "a .toolbar with primary and secondary actions; a destructive action is never the primary toolbar item"
 size = "none on the Route: the hosting Window scene applies `.defaultSize` and `.windowResizability(.contentMinSize)` from theme tokens"
-focus = "@FocusState on the first editable control; the Route moves focus after an error, a sheet dismissal or a keyboard command"
+focus = "@FocusState on the first editable control: the review checkbox takes focus when an unacknowledged review appears, and after a failure focus moves to Retry, or to Report when the failure offers no Retry; the Screen sets it when the state changes, so it returns after every failure"
 restoration = "the frame and the last route are restored; a sheet, a panel and a selection are not (D6)"
 panels = "a sheet is .sheet(item:); a floating panel goes through {Project}CoreUI's PanelController and is used only where the product companion names a panel"
 secure = "a sign-off or receipt window is wrapped once in {Project}CoreUI's SecureWindow; the Route owns the wrapper so a preview sees the plain screen"
-sharing = "a secure window's sharingType is .none; no other window sets the sharing type"
+sharing = "a secure window's sharingType is .none while its secure content is in the window; SecureWindow restores the window's own type when the last secure view leaves, so ordinary content mounted in the same window is shareable again; no other view sets the sharing type"
 
 [parameters]
 ordering = "data first, @Environment next, callbacks last, a @ViewBuilder content slot last of all"
@@ -743,7 +759,9 @@ import {Project}Sdk
 /// - `dependencies: RenewalsDependencies`: the feature's ports
 /// - `callbacks: RenewalsCallbacks`: back, open-loan, sign-in and report navigation
 ///
-/// Window Chrome: title from `renewals_detail_title`, unified compact toolbar.
+/// Window Chrome: the reviewed kind's title (`renewals_detail_title` for a renewal and before the
+/// approval is read, `renewals_detail_title_fine_waiver` for a fine waiver), unified compact
+/// toolbar.
 ///
 /// Toolbar: none; the two decisions are held controls in the content, disabled until the review
 /// step, and neither is destructive.
@@ -751,8 +769,8 @@ import {Project}Sdk
 /// Size: the hosting Window scene applies the 1100 x 720 default and `.contentMinSize`; the Route
 /// sets no size.
 ///
-/// Focus: the review checkbox takes focus on first appearance; after a failure focus returns to
-/// the retry control.
+/// Focus: the Screen's `@FocusState` gives the review checkbox focus when an unacknowledged review
+/// appears; after a failure focus moves to Retry, or to Report when the failure offers no Retry.
 ///
 /// Restoration: the frame and the last route are restored; the acknowledgement is not, because a
 /// sign-off always starts unacknowledged.
@@ -771,7 +789,8 @@ import {Project}Sdk
 /// Accessibility: the Route renders nothing itself; the Screen owns semantics. `privacySensitive`
 /// redacts the approval in the app switcher.
 ///
-/// Strings & Tokens: `renewals_detail_title` for the window title; no theme tokens.
+/// Strings & Tokens: `renewals_detail_title` and the model's kind title for the window title; no
+/// theme tokens.
 ///
 /// Previews: the previews render the Screen, never the Route.
 ///
@@ -803,6 +822,7 @@ struct RenewalDetailRoute: View {
     var body: some View {
         let model = self.model
         let events = self.events
+        let title = (model.title ?? UiText("renewals_detail_title", bundle: .module)).string
         RenewalDetailScreen(
             state: model.state,
             onEvent: { event in
@@ -811,7 +831,7 @@ struct RenewalDetailRoute: View {
             callbacks: callbacks,
         )
             .background(WindowAccessor { window in
-                window.title = String(localized: "renewals_detail_title", bundle: .module)
+                window.title = title
                 window.toolbarStyle = .unifiedCompact
             })
             .privacySensitive()
@@ -833,6 +853,8 @@ struct RenewalDetailRoute: View {
             callbacks.onLoan(loanId)
         case .openLink(let url, let expectedOrigin):
             LinkLauncher.open(url, expectedOrigin: expectedOrigin)
+        case .openPaymentApp(let uri, let expectedPackage):
+            LinkLauncher.openPaymentApp(uri, expectedPackage: expectedPackage)
         case .showMessage(let message):
             await model.onEvent(.bannerShown(message))
         case .signInRequired:
@@ -907,7 +929,8 @@ struct RenewalHistoryRoute: View {
 ///
 /// Purpose: The stateless half of the window. One branch per `RenewalDetailUiState` case: the
 /// loading indicator, the review with the kind's title, the summary, the amount or the unpriced
-/// label and the request date, the submitting indicator, the decided status, the expired,
+/// label, the request date and the kind's own checklist, the submitting indicator, the decided
+/// status, the expired,
 /// already-decided, unsupported-kind and empty outcomes with Close, and the failed state with
 /// Retry, Report or both. A decision takes the review checkbox first and then a 600 ms hold, or
 /// its keyboard or assistive equivalent, so no sign-off is decided by a single accidental click.
@@ -920,9 +943,12 @@ struct RenewalHistoryRoute: View {
 ///
 /// Window Chrome: none: the Route sets it.
 ///
-/// State: stateless. The hold's progress, its arming and its key task are `@State` inside
-/// `DecisionHoldControl`, which ends its key task when it disappears; the renewal and the review
-/// gate are hoisted in the model.
+/// State: stateless apart from the keyboard focus, a `@FocusState` the state's changes move. The
+/// hold's progress, its arming and its key task are `@State` inside `DecisionHoldControl`, which
+/// ends its key task when it disappears; the renewal and the review gate are hoisted in the model.
+///
+/// Focus: an unacknowledged review focuses the review checkbox; a retryable failure focuses Retry
+/// and any other failure Report, so focus comes back to an action after every failure.
 ///
 /// Rendering: `.loading`, `.review`, `.submitting`, `.decided`, `.expired`, `.alreadyDecided`,
 /// `.unsupported`, `.empty` and `.failed`, in that order.
@@ -934,7 +960,8 @@ struct RenewalHistoryRoute: View {
 /// the keyboard equivalent. A disabled control states why through its value.
 ///
 /// Strings & Tokens: `renewals_detail_approve`, `renewals_detail_deny`,
-/// `renewals_detail_review_hint`, `renewals_detail_review_acknowledge`,
+/// `renewals_detail_review_hint`, the kind's checklist (`renewals_detail_review_acknowledge` or
+/// `renewals_detail_review_acknowledge_fine_waiver`),
 /// `renewals_detail_hold_hint`, `renewals_detail_hold_progress`, `renewals_detail_hold_armed`,
 /// `renewals_detail_already_decided`, `renewals_detail_unsupported`,
 /// `renewals_error_renewal_time_box_ended`, `renewals_detail_empty`, `CoreUIStrings.retry`,
@@ -963,7 +990,15 @@ struct RenewalDetailScreen: View {
     let onEvent: (RenewalDetailUiEvent) -> Void
     let callbacks: RenewalsCallbacks
 
+    /// The control a state gives keyboard focus to.
+    enum Focus: Hashable {
+        case review
+        case retry
+        case report
+    }
+
     @SwiftUI.Environment(\\.theme) private var theme
+    @FocusState private var focus: Focus?
 
     var body: some View {
         Group {
@@ -984,10 +1019,12 @@ struct RenewalDetailScreen: View {
                 outcome {
                     RenewalStatusBadge(status: .expired, identifier: RenewalsTags.statusBadge)
                     Text("renewals_error_renewal_time_box_ended", bundle: .module)
+                        .accessibilityIdentifier(RenewalsTags.outcomeMessage)
                 }
             case .alreadyDecided:
                 outcome {
                     Text("renewals_detail_already_decided", bundle: .module)
+                        .accessibilityIdentifier(RenewalsTags.outcomeMessage)
                 }
             case .unsupported:
                 outcome {
@@ -1007,9 +1044,27 @@ struct RenewalDetailScreen: View {
             }
         }
         .frame(minWidth: theme.sizes.windowMinimumWidth)
+        .onChange(of: state, initial: true) {
+            if let target = Self.focus(for: state) {
+                focus = target
+            }
+        }
     }
 
-    /// The review branch: what is decided, the review checkbox and the two held decisions.
+    /// The control a state focuses: the review checkbox for an unacknowledged review, Retry after
+    /// a retryable failure and Report after any other failure; nil leaves focus where it is.
+    static func focus(for state: RenewalDetailUiState) -> Focus? {
+        switch state {
+        case .review(_, false): .review
+        case .failed(_, true, _, _): .retry
+        case .failed: .report
+        case .loading, .review, .submitting, .decided, .expired, .alreadyDecided, .unsupported,
+            .empty:
+            nil
+        }
+    }
+
+    /// The review branch: what is decided, the kind's checklist and the two held decisions.
     @ViewBuilder
     private func review(_ uiModel: RenewalReviewUiModel, acknowledged: Bool) -> some View {
         VStack(alignment: .leading, spacing: theme.spacing.md) {
@@ -1034,10 +1089,11 @@ struct RenewalDetailScreen: View {
                     set: { checked in if checked { onEvent(.reviewAcknowledged) } },
                 )
             ) {
-                Text("renewals_detail_review_acknowledge", bundle: .module)
+                Text(uiModel.checklist)
             }
                 .toggleStyle(.checkbox)
                 .disabled(acknowledged)
+                .focused($focus, equals: .review)
                 .accessibilityIdentifier(RenewalsTags.reviewButton)
             HStack(spacing: theme.spacing.sm) {
                 DecisionHoldControl(
@@ -1092,11 +1148,13 @@ struct RenewalDetailScreen: View {
                     {Project}Button(role: .secondary, action: { onEvent(.retryClicked) }) {
                         Text(CoreUIStrings.retry)
                     }
+                    .focused($focus, equals: .retry)
                 }
                 if !retryable || unknownCode {
                     {Project}Button(role: .secondary, action: { onEvent(.reportClicked) }) {
                         Text(CoreUIStrings.report)
                     }
+                    .focused($focus, equals: .report)
                 }
             }
         }
@@ -1340,6 +1398,161 @@ struct RenewalDecisionPanel: View {
         }
         .padding(theme.spacing.lg)
         .frame(width: theme.sizes.panelWidth)
+    }
+}
+"""
+
+sign_in_output_example = """
+//
+// # Sign-In Route and Form
+// The Settings destination an authentication refusal opens: the number, then the one-time code.
+//
+// ## Provides
+// - `SignInRoute`: the stateful entry the preferences builder renders for Settings
+// - `SignInScreen`: the stateless form rendered from `SignInStep`
+//
+// ## Related Files
+// - `../ViewModels/SignInViewModel.swift`: the steps and the member calls
+// - `../Navigation/PreferencesNavigation.swift`: builds the Route for the Settings destination
+//
+// ## Architecture Layer: Presentation (feature)
+// ## Bounded Context: preferences
+// ## Swift Package: {Project}FeaturePreferences
+// ## Team: AI Developer
+//
+// Created_on: 9th-Dec-2026
+// Created_by: Rusty
+// Updated_on: N/A
+// Updated_by: N/A
+// Reviewed_by: Tech Lead
+// Review_date: N/A
+// Domain_expert: Security Lead
+// Related_tickets: N/A
+//
+import SwiftUI
+import {Project}CoreDesignSystem
+import {Project}CoreUI
+
+/// Binds the Settings sign-in form to its model.
+///
+/// Purpose: The destination the shell opens on `signInRequired`. It creates `SignInViewModel`
+/// from the feature's member surface and error table, runs each submit in its own `EventTasks`
+/// task, closed when the Route disappears, and returns through `onBack` once the person is
+/// signed in.
+///
+/// Parameters:
+/// - `dependencies: PreferencesDependencies`: the member surface and the error table
+/// - `callbacks: PreferencesCallbacks`: the way back after sign-in
+///
+/// Created_on: 9th-Dec-2026
+/// Created_by: Rusty
+/// Updated_on: N/A
+/// Updated_by: N/A
+/// Reviewed_by: Tech Lead
+/// Review_date: N/A
+/// Domain_expert: Security Lead
+/// Related_tickets: N/A
+struct SignInRoute: View {
+    @State private var model: SignInViewModel
+    @State private var events = EventTasks()
+    private let callbacks: PreferencesCallbacks
+
+    init(dependencies: PreferencesDependencies, callbacks: PreferencesCallbacks) {
+        _model = State(
+            initialValue: SignInViewModel(
+                members: dependencies.members,
+                messages: dependencies.messages,
+            ),
+        )
+        self.callbacks = callbacks
+    }
+
+    var body: some View {
+        let model = self.model
+        let events = self.events
+        SignInScreen(
+            step: model.step,
+            isSubmitting: model.isSubmitting,
+            message: model.message,
+            onSendCode: { phone in events.run { await model.sendCode(to: phone) } },
+            onVerify: { code in events.run { await model.verify(code) } },
+            onStartOver: { model.startOver() },
+            onClose: { callbacks.onBack() },
+        )
+            .onAppear { events.open() }
+            .onDisappear { events.close() }
+    }
+}
+
+/// Renders one sign-in step.
+///
+/// Purpose: The number field with Send code, then the secure code field with Verify and Send a
+/// new code, then the confirmation with Close; the inline message sits under the step. The typed
+/// text stays in the form until a submit hands it to the model.
+///
+/// Parameters:
+/// - `step: SignInStep`: the step to render
+/// - `isSubmitting: Bool`: disables the step's actions while a call is in flight
+/// - `message: UiText?`: the inline invalid-input, wrong-code or failure text
+/// - `onSendCode`, `onVerify`, `onStartOver`, `onClose`: the form's intents
+///
+/// Created_on: 9th-Dec-2026
+/// Created_by: Rusty
+/// Updated_on: N/A
+/// Updated_by: N/A
+/// Reviewed_by: Tech Lead
+/// Review_date: N/A
+/// Domain_expert: Security Lead
+/// Related_tickets: N/A
+struct SignInScreen: View {
+    let step: SignInStep
+    let isSubmitting: Bool
+    let message: UiText?
+    let onSendCode: (String) -> Void
+    let onVerify: (String) -> Void
+    let onStartOver: () -> Void
+    let onClose: () -> Void
+
+    @SwiftUI.Environment(\\.theme) private var theme
+    @State private var phone = ""
+    @State private var code = ""
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: theme.spacing.md) {
+            Text("preferences_sign_in_title", bundle: .module)
+                .font(theme.typography.headline)
+            switch step {
+            case .phone:
+                TextField(text: $phone) {
+                    Text("preferences_sign_in_phone", bundle: .module)
+                }
+                {Project}Button(isEnabled: !isSubmitting, action: { onSendCode(phone) }) {
+                    Text("preferences_sign_in_send", bundle: .module)
+                }
+            case .code:
+                SecureField(text: $code) {
+                    Text("preferences_sign_in_code", bundle: .module)
+                }
+                {Project}Button(isEnabled: !isSubmitting, action: { onVerify(code) }) {
+                    Text("preferences_sign_in_verify", bundle: .module)
+                }
+                {Project}Button(role: .secondary, isEnabled: !isSubmitting, action: onStartOver) {
+                    Text("preferences_sign_in_start_over", bundle: .module)
+                }
+            case .signedIn:
+                Text("preferences_sign_in_done", bundle: .module)
+                {Project}Button(role: .secondary, action: onClose) {
+                    Text(CoreUIStrings.close)
+                }
+            }
+            if let message {
+                Text(message)
+                    .font(theme.typography.caption)
+                    .foregroundStyle(theme.colors.textMuted)
+            }
+        }
+        .padding(theme.spacing.lg)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
     }
 }
 """

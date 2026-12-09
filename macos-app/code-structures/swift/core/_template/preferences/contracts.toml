@@ -148,16 +148,46 @@ public enum ThemeMode: String, Codable, Sendable, CaseIterable {
 }
 
 public struct WindowLayout: Equatable, Sendable, Codable {
+    /// Why a stored frame was refused: it is not a finite frame with a positive size.
+    public enum Refusal: Error, Equatable, Sendable {
+        case invalidGeometry
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case x
+        case y
+        case width
+        case height
+    }
+
     public let x: Double
     public let y: Double
     public let width: Double
     public let height: Double
 
-    public init(x: Double, y: Double, width: Double, height: Double) {
+    /// A frame with a finite origin and a finite, positive size; nil for any other geometry.
+    public init?(x: Double, y: Double, width: Double, height: Double) {
+        guard [x, y, width, height].allSatisfy(\\.isFinite), width > 0, height > 0 else {
+            return nil
+        }
         self.x = x
         self.y = y
         self.width = width
         self.height = height
+    }
+
+    /// Decodes a stored frame through the same validation, so a corrupt or hand-edited value
+    /// reads as no frame instead of an unusable one.
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let x = try container.decode(Double.self, forKey: .x)
+        let y = try container.decode(Double.self, forKey: .y)
+        let width = try container.decode(Double.self, forKey: .width)
+        let height = try container.decode(Double.self, forKey: .height)
+        guard let layout = WindowLayout(x: x, y: y, width: width, height: height) else {
+            throw Refusal.invalidGeometry
+        }
+        self = layout
     }
 }
 """
@@ -185,16 +215,17 @@ visibility = "public"
 ports = "PreferencesRepository and BookmarkStore only; a third needs a ledger row"
 app_preferences = "theme, firstRun, showMenuBarExtra, loginItemRequested, lastRoute (a payload-free String token), windowFrame"
 theme_mode = "system, light, dark; the system case follows the OS"
-window_layout = "x, y, width and height in points, validated against the visible screens"
+window_layout = "x, y, width and height in points: a failable initialiser and a validating decoder accept only a finite origin and a finite, positive size; the restoration path clamps it onto a visible screen"
 bookmark = "Data plus isStale; a revoked bookmark is reported, never silently dropped"
 notes = """
 The two ports are the app's only persistence. `AppPreferences` holds UI facts and never agent data,
-a database key, a secret or a path. A `WindowLayout` is validated against the visible screens before
-it is stored, so a window cannot be restored off-screen. A bookmark holds Data, not a `URL` string.
+a database key, a secret or a path. A `WindowLayout` is a finite frame with a positive size, checked
+by its failable initialiser and its decoder, and the restoration path clamps it onto a visible screen,
+so a window cannot be restored off-screen or with an impossible size. A bookmark holds Data, not a `URL` string.
 """
 
 [methods]
-constructor = "the value structs have memberwise initialisers; the ports are protocols"
+constructor = "the value structs have memberwise initialisers, and WindowLayout's is failable; the ports are protocols"
 
 [[methods.common]]
 name = "set"
@@ -254,11 +285,12 @@ feature's behaviour is tested without a suite.
 
 [concurrency]
 isolation = "nonisolated ports; the store's implementation is Sendable"
-cancellation = "a changes stream finishes when the store is released; a consumer stops on cancellation"
+cancellation = "each read of changes opens its own subscription, which ends when its consumer's task is cancelled; a later read subscribes again"
 sendable = "the ports and every value are Sendable"
 notes = """
-A port may be read from any actor. The store's `changes` stream is a single-consumer stream with a
-one-element buffer, so a slow observer sees the latest value. The store never holds a task; the
+A port may be read from any actor. Each read of the store's `changes` opens one subscription with a
+one-element buffer, so a slow observer sees the latest value and a reader whose task was cancelled,
+such as the shell's restarted window task, subscribes again. The store never holds a task; the
 consumer owns the task that reads the stream.
 """
 
@@ -384,7 +416,7 @@ import {Project}CoreCommon
 /// - `value`: the current preferences
 /// - `set`: stores the whole value atomically and yields it
 /// - `update`: changes fields of the stored value in one read-modify-write and yields it
-/// - `changes`: the single-consumer stream of new values
+/// - `changes`: a new subscription to the values every later write stores
 ///
 /// Fields: see `AppPreferences`.
 ///
@@ -566,9 +598,11 @@ public enum ThemeMode: String, Codable, Sendable, CaseIterable {
 
 /// A validated window frame.
 ///
-/// Fields: `x`, `y`, `width` and `height` in points, validated against the visible screens.
+/// Fields: `x`, `y`, `width` and `height` in points: a finite origin and a finite, positive size.
 ///
-/// Invariants: a frame off every screen is re-centred before it is stored.
+/// Invariants: the initialiser and the decoder both refuse any other geometry, so a zero,
+/// negative or non-finite size is never stored or read back; the restoration path clamps the
+/// frame onto a visible screen through `{Project}CoreUI`'s `WindowPlacement` before it is applied.
 ///
 /// Created_on: 5th-Nov-2026
 /// Created_by: Rusty
@@ -579,16 +613,46 @@ public enum ThemeMode: String, Codable, Sendable, CaseIterable {
 /// Domain_expert: macOS Platform Lead
 /// Related_tickets: N/A
 public struct WindowLayout: Equatable, Sendable, Codable {
+    /// Why a stored frame was refused: it is not a finite frame with a positive size.
+    public enum Refusal: Error, Equatable, Sendable {
+        case invalidGeometry
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case x
+        case y
+        case width
+        case height
+    }
+
     public let x: Double
     public let y: Double
     public let width: Double
     public let height: Double
 
-    public init(x: Double, y: Double, width: Double, height: Double) {
+    /// A frame with a finite origin and a finite, positive size; nil for any other geometry.
+    public init?(x: Double, y: Double, width: Double, height: Double) {
+        guard [x, y, width, height].allSatisfy(\\.isFinite), width > 0, height > 0 else {
+            return nil
+        }
         self.x = x
         self.y = y
         self.width = width
         self.height = height
+    }
+
+    /// Decodes a stored frame through the same validation, so a corrupt or hand-edited value
+    /// reads as no frame instead of an unusable one.
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let x = try container.decode(Double.self, forKey: .x)
+        let y = try container.decode(Double.self, forKey: .y)
+        let width = try container.decode(Double.self, forKey: .width)
+        let height = try container.decode(Double.self, forKey: .height)
+        guard let layout = WindowLayout(x: x, y: y, width: width, height: height) else {
+            throw Refusal.invalidGeometry
+        }
+        self = layout
     }
 }
 """

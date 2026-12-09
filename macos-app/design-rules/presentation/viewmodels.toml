@@ -18,8 +18,8 @@ binds = ["macos-app"]
 name = "An @Observable model with one state, one event entry and one effects stream"
 description = """
 One @Observable @MainActor final class per window. It takes its surfaces and ports in init,
-exposes private(set) var state, one func onEvent(_:) and one var effects: AsyncStream of
-{Screen}UiEffect. It calls the SDK's surfaces directly, one call per user intent, awaits in its own
+exposes private(set) var state, one func onEvent(_:) and one func effects() that opens the
+AsyncStream of {Screen}UiEffect for one collector. It calls the SDK's surfaces directly, one call per user intent, awaits in its own
 task, maps errors to UiText and emits an effect once. It holds no AppKit type, starts no detached
 task, computes no money and builds no formatted string.
 """
@@ -54,8 +54,9 @@ exhaustive = "the switch over the event enum is exhaustive with no default"
 intent = "one event is one user intent; a second surface call needs a second event"
 
 [effects_one_consumer]
-form = "var effects: AsyncStream<{Screen}UiEffect>"
-consumer = "the Route's .task consumes it once; a second consumer is a finding"
+form = "func effects() -> AsyncStream<{Screen}UiEffect>"
+consumer = "the Route's .task opens it once per appearance; a new collector replaces the previous stream, so a cancelled collector never ends the model's effects, and a second concurrent consumer is a finding"
+undelivered = "an effect raised while no collector is live is kept and delivered once to the next collector"
 once = "an effect is yielded once and never replayed on a re-render"
 buffer = "the buffer policy is stated; a one-shot effect is .unbounded"
 
@@ -104,21 +105,28 @@ code = '''
 final class RenewalDetailViewModel {
     private(set) var state: RenewalDetailUiState = .loading
     private(set) var banner: UiText?
-    var effects: AsyncStream<RenewalDetailUiEffect> { effectStream }
-    @ObservationIgnored private let effectStream: AsyncStream<RenewalDetailUiEffect>
-    @ObservationIgnored private let continuation: AsyncStream<RenewalDetailUiEffect>.Continuation
+    @ObservationIgnored private var continuation: AsyncStream<RenewalDetailUiEffect>.Continuation?
+    @ObservationIgnored private var undelivered: [RenewalDetailUiEffect] = []
     private let renewal: Approvals
 
     init(renewal: Approvals) {
         self.renewal = renewal
-        (effectStream, continuation) = AsyncStream.makeStream(
-            of: RenewalDetailUiEffect.self,
-            bufferingPolicy: .unbounded,
-        )
     }
 
     deinit {
-        continuation.finish()
+        continuation?.finish()
+    }
+
+    func effects() -> AsyncStream<RenewalDetailUiEffect> {
+        continuation?.finish()
+        let (stream, continuation) = AsyncStream.makeStream(
+            of: RenewalDetailUiEffect.self,
+            bufferingPolicy: .unbounded,
+        )
+        undelivered.forEach { continuation.yield($0) }
+        undelivered.removeAll()
+        self.continuation = continuation
+        return stream
     }
 
     func onEvent(_ event: RenewalDetailUiEvent) async {

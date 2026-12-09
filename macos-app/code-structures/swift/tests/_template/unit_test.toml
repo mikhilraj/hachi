@@ -371,17 +371,21 @@ struct MoneyFormatterTests {
 route_support_example = """
 //
 // # Route Support Tests
-// The Route event sink and the expected-origin check of the link launcher.
+// The Route event sink, the link launcher's destination checks and the secure window's sharing.
 //
 // ## Provides
-// - `EventTasksTests`: a finished task drops its handle, `close()` cancels the running task, and
-//   an event raised after `close()` never runs, so a late hold timer decides nothing
-// - `LinkLauncherOriginTests`: a hand-off opens only with the expected scheme, host and effective
-//   port
+// - `EventTasksTests`: a finished task drops its handle, `close()` cancels the running task, an
+//   event raised after `close()` never runs, and an event queued before `close()` never starts,
+//   so a late hold timer or a queued decision decides nothing
+// - `LinkLauncherOriginTests`: a web hand-off opens only with the expected scheme, host and
+//   effective port, and a payment-app hand-off only in the expected package's application
+// - `SecureWindowSharingTests`: a mounted secure view turns sharing off, and the window gets its
+//   own sharing type back only when the last secure view leaves
+// - `WindowPlacementTests`: an off-screen restored frame is clamped onto a visible screen
 //
 // ## Related Files
-// - `../../Sources/{Project}CoreUI/Components/WindowAccessor.swift`: `EventTasks` and
-//   `LinkLauncher`
+// - `../../Sources/{Project}CoreUI/Components/WindowAccessor.swift`: `EventTasks`,
+//   `LinkLauncher`, `SecureWindow` and `WindowPlacement`
 //
 // ## Architecture Layer: Testing (unit)
 // ## Bounded Context: presentation support
@@ -398,7 +402,9 @@ route_support_example = """
 // Related_tickets: N/A
 //
 @testable import {Project}CoreUI
+import AppKit
 import Foundation
+import SwiftUI
 import Testing
 
 @Suite("Route event tasks")
@@ -427,10 +433,14 @@ struct EventTasksTests {
         let tasks = EventTasks()
         let log = Log()
         tasks.run {
+            log.events.append("started")
             while !Task.isCancelled {
                 await Task.yield()
             }
             log.events.append("cancelled")
+        }
+        while log.events.isEmpty {
+            await Task.yield()
         }
         tasks.close()
         #expect(tasks.runningCount == 0)
@@ -439,14 +449,31 @@ struct EventTasksTests {
         for _ in 0..<10 {
             await Task.yield()
         }
-        #expect(log.events == ["cancelled"])
+        #expect(log.events == ["started", "cancelled"])
 
         tasks.open()
         tasks.run { log.events.append("reopened") }
         while tasks.runningCount > 0 {
             await Task.yield()
         }
-        #expect(log.events == ["cancelled", "reopened"])
+        #expect(log.events == ["started", "cancelled", "reopened"])
+    }
+
+    @Test("an event queued before close never starts, even after the Route reopens")
+    func queuedEventNeverStarts() async {
+        let tasks = EventTasks()
+        let log = Log()
+        tasks.run { log.events.append("queued") }
+        tasks.close()
+        tasks.open()
+        tasks.run { log.events.append("reopened") }
+        while tasks.runningCount > 0 {
+            await Task.yield()
+        }
+        for _ in 0..<10 {
+            await Task.yield()
+        }
+        #expect(log.events == ["reopened"])
     }
 }
 
@@ -468,6 +495,168 @@ struct LinkLauncherOriginTests {
         let link = try #require(URL(string: url))
         let expected = try #require(URL(string: origin))
         #expect(LinkLauncher.isSameOrigin(link, expected) == opens)
+    }
+
+    @Test("a payment-app URI opens nothing without the expected package's application")
+    func paymentAppNeedsTheExpectedPackage() throws {
+        let unhandled = try #require(URL(string: "{project}-unregistered-pay://checkout"))
+        let otherApplication = try #require(URL(string: "https://pay.example.org/checkout"))
+        #expect(!LinkLauncher.openPaymentApp(unhandled, expectedPackage: "org.example.pay"))
+        #expect(!LinkLauncher.openPaymentApp(otherApplication, expectedPackage: "org.example.pay"))
+    }
+}
+
+@Suite("Secure window sharing")
+@MainActor
+struct SecureWindowSharingTests {
+    /// Renders `count` secure views beside ordinary content; zero renders ordinary content only.
+    private struct SharingContent: View {
+        let count: Int
+
+        var body: some View {
+            VStack {
+                ForEach(0..<count, id: \\.self) { _ in
+                    Text(verbatim: "secure").modifier(SecureWindow())
+                }
+                Text(verbatim: "public")
+            }
+        }
+    }
+
+    private func settle(_ window: NSWindow, until done: () -> Bool) async throws {
+        for _ in 0..<100 where !done() {
+            window.contentView?.layoutSubtreeIfNeeded()
+            try await Task.sleep(for: .milliseconds(10))
+        }
+    }
+
+    @Test("the window gets its own sharing type back only when the last secure view leaves")
+    func lastSecureViewRestoresSharing() async throws {
+        let window = NSWindow(
+            contentRect: CGRect(x: 0, y: 0, width: 400, height: 300),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: true,
+        )
+        window.sharingType = .readOnly
+        let host = SwiftUI.NSHostingView(rootView: SharingContent(count: 2))
+        window.contentView = host
+        try await settle(window) { window.sharingType == .none }
+        #expect(window.sharingType == .none)
+
+        host.rootView = SharingContent(count: 1)
+        try await settle(window) { false }
+        #expect(window.sharingType == .none)
+
+        window.contentView = SwiftUI.NSHostingView(rootView: SharingContent(count: 0))
+        try await settle(window) { window.sharingType == .readOnly }
+        #expect(window.sharingType == .readOnly)
+        window.contentView = nil
+    }
+}
+
+@Suite("Window placement")
+@MainActor
+struct WindowPlacementTests {
+    private let main = CGRect(x: 0, y: 0, width: 1440, height: 875)
+    private let side = CGRect(x: 1440, y: 0, width: 1920, height: 1055)
+
+    @Test("an off-screen restored frame is clamped onto the main screen's visible frame")
+    func offScreenFrameIsClamped() throws {
+        let frame = CGRect(x: 999_999, y: 999_999, width: 800, height: 600)
+        let clamped = try #require(WindowPlacement.clamp(frame, to: [main, side]))
+        #expect(!WindowPlacement.isVisible(frame, on: [main, side]))
+        #expect(main.contains(clamped))
+        #expect(clamped.size == frame.size)
+    }
+
+    @Test("a frame stays on the screen it overlaps most, and an oversized frame shrinks to fit")
+    func frameStaysOnItsScreen() throws {
+        let straddling = CGRect(x: 1300, y: 100, width: 800, height: 600)
+        let clamped = try #require(WindowPlacement.clamp(straddling, to: [main, side]))
+        #expect(side.contains(clamped))
+        let oversized = CGRect(x: -100, y: -100, width: 5000, height: 4000)
+        #expect(WindowPlacement.clamp(oversized, to: [main]) == main)
+        #expect(WindowPlacement.clamp(oversized, to: []) == nil)
+    }
+}
+"""
+
+error_catalog_example = """
+//
+// # Error Catalog Tests
+// Every registered error code resolves to its own CoreUI catalog row in English and Welsh.
+//
+// ## Provides
+// - `ErrorCatalogTests`: the 51 codes of the stack and product registries each have an English
+//   and a Welsh `error_{code_lower}` row, so `ErrorMessageMapper.knows(_:)` holds for every one
+//
+// ## Related Files
+// - `../../Sources/{Project}CoreUI/Mappers/ErrorMessageMapper.swift`: derives a code's row from
+//   its catalog key
+// - `../../Sources/{Project}CoreUI/Resources/Localizable.xcstrings`: the catalog under test
+//
+// ## Architecture Layer: Testing (unit)
+// ## Bounded Context: error presentation
+// ## Swift Package: {Project}CoreUITests
+// ## Team: AI Developer
+//
+// Created_on: 5th-Nov-2026
+// Created_by: Rusty
+// Updated_on: N/A
+// Updated_by: N/A
+// Reviewed_by: Tech Lead
+// Review_date: N/A
+// Domain_expert: Product Owner
+// Related_tickets: N/A
+//
+@testable import {Project}CoreUI
+import Foundation
+import Testing
+import {Project}Sdk
+
+@Suite("Error catalog")
+@MainActor
+struct ErrorCatalogTests {
+    /// Every code of the `_cross_target` registry, then every code of the product registry.
+    private static let registered = [
+        "VALIDATION_FAILED", "UNAUTHENTICATED", "TOKEN_EXPIRED", "CONSENT_REQUIRED",
+        "IDEMPOTENCY_CONFLICT", "PAYLOAD_TOO_LARGE", "APP_UPDATE_REQUIRED", "PROTOCOL_UNSUPPORTED",
+        "RATE_LIMITED", "BACKEND_UNAVAILABLE", "DECISION_UNAVAILABLE", "INTERNAL", "POLICY_BLOCKED",
+        "BUDGET_EXHAUSTED", "DEVICE_UNAVAILABLE", "STORE_LOCKED", "STORE_SCHEMA_TOO_NEW", "OFFLINE",
+        "INTERNAL_PANIC", "SDK_API_MISMATCH", "CORE_ALREADY_CREATED", "REENTRANT_CALL", "SHUT_DOWN",
+        "INVALID_CONFIG", "RUN_NOT_FOUND", "NOT_INITIALISED", "PERMISSION_REQUIRED",
+        "CONFLICTING_HOST", "CAPABILITY_UNSUPPORTED", "NOT_FOUND", "LOAN_RECORD_NOT_FOUND",
+        "MEMBER_NOT_FOUND", "RENEWAL_REQUEST_NOT_FOUND", "RENEWAL_TIME_BOX_ENDED",
+        "RENEWAL_REQUEST_ALREADY_DECIDED", "INVALID_LOAN_TRANSITION", "LOAN_LIMIT_REACHED",
+        "ITEM_NOT_AVAILABLE", "FINE_ALREADY_PAID", "PICKUP_ROUTE_DENIED", "RECEIPT_NOT_FOUND",
+        "READING_NOTE_NOT_FOUND", "LOAN_PLAN_NOT_FOUND", "LOAN_PLAN_STEP_NOT_FOUND",
+        "LOAN_PLAN_STEP_SUPERSEDED", "LOAN_PLAN_STEP_DEADLINE_ENDED",
+        "LOAN_PLAN_REPLAN_LIMIT_REACHED", "DESK_ITEM_NOT_FOUND", "FINE_NOTICE_NOT_FOUND",
+        "ITEM_ALREADY_DISMISSED", "TILL_CLOSED",
+    ]
+
+    /// One language's compiled catalog inside the CoreUI bundle.
+    private func catalog(_ language: String) throws -> Bundle {
+        let path = CoreUIStrings.bundle.path(forResource: language, ofType: "lproj")
+        return try #require(path.flatMap(Bundle.init(path:)))
+    }
+
+    @Test("every registered code has its own row in English and Welsh, so the table knows it")
+    func everyRegisteredCodeHasARow() throws {
+        let english = try catalog("en")
+        let welsh = try catalog("cy")
+        let mapper = ErrorMessageMapper()
+        #expect(Set(Self.registered).count == 51)
+        for raw in Self.registered {
+            let key = "error_" + raw.lowercased()
+            let englishRow = english.localizedString(forKey: key, value: nil, table: nil)
+            let welshRow = welsh.localizedString(forKey: key, value: nil, table: nil)
+            #expect(englishRow != key, "\\(raw) has no English row")
+            #expect(welshRow != key && welshRow != englishRow, "\\(raw) has no Welsh row")
+            #expect(mapper.knows(ErrorCode(raw)), "\\(raw) is unknown to the error table")
+            #expect(mapper.map(.codeRefused(code: ErrorCode(raw))) != CoreUIStrings.genericError)
+        }
     }
 }
 """

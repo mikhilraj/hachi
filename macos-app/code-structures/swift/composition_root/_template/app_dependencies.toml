@@ -60,18 +60,27 @@ public struct AppDependencies: Sendable {
     let capabilities: Set<Capability>
 
     @MainActor
-    static func live(sdk: {Project}Sdk) -> AppDependencies {
+    static func live(sdk: {Project}Sdk, arguments: LaunchArguments = .parse()) -> AppDependencies {
         let preferencesRepository = UserDefaultsPreferencesRepository()
         let bookmarkStore = UserDefaultsBookmarkStore()
         let logger = Self.logger(sdk: sdk)
-        let loginItem: LoginItemPort = LoginItemController(logger: logger)
+        let loginItem = Self.loginItem(arguments, logger: logger)
         return assemble(
             loans: sdk.loans, holds: sdk.holds, approvals: sdk.approvals, fines: sdk.fines,
-            receipts: sdk.receipts, diagnostics: sdk.diagnostics, sdkState: .live(sdk.state),
-            events: .live(sdk.approvals), capabilities: sdk.capabilities,
+            receipts: sdk.receipts, diagnostics: sdk.diagnostics, members: sdk.members,
+            sdkState: .live(sdk.state), events: .live(sdk.approvals),
+            capabilities: sdk.capabilities,
             preferencesRepository: preferencesRepository, bookmarkStore: bookmarkStore,
             loginItem: loginItem, logger: logger,
         )
+    }
+
+    @MainActor
+    static func loginItem(_ arguments: LaunchArguments, logger: Logger) -> LoginItemPort {
+        #if DEBUG
+        if arguments.disablesLoginItemRegistration { return UITestLoginItem() }
+        #endif
+        return LoginItemController(logger: logger)
     }
 
     @MainActor
@@ -92,7 +101,7 @@ public struct AppDependencies: Sendable {
     @MainActor
     static func assemble(
         loans: Loans, holds: Holds, approvals: Approvals, fines: Fines,
-        receipts: Receipts, diagnostics: Diagnostics, sdkState: AppSdkState,
+        receipts: Receipts, diagnostics: Diagnostics, members: Members, sdkState: AppSdkState,
         events: AppEventSource, capabilities: Set<Capability>,
         preferencesRepository: PreferencesRepository, bookmarkStore: BookmarkStore,
         loginItem: LoginItemPort, logger: Logger, renewalDetail: RenewalDetailSource? = nil,
@@ -132,6 +141,7 @@ public struct AppDependencies: Sendable {
             ),
             preferences: PreferencesDependencies(
                 diagnostics: diagnostics,
+                members: members,
                 loginItem: loginItem,
                 sdkState: sdkState,
                 preferences: preferencesRepository,
@@ -173,7 +183,7 @@ nonisolated enum AppEventSource: Sendable {
     static func events(for read: Loadable<[PendingApproval]>) -> [AppEvent] {
         switch read {
         case .loaded:
-            return [.connectivityChanged(.online), .permissionChanged(.granted)]
+            return [.connectivityChanged(.online)]
         case .failed(let error) where error.code == ErrorCodes.offline:
             return [.connectivityChanged(.offline)]
         case .failed(let error) where error.code == ErrorCodes.permissionRequired:
@@ -229,7 +239,7 @@ notes = "The only place the shell reads a surface off the SDK object; it builds 
 [[methods.common]]
 name = "assemble"
 visibility = "internal"
-signature = "@MainActor static func assemble(loans:holds:approvals:fines:receipts:diagnostics:sdkState:events:capabilities:preferencesRepository:bookmarkStore:loginItem:logger:renewalDetail:)"
+signature = "@MainActor static func assemble(loans:holds:approvals:fines:receipts:diagnostics:members:sdkState:events:capabilities:preferencesRepository:bookmarkStore:loginItem:logger:renewalDetail:)"
 returns = "the same graph for live or test inputs"
 notes = "Distributes the injected state source, the event source, the capability set and the ports to the four features; a DEBUG fixture passes its scripted renewal detail source."
 
@@ -445,20 +455,32 @@ public struct AppDependencies: Sendable {
     let events: AppEventSource
     let capabilities: Set<Capability>
 
-    /// Builds the live graph from the SDK object.
+    /// Builds the live graph from the SDK object and the launch's switches.
     @MainActor
-    static func live(sdk: {Project}Sdk) -> AppDependencies {
+    static func live(sdk: {Project}Sdk, arguments: LaunchArguments = .parse()) -> AppDependencies {
         let preferencesRepository = UserDefaultsPreferencesRepository()
         let bookmarkStore = UserDefaultsBookmarkStore()
         let logger = Self.logger(sdk: sdk)
-        let loginItem: LoginItemPort = LoginItemController(logger: logger)
+        let loginItem = Self.loginItem(arguments, logger: logger)
         return assemble(
             loans: sdk.loans, holds: sdk.holds, approvals: sdk.approvals, fines: sdk.fines,
-            receipts: sdk.receipts, diagnostics: sdk.diagnostics, sdkState: .live(sdk.state),
-            events: .live(sdk.approvals), capabilities: sdk.capabilities,
+            receipts: sdk.receipts, diagnostics: sdk.diagnostics, members: sdk.members,
+            sdkState: .live(sdk.state), events: .live(sdk.approvals),
+            capabilities: sdk.capabilities,
             preferencesRepository: preferencesRepository, bookmarkStore: bookmarkStore,
             loginItem: loginItem, logger: logger,
         )
+    }
+
+    /// The login-item port: in DEBUG, the inert UI-test port whenever the launch carries
+    /// `-uiTestDisableLoginItemRegistration`, with or without a named fixture, so the switch alone
+    /// keeps a test away from `SMAppService`; otherwise the live registration controller.
+    @MainActor
+    static func loginItem(_ arguments: LaunchArguments, logger: Logger) -> LoginItemPort {
+        #if DEBUG
+        if arguments.disablesLoginItemRegistration { return UITestLoginItem() }
+        #endif
+        return LoginItemController(logger: logger)
     }
 
     /// The configuration's logger once the SDK is ready: `OSLogLogger` in DEBUG and the
@@ -484,7 +506,7 @@ public struct AppDependencies: Sendable {
     @MainActor
     static func assemble(
         loans: Loans, holds: Holds, approvals: Approvals, fines: Fines,
-        receipts: Receipts, diagnostics: Diagnostics, sdkState: AppSdkState,
+        receipts: Receipts, diagnostics: Diagnostics, members: Members, sdkState: AppSdkState,
         events: AppEventSource, capabilities: Set<Capability>,
         preferencesRepository: PreferencesRepository, bookmarkStore: BookmarkStore,
         loginItem: LoginItemPort, logger: Logger, renewalDetail: RenewalDetailSource? = nil,
@@ -524,6 +546,7 @@ public struct AppDependencies: Sendable {
             ),
             preferences: PreferencesDependencies(
                 diagnostics: diagnostics,
+                members: members,
                 loginItem: loginItem,
                 sdkState: sdkState,
                 preferences: preferencesRepository,
@@ -546,10 +569,11 @@ public struct AppDependencies: Sendable {
 ///
 /// Purpose: The live source the offline gate and the capability snapshot need. The SDK publishes
 /// no separate connectivity or permission stream, so the shell reads the approvals surface it
-/// already holds: a loaded read is online and reports the permission granted, a read refused with
-/// `OFFLINE` is offline, and a read refused with `PERMISSION_REQUIRED` reports the permission
-/// denied, so a later loaded read replaces an earlier denial. A test or a DEBUG UI-test fixture
-/// scripts the events instead.
+/// already holds: a loaded read is online, a read refused with `OFFLINE` is offline, and a read
+/// refused with `PERMISSION_REQUIRED` is the SDK's report that the permission is denied. An
+/// approvals read carries no device TCC state, so a loaded read reports no permission at all: it
+/// never grants device control and never replaces a denial the SDK reported. A test or a DEBUG
+/// UI-test fixture scripts the events instead.
 ///
 /// Created_on: 5th-Nov-2026
 /// Created_by: Rusty
@@ -580,12 +604,13 @@ nonisolated enum AppEventSource: Sendable {
         }
     }
 
-    /// The events one pending-approvals read reports: a loaded read is online with the permission
-    /// granted, and a read that reports neither input yields none.
+    /// The events one pending-approvals read reports: a loaded read is online and says nothing
+    /// about the permission, a `PERMISSION_REQUIRED` refusal is a denial, and a read that reports
+    /// neither input yields none.
     static func events(for read: Loadable<[PendingApproval]>) -> [AppEvent] {
         switch read {
         case .loaded:
-            return [.connectivityChanged(.online), .permissionChanged(.granted)]
+            return [.connectivityChanged(.online)]
         case .failed(let error) where error.code == ErrorCodes.offline:
             return [.connectivityChanged(.offline)]
         case .failed(let error) where error.code == ErrorCodes.permissionRequired:
@@ -613,8 +638,8 @@ extension AppDependencies {
     ) -> AppDependencies {
         assemble(
             loans: FakeLoans(), holds: holds, approvals: FakeApprovals(), fines: fines,
-            receipts: receipts, diagnostics: diagnostics, sdkState: sdkState,
-            events: events, capabilities: capabilities,
+            receipts: receipts, diagnostics: diagnostics, members: FakeMembers(),
+            sdkState: sdkState, events: events, capabilities: capabilities,
             preferencesRepository: preferences, bookmarkStore: FakeBookmarkStore(),
             loginItem: loginItem, logger: RecordingLogger(),
         )
@@ -648,13 +673,15 @@ struct ShellLifecycleTests {
         firstRun: Bool = false,
         events: AppEventSource = .fixed([]),
         capabilities: Set<Capability> = [],
+        preferences: FakePreferencesRepository? = nil,
     ) -> AppDependencies {
         let ports = TestPorts()
         return .test(
             holds: ports, fines: FinesStub(outstanding: MoneyFixtures.zero),
             receipts: ports, diagnostics: ports, loginItem: ports, sdkState: sdkState,
             events: events, capabilities: capabilities,
-            preferences: FakePreferencesRepository(value: .defaults.with(firstRun: firstRun)),
+            preferences: preferences
+                ?? FakePreferencesRepository(value: .defaults.with(firstRun: firstRun)),
         )
     }
 
@@ -703,22 +730,22 @@ struct ShellLifecycleTests {
         state.apply(.connectivityChanged(.online))
         #expect(state.isReady)
         let loaded = AppEventSource.events(for: .loaded([]))
-        #expect(loaded == [.connectivityChanged(.online), .permissionChanged(.granted)])
+        #expect(loaded == [.connectivityChanged(.online)])
         let refused = SdkError.unavailable(code: ErrorCodes.offline)
         #expect(AppEventSource.events(for: .failed(refused)) == [.connectivityChanged(.offline)])
     }
 
-    @Test("a loaded live read after a permission refusal grants the device-control permission")
-    func loadedReadGrantsPermission() async {
+    @Test("a loaded live read reports no permission and keeps an earlier denial")
+    func loadedReadKeepsTheDenial() async {
         let denied = SdkError.unavailable(code: ErrorCodes.permissionRequired)
         let reads = AppEventSource.events(for: .failed(denied))
             + AppEventSource.events(for: .loaded([]))
+        #expect(reads == [.permissionChanged(.denied), .connectivityChanged(.online)])
         let dependencies = graph(.fixed(.ready), events: .fixed(reads), capabilities: [.appControl])
         let state = AppState(dependencies: dependencies)
         await state.observe(dependencies)
-        #expect(state.capability.permission == .granted)
-        let compiledIn = AppCapability.compiledIn.contains(.deviceControl)
-        #expect(DeviceControlGate.isEnabled(state.capability) == compiledIn)
+        #expect(state.capability.permission == .denied)
+        #expect(!DeviceControlGate.isEnabled(state.capability))
     }
 
     @Test("opening a route keeps a preference another writer stored since the state last read")
@@ -733,7 +760,90 @@ struct ShellLifecycleTests {
         #expect(state.showMenuBarExtra)
     }
 
+    @Test("a preference another writer stores reaches the running shell, again after a restart")
+    func externalPreferenceWriteReachesTheShell() async throws {
+        let preferences = FakePreferencesRepository()
+        let dependencies = graph(.fixed(.ready), preferences: preferences)
+        let state = AppState(dependencies: dependencies)
+        let observation = Task { await state.observePreferences(dependencies) }
+        for _ in 0..<200 where !state.showMenuBarExtra {
+            _ = preferences.update { $0.with(showMenuBarExtra: true) }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        observation.cancel()
+        await observation.value
+        #expect(state.showMenuBarExtra)
+
+        let restarted = Task { await state.observePreferences(dependencies) }
+        for _ in 0..<200 where state.showMenuBarExtra {
+            _ = preferences.update { $0.with(showMenuBarExtra: false) }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        restarted.cancel()
+        await restarted.value
+        #expect(!state.showMenuBarExtra)
+        #expect(!preferences.value.showMenuBarExtra)
+    }
+
+    @Test("every gate and menu label has its own AppShell catalog row in English and Welsh")
+    func shellCatalogIsComplete() throws {
+        let gates: [AppGate] = [
+            .loading, .firstRun, .ready, .offline, .updateRequired(minimumVersion: "2.0"),
+            .startFailed(message: .plain("")), .coreIncompatible(sdkVersion: nil),
+        ]
+        let menus = [
+            AppMenuStrings.open, AppMenuStrings.viewMenu, AppMenuStrings.menuBarExtra,
+            AppMenuStrings.help, AppMenuStrings.openMainWindow, AppMenuStrings.quit,
+        ]
+        let labels = gates.map(\.menuBarLabel) + menus
+        let english = try #require(Self.catalog("en"))
+        let welsh = try #require(Self.catalog("cy"))
+        #expect(labels.count == 13)
+        for label in labels {
+            guard case .resource(let resource) = label else {
+                Issue.record("a shell label must be a catalog entry")
+                continue
+            }
+            let key = resource.key
+            let englishRow = english.localizedString(forKey: key, value: nil, table: nil)
+            let welshRow = welsh.localizedString(forKey: key, value: nil, table: nil)
+            #expect(englishRow != key, "\(key) has no English row")
+            #expect(welshRow != key && welshRow != englishRow, "\(key) has no Welsh row")
+        }
+    }
+
+    /// One language's compiled AppShell catalog.
+    private static func catalog(_ language: String) -> Bundle? {
+        let path = AppMenuStrings.bundle.path(forResource: language, ofType: "lproj")
+        return path.flatMap(Bundle.init(path:))
+    }
+
+    @Test("a window frame with an impossible size is never built or read back")
+    func invalidWindowFrameIsRefused() throws {
+        #expect(WindowLayout(x: 999_999, y: 999_999, width: -2, height: -3) == nil)
+        #expect(WindowLayout(x: 0, y: 0, width: 0, height: 600) == nil)
+        #expect(WindowLayout(x: .infinity, y: 0, width: 800, height: 600) == nil)
+        let stored = Data(#"{"x":999999,"y":999999,"width":-2,"height":-3}"#.utf8)
+        #expect(throws: WindowLayout.Refusal.invalidGeometry) {
+            try JSONDecoder().decode(WindowLayout.self, from: stored)
+        }
+        let valid = try #require(WindowLayout(x: 10, y: 20, width: 800, height: 600))
+        let encoded = try JSONEncoder().encode(valid)
+        #expect(try JSONDecoder().decode(WindowLayout.self, from: encoded) == valid)
+    }
+
     #if DEBUG
+    @Test("the disable-login-item switch alone installs the inert login item")
+    func loginItemSwitchAlone() {
+        let switchOnly = LaunchArguments.parse(["app", "-uiTestDisableLoginItemRegistration"])
+        #expect(switchOnly.fixture == nil)
+        let inert = AppDependencies.loginItem(switchOnly, logger: RecordingLogger())
+        #expect(inert is UITestLoginItem)
+        let ordinary = LaunchArguments.parse(["app"])
+        let live = AppDependencies.loginItem(ordinary, logger: RecordingLogger())
+        #expect(live is LoginItemController)
+    }
+
     @Test("the named UI fixture starts past onboarding, on its seeded route")
     func fixtureSkipsOnboarding() {
         let fixture = AppLaunchFixture.renewalPending
@@ -827,7 +937,7 @@ fixture_output_example = """
 // ## Provides
 // - `AppLaunchFixture`: the fixtures a `-uiTestFixture <name>` argument selects
 // - `AppDependencies.fixture(_:sdk:)`: the scripted graph a fixture launch attaches
-// - `UITestLoginItem`: the inert login-item port a fixture launch injects
+// - `UITestLoginItem`: the inert login-item port a fixture launch or the disable switch injects
 //
 // ## Related Files
 // - `AppDelegate.swift`: selects the fixture before any SDK initialisation
@@ -865,6 +975,10 @@ import {Project}Sdk
 /// Cases:
 /// - `renewalPending`: one pending, unpriced renewal, opened in its detail window with
 ///   onboarding already completed, so the launch shows the window and not the first-run gate
+/// - `renewalExpired`: the same window, whose decision the SDK refuses with
+///   `RENEWAL_TIME_BOX_ENDED`, so the UI test reaches the expired outcome
+/// - `renewalAlreadyDecided`: the same window, whose decision the SDK refuses with
+///   `RENEWAL_REQUEST_ALREADY_DECIDED`, so the UI test reaches the already-decided outcome
 ///
 /// Created_on: 5th-Nov-2026
 /// Created_by: Rusty
@@ -876,6 +990,8 @@ import {Project}Sdk
 /// Related_tickets: N/A
 nonisolated enum AppLaunchFixture: String, Sendable {
     case renewalPending = "renewal-pending"
+    case renewalExpired = "renewal-expired"
+    case renewalAlreadyDecided = "renewal-already-decided"
 
     private static let approvalId = "00000000-0000-4000-8000-000000000001"
     private static let summary = "LN-1042"
@@ -893,53 +1009,70 @@ nonisolated enum AppLaunchFixture: String, Sendable {
         AppPreferences.defaults.with(firstRun: false)
     }
 
-    /// The scripted renewal calls: the seeded approval is a pending renewal and either decision
-    /// records without a hand-off. The read builds its `Timestamp` through the SDK's validating,
-    /// throwing initialiser, inside the read's own throwing body.
+    /// The scripted renewal calls: the seeded approval is a pending renewal, and either decision
+    /// records without a hand-off or meets the fixture's terminal refusal. The read builds its
+    /// `Timestamp` through the SDK's validating, throwing initialiser, inside the read's own
+    /// throwing body.
     var renewalDetail: RenewalDetailSource {
-        RenewalDetailSource(
+        let refusal = decisionRefusal
+        return RenewalDetailSource(
             read: { id in
                 guard id.rawValue == Self.approvalId else { return nil }
                 let requestedAt = try Timestamp(unixMillis: Self.requestedAtMillis)
                 return (kind: .renew, amount: nil, summary: Self.summary, requestedAt: requestedAt)
             },
-            approve: { _ in (decision: .approved, handoff: nil) },
-            deny: { _ in (decision: .denied, handoff: nil) },
+            approve: { _ in
+                if let refusal { throw refusal }
+                return (decision: .approved, handoff: nil)
+            },
+            deny: { _ in
+                if let refusal { throw refusal }
+                return (decision: .denied, handoff: nil)
+            },
         )
     }
 
-    /// An emptied preference suite of its own, so the launch never reads or writes the user's.
-    func suite() -> UserDefaults? {
-        let name = AppInfo.bundleIdentifier + Self.suiteSuffix
-        guard let suite = UserDefaults(suiteName: name) else { return nil }
-        suite.removePersistentDomain(forName: name)
-        return suite
+    /// The SDK refusal either decision meets: none for the pending renewal, and the terminal code
+    /// each terminal fixture scripts.
+    private var decisionRefusal: SdkError? {
+        switch self {
+        case .renewalPending: nil
+        case .renewalExpired: .conflict(code: ErrorCodes.renewalTimeBoxEnded)
+        case .renewalAlreadyDecided: .conflict(code: ErrorCodes.renewalRequestAlreadyDecided)
+        }
+    }
+
+    /// The fixture's own preference and bookmark stores over an emptied suite, opened by the
+    /// storage layer, so the launch never reads or writes the user's store and the shell never
+    /// touches `UserDefaults`; nil when the suite cannot be opened.
+    func stores() -> IsolatedPreferenceStores? {
+        IsolatedPreferenceStores(suiteName: AppInfo.bundleIdentifier + Self.suiteSuffix)
     }
 }
 
 extension AppDependencies {
-    /// The fixture's graph: the scripted renewal calls, stores over the emptied suite seeded with
-    /// the fixture's preferences, the inert login item, a ready lifecycle and no SDK-reported
-    /// event. The other surfaces are the SDK object's, never initialised, so no SDK call is made;
-    /// nil when the suite cannot be opened.
+    /// The fixture's graph: the scripted renewal calls, the isolated stores seeded with the
+    /// fixture's preferences, the inert login item, a ready lifecycle and no SDK-reported event.
+    /// The other surfaces are the SDK object's, never initialised, so no SDK call is made; nil
+    /// when the suite cannot be opened.
     @MainActor
     static func fixture(_ fixture: AppLaunchFixture, sdk: {Project}Sdk) -> AppDependencies? {
-        guard let suite = fixture.suite() else { return nil }
-        let preferences = UserDefaultsPreferencesRepository(suite: suite)
-        preferences.set(fixture.preferences)
+        guard let stores = fixture.stores() else { return nil }
+        stores.preferences.set(fixture.preferences)
         return assemble(
             loans: sdk.loans, holds: sdk.holds, approvals: sdk.approvals, fines: sdk.fines,
-            receipts: sdk.receipts, diagnostics: sdk.diagnostics, sdkState: .fixed(.ready),
-            events: .fixed([]), capabilities: [],
-            preferencesRepository: preferences,
-            bookmarkStore: UserDefaultsBookmarkStore(suite: suite),
+            receipts: sdk.receipts, diagnostics: sdk.diagnostics, members: sdk.members,
+            sdkState: .fixed(.ready), events: .fixed([]), capabilities: [],
+            preferencesRepository: stores.preferences,
+            bookmarkStore: stores.bookmarks,
             loginItem: UITestLoginItem(), logger: logger(sdk: sdk),
             renewalDetail: fixture.renewalDetail,
         )
     }
 }
 
-/// The inert login-item port a fixture launch injects.
+/// The inert login-item port a fixture launch, or any DEBUG launch with
+/// `-uiTestDisableLoginItemRegistration`, injects.
 ///
 /// Implements: `LoginItemPort`; it reports not registered and never reaches `SMAppService`, so a
 /// UI test asserts the toggle without a system registration.

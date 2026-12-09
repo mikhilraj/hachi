@@ -44,6 +44,7 @@ access = "internal"
 name_pattern = "{Screen}UITests, NavigationSmokeUITests, MenuBarUITests"
 mutability = "a test case instance per test"
 body = """
+import CoreGraphics
 import XCTest
 
 /// The identifiers this target queries, repeated here because the UI-test target links no library
@@ -53,6 +54,7 @@ private enum UITestTags {
     static let approveButton = "renewals_detail_approve_button"
     static let denyButton = "renewals_detail_deny_button"
     static let statusBadge = "renewals_detail_status_badge"
+    static let outcomeMessage = "renewals_detail_outcome_message"
 }
 
 /// The badge's accessible status in the English catalog the launch pins with `-AppleLanguages`,
@@ -60,25 +62,23 @@ private enum UITestTags {
 private enum UITestStatus {
     static let approved = "Approved"
     static let denied = "Denied"
+    static let expired = "Expired"
 }
 
 @MainActor
 final class RenewalDetailUITests: XCTestCase {
+    /// The virtual key code of Space, for the keyboard hold the runner posts.
+    private static let spaceKeyCode: UInt16 = 49
+
     private var app: XCUIApplication!
 
     override func setUp() async throws {
         continueAfterFailure = false
         app = XCUIApplication()
-        app.launchArguments = [
-            "-uiTestFixture", "renewal-pending",
-            "-uiTestDisableLoginItemRegistration",
-            "-uiTestResetPreferences",
-            "-AppleLanguages", "(en)",
-        ]
-        app.launch()
     }
 
     func testApproveAfterReviewAndHold() {
+        launch("renewal-pending")
         let approve = app.buttons[UITestTags.approveButton]
         wait(for: approve)
         XCTAssertFalse(approve.isEnabled)
@@ -94,6 +94,7 @@ final class RenewalDetailUITests: XCTestCase {
     }
 
     func testDenyNeedsReviewAndHold() {
+        launch("renewal-pending")
         let deny = app.buttons[UITestTags.denyButton]
         wait(for: deny)
         XCTAssertFalse(deny.isEnabled)
@@ -107,6 +108,7 @@ final class RenewalDetailUITests: XCTestCase {
     }
 
     func testClickAloneNeverDecides() {
+        launch("renewal-pending")
         let review = app.checkBoxes[UITestTags.reviewButton]
         wait(for: review)
         review.click()
@@ -115,8 +117,81 @@ final class RenewalDetailUITests: XCTestCase {
         XCTAssertFalse(badge.waitForExistence(timeout: 2))
     }
 
+    func testSpaceHeldOnTheFocusedControlDecides() {
+        launch("renewal-pending")
+        let review = app.checkBoxes[UITestTags.reviewButton]
+        wait(for: review)
+        review.click()
+        let approve = app.buttons[UITestTags.approveButton]
+        XCTAssertTrue(approve.isEnabled)
+        approve.click()
+        XCTAssertFalse(badge.waitForExistence(timeout: 1))
+
+        app.typeKey(" ", modifierFlags: [])
+        XCTAssertFalse(badge.waitForExistence(timeout: 1))
+        holdSpace(for: 0.8)
+
+        wait(for: badge)
+        XCTAssertEqual(badge.label, UITestStatus.approved)
+    }
+
+    func testExpiredRenewalShowsTheExpiredOutcome() {
+        launch("renewal-expired")
+        holdAfterReview(UITestTags.approveButton)
+
+        wait(for: badge)
+        XCTAssertEqual(badge.label, UITestStatus.expired)
+        wait(for: outcomeMessage)
+    }
+
+    func testAlreadyDecidedRenewalShowsItsOutcome() {
+        launch("renewal-already-decided")
+        holdAfterReview(UITestTags.denyButton)
+
+        wait(for: outcomeMessage)
+        XCTAssertFalse(badge.exists)
+    }
+
     private var badge: XCUIElement {
         app.descendants(matching: .any)[UITestTags.statusBadge]
+    }
+
+    private var outcomeMessage: XCUIElement {
+        app.descendants(matching: .any)[UITestTags.outcomeMessage]
+    }
+
+    /// Launches the app on one named fixture, in English, with the login item inert.
+    private func launch(_ fixture: String) {
+        app.launchArguments = [
+            "-uiTestFixture", fixture,
+            "-uiTestDisableLoginItemRegistration",
+            "-uiTestResetPreferences",
+            "-AppleLanguages", "(en)",
+        ]
+        app.launch()
+    }
+
+    /// Acknowledges the review, then holds one decision control past the hold.
+    private func holdAfterReview(_ control: String) {
+        let review = app.checkBoxes[UITestTags.reviewButton]
+        wait(for: review)
+        review.click()
+        let decision = app.buttons[control]
+        XCTAssertTrue(decision.isEnabled)
+        decision.press(forDuration: 0.7)
+    }
+
+    /// Holds Space on the focused control. XCTest has no key-hold API on macOS, so the runner
+    /// posts the key-down and key-up events itself, the hold's length apart; like any UI test
+    /// that posts events, the runner needs the Accessibility permission.
+    private func holdSpace(for seconds: TimeInterval) {
+        CGEvent(keyboardEventSource: nil, virtualKey: Self.spaceKeyCode, keyDown: true)?
+            .post(tap: .cghidEventTap)
+        let held = XCTestExpectation(description: "Space held")
+        held.isInverted = true
+        wait(for: [held], timeout: seconds)
+        CGEvent(keyboardEventSource: nil, virtualKey: Self.spaceKeyCode, keyDown: false)?
+            .post(tap: .cghidEventTap)
     }
 
     private func wait(for element: XCUIElement, timeout: TimeInterval = 5) {
@@ -164,7 +239,28 @@ name = "setUp"
 visibility = "internal"
 signature = "override func setUp() async throws"
 returns = "Void"
-notes = "Launches the app with the fixture and the two test switches; it fails the test if the app does not launch."
+notes = "Creates the app handle; each test launches it through launch(_:) with its named fixture, the two test switches and English."
+
+[[methods.common]]
+name = "testSpaceHeldOnTheFocusedControlDecides"
+visibility = "internal"
+signature = "func testSpaceHeldOnTheFocusedControlDecides()"
+returns = "Void"
+notes = "The keyboard equivalent: a click and a Space tap on the focused Approve control decide nothing, and Space held past the hold decides with the approved status."
+
+[[methods.common]]
+name = "testExpiredRenewalShowsTheExpiredOutcome"
+visibility = "internal"
+signature = "func testExpiredRenewalShowsTheExpiredOutcome()"
+returns = "Void"
+notes = "The renewal-expired fixture's decision meets RENEWAL_TIME_BOX_ENDED: the window shows the expired badge and its outcome message, never a failure."
+
+[[methods.common]]
+name = "testAlreadyDecidedRenewalShowsItsOutcome"
+visibility = "internal"
+signature = "func testAlreadyDecidedRenewalShowsItsOutcome()"
+returns = "Void"
+notes = "The renewal-already-decided fixture's decision meets RENEWAL_REQUEST_ALREADY_DECIDED: the window shows the already-decided message with no decided badge."
 
 [[methods.common]]
 name = "testApproveRenewal"
@@ -200,12 +296,13 @@ cancellation = "not applicable: a test is synchronous"
 sendable = "not applicable"
 notes = """
 XCUITest runs each test synchronously and waits through its own machinery. A wait is an existence
-predicate with a timeout, never `sleep`. The test never starts a Task and never reads the app's
-state directly.
+predicate with a timeout, never `sleep`; the keyboard hold's length is an inverted expectation
+between the two Space events the runner posts, because XCTest has no key-hold API on macOS. The
+test never starts a Task and never reads the app's state directly.
 """
 
 [imports]
-ordering = "alphabetical; XCTest is the only import where the tags are local"
+ordering = "alphabetical; XCTest, plus CoreGraphics for the posted Space key events of the keyboard hold"
 notes = """
 The UI-test target imports XCTest. It never imports Swift Testing: the unit, architecture and
 snapshot suites use it, and XCUITest does not. Because `{Project}UITests` links no library product,
@@ -284,7 +381,9 @@ output_example = """
 // The renewal detail flow through the accessibility tree, launched with a fixture.
 //
 // ## Provides
-// - `RenewalDetailUITests`: review then hold to approve or deny, and a click that never decides
+// - `RenewalDetailUITests`: review then hold to approve or deny, a click or a Space tap that
+//   never decides, Space held as the keyboard equivalent, and the expired and already-decided
+//   outcomes of the two terminal-code fixtures
 // - `UITestTags`: the local accessibility identifiers the tests query
 //
 // ## Related Files
@@ -305,6 +404,7 @@ output_example = """
 // Domain_expert: macOS Platform Lead
 // Related_tickets: N/A
 //
+import CoreGraphics
 import XCTest
 
 /// The identifiers this target queries, repeated here because the UI-test target links no library
@@ -314,6 +414,7 @@ private enum UITestTags {
     static let approveButton = "renewals_detail_approve_button"
     static let denyButton = "renewals_detail_deny_button"
     static let statusBadge = "renewals_detail_status_badge"
+    static let outcomeMessage = "renewals_detail_outcome_message"
 }
 
 /// The badge's accessible status in the English catalog the launch pins with `-AppleLanguages`,
@@ -321,25 +422,23 @@ private enum UITestTags {
 private enum UITestStatus {
     static let approved = "Approved"
     static let denied = "Denied"
+    static let expired = "Expired"
 }
 
 @MainActor
 final class RenewalDetailUITests: XCTestCase {
+    /// The virtual key code of Space, for the keyboard hold the runner posts.
+    private static let spaceKeyCode: UInt16 = 49
+
     private var app: XCUIApplication!
 
     override func setUp() async throws {
         continueAfterFailure = false
         app = XCUIApplication()
-        app.launchArguments = [
-            "-uiTestFixture", "renewal-pending",
-            "-uiTestDisableLoginItemRegistration",
-            "-uiTestResetPreferences",
-            "-AppleLanguages", "(en)",
-        ]
-        app.launch()
     }
 
     func testApproveAfterReviewAndHold() {
+        launch("renewal-pending")
         let approve = app.buttons[UITestTags.approveButton]
         wait(for: approve)
         XCTAssertFalse(approve.isEnabled)
@@ -355,6 +454,7 @@ final class RenewalDetailUITests: XCTestCase {
     }
 
     func testDenyNeedsReviewAndHold() {
+        launch("renewal-pending")
         let deny = app.buttons[UITestTags.denyButton]
         wait(for: deny)
         XCTAssertFalse(deny.isEnabled)
@@ -368,6 +468,7 @@ final class RenewalDetailUITests: XCTestCase {
     }
 
     func testClickAloneNeverDecides() {
+        launch("renewal-pending")
         let review = app.checkBoxes[UITestTags.reviewButton]
         wait(for: review)
         review.click()
@@ -376,8 +477,81 @@ final class RenewalDetailUITests: XCTestCase {
         XCTAssertFalse(badge.waitForExistence(timeout: 2))
     }
 
+    func testSpaceHeldOnTheFocusedControlDecides() {
+        launch("renewal-pending")
+        let review = app.checkBoxes[UITestTags.reviewButton]
+        wait(for: review)
+        review.click()
+        let approve = app.buttons[UITestTags.approveButton]
+        XCTAssertTrue(approve.isEnabled)
+        approve.click()
+        XCTAssertFalse(badge.waitForExistence(timeout: 1))
+
+        app.typeKey(" ", modifierFlags: [])
+        XCTAssertFalse(badge.waitForExistence(timeout: 1))
+        holdSpace(for: 0.8)
+
+        wait(for: badge)
+        XCTAssertEqual(badge.label, UITestStatus.approved)
+    }
+
+    func testExpiredRenewalShowsTheExpiredOutcome() {
+        launch("renewal-expired")
+        holdAfterReview(UITestTags.approveButton)
+
+        wait(for: badge)
+        XCTAssertEqual(badge.label, UITestStatus.expired)
+        wait(for: outcomeMessage)
+    }
+
+    func testAlreadyDecidedRenewalShowsItsOutcome() {
+        launch("renewal-already-decided")
+        holdAfterReview(UITestTags.denyButton)
+
+        wait(for: outcomeMessage)
+        XCTAssertFalse(badge.exists)
+    }
+
     private var badge: XCUIElement {
         app.descendants(matching: .any)[UITestTags.statusBadge]
+    }
+
+    private var outcomeMessage: XCUIElement {
+        app.descendants(matching: .any)[UITestTags.outcomeMessage]
+    }
+
+    /// Launches the app on one named fixture, in English, with the login item inert.
+    private func launch(_ fixture: String) {
+        app.launchArguments = [
+            "-uiTestFixture", fixture,
+            "-uiTestDisableLoginItemRegistration",
+            "-uiTestResetPreferences",
+            "-AppleLanguages", "(en)",
+        ]
+        app.launch()
+    }
+
+    /// Acknowledges the review, then holds one decision control past the hold.
+    private func holdAfterReview(_ control: String) {
+        let review = app.checkBoxes[UITestTags.reviewButton]
+        wait(for: review)
+        review.click()
+        let decision = app.buttons[control]
+        XCTAssertTrue(decision.isEnabled)
+        decision.press(forDuration: 0.7)
+    }
+
+    /// Holds Space on the focused control. XCTest has no key-hold API on macOS, so the runner
+    /// posts the key-down and key-up events itself, the hold's length apart; like any UI test
+    /// that posts events, the runner needs the Accessibility permission.
+    private func holdSpace(for seconds: TimeInterval) {
+        CGEvent(keyboardEventSource: nil, virtualKey: Self.spaceKeyCode, keyDown: true)?
+            .post(tap: .cghidEventTap)
+        let held = XCTestExpectation(description: "Space held")
+        held.isInverted = true
+        wait(for: [held], timeout: seconds)
+        CGEvent(keyboardEventSource: nil, virtualKey: Self.spaceKeyCode, keyDown: false)?
+            .post(tap: .cghidEventTap)
     }
 
     private func wait(for element: XCUIElement, timeout: TimeInterval = 5) {

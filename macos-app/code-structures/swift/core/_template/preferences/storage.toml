@@ -15,7 +15,8 @@ description = """
 The two UserDefaults stores are the only place UserDefaults is read or written. The suite is
 injected in init, never .standard except as the default argument. A bookmark is written and read
 back in one accessor, so a partial write is never exposed. A write yields the new value to the
-store's AsyncStream; a reader does not poll. An unreadable stored value falls back to the default
+store's change streams; each read of `changes` opens its own subscription, so a reader whose task
+was cancelled subscribes again, and a reader does not poll. An unreadable stored value falls back to the default
 and is logged once, never silently dropped.
 """
 swift_type = "final class implementing a port"
@@ -35,40 +36,54 @@ comment_style = "docc"
 comment_before_each_property = true
 comment_before_each_case = true
 notes = """
-The suite first, the stream and its continuation next, then init, the port's members, then the
-private key setters and getters. One method per key group, each on one line where it fits. The
-`changes` stream is created once in `init` and never replaced.
+The suite first, the subscriptions next, then init, the port's members, then the private key
+setters and getters. One method per key group, each on one line where it fits. Each read of
+`changes` registers one subscription that a write yields to, in write order under the suite's
+lock, and that leaves the registry when its reader's task ends.
 """
 
 [template]
 access = "public"
-name_pattern = "UserDefaultsPreferencesRepository, UserDefaultsBookmarkStore"
+name_pattern = "UserDefaultsPreferencesRepository, UserDefaultsBookmarkStore, IsolatedPreferenceStores"
 mutability = "a final class with immutable stored fields; the suite mutates"
 body = """
 nonisolated public final class UserDefaultsPreferencesRepository: PreferencesRepository {
-    private let suite: OSAllocatedUnfairLock<UserDefaults>
-    private let continuation: AsyncStream<AppPreferences>.Continuation
+    private struct Subscriptions: Sendable {
+        var next = 0
+        var continuations: [Int: AsyncStream<AppPreferences>.Continuation] = [:]
+    }
 
-    public let changes: AsyncStream<AppPreferences>
+    private let suite: OSAllocatedUnfairLock<UserDefaults>
+    private let subscriptions = OSAllocatedUnfairLock(initialState: Subscriptions())
 
     public init(suite: UserDefaults = .standard) {
         self.suite = OSAllocatedUnfairLock(uncheckedState: suite)
-        let (stream, continuation) = AsyncStream.makeStream(
-            of: AppPreferences.self,
-            bufferingPolicy: .bufferingNewest(1),
-        )
-        self.changes = stream
-        self.continuation = continuation
     }
 
     public var value: AppPreferences {
         suite.withLockUnchecked { read(from: $0) }
     }
 
+    public var changes: AsyncStream<AppPreferences> {
+        let (stream, continuation) = AsyncStream.makeStream(
+            of: AppPreferences.self,
+            bufferingPolicy: .bufferingNewest(1),
+        )
+        let key = subscriptions.withLock { subscriptions in
+            subscriptions.next += 1
+            subscriptions.continuations[subscriptions.next] = continuation
+            return subscriptions.next
+        }
+        continuation.onTermination = { [subscriptions] _ in
+            subscriptions.withLock { _ = $0.continuations.removeValue(forKey: key) }
+        }
+        return stream
+    }
+
     public func set(_ value: AppPreferences) {
         suite.withLockUnchecked { suite in
             write(value, to: suite)
-            continuation.yield(value)
+            publish(value)
         }
     }
 
@@ -78,9 +93,13 @@ nonisolated public final class UserDefaultsPreferencesRepository: PreferencesRep
         suite.withLockUnchecked { suite in
             let value = transform(read(from: suite))
             write(value, to: suite)
-            continuation.yield(value)
+            publish(value)
             return value
         }
+    }
+
+    private func publish(_ value: AppPreferences) {
+        subscriptions.withLock { $0.continuations.values.forEach { $0.yield(value) } }
     }
 
     private func read(from suite: UserDefaults) -> AppPreferences {
@@ -113,6 +132,22 @@ nonisolated public final class UserDefaultsPreferencesRepository: PreferencesRep
         }
     }
 }
+
+#if DEBUG
+/// The two stores over one emptied suite of their own, for a DEBUG UI-test launch that must never
+/// read or write the user's store; the suite is opened and emptied here, in the storage layer.
+nonisolated public struct IsolatedPreferenceStores: Sendable {
+    public let preferences: UserDefaultsPreferencesRepository
+    public let bookmarks: UserDefaultsBookmarkStore
+
+    public init?(suiteName: String) {
+        guard let suite = UserDefaults(suiteName: suiteName) else { return nil }
+        suite.removePersistentDomain(forName: suiteName)
+        preferences = UserDefaultsPreferencesRepository(suite: suite)
+        bookmarks = UserDefaultsBookmarkStore(suite: suite)
+    }
+}
+#endif
 
 nonisolated public final class UserDefaultsBookmarkStore: BookmarkStore {
     private let suite: OSAllocatedUnfairLock<UserDefaults>
@@ -298,7 +333,7 @@ yield. `Bookmark Lifetime:` is required on the bookmark store and states the sta
 responsibility = "the two ports' UserDefaults implementation"
 collaborators = "the injected suite, the key enums and the stream consumer"
 forbidden = "a business rule, an inline literal, a surface obtained from the SDK object and a second source of truth"
-state = "the suite and one continuation; no cache"
+state = "the suite and one continuation per open subscription; no cache"
 error_handling = "an unreadable value falls back to the default and is logged once"
 test_double = "a fresh suite, or the app's fakes"
 
@@ -317,7 +352,8 @@ review = "a non-atomic bookmark or an agent value is a blocking finding"
 files = [
     "a preference round-trip and a missing key default",
     "a bookmark round-trip and a stale bookmark",
-    "a write yields the new value exactly once",
+    "a write yields the new value exactly once to every open subscription",
+    "a subscription opened after an earlier reader's task was cancelled still receives later writes",
 ]
 
 [edge_cases]

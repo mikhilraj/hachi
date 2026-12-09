@@ -56,25 +56,38 @@ nonisolated public final class FakePreferencesRepository: PreferencesRepository 
     private struct LockedState: Sendable {
         var value: AppPreferences
         var failure: (any Error)?
+        var nextSubscription = 0
+        var subscriptions: [Int: AsyncStream<AppPreferences>.Continuation] = [:]
+
+        func publish() {
+            subscriptions.values.forEach { $0.yield(value) }
+        }
     }
 
-    public let changes: AsyncStream<AppPreferences>
-
     private let state: OSAllocatedUnfairLock<LockedState>
-    private let continuation: AsyncStream<AppPreferences>.Continuation
 
     public var value: AppPreferences {
         state.withLock { $0.value }
     }
 
-    public init(value: AppPreferences = .defaults) {
-        self.state = OSAllocatedUnfairLock(initialState: LockedState(value: value, failure: nil))
+    public var changes: AsyncStream<AppPreferences> {
         let (stream, continuation) = AsyncStream.makeStream(
             of: AppPreferences.self,
             bufferingPolicy: .bufferingNewest(1),
         )
-        self.changes = stream
-        self.continuation = continuation
+        let key = state.withLock { state in
+            state.nextSubscription += 1
+            state.subscriptions[state.nextSubscription] = continuation
+            return state.nextSubscription
+        }
+        continuation.onTermination = { [state] _ in
+            state.withLock { _ = $0.subscriptions.removeValue(forKey: key) }
+        }
+        return stream
+    }
+
+    public init(value: AppPreferences = .defaults) {
+        self.state = OSAllocatedUnfairLock(initialState: LockedState(value: value, failure: nil))
     }
 
     public func set(_ value: AppPreferences) {
@@ -84,7 +97,7 @@ nonisolated public final class FakePreferencesRepository: PreferencesRepository 
                 return
             }
             state.value = value
-            continuation.yield(value)
+            state.publish()
         }
     }
 
@@ -97,7 +110,7 @@ nonisolated public final class FakePreferencesRepository: PreferencesRepository 
                 return state.value
             }
             state.value = transform(state.value)
-            continuation.yield(state.value)
+            state.publish()
             return state.value
         }
     }

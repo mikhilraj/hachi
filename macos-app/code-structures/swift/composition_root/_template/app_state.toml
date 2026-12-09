@@ -140,9 +140,13 @@ public final class AppState {
     }
 
     func observe(_ dependencies: AppDependencies) async {
-        await withDiscardingTaskGroup { group in
-            group.addTask { await self.observeLifecycle(dependencies) }
-            group.addTask { await self.observeEvents(dependencies) }
+        await withTaskGroup(of: Void.self) { group in
+            group.addTask { await self.observePreferences(dependencies) }
+            await withDiscardingTaskGroup { sources in
+                sources.addTask { await self.observeLifecycle(dependencies) }
+                sources.addTask { await self.observeEvents(dependencies) }
+            }
+            group.cancelAll()
         }
     }
 
@@ -152,6 +156,20 @@ public final class AppState {
 
     private func observeEvents(_ dependencies: AppDependencies) async {
         await dependencies.events.observe { apply($0) }
+    }
+
+    func observePreferences(_ dependencies: AppDependencies) async {
+        for await preferences in dependencies.preferencesRepository.changes {
+            guard !Task.isCancelled else { return }
+            adopt(preferences)
+        }
+    }
+
+    func adopt(_ preferences: AppPreferences) {
+        guard preferences != self.preferences else { return }
+        let firstRunChanged = preferences.firstRun != self.preferences.firstRun
+        self.preferences = preferences
+        if firstRunChanged { resolveGate(sdkState) }
     }
 
     func apply(_ event: AppEvent) {
@@ -402,7 +420,7 @@ name = "observe"
 visibility = "internal"
 signature = "func observe(_ dependencies: AppDependencies) async"
 returns = "Void"
-notes = "The one observation loop RootScene's window task awaits: the SDK state stream resolves the gate and the SDK-reported events replace connectivity or the permission, both until the task is cancelled."
+notes = "The one observation loop RootScene's window task awaits: the SDK state stream resolves the gate, the SDK-reported events replace connectivity or the permission, and the preference repository's writes replace the cached preferences, all until the task is cancelled."
 
 [[methods.common]]
 name = "apply(_ event:)"
@@ -627,8 +645,10 @@ import {Project}Sdk
 /// Capability Snapshot: the build flag set, the SDK's capability set read after initialisation and
 /// the permission state the SDK reports; replaced whole, never mutated.
 ///
-/// Observation: RootScene's one window task runs `observe(_:)`, which observes the SDK state stream
-/// and the SDK-reported connectivity and permission events; this class starts no unstructured task.
+/// Observation: RootScene's one window task runs `observe(_:)`, which observes the SDK state
+/// stream, the SDK-reported connectivity and permission events and the preference repository's
+/// writes, so a preference another writer stores, such as `showMenuBarExtra` from Settings,
+/// reaches the running shell; this class starts no unstructured task.
 ///
 /// Created_on: 5th-Nov-2026
 /// Created_by: Rusty
@@ -736,12 +756,18 @@ public final class AppState {
         if gate == .ready { restoreRouteOnce() }
     }
 
-    /// The one observation loop RootScene's window task runs: the SDK lifecycle resolves the gate
-    /// and each SDK-reported event replaces connectivity or the permission, until cancelled.
+    /// The one observation loop RootScene's window task runs: the SDK lifecycle resolves the gate,
+    /// each SDK-reported event replaces connectivity or the permission, and each preference write
+    /// replaces the cached preferences; it ends when the SDK's two sources end, which stops the
+    /// preference observation too, or when the task is cancelled.
     func observe(_ dependencies: AppDependencies) async {
-        await withDiscardingTaskGroup { group in
-            group.addTask { await self.observeLifecycle(dependencies) }
-            group.addTask { await self.observeEvents(dependencies) }
+        await withTaskGroup(of: Void.self) { group in
+            group.addTask { await self.observePreferences(dependencies) }
+            await withDiscardingTaskGroup { sources in
+                sources.addTask { await self.observeLifecycle(dependencies) }
+                sources.addTask { await self.observeEvents(dependencies) }
+            }
+            group.cancelAll()
         }
     }
 
@@ -753,6 +779,26 @@ public final class AppState {
     /// Applies each SDK-reported event until the source ends or the task is cancelled.
     private func observeEvents(_ dependencies: AppDependencies) async {
         await dependencies.events.observe { apply($0) }
+    }
+
+    /// Adopts every write the shared preference repository publishes, from this state or from
+    /// another writer such as Settings, until the task is cancelled; each run opens its own
+    /// subscription, so a restarted window task keeps receiving writes. `observe(_:)` runs it for
+    /// as long as the SDK's sources last.
+    func observePreferences(_ dependencies: AppDependencies) async {
+        for await preferences in dependencies.preferencesRepository.changes {
+            guard !Task.isCancelled else { return }
+            adopt(preferences)
+        }
+    }
+
+    /// Adopts preferences a writer stored, so a cached field such as `showMenuBarExtra` never goes
+    /// stale; a changed first-run flag re-resolves the gate.
+    func adopt(_ preferences: AppPreferences) {
+        guard preferences != self.preferences else { return }
+        let firstRunChanged = preferences.firstRun != self.preferences.firstRun
+        self.preferences = preferences
+        if firstRunChanged { resolveGate(sdkState) }
     }
 
     /// Applies one SDK-reported event: connectivity re-resolves the gate, a permission replaces

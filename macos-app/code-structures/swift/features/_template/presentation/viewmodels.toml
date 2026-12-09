@@ -53,7 +53,7 @@ body = """
 final class {Screen}ViewModel {
     private(set) var state: {Screen}UiState = .loading
     private(set) var banner: UiText?
-    var effects: AsyncStream<{Screen}UiEffect> { effectStream }
+    private(set) var title: UiText?
 
     private let id: {Arg}
     private let surface: {Surface}
@@ -61,8 +61,8 @@ final class {Screen}ViewModel {
     private let messages: ErrorMessageMapper
     private let logger: Logger
 
-    @ObservationIgnored private let effectStream: AsyncStream<{Screen}UiEffect>
-    @ObservationIgnored private let effectContinuation: AsyncStream<{Screen}UiEffect>.Continuation
+    @ObservationIgnored private var effectContinuation: AsyncStream<{Screen}UiEffect>.Continuation?
+    @ObservationIgnored private var undeliveredEffects: [{Screen}UiEffect] = []
     @ObservationIgnored private var readGeneration = 0
 
     init(
@@ -77,16 +77,22 @@ final class {Screen}ViewModel {
         self.mapper = mapper
         self.messages = messages
         self.logger = logger
+    }
+
+    deinit {
+        effectContinuation?.finish()
+    }
+
+    func effects() -> AsyncStream<{Screen}UiEffect> {
+        effectContinuation?.finish()
         let (stream, continuation) = AsyncStream.makeStream(
             of: {Screen}UiEffect.self,
             bufferingPolicy: .unbounded,
         )
-        self.effectStream = stream
-        self.effectContinuation = continuation
-    }
-
-    deinit {
-        effectContinuation.finish()
+        undeliveredEffects.forEach { continuation.yield($0) }
+        undeliveredEffects.removeAll()
+        effectContinuation = continuation
+        return stream
     }
 
     func onEvent(_ event: {Screen}UiEvent) async {
@@ -114,7 +120,8 @@ final class {Screen}ViewModel {
                 state = .unsupported
                 return
             }
-            state = .review(uiModel, acknowledged: false)
+            title = uiModel.title
+            state = Self.reviewState(uiModel)
         } catch {
             guard !Task.isCancelled, !(error is CancellationError) else { return }
             guard isCurrentRead(generation) else { return }
@@ -126,12 +133,25 @@ final class {Screen}ViewModel {
         generation == readGeneration && !state.isSubmitting && !state.isOutcome
     }
 
+    private static func reviewState(_ uiModel: {Name}UiModel) -> {Screen}UiState {
+        switch uiModel.status {
+        case .pending: .review(uiModel, acknowledged: false)
+        case .expired: .expired
+        case .approved, .denied: .alreadyDecided
+        case .unknown: .unsupported
+        }
+    }
+
     private func decide(_ call: () async throws -> {Outcome}) async {
-        guard case .review(_, true) = state else { return }
+        guard case .review(let uiModel, true) = state, uiModel.status == .pending,
+            !Task.isCancelled
+        else { return }
+        readGeneration += 1
         state = .submitting
         do {
             let outcome = try await call()
             state = .decided(mapper.status(for: outcome.decision))
+            openHandoff(outcome.handoff)
         } catch let error as SdkError where error.code == ErrorCodes.renewalTimeBoxEnded {
             state = .expired
         } catch let error as SdkError where error.code == ErrorCodes.renewalRequestAlreadyDecided {
@@ -142,21 +162,38 @@ final class {Screen}ViewModel {
                 return
             }
             state = .loading
-            effectContinuation.yield(.reconcile)
+            emit(.reconcile)
         }
+    }
+
+    private func openHandoff(_ handoff: CheckoutHandoff?) {
+        if let url = handoff?.url,
+            let origin = handoff?.expectedOrigin.flatMap({ URL(string: $0) }) {
+            emit(.openLink(url, expectedOrigin: origin))
+        } else if let uri = handoff?.paymentUri.flatMap({ URL(string: $0) }),
+            let package = handoff?.expectedPackage {
+            emit(.openPaymentApp(uri, expectedPackage: package))
+        }
+    }
+
+    private func emit(_ effect: {Screen}UiEffect) {
+        if let effectContinuation, case .enqueued = effectContinuation.yield(effect) {
+            return
+        }
+        undeliveredEffects.append(effect)
     }
 
     private func report() {
         guard case .failed(_, let retryable, let reference, let unknownCode) = state,
             !retryable || unknownCode
         else { return }
-        effectContinuation.yield(.report(reference))
+        emit(.report(reference))
     }
 
     private func close() {
         switch state {
         case .decided, .expired, .alreadyDecided, .unsupported, .empty:
-            effectContinuation.yield(.dismiss)
+            emit(.dismiss)
         case .loading, .review, .submitting, .failed:
             return
         }
@@ -170,7 +207,7 @@ final class {Screen}ViewModel {
         logger.log(event, [.errorCode(sdkError.code)])
         if sdkError.code == ErrorCodes.unauthenticated || sdkError.code == ErrorCodes.tokenExpired {
             state = .loading
-            effectContinuation.yield(.signInRequired)
+            emit(.signInRequired)
             return
         }
         state = .failed(
@@ -191,10 +228,17 @@ never reopens a decided window. The two terminal codes become their own states, 
 cannot present is `unsupported`, an authentication refusal raises the sign-in effect instead of a
 failure text, a non-retryable error or an unknown code offers Report, and an interrupted write
 emits `reconcile`, so the Route's live effect task re-reads the authoritative approval before
-another decision is enabled. `effects` is a computed property over a stored stream, so a
-subscriber cannot replace it.
-The stream is created in `init` with `.unbounded` buffering for one-shot effects; the `Sendable`
-`let` continuation is finished in `deinit` so an inactive observer terminates cleanly. The injected
+another decision is enabled. Only a pending item is reviewed: an expired one is the expired state,
+a decided one is already decided, and the decision guard checks the pending status as well as the
+acknowledgement. A decision whose task was cancelled before it reached the surface, such as one
+queued as its window closed, sends nothing, and a decision invalidates every read still in flight,
+so an older read never replaces its outcome or its failure. The returned hand-off is kept: a web
+page with its expected origin, or a payment-app URI with its expected package.
+`effects()` opens the stream for one collector with `.unbounded` buffering: a new collector, such
+as the Route's effect task when the same window reappears, replaces the previous stream, and an
+effect raised while no collector is live waits for the next one, so cancelling a collector never
+ends the model's effects. The continuation is finished in `deinit` so an inactive observer
+terminates cleanly. The injected
 fields are `private let` and typed as the surface protocol, the error table and the logger; no field
 is optional and no field is a singleton.
 """
@@ -301,7 +345,7 @@ exists so a DEBUG UI-test fixture scripts the window without an SDK call.
 
 [concurrency]
 isolation = "@MainActor; a background call is an explicit nonisolated decision"
-cancellation = "the Route's .task cancels the read; a cancelled call returns without reporting an error, only the newest read assigns, and an interrupted decision emits reconcile so the Route's live effect task re-reads the approval before another decision is enabled"
+cancellation = "the Route's .task cancels the read; a cancelled call returns without reporting an error, only the newest read assigns, a decision whose task was cancelled before it reached the surface sends nothing, a decision invalidates every read in flight, and an interrupted decision emits reconcile so the Route's live effect task re-reads the approval before another decision is enabled"
 sendable = "the class is main-actor isolated; its state value is Sendable"
 notes = """
 Every method is main-actor isolated, and an SDK call is awaited from there; the SDK performs its own
@@ -383,6 +427,8 @@ files = [
     "one test per event transition with the next state and the one effect",
     "every SdkError path, including retryable, unauthorised and the two terminal codes",
     "the cancellation case leaves the state unchanged, an older read never replaces a decision, and an interrupted decision emits reconcile",
+    "a decision queued as its window closed sends nothing, and a read in flight when a decision starts never replaces its failure",
+    "a reopened effect collector still receives Close, Report, the hand-off and reconcile after the previous collector was cancelled",
 ]
 
 [edge_cases]
@@ -394,6 +440,8 @@ cases = [
     "a surface that returns an empty page becomes the empty state, not review with no rows",
     "a stale renewal becomes expired rather than an error, and an already-decided one is not an error",
     "a decision before the review is acknowledged is ignored, so no single click decides",
+    "an expired or already-decided item is never reviewed, so its decision is never sent",
+    "a payment-app hand-off (a payment URI and an expected package, no web URL) is opened through the launcher, never dropped",
 ]
 notes = """
 The most common defect is a model that catches every error into one failed case and loses the
@@ -447,7 +495,8 @@ import {Project}Sdk
 /// accessible equivalent; one event is one user intent and at most one surface call, and a failed
 /// call becomes a UiText and never a raw SdkError.
 ///
-/// UI State: `RenewalDetailUiState`, starting at `.loading`, plus the non-blocking `banner`.
+/// UI State: `RenewalDetailUiState`, starting at `.loading`, plus the non-blocking `banner` and the
+/// reviewed kind's `title`, which the Route shows as the window title and keeps after the decision.
 ///
 /// Events Handled:
 /// - `appeared`: loads the approval; ignored while a decision is in flight or shown
@@ -463,6 +512,8 @@ import {Project}Sdk
 /// - `dismiss`: after Close on a decided, expired, already-decided, unsupported or empty window
 /// - `openLink(URL, expectedOrigin: URL)`: a decision's web hand-off with the SDK's full expected
 ///   origin, opened by the Route
+/// - `openPaymentApp(URL, expectedPackage: String)`: a decision's payment-app hand-off with the
+///   SDK's expected package, opened by the Route only in that application
 /// - `signInRequired`: an `UNAUTHENTICATED` or `TOKEN_EXPIRED` refusal
 /// - `report(CorrelationId?)`: Report on a non-retryable failure or an unknown code
 /// - `reconcile`: an interrupted decision; the Route's live effect task re-reads the approval
@@ -476,8 +527,12 @@ import {Project}Sdk
 /// Cancellation: the Route's `.task` cancels `load()`; a cancelled read leaves the state as it was,
 /// whichever error it threw. Each read takes a generation, and only the newest read may assign,
 /// never over a decision in flight or a decision outcome, so an older Retry cannot reopen a decided
-/// window. An interrupted decision moves to `.loading` and emits `.reconcile`, so the re-read runs
-/// in the Route's live effect task even when the decision's own task was cancelled.
+/// window; a decision takes a generation too, so a read in flight when it starts never replaces
+/// its outcome or its failure. A decision whose task was cancelled before it reached the source,
+/// such as one queued as the window closed, sends nothing and leaves the review as it was. An
+/// interrupted decision moves to `.loading` and emits `.reconcile`, so the re-read runs in the
+/// Route's live effect task even when the decision's own task was cancelled. `effects()` opens a
+/// new stream for each collector, so a window that reappears keeps receiving its effects.
 ///
 /// Error Handling: `RENEWAL_TIME_BOX_ENDED` is `.expired` and `RENEWAL_REQUEST_ALREADY_DECIDED` is
 /// `.alreadyDecided`, never a failure; every other `SdkError` maps through `ErrorMessageMapper`,
@@ -497,7 +552,7 @@ import {Project}Sdk
 final class RenewalDetailViewModel {
     private(set) var state: RenewalDetailUiState = .loading
     private(set) var banner: UiText?
-    var effects: AsyncStream<RenewalDetailUiEffect> { effectStream }
+    private(set) var title: UiText?
 
     private let id: ApprovalId
     private let source: RenewalDetailSource
@@ -505,8 +560,8 @@ final class RenewalDetailViewModel {
     private let messages: ErrorMessageMapper
     private let logger: Logger
 
-    @ObservationIgnored private let effectStream: AsyncStream<RenewalDetailUiEffect>
-    @ObservationIgnored private let continuation: AsyncStream<RenewalDetailUiEffect>.Continuation
+    @ObservationIgnored private var continuation: AsyncStream<RenewalDetailUiEffect>.Continuation?
+    @ObservationIgnored private var undelivered: [RenewalDetailUiEffect] = []
     @ObservationIgnored private var readGeneration = 0
 
     init(
@@ -521,16 +576,25 @@ final class RenewalDetailViewModel {
         self.mapper = mapper
         self.messages = messages
         self.logger = logger
+    }
+
+    deinit {
+        continuation?.finish()
+    }
+
+    /// Opens the effect stream for one collector: a new collector, such as the Route's effect task
+    /// when the window reappears, replaces the previous stream and first receives the effects
+    /// raised while no collector was live.
+    func effects() -> AsyncStream<RenewalDetailUiEffect> {
+        continuation?.finish()
         let (stream, continuation) = AsyncStream.makeStream(
             of: RenewalDetailUiEffect.self,
             bufferingPolicy: .unbounded,
         )
-        self.effectStream = stream
+        undelivered.forEach { continuation.yield($0) }
+        undelivered.removeAll()
         self.continuation = continuation
-    }
-
-    deinit {
-        continuation.finish()
+        return stream
     }
 
     func onEvent(_ event: RenewalDetailUiEvent) async {
@@ -569,6 +633,7 @@ final class RenewalDetailViewModel {
                 state = .unsupported
                 return
             }
+            title = model.title
             state = .review(model, acknowledged: false)
         } catch {
             guard !Task.isCancelled, !(error is CancellationError) else { return }
@@ -583,10 +648,13 @@ final class RenewalDetailViewModel {
         generation == readGeneration && !state.isSubmitting && !state.isOutcome
     }
 
+    /// Sends one decision from an acknowledged review whose task is still live; the decision
+    /// takes a read generation, so a read in flight never replaces its outcome or its failure.
     private func decide(
         _ call: @Sendable (ApprovalId) async throws -> RenewalDetailSource.Receipt,
     ) async {
-        guard case .review(_, true) = state else { return }
+        guard case .review(_, true) = state, !Task.isCancelled else { return }
+        readGeneration += 1
         state = .submitting
         do {
             let receipt = try await call(id)
@@ -602,30 +670,43 @@ final class RenewalDetailViewModel {
                 return
             }
             state = .loading
-            continuation.yield(.reconcile)
+            emit(.reconcile)
         }
     }
 
-    /// Hands a decision's web hand-off to the Route with the SDK's full expected origin; a
-    /// hand-off without a URL or a parseable origin opens nothing.
+    /// Hands a decision's hand-off to the Route: a web page with the SDK's full expected origin,
+    /// or a payment-app URI with the SDK's expected package; a value that parses as neither opens
+    /// nothing.
     private func openHandoff(_ handoff: CheckoutHandoff?) {
-        guard let url = handoff?.url,
-            let origin = handoff?.expectedOrigin.flatMap({ URL(string: $0) })
-        else { return }
-        continuation.yield(.openLink(url, expectedOrigin: origin))
+        if let url = handoff?.url,
+            let origin = handoff?.expectedOrigin.flatMap({ URL(string: $0) }) {
+            emit(.openLink(url, expectedOrigin: origin))
+        } else if let uri = handoff?.paymentUri.flatMap({ URL(string: $0) }),
+            let package = handoff?.expectedPackage {
+            emit(.openPaymentApp(uri, expectedPackage: package))
+        }
+    }
+
+    /// Sends one effect to the live collector, or keeps it for the next collector when none is
+    /// live, so an effect raised while the window was away is not lost.
+    private func emit(_ effect: RenewalDetailUiEffect) {
+        if let continuation, case .enqueued = continuation.yield(effect) {
+            return
+        }
+        undelivered.append(effect)
     }
 
     private func report() {
         guard case .failed(_, let retryable, let reference, let unknownCode) = state,
             !retryable || unknownCode
         else { return }
-        continuation.yield(.report(reference))
+        emit(.report(reference))
     }
 
     private func close() {
         switch state {
         case .decided, .expired, .alreadyDecided, .unsupported, .empty:
-            continuation.yield(.dismiss)
+            emit(.dismiss)
         case .loading, .review, .submitting, .failed:
             return
         }
@@ -639,7 +720,7 @@ final class RenewalDetailViewModel {
         logger.log(event, [.errorCode(sdkError.code)])
         if sdkError.code == ErrorCodes.unauthenticated || sdkError.code == ErrorCodes.tokenExpired {
             state = .loading
-            continuation.yield(.signInRequired)
+            emit(.signInRequired)
             return
         }
         state = .failed(
@@ -647,6 +728,160 @@ final class RenewalDetailViewModel {
             retryable: sdkError.retryable,
             unknownCode: !messages.knows(sdkError.code),
         )
+    }
+}
+"""
+
+sign_in_output_example = """
+//
+// # Sign-In View Model
+// The Settings sign-in: requests a one-time code for the person's number and verifies it, so an
+// authentication refusal anywhere in the app has a working way back.
+//
+// ## Provides
+// - `SignInStep`: the step the sign-in form shows
+// - `SignInViewModel`: the observable model the sign-in Route owns with `@State`
+//
+// ## Related Files
+// - `../Windows/SignInRoute.swift`: the Route and the form that render this model
+// - `../Dependencies/PreferencesDependencies.swift`: the member surface it calls
+//
+// ## Architecture Layer: Presentation (feature)
+// ## Bounded Context: preferences
+// ## Swift Package: {Project}FeaturePreferences
+// ## Team: AI Developer
+//
+// Created_on: 9th-Dec-2026
+// Created_by: Rusty
+// Updated_on: N/A
+// Updated_by: N/A
+// Reviewed_by: Tech Lead
+// Review_date: N/A
+// Domain_expert: Security Lead
+// Related_tickets: N/A
+//
+import Foundation
+import Observation
+import {Project}CoreUI
+import {Project}Sdk
+
+/// One step of the Settings sign-in.
+///
+/// Purpose: The form shows the number field first, then the code field for the SDK's challenge,
+/// then the signed-in confirmation; the step carries the challenge, never the typed text.
+///
+/// Cases:
+/// - `phone`: the number field and Send code
+/// - `code(OtpChallenge)`: the code field for the SDK's challenge, Verify and Send a new code
+/// - `signedIn`: the confirmation with Close
+///
+/// Created_on: 9th-Dec-2026
+/// Created_by: Rusty
+/// Updated_on: N/A
+/// Updated_by: N/A
+/// Reviewed_by: Tech Lead
+/// Review_date: N/A
+/// Domain_expert: Security Lead
+/// Related_tickets: N/A
+nonisolated enum SignInStep: Equatable, Sendable {
+    case phone
+    case code(OtpChallenge)
+    case signedIn
+}
+
+/// The Settings sign-in model.
+///
+/// Purpose: The destination the shell opens after an `UNAUTHENTICATED` or `TOKEN_EXPIRED` refusal.
+/// It sends the typed number to the SDK's member surface for a one-time code and verifies the
+/// typed code, so the person signs in again from Settings instead of meeting an empty window. The
+/// SDK owns the session; the model only moves between the three steps.
+///
+/// UI State: `step`, starting at `.phone`, plus `isSubmitting` and the inline `message`.
+///
+/// Surfaces Used: `Members.signIn(phone:)` and `Members.verifyOtp(challenge:code:)`, once per
+/// submit.
+///
+/// Error Handling: a number that is not E.164 or a code that is not
+/// `KernelConstants.otpCodeLength` digits stays on its step with the inline text and makes no
+/// call; a refused code stays on the code step with the wrong-code text and is never a sign-out;
+/// any other `SdkError` maps through `ErrorMessageMapper`; a cancelled call changes nothing.
+///
+/// Created_on: 9th-Dec-2026
+/// Created_by: Rusty
+/// Updated_on: N/A
+/// Updated_by: N/A
+/// Reviewed_by: Tech Lead
+/// Review_date: N/A
+/// Domain_expert: Security Lead
+/// Related_tickets: N/A
+@Observable @MainActor
+final class SignInViewModel {
+    private(set) var step: SignInStep = .phone
+    private(set) var isSubmitting: Bool = false
+    private(set) var message: UiText?
+
+    private let members: Members
+    private let messages: ErrorMessageMapper
+
+    init(members: Members, messages: ErrorMessageMapper) {
+        self.members = members
+        self.messages = messages
+    }
+
+    /// Requests a code for the typed number; a number that is not E.164 makes no call.
+    func sendCode(to phone: String) async {
+        guard step == .phone, !isSubmitting else { return }
+        guard let number = try? PhoneNumber(e164: phone.filter { !$0.isWhitespace }) else {
+            message = UiText("preferences_sign_in_phone_invalid", bundle: .module)
+            return
+        }
+        isSubmitting = true
+        defer { isSubmitting = false }
+        do {
+            let challenge = try await members.signIn(phone: number)
+            message = nil
+            step = .code(challenge)
+        } catch {
+            fail(error)
+        }
+    }
+
+    /// Verifies the typed code against the current challenge; an invalid code makes no call and a
+    /// refused code stays on the code step.
+    func verify(_ code: String) async {
+        guard case .code(let challenge) = step, !isSubmitting else { return }
+        guard let otp = try? OtpCode(validating: code.filter { !$0.isWhitespace }) else {
+            message = UiText("preferences_sign_in_code_invalid", bundle: .module)
+            return
+        }
+        isSubmitting = true
+        defer { isSubmitting = false }
+        do {
+            try await members.verifyOtp(challenge: challenge, code: otp)
+            message = nil
+            step = .signedIn
+        } catch SdkError.codeRefused {
+            message = UiText("preferences_sign_in_code_refused", bundle: .module)
+        } catch {
+            fail(error)
+        }
+    }
+
+    /// Returns to the number step for a new code.
+    func startOver() {
+        guard !isSubmitting else { return }
+        step = .phone
+        message = nil
+    }
+
+    /// Shows a failed call's text; a cancelled call changes nothing.
+    private func fail(_ error: Error) {
+        guard !(error is CancellationError), !Task.isCancelled else { return }
+        guard let sdkError = error as? SdkError else {
+            message = CoreUIStrings.genericError
+            return
+        }
+        message = messages.map(sdkError)
     }
 }
 """

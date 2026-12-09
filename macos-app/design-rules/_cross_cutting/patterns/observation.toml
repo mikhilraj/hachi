@@ -18,7 +18,10 @@ binds = ["macos-app"]
 name = "Observation is the view-model mechanism"
 description = """
 A view model is @Observable @MainActor final class. It owns private(set) var state, exposes one
-func onEvent(_:) as the mutating entry point and one var effects: AsyncStream<{Screen}UiEffect>.
+func onEvent(_:) as the mutating entry point and one func effects() -> AsyncStream<{Screen}UiEffect>,
+which opens the stream for one collector: a new collector replaces the previous one, and an effect
+raised while no collector is live waits for the next one, so a window that reappears keeps its
+effects.
 The Route owns the model with @State and rebuilds nothing. Observation is the only change
 mechanism: no ObservableObject, no @Published, no @EnvironmentObject, no objectWillChange and no
 Combine pipeline. The state is Equatable so a re-render skips an equal value.
@@ -35,7 +38,7 @@ must_read = [
 class_form = "@Observable @MainActor final class {Screen}ViewModel"
 state = "private(set) var state: {Screen}UiState"
 event = "func onEvent(_ event: {Screen}UiEvent) async; the only mutating entry point"
-effects = "var effects: AsyncStream<{Screen}UiEffect>; one continuation, one consumer"
+effects = "func effects() -> AsyncStream<{Screen}UiEffect>; one live continuation and one collector at a time: a new collector finishes the previous stream, and an effect raised while none is live is delivered to the next one, once"
 init = "every surface and port is a let set in init; no property wrapper and no service locator"
 no_business_state = "the model holds no surface's internal state; the SDK's state is read, not copied"
 equatable = "the state is Equatable and Sendable"
@@ -68,7 +71,7 @@ check = """
 ✅ Is every view model @Observable @MainActor final class?
 ✅ Is state private(set) var and Equatable?
 ✅ Is onEvent the only mutating entry point?
-✅ Is effects a single-consumer AsyncStream?
+✅ Does effects() open one stream per collector and keep an effect raised while none is live?
 ✅ Is ObservableObject absent?
 """
 
@@ -84,9 +87,8 @@ import {Project}Sdk
 final class RenewalDetailViewModel {
     private(set) var state: RenewalDetailUiState = .loading
     private(set) var banner: UiText?
-    var effects: AsyncStream<RenewalDetailUiEffect> { effectStream }
-    private let effectStream: AsyncStream<RenewalDetailUiEffect>
-    private let continuation: AsyncStream<RenewalDetailUiEffect>.Continuation
+    @ObservationIgnored private var continuation: AsyncStream<RenewalDetailUiEffect>.Continuation?
+    @ObservationIgnored private var undelivered: [RenewalDetailUiEffect] = []
     private let id: ApprovalId
     private let renewal: Approvals
     private let mapper: RenewalReviewUiMapper
@@ -105,11 +107,29 @@ final class RenewalDetailViewModel {
         self.mapper = mapper
         self.messages = messages
         self.logger = logger
-        (effectStream, continuation) = AsyncStream.makeStream(of: RenewalDetailUiEffect.self)
     }
 
     deinit {
-        continuation.finish()
+        continuation?.finish()
+    }
+
+    func effects() -> AsyncStream<RenewalDetailUiEffect> {
+        continuation?.finish()
+        let (stream, continuation) = AsyncStream.makeStream(
+            of: RenewalDetailUiEffect.self,
+            bufferingPolicy: .unbounded,
+        )
+        undelivered.forEach { continuation.yield($0) }
+        undelivered.removeAll()
+        self.continuation = continuation
+        return stream
+    }
+
+    private func emit(_ effect: RenewalDetailUiEffect) {
+        if let continuation, case .enqueued = continuation.yield(effect) {
+            return
+        }
+        undelivered.append(effect)
     }
 
     func onEvent(_ event: RenewalDetailUiEvent) async {
@@ -126,7 +146,7 @@ final class RenewalDetailViewModel {
             return
         case .closeClicked:
             guard case .decided = state else { return }
-            continuation.yield(.dismiss)
+            emit(.dismiss)
         case .bannerShown(let message):
             banner = message
         }
@@ -182,7 +202,7 @@ final class RenewalDetailViewModel {
         logger.log(event, [.errorCode(sdkError.code)])
         if sdkError.code == ErrorCodes.unauthenticated || sdkError.code == ErrorCodes.tokenExpired {
             state = .loading
-            continuation.yield(.signInRequired)
+            emit(.signInRequired)
             return
         }
         state = .failed(message: messages.map(sdkError), retryable: sdkError.retryable)

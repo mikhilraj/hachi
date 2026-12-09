@@ -54,14 +54,20 @@ import {Project}Sdk
 @Suite("Renewal detail view model")
 @MainActor
 struct RenewalDetailViewModelTests {
-    /// Holds the first read until the test releases it, so a later read can finish first.
+    /// Holds one read, the first by default, until the test releases it, so a later read or a
+    /// decision can finish first.
     private actor ReadGate {
+        private let holding: Int
         private var reads = 0
         private var held: CheckedContinuation<Void, Never>?
 
+        init(holding read: Int = 1) {
+            holding = read
+        }
+
         func read() async {
             reads += 1
-            guard reads == 1 else { return }
+            guard reads == holding else { return }
             await withCheckedContinuation { held = $0 }
         }
 
@@ -126,7 +132,7 @@ struct RenewalDetailViewModelTests {
         let lifetime = try TestLifetime()
         let surface = FakeApprovals()
         let model = try model(source(surface))
-        var effects = model.effects.makeAsyncIterator()
+        var effects = model.effects().makeAsyncIterator()
 
         await model.onEvent(.appeared)
         await model.onEvent(.reviewAcknowledged)
@@ -199,7 +205,7 @@ struct RenewalDetailViewModelTests {
                 deny: { _ in throw CancellationError() },
             )
         )
-        var effects = model.effects.makeAsyncIterator()
+        var effects = model.effects().makeAsyncIterator()
         await model.onEvent(.appeared)
         await model.onEvent(.reviewAcknowledged)
         await model.onEvent(.approveConfirmed)
@@ -230,7 +236,7 @@ struct RenewalDetailViewModelTests {
                 deny: { _ in throw CancellationError() },
             )
         )
-        var effects = model.effects.makeAsyncIterator()
+        var effects = model.effects().makeAsyncIterator()
         await model.onEvent(.appeared)
         await model.onEvent(.reviewAcknowledged)
         await Task { await model.onEvent(.approveConfirmed) }.value
@@ -299,7 +305,7 @@ struct RenewalDetailViewModelTests {
                 deny: { _ in throw CancellationError() },
             )
         )
-        var effects = model.effects.makeAsyncIterator()
+        var effects = model.effects().makeAsyncIterator()
         await model.load()
         #expect(model.state == .loading)
         #expect(await effects.next() == .signInRequired)
@@ -310,7 +316,7 @@ struct RenewalDetailViewModelTests {
         let surface = FakeApprovals()
         await surface.failNext(with: .codeRefused(code: ErrorCodes.validationFailed))
         let model = try model(source(surface))
-        var effects = model.effects.makeAsyncIterator()
+        var effects = model.effects().makeAsyncIterator()
         await model.onEvent(.appeared)
         await model.onEvent(.reviewAcknowledged)
         await model.onEvent(.approveConfirmed)
@@ -325,7 +331,7 @@ struct RenewalDetailViewModelTests {
         let unknown = ErrorCode("CODE_FROM_A_NEWER_RELEASE")
         await surface.failNext(with: .unavailable(code: unknown))
         let model = model(RenewalDetailSource(approvals: surface))
-        var effects = model.effects.makeAsyncIterator()
+        var effects = model.effects().makeAsyncIterator()
         await model.load()
         #expect(model.state == .failed(
             message: CoreUIStrings.genericError,
@@ -339,7 +345,7 @@ struct RenewalDetailViewModelTests {
     @Test("an approval that is no longer listed offers Close")
     func emptyOffersClose() async throws {
         let model = try model(source(FakeApprovals(), listed: false))
-        var effects = model.effects.makeAsyncIterator()
+        var effects = model.effects().makeAsyncIterator()
         await model.onEvent(.appeared)
         #expect(model.state == .empty)
         await model.onEvent(.closeClicked)
@@ -354,7 +360,7 @@ struct RenewalDetailViewModelTests {
         let model = model(
             RenewalDetailSource(read: { _ in unknown }, approve: live.approve, deny: live.deny)
         )
-        var effects = model.effects.makeAsyncIterator()
+        var effects = model.effects().makeAsyncIterator()
         await model.onEvent(.appeared)
         #expect(model.state == .unsupported)
         await model.onEvent(.reviewAcknowledged)
@@ -376,7 +382,125 @@ struct RenewalDetailViewModelTests {
         #expect(renewal.kind == .renewal)
         #expect(waiver.kind == .fineWaiver)
         #expect(renewal.title != waiver.title)
+        #expect(renewal.checklist != waiver.checklist)
         #expect(mapper.map(unknownReview, id: id) == nil)
+    }
+
+    @Test("a fine waiver's window keeps its own title through the decision")
+    func fineWaiverKeepsItsTitle() async throws {
+        let waiver = try review(kind: .waiveFine)
+        let expected = try #require(mapper().map(waiver, id: id)).title
+        let renewalTitle = try #require(mapper().map(review(), id: id)).title
+        let live = RenewalDetailSource(approvals: FakeApprovals())
+        let model = model(
+            RenewalDetailSource(read: { _ in waiver }, approve: live.approve, deny: live.deny)
+        )
+        #expect(model.title == nil)
+        await model.onEvent(.appeared)
+        await model.onEvent(.reviewAcknowledged)
+        await model.onEvent(.approveConfirmed)
+
+        #expect(model.state == .decided(.approved))
+        #expect(model.title == expected)
+        #expect(expected != renewalTitle)
+    }
+
+    @Test("a decision queued before its window closed sends nothing and keeps the review")
+    func cancelledDecisionSendsNothing() async throws {
+        let surface = FakeApprovals()
+        let model = try model(source(surface))
+        await model.onEvent(.appeared)
+        await model.onEvent(.reviewAcknowledged)
+
+        let queued = Task { await model.onEvent(.denyConfirmed) }
+        queued.cancel()
+        await queued.value
+
+        #expect(await surface.denyCalls.isEmpty)
+        guard case .review(_, true) = model.state else {
+            Issue.record("Expected the acknowledged review")
+            return
+        }
+    }
+
+    @Test("a read in flight when a decision starts never replaces the decision's failure")
+    func readInFlightKeepsTheFailure() async throws {
+        let gate = ReadGate(holding: 2)
+        let review = try review()
+        let model = model(
+            RenewalDetailSource(
+                read: { _ in
+                    await gate.read()
+                    return review
+                },
+                approve: { _ in throw SdkError.unavailable(code: ErrorCodes.backendUnavailable) },
+                deny: { _ in throw SdkError.unavailable(code: ErrorCodes.backendUnavailable) },
+            )
+        )
+        await model.onEvent(.appeared)
+        await model.onEvent(.reviewAcknowledged)
+        let refresh = Task { await model.onEvent(.retryClicked) }
+        while await !gate.isHolding() {
+            await Task.yield()
+        }
+        await model.onEvent(.denyConfirmed)
+        #expect(model.state.isRetryable)
+
+        await gate.release()
+        await refresh.value
+        #expect(model.state.isRetryable)
+    }
+
+    @Test("a reopened collector receives the effects after the previous collector was cancelled")
+    func reopenedCollectorReceivesEffects() async throws {
+        let model = try model(source(FakeApprovals(), listed: false))
+        let first = model.effects()
+        let collector = Task {
+            for await _ in first {}
+        }
+        collector.cancel()
+        await collector.value
+
+        await model.onEvent(.appeared)
+        await model.onEvent(.closeClicked)
+        var effects = model.effects().makeAsyncIterator()
+        #expect(await effects.next() == .dismiss)
+        await model.onEvent(.closeClicked)
+        #expect(await effects.next() == .dismiss)
+    }
+
+    @Test("a payment-app hand-off reaches the Route with its expected package")
+    func paymentAppHandoffIsKept() async throws {
+        let review = try review()
+        let paymentUri = "examplepay://checkout?reference=LN-1042"
+        let package = "org.example.pay"
+        let handoff = try CheckoutHandoff(
+            url: nil,
+            paymentUri: paymentUri,
+            expectedOrigin: nil,
+            expectedPackage: package,
+            taskId: nil,
+        )
+        let model = model(
+            RenewalDetailSource(
+                read: { _ in review },
+                approve: { _ in (decision: .approved, handoff: handoff) },
+                deny: { _ in throw CancellationError() },
+            )
+        )
+        let effects = model.effects()
+        await model.onEvent(.appeared)
+        await model.onEvent(.reviewAcknowledged)
+        await model.onEvent(.approveConfirmed)
+        await model.onEvent(.closeClicked)
+        _ = model.effects()
+        var seen: [RenewalDetailUiEffect] = []
+        for await effect in effects {
+            seen.append(effect)
+        }
+
+        let uri = try #require(URL(string: paymentUri))
+        #expect(seen == [.openPaymentApp(uri, expectedPackage: package), .dismiss])
     }
 }
 """
@@ -508,7 +632,42 @@ name = "kindsKeepTheirTitles"
 visibility = "internal"
 signature = "@Test func kindsKeepTheirTitles() throws"
 returns = "Void"
-notes = "The mapper keeps renewal and fine-waiver kinds with distinct titles and returns no model for an unknown kind."
+notes = "The mapper keeps renewal and fine-waiver kinds with distinct titles and checklists and returns no model for an unknown kind."
+
+[[methods.common]]
+name = "fineWaiverKeepsItsTitle"
+visibility = "internal"
+signature = "@Test func fineWaiverKeepsItsTitle() async throws"
+returns = "Void"
+notes = "A fine waiver's model exposes the fine-waiver title, distinct from a renewal's, and keeps it after the decision, so the Route's window title is the kind's own."
+
+[[methods.common]]
+name = "cancelledDecisionSendsNothing"
+visibility = "internal"
+signature = "@Test func cancelledDecisionSendsNothing() async throws"
+returns = "Void"
+notes = "A decision whose task was cancelled before it started, as when the Route's event sink closes, never calls the surface and leaves the acknowledged review."
+
+[[methods.common]]
+name = "readInFlightKeepsTheFailure"
+visibility = "internal"
+signature = "@Test func readInFlightKeepsTheFailure() async throws"
+returns = "Void"
+notes = "A refresh held while a decision starts and fails answers afterwards without replacing the failure, because the decision invalidated its generation."
+
+[[methods.common]]
+name = "reopenedCollectorReceivesEffects"
+visibility = "internal"
+signature = "@Test func reopenedCollectorReceivesEffects() async throws"
+returns = "Void"
+notes = "After the first collector is cancelled, an effect raised with no collector and one raised after a new collector opens both reach the new collector once."
+
+[[methods.common]]
+name = "paymentAppHandoffIsKept"
+visibility = "internal"
+signature = "@Test func paymentAppHandoffIsKept() async throws"
+returns = "Void"
+notes = "A hand-off built with the SDK's validating initialiser from a payment URI and an expected package, with no web URL, becomes the openPaymentApp effect before Close's dismiss; opening a new collector ends the first stream, so the test drains it without waiting forever."
 
 [[methods.common]]
 name = "model"
@@ -594,6 +753,8 @@ files = [
     "one test per event transition",
     "every SdkError path, including retryable and unauthorised",
     "the cancellation case leaves the state unchanged",
+    "a decision queued before its window closed sends nothing",
+    "a reopened effect collector receives the effects raised after the previous one was cancelled",
 ]
 
 [edge_cases]
@@ -621,7 +782,9 @@ output_example = """
 // - `RenewalDetailViewModelTests`: covers the acknowledged approve and deny, Close, the retryable
 //   load failure, the two terminal codes, an interrupted decision in a live or a cancelled task,
 //   an older read after a decision, a cancelled read, sign-in, Report for a non-retryable and an
-//   unknown retryable code, the empty Close and the approval kinds
+//   unknown retryable code, the empty Close, the approval kinds and their titles, a decision
+//   queued as the window closed, a read in flight during a failed decision, a reopened effect
+//   collector and a payment-app hand-off
 //
 // ## Related Files
 // - `../../../Sources/{Project}Feature{Feature}/ViewModels/RenewalDetailViewModel.swift`: the model
@@ -654,14 +817,20 @@ import {Project}Sdk
 @Suite("Renewal detail view model")
 @MainActor
 struct RenewalDetailViewModelTests {
-    /// Holds the first read until the test releases it, so a later read can finish first.
+    /// Holds one read, the first by default, until the test releases it, so a later read or a
+    /// decision can finish first.
     private actor ReadGate {
+        private let holding: Int
         private var reads = 0
         private var held: CheckedContinuation<Void, Never>?
 
+        init(holding read: Int = 1) {
+            holding = read
+        }
+
         func read() async {
             reads += 1
-            guard reads == 1 else { return }
+            guard reads == holding else { return }
             await withCheckedContinuation { held = $0 }
         }
 
@@ -726,7 +895,7 @@ struct RenewalDetailViewModelTests {
         let lifetime = try TestLifetime()
         let surface = FakeApprovals()
         let model = try model(source(surface))
-        var effects = model.effects.makeAsyncIterator()
+        var effects = model.effects().makeAsyncIterator()
 
         await model.onEvent(.appeared)
         await model.onEvent(.reviewAcknowledged)
@@ -799,7 +968,7 @@ struct RenewalDetailViewModelTests {
                 deny: { _ in throw CancellationError() },
             )
         )
-        var effects = model.effects.makeAsyncIterator()
+        var effects = model.effects().makeAsyncIterator()
         await model.onEvent(.appeared)
         await model.onEvent(.reviewAcknowledged)
         await model.onEvent(.approveConfirmed)
@@ -830,7 +999,7 @@ struct RenewalDetailViewModelTests {
                 deny: { _ in throw CancellationError() },
             )
         )
-        var effects = model.effects.makeAsyncIterator()
+        var effects = model.effects().makeAsyncIterator()
         await model.onEvent(.appeared)
         await model.onEvent(.reviewAcknowledged)
         await Task { await model.onEvent(.approveConfirmed) }.value
@@ -899,7 +1068,7 @@ struct RenewalDetailViewModelTests {
                 deny: { _ in throw CancellationError() },
             )
         )
-        var effects = model.effects.makeAsyncIterator()
+        var effects = model.effects().makeAsyncIterator()
         await model.load()
         #expect(model.state == .loading)
         #expect(await effects.next() == .signInRequired)
@@ -910,7 +1079,7 @@ struct RenewalDetailViewModelTests {
         let surface = FakeApprovals()
         await surface.failNext(with: .codeRefused(code: ErrorCodes.validationFailed))
         let model = try model(source(surface))
-        var effects = model.effects.makeAsyncIterator()
+        var effects = model.effects().makeAsyncIterator()
         await model.onEvent(.appeared)
         await model.onEvent(.reviewAcknowledged)
         await model.onEvent(.approveConfirmed)
@@ -925,7 +1094,7 @@ struct RenewalDetailViewModelTests {
         let unknown = ErrorCode("CODE_FROM_A_NEWER_RELEASE")
         await surface.failNext(with: .unavailable(code: unknown))
         let model = model(RenewalDetailSource(approvals: surface))
-        var effects = model.effects.makeAsyncIterator()
+        var effects = model.effects().makeAsyncIterator()
         await model.load()
         #expect(model.state == .failed(
             message: CoreUIStrings.genericError,
@@ -939,7 +1108,7 @@ struct RenewalDetailViewModelTests {
     @Test("an approval that is no longer listed offers Close")
     func emptyOffersClose() async throws {
         let model = try model(source(FakeApprovals(), listed: false))
-        var effects = model.effects.makeAsyncIterator()
+        var effects = model.effects().makeAsyncIterator()
         await model.onEvent(.appeared)
         #expect(model.state == .empty)
         await model.onEvent(.closeClicked)
@@ -954,7 +1123,7 @@ struct RenewalDetailViewModelTests {
         let model = model(
             RenewalDetailSource(read: { _ in unknown }, approve: live.approve, deny: live.deny)
         )
-        var effects = model.effects.makeAsyncIterator()
+        var effects = model.effects().makeAsyncIterator()
         await model.onEvent(.appeared)
         #expect(model.state == .unsupported)
         await model.onEvent(.reviewAcknowledged)
@@ -976,7 +1145,125 @@ struct RenewalDetailViewModelTests {
         #expect(renewal.kind == .renewal)
         #expect(waiver.kind == .fineWaiver)
         #expect(renewal.title != waiver.title)
+        #expect(renewal.checklist != waiver.checklist)
         #expect(mapper.map(unknownReview, id: id) == nil)
+    }
+
+    @Test("a fine waiver's window keeps its own title through the decision")
+    func fineWaiverKeepsItsTitle() async throws {
+        let waiver = try review(kind: .waiveFine)
+        let expected = try #require(mapper().map(waiver, id: id)).title
+        let renewalTitle = try #require(mapper().map(review(), id: id)).title
+        let live = RenewalDetailSource(approvals: FakeApprovals())
+        let model = model(
+            RenewalDetailSource(read: { _ in waiver }, approve: live.approve, deny: live.deny)
+        )
+        #expect(model.title == nil)
+        await model.onEvent(.appeared)
+        await model.onEvent(.reviewAcknowledged)
+        await model.onEvent(.approveConfirmed)
+
+        #expect(model.state == .decided(.approved))
+        #expect(model.title == expected)
+        #expect(expected != renewalTitle)
+    }
+
+    @Test("a decision queued before its window closed sends nothing and keeps the review")
+    func cancelledDecisionSendsNothing() async throws {
+        let surface = FakeApprovals()
+        let model = try model(source(surface))
+        await model.onEvent(.appeared)
+        await model.onEvent(.reviewAcknowledged)
+
+        let queued = Task { await model.onEvent(.denyConfirmed) }
+        queued.cancel()
+        await queued.value
+
+        #expect(await surface.denyCalls.isEmpty)
+        guard case .review(_, true) = model.state else {
+            Issue.record("Expected the acknowledged review")
+            return
+        }
+    }
+
+    @Test("a read in flight when a decision starts never replaces the decision's failure")
+    func readInFlightKeepsTheFailure() async throws {
+        let gate = ReadGate(holding: 2)
+        let review = try review()
+        let model = model(
+            RenewalDetailSource(
+                read: { _ in
+                    await gate.read()
+                    return review
+                },
+                approve: { _ in throw SdkError.unavailable(code: ErrorCodes.backendUnavailable) },
+                deny: { _ in throw SdkError.unavailable(code: ErrorCodes.backendUnavailable) },
+            )
+        )
+        await model.onEvent(.appeared)
+        await model.onEvent(.reviewAcknowledged)
+        let refresh = Task { await model.onEvent(.retryClicked) }
+        while await !gate.isHolding() {
+            await Task.yield()
+        }
+        await model.onEvent(.denyConfirmed)
+        #expect(model.state.isRetryable)
+
+        await gate.release()
+        await refresh.value
+        #expect(model.state.isRetryable)
+    }
+
+    @Test("a reopened collector receives the effects after the previous collector was cancelled")
+    func reopenedCollectorReceivesEffects() async throws {
+        let model = try model(source(FakeApprovals(), listed: false))
+        let first = model.effects()
+        let collector = Task {
+            for await _ in first {}
+        }
+        collector.cancel()
+        await collector.value
+
+        await model.onEvent(.appeared)
+        await model.onEvent(.closeClicked)
+        var effects = model.effects().makeAsyncIterator()
+        #expect(await effects.next() == .dismiss)
+        await model.onEvent(.closeClicked)
+        #expect(await effects.next() == .dismiss)
+    }
+
+    @Test("a payment-app hand-off reaches the Route with its expected package")
+    func paymentAppHandoffIsKept() async throws {
+        let review = try review()
+        let paymentUri = "examplepay://checkout?reference=LN-1042"
+        let package = "org.example.pay"
+        let handoff = try CheckoutHandoff(
+            url: nil,
+            paymentUri: paymentUri,
+            expectedOrigin: nil,
+            expectedPackage: package,
+            taskId: nil,
+        )
+        let model = model(
+            RenewalDetailSource(
+                read: { _ in review },
+                approve: { _ in (decision: .approved, handoff: handoff) },
+                deny: { _ in throw CancellationError() },
+            )
+        )
+        let effects = model.effects()
+        await model.onEvent(.appeared)
+        await model.onEvent(.reviewAcknowledged)
+        await model.onEvent(.approveConfirmed)
+        await model.onEvent(.closeClicked)
+        _ = model.effects()
+        var seen: [RenewalDetailUiEffect] = []
+        for await effect in effects {
+            seen.append(effect)
+        }
+
+        let uri = try #require(URL(string: paymentUri))
+        #expect(seen == [.openPaymentApp(uri, expectedPackage: package), .dismiss])
     }
 }
 """
@@ -989,6 +1276,8 @@ route_identity_example = """
 // ## Provides
 // - `RenewalDetailRouteIdentityTests`: switching approvals in a mounted window builds a model that
 //   reads, and therefore decides, the new approval
+// - `RenewalDetailFocusTests`: an unacknowledged review focuses the checkbox and a failure
+//   focuses Retry or Report
 //
 // ## Related Files
 // - `../../../Sources/{Project}Feature{Feature}/Navigation/RenewalsNavigation.swift`: the builder
@@ -1095,6 +1384,153 @@ struct RenewalDetailRouteIdentityTests {
 
         #expect(await reads.ids == [first, second])
         window.contentView = nil
+    }
+}
+
+@Suite("Renewal detail focus")
+@MainActor
+struct RenewalDetailFocusTests {
+    @Test("an unacknowledged review focuses the checkbox and a failure focuses its first action")
+    func focusFollowsTheState() throws {
+        let mapper = RenewalReviewUiMapper.live(locale: Locale(identifier: "en_GB"))
+        let requestedAt = try Timestamp(unixMillis: 1_793_404_800_000)
+        let review: RenewalDetailSource.Review = (
+            kind: .renew,
+            amount: nil,
+            summary: "Test renewal",
+            requestedAt: requestedAt,
+        )
+        let model = try #require(mapper.map(review, id: RenewalFixtures.approvalId))
+        let failure = UiText.plain("failure")
+        let retryable = RenewalDetailUiState.failed(message: failure, retryable: true)
+        let nonRetryable = RenewalDetailUiState.failed(message: failure, retryable: false)
+
+        #expect(RenewalDetailScreen.focus(for: .review(model, acknowledged: false)) == .review)
+        #expect(RenewalDetailScreen.focus(for: .review(model, acknowledged: true)) == nil)
+        #expect(RenewalDetailScreen.focus(for: retryable) == .retry)
+        #expect(RenewalDetailScreen.focus(for: nonRetryable) == .report)
+        #expect(RenewalDetailScreen.focus(for: .loading) == nil)
+    }
+}
+"""
+
+sign_in_tests_example = """
+//
+// # Sign-In View Model Tests
+// The Settings sign-in's steps, its invalid-input paths and a refused code.
+//
+// ## Provides
+// - `SignInViewModelTests`: a valid number and code sign in; an invalid number or code makes no
+//   call; a refused code stays on the code step with its own text; Send a new code returns to the
+//   number; the Settings destination renders the sign-in form
+//
+// ## Related Files
+// - `../../../Sources/{Project}FeaturePreferences/ViewModels/SignInViewModel.swift`: the model
+//
+// ## Architecture Layer: Testing (feature)
+// ## Bounded Context: preferences
+// ## Swift Package: {Project}FeaturePreferencesTests
+// ## Team: AI Developer
+//
+// Created_on: 9th-Dec-2026
+// Created_by: Rusty
+// Updated_on: N/A
+// Updated_by: N/A
+// Reviewed_by: Tech Lead
+// Review_date: N/A
+// Domain_expert: Security Lead
+// Related_tickets: N/A
+//
+@testable import {Project}FeaturePreferences
+import Foundation
+import Testing
+import {Project}CoreCommon
+import {Project}CoreTesting
+import {Project}CoreUI
+import {Project}Sdk
+
+@Suite("Settings sign-in")
+@MainActor
+struct SignInViewModelTests {
+    private func model(_ members: FakeMembers) -> SignInViewModel {
+        SignInViewModel(members: members, messages: ErrorMessageMapper())
+    }
+
+    @Test("a valid number gets a code and the right code signs the person in")
+    func signsIn() async {
+        let members = FakeMembers()
+        let model = model(members)
+        await model.sendCode(to: "+44 7700 900123")
+        guard case .code = model.step else {
+            Issue.record("Expected the code step")
+            return
+        }
+        await model.verify("123456")
+
+        #expect(model.step == .signedIn)
+        #expect(model.message == nil)
+        #expect(await members.signInCalls.count == 1)
+        #expect(await members.verifyOtpCalls.count == 1)
+    }
+
+    @Test("an invalid number or code makes no call, and a refused code stays on the code step")
+    func invalidInputAndRefusedCodeStay() async {
+        let members = FakeMembers()
+        let model = model(members)
+        await model.sendCode(to: "07700")
+        #expect(model.step == .phone)
+        #expect(model.message != nil)
+        #expect(await members.signInCalls.isEmpty)
+
+        await model.sendCode(to: "+447700900123")
+        await model.verify("12")
+        #expect(await members.verifyOtpCalls.isEmpty)
+        let invalidCode = model.message
+        await members.failNextVerifyWithCodeRefused()
+        await model.verify("123456")
+        guard case .code = model.step else {
+            Issue.record("A refused code must stay on the code step")
+            return
+        }
+        let refusal = ErrorMessageMapper().map(.codeRefused(code: ErrorCodes.unauthenticated))
+        #expect(model.message != nil)
+        #expect(model.message != invalidCode)
+        #expect(model.message != refusal)
+
+        model.startOver()
+        #expect(model.step == .phone)
+        #expect(model.message == nil)
+    }
+
+    @Test("the Settings destination an authentication refusal opens renders the sign-in form")
+    func settingsDestinationIsTheSignInForm() {
+        let ports = Ports()
+        let dependencies = PreferencesDependencies(
+            diagnostics: ports,
+            members: FakeMembers(),
+            loginItem: ports,
+            sdkState: .fixed(.ready),
+            preferences: FakePreferencesRepository(),
+            bookmarks: FakeBookmarkStore(),
+            messages: ErrorMessageMapper(),
+            logger: RecordingLogger(),
+        )
+        let view = PreferencesNavigation.view(
+            for: .list,
+            dependencies: dependencies,
+            callbacks: PreferencesCallbacks(),
+        )
+        #expect(String(describing: type(of: view)).contains("SignInRoute"))
+    }
+
+    /// The inert diagnostics and login-item ports the destination needs and never calls.
+    nonisolated private struct Ports: Diagnostics, LoginItemPort {
+        var status: LoginItemStatus { .notRegistered }
+        func register() -> LoginItemOutcome { .updated(.notRegistered) }
+        func unregister() -> LoginItemOutcome { .updated(.notRegistered) }
+        func openSystemSettingsLoginItems() {}
+        func exportRedactedLogs() -> RedactedLogBundle { .init(lines: [], dropped: 0) }
+        func log(_ entry: HostLogEntry) {}
     }
 }
 """

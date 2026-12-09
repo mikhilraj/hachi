@@ -44,8 +44,8 @@ never_preselected = "no control is pre-selected or auto-approved; the initial st
 disabled_while_busy = "the decision controls are disabled while a call is in flight or the item is not pending"
 no_second_click = "after the hold completes the window keeps the result on screen until Close; a second confirm click is a finding"
 interrupted = "a decision interrupted by cancellation never leaves the window submitting: the model moves to loading and emits reconcile, and the Route's live effect task re-reads the authoritative approval before any decision control is enabled again, even when the decision's own task was cancelled"
-stale_read = "only the newest read assigns, and never over a decision in flight or a decision outcome, so an older Retry cannot reopen a decided window"
-departed_window = "a hold, a keyboard hold or an assistive activation that completes after its window disappeared decides nothing: the control's key task ends on disappearance and the Route's event sink refuses every later event"
+stale_read = "only the newest read assigns, and never over a decision in flight or a decision outcome, so an older Retry cannot reopen a decided window; a decision takes a read generation too, so a read in flight when it starts never replaces its outcome or its failure, on the success path and the error path alike"
+departed_window = "a hold, a keyboard hold or an assistive activation that completes after its window disappeared decides nothing: the control's key task ends on disappearance, the Route's event sink refuses every later event, and a decision already queued when the sink closes is cancelled before it starts; the model also checks its task's cancellation before the SDK call, so a queued decision never reaches the next approval's window"
 history = "the history is read-only across kinds; it never offers the decision control"
 
 [idempotency]
@@ -73,7 +73,7 @@ announcement = "the result and the terminal code are announced once"
 
 [handoff]
 model = "a decision that returns a hand-off carries the SDK's value; it is not a URL the app builds"
-open = "the model passes the SDK's full expected origin with the hand-off, and the Route opens it through {Project}CoreUI's launcher only when the scheme, host and effective port match; the result is never proof of payment"
+open = "the model passes the SDK's full expected origin with a web hand-off, and the Route opens it through {Project}CoreUI's launcher only when the scheme, host and effective port match; a payment-app hand-off (a payment URI and an expected package, no web URL) is passed with the expected package, and the launcher opens it only in the application whose bundle identifier is that package; neither result is proof of payment (app-review-policy.toml [mas_rules] payments)"
 no_field = "the app renders no card, PIN or payment-secret field"
 
 [invariant]
@@ -109,7 +109,7 @@ import {Project}Sdk
 final class RenewalDetailViewModel {
     private(set) var state: RenewalDetailUiState = .loading
     private(set) var banner: UiText?
-    var effects: AsyncStream<RenewalDetailUiEffect> { effectStream }
+    private(set) var title: UiText?
 
     private let id: ApprovalId
     private let source: RenewalDetailSource
@@ -117,8 +117,8 @@ final class RenewalDetailViewModel {
     private let messages: ErrorMessageMapper
     private let logger: Logger
 
-    @ObservationIgnored private let effectStream: AsyncStream<RenewalDetailUiEffect>
-    @ObservationIgnored private let continuation: AsyncStream<RenewalDetailUiEffect>.Continuation
+    @ObservationIgnored private var continuation: AsyncStream<RenewalDetailUiEffect>.Continuation?
+    @ObservationIgnored private var undelivered: [RenewalDetailUiEffect] = []
     @ObservationIgnored private var readGeneration = 0
 
     init(
@@ -133,16 +133,22 @@ final class RenewalDetailViewModel {
         self.mapper = mapper
         self.messages = messages
         self.logger = logger
+    }
+
+    deinit {
+        continuation?.finish()
+    }
+
+    func effects() -> AsyncStream<RenewalDetailUiEffect> {
+        continuation?.finish()
         let (stream, continuation) = AsyncStream.makeStream(
             of: RenewalDetailUiEffect.self,
             bufferingPolicy: .unbounded,
         )
-        self.effectStream = stream
+        undelivered.forEach { continuation.yield($0) }
+        undelivered.removeAll()
         self.continuation = continuation
-    }
-
-    deinit {
-        continuation.finish()
+        return stream
     }
 
     func onEvent(_ event: RenewalDetailUiEvent) async {
@@ -169,10 +175,10 @@ final class RenewalDetailViewModel {
         readGeneration += 1
         let generation = readGeneration
         do {
+            try Task.checkCancellation()
             let review = try await source.read(id)
-            guard generation == readGeneration, !state.isSubmitting, !state.isOutcome else {
-                return
-            }
+            try Task.checkCancellation()
+            guard isCurrentRead(generation) else { return }
             guard let review else {
                 state = .empty
                 return
@@ -181,26 +187,29 @@ final class RenewalDetailViewModel {
                 state = .unsupported
                 return
             }
+            title = model.title
             state = .review(model, acknowledged: false)
         } catch {
             guard !Task.isCancelled, !(error is CancellationError) else { return }
-            guard generation == readGeneration else { return }
+            guard isCurrentRead(generation) else { return }
             fail(error, event: .featureActionFailed)
         }
+    }
+
+    private func isCurrentRead(_ generation: Int) -> Bool {
+        generation == readGeneration && !state.isSubmitting && !state.isOutcome
     }
 
     private func decide(
         _ call: @Sendable (ApprovalId) async throws -> RenewalDetailSource.Receipt,
     ) async {
-        guard case .review(_, true) = state else { return }
+        guard case .review(_, true) = state, !Task.isCancelled else { return }
+        readGeneration += 1
         state = .submitting
         do {
             let receipt = try await call(id)
             state = .decided(mapper.status(for: receipt.decision))
-            if let url = receipt.handoff?.url,
-                let origin = receipt.handoff?.expectedOrigin.flatMap({ URL(string: $0) }) {
-                continuation.yield(.openLink(url, expectedOrigin: origin))
-            }
+            openHandoff(receipt.handoff)
         } catch let error as SdkError where error.code == ErrorCodes.renewalTimeBoxEnded {
             state = .expired
         } catch let error as SdkError where error.code == ErrorCodes.renewalRequestAlreadyDecided {
@@ -211,21 +220,38 @@ final class RenewalDetailViewModel {
                 return
             }
             state = .loading
-            continuation.yield(.reconcile)
+            emit(.reconcile)
         }
+    }
+
+    private func openHandoff(_ handoff: CheckoutHandoff?) {
+        if let url = handoff?.url,
+            let origin = handoff?.expectedOrigin.flatMap({ URL(string: $0) }) {
+            emit(.openLink(url, expectedOrigin: origin))
+        } else if let uri = handoff?.paymentUri.flatMap({ URL(string: $0) }),
+            let package = handoff?.expectedPackage {
+            emit(.openPaymentApp(uri, expectedPackage: package))
+        }
+    }
+
+    private func emit(_ effect: RenewalDetailUiEffect) {
+        if let continuation, case .enqueued = continuation.yield(effect) {
+            return
+        }
+        undelivered.append(effect)
     }
 
     private func report() {
         guard case .failed(_, let retryable, let reference, let unknownCode) = state,
             !retryable || unknownCode
         else { return }
-        continuation.yield(.report(reference))
+        emit(.report(reference))
     }
 
     private func close() {
         switch state {
         case .decided, .expired, .alreadyDecided, .unsupported, .empty:
-            continuation.yield(.dismiss)
+            emit(.dismiss)
         case .loading, .review, .submitting, .failed:
             return
         }
@@ -239,7 +265,7 @@ final class RenewalDetailViewModel {
         logger.log(event, [.errorCode(sdkError.code)])
         if sdkError.code == ErrorCodes.unauthenticated || sdkError.code == ErrorCodes.tokenExpired {
             state = .loading
-            continuation.yield(.signInRequired)
+            emit(.signInRequired)
             return
         }
         state = .failed(
