@@ -106,9 +106,16 @@ export async function packageTarget(
 ): Promise<PackagedArtefact> {
   const input = `dist/${target}`;
   const output = `dist/packages/${artifactName(target, version)}`;
-  if (target === "firefox") {
-    validateManifest(JSON.parse(await readFile(`${input}/manifest.json`, "utf8")), target);
+  const manifestPath = `${input}/manifest.json`;
+  const manifest = JSON.parse(await readFile(manifestPath, "utf8")) as {
+    readonly version?: unknown;
+  };
+  if (manifest?.version !== version) {
+    throw new Error(
+      `Version mismatch: ${manifestPath} has ${manifest?.version}, package.json has ${version}`,
+    );
   }
+  if (target === "firefox") validateManifest(manifest, target);
 
   await writeDeterministicZip({
     input,
@@ -432,9 +439,16 @@ export async function packageTarget(
 ): Promise<PackagedArtefact> {
   const input = `dist/${target}`;
   const output = `dist/packages/${artifactName(target, version)}`;
-  if (target === "firefox") {
-    validateManifest(JSON.parse(await readFile(`${input}/manifest.json`, "utf8")), target);
+  const manifestPath = `${input}/manifest.json`;
+  const manifest = JSON.parse(await readFile(manifestPath, "utf8")) as {
+    readonly version?: unknown;
+  };
+  if (manifest?.version !== version) {
+    throw new Error(
+      `Version mismatch: ${manifestPath} has ${manifest?.version}, package.json has ${version}`,
+    );
   }
+  if (target === "firefox") validateManifest(manifest, target);
 
   await writeDeterministicZip({
     input,
@@ -877,27 +891,21 @@ async function redactorWasm(dir: string, browser: string): Promise<string> {
   const checker = program.getTypeChecker();
   const base = new URL(`file:///assets/${worker}`);
   const installed = new URL(path.basename(wasm), base);
-  type AssetValue = "url" | "path" | "request";
-  const values = new Map<ts.Node, AssetValue>();
-  let bindings = new Map<ts.Symbol, AssetValue>();
-  const active = new Set<ts.Node>();
+  type Loader = ts.ArrowFunction | ts.FunctionDeclaration | ts.FunctionExpression;
+  type Scope = ReadonlyMap<ts.Node, Map<ts.Symbol, Value>>;
+  type Closure = { readonly fn: Loader; readonly scope: Scope };
+  type Value = "url" | "path" | "request" | Closure;
+  const paths = new Set<ts.Node>();
+  const values = new Map<ts.Node, Value>();
+  const moduleScope: ts.SourceFile = script;
+  let scope: Scope = new Map([[moduleScope, new Map()]]);
+  const active = new Set<Loader>();
+  const listeners = new Map<ts.Node, Closure>();
   let loadsWasm = false;
-  function bind(name: ts.Node, value: ts.Expression | undefined): void {
-    if (!ts.isIdentifier(name)) return;
-    const symbol = checker.getSymbolAtLocation(name);
-    if (!symbol) return;
-    const kind = value && values.get(value);
-    if (kind) bindings.set(symbol, kind);
-    else bindings.delete(symbol);
-  }
-  function visit(node: ts.Node): void {
-    const outer = bindings;
-    if (ts.isFunctionLike(node)) bindings = new Map(outer);
-    ts.forEachChild(node, visit);
-    bindings = outer;
-    values.delete(node);
+
+  // A stale reference anywhere in the bundle is a defect, including in a diagnostic string.
+  function checkReferences(node: ts.Node): void {
     if (ts.isStringLiteralLike(node) || ts.isTemplateLiteralToken(node)) {
-      // Inspect URL tokens in diagnostics too, but only a load argument can establish the link.
       const references = node.text.match(/[^\s"'`(){}[\],;?#]*?\.wasm\b/gi) ?? [];
       for (const reference of references) {
         const external = /^(?:[a-z][\w+.-]*:|\/\/)/i.test(reference);
@@ -907,34 +915,137 @@ async function redactorWasm(dir: string, browser: string): Promise<string> {
       }
       const asset = node.text.split(/[?#]/, 1)[0] ?? "";
       if (ts.isStringLiteralLike(node) && asset.endsWith(".wasm")) {
-        if (new URL(asset, base).href === installed.href) values.set(node, "path");
+        if (new URL(asset, base).href === installed.href) paths.add(node);
       }
+    }
+    ts.forEachChild(node, checkReferences);
+  }
+
+  // Each invocation owns its locals. Assignments to outer symbols update their original frame.
+  function frame(symbol: ts.Symbol): Map<ts.Symbol, Value> | undefined {
+    const owner = ts.findAncestor(
+      symbol.valueDeclaration?.parent,
+      (node) => ts.isFunctionLike(node) || ts.isSourceFile(node),
+    );
+    return owner && scope.get(owner);
+  }
+
+  function bind(name: ts.Node, value: Value | undefined): void {
+    if (!ts.isIdentifier(name)) return;
+    const symbol = checker.getSymbolAtLocation(name);
+    if (!symbol) return;
+    if (value) frame(symbol)?.set(symbol, value);
+    else frame(symbol)?.delete(symbol);
+  }
+
+  // A worker global can be bare or qualified; a local binding with the same name is distinct.
+  function globalName(expression: ts.Expression): string | undefined {
+    const root = ts.isPropertyAccessExpression(expression) ? expression.expression : expression;
+    if (!ts.isIdentifier(root)) return;
+    // TypeScript synthesizes a declaration for `self` at assignments like self.onmessage = fn.
+    const declarations = checker.getSymbolAtLocation(root)?.declarations;
+    if (declarations?.some((decl) => !ts.isIdentifier(decl))) return;
+    if (ts.isIdentifier(expression)) return expression.text;
+    if (ts.isPropertyAccessExpression(expression) && ["self", "globalThis"].includes(root.text)) {
+      return expression.name.text;
+    }
+    return undefined;
+  }
+
+  function invoke(closure: Closure, args: readonly ts.Expression[]): void {
+    const { fn } = closure;
+    if (!fn.body || active.has(fn)) return;
+    const outer = scope;
+    scope = new Map(closure.scope).set(fn, new Map());
+    active.add(fn);
+    for (const [index, parameter] of fn.parameters.entries()) {
+      const arg = args[index];
+      if (!arg && parameter.initializer) visit(parameter.initializer);
+      const input = arg ?? parameter.initializer;
+      bind(parameter.name, input && values.get(input));
+    }
+    visit(fn.body);
+    active.delete(fn);
+    scope = outer;
+  }
+
+  function literalTruth(node: ts.Expression): boolean | undefined {
+    if (ts.isParenthesizedExpression(node)) return literalTruth(node.expression);
+    if (node.kind === ts.SyntaxKind.FalseKeyword || node.kind === ts.SyntaxKind.NullKeyword) {
+      return false;
+    }
+    if (node.kind === ts.SyntaxKind.TrueKeyword) return true;
+    if (ts.isNumericLiteral(node)) return Number(node.text) !== 0;
+    if (ts.isStringLiteralLike(node)) return node.text.length > 0;
+    return undefined;
+  }
+
+  // A true return tells the enclosing block that control cannot reach its next statement.
+  function visit(node: ts.Node): boolean {
+    values.delete(node);
+    if (ts.isFunctionLike(node)) {
+      if (ts.isArrowFunction(node) || ts.isFunctionExpression(node)) {
+        values.set(node, { fn: node, scope });
+      }
+      return false;
+    }
+    if (ts.isBlock(node) || ts.isSourceFile(node)) return node.statements.some(visit);
+    if (ts.isIfStatement(node) || ts.isConditionalExpression(node)) {
+      const yes = ts.isIfStatement(node) ? node.thenStatement : node.whenTrue;
+      const no = ts.isIfStatement(node) ? node.elseStatement : node.whenFalse;
+      const condition = ts.isIfStatement(node) ? node.expression : node.condition;
+      visit(condition);
+      const truth = literalTruth(condition);
+      if (truth === true) return visit(yes);
+      if (truth === false) return no ? visit(no) : false;
+      const yesStops = visit(yes);
+      const noStops = no ? visit(no) : false;
+      return yesStops && noStops;
+    }
+    if (ts.isBinaryExpression(node)) {
+      const op = node.operatorToken.kind;
+      if (
+        (op === ts.SyntaxKind.AmpersandAmpersandToken && literalTruth(node.left) === false) ||
+        (op === ts.SyntaxKind.BarBarToken && literalTruth(node.left) === true)
+      ) {
+        return false;
+      }
+    }
+    if (ts.isWhileStatement(node) && literalTruth(node.expression) === false) return false;
+    ts.forEachChild(node, (child) => {
+      visit(child);
+    });
+    if (paths.has(node)) {
+      values.set(node, "path");
     } else if (ts.isIdentifier(node)) {
       const symbol = checker.getSymbolAtLocation(node);
-      const kind = symbol && bindings.get(symbol);
-      if (kind) values.set(node, kind);
+      const fn = symbol?.valueDeclaration;
+      const value = symbol && frame(symbol)?.get(symbol);
+      if (value) values.set(node, value);
+      else if (fn && ts.isFunctionDeclaration(fn)) values.set(node, { fn, scope });
     } else if (ts.isVariableDeclaration(node)) {
-      bind(node.name, node.initializer);
+      bind(node.name, node.initializer && values.get(node.initializer));
     } else if (
       ts.isBinaryExpression(node) &&
       node.operatorToken.kind === ts.SyntaxKind.EqualsToken
     ) {
-      bind(node.left, node.right);
-      const kind = values.get(node.right);
-      if (kind) values.set(node, kind);
+      const value = values.get(node.right);
+      bind(node.left, value);
+      if (value) values.set(node, value);
+      if (globalName(node.left) === "onmessage") {
+        if (typeof value === "object") listeners.set(moduleScope, value);
+        else listeners.delete(moduleScope);
+      }
     } else if (ts.isParenthesizedExpression(node)) {
-      const kind = values.get(node.expression);
-      if (kind) values.set(node, kind);
+      const value = values.get(node.expression);
+      if (value) values.set(node, value);
     } else if (ts.isPropertyAccessExpression(node) && node.name.text === "href") {
       if (values.get(node.expression) === "url") values.set(node, "path");
-    } else if (
-      ts.isNewExpression(node) &&
-      !checker.getSymbolAtLocation(node.expression)?.declarations?.length
-    ) {
+    } else if (ts.isNewExpression(node)) {
       const args = node.arguments;
       const kind = args?.[0] && values.get(args[0]);
-      const name = node.expression.getText();
-      if (name === "Request" && kind) {
+      const name = globalName(node.expression);
+      if (name === "Request" && typeof kind === "string") {
         values.set(node, "request");
       } else if (name === "URL" && (kind === "path" || kind === "url")) {
         // Vite may coerce import.meta.url to a string with an empty string concatenation.
@@ -944,78 +1055,41 @@ async function redactorWasm(dir: string, browser: string): Promise<string> {
         }
         values.set(node, "url");
       }
-    } else if (ts.isCallExpression(node) && node.arguments[0]) {
-      inspectCall(node.expression, node.arguments[0]);
+    } else if (ts.isCallExpression(node)) {
+      const callee = node.expression;
+      const name = globalName(callee);
+      const [input, handler] = node.arguments;
+      const fn = values.get(callee);
+      if (name === "fetch" && input && typeof values.get(input) === "string") {
+        loadsWasm = true;
+      } else if (name === "addEventListener") {
+        const callback = handler && values.get(handler);
+        if (typeof callback === "object") listeners.set(callback.fn, callback);
+      } else if (typeof fn === "object") {
+        invoke(fn, node.arguments);
+      } else if (
+        ts.isPropertyAccessExpression(callee) &&
+        callee.name.text === "toString" &&
+        node.arguments.length === 0 &&
+        values.get(callee.expression) === "url"
+      ) {
+        values.set(node, "path");
+      }
     }
+    return ts.isReturnStatement(node) || ts.isThrowStatement(node);
   }
-  function inspectCall(callee: ts.Expression, input: ts.Expression): void {
-    const target = ts.isPropertyAccessExpression(callee) ? callee.expression : callee;
-    const symbol = checker.getSymbolAtLocation(target);
-    const name = callee.getText();
-    const fetches = ["fetch", "self.fetch", "globalThis.fetch"];
-    if (!symbol?.declarations?.length && fetches.includes(name)) {
-      if (values.has(input)) loadsWasm = true;
-      return;
-    }
-    if (!ts.isIdentifier(callee)) return;
-    if (isWasmInitializer(name, symbol)) {
-      const argument = wasmInitializerInput(input);
-      if (argument && values.has(argument)) loadsWasm = true;
-      return;
-    }
-    // A bundled loader can have any local name. Follow its parameter to the actual native call.
-    const declaration = symbol?.valueDeclaration;
-    if (!declaration || !values.has(input)) return;
-    const fn = ts.isVariableDeclaration(declaration) ? declaration.initializer : declaration;
-    if (
-      !fn ||
-      !(ts.isFunctionDeclaration(fn) || ts.isFunctionExpression(fn) || ts.isArrowFunction(fn))
-    ) {
-      return;
-    }
-    const parameter = fn.parameters[0];
-    if (!parameter || !fn.body || active.has(fn)) return;
-    const outer = bindings;
-    bindings = new Map(outer);
-    bind(parameter.name, input);
-    active.add(fn);
-    visit(fn.body);
-    active.delete(fn);
-    bindings = outer;
-  }
+
+  checkReferences(script);
   visit(script);
+  // Registered handlers run after setup, with access to bindings initialized later in the module.
+  const dispatched = new Set<Loader>();
+  for (const handler of listeners.values()) {
+    if (dispatched.has(handler.fn)) continue;
+    dispatched.add(handler.fn);
+    invoke(handler, []);
+  }
   if (!loadsWasm) throw new Error(`dist/${browser}/assets/${worker} has no load URL for ${wasm}`);
   return wasm;
-}
-
-/** Recognizes wasm-bindgen's generated entry or the default initializer imported from its glue. */
-function isWasmInitializer(name: string, symbol: ts.Symbol | undefined): boolean {
-  if (!symbol) return ["initWasm", "__wbg_init", "wasm_bindgen"].includes(name);
-  return (
-    symbol.declarations?.some((declaration) => {
-      if (!ts.isImportClause(declaration) && !ts.isImportSpecifier(declaration)) return false;
-      const statement = ts.findAncestor(declaration, ts.isImportDeclaration);
-      if (!statement || !ts.isStringLiteral(statement.moduleSpecifier)) return false;
-      if (!/(?:^|\/)shared_wasm_presentation(?:\.js)?$/.test(statement.moduleSpecifier.text)) {
-        return false;
-      }
-      return (
-        ts.isImportClause(declaration) ||
-        ["default", "__wbg_init"].includes((declaration.propertyName ?? declaration.name).text)
-      );
-    }) ?? false
-  );
-}
-
-/** Extracts wasm-bindgen's module_or_path option or its positional argument. */
-function wasmInitializerInput(input: ts.Expression): ts.Expression | undefined {
-  if (!ts.isObjectLiteralExpression(input)) return input;
-  for (const property of input.properties) {
-    if (ts.isPropertyAssignment(property) && property.name.getText() === "module_or_path") {
-      return property.initializer;
-    }
-  }
-  return undefined;
 }
 
 /** Reads one required file of a browser output; a browser or file that was not built fails. */

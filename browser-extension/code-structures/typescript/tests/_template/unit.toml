@@ -439,6 +439,14 @@ describe("catalog parity", () => {
     );
   });
 
+  it("rejects unexpected fields in a committed manifest message", () => {
+    const path = "_locales/fr_FR/messages.json";
+    const extName = { ...manifestMessages.extName, placeholders: 17 };
+    expect(() => parseManifestMessages({ ...manifestMessages, extName }, path)).toThrow(
+      `${path}.extName.placeholders: unexpected manifest message field`,
+    );
+  });
+
   it.each(["{date, date, medium}", "{date, time, short}", "{date} {date, date, medium}"])(
     "rejects a formatter on the preformatted date in %s",
     (translation) => {
@@ -1698,55 +1706,65 @@ import type { PreferencesGetRequest, PreferencesSetRequest } from "../../shared/
 const { request } = vi.hoisted(() => ({ request: vi.fn() }));
 vi.mock("./useMessageClient", () => ({ useMessageClient: () => ({ request }) }));
 
-it("discards a pending notification grant after the member opts out", async () => {
-  const writes: PreferencesSetRequest["payload"][] = [];
-  request.mockImplementation(async (message: PreferencesGetRequest | PreferencesSetRequest) => {
-    if (message.type === "preferences.get") {
-      return {
-        patterns: [],
-        denied: [],
-        notificationsAvailable: true,
-        notificationsEnabled: false,
-      };
+it.each([false, true])(
+  "discards a pending notification grant after an opt-out (remount before opt-out: %s)",
+  async (remount) => {
+    const writes: PreferencesSetRequest["payload"][] = [];
+    request.mockImplementation(async (message: PreferencesGetRequest | PreferencesSetRequest) => {
+      if (message.type === "preferences.get") {
+        return {
+          patterns: [],
+          denied: [],
+          notificationsAvailable: true,
+          notificationsEnabled: false,
+        };
+      }
+      writes.push(message.payload);
+      return { saved: true };
+    });
+    let resolveGrant = (_granted: boolean): void => {};
+    const grant = new Promise<boolean>((resolve) => {
+      resolveGrant = resolve;
+    });
+    const prompt = vi.fn(() => grant);
+    vi.stubGlobal("browser", { permissions: { request: prompt } });
+
+    const client = new QueryClient();
+    const mount = () =>
+      renderHook(() => usePreferences(), {
+        wrapper: ({ children }) => (
+          <QueryClientProvider client={client}>{children}</QueryClientProvider>
+        ),
+      });
+    let hook = mount();
+
+    try {
+      await waitFor(() => expect(hook.result.current.isSuccess).toBe(true));
+      act(() => hook.result.current.setNotifications(true));
+      expect(prompt).toHaveBeenCalledOnce();
+      expect(hook.result.current.save.isPending).toBe(true);
+
+      if (remount) {
+        hook.unmount();
+        hook = mount();
+        await waitFor(() => expect(hook.result.current.isSuccess).toBe(true));
+      }
+      act(() => hook.result.current.setNotifications(false));
+      await waitFor(() => expect(writes).toEqual([{ notificationsEnabled: false }]));
+      await waitFor(() => expect(client.isMutating()).toBe(0));
+      await waitFor(() => expect(hook.result.current.save.isPending).toBe(!remount));
+
+      await act(async () => resolveGrant(true));
+      await waitFor(() => expect(hook.result.current.save.isPending).toBe(false));
+      expect(writes).toEqual([{ notificationsEnabled: false }]);
+    } finally {
+      resolveGrant(true);
+      hook.unmount();
+      client.clear();
+      vi.unstubAllGlobals();
     }
-    writes.push(message.payload);
-    return { saved: true };
-  });
-  let resolveGrant = (_granted: boolean): void => {};
-  const grant = new Promise<boolean>((resolve) => {
-    resolveGrant = resolve;
-  });
-  const prompt = vi.fn(() => grant);
-  vi.stubGlobal("browser", { permissions: { request: prompt } });
-
-  const client = new QueryClient();
-  const { result, unmount } = renderHook(() => usePreferences(), {
-    wrapper: ({ children }) => (
-      <QueryClientProvider client={client}>{children}</QueryClientProvider>
-    ),
-  });
-
-  try {
-    await waitFor(() => expect(result.current.isSuccess).toBe(true));
-    act(() => result.current.setNotifications(true));
-    expect(prompt).toHaveBeenCalledOnce();
-    expect(result.current.save.isPending).toBe(true);
-
-    act(() => result.current.setNotifications(false));
-    await waitFor(() => expect(writes).toEqual([{ notificationsEnabled: false }]));
-    await waitFor(() => expect(client.isMutating()).toBe(0));
-    expect(result.current.save.isPending).toBe(true);
-
-    await act(async () => resolveGrant(true));
-    await waitFor(() => expect(result.current.save.isPending).toBe(false));
-    expect(writes).toEqual([{ notificationsEnabled: false }]);
-  } finally {
-    resolveGrant(true);
-    unmount();
-    client.clear();
-    vi.unstubAllGlobals();
-  }
-});
+  },
+);
 '''
 
 output_example_notification_denial = '''
@@ -1775,6 +1793,7 @@ import { defaultLocale } from "@{project}/i18n/locale";
 import { preferenceStore } from "../../shared/storage/preferenceStore";
 import { ensureScheduledAlarms } from "../alarms/ensureScheduledAlarms";
 import { notifyDueDate } from "./notifyDueDate";
+import { setNotificationConsent } from "./setNotificationConsent";
 
 vi.mock("../alarms/ensureScheduledAlarms", () => ({ ensureScheduledAlarms: vi.fn() }));
 
@@ -1789,6 +1808,7 @@ beforeEach(() => {
   });
   vi.stubGlobal("browser", {
     notifications: { create },
+    permissions: { contains: async () => true },
     runtime: { getURL: (url: string) => url },
   });
 });
@@ -1812,6 +1832,25 @@ it.each([
   expect(vi.mocked(preferenceStore.setNotificationsEnabled).mock.calls).toEqual([[false]]);
   expect(await preferenceStore.notificationsEnabled()).toBe(false);
   expect(ensureScheduledAlarms).toHaveBeenCalledOnce();
+});
+
+it("preserves a new opt-in when an older delivery is denied", async () => {
+  let deny = (_error: Error): void => {};
+  const pending = new Promise<string>((_resolve, reject) => {
+    deny = reject;
+  });
+  create.mockReturnValueOnce(pending);
+  const delivery = notifyDueDate(0, defaultLocale);
+  await vi.waitFor(() => expect(create).toHaveBeenCalledOnce());
+
+  await setNotificationConsent(false);
+  await setNotificationConsent(true);
+  deny(Object.assign(new Error(), { name: "NotAllowedError" }));
+  await delivery;
+
+  expect(vi.mocked(preferenceStore.setNotificationsEnabled).mock.calls).toEqual([[false], [true]]);
+  expect(await preferenceStore.notificationsEnabled()).toBe(true);
+  expect(ensureScheduledAlarms).toHaveBeenCalledTimes(2);
 });
 
 it("propagates an unrelated creation failure and preserves consent", async () => {
@@ -2206,13 +2245,15 @@ describe("popup main locale", () => {
 
 budget_regression_example = '''
 /*
-# Redactor Asset Budget Tests
+# Store Packaging Tests
 
 Exercise the release budget gate against four small browser outputs and one archive. A changed
 worker URL or a renamed or extra WASM file must fail the same gate that measures their sizes.
+The package CLI also rejects a staged Firefox manifest from the previous version.
 
 ## Provides
 - the redactor asset checks against the emitted worker and the files present on disk
+- the package version check before the Firefox archive is written
 
 ## Architecture Layer: tests
 
@@ -2232,18 +2273,21 @@ Domain_expert: Tech Lead
 Related_tickets: N/A
 */
 
-import { mkdir, mkdtemp, rename, rm, writeFile } from "node:fs/promises";
+import { spawnSync } from "node:child_process";
+import { mkdir, mkdtemp, readdir, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
+import { buildManifest } from "../manifest/build";
 import { checkBudgets } from "./checkBudgets";
 
 const wasm = "shared_wasm_presentation_bg-testHash.wasm";
 const worker = "redactor.worker-testHash.js";
 
-describe("redactor asset budgets", () => {
+describe("store packaging", () => {
   let root: string;
   let assets: string;
 
@@ -2279,6 +2323,26 @@ describe("redactor asset budgets", () => {
 
   afterEach(async () => {
     await rm(root, { recursive: true, force: true });
+  });
+
+  it("refuses to package a staged Firefox manifest from the previous version", async () => {
+    const pkg = path.join(root, "package.json");
+    const packages = path.join(root, "dist", "packages");
+    const before = await readdir(packages);
+    await writeFile(pkg, JSON.stringify({ version: "0.1.0" }));
+    await buildManifest("firefox", "0.1.0", path.join(root, "dist", "firefox"));
+    await writeFile(pkg, JSON.stringify({ version: "0.2.0" }));
+
+    const cli = fileURLToPath(new URL("./package.ts", import.meta.url));
+    const result = spawnSync(process.execPath, [cli, "--target=firefox"], {
+      cwd: root,
+      encoding: "utf8",
+    });
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain(
+      "Version mismatch: dist/firefox/manifest.json has 0.1.0, package.json has 0.2.0",
+    );
+    expect(await readdir(packages)).toEqual(before);
   });
 
   it("measures the hashed WASM named by each worker", async () => {
@@ -2326,22 +2390,29 @@ describe("redactor asset budgets", () => {
     `const u = "./${wasm}"; self.fetch(u);`,
     `const u = new URL("./${wasm}", import.meta.url); globalThis.fetch(u.href);`,
     `let u; u = "./${wasm}"; WebAssembly.instantiateStreaming(fetch(u));`,
-    `const u = new URL("./${wasm}", import.meta.url); __wbg_init({ module_or_path: u });`,
+    `const u = new URL("./${wasm}", import.meta.url); fetch(u.toString());`,
+    `function load(p) { fetch(p); } load("./${wasm}");`,
+    `let u; function setup() { u = "./${wasm}"; } setup(); fetch(u);`,
+    `(() => { fetch("./${wasm}"); })();`,
+    `function load() { fetch(u); } self.onmessage = load; const u = "./${wasm}";`,
+    `self.addEventListener("message", () => fetch("./${wasm}"));`,
+    `const load = () => fetch("./${wasm}"); addEventListener("message", load);`,
   ])("recognizes a worker loading the URL through a binding: %s", async (source) => {
     await writeFile(path.join(assets, worker), source);
     const lines = await checkBudgets(root, true);
     expect(lines.filter((line) => line.includes(" redactorWasm "))).toHaveLength(4);
   });
 
-  it.each(["function init(p) { fetch(p); }", 'import init from "./shared_wasm_presentation.js";'])(
-    "accepts a loader that fetches its argument or imports the glue: %s",
-    async (loader) => {
-      await writeFile(path.join(assets, worker), `${loader} init("./${wasm}");`);
-      await expect(checkBudgets(root, true)).resolves.toBeDefined();
-    },
-  );
-
   it.each([
+    `initWasm("./${wasm}");`,
+    `__wbg_init({ module_or_path: "./${wasm}" });`,
+    `import init from "./shared_wasm_presentation.js"; init("./${wasm}");`,
+    `const u = new URL("./${wasm}", import.meta.url); function unused() { fetch(u); }`,
+    `const load = () => fetch("./${wasm}"); console.log(load);`,
+    `self.onmessage = () => fetch("./${wasm}"); self.onmessage = () => {};`,
+    `false && fetch("./${wasm}");`,
+    `if (false) fetch("./${wasm}");`,
+    `function load() { return; fetch("./${wasm}"); } load();`,
     `function init(p) { console.log(p); } init("./${wasm}");`,
     `const fetch = console.log; fetch("./${wasm}");`,
     `WebAssembly.instantiateStreaming("./${wasm}");`,
