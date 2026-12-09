@@ -897,10 +897,9 @@ async function redactorWasm(dir: string, browser: string): Promise<string> {
   type Value = "url" | "path" | "request" | Closure;
   const paths = new Set<ts.Node>();
   const values = new Map<ts.Node, Value>();
-  const moduleScope: ts.SourceFile = script;
-  let scope: Scope = new Map([[moduleScope, new Map()]]);
+  let scope: Scope = new Map([[script, new Map()]]);
   const active = new Set<Loader>();
-  const listeners = new Map<ts.Node, Closure>();
+  let listeners = new Map<string, ReadonlySet<Closure>>();
   let loadsWasm = false;
 
   // A stale reference anywhere in the bundle is a defect, including in a diagnostic string.
@@ -952,9 +951,9 @@ async function redactorWasm(dir: string, browser: string): Promise<string> {
     return undefined;
   }
 
-  function invoke(closure: Closure, args: readonly ts.Expression[]): void {
+  function invoke(closure: Closure, args: readonly ts.Expression[]): Value | undefined {
     const { fn } = closure;
-    if (!fn.body || active.has(fn)) return;
+    if (!fn.body || fn.asteriskToken || active.has(fn)) return;
     const outer = scope;
     scope = new Map(closure.scope).set(fn, new Map());
     active.add(fn);
@@ -967,6 +966,10 @@ async function redactorWasm(dir: string, browser: string): Promise<string> {
     visit(fn.body);
     active.delete(fn);
     scope = outer;
+    // An async call produces a promise, even when its body returns an asset URL.
+    if (!fn.modifiers?.some((modifier) => modifier.kind === ts.SyntaxKind.AsyncKeyword)) {
+      return values.get(fn.body);
+    }
   }
 
   function literalTruth(node: ts.Expression): boolean | undefined {
@@ -978,6 +981,38 @@ async function redactorWasm(dir: string, browser: string): Promise<string> {
     if (ts.isNumericLiteral(node)) return Number(node.text) !== 0;
     if (ts.isStringLiteralLike(node)) return node.text.length > 0;
     return undefined;
+  }
+
+  // The DOM matches a listener by event type, callback identity and capture alone.
+  function captureOption(options?: ts.Expression): boolean | undefined {
+    if (!options || globalName(options) === "undefined") return false;
+    if (!ts.isObjectLiteralExpression(options)) {
+      const type = checker.getTypeAtLocation(options);
+      if (type.flags & ts.TypeFlags.BooleanLiteral) return checker.typeToString(type) === "true";
+      return literalTruth(options);
+    }
+    const property = options.properties.find(
+      ({ name }) =>
+        name && (ts.isIdentifier(name) || ts.isStringLiteralLike(name)) && name.text === "capture",
+    );
+    if (!property) return false;
+    if (ts.isShorthandPropertyAssignment(property)) return captureOption(property.name);
+    return ts.isPropertyAssignment(property) ? captureOption(property.initializer) : undefined;
+  }
+
+  // A handler is reachable if it survives setup on either arm of an unknown condition.
+  function visitAlternatives(yes: ts.Node, no?: ts.Node): boolean {
+    const before = listeners;
+    listeners = new Map(before);
+    const yesStops = visit(yes);
+    const afterYes = listeners;
+    listeners = before;
+    const noStops = no ? visit(no) : false;
+    for (const [key, handlers] of afterYes) {
+      const other = listeners.get(key);
+      if (other !== handlers) listeners.set(key, new Set([...(other ?? []), ...handlers]));
+    }
+    return yesStops && noStops;
   }
 
   // A true return tells the enclosing block that control cannot reach its next statement.
@@ -998,17 +1033,15 @@ async function redactorWasm(dir: string, browser: string): Promise<string> {
       const truth = literalTruth(condition);
       if (truth === true) return visit(yes);
       if (truth === false) return no ? visit(no) : false;
-      const yesStops = visit(yes);
-      const noStops = no ? visit(no) : false;
-      return yesStops && noStops;
+      return visitAlternatives(yes, no);
     }
     if (ts.isBinaryExpression(node)) {
       const op = node.operatorToken.kind;
-      if (
-        (op === ts.SyntaxKind.AmpersandAmpersandToken && literalTruth(node.left) === false) ||
-        (op === ts.SyntaxKind.BarBarToken && literalTruth(node.left) === true)
-      ) {
-        return false;
+      if (op === ts.SyntaxKind.AmpersandAmpersandToken || op === ts.SyntaxKind.BarBarToken) {
+        visit(node.left);
+        const truth = literalTruth(node.left);
+        if (truth === undefined) return visitAlternatives(node.right);
+        return truth === (op === ts.SyntaxKind.AmpersandAmpersandToken) && visit(node.right);
       }
     }
     if (ts.isWhileStatement(node) && literalTruth(node.expression) === false) return false;
@@ -1022,7 +1055,11 @@ async function redactorWasm(dir: string, browser: string): Promise<string> {
       const fn = symbol?.valueDeclaration;
       const value = symbol && frame(symbol)?.get(symbol);
       if (value) values.set(node, value);
-      else if (fn && ts.isFunctionDeclaration(fn)) values.set(node, { fn, scope });
+      else if (fn && ts.isFunctionDeclaration(fn)) {
+        const closure = { fn, scope };
+        bind(node, closure);
+        values.set(node, closure);
+      }
     } else if (ts.isVariableDeclaration(node)) {
       bind(node.name, node.initializer && values.get(node.initializer));
     } else if (
@@ -1033,9 +1070,16 @@ async function redactorWasm(dir: string, browser: string): Promise<string> {
       bind(node.left, value);
       if (value) values.set(node, value);
       if (globalName(node.left) === "onmessage") {
-        if (typeof value === "object") listeners.set(moduleScope, value);
-        else listeners.delete(moduleScope);
+        if (typeof value === "object") listeners.set("onmessage", new Set([value]));
+        else listeners.delete("onmessage");
       }
+    } else if (ts.isReturnStatement(node) && node.expression) {
+      const body = ts.findAncestor(
+        node.parent,
+        (n) => ts.isBlock(n) && ts.isFunctionLike(n.parent),
+      );
+      const value = values.get(node.expression);
+      if (body && value) values.set(body, value);
     } else if (ts.isParenthesizedExpression(node)) {
       const value = values.get(node.expression);
       if (value) values.set(node, value);
@@ -1058,15 +1102,29 @@ async function redactorWasm(dir: string, browser: string): Promise<string> {
     } else if (ts.isCallExpression(node)) {
       const callee = node.expression;
       const name = globalName(callee);
-      const [input, handler] = node.arguments;
+      const [input, handler, options] = node.arguments;
       const fn = values.get(callee);
       if (name === "fetch" && input && typeof values.get(input) === "string") {
         loadsWasm = true;
-      } else if (name === "addEventListener") {
+      } else if (name === "addEventListener" || name === "removeEventListener") {
         const callback = handler && values.get(handler);
-        if (typeof callback === "object") listeners.set(callback.fn, callback);
+        const capture = captureOption(options);
+        if (input && typeof callback === "object") {
+          const event = checker.getTypeAtLocation(input);
+          const type = event.isStringLiteral() ? JSON.stringify(event.value) : "*";
+          const key = `${type}:${capture}`;
+          const handlers = new Set(listeners.get(key));
+          if (name === "addEventListener") {
+            handlers.add(callback);
+            listeners.set(key, handlers);
+          } else if (event.isStringLiteral() && capture !== undefined) {
+            handlers.delete(callback);
+            listeners.set(key, handlers);
+          }
+        }
       } else if (typeof fn === "object") {
-        invoke(fn, node.arguments);
+        const result = invoke(fn, node.arguments);
+        if (result) values.set(node, result);
       } else if (
         ts.isPropertyAccessExpression(callee) &&
         callee.name.text === "toString" &&
@@ -1083,10 +1141,14 @@ async function redactorWasm(dir: string, browser: string): Promise<string> {
   visit(script);
   // Registered handlers run after setup, with access to bindings initialized later in the module.
   const dispatched = new Set<Loader>();
-  for (const handler of listeners.values()) {
-    if (dispatched.has(handler.fn)) continue;
-    dispatched.add(handler.fn);
-    invoke(handler, []);
+  for (;;) {
+    const handlers = new Set([...listeners.values()].flatMap((group) => [...group]));
+    const pending = [...handlers].filter(({ fn }) => !dispatched.has(fn));
+    if (pending.length === 0) break;
+    for (const handler of pending) {
+      dispatched.add(handler.fn);
+      invoke(handler, []);
+    }
   }
   if (!loadsWasm) throw new Error(`dist/${browser}/assets/${worker} has no load URL for ${wasm}`);
   return wasm;

@@ -494,9 +494,6 @@ import type {
 /** One preferences.set payload: the changed locale, theme or opt-in, at least one of them. */
 type PreferencesWrite = PreferencesSetRequest["payload"];
 
-/** Orders reminder choices across every hook instance on the Options page. */
-let latestChoice = 0;
-
 /**
  * Purpose:
  * Reads preferences.get and writes preferences.set for the options page's locale, theme and
@@ -513,7 +510,8 @@ let latestChoice = 0;
  * Mutation:
  * `preferences.set` sends only the changed preference fields. Each write gets a new request id
  * and retry is disabled. `setTheme` saves one ThemePreference, and the notification toggle saves
- * only the latest choice. Saves run in order once their permission prompts have settled.
+ * a prompt result against the consent revision shown when it opened. A direct opt-out always
+ * applies. Local reads and writes work offline.
  *
  * Errors:
  * `VALIDATION_FAILED`, `PERMISSION_DENIED` and `PERMISSION_UNSUPPORTED` arrive as an
@@ -536,6 +534,7 @@ let latestChoice = 0;
 export function usePreferences() {
   const client = useMessageClient();
   const mounted = useRef(false);
+  const latestChoice = useRef(0);
   const [pendingPrompts, setPendingPrompts] = useState(0);
 
   useLayoutEffect(() => {
@@ -547,6 +546,7 @@ export function usePreferences() {
 
   const preferences = useQuery<PreferencesGetResponse, ExtensionError>({
     queryKey: [messageTypes.preferencesGet],
+    networkMode: "always",
     queryFn: ({ signal }) =>
       client.request<PreferencesGetResponse>(
         { type: messageTypes.preferencesGet, requestId: newRequestId(), payload: {} },
@@ -557,6 +557,7 @@ export function usePreferences() {
 
   const save = useMutation<PreferencesSetResponse, ExtensionError, PreferencesWrite>({
     scope: { id: messageTypes.preferencesSet },
+    networkMode: "always",
     mutationFn: (payload) =>
       client.request<PreferencesSetResponse>({
         type: messageTypes.preferencesSet,
@@ -570,20 +571,24 @@ export function usePreferences() {
   /** Called from the reminder toggle's click: the prompt runs inside that user activation. */
   const setNotifications = (enabled: boolean): void => {
     if (!mounted.current) return;
-    const choice = ++latestChoice;
+    const choice = ++latestChoice.current;
     const permissions = {Project}ExtensionApi.permissions;
     if (!enabled || permissions === undefined) {
       save.mutate({ notificationsEnabled: false });
       return;
     }
 
+    const expectedConsentRevision = preferences.data?.consentRevision;
+    if (expectedConsentRevision === undefined) return;
     setPendingPrompts((count) => count + 1);
     void permissions
       .request(NOTIFICATIONS_PERMISSION)
       .catch(() => false)
       .then((notificationsEnabled) => {
         if (!mounted.current) return;
-        if (choice === latestChoice) save.mutate({ notificationsEnabled });
+        if (choice === latestChoice.current) {
+          save.mutate({ notificationsEnabled, expectedConsentRevision });
+        }
         setPendingPrompts((count) => count - 1);
       });
   };

@@ -336,6 +336,7 @@ import { checkLocaleParity, extensionMessageIds } from "@{project}/i18n/extensio
 import { defaultLocale, supportedLocales } from "@{project}/i18n/locale";
 
 import { uiMessages } from "../../src/messages/uiMessages";
+import { buildLocales } from "../../src/shared/i18n/buildLocales";
 import { compiledCatalogs } from "../../src/shared/i18n/compiledCatalogs";
 import { manifestMessages } from "../../src/shared/i18n/manifestMessages";
 import { parseManifestMessages } from "../../src/shared/i18n/parseManifestMessages";
@@ -444,6 +445,14 @@ describe("catalog parity", () => {
     const extName = { ...manifestMessages.extName, placeholders: 17 };
     expect(() => parseManifestMessages({ ...manifestMessages, extName }, path)).toThrow(
       `${path}.extName.placeholders: unexpected manifest message field`,
+    );
+  });
+
+  it("rejects unexpected fields before exporting the default locale", () => {
+    const extName = { ...manifestMessages.extName, placeholders: 17 };
+    const translations = new Map([[defaultLocale, { ...manifestMessages, extName }]]);
+    expect(() => buildLocales([defaultLocale], translations)).toThrow(
+      `${defaultLocale}.extName.placeholders: unexpected manifest message field`,
     );
   });
 
@@ -605,6 +614,20 @@ describe("preferences.set record validation", () => {
       kind: "valid",
       value: payload,
     });
+  });
+
+  it.each([null, "choice-id"])("preserves the expected notification revision %j", (revision) => {
+    const payload = { notificationsEnabled: true, expectedConsentRevision: revision };
+    expect(validatePreferencesSet(payload)).toEqual({ kind: "valid", value: payload });
+  });
+
+  it.each([
+    { expectedConsentRevision: null },
+    { theme: "dark", expectedConsentRevision: "choice-id" },
+    { notificationsEnabled: true, expectedConsentRevision: 7 },
+    { notificationsEnabled: false, expectedConsentRevision: undefined },
+  ])("rejects an invalid notification revision in %j", (payload) => {
+    expect(validatePreferencesSet(payload)).toMatchObject(invalid);
   });
 
   it("accepts a listed theme on its own", () => {
@@ -1465,7 +1488,9 @@ stand in for the browser, and each case removes its global afterwards.
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { storageKeys } from "../constants/storageKeys";
 import { toExtensionError } from "../errors/toExtensionError";
+import { preferenceStore } from "../storage/preferenceStore";
 import { {Project}ExtensionApi } from "./{Project}ExtensionApi";
 
 const STORAGE_UNAVAILABLE = {
@@ -1486,6 +1511,36 @@ function storageArea(get: (key: string, callback?: (items: object) => void) => u
 describe("{Project}ExtensionApi storage areas", () => {
   afterEach(() => {
     vi.unstubAllGlobals();
+  });
+
+  it("keeps legacy opt-in booleans and writes the choice and revision together", async () => {
+    const values: Record<string, unknown> = { [storageKeys.NOTIFICATION_OPT_IN]: true };
+    const sync = {
+      get: async () => ({ ...values }),
+      set: vi.fn(async (items: Record<string, unknown>) => {
+        Object.assign(values, items);
+      }),
+    };
+    vi.stubGlobal("browser", { storage: { sync } });
+
+    await expect(preferenceStore.notificationConsent()).resolves.toEqual({
+      enabled: true,
+      revision: null,
+    });
+    await preferenceStore.setNotificationsEnabled(false);
+    const after = await preferenceStore.notificationConsent();
+    expect(after).toEqual({ enabled: false, revision: expect.any(String) });
+    expect(sync.set.mock.calls).toEqual([
+      [
+        {
+          [storageKeys.NOTIFICATION_OPT_IN]: false,
+          [storageKeys.NOTIFICATION_CONSENT_REVISION]: after.revision,
+        },
+      ],
+    ]);
+    await preferenceStore.setNotificationsEnabled(false);
+    expect((await preferenceStore.notificationConsent()).revision).not.toBe(after.revision);
+    await expect(preferenceStore.notificationsEnabled()).resolves.toBe(false);
   });
 
   it("rejects a failed promise read on an available area with STORAGE_UNAVAILABLE", async () => {
@@ -1695,7 +1750,7 @@ The later opt-out is the only write even when the earlier grant succeeds.
 ## Team: Browser Extension Team
 */
 
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { onlineManager, QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, renderHook, waitFor } from "@testing-library/react";
 import { expect, it, vi } from "vitest";
 
@@ -1705,6 +1760,14 @@ import type { PreferencesGetRequest, PreferencesSetRequest } from "../../shared/
 
 const { request } = vi.hoisted(() => ({ request: vi.fn() }));
 vi.mock("./useMessageClient", () => ({ useMessageClient: () => ({ request }) }));
+
+function mountPreferences(client: QueryClient) {
+  return renderHook(() => usePreferences(), {
+    wrapper: ({ children }) => (
+      <QueryClientProvider client={client}>{children}</QueryClientProvider>
+    ),
+  });
+}
 
 it.each([false, true])(
   "discards a pending notification grant after an opt-out (remount before opt-out: %s)",
@@ -1717,6 +1780,7 @@ it.each([false, true])(
           denied: [],
           notificationsAvailable: true,
           notificationsEnabled: false,
+          consentRevision: null,
         };
       }
       writes.push(message.payload);
@@ -1730,13 +1794,7 @@ it.each([false, true])(
     vi.stubGlobal("browser", { permissions: { request: prompt } });
 
     const client = new QueryClient();
-    const mount = () =>
-      renderHook(() => usePreferences(), {
-        wrapper: ({ children }) => (
-          <QueryClientProvider client={client}>{children}</QueryClientProvider>
-        ),
-      });
-    let hook = mount();
+    let hook = mountPreferences(client);
 
     try {
       await waitFor(() => expect(hook.result.current.isSuccess).toBe(true));
@@ -1746,7 +1804,7 @@ it.each([false, true])(
 
       if (remount) {
         hook.unmount();
-        hook = mount();
+        hook = mountPreferences(client);
         await waitFor(() => expect(hook.result.current.isSuccess).toBe(true));
       }
       act(() => hook.result.current.setNotifications(false));
@@ -1765,6 +1823,38 @@ it.each([false, true])(
     }
   },
 );
+
+it("reads preferences and sends an opt-out while offline", async () => {
+  const writes: boolean[] = [];
+  request.mockImplementation(async (message: PreferencesGetRequest | PreferencesSetRequest) => {
+    if (message.type === "preferences.get") {
+      return {
+        notificationsEnabled: writes.length === 0,
+        notificationsAvailable: true,
+        consentRevision: null,
+      };
+    }
+    if (message.payload.notificationsEnabled !== undefined) {
+      writes.push(message.payload.notificationsEnabled);
+    }
+    return { saved: true };
+  });
+  const wasOnline = onlineManager.isOnline();
+  onlineManager.setOnline(false);
+  const client = new QueryClient();
+  const page = mountPreferences(client);
+  try {
+    await waitFor(() => expect(page.result.current.data?.notificationsEnabled).toBe(true));
+    act(() => page.result.current.setNotifications(false));
+    await waitFor(() => expect(writes).toEqual([false]));
+    expect(page.result.current.save.isPaused).toBe(false);
+    await waitFor(() => expect(page.result.current.data?.notificationsEnabled).toBe(false));
+  } finally {
+    page.unmount();
+    client.clear();
+    onlineManager.setOnline(wasOnline);
+  }
+});
 '''
 
 output_example_notification_denial = '''
@@ -1834,6 +1924,31 @@ it.each([
   expect(ensureScheduledAlarms).toHaveBeenCalledOnce();
 });
 
+it.each([false, true])(
+  "discards a stale preference read after opt-out (re-enabled: %s)",
+  async (reenable) => {
+    let release = (_enabled: boolean): void => {};
+    const paused = new Promise<boolean>((resolve) => {
+      release = resolve;
+    });
+    vi.mocked(preferenceStore.notificationsEnabled).mockReturnValueOnce(paused);
+    create.mockRejectedValue(Object.assign(new Error(), { name: "NotAllowedError" }));
+    const delivery = notifyDueDate(0, defaultLocale);
+    expect(preferenceStore.notificationsEnabled).toHaveBeenCalledOnce();
+
+    await setNotificationConsent(false);
+    if (reenable) await setNotificationConsent(true);
+    release(true);
+    await delivery;
+
+    expect(create).not.toHaveBeenCalled();
+    expect(vi.mocked(preferenceStore.setNotificationsEnabled).mock.calls).toEqual(
+      reenable ? [[false], [true]] : [[false]],
+    );
+    expect(enabled).toBe(reenable);
+  },
+);
+
 it("preserves a new opt-in when an older delivery is denied", async () => {
   let deny = (_error: Error): void => {};
   const pending = new Promise<string>((_resolve, reject) => {
@@ -1898,6 +2013,7 @@ type Gate = {
 
 const scheduled = new Map<string, number>();
 let notificationsEnabled = false;
+let revision: string | null = null;
 let optInGate: Gate | undefined;
 let permissionGate: Gate | undefined;
 
@@ -1927,11 +2043,15 @@ vi.mock("../../shared/browser/{Project}ExtensionApi", () => ({
 
 vi.mock("../../shared/storage/preferenceStore", () => ({
   preferenceStore: {
+    async notificationConsent() {
+      return { enabled: notificationsEnabled, revision };
+    },
     async notificationsEnabled(): Promise<boolean> {
       return notificationsEnabled;
     },
     async setNotificationsEnabled(enabled: boolean): Promise<void> {
       notificationsEnabled = enabled;
+      revision = crypto.randomUUID();
       // The stored value is visible to other readers before this write settles.
       if (enabled) await optInGate?.pass();
     },
@@ -1972,6 +2092,7 @@ describe("routePreferencesSet", () => {
   beforeEach(() => {
     scheduled.clear();
     notificationsEnabled = false;
+    revision = null;
     optInGate = undefined;
     permissionGate = undefined;
   });
@@ -1994,6 +2115,21 @@ describe("routePreferencesSet", () => {
       expect(scheduled.has(alarmNames.dueDate)).toBe(false);
     },
   );
+
+  it("discards a prompt opened at the revision preceding an opt-out", async () => {
+    const oldGrant = { notificationsEnabled: true, expectedConsentRevision: revision };
+    await routePreferencesSet({ notificationsEnabled: false }, "options");
+    const afterOptOut = revision;
+    await routePreferencesSet(oldGrant, "options");
+
+    expect(notificationsEnabled).toBe(false);
+    expect(revision).toBe(afterOptOut);
+    expect(scheduled.has(alarmNames.dueDate)).toBe(false);
+
+    await routePreferencesSet({ ...oldGrant, expectedConsentRevision: revision }, "options");
+    expect(notificationsEnabled).toBe(true);
+    expect(scheduled.get(alarmNames.dueDate)).toBe(alarmPeriodsMinutes.dueDateDaily);
+  });
 
   it("schedules the daily due-date alarm after a lone opt-in", async () => {
     await expect(routePreferencesSet({ notificationsEnabled: true }, "options")).resolves.toEqual({
@@ -2286,6 +2422,9 @@ import { checkBudgets } from "./checkBudgets";
 
 const wasm = "shared_wasm_presentation_bg-testHash.wasm";
 const worker = "redactor.worker-testHash.js";
+const loadHandler = `function load() { fetch("./${wasm}"); }`;
+const listen = `${loadHandler} self.addEventListener("message", load);`;
+const remove = 'self.removeEventListener("message", load);';
 
 describe("store packaging", () => {
   let root: string;
@@ -2391,12 +2530,18 @@ describe("store packaging", () => {
     `const u = new URL("./${wasm}", import.meta.url); globalThis.fetch(u.href);`,
     `let u; u = "./${wasm}"; WebAssembly.instantiateStreaming(fetch(u));`,
     `const u = new URL("./${wasm}", import.meta.url); fetch(u.toString());`,
+    `function asset() { return new URL("./${wasm}", import.meta.url); } fetch(asset());`,
+    `const asset = () => new URL("./${wasm}", import.meta.url); fetch(asset());`,
     `function load(p) { fetch(p); } load("./${wasm}");`,
     `let u; function setup() { u = "./${wasm}"; } setup(); fetch(u);`,
     `(() => { fetch("./${wasm}"); })();`,
     `function load() { fetch(u); } self.onmessage = load; const u = "./${wasm}";`,
     `self.addEventListener("message", () => fetch("./${wasm}"));`,
     `const load = () => fetch("./${wasm}"); addEventListener("message", load);`,
+    `const load = () => fetch("./${wasm}"); addEventListener("message", load, true); ` +
+      `removeEventListener("message", load);`,
+    `${listen} if (self.name === "unused") { ${remove} }`,
+    `${listen} self.name === "unused" && ${remove}`,
   ])("recognizes a worker loading the URL through a binding: %s", async (source) => {
     await writeFile(path.join(assets, worker), source);
     const lines = await checkBudgets(root, true);
@@ -2410,6 +2555,11 @@ describe("store packaging", () => {
     `const u = new URL("./${wasm}", import.meta.url); function unused() { fetch(u); }`,
     `const load = () => fetch("./${wasm}"); console.log(load);`,
     `self.onmessage = () => fetch("./${wasm}"); self.onmessage = () => {};`,
+    `self.onmessage = () => fetch("./${wasm}"); self.onmessage = null;`,
+    `${listen} ${remove}`,
+    `${listen} if (self.name === "unused") { ${remove} } else { ${remove} }`,
+    `${loadHandler} const capture = false; addEventListener("message", load, capture); ${remove}`,
+    `async function asset() { return new URL("./${wasm}", import.meta.url); } fetch(asset());`,
     `false && fetch("./${wasm}");`,
     `if (false) fetch("./${wasm}");`,
     `function load() { return; fetch("./${wasm}"); } load();`,
@@ -2433,6 +2583,112 @@ describe("store packaging", () => {
     await writeFile(path.join(assets, worker), source);
     await expect(checkBudgets(root, true)).rejects.toThrow(`references missing WASM /old/${wasm}`);
   });
+});
+'''
+
+output_example_notification_consent = '''
+// @vitest-environment jsdom
+/*
+# notificationConsent.test
+
+Routes two independent Options pages through the same background preference handlers. A grant
+from the first page's outstanding prompt must preserve the second page's completed opt-out.
+
+## Provides
+- The cross-page consent regression through the request validator, routes and storage adapter
+
+## Architecture Layer: tests
+
+## Extension Context: options
+
+## Bounded Context: preferences
+
+## Team: Browser Extension Team
+*/
+
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { act, renderHook, waitFor } from "@testing-library/react";
+import { expect, it, vi } from "vitest";
+
+import { routePreferencesGet } from "../../src/background/router/routePreferencesGet";
+import { routePreferencesSet } from "../../src/background/router/routePreferencesSet";
+import { usePreferences } from "../../src/options/hooks/usePreferences";
+import { storageKeys } from "../../src/shared/constants/storageKeys";
+import { operations } from "../../src/shared/protocol/operations";
+
+import type { PreferencesGetRequest, PreferencesSetRequest } from "../../src/shared/protocol";
+
+vi.mock("../../src/background/alarms/ensureScheduledAlarms", () => ({
+  ensureScheduledAlarms: vi.fn(),
+}));
+vi.mock("../../src/options/hooks/useMessageClient", () => ({
+  useMessageClient: () => ({
+    async request(message: PreferencesGetRequest | PreferencesSetRequest) {
+      if (message.type === "preferences.get")
+        return routePreferencesGet(message.payload, "options");
+      const validated = operations[message.type].validate(message.payload);
+      if (validated.kind === "invalid") throw validated.error;
+      return routePreferencesSet(validated.value, "options");
+    },
+  }),
+}));
+
+it("preserves another Options page's opt-out when an older prompt grants permission", async () => {
+  // Separate documents have independent hook modules and QueryClients.
+  vi.resetModules();
+  const { usePreferences: usePageB } = await import("../../src/options/hooks/usePreferences");
+  const stored: Record<string, unknown> = { [storageKeys.NOTIFICATION_OPT_IN]: true };
+  const sync = {
+    get: async () => ({ ...stored }),
+    set: vi.fn(async (items: Record<string, unknown>) => {
+      Object.assign(stored, items);
+    }),
+  };
+  let grant = (_granted: boolean): void => {};
+  const prompt = vi.fn(
+    () =>
+      new Promise<boolean>((resolve) => {
+        grant = resolve;
+      }),
+  );
+  vi.stubGlobal("browser", {
+    notifications: {},
+    permissions: { request: prompt, contains: async () => true },
+    storage: { local: { get: async () => ({}) }, sync },
+  });
+  const mount = (usePage: typeof usePreferences) => {
+    const client = new QueryClient();
+    const page = renderHook(() => usePage(), {
+      wrapper: ({ children }) => (
+        <QueryClientProvider client={client}>{children}</QueryClientProvider>
+      ),
+    });
+    return { ...page, client };
+  };
+  const pageA = mount(usePreferences);
+  const pageB = mount(usePageB);
+  try {
+    await waitFor(() => expect(pageA.result.current.data?.notificationsEnabled).toBe(true));
+    await waitFor(() => expect(pageB.result.current.data?.notificationsEnabled).toBe(true));
+    act(() => pageA.result.current.setNotifications(true));
+    expect(prompt).toHaveBeenCalledOnce();
+    act(() => pageB.result.current.setNotifications(false));
+    await waitFor(() => expect(pageB.result.current.save.isSuccess).toBe(true));
+
+    await act(async () => grant(true));
+    await waitFor(() => expect(pageA.result.current.save.isSuccess).toBe(true));
+    expect(sync.set.mock.calls.map(([items]) => items[storageKeys.NOTIFICATION_OPT_IN])).toEqual([
+      false,
+    ]);
+    expect(stored[storageKeys.NOTIFICATION_OPT_IN]).toBe(false);
+  } finally {
+    grant(true);
+    pageA.unmount();
+    pageB.unmount();
+    pageA.client.clear();
+    pageB.client.clear();
+    vi.unstubAllGlobals();
+  }
 });
 '''
 
