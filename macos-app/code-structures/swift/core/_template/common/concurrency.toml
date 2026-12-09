@@ -55,18 +55,32 @@ public enum TaskCancellation {
         _ duration: Duration,
         operation: @escaping @Sendable () async throws -> T,
     ) async throws -> T {
-        try await withThrowingTaskGroup(of: T.self) { group in
-            group.addTask { try await operation() }
-            group.addTask {
-                try await Task.sleep(for: duration)
-                throw CancellationError()
+        try Task.checkCancellation()
+        guard duration > .zero else { throw CancellationError() }
+        let deadline = ContinuousClock.now.advanced(by: duration)
+        let (results, reply) = AsyncThrowingStream<T, any Error>.makeStream(
+            bufferingPolicy: .bufferingOldest(1),
+        )
+        let work = Task {
+            do {
+                try Task.checkCancellation()
+                reply.yield(try await operation())
+            } catch {
+                reply.finish(throwing: error)
             }
-            defer { group.cancelAll() }
-            guard let result = try await group.next() else {
-                throw CancellationError()
-            }
-            return result
         }
+        let timer = Task {
+            try await Task.sleep(until: deadline, clock: .continuous)
+            reply.finish(throwing: CancellationError())
+        }
+        defer {
+            reply.finish()
+            work.cancel()
+            timer.cancel()
+        }
+        var next = results.makeAsyncIterator()
+        guard let value = try await next.next() else { throw CancellationError() }
+        return try check(value)
     }
 }
 
@@ -125,7 +139,7 @@ name = "withTimeout"
 visibility = "public"
 signature = "static func withTimeout<T: Sendable>(_:operation:) async throws -> T"
 returns = "the operation's value, or CancellationError on timeout"
-notes = "One task group, two children: the operation and a sleep; the group is cancelled on every exit, so a timeout leaves no child running."
+notes = "The first result or the deadline ends the wait. The helper cancels its operation and timer handles on every exit. A late reply is discarded."
 
 [[methods.common]]
 name = "singleConsumer"
@@ -150,12 +164,12 @@ timeout, so the test is deterministic.
 
 [concurrency]
 isolation = "nonisolated value helpers; AppSdkState.observe delivers lifecycle states on MainActor"
-cancellation = "check propagates CancellationError; withTimeout cancels both children on every exit"
+cancellation = "check propagates CancellationError; withTimeout cancels its operation and timer on every exit"
 sendable = "every helper is Sendable; a value crossing a boundary is Sendable"
 notes = """
-A helper never spawns a detached task. `withTimeout` uses a task group, so both children are
-structured and cancelled together. `AsyncStreams` returns a single-consumer stream; a second
-consumer is a finding the review checks, and the type carries no fan-out.
+`withTimeout` owns both task handles and cancels them when its result stream delivers a value,
+fails or ends through caller cancellation. An operation that ignores cancellation may finish later.
+`AsyncStreams` returns a single-consumer stream. The type carries no fan-out.
 """
 
 [imports]
@@ -208,19 +222,19 @@ review = "a detached task, a dispatch queue or a bare sleep is a finding"
 [verification]
 architecture_test = "PlacementTests in {Project}ArchitectureTests"
 script = "macos/macos-app/scripts/check-boundaries.sh for an import edge"
-review = "an unstructured task or a poll is a blocking finding"
+review = "a task without a cancellation owner or a poll is a blocking finding"
 
 [test_expectations]
 files = [
     "a cancelled operation throws CancellationError",
-    "a timeout cancels the operation and leaves no child running",
+    "a timeout signals cancellation to the operation and promptly returns CancellationError",
     "a stream yields in order and finishes when the continuation finishes",
 ]
 
 [edge_cases]
 cases = [
     "an operation that finishes before the timeout returns its value",
-    "a timeout cancels the operation's task group and no child survives",
+    "a timeout or caller cancellation ends the wait even when the operation ignores cancellation",
     "a stream with a one-element buffer keeps the latest value",
     "a cancelled stream's continuation finishes without a crash",
     "a helper used from a nonisolated context compiles without an actor hop",
@@ -239,9 +253,9 @@ output_example = """
 // The app's cooperative cancellation and timeout helpers.
 //
 // ## Provides
-// - `TaskCancellation`: the structured cancellation and timeout helpers
+// - `TaskCancellation`: checks cancellation and bounds the caller's wait
 // - `TaskCancellation.check(_:)`: a value wrapper around a cancellation check
-// - `TaskCancellation.withTimeout(_:operation:)`: a structured timeout
+// - `TaskCancellation.withTimeout(_:operation:)`: a deadline for the caller
 //
 // ## Related Files
 // - `AsyncStreams.swift`: the single-consumer stream builder
@@ -266,15 +280,15 @@ import Foundation
 /// The app's cooperative cancellation and timeout helpers.
 ///
 /// Purpose: Gives every target one spelling for a cancellation check and a timeout, so no feature
-/// invents a detached task or a poll. Both helpers are structured, both cancel their children on
-/// every exit, and neither holds state.
+/// invents a detached task or a poll. Each timeout owns its operation and timer for the duration
+/// of the wait. An operation that ignores cancellation can finish after its caller has returned.
 ///
 /// Helpers:
 /// - `check`: checks cancellation and returns the value, so a call site reads as a value
-/// - `withTimeout`: races the operation against a sleep in one task group and cancels both
+/// - `withTimeout`: waits for the operation until its deadline or caller cancellation
 ///
-/// Cancellation: `check` throws `CancellationError`; `withTimeout` cancels both children and
-/// rethrows the first result or the timeout.
+/// Cancellation: `check` throws `CancellationError`. The timeout closes its result stream and
+/// cancels both task handles before returning to the caller.
 ///
 /// Policy: not applicable; the stream builder states its policy at the call site.
 ///
@@ -295,23 +309,37 @@ public enum TaskCancellation {
         return value
     }
 
-    /// Races an operation against a timeout in one task group.
+    /// Returns the first result or throws on timeout, even if the operation ignores cancellation.
     public static func withTimeout<T: Sendable>(
         _ duration: Duration,
         operation: @escaping @Sendable () async throws -> T,
     ) async throws -> T {
-        try await withThrowingTaskGroup(of: T.self) { group in
-            group.addTask { try await operation() }
-            group.addTask {
-                try await Task.sleep(for: duration)
-                throw CancellationError()
+        try Task.checkCancellation()
+        guard duration > .zero else { throw CancellationError() }
+        let deadline = ContinuousClock.now.advanced(by: duration)
+        let (results, reply) = AsyncThrowingStream<T, any Error>.makeStream(
+            bufferingPolicy: .bufferingOldest(1),
+        )
+        let work = Task {
+            do {
+                try Task.checkCancellation()
+                reply.yield(try await operation())
+            } catch {
+                reply.finish(throwing: error)
             }
-            defer { group.cancelAll() }
-            guard let result = try await group.next() else {
-                throw CancellationError()
-            }
-            return result
         }
+        let timer = Task {
+            try await Task.sleep(until: deadline, clock: .continuous)
+            reply.finish(throwing: CancellationError())
+        }
+        defer {
+            reply.finish()
+            work.cancel()
+            timer.cancel()
+        }
+        var next = results.makeAsyncIterator()
+        guard let value = try await next.next() else { throw CancellationError() }
+        return try check(value)
     }
 }
 """

@@ -1369,11 +1369,33 @@ validator_output_example = '''
 // Related_tickets: N/A
 //
 @testable import {Project}Feature{Feature}
+import Foundation
 import Testing
 
 @Suite("Enrolment input limits")
 @MainActor
 struct EnrolmentValidatorTests {
+    @Test("member-code corrections resolve in English and Welsh", arguments: ["en_GB", "cy"])
+    func localizedMemberCodeMessages(language: String) throws {
+        let limit = RenewalsPresentationConstants.memberCodeLength
+        let welsh = language == "cy"
+        let cases = [
+            ("", welsh ? "Rhowch god aelod." : "Enter a member code."),
+            (String(repeating: "a", count: limit + 1),
+             welsh ? "Rhowch god aelod byrrach." : "Use a shorter code."),
+        ]
+        for (code, expected) in cases {
+            let result = EnrolmentValidator().validate(.init(memberCode: code, searchTerm: ""))
+            guard case .invalid(let messages) = result,
+                  case .resource(var resource) = try #require(messages.first).message else {
+                Issue.record("Expected a localized member-code correction")
+                return
+            }
+            resource.locale = Locale(identifier: language)
+            #expect(String(localized: resource) == expected)
+        }
+    }
+
     @Test("accepts both feature limits and reports both fields when they are exceeded")
     func validatesFeatureLimits() throws {
         let code = String(repeating: "a", count: RenewalsPresentationConstants.memberCodeLength)
@@ -1408,10 +1430,10 @@ struct ButtonControlSizeTests {
         }
     }
 
-    @Test("Deny has 4.5:1 label contrast at rest and throughout a hold", arguments: [
+    @Test("Enabled controls have 4.5:1 contrast at rest and while held", arguments: [
         ColorScheme.light, .dark,
     ])
-    func denyContrast(_ scheme: ColorScheme) {
+    func controlContrast(_ scheme: ColorScheme) {
         var environment = EnvironmentValues()
         environment.colorScheme = scheme
         func luminance(_ color: Color) -> Float {
@@ -1419,12 +1441,29 @@ struct ButtonControlSizeTests {
             #expect(rgb.opacity == 1)
             return 0.2126 * rgb.linearRed + 0.7152 * rgb.linearGreen + 0.0722 * rgb.linearBlue
         }
-        let colors = environment.theme.colors
-        let text = luminance(colors.textOnAccent)
-        for background in [colors.destructiveControl, colors.destructiveHoldFill] {
-            let surface = luminance(background)
-            #expect((max(text, surface) + 0.05) / (min(text, surface) + 0.05) >= 4.5)
+        let theme = environment.theme
+        let controls: [(String, ThemeButtonStyle.Role)] = [
+            ("Approve", .primary), ("Confirm", .primary),
+            ("Deny", .destructive), ("Destructive button", .destructive),
+        ]
+        for (label, role) in controls {
+            let text = luminance(role.foreground(in: theme))
+            for pressed in [false, true] {
+                let surface = luminance(role.background(in: environment, pressed: pressed))
+                let ratio = (max(text, surface) + 0.05) / (min(text, surface) + 0.05)
+                #expect(ratio >= 4.5, "\(label), \(scheme), pressed=\(pressed): \(ratio)")
+            }
         }
+    }
+
+    @Test("the mounted button fits the declared control height", arguments: [
+        (ControlSize.regular, CGFloat(28)), (.small, 22), (.mini, 18),
+    ])
+    func fittingHeight(size: ControlSize, height: CGFloat) {
+        let button = {Project}Button(action: {}) { Text(verbatim: "Approve") }
+        let host = SwiftUI.NSHostingView(rootView: button.controlSize(size))
+        host.layoutSubtreeIfNeeded()
+        #expect(host.fittingSize.height == height)
     }
 
     @Test("the label inherits the size the caller selects", arguments: [
@@ -1442,12 +1481,47 @@ struct ButtonControlSizeTests {
 }
 '''
 
+timeout_example = '''
+import Testing
+import {Project}CoreCommon
+
+@Suite("Task timeouts")
+struct TaskTimeoutTests {
+    @Test("a timeout returns before a cancellation-insensitive continuation resumes")
+    func timeoutBoundsCallerWait() async throws {
+        let (replies, requests) = AsyncStream<CheckedContinuation<Void, Never>>.makeStream()
+        let resumer = Task {
+            for await reply in replies {
+                try await Task.sleep(for: .milliseconds(250))
+                reply.resume()
+            }
+        }
+        let start = ContinuousClock.now
+        await #expect(throws: CancellationError.self) {
+            try await TaskCancellation.withTimeout(.milliseconds(20)) {
+                await withCheckedContinuation { reply in requests.yield(reply) }
+            }
+        }
+        #expect(start.duration(to: .now) < .milliseconds(90))
+        requests.finish()
+        try await resumer.value
+    }
+}
+'''
+
 clock_example = '''
 import Testing
 import {Project}CoreTesting
 
 @Suite("Fake clock")
 struct FakeClockTests {
+    @Test("a 1001 millisecond sleep advances by exactly 1001 milliseconds")
+    func advancesAcrossSecondBoundary() async throws {
+        let clock = try FakeClock()
+        try await clock.sleep(for: .milliseconds(1001))
+        #expect(clock.now().unixMillis == 1001)
+    }
+
     @Test("non-positive sleeps preserve the current instant", arguments: [Duration.zero,
         .seconds(-1)])
     func nonPositiveSleep(duration: Duration) async throws {

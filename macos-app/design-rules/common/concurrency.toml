@@ -40,7 +40,7 @@ sendable = "every helper is Sendable; a value crossing a boundary is Sendable"
 no_default = "no default isolation in this target; a helper is explicit nonisolated or a value"
 
 [rules]
-structured = "no Task.detached, DispatchQueue or unstructured Task"
+structured = "the timeout owns and cancels both task handles; no Task.detached, DispatchQueue or unowned task"
 cancel = "a cancellation check runs before a state assignment; a cancelled call abandons its reply"
 timeout = "a timeout is one withTimeout value, never a poll or a bare Task.sleep"
 single_consumer = "a stream builder produces a single-consumer stream; a second consumer is a finding"
@@ -84,18 +84,32 @@ public enum TaskCancellation {
         _ duration: Duration,
         operation: @escaping @Sendable () async throws -> T,
     ) async throws -> T {
-        try await withThrowingTaskGroup(of: T.self) { group in
-            group.addTask { try await operation() }
-            group.addTask {
-                try await Task.sleep(for: duration)
-                throw CancellationError()
+        try Task.checkCancellation()
+        guard duration > .zero else { throw CancellationError() }
+        let deadline = ContinuousClock.now.advanced(by: duration)
+        let (results, reply) = AsyncThrowingStream<T, any Error>.makeStream(
+            bufferingPolicy: .bufferingOldest(1),
+        )
+        let work = Task {
+            do {
+                try Task.checkCancellation()
+                reply.yield(try await operation())
+            } catch {
+                reply.finish(throwing: error)
             }
-            defer { group.cancelAll() }
-            guard let result = try await group.next() else {
-                throw CancellationError()
-            }
-            return result
         }
+        let timer = Task {
+            try await Task.sleep(until: deadline, clock: .continuous)
+            reply.finish(throwing: CancellationError())
+        }
+        defer {
+            reply.finish()
+            work.cancel()
+            timer.cancel()
+        }
+        var next = results.makeAsyncIterator()
+        guard let value = try await next.next() else { throw CancellationError() }
+        return try check(value)
     }
 }
 '''

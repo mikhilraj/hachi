@@ -54,6 +54,7 @@ public struct AppDependencies: Sendable {
     let preferencesRepository: PreferencesRepository
     let bookmarkStore: BookmarkStore
     let loginItem: LoginItemPort
+    let requestNotificationAuthorization: @MainActor @Sendable () async throws -> Bool
     let logger: Logger
     let sdkState: AppSdkState
     let events: AppEventSource
@@ -72,6 +73,7 @@ public struct AppDependencies: Sendable {
             capabilities: sdk.capabilities,
             preferencesRepository: preferencesRepository, bookmarkStore: bookmarkStore,
             loginItem: loginItem, logger: logger,
+            requestNotificationAuthorization: NotificationPermissionRequester.requestAuthorization,
         )
     }
 
@@ -104,7 +106,9 @@ public struct AppDependencies: Sendable {
         receipts: Receipts, diagnostics: Diagnostics, members: Members, sdkState: AppSdkState,
         events: AppEventSource, capabilities: Set<Capability>,
         preferencesRepository: PreferencesRepository, bookmarkStore: BookmarkStore,
-        loginItem: LoginItemPort, logger: Logger, renewalDetail: RenewalDetailSource? = nil,
+        loginItem: LoginItemPort, logger: Logger,
+        requestNotificationAuthorization: @escaping @MainActor @Sendable () async throws -> Bool,
+        renewalDetail: RenewalDetailSource? = nil,
     ) -> AppDependencies {
         let messages = ErrorMessageMapper()
         return AppDependencies(
@@ -152,6 +156,7 @@ public struct AppDependencies: Sendable {
             preferencesRepository: preferencesRepository,
             bookmarkStore: bookmarkStore,
             loginItem: loginItem,
+            requestNotificationAuthorization: requestNotificationAuthorization,
             logger: logger,
             sdkState: sdkState,
             events: events,
@@ -245,7 +250,7 @@ notes = "The only place the shell reads a surface off the SDK object; it builds 
 [[methods.common]]
 name = "assemble"
 visibility = "internal"
-signature = "@MainActor static func assemble(loans:holds:approvals:fines:receipts:diagnostics:members:sdkState:events:capabilities:preferencesRepository:bookmarkStore:loginItem:logger:renewalDetail:)"
+signature = "@MainActor static func assemble(loans:holds:approvals:fines:receipts:diagnostics:members:sdkState:events:capabilities:preferencesRepository:bookmarkStore:loginItem:logger:requestNotificationAuthorization:renewalDetail:)"
 returns = "the same graph for live or test inputs"
 notes = "Distributes the injected state source, the event source, the capability set and the ports to the four features; a DEBUG fixture passes its scripted renewal detail source."
 
@@ -456,6 +461,7 @@ public struct AppDependencies: Sendable {
     let preferencesRepository: PreferencesRepository
     let bookmarkStore: BookmarkStore
     let loginItem: LoginItemPort
+    let requestNotificationAuthorization: @MainActor @Sendable () async throws -> Bool
     let logger: Logger
     let sdkState: AppSdkState
     let events: AppEventSource
@@ -475,6 +481,7 @@ public struct AppDependencies: Sendable {
             capabilities: sdk.capabilities,
             preferencesRepository: preferencesRepository, bookmarkStore: bookmarkStore,
             loginItem: loginItem, logger: logger,
+            requestNotificationAuthorization: NotificationPermissionRequester.requestAuthorization,
         )
     }
 
@@ -515,7 +522,9 @@ public struct AppDependencies: Sendable {
         receipts: Receipts, diagnostics: Diagnostics, members: Members, sdkState: AppSdkState,
         events: AppEventSource, capabilities: Set<Capability>,
         preferencesRepository: PreferencesRepository, bookmarkStore: BookmarkStore,
-        loginItem: LoginItemPort, logger: Logger, renewalDetail: RenewalDetailSource? = nil,
+        loginItem: LoginItemPort, logger: Logger,
+        requestNotificationAuthorization: @escaping @MainActor @Sendable () async throws -> Bool,
+        renewalDetail: RenewalDetailSource? = nil,
     ) -> AppDependencies {
         let messages = ErrorMessageMapper()
         return AppDependencies(
@@ -563,6 +572,7 @@ public struct AppDependencies: Sendable {
             preferencesRepository: preferencesRepository,
             bookmarkStore: bookmarkStore,
             loginItem: loginItem,
+            requestNotificationAuthorization: requestNotificationAuthorization,
             logger: logger,
             sdkState: sdkState,
             events: events,
@@ -654,6 +664,8 @@ extension AppDependencies {
         loginItem: LoginItemPort, sdkState: AppSdkState = .fixed(.ready),
         events: AppEventSource = .fixed([]), capabilities: Set<Capability> = [],
         preferences: FakePreferencesRepository = FakePreferencesRepository(),
+        requestNotificationAuthorization: @escaping @MainActor @Sendable () async throws -> Bool
+            = { false },
     ) -> AppDependencies {
         assemble(
             loans: FakeLoans(), holds: holds, approvals: FakeApprovals(), fines: fines,
@@ -661,6 +673,7 @@ extension AppDependencies {
             sdkState: sdkState, events: events, capabilities: capabilities,
             preferencesRepository: preferences, bookmarkStore: FakeBookmarkStore(),
             loginItem: loginItem, logger: RecordingLogger(),
+            requestNotificationAuthorization: requestNotificationAuthorization,
         )
     }
 }
@@ -695,6 +708,8 @@ struct ShellLifecycleTests {
         events: AppEventSource = .fixed([]),
         capabilities: Set<Capability> = [],
         preferences: FakePreferencesRepository? = nil,
+        requestNotificationAuthorization: @escaping @MainActor @Sendable () async throws -> Bool
+            = { false },
     ) -> AppDependencies {
         let ports = TestPorts()
         return .test(
@@ -703,6 +718,7 @@ struct ShellLifecycleTests {
             events: events, capabilities: capabilities,
             preferences: preferences
                 ?? FakePreferencesRepository(value: .defaults.with(firstRun: firstRun)),
+            requestNotificationAuthorization: requestNotificationAuthorization,
         )
     }
 
@@ -743,6 +759,111 @@ struct ShellLifecycleTests {
             .updateRequired(code: ErrorCodes.appUpdateRequired, minAppVersion: "2.0"),
         )
         #expect(unversioned.gate == .updateRequired(minimumVersion: "2.0"))
+    }
+
+    @Test("Continue requests notification authorization once and a refusal leaves setup complete")
+    func continueRequestsAuthorization() async throws {
+        var requests = 0
+        let dependencies = graph(.fixed(.ready), firstRun: true) {
+            requests += 1
+            return false
+        }
+        let state = AppState(dependencies: dependencies)
+        try await waitUntil { state.gate == .firstRun }
+        #expect(requests == 0)
+        let host = SwiftUI.NSHostingView(rootView: RootScene(state: state).mainContent
+            .buttonStyle(PressOnAppear()))
+        host.layoutSubtreeIfNeeded()
+        try await waitUntil { requests == 1 }
+        #expect(state.isReady && !dependencies.preferencesRepository.value.firstRun)
+        state.completeFirstRun()
+        #expect(requests == 1)
+        withExtendedLifetime(host) {}
+    }
+
+    private struct ReadButtonScheme: ButtonStyle {
+        @SwiftUI.Environment(\.colorScheme) private var scheme
+        let read: (ColorScheme) -> Void
+
+        func makeBody(configuration: Configuration) -> some View {
+            configuration.label.onChange(of: scheme, initial: true) { read(scheme) }
+        }
+    }
+
+    @Test("a first-run window uses the stored appearance in an Aqua host")
+    func storedThemeReachesWindow() {
+        for (mode, expected) in [(ThemeMode.dark, ColorScheme.dark), (.light, .light),
+                                 (.system, .light)] {
+            let preferences = AppPreferences(
+                theme: mode, firstRun: true, showMenuBarExtra: false,
+                loginItemRequested: false, lastRoute: nil, windowFrame: nil,
+            )
+            let dependencies = graph(.fixed(.ready), preferences: FakePreferencesRepository(
+                value: preferences,
+            ))
+            let state = AppState(dependencies: dependencies)
+            state.resolveGate(.ready)
+            var received: ColorScheme?
+            let root = RootScene(state: state).mainContent.buttonStyle(ReadButtonScheme {
+                received = $0
+            })
+            let controller = SwiftUI.NSHostingController(rootView: root)
+            let window = NSWindow(contentViewController: controller)
+            window.appearance = .init(named: .aqua)
+            controller.view.layoutSubtreeIfNeeded()
+            #expect(received == expected)
+            window.contentViewController = nil
+        }
+    }
+
+    @Test("the first-run window enforces its minimum content size")
+    func firstRunWindowMinimum() {
+        let state = AppState(dependencies: graph(.fixed(.ready), firstRun: true))
+        state.resolveGate(.ready)
+        let root = RootScene(state: state).mainContent
+        let controller = SwiftUI.NSHostingController(rootView: root)
+        let window = NSWindow(contentViewController: controller)
+        controller.view.layoutSubtreeIfNeeded()
+        #expect(controller.sizeThatFits(in: .zero) == CGSize(width: 720, height: 520))
+        window.contentViewController = nil
+    }
+
+    private struct ReadToggle: ToggleStyle {
+        let read: (Binding<Bool>) -> Void
+
+        func makeBody(configuration: Configuration) -> some View {
+            configuration.label.onAppear { read(configuration.$isOn) }
+        }
+    }
+
+    @Test("the Settings menu bar toggle and the app preference reflect each other's changes")
+    func mountedMenuBarPreference() async throws {
+        let preferences = FakePreferencesRepository(
+            value: .defaults.with(firstRun: false).with(showMenuBarExtra: true),
+        )
+        let dependencies = graph(.fixed(.ready), preferences: preferences)
+        let state = AppState(dependencies: dependencies)
+        state.resolveGate(.ready)
+        var bindings: [Binding<Bool>] = []
+        let page = RootView(
+            state: state, dependencies: dependencies, routeOverride: .settings(.list),
+        )
+        .toggleStyle(ReadToggle { bindings.append($0) })
+        let host = SwiftUI.NSHostingView(rootView: page)
+        host.frame = CGRect(x: 0, y: 0, width: 720, height: 520)
+        host.layoutSubtreeIfNeeded()
+        let checked = bindings.filter { $0.wrappedValue }
+        try #require(checked.count == 1)
+        let toggle = checked[0]
+        toggle.wrappedValue = false
+        try await waitUntil { !state.showMenuBarExtra }
+        #expect(!preferences.value.showMenuBarExtra)
+        state.showMenuBarExtra = true
+        try await waitUntil {
+            host.layoutSubtreeIfNeeded()
+            return toggle.wrappedValue
+        }
+        withExtendedLifetime(host) {}
     }
 
     @Test("SDK-reported connectivity reaches the gate through the one observation loop")
@@ -1362,6 +1483,7 @@ extension AppDependencies {
             preferencesRepository: stores.preferences,
             bookmarkStore: stores.bookmarks,
             loginItem: UITestLoginItem(), logger: logger(sdk: sdk),
+            requestNotificationAuthorization: { false },
             renewalDetail: fixture.renewalDetail,
         )
     }
