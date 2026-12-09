@@ -13,13 +13,15 @@ category = "technical_adapter"
 layer = "composition_root"
 description = """
 A Platform adapter: SystemClock over Date and ContinuousClock, OSLogLogger in debug,
-SDKForwardingLogger in release, and CallDirectoryReloader over CallKit. Each implements one app
-protocol; the logger forwards every field under its own kernel key with its text and keeps no
-mapping table, and the reload adapter finds the extension by its extension point (S-3). The
-reload adapter is a final class, a choice the port allows; every other adapter is a struct.
+SDKForwardingLogger in release, CallDirectoryReloader over CallKit and HoldActivityScheduler over
+DeviceActivity. Each implements one app protocol; the logger forwards every field under its own
+kernel key with its text and keeps no mapping table, the reload adapter finds the extension by its
+extension point, and the scheduling adapter starts and stops the one daily hold-reminder activity
+(S-3). The reload and scheduling adapters are final classes, a choice their ports allow; every
+other adapter is a struct.
 """
 swift_type = "struct"
-file_pattern = "SystemClock.swift, OSLogLogger.swift, SDKForwardingLogger.swift, CallDirectoryReloader.swift"
+file_pattern = "SystemClock.swift, OSLogLogger.swift, SDKForwardingLogger.swift, CallDirectoryReloader.swift, HoldActivityScheduler.swift"
 source_set = "main"
 
 [formatting]
@@ -94,7 +96,8 @@ contract = "Use a recording Diagnostics sink to check the key and rendered text 
 clock = "Platform/SystemClock.swift: Date and ContinuousClock behind the app Clock port"
 debug_logger = "Platform/OSLogLogger.swift: OSLog behind the app Logger port, under #if DEBUG"
 release_logger = "Platform/SDKForwardingLogger.swift: Diagnostics.log behind the app Logger port"
-call_directory_reloader = "Platform/CallDirectoryReloader.swift: CXCallDirectoryManager behind the call-directory port; it finds the embedded .appex by the com.apple.callkit.call-directory extension point (S-3); it is a final class, the one exception to swift_type = struct"
+call_directory_reloader = "Platform/CallDirectoryReloader.swift: CXCallDirectoryManager behind the call-directory port; it finds the embedded .appex by the com.apple.callkit.call-directory extension point (S-3); it is a final class, an exception to swift_type = struct"
+hold_activity_scheduler = "Platform/HoldActivityScheduler.swift: DeviceActivityCenter behind the HoldActivityScheduling port; a start replaces the hold-reminder activity with a daily schedule, midnight to the last minute and repeating, and one threshold event after the reminder's minutes of use of the selection, and a stop ends it and lifts its shield (S-3); it is a final class, an exception to swift_type = struct"
 
 [testing]
 verification = "Use a recording Diagnostics sink to check the key and rendered text for every field."
@@ -552,8 +555,10 @@ import Foundation
 /// Purpose: frames every body in `contract_version`, `kind` and `body` with ISO 8601 dates, the
 /// shape the watch decodes. The phone writes snapshot, event and reply and reads request and
 /// action. A `signed_out` event names no approval, so its `approval_id` is omitted rather than
-/// sent empty. An envelope over the contract's 16 KiB is refused before it is decoded. The codec
-/// names no SDK type (S-20).
+/// sent empty, and like every event it carries the phone-minted `correlation_id` the watch's
+/// decoder requires. A row without `high_value` reads as not high-value, as the watch reads it.
+/// An envelope over the contract's 16 KiB is refused before it is decoded. The codec names no SDK
+/// type (S-20).
 ///
 /// Created_on: 8th-Dec-2026
 /// Created_by: Rusty
@@ -583,7 +588,11 @@ nonisolated enum WatchRelayCodec {
     /// The event kind the phone sends when the member signs out.
     static let signedOutEvent = "signed_out"
 
-    /// One pending approval as the watch lists it.
+    /// The registry code (`UNAUTHENTICATED`) of an action the relay refuses while no member is
+    /// signed in; the decision surface is never asked.
+    static let signedOutCode = "UNAUTHENTICATED"
+
+    /// One pending approval as the watch lists it; a row without `high_value` is not high-value.
     struct Renewal: Codable, Equatable, Sendable {
         let approvalId: String
         let label: String
@@ -597,6 +606,23 @@ nonisolated enum WatchRelayCodec {
             case deadline
             case status
             case highValue = "high_value"
+        }
+
+        init(approvalId: String, label: String, deadline: Date, status: String, highValue: Bool) {
+            self.approvalId = approvalId
+            self.label = label
+            self.deadline = deadline
+            self.status = status
+            self.highValue = highValue
+        }
+
+        init(from decoder: any Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            approvalId = try container.decode(String.self, forKey: .approvalId)
+            label = try container.decode(String.self, forKey: .label)
+            deadline = try container.decode(Date.self, forKey: .deadline)
+            status = try container.decode(String.self, forKey: .status)
+            highValue = try container.decodeIfPresent(Bool.self, forKey: .highValue) ?? false
         }
     }
 
@@ -632,11 +658,12 @@ nonisolated enum WatchRelayCodec {
         }
     }
 
-    /// One event the phone pushes; `approvalId` is nil for a session event.
+    /// One event the phone pushes; `approvalId` is nil for a session event, and `correlationId`
+    /// is never absent, because the watch's decoder refuses an event without it.
     struct Event: Codable, Equatable, Sendable {
         let eventKind: String
         let approvalId: String?
-        let correlationId: String?
+        let correlationId: String
         let occurredAt: Date
 
         private enum CodingKeys: String, CodingKey {
@@ -812,9 +839,18 @@ nonisolated enum WatchRelayCodec {
         try encoder().encode(Envelope(contractVersion: contractVersion, kind: "reply", body: reply))
     }
 
-    /// The event that tells the watch the member signed out; it names no approval.
-    static func signedOut(at instant: Date) -> Event {
-        Event(eventKind: signedOutEvent, approvalId: nil, correlationId: nil, occurredAt: instant)
+    /// The event that tells the watch the member signed out; it names no approval and carries a
+    /// correlation id, a fresh one unless the caller passes its own.
+    static func signedOut(at instant: Date, correlationId: String = newCorrelationId()) -> Event {
+        Event(
+            eventKind: signedOutEvent, approvalId: nil, correlationId: correlationId,
+            occurredAt: instant
+        )
+    }
+
+    /// A new phone-minted correlation id: a lowercased UUID, the spelling the watch expects.
+    static func newCorrelationId() -> String {
+        UUID().uuidString.lowercased()
     }
 
     /// Reads one envelope from the watch, refusing another contract version or an oversized one.
@@ -956,14 +992,17 @@ nonisolated struct WatchSessionTransport: Sendable {
 ///
 /// Purpose: the only importer of WatchConnectivity and the only writer of a relay envelope.
 /// `AppState` creates and keeps it the first time the SDK reports ready, over the ports
-/// `AppDependencies` built, so the first snapshot read runs against an initialised SDK. It
-/// becomes the session delegate, publishes the snapshot as the application context and, when a
-/// pending approval newly turns high-value, through the capped complication transfer. A request
-/// gets the latest snapshot envelope and always triggers a fresh read, so an empty cache
-/// recovers. An action is applied at most once per app session: its `action_id` is remembered
-/// in a set bounded to 64 and a repeat gets the first answer again. A sign-out bumps the session
-/// generation, drops the cached snapshot, replaces the context with an empty list and queues the
-/// `signed_out` event; a read that was in flight across it is discarded, never cached or sent.
+/// `AppDependencies` built, and reports every sign-in and sign-out to it. It starts signed out:
+/// until the shell reports a member, nothing is read, cached, published or decided. It becomes
+/// the session delegate and, while a member is signed in, publishes the snapshot as the
+/// application context and, when a pending approval newly turns high-value, through the capped
+/// complication transfer. A request gets the latest snapshot envelope and always triggers a fresh
+/// read, so an empty cache recovers; of two reads, the one started last wins. An action is
+/// applied at most once per app session: a repeat that arrives while the first is in flight
+/// waits for that outcome, and a settled `action_id` is remembered in a set bounded to 64, so a
+/// repeat gets the first answer again. A sign-out bumps the session generation, drops the cached
+/// snapshot, replaces the context with an empty list and queues the `signed_out` event, or keeps
+/// both until the session activates; a read in flight across it is never cached or sent.
 ///
 /// Created_on: 8th-Dec-2026
 /// Created_by: Rusty
@@ -974,22 +1013,47 @@ nonisolated struct WatchSessionTransport: Sendable {
 /// Domain_expert: iOS Platform Lead
 /// Related_tickets: N/A
 nonisolated final class WatchRelay: NSObject, WCSessionDelegate, Sendable {
-    /// How many applied action ids one app session remembers.
+    /// How many settled action ids one app session remembers.
     static let maxAppliedActions = 64
 
-    /// One remembered action: its id and, once the port answered, the reply it got.
+    /// One remembered action: its id and the task that answers it, running or settled.
     private struct AppliedAction: Sendable {
         let actionId: String
-        var reply: WatchRelayCodec.Reply?
+        let reply: Task<WatchRelayCodec.Reply, Never>
     }
 
-    /// Everything the relay mutates, behind one lock so a sign-out and a publication never
-    /// interleave.
+    /// A sign-out the inactive session could not send: the empty list and the event, sent when
+    /// the session activates and before any snapshot.
+    private struct PendingSignOut: Sendable {
+        let context: Data?
+        let event: Data?
+    }
+
+    /// Everything the relay mutates, behind one lock so a sign-in, a sign-out and a publication
+    /// never interleave.
     private struct RelayState: Sendable {
+        /// Bumped by every sign-in and sign-out; a read of another session is dropped.
         var generation: UInt64 = 0
+
+        /// Whether a member is signed in; false until the shell reports one.
+        var isSignedIn = false
+
+        /// The number of the last read started.
+        var refreshSequence: UInt64 = 0
+
+        /// The number of the read whose list is cached and published; an older read is dropped.
+        var publishedSequence: UInt64 = 0
+
         var latest: Data?
         var highValueIds: Set<String> = []
+
+        /// The actions whose port call is still running, each with the task its repeats await.
+        var inFlight: [AppliedAction] = []
+
+        /// The settled actions, bounded to `maxAppliedActions`.
         var applied: [AppliedAction] = []
+
+        var pendingSignOut: PendingSignOut?
     }
 
     private let source: WatchSnapshotSource
@@ -998,12 +1062,12 @@ nonisolated final class WatchRelay: NSObject, WCSessionDelegate, Sendable {
     private let now: @Sendable () -> Date
     private let state = OSAllocatedUnfairLock(initialState: RelayState())
 
-    /// Builds the relay over its ports.
+    /// Builds the relay over its ports, signed out until the shell reports a member.
     ///
     /// Parameters:
     /// - `source`: the pending list the relay publishes.
     /// - `decisions`: applies a watch decision through the approvals surface.
-    /// - `now`: the shell's injected clock, which stamps a repeated action's reply.
+    /// - `now`: the shell's injected clock, which stamps a refusal the relay answers itself.
     /// - `transport`: the session calls; the default session unless a test records them.
     ///
     /// Created_on: 8th-Dec-2026
@@ -1044,7 +1108,8 @@ nonisolated final class WatchRelay: NSObject, WCSessionDelegate, Sendable {
     }
 
     /// Reads a fresh snapshot, keeps its envelope for the next request and publishes it, unless
-    /// the member signed out while the read was suspended.
+    /// no member is signed in, the member signed out while the read was suspended, or a read
+    /// started later already published its list.
     ///
     /// Created_on: 8th-Dec-2026
     /// Created_by: Rusty
@@ -1055,17 +1120,27 @@ nonisolated final class WatchRelay: NSObject, WCSessionDelegate, Sendable {
     /// Domain_expert: iOS Platform Lead
     /// Related_tickets: N/A
     func refresh() async {
-        let generation = state.withLock { $0.generation }
-        guard let snapshot = try? await source.snapshot(),
+        let ticket: (generation: UInt64, sequence: UInt64)? = state.withLock { state in
+            // Signed out: nothing is read, so no member's list can be cached or published.
+            guard state.isSignedIn else { return nil }
+            state.refreshSequence &+= 1
+            return (state.generation, state.refreshSequence)
+        }
+        guard let ticket,
+              let snapshot = try? await source.snapshot(),
               let envelope = try? WatchRelayCodec.encode(snapshot)
         else { return }
         let highValue = Set(snapshot.pending.filter(\.highValue).map(\.approvalId))
         let transport = transport
         state.withLock { state in
-            // A sign-out during the read bumped the generation: the previous member's list is
-            // dropped before it is cached or sent. Checking and sending under the one lock orders
-            // every publication before or after a sign-out, never across it.
-            guard state.generation == generation else { return }
+            // A sign-out during the read bumped the generation, and a read started later may
+            // already have published: either way this list is dropped before it is cached or
+            // sent. Checking and sending under the one lock orders every publication before or
+            // after a sign-out, never across it.
+            guard state.isSignedIn, state.generation == ticket.generation,
+                  ticket.sequence > state.publishedSequence
+            else { return }
+            state.publishedSequence = ticket.sequence
             state.latest = envelope
             guard transport.isActivated() else { return }
             try? transport.updateContext(envelope)
@@ -1076,8 +1151,11 @@ nonisolated final class WatchRelay: NSObject, WCSessionDelegate, Sendable {
         }
     }
 
-    /// Reads the new member's list after a successful sign-in, so a cache a sign-out or a failed
-    /// read left empty is filled without waiting for the next session activation.
+    /// Starts a member's session and reads their list: the new generation fences off every read
+    /// of the session before, and the read fills a cache a sign-out or a failed read left empty
+    /// without waiting for the next session activation.
+    ///
+    /// Returns: the task of that read; the shell ignores it and a test awaits it.
     ///
     /// Created_on: 9th-Dec-2026
     /// Created_by: Rusty
@@ -1087,8 +1165,14 @@ nonisolated final class WatchRelay: NSObject, WCSessionDelegate, Sendable {
     /// Review_date: N/A
     /// Domain_expert: iOS Platform Lead
     /// Related_tickets: N/A
-    func signedIn() {
-        Task { await self.refresh() }
+    @discardableResult
+    func signedIn() -> Task<Void, Never> {
+        state.withLock { state in
+            guard !state.isSignedIn else { return }
+            state.isSignedIn = true
+            state.generation &+= 1
+        }
+        return Task { await self.refresh() }
     }
 
     /// Answers one envelope from the watch: a request gets the latest snapshot envelope.
@@ -1096,7 +1180,8 @@ nonisolated final class WatchRelay: NSObject, WCSessionDelegate, Sendable {
     /// Parameters:
     /// - `data`: the envelope the watch sent.
     ///
-    /// Returns: the snapshot envelope that answers a request, or nil for anything else.
+    /// Returns: the snapshot envelope that answers a request while a member is signed in, or nil
+    /// for anything else.
     ///
     /// Created_on: 8th-Dec-2026
     /// Created_by: Rusty
@@ -1108,16 +1193,19 @@ nonisolated final class WatchRelay: NSObject, WCSessionDelegate, Sendable {
     /// Related_tickets: N/A
     func reply(to data: Data) -> Data? {
         guard case .request? = try? WatchRelayCodec.decode(data) else { return nil }
-        return state.withLock { $0.latest }
+        return state.withLock { $0.isSignedIn ? $0.latest : nil }
     }
 
-    /// Applies one watch action at most once per app session.
+    /// Applies one watch action at most once per app session, and none while signed out.
     ///
     /// Parameters:
     /// - `action`: the decoded action.
     ///
-    /// Returns: the port's reply for a first delivery; for a repeat, the first reply again, with
-    /// an applied decision reported as `alreadyApplied` and the port never called twice.
+    /// Returns: while no member is signed in, a not-permitted `UNAUTHENTICATED` refusal, with the
+    /// port never called; otherwise the port's reply for a first delivery. A repeat waits for the
+    /// first delivery's outcome while it is in flight and gets the same reply with the same
+    /// correlation id: an applied decision is reported as `alreadyApplied`, a refusal as itself,
+    /// and the port is never called twice.
     ///
     /// Created_on: 9th-Dec-2026
     /// Created_by: Rusty
@@ -1128,36 +1216,45 @@ nonisolated final class WatchRelay: NSObject, WCSessionDelegate, Sendable {
     /// Domain_expert: iOS Platform Lead
     /// Related_tickets: N/A
     func apply(_ action: WatchRelayCodec.Action) async -> WatchRelayCodec.Reply {
-        let earlier: AppliedAction? = state.withLock { state in
-            if let known = state.applied.first(where: { $0.actionId == action.actionId }) {
-                return known
+        let decisions = decisions
+        let delivery: (task: Task<WatchRelayCodec.Reply, Never>, isRepeat: Bool)? =
+            state.withLock { state in
+                guard state.isSignedIn else { return nil }
+                let known = (state.inFlight + state.applied)
+                    .first { $0.actionId == action.actionId }
+                if let known { return (known.reply, true) }
+                let task = Task { await decisions.decide(action) }
+                state.inFlight.append(AppliedAction(actionId: action.actionId, reply: task))
+                return (task, false)
             }
-            state.applied.append(AppliedAction(actionId: action.actionId, reply: nil))
-            if state.applied.count > Self.maxAppliedActions { state.applied.removeFirst() }
-            return nil
+        guard let delivery else {
+            return WatchRelayCodec.Reply(
+                actionId: action.actionId,
+                outcome: .rejected(reason: .notPermitted, code: WatchRelayCodec.signedOutCode),
+                correlationId: WatchRelayCodec.newCorrelationId(), decidedAt: now()
+            )
         }
-        if let earlier {
-            guard let reply = earlier.reply, reply.outcome != .applied else {
-                // Still in flight, or applied before: the decision is applied exactly once.
-                return WatchRelayCodec.Reply(
-                    actionId: action.actionId, outcome: .alreadyApplied,
-                    correlationId: earlier.reply?.correlationId ?? UUID().uuidString.lowercased(),
-                    decidedAt: earlier.reply?.decidedAt ?? now()
-                )
+        let reply = await delivery.task.value
+        guard delivery.isRepeat else {
+            // Settled: the id is remembered only now, in the bounded set.
+            state.withLock { state in
+                state.inFlight.removeAll { $0.actionId == action.actionId }
+                state.applied.append(AppliedAction(actionId: action.actionId, reply: delivery.task))
+                if state.applied.count > Self.maxAppliedActions { state.applied.removeFirst() }
             }
             return reply
         }
-        let reply = await decisions.decide(action)
-        state.withLock { state in
-            if let index = state.applied.firstIndex(where: { $0.actionId == action.actionId }) {
-                state.applied[index].reply = reply
-            }
-        }
-        return reply
+        // The decision is applied exactly once; a repeat of a refusal is the same refusal.
+        guard reply.outcome == .applied else { return reply }
+        return WatchRelayCodec.Reply(
+            actionId: action.actionId, outcome: .alreadyApplied,
+            correlationId: reply.correlationId, decidedAt: reply.decidedAt
+        )
     }
 
-    /// Drops the cached snapshot, replaces the context with an empty list and queues the event
-    /// that tells the watch the member signed out.
+    /// Ends the member's session: drops the cached snapshot, replaces the context with an empty
+    /// list and queues the event that tells the watch the member signed out; an inactive session
+    /// keeps both until it activates.
     ///
     /// Parameters:
     /// - `instant`: when the session ended, from the shell's injected clock.
@@ -1180,22 +1277,33 @@ nonisolated final class WatchRelay: NSObject, WCSessionDelegate, Sendable {
         state.withLock { state in
             // The new generation fences off every read already in flight; the signed-in list is
             // dropped on every device, so `reply(to:)` never answers with the previous member's.
+            state.isSignedIn = false
             state.generation &+= 1
             state.latest = nil
             state.highValueIds = []
-            guard transport.isActivated() else { return }
-            if let context { try? transport.updateContext(context) }
-            if let event { transport.transferUserInfo(event) }
+            guard transport.isActivated() else {
+                // Nothing reaches an inactive session: the sign-out waits for the activation.
+                state.pendingSignOut = PendingSignOut(context: context, event: event)
+                return
+            }
+            state.pendingSignOut = nil
+            Self.send(context: context, event: event, over: transport)
         }
     }
 
-    /// Publishes the first snapshot once the session is active.
+    /// Once the session is active, sends the sign-out it held, then publishes the first snapshot.
     func session(
         _ session: WCSession,
         activationDidCompleteWith activationState: WCSessionActivationState,
         error: (any Error)?
     ) {
         guard activationState == .activated else { return }
+        let transport = transport
+        state.withLock { state in
+            guard let pending = state.pendingSignOut, transport.isActivated() else { return }
+            state.pendingSignOut = nil
+            Self.send(context: pending.context, event: pending.event, over: transport)
+        }
         Task { await self.refresh() }
     }
 
@@ -1271,6 +1379,12 @@ nonisolated final class WatchRelay: NSObject, WCSessionDelegate, Sendable {
             return [:]
         }
         return ["body": envelope]
+    }
+
+    /// Sends a sign-out: the empty list as the application context, then the event.
+    private static func send(context: Data?, event: Data?, over transport: WatchSessionTransport) {
+        if let context { try? transport.updateContext(context) }
+        if let event { transport.transferUserInfo(event) }
     }
 }
 
@@ -1440,6 +1554,161 @@ nonisolated final class CallDirectoryReloader: CallDirectoryReloading {
         return directory?.bundleIdentifier
     }
 }
+
+// Sources/{Project}AppShell/Platform/HoldActivityScheduler.swift
+// # HoldActivityScheduler.swift
+// Declares `HoldActivityScheduler` for {Project}AppShell: the app's one DeviceActivity adapter,
+// which schedules the daily hold-reminder activity the reminder extension monitors.
+//
+// ## Provides
+// - `HoldActivityScheduler`: the app's one DeviceActivity scheduling adapter (S-3)
+//
+// ## Related Files
+// - `Sources/{Project}FeatureRenewalsExtension/HoldSettingsStore.swift`: the port and its caller
+// - `Extensions/HoldReminderExtension/HoldReminderExtension.swift`: the monitor it schedules
+// - `folder-structures/composition_root/app_shell.toml`: the folder rule that places this file
+// - `comment-structures/composition_root/`: the comment schema of its declarations
+//
+// ## Architecture Layer: Composition root
+// ## Bounded Context: application
+// ## Swift Package: {Project}AppShell
+// ## Team: AI Developer
+//
+// Created_on: 9th-Dec-2026
+// Created_by: Rusty
+// Updated_on: N/A
+// Updated_by: N/A
+// Reviewed_by: Tech Lead
+// Review_date: N/A
+// Domain_expert: Security Lead
+// Related_tickets: N/A
+//
+import DeviceActivity
+import Foundation
+import {Project}FeatureRenewalsExtension
+
+/// The app's one DeviceActivity scheduling adapter: starts and stops the daily hold-reminder
+/// activity (S-3).
+///
+/// Purpose: `HoldSettingsStore` calls it after a reminder save. A start replaces the activity's
+/// schedule with one that repeats every day from midnight to the last minute, with one threshold
+/// event after the member's minutes of use of exactly the selection, so the monitor pauses the
+/// selection once that time is spent. A stop ends the monitoring and lifts the activity's shield,
+/// so a reminder the member turned off pauses nothing; every start begins with that stop. Screen
+/// Time's refusal to monitor reaches the caller, which reports the save as failed.
+///
+/// Created_on: 9th-Dec-2026
+/// Created_by: Rusty
+/// Updated_on: N/A
+/// Updated_by: N/A
+/// Reviewed_by: Tech Lead
+/// Review_date: N/A
+/// Domain_expert: Security Lead
+/// Related_tickets: N/A
+nonisolated final class HoldActivityScheduler: HoldActivityScheduling {
+    /// The first minute of the daily interval.
+    static let dayStart = DateComponents(hour: 0, minute: 0)
+
+    /// The last minute of the daily interval.
+    static let dayEnd = DateComponents(hour: 23, minute: 59)
+
+    /// Starts monitoring one activity with its events; `DeviceActivityCenter` unless a test
+    /// records the call.
+    private let begin: @Sendable (
+        DeviceActivityName, DeviceActivity.DeviceActivitySchedule,
+        [DeviceActivityEvent.Name: DeviceActivityEvent]
+    ) throws -> Void
+
+    /// Stops monitoring the activities; `DeviceActivityCenter` unless a test records the call.
+    private let end: @Sendable ([DeviceActivityName]) -> Void
+
+    /// Lifts the shield of the activity's named store; the reminder schedule's own lift.
+    private let lift: @Sendable (String) -> Void
+
+    /// Builds the adapter over the system's activity center and the reminder's own store.
+    ///
+    /// Parameters:
+    /// - `begin`: starts monitoring an activity during a schedule with its events.
+    /// - `end`: stops monitoring the activities.
+    /// - `lift`: lifts the shield of the activity's named store.
+    ///
+    /// Created_on: 9th-Dec-2026
+    /// Created_by: Rusty
+    /// Updated_on: N/A
+    /// Updated_by: N/A
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: Security Lead
+    /// Related_tickets: N/A
+    init(
+        begin: @escaping @Sendable (
+            DeviceActivityName, DeviceActivity.DeviceActivitySchedule,
+            [DeviceActivityEvent.Name: DeviceActivityEvent]
+        ) throws -> Void = { activity, schedule, events in
+            try DeviceActivity.DeviceActivityCenter().startMonitoring(
+                activity, during: schedule, events: events
+            )
+        },
+        end: @escaping @Sendable ([DeviceActivityName]) -> Void = { activities in
+            DeviceActivity.DeviceActivityCenter().stopMonitoring(activities)
+        },
+        lift: @escaping @Sendable (String) -> Void = { activity in
+            HoldReminderSchedule.shared.end(activityName: activity)
+        }
+    ) {
+        self.begin = begin
+        self.end = end
+        self.lift = lift
+    }
+
+    /// Monitors the selection every day, with one threshold after the configuration's minutes of
+    /// use, in place of the activity's earlier schedule.
+    ///
+    /// Parameters:
+    /// - `configuration`: the saved reminder: its minutes and the selection the event counts.
+    ///
+    /// Throws: Screen Time's refusal, such as missing authorization.
+    ///
+    /// Created_on: 9th-Dec-2026
+    /// Created_by: Rusty
+    /// Updated_on: N/A
+    /// Updated_by: N/A
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: Security Lead
+    /// Related_tickets: N/A
+    func startMonitoring(_ configuration: HoldReminderConfiguration) async throws {
+        await stopMonitoring()
+        let event = DeviceActivityEvent(
+            applications: configuration.applications,
+            categories: configuration.categories,
+            webDomains: configuration.webDomains,
+            threshold: DateComponents(minute: configuration.reminderMinutes)
+        )
+        let schedule = DeviceActivity.DeviceActivitySchedule(
+            intervalStart: Self.dayStart, intervalEnd: Self.dayEnd, repeats: true
+        )
+        try begin(
+            DeviceActivityName(HoldReminderSchedule.activityName), schedule,
+            [DeviceActivityEvent.Name(HoldReminderSchedule.thresholdEventName): event]
+        )
+    }
+
+    /// Stops the activity and lifts its shield; nothing is monitored until the next start.
+    ///
+    /// Created_on: 9th-Dec-2026
+    /// Created_by: Rusty
+    /// Updated_on: N/A
+    /// Updated_by: N/A
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: Security Lead
+    /// Related_tickets: N/A
+    func stopMonitoring() async {
+        end([DeviceActivityName(HoldReminderSchedule.activityName)])
+        lift(HoldReminderSchedule.activityName)
+    }
+}
 '''
 
 [review]
@@ -1606,7 +1875,7 @@ finding = "report the free-text field and the second logger"
 
 [watch_relay_test]
 path = "Tests/{Project}AppShellTests/Platform/WatchRelayTests.swift"
-rule = "the phone side of the relay contract: the signed_out event omits approval_id, a watch request round-trips the latest snapshot and always refreshes it, another contract version or an envelope over 16 KiB is refused, a sign-out drops the cached snapshot and fences off a read in flight (it is never cached or published afterwards), a sign-in refills an empty cache, an action is applied once with a repeat answered already_applied and the applied set bounded to 64, an action is answered with a reply envelope by message or by user info, a newly high-value approval goes through the complication transfer, every message gets exactly one reply, every kind the shared relay fixture (app_shell.toml [watch_relay] fixture) carries decodes or re-encodes field for field, and a snapshot without the optional pending_count counts its rows"
+rule = "the phone side of the relay contract: the signed_out event omits approval_id and carries a correlation_id, so its bytes pass the watch's strict WatchEvent decoder; a watch request round-trips the latest snapshot and always refreshes it; another contract version or an envelope over 16 KiB is refused; a sign-out drops the cached snapshot and fences off a read in flight (it is never cached or published afterwards); a relay that is signed out, from launch or after a sign-out, reads, caches, publishes and answers no list and refuses every action as not_permitted UNAUTHENTICATED without calling the port; a sign-out while the session is inactive is sent, the empty list and the event, once it activates and before any list; a sign-in refills an empty cache; of two reads the one started last wins; an action is applied once with a repeat answered already_applied, a repeat of an action in flight waits for its outcome and gets the same reply and correlation id, and the set of settled ids is bounded to 64; an action is answered with a reply envelope by message or by user info; a newly high-value approval goes through the complication transfer; every message gets exactly one reply; every kind the shared relay fixture (app_shell.toml [watch_relay] fixture) carries matches its envelope kind and decodes or re-encodes field for field; and a snapshot without the optional pending_count counts its rows, a row without high_value is not high-value"
 code = '''
 // Tests/{Project}AppShellTests/Platform/WatchRelayTests.swift
 // # Watch Relay Tests
@@ -1614,11 +1883,14 @@ code = '''
 // and the shared fixture.
 //
 // ## Provides
-// - `WatchRelayTests`: the signed-out event, the request round trip, the version guard, the
-//   sign-out fence, the refreshing request (sent or queued), the applied-once actions, the reply
-//   envelopes, the complication transfer, the one reply every message gets and the snapshot
-//   count a fixture may omit
+// - `WatchRelayTests`: the signed-out event the watch decodes, the request round trip, the
+//   version guard, the sign-out fence, the signed-out relay that reads and decides nothing, the
+//   sign-out held until activation, the refreshing request (sent or queued), the newer read that
+//   wins, the applied-once actions and their in-flight repeats, the reply envelopes, the
+//   complication transfer, the one reply every message gets and the snapshot fields a fixture
+//   may omit
 // - `RecordingTransport`: records every session call the relay makes
+// - `PeerWatchEvent`: the watch's strict event decoder, which requires `correlation_id`
 // - `WatchRelayFixture`: reads the shared relay fixture, one row per envelope
 //
 // ## Related Files
@@ -1645,28 +1917,67 @@ import WatchConnectivity
 import struct os.OSAllocatedUnfairLock
 @testable import {Project}AppShell
 
-/// Records every session call the relay makes, in place of `WCSession`.
+/// Records every session call the relay makes, in place of `WCSession`; a test can activate the
+/// session part way through.
 nonisolated final class RecordingTransport: Sendable {
     private let state = OSAllocatedUnfairLock(
-        initialState: (contexts: [Data](), userInfos: [Data](), complications: [Data]())
+        initialState: (
+            contexts: [Data](), userInfos: [Data](), complications: [Data](), activated: true
+        )
     )
-    private let activated: Bool
 
     init(activated: Bool = true) {
-        self.activated = activated
+        state.withLock { $0.activated = activated }
     }
 
     var contexts: [Data] { state.withLock { $0.contexts } }
     var userInfos: [Data] { state.withLock { $0.userInfos } }
     var complications: [Data] { state.withLock { $0.complications } }
 
+    /// Activates or deactivates the recorded session.
+    func setActivated(_ activated: Bool) {
+        state.withLock { $0.activated = activated }
+    }
+
     var transport: WatchSessionTransport {
         WatchSessionTransport(
-            isActivated: { [activated] in activated },
+            isActivated: { self.state.withLock { $0.activated } },
             updateContext: { data in self.state.withLock { $0.contexts.append(data) } },
             transferUserInfo: { data in self.state.withLock { $0.userInfos.append(data) } },
             transferComplication: { data in self.state.withLock { $0.complications.append(data) } }
         )
+    }
+}
+
+/// The watch's event decoder as the peer contract declares it: `correlation_id` is required, so
+/// an event without it fails before the watch's sign-out handler can run.
+nonisolated struct PeerWatchEvent: Decodable {
+    let kind: String
+    let eventKind: String
+    let approvalId: String?
+    let correlationId: String
+    let occurredAt: Date
+
+    private enum EnvelopeKeys: String, CodingKey {
+        case kind
+        case body
+    }
+
+    private enum BodyKeys: String, CodingKey {
+        case eventKind = "event_kind"
+        case approvalId = "approval_id"
+        case correlationId = "correlation_id"
+        case occurredAt = "occurred_at"
+    }
+
+    init(from decoder: any Decoder) throws {
+        let envelope = try decoder.container(keyedBy: EnvelopeKeys.self)
+        kind = try envelope.decode(String.self, forKey: .kind)
+        let body = try envelope.nestedContainer(keyedBy: BodyKeys.self, forKey: .body)
+        eventKind = try body.decode(String.self, forKey: .eventKind)
+        approvalId = try body.decodeIfPresent(String.self, forKey: .approvalId)
+        correlationId = try body.decode(String.self, forKey: .correlationId)
+        occurredAt = try body.decode(Date.self, forKey: .occurredAt)
     }
 }
 
@@ -1701,6 +2012,21 @@ enum WatchRelayFixture {
             return Row(kind: key, data: try JSONSerialization.data(withJSONObject: value))
         }
     }
+
+    /// A snapshot body with every field the contract lets a fixture omit set to the value the
+    /// phone sends: `pending_count` is the row count and a row's `high_value` is false.
+    static func withSnapshotDefaults(_ body: Data) throws -> Data {
+        guard var object = try JSONSerialization.jsonObject(with: body) as? [String: Any],
+              let rows = object["pending"] as? [[String: Any]]
+        else { return body }
+        object["pending"] = rows.map { row in
+            var row = row
+            if row["high_value"] == nil { row["high_value"] = false }
+            return row
+        }
+        if object["pending_count"] == nil { object["pending_count"] = rows.count }
+        return try JSONSerialization.data(withJSONObject: object)
+    }
 }
 
 @Suite("Watch relay")
@@ -1712,6 +2038,20 @@ struct WatchRelayTests {
             (#"{"contract_version":1,"kind":"request","#
                 + #""body":{"request_id":"r-1","kind":"snapshot"}}"#).utf8
         )
+    }
+
+    /// The decoder both peers read with: ISO 8601 dates.
+    var decoder: JSONDecoder {
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        return decoder
+    }
+
+    /// An encoder with the relay's ISO 8601 dates, for re-encoding a decoded body.
+    var encoder: JSONEncoder {
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        return encoder
     }
 
     func snapshot(highValue ids: [String] = ["renewal_1"]) -> WatchRelayCodec.Snapshot {
@@ -1734,7 +2074,7 @@ struct WatchRelayTests {
         )
     }
 
-    /// A relay over a fixed list, a port that applies every decision, and a recorder.
+    /// A signed-out relay over a fixed list, a port that applies every decision, and a recorder.
     func makeRelay(
         _ source: WatchSnapshotSource? = nil,
         recorder: RecordingTransport = RecordingTransport(),
@@ -1756,6 +2096,24 @@ struct WatchRelayTests {
         )
     }
 
+    /// A relay with a member signed in and the sign-in's read settled.
+    func signedInRelay(
+        _ source: WatchSnapshotSource? = nil,
+        recorder: RecordingTransport = RecordingTransport(),
+        decided: OSAllocatedUnfairLock<[String]> = .init(initialState: [])
+    ) async -> WatchRelay {
+        let relay = makeRelay(source, recorder: recorder, decided: decided)
+        await relay.signedIn().value
+        return relay
+    }
+
+    /// The approval ids of one snapshot envelope's rows.
+    func approvalIds(_ envelope: Data) throws -> [String] {
+        let object = try JSONSerialization.jsonObject(with: envelope) as? [String: Any]
+        let rows = (object?["body"] as? [String: Any])?["pending"] as? [[String: Any]]
+        return (rows ?? []).compactMap { $0["approval_id"] as? String }
+    }
+
     /// Waits, a bounded number of short turns, until the condition holds.
     func eventually(_ condition: () -> Bool) async throws {
         for _ in 0..<200 where !condition() {
@@ -1763,22 +2121,27 @@ struct WatchRelayTests {
         }
     }
 
-    @Test("a signed_out event carries its kind and omits approval_id")
-    func signedOutOmitsTheApproval() throws {
+    @Test("a signed_out event decodes on the watch: its kind, a correlation id, no approval_id")
+    func signedOutDecodesOnTheWatch() throws {
         let data = try WatchRelayCodec.encode(WatchRelayCodec.signedOut(at: instant))
         let envelope = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
         #expect(envelope["contract_version"] as? Int == 1)
-        #expect(envelope["kind"] as? String == "event")
         let body = try #require(envelope["body"] as? [String: Any])
-        #expect(body["event_kind"] as? String == "signed_out")
         #expect(body["approval_id"] == nil)
         #expect(body["occurred_at"] as? String == "2026-10-31T00:00:00Z")
+        // The exact bytes the phone sends pass the watch's strict decoder.
+        let event = try decoder.decode(PeerWatchEvent.self, from: data)
+        #expect(event.kind == "event")
+        #expect(event.eventKind == WatchRelayCodec.signedOutEvent)
+        #expect(event.approvalId == nil)
+        #expect(UUID(uuidString: event.correlationId) != nil)
+        #expect(event.correlationId == event.correlationId.lowercased())
+        #expect(event.occurredAt == instant)
     }
 
     @Test("a watch request is answered with the latest snapshot")
     func aRequestRoundTripsTheSnapshot() async throws {
-        let relay = makeRelay()
-        await relay.refresh()
+        let relay = await signedInRelay()
         let reply = try #require(relay.reply(to: request))
         let envelope = try #require(JSONSerialization.jsonObject(with: reply) as? [String: Any])
         #expect(envelope["kind"] as? String == "snapshot")
@@ -1809,18 +2172,18 @@ struct WatchRelayTests {
     @Test("a sign-out drops the cached snapshot and sends an empty list and the event")
     func signOutDropsTheSnapshot() async throws {
         let recorder = RecordingTransport()
-        let relay = makeRelay(recorder: recorder)
-        await relay.refresh()
+        let relay = await signedInRelay(recorder: recorder)
         #expect(relay.reply(to: request) != nil)
         relay.signedOut(at: instant)
         #expect(relay.reply(to: request) == nil)
         #expect(relay.answer(to: ["body": request]).isEmpty)
         let last = try #require(recorder.contexts.last)
-        let body = try #require(
-            (JSONSerialization.jsonObject(with: last) as? [String: Any])?["body"] as? [String: Any]
-        )
-        #expect(body["pending_count"] as? Int == 0)
+        #expect(try approvalIds(last).isEmpty)
         #expect(recorder.userInfos.count == 1)
+        let queued = try #require(recorder.userInfos.first)
+        let event = try decoder.decode(PeerWatchEvent.self, from: queued)
+        #expect(event.eventKind == WatchRelayCodec.signedOutEvent)
+        #expect(!event.correlationId.isEmpty)
     }
 
     @Test("a sign-out while a refresh is suspended never restores or publishes the old list")
@@ -1828,37 +2191,99 @@ struct WatchRelayTests {
         let (entered, enteredSignal) = AsyncStream.makeStream(of: Void.self)
         let (release, releaseSignal) = AsyncStream.makeStream(of: Void.self)
         let previous = snapshot()
+        let suspending = OSAllocatedUnfairLock(initialState: false)
         let recorder = RecordingTransport()
-        let relay = makeRelay(WatchSnapshotSource {
-            enteredSignal.yield()
-            for await _ in release { break }
+        let relay = await signedInRelay(WatchSnapshotSource {
+            if suspending.withLock({ $0 }) {
+                enteredSignal.yield()
+                for await _ in release { break }
+            }
             return previous
         }, recorder: recorder)
+        suspending.withLock { $0 = true }
         let refresh = Task { await relay.refresh() }
         for await _ in entered { break }
         relay.signedOut(at: instant)
         releaseSignal.yield()
         await refresh.value
         #expect(relay.reply(to: request) == nil)
-        #expect(recorder.complications.isEmpty)
-        // The only context is the empty list the sign-out sent; the old list was never sent.
-        #expect(recorder.contexts.count == 1)
-        let body = try #require(
-            (JSONSerialization.jsonObject(with: recorder.contexts[0]) as? [String: Any])?["body"]
-                as? [String: Any]
+        // The sign-in's list and the sign-out's empty list; the suspended read sent nothing.
+        #expect(recorder.complications.count == 1)
+        #expect(recorder.contexts.count == 2)
+        #expect(try approvalIds(#require(recorder.contexts.last)).isEmpty)
+    }
+
+    @Test("signed out, the relay reads, caches, publishes and decides nothing")
+    func aSignedOutRelayIsInert() async throws {
+        let reads = OSAllocatedUnfairLock(initialState: 0)
+        let previous = snapshot()
+        let recorder = RecordingTransport()
+        let decided = OSAllocatedUnfairLock<[String]>(initialState: [])
+        let relay = makeRelay(WatchSnapshotSource {
+            reads.withLock { $0 += 1 }
+            return previous
+        }, recorder: recorder, decided: decided)
+        // A relay starts signed out.
+        await relay.refresh()
+        #expect(reads.withLock { $0 } == 0)
+        await relay.signedIn().value
+        #expect(reads.withLock { $0 } == 1)
+        relay.signedOut(at: instant)
+        // A later read, request or action reaches neither the source nor the port.
+        await relay.refresh()
+        let answered = await withCheckedContinuation { continuation in
+            relay.session(WCSession.default, didReceiveMessage: ["body": request]) { reply in
+                continuation.resume(returning: !reply.isEmpty)
+            }
+        }
+        relay.session(WCSession.default, didReceiveUserInfo: ["body": request])
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(!answered)
+        #expect(relay.reply(to: request) == nil)
+        #expect(reads.withLock { $0 } == 1)
+        #expect(recorder.contexts.count == 2)
+        #expect(try approvalIds(#require(recorder.contexts.last)).isEmpty)
+        let refused = await relay.apply(
+            WatchRelayCodec.Action(actionId: "a-1", approvalId: "renewal_1", decision: .approved)
         )
-        #expect(body["pending_count"] as? Int == 0)
+        #expect(refused.outcome == .rejected(reason: .notPermitted, code: "UNAUTHENTICATED"))
+        #expect(decided.withLock { $0 }.isEmpty)
+    }
+
+    @Test("a sign-out while the session is inactive is sent once it activates, before any list")
+    func aSignOutWaitsForTheActivation() async throws {
+        let reads = OSAllocatedUnfairLock(initialState: 0)
+        let previous = snapshot()
+        let recorder = RecordingTransport(activated: false)
+        let relay = await signedInRelay(WatchSnapshotSource {
+            reads.withLock { $0 += 1 }
+            return previous
+        }, recorder: recorder)
+        relay.signedOut(at: instant)
+        #expect(recorder.userInfos.isEmpty && recorder.contexts.isEmpty)
+        recorder.setActivated(true)
+        relay.session(WCSession.default, activationDidCompleteWith: .activated, error: nil)
+        let queued = try #require(recorder.userInfos.first)
+        let event = try decoder.decode(PeerWatchEvent.self, from: queued)
+        #expect(event.eventKind == WatchRelayCodec.signedOutEvent)
+        await relay.refresh()
+        relay.session(WCSession.default, activationDidCompleteWith: .activated, error: nil)
+        try await Task.sleep(for: .milliseconds(100))
+        // One event; the only context is the empty list, and no member's list was read again.
+        #expect(recorder.userInfos.count == 1)
+        #expect(recorder.contexts.count == 1)
+        #expect(try approvalIds(#require(recorder.contexts.first)).isEmpty)
+        #expect(reads.withLock { $0 } == 1)
     }
 
     @Test("a request refreshes even when the cache is empty, and a sign-in refills it")
     func anEmptyCacheRecovers() async throws {
         let failing = OSAllocatedUnfairLock(initialState: true)
         let fixed = snapshot()
-        let relay = makeRelay(WatchSnapshotSource {
+        let relay = await signedInRelay(WatchSnapshotSource {
             if failing.withLock({ $0 }) { throw CancellationError() }
             return fixed
         })
-        await relay.refresh()
         #expect(relay.reply(to: request) == nil)
         failing.withLock { $0 = false }
         let reply = await withCheckedContinuation { continuation in
@@ -1875,10 +2300,38 @@ struct WatchRelayTests {
         #expect(relay.reply(to: request) != nil)
     }
 
+    @Test("of two reads, the one started last wins, whichever finishes last")
+    func theNewerReadWins() async throws {
+        let (entered, enteredSignal) = AsyncStream.makeStream(of: Void.self)
+        let (release, releaseSignal) = AsyncStream.makeStream(of: Void.self)
+        let older = snapshot(highValue: ["renewal_old"])
+        let newer = snapshot(highValue: ["renewal_new"])
+        let calls = OSAllocatedUnfairLock(initialState: 0)
+        let recorder = RecordingTransport()
+        let relay = await signedInRelay(WatchSnapshotSource {
+            let call = calls.withLock { count in
+                count += 1
+                return count
+            }
+            guard call == 2 else { return newer }
+            enteredSignal.yield()
+            for await _ in release { break }
+            return older
+        }, recorder: recorder)
+        let first = Task { await relay.refresh() }
+        for await _ in entered { break }
+        await relay.refresh()
+        releaseSignal.yield()
+        await first.value
+        let reply = try #require(relay.reply(to: request))
+        #expect(try approvalIds(reply) == ["renewal_new"])
+        #expect(try recorder.contexts.map(approvalIds) == [["renewal_new"], ["renewal_new"]])
+    }
+
     @Test("an action is applied once; a repeat is answered already applied")
     func anActionIsAppliedOnce() async throws {
         let decided = OSAllocatedUnfairLock<[String]>(initialState: [])
-        let relay = makeRelay(decided: decided)
+        let relay = await signedInRelay(decided: decided)
         let id = "6f1c6b1e-9f8a-4a43-8a7e-0b8c2f7d4e11"
         let action = WatchRelayCodec.Action(actionId: id, approvalId: "renewal_1",
                                             decision: .approved)
@@ -1890,10 +2343,55 @@ struct WatchRelayTests {
         #expect(decided.withLock { $0 } == [id])
     }
 
+    @Test("a repeat of an action in flight waits: both get the refusal and its correlation id")
+    func aRepeatInFlightGetsTheFirstOutcome() async throws {
+        let (entered, enteredSignal) = AsyncStream.makeStream(of: Void.self)
+        let (release, releaseSignal) = AsyncStream.makeStream(of: Void.self)
+        let calls = OSAllocatedUnfairLock(initialState: 0)
+        let fixed = snapshot()
+        let now = instant
+        let relay = WatchRelay(
+            source: WatchSnapshotSource { fixed },
+            decisions: WatchDecisionPort { action in
+                calls.withLock { $0 += 1 }
+                enteredSignal.yield()
+                for await _ in release { break }
+                return WatchRelayCodec.Reply(
+                    actionId: action.actionId,
+                    outcome: .rejected(reason: .notPermitted, code: "POLICY_BLOCKED"),
+                    correlationId: "c-blocked", decidedAt: now
+                )
+            },
+            now: { now },
+            transport: RecordingTransport().transport
+        )
+        await relay.signedIn().value
+        let action = WatchRelayCodec.Action(
+            actionId: "6f1c6b1e-9f8a-4a43-8a7e-0b8c2f7d4e11", approvalId: "renewal_1",
+            decision: .approved
+        )
+        let first = Task { await relay.apply(action) }
+        for await _ in entered { break }
+        let repeated = Task { await relay.apply(action) }
+        try await Task.sleep(for: .milliseconds(100))
+        releaseSignal.yield()
+        let original = await first.value
+        let second = await repeated.value
+        let blocked = WatchRelayCodec.Outcome.rejected(
+            reason: .notPermitted, code: "POLICY_BLOCKED"
+        )
+        #expect(original.outcome == blocked && second.outcome == blocked)
+        #expect(original.correlationId == "c-blocked" && second.correlationId == "c-blocked")
+        #expect(calls.withLock { $0 } == 1)
+        // Settled, the id is remembered: a later repeat gets the same refusal at once.
+        #expect(await relay.apply(action) == original)
+        #expect(calls.withLock { $0 } == 1)
+    }
+
     @Test("the applied set keeps the last 64 action ids")
     func theAppliedSetIsBounded() async {
         let decided = OSAllocatedUnfairLock<[String]>(initialState: [])
-        let relay = makeRelay(decided: decided)
+        let relay = await signedInRelay(decided: decided)
         for index in 0...WatchRelay.maxAppliedActions {
             let action = WatchRelayCodec.Action(actionId: "a-\(index)", approvalId: "renewal_1",
                                                 decision: .declined)
@@ -1912,7 +2410,7 @@ struct WatchRelayTests {
 
     @Test("an action message is answered with its reply envelope, once it is applied")
     func anActionMessageGetsItsReply() async throws {
-        let relay = makeRelay()
+        let relay = await signedInRelay()
         let message = ["body": action("8c5d1f7e-2a4b-4c6d-9e8f-1a2b3c4d5e6f")]
         let reply = await withCheckedContinuation { continuation in
             relay.session(WCSession.default, didReceiveMessage: message) { reply in
@@ -1930,7 +2428,7 @@ struct WatchRelayTests {
     @Test("a queued action is applied and its reply is queued back")
     func aQueuedActionIsRepliedByUserInfo() async throws {
         let recorder = RecordingTransport()
-        let relay = makeRelay(recorder: recorder)
+        let relay = await signedInRelay(recorder: recorder)
         relay.session(WCSession.default,
                       didReceiveUserInfo: ["body": action("1b2c3d4e-5f60-4a71-8b92-a3b4c5d6e7f8")])
         try await eventually { !recorder.userInfos.isEmpty }
@@ -1942,10 +2440,10 @@ struct WatchRelayTests {
     @Test("a queued request refreshes the snapshot the application context carries")
     func aQueuedRequestRefreshesTheContext() async throws {
         let recorder = RecordingTransport()
-        let relay = makeRelay(recorder: recorder)
+        let relay = await signedInRelay(recorder: recorder)
         relay.session(WCSession.default, didReceiveUserInfo: ["body": request])
-        try await eventually { !recorder.contexts.isEmpty }
-        #expect(recorder.contexts.count == 1)
+        try await eventually { recorder.contexts.count == 2 }
+        #expect(recorder.contexts.count == 2)
         #expect(relay.reply(to: request) != nil)
     }
 
@@ -1956,10 +2454,9 @@ struct WatchRelayTests {
             snapshot(highValue: ["renewal_1"]), snapshot(highValue: ["renewal_1"]),
             snapshot(highValue: ["renewal_1", "renewal_2"]),
         ])
-        let relay = makeRelay(WatchSnapshotSource {
+        let relay = await signedInRelay(WatchSnapshotSource {
             lists.withLock { $0.removeFirst() }
         }, recorder: recorder)
-        await relay.refresh()
         await relay.refresh()
         #expect(recorder.complications.count == 1)
         await relay.refresh()
@@ -1969,8 +2466,7 @@ struct WatchRelayTests {
 
     @Test("every watch message gets one reply, empty when nothing answers it")
     func everyMessageGetsAReply() async {
-        let relay = makeRelay(WatchSnapshotSource { throw CancellationError() })
-        await relay.refresh()
+        let relay = await signedInRelay(WatchSnapshotSource { throw CancellationError() })
         #expect(relay.answer(to: [:]).isEmpty)
         #expect(relay.answer(to: ["body": Data("{}".utf8)]).isEmpty)
         #expect(relay.answer(to: ["body": request]).isEmpty)
@@ -1978,8 +2474,6 @@ struct WatchRelayTests {
 
     @Test("a snapshot without pending_count counts its rows, as the watch decodes it")
     func aSnapshotWithoutACountCountsItsRows() throws {
-        let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .iso8601
         let body = Data(
             (#"{"generated_at":"2026-12-09T09:00:00Z","pending":[{"approval_id":"renewal_1","#
                 + #""short_label":"Renewal","deadline":"4001-01-01T00:00:00Z","#
@@ -1989,19 +2483,30 @@ struct WatchRelayTests {
         #expect(snapshot.pendingCount == 1)
     }
 
+    @Test("a row without high_value is not high-value, as the watch decodes it")
+    func aRowWithoutHighValueIsNotHighValue() throws {
+        let body = Data(
+            (#"{"generated_at":"2026-12-09T09:00:00Z","pending_count":1,"#
+                + #""pending":[{"approval_id":"renewal_1","short_label":"Renewal","#
+                + #""deadline":"4001-01-01T00:00:00Z","status":"pending"}]}"#).utf8
+        )
+        let snapshot = try decoder.decode(WatchRelayCodec.Snapshot.self, from: body)
+        #expect(snapshot.pending.map(\.highValue) == [false])
+        let defaulted = try WatchRelayFixture.withSnapshotDefaults(body)
+        try expectSameJSON(encoder.encode(snapshot), defaulted)
+    }
+
     @Test("the shared fixture decodes and re-encodes every kind it carries")
     func theSharedFixtureRoundTrips() throws {
         let rows = try WatchRelayFixture.rows()
         #expect(!rows.isEmpty)
-        let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .iso8601
-        let encoder = JSONEncoder()
-        encoder.dateEncodingStrategy = .iso8601
         for row in rows {
             let envelope = try #require(
                 JSONSerialization.jsonObject(with: row.data) as? [String: Any]
             )
             #expect(envelope["contract_version"] as? Int == 1)
+            // The envelope's own discriminator names its row: a mislabelled envelope fails here.
+            #expect(envelope["kind"] as? String == row.kind)
             let body = try JSONSerialization.data(withJSONObject: envelope["body"] ?? [:])
             switch row.kind {
             case "request":
@@ -2017,11 +2522,12 @@ struct WatchRelayTests {
             case "snapshot":
                 let value = try decoder.decode(WatchRelayCodec.Snapshot.self, from: body)
                 try expectSameJSON(
-                    encoder.encode(value), body, defaults: ["pending_count": value.pending.count]
+                    encoder.encode(value), WatchRelayFixture.withSnapshotDefaults(body)
                 )
             case "event":
                 let value = try decoder.decode(WatchRelayCodec.Event.self, from: body)
                 try expectSameJSON(encoder.encode(value), body)
+                _ = try decoder.decode(PeerWatchEvent.self, from: row.data)
             case "reply":
                 let value = try decoder.decode(WatchRelayCodec.Reply.self, from: body)
                 try expectSameJSON(encoder.encode(value), body)
@@ -2031,18 +2537,15 @@ struct WatchRelayTests {
         }
     }
 
-    /// The phone's encoding of a body carries exactly the fixture's keys and values: both sides
-    /// are re-serialised with sorted keys and compared byte for byte. A key in `defaults` is one
-    /// the contract lets a fixture omit; when the fixture omits it, the phone sends that value.
-    func expectSameJSON(_ encoded: Data, _ fixture: Data, defaults: [String: Int] = [:]) throws {
-        func canonical(_ object: Any) throws -> Data {
-            try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])
+    /// The phone's encoding of a body carries exactly the expected keys and values: both sides
+    /// are re-serialised with sorted keys and compared byte for byte.
+    func expectSameJSON(_ encoded: Data, _ expected: Data) throws {
+        func canonical(_ data: Data) throws -> Data {
+            try JSONSerialization.data(
+                withJSONObject: JSONSerialization.jsonObject(with: data), options: [.sortedKeys]
+            )
         }
-        var expected = try #require(JSONSerialization.jsonObject(with: fixture) as? [String: Any])
-        for (key, value) in defaults where expected[key] == nil {
-            expected[key] = value
-        }
-        #expect(try canonical(JSONSerialization.jsonObject(with: encoded)) == canonical(expected))
+        #expect(try canonical(encoded) == canonical(expected))
     }
 }
 '''

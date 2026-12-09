@@ -374,6 +374,8 @@ code = '''
 // - `LoansCallbacks`: the loans feature's cross-feature intents
 // - `LoansRoute`: shows one loans destination
 // - `LoanRenewalRow`: one pending renewal the loans list links to
+// - `LoanRenewalsState`: the pending renewals' load state beside the desk
+// - `LoansListContent`: what the loans root shows for the desk and the renewals
 // - `LoansListRoute`: the loans tab root: the desk's loans and the renewals awaiting a decision
 // - `LoanDetailScreen`: the screen a loan row or a loan notification opens
 // - `requiresSignIn`: whether a failed read means the session must sign in again
@@ -503,13 +505,117 @@ struct LoanRenewalRow: Identifiable, Equatable, Sendable {
     let requested: UiText
 }
 
+/// The pending renewals beside the desk: still loading, the rows of the last loaded value, or a
+/// read that failed before any rows loaded.
+///
+/// Created_on: 9th-Dec-2026
+/// Created_by: Rusty
+/// Updated_on: N/A
+/// Updated_by: N/A
+/// Reviewed_by: Tech Lead
+/// Review_date: N/A
+/// Domain_expert: Product Owner
+/// Related_tickets: N/A
+enum LoanRenewalsState: Equatable {
+    /// No value has arrived yet.
+    case loading
+
+    /// The rows of the last loaded value.
+    case rows([LoanRenewalRow])
+
+    /// The read failed before any rows loaded.
+    case failed(SdkError)
+
+    /// The state after a failed read: rows already shown stay, and otherwise the failure is kept,
+    /// so it is reported instead of an empty list.
+    ///
+    /// Parameters:
+    /// - `error`: the read's failure.
+    ///
+    /// Returns: the rows already shown, or the failure.
+    ///
+    /// Created_on: 9th-Dec-2026
+    /// Created_by: Rusty
+    /// Updated_on: N/A
+    /// Updated_by: N/A
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: Product Owner
+    /// Related_tickets: N/A
+    func failing(with error: SdkError) -> LoanRenewalsState {
+        if case .rows = self { return self }
+        return .failed(error)
+    }
+}
+
+/// What the loans root shows for one desk value and one renewals state.
+///
+/// Purpose: the empty-state copy says there are no loans and no renewals, so it needs both reads
+/// to have loaded empty. A desk failure is shown as itself; with no loans, a renewals read that
+/// failed before any rows loaded is shown as its failure and one still loading as progress, never
+/// as the empty state; loans are listed whatever the renewals state.
+///
+/// Created_on: 9th-Dec-2026
+/// Created_by: Rusty
+/// Updated_on: N/A
+/// Updated_by: N/A
+/// Reviewed_by: Tech Lead
+/// Review_date: N/A
+/// Domain_expert: Product Owner
+/// Related_tickets: N/A
+enum LoansListContent: Equatable {
+    /// A read is still loading and nothing can be shown yet.
+    case loading
+
+    /// A read failed and nothing loaded: the failure is shown, never the empty state.
+    case failed(SdkError)
+
+    /// Both reads loaded empty.
+    case empty
+
+    /// The loan rows, then the renewal rows.
+    case rows(loans: [LoanRowUiModel], renewals: [LoanRenewalRow])
+
+    /// Resolves the content from the desk value and the renewals state.
+    ///
+    /// Parameters:
+    /// - `desk`: the desk's last value, or nil before the first.
+    /// - `renewals`: the pending renewals' state.
+    ///
+    /// Returns: the one content the list shows.
+    ///
+    /// Created_on: 9th-Dec-2026
+    /// Created_by: Rusty
+    /// Updated_on: N/A
+    /// Updated_by: N/A
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: Product Owner
+    /// Related_tickets: N/A
+    static func resolve(desk: LoanDeskUpdate?, renewals: LoanRenewalsState) -> LoansListContent {
+        switch (desk, renewals) {
+        case (nil, _):
+            .loading
+        case (.failed(let error)?, _):
+            .failed(error)
+        case (.rows(let loans)?, .rows(let rows)):
+            loans.isEmpty && rows.isEmpty ? .empty : .rows(loans: loans, renewals: rows)
+        case (.rows(let loans)?, .failed(let error)):
+            loans.isEmpty ? .failed(error) : .rows(loans: loans, renewals: [])
+        case (.rows(let loans)?, .loading):
+            loans.isEmpty ? .loading : .rows(loans: loans, renewals: [])
+        }
+    }
+}
+
 /// The loans tab root: the desk's loans, then the renewals awaiting the member's decision.
 ///
 /// Purpose: every loan row is mapped once by `LoanUiMapper` and drawn by `LoanRow`, so the list
 /// formats nothing in `body`. A loan row hands its loan id to the shell through `onOpenLoan`,
 /// which opens the loan's detail; a pending renewal row hands its approval id through
-/// `onNavigateToRenewal`. A failed desk read shows the mapped failure, never the empty-state
-/// copy, and an expired session asks for sign-in through `onSignInRequired`.
+/// `onNavigateToRenewal`. A failed desk read, or a renewals read that failed before any rows
+/// loaded while the desk has no loans, shows the mapped failure, never the empty-state copy, and
+/// an expired session asks for sign-in through `onSignInRequired`.
 ///
 /// Created_on: 8th-Dec-2026
 /// Created_by: Rusty
@@ -522,7 +628,7 @@ struct LoanRenewalRow: Identifiable, Equatable, Sendable {
 struct LoansListRoute: View {
     @SwiftUI.Environment(\.theme) private var theme
     @State private var desk: LoanDeskUpdate?
-    @State private var renewals: [LoanRenewalRow] = []
+    @State private var renewals: LoanRenewalsState = .loading
     let dependencies: LoansDependencies
     let callbacks: LoansCallbacks
 
@@ -553,43 +659,42 @@ struct LoansListRoute: View {
     @ViewBuilder
     private var content: some View {
         Group {
-            switch desk {
-            case nil:
+            switch LoansListContent.resolve(desk: desk, renewals: renewals) {
+            case .loading:
                 ProgressView()
-            case .failed(let error)?:
-                // The read failed: the member is told why, never that there are no loans.
+            case .failed(let error):
+                // A read failed: the member is told why, never that there are no loans. Each
+                // stream recovers by itself, so the view offers no retry.
                 ErrorView(
                     message: ErrorMessageMapper.live.text(for: error), retryable: false,
                     onRetry: {}
                 )
-            case .rows(let loans)?:
-                if loans.isEmpty, renewals.isEmpty {
-                    EmptyState(message: .resource("loans_list_empty", bundle: .module))
-                } else {
-                    List {
-                        ForEach(loans) { loan in
-                            Button {
-                                callbacks.onOpenLoan(loan.id)
-                            } label: {
-                                LoanRow(model: loan)
-                            }
-                            .accessibilityIdentifier(LoansTags.loanRow)
+            case .empty:
+                EmptyState(message: .resource("loans_list_empty", bundle: .module))
+            case .rows(let loans, let renewalRows):
+                List {
+                    ForEach(loans) { loan in
+                        Button {
+                            callbacks.onOpenLoan(loan.id)
+                        } label: {
+                            LoanRow(model: loan)
                         }
-                        if !renewals.isEmpty {
-                            Section {
-                                ForEach(renewals) { renewal in
-                                    Button {
-                                        callbacks.onNavigateToRenewal(renewal.id)
-                                    } label: {
-                                        AmountRow(
-                                            amount: renewal.requested,
-                                            label: .resource("loans_renewal_open", bundle: .module)
-                                        )
-                                    }
+                        .accessibilityIdentifier(LoansTags.loanRow)
+                    }
+                    if !renewalRows.isEmpty {
+                        Section {
+                            ForEach(renewalRows) { renewal in
+                                Button {
+                                    callbacks.onNavigateToRenewal(renewal.id)
+                                } label: {
+                                    AmountRow(
+                                        amount: renewal.requested,
+                                        label: .resource("loans_renewal_open", bundle: .module)
+                                    )
                                 }
-                            } header: {
-                                Text(UiText.resource("loans_renewals_header", bundle: .module))
                             }
+                        } header: {
+                            Text(UiText.resource("loans_renewals_header", bundle: .module))
                         }
                     }
                 }
@@ -615,15 +720,17 @@ struct LoansListRoute: View {
             case .loading:
                 break
             case .loaded(let pending):
-                renewals = pending.filter { $0.kind == .renew }.map { approval in
+                renewals = .rows(pending.filter { $0.kind == .renew }.map { approval in
                     LoanRenewalRow(
                         id: approval.approvalId,
                         requested: dependencies.mapper.requested(approval.requestedAt)
                     )
-                }
+                })
             case .failed(let error):
-                // The desk row above reports the failure; the rows already shown stay.
+                // The rows already shown stay; a failure before any rows is kept, so the list
+                // reports it instead of the empty state.
                 if requiresSignIn(error) { callbacks.onSignInRequired() }
+                renewals = renewals.failing(with: error)
             }
         }
     }

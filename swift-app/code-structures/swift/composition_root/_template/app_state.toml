@@ -103,8 +103,9 @@ final class AppState {
     private func observePreferences() async {
         for await preferences in dependencies.preferences.preferences {
             guard !Task.isCancelled else { return }
-            if !hasPreferences, !hasChosenTab {
-                selectedTab = preferences.lastTopLevelDestination
+            if !hasPreferences {
+                if !hasChosenTab { selectedTab = preferences.lastTopLevelDestination }
+                signInRequired = signInRequired || preferences.signInRequired
             }
             self.preferences = preferences
             self.hasPreferences = true
@@ -395,7 +396,9 @@ import {Project}Sdk
 /// start-failure gate, since the SDK that never received `initialize(config:)` stays idle.
 ///
 /// Sign-in: `requireSignIn()` drops the stack, the onboarding stack and the pending route of the
-/// session that ended, and a finished sign-in asks the watch relay for the new member's list.
+/// session that ended and stores the requirement, so a relaunch keeps the sign-in gate until a
+/// finished sign-in clears it. The watch relay is told each change of the member: signed in once
+/// the first run finished with no sign-in required, signed out by `requireSignIn()`.
 ///
 /// Navigation: `path` is the app's only stack. A feature pushes a typed route through `open(_:)`;
 /// a notification stores its route until the shell is active, and `consumePendingRoute()` clears it
@@ -445,6 +448,15 @@ final class AppState {
     /// The phone half of the watch relay; nil until the SDK first reports ready, and for a graph
     /// with no snapshot port (a fixture or a test).
     private var watchRelay: WatchRelay?
+
+    /// Whether the watch relay was last told a member is signed in, so each change is told once.
+    private var watchMemberSignedIn = false
+
+    /// Whether a member is signed in: the first preference value arrived, the first run finished
+    /// and no sign-in is required.
+    var isMemberSignedIn: Bool {
+        hasPreferences && preferences.onboardingCompleted && !signInRequired
+    }
 
     /// Builds the shell state over the app's graph.
     ///
@@ -508,9 +520,11 @@ final class AppState {
     private func observePreferences() async {
         for await preferences in dependencies.preferences.preferences {
             guard !Task.isCancelled else { return }
-            // The first value restores the last tab, unless a launch already chose one.
-            if !hasPreferences, !hasChosenTab {
-                selectedTab = preferences.lastTopLevelDestination
+            // The first value restores the last tab, unless a launch already chose one, and the
+            // sign-in requirement a previous launch stored.
+            if !hasPreferences {
+                if !hasChosenTab { selectedTab = preferences.lastTopLevelDestination }
+                signInRequired = signInRequired || preferences.signInRequired
             }
             self.preferences = preferences
             self.hasPreferences = true
@@ -653,7 +667,8 @@ final class AppState {
         return pendingRoute
     }
 
-    /// Resolves the shell gate from all six typed inputs and consumes any pending route once ready.
+    /// Resolves the shell gate from all six typed inputs, consumes any pending route once ready
+    /// and tells the watch relay when the signed-in member changed.
     ///
     /// Created_on: 31st-Oct-2026
     /// Created_by: Rusty
@@ -674,6 +689,19 @@ final class AppState {
         )
         if gate == .ready || gate == .offline, let route = consumePendingRoute() {
             open(route)
+        }
+        reportMemberToWatch()
+    }
+
+    /// Tells the watch relay a member signed in or out, once per change: a signed-out relay
+    /// reads, publishes and decides nothing, so a stale list never reaches the watch.
+    private func reportMemberToWatch() {
+        guard let watchRelay, isMemberSignedIn != watchMemberSignedIn else { return }
+        watchMemberSignedIn = isMemberSignedIn
+        if watchMemberSignedIn {
+            watchRelay.signedIn()
+        } else {
+            watchRelay.signedOut(at: dependencies.now())
         }
     }
 
@@ -732,7 +760,8 @@ final class AppState {
 
     /// Starts the watch relay once, the first time the SDK reports ready: `initialize(config:)`
     /// has returned, so the relay's first snapshot read reaches an initialised SDK, and no SDK
-    /// surface is read at launch for it.
+    /// surface is read at launch for it. The relay starts signed out; the gate's recompute tells
+    /// it about a signed-in member.
     ///
     /// Created_on: 8th-Dec-2026
     /// Created_by: Rusty
@@ -752,11 +781,14 @@ final class AppState {
         watchRelay = relay
     }
 
-    /// Marks the session as needing sign-in and tells the watch, stamped by the injected clock.
+    /// Marks the session as needing sign-in, stores the requirement and tells the watch.
     ///
     /// Purpose: the next member must not inherit the previous session's navigation, so the
     /// stack, the onboarding stack and any route a notification queued for that session are
-    /// dropped before the gate moves to sign-in.
+    /// dropped before the gate moves to sign-in. The requirement is stored, so a relaunch after an
+    /// expired session or a deleted account lands on sign-in, never on the tabs; only a finished
+    /// sign-in clears it. The watch relay is told through the gate's recompute, stamped by the
+    /// injected clock.
     ///
     /// Created_on: 8th-Dec-2026
     /// Created_by: Rusty
@@ -771,24 +803,24 @@ final class AppState {
         path = []
         onboardingPath = []
         pendingRoute = nil
-        watchRelay?.signedOut(at: dependencies.now())
         recomputeGate()
+        Task { await dependencies.preferences.setSignInRequired(true) }
     }
 
     /// The callbacks the onboarding destination builder needs: each step is pushed onto the
-    /// shell's onboarding stack, and a verified code marks onboarding complete, clears the
-    /// sign-in requirement, which moves the gate to the tabs, and asks the watch relay for the
-    /// new member's list.
+    /// shell's onboarding stack, and a verified code marks onboarding complete and clears the
+    /// stored sign-in requirement, which moves the gate to the tabs and tells the watch relay
+    /// the new member signed in.
     var onboardingCallbacks: OnboardingCallbacks {
         OnboardingCallbacks(
             onNavigate: { self.onboardingPath.append($0) },
             onFinished: {
                 Task {
                     await self.dependencies.preferences.setOnboardingCompleted(true)
+                    await self.dependencies.preferences.setSignInRequired(false)
                     self.signInRequired = false
                     self.onboardingPath = []
                     self.recomputeGate()
-                    self.watchRelay?.signedIn()
                 }
             }
         )
@@ -846,13 +878,14 @@ enum AppEvent: Sendable {
 
 [test_example]
 path = "Tests/{Project}AppShellTests/AppStateTests.swift"
-rule = "requireSignIn leaves no path, onboarding path or pending route of the ended session; a configuration failure before initialize shows the start-failure gate and a recheck keeps it; the stored appearance maps to the scene's color scheme; the watch list carries no deadline, five rows at most and the full count; a watch approval of a priced request is refused while a free one and a decline apply; an SDK refusal keeps its code; the Call Directory adapter finds its extension by the extension point and logs one line when it is missing"
+rule = "requireSignIn leaves no path, onboarding path or pending route of the ended session and stores the requirement, so a relaunch with the SDK ready and the first run finished still lands on the sign-in gate until a finished sign-in clears it; a configuration failure before initialize shows the start-failure gate and a recheck keeps it; the stored appearance maps to the scene's color scheme; the watch list carries no deadline, five rows at most and the full count; a watch approval of a priced request is refused while a free one and a decline apply; while the member's device-credential choice is on every watch approval is refused with POLICY_BLOCKED and the surface never approves, while a decline still applies; an SDK refusal keeps its code; the relay's signed-out refusal code is the registry's UNAUTHENTICATED; the Call Directory adapter finds its extension by the extension point and logs one line when it is missing; the DeviceActivity adapter starts the hold-reminder activity every day from midnight to the last minute with one threshold after the member's minutes, each start preceded by a stop that lifts the shield"
 code = '''
 // Tests/{Project}AppShellTests/AppStateTests.swift
 // # AppStateTests.swift
-// Declares `AppStateTests` for {Project}AppShellTests: the sign-in gate's clean slate, the
-// start-failure gate, the applied appearance, the watch list and decisions the shell builds, and
-// the Call Directory adapter's extension lookup.
+// Declares `AppStateTests` for {Project}AppShellTests: the sign-in gate's clean slate and its
+// stored requirement across a relaunch, the start-failure gate, the applied appearance, the watch
+// list and decisions the shell builds, the Call Directory adapter's extension lookup and the
+// DeviceActivity adapter's daily schedule.
 //
 // ## Provides
 // - `AppStateTests`: the shell state and shell adapter suite
@@ -861,6 +894,7 @@ code = '''
 // - `Sources/{Project}AppShell/AppState.swift`: the state under test
 // - `Sources/{Project}AppShell/AppDependencies.swift`: the watch ports under test
 // - `Sources/{Project}AppShell/Platform/CallDirectoryReloader.swift`: the adapter under test
+// - `Sources/{Project}AppShell/Platform/HoldActivityScheduler.swift`: the adapter under test
 //
 // ## Architecture Layer: Testing
 // ## Bounded Context: application
@@ -876,13 +910,17 @@ code = '''
 // Domain_expert: iOS Platform Lead
 // Related_tickets: N/A
 //
+import DeviceActivity
 import Foundation
 import SwiftUI
 import Testing
+import struct os.OSAllocatedUnfairLock
 import {Project}CoreCommon
+import {Project}CorePreferences
 import {Project}CoreSurface
 import {Project}CoreTesting
 import {Project}Sdk
+import {Project}FeatureRenewalsExtension
 import {Project}SdkTestingSurfaces
 @testable import {Project}AppShell
 
@@ -909,6 +947,43 @@ struct AppStateTests {
         #expect(state.path.isEmpty)
         #expect(state.onboardingPath.isEmpty)
         #expect(state.pendingRoute == nil)
+    }
+
+    @Test("a sign-in requirement survives a relaunch until a finished sign-in clears it")
+    func theSignInRequirementSurvivesARelaunch() async throws {
+        let suite = "test.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(true, forKey: PreferenceKeys.onboardingCompleted)
+        /// One launch: a new state over the same stored suite, with the SDK ready.
+        func launch() -> (state: AppState, observer: Task<Void, Never>) {
+            let state = AppState(dependencies: .test(
+                preferences: UserDefaultsPreferencesRepository(defaults: defaults),
+                sdkState: .fixed(.ready)
+            ))
+            return (state, Task { await state.observe() })
+        }
+        let first = launch()
+        try await eventually { first.state.gate == .ready }
+        #expect(first.state.isMemberSignedIn)
+        first.state.requireSignIn()
+        #expect(first.state.gate == .firstRun)
+        try await eventually { defaults.bool(forKey: PreferenceKeys.signInRequired) }
+        first.observer.cancel()
+        // The SDK is ready and the first run finished, yet the relaunch keeps the sign-in gate.
+        let second = launch()
+        try await eventually { second.state.gate != .loading }
+        #expect(second.state.gate == .firstRun)
+        #expect(!second.state.isMemberSignedIn)
+        second.state.onboardingCallbacks.onFinished()
+        try await eventually { second.state.gate == .ready }
+        #expect(second.state.isMemberSignedIn)
+        #expect(!defaults.bool(forKey: PreferenceKeys.signInRequired))
+        second.observer.cancel()
+        let third = launch()
+        defer { third.observer.cancel() }
+        try await eventually { third.state.gate != .loading }
+        #expect(third.state.gate == .ready)
     }
 
     @Test("a configuration failure before initialize shows the start-failure gate, not loading")
@@ -969,7 +1044,8 @@ struct AppStateTests {
         )
         let now = instant
         let port = AppDependencies.makeWatchDecisions(
-            circulation: LiveApprovalsSurface(approvals: approvals), now: { now }
+            circulation: LiveApprovalsSurface(approvals: approvals),
+            userRequiresCredential: { false }, now: { now }
         )
         let refused = await port.decide(
             .init(actionId: "a-1", approvalId: priced.rawValue, decision: .approved)
@@ -987,6 +1063,47 @@ struct AppStateTests {
         #expect(await approvals.denyCalls == [priced])
     }
 
+    @Test("with the device-credential choice on, a watch approval is refused; a decline applies")
+    func theCredentialChoiceRefusesWatchApprovals() async throws {
+        let free = try ApprovalId(validating: "renewal_free")
+        let now = instant
+        for requiresCredential in [true, false] {
+            let approvals = FakeApprovals()
+            await approvals.emitApproval(
+                approvalId: free, runId: nil, kind: .renew, amount: nil, summary: "Renewal",
+                requestedAt: requested
+            )
+            let port = AppDependencies.makeWatchDecisions(
+                circulation: LiveApprovalsSurface(approvals: approvals),
+                userRequiresCredential: { requiresCredential }, now: { now }
+            )
+            let approved = await port.decide(
+                .init(actionId: "a-5", approvalId: free.rawValue, decision: .approved)
+            )
+            if requiresCredential {
+                let blocked = WatchRelayCodec.Outcome.rejected(
+                    reason: .notPermitted, code: "POLICY_BLOCKED"
+                )
+                #expect(approved.outcome == blocked)
+                #expect(await approvals.approveCalls.isEmpty)
+                let declined = await port.decide(
+                    .init(actionId: "a-6", approvalId: free.rawValue, decision: .declined)
+                )
+                #expect(declined.outcome == .applied)
+                #expect(await approvals.denyCalls == [free])
+            } else {
+                #expect(approved.outcome == .applied)
+                #expect(await approvals.approveCalls == [free])
+            }
+        }
+    }
+
+    @Test("the relay's signed-out refusal carries the registry's UNAUTHENTICATED code")
+    func theSignedOutRefusalUsesTheRegistryCode() {
+        #expect(WatchRelayCodec.signedOutCode == ErrorCodes.unauthenticated.rawValue)
+        #expect(AppDependencies.watchReason(for: ErrorCodes.unauthenticated) == .notPermitted)
+    }
+
     @Test("an SDK refusal keeps its registry code with the reason it names")
     func anSdkRefusalKeepsItsCode() async throws {
         let approvals = FakeApprovals()
@@ -998,7 +1115,8 @@ struct AppStateTests {
         await approvals.failNextWithConflict(code: ErrorCodes.renewalTimeBoxEnded)
         let now = instant
         let port = AppDependencies.makeWatchDecisions(
-            circulation: LiveApprovalsSurface(approvals: approvals), now: { now }
+            circulation: LiveApprovalsSurface(approvals: approvals),
+            userRequiresCredential: { false }, now: { now }
         )
         let reply = await port.decide(
             .init(actionId: "a-4", approvalId: id.rawValue, decision: .declined)
@@ -1020,6 +1138,46 @@ struct AppStateTests {
         let reloader = CallDirectoryReloader(logger: logger, plugIns: empty)
         await #expect(throws: (any Error).self) { try await reloader.reloadDirectory() }
         #expect(logger.entries.map(\.event) == [LogEvents.callDirectoryReloadFailed])
+    }
+
+    @Test("the scheduler monitors the selection daily with the member's minutes; a stop lifts it")
+    func theSchedulerMonitorsTheSelectionDaily() async throws {
+        let calls = OSAllocatedUnfairLock(initialState: [String]())
+        let schedules = OSAllocatedUnfairLock(
+            initialState: [(start: DateComponents, end: DateComponents, repeats: Bool)]()
+        )
+        let thresholds = OSAllocatedUnfairLock(initialState: [DateComponents]())
+        let scheduler = HoldActivityScheduler(
+            begin: { activity, schedule, events in
+                let call = "start \(activity.rawValue) \(events.count)"
+                let interval = (schedule.intervalStart, schedule.intervalEnd, schedule.repeats)
+                let name = DeviceActivityEvent.Name(HoldReminderSchedule.thresholdEventName)
+                let threshold = events[name]?.threshold ?? DateComponents()
+                calls.withLock { $0.append(call) }
+                schedules.withLock { $0.append(interval) }
+                thresholds.withLock { $0.append(threshold) }
+            },
+            end: { activities in
+                let call = "stop \(activities.map(\.rawValue).joined())"
+                calls.withLock { $0.append(call) }
+            },
+            lift: { activity in calls.withLock { $0.append("lift \(activity)") } }
+        )
+        let reminder = HoldReminderConfiguration(
+            enabled: true, reminderMinutes: 30, applications: [], categories: [], webDomains: []
+        )
+        try await scheduler.startMonitoring(reminder)
+        await scheduler.stopMonitoring()
+        let activity = HoldReminderSchedule.activityName
+        #expect(calls.withLock { $0 } == [
+            "stop \(activity)", "lift \(activity)", "start \(activity) 1",
+            "stop \(activity)", "lift \(activity)",
+        ])
+        let schedule = try #require(schedules.withLock { $0 }.first)
+        #expect(schedule.start == HoldActivityScheduler.dayStart)
+        #expect(schedule.end == HoldActivityScheduler.dayEnd)
+        #expect(schedule.repeats)
+        #expect(thresholds.withLock { $0 } == [DateComponents(minute: 30)])
     }
 
     /// Writes one minimal extension bundle declaring an extension point.

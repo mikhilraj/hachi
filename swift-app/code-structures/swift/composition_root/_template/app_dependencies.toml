@@ -327,12 +327,14 @@ public struct AppDependencies: Sendable {
             let logger = SDKForwardingLogger(diagnostics: sdk.diagnostics)
         #endif
         let circulation = LiveApprovalsSurface(approvals: sdk.approvals)
+        let preferences = UserDefaultsPreferencesRepository(defaults: .standard)
         let now: @Sendable () -> Date = { Date.now }
         let holdSettings = HoldSettingsStore(
             container: FileManager.default.containerURL(
                 forSecurityApplicationGroupIdentifier: AppGroupKeys.suiteName
             ),
-            reloader: CallDirectoryReloader(logger: logger)
+            reloader: CallDirectoryReloader(logger: logger),
+            scheduler: HoldActivityScheduler()
         )
         return AppDependencies(
             renewalDetail: RenewalDetailSource(circulation: circulation),
@@ -341,7 +343,7 @@ public struct AppDependencies: Sendable {
             loanDesk: .live(sdk.loans),
             circulation: circulation,
             account: members,
-            preferences: UserDefaultsPreferencesRepository(defaults: .standard),
+            preferences: preferences,
             logger: logger,
             sdkState: .live(sdk.state),
             events: .live(circulation),
@@ -350,7 +352,13 @@ public struct AppDependencies: Sendable {
             checkout: BuildInfo.checkoutPolicy,
             now: now,
             watchSnapshots: makeWatchSnapshots(circulation: circulation, now: now),
-            watchDecisions: makeWatchDecisions(circulation: circulation, now: now),
+            watchDecisions: makeWatchDecisions(
+                circulation: circulation,
+                userRequiresCredential: {
+                    await MainActor.run { preferences.deviceCredentialEnabled }
+                },
+                now: now
+            ),
             holdSettings: holdSettings
         )
     }
@@ -443,13 +451,17 @@ public struct AppDependencies: Sendable {
     /// Builds the decision port the watch relay calls for one action.
     ///
     /// Purpose: maps a watch decision to the approvals surface and its result to the relay's
-    /// reply. A decline is applied as sent. An approval of a priced (high-value) request is
-    /// refused as not permitted: on the phone that sign-off asks for the device credential (D18),
-    /// which the watch path cannot run, so the member approves it on the phone. An SDK refusal
-    /// keeps its registry code, with the relay reason its code names.
+    /// reply. A decline is applied as sent. An approval is refused as not permitted, with
+    /// `POLICY_BLOCKED`, whenever the phone would ask for the device credential (D18): while the
+    /// member's "confirm every approval" choice is on, read live before the surface is asked, and
+    /// for a priced (high-value) request. The watch path cannot run the credential, so the member
+    /// approves it on the phone. An SDK refusal keeps its registry code, with the relay reason
+    /// its code names.
     ///
     /// Parameters:
     /// - `circulation`: the app-owned approvals surface.
+    /// - `userRequiresCredential`: reads the member's live device-credential choice
+    ///   (`deviceCredentialEnabled`).
     /// - `now`: the shell's clock, which stamps each reply.
     ///
     /// Returns: the port `AppState` hands to the relay it starts.
@@ -464,6 +476,7 @@ public struct AppDependencies: Sendable {
     /// Related_tickets: N/A
     static func makeWatchDecisions(
         circulation: ApprovalsSurface,
+        userRequiresCredential: @escaping @Sendable () async -> Bool,
         now: @escaping @Sendable () -> Date
     ) -> WatchDecisionPort {
         WatchDecisionPort { action in
@@ -472,7 +485,7 @@ public struct AppDependencies: Sendable {
             ) -> WatchRelayCodec.Reply {
                 WatchRelayCodec.Reply(
                     actionId: action.actionId, outcome: outcome,
-                    correlationId: correlation ?? UUID().uuidString.lowercased(),
+                    correlationId: correlation ?? WatchRelayCodec.newCorrelationId(),
                     decidedAt: now()
                 )
             }
@@ -485,6 +498,11 @@ public struct AppDependencies: Sendable {
             do {
                 let outcome: ApprovalOutcome
                 if action.decision == .approved {
+                    // D18: the member asked for the credential on every approval, which only
+                    // the phone can run, so the surface is never asked.
+                    guard await !userRequiresCredential() else {
+                        return refused(.notPermitted, ErrorCodes.policyBlocked)
+                    }
                     let pending = try await circulation.listApprovals()
                     let approval = pending.first { $0.approvalId == approvalId }
                     guard let approval else {
@@ -871,8 +889,8 @@ logger = "the release forwarding logger; the test factory replaces it with a rec
 money = "one MoneyFormatter at the en-GB formatting locale"
 time = "one RelativeTimeFormatter at the en-GB formatting locale"
 clock = "now: the shell's one clock; live() reads the system time and passes the same closure to the time formatter, and a test injects a fixed instant"
-watch = "watchSnapshots and watchDecisions: the pending list the watch relay publishes (the first five approvals, the full count and no deadline, since the SDK projects none) and the decision port its actions reach, built over circulation by makeWatchSnapshots(circulation:now:) and makeWatchDecisions(circulation:now:); a watch approval of a priced request is refused as not permitted, because the device credential runs only on the phone (D18); AppState starts the relay with both once the SDK reports ready, and both are nil in a fixture or test graph"
-hold_settings = "holdSettings: the HoldSettingsStore over the App Group container and CallDirectoryReloader; the renewals feature saves both extension snapshots through it, and it is nil in a fixture or test graph"
+watch = "watchSnapshots and watchDecisions: the pending list the watch relay publishes (the first five approvals, the full count and no deadline, since the SDK projects none) and the decision port its actions reach, built over circulation by makeWatchSnapshots(circulation:now:) and makeWatchDecisions(circulation:userRequiresCredential:now:); a watch approval is refused as not permitted with POLICY_BLOCKED while the member's live deviceCredentialEnabled choice is on and for a priced request, because the device credential runs only on the phone (D18), and the surface is never asked; AppState starts the relay with both once the SDK reports ready and reports each sign-in and sign-out to it, and both are nil in a fixture or test graph"
+hold_settings = "holdSettings: the HoldSettingsStore over the App Group container, CallDirectoryReloader and HoldActivityScheduler; the renewals feature saves both extension snapshots through it, a reminder save starting or stopping the daily monitoring, and it is nil in a fixture or test graph"
 renewals = "makeRenewalsDependencies: circulation, messages, preferences, logger and the hold-settings store"
 loans = "makeLoansDependencies: circulation, mapper, logger"
 fines = "makeFinesDependencies: circulation, mapper, logger"
