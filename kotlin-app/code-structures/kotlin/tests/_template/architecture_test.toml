@@ -188,8 +188,9 @@ output_example = """
 # Layer Dependencies Test
 Enforces the dependency table of kotlin-app section 3.2 over the sources: a feature imports its own
 package, :core:* and :sdk:runtime, never another feature; a core module imports no feature;
-presentation
-imports no Android type outside the two D41 exceptions. A violation fails the build.
+presentation imports no Android type outside the two D41 exceptions: Context in a ViewModel that
+injects Access, and the SDK-supplied Intent only in a UiEffect file or that ViewModel. A violation
+fails the build.
 */
 package {project_package}.app.architecture
 
@@ -238,14 +239,17 @@ internal class LayerDependenciesTest {
             .files
             .withPackage("{project_package}.feature..presentation..")
             .assertTrue { file ->
-                // D41: Context is allowed only in ViewModels that inject Access for settingsIntent.
-                val allowsD41Context =
+                // D41: Context only in a ViewModel that injects Access for settingsIntent; the
+                // SDK-supplied Intent only in a UiEffect file or in that ViewModel.
+                val accessViewModel =
                     file.path.contains("/viewmodels/") &&
                         file.imports.any { it.name.endsWith(".surface.Access") }
+                val effectFile = file.path.contains("/state/") && file.path.endsWith("UiEffect.kt")
+                val intentAllowed = effectFile || accessViewModel
                 file.imports.none { import ->
                     import.name.startsWith("android.") &&
-                        import.name != "android.content.Intent" &&
-                        !(import.name == "android.content.Context" && allowsD41Context)
+                        !(import.name == "android.content.Intent" && intentAllowed) &&
+                        !(import.name == "android.content.Context" && accessViewModel)
                 }
             }
     }
@@ -256,7 +260,8 @@ internal class LayerDependenciesTest {
 # Sdk Access Test
 Enforces how the app touches the SDK: the {Project}Sdk object only in :app; a surface only as a
 ViewModel
-constructor type; no feature declares :sdk:testing-android. A violation fails the build.
+constructor type; no feature declares :sdk:testing-android. The object check reads the file's code
+only, so a comment or a string that names the object is not a use. A violation fails the build.
 */
 package {project_package}.app.architecture
 
@@ -276,7 +281,7 @@ internal class SdkAccessTest {
                 pkg.startsWith("{project_package}.feature.") ||
                     pkg.startsWith("{project_package}.core.")
             }.assertTrue { file ->
-                file.text.contains("{Project}Sdk") == false
+                SDK_OBJECT !in codeIdentifiers(file.text)
             }
     }
 
@@ -294,5 +299,54 @@ internal class SdkAccessTest {
                 surfaceImports.isEmpty() || file.path.contains("/viewmodels/")
             }
     }
+
+    private companion object {
+        // The SDK entry object's simple name; an import, a qualified name or a use all spell it.
+        const val SDK_OBJECT: String = "{Project}Sdk"
+    }
 }
+
+// The identifiers a file's code names: comments, string and character literals are skipped.
+private fun codeIdentifiers(source: String): Set<String> {
+    val code = StringBuilder()
+    var index = 0
+    while (index < source.length) {
+        val skipTo =
+            when {
+                source.startsWith("//", index) -> source.indexOf(NEWLINE, index)
+                source.startsWith("/*", index) -> source.indexOf("*/", index + 2).plusIfFound(2)
+                source.startsWith(RAW_QUOTES, index) ->
+                    source.indexOf(RAW_QUOTES, index + RAW_QUOTES.length).plusIfFound(3)
+                source[index] == QUOTE || source[index] == APOSTROPHE -> source.closingQuote(index)
+                else -> null
+            }
+        if (skipTo == null) {
+            code.append(source[index])
+            index++
+        } else {
+            code.append(' ')
+            index = if (skipTo < 0) source.length else skipTo
+        }
+    }
+    return code.split(NON_IDENTIFIER).toSet()
+}
+
+// The index after a closing delimiter, or -1 when the delimiter is missing.
+private fun Int.plusIfFound(delimiter: Int): Int = if (this < 0) this else this + delimiter
+
+// The index after the quoted literal opened at start; a backslash escapes the next character.
+private fun String.closingQuote(start: Int): Int {
+    var index = start + 1
+    while (index < length && this[index] != this[start]) {
+        index += if (this[index] == BACKSLASH) 2 else 1
+    }
+    return index + 1
+}
+
+private val NEWLINE: Char = Char(10)
+private val QUOTE: Char = Char(34)
+private val APOSTROPHE: Char = Char(39)
+private val BACKSLASH: Char = Char(92)
+private val RAW_QUOTES: String = QUOTE.toString().repeat(3)
+private val NON_IDENTIFIER: Regex = Regex("[^A-Za-z0-9_]+")
 """

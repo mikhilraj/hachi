@@ -82,6 +82,7 @@ internal sealed interface {Screen}UiState {
 
 internal sealed interface {Screen}UiEvent {
     data object ReviewCompleted : {Screen}UiEvent
+    data object ReviewCleared : {Screen}UiEvent
     data object HoldConfirmed : {Screen}UiEvent
     data object DenyClicked : {Screen}UiEvent
     data object RetryClicked : {Screen}UiEvent
@@ -93,6 +94,7 @@ internal sealed interface {Screen}UiEffect {
     data class OpenLink(val url: String) : {Screen}UiEffect
     data class OpenSystemSettings(val intent: Intent) : {Screen}UiEffect
     data class ShowMessage(val message: UiText) : {Screen}UiEffect
+    data object SignInRequired : {Screen}UiEffect
 }
 """
 notes = """
@@ -145,8 +147,14 @@ constructor = "none"
 [[methods.common]]
 name = "withReviewed"
 visibility = "internal"
-signature = "internal fun {Screen}UiState.withReviewed(): {Screen}UiState"
-description = "Returns the same kind variant with the review gate open; a no-op on Loading and Failed"
+signature = "internal fun {Screen}UiState.withReviewed(reviewed: Boolean): {Screen}UiState"
+description = "Returns the same kind variant with the review gate opened or closed; a no-op on Loading, Expired and Failed"
+
+[[methods.common]]
+name = "isReviewed"
+visibility = "internal"
+signature = "internal val {Screen}UiState.isReviewed: Boolean"
+description = "Whether a kind variant's review gate is open; the ViewModel refuses a decision while it is false"
 
 [[methods.common]]
 name = "withSubmitting"
@@ -253,6 +261,7 @@ formatted the amount and the expiry, and the screen reads no SDK model to render
 - `RenewalDetailUiState`: the sealed rendering state, its kind variants, Generic, Loading, Expired
   and Failed
 - `RenewalDetailUiState.withReviewed`, `.withSubmitting`, `.withError`: the pure transitions
+- `RenewalDetailUiState.isReviewed`: the review gate the ViewModel checks before a decision
 
 ## Architecture Layer: Presentation
 ## Bounded Context: renewals
@@ -295,8 +304,9 @@ import {project_package}.sdk.kernel.models.types.identifiers.LoanId
  * - `Failed`: a failed read with a Retry affordance when `retryable` is true
  *
  * Invariants: exactly one kind variant is shown at a time; `submitting` is true only while one
- * decision call is in flight; `reviewed` is false until ReviewCompleted; an error never discards
- * the kind variant it belongs to.
+ * decision call is in flight; `reviewed` is true only between ReviewCompleted and ReviewCleared or
+ * the next emission; a refused code keeps the kind variant with an inline error, while an ended
+ * or already-decided renewal becomes `Expired` and any other decision failure becomes `Failed`.
  *
  * Stability: `@Immutable`, every property a `val` of a stable type (`UiText`, kernel ids,
  * primitives).
@@ -392,16 +402,16 @@ internal sealed interface RenewalDetailUiState {
 }
 
 /**
- * Returns the same kind variant with the review gate open.
+ * Returns the same kind variant with the review gate opened or closed.
  *
- * Purpose: A pure transition the ViewModel calls on ReviewCompleted. It never opens the gate on
- * Loading or Failed, and it never changes the data the screen already shows, so a recomposition
- * after the scroll keeps the amount and the payee in place.
+ * Purpose: A pure transition the ViewModel calls on ReviewCompleted (true) and ReviewCleared
+ * (false). It never opens the gate on Loading, Expired or Failed, and it never changes the data
+ * the screen already shows, so a recomposition after the checkbox keeps the amount in place.
  *
  * Parameters:
- * - none: the receiver is the current state
+ * - `reviewed: Boolean`: true when the user acknowledged every mandatory field, false on uncheck
  *
- * Return Value: the same variant with `reviewed = true`, or the receiver unchanged.
+ * Return Value: the same variant with `reviewed` set, or the receiver unchanged.
  *
  * Threading: main thread; pure and allocation-cheap.
  *
@@ -414,16 +424,29 @@ internal sealed interface RenewalDetailUiState {
  * Domain_expert: Product Owner
  * Related_tickets: N/A
  */
-internal fun RenewalDetailUiState.withReviewed(): RenewalDetailUiState =
+internal fun RenewalDetailUiState.withReviewed(reviewed: Boolean): RenewalDetailUiState =
     when (this) {
-        is RenewalDetailUiState.Renew -> copy(reviewed = true)
-        is RenewalDetailUiState.WaiveFine -> copy(reviewed = true)
-        is RenewalDetailUiState.Generic -> copy(reviewed = true)
+        is RenewalDetailUiState.Renew -> copy(reviewed = reviewed)
+        is RenewalDetailUiState.WaiveFine -> copy(reviewed = reviewed)
+        is RenewalDetailUiState.Generic -> copy(reviewed = reviewed)
         RenewalDetailUiState.Loading,
         RenewalDetailUiState.Expired,
         is RenewalDetailUiState.Failed,
         -> this
     }
+
+/** Whether the active kind variant's review gate is open; no other state can be decided. */
+internal val RenewalDetailUiState.isReviewed: Boolean
+    get() =
+        when (this) {
+            is RenewalDetailUiState.Renew -> reviewed
+            is RenewalDetailUiState.WaiveFine -> reviewed
+            is RenewalDetailUiState.Generic -> reviewed
+            RenewalDetailUiState.Loading,
+            RenewalDetailUiState.Expired,
+            is RenewalDetailUiState.Failed,
+            -> false
+        }
 
 /** Updates the in-flight submission flag on the active kind variant without discarding content. */
 internal fun RenewalDetailUiState.withSubmitting(submitting: Boolean): RenewalDetailUiState =
@@ -458,7 +481,7 @@ the user supplied one. The Screen raises it, the Route forwards it to `onEvent`,
 exhaustive `when` handles every variant.
 
 ## Provides
-- `RenewalDetailUiEvent`: the four intents the screen can raise
+- `RenewalDetailUiEvent`: the five intents the screen can raise
 
 ## Architecture Layer: Presentation
 ## Bounded Context: renewals
@@ -480,8 +503,8 @@ package {project_package}.feature.renewals.presentation.state
  *
  * Purpose: The event set is closed so the ViewModel's `when` is exhaustive and a new intent is a
  * compile error until it is handled. The events carry no Android type and no surface: the two-step
- * approve is a review event followed by a hold event, and a denial is its own event because it is
- * as deliberate as a renewal.
+ * approve is a review event followed by a hold event, unchecking the review raises its own clear
+ * event, and a denial is its own event because it is as deliberate as a renewal.
  *
  * States: not applicable: this is an event set, not a state.
  *
@@ -498,6 +521,9 @@ internal sealed interface RenewalDetailUiEvent {
     /** The user has reviewed every mandatory field; the approve control may enable */
     data object ReviewCompleted : RenewalDetailUiEvent
 
+    /** The user unchecked the review acknowledgement; both decision controls disable again */
+    data object ReviewCleared : RenewalDetailUiEvent
+
     /** The user completed the hold-to-confirm gesture on a reviewed approval */
     data object HoldConfirmed : RenewalDetailUiEvent
 
@@ -512,12 +538,13 @@ internal sealed interface RenewalDetailUiEvent {
 /*
 # Renewal Detail UiEffect
 The one-off effects of the renewal detail screen: navigation, the checkout hand-off, an external
-link, the SDK-supplied settings Intent and a transient message. An effect is delivered once through
+link, the SDK-supplied settings Intent, a transient message and the sign-in request after an ended
+session. An effect is delivered once through
 a Channel and is never state: a message that must survive process death belongs in UiState, and a
 navigation instruction is not replayed after a restart.
 
 ## Provides
-- `RenewalDetailUiEffect`: the five one-off effects and the launcher each names
+- `RenewalDetailUiEffect`: the six one-off effects and the launcher or callback each names
 
 ## Architecture Layer: Presentation
 ## Bounded Context: renewals
@@ -545,8 +572,9 @@ import {project_package}.sdk.shared.common.api.models.CheckoutHandoff
  * `OpenCheckout` hands the SDK's `CheckoutHandoff` to `CheckoutLauncher` (D34; the launcher result
  * is never proof of payment), `OpenLink` opens a backend-supplied https link in a Custom Tab,
  * `OpenSystemSettings` carries the `Intent` the SDK's `Access.settingsIntent` returned (D41: the
- * Intent is the one Android type an effect may carry) and `ShowMessage` shows a transient message
- * the user need not see again.
+ * Intent is the one Android type an effect may carry), `ShowMessage` shows a transient message
+ * the user need not see again, and `SignInRequired` asks the builder's sign-in callback (D39) to
+ * open sign-in after an `UNAUTHENTICATED` or `TOKEN_EXPIRED` decision.
  *
  * Delivery: each effect is sent on a `Channel(BUFFERED)` and collected exactly
  * once by `ObserveEffects` under `repeatOnLifecycle(STARTED)`; a replayed effect would re-open a
@@ -584,6 +612,9 @@ internal sealed interface RenewalDetailUiEffect {
     data class ShowMessage(
         val message: UiText,
     ) : RenewalDetailUiEffect
+
+    /** The session ended during a decision; the Route calls onSignInRequired (D39) */
+    data object SignInRequired : RenewalDetailUiEffect
 }
 """
 

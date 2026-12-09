@@ -53,23 +53,26 @@ internal fun {Screen}Route(
     {id}: {IdType},
     onNavigateBack: () -> Unit,
     onNavigateToLoan: (LoanId) -> Unit,
+    onSignInRequired: () -> Unit,
+    onShowMessage: (UiText) -> Unit,
     viewModel: {Screen}ViewModel = hiltViewModel<
         {Screen}ViewModel,
         {Screen}ViewModel.Factory,
-        >(creationCallback = { factory -> factory.create({id}.value) }),
+        >(key = {id}.value, creationCallback = { factory -> factory.create({id}.value) }),
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val checkoutLauncher = rememberCheckoutLauncher()
     val linkLauncher = rememberLinkLauncher()
+    val settingsLauncher = rememberSystemSettingsLauncher()
 
     ObserveEffects(viewModel.effects) { effect ->
         when (effect) {
             is {Screen}UiEffect.NavigateBack -> onNavigateBack()
             is {Screen}UiEffect.OpenCheckout -> checkoutLauncher.launch(effect.handoff)
             is {Screen}UiEffect.OpenLink -> linkLauncher.launch(effect.url)
-            is {Screen}UiEffect.ShowMessage -> Unit
-            // A screen with no special access has nothing to launch; one that has launches it here.
-            is {Screen}UiEffect.OpenSystemSettings -> Unit
+            is {Screen}UiEffect.ShowMessage -> onShowMessage(effect.message)
+            is {Screen}UiEffect.OpenSystemSettings -> settingsLauncher.launch(effect.intent)
+            is {Screen}UiEffect.SignInRequired -> onSignInRequired()
         }
     }
 
@@ -90,7 +93,10 @@ internal fun {Screen}Screen(
 """
 notes = """
 The Route carries exactly four responsibilities: bind the ViewModel, collect the state with the
-lifecycle, collect the effects once, and hand helpers to the Screen. It never computes a display
+lifecycle, collect the effects once, and hand helpers to the Screen. The ViewModel is keyed by the
+route id inside the navigation entry's own ViewModel store, so two entries of the same screen on
+the back stack never share an instance, and every effect reaches a launcher or a callback: none
+ends in `Unit`. It never computes a display
 value, never reads a resource for logic and never calls a surface. The Screen takes the state and
 the event sink; a callback the Screen itself owns (a row click that navigates within the feature) is
 a parameter too, so the Screen stays renderable from a screenshot test with no graph. The Route is
@@ -142,7 +148,7 @@ constructor_pattern = "none"
 [[methods.common]]
 name = "{Screen}Route"
 visibility = "internal"
-signature = "@Composable internal fun {Screen}Route(onNavigateBack: () -> Unit, onNavigateToLoan: (LoanId) -> Unit, viewModel: {Screen}ViewModel = hiltViewModel())"
+signature = "@Composable internal fun {Screen}Route({id}: {IdType}, onNavigateBack: () -> Unit, onNavigateToLoan: (LoanId) -> Unit, onSignInRequired: () -> Unit, onShowMessage: (UiText) -> Unit, viewModel: {Screen}ViewModel = hiltViewModel(key = {id}.value, creationCallback = ...))"
 description = "Stateful entry: binds the ViewModel, collects state and effects, performs effects, renders the Screen"
 
 [[methods.common]]
@@ -161,7 +167,7 @@ description = "Optional hoisted holder for scroll and sheet state a Screen keeps
 # DEPENDENCY INJECTION
 # ============================================================
 [dependency_injection]
-route_style = "hiltViewModel() as a default parameter; the Screen receives no dependency"
+route_style = "hiltViewModel(key = {id}.value, creationCallback = ...) as a default parameter, resolved in the navigation entry's ViewModel store; the Screen receives no dependency"
 screen_style = "none: a Screen is a pure function of its parameters"
 launchers = [
     "rememberCheckoutLauncher() from :core:ui for a CheckoutHandoff (D34)",
@@ -195,6 +201,8 @@ first_party = [
     "{project_package}.core.ui.components.SecureScreen",
     "{project_package}.core.ui.components.rememberCheckoutLauncher",
     "{project_package}.core.ui.components.rememberLinkLauncher",
+    "{project_package}.core.ui.components.rememberSystemSettingsLauncher",
+    "{project_package}.core.ui.uimodels.UiText",
     "{project_package}.sdk.kernel.models.types.identifiers.LoanId",
 ]
 external = [
@@ -285,6 +293,8 @@ import {project_package}.core.ui.components.ObserveEffects
 import {project_package}.core.ui.components.SecureScreen
 import {project_package}.core.ui.components.rememberCheckoutLauncher
 import {project_package}.core.ui.components.rememberLinkLauncher
+import {project_package}.core.ui.components.rememberSystemSettingsLauncher
+import {project_package}.core.ui.uimodels.UiText
 import {project_package}.feature.renewals.presentation.state.RenewalDetailUiEffect
 import {project_package}.feature.renewals.presentation.viewmodels.RenewalDetailViewModel
 import {project_package}.sdk.kernel.models.types.identifiers.ApprovalId
@@ -295,17 +305,23 @@ import {project_package}.sdk.kernel.models.types.identifiers.LoanId
  *
  * Purpose: The stateful half of the screen. It obtains RenewalDetailViewModel from the Hilt graph
  * via its assisted factory with the String value of the `approvalId` from Navigation 3's
- * `entry<RenewalDetailKey>`, collects `uiState` with `collectAsStateWithLifecycle` so the
- * collection stops below STARTED, collects the one-off `effects` exactly once through
- * `ObserveEffects`, and performs each effect through the launcher that effect names: `OpenCheckout`
- * through `rememberCheckoutLauncher()` (D34), `OpenLink` through `rememberLinkLauncher()`,
- * `OpenSystemSettings` through `rememberSystemSettingsLauncher()` when the kind needs a special
- * access. It holds no decision of its own, and it never reads a surface.
+ * `entry<RenewalDetailKey>`, keyed by that value inside the entry's own ViewModel store, so a
+ * second renewal never reuses the first one's instance. It collects `uiState` with
+ * `collectAsStateWithLifecycle` so the collection stops below STARTED, collects the one-off
+ * `effects` exactly once through `ObserveEffects`, and performs each effect through the launcher
+ * or callback that effect names: `OpenCheckout` through `rememberCheckoutLauncher()` (D34),
+ * `OpenLink` through `rememberLinkLauncher()`, `OpenSystemSettings` through
+ * `rememberSystemSettingsLauncher()` (D41), `ShowMessage` through `onShowMessage` to the shell's
+ * snackbar host and `SignInRequired` through `onSignInRequired` (D39). It holds no decision of its
+ * own, and it never reads a surface.
  *
  * Parameters:
- * - `approvalId: ApprovalId`: the typed id from `RenewalDetailKey`; its value goes to the factory
+ * - `approvalId: ApprovalId`: the typed id from `RenewalDetailKey`; its value keys and creates the
+ *   ViewModel
  * - `onNavigateBack: () -> Unit`: the builder's back callback, called on `NavigateBack`
  * - `onNavigateToLoan: (LoanId) -> Unit`: opens the loan whose renewal this is
+ * - `onSignInRequired: () -> Unit`: opens sign-in after a decision reports an ended session
+ * - `onShowMessage: (UiText) -> Unit`: hands a transient message to the shell's snackbar host
  * - `viewModel: RenewalDetailViewModel`: the Hilt-provided ViewModel, a default parameter
  *
  * State: stateful; the UiState is hoisted in the ViewModel, and the launchers are remembered here
@@ -338,24 +354,30 @@ internal fun RenewalDetailRoute(
     approvalId: ApprovalId,
     onNavigateBack: () -> Unit,
     onNavigateToLoan: (LoanId) -> Unit,
+    onSignInRequired: () -> Unit,
+    onShowMessage: (UiText) -> Unit,
     viewModel: RenewalDetailViewModel =
         hiltViewModel<
             RenewalDetailViewModel,
             RenewalDetailViewModel.Factory,
-        >(creationCallback = { factory -> factory.create(approvalId.value) }),
+        >(
+            key = approvalId.value,
+            creationCallback = { factory -> factory.create(approvalId.value) },
+        ),
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val checkoutLauncher = rememberCheckoutLauncher()
     val linkLauncher = rememberLinkLauncher()
+    val settingsLauncher = rememberSystemSettingsLauncher()
 
     ObserveEffects(viewModel.effects) { effect ->
         when (effect) {
             is RenewalDetailUiEffect.NavigateBack -> onNavigateBack()
             is RenewalDetailUiEffect.OpenCheckout -> checkoutLauncher.launch(effect.handoff)
             is RenewalDetailUiEffect.OpenLink -> linkLauncher.launch(effect.url)
-            is RenewalDetailUiEffect.ShowMessage -> Unit
-            // The detail kind has no special access; a screen that had one would launch it here.
-            is RenewalDetailUiEffect.OpenSystemSettings -> Unit
+            is RenewalDetailUiEffect.ShowMessage -> onShowMessage(effect.message)
+            is RenewalDetailUiEffect.OpenSystemSettings -> settingsLauncher.launch(effect.intent)
+            is RenewalDetailUiEffect.SignInRequired -> onSignInRequired()
         }
     }
 
@@ -392,32 +414,54 @@ Related_tickets: N/A
 */
 package {project_package}.feature.renewals.presentation.screens
 
+import androidx.compose.animation.core.animate
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.disabled
+import androidx.compose.ui.semantics.onLongClick
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
+import kotlinx.coroutines.launch
 import {project_package}.core.designsystem.components.{Project}EmptyState
 import {project_package}.core.designsystem.theme.{Project}Theme
 import {project_package}.core.ui.uimodels.asString
 import {project_package}.feature.renewals.R
 import {project_package}.feature.renewals.presentation.components.RenewalAmountRow
+import {project_package}.feature.renewals.presentation.constants.RenewalsPresentationConstants
 import {project_package}.feature.renewals.presentation.constants.RenewalsTags
 import {project_package}.feature.renewals.presentation.state.RenewalDetailUiEvent
 import {project_package}.feature.renewals.presentation.state.RenewalDetailUiState
@@ -432,13 +476,15 @@ import {project_package}.sdk.kernel.models.types.identifiers.LoanId
  * state after a real emission no longer carries the pending approval, the busy state while the
  * surface call
  * runs, and the error state with a Retry affordance whose presence is driven by
- * `SdkError.retryable`. The approve control sits behind a review gate: it is disabled until the
- * user has scrolled the mandatory fields, so no renewal is ever a single accidental tap.
+ * `SdkError.retryable`. Both decisions sit behind a review gate: they stay disabled until the user
+ * checks the review acknowledgement, and unchecking it disables them again. Approve is a
+ * hold-to-confirm control that decides only after a full `CONFIRM_HOLD_MS` press, so no renewal
+ * is ever a single accidental tap.
  *
  * Parameters:
  * - `uiState: RenewalDetailUiState`: the whole rendering input; one branch per variant
- * - `onEvent: (RenewalDetailUiEvent) -> Unit`: raises ReviewCompleted, HoldConfirmed, DenyClicked
- *   or RetryClicked; the Screen never calls the ViewModel directly
+ * - `onEvent: (RenewalDetailUiEvent) -> Unit`: raises ReviewCompleted, ReviewCleared,
+ *   HoldConfirmed, DenyClicked or RetryClicked; the Screen never calls the ViewModel directly
  * - `onNavigateToLoan: (LoanId) -> Unit`: opens the loan the renewal belongs to
  * - `modifier: Modifier = Modifier`: the caller's modifier, applied to the Scaffold
  *
@@ -446,18 +492,21 @@ import {project_package}.sdk.kernel.models.types.identifiers.LoanId
  * renewal, the review gate and the busy flag are hoisted in the ViewModel's UiState.
  *
  * Recomposition: the state is `@Immutable` and its lists are `ImmutableList`, so the Screen is
- * skippable. The hold gesture reads its progress through `derivedStateOf`, so the progress
- * animation does not recompose the amount block.
+ * skippable. The hold gesture's progress is a float state the frame-clock animation writes and the
+ * indicator's progress lambda reads, so the hold redraws the bar and never recomposes the amount.
  *
  * Accessibility: the amount row carries the merged semantics of payee and amount; the approve
- * control has a 48 dp minimum touch target and the string `renewals_detail_approve`; a disabled
- * control states why through `stateDescription`; the hold alternative for an enabled accessibility
- * service is a two-tap confirm behind the same gate (the product's accessibility override under
- * product/overrides/<target>/, see stack/STACK.md).
+ * control has a 48 dp minimum touch target, the role Button and the string
+ * `renewals_detail_approve`; its `stateDescription` says why it is disabled or that it needs a
+ * hold; the hold alternative for an accessibility service is the long-press action labelled
+ * `renewals_detail_confirm_action` (double-tap and hold), a deliberate step behind the same gate
+ * (the product's accessibility override under product/overrides/<target>/, see stack/STACK.md).
  *
  * Strings & Tokens: `renewals_detail_title`, `renewals_detail_approve`,
- * `renewals_detail_deny`, `renewals_detail_review_hint`, `error_generic`; tokens
- * `{Project}Theme.spacing.md`, `{Project}Theme.spacing.lg`, `MaterialTheme.colorScheme.error`.
+ * `renewals_detail_deny`, `renewals_detail_review_hint`, `renewals_detail_hold_hint`,
+ * `renewals_detail_confirm_action`, `error_generic`; tokens `{Project}Theme.spacing.sm`,
+ * `{Project}Theme.spacing.md`, `{Project}Theme.spacing.lg`, `{Project}Theme.sizes.touchTarget`,
+ * `MaterialTheme.colorScheme.error`, `MaterialTheme.colorScheme.primary`.
  *
  * Previews: `RenewalDetailPreviews` renders the renew, waive-fine, busy and failed states.
  *
@@ -685,7 +734,16 @@ private fun RenewalDecisionControls(
         Row(verticalAlignment = Alignment.CenterVertically) {
             Checkbox(
                 checked = reviewed,
-                onCheckedChange = { onEvent(RenewalDetailUiEvent.ReviewCompleted) },
+                onCheckedChange = { checked ->
+                    onEvent(
+                        if (checked) {
+                            RenewalDetailUiEvent.ReviewCompleted
+                        } else {
+                            RenewalDetailUiEvent.ReviewCleared
+                        },
+                    )
+                },
+                modifier = Modifier.testTag(RenewalsTags.REVIEW_PROMPT),
             )
             Text(
                 text = stringResource(R.string.renewals_detail_review_hint),
@@ -695,7 +753,7 @@ private fun RenewalDecisionControls(
         Row(horizontalArrangement = Arrangement.spacedBy({Project}Theme.spacing.md)) {
             Button(
                 onClick = { onEvent(RenewalDetailUiEvent.DenyClicked) },
-                enabled = !submitting,
+                enabled = reviewed && !submitting,
                 modifier =
                     Modifier
                         .weight(1f)
@@ -703,16 +761,110 @@ private fun RenewalDecisionControls(
             ) {
                 Text(stringResource(R.string.renewals_detail_deny))
             }
-            Button(
-                onClick = { onEvent(RenewalDetailUiEvent.HoldConfirmed) },
+            HoldToConfirmButton(
+                label = stringResource(R.string.renewals_detail_approve),
                 enabled = reviewed && !submitting,
+                onConfirmed = { onEvent(RenewalDetailUiEvent.HoldConfirmed) },
                 modifier =
                     Modifier
                         .weight(1f)
                         .testTag(RenewalsTags.APPROVE_BUTTON),
-            ) {
-                Text(stringResource(R.string.renewals_detail_approve))
-            }
+            )
+        }
+    }
+}
+
+/**
+ * The approve control: only a full hold of `CONFIRM_HOLD_MS` or the accessibility long-press
+ * action raises the decision; a tap, a short press or a press dragged off the control never does.
+ */
+@Composable
+private fun HoldToConfirmButton(
+    label: String,
+    enabled: Boolean,
+    onConfirmed: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    var progress by remember { mutableFloatStateOf(0f) }
+    val scope = rememberCoroutineScope()
+    val confirm by rememberUpdatedState(onConfirmed)
+    val holdHint = stringResource(R.string.renewals_detail_hold_hint)
+    val reviewHint = stringResource(R.string.renewals_detail_review_hint)
+    val confirmAction = stringResource(R.string.renewals_detail_confirm_action)
+    Box(
+        contentAlignment = Alignment.Center,
+        modifier =
+            modifier
+                .heightIn(min = {Project}Theme.sizes.touchTarget)
+                .background(
+                    color =
+                        if (enabled) {
+                            MaterialTheme.colorScheme.primary
+                        } else {
+                            MaterialTheme.colorScheme.surfaceVariant
+                        },
+                    shape = MaterialTheme.shapes.extraLarge,
+                ).semantics(mergeDescendants = true) {
+                    role = Role.Button
+                    stateDescription = if (enabled) holdHint else reviewHint
+                    if (enabled) {
+                        onLongClick(label = confirmAction) {
+                            confirm()
+                            true
+                        }
+                    } else {
+                        disabled()
+                    }
+                }.pointerInput(enabled) {
+                    if (!enabled) return@pointerInput
+                    detectTapGestures(
+                        onPress = {
+                            val hold =
+                                scope.launch {
+                                    animate(
+                                        initialValue = 0f,
+                                        targetValue = 1f,
+                                        animationSpec =
+                                            tween(
+                                                durationMillis =
+                                                    RenewalsPresentationConstants.CONFIRM_HOLD_MS
+                                                        .toInt(),
+                                                easing = { fraction -> fraction },
+                                            ),
+                                    ) { value, _ -> progress = value }
+                                    confirm()
+                                }
+                            try {
+                                tryAwaitRelease()
+                            } finally {
+                                hold.cancel()
+                                progress = 0f
+                            }
+                        },
+                    )
+                },
+    ) {
+        Column(
+            modifier = Modifier.padding({Project}Theme.spacing.sm),
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelLarge,
+                color =
+                    if (enabled) {
+                        MaterialTheme.colorScheme.onPrimary
+                    } else {
+                        MaterialTheme.colorScheme.onSurfaceVariant
+                    },
+            )
+            LinearProgressIndicator(
+                progress = { progress },
+                modifier =
+                    Modifier
+                        .fillMaxWidth()
+                        .clearAndSetSemantics {},
+            )
         }
     }
 }

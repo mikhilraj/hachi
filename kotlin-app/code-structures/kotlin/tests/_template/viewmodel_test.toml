@@ -216,16 +216,21 @@ output_example = """
 /*
 # Renewal Detail ViewModel Test
 The behaviours of RenewalDetailViewModel that the fake's documented harness can drive: Loading is
-the first state, one approve or deny press records exactly one surface call, and an armed failure is
-consumed once. The surface is FakeCirculation, whose typed approveCalls/denyCalls logs and
-failNextWithConflict switch the SDK publishes; the ViewModel reads no SDK state, so the test
-constructs it with its real constructor; the logger is RecordingLogger and no Android type is
+the first state; a decision is refused until the review gate is open and refused again once it is
+cleared; one reviewed approve or deny records exactly one surface call; an ended renewal becomes
+the terminal Expired state and refuses a second confirmation; a retryable failure offers Retry,
+which re-observes. The surface is FakeCirculation, whose emitApprovals, approveCalls/denyCalls logs
+and failNext switches the SDK publishes; the logger is RecordingLogger and no Android type is
 needed.
 */
 package {project_package}.feature.renewals.presentation.viewmodels
 
 import app.cash.turbine.test
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.TestScope
+import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runTest
 import {project_package}.core.testing.fakes.RecordingLogger
@@ -243,6 +248,8 @@ import {project_package}.sdk.testing.surfaces.FakeCirculation
 import org.junit.Rule
 import org.junit.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertIs
+import kotlin.test.assertTrue
 
 @OptIn(ExperimentalCoroutinesApi::class)
 internal class RenewalDetailViewModelTest {
@@ -251,9 +258,9 @@ internal class RenewalDetailViewModelTest {
 
     private val agent: FakeCirculation = FakeCirculation()
 
-    private fun viewModel(
-        approvalId: ApprovalId = RenewalFixtures.pendingApproval().approvalId,
-    ): RenewalDetailViewModel =
+    private val approvalId: ApprovalId = RenewalFixtures.pendingApproval().approvalId
+
+    private fun viewModel(): RenewalDetailViewModel =
         RenewalDetailViewModel(
             approvalId = approvalId.value,
             agent = agent,
@@ -261,6 +268,17 @@ internal class RenewalDetailViewModelTest {
             errorMessages = ErrorMessageMapper(),
             logger = RecordingLogger(),
         )
+
+    // The approval is pending and the state is collected, as the Route collects it.
+    private fun TestScope.loadedViewModel(): RenewalDetailViewModel {
+        agent.emitApprovals(listOf(RenewalFixtures.pendingApproval()))
+        val viewModel = viewModel()
+        backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) {
+            viewModel.uiState.collect()
+        }
+        advanceUntilIdle()
+        return viewModel
+    }
 
     @Test
     fun `given the subject when the state is collected then Loading is first`() =
@@ -274,37 +292,88 @@ internal class RenewalDetailViewModelTest {
         }
 
     @Test
-    fun `given a pending approval when approved once then one call is recorded`() =
+    fun `given an unreviewed approval when a decision is raised then no call is made`() =
         runTest {
-            val viewModel = viewModel()
+            val viewModel = loadedViewModel()
 
             viewModel.onEvent(RenewalDetailUiEvent.HoldConfirmed)
-            advanceUntilIdle()
-
-            assertEquals(1, agent.approveCalls.size)
-        }
-
-    @Test
-    fun `given a pending approval when denied once then one call is recorded`() =
-        runTest {
-            val viewModel = viewModel()
-
             viewModel.onEvent(RenewalDetailUiEvent.DenyClicked)
             advanceUntilIdle()
 
-            assertEquals(1, agent.denyCalls.size)
+            assertTrue(agent.approveCalls.isEmpty())
+            assertTrue(agent.denyCalls.isEmpty())
+            val state = assertIs<RenewalDetailUiState.Renew>(viewModel.uiState.value)
+            assertEquals(false, state.reviewed)
         }
 
     @Test
-    fun `given an expired renewal when decided then the failure is consumed once`() =
+    fun `given a cleared review when the hold is confirmed then no call is made`() =
         runTest {
-            val viewModel = viewModel()
+            val viewModel = loadedViewModel()
+
+            viewModel.onEvent(RenewalDetailUiEvent.ReviewCompleted)
+            viewModel.onEvent(RenewalDetailUiEvent.ReviewCleared)
+            viewModel.onEvent(RenewalDetailUiEvent.HoldConfirmed)
+            advanceUntilIdle()
+
+            assertTrue(agent.approveCalls.isEmpty())
+        }
+
+    @Test
+    fun `given a reviewed approval when the hold is confirmed then one approve call is made`() =
+        runTest {
+            val viewModel = loadedViewModel()
+
+            viewModel.onEvent(RenewalDetailUiEvent.ReviewCompleted)
+            viewModel.onEvent(RenewalDetailUiEvent.HoldConfirmed)
+            advanceUntilIdle()
+
+            assertEquals(listOf(approvalId), agent.approveCalls)
+        }
+
+    @Test
+    fun `given a reviewed approval when denied once then one deny call is recorded`() =
+        runTest {
+            val viewModel = loadedViewModel()
+
+            viewModel.onEvent(RenewalDetailUiEvent.ReviewCompleted)
+            viewModel.onEvent(RenewalDetailUiEvent.DenyClicked)
+            advanceUntilIdle()
+
+            assertEquals(listOf(approvalId), agent.denyCalls)
+        }
+
+    @Test
+    fun `given an ended renewal when confirmed then it expires and refuses a second decision`() =
+        runTest {
+            val viewModel = loadedViewModel()
+            viewModel.onEvent(RenewalDetailUiEvent.ReviewCompleted)
             agent.failNextWithConflict(ErrorCodes.RENEWAL_TIME_BOX_ENDED)
 
             viewModel.onEvent(RenewalDetailUiEvent.HoldConfirmed)
             advanceUntilIdle()
+            assertEquals(RenewalDetailUiState.Expired, viewModel.uiState.value)
+            viewModel.onEvent(RenewalDetailUiEvent.HoldConfirmed)
+            advanceUntilIdle()
 
             assertEquals(1, agent.approveCalls.size)
+        }
+
+    @Test
+    fun `given an offline decision when confirmed then Retry is offered and re-observes`() =
+        runTest {
+            val viewModel = loadedViewModel()
+            viewModel.onEvent(RenewalDetailUiEvent.ReviewCompleted)
+            agent.failNextWithUnavailable(ErrorCodes.OFFLINE)
+
+            viewModel.onEvent(RenewalDetailUiEvent.HoldConfirmed)
+            advanceUntilIdle()
+            val failed = assertIs<RenewalDetailUiState.Failed>(viewModel.uiState.value)
+            assertTrue(failed.retryable)
+            viewModel.onEvent(RenewalDetailUiEvent.RetryClicked)
+            advanceUntilIdle()
+
+            assertIs<RenewalDetailUiState.Renew>(viewModel.uiState.value)
         }
 }
 """

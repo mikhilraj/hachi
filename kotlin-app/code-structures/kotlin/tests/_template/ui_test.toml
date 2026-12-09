@@ -39,13 +39,14 @@ assertions = "SemanticsNodeInteraction assertions: assertTextEquals, assertIsEna
 # ============================================================
 [template]
 visibility = "internal"
-name_pattern = "{Screen}ScreenTest, NavigationSmokeTest, TestSdkModule, TestPreferencesModule"
+name_pattern = "{Screen}ScreenTest, NavigationSmokeTest, RenewalEntryScopeTest, AppBackStackRestorationTest, TestSdkModule, TestPreferencesModule"
 mutability = "immutable"
 body = """
 {surface_imports}
 
 @RunWith(RobolectricTestRunner::class)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
+@Config(sdk = [35])
 internal class {Screen}ScreenTest {
 
     @get:Rule
@@ -69,7 +70,7 @@ internal class {Screen}ScreenTest {
 @HiltAndroidTest
 @RunWith(RobolectricTestRunner::class)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
-@Config(application = HiltTestApplication::class)
+@Config(sdk = [35], application = HiltTestApplication::class)
 internal class NavigationSmokeTest {
 
     @get:Rule(order = 0)
@@ -113,7 +114,14 @@ The Screen test sets the stateless Screen and asserts semantics, so it needs no 
 graph.
 The smoke test starts the real `MainActivity` and checks the initial tab. `TestSdkModule` provides
 the same types `SdkModule` provides, including the `StateFlow<SdkState>` the shell gate reads.
-`TestPreferencesModule` replaces the preference binding with a seeded in-memory repository.
+`TestPreferencesModule` replaces the preference binding with a seeded in-memory repository. Every
+Robolectric class pins `@Config(sdk = [35])`: an unpinned class runs at the app's target SDK 37,
+which is above the newest SDK the test runtime knows, and fails discovery. 35 is the newest SDK
+Robolectric runs on the catalog's Java 17 toolchain (36 needs Java 21), and the offline Robolectric
+directory in build_logic.toml already holds its jar. `RenewalEntryScopeTest` opens two
+renewals through intent routing and decides the second, so the per-entry ViewModel store is
+proven; `AppBackStackRestorationTest` restores an older build's stack, a stack whose key class
+moved and an other-shell stack and expects the start key, never a crash.
 """
 
 # ============================================================
@@ -296,47 +304,119 @@ output_example = """
 // android/feature/renewals/src/test/kotlin/{project_package_path}/feature/renewals/presentation/screens/RenewalDetailScreenTest.kt
 /*
 # Renewal Detail Screen Test
-The semantics of the stateless RenewalDetailScreen: the approve control is disabled until the
-review
-gate opens, the amount row is announced as one node, and a retryable failure shows Retry while a
-terminal
-one does not.
+The semantics of the stateless RenewalDetailScreen: both decisions are disabled until the review
+gate opens; the checkbox raises ReviewCompleted when checked and ReviewCleared when unchecked; a
+tap on approve decides nothing, while a hold of CONFIRM_HOLD_MS or the accessibility long-press
+action raises HoldConfirmed once. The run pins SDK 35, the newest the test runtime runs on the
+Java 17 toolchain; the app's target SDK 37 is above every SDK it knows.
 */
 package {project_package}.feature.renewals.presentation.screens
 
+import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.junit4.ComposeContentTestRule
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performSemanticsAction
+import androidx.compose.ui.test.performTouchInput
 import {project_package}.core.designsystem.theme.{Project}Theme
 import {project_package}.core.ui.uimodels.UiText
+import {project_package}.feature.renewals.presentation.constants.RenewalsPresentationConstants
 import {project_package}.feature.renewals.presentation.constants.RenewalsTags
+import {project_package}.feature.renewals.presentation.state.RenewalDetailUiEvent
 import {project_package}.feature.renewals.presentation.state.RenewalDetailUiState
 import {project_package}.sdk.kernel.models.types.identifiers.ApprovalId
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
+import kotlin.test.assertEquals
 
 @RunWith(RobolectricTestRunner::class)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
+@Config(sdk = [35])
 internal class RenewalDetailScreenTest {
     @get:Rule
     val composeRule: ComposeContentTestRule = createComposeRule()
 
+    private val events: MutableList<RenewalDetailUiEvent> = mutableListOf()
+
     @Test
-    fun `given an unreviewed payment then the approve control is disabled`() {
+    fun `given an unreviewed payment then both decisions are disabled`() {
+        render(reviewed = false)
+
+        composeRule.onNodeWithTag(RenewalsTags.APPROVE_BUTTON).assertIsNotEnabled()
+        composeRule.onNodeWithTag(RenewalsTags.DENY_BUTTON).assertIsNotEnabled()
+    }
+
+    @Test
+    fun `given an unreviewed payment when the review is checked then the gate opens`() {
+        render(reviewed = false)
+
+        composeRule.onNodeWithTag(RenewalsTags.REVIEW_PROMPT).performClick()
+
+        assertEquals(listOf<RenewalDetailUiEvent>(RenewalDetailUiEvent.ReviewCompleted), events)
+    }
+
+    @Test
+    fun `given a reviewed payment when the review is unchecked then the gate closes`() {
+        render(reviewed = true)
+
+        composeRule.onNodeWithTag(RenewalsTags.REVIEW_PROMPT).performClick()
+
+        assertEquals(listOf<RenewalDetailUiEvent>(RenewalDetailUiEvent.ReviewCleared), events)
+    }
+
+    @Test
+    fun `given a reviewed payment when approve is tapped then nothing is decided`() {
+        render(reviewed = true)
+        composeRule.mainClock.autoAdvance = false
+
+        composeRule.onNodeWithTag(RenewalsTags.APPROVE_BUTTON).performClick()
+        composeRule.mainClock.advanceTimeBy(RenewalsPresentationConstants.CONFIRM_HOLD_MS * 2)
+
+        assertEquals(emptyList(), events)
+    }
+
+    @Test
+    fun `given a reviewed payment when approve is held for the hold time then it is confirmed`() {
+        render(reviewed = true)
+        composeRule.mainClock.autoAdvance = false
+        val approve = composeRule.onNodeWithTag(RenewalsTags.APPROVE_BUTTON).assertIsEnabled()
+
+        approve.performTouchInput { down(center) }
+        composeRule.mainClock.advanceTimeBy(RenewalsPresentationConstants.CONFIRM_HOLD_MS / 2)
+        assertEquals(emptyList(), events)
+        composeRule.mainClock.advanceTimeBy(RenewalsPresentationConstants.CONFIRM_HOLD_MS)
+        approve.performTouchInput { up() }
+
+        assertEquals(listOf<RenewalDetailUiEvent>(RenewalDetailUiEvent.HoldConfirmed), events)
+    }
+
+    @Test
+    fun `given a reviewed payment when the accessibility long press runs then it is confirmed`() {
+        render(reviewed = true)
+
+        composeRule
+            .onNodeWithTag(RenewalsTags.APPROVE_BUTTON)
+            .performSemanticsAction(androidx.compose.ui.semantics.SemanticsActions.OnLongClick)
+
+        assertEquals(listOf<RenewalDetailUiEvent>(RenewalDetailUiEvent.HoldConfirmed), events)
+    }
+
+    private fun render(reviewed: Boolean) {
         composeRule.setContent {
             {Project}Theme {
                 RenewalDetailScreen(
-                    uiState = renewState(reviewed = false),
-                    onEvent = {},
+                    uiState = renewState(reviewed = reviewed),
+                    onEvent = { event -> events += event },
                     onNavigateToLoan = {},
                 )
             }
         }
-        composeRule.onNodeWithTag(RenewalsTags.APPROVE_BUTTON).assertIsNotEnabled()
     }
 
     private fun renewState(reviewed: Boolean): RenewalDetailUiState.Renew =
@@ -483,7 +563,8 @@ internal object TestPreferencesModule {
 /*
 # Navigation Smoke Test
 Starts the real shell under Hilt with SDK fakes and completed enrolment, then checks that the
-Notices tab is selected.
+Notices tab is selected. The run pins SDK 35, the newest the test runtime runs on the Java 17
+toolchain, because the app's target SDK 37 is above every SDK it knows.
 */
 package {project_package}.app.navigation
 
@@ -506,7 +587,7 @@ import org.robolectric.annotation.GraphicsMode
 @HiltAndroidTest
 @RunWith(RobolectricTestRunner::class)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
-@Config(application = HiltTestApplication::class)
+@Config(sdk = [35], application = HiltTestApplication::class)
 internal class NavigationSmokeTest {
     @get:Rule(order = 0)
     val hiltRule: HiltAndroidRule = HiltAndroidRule(this)
@@ -524,6 +605,270 @@ internal class NavigationSmokeTest {
         composeRule.onNodeWithText("Notices").assertIsSelected()
     }
 }
+// android/app/src/test/kotlin/{project_package_path}/app/navigation/RenewalEntryScopeTest.kt
+/*
+# Renewal Entry Scope Test
+Opens renewal A and then renewal B through the shell's intent routing, completes the review and the
+hold on B and checks that the SDK decided B and never A: each back-stack entry owns its ViewModel
+store, so B's screen never reuses A's ViewModel.
+*/
+package {project_package}.app.navigation
+
+import android.content.Intent
+import androidx.compose.ui.test.junit4.ComposeContentTestRule
+import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onRoot
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performTouchInput
+import dagger.hilt.android.testing.HiltAndroidRule
+import dagger.hilt.android.testing.HiltAndroidTest
+import dagger.hilt.android.testing.HiltTestApplication
+import {project_package}.app.MainActivity
+import {project_package}.core.testing.fixtures.RenewalFixtures
+import {project_package}.sdk.NotificationExtras
+import {project_package}.sdk.kernel.models.types.identifiers.ApprovalId
+import {project_package}.sdk.lending.api.surface.Circulation
+import {project_package}.sdk.testing.surfaces.FakeCirculation
+import org.junit.Before
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
+import javax.inject.Inject
+import kotlin.test.assertEquals
+
+@HiltAndroidTest
+@RunWith(RobolectricTestRunner::class)
+@GraphicsMode(GraphicsMode.Mode.NATIVE)
+@Config(sdk = [35], application = HiltTestApplication::class)
+internal class RenewalEntryScopeTest {
+    @get:Rule(order = 0)
+    val hiltRule: HiltAndroidRule = HiltAndroidRule(this)
+
+    @get:Rule(order = 1)
+    val composeRule: ComposeContentTestRule = createAndroidComposeRule<MainActivity>()
+
+    @Inject
+    lateinit var agent: Circulation
+
+    @Inject
+    internal lateinit var intentRouting: IntentRouting
+
+    @Before
+    fun setUp() {
+        hiltRule.inject()
+    }
+
+    @Test
+    fun `given renewal A then renewal B when B is confirmed then the SDK decides B never A`() {
+        val fake = agent as FakeCirculation
+        fake.emitApprovals(listOf(approval(FIRST), approval(SECOND)))
+        open(FIRST)
+        open(SECOND)
+
+        composeRule.onNodeWithTag(REVIEW_TAG).performClick()
+        composeRule.waitForIdle()
+        composeRule.mainClock.autoAdvance = false
+        composeRule.onNodeWithTag(APPROVE_TAG).performTouchInput { down(center) }
+        composeRule.mainClock.advanceTimeBy(PAST_HOLD_MS)
+        // The decision closes B's screen, so the pointer is lifted on the root.
+        composeRule.onRoot().performTouchInput { up() }
+        composeRule.mainClock.autoAdvance = true
+        composeRule.waitForIdle()
+
+        assertEquals(listOf(ApprovalId(SECOND)), fake.approveCalls)
+    }
+
+    private fun approval(id: String) = RenewalFixtures.pendingApproval(approvalId = ApprovalId(id))
+
+    // A renewal notification's tap: the launcher action with the SDK's approval extra.
+    private fun open(id: String) {
+        composeRule.runOnIdle {
+            intentRouting.handle(
+                Intent(Intent.ACTION_MAIN).putExtra(NotificationExtras.EXTRA_APPROVAL_ID, id),
+            )
+        }
+        composeRule.waitForIdle()
+    }
+
+    private companion object {
+        const val FIRST: String = "00000000-0000-4000-8000-00000000000a"
+        const val SECOND: String = "00000000-0000-4000-8000-00000000000b"
+
+        // The renewals feature's RenewalsTags values; the tags object is internal to the feature.
+        const val REVIEW_TAG: String = "renewal_detail_review_prompt"
+        const val APPROVE_TAG: String = "renewal_detail_approve"
+
+        // Past the renewals feature's 600 ms CONFIRM_HOLD_MS.
+        const val PAST_HOLD_MS: Long = 700L
+    }
+}
+
+// android/app/src/test/kotlin/{project_package_path}/app/ui/AppBackStackRestorationTest.kt
+/*
+# App Back Stack Restoration Test
+Restores the app-owned back stack from saved states the shell must survive: a stack an older build
+saved before the route keys moved into their features (no layout version, a class that no longer
+exists), a stack of this layout whose key class has since moved, and a renewal detail saved before
+enrolment was reset. Each restarts at the start key without a crash; a readable stack of the
+current shell is restored as saved. The test pins a plain Application: the stack needs no graph and
+no SDK start-up.
+*/
+package {project_package}.app.ui
+
+import android.app.Application
+import android.os.Bundle
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.ui.test.junit4.ComposeContentTestRule
+import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.navigation3.runtime.NavBackStack
+import androidx.navigation3.runtime.NavKey
+import androidx.savedstate.serialization.encodeToSavedState
+import {project_package}.core.preferences.contracts.AppPreferences
+import {project_package}.feature.enrolment.presentation.navigation.EnrolmentKey
+import {project_package}.feature.notices.presentation.navigation.NoticesKey
+import {project_package}.feature.renewals.presentation.navigation.RenewalDetailKey
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+import kotlin.test.assertEquals
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [35], application = Application::class)
+internal class AppBackStackRestorationTest {
+    @get:Rule
+    val composeRule: ComposeContentTestRule = createComposeRule()
+
+    @Test
+    fun `given a stack an older build saved when restored then it restarts at enrolment`() {
+        val keys = NavBackStack<NavKey>(EnrolmentKey)
+        val saved =
+            encodeToSavedState(StackSerializer(KeySerializer()), keys)
+                .renamed(EnrolmentKey::class.java.name, PRE_MOVE_KEY)
+
+        val restored = restore(saved, AppPreferences(enrolmentCompleted = false))
+
+        assertEquals(listOf<NavKey>(EnrolmentKey), restored)
+    }
+
+    @Test
+    fun `given a saved stack whose key class moved when restored then it restarts at enrolment`() {
+        val saved =
+            NavBackStack<NavKey>(EnrolmentKey)
+                .toSavedState()
+                .renamed(EnrolmentKey::class.java.name, PRE_MOVE_KEY)
+
+        val restored = restore(saved, AppPreferences(enrolmentCompleted = false))
+
+        assertEquals(listOf<NavKey>(EnrolmentKey), restored)
+    }
+
+    @Test
+    fun `given a saved renewal detail when enrolment is incomplete then enrolment restarts`() {
+        val saved = NavBackStack(NoticesKey, RenewalDetailKey(APPROVAL_ID)).toSavedState()
+
+        val restored = restore(saved, AppPreferences(enrolmentCompleted = false))
+
+        assertEquals(listOf<NavKey>(EnrolmentKey), restored)
+    }
+
+    @Test
+    fun `given a readable stack of the enrolled shell when restored then it is kept`() {
+        val saved = NavBackStack(NoticesKey, RenewalDetailKey(APPROVAL_ID)).toSavedState()
+
+        val restored = restore(saved, AppPreferences(enrolmentCompleted = true))
+
+        assertEquals(listOf(NoticesKey, RenewalDetailKey(APPROVAL_ID)), restored)
+    }
+
+    // Composes the shell's stack over a registry that restores the saved bundle.
+    private fun restore(
+        saved: Bundle,
+        preferences: AppPreferences,
+    ): List<NavKey> {
+        var restored: List<NavKey> = emptyList()
+        composeRule.setContent {
+            CompositionLocalProvider(
+                androidx.compose.runtime.saveable.LocalSaveableStateRegistry provides
+                    OneValueRegistry(saved),
+            ) {
+                restored = rememberAppBackStack(preferences).toList()
+            }
+        }
+        composeRule.waitForIdle()
+        return restored
+    }
+
+    // Rewrites every saved class name, as a stack saved under the old class name reads back.
+    @Suppress("DEPRECATION")
+    private fun Bundle.renamed(
+        from: String,
+        to: String,
+    ): Bundle =
+        apply {
+            for (key in keySet()) {
+                when (val value = get(key)) {
+                    from -> putString(key, to)
+                    is Bundle -> value.renamed(from, to)
+                    is Iterable<*> -> value.renamedBundles(from, to)
+                    is Array<*> -> value.renamedBundles(from, to)
+                }
+            }
+        }
+
+    // Rewrites the bundles a saved list holds.
+    private fun Iterable<*>.renamedBundles(
+        from: String,
+        to: String,
+    ) {
+        filterIsInstance<Bundle>().forEach { bundle -> bundle.renamed(from, to) }
+    }
+
+    private fun Array<*>.renamedBundles(
+        from: String,
+        to: String,
+    ) {
+        asIterable().renamedBundles(from, to)
+    }
+
+    private companion object {
+        // The enrolment key's class name before the route keys moved from :app into the features.
+        const val PRE_MOVE_KEY: String = "{project_package}.app.navigation.EnrolmentKey"
+        const val APPROVAL_ID: String = "00000000-0000-4000-8000-000000000001"
+    }
+}
+
+// Restores one saved value for the one saveable the composition reads, whatever its key.
+private class OneValueRegistry(
+    private val saved: Bundle,
+) : androidx.compose.runtime.saveable.SaveableStateRegistry {
+    override fun canBeSaved(value: Any): Boolean = true
+
+    override fun consumeRestored(key: String): Any = saved
+
+    override fun registerProvider(
+        key: String,
+        valueProvider: () -> Any?,
+    ): androidx.compose.runtime.saveable.SaveableStateRegistry.Entry = NoEntry
+
+    override fun performSave(): Map<String, List<Any?>> = emptyMap()
+
+    // A provider registration this registry never saves.
+    private object NoEntry : androidx.compose.runtime.saveable.SaveableStateRegistry.Entry {
+        override fun unregister() = Unit
+    }
+}
+
+// Navigation 3's own key and back-stack serializers, the pair an older build saved with.
+private typealias KeySerializer =
+    androidx.navigation3.runtime.serialization.NavKeySerializer<NavKey>
+private typealias StackSerializer =
+    androidx.navigation3.runtime.serialization.NavBackStackSerializer<NavKey>
 """
 
 # Verification inputs for the SDK's generated surface-fake family (see [test_sdk_module]).

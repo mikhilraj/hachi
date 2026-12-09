@@ -150,10 +150,16 @@ errors into Failed
 """
 
 [[methods.common]]
-name = "submit"
+name = "decide"
 visibility = "private"
-signature = "private fun submit(action: {Action})"
-description = "Runs one surface call in viewModelScope, sets the busy flag, maps the Outcome and logs once"
+signature = "private fun decide(call: suspend () -> SdkResult<{Outcome}>)"
+description = "Refuses the call unless the review gate is open and no decision is in flight, then runs one surface call in viewModelScope, sets the busy flag, maps the Outcome and logs once"
+
+[[methods.common]]
+name = "onDecisionFailed"
+visibility = "private"
+signature = "private suspend fun onDecisionFailed(error: SdkError)"
+description = "Maps a failed decision: a refused code stays inline, UNAUTHENTICATED/TOKEN_EXPIRED emit SignInRequired, an ended or decided renewal becomes the terminal Expired, anything else Failed(message, retryable)"
 
 [[methods.common]]
 name = "toUiText"
@@ -212,8 +218,11 @@ first_party = [
     "{project_package}.core.ui.mappers.ErrorMessageMapper",
     "{project_package}.core.ui.uimodels.UiText",
     "{project_package}.sdk.lending.api.surface.Circulation",
+    "{project_package}.sdk.lending.api.models.ApprovalOutcome",
+    "{project_package}.sdk.kernel.generated.ErrorCodes",
     "{project_package}.sdk.kernel.models.types.results.Outcome",
     "{project_package}.sdk.shared.common.api.errors.SdkError",
+    "{project_package}.sdk.shared.common.api.models.SdkResult",
 ]
 external = [
     "androidx.lifecycle.SavedStateHandle",
@@ -332,72 +341,73 @@ import {project_package}.feature.renewals.presentation.mappers.RenewalUiMapper
 import {project_package}.feature.renewals.presentation.state.RenewalDetailUiEffect
 import {project_package}.feature.renewals.presentation.state.RenewalDetailUiEvent
 import {project_package}.feature.renewals.presentation.state.RenewalDetailUiState
+import {project_package}.feature.renewals.presentation.state.isReviewed
 import {project_package}.feature.renewals.presentation.state.withError
 import {project_package}.feature.renewals.presentation.state.withReviewed
 import {project_package}.feature.renewals.presentation.state.withSubmitting
+import {project_package}.sdk.kernel.generated.ErrorCodes
 import {project_package}.sdk.kernel.models.types.identifiers.ApprovalId
 import {project_package}.sdk.kernel.models.types.results.Outcome
+import {project_package}.sdk.lending.api.models.ApprovalOutcome
 import {project_package}.sdk.lending.api.surface.Circulation
+import {project_package}.sdk.shared.common.api.errors.SdkError
+import {project_package}.sdk.shared.common.api.models.SdkResult
 
 /**
  * The screen's one state owner.
  *
  * Purpose: Orchestrates the renewal detail screen over the injected `Circulation` surface. On
- * creation
- * it observes the pending approval through `Circulation.pendingApprovals` filtered by the route's
- * id and
- * turns
- * every emission into a `Renew`, `WaiveFine` or `Failed` state through `RenewalUiMapper`; it
- * never re-derives an amount, a payee or an expiry the SDK sent. On `ReviewCompleted` it opens the
- * review
- * gate; on `HoldConfirmed` it calls `Circulation.approveStep(approvalId)` once, sets the submitting
- * flag and
- * turns an `Outcome.Err` into the mapped `UiText`; a `renew` renewal is the one-tap approve. The
- * SDK mints and attaches the
+ * creation it observes the pending approval through `Circulation.pendingApprovals` filtered by
+ * the route's id and turns every emission into a `Renew`, `WaiveFine`, `Generic` or `Expired`
+ * state through `RenewalUiMapper`; it never re-derives an amount, a payee or an expiry the SDK
+ * sent. `ReviewCompleted` opens the review gate and `ReviewCleared` closes it again. A decision is
+ * refused unless the gate is open: `HoldConfirmed` calls `Circulation.approveStep(approvalId)`
+ * and `DenyClicked` calls `Circulation.denyStep(approvalId)`, each once, behind the submitting
+ * flag, so neither a plain tap nor a double tap reaches the SDK. The SDK mints and attaches the
  * idempotency key, so the ViewModel passes nothing.
  *
  * UI State: `RenewalDetailUiState` starts as `Loading` and stays there while
  * `Circulation.pendingApprovals` emits `Loadable.Loading`; the gate's idle value is never
- * `Expired`.
- * A `Loadable.Loaded` list that contains the renewal becomes
- * the kind's variant, a `Loadable.Loaded` list without the renewal becomes `Expired`, and a
- * failed decision becomes `Failed(message, retryable)`. The submitting flag lives in its own
- * `MutableStateFlow` and is combined into `uiState`, so a pending-renewal emission cannot clear
- * the guard; the screen disables the approve control without losing the amount.
+ * `Expired`. A `Loadable.Loaded` list that contains the renewal becomes the kind's variant with
+ * the review gate closed, and a list without it becomes `Expired`. A decision that ended or was
+ * already decided becomes the terminal `Expired`, and any other failed decision becomes
+ * `Failed(message, retryable)`. The submitting flag lives in its own `MutableStateFlow` combined
+ * into `uiState`, so a pending-renewal emission cannot clear the guard.
  *
  * Events Handled:
- * - `ReviewCompleted`: opens the review gate; the approve control becomes enabled
- * - `HoldConfirmed`: calls `Circulation.approveStep(approvalId)` once; a second call is ignored
- *   while busy
- * - `DenyClicked`: calls `Circulation.denyStep(approvalId)`; no confirmation beyond the screen's
- *   dialog
+ * - `ReviewCompleted`: opens the review gate; the approve and deny controls become enabled
+ * - `ReviewCleared`: closes the review gate again; a later decision is refused until re-review
+ * - `HoldConfirmed`: calls `Circulation.approveStep(approvalId)` once, only behind an open gate;
+ *   a second call is ignored while busy
+ * - `DenyClicked`: calls `Circulation.denyStep(approvalId)` once, behind the same review gate
  * - `RetryClicked`: re-subscribes to the renewal stream after a retryable failure
  *
  * Effects Emitted:
- * - `NavigateBack`: after a successful decision
- * - `OpenCheckout`: when `Circulation.approveStep` returns a `CheckoutHandoff`
- * - `ShowMessage`: a transient confirmation or a non-blocking error
+ * - `NavigateBack`: after a decision that needs no hand-off
+ * - `OpenCheckout`: when a decision returns the SDK's `CheckoutHandoff`
+ * - `SignInRequired`: when a decision reports `UNAUTHENTICATED` or `TOKEN_EXPIRED` (D39)
  *
  * Surfaces Used:
  * - `agent: Circulation`: the renewals stream, whose `Loadable` value separates a real empty answer
  *   from the gate's idle `Loading`, and the approve and deny calls
  * - `mapper: RenewalUiMapper`: pure projection of a `PendingApproval` into the kind's UiState
  * - `errorMessages: ErrorMessageMapper`: registry code to `UiText`, shared with every feature
- * - `logger: Logger`: one line per call, with the correlation id and the error code fields only
+ * - `logger: Logger`: one line per failed decision, with the error code field only
  *
  * Flows & Lifecycle: the renewal stream is collected in `viewModelScope`, never in a composable;
  * `uiState` is a `StateFlow` and the Route collects it with `collectAsStateWithLifecycle`, so no
  * collection survives a stopped activity. The route id arrives via Hilt `@AssistedInject` from
- * Navigation 3's `@Serializable RenewalDetailKey` (which survives process death on the saveable
- * back stack); the review gate does not survive process death, which is correct, because a decision
- * must be reviewed again after a restart.
+ * Navigation 3's `@Serializable RenewalDetailKey`, and the navigation entry's own ViewModel store
+ * keeps one instance per key. The review gate does not survive process death, which is correct,
+ * because a decision must be reviewed again after a restart.
  *
- * Error Handling: `RENEWAL_TIME_BOX_ENDED` and `RENEWAL_REQUEST_ALREADY_DECIDED` become the
- * `error_{code_lower}`
- * resources and leave the screen on a terminal state; `UNAUTHENTICATED` and `TOKEN_EXPIRED` raise
- * `onSignInRequired` through the feature's callback (D39), after the `is SdkError.CodeRefused`
- * check that keeps a refused OTP on its own screen; `RATE_LIMITED` and `OFFLINE` become a
- * retryable `Failed`; an unknown code becomes `error_generic` plus the short correlation reference.
+ * Error Handling: `RENEWAL_TIME_BOX_ENDED` and `RENEWAL_REQUEST_ALREADY_DECIDED` stop the renewal
+ * stream and leave the screen on the terminal `Expired` state (`error_renewal_expired`), which
+ * carries no decision control; `UNAUTHENTICATED` and `TOKEN_EXPIRED` emit `SignInRequired`, which
+ * the Route hands to the feature's `onSignInRequired` callback (D39), after the `is
+ * SdkError.CodeRefused` check that keeps a refused code inline; `RATE_LIMITED`, `OFFLINE` and any
+ * other retryable code become `Failed(message, retryable = true)`, whose Retry re-observes; an
+ * unknown code becomes a non-retryable `Failed` with `error_generic` and the short reference.
  *
  * Created_on: 23rd-Oct-2026
  * Created_by: Rusty
@@ -464,11 +474,10 @@ internal class RenewalDetailViewModel
          *
          * Purpose: The single entry point the stateless screen calls. An exhaustive `when` over the
          * sealed `RenewalDetailUiEvent` sends each intent to its handler: the review gate opens
-         * locally, approve and deny run one surface call each, and Retry re-subscribes after a
-         * retryable failure. The method never launches an unbounded number of calls: a second
-         * HoldConfirmed or DenyClicked while a decision is in flight is ignored, so a double tap
-         * cannot decide twice. An approval that is no longer pending is refused by the SDK and
-         * mapped, not re-checked here.
+         * and closes locally, approve and deny run one surface call each only behind an open
+         * gate, and Retry re-subscribes after a retryable failure. The method never launches an
+         * unbounded number of calls: a second HoldConfirmed or DenyClicked while a decision is in
+         * flight is ignored, so a double tap cannot decide twice.
          *
          * Parameters:
          * - `event: RenewalDetailUiEvent`: the intent the screen raised
@@ -490,41 +499,28 @@ internal class RenewalDetailViewModel
          */
         fun onEvent(event: RenewalDetailUiEvent) {
             when (event) {
-                RenewalDetailUiEvent.ReviewCompleted -> markReviewed()
-                RenewalDetailUiEvent.HoldConfirmed -> confirm()
-                RenewalDetailUiEvent.DenyClicked -> deny()
+                RenewalDetailUiEvent.ReviewCompleted -> setReviewed(true)
+                RenewalDetailUiEvent.ReviewCleared -> setReviewed(false)
+                RenewalDetailUiEvent.HoldConfirmed -> decide { agent.approveStep(approvalId) }
+                RenewalDetailUiEvent.DenyClicked -> decide { agent.denyStep(approvalId) }
                 RenewalDetailUiEvent.RetryClicked -> observe()
             }
         }
 
-        /** Opens the review gate of the current content state - no surface call */
-        private fun markReviewed() {
-            contentState.update { state -> state.withReviewed() }
+        /** Opens or closes the review gate of the current content state - no surface call */
+        private fun setReviewed(reviewed: Boolean) {
+            contentState.update { state -> state.withReviewed(reviewed) }
         }
 
-        /** Calls Circulation.approveStep once and maps its Outcome into a state and an effect */
-        private fun confirm() {
+        /** Runs one approve or deny call, refused unless the review gate is open and none runs */
+        private fun decide(call: suspend () -> SdkResult<ApprovalOutcome>) {
+            if (!contentState.value.isReviewed) return
             if (!submitting.compareAndSet(expect = false, update = true)) return
             viewModelScope.launch {
                 try {
-                    when (val result = agent.approveStep(approvalId)) {
-                        is Outcome.Ok -> {
-                            val handoff = result.value.handoff
-                            if (handoff != null) {
-                                _effects.send(RenewalDetailUiEffect.OpenCheckout(handoff))
-                            } else {
-                                _effects.send(RenewalDetailUiEffect.NavigateBack)
-                            }
-                        }
-                        is Outcome.Err -> {
-                            logger.warn(
-                                LogEvents.APPROVAL_DECISION_FAILED,
-                                AppLogField.ErrorCodeField(result.error.code),
-                            )
-                            contentState.update { state ->
-                                state.withError(errorMessages.toUiText(result.error))
-                            }
-                        }
+                    when (val result = call()) {
+                        is Outcome.Ok -> onDecided(result.value)
+                        is Outcome.Err -> onDecisionFailed(result.error)
                     }
                 } finally {
                     submitting.value = false
@@ -532,20 +528,39 @@ internal class RenewalDetailViewModel
             }
         }
 
-        /** Calls Circulation.denyStep once; a denial is as explicit as a renewal */
-        private fun deny() {
-            if (!submitting.compareAndSet(expect = false, update = true)) return
-            viewModelScope.launch {
-                try {
-                    when (val result = agent.denyStep(approvalId)) {
-                        is Outcome.Ok -> _effects.send(RenewalDetailUiEffect.NavigateBack)
-                        is Outcome.Err ->
-                            contentState.update { state ->
-                                state.withError(errorMessages.toUiText(result.error))
-                            }
-                    }
-                } finally {
-                    submitting.value = false
+        /** Opens the SDK's checkout hand-off, or leaves the screen when the decision needs none */
+        private suspend fun onDecided(outcome: ApprovalOutcome) {
+            val handoff = outcome.handoff
+            if (handoff != null) {
+                _effects.send(RenewalDetailUiEffect.OpenCheckout(handoff))
+            } else {
+                _effects.send(RenewalDetailUiEffect.NavigateBack)
+            }
+        }
+
+        /** Maps a failed decision to an inline error, sign-in, terminal Expired or Failed */
+        private suspend fun onDecisionFailed(error: SdkError) {
+            logger.warn(
+                LogEvents.APPROVAL_DECISION_FAILED,
+                AppLogField.ErrorCodeField(error.code),
+            )
+            val message = errorMessages.toUiText(error)
+            when {
+                // A refused code shares UNAUTHENTICATED's code but is not an ended session.
+                error is SdkError.CodeRefused ->
+                    contentState.update { state -> state.withError(message) }
+                error.code == ErrorCodes.UNAUTHENTICATED ||
+                    error.code == ErrorCodes.TOKEN_EXPIRED ->
+                    _effects.send(RenewalDetailUiEffect.SignInRequired)
+                error.code == ErrorCodes.RENEWAL_TIME_BOX_ENDED ||
+                    error.code == ErrorCodes.RENEWAL_REQUEST_ALREADY_DECIDED -> {
+                    observeJob?.cancel()
+                    contentState.value = RenewalDetailUiState.Expired
+                }
+                else -> {
+                    observeJob?.cancel()
+                    contentState.value =
+                        RenewalDetailUiState.Failed(message = message, retryable = error.retryable)
                 }
             }
         }

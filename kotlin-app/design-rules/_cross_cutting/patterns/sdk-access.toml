@@ -138,9 +138,9 @@ code = '''
 internal class RenewalDetailViewModel @AssistedInject constructor(
     @Assisted approvalId: String,
     private val agent: Circulation,
-    private val notices: Notices,
     private val account: Account,
     private val formatter: MoneyFormatter,
+    private val errorMessages: ErrorMessageMapper,
 ) : ViewModel() {
 
     @AssistedFactory
@@ -149,6 +149,10 @@ internal class RenewalDetailViewModel @AssistedInject constructor(
     }
 
     private val approvalId: ApprovalId = ApprovalId(approvalId)
+    private val reviewed = MutableStateFlow(false)
+    private val decisionError = MutableStateFlow<UiText?>(null)
+    private val _effects = Channel<RenewalDetailUiEffect>(Channel.BUFFERED)
+    val effects: Flow<RenewalDetailUiEffect> = _effects.receiveAsFlow()
 
     private val pendingQuestion = agent.events
         .filterIsInstance<AgentEvent.QuestionAsked>()
@@ -158,7 +162,11 @@ internal class RenewalDetailViewModel @AssistedInject constructor(
     val uiState: StateFlow<RenewalDetailUiState> = combine(
         agent.pendingApprovals,
         pendingQuestion,
-    ) { approvals, question -> approvals.toUiState(formatter, question) }
+        reviewed,
+        decisionError,
+    ) { approvals, question, isReviewed, error ->
+        approvals.toUiState(formatter, question, isReviewed, error)
+    }
         .stateIn(
             viewModelScope,
             SharingStarted.WhileSubscribed(5_000),
@@ -167,12 +175,34 @@ internal class RenewalDetailViewModel @AssistedInject constructor(
 
     fun onEvent(event: RenewalDetailUiEvent) {
         when (event) {
-            RenewalDetailUiEvent.ReviewCompleted -> Unit
-            RenewalDetailUiEvent.HoldConfirmed ->
-                viewModelScope.launch { agent.approveStep(approvalId) }
-            RenewalDetailUiEvent.DenyClicked ->
-                viewModelScope.launch { agent.denyStep(approvalId) }
-            RenewalDetailUiEvent.RetryClicked -> Unit
+            RenewalDetailUiEvent.ReviewCompleted -> reviewed.value = true
+            RenewalDetailUiEvent.ReviewCleared -> reviewed.value = false
+            RenewalDetailUiEvent.HoldConfirmed -> decide { agent.approveStep(approvalId) }
+            RenewalDetailUiEvent.DenyClicked -> decide { agent.denyStep(approvalId) }
+            RenewalDetailUiEvent.RetryClicked -> decisionError.value = null
+        }
+    }
+
+    // Both decisions return an Outcome and both answers are used: a CheckoutHandoff opens the
+    // checkout, any other success leaves the screen, and an SdkError becomes the UiText the screen
+    // shows (error-propagation.toml). Nothing is called before the review gate is open.
+    private fun decide(call: suspend () -> SdkResult<ApprovalOutcome>) {
+        if (!reviewed.value) return
+        viewModelScope.launch {
+            when (val result = call()) {
+                is Outcome.Ok -> {
+                    decisionError.value = null
+                    val handoff = result.value.handoff
+                    _effects.send(
+                        if (handoff != null) {
+                            RenewalDetailUiEffect.OpenCheckout(handoff)
+                        } else {
+                            RenewalDetailUiEffect.NavigateBack
+                        },
+                    )
+                }
+                is Outcome.Err -> decisionError.value = errorMessages.toUiText(result.error)
+            }
         }
     }
 

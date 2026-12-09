@@ -10,7 +10,8 @@ description = """
 build on
 a device or emulator. `BaselineProfileGenerator.kt` walks the three journeys (cold start to notices,
 open
-loans, open a renewal); `StartupBenchmark.kt` and `ScrollBenchmark.kt` measure them. The generated
+loans, open a renewal), seeding the staging profile account's session first when the device is not
+enrolled; `StartupBenchmark.kt` and `ScrollBenchmark.kt` measure them. The generated
 profile is written to `app/src/release/generated/baselineProfiles/` and is never hand-edited. This
 is
 test code: file header only, no element template.
@@ -49,17 +50,23 @@ public class BaselineProfileGenerator {
     @Test
     public fun startupAndNotices() {
         rule.collect(packageName = PACKAGE_NAME) {
-            pressHome()
-            startActivityAndWait()
-            device.findObject(By.text("Notices")).click()
-            device.waitForIdle()
+            startSeededShell()   // seeds the profile account when the device is not enrolled
+            openTab(NOTICES_TAB)
         }
     }
 }
 """
 notes = """
 The generator uses `BaselineProfileRule.collect` and walks real journeys; a journey that opens an
-renewal navigates through the seeded loan, not through a test-only shortcut. The benchmark classes
+renewal navigates through the seeded loan, not through a test-only shortcut. A clean install starts
+in enrolment (`AppPreferences.enrolmentCompleted` defaults to false), so every journey starts with
+`startSeededShell()`: when the Notices tab does not appear it broadcasts the staging profile
+account's phone number and one-time code (the instrumentation arguments `profilePhone` and
+`profileCode`) to `ProfileSeedReceiver`, which exists only in `:app`'s `nonMinifiedRelease` build
+type and accepts only the shell (`android.permission.DUMP`), restarts the app and waits for the
+shell. The account's sample data holds the loan the journeys open ("Pay the overdue fine", the
+title `LoanFixtures` uses), and every lookup waits with a timeout and a seeding hint instead of
+dereferencing a missing node. The benchmark classes
 use
 `MacrobenchmarkRule` with `StartupTimingMetric` and `FrameTimingMetric`, compile the target in
 release
@@ -120,6 +127,18 @@ signature = "@Test public fun openLoansAndRenewal()"
 description = "Generates the profile for the loan list, a loan detail and the renewal detail"
 
 [[methods.common]]
+name = "startSeededShell"
+visibility = "private"
+signature = "private fun androidx.benchmark.macro.MacrobenchmarkScope.startSeededShell()"
+description = "Cold-starts into the shell; when enrolment shows instead it seeds the profile session through the seed receiver, restarts and waits for the Notices tab"
+
+[[methods.common]]
+name = "seedProfileSession"
+visibility = "private"
+signature = "private fun androidx.benchmark.macro.MacrobenchmarkScope.seedProfileSession()"
+description = "Broadcasts the shell-safe profilePhone and profileCode arguments to the profile build's ProfileSeedReceiver and returns once it has stored the session"
+
+[[methods.common]]
 name = "startup"
 visibility = "public"
 signature = "@Test public fun startup() = rule.measureRepeated { ... }"
@@ -156,7 +175,10 @@ external = [
     "androidx.benchmark.macro.StartupMode",
     "androidx.benchmark.macro.StartupTimingMetric",
     "androidx.test.ext.junit.runners.AndroidJUnit4",
+    "androidx.test.platform.app.InstrumentationRegistry",
+    "androidx.test.uiautomator.By",
     "androidx.test.uiautomator.UiDevice",
+    "androidx.test.uiautomator.Until",
     "org.junit.Rule",
     "org.junit.Test",
     "org.junit.runner.RunWith",
@@ -171,6 +193,7 @@ forbidden = [
 target = "the module targets :app and runs the release variant; a debug target measures the wrong code"
 profile_path = "the generated profile lands in app/src/release/generated/baselineProfiles/, never in src/main"
 journeys = "a journey drives real user moves by semantics; no test tag that only a benchmark sets"
+seeding = "a journey reaches the shell through startSeededShell(); the profile build's seed receiver is the only seed, and a lookup waits with a timeout, never dereferences a missing node"
 
 [imports.ordering]
 groups = ["all"]
@@ -207,6 +230,8 @@ variant = "release"
 output = "android/app/src/release/generated/baselineProfiles/baseline-prof.txt"
 committed = "the generated profile is committed; it is never hand-edited, and a regeneration is the only change"
 rule = "the journey set is part of the performance budget: a new top-level destination adds a journey"
+seed = "ProfileSeedReceiver and ProfileSeedEntryPoint live in android/app/src/nonMinifiedRelease/ with the manifest overlay that declares the receiver (exported to the shell only, android.permission.DUMP); the receiver signs the staging profile account in through Account and stores the completed enrolment; no other build type declares it"
+seed_arguments = "the profile job passes profilePhone and profileCode, the staging profile account whose sample data holds the overdue-fine loan the journeys open; both are digits with an optional leading +, checked before they reach the shell command"
 notes = """
 The profile is regenerated by the `generateBaselineProfile` task on a device or emulator; CI's
 `check16KbAlignment` and the macrobenchmarks consume it. `baseline-prof.txt` in `src/main` is never
@@ -221,11 +246,17 @@ output_example = """
 // android/baselineprofile/src/main/kotlin/{project_package_path}/baselineprofile/BaselineProfileGenerator.kt
 /*
 # Baseline Profile Generator
-The baseline-profile journeys: cold start to notices, open loans, open a renewal. Test code.
+The baseline-profile journeys: cold start to notices, open loans, open the sample overdue-fine loan.
+Each journey starts from the enrolled shell: a device that shows enrolment instead is first seeded
+with the staging profile account's session through the profile build's seed receiver, whose sample
+data holds the loan the journeys open. Test code.
 */
 package {project_package}.baselineprofile
 
 import androidx.benchmark.macro.junit4.BaselineProfileRule
+import androidx.test.platform.app.InstrumentationRegistry
+import androidx.test.uiautomator.By
+import androidx.test.uiautomator.Until
 import org.junit.Rule
 import org.junit.Test
 
@@ -236,40 +267,85 @@ public class BaselineProfileGenerator {
     @Test
     public fun startupAndNotices() {
         rule.collect(packageName = PACKAGE_NAME) {
-            pressHome()
-            startActivityAndWait()
-            device
-                .findObject(
-                    androidx.test.uiautomator.By
-                        .text("Notices"),
-                ).click()
-            device.waitForIdle()
+            startSeededShell()
+            openTab(NOTICES_TAB)
         }
     }
 
     @Test
     public fun openLoansAndRenewal() {
         rule.collect(packageName = PACKAGE_NAME) {
-            pressHome()
-            startActivityAndWait()
-            device
-                .findObject(
-                    androidx.test.uiautomator.By
-                        .text("Loans"),
-                ).click()
-            device.waitForIdle()
-            device
-                .findObject(
-                    androidx.test.uiautomator.By
-                        .text("Pay the overdue fine"),
-                ).click()
+            startSeededShell()
+            openTab(LOANS_TAB)
+            waitFor(SAMPLE_LOAN).click()
             device.waitForIdle()
         }
     }
 
+    // Cold-starts into the shell; a device that shows enrolment instead is seeded, then restarted.
+    private fun androidx.benchmark.macro.MacrobenchmarkScope.startSeededShell() {
+        pressHome()
+        startActivityAndWait()
+        if (device.wait(Until.hasObject(By.text(NOTICES_TAB)), SHELL_WAIT_MS)) return
+        seedProfileSession()
+        killProcess()
+        startActivityAndWait()
+        waitFor(NOTICES_TAB)
+    }
+
+    // Sends the profile account's credentials to the profile build's seed receiver; the shell
+    // command returns once the receiver has signed in and stored the completed enrolment.
+    private fun androidx.benchmark.macro.MacrobenchmarkScope.seedProfileSession() {
+        val arguments = InstrumentationRegistry.getArguments()
+        val phone = shellSafe(arguments.getString(ARG_PHONE), ARG_PHONE)
+        val code = shellSafe(arguments.getString(ARG_CODE), ARG_CODE)
+        device.executeShellCommand(
+            "am broadcast -n $PACKAGE_NAME/$SEED_RECEIVER --es phone $phone --es code $code",
+        )
+    }
+
+    // A profile-job argument, digits only with an optional leading +, so it is safe in a command.
+    private fun shellSafe(
+        value: String?,
+        name: String,
+    ): String {
+        val argument = checkNotNull(value) { "Pass the instrumentation argument $name" }
+        check(SHELL_SAFE.matches(argument)) { "$name holds digits and an optional leading +" }
+        return argument
+    }
+
+    private fun androidx.benchmark.macro.MacrobenchmarkScope.openTab(label: String) {
+        waitFor(label).click()
+        device.waitForIdle()
+    }
+
+    private fun androidx.benchmark.macro.MacrobenchmarkScope.waitFor(
+        text: String,
+    ): androidx.test.uiautomator.UiObject2 =
+        checkNotNull(device.wait(Until.findObject(By.text(text)), SHELL_WAIT_MS)) {
+            "$text did not appear: is the profile account seeded with its sample data?"
+        }
+
     private companion object {
         /** The app's applicationId, a derived identifier; the only place this module names it. */
         private const val PACKAGE_NAME: String = "{project_package}.app"
+
+        /** The profile build's seed receiver, relative to the app's namespace. */
+        private const val SEED_RECEIVER: String = ".profile.ProfileSeedReceiver"
+
+        /** The instrumentation arguments the profile job passes for its staging account. */
+        private const val ARG_PHONE: String = "profilePhone"
+        private const val ARG_CODE: String = "profileCode"
+
+        /** The shell's tab labels and the profile account's sample loan, as a user reads them. */
+        private const val NOTICES_TAB: String = "Notices"
+        private const val LOANS_TAB: String = "Loans"
+        private const val SAMPLE_LOAN: String = "Pay the overdue fine"
+
+        /** How long a journey waits for a screen before it fails with the seeding hint. */
+        private const val SHELL_WAIT_MS: Long = 10_000L
+
+        private val SHELL_SAFE: Regex = Regex("[+]?[0-9]+")
     }
 }
 
@@ -308,4 +384,183 @@ public class StartupBenchmark {
             device.waitForIdle()
         }
 }
+"""
+
+# The profile build type's seed: the receiver the journeys broadcast to and its entry point.
+seed_example = """
+// android/app/src/nonMinifiedRelease/kotlin/{project_package_path}/app/profile/ProfileSeedReceiver.kt
+/*
+# Profile Seed Receiver
+The baseline-profile seed: signs the staging profile account in through the SDK, as the enrolment
+flow does, and stores the completed enrolment, so the profile journeys reach the shell and the
+account's sample loans from a clean install. It exists only in the nonMinifiedRelease build type
+the generator installs, and only the shell may send its broadcast (android.permission.DUMP), so no
+shipped build can reach it.
+
+## Provides
+- `ProfileSeedReceiver`: the seed the generator broadcasts when the device is not enrolled
+
+## Architecture Layer: Composition root
+## Bounded Context: app
+## Team: AI Developer
+
+Created_on: 9th-Dec-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Tech Lead
+Related_tickets: N/A
+*/
+package {project_package}.app.profile
+
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import dagger.hilt.android.EntryPointAccessors
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
+import {project_package}.core.preferences.contracts.TopLevelDestination
+import {project_package}.sdk.kernel.models.types.primitives.OtpCode
+import {project_package}.sdk.kernel.models.types.primitives.PhoneNumber
+import {project_package}.sdk.kernel.models.types.results.Outcome
+
+/**
+ * Seeds the profile account's session for the baseline-profile journeys.
+ *
+ * Purpose: The one way a profile run reaches the enrolled shell on a clean device. The generator
+ * sends the staging profile account's phone number and one-time code; the receiver signs that
+ * account in through `Account.signIn` and `Account.verifyOtp`, the same calls the enrolment flow
+ * makes, and only after both succeed stores `enrolmentCompleted` and the Notices tab. A malformed
+ * or refused credential stores nothing, so the journey fails on its own wait with the seeding hint.
+ *
+ * Parameters:
+ * - `context: Context`: the application context the Hilt entry point is read from
+ * - `intent: Intent`: the shell's broadcast with the `phone` and `code` string extras
+ *
+ * Threading: the work runs on the injected main dispatcher in a scope that lives for this one
+ * broadcast and is cancelled when it ends; `goAsync()` keeps the broadcast open until then, so the
+ * generator's shell command returns after the session is stored.
+ *
+ * Created_on: 9th-Dec-2026
+ * Created_by: Rusty
+ * Updated_on: N/A
+ * Updated_by: N/A
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Tech Lead
+ * Related_tickets: N/A
+ */
+internal class ProfileSeedReceiver : BroadcastReceiver() {
+    override fun onReceive(
+        context: Context,
+        intent: Intent,
+    ) {
+        val phone = intent.getStringExtra(EXTRA_PHONE)?.let(PhoneNumber::parse)
+        val code = intent.getStringExtra(EXTRA_CODE)?.let(OtpCode::parse)
+        if (phone !is Outcome.Ok || code !is Outcome.Ok) return
+        val graph = EntryPointAccessors.fromApplication(context, ProfileSeedEntryPoint::class.java)
+        val pending = goAsync()
+        val seeding = CoroutineScope(SupervisorJob() + graph.mainDispatcher())
+        seeding.launch {
+            try {
+                val account = graph.account()
+                val challenge = account.signIn(phone.value)
+                if (challenge is Outcome.Ok &&
+                    account.verifyOtp(challenge.value, code.value) is Outcome.Ok
+                ) {
+                    graph.preferencesRepository().setEnrolmentCompleted(true)
+                    graph.preferencesRepository().setLastTopLevelDestination(
+                        TopLevelDestination.NOTICES,
+                    )
+                }
+            } finally {
+                pending.finish()
+                seeding.cancel()
+            }
+        }
+    }
+
+    private companion object {
+        /** The profile account's phone number, digits with an optional leading + */
+        const val EXTRA_PHONE: String = "phone"
+
+        /** The profile account's one-time code from the staging backend */
+        const val EXTRA_CODE: String = "code"
+    }
+}
+
+// android/app/src/nonMinifiedRelease/kotlin/{project_package_path}/app/profile/ProfileSeedEntryPoint.kt
+/*
+# ProfileSeedEntryPoint
+Supplies the graph values the profile seed receiver reads; it exists only in the profile build.
+
+Created_on: 9th-Dec-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Tech Lead
+Related_tickets: N/A
+*/
+package {project_package}.app.profile
+
+import dagger.hilt.EntryPoint
+import dagger.hilt.InstallIn
+import dagger.hilt.components.SingletonComponent
+import kotlinx.coroutines.CoroutineDispatcher
+import {project_package}.core.common.dispatchers.Dispatcher
+import {project_package}.core.common.dispatchers.{Project}Dispatchers
+import {project_package}.core.preferences.contracts.PreferencesRepository
+import {project_package}.sdk.members.api.surface.Account
+
+/** The profile seed's Hilt entry point: the account, the preference port and the main context. */
+@EntryPoint
+@InstallIn(SingletonComponent::class)
+internal interface ProfileSeedEntryPoint {
+    /** The account surface the seed signs the profile account in through. */
+    fun account(): Account
+
+    /** The preference port the seed stores the completed enrolment in. */
+    fun preferencesRepository(): PreferencesRepository
+
+    /** The main dispatcher AppModule provides; the SDK's surfaces are main-safe. */
+    @Dispatcher({Project}Dispatchers.MAIN)
+    fun mainDispatcher(): CoroutineDispatcher
+}
+"""
+
+# The nonMinifiedRelease manifest overlay (app/src/nonMinifiedRelease/AndroidManifest.xml).
+seed_manifest_example = """
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+# Profile Build Manifest
+The nonMinifiedRelease overlay the baseline-profile generator installs: it adds the profile seed
+receiver, which only the shell may reach through android.permission.DUMP. No other build type has
+it, so a shipped build cannot be seeded.
+
+Created_on: 9th-Dec-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Tech Lead
+Related_tickets: N/A
+-->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <application>
+
+        <!-- The profile seed: exported to the shell only, which holds android.permission.DUMP -->
+        <receiver
+            android:name=".profile.ProfileSeedReceiver"
+            android:exported="true"
+            android:permission="android.permission.DUMP" />
+    </application>
+</manifest>
 """

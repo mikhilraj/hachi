@@ -107,20 +107,39 @@ check = """
 
 [example]
 code = '''
+@OptIn(ExperimentalCoroutinesApi::class) // flatMapLatest over the selected day
 @HiltViewModel
 internal class LoansViewModel @Inject constructor(
     private val tasks: Tasks,
+    private val mapper: LoanUiMapper,
+    private val clock: Clock,
     @Dispatcher({Project}Dispatchers.DEFAULT) private val cpu: CoroutineDispatcher,
 ) : ViewModel() {
 
     private val selectedDay = MutableStateFlow<LocalDate?>(null)
     private var debounce: Job? = null
 
-    // A parameterised stream: the surface's list is the input the CPU mapping runs over.
+    // A parameterised stream: each selected day replaces the subscription with that day's loans,
+    // and the CPU mapping runs over the filtered list only (null shows every day).
     val uiState: StateFlow<LoansUiState> = selectedDay
-        .flatMapLatest { tasks.tasks }
-        .map { loans -> withContext(cpu) { loans.toUiState() } }   // the app's own CPU work
+        .flatMapLatest { day ->
+            tasks.tasks.map { loans ->
+                loans.filter { loan -> day == null || loan.createdOn() == day }
+            }
+        }
+        .map { loans ->
+            withContext(cpu) {   // the app's own CPU work
+                LoansUiState(
+                    loans = loans.map { mapper.toUiModel(it, clock.now()) }.toImmutableList(),
+                    isLoading = false,
+                )
+            }
+        }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), LoansUiState.Initial)
+
+    // The loan's creation day in the app's zone, the key the day filter compares.
+    private fun LoanSummary.createdOn(): LocalDate =
+        Instant.ofEpochMilli(createdAt.unixMillis).atZone(APP_ZONE).toLocalDate()
 
     fun onEvent(event: LoansUiEvent) {
         when (event) {
@@ -135,6 +154,10 @@ internal class LoansViewModel @Inject constructor(
         }
     }
 }
+
+// The zone the day filter keys on and the filter's debounce: presentation behaviour, named once.
+private val APP_ZONE: ZoneId = ZoneId.of("Europe/London")
+private const val FILTER_DEBOUNCE_MS: Long = 300L
 
 // DataStore takes the injected IO dispatcher; nothing else in the app names Dispatchers.IO.
 internal class DataStorePreferencesRepository @Inject constructor(
