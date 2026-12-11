@@ -185,11 +185,19 @@ nonisolated public final class UserDefaultsPreferencesRepository: PreferencesRep
         self.init(defaults, name: fixtureDomain, logger: logger)
         // Like a write, the removal posts its change notification synchronously, and an observer
         // that reads a peer's `value` takes the access lock on this thread: empty the domain
-        // outside the access and suite locks, ordered with other writers by the writer lock.
-        domain.writers.withLock {
+        // outside the access and suite locks, ordered with other writers by the writer lock. The
+        // reset is a commit too: read the emptied suite back and yield that snapshot under the
+        // access lock, so a peer reading `changes` cannot keep the value the reset removed.
+        let committed = domain.writers.withLock {
             let suite = self.defaults.withLockUnchecked { $0 }
             suite.removePersistentDomain(forName: fixtureDomain)
+            let reset = snapshot()
+            domain.access.withLock { state in
+                for subscriber in state.subscribers.values { subscriber.yield(reset.value) }
+            }
+            return reset
         }
+        reportFallbacks(committed.fallbacks)
     }
     #endif
 
@@ -441,8 +449,8 @@ store may be read from any actor.
 visibility = "public"
 suite = "the default, a named suite or an injected UserDefaults handle"
 keys = "PreferenceKeys and BookmarkKeys only; a string literal key is a finding"
-stream = "every write yields to the domain's AsyncStream subscribers in commit order"
-lock = "a writer lock per domain serializes read-modify-write and publication; its access lock protects snapshots, the fallback record and subscribers; no access or suite lock is held across a suite write, a removal or the DEBUG fixture reset"
+stream = "every write, including the DEBUG fixture reset, yields to the domain's AsyncStream subscribers in commit order"
+lock = "a writer lock per domain serializes read-modify-write and publication; its access lock protects snapshots, the fallback record and subscribers; no access or suite lock is held across a suite write, a removal or the DEBUG fixture reset, which then yields the reset snapshot like a write"
 notes = """
 Every value read goes to the suite. Named and injected repositories publish each write, including
 an equal value, to their domain in commit order. The stream buffers the newest value for a slow
@@ -521,9 +529,10 @@ access lock, released before caller code runs. A transform writes its keys outsi
 suite locks, because `UserDefaults` posts its change notification synchronously and an observer
 that reads `value` takes both locks again on the writing thread; a concurrent reader can therefore
 observe one write's keys one at a time, and the writer lock keeps each publish in commit order. The
-DEBUG fixture reset empties its domain the same way, under the writer lock alone, and the bookmark
-store releases its suite lock before each `set` or removal. Two transforms on different suites can
-read each other's last committed values. A repository lives for the app's lifetime.
+DEBUG fixture reset empties its domain the same way, under the writer lock alone, and then yields
+the reset snapshot under the access lock like a write, so its peers cannot keep a stale value; the
+bookmark store releases its suite lock before each `set` or removal. Two transforms on different
+suites can read each other's last committed values. A repository lives for the app's lifetime.
 """
 
 [imports]
@@ -558,10 +567,11 @@ sections = [
 ]
 notes = """
 The store's DocC names its port and its suite. `Keys:` lists every key and its value type.
-`Atomic Write:` is required on both stores and states the writer lock, the suite write made outside
-the access and suite locks, that a concurrent reader can see one key of a write before the next and
-the stream yield; it never promises a snapshot across keys. `Bookmark Lifetime:` is required on the
-bookmark store and states the stale behaviour.
+`Atomic Write:` is required on both stores and states the suite write made outside the access and
+suite locks; on the preference store it also states the writer lock, that a concurrent reader can
+see one key of a write before the next, the stream yield and the reset's own yield, and it never
+promises a snapshot across keys. `Bookmark Lifetime:` is required on the bookmark store and states
+the stale behaviour.
 """
 
 [shape]
@@ -601,6 +611,7 @@ files = [
     "a synchronous change observer reads the value during a write across several writes",
     "a synchronous change observer reads a bookmark during a save and during a removal",
     "a synchronous change observer reads a peer repository's value while the DEBUG fixture reset empties the domain",
+    "a DEBUG fixture reset yields the defaults to a peer's open change stream",
 ]
 
 [edge_cases]
@@ -609,6 +620,7 @@ cases = [
     "a synchronous change observer reads the value during a write instead of re-entering a held lock",
     "a synchronous change observer reads a bookmark during a save or a removal instead of re-entering the suite lock",
     "a synchronous change observer reads a peer repository during the DEBUG fixture reset instead of re-entering the access lock",
+    "a peer's change stream receives the defaults when the DEBUG fixture reset empties the domain",
     "a concurrent read during a write can see the previous and new values of different keys",
     "a bookmark for an unknown key returns nil",
     "a stale bookmark returns isStale true and does not delete the data",

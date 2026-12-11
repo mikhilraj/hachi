@@ -1291,7 +1291,8 @@ struct ShellLifecycleTests {
     /// and counts the reads it received. `waitUntilHolding` awaits the held read, so a test
     /// needs no polling to know the shell reached the probe. Each wait registers under its own
     /// token, so cancelling one wait ends that wait alone instead of stranding it on a
-    /// continuation no read will send.
+    /// continuation no read will send. Each held read queues its own continuation, oldest first,
+    /// so overlapping reads wait for their own release instead of overwriting each other.
     private actor ScriptedPermissionProbe: DeviceControlPermissionProbe {
         private typealias Waiter = CheckedContinuation<Void, any Error>
 
@@ -1304,7 +1305,8 @@ struct ShellLifecycleTests {
 
         private var reports: [DeviceControlPermissionReport?]
         private let holds: Bool
-        private var held: CheckedContinuation<Void, Never>?
+        /// The held reads, oldest first: overlapping reads append instead of overwriting.
+        private var held: [CheckedContinuation<Void, Never>] = []
         private let hold = OSAllocatedUnfairLock(initialState: Hold())
         private(set) var reads: Int = 0
 
@@ -1318,6 +1320,9 @@ struct ShellLifecycleTests {
             hold.withLock { $0.waiters.count }
         }
 
+        /// The reads held and not yet released.
+        var heldCount: Int { held.count }
+
         func readDeviceControlPermission() async -> DeviceControlPermissionReport? {
             reads += 1
             if holds {
@@ -1326,7 +1331,7 @@ struct ShellLifecycleTests {
                     for waiter in state.waiters.values { waiter.resume() }
                     state.waiters.removeAll()
                 }
-                await withCheckedContinuation { held = $0 }
+                await withCheckedContinuation { held.append($0) }
             }
             return reports.isEmpty ? nil : reports.removeFirst()
         }
@@ -1358,9 +1363,15 @@ struct ShellLifecycleTests {
         }
 
         func release() {
-            hold.withLock { $0.isHolding = false }
-            held?.resume()
-            held = nil
+            guard !held.isEmpty else {
+                hold.withLock { $0.isHolding = false }
+                return
+            }
+            // Pop the oldest read and keep `isHolding` true while a later read stays held.
+            let next = held.removeFirst()
+            let remaining = !held.isEmpty
+            hold.withLock { $0.isHolding = remaining }
+            next.resume()
         }
     }
 
@@ -1828,6 +1839,19 @@ struct ShellLifecycleTests {
         try #require(probe.waitingCount == count)
     }
 
+    /// Yields until the probe holds `count` unchecked reads; the bound only ends a read that
+    /// never arrives. It runs off the main actor, like the reads it counts.
+    nonisolated private static func waitForHeld(
+        _ count: Int, on probe: ScriptedPermissionProbe,
+    ) async throws {
+        for _ in 0..<100_000 {
+            if await probe.heldCount == count { break }
+            await Task.yield()
+        }
+        let held = await probe.heldCount
+        try #require(held == count)
+    }
+
     @Test("cancelling a registered wait for the held read throws CancellationError")
     nonisolated func waitUntilHoldingCancels() async throws {
         let probe = ScriptedPermissionProbe([], holds: true)
@@ -1882,6 +1906,31 @@ struct ShellLifecycleTests {
         try held.get()
         #expect(await read.value == nil)
         #expect(await probe.reads == 1)
+    }
+
+    @Test(
+        "two overlapping held reads each end on their own release without leaking a continuation",
+        .timeLimit(.minutes(1)),
+    )
+    nonisolated func overlappingHeldReadsReleaseInOrder() async throws {
+        let probe = ScriptedPermissionProbe([nil, nil], holds: true)
+        let first = Task { await probe.readDeviceControlPermission() }
+        let second = Task { await probe.readDeviceControlPermission() }
+        defer {
+            first.cancel()
+            second.cancel()
+        }
+        // Both reads must be inside their continuations before either release, so a release can
+        // never fall between a read's counter increment and its registration.
+        try await Self.waitForHeld(2, on: probe)
+        await probe.release()
+        await probe.release()
+        let answers = try await TaskCancellation.withTimeout(.seconds(2)) {
+            await (first.value, second.value)
+        }
+        #expect(answers.0 == nil && answers.1 == nil)
+        #expect(await probe.reads == 2)
+        #expect(await probe.heldCount == 0)
     }
 
     #if DEBUG
