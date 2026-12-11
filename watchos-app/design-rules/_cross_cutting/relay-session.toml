@@ -63,11 +63,11 @@ no_network = "reachability is not network reachability: the phone may be reachab
 
 [background]
 task = "every WKWatchConnectivityRefreshBackgroundTask is completed exactly once, by Platform/WatchSessionClient"
-completion = "after the last pending delivery: when the session is activated with hasContentPending false and every delivery already handed to the client's ordered inbound stream has been applied (a drain check queued behind them, re-queued by the hasContentPending observation), or when the task's 10-second deadline expires (D17)"
+completion = "after the last pending delivery: a drain check queued behind every delivery already handed to the client's ordered inbound stream arms a confirmation behind all of them, and the task completes only when that confirmation finds the session activated with hasContentPending false and no new delivery in between, with true only when the shell applied one; otherwise the task's 10-second deadline completes it false (D17)"
 early_task = "a task delivered before RootScene attaches the client is kept by WatchExtensionDelegate with its original deadline and handed over on attachment"
 no_scheduled_refresh = "no scheduleBackgroundRefresh and no WKApplicationRefreshBackgroundTask request; a wake is a bonus"
 no_work = "the task starts no network call and no second decode; the client completes it after applying the delivery"
-test = "WatchSessionClientTests in {Project}WatchShellTests asserts one completion per task on the success and the timeout path"
+test = "WatchSessionClientTests in {Project}WatchShellTests asserts one completion per task on the success and the timeout path, the confirmation behind a delivery queued at a drain check, and false for a refused delivery and at the deadline"
 
 [forbidden]
 entries = ["a second WatchConnectivity importer", "a second WCSession", "a local outbox or retry loop", "a scheduled background refresh", "a notification scheduler", "a send from a view", "the widget naming the session"]
@@ -80,7 +80,7 @@ A file of this category that breaks the rule above is a defect the compliance sc
 [worked_examples]
 allowed = "WatchSessionClient activates once and applies a snapshot with updateApplicationContext."
 forbidden = "A view model calling WCSession.default.transferUserInfo directly."
-completion = "A background task is completed once the session is activated with no pending content and the queued deliveries are applied; it waits at most 10 s."
+completion = "A background task is completed once a confirmation behind every queued delivery finds the session activated with no pending content and nothing new yielded; it completes false at the 10 s deadline."
 
 [enforcement]
 compliance_scan = "Read Platform/WatchSessionClient.swift and every call site of WCSession. Flag a second importer, a second session, a missing isSupported guard, a send from a view, a local outbox, a scheduled refresh and an uncompleted background task. Report file:line and the call that must move or complete."
@@ -92,7 +92,7 @@ check = """
 ✅ Is a snapshot updateApplicationContext and an event/action/reply transferUserInfo?
 ✅ Is exactly one send in flight, with no local outbox?
 ✅ Does the reachability chip tell the truth?
-✅ Is every background task completed exactly once, at hasContentPending false or the timeout?
+✅ Is every background task completed exactly once, after a quiet drain confirmation or at the timeout?
 """
 
 [agent_instructions]
@@ -133,9 +133,11 @@ import {Project}WatchRelay
 ///
 /// Background Completion: a `WKWatchConnectivityRefreshBackgroundTask` is held until the session
 /// is activated with no content pending and every delivery already handed to the inbound stream
-/// has been applied; a drain check queued behind those deliveries, and the key-value observation
-/// of `hasContentPending`, decide the moment. The task's deadline completes it with no snapshot
-/// rather than holding it open, and each task is completed exactly once (D17).
+/// has been applied. A drain check queued behind those deliveries only arms a confirmation behind
+/// everything yielded so far; the task completes when that confirmation runs with no new delivery
+/// in between, so a delivery queued after the first check still applies before the completion.
+/// The task's deadline completes it with no snapshot (false) rather than holding it open, and
+/// each task is completed exactly once (D17).
 ///
 /// Created_on: 5th-Nov-2026
 /// Created_by: Rusty
@@ -150,6 +152,7 @@ public final class WatchSessionClient: NSObject, WCSessionDelegate, WatchRelayin
     private nonisolated enum Inbound: Sendable {
         case delivery(Result<RelayEnvelope, RelayError>)
         case drainCheck
+        case confirmDrainCheck(epoch: Int)
     }
 
     private struct PendingBackgroundTask {
@@ -170,7 +173,7 @@ public final class WatchSessionClient: NSObject, WCSessionDelegate, WatchRelayin
 
     private nonisolated let codec: RelayCodec
     private nonisolated let inbound: AsyncStream<Inbound>.Continuation
-    public var onEnvelope: ((RelayEnvelope) -> Void)?
+    public var onEnvelope: ((RelayEnvelope) -> Bool)?
     public var onError: ((RelayError) -> Void)?
     public var onReachabilityChange: ((Bool) -> Void)?
     public var snapshotSource: (() -> WatchSnapshot?)?
@@ -178,6 +181,7 @@ public final class WatchSessionClient: NSObject, WCSessionDelegate, WatchRelayin
     private var pendingRequests: [UUID: PendingRequest] = [:]
     private var activationWaiters: [CheckedContinuation<Void, Never>] = []
     private var lastCorrelationId: CorrelationId?
+    private var deliveryEpoch = 0
     private var drainObservation: NSObject?
 
     public init(codec: RelayCodec = RelayCodec()) {
@@ -257,7 +261,7 @@ public final class WatchSessionClient: NSObject, WCSessionDelegate, WatchRelayin
         let limit = deadline ?? ContinuousClock.now.advanced(by: Self.backgroundTaskBudget)
         let timeout = Task { [weak self] in
             try? await Task.sleep(until: limit, clock: .continuous)
-            self?.completeTask(id: id)
+            self?.completeTask(id: id, applied: false)
         }
         pendingTasks.append(
             PendingBackgroundTask(id: id, task: task, timeout: timeout, applied: false),
@@ -382,20 +386,29 @@ public final class WatchSessionClient: NSObject, WCSessionDelegate, WatchRelayin
 
     private func process(_ item: Inbound) {
         switch item {
-        case .delivery(.success(let envelope)):
-            recordCorrelationId(from: envelope)
-            onEnvelope?(envelope)
-            for index in pendingTasks.indices {
-                pendingTasks[index].applied = true
+        case .delivery(let result):
+            deliveryEpoch += 1
+            switch result {
+            case .success(let envelope):
+                recordCorrelationId(from: envelope)
+                if onEnvelope?(envelope) == true {
+                    for index in pendingTasks.indices {
+                        pendingTasks[index].applied = true
+                    }
+                }
+            case .failure(let error):
+                onError?(error)
             }
             scheduleDrainCheck()
-        case .delivery(.failure(let error)):
-            onError?(error)
-            scheduleDrainCheck()
         case .drainCheck:
-            guard isDrained else { return }
+            // A drained check only arms a confirmation behind the deliveries already yielded;
+            // the task completes only when that confirmation sees nothing new in between.
+            guard isDrained, !pendingTasks.isEmpty else { return }
+            inbound.yield(.confirmDrainCheck(epoch: deliveryEpoch))
+        case .confirmDrainCheck(let epoch):
+            guard epoch == deliveryEpoch, isDrained, !pendingTasks.isEmpty else { return }
             for entry in pendingTasks {
-                completeTask(id: entry.id)
+                completeTask(id: entry.id, applied: entry.applied)
             }
         }
     }
@@ -423,11 +436,11 @@ public final class WatchSessionClient: NSObject, WCSessionDelegate, WatchRelayin
         }
     }
 
-    private func completeTask(id: UUID) {
+    private func completeTask(id: UUID, applied: Bool) {
         guard let index = pendingTasks.firstIndex(where: { $0.id == id }) else { return }
         let entry = pendingTasks.remove(at: index)
         entry.timeout.cancel()
-        entry.task.setTaskCompletedWithSnapshot(entry.applied)
+        entry.task.setTaskCompletedWithSnapshot(applied)
     }
 }
 '''

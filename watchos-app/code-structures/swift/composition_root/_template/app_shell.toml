@@ -15,8 +15,9 @@ category = "app_shell"
 layer = "composition_root"
 description = """
 The shell target's seven declarations, one per file: WatchAppState (the one @Observable @MainActor
-state object: path, gate, last snapshot, reachability, last matched reply and the app-lifetime
-ActionReservations it owns), WatchDependencies (the one immutable dependency value), RootScene
+state object: path, gate, last snapshot, reachability, the matched replies awaiting their
+screens and the app-lifetime ActionReservations it owns), WatchDependencies (the one immutable
+dependency value), RootScene
 (builds the state, applies the theme and switches on the gate), RootView (the one NavigationStack
 and its destinations), WatchGate (the six exclusive gates and their one order), WatchGateEvent (the
 one action a gate offers) and GateView (the one view the gates render). The action in flight is a
@@ -54,7 +55,7 @@ public final class WatchAppState {
     public private(set) var gate: WatchGate = .loading
     public private(set) var snapshot: WatchSnapshot?
     public private(set) var reachability: Reachability = .unknown
-    public private(set) var lastReply: WatchReply?
+    public private(set) var replies: [UUID: WatchReply] = [:]
     public let reservations: ActionReservations = ActionReservations()
 
     let dependencies: WatchDependencies
@@ -79,22 +80,24 @@ public final class WatchAppState {
         await requestSnapshot()
     }
 
-    public func handle(_ envelope: RelayEnvelope) {
+    @discardableResult
+    public func handle(_ envelope: RelayEnvelope) -> Bool {
         recordCorrelationId(from: envelope.body)
         switch envelope.body {
         case .event(let event) where event.eventKind == WatchEvent.signedOutEventKind:
-            performSignOut(at: event.occurredAt)
+            return performSignOut(at: event.occurredAt)
         case .snapshot(let incoming):
-            apply(incoming)
+            return apply(incoming)
         case .event(let event):
-            apply(event)
+            return apply(event)
         case .reply(let reply):
-            apply(reply)
+            return apply(reply)
         case .action, .request, .unknown:
             dependencies.logger.warn(
                 LogEvents.envelopeIgnored,
                 diagnostics(code: RelayError.unsupportedKind(envelope.kind).code),
             )
+            return false
         }
     }
 
@@ -128,38 +131,50 @@ public final class WatchAppState {
         path.removeLast()
     }
 
-    public func apply(_ incoming: WatchSnapshot) {
-        guard accepts(incoming) else { return }
+    @discardableResult
+    public func apply(_ incoming: WatchSnapshot) -> Bool {
+        guard accepts(incoming) else { return false }
         isSignedOut = false
         snapshot = incoming
         persist(incoming)
         applyGate()
+        return true
     }
 
-    public func apply(_ event: WatchEvent) {
-        guard var current = snapshot else { return }
+    @discardableResult
+    public func apply(_ event: WatchEvent) -> Bool {
+        guard var current = snapshot else { return false }
         switch current.apply(event) {
         case .removed:
             snapshot = current
             persist(current)
             applyGate()
+            return true
         case .needsSnapshot:
             Task { [weak self] in await self?.requestSnapshot() }
+            return false
         case .ignored:
-            break
+            return false
         }
     }
 
-    public func apply(_ reply: WatchReply) {
+    @discardableResult
+    public func apply(_ reply: WatchReply) -> Bool {
         guard reservations.release(matching: reply) else {
             dependencies.logger.info(
                 LogEvents.replyIgnored,
                 [.correlationId(reply.correlationId.rawValue)],
             )
-            return
+            return false
         }
-        lastReply = reply
+        replies[reply.actionId] = reply
         dependencies.reloader.reload()
+        return true
+    }
+
+    @discardableResult
+    public func takeReply(for actionId: UUID) -> WatchReply? {
+        replies.removeValue(forKey: actionId)
     }
 
     public func setReachability(_ reachable: Bool) {
@@ -188,23 +203,29 @@ public final class WatchAppState {
         }
     }
 
-    private func performSignOut(at date: Date) {
+    @discardableResult
+    private func performSignOut(at date: Date) -> Bool {
+        if let held = snapshot, date <= held.generatedAt {
+            signedOutAt = max(signedOutAt ?? .distantPast, date)
+            return false
+        }
         isSignedOut = true
         signedOutAt = max(signedOutAt ?? date, date)
         path.removeAll()
         reservations.releaseAll()
-        lastReply = nil
+        replies.removeAll()
         snapshot = nil
         deleteStoredSnapshot()
         applyGate()
         dependencies.reloader.reload()
+        return true
     }
 
     private func accepts(_ incoming: WatchSnapshot) -> Bool {
         guard !hasContractMismatch else { return false }
         if let signedOutAt, incoming.generatedAt <= signedOutAt { return false }
         guard let current = snapshot else { return true }
-        return incoming.generatedAt > current.generatedAt
+        return incoming.generatedAt > current.freshnessDate
     }
 
     private func persist(_ value: WatchSnapshot) {
@@ -295,7 +316,7 @@ public struct RootScene: View {
     ) {
         let appState = WatchAppState(dependencies: dependencies)
         if let client = dependencies.relay as? WatchSessionClient {
-            client.onEnvelope = { [weak appState] envelope in appState?.handle(envelope) }
+            client.onEnvelope = { [weak appState] envelope in appState?.handle(envelope) ?? false }
             client.onError = { [weak appState] error in appState?.handle(error) }
             client.onReachabilityChange = { [weak appState] reachable in
                 appState?.setReachability(reachable)
@@ -371,7 +392,6 @@ struct RootView: View {
                 logger: dependencies.logger,
                 reachability: state.reachability,
                 snapshot: state.snapshot,
-                lastReply: state.lastReply,
                 onNavigate: state.open,
                 onBack: state.pop,
             )
@@ -385,7 +405,6 @@ struct RootView: View {
                         logger: dependencies.logger,
                         reachability: state.reachability,
                         snapshot: state.snapshot,
-                        lastReply: state.lastReply,
                         onNavigate: state.open,
                         onBack: state.pop,
                     )
@@ -396,7 +415,6 @@ struct RootView: View {
                         clock: dependencies.clock,
                         logger: dependencies.logger,
                         snapshot: state.snapshot,
-                        lastReply: state.lastReply,
                         onNavigate: state.open,
                         onBack: state.pop,
                     )
@@ -408,7 +426,8 @@ struct RootView: View {
                         logger: dependencies.logger,
                         reservations: state.reservations,
                         snapshot: state.snapshot,
-                        lastReply: state.lastReply,
+                        replies: state.replies,
+                        onTakeReply: { actionId in state.takeReply(for: actionId) },
                         onNavigate: state.open,
                         onBack: state.pop,
                     )
@@ -419,7 +438,6 @@ struct RootView: View {
                         clock: dependencies.clock,
                         logger: dependencies.logger,
                         snapshot: state.snapshot,
-                        lastReply: state.lastReply,
                         onNavigate: state.open,
                         onBack: state.pop,
                     )
@@ -580,20 +598,25 @@ is not, never `ready` over an empty glance.
 
 `handle(_:)` dispatches the phone's `signed_out` event (`WatchEvent.signedOutEventKind`, Ruling 38)
 synchronously to `performSignOut(at:)`, the same path the sign-out gate event takes, before it
-applies any snapshot, event or reply, and the path records the sign-out time (the event's
-`occurredAt`, or the clock for the gate's sign-out). A snapshot is accepted only when it is newer
-than the held one (`generatedAt`) and was generated after the last sign-out, so an older
-delivery, a delayed pre-sign-out application context or an older foreground disk read never
-rolls state back; a save failure is logged and the complication reloads only after a successful
-write; a contract mismatch clears the held snapshot, deletes the stored file through the port
-(logging a failed delete), reloads the complication and refuses every later snapshot until the
-app relaunches. A reply is published as `lastReply` only when it matches a
-reserved action, so an unrelated reply cannot hide the matched one. While the scene is active one
-cancellable timer re-resolves the gate at the snapshot's 24-hour expiry; it is replaced on every
-gate change and re-armed on activation. Every relay diagnostic carries the registry code and the
-last phone-minted correlation id, and an ignored envelope kind is logged once with no payload.
-WatchDependencies is immutable with `let` fields and one nonthrowing `static func live()`; there is
-no container, no service locator and no property-wrapper injection (D4).
+applies any snapshot, event or reply. When a snapshot is held and the event was generated at or
+before it, only the sign-out watermark advances: the session, the held and stored snapshot and the
+gate stay, because a snapshot generated after the sign-out is the sign-in. Otherwise the path
+clears the session and records the sign-out time (the event's `occurredAt`, or the clock for the
+gate's sign-out). A snapshot is accepted only when it was generated after the last sign-out and
+after the held snapshot's freshness watermark (its `generatedAt`, or the occurred-at of the last
+event it applied), so an older delivery, a delayed pre-sign-out application context, a snapshot
+generated before an applied event or an older foreground disk read never rolls state back. A save
+failure is logged and the complication reloads only after a successful write; a contract mismatch
+clears the held snapshot, deletes the stored file through the port (logging a failed delete),
+reloads the complication and refuses every later snapshot until the app relaunches. A reply is
+buffered under its action id only when it matches a reserved action, so two replies in one turn
+both reach their screens; the detail Route takes its own with `takeReply(for:)`, and an unrelated
+reply is never buffered. While the scene is active one cancellable timer re-resolves the gate at
+the snapshot's 24-hour expiry; it is replaced on every gate change and re-armed on activation.
+Every relay diagnostic carries the registry code and the last phone-minted correlation id, and an
+ignored envelope kind is logged once with no payload. WatchDependencies is immutable with `let`
+fields and one nonthrowing `static func live()`; there is no container, no service locator and no
+property-wrapper injection (D4).
 
 The four sanctioned reads are the shell's whole interface to the relay: WatchSessionClient
 activates and receives, WatchDependencies builds the port and the store once, WatchAppState applies
@@ -621,16 +644,17 @@ through `@State`, and a detached task that captured it would be a concurrency er
 
 [properties]
 visibility = "private(set) on every WatchAppState property except path, which RootView binds; let on WatchDependencies"
-state = "path, gate, snapshot, reachability, lastReply and the owned ActionReservations; the action in flight is a reservation, not a seventh value"
+state = "path, gate, snapshot, reachability, replies and the owned ActionReservations; the action in flight is a reservation, not a seventh value"
 navigation = "path is a settable [WatchRoute]; the back stack is not persisted and a cold start begins at .snapshot"
-relay = "snapshot, reservations and lastReply; the store is read once at start and on foreground activation (a newer held snapshot wins), and is deleted on sign-out and on a contract version mismatch; a snapshot generated before the last sign-out, or any snapshot after a mismatch, is refused"
+relay = "snapshot, reservations and replies; the store is read once at start and on foreground activation (a newer held snapshot wins), and is deleted on sign-out and on a contract version mismatch; a snapshot generated before the last sign-out, before an applied event or after a mismatch is refused"
 dependencies = "one internal let WatchDependencies in WatchAppState; RootScene builds it with WatchDependencies.live() and hands it to the environment"
 notes = """
 The state object keeps the last snapshot, not a history: no array of snapshots, no per-item cache
 and no decoded envelope. The detail model reserves each action in `reservations` before the
 session transfers it, and this object releases the reservation when the matching reply arrives;
-`lastReply` holds only a matched reply, is forwarded to the active view model's `onReply(_:)` and is
-replaced, never appended. The correlation id shown on About is the snapshot's, not a second value.
+`replies` holds one matched reply per action until its screen takes it with `takeReply(for:)`, so a
+second reply in the same turn never overwrites the first, and sign-out clears the buffer. The
+correlation id shown on About is the snapshot's, not a second value.
 
 WatchAppState stores the dependency value so RootScene can hand it to RootView; RootView reads it
 back from the environment. No computed property caches a derived display value: formatting is the UI's.
@@ -651,17 +675,25 @@ the noPhone or loading gate follows from the state.
 
 [[methods.common]]
 name = "apply(_:)"
-signature = "public func apply(_ snapshot: WatchSnapshot), apply(_ event: WatchEvent), apply(_ reply: WatchReply)"
-returns = "Void"
+signature = "public func apply(_ snapshot: WatchSnapshot) -> Bool, apply(_ event: WatchEvent) -> Bool, apply(_ reply: WatchReply) -> Bool"
+returns = "Bool: true only when the delivery changed the held snapshot or settled a reservation"
 notes = """
 The three apply methods are the shell's one mutation path for relay input. A snapshot replaces the
-held value only when its `generatedAt` is newer and postdates the last sign-out, and never while
-a contract mismatch holds; it then saves through the port; an event removes the
-one visible renewal it names once, or asks the phone for the total when the renewal is off-page; a
-reply that matches a reservation releases it and is kept as `lastReply` for the active model, and
-any other reply is ignored. A save failure is logged with the code and the correlation id, and the
-complication reloads only after a successful write, never in a loop.
+held value only when its `generatedAt` is newer than the held snapshot's freshness watermark and
+postdates the last sign-out, and never while a contract mismatch holds; it then saves through the
+port; an event removes the one visible renewal it names once and advances the watermark, or asks
+the phone for the total when the renewal is off-page; a reply that matches a reservation releases
+it and is buffered under its action id for the screen that is waiting, and any other reply is
+ignored. A refused snapshot or event returns false, so a background task is never told a delivery
+was applied when the shell refused it. A save failure is logged with the code and the correlation
+id, and the complication reloads only after a successful write, never in a loop.
 """
+
+[[methods.common]]
+name = "takeReply(for:)"
+signature = "public func takeReply(for actionId: UUID) -> WatchReply?"
+returns = "WatchReply?"
+notes = "the detail Route's one acknowledgement: removes and returns the buffered reply for its waiting action, so one reply is rendered once and a second reply in the same turn still reaches its own screen"
 
 [[methods.common]]
 name = "applyGate"
@@ -702,11 +734,11 @@ returns = "Void"
 notes = "removes the last route; the one back mutation RootView's onBack closure calls"
 
 [state]
-snapshot = "the last applied WatchSnapshot, or nil before the store read, after a sign-out and after a contract mismatch; RootView hands it to every Route as the value its one .task(id:) reloads on"
-signed_out_at = "the time of the last sign-out: the phone event's occurredAt, or the clock for the gate's sign-out; a snapshot generated at or before it is refused"
+snapshot = "the last applied WatchSnapshot, or nil before the store read, after a sign-out and after a contract mismatch; RootView hands it to every Route as the value its one .task(id:) reloads on, and its freshness watermark refuses a snapshot generated before an applied event"
+signed_out_at = "the time of the last sign-out: the phone event's occurredAt, or the clock for the gate's sign-out; a stale signed_out event at or before the held snapshot only advances it, and a snapshot generated at or before it is refused"
 reservations = "the owned ActionReservations: at most one reserved action per approval, released by the matching reply, a failed or cancelled send, the deadline or sign-out"
 reachability = "the last WCSession.default.isReachable value; .unknown before activation"
-last_reply = "the last WatchReply that matched a reservation, forwarded to the active model's onReply(_:); an unrelated reply is ignored and never published"
+replies = "the matched WatchReply values awaiting their screens, keyed by action id; the detail Route takes its own with takeReply(for:) and sign-out clears the buffer"
 correlation = "the snapshot's correlation id; About and every log line read it from here"
 bounded = "no history, no per-item cache and no second decoded envelope"
 
@@ -715,7 +747,7 @@ order = ["loading", "contractMismatch", "signedOut", "noPhone", "stale", "ready"
 resolve = "public static func resolve(isLoaded:hasContractMismatch:isSignedOut:isReachable:snapshotDate:now:) -> WatchGate; the one order, tested in WatchGateTests"
 loading = "the store has not been read yet, or no snapshot is held and the phone is reachable (its first snapshot is on the way); the pre-read loading is the only gate that precedes a version check"
 contract_mismatch = "a decoded contract_version other than RelayContract.contractVersion; nothing is decoded"
-signed_out = "the phone sent the signed_out event (kind event, event_kind signed_out, no approval_id; Ruling 38) or the gate's sign-out ran; both call performSignOut(at:), which records the sign-out watermark, clears the path, the reservations, the reply and the snapshot and deletes the store through the port. The gate stays signedOut, whether or not a snapshot is held, until a snapshot generated after the watermark arrives: the phone's sign-in reaches the watch as that fresh snapshot, and one generated at or before the watermark is refused"
+signed_out = "the phone sent the signed_out event (kind event, event_kind signed_out, no approval_id; Ruling 38) or the gate's sign-out ran; both call performSignOut(at:). With no snapshot held, or an event generated after the held snapshot, it clears the path, the reservations, the buffered replies and the snapshot, deletes the store through the port and records the sign-out watermark; an event generated at or before the held snapshot only advances the watermark and keeps the session, because a snapshot generated after the sign-out is the sign-in. The gate stays signedOut until a snapshot generated after the watermark arrives, and one generated at or before it is refused"
 no_phone = "no snapshot and no reachable phone (not yet activated or out of reach); with a snapshot, ready or stale applies instead"
 stale = "the snapshot is older than 24 hours; it is still shown with its age, and an open app crosses into it on time through the one stale-gate timer"
 ready = "a held snapshot younger than 24 hours, with a reachable or unreachable phone; never without a snapshot"
@@ -725,7 +757,7 @@ precedence = "the order is a tested invariant in WatchGateTests; a second resolv
 stack = "NavigationStack(path: $state.path) in RootView, the only stack in the watch app"
 route_owner = "WatchRoute is {Project}WatchUI's public typed destination enum (Screens/WatchRoute.swift); the shell carries [WatchRoute] and never declares the enum"
 routes = ["snapshot", "renewals", "renewalDetail(ApprovalId)", "about"]
-destinations = "RootView's navigationDestination(for: WatchRoute.self) maps every case to its Route and hands each the shell's snapshot (the glance also the reachability), the values its one .task(id:) reloads on"
+destinations = "RootView's navigationDestination(for: WatchRoute.self) maps every case to its Route and hands each the shell's snapshot, the value its load task reloads on (the glance also the reachability, and the detail Route the buffered replies and their take acknowledgement)"
 back_stack = "not persisted; a cold start begins at .snapshot"
 forbidden = "NavigationLink(destination:), a string route and a per-feature navigation enum (D6)"
 
@@ -733,7 +765,7 @@ forbidden = "NavigationLink(destination:), a string route and a per-feature navi
 activate = "WatchSessionClient activates the session and receives deliveries"
 assemble = "WatchDependencies.live() builds the relay port, the store, the clock, the logger and the reloader once"
 apply = "WatchAppState applies every snapshot, event and reply and drives the gate"
-complete = "WatchSessionClient completes every WKWatchConnectivityRefreshBackgroundTask after the last pending delivery"
+complete = "WatchSessionClient completes every WKWatchConnectivityRefreshBackgroundTask only after a confirmation behind the last pending delivery, or at the deadline with false"
 rule = "these four are the shell's; a fifth call site fails RelayAccessTests"
 
 [dependencies]
@@ -745,7 +777,7 @@ environment = "\\.watchDependencies exists for the shell's own views only (D4)"
 
 [concurrency]
 isolation = "@MainActor by default; the whole target is main-actor isolated"
-cancellation = "RootScene's .task owns start(); RootView's .task owns the reply forwarding"
+cancellation = "RootScene's .task owns start(); the detail Route's .task(id: replies) owns the reply forwarding"
 sendable = "the value types are Sendable; WatchAppState is main-actor isolated and never sent"
 notes = """
 Every shell type is main-actor isolated through the target's default isolation, and the only
@@ -796,7 +828,7 @@ sections = [
     "Purpose (minimum 60 words per file)",
     "Gates (app_state): the six gate values and the one order",
     "Navigation State (app_state): the path, its routes and what is not persisted",
-    "Relay State (app_state): the snapshot, the action reservations and the last reply",
+    "Relay State (app_state): the snapshot, the action reservations and the buffered replies",
     "Bindings Provided (app_dependencies): one entry per field and its live implementation",
     "Lifetime (app_dependencies): one value per process, one per test",
     "Scene Provides (root_scene): the state, the theme and the gate switch",
@@ -820,7 +852,7 @@ callbacks = "the two navigation closures RootView supplies to a Route"
 notes = """
 The shell is the exception that proves the parameter rule: RootScene takes nothing because it is
 the root; RootView takes the one state value; a Route takes its argument, the three ports and the
-shell values its one task reloads on. The dependency value reaches RootView through the
+shell values its tasks reload on. The dependency value reaches RootView through the
 environment and a Route through its initialiser, so a screen cannot acquire a second graph.
 """
 
@@ -844,7 +876,7 @@ script = "ios/watchos-app/scripts/check-boundaries.sh reads Package.swift and ev
 review = "a gate branch outside WatchGate.resolve or a route string is a blocking finding"
 
 [test_expectations]
-files = ["WatchGateTests covers every order step, the stale threshold and the no-snapshot gate (loading while reachable, noPhone otherwise)", "WatchAppStateTests (tests/_template/unit_test.toml shell_state_example) covers the three apply methods, the sign-out event, the snapshot ordering, the matched-reply rule, a pre-sign-out snapshot delivered after the sign-out and a snapshot delivered after a contract mismatch", "RootViewTests covers every destination and the snapshot each Route reloads on"]
+files = ["WatchGateTests covers every order step, the stale threshold and the no-snapshot gate (loading while reachable, noPhone otherwise)", "WatchAppStateTests (tests/_template/unit_test.toml shell_state_example) covers the three apply methods, the sign-out event (including a stale one after a newer snapshot), the snapshot ordering after an event, the matched-reply buffer, a pre-sign-out snapshot delivered after the sign-out and a snapshot delivered after a contract mismatch", "RootViewTests covers every destination and the snapshot each Route reloads on"]
 review = "each gate has a test and each route has a destination"
 
 [edge_cases]
@@ -853,18 +885,21 @@ cases = [
     "a cold start with an empty store shows loading while the phone is reachable and noPhone while it is not, never ready over an empty glance",
     "a stored snapshot older than 24 hours shows stale with its age, not noPhone",
     "a signed-out phone deletes the store and shows signedOut before the stale check",
-    "a reply for an unknown action id is ignored: it never replaces lastReply and never releases a different reservation",
+    "a reply for an unknown action id is ignored: it is never buffered and never releases a different reservation",
+    "two replies in one turn are buffered under their action ids: the detail Route takes its own and neither overwrites the other",
     "a signed_out event deletes the store and clears every reservation before any later envelope is applied",
+    "a signed_out event generated at or before the held snapshot only advances the watermark: the session, the stored snapshot and the gate stay",
     "a snapshot generated before a sign-out but delivered after it is refused: the gate stays signedOut until a snapshot generated after the sign-out arrives",
-    "an older snapshot, or an older foreground disk read, never replaces a newer held snapshot",
+    "an older snapshot, a snapshot generated before an applied event, or an older foreground disk read never replaces a newer held state",
     "a failed save is logged and the complication is not reloaded against the old file",
     "a burst of deliveries applies once each and triggers at most one reload",
     "the app relaunches with a path that is not restored: it starts at .snapshot",
 ]
 notes = """
-The order is the whole difficulty. The five cases are the ones a gate test can state; the burst
-case is the one the reload coalescing rule covers. A mismatch must win over a readable snapshot,
-because rendering a version the watch does not understand would show fields it cannot trust.
+The order is the whole difficulty. The gate, reply-buffer and event-watermark cases are the ones a
+state test can state; the burst case is the one the reload coalescing rule covers. A mismatch must
+win over a readable snapshot, because rendering a version the watch does not understand would show
+fields it cannot trust.
 """
 
 [examples]
@@ -872,10 +907,10 @@ output_example = """
 //
 // # Watch App State
 // The shell's one state object: the navigation path, the gate, the last accepted snapshot, the
-// phone's reachability, the last matched reply and the app-lifetime action reservations. It
-// applies every relay delivery once and in order, dispatches the phone's sign-out before any
-// snapshot or renewal data, saves through the store port, reloads the complication only after a
-// successful write and re-resolves the gate when the snapshot turns stale.
+// phone's reachability, the matched replies awaiting their screens and the app-lifetime action
+// reservations. It applies every relay delivery once and in order, dispatches the phone's sign-out
+// before any snapshot or renewal data, saves through the store port, reloads the complication only
+// after a successful write and re-resolves the gate when the snapshot turns stale.
 //
 // ## Provides
 // - `WatchAppState`: the app's navigation, gate and relay state
@@ -909,10 +944,11 @@ import {Project}WatchUI
 /// The watch app's one state object.
 ///
 /// Purpose: Holds the navigation path, the gate, the last accepted snapshot, the phone's
-/// reachability, the last matched reply and the app-lifetime action reservations, and applies
-/// every relay delivery once. The object is the shell's only mutable state; RootScene creates it
-/// from WatchDependencies, RootView reads its path and the UI's Route builders read the values they
-/// render. It decodes nothing, sends only through WatchRelaying and never touches FileManager.
+/// reachability, the matched replies awaiting their screens and the app-lifetime action
+/// reservations, and applies every relay delivery once. The object is the shell's only mutable
+/// state; RootScene creates it from WatchDependencies, RootView reads its path and the UI's Route
+/// builders read the values they render. It decodes nothing, sends only through WatchRelaying and
+/// never touches FileManager.
 ///
 /// Gates: loading, contractMismatch, signedOut, noPhone, stale and ready, in that order. The order
 /// lives in `WatchGate.resolve`; with no snapshot the answer is loading or noPhone, never ready.
@@ -922,12 +958,14 @@ import {Project}WatchUI
 /// Navigation State: `path` is `[WatchRoute]` and is not persisted. A cold start begins at
 /// `.snapshot`, and a cross-surface move is one `open(_:)` call wired by RootView.
 ///
-/// Relay State: one snapshot, the reservations and one last matched reply. A `signed_out` event
-/// runs the shared sign-out path before any data is applied and records its time; a snapshot
-/// replaces the held value only when it is newer and was generated after the last sign-out; an
-/// event removes its visible renewal once or asks for the total; a reply is published only when it
-/// matches a reserved action; the complication reloads after each successful save, and a contract
-/// mismatch deletes the stored file and refuses every later snapshot.
+/// Relay State: one snapshot, the reservations and the matched replies awaiting their screens. A
+/// `signed_out` event runs the shared sign-out path before any data is applied and records its
+/// time, but an event generated at or before the held snapshot only advances the watermark; a
+/// snapshot replaces the held value only when it is newer than the freshness watermark and was
+/// generated after the last sign-out; an event removes its visible renewal once and advances that
+/// watermark, or asks for the total; a reply is buffered under its action id only when it matches a
+/// reserved action; the complication reloads after each successful save, and a contract mismatch
+/// deletes the stored file and refuses every later snapshot.
 ///
 /// Created_on: 5th-Nov-2026
 /// Created_by: Rusty
@@ -948,8 +986,8 @@ public final class WatchAppState {
     public private(set) var snapshot: WatchSnapshot?
     /// The phone's last reachability, shown by the glance; `.unknown` before activation.
     public private(set) var reachability: Reachability = .unknown
-    /// The last reply that matched a reserved action, forwarded to the detail model.
-    public private(set) var lastReply: WatchReply?
+    /// The matched replies awaiting their screens, keyed by the action that produced them.
+    public private(set) var replies: [UUID: WatchReply] = [:]
     /// The app-lifetime record of the one action in flight per renewal.
     public let reservations: ActionReservations = ActionReservations()
 
@@ -977,23 +1015,26 @@ public final class WatchAppState {
         await requestSnapshot()
     }
 
-    /// Routes one decoded envelope: a sign-out event first, then a snapshot, event or reply.
-    public func handle(_ envelope: RelayEnvelope) {
+    /// Routes one decoded envelope and reports whether it changed state: a sign-out event first,
+    /// then a snapshot, event or reply.
+    @discardableResult
+    public func handle(_ envelope: RelayEnvelope) -> Bool {
         recordCorrelationId(from: envelope.body)
         switch envelope.body {
         case .event(let event) where event.eventKind == WatchEvent.signedOutEventKind:
-            performSignOut(at: event.occurredAt)
+            return performSignOut(at: event.occurredAt)
         case .snapshot(let incoming):
-            apply(incoming)
+            return apply(incoming)
         case .event(let event):
-            apply(event)
+            return apply(event)
         case .reply(let reply):
-            apply(reply)
+            return apply(reply)
         case .action, .request, .unknown:
             dependencies.logger.warn(
                 LogEvents.envelopeIgnored,
                 diagnostics(code: RelayError.unsupportedKind(envelope.kind).code),
             )
+            return false
         }
     }
 
@@ -1032,41 +1073,56 @@ public final class WatchAppState {
         path.removeLast()
     }
 
-    /// Applies a snapshot that `accepts(_:)` allows, saves it and reloads after the write.
-    public func apply(_ incoming: WatchSnapshot) {
-        guard accepts(incoming) else { return }
+    /// Applies a snapshot that `accepts(_:)` allows, saves it and reloads after the write; a
+    /// refused snapshot returns false.
+    @discardableResult
+    public func apply(_ incoming: WatchSnapshot) -> Bool {
+        guard accepts(incoming) else { return false }
         isSignedOut = false
         snapshot = incoming
         persist(incoming)
         applyGate()
+        return true
     }
 
-    /// Applies one event to its visible renewal once, or asks the phone for the total.
-    public func apply(_ event: WatchEvent) {
-        guard var current = snapshot else { return }
+    /// Applies one event to its visible renewal once and advances the freshness watermark, or asks
+    /// the phone for the total.
+    @discardableResult
+    public func apply(_ event: WatchEvent) -> Bool {
+        guard var current = snapshot else { return false }
         switch current.apply(event) {
         case .removed:
             snapshot = current
             persist(current)
             applyGate()
+            return true
         case .needsSnapshot:
             Task { [weak self] in await self?.requestSnapshot() }
+            return false
         case .ignored:
-            break
+            return false
         }
     }
 
-    /// Publishes a reply only when it matches a reserved action; any other reply is ignored.
-    public func apply(_ reply: WatchReply) {
+    /// Buffers a reply under its action id only when it matches a reserved action.
+    @discardableResult
+    public func apply(_ reply: WatchReply) -> Bool {
         guard reservations.release(matching: reply) else {
             dependencies.logger.info(
                 LogEvents.replyIgnored,
                 [.correlationId(reply.correlationId.rawValue)],
             )
-            return
+            return false
         }
-        lastReply = reply
+        replies[reply.actionId] = reply
         dependencies.reloader.reload()
+        return true
+    }
+
+    /// Takes and removes the buffered reply for one action; the detail Route's acknowledgement.
+    @discardableResult
+    public func takeReply(for actionId: UUID) -> WatchReply? {
+        replies.removeValue(forKey: actionId)
     }
 
     /// Records the phone's reachability and re-resolves the gate.
@@ -1098,27 +1154,34 @@ public final class WatchAppState {
         }
     }
 
-    /// The one sign-out path for the phone's signed_out event and the gate's sign-out. It records
-    /// when the sign-out happened, so a snapshot generated earlier can never undo it.
-    private func performSignOut(at date: Date) {
+    /// The one sign-out path for the phone's signed_out event and the gate's sign-out. A sign-out
+    /// generated at or before the held snapshot only advances the watermark; any other clears the
+    /// session and records when it happened, so a snapshot generated earlier can never undo it.
+    @discardableResult
+    private func performSignOut(at date: Date) -> Bool {
+        if let held = snapshot, date <= held.generatedAt {
+            signedOutAt = max(signedOutAt ?? .distantPast, date)
+            return false
+        }
         isSignedOut = true
         signedOutAt = max(signedOutAt ?? date, date)
         path.removeAll()
         reservations.releaseAll()
-        lastReply = nil
+        replies.removeAll()
         snapshot = nil
         deleteStoredSnapshot()
         applyGate()
         dependencies.reloader.reload()
+        return true
     }
 
     /// True when no contract mismatch holds, the snapshot was generated after the last sign-out
-    /// and it is newer than the held one (or none is held).
+    /// and after the held snapshot's freshness watermark (or none is held).
     private func accepts(_ incoming: WatchSnapshot) -> Bool {
         guard !hasContractMismatch else { return false }
         if let signedOutAt, incoming.generatedAt <= signedOutAt { return false }
         guard let current = snapshot else { return true }
-        return incoming.generatedAt > current.generatedAt
+        return incoming.generatedAt > current.freshnessDate
     }
 
     /// Saves through the store port; the complication reloads only after a successful write.

@@ -20,7 +20,8 @@ A view model is @Observable @MainActor final class with private(set) var state a
 func onEvent. It receives WatchRelaying, AppClock, Logger and the shell's app-lifetime
 ActionReservations in init, sends one action per renewal at a time (reserved before the send) and
 maps a RelayError or reply code to a localised text. The state is a value enum beside it; the
-UiEvent enum is the intents; the Route forwards the shell's last reply to onReply(_:).
+UiEvent enum is the intents; the detail Route looks up the shell's buffered reply by the model's
+pending action id, forwards it to onReply(_:) and takes it.
 """
 
 [cross_cutting]
@@ -41,7 +42,7 @@ must_read = [
 [viewmodel_rules]
 state = "private(set) var state: {Screen}UiState, initialised explicitly; a view cannot assign it"
 one_entry = "func onEvent(_ event: {Screen}UiEvent) async; one entry point and no second perform or handle"
-reply = "func onReply(_ reply: WatchReply) async; the Route forwards the shell's last reply once"
+reply = "func onReply(_ reply: WatchReply) async; the detail Route looks up the shell's buffered reply by pendingActionId, forwards it once and takes it"
 one_send = "one action in flight per renewal: the model reserves it in the shell's app-lifetime ActionReservations before the relay transfers it, and a second confirm, a reload or a second model for the same renewal waits for that action, so one tap is one action and one action_id (D19)"
 ports_in_init = "WatchRelaying, AppClock, Logger and the shared ActionReservations arrive in init; no global and no environment read in a model"
 no_decode = "the model never decodes JSON, reads the store or imports WatchConnectivity"
@@ -69,7 +70,7 @@ compliance_scan = "Scan Sources/{Project}WatchUI/ViewModels for a second entry p
 check = """
 ✅ Is state private(set) and initialised?
 ✅ Is onEvent the one entry point?
-✅ Is onReply forwarded by the Route?
+✅ Does the Route take its buffered reply by action id and forward it to onReply?
 ✅ Is exactly one send in flight?
 ✅ Does every error pass through ErrorMessageMapper?
 ✅ Is the model free of decode, store and session?
@@ -92,7 +93,7 @@ final class RenewalDetailViewModel {
     private let logger: any Logger
     private let reservations: ActionReservations
     private var messages: ErrorMessageMapper
-    private var pendingActionId: UUID?
+    private(set) var pendingActionId: UUID?
     @ObservationIgnored private var stateOwner = 0
     @ObservationIgnored private var replyTimeoutTask: Task<Void, Never>?
 
@@ -117,6 +118,7 @@ final class RenewalDetailViewModel {
             awaitReply(to: reserved.action.actionId, until: reserved.deadline)
             return
         }
+        guard !hasReplyOutcome else { return }
         let owner = claimState()
         let previous = state
         state = .loading
@@ -222,6 +224,14 @@ final class RenewalDetailViewModel {
             self.fail(RelayError.unreachable)
         }
         return owner
+    }
+
+    private var hasReplyOutcome: Bool {
+        switch state {
+        case .decided: true
+        case .failed(_, _, let reference): reference != nil
+        case .loading, .content, .empty, .waiting: false
+        }
     }
 
     @discardableResult

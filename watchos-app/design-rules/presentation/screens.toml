@@ -17,8 +17,9 @@ version = "1.0.0"
 name = "The Route/Screen split"
 description = """
 A screen is a pair. The Route is the stateful entry: it builds the model with
-@State(initialValue:), starts the one .task(id:) keyed on the shell's snapshot, forwards the
-reply and passes the navigation callbacks. The Screen is stateless: it renders one
+@State(initialValue:), starts the load in one `.task(id: snapshot)` keyed on the shell's
+snapshot, takes the buffered reply for its waiting action and passes the navigation callbacks.
+The Screen is stateless: it renders one
 {Screen}UiState and reports events. The split keeps SwiftUI code testable and keeps the session,
 the store and the navigation path out of the Screen. The category also owns `WatchRoute`, the one
 public typed destination enum the shell's `[WatchRoute]` path carries; the shell owns the path, not
@@ -43,11 +44,11 @@ must_read = [
 route_screen_split = "{Screen}Route.swift holds the stateful view and {Screen}Screen.swift the stateless one; one pair per surface"
 route_home = "WatchRoute.swift holds the public WatchRoute enum; the shell carries [WatchRoute] and declares no case, so presentation never imports Shell"
 route_owns_model = "the Route creates the model with @State(initialValue:) from the ports the builder passes; the Screen receives a value"
-task_on_appear = "the Route's one .task(id: snapshot) reads the snapshot on appear, re-runs when the shell applies a new snapshot and is cancelled with the view; the glance also forwards each reachability change, and a second .task is a finding"
+task_on_appear = "the Route's one load .task(id: snapshot) reads the snapshot on appear, re-runs when the shell applies a new snapshot and is cancelled with the view; the detail Route's one reply .task(id: replies) takes its buffered reply, the glance also forwards each reachability change, and a third task is a finding"
 screen_is_stateless = "the Screen holds no model, no store and no session; every value comes from the state and every action leaves through onEvent or a callback"
 callbacks_not_path = "navigation callbacks are parameters; a screen never holds a NavigationPath or pushes a WatchRoute itself"
 four_states = "every screen switches over its declared state and renders loading, content, empty where it applies, and a failure with Retry when retryable (and not in reduced luminance); an unconditional ProgressView is a finding, every model's load() reads the snapshot, and the glance's list and About buttons call onNavigate(.renewals) and onNavigate(.about)"
-reply_forwarding = "the Route forwards the shell's last reply to the model's onReply(_:); the Screen never sees a WatchReply"
+reply_forwarding = "the detail Route looks up the shell's buffered reply by the model's pending action id, forwards it to onReply(_:) and takes it; the Screen never sees a WatchReply"
 no_decode = "a Route and a Screen decode nothing and format nothing; the mapper and the formatter do"
 preview_per_state = "every screen has a #Preview per state in the previews category"
 
@@ -61,16 +62,16 @@ allowed = "RenewalDetailRoute owns RenewalDetailViewModel and passes state plus 
 forbidden = "RenewalDetailScreen starts its own task, decodes a reply and pushes a route."
 
 [enforcement]
-compliance_scan = "Scan every {Screen}Route.swift and {Screen}Screen.swift. Check the split, the model ownership, the one task, statelessness, callbacks, the four states, reply forwarding and the preview. Report file:line and the missing half of the pair."
+compliance_scan = "Scan every {Screen}Route.swift and {Screen}Screen.swift. Check the split, the model ownership, the load task and the detail reply task, statelessness, callbacks, the four states, the keyed reply lookup and the preview. Report file:line and the missing half of the pair."
 
 [quick_check]
 check = """
 ✅ Is the Route stateful and the Screen stateless?
 ✅ Does the Route own the model with @State?
-✅ Is there exactly one .task(id:) on the Route, keyed on the shell's snapshot?
+✅ Is load owned by one .task(id: snapshot), and the detail reply by one .task(id: replies)?
 ✅ Are navigation callbacks used instead of a path in a screen?
 ✅ Are loading, content, empty and failure rendered?
-✅ Is the reply forwarded to onReply(_:)?
+✅ Is the buffered reply looked up by action id and taken after onReply(_:)?
 """
 
 [test_expectations]
@@ -83,7 +84,8 @@ code = '''
 public struct RenewalDetailRoute: View {
     @State private var model: RenewalDetailViewModel
     private let snapshot: WatchSnapshot?
-    private let lastReply: WatchReply?
+    private let replies: [UUID: WatchReply]
+    private let onTakeReply: (UUID) -> Void
     private let onNavigate: (WatchRoute) -> Void
     private let onBack: () -> Void
 
@@ -94,7 +96,8 @@ public struct RenewalDetailRoute: View {
         logger: any Logger,
         reservations: ActionReservations,
         snapshot: WatchSnapshot?,
-        lastReply: WatchReply?,
+        replies: [UUID: WatchReply],
+        onTakeReply: @escaping (UUID) -> Void,
         onNavigate: @escaping WatchNavigation,
         onBack: @escaping () -> Void,
     ) {
@@ -108,7 +111,8 @@ public struct RenewalDetailRoute: View {
             ),
         )
         self.snapshot = snapshot
-        self.lastReply = lastReply
+        self.replies = replies
+        self.onTakeReply = onTakeReply
         self.onNavigate = onNavigate
         self.onBack = onBack
     }
@@ -119,10 +123,13 @@ public struct RenewalDetailRoute: View {
             onEvent: { event in Task { await model.onEvent(event) } },
             onNavigate: onNavigate,
         )
-        .task(id: snapshot) { await model.load() }  // ✅ the one task, re-run on a new snapshot
-        .onChange(of: lastReply) { _, reply in
-            guard let reply else { return }
-            Task { await model.onReply(reply) }
+        .task(id: snapshot) { await model.load() }  // ✅ the one load task, re-run on a snapshot
+        .task(id: replies) {  // ✅ the reply is keyed and taken once
+            guard let actionId = model.pendingActionId, let reply = replies[actionId] else {
+                return
+            }
+            await model.onReply(reply)
+            onTakeReply(actionId)
         }
     }
 }

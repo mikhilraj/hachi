@@ -16,8 +16,9 @@ layer = "presentation"
 description = """
 The Route/Screen pair of one watch screen: a stateful Route that owns the view model, starts the
 one `.task(id:)` that reads the shell's snapshot on appear and again whenever the shell's snapshot
-changes, forwards the shell's last reply (and, on the glance, each reachability change) and wires
-the navigation closures; and a stateless Screen that renders one `{Screen}UiState`, raises
+changes, takes the shell's buffered reply for its waiting action (and, on the glance, forwards each
+reachability change) and wires the navigation closures; and a stateless Screen that renders one
+`{Screen}UiState`, raises
 `{Screen}UiEvent` through `onEvent` and calls the closures. The category also owns `WatchRoute`,
 the one public typed destination enum the shell's `[WatchRoute]` path carries; the shell owns the
 path and the UI owns the value, so presentation never imports Shell. The Route never draws more
@@ -62,7 +63,8 @@ public typealias WatchNavigation = (WatchRoute) -> Void
 public struct {Screen}Route: View {
     @State private var model: {Screen}ViewModel
     private let snapshot: WatchSnapshot?
-    private let lastReply: WatchReply?
+    private let replies: [UUID: WatchReply]
+    private let onTakeReply: (UUID) -> Void
     private let onNavigate: (WatchRoute) -> Void
     private let onBack: () -> Void
 
@@ -73,7 +75,8 @@ public struct {Screen}Route: View {
         logger: any Logger,
         reservations: ActionReservations,
         snapshot: WatchSnapshot?,
-        lastReply: WatchReply?,
+        replies: [UUID: WatchReply],
+        onTakeReply: @escaping (UUID) -> Void,
         onNavigate: @escaping WatchNavigation,
         onBack: @escaping () -> Void,
     ) {
@@ -87,7 +90,8 @@ public struct {Screen}Route: View {
             ),
         )
         self.snapshot = snapshot
-        self.lastReply = lastReply
+        self.replies = replies
+        self.onTakeReply = onTakeReply
         self.onNavigate = onNavigate
         self.onBack = onBack
     }
@@ -99,9 +103,12 @@ public struct {Screen}Route: View {
             onNavigate: onNavigate,
         )
         .task(id: snapshot) { await model.load() }
-        .onChange(of: lastReply) { _, reply in
-            guard let reply else { return }
-            Task { await model.onReply(reply) }
+        .task(id: replies) {
+            guard let actionId = model.pendingActionId, let reply = replies[actionId] else {
+                return
+            }
+            await model.onReply(reply)
+            onTakeReply(actionId)
         }
     }
 }
@@ -135,10 +142,11 @@ notes = """
 The Route is the only stateful view; the Screen takes values and closures. The Route carries five
 responsibilities and no more: build the model from the argument and the ports RootView passes,
 start the load in `.task(id: snapshot)` so it re-runs whenever the shell applies a new snapshot,
-forward the shell's last reply once (the glance also forwards each reachability change), hand
-the navigation closure down, and compose the Screen. It never computes a display value and never
-formats a deadline, and it never renders `snapshot`: the value is the refresh key, and the model
-reads the snapshot through the relay port.
+take the shell's buffered reply for its waiting action in `.task(id: replies)`, forward it to the
+model once with `onReply(_:)` and acknowledge it with `onTakeReply` (the glance also forwards each
+reachability change), hand the navigation closure down, and compose the Screen. It never computes
+a display value and never formats a deadline, and it never renders `snapshot`: the value is the
+refresh key, and the model reads the snapshot through the relay port.
 
 The Screen takes the state, the event sink and the navigation closure; it renders one branch per
 UiState case, never an unconditional spinner. The glance's content and empty branches carry the two
@@ -186,11 +194,12 @@ state = "@State(initialValue:) in the Route; @State for a local UI fact in the S
 callbacks = "onNavigate and onBack arrive from RootView; the Route forwards them"
 derived = "no stored display value: a formatted deadline is computed in the mapper, never in the body"
 notes = """
-`model`, `snapshot`, `lastReply`, `onNavigate` and `onBack` (and the glance's `reachability`) are
-the Route's only stored properties. The model is created in `init` from the route argument and the
-shell's dependencies, so a rebuild of the Route does not create a second model; a rebuild only
-refreshes the shell values the Route keys its task and its `.onChange` on. The Screen stores only
-its parameters; a `@State` in the Screen is a local UI fact (the focus of a control, a pressed
+`model`, `snapshot`, `onNavigate` and `onBack`, the detail Route's `replies` and `onTakeReply` (and
+the glance's `reachability`) are the Route's only stored properties. The model is created in `init`
+from the route argument and the shell's dependencies, so a rebuild of the Route does not create a
+second model; a rebuild only refreshes the shell values the Route keys its tasks on. The Screen
+stores only its parameters; a `@State` in the Screen is a local UI fact (the focus of a control, a
+pressed
 state), never a copy of a model field.
 
 `@StateObject` is forbidden in both views: the model is an `@Observable` class owned by the Route.
@@ -198,11 +207,11 @@ The Route holds no `NavigationPath`: the path is `WatchAppState`'s and RootView'
 """
 
 [methods]
-constructor = "the Route takes its argument, the three ports, the shell's ActionReservations (the detail Route), the reachability (the glance Route), the shell's snapshot, the last reply and two closures; the Screen takes state, onEvent and onNavigate"
+constructor = "the Route takes its argument, the three ports, the shell's ActionReservations and the buffered replies with their take acknowledgement (the detail Route), the reachability (the glance Route), the shell's snapshot and two closures; the Screen takes state, onEvent and onNavigate"
 
 [[methods.common]]
-name = "init(argument:relay:clock:logger:reservations:snapshot:lastReply:onNavigate:onBack:)"
-signature = "init(argument: {Arg}, relay: any WatchRelaying, clock: any AppClock, logger: any Logger, reservations: ActionReservations, snapshot: WatchSnapshot?, lastReply: WatchReply?, onNavigate: @escaping WatchNavigation, onBack: @escaping () -> Void)"
+name = "init(argument:relay:clock:logger:reservations:snapshot:replies:onTakeReply:onNavigate:onBack:)"
+signature = "init(argument: {Arg}, relay: any WatchRelaying, clock: any AppClock, logger: any Logger, reservations: ActionReservations, snapshot: WatchSnapshot?, replies: [UUID: WatchReply], onTakeReply: @escaping (UUID) -> Void, onNavigate: @escaping WatchNavigation, onBack: @escaping () -> Void)"
 returns = "{Screen}Route"
 notes = """
 Builds the model once into `@State(initialValue:)` and stores the shell values and the closures.
@@ -214,28 +223,31 @@ in a test does nothing until it is rendered.
 name = "body"
 signature = "public var body: some View"
 returns = "some View"
-notes = "the one view body: build the Screen, start the load keyed on the shell's snapshot, forward the reply (and the glance's reachability); no formatting and no relay call"
+notes = "the one view body: build the Screen, start the load keyed on the shell's snapshot, take the buffered reply by the model's pending action id (the glance also forwards its reachability); no formatting and no relay call"
 
 [[methods.common]]
 name = "onReply"
 signature = "func onReply(_ reply: WatchReply) async"
 returns = "Void"
 notes = """
-The model's one reply entry. The Route forwards the shell's `lastReply` once per change; the model
-ignores a reply whose action id is not its pending action, so a stale delivery cannot move the
-screen.
+The model's one reply entry. The detail Route looks up the shell's buffered reply by the model's
+`pendingActionId`, forwards it once and takes it, so two replies in one turn both reach their
+screens; the model ignores a reply whose action id is not its pending action, so a stale delivery
+cannot move the screen.
 """
 
 [concurrency]
 isolation = "@MainActor by default"
-cancellation = "the .task(id: snapshot) owns load(); a new snapshot cancels the running load and starts the next; an .onChange task is one-shot and does not outlive the view"
+cancellation = "the .task(id: snapshot) owns load(); a new snapshot cancels the running load and starts the next; the detail Route's .task(id: replies) takes one buffered reply and does not outlive the view; the glance's .onChange task is one-shot"
 sendable = "the views are values; the model is main-actor isolated"
 notes = """
 The Route is main-actor isolated through the target default, and the model is `@MainActor` too, so
 every state read in `body` is a main-actor read. `.task(id: snapshot)` owns the load: it is
 restarted when the shell's snapshot changes and cancelled when the view leaves the hierarchy, and a
-cancelled load leaves the previous state and reports no error. The `.onChange` task is one-shot: a
-reply forwarded twice is ignored by the model's pending-action check, not by a second subscription.
+cancelled load leaves the previous state and reports no error. The detail Route's `.task(id:
+replies)` finds the reply for the model's pending action and takes it after `onReply(_:)`, so a
+reply is rendered once and a redelivered reply is ignored by the model's pending-action check. The
+glance's `.onChange` task is one-shot and does not outlive the view.
 """
 
 [dependency_injection]
@@ -447,9 +459,9 @@ public typealias WatchNavigation = (WatchRoute) -> Void
 ///
 /// Purpose: The stateful half of the screen. It creates `RenewalDetailViewModel` from the renewal
 /// identifier and the three ports, starts its load in a `.task(id:)` keyed on the shell's
-/// snapshot, so a new snapshot re-reads the renewal, forwards the shell's last reply once and
-/// hands the navigation closure to the screen. It holds no decision of its own and never reads
-/// the store.
+/// snapshot, so a new snapshot re-reads the renewal, takes the shell's buffered reply for its
+/// waiting action and hands the navigation closure to the screen. It holds no decision of its own
+/// and never reads the store.
 ///
 /// Parameters:
 /// - `argument: ApprovalId`: the typed id RootView pushed
@@ -458,7 +470,8 @@ public typealias WatchNavigation = (WatchRoute) -> Void
 /// - `logger: any Logger`: the model's one logger
 /// - `reservations: ActionReservations`: the shell's app-lifetime record of the action in flight
 /// - `snapshot: WatchSnapshot?`: the shell's applied snapshot; the load re-runs when it changes
-/// - `lastReply: WatchReply?`: the shell's last matched reply, forwarded to the model
+/// - `replies: [UUID: WatchReply]`: the shell's matched replies, looked up by action id
+/// - `onTakeReply: (UUID) -> Void`: removes the reply once the model has consumed it
 /// - `onNavigate: (WatchRoute) -> Void`: a cross-surface push
 /// - `onBack: () -> Void`: the pop the shell's path owns
 ///
@@ -484,7 +497,8 @@ public typealias WatchNavigation = (WatchRoute) -> Void
 public struct RenewalDetailRoute: View {
     @State private var model: RenewalDetailViewModel
     private let snapshot: WatchSnapshot?
-    private let lastReply: WatchReply?
+    private let replies: [UUID: WatchReply]
+    private let onTakeReply: (UUID) -> Void
     private let onNavigate: (WatchRoute) -> Void
     private let onBack: () -> Void
 
@@ -495,7 +509,8 @@ public struct RenewalDetailRoute: View {
         logger: any Logger,
         reservations: ActionReservations,
         snapshot: WatchSnapshot?,
-        lastReply: WatchReply?,
+        replies: [UUID: WatchReply],
+        onTakeReply: @escaping (UUID) -> Void,
         onNavigate: @escaping WatchNavigation,
         onBack: @escaping () -> Void,
     ) {
@@ -509,7 +524,8 @@ public struct RenewalDetailRoute: View {
             ),
         )
         self.snapshot = snapshot
-        self.lastReply = lastReply
+        self.replies = replies
+        self.onTakeReply = onTakeReply
         self.onNavigate = onNavigate
         self.onBack = onBack
     }
@@ -521,9 +537,12 @@ public struct RenewalDetailRoute: View {
             onNavigate: onNavigate,
         )
         .task(id: snapshot) { await model.load() }
-        .onChange(of: lastReply) { _, reply in
-            guard let reply else { return }
-            Task { await model.onReply(reply) }
+        .task(id: replies) {
+            guard let actionId = model.pendingActionId, let reply = replies[actionId] else {
+                return
+            }
+            await model.onReply(reply)
+            onTakeReply(actionId)
         }
     }
 }
@@ -748,7 +767,6 @@ public struct SnapshotRoute: View {
     @State private var model: SnapshotViewModel
     private let reachability: Reachability
     private let snapshot: WatchSnapshot?
-    private let lastReply: WatchReply?
     private let onNavigate: WatchNavigation
     private let onBack: () -> Void
 
@@ -759,7 +777,6 @@ public struct SnapshotRoute: View {
         logger: any Logger,
         reachability: Reachability,
         snapshot: WatchSnapshot?,
-        lastReply: WatchReply?,
         onNavigate: @escaping WatchNavigation,
         onBack: @escaping () -> Void,
     ) {
@@ -774,7 +791,6 @@ public struct SnapshotRoute: View {
         )
         self.reachability = reachability
         self.snapshot = snapshot
-        self.lastReply = lastReply
         self.onNavigate = onNavigate
         self.onBack = onBack
     }
@@ -854,7 +870,6 @@ struct SnapshotScreen: View {
 public struct RenewalsRoute: View {
     @State private var model: RenewalsViewModel
     private let snapshot: WatchSnapshot?
-    private let lastReply: WatchReply?
     private let onNavigate: WatchNavigation
     private let onBack: () -> Void
 
@@ -864,7 +879,6 @@ public struct RenewalsRoute: View {
         clock: any AppClock,
         logger: any Logger,
         snapshot: WatchSnapshot?,
-        lastReply: WatchReply?,
         onNavigate: @escaping WatchNavigation,
         onBack: @escaping () -> Void,
     ) {
@@ -877,7 +891,6 @@ public struct RenewalsRoute: View {
             ),
         )
         self.snapshot = snapshot
-        self.lastReply = lastReply
         self.onNavigate = onNavigate
         self.onBack = onBack
     }
@@ -924,7 +937,6 @@ struct RenewalsScreen: View {
 public struct AboutRoute: View {
     @State private var model: AboutViewModel
     private let snapshot: WatchSnapshot?
-    private let lastReply: WatchReply?
     private let onNavigate: WatchNavigation
     private let onBack: () -> Void
 
@@ -934,7 +946,6 @@ public struct AboutRoute: View {
         clock: any AppClock,
         logger: any Logger,
         snapshot: WatchSnapshot?,
-        lastReply: WatchReply?,
         onNavigate: @escaping WatchNavigation,
         onBack: @escaping () -> Void,
     ) {
@@ -947,7 +958,6 @@ public struct AboutRoute: View {
             ),
         )
         self.snapshot = snapshot
-        self.lastReply = lastReply
         self.onNavigate = onNavigate
         self.onBack = onBack
     }

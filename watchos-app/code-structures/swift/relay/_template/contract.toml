@@ -440,6 +440,7 @@ public struct WatchSnapshot: Codable, Sendable, Equatable {
     public private(set) var renewals: [WatchRenewal]
     public let correlationId: CorrelationId?
     public let generatedAt: Date
+    public private(set) var lastEventAt: Date?
 
     private enum CodingKeys: String, CodingKey {
         case pendingCount = "pending_count"
@@ -475,6 +476,7 @@ public struct WatchSnapshot: Codable, Sendable, Equatable {
         self.renewals = renewals
         self.correlationId = correlationId
         self.generatedAt = generatedAt
+        lastEventAt = nil
     }
 
     public init(from decoder: any Decoder) throws {
@@ -505,6 +507,10 @@ public struct WatchSnapshot: Codable, Sendable, Equatable {
         renewals.min { $0.deadline < $1.deadline }
     }
 
+    public var freshnessDate: Date {
+        max(generatedAt, lastEventAt ?? generatedAt)
+    }
+
     public func encode(to encoder: any Encoder) throws {
         var container = encoder.container(keyedBy: CodingKeys.self)
         try container.encode(pendingCount, forKey: .pendingCount)
@@ -518,6 +524,7 @@ public struct WatchSnapshot: Codable, Sendable, Equatable {
         guard let approvalId = event.approvalId, event.occurredAt > generatedAt else {
             return .ignored
         }
+        lastEventAt = max(lastEventAt ?? event.occurredAt, event.occurredAt)
         guard let index = renewals.firstIndex(where: { $0.id == approvalId }) else {
             return .needsSnapshot
         }
@@ -562,7 +569,10 @@ above five is valid). The throwing initialiser and the decoder refuse anything e
 contract's cap) are the one display projection the glance and the rectangular complication share.
 `apply(_:)` removes a visible row once, ignores an event the snapshot already covers
 (`occurred_at` not after `generated_at`) and returns `.needsSnapshot` for an off-page or repeated
-decision, so the shell asks the phone for the total instead of decrementing twice.
+decision, so the shell asks the phone for the total instead of decrementing twice. An applied
+event records its occurred-at in the runtime `lastEventAt` (never encoded); `freshnessDate` is
+the later of that and `generatedAt`, and the shell refuses any snapshot not newer than it, so an
+older snapshot can never restore a row a newer event removed.
 
 `WatchEvent.signedOutEventKind` (`"signed_out"`) is the phone's sign-out event: the same `event`
 kind with no `approval_id` (Ruling 38). The shell dispatches it to its one sign-out path before it
@@ -591,7 +601,7 @@ redesigned or made a value.
 """
 
 [properties]
-visibility = "public let, except WatchSnapshot's pendingCount and renewals, which are public private(set) because only apply(_:) mutates them; no other settable property"
+visibility = "public let, except WatchSnapshot's pendingCount, renewals and lastEventAt, which are public private(set) because only apply(_:) mutates them; lastEventAt is runtime ordering state and is never encoded; no other settable property"
 identity = "a body struct carries its typed id (`action_id`, `approval_id`), never an Int; ApprovalId and CorrelationId decode from one string"
 dates = "an ISO 8601 date decoded as Date; the JSON spelling is explicit in CodingKeys"
 envelope = "contractVersion, kind and body; no metadata dictionary and no second envelope"
@@ -600,8 +610,9 @@ status = "RelayStatus is wire-only; RenewalUiMapper maps every case (including .
 notes = """
 A body has no computed display value and no view type. `WatchSnapshot` holds the pending count
 (optional on the wire, defaulting to `pending.count`), the pending renewals (at most the pending
-cap, encoded under `pending`), the optional phone-minted correlation id and the generated-at date;
-`WatchRenewal` holds the typed id, the short label (`short_label`), the status, the due date and
+cap, encoded under `pending`), the optional phone-minted correlation id, the generated-at date and
+the runtime last-event watermark (never encoded); `WatchRenewal` holds the typed id, the short
+label (`short_label`), the status, the due date and
 the `high_value` flag; `WatchAction` holds the watch-minted lowercased-UUID action id, the approval
 id and the decision; `WatchReply` holds the action id, the outcome, the correlation id and the
 decided-at date; `WatchEvent` holds the event kind, the affected approval id (absent on the
@@ -654,9 +665,9 @@ notes = "the one request the UI may make; it encodes a `request` envelope and wa
 
 [[methods.common]]
 name = "apply"
-signature = "public mutating func apply(_ event: WatchEvent)"
-returns = "Void"
-notes = "the snapshot's one pure merge: a newer event removes its visible renewal once and returns .removed; an event the snapshot already covers, or one with no approval id, is .ignored; an off-page or repeated decision is .needsSnapshot, so the count never drops twice"
+signature = "public mutating func apply(_ event: WatchEvent) -> EventEffect"
+returns = "EventEffect: .removed, .needsSnapshot or .ignored"
+notes = "the snapshot's one pure merge: a newer event records its occurred-at as the runtime freshness watermark, then removes its visible renewal once and returns .removed; an event the snapshot already covers, or one with no approval id, is .ignored; an off-page or repeated decision is .needsSnapshot, so the count never drops twice"
 
 [envelope]
 keys = ["contract_version", "kind", "body"]
@@ -678,6 +689,7 @@ event = "WatchEvent: event_kind, optional approval_id (omitted on the signed_out
 action = "WatchAction: action_id (lowercased UUID), approval_id, decision"
 reply = "WatchReply: action_id (lowercased UUID), outcome, correlation_id, decided_at"
 request = "WatchRequest: request_id, kind, optional correlation_id (last phone-minted id, never watch-minted)"
+freshness = "an applied event records its occurred-at in the runtime, never-encoded lastEventAt; freshnessDate is the later of it and generated_at, and the shell refuses a snapshot not newer than it"
 
 [json_keys]
 contract_version = "RelayEnvelope.contractVersion"
@@ -1020,6 +1032,10 @@ public struct WatchAction: Codable, Sendable, Equatable {
 ///
 /// JSON Keys: `pending`, `generated_at`, optional `pending_count` and optional `correlation_id`.
 ///
+/// Freshness: an applied event records its occurred-at in the runtime `lastEventAt`, which is
+/// never encoded; `freshnessDate` is the later of it and `generatedAt`, so the shell refuses a
+/// snapshot generated before an event the watch already applied.
+///
 /// Stability: `Sendable`, decoded once by `RelayCodec`; a field change is a fixture change.
 ///
 /// Created_on: 5th-Nov-2026
@@ -1041,6 +1057,8 @@ public struct WatchSnapshot: Codable, Sendable, Equatable {
     public private(set) var renewals: [WatchRenewal]
     public let correlationId: CorrelationId?
     public let generatedAt: Date
+    /// The latest applied event's occurred-at, or nil; runtime ordering state, never encoded.
+    public private(set) var lastEventAt: Date?
 
     private enum CodingKeys: String, CodingKey {
         case pendingCount = "pending_count"
@@ -1076,6 +1094,7 @@ public struct WatchSnapshot: Codable, Sendable, Equatable {
         self.renewals = renewals
         self.correlationId = correlationId
         self.generatedAt = generatedAt
+        lastEventAt = nil
     }
 
     public init(from decoder: any Decoder) throws {
@@ -1106,6 +1125,10 @@ public struct WatchSnapshot: Codable, Sendable, Equatable {
         renewals.min { $0.deadline < $1.deadline }
     }
 
+    public var freshnessDate: Date {
+        max(generatedAt, lastEventAt ?? generatedAt)
+    }
+
     public func encode(to encoder: any Encoder) throws {
         var container = encoder.container(keyedBy: CodingKeys.self)
         try container.encode(pendingCount, forKey: .pendingCount)
@@ -1119,6 +1142,7 @@ public struct WatchSnapshot: Codable, Sendable, Equatable {
         guard let approvalId = event.approvalId, event.occurredAt > generatedAt else {
             return .ignored
         }
+        lastEventAt = max(lastEventAt ?? event.occurredAt, event.occurredAt)
         guard let index = renewals.firstIndex(where: { $0.id == approvalId }) else {
             return .needsSnapshot
         }
