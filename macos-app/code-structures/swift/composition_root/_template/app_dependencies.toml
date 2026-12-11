@@ -911,26 +911,6 @@ struct ShellLifecycleTests {
         try #require(condition())
     }
 
-    /// The probe's read count once every task the shell already started has reached the probe:
-    /// each yield runs the main-actor tasks queued before it, and the probe counts the reads those
-    /// tasks asked for before it answers this call, so a read the shell started is never missed.
-    private func settledReads(_ probe: ScriptedPermissionProbe) async -> Int {
-        for _ in 0..<10 {
-            await Task.yield()
-        }
-        return await probe.reads
-    }
-
-    /// Waits until the probe has answered `count` reads. The shell's read resumes on the main
-    /// actor before the probe takes this test's next call, so by the time this returns the shell
-    /// has applied or dropped every answer.
-    private func waitForAnswers(_ count: Int, from probe: ScriptedPermissionProbe) async throws {
-        for _ in 0..<100_000 where await probe.answers < count {
-            await Task.yield()
-        }
-        try #require(await probe.answers == count)
-    }
-
     /// Runs the Settings device-control row's Review action the way the mounted row does,
     /// through the shared preferences callback, and presents the consent panel it asks for.
     private func reviewConsentFromSettings(_ state: AppState) throws {
@@ -1301,13 +1281,14 @@ struct ShellLifecycleTests {
     }
 
     /// Answers each read with the next scripted report, holding it until released when asked,
-    /// and counts the reads it received and the answers it returned.
+    /// and counts the reads it received. `waitUntilHolding` awaits the held read, so a test
+    /// needs no polling to know the shell reached the probe.
     private actor ScriptedPermissionProbe: DeviceControlPermissionProbe {
         private var reports: [DeviceControlPermissionReport?]
         private let holds: Bool
         private var held: CheckedContinuation<Void, Never>?
+        private var holdingWaiters: [CheckedContinuation<Void, Never>] = []
         private(set) var reads: Int = 0
-        private(set) var answers: Int = 0
         private(set) var isHolding: Bool = false
 
         init(_ reports: [DeviceControlPermissionReport?], holds: Bool = false) {
@@ -1319,10 +1300,17 @@ struct ShellLifecycleTests {
             reads += 1
             if holds {
                 isHolding = true
+                for waiter in holdingWaiters { waiter.resume() }
+                holdingWaiters.removeAll()
                 await withCheckedContinuation { held = $0 }
             }
-            answers += 1
             return reports.isEmpty ? nil : reports.removeFirst()
+        }
+
+        /// Waits until a read has arrived and is being held.
+        func waitUntilHolding() async {
+            if isHolding { return }
+            await withCheckedContinuation { holdingWaiters.append($0) }
         }
 
         func release() {
@@ -1666,14 +1654,16 @@ struct ShellLifecycleTests {
         delegate.applicationDidBecomeActive(
             Notification(name: NSApplication.didBecomeActiveNotification),
         )
-        #expect(await settledReads(probe) == 0)
+        await state.awaitPermissionRefresh()
+        #expect(await probe.reads == 0)
         #expect(DeviceControlGate.reason(state.capability) == .notDetermined)
 
         try reviewConsentFromSettings(state)
         state.acceptDeviceControlConsent()
         #expect(DeviceControlGate.reason(state.capability) == .denied)
         #expect(state.capability.deniedPermission == .screenRecording)
-        try await waitUntil { state.capability.permission == .granted }
+        await state.awaitPermissionRefresh()
+        #expect(state.capability.permission == .granted)
         #expect(await probe.reads == 1)
         #expect(DeviceControlGate.reason(state.capability) == nil)
         #expect(state.capability.deniedPermission == nil)
@@ -1681,7 +1671,8 @@ struct ShellLifecycleTests {
         delegate.applicationDidBecomeActive(
             Notification(name: NSApplication.didBecomeActiveNotification),
         )
-        try await waitUntil { state.capability.permission == .restricted }
+        await state.awaitPermissionRefresh()
+        #expect(state.capability.permission == .restricted)
         #expect(DeviceControlGate.reason(state.capability) == .restricted)
         #expect(await probe.reads == 2)
         withExtendedLifetime(settings) {}
@@ -1702,13 +1693,14 @@ struct ShellLifecycleTests {
         #expect(DeviceControlGate.reason(state.capability) == .notDetermined)
         let settings = mountedSettings(state, dependencies)
         state.refreshDeviceControlPermission()
-        #expect(await settledReads(probe) == 0)
+        await state.awaitPermissionRefresh()
+        #expect(await probe.reads == 0)
 
         try reviewConsentFromSettings(state)
         state.acceptDeviceControlConsent()
         #expect(state.capability.hasConsent)
         #expect(DeviceControlGate.isEnabled(state.capability))
-        try await waitForAnswers(1, from: probe)
+        await state.awaitPermissionRefresh()
         #expect(await probe.reads == 1)
         #expect(DeviceControlGate.isEnabled(state.capability))
         withExtendedLifetime(settings) {}
@@ -1728,11 +1720,13 @@ struct ShellLifecycleTests {
             state: state, dependencies: dependencies, routeOverride: .settings(.list),
         ))
         settings.layoutSubtreeIfNeeded()
-        #expect(await settledReads(probe) == 0)
+        await state.awaitPermissionRefresh()
+        #expect(await probe.reads == 0)
         #expect(DeviceControlGate.reason(state.capability) == .notDetermined)
 
         state.acceptDeviceControlConsent()
-        try await waitUntil { state.capability.permission == .granted }
+        await state.awaitPermissionRefresh()
+        #expect(state.capability.permission == .granted)
         #expect(await probe.reads == 1)
 
         let offStates: [(Set<AppCapability>, Set<Capability>)] = [
@@ -1747,13 +1741,17 @@ struct ShellLifecycleTests {
             ))
             off.acceptDeviceControlConsent()
             off.refreshDeviceControlPermission()
-            #expect(await settledReads(quiet) == 0)
+            await off.awaitPermissionRefresh()
+            #expect(await quiet.reads == 0)
             #expect(off.capability.permission == nil)
         }
         withExtendedLifetime(settings) {}
     }
 
-    @Test("a probe answer older than an SDK-reported denial never replaces it")
+    @Test(
+        "a probe answer older than an SDK-reported denial never replaces it",
+        .timeLimit(.minutes(1)),
+    )
     func olderProbeAnswerIsDropped() async throws {
         let probe = ScriptedPermissionProbe(
             [DeviceControlPermissionReport(state: .granted)],
@@ -1765,14 +1763,10 @@ struct ShellLifecycleTests {
         )
         let state = AppState(dependencies: dependencies)
         state.acceptDeviceControlConsent()
-        for _ in 0..<1_000 {
-            if await probe.isHolding { break }
-            await Task.yield()
-        }
-        try #require(await probe.isHolding)
+        await probe.waitUntilHolding()
         state.apply(.permissionChanged(.denied, permission: .automation))
         await probe.release()
-        try await waitForAnswers(1, from: probe)
+        await state.awaitPermissionRefresh()
         #expect(state.capability.permission == .denied)
         #expect(state.capability.deniedPermission == .automation)
         #expect(await probe.reads == 1)
@@ -2053,6 +2047,8 @@ import {Project}Sdk
 /// this file, so an ordinary launch always takes the production path.
 ///
 /// Cases:
+/// - `loansList`: the ready, populated loans list, with onboarding already completed, so the
+///   scroll-performance test measures the list's scroll view through the launch path
 /// - `renewalPending`: one pending, unpriced renewal, opened in its detail window with
 ///   onboarding already completed, so the launch shows the window and not the first-run gate
 /// - `renewalExpired`: the same window, whose decision the SDK refuses with
@@ -2062,13 +2058,14 @@ import {Project}Sdk
 ///
 /// Created_on: 5th-Nov-2026
 /// Created_by: Rusty
-/// Updated_on: N/A
-/// Updated_by: N/A
+/// Updated_on: 11th-Dec-2026
+/// Updated_by: Rusty
 /// Reviewed_by: Tech Lead
 /// Review_date: N/A
 /// Domain_expert: macOS Platform Lead
 /// Related_tickets: N/A
 nonisolated enum AppLaunchFixture: String, Sendable {
+    case loansList = "loans-list"
     case renewalPending = "renewal-pending"
     case renewalExpired = "renewal-expired"
     case renewalAlreadyDecided = "renewal-already-decided"
@@ -2080,7 +2077,13 @@ nonisolated enum AppLaunchFixture: String, Sendable {
 
     /// The route the fixture opens once its graph is attached.
     var route: AppRoute {
-        ApprovalId(rawValue: Self.approvalId).map { .renewals(.detail($0)) } ?? .loans(.list)
+        switch self {
+        case .loansList:
+            return .loans(.list)
+        case .renewalPending, .renewalExpired, .renewalAlreadyDecided:
+            return ApprovalId(rawValue: Self.approvalId).map { .renewals(.detail($0)) }
+                ?? .loans(.list)
+        }
     }
 
     /// The preferences the fixture's isolated suite starts from: onboarding completed, so the
@@ -2090,9 +2093,9 @@ nonisolated enum AppLaunchFixture: String, Sendable {
     }
 
     /// The scripted renewal calls: the seeded approval is a pending renewal, and either decision
-    /// records without a hand-off or meets the fixture's terminal refusal. The read builds its
-    /// `Timestamp` through the SDK's validating, throwing initialiser, inside the read's own
-    /// throwing body.
+    /// records without a hand-off or meets the fixture's terminal refusal; the loans list never
+    /// reads it. The read builds its `Timestamp` through the SDK's validating, throwing
+    /// initialiser, inside the read's own throwing body.
     var renewalDetail: RenewalDetailSource {
         let refusal = decisionRefusal
         return RenewalDetailSource(
@@ -2112,11 +2115,11 @@ nonisolated enum AppLaunchFixture: String, Sendable {
         )
     }
 
-    /// The SDK refusal either decision meets: none for the pending renewal, and the terminal code
-    /// each terminal fixture scripts.
+    /// The SDK refusal either decision meets: none for the pending renewal or the loans list, and
+    /// the terminal code each terminal fixture scripts.
     private var decisionRefusal: SdkError? {
         switch self {
-        case .renewalPending: nil
+        case .loansList, .renewalPending: nil
         case .renewalExpired: .conflict(code: ErrorCodes.renewalTimeBoxEnded)
         case .renewalAlreadyDecided: .conflict(code: ErrorCodes.renewalRequestAlreadyDecided)
         }

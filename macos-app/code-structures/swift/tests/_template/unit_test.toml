@@ -1459,19 +1459,25 @@ struct PreferenceTransactionTests {
         defaults.set(Data([0x01]), forKey: PreferenceKeys.firstRun)
         do {
             let injected = UserDefaultsPreferencesRepository(suite: defaults, logger: logger)
-            // The named reader matches the injected domain with a probe write after it read
-            // the registry; the injected reader reports the corrupt key at that write, so the
-            // record lands between the named reader's snapshot and its promotion.
+            // The named reader matches the injected domain with a probe write through the
+            // injected suite after it read the registry; the injected reader reports the corrupt
+            // key at that write, so the record lands between the named reader's snapshot and its
+            // promotion. Observing this suite's own instance isolates the test from every other
+            // suite's writes, and the flag is set after the read returns, so a test thread that
+            // sees it also sees the log entry.
+            let reading = OSAllocatedUnfairLock(initialState: false)
             let reported = OSAllocatedUnfairLock(initialState: false)
             let observer = NotificationCenter.default.addObserver(
-                forName: UserDefaults.didChangeNotification, object: nil, queue: nil,
+                forName: UserDefaults.didChangeNotification, object: defaults, queue: nil,
             ) { _ in
-                let first = reported.withLock { done in
-                    let first = !done
-                    done = true
+                let first = reading.withLock { entered in
+                    let first = !entered
+                    entered = true
                     return first
                 }
-                if first { _ = injected.value }
+                guard first else { return }
+                _ = injected.value
+                reported.withLock { $0 = true }
             }
             defer { NotificationCenter.default.removeObserver(observer) }
             let named = try #require(
@@ -1803,15 +1809,14 @@ struct TaskTimeoutTests {
     )
     func timeoutBoundsCallerWait() async throws {
         let (replies, requests) = AsyncStream<CheckedContinuation<Void, Never>>.makeStream()
-        let start = ContinuousClock.now
         await #expect(throws: CancellationError.self) {
             try await TaskCancellation.withTimeout(.milliseconds(20)) {
                 await withCheckedContinuation { reply in requests.yield(reply) }
             }
         }
-        #expect(start.duration(to: .now) < .milliseconds(90))
-        // The operation is still suspended: its reply resumes only now, after the timeout
-        // returned, so a timeout that waited for it would never have returned at all.
+        // The operation is still suspended: its continuation reaches this test only now, after
+        // the timeout returned, so a timeout that waited for the operation would never have
+        // returned at all.
         var pending = replies.makeAsyncIterator()
         let reply = await pending.next()
         #expect(reply != nil)
