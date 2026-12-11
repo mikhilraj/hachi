@@ -426,6 +426,9 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
@@ -455,6 +458,7 @@ import androidx.compose.ui.semantics.onLongClick
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import {project_package}.core.designsystem.components.{Project}EmptyState
 import {project_package}.core.designsystem.theme.{Project}Theme
@@ -478,8 +482,8 @@ import {project_package}.sdk.kernel.models.types.identifiers.LoanId
  * runs, and the error state with a Retry affordance whose presence is driven by
  * `SdkError.retryable`. Both decisions sit behind a review gate: they stay disabled until the user
  * checks the review acknowledgement, and unchecking it disables them again. Approve is a
- * hold-to-confirm control that decides only after a full `CONFIRM_HOLD_MS` press, so no renewal
- * is ever a single accidental tap.
+ * hold-to-confirm control that decides only after a full `CONFIRM_HOLD_MS` press timed on real
+ * time, so no renewal is ever a single accidental tap, even with system animations removed.
  *
  * Parameters:
  * - `uiState: RenewalDetailUiState`: the whole rendering input; one branch per variant
@@ -488,23 +492,29 @@ import {project_package}.sdk.kernel.models.types.identifiers.LoanId
  * - `onNavigateToLoan: (LoanId) -> Unit`: opens the loan the renewal belongs to
  * - `modifier: Modifier = Modifier`: the caller's modifier, applied to the Scaffold
  *
- * State: stateless. Scroll position and the hold animation are remembered inside the Screen; the
- * renewal, the review gate and the busy flag are hoisted in the ViewModel's UiState.
+ * State: stateless. Each kind body's scroll position and the hold animation are remembered inside
+ * the Screen; the renewal, the review gate and the busy flag are hoisted in the ViewModel's
+ * UiState.
  *
  * Recomposition: the state is `@Immutable` and its lists are `ImmutableList`, so the Screen is
  * skippable. The hold gesture's progress is a float state the frame-clock animation writes and the
- * indicator's progress lambda reads, so the hold redraws the bar and never recomposes the amount.
+ * indicator's progress lambda reads, so the hold redraws the bar and never recomposes the amount;
+ * the decision itself waits on a real-time `delay`, never on that animation.
  *
- * Accessibility: the amount row carries the merged semantics of payee and amount; the approve
- * control has a 48 dp minimum touch target, the role Button and the string
+ * Accessibility: every kind body scrolls, so a short landscape window or a large font scale still
+ * reaches both decisions at full size. The amount row carries the merged semantics of payee and
+ * amount. The review acknowledgement is one toggleable row with the role Checkbox, named by its
+ * `renewals_detail_review_confirm` text, at least 48 dp tall and disabled while a decision is in
+ * flight. The approve control has a 48 dp minimum touch target, the role Button and the string
  * `renewals_detail_approve`; its `stateDescription` says why it is disabled or that it needs a
  * hold; the hold alternative for an accessibility service is the long-press action labelled
  * `renewals_detail_confirm_action` (double-tap and hold), a deliberate step behind the same gate
  * (the product's accessibility override under product/overrides/<target>/, see stack/STACK.md).
  *
  * Strings & Tokens: `renewals_detail_title`, `renewals_detail_approve`,
- * `renewals_detail_deny`, `renewals_detail_review_hint`, `renewals_detail_hold_hint`,
- * `renewals_detail_confirm_action`, `error_generic`; tokens `{Project}Theme.spacing.sm`,
+ * `renewals_detail_deny`, `renewals_detail_review_hint`, `renewals_detail_review_confirm`,
+ * `renewals_detail_hold_hint`, `renewals_detail_confirm_action`, `renewals_open_loan`,
+ * `error_generic`; tokens `{Project}Theme.spacing.sm`,
  * `{Project}Theme.spacing.md`, `{Project}Theme.spacing.lg`, `{Project}Theme.sizes.touchTarget`,
  * `MaterialTheme.colorScheme.error`, `MaterialTheme.colorScheme.primary`.
  *
@@ -620,6 +630,7 @@ private fun RenewalRenewBody(
         modifier =
             modifier
                 .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
                 .padding({Project}Theme.spacing.lg),
         verticalArrangement = Arrangement.spacedBy({Project}Theme.spacing.md),
     ) {
@@ -660,6 +671,7 @@ private fun RenewalWaiveFineBody(
         modifier =
             modifier
                 .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
                 .padding({Project}Theme.spacing.lg),
         verticalArrangement = Arrangement.spacedBy({Project}Theme.spacing.md),
     ) {
@@ -695,6 +707,7 @@ private fun RenewalGenericBody(
         modifier =
             modifier
                 .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
                 .padding({Project}Theme.spacing.lg),
         verticalArrangement = Arrangement.spacedBy({Project}Theme.spacing.md),
     ) {
@@ -719,7 +732,10 @@ private fun RenewalGenericBody(
     }
 }
 
-/** The review gate and the approve/deny controls every kind body shares. */
+/**
+ * The review gate and the approve/deny controls every kind body shares. The review row is one
+ * toggleable Checkbox node named by its text; it is locked while a decision is in flight.
+ */
 @Composable
 private fun RenewalDecisionControls(
     reviewed: Boolean,
@@ -731,22 +747,36 @@ private fun RenewalDecisionControls(
         modifier = modifier.fillMaxWidth(),
         verticalArrangement = Arrangement.spacedBy({Project}Theme.spacing.sm),
     ) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
+        Row(
+            modifier =
+                Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = {Project}Theme.sizes.touchTarget)
+                    .toggleable(
+                        value = reviewed,
+                        enabled = !submitting,
+                        role = Role.Checkbox,
+                        onValueChange = { checked ->
+                            onEvent(
+                                if (checked) {
+                                    RenewalDetailUiEvent.ReviewCompleted
+                                } else {
+                                    RenewalDetailUiEvent.ReviewCleared
+                                },
+                            )
+                        },
+                    ).testTag(RenewalsTags.REVIEW_PROMPT),
+            horizontalArrangement = Arrangement.spacedBy({Project}Theme.spacing.sm),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            // The row owns the toggle, so the box takes no click of its own.
             Checkbox(
                 checked = reviewed,
-                onCheckedChange = { checked ->
-                    onEvent(
-                        if (checked) {
-                            RenewalDetailUiEvent.ReviewCompleted
-                        } else {
-                            RenewalDetailUiEvent.ReviewCleared
-                        },
-                    )
-                },
-                modifier = Modifier.testTag(RenewalsTags.REVIEW_PROMPT),
+                onCheckedChange = null,
+                enabled = !submitting,
             )
             Text(
-                text = stringResource(R.string.renewals_detail_review_hint),
+                text = stringResource(R.string.renewals_detail_review_confirm),
                 style = MaterialTheme.typography.bodyMedium,
             )
         }
@@ -777,6 +807,7 @@ private fun RenewalDecisionControls(
 /**
  * The approve control: only a full hold of `CONFIRM_HOLD_MS` or the accessibility long-press
  * action raises the decision; a tap, a short press or a press dragged off the control never does.
+ * A real-time `delay` times the hold, so the system animator scale never shortens it.
  */
 @Composable
 private fun HoldToConfirmButton(
@@ -821,17 +852,8 @@ private fun HoldToConfirmButton(
                         onPress = {
                             val hold =
                                 scope.launch {
-                                    animate(
-                                        initialValue = 0f,
-                                        targetValue = 1f,
-                                        animationSpec =
-                                            tween(
-                                                durationMillis =
-                                                    RenewalsPresentationConstants.CONFIRM_HOLD_MS
-                                                        .toInt(),
-                                                easing = { fraction -> fraction },
-                                            ),
-                                    ) { value, _ -> progress = value }
+                                    launch { animateHoldProgress { value -> progress = value } }
+                                    delay(RenewalsPresentationConstants.CONFIRM_HOLD_MS)
                                     confirm()
                                 }
                             try {
@@ -867,5 +889,18 @@ private fun HoldToConfirmButton(
             )
         }
     }
+}
+
+/** Fills the hold bar over `CONFIRM_HOLD_MS` on the animation clock; it never decides. */
+private suspend fun animateHoldProgress(onProgress: (Float) -> Unit) {
+    animate(
+        initialValue = 0f,
+        targetValue = 1f,
+        animationSpec =
+            tween(
+                durationMillis = RenewalsPresentationConstants.CONFIRM_HOLD_MS.toInt(),
+                easing = { fraction -> fraction },
+            ),
+    ) { value, _ -> onProgress(value) }
 }
 """

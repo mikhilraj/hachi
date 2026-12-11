@@ -150,6 +150,7 @@ internal class RenewalDetailViewModel @AssistedInject constructor(
 
     private val approvalId: ApprovalId = ApprovalId(approvalId)
     private val reviewed = MutableStateFlow(false)
+    private val submitting = MutableStateFlow(false)
     private val decisionError = MutableStateFlow<UiText?>(null)
     private val _effects = Channel<RenewalDetailUiEffect>(Channel.BUFFERED)
     val effects: Flow<RenewalDetailUiEffect> = _effects.receiveAsFlow()
@@ -185,23 +186,29 @@ internal class RenewalDetailViewModel @AssistedInject constructor(
 
     // Both decisions return an Outcome and both answers are used: a CheckoutHandoff opens the
     // checkout, any other success leaves the screen, and an SdkError becomes the UiText the screen
-    // shows (error-propagation.toml). Nothing is called before the review gate is open.
+    // shows (error-propagation.toml). Nothing is called before the review gate is open, and one
+    // decision is in flight at a time: a second tap while the first call runs is ignored.
     private fun decide(call: suspend () -> SdkResult<ApprovalOutcome>) {
         if (!reviewed.value) return
+        if (!submitting.compareAndSet(expect = false, update = true)) return
         viewModelScope.launch {
-            when (val result = call()) {
-                is Outcome.Ok -> {
-                    decisionError.value = null
-                    val handoff = result.value.handoff
-                    _effects.send(
-                        if (handoff != null) {
-                            RenewalDetailUiEffect.OpenCheckout(handoff)
-                        } else {
-                            RenewalDetailUiEffect.NavigateBack
-                        },
-                    )
+            try {
+                when (val result = call()) {
+                    is Outcome.Ok -> {
+                        decisionError.value = null
+                        val handoff = result.value.handoff
+                        _effects.send(
+                            if (handoff != null) {
+                                RenewalDetailUiEffect.OpenCheckout(handoff)
+                            } else {
+                                RenewalDetailUiEffect.NavigateBack
+                            },
+                        )
+                    }
+                    is Outcome.Err -> decisionError.value = errorMessages.toUiText(result.error)
                 }
-                is Outcome.Err -> decisionError.value = errorMessages.toUiText(result.error)
+            } finally {
+                submitting.value = false
             }
         }
     }

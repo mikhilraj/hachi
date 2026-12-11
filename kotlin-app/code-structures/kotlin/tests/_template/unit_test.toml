@@ -92,8 +92,8 @@ notes = """
 No Android or Hilt annotation. The app uses JUnit 4 only (`junit:junit`; `junit-jupiter-params` is
 not on the app classpath), so parameterised tests use JUnit 4's `@RunWith(Parameterized::class)`
 with `@JvmStatic @Parameterized.Parameters(name = "{0}")`. A DataStore test may need
-`@RunWith(RobolectricTestRunner::class)` only if it reads an Android resource; a temp-file test does
-not.
+`@RunWith(RobolectricTestRunner::class)` with `@Config(sdk = [35])` only if it reads an Android
+resource; a temp-file test does not.
 """
 
 # ============================================================
@@ -209,8 +209,9 @@ output_example = """
 /*
 # Money Formatter Test
 The exact strings MoneyFormatter produces: en-GB grouping with three-digit groups, the pence always
-shown,
-and a non-pound currency keeping its code. The locale is fixed, so the test does not depend on the
+shown, and a non-pound currency keeping its code; Latin digits in a locale whose own numerals are
+not Latin; the ISO code and a space as the typed prefix where a locale has no symbol for a code;
+and the text parseAmount reads back. The locale is fixed, so the test does not depend on the
 machine's default.
 */
 package {project_package}.core.ui.formatting
@@ -218,8 +219,10 @@ package {project_package}.core.ui.formatting
 import {project_package}.sdk.kernel.models.types.primitives.CurrencyCode
 import {project_package}.sdk.kernel.models.valueobjects.Money
 import org.junit.Test
+import java.math.BigDecimal
 import java.util.Locale
 import kotlin.test.assertEquals
+import kotlin.test.assertNull
 
 internal class MoneyFormatterTest {
     private val formatter = MoneyFormatter(locale = Locale.forLanguageTag("en-GB"))
@@ -255,13 +258,49 @@ internal class MoneyFormatterTest {
 
         assertEquals("USD 1,234.56", formatter.format(money))
     }
+
+    @Test
+    fun `given a locale with its own numerals when formatted then the digits stay Latin`() {
+        val arabic = MoneyFormatter(locale = Locale.forLanguageTag("ar-EG"))
+
+        val text = arabic.format(Money(minorUnits = 123_450, currency = CurrencyCode("GBP")))
+
+        assertEquals("123450", text.filter { char -> char.isDigit() })
+    }
+
+    @Test
+    fun `given a code the locale has no symbol for when prefixed then the code and a space lead`() {
+        val italian = MoneyFormatter(locale = Locale.ITALY)
+
+        assertEquals("USD ", italian.inputPrefix(CurrencyCode("USD")))
+        assertEquals("ZZZ ", formatter.inputPrefix(CurrencyCode("ZZZ")))
+        assertEquals("£", formatter.inputPrefix(CurrencyCode("GBP")))
+    }
+
+    @Test
+    fun `given typed text when parsed then only the locale's own shapes are read`() {
+        val german = MoneyFormatter(locale = Locale.GERMANY)
+
+        assertEquals(BigDecimal("1234.50"), formatter.parseAmount("1,234.50"))
+        assertEquals(BigDecimal("1234"), formatter.parseAmount("1234"))
+        assertEquals(BigDecimal("0.5"), formatter.parseAmount(".5"))
+        assertEquals(BigDecimal("-10"), formatter.parseAmount("-10"))
+        assertNull(formatter.parseAmount("1,2345"))
+        assertNull(formatter.parseAmount("1.234,50"))
+        assertNull(formatter.parseAmount("10.123"))
+        assertNull(formatter.parseAmount("."))
+        assertEquals(BigDecimal("1234.50"), german.parseAmount("1.234,50"))
+        assertNull(german.parseAmount("1,234.50"))
+    }
 }
 
 // android/feature/fines/src/test/kotlin/{project_package_path}/feature/fines/presentation/formatting/TopUpAmountFormatterTest.kt
 /*
 # Top Up Amount Formatter Test
 The field text TopUpAmountFormatter produces, and that TopUpAmountValidator accepts the prefix the
-field shows for the limits' currency while it rejects another currency's symbol.
+field shows for the limits' currency while it rejects another currency's symbol. In en-GB, en-US,
+de-DE, fr-FR, en-IN (from 100,000 upward) and ar-EG, the field's text and MoneyFormatter's text for
+the same amount both validate to exactly that amount, with Latin digits only.
 */
 package {project_package}.feature.fines.presentation.formatting
 
@@ -270,6 +309,7 @@ import {project_package}.core.ui.uimodels.ValidationResult
 import {project_package}.feature.fines.presentation.validation.TopUpAmountValidator
 import {project_package}.feature.fines.presentation.validation.TopUpLimits
 import {project_package}.sdk.kernel.models.types.primitives.CurrencyCode
+import {project_package}.sdk.kernel.models.valueobjects.Money
 import org.junit.Test
 import java.util.Locale
 import kotlin.test.assertEquals
@@ -335,6 +375,52 @@ internal class TopUpAmountFormatterTest {
             assertTrue(result is ValidationResult.Invalid, raw)
         }
         assertEquals(ValidationResult.Valid, TopUpAmountValidator.validate("£10.00", limits, money))
+    }
+
+    @Test
+    fun `given a comma-decimal locale when formatted then the field uses its separators`() {
+        val german = TopUpAmountFormatter(locale = Locale.GERMANY)
+        val euro = CurrencyCode("EUR")
+
+        assertEquals("€1.234,50", german.formatInput("1234.50", currency = euro))
+        assertEquals("€10,", german.formatInput("10.", currency = euro))
+    }
+
+    @Test
+    fun `given each formatting locale when its texts are validated then the amount reads back`() {
+        for (tag in ROUND_TRIP_LOCALES) {
+            val locale = Locale.forLanguageTag(tag)
+            val field = TopUpAmountFormatter(locale = locale)
+            val reader = MoneyFormatter(locale = locale)
+            for (code in listOf("GBP", "EUR", "USD")) {
+                val currency = CurrencyCode(code)
+                for ((typed, minorUnits) in ROUND_TRIP_AMOUNTS) {
+                    val exact = TopUpLimits(minorUnits, minorUnits, currency)
+                    val texts =
+                        listOf(
+                            field.formatInput(typed, currency = currency),
+                            reader.format(Money(minorUnits, currency)),
+                        )
+                    for (text in texts) {
+                        val case = "$tag $code [$text]"
+                        val result = TopUpAmountValidator.validate(text, exact, reader)
+                        assertEquals(ValidationResult.Valid, result, case)
+                        val digits = text.filter { char -> char.isDigit() }
+                        assertTrue(digits.all { char -> char in '0'..'9' }, case)
+                    }
+                }
+            }
+        }
+    }
+
+    private companion object {
+        // The formatting locales whose grouping, separators or numerals differ from en-GB's.
+        val ROUND_TRIP_LOCALES: List<String> =
+            listOf("en-GB", "en-US", "de-DE", "fr-FR", "en-IN", "ar-EG")
+
+        // Raw field input and its exact minor units; the second is past en-IN's 1,00,000 grouping.
+        val ROUND_TRIP_AMOUNTS: List<Pair<String, Long>> =
+            listOf("1234.50" to 123_450L, "123456.00" to 12_345_600L)
     }
 }
 

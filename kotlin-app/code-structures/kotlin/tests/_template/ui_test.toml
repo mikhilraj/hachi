@@ -15,7 +15,7 @@ a test-set `StateFlow<SdkState>`. `TestPreferencesModule` supplies completed enr
 smoke test starts in the main shell. There is no instrumented source set at launch (D12).
 """
 kotlin_type = "test class"
-file_pattern = "{Screen}ScreenTest.kt, NavigationSmokeTest.kt, TestSdkModule.kt, TestPreferencesModule.kt"
+file_pattern = "{Screen}ScreenTest.kt, NavigationSmokeTest.kt, ColdStartRoutingTest.kt, AppStateReentryTest.kt, TestSdkModule.kt, TestPreferencesModule.kt"
 source_set = "test"
 
 # ============================================================
@@ -39,7 +39,7 @@ assertions = "SemanticsNodeInteraction assertions: assertTextEquals, assertIsEna
 # ============================================================
 [template]
 visibility = "internal"
-name_pattern = "{Screen}ScreenTest, NavigationSmokeTest, RenewalEntryScopeTest, AppBackStackRestorationTest, TestSdkModule, TestPreferencesModule"
+name_pattern = "{Screen}ScreenTest, NavigationSmokeTest, RenewalEntryScopeTest, ColdStartRoutingTest, AppBackStackRestorationTest, AppStateReentryTest, TestSdkModule, TestPreferencesModule"
 mutability = "immutable"
 body = """
 {surface_imports}
@@ -90,10 +90,16 @@ internal class NavigationSmokeTest {
 internal object TestSdkModule {
 {surface_providers}
 
-    /** The state the shell gate reads; Ready so the smoke path is not blocked. */
+    /** The state a test sets; Ready so the smoke path is not blocked. */
     @Provides
     @Singleton
-    internal fun providesSdkState(): StateFlow<SdkState> = MutableStateFlow(SdkState.Ready)
+    internal fun providesTestSdkState(): MutableStateFlow<SdkState> =
+        MutableStateFlow(SdkState.Ready)
+
+    /** The state the shell gate reads: the same flow, under the type SdkModule provides. */
+    @Provides
+    @Singleton
+    internal fun providesSdkState(state: MutableStateFlow<SdkState>): StateFlow<SdkState> = state
 }
 
 @Module
@@ -120,8 +126,13 @@ which is above the newest SDK the test runtime knows, and fails discovery. 35 is
 Robolectric runs on the catalog's Java 17 toolchain (36 needs Java 21), and the offline Robolectric
 directory in build_logic.toml already holds its jar. `RenewalEntryScopeTest` opens two
 renewals through intent routing and decides the second, so the per-entry ViewModel store is
-proven; `AppBackStackRestorationTest` restores an older build's stack, a stack whose key class
-moved and an other-shell stack and expects the start key, never a crash.
+proven; `ColdStartRoutingTest` taps a desk surface while the test-set SDK state is `Starting` and
+expects the destination to stay pending until the first terminal state;
+`AppBackStackRestorationTest` restores an older build's stack, a stack whose key class moved, an
+other-shell stack and a saved value that is not a bundle and expects the start key, never a crash;
+`AppStateReentryTest` re-opens the detail on top and expects no second key.
+`RenewalDetailScreenTest` also presses approve under the animator scales 0, 0.5, 1 and 10 and
+scrolls a 640x360 landscape window at font scales 1.0 and 1.3 to both decisions.
 """
 
 # ============================================================
@@ -131,7 +142,8 @@ moved and an other-shell stack and expects the start key, never a crash.
 # Expand both slots in TestSdkModule.kt in the order below, once per surface. Each port is
 # supplied by the matching class in kotlin-sdk/code-structures/kotlin/testing/fakes.toml
 # [surface_fakes]. Merge expanded imports into the file in [imports.ordering] order.
-# The separate state provider belongs to the test and starts at Ready.
+# The separate state providers belong to the test: a MutableStateFlow<SdkState> the test sets,
+# starting at Ready, and the StateFlow<SdkState> the shell reads, which is that same flow.
 surfaces = [
     "lending.Circulation", "lending.Tasks", "lending.Notices", "lending.Receipts",
     "lending.Desk", "lending.Fines", "lending.Holds", "lending.ReadingLog",
@@ -168,7 +180,7 @@ visibility = "internal"
 mutability = "val"
 compose_rule = "val composeRule: ComposeContentTestRule = createComposeRule() (a Screen test) or createAndroidComposeRule<MainActivity>() (the smoke test)"
 hilt_rule = "val hiltRule: HiltAndroidRule = HiltAndroidRule(this), order 0"
-state = "TestSdkModule's StateFlow<SdkState>, set to Ready for the smoke paths"
+state = "TestSdkModule's MutableStateFlow<SdkState>, Ready for the smoke paths and set to Starting by a cold-start test"
 notes = """
 The test holds no fake of its own in a Screen test: the state is a literal. The smoke test's fakes
 live
@@ -198,7 +210,7 @@ description = "The smoke test: start MainActivity and assert the first destinati
 name = "providesSdkState"
 visibility = "internal"
 signature = "@Provides @Singleton internal fun providesSdkState(): StateFlow<SdkState>"
-description = "TestSdkModule's state override, Ready so the gate does not block the shell"
+description = "TestSdkModule's state override: the shell reads the MutableStateFlow<SdkState> a test injects and sets, Ready by default so the gate does not block the shell"
 
 # ============================================================
 # DEPENDENCY INJECTION
@@ -305,28 +317,44 @@ output_example = """
 /*
 # Renewal Detail Screen Test
 The semantics of the stateless RenewalDetailScreen: both decisions are disabled until the review
-gate opens; the checkbox raises ReviewCompleted when checked and ReviewCleared when unchecked; a
-tap on approve decides nothing, while a hold of CONFIRM_HOLD_MS or the accessibility long-press
-action raises HoldConfirmed once. The run pins SDK 35, the newest the test runtime runs on the
-Java 17 toolchain; the app's target SDK 37 is above every SDK it knows.
+gate opens; the review row is one checkbox named by its acknowledgement, raises ReviewCompleted
+when checked and ReviewCleared when unchecked, and is locked while a decision is in flight; a tap
+on approve decides nothing, while a real hold of CONFIRM_HOLD_MS under any animator scale (0, 0.5,
+1 or 10) or the accessibility long-press action raises HoldConfirmed once; a 640x360 landscape
+window still scrolls to both decisions at full size. The run pins SDK 35, the newest the test
+runtime runs on the Java 17 toolchain; the app's target SDK 37 is above every SDK it knows.
 */
 package {project_package}.feature.renewals.presentation.screens
 
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.test.assert
+import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.assertIsOff
+import androidx.compose.ui.test.assertIsToggleable
+import androidx.compose.ui.test.assertTextEquals
 import androidx.compose.ui.test.junit4.ComposeContentTestRule
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
 import {project_package}.core.designsystem.theme.{Project}Theme
 import {project_package}.core.ui.uimodels.UiText
+import {project_package}.feature.renewals.R
 import {project_package}.feature.renewals.presentation.constants.RenewalsPresentationConstants
 import {project_package}.feature.renewals.presentation.constants.RenewalsTags
 import {project_package}.feature.renewals.presentation.state.RenewalDetailUiEvent
 import {project_package}.feature.renewals.presentation.state.RenewalDetailUiState
 import {project_package}.sdk.kernel.models.types.identifiers.ApprovalId
+import {project_package}.sdk.kernel.models.types.identifiers.LoanId
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -334,13 +362,17 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 import kotlin.test.assertEquals
+import kotlin.test.assertTrue
 
 @RunWith(RobolectricTestRunner::class)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 @Config(sdk = [35])
 internal class RenewalDetailScreenTest {
+    // The animator duration scale the composition sees; each test sets it before it renders.
+    private val motionScale: TestMotionScale = TestMotionScale()
+
     @get:Rule
-    val composeRule: ComposeContentTestRule = createComposeRule()
+    val composeRule: ComposeContentTestRule = createComposeRule(effectContext = motionScale)
 
     private val events: MutableList<RenewalDetailUiEvent> = mutableListOf()
 
@@ -407,11 +439,138 @@ internal class RenewalDetailScreenTest {
         assertEquals(listOf<RenewalDetailUiEvent>(RenewalDetailUiEvent.HoldConfirmed), events)
     }
 
-    private fun render(reviewed: Boolean) {
+    @Test
+    fun `given animations removed when approve is pressed for 50 ms then nothing is decided`() {
+        assertHold(scale = 0f, pressMs = 50L, expected = emptyList())
+    }
+
+    @Test
+    fun `given a half animator scale when approve is released at 350 ms then nothing is decided`() {
+        assertHold(scale = 0.5f, pressMs = 350L, expected = emptyList())
+    }
+
+    @Test
+    fun `given the normal animator scale when approve is held for 700 ms then it is confirmed`() {
+        assertHold(
+            scale = 1f,
+            pressMs = PAST_HOLD_MS,
+            expected = listOf(RenewalDetailUiEvent.HoldConfirmed),
+        )
+    }
+
+    @Test
+    fun `given a tenfold animator scale when approve is held for 700 ms then it is confirmed`() {
+        assertHold(
+            scale = 10f,
+            pressMs = PAST_HOLD_MS,
+            expected = listOf(RenewalDetailUiEvent.HoldConfirmed),
+        )
+    }
+
+    @Test
+    fun `given the review row then it is one checkbox named by its acknowledgement`() {
+        render(reviewed = false)
+
+        composeRule
+            .onNodeWithTag(RenewalsTags.REVIEW_PROMPT)
+            .assertTextEquals(reviewLabel())
+            .assertIsToggleable()
+            .assertIsOff()
+            .assert(
+                androidx.compose.ui.test.SemanticsMatcher.expectValue(
+                    androidx.compose.ui.semantics.SemanticsProperties.Role,
+                    Role.Checkbox,
+                ),
+            )
+    }
+
+    @Test
+    fun `given an unreviewed payment when the review label is tapped then the gate opens`() {
+        render(reviewed = false)
+
+        composeRule.onNodeWithText(reviewLabel()).performClick()
+
+        assertEquals(listOf<RenewalDetailUiEvent>(RenewalDetailUiEvent.ReviewCompleted), events)
+    }
+
+    @Test
+    fun `given a decision in flight when the review row is tapped then nothing is raised`() {
+        render(reviewed = true, submitting = true)
+        val review = composeRule.onNodeWithTag(RenewalsTags.REVIEW_PROMPT).assertIsNotEnabled()
+
+        review.performClick()
+
+        assertEquals(emptyList(), events)
+    }
+
+    @Test
+    @Config(sdk = [35], qualifiers = "w640dp-h360dp-land-xhdpi")
+    fun `given a short landscape window when scrolled then both decisions keep full size`() {
+        assertDecisionsReachable(fontScale = 1f)
+    }
+
+    @Test
+    @Config(sdk = [35], qualifiers = "w640dp-h360dp-land-xhdpi")
+    fun `given a short landscape window and a large font when scrolled then both decisions fit`() {
+        assertDecisionsReachable(fontScale = 1.3f)
+    }
+
+    // Presses approve for a real duration under one animator scale and checks the decision.
+    private fun assertHold(
+        scale: Float,
+        pressMs: Long,
+        expected: List<RenewalDetailUiEvent>,
+    ) {
+        motionScale.factor = scale
+        render(reviewed = true)
+        composeRule.mainClock.autoAdvance = false
+        val approve = composeRule.onNodeWithTag(RenewalsTags.APPROVE_BUTTON)
+
+        approve.performTouchInput { down(center) }
+        composeRule.mainClock.advanceTimeBy(pressMs)
+        approve.performTouchInput { up() }
+        composeRule.mainClock.advanceTimeBy(RenewalsPresentationConstants.CONFIRM_HOLD_MS)
+
+        assertEquals(expected, events)
+    }
+
+    // Renders the tallest renew body, then scrolls to each decision and measures it.
+    private fun assertDecisionsReachable(fontScale: Float) {
+        composeRule.setContent {
+            val scaled =
+                androidx.compose.ui.unit
+                    .Density(LocalDensity.current.density, fontScale)
+            CompositionLocalProvider(LocalDensity provides scaled) {
+                {Project}Theme {
+                    RenewalDetailScreen(
+                        uiState = fullRenewState(),
+                        onEvent = { event -> events += event },
+                        onNavigateToLoan = {},
+                    )
+                }
+            }
+        }
+        for (tag in listOf(RenewalsTags.DENY_BUTTON, RenewalsTags.APPROVE_BUTTON)) {
+            val node =
+                composeRule
+                    .onNodeWithTag(tag)
+                    .performScrollTo()
+                    .assertIsDisplayed()
+                    .fetchSemanticsNode()
+            // The laid-out height: a squeezed column shrinks it, the minimum touch size holds it.
+            val height = with(node.layoutInfo.density) { node.layoutInfo.height.toDp() }
+            assertTrue(height >= MIN_TOUCH_TARGET, "$tag is $height tall")
+        }
+    }
+
+    private fun render(
+        reviewed: Boolean,
+        submitting: Boolean = false,
+    ) {
         composeRule.setContent {
             {Project}Theme {
                 RenewalDetailScreen(
-                    uiState = renewState(reviewed = reviewed),
+                    uiState = renewState(reviewed = reviewed, submitting = submitting),
                     onEvent = { event -> events += event },
                     onNavigateToLoan = {},
                 )
@@ -419,7 +578,10 @@ internal class RenewalDetailScreenTest {
         }
     }
 
-    private fun renewState(reviewed: Boolean): RenewalDetailUiState.Renew =
+    private fun renewState(
+        reviewed: Boolean,
+        submitting: Boolean = false,
+    ): RenewalDetailUiState.Renew =
         RenewalDetailUiState.Renew(
             approvalId = ApprovalId("00000000-0000-4000-8000-000000000001"),
             item = UiText.Plain("The Long Goodbye"),
@@ -427,16 +589,50 @@ internal class RenewalDetailScreenTest {
             loanId = null,
             dueAt = null,
             reviewed = reviewed,
+            submitting = submitting,
         )
+
+    // The tallest renew body: a due date, an inline error and the loan link below the decisions.
+    private fun fullRenewState(): RenewalDetailUiState.Renew =
+        renewState(reviewed = true).copy(
+            loanId = LoanId(LOAN_ID),
+            dueAt = UiText.Plain("Due 21 December 2026"),
+            error = UiText.Plain("The renewal could not be sent. Check your connection and retry."),
+        )
+
+    // The review row's label, read from the feature's resources as the screen reads it.
+    private fun reviewLabel(): String =
+        org.robolectric.RuntimeEnvironment
+            .getApplication()
+            .getString(R.string.renewals_detail_review_confirm)
+
+    private companion object {
+        // Past the renewals feature's 600 ms CONFIRM_HOLD_MS.
+        const val PAST_HOLD_MS: Long = 700L
+
+        // The loan the tallest renew body links to.
+        const val LOAN_ID: String = "00000000-0000-4000-8000-000000000002"
+
+        // Material's minimum touch target height, which every decision keeps.
+        val MIN_TOUCH_TARGET: Dp = 48.dp
+    }
+}
+
+// The animator duration scale a test sets; 0 is the system's "Remove animations".
+private class TestMotionScale(
+    var factor: Float = 1f,
+) : androidx.compose.ui.MotionDurationScale {
+    override val scaleFactor: Float
+        get() = factor
 }
 
 // android/app/src/test/kotlin/{project_package_path}/app/navigation/TestSdkModule.kt
 /*
 # Test Sdk Module
 Replaces SdkModule in a Hilt test with the :sdk:testing-android fakes and a state flow the test
-sets. It
-provides every type SdkModule provides, so the shell and a ViewModel receive a fake where production
-receives the SDK object.
+sets: a test injects the MutableStateFlow<SdkState> and the shell reads the same flow. It provides
+every type SdkModule provides, so the shell and a ViewModel receive a fake where production receives
+the SDK object.
 */
 package {project_package}.app.navigation
 
@@ -525,10 +721,16 @@ internal object TestSdkModule {
     @Singleton
     internal fun providesDiagnostics(): Diagnostics = FakeDiagnostics()
 
-    // Start the shell in Ready so the smoke test reaches the navigation host.
+    // The state a test injects and sets; Ready so the smoke test reaches the navigation host.
     @Provides
     @Singleton
-    internal fun providesSdkState(): StateFlow<SdkState> = MutableStateFlow(SdkState.Ready)
+    internal fun providesTestSdkState(): MutableStateFlow<SdkState> =
+        MutableStateFlow(SdkState.Ready)
+
+    // The shell reads that same flow under the type SdkModule provides.
+    @Provides
+    @Singleton
+    internal fun providesSdkState(state: MutableStateFlow<SdkState>): StateFlow<SdkState> = state
 }
 
 // android/app/src/test/kotlin/{project_package_path}/app/navigation/TestPreferencesModule.kt
@@ -707,15 +909,131 @@ internal class RenewalEntryScopeTest {
     }
 }
 
+// android/app/src/test/kotlin/{project_package_path}/app/navigation/ColdStartRoutingTest.kt
+/*
+# Cold Start Routing Test
+A desk-surface tap that arrives while the SDK is still starting, when every flag reads false: the
+shell keeps the destination pending and the stored tab untouched until the first terminal SDK
+state, then opens the desk when its flag is present and the loans tab when it is not. The run pins
+SDK 35, the newest the test runtime runs on the Java 17 toolchain.
+*/
+package {project_package}.app.navigation
+
+import android.content.Intent
+import androidx.compose.ui.test.junit4.ComposeContentTestRule
+import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import dagger.hilt.android.testing.HiltAndroidRule
+import dagger.hilt.android.testing.HiltAndroidTest
+import dagger.hilt.android.testing.HiltTestApplication
+import kotlinx.coroutines.flow.MutableStateFlow
+import {project_package}.app.MainActivity
+import {project_package}.core.preferences.contracts.PreferencesRepository
+import {project_package}.core.preferences.contracts.TopLevelDestination
+import {project_package}.core.testing.fakes.FakePreferencesRepository
+import {project_package}.sdk.NotificationExtras
+import {project_package}.sdk.members.api.surface.Account
+import {project_package}.sdk.shared.common.api.models.SdkState
+import {project_package}.sdk.testing.surfaces.FakeAccount
+import org.junit.Before
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
+import javax.inject.Inject
+import kotlin.test.assertEquals
+import kotlin.test.assertNull
+
+@HiltAndroidTest
+@RunWith(RobolectricTestRunner::class)
+@GraphicsMode(GraphicsMode.Mode.NATIVE)
+@Config(sdk = [35], application = HiltTestApplication::class)
+internal class ColdStartRoutingTest {
+    @get:Rule(order = 0)
+    val hiltRule: HiltAndroidRule = HiltAndroidRule(this)
+
+    @get:Rule(order = 1)
+    val composeRule: ComposeContentTestRule = createAndroidComposeRule<MainActivity>()
+
+    @Inject
+    lateinit var account: Account
+
+    @Inject
+    lateinit var sdkState: MutableStateFlow<SdkState>
+
+    @Inject
+    lateinit var preferences: PreferencesRepository
+
+    @Inject
+    internal lateinit var intentRouting: IntentRouting
+
+    @Before
+    fun setUp() {
+        hiltRule.inject()
+    }
+
+    @Test
+    fun `given a starting SDK when a desk tap arrives then the desk opens once it is ready`() {
+        sdkState.value = SdkState.Starting
+        tapDeskSurface()
+        assertStillPending()
+
+        (account as FakeAccount).enableFeature(DeskSurface.DESK.flag)
+        sdkState.value = SdkState.Ready
+        composeRule.waitForIdle()
+
+        assertNull(intentRouting.pending.value)
+        assertEquals(TopLevelDestination.NOTICES, storedTab())
+    }
+
+    @Test
+    fun `given a starting SDK when a disabled desk tap arrives then loans opens once ready`() {
+        sdkState.value = SdkState.Starting
+        tapDeskSurface()
+        assertStillPending()
+
+        sdkState.value = SdkState.Ready
+        composeRule.waitForIdle()
+
+        assertNull(intentRouting.pending.value)
+        assertEquals(TopLevelDestination.LOANS, storedTab())
+    }
+
+    // While the SDK starts, the tap stays pending and the stored tab is untouched.
+    private fun assertStillPending() {
+        assertEquals(IntentDestination.Surface(DeskSurface.DESK), intentRouting.pending.value)
+        assertEquals(TopLevelDestination.NOTICES, storedTab())
+    }
+
+    // The tab the shell last wrote; the bottom bar marks it as selected.
+    private fun storedTab(): TopLevelDestination =
+        (preferences as FakePreferencesRepository).preferences.value.lastTopLevelDestination
+
+    // A desk digest's tap: the launcher action with the SDK's surface extra.
+    private fun tapDeskSurface() {
+        composeRule.runOnIdle {
+            intentRouting.handle(
+                Intent(Intent.ACTION_MAIN).putExtra(
+                    NotificationExtras.EXTRA_ALERT_SURFACE,
+                    NotificationExtras.SURFACE_DESK,
+                ),
+            )
+        }
+        composeRule.waitForIdle()
+    }
+}
+
 // android/app/src/test/kotlin/{project_package_path}/app/ui/AppBackStackRestorationTest.kt
 /*
 # App Back Stack Restoration Test
 Restores the app-owned back stack from saved states the shell must survive: a stack an older build
 saved before the route keys moved into their features (no layout version, a class that no longer
-exists), a stack of this layout whose key class has since moved, and a renewal detail saved before
-enrolment was reset. Each restarts at the start key without a crash; a readable stack of the
-current shell is restored as saved. The test pins a plain Application: the stack needs no graph and
-no SDK start-up.
+exists), a stack of this layout whose key class has since moved, a renewal detail saved before
+enrolment was reset, and a foreign value that is not a bundle at all (a String, an Int or a list)
+under the same key. Each restarts at the start key without a crash; a readable stack of the current
+shell is restored as saved. The test pins a plain Application: the stack needs no graph and no SDK
+start-up.
 */
 package {project_package}.app.ui
 
@@ -786,9 +1104,30 @@ internal class AppBackStackRestorationTest {
         assertEquals(listOf(NoticesKey, RenewalDetailKey(APPROVAL_ID)), restored)
     }
 
-    // Composes the shell's stack over a registry that restores the saved bundle.
+    @Test
+    fun `given a saved String instead of a stack when restored then the start key is used`() {
+        val restored = restore("junk", AppPreferences(enrolmentCompleted = true))
+
+        assertEquals(listOf<NavKey>(NoticesKey), restored)
+    }
+
+    @Test
+    fun `given a saved Int instead of a stack when restored then the start key is used`() {
+        val restored = restore(7, AppPreferences(enrolmentCompleted = true))
+
+        assertEquals(listOf<NavKey>(NoticesKey), restored)
+    }
+
+    @Test
+    fun `given a saved list instead of a stack when restored then it restarts at enrolment`() {
+        val restored = restore(arrayListOf("a", "b"), AppPreferences(enrolmentCompleted = false))
+
+        assertEquals(listOf<NavKey>(EnrolmentKey), restored)
+    }
+
+    // Composes the shell's stack over a registry that restores the saved value.
     private fun restore(
-        saved: Bundle,
+        saved: Any,
         preferences: AppPreferences,
     ): List<NavKey> {
         var restored: List<NavKey> = emptyList()
@@ -843,9 +1182,9 @@ internal class AppBackStackRestorationTest {
     }
 }
 
-// Restores one saved value for the one saveable the composition reads, whatever its key.
+// Restores one saved value for the one saveable the composition reads, whatever its key or type.
 private class OneValueRegistry(
-    private val saved: Bundle,
+    private val saved: Any,
 ) : androidx.compose.runtime.saveable.SaveableStateRegistry {
     override fun canBeSaved(value: Any): Boolean = true
 
@@ -869,6 +1208,79 @@ private typealias KeySerializer =
     androidx.navigation3.runtime.serialization.NavKeySerializer<NavKey>
 private typealias StackSerializer =
     androidx.navigation3.runtime.serialization.NavBackStackSerializer<NavKey>
+
+// android/app/src/test/kotlin/{project_package_path}/app/ui/AppStateReentryTest.kt
+/*
+# App State Re-entry Test
+Opening the renewal or the loan that is already on top of the app-owned back stack appends nothing,
+so one back press always leaves that detail; a different renewal is still pushed on top. The test
+pins a plain Application: the state needs no graph and no SDK start-up.
+*/
+package {project_package}.app.ui
+
+import android.app.Application
+import androidx.navigation3.runtime.NavBackStack
+import androidx.navigation3.runtime.NavKey
+import {project_package}.core.preferences.contracts.TopLevelDestination
+import {project_package}.feature.lending.presentation.navigation.LoanDetailKey
+import {project_package}.feature.notices.presentation.navigation.NoticesKey
+import {project_package}.feature.renewals.presentation.navigation.RenewalDetailKey
+import {project_package}.sdk.kernel.models.types.identifiers.ApprovalId
+import {project_package}.sdk.kernel.models.types.identifiers.LoanId
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+import kotlin.test.assertEquals
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [35], application = Application::class)
+internal class AppStateReentryTest {
+    private val backStack: NavBackStack<NavKey> = NavBackStack(NoticesKey)
+
+    private val appState: {Project}AppState =
+        {Project}AppState(
+            backStack = backStack,
+            topLevelDestination = TopLevelDestination.NOTICES,
+            enrolmentCompleted = true,
+            gate = {Project}AppGate.None,
+            darkTheme = false,
+            onTopLevelSelected = {},
+        )
+
+    @Test
+    fun `given a renewal on top when the same renewal is opened again then nothing is appended`() {
+        appState.navigateToRenewal(ApprovalId(FIRST))
+        appState.navigateToRenewal(ApprovalId(FIRST))
+
+        assertEquals(listOf(NoticesKey, RenewalDetailKey(FIRST)), backStack.toList())
+    }
+
+    @Test
+    fun `given a loan on top when the same loan is opened again then nothing is appended`() {
+        appState.navigateToLoan(LoanId(LOAN))
+        appState.navigateToLoan(LoanId(LOAN))
+
+        assertEquals(listOf(NoticesKey, LoanDetailKey(LOAN)), backStack.toList())
+    }
+
+    @Test
+    fun `given a renewal on top when another renewal is opened then it is pushed on top`() {
+        appState.navigateToRenewal(ApprovalId(FIRST))
+        appState.navigateToRenewal(ApprovalId(SECOND))
+
+        assertEquals(
+            listOf(NoticesKey, RenewalDetailKey(FIRST), RenewalDetailKey(SECOND)),
+            backStack.toList(),
+        )
+    }
+
+    private companion object {
+        const val FIRST: String = "00000000-0000-4000-8000-00000000000a"
+        const val SECOND: String = "00000000-0000-4000-8000-00000000000b"
+        const val LOAN: String = "00000000-0000-4000-8000-000000000010"
+    }
+}
 """
 
 # Verification inputs for the SDK's generated surface-fake family (see [test_sdk_module]).

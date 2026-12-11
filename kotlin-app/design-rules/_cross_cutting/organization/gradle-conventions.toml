@@ -36,13 +36,13 @@ rule = "The plugin ids are {project}.app.*, namespaced against kotlin-sdk's {pro
 id = "{project}.app.application"
 class = "{Project}AppApplicationPlugin"
 applies_to = ":app"
-configures = "com.android.application, org.jetbrains.kotlin.plugin.compose, minSdk/compileSdk/targetSdk from the shared catalog, versionCode and versionName from the catalog's appVersionCode and appVersionName rows (the SDK receives the name as hostAppVersion, and the core refuses an empty one), namespace and applicationId from the base-package constant, androidResources { generateLocaleConfig = true; localeFilters += <the D10 list> }, R8 full mode + resource shrinking, composeCompiler { stabilityConfigurationFiles += rootProject.file(\"compose_compiler_config.conf\") }, testOptions.unitTests.isIncludeAndroidResources = true, ktlint, Lint with the custom checkInlineLiterals detector, compose-lints"
+configures = "com.android.application, org.jetbrains.kotlin.plugin.compose, minSdk/compileSdk/targetSdk from the shared catalog, versionCode and versionName from the catalog's appVersionCode and appVersionName rows (the SDK receives the name as hostAppVersion, and the core refuses an empty one), namespace and applicationId from the base-package constant, androidResources { generateLocaleConfig = true; localeFilters += <the D10 list> }, the SDK's native-library host filter, ndk { abiFilters += BUDGETED_ABIS } (arm64-v8a, armeabi-v7a, x86_64) and packaging { jniLibs { excludes += STRIPPED_ABIS.map { abi -> \"**/$abi/*.so\" } } } (armeabi, mips, mips64, x86), both read from kotlin-sdk's sdk/{Project}SdkFfiPlugin.kt in the same build-logic module, because a library's packaging excludes never reach the app and abiFilters alone leave the merged native libraries untouched (kotlin-sdk native-libraries.toml [checks].host_filter), R8 full mode + resource shrinking, composeCompiler { stabilityConfigurationFiles += rootProject.file(\"compose_compiler_config.conf\") }, testOptions.unitTests.isIncludeAndroidResources = true, ktlint, Lint with the custom checkInlineLiterals detector, compose-lints"
 
 [plugins.feature]
 id = "{project}.app.feature"
 class = "{Project}AppFeaturePlugin"
 applies_to = "every :feature:*"
-configures = "{project}.app.library.compose + {project}.app.hilt + org.jetbrains.kotlin.plugin.serialization + com.android.compose.screenshot; the standard dependencies (:core:ui, :core:designsystem, :core:common, :sdk:runtime; test: :core:testing which re-exports :sdk:testing-android, Robolectric, compose-ui-test)"
+configures = "{project}.app.library.compose + {project}.app.hilt + org.jetbrains.kotlin.plugin.serialization + com.android.compose.screenshot with experimentalProperties[\"android.experimental.enableScreenshotTest\"] = true in its android block (the screenshot plugin fails configuration without it); the standard dependencies (:core:ui, :core:designsystem, :core:common, :sdk:runtime; test: :core:testing which re-exports :sdk:testing-android, Robolectric, compose-ui-test)"
 
 [plugins.library]
 id = "{project}.app.library"
@@ -54,7 +54,7 @@ configures = "com.android.library, the namespace, SDK levels from the catalog, K
 id = "{project}.app.library.compose"
 class = "{Project}AppLibraryComposePlugin"
 applies_to = ":core:designsystem, :core:ui (and through .feature)"
-configures = "{project}.app.library + org.jetbrains.kotlin.plugin.compose + the stability configuration file + isIncludeAndroidResources + com.android.compose.screenshot"
+configures = "{project}.app.library + org.jetbrains.kotlin.plugin.compose + the stability configuration file + isIncludeAndroidResources + com.android.compose.screenshot with experimentalProperties[\"android.experimental.enableScreenshotTest\"] = true in its android block (the screenshot plugin fails configuration without it)"
 
 [plugins.jvm]
 id = "{project}.app.jvm"
@@ -125,7 +125,7 @@ rows = [
   "kotlin.code.style=official",
   "android.experimental.enableScreenshotTest=true",
 ]
-derived = "The configuration cache and the screenshot flag are prerequisites of the plugin's configuration; a module or the app does not set them again."
+derived = "The configuration cache is a prerequisite of the plugins' configuration, and no module sets it again. The shared screenshot flag is necessary but not sufficient: com.android.compose.screenshot also requires experimentalProperties[\"android.experimental.enableScreenshotTest\"] = true in the android block of every module that applies it, so the plugin that applies it ({project}.app.library.compose, {project}.app.feature) sets it; a module build file never does."
 not_here = "A signing key, a base URL, an API key or a flavour value never sits in gradle.properties."
 dependency_locking = "Locking is script configuration, not a gradle.properties row: every app kind plugin calls dependencyLocking { lockAllConfigurations() } with LockMode.STRICT, and the lead writes the per-project gradle.lockfile files and the shared android/buildscript-gradle.lockfile and android/settings-gradle.lockfile with --write-locks. A module build file never configures locking, never edits a lockfile and never adds a dependency without the lock regeneration."
 dependency_verification = "android/gradle/verification-metadata.xml is generated by the lead with --write-verification-metadata sha256 and committed; when it exists every artifact is verified. No gradle.properties row and no build-logic block sets org.gradle.dependency.verification=off or verifyMetadata = false. The generated metadata has no <trusted-artifacts> or <ignored-keys> block (S-55): every artifact is checked against its sha256; an IDE sources or javadoc download is enabled only by org.gradle.dependency.verification=lenient in the developer's own ~/.gradle/gradle.properties, never in the repository."
@@ -144,6 +144,8 @@ check = """
 ✅ namespace/applicationId come from the base-package constant; they are rename positions 4 and 5
 ✅ The module-kind plugin declares compose, lifecycle, hilt, serialization and the test libraries
 ✅ The verification tasks fail the build; localeParityCheck, checkInlineLiterals and check16KbAlignment exist
+✅ The application plugin repeats the SDK's host filter: abiFilters of BUDGETED_ABIS and the STRIPPED_ABIS jniLibs excludes
+✅ Every plugin that applies com.android.compose.screenshot sets the enableScreenshotTest experimental property
 ✅ gradle.properties keeps the three shared rows; nothing secret is in it
 ✅ dependencyLocking { lockAllConfigurations() } runs in every app kind plugin; lockfiles are generated, never hand-edited
 ✅ android/gradle/verification-metadata.xml is committed and nothing disables verification
@@ -160,8 +162,10 @@ code = '''
 // build-logic/convention/src/main/kotlin/app/{Project}AppFeaturePlugin.kt
 package app
 
+import com.android.build.api.dsl.LibraryExtension
 import org.gradle.api.Plugin
 import org.gradle.api.Project
+import org.gradle.kotlin.dsl.configure
 
 /** The feature convention: Compose, Hilt, serialization, screenshot tests and the edges. */
 class {Project}AppFeaturePlugin : Plugin<Project> {
@@ -170,6 +174,10 @@ class {Project}AppFeaturePlugin : Plugin<Project> {
         pluginManager.apply("{project}.app.hilt")
         pluginManager.apply("org.jetbrains.kotlin.plugin.serialization")
         pluginManager.apply("com.android.compose.screenshot")
+        // The screenshot plugin needs this module switch as well as the gradle.properties flag.
+        extensions.configure<LibraryExtension> {
+            experimentalProperties["android.experimental.enableScreenshotTest"] = true
+        }
 
         dependencies.add("implementation", project(":core:ui"))
         dependencies.add("implementation", project(":core:designsystem"))

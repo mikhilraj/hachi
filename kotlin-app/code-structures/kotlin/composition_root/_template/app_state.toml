@@ -10,10 +10,12 @@ description = """
 `lastTopLevelDestination`, written back on every top-level move), the three gates (update required,
 core incompatible, connectivity) read from the injected `StateFlow<SdkState>` and `Circulation.events`,
 and the pending intent destination `IntentRouting` produced. It routes that destination after
-enrolment and consumes it once, opening a flag-gated desk surface only while `Account.isEnabled`
-reports its flag. It waits for the first stored preference value before it chooses a start key,
-keeps the back stack in a versioned saveable `NavBackStack` that restarts at the start key when a
-saved stack is unreadable or belongs to the other shell, and logs the first terminal SDK state; a
+enrolment and consumes it once, opening a flag-gated desk surface only when `Account.isEnabled`
+reports its flag after the first terminal SDK state (a flag reads false until `Ready`, so a
+cold-start tap stays pending until then). It waits for the first stored preference value before it
+chooses a start key, keeps the back stack in a versioned saveable `NavBackStack` that restarts at
+the start key when a saved value is not a stack, is unreadable or belongs to the other shell,
+pushes a key only when it differs from the top entry, and logs the first terminal SDK state; a
 screen never reads it.
 """
 kotlin_type = "composable function + class + sealed interface"
@@ -71,11 +73,12 @@ so a change recomposes only the readers. The gate is a sealed interface, because
 conditions are exclusive and an update must win over an offline banner. `rememberAppState()`
 returns `null` until the preference flow's first value arrives, then remembers the back stack with
 `rememberAppBackStack` (a `rememberSaveable` whose saver writes the layout version
-`APP_BACK_STACK_LAYOUT` beside the stack and drops a stack of another layout, one it cannot decode
-or one the enrolment state rejects), collects the injected `StateFlow<SdkState>` and
-`Circulation.events` with `collectAsStateWithLifecycle`, logs the first terminal state, and writes
-`lastTopLevelDestination` on every tab move. After enrolment it collects
-`IntentRouting.pending` in a `LaunchedEffect`, applies the typed destination and consumes it.
+`APP_BACK_STACK_LAYOUT` beside the stack and drops a saved value that is not a `Bundle`, a stack of
+another layout, one it cannot decode or one the enrolment state rejects), collects the injected
+`StateFlow<SdkState>` and `Circulation.events` with `collectAsStateWithLifecycle`, logs the first
+terminal state, and writes `lastTopLevelDestination` on every tab move. After enrolment it collects
+`IntentRouting.pending` in a `LaunchedEffect`, resolves the typed destination (a flag-gated one
+after the first terminal SDK state), applies it and only then consumes it.
 """
 
 # ============================================================
@@ -124,13 +127,13 @@ constructor_pattern = "named parameters, all required"
 name = "rememberAppState"
 visibility = "public"
 signature = "@Composable public fun rememberAppState(): {Project}AppState?"
-description = "Waits for the first preference value, then builds the state, collects the injected SDK state, events and desk-surface flags, and remembers the saveable back stack"
+description = "Waits for the first preference value, then builds the state, collects the injected SDK state and events, reads a desk-surface flag only after the first terminal SDK state, and remembers the saveable back stack"
 
 [[methods.common]]
 name = "rememberAppBackStack"
 visibility = "internal"
 signature = "@Composable internal fun rememberAppBackStack(preferences: AppPreferences): NavBackStack<NavKey>"
-description = "rememberSaveable with a saver that writes APP_BACK_STACK_LAYOUT beside Navigation 3's encoding and restores null for another layout, an unreadable stack (a moved key class) or one the enrolment state rejects, so the stack restarts at the start key"
+description = "rememberSaveable with a saver that writes APP_BACK_STACK_LAYOUT beside Navigation 3's encoding and restores null for a saved value that is not a Bundle, another layout, an unreadable stack (a moved key class) or one the enrolment state rejects, so the stack restarts at the start key"
 
 [[methods.common]]
 name = "onTopLevelSelected"
@@ -153,7 +156,7 @@ reads = [
     "PreferencesRepository: enrolmentCompleted, lastTopLevelDestination and themeMode",
     "StateFlow<SdkState> from SdkModule: the CoreIncompatible and update gates",
     "Circulation.events: UpdateRequired and ConnectivityChanged",
-    "Account.isEnabled: the feature flag of each DeskSurface, so a disabled desk route is never pushed",
+    "Account.isEnabled: the feature flag of each DeskSurface, read after the first terminal SDK state, so a disabled desk route is never pushed and a cold-start tap is not misrouted",
     "IntentRouting: pending destinations received by MainActivity",
     "Logger: the first terminal SDK state is logged once",
 ]
@@ -223,7 +226,7 @@ sdk_state = "the gate reads the injected StateFlow<SdkState> and Circulation.eve
 preferences = "the start key reads the preference flow once and the writes are suspend calls in a LaunchedEffect"
 navigation = "the shell owns the back stack; a feature gets typed callbacks"
 keys = "every key the shell pushes is the public key of the feature whose entry builder registers it; :app declares no route key"
-restore = "the stack is saved with its layout version APP_BACK_STACK_LAYOUT; a saved stack of another layout, an unreadable one, or one the enrolment state rejects restarts at the start key"
+restore = "the stack is saved with its layout version APP_BACK_STACK_LAYOUT; a saved value that is not a Bundle, a saved stack of another layout, an unreadable one, or one the enrolment state rejects restarts at the start key"
 tabs = "a destination whose key is a tab's root (NoticesKey, LoanListKey, ReceiptListKey, PreferencesKey) goes through onTopLevelSelected, so the selected tab matches it"
 
 [imports.ordering]
@@ -307,9 +310,8 @@ import androidx.navigation3.runtime.NavKey
 import androidx.savedstate.serialization.decodeFromSavedState
 import androidx.savedstate.serialization.encodeToSavedState
 import dagger.hilt.android.EntryPointAccessors
-import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.collectLatest
-import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
@@ -364,20 +366,23 @@ import {project_package}.sdk.shared.common.api.models.SdkState
  *
  * Navigation State: the app-owned back stack is a `NavBackStack<NavKey>` remembered by
  * `rememberAppBackStack`, saved with its layout version `APP_BACK_STACK_LAYOUT`, so it survives a
- * configuration change and process death. A saved stack of another layout, one this build cannot
- * decode (a key class moved since it was saved) or one that belongs to the other shell (a detail
- * while enrolment is incomplete) restores as nothing, so the stack restarts at the start key
- * instead of crashing or bypassing enrolment; a later enrolment change reconciles the live stack
- * the same way. The start key is enrolment when `enrolmentCompleted` is false and the stored
- * `lastTopLevelDestination` key otherwise, and the state is not built until the first stored
- * preference value arrives. A
- * top-level move replaces the stack with the tab's key and writes the destination back through the
- * preference port. After enrolment, the shell applies and consumes pending intent destinations: a
- * run resolves to its loan through the agent; an alert or a desk or fines digest opens its feature
- * key only while that surface's SDK flag is present, else the loans list; a key that is a tab's
- * root (a borrow-and-return or due-date digest, the fallback) selects that tab, so the bar marks
- * the destination shown. Every key the state pushes is the public key its feature declares and
- * registers in its entry builder, so the display resolves every entry on the stack.
+ * configuration change and process death. A saved value that is not a `Bundle`, a saved stack of
+ * another layout, one this build cannot decode (a key class moved since it was saved) or one that
+ * belongs to the other shell (a detail while enrolment is incomplete) restores as nothing, so the
+ * stack restarts at the start key instead of crashing or bypassing enrolment; a later enrolment
+ * change reconciles the live stack the same way. The start key is enrolment when
+ * `enrolmentCompleted` is false and the stored `lastTopLevelDestination` key otherwise, and the
+ * state is not built until the first stored preference value arrives. A top-level move replaces the
+ * stack with the tab's key and writes the destination back through the preference port. After
+ * enrolment, the shell applies and consumes pending intent destinations: a run resolves to its loan
+ * through the agent; an alert or a surface digest waits for the first terminal SDK state, because a
+ * flag reads false until `Ready`, and then opens its feature key only while that surface's SDK flag
+ * is present, else the loans list. Until it resolves, the destination stays pending and the stored
+ * tab is untouched. A key that is a tab's root (a borrow-and-return or due-date digest, the
+ * fallback) selects that tab, so the bar marks the destination shown; any other key is pushed only
+ * when it differs from the top entry, so re-entering a renewal or a loan never stacks it twice.
+ * Every key the state pushes is the public key its feature declares and registers in its entry
+ * builder, so the display resolves every entry on the stack.
  *
  * Parameters:
  * - `backStack: NavBackStack<NavKey>`: the app-owned, saveable back stack
@@ -428,39 +433,39 @@ public class {Project}AppState(
         onTopLevelSelected(TopLevelDestination.NOTICES)
     }
 
-    /** Appends one renewal's detail key onto the app-owned back stack */
+    /** Opens one renewal's detail on top of the stack; the renewal already on top is kept once */
     public fun navigateToRenewal(approvalId: ApprovalId) {
-        backStack.add(RenewalDetailKey(approvalId.value))
+        backStack.push(RenewalDetailKey(approvalId.value))
     }
 
-    /** Appends one loan's detail key onto the app-owned back stack */
+    /** Opens one loan's detail on top of the stack; the loan already on top is kept once */
     public fun navigateToLoan(loanId: LoanId) {
-        backStack.add(LoanDetailKey(loanId.value))
+        backStack.push(LoanDetailKey(loanId.value))
     }
 
-    /** Opens the lending desk screen on top of the current back stack */
+    /** Opens the lending desk screen on top of the current back stack, once */
     public fun navigateToDesk() {
-        backStack.add(DeskKey)
+        backStack.push(DeskKey)
     }
 
-    /** Opens the holds list screen on top of the current back stack */
+    /** Opens the holds list screen on top of the current back stack, once */
     public fun navigateToHolds() {
-        backStack.add(HoldsKey)
+        backStack.push(HoldsKey)
     }
 
     /** Opens the sign-in flow when an SDK call reports UNAUTHENTICATED or TOKEN_EXPIRED */
     public fun navigateToSignIn() {
-        backStack.add(SignInKey)
+        backStack.push(SignInKey)
     }
 
-    /** Opens the reading log screen from preferences */
+    /** Opens the reading log screen from preferences, once */
     public fun navigateToReadingLog() {
-        backStack.add(ReadingLogKey)
+        backStack.push(ReadingLogKey)
     }
 
-    /** Opens the language picker screen */
+    /** Opens the language picker screen, once */
     public fun navigateToLanguage() {
-        backStack.add(LanguagePickerKey)
+        backStack.push(LanguagePickerKey)
     }
 
     /** Hands an SDK checkout handoff to `:core:ui`'s CheckoutLauncher */
@@ -492,13 +497,11 @@ public fun rememberAppState(): {Project}AppState? {
     LaunchedEffect(agent) {
         agent.events.collect { event -> eventGate = eventGate.after(event) }
     }
-    val enabledSurfaces by remember(account) { account.enabledSurfaces() }
-        .collectAsStateWithLifecycle(initialValue = emptySet())
     val loaded = stored ?: return null
     val backStack = rememberAppBackStack(loaded)
     val state by sdkState.collectAsStateWithLifecycle()
     LaunchedEffect(sdkState) {
-        val terminal = sdkState.first { it is SdkState.Ready || it is SdkState.Failed }
+        val terminal = sdkState.firstTerminal()
         if (terminal is SdkState.Ready) {
             logger.info(LogEvents.SDK_CORE_READY)
         }
@@ -531,13 +534,14 @@ public fun rememberAppState(): {Project}AppState? {
         }
         if (!loaded.enrolmentCompleted) return@LaunchedEffect
         intentRouting.pending.filterNotNull().collectLatest { destination ->
-            val key = destination.key(agent, enabledSurfaces)
+            // A flag-gated destination waits here for the SDK; until then it stays pending.
+            val key = destination.key(agent, account, sdkState)
             if (intentRouting.pending.value != destination) return@collectLatest
             val tab = TopLevelDestination.entries.firstOrNull { entry -> entry.key() == key }
             if (tab != null) {
                 onTopLevelSelected(tab)
-            } else if (backStack.lastOrNull() != key) {
-                backStack.add(key)
+            } else {
+                backStack.push(key)
             }
             intentRouting.consume()
         }
@@ -631,24 +635,29 @@ internal fun NavBackStack<NavKey>.toSavedState(): Bundle =
         putBundle(STACK_KEY, encodeToSavedState(BACK_STACK_SERIALIZER, this@toSavedState))
     }
 
-/** Saves the versioned form; a stack the preferences do not accept restores as null. */
+/**
+ * Saves the versioned form. A saved value that is not a `Bundle` (a foreign value under the same
+ * key) or a stack the preferences do not accept restores as null, so the start key is used.
+ */
 private fun backStackSaver(
     preferences: AppPreferences,
-): androidx.compose.runtime.saveable.Saver<NavBackStack<NavKey>, Bundle> =
+): androidx.compose.runtime.saveable.Saver<NavBackStack<NavKey>, Any> =
     androidx.compose.runtime.saveable.Saver(
         save = { stack -> stack.toSavedState() },
         restore = { saved ->
-            saved.readBackStack()?.takeIf { stack -> accepts(preferences, stack) }
+            (saved as? Bundle)?.readBackStack()?.takeIf { stack -> accepts(preferences, stack) }
         },
     )
 
-/** Decodes a stack of this layout; another layout, a moved key class or a new shape is null. */
+/** Decodes a stack of this layout; another layout, a moved key class or a wrong shape is null. */
 private fun Bundle.readBackStack(): NavBackStack<NavKey>? {
     if (getInt(LAYOUT_KEY) != APP_BACK_STACK_LAYOUT) return null
     val encoded = getBundle(STACK_KEY) ?: return null
     return try {
         decodeFromSavedState(BACK_STACK_SERIALIZER, encoded)
     } catch (_: java.lang.ClassNotFoundException) {
+        null
+    } catch (_: ClassCastException) {
         null
     } catch (_: IllegalArgumentException) {
         null
@@ -680,7 +689,8 @@ private fun accepts(
 /** The key a routed destination opens; a surface whose SDK flag is absent opens the loans list. */
 private suspend fun IntentDestination.key(
     agent: Circulation,
-    enabledSurfaces: Set<DeskSurface>,
+    account: Account,
+    sdkState: StateFlow<SdkState>,
 ): NavKey =
     when (this) {
         is IntentDestination.Loan -> LoanDetailKey(loanId.value)
@@ -690,20 +700,31 @@ private suspend fun IntentDestination.key(
                 is Outcome.Ok -> LoanDetailKey(result.value.loanId.value)
                 is Outcome.Err -> LoanListKey
             }
-        is IntentDestination.Alert -> DeskSurface.DESK.keyIfEnabled(enabledSurfaces)
-        is IntentDestination.Surface -> surface.keyIfEnabled(enabledSurfaces)
+        is IntentDestination.Alert -> DeskSurface.DESK.keyWhenSettled(account, sdkState)
+        is IntentDestination.Surface -> surface.keyWhenSettled(account, sdkState)
         IntentDestination.Loans -> LoanListKey
     }
 
-/** The surface's feature key while its flag is present; the always-available loans list if not. */
-private fun DeskSurface.keyIfEnabled(enabledSurfaces: Set<DeskSurface>): NavKey =
-    if (this in enabledSurfaces) key() else LoanListKey
+/**
+ * The surface's feature key while its flag is present, else the always-available loans list. A
+ * flag reads false until `Ready`, so the flag is read only after the first terminal SDK state.
+ */
+private suspend fun DeskSurface.keyWhenSettled(
+    account: Account,
+    sdkState: StateFlow<SdkState>,
+): NavKey {
+    sdkState.firstTerminal()
+    return if (account.isEnabled(flag).value) key() else LoanListKey
+}
 
-/** The desk surfaces whose SDK flag is present; Account.isEnabled reads false until it answers. */
-private fun Account.enabledSurfaces(): Flow<Set<DeskSurface>> =
-    combine(DeskSurface.entries.map { surface -> isEnabled(surface.flag) }) { flags ->
-        DeskSurface.entries.filterIndexed { index, _ -> flags[index] }.toSet()
-    }
+/** The first Ready or Failed state; the start-up log and the flag-gated routing wait for it. */
+private suspend fun StateFlow<SdkState>.firstTerminal(): SdkState =
+    first { state -> state is SdkState.Ready || state is SdkState.Failed }
+
+/** Pushes a key unless it is already the top entry, so re-entering a screen never stacks it. */
+private fun NavBackStack<NavKey>.push(key: NavKey) {
+    if (lastOrNull() != key) add(key)
+}
 
 /** The key a top-level tab selects; :app maps the enum to the feature's root key. */
 private fun TopLevelDestination.key(): NavKey =

@@ -5,8 +5,9 @@
 category = "formatting"
 layer = "presentation"
 description = """
-MoneyFormatter renders kernel Money with the formatting locale's grouping and two fractional digits.
-TopUpAmountFormatter groups raw amount input and uses the selected CurrencyCode for its symbol.
+MoneyFormatter renders kernel Money with the formatting locale's grouping, Latin digits and two
+fractional digits, and reads typed amounts back with the same symbols for the top-up validator.
+TopUpAmountFormatter renders raw amount input through it with the selected CurrencyCode's symbol.
 RelativeTimeFormatter converts kernel timestamps with java.time and the supplied reference instant.
 Its RelativeTime result carries the unit and direction or a date in the supplied locale and zone.
 The mapper chooses the relative label's resource and the composition resolves its translation.
@@ -102,6 +103,12 @@ signature = "fun formatInput(digits: String, currency: CurrencyCode = CurrencyCo
 description = "Groups raw amount input and prefixes the locale's symbol for the selected currency"
 
 [[methods.common]]
+name = "parseAmount"
+visibility = "public"
+signature = "public fun parseAmount(text: String): BigDecimal?"
+description = "Reads major-unit text in the formatter's own locale symbols back to an exact amount; the top-up validator's only parser"
+
+[[methods.common]]
 name = "format"
 visibility = "internal"
 signature = "fun format(value: Timestamp, now: Timestamp): RelativeTime"
@@ -157,7 +164,7 @@ forbidden = [
 [imports.rules]
 java_time = "the only presentation package that imports java.time; a mapper, a UiModel and a composable never do"
 locale = "the locale is a constructor parameter, never Locale.getDefault() at call time"
-digits = "Latin digits in every UI locale (the app formats en-GB); a formatter never applies a numbering system"
+digits = "Latin digits in every UI locale (the app formats en-GB): MoneyFormatter adds the -u-nu-latn extension to its locale, so it never applies the locale's own numbering system (D28)"
 
 [imports.ordering]
 groups = ["all"]
@@ -193,8 +200,9 @@ output_example = """
 /*
 # Top Up Amount Formatter
 Formats raw top-up input on each keystroke. The field groups the whole digits, prefixes the symbol
-for the supplied CurrencyCode and displays up to two fractional digits. The confirmation strip
-formats the accepted Money through MoneyFormatter.
+for the supplied CurrencyCode and displays up to two fractional digits, in MoneyFormatter's number
+format for the same locale, so TopUpAmountValidator reads the field's text back exactly. The
+confirmation strip formats the accepted Money through MoneyFormatter.
 
 ## Provides
 - `formatInput(digits, currency)`: the grouped field text with the selected currency symbol
@@ -218,7 +226,8 @@ package {project_package}.feature.fines.presentation.formatting
 import {project_package}.core.ui.formatting.MoneyFormatter
 import {project_package}.sdk.kernel.models.types.primitives.CurrencyCode
 import {project_package}.sdk.kernel.models.valueobjects.Money
-import java.text.NumberFormat
+import java.math.BigDecimal
+import java.math.BigInteger
 import java.util.Locale
 
 /**
@@ -235,8 +244,9 @@ import java.util.Locale
  * Return Value: grouped field text with a currency prefix, or an empty string for blank or
  * malformed input. `MoneyFormatter` renders accepted amounts with two fractional digits.
  *
- * Locale Behaviour: the constructor locale determines grouping and currency symbol lookup.
- * The app uses en-GB grouping and Latin digits in every UI locale.
+ * Locale Behaviour: the constructor locale determines the grouping, the decimal separator and the
+ * currency symbol, through `MoneyFormatter`; digits are always Latin. The app passes en-GB, so
+ * every UI locale shows en-GB grouping.
  *
  * Created_on: 23rd-Oct-2026
  * Created_by: Rusty
@@ -261,13 +271,15 @@ internal class TopUpAmountFormatter(
      * - `digits: String`: raw input with ASCII digits and at most one decimal point
      * - `currency: CurrencyCode`: the ISO 4217 currency for the symbol, GBP by default
      *
-     * Return Value: `MoneyFormatter.inputPrefix(currency)` followed by grouped whole digits, any
-     * typed decimal point and up to two fractional digits. An unrecognized currency uses the code
-     * followed by a space as its prefix. Blank, malformed and already-formatted inputs return
-     * `""`. `TopUpAmountValidator` accepts exactly this prefix, so the field's text validates.
+     * Return Value: `MoneyFormatter.inputPrefix(currency)` followed by `formatTyped`: the whole
+     * digits in the locale's grouping, the locale's decimal separator once one is typed, and up to
+     * two fractional digits. A currency the locale has no symbol for, or an unknown code, uses the
+     * code followed by a space as its prefix. Blank, malformed and already-formatted inputs
+     * return `""`. `TopUpAmountValidator` reads exactly this text back, so the field validates.
      *
-     * Locale Behaviour: grouping and symbol lookup use the constructor locale. The field keeps
-     * the ASCII decimal point and fractional digits from the input.
+     * Locale Behaviour: the raw input carries an ASCII decimal point; the field shows the
+     * constructor locale's grouping and decimal separator (a comma in de-DE and fr-FR) with Latin
+     * digits.
      *
      * Created_on: 23rd-Oct-2026
      * Created_by: Rusty
@@ -287,15 +299,12 @@ internal class TopUpAmountFormatter(
         val fraction = digits.substringAfter('.', missingDelimiterValue = "")
         if (wholeDigits.any { it !in '0'..'9' } || fraction.any { it !in '0'..'9' }) return ""
 
-        val whole = wholeDigits.toBigIntegerOrNull() ?: return ""
         val pence = fraction.take(2)
-        val grouped = NumberFormat.getIntegerInstance(locale).format(whole)
-        val prefix = MoneyFormatter(locale).inputPrefix(currency)
-        return if ('.' in digits) {
-            "$prefix$grouped.$pence"
-        } else {
-            "$prefix$grouped"
-        }
+        val typed = BigDecimal(BigInteger("$wholeDigits$pence"), pence.length)
+        val money = MoneyFormatter(locale)
+        val prefix = money.inputPrefix(currency)
+        val amount = money.formatTyped(typed, keepSeparator = '.' in digits)
+        return "$prefix$amount"
     }
 
     /**
@@ -312,7 +321,7 @@ internal class TopUpAmountFormatter(
      * Return Value: a grouped amount with two fractional digits and a localized GBP symbol or
      * the currency code for other currencies.
      *
-     * Locale Behaviour: the same en-GB grouping and Latin digits as the field.
+     * Locale Behaviour: the same grouping, decimal separator and Latin digits as the field.
      *
      * Created_on: 23rd-Oct-2026
      * Created_by: Rusty
@@ -330,14 +339,18 @@ core_output_example = """
 // android/core/ui/src/main/kotlin/{project_package_path}/core/ui/formatting/MoneyFormatter.kt
 /*
 # Money Formatter
-Renders accepted kernel Money (minor units and a currency code) with the en-GB grouping and Latin
-digits used in every UI locale. The full amount shows two fractional digits. List rows can use
-the compact display. For a top-up still being typed, TopUpAmountFormatter handles the raw text.
+Renders accepted kernel Money (minor units and a currency code) with the formatting locale's
+grouping and decimal separator and Latin digits; the app passes en-GB, used in every UI locale. The
+full amount shows two fractional digits. List rows can use the compact display. For a top-up still
+being typed, TopUpAmountFormatter handles the raw text through formatTyped, and the top-up
+validator reads that text back through parseAmount, so the field and its validator always agree.
 
 ## Provides
 - `format(money)`: grouped amount with two fractional digits and its currency prefix
 - `formatCompact(money)`: the shortened form for a list row, never for a confirmation
 - `inputPrefix(currency)`: the symbol a top-up field shows, shared with its validator
+- `formatTyped(amount, keepSeparator)`: the number part of a top-up field still being typed
+- `parseAmount(text)`: the exact amount in text this formatter writes, for the top-up validator
 
 ## Architecture Layer: Presentation (shared UI)
 ## Bounded Context: common
@@ -357,25 +370,29 @@ package {project_package}.core.ui.formatting
 import {project_package}.sdk.kernel.models.types.primitives.CurrencyCode
 import {project_package}.sdk.kernel.models.valueobjects.Money
 import java.math.BigDecimal
+import java.math.BigInteger
 import java.text.NumberFormat
 import java.util.Currency
 import java.util.Locale
 
 /**
- * Renders kernel money as display text.
+ * Renders kernel money as display text and reads typed amounts back.
  *
  * Purpose: Render accepted amounts consistently from kernel `Money`. Exact decimal arithmetic
  * keeps both fractional digits, including for refunds. GBP uses its currency symbol in the
- * formatting locale. Other currencies display their ISO 4217 codes. Grouping stays en-GB across
- * the app's UI locales, including Welsh.
+ * formatting locale. Other currencies display their ISO 4217 codes. The same number symbols render
+ * a top-up field (`formatTyped`) and read it back (`parseAmount`), so the validator accepts every
+ * text this formatter writes in any formatting locale.
  *
  * Parameters:
- * - `locale: Locale`: the formatting locale; en-GB by default
+ * - `locale: Locale`: the formatting locale; en-GB by default, and en-GB in the app
  *
  * Return Value: a string such as "£123,456.78", or "USD 1,234.56" for another currency.
  *
- * Locale Behaviour: en-GB grouping (every three digits from the right) and Latin digits under every
- * UI locale; a test asserts both the en-GB and a second locale's grouping explicitly.
+ * Locale Behaviour: the constructor locale's grouping and decimal separator ("1.234,56" in de-DE)
+ * with Latin digits whatever that locale's own numbering system (D28). The app constructs it with
+ * en-GB, so every UI locale, Welsh included, shows en-GB grouping; a test asserts en-GB, a second
+ * locale's grouping and that the formatter reads its own text back.
  *
  * Created_on: 23rd-Oct-2026
  * Created_by: Rusty
@@ -389,20 +406,67 @@ import java.util.Locale
 public class MoneyFormatter(
     private val locale: Locale = Locale.forLanguageTag("en-GB"),
 ) {
+    /** The formatting locale with Latin digits forced: its separators, never its own numerals. */
+    private val numberLocale: Locale =
+        Locale
+            .Builder()
+            .setLocale(locale)
+            .setUnicodeLocaleKeyword("nu", "latn")
+            .build()
+
     /** Renders the full amount, never rounded. */
     public fun format(money: Money): String =
         render(money.currency, BigDecimal.valueOf(money.minorUnits, 2))
 
     /**
      * The prefix a typed amount shows: the currency's symbol in this locale ("£", "US$"), or the
-     * ISO code and a space when the JDK knows no symbol; the top-up validator accepts only this.
+     * ISO code and a space when this locale has no symbol of its own for the code (USD in it-IT)
+     * or the code is unknown; the top-up validator accepts this prefix or the bare code.
      */
-    public fun inputPrefix(currency: CurrencyCode): String =
-        try {
-            Currency.getInstance(currency.value).getSymbol(locale)
-        } catch (_: IllegalArgumentException) {
-            "${currency.value} "
-        }
+    public fun inputPrefix(currency: CurrencyCode): String {
+        val symbol =
+            try {
+                Currency.getInstance(currency.value).getSymbol(locale)
+            } catch (_: IllegalArgumentException) {
+                currency.value
+            }
+        return if (symbol == currency.value) "$symbol " else symbol
+    }
+
+    /**
+     * The number part of an amount still being typed: this locale's grouping and decimal separator
+     * with Latin digits, the amount's own fractional digits, and the separator alone when
+     * `keepSeparator` says the user typed it before any fractional digit.
+     */
+    public fun formatTyped(
+        amount: BigDecimal,
+        keepSeparator: Boolean,
+    ): String {
+        val text = number(amount)
+        if (!keepSeparator || amount.scale() > 0) return text
+        return "$text${symbols().decimalSeparator}"
+    }
+
+    /**
+     * Reads text this formatter writes, or a user types, back to an exact amount: an optional
+     * leading `+` or `-`, Latin digits, at most two fractional digits after this locale's decimal
+     * separator, and either no grouping or exactly the grouping `format` writes; null otherwise.
+     */
+    public fun parseAmount(text: String): BigDecimal? {
+        val symbols = symbols()
+        val negative = text.startsWith("-")
+        val unsigned = if (negative || text.startsWith("+")) text.drop(1) else text
+        val whole = unsigned.substringBefore(symbols.decimalSeparator)
+        val fraction = unsigned.substringAfter(symbols.decimalSeparator, missingDelimiterValue = "")
+        val digits = whole.filter { char -> char != symbols.groupingSeparator }
+        val shape = (digits + fraction).all { char -> char in '0'..'9' } && fraction.length <= 2
+        if (!shape || (digits.isEmpty() && fraction.isEmpty())) return null
+        val grouped =
+            digits == whole || (digits.isNotEmpty() && whole == number(BigDecimal(digits)))
+        if (!grouped) return null
+        val amount = BigDecimal(BigInteger("${digits.ifEmpty { "0" }}$fraction"), fraction.length)
+        return if (negative) amount.negate() else amount
+    }
 
     /** Omits pence on list rows unless doing so would display a nonzero amount as zero. */
     public fun formatCompact(money: Money): String {
@@ -415,16 +479,24 @@ public class MoneyFormatter(
         currency: CurrencyCode,
         major: BigDecimal,
     ): String {
-        val number =
-            NumberFormat.getNumberInstance(locale).apply {
-                minimumFractionDigits = major.scale()
-                maximumFractionDigits = major.scale()
-            }
         val code = currency.value
         val prefix = if (code == "GBP") Currency.getInstance(code).getSymbol(locale) else "$code "
         val sign = if (major.signum() < 0) "-" else ""
-        return "$sign$prefix${number.format(major.abs())}"
+        return "$sign$prefix${number(major.abs())}"
     }
+
+    /** The amount's digits in this locale's grouping and separators, at the amount's own scale. */
+    private fun number(amount: BigDecimal): String =
+        NumberFormat
+            .getNumberInstance(numberLocale)
+            .apply {
+                minimumFractionDigits = amount.scale()
+                maximumFractionDigits = amount.scale()
+            }.format(amount)
+
+    /** This locale's Latin-digit symbols; a new instance per call, as `NumberFormat` is. */
+    private fun symbols(): java.text.DecimalFormatSymbols =
+        java.text.DecimalFormatSymbols.getInstance(numberLocale)
 }
 
 // android/core/ui/src/main/kotlin/{project_package_path}/core/ui/formatting/RelativeTimeFormatter.kt
@@ -461,6 +533,33 @@ import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Locale
 
+/**
+ * Formats kernel timestamps as relative phrases or short dates.
+ *
+ * Purpose: The app's one time renderer. A past timestamp becomes the unit and count of its age and
+ * a future one the unit and count of its deadline, both as a `RelativeTime` the mapper turns into a
+ * translated phrase; beyond seven days either becomes a short date. The reference instant is a
+ * parameter of every call, never the system clock, so a test fixes it and a screenshot is stable.
+ *
+ * Parameters:
+ * - `locale: Locale`: the formatting locale of the short date; en-GB by default
+ * - `zone: ZoneId`: the zone the date is rendered in; Europe/London by default
+ *
+ * Return Value: a `RelativeTime` value, never a resolved string: `Now`, `WithinMinute`, minutes,
+ * hours or days with their direction, or `Date` with the short date text.
+ *
+ * Locale Behaviour: only the short date uses the locale ("d MMM yyyy", so "7 Dec 2026" in en-GB);
+ * the relative phrases are string resources the composition resolves in the UI locale.
+ *
+ * Created_on: 23rd-Oct-2026
+ * Created_by: Rusty
+ * Updated_on: N/A
+ * Updated_by: N/A
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Product Owner
+ * Related_tickets: N/A
+ */
 public class RelativeTimeFormatter(
     private val locale: Locale = Locale.forLanguageTag("en-GB"),
     private val zone: ZoneId = ZoneId.of("Europe/London"),
@@ -584,6 +683,32 @@ package {project_package}.feature.renewals.presentation.formatting
 import {project_package}.sdk.kernel.models.types.identifiers.ApprovalId
 import java.util.Locale
 
+/**
+ * Formats a pending renewal's short reference for a loan card.
+ *
+ * Purpose: A loan card shows which renewal is waiting without a second request to the SDK, so it
+ * needs a one-line reference derived from data the card already holds. This formatter renders the
+ * approval's id as that reference. Keeping the rule here means a later change, such as shortening
+ * the id, is one edit and the card stays a pure renderer.
+ *
+ * Parameters:
+ * - `locale: Locale`: the formatting locale; en-GB by default, kept for parity with the other
+ *   formatters although an id has no locale-specific form
+ *
+ * Return Value: the approval id's value as one line of text, with no prefix or suffix.
+ *
+ * Locale Behaviour: none today: an approval id renders the same in every locale, so a second-locale
+ * test asserts the identical text.
+ *
+ * Created_on: 23rd-Oct-2026
+ * Created_by: Rusty
+ * Updated_on: N/A
+ * Updated_by: N/A
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Product Owner
+ * Related_tickets: N/A
+ */
 internal class RenewalLabelFormatter(
     private val locale: Locale = Locale.forLanguageTag("en-GB"),
 ) {
