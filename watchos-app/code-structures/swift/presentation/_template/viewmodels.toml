@@ -995,14 +995,15 @@ reservations_example = """
 // The app-lifetime record of the one decision in flight for each renewal. A detail model reserves
 // its action here before it sends, so a second tap, a reload or a second detail model for the
 // same renewal waits for that action instead of minting another action id. The shell owns the one
-// instance for the app's lifetime and releases a reservation when the matching reply arrives.
+// instance for the app's lifetime; the screen that takes the matching reply releases it, and the
+// deadline lapses it, so a buffered reply never outlives its action.
 //
 // ## Provides
 // - `ActionReservations`: reserve, read and release the action in flight per approval
 //
 // ## Related Files
 // - `RenewalDetailViewModel.swift`: the model that reserves before it sends
-// - `../../{Project}WatchShell/WatchAppState.swift`: the owner that releases on a matched reply
+// - `../../{Project}WatchShell/WatchAppState.swift`: the owner that prunes replies by live action
 //
 // ## Architecture Layer: Presentation (watch)
 // ## Bounded Context: renewals
@@ -1031,7 +1032,10 @@ import {Project}WatchRelay
 /// Fields: one dictionary from `ApprovalId` to the reserved `WatchAction` and its deadline.
 ///
 /// Invariants: at most one live reservation per approval; a reservation past its deadline reads as
-/// absent; the matching reply, a send failure, a cancellation or the deadline releases it.
+/// absent. A reservation stays live after its reply arrives so the screen can still answer it: the
+/// screen that takes the reply releases it (through `release(_:)` or the shell's take path), as do
+/// a send failure, a cancellation and the deadline. `WatchAppState` reads the live action ids to
+/// prune buffered replies, so the reply buffer can never outlive the actions in flight.
 ///
 /// Isolation: main actor; the detail models and `WatchAppState` call it from the main actor.
 ///
@@ -1070,21 +1074,26 @@ public final class ActionReservations {
         return true
     }
 
+    /// The live reservation for one watch-minted action, or nil when it lapsed or was released.
+    public func reservation(
+        forActionId actionId: UUID,
+    ) -> (action: WatchAction, deadline: ContinuousClock.Instant)? {
+        guard let entry = reserved.first(where: { $0.value.action.actionId == actionId }) else {
+            return nil
+        }
+        guard entry.value.deadline > .now else {
+            reserved[entry.key] = nil
+            return nil
+        }
+        return entry.value
+    }
+
     /// Releases the reservation of one action after a failure, a cancellation or its deadline.
     public func release(_ actionId: UUID) {
         guard let entry = reserved.first(where: { $0.value.action.actionId == actionId }) else {
             return
         }
         reserved[entry.key] = nil
-    }
-
-    /// Releases the reservation a reply answers; false when the reply matches no live action.
-    public func release(matching reply: WatchReply) -> Bool {
-        guard let entry = reserved.first(where: { $0.value.action.actionId == reply.actionId }),
-            entry.value.deadline > .now
-        else { return false }
-        reserved[entry.key] = nil
-        return true
     }
 
     /// Clears every reservation; the shell calls it on sign-out.
