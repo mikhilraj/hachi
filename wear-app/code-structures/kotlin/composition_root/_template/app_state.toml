@@ -69,7 +69,11 @@ public fun {Project}WearApp(
                 onRetry = { sessionAttempt += 1 },
             )
             {Project}WearGate.SignedOut ->
-                WearAuthGate(auth = appState.wearAuth, onPaired = appState::onPaired)
+                WearAuthGate(
+                    auth = appState.wearAuth,
+                    clock = appState.clock,
+                    onPaired = appState::onPaired,
+                )
             {Project}WearGate.Ready -> WearScaffold(timeText = { WearTimeText() }) { padding ->
                 {Project}WearNavHost(
                     appState = appState,
@@ -95,6 +99,7 @@ public class {Project}WearAppState internal constructor(
     public val sdkState: StateFlow<SdkState>,
     private val session: WearSession,
     public val wearAuth: WearAuth,
+    public val clock: Clock,
     private val preferences: PreferencesRepository,
     public val navController: androidx.navigation.NavHostController,
 ) {
@@ -142,6 +147,7 @@ internal interface WearAppStateEntryPoint {
     val sdkState: StateFlow<SdkState>
     val wearSession: WearSession
     val wearAuth: WearAuth
+    val clock: Clock
     val preferencesRepository: PreferencesRepository
 }
 
@@ -157,6 +163,7 @@ public fun rememberWearAppState(): {Project}WearAppState {
             sdkState = entryPoint.sdkState,
             session = entryPoint.wearSession,
             wearAuth = entryPoint.wearAuth,
+            clock = entryPoint.clock,
             preferences = entryPoint.preferencesRepository,
             navController = nav,
         )
@@ -238,6 +245,7 @@ start_surface = "val startSurface: Flow<WearDestination> - WearPreferences.lastS
 sdk_state = "val sdkState: StateFlow<SdkState> - the SDK state the root collects once and combines with authState"
 auth_state = "val authState: StateFlow<AuthState?> - the process-wide WearSession.state: null until checkSession() settles the SDK-backed session check (once the SDK is Ready), then SignedIn or SignedOut, moved by onPaired() and onSignInRequired(); never a literal SignedOut, so a recreated activity and a restored SDK session stay signed in, and the credential stays in the SDK"
 wear_auth = "val wearAuth: WearAuth - the composite auth port the root passes to WearAuthGate"
+clock = "val clock: Clock - the kernel clock from AppModule that the root passes to WearAuthGate, so the gate validates each device code's expiry"
 notes = """
 The state holder holds no session of its own: `authState` is the process-wide `WearSession`'s state,
 first set by `checkSession()` from the SDK-backed session check and then moved only by `onPaired()`
@@ -250,7 +258,7 @@ exhaustive.
 # METHODS
 # ============================================================
 [methods]
-constructor = "internal constructor(sdkState: StateFlow<SdkState>, session: WearSession, wearAuth: WearAuth, preferences: PreferencesRepository, navController: androidx.navigation.NavHostController)"
+constructor = "internal constructor(sdkState: StateFlow<SdkState>, session: WearSession, wearAuth: WearAuth, clock: Clock, preferences: PreferencesRepository, navController: androidx.navigation.NavHostController)"
 
 [[methods.common]]
 name = "{Project}WearApp"
@@ -351,6 +359,7 @@ compose = [
     "androidx.wear.compose.navigation.rememberSwipeDismissableNavController",
 ]
 first_party = [
+    "{project_package}.sdk.kernel.interfaces.technicalcontracts.Clock",
     "{project_package}.sdk.shared.common.api.errors.SdkError",
     "{project_package}.sdk.shared.common.api.models.SdkState",
     "{project_package}.wear.app.auth.WearAuthGate",
@@ -500,6 +509,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.take
+import {project_package}.sdk.kernel.interfaces.technicalcontracts.Clock
 import {project_package}.sdk.kernel.models.types.results.Outcome
 import {project_package}.sdk.shared.common.api.errors.SdkError
 import {project_package}.sdk.shared.common.api.models.SdkState
@@ -525,6 +535,7 @@ import {project_package}.wear.core.ui.uimodels.UiText
  * - `sdkState`: the SDK object's state flow from SdkModule through the entry point
  * - `session`: the process-wide WearSession from AuthModule through the entry point
  * - `wearAuth`: the composite WearAuth from AuthModule, passed to the auth gate
+ * - `clock`: the kernel clock from AppModule, which the auth gate checks codes against
  * - `preferences`: the preference port whose first value names the start surface
  * - `navController`: the one controller rememberSwipeDismissableNavController() returned
  *
@@ -564,12 +575,17 @@ public class {Project}WearAppState internal constructor(
     /** The SDK state the root folds with the session into one shell gate; a StateFlow<SdkState>
      * from SdkModule; collected on the main thread; never null, Starting at first */
     public val sdkState: StateFlow<SdkState>,
-    /** The process-wide session port whose state and transitions this holder exposes. */
+    /** The process-wide session port whose state and transitions this holder exposes; the
+     * WearSession AuthModule binds; called on the main thread; never null, one per process */
     private val session: WearSession,
     /** The composite sign-in port that the root hands to the auth gate while signed out; a WearAuth
      * from AuthModule; polled on the main thread; never null, one process singleton */
     public val wearAuth: WearAuth,
-    /** The preference port whose first emitted value names the persisted start surface. */
+    /** The kernel clock the auth gate checks each device code's expiry against; the Clock
+     * AppModule binds; read on the main thread; never null, the JvmClock singleton */
+    public val clock: Clock,
+    /** The preference port whose first emitted value names the persisted start surface; the
+     * PreferencesRepository Hilt binds; collected on the main thread; never null, one only */
     private val preferences: PreferencesRepository,
     /** The one nav controller the nav host drives for every destination; a NavHostController
      * remembered here; used on the main thread; never null, remembered once */
@@ -786,8 +802,9 @@ public class {Project}WearAppState internal constructor(
  * The shell's window into the Hilt graph.
  *
  * Purpose: The root composable is not a Hilt entry point of its own, so this interface names the
- * four bindings the remembered app state needs: the SDK state flow, the session port, the auth
- * port and the preference port. Hilt generates the implementation in the singleton component, and
+ * five bindings the remembered app state needs: the SDK state flow, the session port, the auth
+ * port, the kernel clock and the preference port. Hilt generates the implementation in the
+ * singleton component, and
  * `rememberWearAppState()` reads it once per application context. It exposes no surface a feature
  * needs and no mutable object, so a feature can never reach the shell's graph through it.
  *
@@ -795,6 +812,7 @@ public class {Project}WearAppState internal constructor(
  * - `sdkState`: the SDK object's state flow, the same instance for the whole process
  * - `wearSession`: the process-wide session port the shell gates on
  * - `wearAuth`: the composite auth port the auth gate drives
+ * - `clock`: the kernel clock the auth gate validates device codes against
  * - `preferencesRepository`: the preference port that stores the start surface
  *
  * Implementations:
@@ -831,6 +849,10 @@ internal interface WearAppStateEntryPoint {
      * bound by AuthModule; read on the main thread; never null, a singleton */
     val wearAuth: WearAuth
 
+    /** The kernel clock the auth gate checks every device code's expiry against; the JvmClock
+     * AppModule binds; read on the main thread; never null, a singleton */
+    val clock: Clock
+
     /** The preference port whose first value names the shell's persisted start surface; provided by
      * the preferences module; read on the main thread; never null, one process singleton */
     val preferencesRepository: PreferencesRepository
@@ -839,7 +861,7 @@ internal interface WearAppStateEntryPoint {
 /**
  * Remembers the state holder with the current navigation controller and shell bindings.
  *
- * Purpose: The one builder of `{Project}WearAppState`. It reads the four bindings from the Hilt
+ * Purpose: The one builder of `{Project}WearAppState`. It reads the five bindings from the Hilt
  * entry point once per application context, creates the one navigation controller and remembers
  * the holder across recompositions, so the activity stays a one-line caller and no other code path
  * can build a second holder or a second controller for the same composition.
@@ -893,6 +915,7 @@ public fun rememberWearAppState(): {Project}WearAppState {
             sdkState = entryPoint.sdkState,
             session = entryPoint.wearSession,
             wearAuth = entryPoint.wearAuth,
+            clock = entryPoint.clock,
             preferences = entryPoint.preferencesRepository,
             navController = nav,
         )
@@ -1168,7 +1191,11 @@ public fun {Project}WearApp(
                     onRetry = { sessionAttempt += 1 },
                 )
             {Project}WearGate.SignedOut ->
-                WearAuthGate(auth = appState.wearAuth, onPaired = appState::onPaired)
+                WearAuthGate(
+                    auth = appState.wearAuth,
+                    clock = appState.clock,
+                    onPaired = appState::onPaired,
+                )
             {Project}WearGate.Ready ->
                 WearScaffold(timeText = { WearTimeText() }) { padding ->
                     {Project}WearNavHost(

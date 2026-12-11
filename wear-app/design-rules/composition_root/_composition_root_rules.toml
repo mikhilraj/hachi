@@ -20,7 +20,8 @@ description = """
 :wear:app is the composition root: the application, the activity, the root composable, the Wear nav
 host, app state, intent routing, the Hilt modules, the platform adapters, the ongoing service and
 notification, the snapshot writer and the companion transport. It performs exactly the six
-sanctioned SDK uses and no other; it starts the SDK once, signed-out, in MainActivity; it posts the
+sanctioned SDK uses and no other; it starts the SDK once, signed-out, through MainActivity.kt's
+WearSdkStarter, which the activity and the snapshot flush worker in a cold process call; it posts the
 one notification and starts the one foreground service only for a watch-started run.
 """
 
@@ -41,9 +42,9 @@ must_read = [
 
 [composition_root_rules]
 wiring_only = "The shell wires the app: no business rule, no circulation decision, no feature screen and no money arithmetic"
-six_sdk_uses = "The six sanctioned uses of §3.3 and no other: initialize in MainActivity; SdkModule provision; the app-state gates; the release SdkForwardingLogger; WearSnapshotWriter; WearOngoingService"
-sdk_start = "The SDK starts once, signed-out, in MainActivity (guarded by if (!sdk.isInitialized) and folding SdkResult<Unit> to log Err), with SdkConfig(hostAppVersion = BuildConfig.VERSION_NAME, languageTag = LanguageTag.parse(Locale.getDefault().toLanguageTag()).getOrElse { LanguageTag.parse(\"en-GB\").getOrElse { error(\"Invalid default language tag\") } }, isWear = true); no deviceToken is passed: the SDK restores its own stored token, so the watch never sees or holds it; the display-only auth gate drives WearAuth begin()/poll() and renders AuthState.DeviceCode (scannable QR for qrPayload + 8-char XXXX-XXXX userCode fallback, S-54) or AuthState.Pairing; a later token is adopted through Account.adoptCompanionToken, never a second initialize (S-52, S-54)"
-no_application_init = "{Project}WearApplication creates the notification channel and does NOT initialise the SDK; MainActivity owns the start"
+six_sdk_uses = "The six sanctioned uses of §3.3 and no other: initialize in MainActivity.kt's WearSdkStarter; SdkModule provision; the app-state gates; the release SdkForwardingLogger; WearSnapshotWriter; WearOngoingService"
+sdk_start = "The SDK starts once per process, signed-out, in MainActivity.kt's WearSdkStarter.start() (guarded by sdk.isInitialized and an AtomicBoolean so the activity and a cold-process flush worker never both call initialize, and folding SdkResult<Unit> to log Err), with SdkConfig(hostAppVersion = BuildConfig.VERSION_NAME, languageTag = LanguageTag.parse(Locale.getDefault().toLanguageTag()).getOrElse { LanguageTag.parse(\"en-GB\").getOrElse { error(\"Invalid default language tag\") } }, isWear = true); no deviceToken is passed: the SDK restores its own stored token, so the watch never sees or holds it; the display-only auth gate drives WearAuth begin()/poll() and renders AuthState.DeviceCode (scannable QR for qrPayload + 8-char XXXX-XXXX userCode fallback, S-54) or AuthState.Pairing; a later token is adopted through Account.adoptCompanionToken, never a second initialize (S-52, S-54)"
+no_application_init = "{Project}WearApplication creates the notification channel and does NOT initialise the SDK; MainActivity.kt's WearSdkStarter owns the start, called by the activity and the flush worker"
 one_service = "One foreground service, one ongoing notification, only for a RunId StartedHereStore records; a phone-started run keeps the phone's notification"
 snapshot_writer = "WearSnapshotWriter reads public models and writes :wear:core:data; it never writes text, PII or an amount"
 companion = "DataLayerCompanionTransport is pairing/settings only, compares the protocol version and never becomes the data path"
@@ -61,7 +62,7 @@ review = "A new SDK call in :wear:app is a §3.3 amendment, not a local injectio
 check = """
 ✅ Wiring only; no business rule, no feature screen, no money arithmetic?
 ✅ Exactly the six sanctioned SDK uses; no other SDK call?
-✅ The SDK starts once, signed-out, in MainActivity; the application does not start it?
+✅ The SDK starts once, signed-out, through MainActivity.kt's WearSdkStarter; the application does not start it?
 ✅ One foreground service and one notification, watch-started runs only?
 ✅ The manifest declares uses-feature, standalone, the one service and the locale helper, and removes phone-only components?
 ✅ The snapshot writer writes no text or PII; the companion is not the data path?
@@ -75,36 +76,18 @@ class {Project}WearApplication : Application() {
     override fun onCreate() {
         super.onCreate()
         createNotificationChannel()
-        // The SDK is NOT started here: MainActivity starts it once, signed-out.
+        // The SDK is NOT started here: MainActivity.kt's WearSdkStarter starts it once.
     }
 }
 
 @AndroidEntryPoint
 class MainActivity : AppCompatActivity() {           // AppCompat for the per-app-language delegate
-    @Inject lateinit var sdk: {Project}Sdk
-    @Inject lateinit var logger: Logger
+    @Inject internal lateinit var sdkStarter: WearSdkStarter
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        if (!sdk.isInitialized) {
-            val result = sdk.initialize(
-                this,
-                SdkConfig(
-                    hostAppVersion = BuildConfig.VERSION_NAME,
-                    languageTag = LanguageTag.parse(Locale.getDefault().toLanguageTag())
-                        .getOrElse {
-                            LanguageTag.parse("en-GB").getOrElse {
-                                error("Invalid default language tag")
-                            }
-                        },
-                    isWear = true,
-                ),
-            )   // use 1 of 6
-            if (result is Outcome.Err) {
-                logger.error(LogEvents.SDK_INIT_FAILED, WearLogField.ErrorCode(result.error.code))
-            }
-        }
+        sdkStarter.start()   // use 1 of 6; the snapshot flush worker calls the same start
         setContent { {Project}WearApp(appState = rememberWearAppState()) }
     }
 }

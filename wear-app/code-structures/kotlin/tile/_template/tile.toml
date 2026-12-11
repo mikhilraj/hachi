@@ -7,13 +7,15 @@ layer = "tile"
 description = """
 The watch's glanceable tile in `:wear:tile`, in three collaborators: `service/WearTileService.kt`
 (a `SuspendingTileService` that uses Hilt-injected ports and returns one `Tile`),
+`service/WearTileUpdate.kt` (`requestWearTileUpdate`, the one public call `:wear:app`'s snapshot
+writer makes after a write or a clear, wrapping `TileService.getUpdater(context).requestUpdate`),
 `layout/WearTileLayouts.kt` (the ProtoLayout builders for one state) and
 `state/WearTileState.kt` (the mapper from `WearSnapshot` to signed-out, empty, needs-you or clear).
 The tile reads the snapshot only: no core start, no SDK surface, no network, no feature and no
 `:wear:app`. It serves the request and returns; no coroutine outlives it.
 """
-kotlin_type = "service class + layout object + state mapper"
-file_pattern = "WearTileService.kt, WearTileLayouts.kt, WearTileState.kt"
+kotlin_type = "service class + update request function + layout object + state mapper"
+file_pattern = "WearTileService.kt, WearTileUpdate.kt, WearTileLayouts.kt, WearTileState.kt"
 source_set = "main"
 
 # ============================================================
@@ -66,6 +68,10 @@ public class WearTileService : SuspendingTileService() {
         requestParams: RequestBuilders.ResourcesRequest,
     ): Resources =
         Resources.Builder().setVersion(WearTileLayouts.RESOURCES_VERSION).build()
+}
+
+public fun requestWearTileUpdate(context: Context) {
+    androidx.wear.tiles.TileService.getUpdater(context).requestUpdate(WearTileService::class.java)
 }
 
 public sealed interface WearTileState {
@@ -181,6 +187,9 @@ notes = """
 starts a coroutine that outlives the request. The layout object is an `object` of pure builders, so
 a layout test can call it with a fixed snapshot and a device configuration. The service is the only
 class the system instantiates. Hilt injects the store, launch contract and clock at service creation.
+`requestWearTileUpdate(context)` is the module's one entry point for `:wear:app`: the snapshot writer
+calls it after every committed write and clear, so the app never imports `androidx.wear.tiles` and
+never needs the service's supertypes on its classpath; the tile itself schedules nothing.
 """
 
 # ============================================================
@@ -238,6 +247,12 @@ signature = "override suspend fun resourcesRequest(requestParams: RequestBuilder
 description = "Returns the versioned ProtoLayout Resources matching Tile.Builder().setResourcesVersion(...)"
 
 [[methods.common]]
+name = "requestWearTileUpdate"
+visibility = "public"
+signature = "fun requestWearTileUpdate(context: Context)"
+description = "Asks the system to request a fresh tile now: TileService.getUpdater(context).requestUpdate(WearTileService::class.java); :wear:app's WearSnapshotWriter calls it after every committed write and clear"
+
+[[methods.common]]
 name = "toWearTileState"
 visibility = "public"
 signature = "fun WearSnapshot.toWearTileState(): WearTileState"
@@ -260,7 +275,7 @@ lifecycle = "the service serves the request and returns; no coroutine outlives i
 time_budget = "read the cached snapshot and build the layout; never wait on the SDK, the network or a feature"
 state_source = "WearSnapshot from :wear:core:data only; the tile never starts the core or opens SQLCipher"
 tap = "a tap launches :wear:app with topLoanId (or fallback surface) through :wear:core:data's WearTileLaunchContract, implemented in :wear:app from :sdk:runtime's NotificationExtras so :wear:tile never declares :sdk:runtime"
-refresh = "the app requests an update after a snapshot write through TileService.getUpdater(context).requestUpdate(...); the tile schedules nothing"
+refresh = "the app requests an update after every snapshot write and clear through requestWearTileUpdate(context), this module's wrapper of TileService.getUpdater(context).requestUpdate(WearTileService::class.java); the tile schedules nothing"
 what_it_never_does = "no core start, no SDK surface, no network, no feature, no :wear:app, no second component, no periodic refresh"
 
 # ============================================================
@@ -345,7 +360,7 @@ Konsist `WearSurfacesTest` is the second.
 
 [imports.rules]
 no_core = "the tile imports the snapshot, store and launch contract from :wear:core:data and Clock from :sdk:kernel"
-no_feature = "the tile imports no feature and no :wear:app; the app requests its update, the tile never calls it"
+no_feature = "the tile imports no feature and no :wear:app; the app requests its update through requestWearTileUpdate(context), the tile never calls the app"
 no_network = "no HTTP, socket, Play services or WorkManager import"
 no_coroutine = "no coroutine outlives the request; the one read is bounded by the request"
 resources = "tile strings use the tile_ prefix; the preview is a vector drawable"
@@ -398,6 +413,80 @@ words; `Service Contract:`, `Lifecycle:` and `What It Never Does:` at thirty.
 # ============================================================
 [examples]
 output_example = """
+// android/wear/tile/src/main/kotlin/{project_package_path}/wear/tile/service/WearTileUpdate.kt
+/*
+# Wear Tile Update
+The one call :wear:app makes into the tile module: after the snapshot writer commits a write or a
+clear, it asks the system to request a fresh tile, so the tile on the watch face matches the cache
+instead of waiting for the system's own refresh floor. The request is only a hint the system may
+coalesce; the tile still renders from the snapshot alone. Keeping the call here keeps every
+androidx.wear.tiles import inside this module, and the app never sees the service's supertypes.
+
+## Provides
+- `requestWearTileUpdate(context)`: one update request for the watch's tile service
+
+## Architecture Layer: Tile
+Tile: the tiles update API over the service class only; no Compose, SDK runtime or feature import.
+
+## Bounded Context: tile
+tile, package {project_package}.wear.tile.service; this file's own declarations only.
+
+## Gradle Project
+:wear:tile
+
+## Team: AI Developer
+
+Created_on: 11th-Dec-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Android Platform Lead
+Related_tickets: N/A
+*/
+
+package {project_package}.wear.tile.service
+
+import android.content.Context
+
+/**
+ * Asks the system to request a fresh tile from the watch's tile service now.
+ *
+ * Purpose: The tile reads the snapshot only when the system asks for a tile, so a written or
+ * cleared snapshot would otherwise stay invisible until the system's next refresh. The snapshot
+ * writer in `:wear:app` calls this after every committed write and clear; it wraps
+ * `TileService.getUpdater(context).requestUpdate` for `WearTileService`, so the app never imports
+ * the tiles library. The system may coalesce or delay the request; nothing waits for it.
+ *
+ * Parameters:
+ * - `context`: any context of the app process; the updater keeps only the application context
+ *
+ * Returns: Unit; the system calls `tileRequest` again when it chooses to honour the request.
+ *
+ * Tile State: Unchanged here; the next tile request maps the newly written snapshot to its one
+ * state.
+ *
+ * Tap Target: Unchanged here; the refreshed tile keeps the tap target the layout builders set.
+ *
+ * Generics: None
+ *
+ * Created_on: 11th-Dec-2026
+ * Created_by: Rusty
+ * Updated_on: N/A
+ * Updated_by: N/A
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Android Platform Lead
+ * Related_tickets: N/A
+ */
+
+public fun requestWearTileUpdate(context: Context) {
+    androidx.wear.tiles.TileService
+        .getUpdater(context)
+        .requestUpdate(WearTileService::class.java)
+}
+
 // android/wear/tile/src/main/kotlin/{project_package_path}/wear/tile/state/WearTileState.kt
 /*
 # Wear Tile State

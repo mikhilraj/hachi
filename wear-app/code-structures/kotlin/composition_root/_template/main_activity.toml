@@ -9,13 +9,15 @@ description = """
 `MainActivity.kt` and `navigation/IntentRouting.kt` in `{project_package}.wear.app`: the one activity
 of the watch and the router for a tile or notification tap. The activity is an `AppCompatActivity`
 for the AppCompat per-app-language delegate below API 33 (the L-58 mechanism), starts the core once,
-signed-out, sets the root composable and lets the auth gate drive the SDK's pairing and device-code
+signed-out, through the file's `WearSdkStarter` (which the snapshot flush worker also calls in a cold
+process), asks once for `POST_NOTIFICATIONS`, keeps the tile's snapshot following the SDK while it
+is started, sets the root composable and lets the auth gate drive the SDK's pairing and device-code
 methods. The SDK restores its own stored token at start, so the watch passes no `deviceToken`;
 `isWear = true` is the watch's one config (`wear-app.md` §9a.9, S-52). `IntentRouting` accepts ids only:
 a tile tap carries `topLoanId`, a notification carries its `RunId` or `LoanId`, and no extra is a
 URL, a payload or a token.
 """
-kotlin_type = "class (Activity) + object (intent routing)"
+kotlin_type = "class (Activity) + class (the SDK starter) + object (intent routing)"
 file_pattern = "MainActivity.kt, navigation/IntentRouting.kt"
 source_set = "main"
 
@@ -40,44 +42,27 @@ no_business_logic = true
 # ============================================================
 [template]
 visibility = "public"
-name_pattern = "MainActivity, IntentRouting"
+name_pattern = "MainActivity, WearSdkStarter, IntentRouting"
 mutability = "immutable"         # the activity holds no mutable state of its own
 body = """
 @AndroidEntryPoint
 public class MainActivity : AppCompatActivity() {
 
-    @Inject lateinit var sdk: {Project}Sdk
-    @Inject lateinit var logger: Logger
+    @Inject internal lateinit var sdkStarter: WearSdkStarter
     @Inject internal lateinit var snapshotWriter: WearSnapshotWriter
 
     private var launchRequest by mutableStateOf<WearLaunchRequest?>(null)
 
+    private val notificationPermission =
+        registerForActivityResult(ActivityResultContracts.RequestPermission()) {}
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        // The one SDK start: signed-out; guarded so Activity recreation never triggers Conflict.
-        if (!sdk.isInitialized) {
-            when (
-                val result = sdk.initialize(
-                    this,
-                    SdkConfig(
-                        hostAppVersion = BuildConfig.VERSION_NAME,
-                        languageTag = LanguageTag.parse(Locale.getDefault().toLanguageTag())
-                            .getOrElse {
-                                LanguageTag.parse("en-GB").getOrElse {
-                                    error("Invalid default language tag")
-                                }
-                            },
-                        isWear = true,
-                    ),
-                )
-            ) {
-                is Outcome.Ok -> Unit
-                is Outcome.Err -> logger.error(
-                    LogEvents.SDK_INIT_FAILED,
-                    WearLogField.ErrorCode(result.error.code),
-                )
-            }
+        sdkStarter.start()
+        if (savedInstanceState == null) requestNotificationPermission()
+        lifecycleScope.launch {
+            repeatOnLifecycle(Lifecycle.State.STARTED) { snapshotWriter.followApprovals() }
         }
         // A recreation restores the pending request it saved, never re-routing the current intent.
         launchRequest = if (savedInstanceState == null) {
@@ -110,6 +95,13 @@ public class MainActivity : AppCompatActivity() {
         snapshotWriter.requestFlush()
     }
 
+    private fun requestNotificationPermission() {
+        val needed = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) !=
+            PackageManager.PERMISSION_GRANTED
+        if (needed) notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
+    }
+
     private fun onLaunchRequestHandled() {
         launchRequest = null
         setIntent(IntentRouting.withoutRoutingExtras(intent))
@@ -117,6 +109,41 @@ public class MainActivity : AppCompatActivity() {
 }
 
 private const val KEY_PENDING_LAUNCH: String = "wear_pending_launch"
+
+@Singleton
+internal class WearSdkStarter @Inject constructor(
+    @ApplicationContext private val context: Context,
+    private val sdk: {Project}Sdk,
+    private val logger: Logger,
+) {
+    private val attempted = AtomicBoolean(false)
+
+    // The one SDK start: signed-out, once per process, whichever entry point reaches it first.
+    fun start() {
+        if (sdk.isInitialized || !attempted.compareAndSet(false, true)) return
+        when (
+            val result = sdk.initialize(
+                context,
+                SdkConfig(
+                    hostAppVersion = BuildConfig.VERSION_NAME,
+                    languageTag = LanguageTag.parse(Locale.getDefault().toLanguageTag())
+                        .getOrElse {
+                            LanguageTag.parse("en-GB").getOrElse {
+                                error("Invalid default language tag")
+                            }
+                        },
+                    isWear = true,
+                ),
+            )
+        ) {
+            is Outcome.Ok -> Unit
+            is Outcome.Err -> logger.error(
+                LogEvents.SDK_INIT_FAILED,
+                WearLogField.ErrorCode(result.error.code),
+            )
+        }
+    }
+}
 
 public sealed interface WearLaunchRequest {
     public data class OpenRun(public val runId: RunId) : WearLaunchRequest
@@ -190,10 +217,16 @@ internal object IntentRouting {
 }
 """
 notes = """
-The activity has one injected field, the SDK object, because it is the one place the core starts.
-`onCreate` starts the core once, signed-out, and composes the root; it holds no navigation
-state and no screen. A second `initialize` call or an SDK start in the application is the defect
-`WearSdkAccessTest` looks for. `IntentRouting` is an object of pure functions: it reads the intent's
+`MainActivity.kt` is the one place the core starts: its `WearSdkStarter` holds the app's only
+`initialize` call behind an atomic once-per-process flag, and both `MainActivity.onCreate` and the
+snapshot flush worker in a cold WorkManager process call `start()`, so whichever runs first starts
+the core and the other returns at once. `onCreate` starts the core, asks once for
+`POST_NOTIFICATIONS` on API 33 and later through `ActivityResultContracts.RequestPermission` (the
+ongoing run's notification needs it; a refusal only hides that notification), keeps
+`WearSnapshotWriter.followApprovals()` running with `repeatOnLifecycle(STARTED)` so the tile's
+snapshot follows the SDK while the app is in the foreground, and composes the root; it holds no
+navigation state and no screen. A second `initialize` call site or an SDK start in the application
+is the defect `WearSdkAccessTest` looks for. `IntentRouting` is an object of pure functions: it reads the intent's
 extras keys, validates each id as a kernel id and returns one sealed `WearLaunchRequest` (or null),
 accepting no other payload. `onCreate` and `onNewIntent` both call it, so the launch intent and every
 later tap pass the same validator. The activity retains the one request in Compose state until the
@@ -233,10 +266,11 @@ because the activity is platform-constructed. `IntentRouting` takes none: it is 
 [properties]
 visibility = "private for the activity's state; internal for the routing keys"
 mutability = "lateinit var for the three injected fields; one private Compose state var for the retained launch request"
-sdk = "lateinit var sdk: {Project}Sdk and lateinit var logger: Logger - used only for the guarded one-time initialize and logging synchronous Err"
+sdk_starter = "internal lateinit var sdkStarter: WearSdkStarter - the process's one guarded SDK start, called first in onCreate; WearSdkStarter (same file) holds the only initialize call, its {Project}Sdk and Logger, and an AtomicBoolean so the activity and a cold-process flush worker never both start the core"
+notification_permission = "private val notificationPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) {} - the one POST_NOTIFICATIONS request on API 33 and later, launched on a fresh launch when the permission is not granted"
 extras = "the tile and notification extras keys come from :sdk:runtime constants; no key is spelled inline"
 launch_request = "private var launchRequest by mutableStateOf<WearLaunchRequest?>(null) - the validated tap the shell has not consumed; set by onCreate (from the launch intent, or on recreation from the request onSaveInstanceState saved under KEY_PENDING_LAUNCH) and onNewIntent through IntentRouting, cleared by onLaunchRequestHandled"
-snapshot_writer = "internal lateinit var snapshotWriter: WearSnapshotWriter - used only by onStop to request the one deferred snapshot flush"
+snapshot_writer = "internal lateinit var snapshotWriter: WearSnapshotWriter - followApprovals() runs under repeatOnLifecycle(STARTED) so the snapshot follows the SDK in the foreground, and onStop requests the one deferred snapshot flush"
 notes = """
 The activity's one var of its own is the retained launch request. The intent's data is validated by
 `IntentRouting` in `onCreate` and `onNewIntent` and handed to the root; the nav host consumes it once
@@ -255,7 +289,7 @@ constructor = "platform-constructed; no constructor parameter"
 name = "onCreate"
 visibility = "public"
 signature = "override fun onCreate(savedInstanceState: Bundle?)"
-description = "Enables edge-to-edge, starts the SDK once signed-out with BuildConfig.VERSION_NAME, routes the launch intent through IntentRouting.route (or, on recreation, restores the pending request saved under KEY_PENDING_LAUNCH through IntentRouting.fromExtras) and sets the root composable with the retained request"
+description = "Enables edge-to-edge, starts the SDK through WearSdkStarter.start() (once per process, signed-out, with BuildConfig.VERSION_NAME), requests POST_NOTIFICATIONS on a fresh launch on API 33 and later, keeps WearSnapshotWriter.followApprovals() running while STARTED, routes the launch intent through IntentRouting.route (or, on recreation, restores the pending request saved under KEY_PENDING_LAUNCH through IntentRouting.fromExtras) and sets the root composable with the retained request"
 
 [[methods.common]]
 name = "onSaveInstanceState"
@@ -267,13 +301,19 @@ description = "Saves the unconsumed launch request as its own routing extras und
 name = "onStop"
 visibility = "public"
 signature = "override fun onStop()"
-description = "Requests the one deferred snapshot flush through WearSnapshotWriter.requestFlush() as the member leaves the app"
+description = "Requests the one deferred snapshot flush through WearSnapshotWriter.requestFlush() as the member leaves the app; the foreground follow stops with the started state"
 
 [[methods.common]]
 name = "onNewIntent"
 visibility = "public"
 signature = "override fun onNewIntent(intent: Intent)"
 description = "Sets the new intent and routes it through the same IntentRouting.route validator; a valid request replaces the pending one"
+
+[[methods.common]]
+name = "start"
+visibility = "internal"
+signature = "fun WearSdkStarter.start()"
+description = "The app's one initialize call: returns at once when the SDK is initialised or another caller holds the AtomicBoolean start flag, otherwise starts the SDK signed-out with SdkConfig(hostAppVersion = BuildConfig.VERSION_NAME, languageTag, isWear = true) and logs a synchronous Err by code; MainActivity.onCreate and WearSnapshotFlushWorker.doWork call it"
 
 [[methods.common]]
 name = "route"
@@ -305,12 +345,15 @@ description = "A copy of the intent without the three routing extras; the activi
 [params]
 window = "enableEdgeToEdge(); the theme draws the black background and the scaffold applies the insets"
 locale = "AppCompatDelegate.setApplicationLocales is offered through the shell's language control; the activity is AppCompatActivity so the delegate exists below API 33 (L-58)"
-sdk_start = "sdk.initialize(this, SdkConfig(hostAppVersion = BuildConfig.VERSION_NAME, languageTag = LanguageTag.parse(Locale.getDefault().toLanguageTag()).getOrElse { LanguageTag.parse(\"en-GB\").getOrElse { error(\"Invalid default language tag\") } }, isWear = true)); exactly once, signed-out, in onCreate; no deviceToken, because the SDK restores its own stored token (S-52)"
+sdk_start = "WearSdkStarter.start(): sdk.initialize(context, SdkConfig(hostAppVersion = BuildConfig.VERSION_NAME, languageTag = LanguageTag.parse(Locale.getDefault().toLanguageTag()).getOrElse { LanguageTag.parse(\"en-GB\").getOrElse { error(\"Invalid default language tag\") } }, isWear = true)) exactly once per process, signed-out, from onCreate or from the flush worker in a cold process; no deviceToken, because the SDK restores its own stored token (S-52)"
+notification_permission = "registerForActivityResult(ActivityResultContracts.RequestPermission()) launched for Manifest.permission.POST_NOTIFICATIONS on a fresh launch when Build.VERSION.SDK_INT >= TIRAMISU and checkSelfPermission is not granted; the request lives here and never in a screen (screens.toml [dependency_injection])"
+snapshot_follow = "lifecycleScope.launch { repeatOnLifecycle(Lifecycle.State.STARTED) { snapshotWriter.followApprovals() } }: the foreground snapshot write design-rules/data/snapshot.toml [snapshot_rules] writer requires"
 root = "setContent { {Project}WearApp(appState = rememberWearAppState()) }"
 auth_gate = "the root composable renders the gate from {Project}WearAppState; the activity never branches on auth state"
 notes = """
-The four parameters are the activity's whole contract. It does not collect the SDK state, does not
-decide whether to show a screen and does not route a deep link beyond the two id extras. The
+The parameters are the activity's whole contract. It does not collect the SDK state itself (the
+snapshot writer follows it), does not decide whether to show a screen and does not route a deep
+link beyond the two id extras. The
 activity is recreated by the platform; `rememberWearAppState` rebuilds the nav state from the SDK
 and the preferences.
 """
@@ -334,12 +377,13 @@ rejected_extras = "a routing key whose value is rejected (an unparsable id or an
 # DEPENDENCY INJECTION
 # ============================================================
 [dependency_injection]
-style = "@AndroidEntryPoint; field injection of the SDK object only"
-provided_in = ":wear:app/di/SdkModule provides the surfaces and state; the SDK object is the one thing the activity injects directly, for the start"
+style = "@AndroidEntryPoint; field injection of WearSdkStarter and WearSnapshotWriter; WearSdkStarter takes the SDK object by @Inject constructor"
+provided_in = ":wear:app/di/SdkModule provides the surfaces, the state and the SDK object; WearSdkStarter, in this file, is the only class that injects the object, for the start"
 notes = """
-The activity injects the SDK object because §3.3 use 1 is the start. Everything else the shell needs
-is injected into the ViewModels, the app state or the services. The activity never injects a surface,
-a repository or a feature.
+`MainActivity.kt` names the SDK object because §3.3 use 1 is the start, and its `WearSdkStarter` is
+the one injection point, shared by the activity and the flush worker. Everything else the shell
+needs is injected into the ViewModels, the app state or the services. The activity never injects a
+surface, a repository or a feature.
 """
 
 # ============================================================
@@ -350,9 +394,14 @@ stdlib = []
 compose = [
     "androidx.activity.compose.setContent",
     "androidx.activity.enableEdgeToEdge",
+    "androidx.activity.result.contract.ActivityResultContracts",
     "androidx.compose.runtime.getValue",
     "androidx.compose.runtime.mutableStateOf",
     "androidx.compose.runtime.setValue",
+    "androidx.lifecycle.Lifecycle",
+    "androidx.lifecycle.lifecycleScope",
+    "androidx.lifecycle.repeatOnLifecycle",
+    "kotlinx.coroutines.launch",
 ]
 first_party = [
     "{project_package}.sdk.NotificationExtras",
@@ -375,12 +424,19 @@ first_party = [
     "{project_package}.wear.app.snapshot.WearSnapshotWriter",
 ]
 external = [
+    "android.Manifest",
+    "android.content.Context",
     "android.content.Intent",
+    "android.content.pm.PackageManager",
+    "android.os.Build",
     "android.os.Bundle",
     "androidx.appcompat.app.AppCompatActivity",
     "dagger.hilt.android.AndroidEntryPoint",
+    "dagger.hilt.android.qualifiers.ApplicationContext",
     "java.util.Locale",
+    "java.util.concurrent.atomic.AtomicBoolean",
     "javax.inject.Inject",
+    "javax.inject.Singleton",
 ]
 forbidden = [
     "a second SDK initialize call",
@@ -389,12 +445,14 @@ forbidden = [
     "a token, a payload object or a JSON extra",
 ]
 notes = """
-The activity imports the root composable, the SDK object and config, the router and its sealed
-`WearLaunchRequest`; the router imports the two id types it validates and the SDK's extras keys. It imports no feature and no surface: the shell's root does the composition.
+The activity imports the root composable, the SDK object and config (for `WearSdkStarter`), the
+router and its sealed `WearLaunchRequest`, the snapshot writer, the lifecycle scope and the
+permission contract; the router imports the two id types it validates and the SDK's extras keys. It
+imports no feature and no surface: the shell's root does the composition.
 """
 
 [imports.rules]
-sdk_start = "the SDK object and SdkConfig are imported only here; no other file calls initialize"
+sdk_start = "the SDK object and SdkConfig are imported only here; WearSdkStarter.start() is the one initialize call, and the flush worker reaches it through its entry point"
 routing = "the extras keys come from :sdk:runtime; the router imports the two id types it validates"
 no_feature = "the activity imports the shell's root composable, never a feature's screen"
 no_payload = "an extra is an id or a destination name, never a URL, a token or an object"
@@ -448,19 +506,21 @@ output_example = """
 // android/wear/app/src/main/kotlin/{project_package_path}/wear/app/MainActivity.kt
 /*
 # Main Activity
-The watch's one activity. It is an AppCompatActivity so the AppCompat per-app-language delegate
-exists below API 33, it starts the core once signed-out, and it sets the root composable. Both the
-launch intent and every later intent pass through `IntentRouting.route`; the validated request is
-retained, across recreation too, until the shell's auth gate and nav host are ready, then consumed
-exactly once. The auth gate is the root's, not the activity's.
+The watch's one activity and the process's one SDK start. The activity is an AppCompatActivity so
+the AppCompat per-app-language delegate exists below API 33; it starts the core through
+WearSdkStarter, asks once for the notification permission, keeps the tile's snapshot following the
+SDK while it is started, and sets the root composable. Every intent passes through
+`IntentRouting.route`; the validated request is retained, across recreation too, until the shell's
+auth gate and nav host are ready, then consumed exactly once. The auth gate is the root's.
 
 ## Window & Locale Set-up
 Edge-to-edge is enabled; the black theme draws the window and the scaffold applies the insets. The
 AppCompat delegate lets the shell change the UI locale, and AGP generates the locale config.
 
 ## SDK Start
-One `sdk.initialize` call in `onCreate`, signed-out, guarded by `isInitialized` so a recreated
-activity never starts it twice, with the build's version name.
+WearSdkStarter holds the one `sdk.initialize` call, signed-out, with the build's version name. The
+activity's `onCreate` and the snapshot flush worker in a cold process both call `start()`; an
+atomic flag lets the first caller in, so the SDK never starts twice in one process.
 
 ## Auth Gate
 The activity leaves it to `{Project}WearApp`, which gates on the SDK-backed session check and shows
@@ -476,8 +536,8 @@ app
 
 Created_on: 5th-Nov-2026
 Created_by: Rusty
-Updated_on: N/A
-Updated_by: N/A
+Updated_on: 11th-Dec-2026
+Updated_by: Rusty
 Reviewed_by: Tech Lead
 Review_date: N/A
 Domain_expert: Android Platform Lead
@@ -486,15 +546,25 @@ Related_tickets: N/A
 
 package {project_package}.wear.app
 
+import android.Manifest
+import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Build
 import android.os.Bundle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.repeatOnLifecycle
 import dagger.hilt.android.AndroidEntryPoint
+import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.launch
 import {project_package}.sdk.{Project}Sdk
 import {project_package}.sdk.kernel.models.types.primitives.LanguageTag
 import {project_package}.sdk.kernel.models.types.results.Outcome
@@ -510,24 +580,25 @@ import {project_package}.wear.core.common.logging.LogEvents
 import {project_package}.wear.core.common.logging.Logger
 import {project_package}.wear.core.common.logging.WearLogField
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
 import javax.inject.Inject
+import javax.inject.Singleton
 
 /**
  * The watch's launcher activity.
  *
- * Purpose: Starts the app in the one order that is safe. It starts the core exactly once,
- * signed-out, with the build's version name as `hostAppVersion`, which the convention plugin sets
- * from the shared catalog, so the SDK's validator never sees an empty version. It routes the launch
- * intent and every later intent through `IntentRouting.route` and retains the one validated
- * request, saving it across recreation, until the shell can navigate, then forgets it. The start
- * carries `SdkConfig.isWear = true` (S-52); the SDK restores its own stored token, so the watch
- * passes no `deviceToken`. The activity is an `AppCompatActivity` for the per-app-language delegate
- * (L-58).
+ * Purpose: Starts the app in the one order that is safe. It starts the core through the one
+ * guarded `WearSdkStarter`, so a recreation or a flush worker that got there first never starts
+ * it twice, asks once for `POST_NOTIFICATIONS` on API 33 and later so the ongoing run's
+ * notification can show, and while it is started lets the snapshot writer follow the SDK's
+ * approvals, so the tile matches the SDK whenever the app is in the foreground. It routes the
+ * launch intent and every later intent through `IntentRouting.route` and retains the one validated
+ * request, saving it across recreation, until the shell can navigate, then forgets it. The
+ * activity is an `AppCompatActivity` for the per-app-language delegate (L-58).
  *
  * Wiring:
- * - `sdk`: the SDK entry object, field-injected for the one guarded start
- * - `logger`: the app logger, which records a synchronous start failure by code
- * - `snapshotWriter`: the snapshot writer whose deferred flush `onStop` requests
+ * - `sdkStarter`: the process's one guarded SDK start, called first in `onCreate`
+ * - `snapshotWriter`: the snapshot writer the foreground follow and `onStop`'s flush use
  *
  * Provides:
  * - The root composition: `{Project}WearApp` with the remembered app state
@@ -535,13 +606,14 @@ import javax.inject.Inject
  *
  * State Held:
  * - `launchRequest`: the validated tile or notification request not yet consumed
+ * - `notificationPermission`: the registered launcher of the one permission request
  *
  * Lifecycle: Created by the platform; an unconsumed request is saved in `onSaveInstanceState` and
- * restored on recreation, independently of the activity's current intent, and a consumed one is
- * forgotten and its routing extras removed, so it never repeats.
+ * restored on recreation, independently of the activity's current intent; the snapshot follow runs
+ * between `onStart` and `onStop` and is cancelled with the activity.
  *
- * Threading: Main thread only: the platform calls every override there, and the SDK start returns
- * synchronously after moving its own work off the main thread.
+ * Threading: Main thread only: the platform calls every override there, the SDK start returns
+ * after moving its own work off the main thread, and the follow suspends on the lifecycle scope.
  *
  * Implements: N/A
  *
@@ -549,8 +621,8 @@ import javax.inject.Inject
  *
  * Created_on: 5th-Nov-2026
  * Created_by: Rusty
- * Updated_on: N/A
- * Updated_by: N/A
+ * Updated_on: 11th-Dec-2026
+ * Updated_by: Rusty
  * Reviewed_by: Tech Lead
  * Review_date: N/A
  * Domain_expert: Android Platform Lead
@@ -559,47 +631,48 @@ import javax.inject.Inject
 
 @AndroidEntryPoint
 public class MainActivity : AppCompatActivity() {
-    /** The SDK entry object Hilt injects, read only by the one guarded start; the {Project}Sdk
-     * object from SdkModule; used on the main thread; lateinit, set once by Hilt */
-    @Inject lateinit var sdk: {Project}Sdk
+    /** The process's one guarded SDK start, which onCreate calls first; the WearSdkStarter
+     * singleton Hilt injects; called on the main thread; lateinit, set once by Hilt */
+    @Inject internal lateinit var sdkStarter: WearSdkStarter
 
-    /** The app logger Hilt injects, which records a failed SDK start by its code; a Logger bound by
-     * AppModule; called on the main thread; lateinit, set once by Hilt */
-    @Inject lateinit var logger: Logger
-
-    /** The snapshot writer Hilt injects, through which onStop requests the flush; the process
+    /** The snapshot writer the foreground follow and onStop's flush request go through; the process
      * WearSnapshotWriter singleton; called on the main thread; lateinit, set once by Hilt */
     @Inject internal lateinit var snapshotWriter: WearSnapshotWriter
 
     /** The validated tap request the shell has not consumed yet; null when there is none. */
     private var launchRequest by mutableStateOf<WearLaunchRequest?>(null)
 
+    /** The one notification-permission request; a refusal only hides the run's notification. */
+    private val notificationPermission =
+        registerForActivityResult(ActivityResultContracts.RequestPermission()) {}
+
     /**
-     * Starts the core once, routes the launch intent and sets the root composition.
+     * Starts the core once, keeps the snapshot following the SDK and sets the root composition.
      *
-     * Purpose: The activity's one start-up path. It enables edge-to-edge, starts the SDK exactly
-     * once with the build's version name and the device language, logging a synchronous failure by
-     * code, then routes the launch intent through the same validator `onNewIntent` uses, or on a
-     * recreation restores the request it saved, and sets the root composable with the retained
-     * request and the callback that consumes it once.
+     * Purpose: The activity's one start-up path. It enables edge-to-edge, starts the SDK through
+     * the one guarded start, asks for the notification permission on a fresh launch, and keeps
+     * the snapshot writer following the SDK's approvals while the activity is started. It then
+     * routes the launch intent through the same validator `onNewIntent` uses, or on a recreation
+     * restores the request it saved, and sets the root composable with the retained request.
      *
      * Parameters:
      * - `savedInstanceState`: the platform's saved state, holding only a pending request's ids
      *
      * Returns: Unit; the platform drives the rest of the lifecycle.
      *
-     * State Changes: Starts the SDK when it is not started and sets `launchRequest`.
+     * State Changes: Starts the SDK when it is not started, launches the follow and sets
+     * `launchRequest`.
      *
-     * Threading: Main thread, called by the platform.
+     * Threading: Main thread, called by the platform; the follow runs on the lifecycle scope.
      *
-     * Errors: A synchronous start `Err` is logged by code; the gate shows the failure state.
+     * Errors: A synchronous start `Err` is logged by the starter; the gate shows the failure state.
      *
      * Generics: None
      *
      * Created_on: 5th-Nov-2026
      * Created_by: Rusty
-     * Updated_on: N/A
-     * Updated_by: N/A
+     * Updated_on: 11th-Dec-2026
+     * Updated_by: Rusty
      * Reviewed_by: Tech Lead
      * Review_date: N/A
      * Domain_expert: Android Platform Lead
@@ -609,34 +682,11 @@ public class MainActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-
-        // The one SDK start: signed-out; guarded against Activity recreation (e.g. locale change).
-        if (!sdk.isInitialized) {
-            when (
-                val result =
-                    sdk.initialize(
-                        this,
-                        SdkConfig(
-                            hostAppVersion = BuildConfig.VERSION_NAME,
-                            languageTag =
-                                LanguageTag
-                                    .parse(Locale.getDefault().toLanguageTag())
-                                    .getOrElse {
-                                        LanguageTag.parse("en-GB").getOrElse {
-                                            error("Invalid default language tag")
-                                        }
-                                    },
-                            isWear = true,
-                        ),
-                    )
-            ) {
-                is Outcome.Ok -> Unit
-                is Outcome.Err ->
-                    logger.error(
-                        LogEvents.SDK_INIT_FAILED,
-                        WearLogField.ErrorCode(result.error.code),
-                    )
-            }
+        sdkStarter.start()
+        if (savedInstanceState == null) requestNotificationPermission()
+        // While started, every change of the SDK's approvals rewrites the tile's snapshot.
+        lifecycleScope.launch {
+            repeatOnLifecycle(Lifecycle.State.STARTED) { snapshotWriter.followApprovals() }
         }
 
         // A recreation restores the pending request it saved, never re-routing the current intent.
@@ -732,10 +782,10 @@ public class MainActivity : AppCompatActivity() {
     /**
      * Requests the one deferred snapshot flush as the member leaves the app.
      *
-     * Purpose: The tile reads the derived snapshot without starting the core, so the watch asks
-     * WorkManager for the one sanctioned flush when the activity stops. The request is unique and
-     * runs only while the watch is charging on unmetered Wi-Fi, so leaving and reopening the app
-     * never queues a second flush, and the writer's sign-out cancels it. No SDK call runs here.
+     * Purpose: The foreground follow stops with the activity, so the watch asks WorkManager for
+     * the one sanctioned flush when the activity stops. The request is unique and runs only while
+     * the watch is charging on unmetered Wi-Fi, so leaving and reopening the app never queues a
+     * second flush, and the writer's sign-out cancels it. No SDK call runs here.
      *
      * Parameters:
      * - None: the platform calls it when the activity is no longer visible
@@ -752,8 +802,8 @@ public class MainActivity : AppCompatActivity() {
      *
      * Created_on: 5th-Nov-2026
      * Created_by: Rusty
-     * Updated_on: N/A
-     * Updated_by: N/A
+     * Updated_on: 11th-Dec-2026
+     * Updated_by: Rusty
      * Reviewed_by: Tech Lead
      * Review_date: N/A
      * Domain_expert: Android Platform Lead
@@ -765,6 +815,15 @@ public class MainActivity : AppCompatActivity() {
         snapshotWriter.requestFlush()
     }
 
+    /** Asks for POST_NOTIFICATIONS on API 33 and later when not granted yet, once per launch. */
+    private fun requestNotificationPermission() {
+        val needed =
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) !=
+                PackageManager.PERMISSION_GRANTED
+        if (needed) notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
+    }
+
     /** Forgets the consumed request and strips its extras so a recreation cannot replay it. */
     private fun onLaunchRequestHandled() {
         launchRequest = null
@@ -774,6 +833,127 @@ public class MainActivity : AppCompatActivity() {
 
 /** The saved-state key under which a pending launch request's routing extras survive. */
 private const val KEY_PENDING_LAUNCH: String = "wear_pending_launch"
+
+/**
+ * The process's one SDK start.
+ *
+ * Purpose: The core starts once per process, signed-out, with the build's version name and the
+ * device language, from whichever entry point reaches it first: the activity when the member opens
+ * the app, or the snapshot flush worker when WorkManager starts a cold process to run it. An atomic
+ * flag lets exactly one caller in and a started SDK is left alone, so neither a recreated activity
+ * nor a concurrent flush calls `initialize` again and gets `Conflict`. The start carries
+ * `SdkConfig.isWear = true` (S-52); the SDK restores its own stored token, so no `deviceToken` is
+ * passed.
+ *
+ * Wiring:
+ * - `context`: the application context the SDK keeps for the whole process
+ * - `sdk`: the SDK entry object; this class holds the app's one `initialize` call
+ * - `logger`: the app logger, which records a synchronous start failure by its code
+ *
+ * Provides:
+ * - `start()`: the one guarded start, safe from any entry point and any thread
+ *
+ * State Held:
+ * - `attempted`: set by the first caller, so the SDK is asked to start at most once
+ *
+ * Lifecycle: A Hilt `@Singleton` for the app process, built on its first injection; process death
+ * drops it with the SDK.
+ *
+ * Threading: Safe from any thread: the flag is atomic, and `initialize` does only fast local work
+ * before it moves the core's start-up off the calling thread.
+ *
+ * Implements: N/A; the activity and the flush worker share it, and no port stands in front of it.
+ *
+ * Generics: None
+ *
+ * Created_on: 11th-Dec-2026
+ * Created_by: Rusty
+ * Updated_on: N/A
+ * Updated_by: N/A
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Android Platform Lead
+ * Related_tickets: N/A
+ */
+
+@Singleton
+internal class WearSdkStarter
+    @Inject
+    constructor(
+        /** The application context handed to the SDK at its start; a Context Hilt injects as
+         * @ApplicationContext; read on the caller's thread; never null, the process's own */
+        @ApplicationContext private val context: Context,
+        /** The SDK entry object whose initialize runs here and nowhere else; the {Project}Sdk
+         * object from SdkModule; called under the start flag; never null, one per process */
+        private val sdk: {Project}Sdk,
+        /** The app logger that records a refused start by its registry code; a Logger bound by
+         * AppModule; called on the caller's thread; never null, one per process */
+        private val logger: Logger,
+    ) {
+        /** Set by the first caller of start(), so initialize runs at most once per process. */
+        private val attempted = AtomicBoolean(false)
+
+        /**
+         * Starts the SDK once for this process; every later call returns at once.
+         *
+         * Purpose: The app's only `initialize` call. It returns at once when the SDK is already
+         * started or another caller is starting it, so the activity and a cold-process flush worker
+         * can both call it first. Otherwise it starts the SDK signed-out with the build's version
+         * name, the device language (en-GB when the device tag is not one) and `isWear = true`, and
+         * logs a synchronous refusal by its code; the asynchronous outcome is the SDK's state.
+         *
+         * Parameters:
+         * - None: the context, the entry object and the logger are the starter's own
+         *
+         * Returns: Unit; a surface call made afterwards waits for the SDK to be ready.
+         *
+         * State Changes: Sets `attempted` and starts the SDK on the first call in a process.
+         *
+         * Threading: Any thread; the flag decides the one caller, and the start never blocks.
+         *
+         * Errors: A synchronous start `Err` is logged by code; the gates show the failure state.
+         *
+         * Generics: None
+         *
+         * Created_on: 11th-Dec-2026
+         * Created_by: Rusty
+         * Updated_on: N/A
+         * Updated_by: N/A
+         * Reviewed_by: Tech Lead
+         * Review_date: N/A
+         * Domain_expert: Android Platform Lead
+         * Related_tickets: N/A
+         */
+
+        fun start() {
+            if (sdk.isInitialized || !attempted.compareAndSet(false, true)) return
+            when (
+                val result =
+                    sdk.initialize(
+                        context,
+                        SdkConfig(
+                            hostAppVersion = BuildConfig.VERSION_NAME,
+                            languageTag =
+                                LanguageTag
+                                    .parse(Locale.getDefault().toLanguageTag())
+                                    .getOrElse {
+                                        LanguageTag.parse("en-GB").getOrElse {
+                                            error("Invalid default language tag")
+                                        }
+                                    },
+                            isWear = true,
+                        ),
+                    )
+            ) {
+                is Outcome.Ok -> Unit
+                is Outcome.Err ->
+                    logger.error(
+                        LogEvents.SDK_INIT_FAILED,
+                        WearLogField.ErrorCode(result.error.code),
+                    )
+            }
+        }
+    }
 
 // android/wear/app/src/main/kotlin/{project_package_path}/wear/app/navigation/IntentRouting.kt
 /*

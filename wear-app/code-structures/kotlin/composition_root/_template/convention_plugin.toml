@@ -47,6 +47,21 @@ private val WEAR_UI_LOCALES: List<String> = listOf("en", "cy")
 
 private const val DEFAULT_UI_LOCALE: String = "en"
 
+private const val SCREENSHOT_TEST_PROPERTY: String = "android.experimental.enableScreenshotTest"
+
+private const val HILT_TEST_RUNNER: String = "app.WearHiltTestRunner"
+
+private const val WEAR_NAVIGATION_LIBRARY: String = "androidx-wear-compose-navigation"
+
+private const val LIFECYCLE_COMPOSE_LIBRARY: String = "androidx-lifecycle-runtime-compose"
+
+private val WEAR_RELEASE_ABIS: Set<String> = setOf("arm64-v8a")
+
+private val WEAR_EMULATOR_ABIS: Set<String> = setOf("x86_64")
+
+private val WEAR_STRIPPED_ABIS: Set<String> =
+    setOf("armeabi", "armeabi-v7a", "mips", "mips64", "x86")
+
 private const val VERIFICATION_GROUP: String = "verification"
 
 private const val ARCHITECTURE_TESTS: String = "*.architecture.*"
@@ -56,6 +71,10 @@ private const val NATIVE_LIBRARY_DIR: String = "lib/"
 private const val NATIVE_LIBRARY_SUFFIX: String = ".so"
 
 private const val PAGE_ALIGNMENT_BYTES: Long = 16_384L
+
+private val ELF_MAGIC: ByteArray = byteArrayOf(0x7F, 0x45, 0x4C, 0x46)
+
+private const val ELF64_HEADER_BYTES: Int = 64
 
 private const val ELF_CLASS_INDEX: Int = 4
 
@@ -97,6 +116,7 @@ public class {Project}WearApplicationPlugin : Plugin<Project> {
                     targetSdk = targetSdkVersion.toInt()
                     versionCode = appVersionCode.toInt()
                     versionName = appVersionName
+                    testInstrumentationRunner = "${WearPackages.app(target)}.$HILT_TEST_RUNNER"
                 }
                 androidResources {
                     generateLocaleConfig = true
@@ -110,15 +130,31 @@ public class {Project}WearApplicationPlugin : Plugin<Project> {
                     release {
                         isMinifyEnabled = true
                         isShrinkResources = true
+                        ndk { abiFilters += WEAR_RELEASE_ABIS }
                     }
+                    debug {
+                        ndk { abiFilters += WEAR_RELEASE_ABIS + WEAR_EMULATOR_ABIS }
+                    }
+                }
+                packaging {
+                    jniLibs { excludes += WEAR_STRIPPED_ABIS.map { abi -> "**/$abi/*.so" } }
                 }
                 testOptions {
                     unitTests.isIncludeAndroidResources = true
                 }
+                experimentalProperties[SCREENSHOT_TEST_PROPERTY] = true
             }
             extensions.configure<KotlinAndroidProjectExtension> {
                 jvmToolchain(jvmToolchainVersion.toInt())
             }
+            dependencies.addProvider(
+                "implementation",
+                catalog.findLibrary(WEAR_NAVIGATION_LIBRARY).get(),
+            )
+            dependencies.addProvider(
+                "implementation",
+                catalog.findLibrary(LIFECYCLE_COMPOSE_LIBRARY).get(),
+            )
             registerVerificationTasks()
         }
     }
@@ -128,10 +164,9 @@ private fun Project.registerVerificationTasks() {
     tasks.register("wearCheck", Test::class.java) {
         group = VERIFICATION_GROUP
         description = "Runs the watch's architecture tests from the debug unit tests."
-        val unitTests = tasks.named("testDebugUnitTest", Test::class.java)
-        dependsOn(unitTests.map { it.dependsOn })
-        testClassesDirs = files(unitTests.map { it.testClassesDirs })
-        classpath = files(unitTests.map { it.classpath })
+        val unitTests = tasks.named("testDebugUnitTest", Test::class.java).get()
+        testClassesDirs = unitTests.testClassesDirs
+        classpath = unitTests.classpath
         filter.includeTestsMatching(ARCHITECTURE_TESTS)
     }
     tasks.register("wearScreenshotCheck") {
@@ -153,7 +188,7 @@ private fun Project.registerVerificationTasks() {
     registerCheck16KbAlignment()
 }
 
-private fun Project.registerLocaleParityCheck() {
+internal fun Project.registerLocaleParityCheck() {
     val resources = layout.projectDirectory.dir("src/main/res")
     tasks.register("localeParityCheck") {
         group = VERIFICATION_GROUP
@@ -182,7 +217,7 @@ private fun Project.registerCheck16KbAlignment() {
     val apks = layout.buildDirectory.dir("outputs/apk/release")
     tasks.register("check16KbAlignment") {
         group = VERIFICATION_GROUP
-        description = "Checks the LOAD segment alignment of every packaged native library."
+        description = "Checks the ABI and LOAD alignment of every packaged native library."
         dependsOn("assembleRelease")
         doLast {
             val packages =
@@ -201,10 +236,18 @@ private fun Project.registerCheck16KbAlignment() {
                             entry.name.startsWith(NATIVE_LIBRARY_DIR) &&
                                 entry.name.endsWith(NATIVE_LIBRARY_SUFFIX)
                         }.forEach { entry ->
+                            val library = "${apk.name}!${entry.name}"
+                            val abi =
+                                entry.name.removePrefix(NATIVE_LIBRARY_DIR).substringBefore('/')
+                            if (abi !in WEAR_RELEASE_ABIS) {
+                                throw GradleException("$library: $abi is not a release ABI")
+                            }
                             val image = zip.getInputStream(entry).use { it.readBytes() }
-                            val wrong = loadAlignments(image).filter { it != PAGE_ALIGNMENT_BYTES }
+                            val alignments =
+                                loadAlignments(image)
+                                    ?: throw GradleException("$library: no readable LOAD segment")
+                            val wrong = alignments.filter { it != PAGE_ALIGNMENT_BYTES }
                             if (wrong.isNotEmpty()) {
-                                val library = "${apk.name}!${entry.name}"
                                 throw GradleException("$library: LOAD alignment $wrong")
                             }
                         }
@@ -228,16 +271,26 @@ private fun stringKeys(file: File): Set<String> {
         }.toSet()
 }
 
-private fun loadAlignments(image: ByteArray): List<Long> {
-    if (image.size <= ELF_CLASS_INDEX || image[ELF_CLASS_INDEX] != ELF_CLASS_64) return emptyList()
+private fun loadAlignments(image: ByteArray): List<Long>? {
+    val readable =
+        image.size >= ELF64_HEADER_BYTES &&
+            image.copyOf(ELF_MAGIC.size).contentEquals(ELF_MAGIC) &&
+            image[ELF_CLASS_INDEX] == ELF_CLASS_64
+    if (!readable) return null
     val elf = ByteBuffer.wrap(image).order(ByteOrder.LITTLE_ENDIAN)
-    val tableOffset = elf.getLong(ELF64_PHOFF).toInt()
-    val entrySize = elf.getShort(ELF64_PHENTSIZE).toInt()
-    val entryCount = elf.getShort(ELF64_PHNUM).toInt()
+    val tableOffset = elf.getLong(ELF64_PHOFF)
+    val entrySize = elf.getShort(ELF64_PHENTSIZE).toLong()
+    val entryCount = elf.getShort(ELF64_PHNUM).toLong()
+    val tableFits =
+        tableOffset >= 0L &&
+            entrySize >= ELF64_P_ALIGN + Long.SIZE_BYTES &&
+            tableOffset + entrySize * entryCount <= image.size
+    if (!tableFits) return null
     return (0 until entryCount)
-        .map { index -> tableOffset + index * entrySize }
+        .map { index -> (tableOffset + index * entrySize).toInt() }
         .filter { header -> elf.getInt(header) == PT_LOAD }
         .map { header -> elf.getLong(header + ELF64_P_ALIGN) }
+        .ifEmpty { null }
 }
 
 public object WearPackages {
@@ -264,16 +317,26 @@ true; localeFilters += WEAR_UI_LOCALES }`, and `src/main/res/resources.propertie
 `unqualifiedResLocale=en-GB`, the default-locale input AGP 9.4.1's generation needs. It applies
 `org.jlleitschuh.gradle.ktlint` (the `.wear.library` and `.wear.jvm` plugins apply it to every other
 watch module), turns on `testOptions.unitTests.isIncludeAndroidResources` for the Robolectric tests,
-and registers the six verification tasks on `:wear:app`: `wearCheck` is a `Test` task over the
-debug unit tests filtered to `*.architecture.*`; `wearScreenshotCheck` delegates to
+sets `experimentalProperties["android.experimental.enableScreenshotTest"] = true` (the screenshot
+plugin needs this module flag as well as the shared `gradle.properties` row, or `:wear:app` fails to
+configure), names `{project_package}.wear.app.WearHiltTestRunner` as the instrumented runner, keeps
+only `arm64-v8a` in the release APK (`x86_64` is added in debug for the Wear AVD) through
+`ndk.abiFilters` and excludes `armeabi`, `armeabi-v7a`, `mips`, `mips64` and `x86` from packaging,
+declares `implementation` of `androidx.wear.compose:compose-navigation` and
+`lifecycle-runtime-compose` (the shell's nav host, app state and activity import them, so no feature
+edge supplies them), and registers the six verification tasks on `:wear:app`: `wearCheck` is a
+`Test` task over the debug unit tests' classes and classpath filtered to `*.architecture.*`, which
+never runs `testDebugUnitTest` itself; `wearScreenshotCheck` delegates to
 `validateDebugScreenshotTest` (the `.wear.library.compose` plugin registers the same name in every
 Compose module, so a root invocation fans out); `tileCheck` delegates to
 `:wear:tile:testDebugUnitTest`; `ongoingCheck` delegates to `connectedDebugAndroidTest`, the
-instrumented ongoing tests on the Wear emulator lane; `localeParityCheck` iterates the product's UI
-locales other than the default and fails when a locale's `values-{lang}/strings.xml` is absent while
-`values/strings.xml` declares keys, or when its keys differ; and `check16KbAlignment` reads the
-PT_LOAD program headers of every packaged 64-bit `.so` under `lib/` in the release APK, the SDK's
-core and JNA's `libjnidispatch.so` included.
+instrumented ongoing tests on the Wear emulator lane; `localeParityCheck` (internal
+`registerLocaleParityCheck()`, which `.wear.library` also calls for every Android library module,
+`:wear:tile` included) iterates the product's UI locales other than the default and fails when a
+locale's `values-{lang}/strings.xml` is absent while `values/strings.xml` declares keys, or when its
+keys differ; and `check16KbAlignment` fails a packaged `.so` under `lib/` in the release APK whose
+ABI is not `arm64-v8a`, whose image is truncated, not 64-bit ELF or without a LOAD segment, or whose
+PT_LOAD alignment is not 16 KB, the SDK's core and JNA's `libjnidispatch.so` included.
 """
 
 # ============================================================
@@ -300,9 +363,13 @@ mutability = "val"
 base_package = "WearPackages.BASE_PACKAGE = \"{project_package}\" - the one base package read"
 namespace = "WearPackages.app(target) / feature(target) / core(target) / tile(target) - derived from the module path, never written in a module"
 sdk_levels = "minSdk (30), compileSdk/targetSdk (37), and jvmToolchain (17) read from the shared libs version catalog (L-15, L-107), never hardcoded in Kotlin"
+abis = "WEAR_RELEASE_ABIS (arm64-v8a) as the release ndk.abiFilters, plus WEAR_EMULATOR_ABIS (x86_64) in debug for the Wear AVD; WEAR_STRIPPED_ABIS (armeabi, armeabi-v7a, mips, mips64, x86) excluded from jniLibs packaging, because abiFilters act only when the APK is packaged"
+screenshot = "experimentalProperties[\"android.experimental.enableScreenshotTest\"] = true in the android block, beside the shared gradle.properties row; the screenshot plugin fails configuration without it"
+runner = "testInstrumentationRunner = {project_package}.wear.app.WearHiltTestRunner (HILT_TEST_RUNNER under WearPackages.app), so the instrumented lane starts HiltTestApplication"
+libraries = "implementation of the catalog aliases androidx-wear-compose-navigation and androidx-lifecycle-runtime-compose, the two libraries :wear:app's own nav host, app state and activity import"
 app_version = "versionCode and versionName from the catalog's appVersionCode and appVersionName rows (the kotlin-app contract); BuildConfig.VERSION_NAME is SdkConfig.hostAppVersion and is never empty"
 locales = "WEAR_UI_LOCALES (en, cy) as androidResources.localeFilters with generateLocaleConfig = true; resources.properties sets unqualifiedResLocale=en-GB"
-task_names = "wearCheck, wearScreenshotCheck, tileCheck, ongoingCheck, localeParityCheck and check16KbAlignment are registered on :wear:app by the application plugin, each running its check or delegating to the owning task (validateDebugScreenshotTest, :wear:tile:testDebugUnitTest, connectedDebugAndroidTest)"
+task_names = "wearCheck, wearScreenshotCheck, tileCheck, ongoingCheck, localeParityCheck and check16KbAlignment are registered on :wear:app by the application plugin, each running its check or delegating to the owning task (validateDebugScreenshotTest, :wear:tile:testDebugUnitTest, connectedDebugAndroidTest); wearCheck reads testDebugUnitTest's classes and classpath without depending on the task, and registerLocaleParityCheck is internal so .wear.library registers localeParityCheck on every Android library module"
 notes = """
 The constants are the build's policy: an SDK level, a task name and a base package. A plugin never
 reads a product value from a module; the base package is the one value it reads, and a rename edits
@@ -350,10 +417,10 @@ description = "The :wear:tile namespace: BASE_PACKAGE.wear.tile"
 # ============================================================
 [params]
 compose = "the library.compose and application plugins enable Compose and the stability configuration"
-screenshot = "the compose plugins register the screenshotTest source set and wearScreenshotCheck"
+screenshot = "the compose plugins set experimentalProperties[\"android.experimental.enableScreenshotTest\"] = true, register the screenshotTest source set and wearScreenshotCheck"
 hilt = "the hilt plugin applies KSP and the Hilt compiler; no @Module is generated"
 toolchain = "jvmToolchain 17 from the shared row; a module never overrides it"
-verification = "the application plugin registers or delegates the six verification tasks (wearScreenshotCheck and localeParityCheck are also registered per Compose module by .wear.library.compose) and applies ktlint, which .wear.library and .wear.jvm apply to the other modules; the plugins wire testImplementation/screenshotTestImplementation/androidTestImplementation of :wear:core:testing and :sdk:testing-android (never in :wear:core:testing main); the android fan-out runs them"
+verification = "the application plugin registers or delegates the six verification tasks (wearScreenshotCheck is also registered per Compose module by .wear.library.compose, and localeParityCheck per Android library module by .wear.library) and applies ktlint, which .wear.library and .wear.jvm apply to the other modules; the plugins wire testImplementation/screenshotTestImplementation/androidTestImplementation of :wear:core:testing and :sdk:testing-android (never in :wear:core:testing main); the android fan-out runs them"
 notes = """
 The six parameters are what a module gets by applying one id. A module that writes an `android {}`
 block, a namespace, a version or a second plugin of the same kind fails review; the convention
@@ -462,9 +529,10 @@ output_example = """
 # {Project} Wear Application Plugin
 The convention plugin the :wear:app module applies. It writes the application namespace and id,
 reads the SDK levels, the toolchain and the app's version code and name from the shared catalog,
-turns on the generated locale config for the product's UI locales, configures Compose, Hilt, ktlint
-and resource-aware unit tests, and registers the six Wear verification tasks, so the module's build
-file is only a plugin line and its dependencies.
+turns on the generated locale config for the product's UI locales, keeps only the Wear ABIs,
+configures Compose, Hilt, ktlint, screenshot tests and resource-aware unit tests, declares the two
+libraries the app shell imports, and registers the six Wear verification tasks, so the module's
+build file is only a plugin line and its dependencies.
 
 ## Plugin Id
 `{project}.wear.application`, applied to `:wear:app` only, through the plugins block.
@@ -477,7 +545,9 @@ file is only a plugin line and its dependencies.
 ## Configures
 - Namespace, applicationId, SDK levels, toolchain, versionCode and versionName from libs
 - `androidResources.generateLocaleConfig` with `localeFilters` from the product's UI locales
-- R8 and resource shrinking, and `unitTests.isIncludeAndroidResources` for Robolectric
+- R8 and resource shrinking, the release and emulator ABI filters and the stripped-ABI excludes
+- The module's screenshot-test flag, the Hilt test runner and resource-aware unit tests
+- Wear navigation and lifecycle-runtime-compose, the two libraries the shell imports itself
 - The six verification tasks, each registered here or delegated to its owning task
 
 ## Architecture Layer: Composition root
@@ -523,6 +593,28 @@ private val WEAR_UI_LOCALES: List<String> = listOf("en", "cy")
 /** The UI locale the unqualified values/ folder holds; every other locale needs its own file. */
 private const val DEFAULT_UI_LOCALE: String = "en"
 
+/** The module flag the screenshot plugin needs beside the shared gradle.properties row. */
+private const val SCREENSHOT_TEST_PROPERTY: String = "android.experimental.enableScreenshotTest"
+
+/** The instrumented runner under the app namespace, which starts HiltTestApplication. */
+private const val HILT_TEST_RUNNER: String = "app.WearHiltTestRunner"
+
+/** The catalog alias of Wear navigation, which the shell's nav host and app state import. */
+private const val WEAR_NAVIGATION_LIBRARY: String = "androidx-wear-compose-navigation"
+
+/** The catalog alias of lifecycle-runtime-compose, which the shell's collectors import. */
+private const val LIFECYCLE_COMPOSE_LIBRARY: String = "androidx-lifecycle-runtime-compose"
+
+/** The release ABI (S-21): armeabi-v7a is dropped under the sixty-four bit rule. */
+private val WEAR_RELEASE_ABIS: Set<String> = setOf("arm64-v8a")
+
+/** The emulator ABI the debug build adds for the Wear AVD lane; never in a release APK. */
+private val WEAR_EMULATOR_ABIS: Set<String> = setOf("x86_64")
+
+/** The ABIs a dependency AAR such as JNA's ships for no Wear device; excluded from packaging. */
+private val WEAR_STRIPPED_ABIS: Set<String> =
+    setOf("armeabi", "armeabi-v7a", "mips", "mips64", "x86")
+
 /** The Gradle task group that lists the six Wear verification tasks in the task report. */
 private const val VERIFICATION_GROUP: String = "verification"
 
@@ -537,6 +629,12 @@ private const val NATIVE_LIBRARY_SUFFIX: String = ".so"
 
 /** The page alignment every LOAD segment of a sixty-four bit native library must declare (L-13). */
 private const val PAGE_ALIGNMENT_BYTES: Long = 16_384L
+
+/** The four magic bytes every ELF image starts with: 0x7F, then the letters E, L and F. */
+private val ELF_MAGIC: ByteArray = byteArrayOf(0x7F, 0x45, 0x4C, 0x46)
+
+/** The size of a 64-bit ELF header; a shorter image is truncated and cannot be read. */
+private const val ELF64_HEADER_BYTES: Int = 64
 
 /** The ELF identification byte that holds the file class, thirty-two or sixty-four bit. */
 private const val ELF_CLASS_INDEX: Int = 4
@@ -567,12 +665,14 @@ private const val PT_LOAD: Int = 1
  * namespace and the one applicationId, reads `minSdk`, `compileSdk`, `targetSdk`, `jvmToolchain`,
  * `appVersionCode` and `appVersionName` from the shared `libs` catalog, so
  * `BuildConfig.VERSION_NAME` is never empty when `MainActivity` passes it to `SdkConfig`,
- * generates the locale config for the product's UI locales, turns on R8 and resource shrinking
- * and resource-aware unit tests, and registers the six verification tasks.
+ * generates the locale config for the product's UI locales, turns on R8 and resource shrinking,
+ * keeps only the release ABI (and the emulator's in debug), sets the module's screenshot-test flag
+ * and the Hilt test runner, declares the two libraries the shell imports, and registers the six
+ * verification tasks.
  *
  * Wiring:
- * - The shared `libs` catalog: SDK levels, toolchain and the app's version code and name
- * - `WearPackages`: the base package for the namespace and the applicationId
+ * - The shared `libs` catalog: SDK levels, toolchain, the app's version and two library aliases
+ * - `WearPackages`: the base package for the namespace, the applicationId and the test runner
  *
  * Provides:
  * - The `{project}.wear.application` plugin id that `:wear:app` applies
@@ -630,6 +730,7 @@ public class {Project}WearApplicationPlugin : Plugin<Project> {
                     targetSdk = targetSdkVersion.toInt()
                     versionCode = appVersionCode.toInt()
                     versionName = appVersionName
+                    testInstrumentationRunner = "${WearPackages.app(target)}.$HILT_TEST_RUNNER"
                 }
                 androidResources {
                     generateLocaleConfig = true
@@ -643,15 +744,35 @@ public class {Project}WearApplicationPlugin : Plugin<Project> {
                     release {
                         isMinifyEnabled = true
                         isShrinkResources = true
+                        ndk { abiFilters += WEAR_RELEASE_ABIS }
                     }
+                    debug {
+                        ndk { abiFilters += WEAR_RELEASE_ABIS + WEAR_EMULATOR_ABIS }
+                    }
+                }
+                // abiFilters act only when the APK is packaged; these excludes also keep the
+                // merged native libraries free of the ABIs a dependency ships for no watch.
+                packaging {
+                    jniLibs { excludes += WEAR_STRIPPED_ABIS.map { abi -> "**/$abi/*.so" } }
                 }
                 testOptions {
                     unitTests.isIncludeAndroidResources = true
                 }
+                // The screenshot plugin also needs this module flag, or :wear:app fails to
+                // configure even with the shared gradle.properties row set.
+                experimentalProperties[SCREENSHOT_TEST_PROPERTY] = true
             }
             extensions.configure<KotlinAndroidProjectExtension> {
                 jvmToolchain(jvmToolchainVersion.toInt())
             }
+            dependencies.addProvider(
+                "implementation",
+                catalog.findLibrary(WEAR_NAVIGATION_LIBRARY).get(),
+            )
+            dependencies.addProvider(
+                "implementation",
+                catalog.findLibrary(LIFECYCLE_COMPOSE_LIBRARY).get(),
+            )
             registerVerificationTasks()
         }
     }
@@ -662,10 +783,11 @@ private fun Project.registerVerificationTasks() {
     tasks.register("wearCheck", Test::class.java) {
         group = VERIFICATION_GROUP
         description = "Runs the watch's architecture tests from the debug unit tests."
-        val unitTests = tasks.named("testDebugUnitTest", Test::class.java)
-        dependsOn(unitTests.map { it.dependsOn })
-        testClassesDirs = files(unitTests.map { it.testClassesDirs })
-        classpath = files(unitTests.map { it.classpath })
+        // The unit tests' compiled classes and classpath, never their task: the whole unit-test
+        // run does not precede this filtered one, and its failures do not block this lane.
+        val unitTests = tasks.named("testDebugUnitTest", Test::class.java).get()
+        testClassesDirs = unitTests.testClassesDirs
+        classpath = unitTests.classpath
         filter.includeTestsMatching(ARCHITECTURE_TESTS)
     }
     tasks.register("wearScreenshotCheck") {
@@ -687,8 +809,40 @@ private fun Project.registerVerificationTasks() {
     registerCheck16KbAlignment()
 }
 
-/** Fails when a product locale's strings file is absent, or misses or adds a default key. */
-private fun Project.registerLocaleParityCheck() {
+/**
+ * Registers localeParityCheck on this module, for :wear:app and every Android library module.
+ *
+ * Purpose: A product locale must ship every string the default locale ships, or the watch falls
+ * back to English one string at a time. The task reads this module's `values/strings.xml` and
+ * fails when a product locale's `values-{lang}/strings.xml` is absent while the defaults declare
+ * keys, or when its string and plural keys miss or add one. The application plugin calls it for
+ * `:wear:app`, and `{project}.wear.library` calls it for every Android library module, so
+ * `:wear:tile` and every Compose module are covered and a root invocation fans out to all of them.
+ *
+ * Parameters:
+ * - None: the receiver is the module whose `src/main/res` the task reads
+ *
+ * Returns: Unit; the task is registered and runs only when it is requested.
+ *
+ * Trust Boundary: The strings files are the module's own checked-in sources, and the parser runs
+ * with secure processing on, so no external entity or document type a file declares is resolved.
+ *
+ * Errors: The task throws `GradleException` naming the locale file and the missing or extra keys;
+ * a module without default strings passes.
+ *
+ * Generics: None
+ *
+ * Created_on: 5th-Nov-2026
+ * Created_by: Rusty
+ * Updated_on: 11th-Dec-2026
+ * Updated_by: Rusty
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Android Platform Lead
+ * Related_tickets: N/A
+ */
+
+internal fun Project.registerLocaleParityCheck() {
     val resources = layout.projectDirectory.dir("src/main/res")
     tasks.register("localeParityCheck") {
         group = VERIFICATION_GROUP
@@ -713,12 +867,12 @@ private fun Project.registerLocaleParityCheck() {
     }
 }
 
-/** Fails when any packaged 64-bit native library declares a LOAD alignment other than 16 KB. */
+/** Fails when a packaged library is outside the release ABI, unreadable or not 16 KB aligned. */
 private fun Project.registerCheck16KbAlignment() {
     val apks = layout.buildDirectory.dir("outputs/apk/release")
     tasks.register("check16KbAlignment") {
         group = VERIFICATION_GROUP
-        description = "Checks the LOAD segment alignment of every packaged native library."
+        description = "Checks the ABI and LOAD alignment of every packaged native library."
         dependsOn("assembleRelease")
         doLast {
             val packages =
@@ -737,10 +891,18 @@ private fun Project.registerCheck16KbAlignment() {
                             entry.name.startsWith(NATIVE_LIBRARY_DIR) &&
                                 entry.name.endsWith(NATIVE_LIBRARY_SUFFIX)
                         }.forEach { entry ->
+                            val library = "${apk.name}!${entry.name}"
+                            val abi =
+                                entry.name.removePrefix(NATIVE_LIBRARY_DIR).substringBefore('/')
+                            if (abi !in WEAR_RELEASE_ABIS) {
+                                throw GradleException("$library: $abi is not a release ABI")
+                            }
                             val image = zip.getInputStream(entry).use { it.readBytes() }
-                            val wrong = loadAlignments(image).filter { it != PAGE_ALIGNMENT_BYTES }
+                            val alignments =
+                                loadAlignments(image)
+                                    ?: throw GradleException("$library: no readable LOAD segment")
+                            val wrong = alignments.filter { it != PAGE_ALIGNMENT_BYTES }
                             if (wrong.isNotEmpty()) {
-                                val library = "${apk.name}!${entry.name}"
                                 throw GradleException("$library: LOAD alignment $wrong")
                             }
                         }
@@ -765,17 +927,27 @@ private fun stringKeys(file: File): Set<String> {
         }.toSet()
 }
 
-/** The p_align of each PT_LOAD program header of a 64-bit ELF image; none for 32-bit ones. */
-private fun loadAlignments(image: ByteArray): List<Long> {
-    if (image.size <= ELF_CLASS_INDEX || image[ELF_CLASS_INDEX] != ELF_CLASS_64) return emptyList()
+/** Each PT_LOAD p_align of a 64-bit ELF; null when it is truncated, 32-bit or has no LOAD. */
+private fun loadAlignments(image: ByteArray): List<Long>? {
+    val readable =
+        image.size >= ELF64_HEADER_BYTES &&
+            image.copyOf(ELF_MAGIC.size).contentEquals(ELF_MAGIC) &&
+            image[ELF_CLASS_INDEX] == ELF_CLASS_64
+    if (!readable) return null
     val elf = ByteBuffer.wrap(image).order(ByteOrder.LITTLE_ENDIAN)
-    val tableOffset = elf.getLong(ELF64_PHOFF).toInt()
-    val entrySize = elf.getShort(ELF64_PHENTSIZE).toInt()
-    val entryCount = elf.getShort(ELF64_PHNUM).toInt()
+    val tableOffset = elf.getLong(ELF64_PHOFF)
+    val entrySize = elf.getShort(ELF64_PHENTSIZE).toLong()
+    val entryCount = elf.getShort(ELF64_PHNUM).toLong()
+    val tableFits =
+        tableOffset >= 0L &&
+            entrySize >= ELF64_P_ALIGN + Long.SIZE_BYTES &&
+            tableOffset + entrySize * entryCount <= image.size
+    if (!tableFits) return null
     return (0 until entryCount)
-        .map { index -> tableOffset + index * entrySize }
+        .map { index -> (tableOffset + index * entrySize).toInt() }
         .filter { header -> elf.getInt(header) == PT_LOAD }
         .map { header -> elf.getLong(header + ELF64_P_ALIGN) }
+        .ifEmpty { null }
 }
 
 // android/build-logic/convention/src/main/kotlin/wear/WearPackages.kt

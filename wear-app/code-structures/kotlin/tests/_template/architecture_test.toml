@@ -14,7 +14,7 @@ object only in the six sanctioned uses) and `WearSurfacesTest` (the tile and the
 rules). The instrumented tests prove the same contracts on a Wear AVD where a JVM cannot.
 """
 kotlin_type = "Konsist test class + instrumented test class"
-file_pattern = "WearLayerDependenciesTest.kt, WearNamingTest.kt, WearPlacementTest.kt, WearFirewallTest.kt, WearSdkAccessTest.kt, WearSurfacesTest.kt, ongoing/WearOngoingServiceTest.kt, auth/AuthGateTest.kt"
+file_pattern = "WearLayerDependenciesTest.kt, WearNamingTest.kt, WearPlacementTest.kt, WearFirewallTest.kt, WearSdkAccessTest.kt, WearSurfacesTest.kt, ongoing/WearOngoingServiceTest.kt, auth/AuthGateTest.kt, and the instrumented lane's WearHiltTestRunner.kt and TestSdkModule.kt in src/androidTest"
 source_set = "test, androidTest"
 
 # ============================================================
@@ -46,6 +46,8 @@ private const val SDK_OBJECT: String = "{project_package}.sdk.{Project}Sdk"
 private const val SDK_PACKAGE: String = "{project_package}.sdk"
 
 private const val SDK_OBJECT_NAME: String = "{Project}Sdk"
+
+private const val FEATURE_PACKAGE: String = "{project_package}.wear.feature."
 
 private val SANCTIONED: Set<String> = setOf(
     "wear/app/src/main/kotlin/{project_package_path}/wear/app/MainActivity.kt",
@@ -118,19 +120,41 @@ private fun qualifierOf(reference: org.jetbrains.kotlin.psi.KtNameReferenceExpre
 }
 
 // True when the file's Kotlin syntax names the SDK object: an import of it, a reference qualified
-// with its package, or its bare name under a star import of that package. A comment or a string
-// literal holds no reference, so neither can report a use nor hide one.
+// with its package, or its bare name under a star import of that package that no top-level
+// declaration of the file shadows. A comment or a string literal holds no reference, so neither
+// can report a use nor hide one.
 private fun namesSdkObject(file: KoFileDeclaration): Boolean {
     if (file.imports.any { it.name == SDK_OBJECT }) return true
+    val tree = treeOf(file)
+    // A top-level declaration of the same name in the file wins over a star import, as Kotlin
+    // resolves it, so a bare reference then names the file's own declaration.
+    val shadowed =
+        tree.declarations
+            .filterIsInstance<org.jetbrains.kotlin.psi.KtNamedDeclaration>()
+            .any { declaration -> declaration.name == SDK_OBJECT_NAME }
     val starImported =
-        file.imports.any { it.isWildcard && it.name.removeSuffix(".*") == SDK_PACKAGE }
-    return treeOf(file)
+        !shadowed &&
+            file.imports.any { it.isWildcard && it.name.removeSuffix(".*") == SDK_PACKAGE }
+    return tree
         .collectDescendantsOfType<org.jetbrains.kotlin.psi.KtNameReferenceExpression> { reference ->
             reference.getReferencedName() == SDK_OBJECT_NAME
         }.any { reference ->
             val qualifier = qualifierOf(reference)
             qualifier == SDK_PACKAGE || (qualifier == null && starImported)
         }
+}
+
+// The features a file names: its imports and every package-qualified name in its syntax tree, so a
+// fully qualified reference to a sibling feature counts exactly like an import of it.
+private fun featuresNamed(file: KoFileDeclaration): Set<String> {
+    val tree = treeOf(file)
+    val qualified =
+        tree.collectDescendantsOfType<org.jetbrains.kotlin.psi.KtDotQualifiedExpression>() +
+            tree.collectDescendantsOfType<org.jetbrains.kotlin.psi.KtUserType>()
+    return (file.imports.map { it.name } + qualified.mapNotNull(::dottedName))
+        .filter { name -> name.startsWith(FEATURE_PACKAGE) }
+        .map { name -> name.removePrefix(FEATURE_PACKAGE).substringBefore(".") }
+        .toSet()
 }
 
 internal class WearSdkAccessTest {
@@ -143,19 +167,16 @@ internal class WearSdkAccessTest {
     }
 
     @Test
-    fun `a feature imports no other feature`() {
+    fun `a feature names no other feature`() {
         wearMainFiles()
-            .filter { file -> file.packagee?.name?.contains(".wear.feature.") == true }
+            .filter { file -> file.packagee?.name?.startsWith(FEATURE_PACKAGE) == true }
             .assertFalse { file ->
-                val ownerFeature = file.packagee!!.name
-                    .substringAfter(".wear.feature.")
-                    .substringBefore(".")
-                file.imports.any { imported ->
-                    imported.name.contains(".wear.feature.") &&
-                        imported.name
-                            .substringAfter(".wear.feature.")
-                            .substringBefore(".") != ownerFeature
-                }
+                val ownerFeature =
+                    file.packagee!!
+                        .name
+                        .removePrefix(FEATURE_PACKAGE)
+                        .substringBefore(".")
+                (featuresNamed(file) - ownerFeature).isNotEmpty()
             }
     }
 }
@@ -205,13 +226,13 @@ constructor = "none"
 name = "the SDK object is named only in its six sanctioned uses"
 visibility = "internal"
 signature = "@Test fun `the SDK object is named only in its six sanctioned uses`()"
-description = "WearSdkAccessTest: the object appears only in MainActivity, SdkModule, the app state, the release logger, the snapshot writer and the ongoing service"
+description = "WearSdkAccessTest: the object appears only in MainActivity.kt (its WearSdkStarter), SdkModule, the app state, the release logger, the snapshot writer and the ongoing service; a bare name under a star import counts unless a top-level declaration of the file shadows it"
 
 [[methods.common]]
-name = "a feature imports no other feature"
+name = "a feature names no other feature"
 visibility = "internal"
-signature = "@Test fun `a feature imports no other feature`()"
-description = "WearLayerDependenciesTest: no file in one feature package imports another feature"
+signature = "@Test fun `a feature names no other feature`()"
+description = "WearLayerDependenciesTest: no file in one feature package names another feature, by an import or by a fully qualified reference anywhere in its syntax tree (a dotted expression or a qualified type)"
 
 [[methods.common]]
 name = "the tile never sees the core"
@@ -229,17 +250,20 @@ description = "WearPlacementTest: the annotation is on classes in a `presentatio
 name = "the ongoing service stops for a phone-started run"
 visibility = "internal"
 signature = "@Test fun `a phone-started run posts no second notification`()"
-description = "The instrumented shape: starts the service without a StartedHereStore record and asserts no notification"
+description = "The instrumented shape: a @HiltAndroidTest with HiltAndroidRule under WearHiltTestRunner's HiltTestApplication starts the service without a StartedHereStore record and asserts no notification"
 
 # ============================================================
 # DEPENDENCY INJECTION
 # ============================================================
 [dependency_injection]
-style = "none for the Konsist tests; @HiltAndroidTest with the production graph for the instrumented tests"
+style = "none for the Konsist tests; @HiltAndroidTest with HiltAndroidRule for the instrumented tests, under WearHiltTestRunner (HiltTestApplication) with the androidTest TestSdkModule replacing SdkModule"
 notes = """
-A Konsist test reads source text and needs no graph. An instrumented test starts the real graph on
-the AVD; `AuthGateTest` drives the device-code screen and `WearOngoingServiceTest` starts and stops
-the one service.
+A Konsist test reads source text and needs no graph. An instrumented test runs the app's own Hilt
+graph on the AVD with one replacement: the androidTest `TestSdkModule` swaps `SdkModule` for the
+`:sdk:testing-android` fakes and a Ready state, so no real core starts on the emulator
+(instrumented_tests.toml no_real_sdk). `WearHiltTestRunner`, which the application plugin names as
+the instrumented runner, makes `HiltTestApplication` the application; `AuthGateTest` drives the
+device-code screen and `WearOngoingServiceTest` starts and stops the one service.
 """
 
 # ============================================================
@@ -252,9 +276,15 @@ first_party = [
     "{project_package}.sdk.NotificationExtras",
     "{project_package}.wear.app.ongoing.WearOngoingService",
     "{project_package}.wear.core.data.snapshot.StartedHereStore",
+    "{project_package}.wear.app.di.SdkModule",
+    "{project_package}.sdk.testing.surfaces.FakeAccount",
+    "{project_package}.sdk.testing.surfaces.FakeCirculation",
+    "{project_package}.sdk.testing.surfaces.FakeDiagnostics",
 ]
 external = [
+    "android.app.Application",
     "android.app.NotificationManager",
+    "android.content.Context",
     "android.content.Intent",
     "androidx.test.ext.junit.runners.AndroidJUnit4",
     "androidx.test.platform.app.InstrumentationRegistry",
@@ -275,17 +305,20 @@ forbidden = [
     "a mocked class",
 ]
 notes = """
-The architecture tests import Konsist only; the instrumented tests import the service, the store and
-the Android test runner. Neither imports a production adapter or a screen.
+The architecture tests import Konsist only; the instrumented tests import the service, the store,
+Hilt's test rule and the Android test runner, and the androidTest `TestSdkModule` imports the SDK
+fakes. Neither imports a production adapter or a screen.
 """
 
 [imports.rules]
 scope = "Konsist.scopeFromDirectory(\"wear\") over the main source set; every watch module is scanned, so a new module cannot escape, and the SDK's own sources cannot trip a watch rule"
 sdk_use = "the SDK object counts as named by an import of it or by a Kotlin PSI reference expression in the file's syntax tree: a reference qualified with the SDK's package (its dotted name read from the tree's names, so a /* comment */ between the parts or before the reference changes nothing) or the bare name under a star import of that package; comments, KDoc and string literals hold no reference, so a trailing comment or a string that spells the qualified name is never a use"
-psi_types = "Konsist's public API exposes the text only (KoFileDeclarationCore is internal), so the test parses that text with the compiler's public KtPsiFactory and names the PSI types (KtFile, KtNameReferenceExpression, KtDotQualifiedExpression, KtUserType) by their full package; collectDescendantsOfType is the one PSI import"
+psi_types = "Konsist's public API exposes the text only (KoFileDeclarationCore is internal), so the test parses that text with the compiler's public KtPsiFactory and names the PSI types (KtFile, KtNameReferenceExpression, KtDotQualifiedExpression, KtUserType, KtNamedDeclaration) by their full package; collectDescendantsOfType is the one PSI import"
+feature_names = "a feature file's named features are its imports plus every dotted expression and qualified type in its tree that starts with the feature package, so a fully qualified sibling reference fails exactly like an import"
+shadowing = "a top-level declaration of the SDK object's bare name in the file shadows a star import of the SDK package, so its bare references name the file's own declaration and are not a use"
 one_invariant = "each test asserts one invariant, so a failure names one rule"
 report = "a failure names the file and the declaration; no assertion is silent"
-instrumented = "an instrumented test uses the real graph and a Wear AVD, never a JVM fake"
+instrumented = "an instrumented test runs on a Wear AVD under WearHiltTestRunner with the androidTest TestSdkModule's SDK fakes, never a JVM fake and never a real core"
 
 [imports.ordering]
 groups = ["all"]
@@ -346,6 +379,9 @@ private const val SDK_PACKAGE: String = "{project_package}.sdk"
 
 // The SDK object's bare name, which only a star import of its package can make resolve.
 private const val SDK_OBJECT_NAME: String = "{Project}Sdk"
+
+// The package prefix every feature module's code lives under; the next segment names the feature.
+private const val FEATURE_PACKAGE: String = "{project_package}.wear.feature."
 
 // The six sanctioned uses, by exact path from the Android project root, never by file name.
 private val SANCTIONED: Set<String> =
@@ -425,19 +461,41 @@ private fun qualifierOf(reference: org.jetbrains.kotlin.psi.KtNameReferenceExpre
 }
 
 // True when the file's Kotlin syntax names the SDK object: an import of it, a reference qualified
-// with its package, or its bare name under a star import of that package. A comment or a string
-// literal holds no reference, so neither can report a use nor hide one.
+// with its package, or its bare name under a star import of that package that no top-level
+// declaration of the file shadows. A comment or a string literal holds no reference, so neither
+// can report a use nor hide one.
 private fun namesSdkObject(file: KoFileDeclaration): Boolean {
     if (file.imports.any { it.name == SDK_OBJECT }) return true
+    val tree = treeOf(file)
+    // A top-level declaration of the same name in the file wins over a star import, as Kotlin
+    // resolves it, so a bare reference then names the file's own declaration.
+    val shadowed =
+        tree.declarations
+            .filterIsInstance<org.jetbrains.kotlin.psi.KtNamedDeclaration>()
+            .any { declaration -> declaration.name == SDK_OBJECT_NAME }
     val starImported =
-        file.imports.any { it.isWildcard && it.name.removeSuffix(".*") == SDK_PACKAGE }
-    return treeOf(file)
+        !shadowed &&
+            file.imports.any { it.isWildcard && it.name.removeSuffix(".*") == SDK_PACKAGE }
+    return tree
         .collectDescendantsOfType<org.jetbrains.kotlin.psi.KtNameReferenceExpression> { reference ->
             reference.getReferencedName() == SDK_OBJECT_NAME
         }.any { reference ->
             val qualifier = qualifierOf(reference)
             qualifier == SDK_PACKAGE || (qualifier == null && starImported)
         }
+}
+
+// The features a file names: its imports and every package-qualified name in its syntax tree, so a
+// fully qualified reference to a sibling feature counts exactly like an import of it.
+private fun featuresNamed(file: KoFileDeclaration): Set<String> {
+    val tree = treeOf(file)
+    val qualified =
+        tree.collectDescendantsOfType<org.jetbrains.kotlin.psi.KtDotQualifiedExpression>() +
+            tree.collectDescendantsOfType<org.jetbrains.kotlin.psi.KtUserType>()
+    return (file.imports.map { it.name } + qualified.mapNotNull(::dottedName))
+        .filter { name -> name.startsWith(FEATURE_PACKAGE) }
+        .map { name -> name.removePrefix(FEATURE_PACKAGE).substringBefore(".") }
+        .toSet()
 }
 
 // The SDK object is named in exactly the six sanctioned files, checked by exact path over the
@@ -450,22 +508,18 @@ internal class WearSdkAccessTest {
             .assertTrue { file -> SANCTIONED.any { path -> file.path.endsWith("/$path") } }
     }
 
+    // A feature file names no other feature, by an import or by a fully qualified reference.
     @Test
-    fun `a feature imports no other feature`() {
+    fun `a feature names no other feature`() {
         wearMainFiles()
-            .filter { file -> file.packagee?.name?.contains(".wear.feature.") == true }
+            .filter { file -> file.packagee?.name?.startsWith(FEATURE_PACKAGE) == true }
             .assertFalse { file ->
                 val ownerFeature =
                     file.packagee!!
                         .name
-                        .substringAfter(".wear.feature.")
+                        .removePrefix(FEATURE_PACKAGE)
                         .substringBefore(".")
-                file.imports.any { imported ->
-                    imported.name.contains(".wear.feature.") &&
-                        imported.name
-                            .substringAfter(".wear.feature.")
-                            .substringBefore(".") != ownerFeature
-                }
+                (featuresNamed(file) - ownerFeature).isNotEmpty()
             }
     }
 }
@@ -482,15 +536,24 @@ import android.app.NotificationManager
 import android.content.Intent
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import dagger.hilt.android.testing.HiltAndroidRule
+import dagger.hilt.android.testing.HiltAndroidTest
 import {project_package}.sdk.NotificationExtras
 import org.junit.Assert.assertTrue
+import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 
 // The JVM lane cannot start a foreground service or read the notification shade, so this test
-// runs on the Wear AVD: a run with no started-here record posts nothing and the service stops.
+// runs on the Wear AVD: a run with no started-here record posts nothing and the service stops. The
+// Hilt rule builds the test component WearHiltTestRunner's HiltTestApplication needs before the
+// @AndroidEntryPoint service is injected, with TestSdkModule's fakes in place of the SDK module.
+@HiltAndroidTest
 @RunWith(AndroidJUnit4::class)
 internal class WearOngoingServiceTest {
+    @get:Rule
+    val hilt = HiltAndroidRule(this)
+
     @Test
     fun `a phone-started run posts no second notification`() {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
@@ -507,5 +570,82 @@ internal class WearOngoingServiceTest {
 
         assertTrue(notifications.activeNotifications.isEmpty())
     }
+}
+
+// android/wear/app/src/androidTest/kotlin/{project_package_path}/wear/app/WearHiltTestRunner.kt
+/*
+# Wear Hilt Test Runner
+*/
+
+package {project_package}.wear.app
+
+import android.app.Application
+import android.content.Context
+
+// The application class every instrumented test runs under: Hilt's test application, by name.
+private const val HILT_TEST_APPLICATION: String = "dagger.hilt.android.testing.HiltTestApplication"
+
+// The instrumented lane's runner, named by the application plugin's testInstrumentationRunner: it
+// swaps the app's @HiltAndroidApp application for HiltTestApplication, so each @HiltAndroidTest
+// builds its own component with TestSdkModule's fakes and no real core starts on the emulator.
+internal class WearHiltTestRunner : androidx.test.runner.AndroidJUnitRunner() {
+    override fun newApplication(
+        classLoader: ClassLoader?,
+        className: String?,
+        context: Context?,
+    ): Application = super.newApplication(classLoader, HILT_TEST_APPLICATION, context)
+}
+
+// android/wear/app/src/androidTest/kotlin/{project_package_path}/wear/app/TestSdkModule.kt
+/*
+# Test SDK Module
+*/
+
+package {project_package}.wear.app
+
+import dagger.Module
+import dagger.Provides
+import dagger.hilt.components.SingletonComponent
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import {project_package}.sdk.{Project}Sdk
+import {project_package}.sdk.lending.api.surface.Circulation
+import {project_package}.sdk.lending.api.surface.Diagnostics
+import {project_package}.sdk.members.api.surface.Account
+import {project_package}.sdk.shared.common.api.models.SdkState
+import {project_package}.sdk.testing.surfaces.FakeAccount
+import {project_package}.sdk.testing.surfaces.FakeCirculation
+import {project_package}.sdk.testing.surfaces.FakeDiagnostics
+import {project_package}.wear.app.di.SdkModule
+import javax.inject.Singleton
+
+// Replaces SdkModule in every instrumented Hilt test: each surface is its :sdk:testing-android
+// fake and the state is Ready, so the gates render and no real core starts on the Wear AVD. The
+// SDK object is provided but never started: no instrumented test launches MainActivity.
+@Module
+@dagger.hilt.testing.TestInstallIn(
+    components = [SingletonComponent::class],
+    replaces = [SdkModule::class],
+)
+internal object TestSdkModule {
+    @Provides
+    @Singleton
+    fun sdk(): {Project}Sdk = {Project}Sdk
+
+    @Provides
+    @Singleton
+    fun state(): StateFlow<SdkState> = MutableStateFlow(SdkState.Ready)
+
+    @Provides
+    @Singleton
+    fun account(): Account = FakeAccount()
+
+    @Provides
+    @Singleton
+    fun circulation(): Circulation = FakeCirculation()
+
+    @Provides
+    @Singleton
+    fun diagnostics(): Diagnostics = FakeDiagnostics()
 }
 """
