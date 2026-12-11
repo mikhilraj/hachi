@@ -382,6 +382,7 @@ route_support_example = """
 //   collector cancelled while busy leaves every later effect for its replacement
 // - `HoldResponderTests`: an early release, the window resigning key, the control leaving its
 //   window or a key-up another responder receives ends a hold unfinished; a full hold completes
+//   only once `FakeClock` has advanced by its whole duration, and no test waits on a real clock
 // - `LinkLauncherOriginTests`: a web hand-off opens only with the expected scheme, host and
 //   effective port, and a payment-app hand-off only in the expected package's application, found
 //   by its bundle identifier when it is not the default handler
@@ -401,8 +402,8 @@ route_support_example = """
 //
 // Created_on: 5th-Nov-2026
 // Created_by: Rusty
-// Updated_on: N/A
-// Updated_by: N/A
+// Updated_on: 11th-Dec-2026
+// Updated_by: Rusty
 // Reviewed_by: Tech Lead
 // Review_date: N/A
 // Domain_expert: macOS Platform Lead
@@ -413,6 +414,7 @@ import AppKit
 import Foundation
 import SwiftUI
 import Testing
+import {Project}CoreTesting
 
 @Suite("Route event tasks")
 @MainActor
@@ -608,6 +610,8 @@ struct HoldResponderTests {
     private final class Report {
         var completions: Int = 0
         var unfinished: Int = 0
+        /// The fake clock's reading, in milliseconds, at each completion.
+        var completedAt: [Int64] = []
     }
 
     /// Consumes key-up before the focused view can receive it.
@@ -617,19 +621,24 @@ struct HoldResponderTests {
         }
     }
 
-    private func mount(in window: NSWindow = NSWindow()) throws
+    /// Mounts a 600 ms, four-step hold whose steps wait on `clock`, never on a real clock.
+    private func mount(in window: NSWindow = NSWindow(), clock: FakeClock) throws
         -> (NSWindow, HoldResponderView, Report)
     {
         let report = Report()
         let hold = HoldResponderView(frame: CGRect(x: 0, y: 0, width: 120, height: 28))
         hold.duration = .milliseconds(600)
         hold.steps = 4
+        hold.waitStep = { try await clock.sleep(for: $0) }
         hold.onProgress = { percent in
             if percent == nil {
                 report.unfinished += 1
             }
         }
-        hold.onComplete = { report.completions += 1 }
+        hold.onComplete = {
+            report.completions += 1
+            report.completedAt.append(clock.now().unixMillis)
+        }
         hold.isEnabled = true
         let content = NSView(frame: CGRect(x: 0, y: 0, width: 200, height: 100))
         window.contentView = content
@@ -655,54 +664,70 @@ struct HoldResponderTests {
         )
     }
 
-    @Test("Space released on the control before the hold ends it unfinished")
+    @Test("Space released on the control a quarter into the hold ends it unfinished")
     func earlyReleaseEndsTheHold() async throws {
-        let (window, hold, report) = try mount()
+        let clock = try FakeClock()
+        let (window, hold, report) = try mount(clock: clock)
+        let release = try space(.keyUp, windowNumber: window.windowNumber)
+        let counted = hold.onProgress
+        hold.onProgress = { percent in
+            counted(percent)
+            if percent == 25 { window.sendEvent(release) }
+        }
         window.sendEvent(try space(.keyDown, windowNumber: window.windowNumber))
+        let task = try #require(hold.holdTask)
         #expect(hold.isHolding)
-        try await Task.sleep(for: .milliseconds(191))
-        window.sendEvent(try space(.keyUp, windowNumber: window.windowNumber))
+        await task.value
         #expect(!hold.isHolding)
-        try await Task.sleep(for: .milliseconds(700))
         #expect(report.completions == 0)
         #expect(report.unfinished == 1)
+        #expect(clock.now().unixMillis == 150)
     }
 
     @Test("a Space release another responder receives ends the hold through the key-up monitor")
     func releaseElsewhereEndsTheHold() async throws {
-        let (window, hold, report) = try mount(in: ReleaseInterceptingWindow())
+        let clock = try FakeClock()
+        let (window, hold, report) = try mount(in: ReleaseInterceptingWindow(), clock: clock)
         window.sendEvent(try space(.keyDown, windowNumber: window.windowNumber))
-        #expect(hold.isHolding)
+        let task = try #require(hold.holdTask)
         NSApplication.shared.sendEvent(try space(.keyUp, windowNumber: window.windowNumber))
         #expect(!hold.isHolding)
-        try await Task.sleep(for: .milliseconds(700))
+        await task.value
         #expect(report.completions == 0)
+        #expect(clock.now().unixMillis == 0)
         #expect(window.firstResponder === hold)
     }
 
     @Test("the window resigning key ends the hold")
     func windowResigningKeyEndsTheHold() async throws {
-        let (window, hold, report) = try mount()
+        let clock = try FakeClock()
+        let (window, hold, report) = try mount(clock: clock)
         window.sendEvent(try space(.keyDown, windowNumber: window.windowNumber))
+        let task = try #require(hold.holdTask)
         NotificationCenter.default.post(name: NSWindow.didResignKeyNotification, object: window)
         #expect(!hold.isHolding)
-        try await Task.sleep(for: .milliseconds(700))
+        await task.value
         #expect(report.completions == 0)
+        #expect(clock.now().unixMillis == 0)
     }
 
     @Test("the control leaving its window ends the hold")
     func leavingTheWindowEndsTheHold() async throws {
-        let (window, hold, report) = try mount()
+        let clock = try FakeClock()
+        let (window, hold, report) = try mount(clock: clock)
         window.sendEvent(try space(.keyDown, windowNumber: window.windowNumber))
+        let task = try #require(hold.holdTask)
         hold.removeFromSuperview()
         #expect(!hold.isHolding)
-        try await Task.sleep(for: .milliseconds(700))
+        await task.value
         #expect(report.completions == 0)
+        #expect(clock.now().unixMillis == 0)
     }
 
     @Test("a press held past the hold completes once, and a press released early never does")
     func pressHoldCompletesOnlyWhenHeld() async throws {
-        let (window, hold, report) = try mount()
+        let clock = try FakeClock()
+        let (window, hold, report) = try mount(clock: clock)
         let press = { (type: NSEvent.EventType) in
             NSEvent.mouseEvent(
                 with: type,
@@ -719,17 +744,17 @@ struct HoldResponderTests {
         let down = try #require(press(.leftMouseDown))
         let up = try #require(press(.leftMouseUp))
         hold.mouseDown(with: down)
-        try await Task.sleep(for: .milliseconds(191))
+        let early = try #require(hold.holdTask)
         hold.mouseUp(with: up)
-        try await Task.sleep(for: .milliseconds(700))
+        await early.value
         #expect(report.completions == 0)
+        #expect(clock.now().unixMillis == 0)
 
-        let pressed = ContinuousClock.now
         hold.mouseDown(with: down)
-        for _ in 0..<300 where report.completions == 0 {
-            try await Task.sleep(for: .milliseconds(10))
-        }
-        #expect(ContinuousClock.now - pressed >= .milliseconds(600))
+        let full = try #require(hold.holdTask)
+        await full.value
+        #expect(report.completions == 1)
+        #expect(report.completedAt == [600])
         hold.mouseUp(with: up)
         #expect(report.completions == 1)
     }
@@ -859,10 +884,12 @@ struct SecureWindowSharingTests {
         }
     }
 
+    /// Lays the window out until `done` holds, yielding to the main actor between passes; the
+    /// bound only ends a condition that never holds.
     private func settle(_ window: NSWindow, until done: () -> Bool) async throws {
-        for _ in 0..<100 where !done() {
+        for _ in 0..<1_000 where !done() {
             window.contentView?.layoutSubtreeIfNeeded()
-            try await Task.sleep(for: .milliseconds(10))
+            await Task.yield()
         }
     }
 
@@ -1045,7 +1072,8 @@ capability_output_example = """
 // The capabilities installed by the build and the gate's decisions for explicit snapshots.
 //
 // ## Provides
-// - `DeviceControlGateTests`: the initial snapshot and the gate's build and runtime inputs
+// - `DeviceControlGateTests`: the initial snapshot and the gate's build, consent and runtime
+//   inputs
 //
 // ## Related Files
 // - `../../Sources/{Project}CoreCommon/Capability/DeviceControlGate.swift`
@@ -1057,8 +1085,8 @@ capability_output_example = """
 //
 // Created_on: 5th-Nov-2026
 // Created_by: Rusty
-// Updated_on: N/A
-// Updated_by: N/A
+// Updated_on: 11th-Dec-2026
+// Updated_by: Rusty
 // Reviewed_by: Tech Lead
 // Review_date: N/A
 // Domain_expert: Security Lead
@@ -1079,24 +1107,83 @@ struct DeviceControlGateTests {
         #expect(compiledIn == [])
         #endif
         #expect(CapabilitySnapshot.initial.buildEnabled == compiledIn)
+        #expect(!CapabilitySnapshot.initial.hasConsent)
     }
 
-    @Test("the gate uses the snapshot's build flag even when the SDK and permission allow it")
+    @Test("the snapshot's build flag decides even when the SDK, consent and permission allow it")
     func explicitBuildCapabilities() {
         let disabled = CapabilitySnapshot(
             buildEnabled: [],
             sdkCapabilities: [.appControl],
             permission: .granted,
+            hasConsent: true,
         )
         let enabled = CapabilitySnapshot(
             buildEnabled: [.deviceControl],
             sdkCapabilities: [.appControl],
             permission: .granted,
+            hasConsent: true,
         )
 
         #expect(DeviceControlGate.reason(disabled) == .buildDisabled)
         #expect(DeviceControlGate.reason(enabled) == nil)
         #expect(DeviceControlGate.isEnabled(enabled))
+    }
+
+    @Test("before consent every reported state is not determined; after it the state decides")
+    func consentPrecedesTheReportedState() {
+        let built: Set<AppCapability> = [.deviceControl]
+        let reports = [
+            CapabilitySnapshot(
+                buildEnabled: built, sdkCapabilities: [.appControl], permission: .granted,
+            ),
+            CapabilitySnapshot(
+                buildEnabled: built,
+                sdkCapabilities: [.appControl],
+                permission: .denied,
+                deniedPermission: .screenRecording,
+            ),
+            CapabilitySnapshot(
+                buildEnabled: built,
+                sdkCapabilities: [.appControl],
+                permission: .conflictingHost(bundleIdentifier: "org.example.other"),
+            ),
+            CapabilitySnapshot(
+                buildEnabled: built, sdkCapabilities: [.appControl], permission: .restricted,
+            ),
+            CapabilitySnapshot(
+                buildEnabled: built, sdkCapabilities: [.appControl], permission: nil,
+            ),
+        ]
+        let consentedReasons: [CapabilityOffReason?] = [
+            nil, .denied, .denied, .restricted, .notDetermined,
+        ]
+        for (report, consentedReason) in zip(reports, consentedReasons) {
+            #expect(!report.hasConsent)
+            #expect(DeviceControlGate.reason(report) == .notDetermined)
+            #expect(!DeviceControlGate.isEnabled(report))
+            let consented = CapabilitySnapshot(
+                buildEnabled: report.buildEnabled,
+                sdkCapabilities: report.sdkCapabilities,
+                permission: report.permission,
+                deniedPermission: report.deniedPermission,
+                hasConsent: true,
+            )
+            #expect(DeviceControlGate.reason(consented) == consentedReason)
+            #expect(DeviceControlGate.isEnabled(consented) == (consentedReason == nil))
+        }
+    }
+
+    @Test("the build flag and the SDK capability decide before the consent does")
+    func buildAndSdkPrecedeConsent() {
+        let unconsented = [
+            CapabilitySnapshot(buildEnabled: [], sdkCapabilities: [.appControl], permission: nil),
+            CapabilitySnapshot(
+                buildEnabled: [.deviceControl], sdkCapabilities: [], permission: .granted,
+            ),
+        ]
+        let reasons = unconsented.map(DeviceControlGate.reason)
+        #expect(reasons == [.buildDisabled, .sdkUnsupported])
     }
 }
 """
@@ -1105,6 +1192,7 @@ preferences_output_example = """
 import Foundation
 import os
 import Testing
+import {Project}CoreCommon
 import {Project}CorePreferences
 import {Project}CoreTesting
 
@@ -1133,17 +1221,11 @@ struct PreferenceTransactionTests {
         }
         unrelated.set(.defaults.with(lastRoute: "elsewhere"))
 
-        let observed = await withTaskGroup(of: AppPreferences?.self) { group in
-            group.addTask {
-                var iterator = changes.makeAsyncIterator()
-                return await iterator.next()
-            }
-            group.addTask {
-                try? await Task.sleep(for: .seconds(2))
-                return nil
-            }
-            defer { group.cancelAll() }
-            return await group.next() ?? nil
+        // Each commit yields to the domain's subscribers before it returns, so the write is
+        // already buffered; the timeout only ends a read that a missing yield would leave waiting.
+        let observed = try await TaskCancellation.withTimeout(.seconds(2)) {
+            var iterator = changes.makeAsyncIterator()
+            return await iterator.next()
         }
         #expect(observed == expected)
         #expect(named.value == expected)
@@ -1715,15 +1797,12 @@ import {Project}CoreCommon
 
 @Suite("Task timeouts")
 struct TaskTimeoutTests {
-    @Test("a timeout returns before a cancellation-insensitive continuation resumes")
+    @Test(
+        "a timeout returns before a cancellation-insensitive continuation resumes",
+        .timeLimit(.minutes(1)),
+    )
     func timeoutBoundsCallerWait() async throws {
         let (replies, requests) = AsyncStream<CheckedContinuation<Void, Never>>.makeStream()
-        let resumer = Task {
-            for await reply in replies {
-                try await Task.sleep(for: .milliseconds(250))
-                reply.resume()
-            }
-        }
         let start = ContinuousClock.now
         await #expect(throws: CancellationError.self) {
             try await TaskCancellation.withTimeout(.milliseconds(20)) {
@@ -1731,8 +1810,13 @@ struct TaskTimeoutTests {
             }
         }
         #expect(start.duration(to: .now) < .milliseconds(90))
+        // The operation is still suspended: its reply resumes only now, after the timeout
+        // returned, so a timeout that waited for it would never have returned at all.
+        var pending = replies.makeAsyncIterator()
+        let reply = await pending.next()
+        #expect(reply != nil)
+        reply?.resume()
         requests.finish()
-        try await resumer.value
     }
 }
 '''

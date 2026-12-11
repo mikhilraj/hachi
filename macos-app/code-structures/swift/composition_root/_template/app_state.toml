@@ -18,8 +18,11 @@ id is AppWindowID.main, which RootScene owns. It also owns AppGate, the exclusiv
 resolve order. While a graph is attached it observes the SDK state stream
 and the SDK-reported connectivity and permission events, and it reads the SDK capability set from
 the attached graph (the third sanctioned use), never a poll. It keeps each device-control
-permission's reported state apart, so one permission's grant never clears another's denial. Only
-after the person consents does it re-read that state through the graph's
+permission's reported state apart, so one permission's grant never clears another's denial, and a
+denial, a restriction or a conflicting host that names no permission forgets every earlier grant.
+The snapshot carries the person's consent: until it, the gate stays notDetermined and Settings
+keeps the consent row whatever the SDK reported, and the consent rebuilds the snapshot at once from
+the reports so far. Only after the person consents does it re-read that state through the graph's
 DeviceControlPermissionProbe, when the Settings page appears and when the app becomes active; a cold
 launch reads none, even once the SDK has reported a denial, a restriction or a grant. It holds no
 screen and no business rule; AppDelegate creates it, AppState.attach installs the graph and RootView
@@ -125,10 +128,11 @@ public final class AppState {
         self.dependencies = dependencies
         self.preferencesRepository = dependencies.preferencesRepository
         self.preferences = dependencies.preferencesRepository.value
-        self.capability = Self.snapshot(
-            dependencies.capabilities,
+        self.capability = {Project}CoreCommon.CapabilitySnapshot(
             buildEnabled: dependencies.buildEnabled,
+            sdkCapabilities: dependencies.capabilities,
             permission: nil,
+            hasConsent: false,
         )
         self.logger = dependencies.logger
         self.sdkVersion = sdkVersion
@@ -140,14 +144,11 @@ public final class AppState {
     }
 
     func attach(dependencies: AppDependencies) {
-        let derived = derivedPermissionState()
         self.dependencies = dependencies
         self.preferencesRepository = dependencies.preferencesRepository
-        self.capability = Self.snapshot(
+        self.capability = capabilitySnapshot(
             dependencies.capabilities,
             buildEnabled: dependencies.buildEnabled,
-            permission: derived.permission,
-            deniedPermission: derived.deniedPermission,
         )
         self.logger = dependencies.logger
         startObservingPreferences()
@@ -229,12 +230,9 @@ public final class AppState {
         case .permissionChanged(let reported, let permission):
             permissionGeneration += 1
             record(reported, for: permission)
-            let derived = derivedPermissionState()
-            capability = Self.snapshot(
+            capability = capabilitySnapshot(
                 capability.sdkCapabilities,
                 buildEnabled: capability.buildEnabled,
-                permission: derived.permission,
-                deniedPermission: derived.deniedPermission,
             )
         }
     }
@@ -251,6 +249,7 @@ public final class AppState {
                 permissionStates = [:]
                 unnamedPermissionState = reported
             case .denied, .conflictingHost, .restricted:
+                permissionStates = permissionStates.filter { $0.value != .granted }
                 unnamedPermissionState = reported
             }
             return
@@ -285,6 +284,10 @@ public final class AppState {
 
     func acceptDeviceControlConsent() {
         hasDeviceControlConsent = true
+        capability = capabilitySnapshot(
+            capability.sdkCapabilities,
+            buildEnabled: capability.buildEnabled,
+        )
         refreshDeviceControlPermission()
     }
 
@@ -412,17 +415,17 @@ public final class AppState {
         logger.log(.notificationRouted, [.notificationRoute(route.storageValue)])
     }
 
-    private static func snapshot(
+    private func capabilitySnapshot(
         _ sdkCapabilities: Set<Capability>,
         buildEnabled: Set<AppCapability>,
-        permission: PermissionState?,
-        deniedPermission: DeviceControlPermission? = nil,
     ) -> {Project}CoreCommon.CapabilitySnapshot {
-        {Project}CoreCommon.CapabilitySnapshot(
+        let derived = derivedPermissionState()
+        return {Project}CoreCommon.CapabilitySnapshot(
             buildEnabled: buildEnabled,
             sdkCapabilities: sdkCapabilities,
-            permission: permission,
-            deniedPermission: deniedPermission,
+            permission: derived.permission,
+            deniedPermission: derived.deniedPermission,
+            hasConsent: hasDeviceControlConsent,
         )
     }
 }
@@ -545,7 +548,7 @@ visibility = "internal"
 gate = "private(set) var gate: AppGate; written only by resolveGate"
 route = "private(set) var route: AppRoute; the one persisted value"
 preferences = "private(set) var preferences: AppPreferences; replaced, never mutated"
-capability = "private(set) var capability: {Project}CoreCommon.CapabilitySnapshot; built from the attached graph's build-enabled set, the SDK's set and the permission state merged from each DeviceControlPermission's reported state, with the permission a denial names, and replaced when one changes"
+capability = "private(set) var capability: {Project}CoreCommon.CapabilitySnapshot; built from the attached graph's build-enabled set, the SDK's set, the permission state merged from each DeviceControlPermission's reported state, with the permission a denial names, and the person's consent in this launch, and replaced when one changes"
 connectivity = "private(set) var connectivity: ConnectivityState; the latest SDK connectivity value"
 callbacks = "a computed AppCallbacks value; the closures call open(_:)"
 notification = "private(set) var pendingNotification: AppRoute?; consumed once by RootView"
@@ -601,14 +604,14 @@ name = "apply(_ event:)"
 visibility = "internal"
 signature = "func apply(_ event: AppEvent)"
 returns = "Void"
-notes = "A connectivity event re-resolves the gate from the last SDK state; a permission event records the state of the DeviceControlPermission it names; one that names none grants all three, forgets every recorded state when unknown, or is kept beside the named states when a denial or a restriction. It then rebuilds the capability snapshot from every recorded state and supersedes any probe answer still in flight. A denial of any permission wins, the first in DeviceControlPermission.allCases order, then a denial that names none, then a restriction; the gate opens only once all three permissions are granted, so one permission's grant never clears another's denial."
+notes = "A connectivity event re-resolves the gate from the last SDK state; a permission event records the state of the DeviceControlPermission it names; one that names none grants all three, forgets every recorded state when unknown, or, when a denial, a restriction or a conflicting host, forgets every earlier grant and is kept beside the named denials and restrictions. It then rebuilds the capability snapshot from every recorded state and the consent, and supersedes any probe answer still in flight. A denial of any permission wins, the first in DeviceControlPermission.allCases order, then a denial that names none, then a restriction; the gate opens only once all three permissions are granted after the last unnamed refusal, or a grant names none, so neither one permission's grant nor a grant reported before an unnamed refusal clears it."
 
 [[methods.common]]
 name = "acceptDeviceControlConsent"
 visibility = "internal"
 signature = "func acceptDeviceControlConsent()"
 returns = "Void"
-notes = "Continue and Open Settings on the device-control consent call it: it records the consent for this launch and re-reads the permission, so the first permission read follows consent."
+notes = "Continue and Open Settings on the device-control consent call it: it records the consent for this launch, rebuilds the snapshot at once from the states the SDK already reported, so an earlier denial names its pane and an earlier grant opens the gate even when the probe has no answer, and then re-reads the permission, so the first permission read follows consent."
 
 [[methods.common]]
 name = "refreshDeviceControlPermission"
@@ -753,7 +756,9 @@ files = [
     "the route is persisted and restored once, with a fallback for an unavailable destination",
     "an SDK-reported connectivity and permission event reaches the gate and the capability snapshot",
     "a probe report of granted or restricted reaches the snapshot after consent, on the Settings page's appearance and on activation, and a cold launch reads none, even after an SDK-reported denial",
+    "before consent an SDK-reported grant or denial leaves the gate notDetermined and the Settings row on the consent; the Settings consent request, then the consent, applies it",
     "one permission's grant keeps another's denial, and the gate opens only once all three are granted",
+    "an unnamed denial, restriction or conflicting host after three grants stays until all three are granted again",
     "an unsupported SDK capability is logged once",
 ]
 
@@ -771,6 +776,8 @@ cases = [
     "an SDK-reported denial before consent triggers no probe read on activation or on the Settings page",
     "a denial keeps the DeviceControlPermission it names until that permission, or every permission, is granted; a grant of another permission never clears it",
     "a denial that names no permission stays through a grant of one permission, until a grant that names none or a grant of all three",
+    "a denial, restriction or conflicting host that names no permission forgets the grants reported before it, so a single later grant never reopens the gate",
+    "an SDK-reported grant before consent never opens the gate, and an SDK-reported denial before consent never replaces the Settings consent row",
 ]
 notes = """
 The most common defect is a second source of truth for the gate, such as a view-local `isLoading`.
@@ -809,8 +816,9 @@ output_example = """
 // The one window is `AppWindowID.main`; the route is persisted and restored once when ready.
 //
 // ## Capability Snapshot
-// The app target's build-enabled set, the SDK's capability set and the permission state merged
-// from each device-control permission's report, with the permission a denial names, replaced whole.
+// The app target's build-enabled set, the SDK's capability set, the permission state merged from
+// each device-control permission's report, with the permission a denial names, and the consent,
+// replaced whole.
 //
 // ## Observation
 // AppState observes SDK state and SDK-reported events while the dependency graph is attached, and
@@ -847,13 +855,15 @@ import {Project}Sdk
 /// repository and restored once on the first ready gate; the window stack is not persisted.
 ///
 /// Capability Snapshot: the build-enabled set the app target compiled in, which the attached graph
-/// carries, the SDK's capability set read after initialisation and the permission state merged
-/// from the state the SDK reported for each `DeviceControlPermission`: a denial of any permission
-/// wins and names it, then a restriction, and the gate opens only once all three are granted, so
-/// one permission's grant never clears another's denial. Replaced whole, never mutated. Before a
-/// graph is attached it is `.initial`, the package's own set, which no device-control row reads
-/// while the gate is loading. A build with device control whose SDK reports no `.appControl` logs
-/// that reason once.
+/// carries, the SDK's capability set read after initialisation, the permission state merged
+/// from the state the SDK reported for each `DeviceControlPermission` and the person's consent in
+/// this launch: a denial of any permission wins and names it, then a restriction, and the gate
+/// opens only once all three are granted, so one permission's grant never clears another's
+/// denial. Until the consent the gate stays `.notDetermined`, whatever the SDK reported, so
+/// Settings keeps offering the consent; the consent rebuilds the snapshot at once. Replaced whole,
+/// never mutated. Before a graph is attached it is `.initial`, the package's own set, which no
+/// device-control row reads while the gate is loading. A build with device control whose SDK
+/// reports no `.appControl` logs that reason once.
 ///
 /// Observation: AppState owns the preference, SDK lifecycle and event subscriptions. Settings and
 /// the menu bar keep receiving changes after the main window closes. The SDK publishes no grant
@@ -915,6 +925,8 @@ public final class AppState {
     /// The latest denial, restriction or unknown state the SDK reported without naming a
     /// permission; a grant that names none grants every permission instead.
     @ObservationIgnored private var unnamedPermissionState: PermissionState?
+    /// Whether the person continued from the device-control consent in this launch; the snapshot
+    /// carries it, and the probe is read only once it is true.
     @ObservationIgnored private var hasDeviceControlConsent: Bool = false
     @ObservationIgnored private var hasLoggedUnsupportedCapability: Bool = false
 
@@ -947,10 +959,11 @@ public final class AppState {
         self.dependencies = dependencies
         self.preferencesRepository = dependencies.preferencesRepository
         self.preferences = dependencies.preferencesRepository.value
-        self.capability = Self.snapshot(
-            dependencies.capabilities,
+        self.capability = {Project}CoreCommon.CapabilitySnapshot(
             buildEnabled: dependencies.buildEnabled,
+            sdkCapabilities: dependencies.capabilities,
             permission: nil,
+            hasConsent: false,
         )
         self.logger = dependencies.logger
         self.sdkVersion = sdkVersion
@@ -961,17 +974,14 @@ public final class AppState {
         logUnsupportedCapabilityOnce()
     }
 
-    /// Attaches the graph after SDK initialisation succeeds, with the SDK's capability set and the
-    /// permission state derived from every report recorded so far.
+    /// Attaches the graph after SDK initialisation succeeds, with the SDK's capability set, the
+    /// permission state derived from every report recorded so far and the consent.
     func attach(dependencies: AppDependencies) {
-        let derived = derivedPermissionState()
         self.dependencies = dependencies
         self.preferencesRepository = dependencies.preferencesRepository
-        self.capability = Self.snapshot(
+        self.capability = capabilitySnapshot(
             dependencies.capabilities,
             buildEnabled: dependencies.buildEnabled,
-            permission: derived.permission,
-            deniedPermission: derived.deniedPermission,
         )
         self.logger = dependencies.logger
         startObservingPreferences()
@@ -1065,12 +1075,9 @@ public final class AppState {
         case .permissionChanged(let reported, let permission):
             permissionGeneration += 1
             record(reported, for: permission)
-            let derived = derivedPermissionState()
-            capability = Self.snapshot(
+            capability = capabilitySnapshot(
                 capability.sdkCapabilities,
                 buildEnabled: capability.buildEnabled,
-                permission: derived.permission,
-                deniedPermission: derived.deniedPermission,
             )
         }
     }
@@ -1078,7 +1085,9 @@ public final class AppState {
     /// Records one reported state. A report that names a permission replaces that permission's
     /// state alone. A report that names none speaks for every permission: a grant grants all three
     /// and clears an earlier unnamed state, an unknown state forgets every recorded one, and a
-    /// denial or a restriction is kept beside the named states until a grant of all three.
+    /// denial, a restriction or a conflicting host forgets every earlier grant and is kept beside
+    /// the named denials and restrictions until all three are granted again, so a grant reported
+    /// before it can never clear it.
     private func record(_ reported: PermissionState, for permission: DeviceControlPermission?) {
         guard let permission else {
             switch reported {
@@ -1091,6 +1100,7 @@ public final class AppState {
                 permissionStates = [:]
                 unnamedPermissionState = reported
             case .denied, .conflictingHost, .restricted:
+                permissionStates = permissionStates.filter { $0.value != .granted }
                 unnamedPermissionState = reported
             }
             return
@@ -1130,9 +1140,15 @@ public final class AppState {
     }
 
     /// Records that the person continued from the device-control consent toward System Settings,
-    /// then reads the permission the SDK reports, so the Settings row follows their choice.
+    /// rebuilds the snapshot at once from the states the SDK already reported, so an earlier denial
+    /// names its pane and an earlier grant opens the gate, then reads the permission the SDK
+    /// reports, so the Settings row follows their choice.
     func acceptDeviceControlConsent() {
         hasDeviceControlConsent = true
+        capability = capabilitySnapshot(
+            capability.sdkCapabilities,
+            buildEnabled: capability.buildEnabled,
+        )
         refreshDeviceControlPermission()
     }
 
@@ -1288,18 +1304,18 @@ public final class AppState {
     }
 
     /// The capability snapshot from the build-enabled set the app target compiled in, the SDK's
-    /// set and the reported permission.
-    private static func snapshot(
+    /// set, the permission state derived from every recorded report and the consent.
+    private func capabilitySnapshot(
         _ sdkCapabilities: Set<Capability>,
         buildEnabled: Set<AppCapability>,
-        permission: PermissionState?,
-        deniedPermission: DeviceControlPermission? = nil,
     ) -> {Project}CoreCommon.CapabilitySnapshot {
-        {Project}CoreCommon.CapabilitySnapshot(
+        let derived = derivedPermissionState()
+        return {Project}CoreCommon.CapabilitySnapshot(
             buildEnabled: buildEnabled,
             sdkCapabilities: sdkCapabilities,
-            permission: permission,
-            deniedPermission: deniedPermission,
+            permission: derived.permission,
+            deniedPermission: derived.deniedPermission,
+            hasConsent: hasDeviceControlConsent,
         )
     }
 }

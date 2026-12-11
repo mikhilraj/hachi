@@ -374,7 +374,7 @@ collaborators = "the SDK object, the stores and every feature's dependencies"
 forbidden = "a business rule, an inline literal, a surface obtained from the SDK object and a second source of truth"
 state = "immutable fields; one value per launch"
 error_handling = "the factory does not throw; the SDK initialisation does, before the factory"
-test_double = "the SDK's surface fakes and the app's FakePreferencesRepository and FakeBookmarkStore"
+test_double = "the SDK's surface fakes and the app's FakePreferencesRepository and FakeBookmarkStore; for a fake the SDK's testing surfaces name without declaring (FakeHolds, FakeReceipts, FakeDiagnostics) the shell test keeps a private stand-in that answers nothing of its own, as design-rules/testing/fakes.toml allows"
 
 [testing]
 unit = "AppDependenciesTests in {Project}AppShellTests asserts every live field and the test factory"
@@ -850,23 +850,33 @@ import {Project}Sdk
 @Suite("Shell lifecycle and pending requests")
 @MainActor
 struct ShellLifecycleTests {
-    nonisolated private struct TestPorts: Holds, Receipts, Diagnostics, LoginItemPort {
+    /// Keeps each entry the app forwards to `Diagnostics`, so a test reads what the app handed
+    /// the SDK. It stands in for the SDK's `FakeDiagnostics`, which the SDK's testing surfaces
+    /// name without declaring, and answers nothing of its own: its export stays empty, because
+    /// the redacted export's lines are the SDK's to build and to test.
+    nonisolated private struct ForwardedDiagnostics: Diagnostics {
+        let entries = OSAllocatedUnfairLock(initialState: [HostLogEntry]())
+
+        func log(_ entry: HostLogEntry) {
+            entries.withLock { $0.append(entry) }
+        }
+
+        func exportRedactedLogs() -> RedactedLogBundle {
+            RedactedLogBundle(lines: [], dropped: 0)
+        }
+    }
+
+    /// The holds and receipts surfaces the graph needs and no test calls; it stands in for the
+    /// SDK's `FakeHolds` and `FakeReceipts`, which the SDK's testing surfaces name without
+    /// declaring, and implements no member of its own.
+    nonisolated private struct InertSurfaces: Holds, Receipts {}
+
+    /// The app's own login-item port, never registered and never reaching `SMAppService`.
+    nonisolated private struct InertLoginItem: LoginItemPort {
         var status: LoginItemStatus { .notRegistered }
         func register() -> LoginItemOutcome { .updated(.enabled) }
         func unregister() -> LoginItemOutcome { .updated(.notRegistered) }
         func openSystemSettingsLoginItems() {}
-        let entries = OSAllocatedUnfairLock(initialState: [HostLogEntry]())
-        func log(_ entry: HostLogEntry) { entries.withLock { $0.append(entry) } }
-
-        /// The export the SDK builds from the entries it received: one line per entry, the event
-        /// then each field's key and text.
-        func exportRedactedLogs() -> RedactedLogBundle {
-            let lines = entries.withLock { $0 }.map { entry in
-                ([entry.event] + entry.fields.map { "\($0.key.rawValue)=\($0.value)" }.sorted())
-                    .joined(separator: " ")
-            }
-            return RedactedLogBundle(lines: lines, dropped: 0)
-        }
     }
 
     private func graph(
@@ -880,10 +890,10 @@ struct ShellLifecycleTests {
         requestNotificationAuthorization: @escaping @MainActor @Sendable () async throws -> Bool
             = { false },
     ) -> AppDependencies {
-        let ports = TestPorts()
         return .test(
-            holds: ports, fines: FinesStub(outstanding: MoneyFixtures.zero),
-            receipts: ports, diagnostics: ports, loginItem: ports, sdkState: sdkState,
+            holds: InertSurfaces(), fines: FinesStub(outstanding: MoneyFixtures.zero),
+            receipts: InertSurfaces(), diagnostics: ForwardedDiagnostics(),
+            loginItem: InertLoginItem(), sdkState: sdkState,
             events: events, capabilities: capabilities, buildEnabled: buildEnabled,
             permissionProbe: permissionProbe,
             preferences: preferences
@@ -892,11 +902,51 @@ struct ShellLifecycleTests {
         )
     }
 
+    /// Polls the condition without a clock: each yield runs the main-actor work queued before
+    /// it, and the bound only ends a condition that never holds.
     private func waitUntil(_ condition: () -> Bool) async throws {
-        for _ in 0..<200 where !condition() {
-            try await Task.sleep(for: .milliseconds(10))
+        for _ in 0..<100_000 where !condition() {
+            await Task.yield()
         }
         try #require(condition())
+    }
+
+    /// The probe's read count once every task the shell already started has reached the probe:
+    /// each yield runs the main-actor tasks queued before it, and the probe counts the reads those
+    /// tasks asked for before it answers this call, so a read the shell started is never missed.
+    private func settledReads(_ probe: ScriptedPermissionProbe) async -> Int {
+        for _ in 0..<10 {
+            await Task.yield()
+        }
+        return await probe.reads
+    }
+
+    /// Waits until the probe has answered `count` reads. The shell's read resumes on the main
+    /// actor before the probe takes this test's next call, so by the time this returns the shell
+    /// has applied or dropped every answer.
+    private func waitForAnswers(_ count: Int, from probe: ScriptedPermissionProbe) async throws {
+        for _ in 0..<100_000 where await probe.answers < count {
+            await Task.yield()
+        }
+        try #require(await probe.answers == count)
+    }
+
+    /// Runs the Settings device-control row's Review action the way the mounted row does,
+    /// through the shared preferences callback, and presents the consent panel it asks for.
+    private func reviewConsentFromSettings(_ state: AppState) throws {
+        var presented: [AppPanel] = []
+        state.callbacks.preferences.onDeviceControlConsent()
+        state.consumePendingPanel { presented.append($0) }
+        try #require(presented == [.deviceControlConsent])
+    }
+
+    /// Mounts the Settings page, whose appearance asks the shell to re-read the permission.
+    private func mountedSettings(_ state: AppState, _ dependencies: AppDependencies) -> NSView {
+        let settings = SwiftUI.NSHostingView(rootView: RootView(
+            state: state, dependencies: dependencies, routeOverride: .settings(.list),
+        ))
+        settings.layoutSubtreeIfNeeded()
+        return settings
     }
 
     @Test("the shell and every feature can replay the same lifecycle without a live SDK")
@@ -1197,9 +1247,7 @@ struct ShellLifecycleTests {
         #expect(state.preferences == current.value)
         let stored = current.update { $0.with(firstRun: false) }
         _ = original.update { $0.with(showMenuBarExtra: false) }
-        for _ in 0..<200 where state.preferences != stored {
-            try await Task.sleep(for: .milliseconds(10))
-        }
+        try await waitUntil { state.preferences == stored }
         #expect(state.preferences == stored)
     }
 
@@ -1253,12 +1301,13 @@ struct ShellLifecycleTests {
     }
 
     /// Answers each read with the next scripted report, holding it until released when asked,
-    /// and counts the reads.
+    /// and counts the reads it received and the answers it returned.
     private actor ScriptedPermissionProbe: DeviceControlPermissionProbe {
         private var reports: [DeviceControlPermissionReport?]
         private let holds: Bool
         private var held: CheckedContinuation<Void, Never>?
         private(set) var reads: Int = 0
+        private(set) var answers: Int = 0
         private(set) var isHolding: Bool = false
 
         init(_ reports: [DeviceControlPermissionReport?], holds: Bool = false) {
@@ -1272,6 +1321,7 @@ struct ShellLifecycleTests {
                 isHolding = true
                 await withCheckedContinuation { held = $0 }
             }
+            answers += 1
             return reports.isEmpty ? nil : reports.removeFirst()
         }
 
@@ -1295,7 +1345,7 @@ struct ShellLifecycleTests {
 
     @Test("release diagnostics forward the registry value under the error-code key")
     func forwardsRawErrorCode() {
-        let diagnostics = TestPorts()
+        let diagnostics = ForwardedDiagnostics()
         let logger = SDKForwardingLogger(diagnostics: diagnostics)
         logger.log(.featureActionFailed, [.errorCode(ErrorCodes.storeLocked)])
         let entries = diagnostics.entries.withLock { $0 }
@@ -1306,17 +1356,17 @@ struct ShellLifecycleTests {
     func forwardsRawCorrelationId() throws {
         let raw = "00000000-0000-4000-8000-000000000042"
         let id = try #require(CorrelationId(rawValue: raw))
-        let diagnostics = TestPorts()
+        let diagnostics = ForwardedDiagnostics()
         SDKForwardingLogger(diagnostics: diagnostics).log(.supportRequested, [.correlationId(id)])
         let entries = diagnostics.entries.withLock { $0 }
         #expect(entries.map(\.fields) == [[LogField("correlation_id"): raw]])
     }
 
-    @Test("the configuration's logger carries a Report's reference into the SDK's redacted export")
+    @Test("the configured logger hands a Report's reference to the diagnostics the export reads")
     func reportReachesTheSupportExport() throws {
         let raw = "00000000-0000-4000-8000-000000000042"
         let reference = try #require(CorrelationId(rawValue: raw))
-        let diagnostics = TestPorts()
+        let diagnostics = ForwardedDiagnostics()
         let logger = AppDependencies.logger(diagnostics: diagnostics)
         #if DEBUG
         #expect(logger is OSLogLogger)
@@ -1324,9 +1374,10 @@ struct ShellLifecycleTests {
         #expect(logger is SDKForwardingLogger)
         #endif
         logger.log(.supportRequested, [.correlationId(reference)])
-        let exported = diagnostics.exportRedactedLogs().lines
-        #expect(exported == ["supportRequested correlation_id=\(raw)"])
-        #expect(diagnostics.entries.withLock { $0 }.map(\.level) == [.debug])
+        let forwarded = diagnostics.entries.withLock { $0 }
+        #expect(forwarded.map(\.event) == [LogEvents.supportRequested.rawValue])
+        #expect(forwarded.map(\.fields) == [[LogField("correlation_id"): raw]])
+        #expect(forwarded.map(\.level) == [.debug])
         #expect(AppDependencies.preStartLogger() is OSLogLogger)
     }
 
@@ -1334,13 +1385,14 @@ struct ShellLifecycleTests {
     func forwardedLevels() {
         let failures: [LogEvents] = [
             .sdkInitialiseFailed, .featureActionFailed, .notificationRejected,
-            .notificationAuthorizationFailed, .preferenceFallback,
+            .notificationAuthorizationFailed, .loginItemChangeFailed, .preferenceFallback,
         ]
         let routine: [LogEvents] = [
             .appLaunch, .gateResolved, .routeOpened, .signOffSubmitted, .notificationRouted,
             .supportRequested, .loginItemChanged, .preferenceChanged,
         ]
-        let diagnostics = TestPorts()
+        #expect(failures.count + routine.count == 14)
+        let diagnostics = ForwardedDiagnostics()
         let logger = SDKForwardingLogger(diagnostics: diagnostics)
         for event in failures + routine {
             logger.log(event, [])
@@ -1530,15 +1582,19 @@ struct ShellLifecycleTests {
     }
     #endif
 
-    @Test("the SDK capability set and a reported permission reach the device-control gate")
+    @Test("the SDK capability set and a reported grant reach the gate once the person consents")
     func reportedCapability() async throws {
         let granted = AppEventSource.fixed([.permissionChanged(.granted, permission: nil)])
         let dependencies = graph(.fixed(.ready), events: granted, capabilities: [.appControl])
         let state = AppState(dependencies: dependencies)
         #expect(state.capability.sdkCapabilities == [.appControl])
         try await waitUntil { state.capability.permission == .granted }
-        #expect(state.capability.permission == .granted)
         let compiledIn = AppCapability.compiledIn.contains(.deviceControl)
+        #expect(!DeviceControlGate.isEnabled(state.capability))
+        let unconsented: CapabilityOffReason = compiledIn ? .notDetermined : .buildDisabled
+        #expect(DeviceControlGate.reason(state.capability) == unconsented)
+        state.acceptDeviceControlConsent()
+        #expect(state.capability.hasConsent)
         #expect(DeviceControlGate.isEnabled(state.capability) == compiledIn)
         #expect(DeviceControlGate.reason(state.capability) == (compiledIn ? nil : .buildDisabled))
     }
@@ -1554,6 +1610,7 @@ struct ShellLifecycleTests {
                 .fixed(.ready), capabilities: [.appControl], buildEnabled: buildEnabled,
             )
             let state = AppState(dependencies: dependencies)
+            state.acceptDeviceControlConsent()
             state.apply(.permissionChanged(.granted, permission: nil))
             #expect(state.capability.buildEnabled == buildEnabled)
             #expect(state.capability.permission == .granted)
@@ -1578,7 +1635,7 @@ struct ShellLifecycleTests {
         #expect(presented == [.deviceControlConsent, .deviceControlConsent])
     }
 
-    @Test("an SDK denial reads nothing before consent; consent and activation then read the gate")
+    @Test("an SDK denial before consent keeps the consent row until the consent from Settings")
     func reportedPermissionReachesTheGate() async throws {
         let refusal = SdkError.policyBlocked(
             code: ErrorCodes.permissionRequired,
@@ -1600,23 +1657,22 @@ struct ShellLifecycleTests {
         #expect(DeviceControlGate.reason(state.capability) == .notDetermined)
         try await waitUntil { state.capability.permission == .denied }
         #expect(state.connectivity == .online)
-        #expect(DeviceControlGate.reason(state.capability) == .denied)
         #expect(state.capability.deniedPermission == .screenRecording)
-        #expect(await probe.reads == 0)
+        #expect(!state.capability.hasConsent)
+        #expect(DeviceControlGate.reason(state.capability) == .notDetermined)
 
         state.resolveGate(.ready)
-        let settings = SwiftUI.NSHostingView(rootView: RootView(
-            state: state, dependencies: dependencies, routeOverride: .settings(.list),
-        ))
-        settings.layoutSubtreeIfNeeded()
+        let settings = mountedSettings(state, dependencies)
         delegate.applicationDidBecomeActive(
             Notification(name: NSApplication.didBecomeActiveNotification),
         )
-        try await Task.sleep(for: .milliseconds(50))
-        #expect(await probe.reads == 0)
-        #expect(state.capability.deniedPermission == .screenRecording)
+        #expect(await settledReads(probe) == 0)
+        #expect(DeviceControlGate.reason(state.capability) == .notDetermined)
 
+        try reviewConsentFromSettings(state)
         state.acceptDeviceControlConsent()
+        #expect(DeviceControlGate.reason(state.capability) == .denied)
+        #expect(state.capability.deniedPermission == .screenRecording)
         try await waitUntil { state.capability.permission == .granted }
         #expect(await probe.reads == 1)
         #expect(DeviceControlGate.reason(state.capability) == nil)
@@ -1628,6 +1684,33 @@ struct ShellLifecycleTests {
         try await waitUntil { state.capability.permission == .restricted }
         #expect(DeviceControlGate.reason(state.capability) == .restricted)
         #expect(await probe.reads == 2)
+        withExtendedLifetime(settings) {}
+    }
+
+    @Test("an SDK grant before consent keeps the gate off until the Settings consent opens it")
+    func grantBeforeConsentWaitsForTheConsent() async throws {
+        let probe = ScriptedPermissionProbe([])
+        let granted = AppEventSource.fixed([.permissionChanged(.granted, permission: nil)])
+        let dependencies = graph(
+            .fixed(.ready), events: granted, capabilities: [.appControl],
+            buildEnabled: [.deviceControl], permissionProbe: probe,
+        )
+        let state = AppState(dependencies: dependencies)
+        state.resolveGate(.ready)
+        try await waitUntil { state.capability.permission == .granted }
+        #expect(!DeviceControlGate.isEnabled(state.capability))
+        #expect(DeviceControlGate.reason(state.capability) == .notDetermined)
+        let settings = mountedSettings(state, dependencies)
+        state.refreshDeviceControlPermission()
+        #expect(await settledReads(probe) == 0)
+
+        try reviewConsentFromSettings(state)
+        state.acceptDeviceControlConsent()
+        #expect(state.capability.hasConsent)
+        #expect(DeviceControlGate.isEnabled(state.capability))
+        try await waitForAnswers(1, from: probe)
+        #expect(await probe.reads == 1)
+        #expect(DeviceControlGate.isEnabled(state.capability))
         withExtendedLifetime(settings) {}
     }
 
@@ -1645,8 +1728,7 @@ struct ShellLifecycleTests {
             state: state, dependencies: dependencies, routeOverride: .settings(.list),
         ))
         settings.layoutSubtreeIfNeeded()
-        try await Task.sleep(for: .milliseconds(50))
-        #expect(await probe.reads == 0)
+        #expect(await settledReads(probe) == 0)
         #expect(DeviceControlGate.reason(state.capability) == .notDetermined)
 
         state.acceptDeviceControlConsent()
@@ -1665,8 +1747,7 @@ struct ShellLifecycleTests {
             ))
             off.acceptDeviceControlConsent()
             off.refreshDeviceControlPermission()
-            try await Task.sleep(for: .milliseconds(50))
-            #expect(await quiet.reads == 0)
+            #expect(await settledReads(quiet) == 0)
             #expect(off.capability.permission == nil)
         }
         withExtendedLifetime(settings) {}
@@ -1691,7 +1772,7 @@ struct ShellLifecycleTests {
         try #require(await probe.isHolding)
         state.apply(.permissionChanged(.denied, permission: .automation))
         await probe.release()
-        try await Task.sleep(for: .milliseconds(50))
+        try await waitForAnswers(1, from: probe)
         #expect(state.capability.permission == .denied)
         #expect(state.capability.deniedPermission == .automation)
         #expect(await probe.reads == 1)
@@ -1734,6 +1815,7 @@ struct ShellLifecycleTests {
             .fixed(.ready), capabilities: [.appControl], buildEnabled: [.deviceControl],
         )
         let state = AppState(dependencies: dependencies)
+        state.acceptDeviceControlConsent()
         state.apply(.permissionChanged(.denied, permission: nil))
         state.apply(.permissionChanged(.granted, permission: .accessibility))
         #expect(!DeviceControlGate.isEnabled(state.capability))
@@ -1744,6 +1826,38 @@ struct ShellLifecycleTests {
         #expect(DeviceControlGate.isEnabled(state.capability))
         #expect(state.capability.permission == .granted)
         #expect(state.capability.deniedPermission == nil)
+    }
+
+    @Test(
+        "an unnamed refusal after three grants holds until all three are granted again",
+        arguments: [
+            PermissionState.denied, .restricted,
+            .conflictingHost(bundleIdentifier: "org.example.other"),
+        ],
+    )
+    func unnamedRefusalForgetsEarlierGrants(_ refusal: PermissionState) {
+        let dependencies = graph(
+            .fixed(.ready), capabilities: [.appControl], buildEnabled: [.deviceControl],
+        )
+        let state = AppState(dependencies: dependencies)
+        state.acceptDeviceControlConsent()
+        for permission in DeviceControlPermission.allCases {
+            state.apply(.permissionChanged(.granted, permission: permission))
+        }
+        #expect(DeviceControlGate.isEnabled(state.capability))
+
+        let closed: CapabilityOffReason = refusal == .restricted ? .restricted : .denied
+        state.apply(.permissionChanged(refusal, permission: nil))
+        #expect(DeviceControlGate.reason(state.capability) == closed)
+        for permission in [DeviceControlPermission.accessibility, .screenRecording] {
+            state.apply(.permissionChanged(.granted, permission: permission))
+            #expect(!DeviceControlGate.isEnabled(state.capability))
+            #expect(DeviceControlGate.reason(state.capability) == closed)
+            #expect(state.capability.deniedPermission == nil)
+        }
+        state.apply(.permissionChanged(.granted, permission: .automation))
+        #expect(DeviceControlGate.isEnabled(state.capability))
+        #expect(state.capability.permission == .granted)
     }
 
     @Test("a build with device control on an SDK without app control logs that reason once")

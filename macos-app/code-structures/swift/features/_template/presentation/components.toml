@@ -719,6 +719,8 @@ coreui_output_example = """
 //   granted or revoked: Accessibility, Screen Recording or Automation
 // - `HoldResponder`, `HoldResponderView`: the AppKit responder that runs a hold-to-decide
 //   control's pointer and Space holds
+// - `EnvironmentValues.holdStepWait`: the wait between a hold's progress steps, a real sleep
+//   unless a test injects `FakeClock`'s
 // - `ObserveEffects`: the modifier that collects one-shot effects while the Route is mounted
 // - `EffectQueue`: a ViewModel's one-shot effects, kept until a live collector takes each one
 // - `EventTasks`: a Route's event sink, closed when the Route disappears
@@ -1079,6 +1081,8 @@ public struct ApplicationWorkspace: Sendable {
 /// moving to another view in the same window; its window resigning key; or the control leaving
 /// its window. Before it completes, the hold checks again that the control is still its window's
 /// first responder, so a release this responder never received cannot leave a decision behind.
+/// Each progress step waits through the environment's `holdStepWait`, the hold's only use of
+/// time, so a test steps a hold with `FakeClock` instead of waiting.
 ///
 /// Parameters:
 /// - `isEnabled: Bool`: whether the control takes focus and starts a hold
@@ -1090,8 +1094,8 @@ public struct ApplicationWorkspace: Sendable {
 ///
 /// Created_on: 9th-Dec-2026
 /// Created_by: Rusty
-/// Updated_on: N/A
-/// Updated_by: N/A
+/// Updated_on: 11th-Dec-2026
+/// Updated_by: Rusty
 /// Reviewed_by: Tech Lead
 /// Review_date: N/A
 /// Domain_expert: macOS Platform Lead
@@ -1122,25 +1126,56 @@ public struct HoldResponder: NSViewRepresentable {
 
     public func makeNSView(context: Context) -> HoldResponderView {
         let view = HoldResponderView()
-        configure(view)
+        configure(view, in: context.environment)
         return view
     }
 
     public func updateNSView(_ nsView: HoldResponderView, context: Context) {
-        configure(nsView)
+        configure(nsView, in: context.environment)
     }
 
     public static func dismantleNSView(_ nsView: HoldResponderView, coordinator: ()) {
         nsView.endHold()
     }
 
-    private func configure(_ view: HoldResponderView) {
+    private func configure(_ view: HoldResponderView, in environment: EnvironmentValues) {
         view.onProgress = onProgress
         view.onComplete = onComplete
         view.duration = duration
         view.steps = max(steps, 1)
         view.cornerRadius = cornerRadius
+        view.waitStep = environment.holdStepWait
         view.isEnabled = isEnabled
+    }
+}
+
+/// The live wait between a hold's progress steps: a sleep for the step's length.
+nonisolated private struct HoldStepWaitKey: EnvironmentKey {
+    static let defaultValue: @Sendable (Duration) async throws -> Void = {
+        try await Task.sleep(for: $0)
+    }
+}
+
+/// The hold's step wait in the SwiftUI environment.
+///
+/// Purpose: The one place a hold-to-decide control meets time. `HoldResponder` hands this wait
+/// to its responder, which waits it once per progress step; the live value sleeps for the step,
+/// and a test injects `FakeClock`'s sleep, so a hold completes once the fake clock has advanced
+/// by its whole duration and never needs a real wait.
+///
+/// Created_on: 11th-Dec-2026
+/// Created_by: Rusty
+/// Updated_on: N/A
+/// Updated_by: N/A
+/// Reviewed_by: Tech Lead
+/// Review_date: N/A
+/// Domain_expert: macOS Platform Lead
+/// Related_tickets: N/A
+extension EnvironmentValues {
+    /// Waits out one progress step of a hold.
+    nonisolated public var holdStepWait: @Sendable (Duration) async throws -> Void {
+        get { self[HoldStepWaitKey.self] }
+        set { self[HoldStepWaitKey.self] = newValue }
     }
 }
 
@@ -1153,6 +1188,8 @@ public final class HoldResponderView: NSView {
     var onComplete: @MainActor () -> Void = {}
     var duration: Duration = .zero
     var steps: Int = 1
+    /// Waits out one progress step; the environment's `holdStepWait` once mounted.
+    var waitStep: @Sendable (Duration) async throws -> Void = HoldStepWaitKey.defaultValue
     var cornerRadius: Double = 0
     var isEnabled: Bool = false {
         didSet {
@@ -1168,13 +1205,14 @@ public final class HoldResponderView: NSView {
         }
     }
 
-    private var hold: Task<Void, Never>?
+    /// The running hold's timer task; nil while no hold runs.
+    private(set) var holdTask: Task<Void, Never>?
     /// The one deferred progress reset; the view owns it and cancels it when it leaves.
     private var resetReport: Task<Void, Never>?
     private var keyUpMonitor: Any?
 
     /// Whether a hold is running.
-    public var isHolding: Bool { hold != nil }
+    public var isHolding: Bool { holdTask != nil }
 
     public override var acceptsFirstResponder: Bool { isEnabled }
 
@@ -1255,9 +1293,10 @@ public final class HoldResponderView: NSView {
         onProgress(0)
         let count = steps
         let interval = duration / count
-        hold = Task { [weak self] in
+        let wait = waitStep
+        holdTask = Task { [weak self] in
             for step in 1...count {
-                try? await Task.sleep(for: interval)
+                try? await wait(interval)
                 guard !Task.isCancelled, let self else { return }
                 self.onProgress(step * 100 / count)
             }
@@ -1286,8 +1325,8 @@ public final class HoldResponderView: NSView {
 
     /// Stops the hold's timer, its pending reset and its key-up monitor.
     func endHold() {
-        hold?.cancel()
-        hold = nil
+        holdTask?.cancel()
+        holdTask = nil
         resetReport?.cancel()
         resetReport = nil
         if let keyUpMonitor {

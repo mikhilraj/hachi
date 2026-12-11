@@ -13,8 +13,11 @@ category = "capability"
 layer = "common"
 description = """
 AppCapability is the app's build flag; CapabilitySnapshot is a value of that flag, the SDK's
-capability value and the TCC state the SDK reports, with the DeviceControlPermission a denial
-names; DeviceControlGate.isEnabled combines them and returns the reason it is off. The gate is pure: no I/O, no prompt and no device framework. It maps
+capability value, the TCC state the SDK reports, with the DeviceControlPermission a denial names,
+and whether the person consented in this launch; DeviceControlGate.isEnabled combines them and
+returns the reason it is off. Until consent the reason is notDetermined whatever the SDK reported,
+so no report opens the gate or replaces the consent row before the person consents. The gate is
+pure: no I/O, no prompt and no device framework. It maps
 the SDK's capability set to the app's gate, one case at a time; a case the app does not expose maps
 to nil, it is not dropped silently. A feature reads the gate and hides its entry point.
 """
@@ -38,7 +41,8 @@ notes = """
 One type per file: the app flag and its reason enum, the permission a denial names, the snapshot
 value, the pure gate. The reason
 cases are ordered from the most fundamental (build disabled) to the most transient (denied), and
-`reason(_:)` returns the first that applies.
+`reason(_:)` returns the first that applies: the build flag, the SDK capability, the consent, then
+the reported permission.
 """
 
 [template]
@@ -77,23 +81,27 @@ public struct CapabilitySnapshot: Sendable, Equatable {
     public let sdkCapabilities: Set<Capability>
     public let permission: PermissionState?
     public let deniedPermission: DeviceControlPermission?
+    public let hasConsent: Bool
 
     public init(
         buildEnabled: Set<AppCapability>,
         sdkCapabilities: Set<Capability>,
         permission: PermissionState?,
         deniedPermission: DeviceControlPermission? = nil,
+        hasConsent: Bool = false,
     ) {
         self.buildEnabled = buildEnabled
         self.sdkCapabilities = sdkCapabilities
         self.permission = permission
         self.deniedPermission = deniedPermission
+        self.hasConsent = hasConsent
     }
 
     public static let initial = CapabilitySnapshot(
         buildEnabled: AppCapability.compiledIn,
         sdkCapabilities: [],
         permission: nil,
+        hasConsent: false,
     )
 }
 
@@ -105,11 +113,11 @@ public struct DeviceControlGate: Sendable {
     public static func reason(_ snapshot: CapabilitySnapshot) -> CapabilityOffReason? {
         guard snapshot.buildEnabled.contains(.deviceControl) else { return .buildDisabled }
         guard snapshot.sdkCapabilities.contains(.appControl) else { return .sdkUnsupported }
+        guard snapshot.hasConsent else { return .notDetermined }
         switch snapshot.permission {
         case .granted: return nil
-        case .denied: return .denied
+        case .denied, .conflictingHost: return .denied
         case .restricted: return .restricted
-        case .conflictingHost: return .denied
         case .unknown, nil: return .notDetermined
         }
     }
@@ -117,8 +125,10 @@ public struct DeviceControlGate: Sendable {
 """
 notes = """
 The app's flag is one case at launch; a second capability needs a product row before it needs a
-case. The snapshot holds the build flag set, the SDK's capability set and the TCC state, all values;
-a denial also carries the DeviceControlPermission the SDK named, so Settings opens that pane.
+case. The snapshot holds the build flag set, the SDK's capability set, the TCC state and the
+consent, all values; a denial also carries the DeviceControlPermission the SDK named, so Settings
+opens that pane once the person has consented. Without consent the gate returns notDetermined even
+when the SDK reported a grant or a denial, so the consent comes first.
 The gate is one `reason` function and one `isEnabled` wrapper, so a caller that only needs a boolean
 does not branch on the reason. `nil` means enabled.
 """
@@ -147,13 +157,15 @@ DeviceControlGate.reason(_:) returns .buildDisabled.
 sdk_set = "{Project}Sdk.shared.capabilities is read by the shell into CapabilitySnapshot; the app mirrors no set"
 permission = "nil until the SDK reports granted, denied, restricted, conflictingHost or unknown"
 denied_permission = "the DeviceControlPermission (accessibility, screen_recording or automation) the SDK named with the state; nil when it named none, and a denial without one is shown as accessibility"
-gate = "DeviceControlGate.isEnabled is true only when the build flag, the SDK capability and the permission all allow it"
-reasons = "buildDisabled, sdkUnsupported, notDetermined, denied, restricted"
+has_consent = "false until the person continues from the device-control consent in this launch; CapabilitySnapshot.initial and the init's default are false"
+gate = "DeviceControlGate.isEnabled is true only when the build flag, the SDK capability, the consent and the permission all allow it"
+reasons = "buildDisabled, sdkUnsupported, notDetermined, denied, restricted; notDetermined while hasConsent is false, whatever the permission"
 no_device = "no ApplicationServices, ScreenCaptureKit, CGEvent or Apple Events type"
 notes = """
-The snapshot is the app's whole input: the build flag, the SDK's set and the permission. The gate
-does not prompt, because prompting is a product decision and a UI action. A capability the app does
-not expose maps to `nil`, so the app never claims to support something it has no entry point for.
+The snapshot is the app's whole input: the build flag, the SDK's set, the permission and the
+consent. The gate does not prompt, because prompting is a product decision and a UI action. A
+capability the app does not expose maps to `nil`, so the app never claims to support something it
+has no entry point for.
 """
 
 [methods]
@@ -171,7 +183,7 @@ name = "reason"
 visibility = "public"
 signature = "static func reason(_ snapshot: CapabilitySnapshot) -> CapabilityOffReason?"
 returns = "the first reason the gate is off, or nil"
-notes = "The order is fixed: build, SDK capability, permission; a feature may show a different message per reason."
+notes = "The order is fixed: build, SDK capability, consent, permission; without consent the reason is notDetermined whatever the SDK reported, and a feature may show a different message per reason."
 
 [[methods.common]]
 name = "appCapability"
@@ -183,11 +195,11 @@ notes = "The one mapping; an SDK case the app does not expose returns nil and is
 [dependency_injection]
 style = "the shell reads the SDK's capability value and the TCC state; the snapshot is a value"
 implementations = [
-    "the shell builds the live snapshot from {Project}Sdk.shared.capabilities, the reported TCC state and the permission the report names",
+    "the shell builds the live snapshot from {Project}Sdk.shared.capabilities, the reported TCC state, the permission the report names and the person's consent",
     "a preview builds a snapshot with the build flag on",
     "a test builds every reason and the enabled case",
 ]
-wiring = "the app target's entry point hands its compiled-in set to the delegate, AppDependencies.live carries it, and AppState builds the snapshot from it, the SDK's set and the reported permission, replacing it when one changes; a feature receives it as a value"
+wiring = "the app target's entry point hands its compiled-in set to the delegate, AppDependencies.live carries it, and AppState builds the snapshot from it, the SDK's set, the reported permission and the consent, replacing it when one changes; a feature receives it as a value"
 notes = """
 The gate has no dependency and no I/O. The shell is the only place that reads the SDK's capability
 value, and it passes a snapshot down. A feature receives the snapshot as a value and never asks the
@@ -248,7 +260,7 @@ error_handling = "a reason is a value, never a thrown error"
 test_double = "a snapshot built by the test"
 
 [testing]
-unit = "DeviceControlGateTests covers the compiled set, every reason and the enabled case"
+unit = "DeviceControlGateTests covers the compiled set, every reason, the consent guard and the enabled case"
 snapshot = "a preview renders the consent screen for notDetermined"
 architecture = "DeviceFrameworkTests checks for prohibited device framework imports"
 review = "a device framework or a prompt in the gate is a finding"
@@ -261,7 +273,8 @@ review = "a hidden SDK case or a disabled control with no reason is a blocking f
 [test_expectations]
 files = [
     "every reason has a test",
-    "the enabled case returns nil and isEnabled true",
+    "the enabled case returns nil and isEnabled true only with consent",
+    "without consent a reported grant, denial or restriction returns notDetermined",
     "an SDK capability the app does not expose maps to nil",
 ]
 
@@ -269,6 +282,7 @@ files = [
 cases = [
     "the MAS build reports buildDisabled even when the SDK supports the capability",
     "a notDetermined permission returns notDetermined and the consent screen is shown",
+    "before consent a reported grant, denial or restriction returns notDetermined, so the consent row stays and the gate stays off",
     "a denial keeps the DeviceControlPermission the SDK named, so Settings opens that permission's pane",
     "a denied permission hides the entry point and offers the Settings link",
     "an SDK capability the app does not expose maps to nil",
@@ -291,7 +305,7 @@ output_example = """
 // - `AppCapability`: the app's one build flag
 // - `CapabilityOffReason`: the reasons device control can be unavailable
 // - `DeviceControlPermission`: the macOS privacy permission a device-control denial names
-// - `CapabilitySnapshot`: the build flag, the SDK capability set and the TCC state
+// - `CapabilitySnapshot`: the build flag, the SDK capability set, the TCC state and the consent
 // - `DeviceControlGate`: evaluates whether device control is available
 //
 // ## Related Files
@@ -370,7 +384,8 @@ public enum AppCapability: String, Sendable, CaseIterable {
 /// Cases:
 /// - `buildDisabled`: the build did not compile the capability in
 /// - `sdkUnsupported`: the SDK's capability set does not contain it
-/// - `notDetermined`: the permission has not been asked for
+/// - `notDetermined`: the person has not consented in this launch, or the permission has not
+///   been decided
 /// - `denied`: the user denied it
 /// - `restricted`: the system restricts it
 ///
@@ -378,8 +393,8 @@ public enum AppCapability: String, Sendable, CaseIterable {
 ///
 /// Created_on: 5th-Nov-2026
 /// Created_by: Rusty
-/// Updated_on: N/A
-/// Updated_by: N/A
+/// Updated_on: 11th-Dec-2026
+/// Updated_by: Rusty
 /// Reviewed_by: Tech Lead
 /// Review_date: N/A
 /// Domain_expert: Security Lead
@@ -421,14 +436,17 @@ public enum DeviceControlPermission: String, Sendable, Equatable, Hashable, Case
 
 /// The app's capability snapshot.
 ///
-/// Purpose: The three inputs the gate reads: the build flag set, the SDK's capability set and the
-/// TCC state the SDK reports, merged across the device-control permissions, with the permission a
-/// denial names. The shell replaces it whole when the SDK reports a new set or a new state.
+/// Purpose: The inputs the gate reads: the build flag set, the SDK's capability set, the TCC
+/// state the SDK reports, merged across the device-control permissions, with the permission a
+/// denial names, and whether the person consented in this launch. The shell replaces it whole
+/// when the SDK reports a new set or a new state, and when the person consents.
 ///
 /// Fields: `buildEnabled`, the set the app target compiled in, `sdkCapabilities`, `permission`,
-/// nil until the reports decide one, and `deniedPermission`, the first `DeviceControlPermission`
-/// the SDK denied, or nil when the denial named none; the static `initial` uses the package's
-/// `AppCapability.compiledIn` while the graph, the SDK and the permission values are loading.
+/// nil until the reports decide one, `deniedPermission`, the first `DeviceControlPermission` the
+/// SDK denied, or nil when the denial named none, and `hasConsent`, false until the person
+/// continues from the device-control consent; the static `initial` uses the package's
+/// `AppCapability.compiledIn` and no consent while the graph, the SDK and the permission values
+/// are loading.
 ///
 /// Invariants: every field is a value; the snapshot never prompts.
 ///
@@ -445,38 +463,44 @@ public struct CapabilitySnapshot: Sendable, Equatable {
     public let sdkCapabilities: Set<Capability>
     public let permission: PermissionState?
     public let deniedPermission: DeviceControlPermission?
+    public let hasConsent: Bool
 
     public init(
         buildEnabled: Set<AppCapability>,
         sdkCapabilities: Set<Capability>,
         permission: PermissionState?,
         deniedPermission: DeviceControlPermission? = nil,
+        hasConsent: Bool = false,
     ) {
         self.buildEnabled = buildEnabled
         self.sdkCapabilities = sdkCapabilities
         self.permission = permission
         self.deniedPermission = deniedPermission
+        self.hasConsent = hasConsent
     }
 
     public static let initial = CapabilitySnapshot(
         buildEnabled: AppCapability.compiledIn,
         sdkCapabilities: [],
         permission: nil,
+        hasConsent: false,
     )
 }
 
 /// The pure device-control gate.
 ///
-/// Purpose: Combines the build flag, the SDK capability and the TCC state into one boolean and one
-/// reason. It holds no I/O, starts no prompt and imports no device framework; the shell supplies
-/// the snapshot.
+/// Purpose: Combines the build flag, the SDK capability, the consent and the TCC state into one
+/// boolean and one reason. It holds no I/O, starts no prompt and imports no device framework; the
+/// shell supplies the snapshot.
 ///
 /// Capabilities: `deviceControl` only.
 ///
 /// Build Flag: MAS builds omit `-DDEVICE_CONTROL`, so the snapshot's build-enabled set is empty and
 /// the gate returns `.buildDisabled`.
 ///
-/// TCC: read from the snapshot; the gate never prompts.
+/// TCC: read from the snapshot only after consent; until the person consents the reason is
+/// `.notDetermined` whatever the SDK reported, so Settings keeps offering the consent and no
+/// reported grant opens the gate. The gate never prompts.
 ///
 /// Fallback: `isEnabled` false means the feature hides its entry point.
 ///
@@ -500,11 +524,11 @@ public struct DeviceControlGate: Sendable {
     public static func reason(_ snapshot: CapabilitySnapshot) -> CapabilityOffReason? {
         guard snapshot.buildEnabled.contains(.deviceControl) else { return .buildDisabled }
         guard snapshot.sdkCapabilities.contains(.appControl) else { return .sdkUnsupported }
+        guard snapshot.hasConsent else { return .notDetermined }
         switch snapshot.permission {
         case .granted: return nil
-        case .denied: return .denied
+        case .denied, .conflictingHost: return .denied
         case .restricted: return .restricted
-        case .conflictingHost: return .denied
         case .unknown, nil: return .notDetermined
         }
     }

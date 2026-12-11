@@ -18,8 +18,11 @@ binds = ["macos-app"]
 name = "The capability gate is a pure value, not a device API"
 description = """
 AppCapability is the app's build flag; CapabilitySnapshot is a value of that flag, the SDK's
-capability value and the TCC state the SDK reports, with the DeviceControlPermission a denial
-names; DeviceControlGate.isEnabled combines them and returns the reason it is off. The gate is pure: no I/O, no prompt and no device framework. It maps
+capability value, the TCC state the SDK reports, with the DeviceControlPermission a denial names,
+and whether the person consented in this launch; DeviceControlGate.isEnabled combines them and
+returns the reason it is off. Until consent the reason is notDetermined whatever the SDK reported,
+so no report opens the gate or replaces the consent row before the person consents. The gate is
+pure: no I/O, no prompt and no device framework. It maps
 the SDK's capability set to the app's gate, one case at a time; a case the app does not expose maps
 to nil, it is not dropped silently. A feature reads the gate and hides its entry point.
 """
@@ -45,9 +48,10 @@ DeviceControlGate.reason(_:) returns .buildDisabled.
 """
 sdk_set = "{Project}Sdk.shared.capabilities is read by the shell into CapabilitySnapshot; the app mirrors no set"
 permission = "nil until the SDK reports granted, denied, restricted, conflictingHost or unknown"
-denied_permission = "the DeviceControlPermission (accessibility, screen_recording or automation) the SDK named with the state, so Settings opens that permission's pane; nil when it named none"
-gate = "DeviceControlGate.isEnabled is true only when the build flag, the SDK capability and the permission all allow it"
-reasons = "buildDisabled, sdkUnsupported, notDetermined, denied, restricted"
+denied_permission = "the DeviceControlPermission (accessibility, screen_recording or automation) the SDK named with the state, so Settings opens that permission's pane once the person consented; nil when it named none"
+has_consent = "false until the person continues from the device-control consent in this launch; CapabilitySnapshot.initial and the init's default are false"
+gate = "DeviceControlGate.isEnabled is true only when the build flag, the SDK capability, the consent and the permission all allow it"
+reasons = "buildDisabled, sdkUnsupported, notDetermined, denied, restricted; notDetermined while hasConsent is false, whatever the permission"
 no_device = "no ApplicationServices, ScreenCaptureKit, CGEvent or Apple Events type"
 
 [rules]
@@ -55,13 +59,13 @@ pure_value = "a snapshot is Sendable and Equatable, so a test compares two state
 app_not_sdk = "the app's enum is not the SDK's Capability type; an SDK case the app does not expose maps to nil"
 no_fork = "the app never forks on the platform or the OS version; the capability value is the only branch"
 hide_not_disable = "a feature hides the entry point when the gate is off; a disabled control with no explanation is a finding"
-consent_before_gate = "a notDetermined permission shows the consent screen; the gate itself starts no prompt"
+consent_before_gate = "a notDetermined permission shows the consent screen, and so does any reported state before the person consents: the gate returns notDetermined until hasConsent, so a reported grant never opens it and a reported denial never replaces the consent row; the gate itself starts no prompt"
 developer_id_only = "the gate is false in the MAS build (D18)"
 
 [capability_rules]
 build_flag = "CapabilitySnapshot.initial takes its build-enabled set from AppCapability.compiledIn; the shell's snapshot after launch takes the app target's set, which AppDependencies.live(sdk:arguments:buildEnabled:) carries"
 sdk = "{Project}Sdk.shared.capabilities is the SDK's set, read once by the shell"
-permission = "the SDK reports the TCC state; the gate never prompts"
+permission = "the SDK reports the TCC state; the gate reads it only once the snapshot carries the consent, and never prompts"
 fallback = "when the gate is off the entry point is hidden, never shown disabled"
 
 
@@ -79,7 +83,8 @@ unit_tests = "DeviceControlGateTests covers the compiled set, every reason and t
 [quick_check]
 check = """
 ✅ Is the gate a pure value?
-✅ Does it combine the build flag, the SDK capability and the TCC state?
+✅ Does it combine the build flag, the SDK capability, the consent and the TCC state?
+✅ Does it return notDetermined before consent, whatever the SDK reported?
 ✅ Does every off state have a reason?
 ✅ Does an SDK case the app does not expose map to nil?
 ✅ Is there no device framework in the gate?
@@ -115,23 +120,27 @@ public struct CapabilitySnapshot: Sendable, Equatable {
     public let sdkCapabilities: Set<Capability>
     public let permission: PermissionState?
     public let deniedPermission: DeviceControlPermission?
+    public let hasConsent: Bool
 
     public init(
         buildEnabled: Set<AppCapability>,
         sdkCapabilities: Set<Capability>,
         permission: PermissionState?,
         deniedPermission: DeviceControlPermission? = nil,
+        hasConsent: Bool = false,
     ) {
         self.buildEnabled = buildEnabled
         self.sdkCapabilities = sdkCapabilities
         self.permission = permission
         self.deniedPermission = deniedPermission
+        self.hasConsent = hasConsent
     }
 
     public static let initial = CapabilitySnapshot(
         buildEnabled: AppCapability.compiledIn,
         sdkCapabilities: [],
         permission: nil,
+        hasConsent: false,
     )
 }
 
@@ -143,11 +152,11 @@ public struct DeviceControlGate: Sendable {
     public static func reason(_ snapshot: CapabilitySnapshot) -> CapabilityOffReason? {
         guard snapshot.buildEnabled.contains(.deviceControl) else { return .buildDisabled }
         guard snapshot.sdkCapabilities.contains(.appControl) else { return .sdkUnsupported }
+        guard snapshot.hasConsent else { return .notDetermined }
         switch snapshot.permission {
         case .granted: return nil
-        case .denied: return .denied
+        case .denied, .conflictingHost: return .denied
         case .restricted: return .restricted
-        case .conflictingHost: return .denied
         case .unknown, nil: return .notDetermined
         }
     }

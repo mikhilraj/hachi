@@ -371,7 +371,7 @@ struct RenewalDetailViewModelTests {
         }
     }
 
-    @Test("an error that is not an SdkError shows the generic text with Report and logs once")
+    @Test("an error that is not an SdkError shows the generic text, Report and an INTERNAL log")
     func unexpectedReadErrorLogsOnce() async {
         let logger = RecordingLogger()
         let model = RenewalDetailViewModel(
@@ -393,6 +393,7 @@ struct RenewalDetailViewModelTests {
             unknownCode: true,
         ))
         #expect(logger.entries.map(\\.event) == [.featureActionFailed])
+        #expect(logger.entries.map(\\.fields) == [[.errorCode(ErrorCodes.internal)]])
         await model.onEvent(.reportClicked)
         #expect(await effects.next() == .report(nil))
     }
@@ -938,7 +939,7 @@ AppKit. It never constructs a live store or an SDK object; the fakes come from C
 [imports.rules]
 same_target = "no import: the test target sees the module with @testable"
 other_target = "import the module under test with @testable; the SDK stays a public import"
-sdk = "import {Project}SdkTestingSurfaces through {Project}CoreTesting; never a hand-built surface fake"
+sdk = "import {Project}SdkTestingSurfaces through {Project}CoreTesting; never a hand-built surface fake, only the private forwarding doubles and answer-nothing stand-ins design-rules/testing/fakes.toml allows"
 foundation = "Foundation only where a fixture needs a Date or a URL"
 first_party = "{Project}CoreTesting for TestLifetime, fakes and fixtures"
 test_only = "import Testing; no XCTest"
@@ -1362,7 +1363,7 @@ struct RenewalDetailViewModelTests {
         }
     }
 
-    @Test("an error that is not an SdkError shows the generic text with Report and logs once")
+    @Test("an error that is not an SdkError shows the generic text, Report and an INTERNAL log")
     func unexpectedReadErrorLogsOnce() async {
         let logger = RecordingLogger()
         let model = RenewalDetailViewModel(
@@ -1384,6 +1385,7 @@ struct RenewalDetailViewModelTests {
             unknownCode: true,
         ))
         #expect(logger.entries.map(\\.event) == [.featureActionFailed])
+        #expect(logger.entries.map(\\.fields) == [[.errorCode(ErrorCodes.internal)]])
         await model.onEvent(.reportClicked)
         #expect(await effects.next() == .report(nil))
     }
@@ -1883,7 +1885,7 @@ struct RenewalHistoryViewModelTests {
         #expect(model.state == .failed(message: override, retryable: true, unknownCode: false))
     }
 
-    @Test("an error that is not an SdkError shows the generic text with Report and logs once")
+    @Test("an error that is not an SdkError shows the generic text, Report and an INTERNAL log")
     func unexpectedErrorReports() async throws {
         let logger = RecordingLogger()
         let calls = Calls()
@@ -1899,6 +1901,7 @@ struct RenewalHistoryViewModelTests {
             unknownCode: true,
         ))
         #expect(logger.entries.map(\\.event) == [.featureActionFailed])
+        #expect(logger.entries.map(\\.fields) == [[.errorCode(ErrorCodes.internal)]])
         model.report()
         #expect(calls.reports == [nil])
     }
@@ -2005,7 +2008,8 @@ route_identity_example = """
 // - `RenewalDetailFocusTests`: an unacknowledged review focuses the checkbox and a failure
 //   focuses Retry or Report; the Screen posts only the outcome announcement the model formats
 // - `DecisionHoldControlTests`: a mounted Deny control whose Space release reaches another view
-//   after focus moved decides nothing, and a full hold decides once
+//   after focus moved decides nothing, and a full hold decides once, only after its steps have
+//   advanced a `FakeClock` by the whole hold
 //
 // ## Related Files
 // - `../../../Sources/{Project}Feature{Feature}/Navigation/RenewalsNavigation.swift`: the builder
@@ -2113,18 +2117,18 @@ struct RenewalDetailRouteIdentityTests {
         window.toolbarStyle = .expanded
         window.contentView = host
         defer { window.contentView = nil }
-        for _ in 0..<100 where window.sharingType != .none || window.title != title {
+        for _ in 0..<1_000 where window.sharingType != .none || window.title != title {
             host.layoutSubtreeIfNeeded()
-            try await Task.sleep(for: .milliseconds(10))
+            await Task.yield()
         }
         try #require(window.sharingType == .none)
         try #require(window.title == title)
         try #require(window.toolbarStyle == .unifiedCompact)
 
         host.rootView = content(id: nil)
-        for _ in 0..<100 where window.sharingType != .readOnly || window.title != publicTitle {
+        for _ in 0..<1_000 where window.sharingType != .readOnly || window.title != publicTitle {
             host.layoutSubtreeIfNeeded()
-            try await Task.sleep(for: .milliseconds(10))
+            await Task.yield()
         }
         #expect(window.sharingType == .readOnly)
         #expect(window.title == publicTitle)
@@ -2145,16 +2149,16 @@ struct RenewalDetailRouteIdentityTests {
             defer: true,
         )
         window.contentView = host
-        for _ in 0..<200 where await reads.ids.isEmpty {
+        for _ in 0..<1_000 where await reads.ids.isEmpty {
             host.layoutSubtreeIfNeeded()
-            try await Task.sleep(for: .milliseconds(10))
+            await Task.yield()
         }
         try #require(await reads.ids == [first])
 
         host.rootView = Host(id: second, dependencies: dependencies)
-        for _ in 0..<200 where await reads.ids.count < 2 {
+        for _ in 0..<1_000 where await reads.ids.count < 2 {
             host.layoutSubtreeIfNeeded()
-            try await Task.sleep(for: .milliseconds(10))
+            await Task.yield()
         }
 
         #expect(await reads.ids == [first, second])
@@ -2313,16 +2317,19 @@ struct DecisionHoldControlTests {
         var count: Int = 0
     }
 
-    /// A Deny control mounted in a window beside another focusable view, with its hold focused.
+    /// A Deny control mounted in a window beside another focusable view, with its hold focused
+    /// and its steps waiting on a `FakeClock`, never on a real clock.
     private struct Mounted {
         let window: NSWindow
         let hold: HoldResponderView
         let other: OtherView
         let decisions: Decisions
+        let clock: FakeClock
     }
 
     private func mountDeny() async throws -> Mounted {
         let decisions = Decisions()
+        let clock = try FakeClock()
         let control = DecisionHoldControl(
             label: .plain("Deny"),
             isPrimary: false,
@@ -2330,6 +2337,7 @@ struct DecisionHoldControlTests {
             isEnabled: true,
             onHoldCompleted: { decisions.count += 1 },
         )
+        .environment(\\.holdStepWait) { try await clock.sleep(for: $0) }
         let window = NSWindow(
             contentRect: CGRect(x: 0, y: 0, width: 400, height: 200),
             styleMask: [.titled],
@@ -2344,14 +2352,16 @@ struct DecisionHoldControlTests {
         content.addSubview(other)
         window.contentView = content
         var found: HoldResponderView?
-        for _ in 0..<200 where found == nil {
+        for _ in 0..<1_000 where found == nil {
             host.layoutSubtreeIfNeeded()
             found = Self.holdView(in: host)
-            try await Task.sleep(for: .milliseconds(10))
+            await Task.yield()
         }
         let hold = try #require(found)
         try #require(window.makeFirstResponder(hold))
-        return Mounted(window: window, hold: hold, other: other, decisions: decisions)
+        return Mounted(
+            window: window, hold: hold, other: other, decisions: decisions, clock: clock,
+        )
     }
 
     private static func holdView(in view: NSView) -> HoldResponderView? {
@@ -2388,34 +2398,34 @@ struct DecisionHoldControlTests {
         }
     }
 
-    @Test("Space released at 191 ms after focus moved to another view decides nothing")
+    @Test("Space released after focus moved to another view decides nothing")
     func focusMoveBeforeReleaseDecidesNothing() async throws {
         let mounted = try await mountDeny()
         defer { mounted.window.contentView = nil }
-        let pressed = ContinuousClock.now
         mounted.window.sendEvent(try space(.keyDown, in: mounted.window))
         #expect(mounted.hold.isHolding)
-        try await Task.sleep(for: .milliseconds(55))
         #expect(mounted.window.makeFirstResponder(mounted.other))
-        try await Task.sleep(until: pressed + .milliseconds(191), clock: .continuous)
+        #expect(!mounted.hold.isHolding)
         mounted.window.sendEvent(try space(.keyUp, in: mounted.window))
         #expect(mounted.other.keyUps == 1)
-        #expect(!mounted.hold.isHolding)
 
-        try await Task.sleep(for: .milliseconds(700))
+        for _ in 0..<10_000 where mounted.decisions.count == 0 {
+            await Task.yield()
+        }
         #expect(mounted.decisions.count == 0)
+        #expect(mounted.clock.now().unixMillis == 0)
     }
 
     @Test("Space held past the hold on the focused Deny control decides once, never sooner")
     func fullHoldDecidesOnce() async throws {
         let mounted = try await mountDeny()
         defer { mounted.window.contentView = nil }
-        let pressed = ContinuousClock.now
         mounted.window.sendEvent(try space(.keyDown, in: mounted.window))
-        for _ in 0..<300 where mounted.decisions.count == 0 {
-            try await Task.sleep(for: .milliseconds(10))
+        for _ in 0..<100_000 where mounted.decisions.count == 0 {
+            await Task.yield()
         }
-        #expect(ContinuousClock.now - pressed >= .milliseconds(600))
+        #expect(mounted.decisions.count == 1)
+        #expect(mounted.clock.now().unixMillis == 600)
         mounted.window.sendEvent(try space(.keyUp, in: mounted.window))
         #expect(mounted.decisions.count == 1)
     }
@@ -2436,8 +2446,9 @@ sign_in_tests_example = """
 //   and the form renders Report only then; both Settings destinations render the Settings page,
 //   Report's at its support section, and every Report asks the support export for focus again
 // - `DeviceControlSettingsTests`: the Settings device-control row for every gate state, no row in a
-//   build or on a Mac without device control, the MAS build included, each refused permission's
-//   own explanation and pane, both languages' rows and the consent request
+//   build or on a Mac without device control, the MAS build included, the consent row before
+//   consent whatever the SDK reported, each refused permission's own explanation and pane, both
+//   languages' rows and the consent request
 //
 // ## Related Files
 // - `../../../Sources/{Project}FeaturePreferences/ViewModels/SignInViewModel.swift`: the model
@@ -2711,7 +2722,7 @@ struct SignInViewModelTests {
     }
 
     @Test(
-        "an error that is not an SdkError shows the generic text with Report and logs once",
+        "an error that is not an SdkError shows the generic text, Report and an INTERNAL log",
         arguments: [false, true],
     )
     func unexpectedErrorReports(verifying: Bool) async {
@@ -2739,7 +2750,8 @@ struct SignInViewModelTests {
             unknownCode: true,
         ))
         #expect(logger.entries.map(\\.event) == [.featureActionFailed])
-        let fields: [AppLogField] = reference.map { [.correlationId($0)] } ?? []
+        let fields: [AppLogField] = (reference.map { [.correlationId($0)] } ?? [])
+            + [.errorCode(ErrorCodes.internal)]
         #expect(logger.entries.map(\\.fields) == [fields])
         model.report()
         #expect(reports.references == [reference])
@@ -2771,11 +2783,10 @@ struct SignInViewModelTests {
 
     @Test("both Settings destinations render the Settings page, and .support focuses its export")
     func settingsDestinationsRenderTheSettingsPage() throws {
-        let ports = Ports()
         let dependencies = PreferencesDependencies(
-            diagnostics: ports,
+            diagnostics: InertDiagnostics(),
             members: FakeMembers(),
-            loginItem: ports,
+            loginItem: InertLoginItem(),
             sdkState: .fixed(.ready),
             preferences: FakePreferencesRepository(),
             bookmarks: FakeBookmarkStore(),
@@ -2815,7 +2826,8 @@ struct SignInViewModelTests {
         #expect(leaving.count == 2)
     }
 
-    /// Holds each member call until the test releases it, then answers like the SDK's fake.
+    /// The SDK's members fake behind a hold: every member forwards to `FakeMembers`, and each
+    /// call waits until the test releases it, a delay the fake itself never adds.
     private actor HeldMembers: Members {
         private let fake = FakeMembers()
         private var held: CheckedContinuation<Void, Never>?
@@ -2851,7 +2863,9 @@ struct SignInViewModelTests {
         }
     }
 
-    /// Answers sign-in, or verification when asked, with an error that is not an `SdkError`.
+    /// The SDK's members fake with one fault it cannot script: every member forwards to
+    /// `FakeMembers`, except that sign-in, or verification when asked, throws an error that is
+    /// not an `SdkError`, which the fake's `failNext(with:)` cannot produce.
     private actor UnexpectedMembers: Members {
         private let fake = FakeMembers()
         private let failsVerification: Bool
@@ -2875,14 +2889,20 @@ struct SignInViewModelTests {
         }
     }
 
-    /// The inert diagnostics and login-item ports the destination needs and never calls.
-    nonisolated private struct Ports: Diagnostics, LoginItemPort {
+    /// The diagnostics surface the destination needs and this test never calls; it stands in for
+    /// the SDK's `FakeDiagnostics`, which the SDK's testing surfaces name without declaring, and
+    /// answers nothing of its own.
+    nonisolated private struct InertDiagnostics: Diagnostics {
+        func log(_ entry: HostLogEntry) {}
+        func exportRedactedLogs() -> RedactedLogBundle { RedactedLogBundle(lines: [], dropped: 0) }
+    }
+
+    /// The app's own login-item port, which the destination needs and never calls.
+    nonisolated private struct InertLoginItem: LoginItemPort {
         var status: LoginItemStatus { .notRegistered }
         func register() -> LoginItemOutcome { .updated(.notRegistered) }
         func unregister() -> LoginItemOutcome { .updated(.notRegistered) }
         func openSystemSettingsLoginItems() {}
-        func exportRedactedLogs() -> RedactedLogBundle { .init(lines: [], dropped: 0) }
-        func log(_ entry: HostLogEntry) {}
     }
 }
 
@@ -2950,6 +2970,44 @@ struct DeviceControlSettingsTests {
         for reason in shown {
             let size = Self.size(of: reason)
             #expect(size.width > 0 && size.height > 0)
+        }
+    }
+
+    @Test("before consent a reported denial or grant keeps the consent row and its Review action")
+    func consentRowPrecedesReportedStates() {
+        let reported = [
+            {Project}CoreCommon.CapabilitySnapshot(
+                buildEnabled: [.deviceControl],
+                sdkCapabilities: [.appControl],
+                permission: .denied,
+                deniedPermission: .screenRecording,
+            ),
+            {Project}CoreCommon.CapabilitySnapshot(
+                buildEnabled: [.deviceControl],
+                sdkCapabilities: [.appControl],
+                permission: .granted,
+            ),
+        ]
+        let rowsAfterConsent: [DeviceControlSettingsRow] = [.denied(.screenRecording), .enabled]
+        for (snapshot, rowAfterConsent) in zip(reported, rowsAfterConsent) {
+            let row = DeviceControlSettingsRow(
+                DeviceControlGate.reason(snapshot),
+                deniedPermission: snapshot.deniedPermission,
+            )
+            #expect(row == .consent)
+            #expect(row?.action == .reviewConsent)
+            let consented = {Project}CoreCommon.CapabilitySnapshot(
+                buildEnabled: snapshot.buildEnabled,
+                sdkCapabilities: snapshot.sdkCapabilities,
+                permission: snapshot.permission,
+                deniedPermission: snapshot.deniedPermission,
+                hasConsent: true,
+            )
+            let consentedRow = DeviceControlSettingsRow(
+                DeviceControlGate.reason(consented),
+                deniedPermission: consented.deniedPermission,
+            )
+            #expect(consentedRow == rowAfterConsent)
         }
     }
 
