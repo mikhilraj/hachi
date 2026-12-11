@@ -1287,12 +1287,14 @@ struct ShellLifecycleTests {
         var count: Int = 0
     }
 
-    /// Answers each read with the next scripted report, holding it until released when asked,
-    /// and counts the reads it received. `waitUntilHolding` awaits the held read, so a test
-    /// needs no polling to know the shell reached the probe. Each wait registers under its own
-    /// token, so cancelling one wait ends that wait alone instead of stranding it on a
-    /// continuation no read will send. Each held read queues its own continuation, oldest first,
-    /// so overlapping reads wait for their own release instead of overwriting each other.
+    /// Answers each read with the next scripted report and counts the reads it received. A held
+    /// read takes its report when its release resumes that read, so overlapping held reads receive
+    /// the scripted reports in release order, and a reader never pops a report another reader will
+    /// take. `waitUntilHolding` awaits the held read, so a test needs no polling to know the shell
+    /// reached the probe. Each wait registers under its own token, so cancelling one wait ends that
+    /// wait alone instead of stranding it on a continuation no read will send. Each held read
+    /// queues its own continuation, oldest first, so overlapping reads wait for their own release
+    /// instead of overwriting each other.
     private actor ScriptedPermissionProbe: DeviceControlPermissionProbe {
         private typealias Waiter = CheckedContinuation<Void, any Error>
 
@@ -1305,8 +1307,8 @@ struct ShellLifecycleTests {
 
         private var reports: [DeviceControlPermissionReport?]
         private let holds: Bool
-        /// The held reads, oldest first: overlapping reads append instead of overwriting.
-        private var held: [CheckedContinuation<Void, Never>] = []
+        /// The held reads, oldest first, each resumed with the report its release pops.
+        private var held: [CheckedContinuation<DeviceControlPermissionReport?, Never>] = []
         private let hold = OSAllocatedUnfairLock(initialState: Hold())
         private(set) var reads: Int = 0
 
@@ -1331,7 +1333,7 @@ struct ShellLifecycleTests {
                     for waiter in state.waiters.values { waiter.resume() }
                     state.waiters.removeAll()
                 }
-                await withCheckedContinuation { held.append($0) }
+                return await withCheckedContinuation { held.append($0) }
             }
             return reports.isEmpty ? nil : reports.removeFirst()
         }
@@ -1367,11 +1369,15 @@ struct ShellLifecycleTests {
                 hold.withLock { $0.isHolding = false }
                 return
             }
-            // Pop the oldest read and keep `isHolding` true while a later read stays held.
+            // Pop the oldest read and the next scripted report together, then resume that read
+            // with that report: the release order decides which report each reader gets, and a
+            // resumed reader never races another for a report. Keep `isHolding` true while a
+            // later read stays held.
             let next = held.removeFirst()
+            let report = reports.isEmpty ? nil : reports.removeFirst()
             let remaining = !held.isEmpty
             hold.withLock { $0.isHolding = remaining }
-            next.resume()
+            next.resume(returning: report)
         }
     }
 
@@ -1909,17 +1915,20 @@ struct ShellLifecycleTests {
     }
 
     @Test(
-        "two overlapping held reads each end on their own release without leaking a continuation",
+        "two overlapping held reads receive their scripted reports in release order",
         .timeLimit(.minutes(1)),
     )
     nonisolated func overlappingHeldReadsReleaseInOrder() async throws {
-        let probe = ScriptedPermissionProbe([nil, nil], holds: true)
+        let granted = DeviceControlPermissionReport(state: .granted)
+        let denied = DeviceControlPermissionReport(state: .denied)
+        let probe = ScriptedPermissionProbe([granted, denied], holds: true)
         let first = Task { await probe.readDeviceControlPermission() }
+        defer { first.cancel() }
+        // The first read must be held before the second starts, so the queue order this test
+        // asserts is the read order, not the task scheduler's.
+        try await Self.waitForHeld(1, on: probe)
         let second = Task { await probe.readDeviceControlPermission() }
-        defer {
-            first.cancel()
-            second.cancel()
-        }
+        defer { second.cancel() }
         // Both reads must be inside their continuations before either release, so a release can
         // never fall between a read's counter increment and its registration.
         try await Self.waitForHeld(2, on: probe)
@@ -1928,7 +1937,10 @@ struct ShellLifecycleTests {
         let answers = try await TaskCancellation.withTimeout(.seconds(2)) {
             await (first.value, second.value)
         }
-        #expect(answers.0 == nil && answers.1 == nil)
+        // Distinct reports make the order observable: a newest-first release would hand the
+        // oldest reader the newest report and fail here instead of passing on equal reports.
+        #expect(answers.0 == granted)
+        #expect(answers.1 == denied)
         #expect(await probe.reads == 2)
         #expect(await probe.heldCount == 0)
     }

@@ -77,6 +77,11 @@ nonisolated public final class UserDefaultsPreferencesRepository: PreferencesRep
     }
 
     private static let domains = OSAllocatedUnfairLock(uncheckedState: Registry())
+    /// Serializes the temporary-key domain probe against the DEBUG fixture reset: a reset that
+    /// erased the probe key between its write and its read would split one suite across two
+    /// publication domains. The probe takes it alone; the reset takes it before the writer lock,
+    /// so the whole reset, not only its domain removal, is ordered against a probe.
+    private static let identification = OSAllocatedUnfairLock()
     private let domain: Domain
     private let domainKey: Key
     private let defaults: OSAllocatedUnfairLock<UserDefaults>
@@ -168,14 +173,18 @@ nonisolated public final class UserDefaultsPreferencesRepository: PreferencesRep
     private static func sameDomain(_ lhs: UserDefaults, _ rhs: UserDefaults) -> Bool {
         if lhs === rhs { return true }
         // A unique temporary key cannot overwrite a setting. Verify both directions to
-        // distinguish a shared writable domain from a suite on the other's search list.
-        let key = UUID().uuidString
-        lhs.set(1, forKey: key)
-        defer { lhs.removeObject(forKey: key) }
-        guard rhs.integer(forKey: key) == 1 else { return false }
-        rhs.set(2, forKey: key)
-        defer { rhs.removeObject(forKey: key) }
-        return lhs.integer(forKey: key) == 2
+        // distinguish a shared writable domain from a suite on the other's search list. The
+        // reset takes the identification lock too, so it never erases the domain between one
+        // direction's write and its read and turns two repositories over one domain into two.
+        return identification.withLockUnchecked {
+            let key = UUID().uuidString
+            lhs.set(1, forKey: key)
+            defer { lhs.removeObject(forKey: key) }
+            guard rhs.integer(forKey: key) == 1 else { return false }
+            rhs.set(2, forKey: key)
+            defer { rhs.removeObject(forKey: key) }
+            return lhs.integer(forKey: key) == 2
+        }
     }
 
     #if DEBUG
@@ -186,16 +195,20 @@ nonisolated public final class UserDefaultsPreferencesRepository: PreferencesRep
         // Like a write, the removal posts its change notification synchronously, and an observer
         // that reads a peer's `value` takes the access lock on this thread: empty the domain
         // outside the access and suite locks, ordered with other writers by the writer lock. The
-        // reset is a commit too: read the emptied suite back and yield that snapshot under the
-        // access lock, so a peer reading `changes` cannot keep the value the reset removed.
-        let committed = domain.writers.withLock {
-            let suite = self.defaults.withLockUnchecked { $0 }
-            suite.removePersistentDomain(forName: fixtureDomain)
-            let reset = snapshot()
-            domain.access.withLock { state in
-                for subscriber in state.subscribers.values { subscriber.yield(reset.value) }
+        // identification lock orders the whole reset against a concurrent domain probe, so a
+        // reset cannot erase the probe key between its write and its read. The reset is a commit
+        // too: read the emptied suite back and yield that snapshot under the access lock, so a
+        // peer reading `changes` cannot keep the value the reset removed.
+        let committed = Self.identification.withLockUnchecked {
+            domain.writers.withLock {
+                let suite = self.defaults.withLockUnchecked { $0 }
+                suite.removePersistentDomain(forName: fixtureDomain)
+                let reset = snapshot()
+                domain.access.withLock { state in
+                    for subscriber in state.subscribers.values { subscriber.yield(reset.value) }
+                }
+                return reset
             }
-            return reset
         }
         reportFallbacks(committed.fallbacks)
     }
@@ -529,10 +542,13 @@ access lock, released before caller code runs. A transform writes its keys outsi
 suite locks, because `UserDefaults` posts its change notification synchronously and an observer
 that reads `value` takes both locks again on the writing thread; a concurrent reader can therefore
 observe one write's keys one at a time, and the writer lock keeps each publish in commit order. The
-DEBUG fixture reset empties its domain the same way, under the writer lock alone, and then yields
-the reset snapshot under the access lock like a write, so its peers cannot keep a stale value; the
-bookmark store releases its suite lock before each `set` or removal. Two transforms on different
-suites can read each other's last committed values. A repository lives for the app's lifetime.
+DEBUG fixture reset empties its domain the same way, after taking a static identification lock
+that also orders every temporary-key domain probe, so a reset cannot erase a probe key between its
+write and its read and split one suite across two publication domains; it then empties the domain
+under the writer lock and yields the reset snapshot under the access lock like a write, so its
+peers cannot keep a stale value. The bookmark store releases its suite lock before each `set` or
+removal. Two transforms on different suites can read each other's last committed values. A
+repository lives for the app's lifetime.
 """
 
 [imports]
