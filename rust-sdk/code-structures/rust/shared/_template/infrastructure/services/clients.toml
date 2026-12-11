@@ -7,9 +7,10 @@ layer = "infrastructure"
 description = """
 Clients for the backend transport: HttpsBackendClient (the one reqwest client, timeouts, the
 bounded retry of an idempotency-keyed call, the token as a Secret<String> and the
-DeviceTokenRepository port) and BackendWsClient (the instruction stream through
-shared-websocket-infrastructure,
-reconnect, ping, idle close, delegating the token to HttpsBackendClient).
+DeviceTokenRepository port, implementing the gateway-domain TokenInstaller and TokenForgetter
+ports and serving the three plan routes, the pending pull's X-Stream-Sequence included) and
+BackendWsClient (the instruction stream through shared-websocket-infrastructure, reconnect, ping,
+idle close, delegating the token to HttpsBackendClient).
 """
 rust_type = "struct"
 
@@ -91,16 +92,18 @@ visibility = "pub"
 signature = "pub async fn install_token(&self, token: DeviceToken) -> Result<(), GatewayError>"
 description = """\
     Stores a fresh device token: writes the DeviceTokenRepository row first, then the in-memory \
-    Secret; only the account service's install step calls it, under the SessionGate write side \
-    after the session-generation check, the account transition and any wipe"""
+    Secret. It is the gateway-domain TokenInstaller port's implementation, so the account \
+    service's install step calls it under the SessionGate write side after the \
+    session-generation check, the account transition and any wipe, never through this client type"""
 
 [[methods.common]]
 name = "forget_token"
 visibility = "pub"
 signature = "pub async fn forget_token(&self) -> Result<(), GatewayError>"
 description = """\
-    Clears the device token from the in-memory Secret and the persisted row; the 401 clear reuses \
-    it, and wipe calls it through the gateway-domain TokenForgetter port"""
+    Clears the device token from the in-memory Secret and the persisted row. It is the \
+    gateway-domain TokenForgetter port's implementation: the 401 clear reuses it, and wipe calls \
+    it through that injected port"""
 
 # ============================================================
 # IMPORTS
@@ -184,7 +187,8 @@ Purpose: BackendWsClient opens and owns the SDK's one WebSocket connection to th
 instruction stream: it upgrades with the bearer token the HTTP client owns and the protocol
 header, sends a ping every WS_PING_INTERVAL_MS, closes an idle connection after
 WS_IDLE_TIMEOUT_MS and reconnects with backoff when the stream drops. It is transport only:
-InstructionStreamActor maps each frame to its one event, and no other code names tungstenite or
+InstructionStreamActor maps each frame to its one event and owns the recovery order, the
+X-Stream-Sequence fence and the refused-follow fallback, and no other code names tungstenite or
 a wire frame.
 
 Connection Rules:
@@ -196,6 +200,9 @@ Connection Rules:
   a 426 returns UpdateRequired or ProtocolMismatch through that client's one fallthrough; no
   failure is flattened with map_err(|_| Unavailable)
 - No acknowledgement frame is sent: the server protocol has none
+- DeviceStepRequested and DeviceStepCancelled carry an optional sequence: the actor drops a frame
+  at or below the last pending pull's X-Stream-Sequence, applies one above it over the snapshot,
+  and takes the sequence fallback for a frame without a sequence; this client never fences
 - A frame over MAX_WS_FRAME_BYTES is refused before it is buffered or parsed: the read fails,
   next_frame answers Unavailable, and the actor closes and reconnects; the reconnect's task
   refresh and pending pull refetch what the frame carried
@@ -413,6 +420,7 @@ use shared_async_infrastructure::tokio::sync::Mutex;
 use shared_async_infrastructure::tokio::time::{sleep, timeout};
 use shared_gateway_domain::errors::GatewayError;
 use shared_gateway_domain::interfaces::repositories::DeviceTokenRepository;
+use shared_gateway_domain::interfaces::technical_contracts::{TokenForgetter, TokenInstaller};
 use shared_gateway_domain::models::value_objects::{DeviceToken, SessionGeneration};
 use shared_http_infrastructure::reqwest;
 use shared_observability_infrastructure::tracing;
@@ -437,7 +445,11 @@ carried: a retry after an install or a clear replaced it stops with Unauthentica
 account's body and Idempotency-Key never travel under another account's bearer. A queued upload
 is bound earlier still, to the session its flush read before the row (post_in_session): a
 boundary between that read and the first attempt answers Unauthenticated before anything is
-sent. No redirect is followed, so one attempt is one request. Tests substitute a fake repository
+sent. The client also serves the three plan routes: the pending pull reads the response's
+X-Stream-Sequence header with the envelope's entries and returns them together (None when a
+pre-sequence backend omits it), and the result row is queued. It implements the gateway-domain
+TokenInstaller and TokenForgetter ports, so application names those traits, never this type. No
+redirect is followed, so one attempt is one request. Tests substitute a fake repository
 without changing a caller.
 
 Fields:
@@ -758,6 +770,22 @@ where
                         );
                     request.multipart(form)
                 }
+                RequestBody::Audio { metadata, audio } => {
+                    let form = reqwest::multipart::Form::new()
+                        .part(
+                            "metadata",
+                            reqwest::multipart::Part::bytes(metadata.to_vec())
+                                .mime_str("application/json")
+                                .map_err(|_| GatewayError::MalformedResponse)?,
+                        )
+                        .part(
+                            "audio",
+                            reqwest::multipart::Part::bytes(audio.to_vec())
+                                .mime_str("audio/ogg")
+                                .map_err(|_| GatewayError::MalformedResponse)?,
+                        );
+                    request.multipart(form)
+                }
             };
             let response = match within(deadline, request.send()).await {
                 Some(Ok(response)) => response,
@@ -816,6 +844,21 @@ where
         }
         // Invariant: every attempt above returns or retries, so only spent retries end here.
         Err(GatewayError::Unavailable)
+    }
+}
+
+impl<R: DeviceTokenRepository> TokenInstaller for HttpsBackendClient<R> {
+    /// The account service's install port: the same locked write, reached without the
+    /// application naming this client type.
+    async fn install_token(&self, token: DeviceToken) -> Result<(), GatewayError> {
+        HttpsBackendClient::install_token(self, token).await
+    }
+}
+
+impl<R: DeviceTokenRepository> TokenForgetter for HttpsBackendClient<R> {
+    /// The wipe handler's forget port: the same locked clear, reached through the domain trait.
+    async fn forget_token(&self) -> Result<(), GatewayError> {
+        HttpsBackendClient::forget_token(self).await
     }
 }
 
@@ -1057,12 +1100,14 @@ example = """
 
 /*
 Purpose: RequestBody is the one request body the HTTPS client sends: JSON bytes for the plain
-calls, or a multipart body owning the serialized JSON and borrowing the gridded image. The HTTP
-client can rebuild each part for its bounded retries.
+calls, a multipart body owning the serialized JSON and borrowing the gridded image, or an audio
+chunk's metadata JSON part and Ogg part. The HTTP client can rebuild each part for its bounded
+retries.
 
 Variants:
 - Json: a JSON request body
 - Multipart: the request JSON plus the optional image part
+- Audio: the metadata JSON part plus the Ogg audio part
 
 Business Implications:
 - The grid image travels only in a multipart decision call
@@ -1098,6 +1143,15 @@ pub enum RequestBody<'a> {
 
         /// The encoded grid image
         grid_image: &'a [u8],
+    },
+
+    /// One audio chunk's metadata JSON part and its Ogg part
+    Audio {
+        /// The metadata JSON part
+        metadata: &'a [u8],
+
+        /// The encoded Ogg audio part
+        audio: &'a [u8],
     },
 }
 

@@ -967,12 +967,15 @@ done: it is never retried and never fails the run. A 401 or 426 leaves the row a
 actor's pause. Each row is delivered under the session read before it, so an account switch
 between the read and the send answers Unauthenticated instead of sending one account's row under
 the next one's bearer. The caller passes the random sample a retry's backoff draws, so the
-service owns no random source. The actor owns only the timing; the use case owns the upload
+service owns no random source. When nothing is due, next_wake answers how long until the earliest
+pending row is: the actor's timer follows the stored schedule, Retry-After included, and arms
+nothing while no row is pending. The actor owns only the timing; the use case owns the upload
 logic.
 
 Methods:
 - `flush_once`: flushes one eligible row with the caller's jitter sample and returns the queue's
   stored attempt count
+- `next_wake`: the wait until the earliest pending row is due, or None when no row is pending
 
 Business Implications:
 - One flush sends one row per attempt, with the stored idempotency key
@@ -981,13 +984,16 @@ Business Implications:
 - A late device-step result is dropped, never retried and never reported as a failure
 - A row never leaves under the bearer of an account that replaced the one it was read under
 - A critical row is never skipped for a normal one
+- An empty queue arms no timer, and a backed-off row is retried when its stored time comes
 
 Usage Context:
-- UploadFlushActor, which calls it once per eligible wake
+- UploadFlushActor, which calls flush_once per eligible wake and next_wake after every flush
+  attempt, so its one timer follows the stored schedule
 - The replication wiring, which builds the concrete service
 
 Methods Overview:
 `flush_once()`: drains one eligible row
+`next_wake()`: the actor's next timer, read from the stored schedule
 
 Generics: None
 Lifetimes: The returned future borrows self.
@@ -1080,6 +1086,17 @@ where
         self.queue.reschedule(row.id(), attempts, next_due_at).await
             .map_err(|_| ApplicationError::Unavailable)?;
         Ok(Some(attempts))
+    }
+
+    /// The wait until the queue's earliest pending row is due: zero when one is due now, None when
+    /// no row is pending (an empty queue, or only Failed rows), so the actor's timer stops.
+    pub async fn next_wake(&self) -> Result<Option<std::time::Duration>, ApplicationError> {
+        let earliest = self.queue.earliest_due_at().await
+            .map_err(|_| ApplicationError::Unavailable)?;
+        Ok(earliest.map(|due_at| {
+            let wait_ms = due_at.as_unix_millis().saturating_sub(self.clock.now().as_unix_millis());
+            std::time::Duration::from_millis(u64::try_from(wait_ms).unwrap_or(0))
+        }))
     }
 
     /// The row's next-due time: the larger of the drawn backoff delay and the Retry-After, from
@@ -1223,6 +1240,15 @@ mod tests {
             Ok(row)
         }
 
+        async fn earliest_due_at(&self) -> Result<Option<Timestamp>, RepositoryError> {
+            let pending = self.row.lock().map_err(|_| RepositoryError::Unavailable)?.is_some();
+            Ok(match self.written() {
+                Some(Written::Rescheduled(_, due_at)) if pending => Some(due_at),
+                Some(Written::Failed) => None,
+                _ => pending.then(|| Timestamp::from_unix_millis(0)),
+            })
+        }
+
         async fn mark_sent(&self, _: [u8; 16], _: Timestamp) -> Result<(), RepositoryError> {
             *self.row.lock().map_err(|_| RepositoryError::Unavailable)? = None;
             Ok(())
@@ -1313,7 +1339,7 @@ mod tests {
 
     fn row_of(kind: UploadKind, attempts: u32) -> QueuedUpload {
         let key = IdempotencyKey::from_bytes([2; 16]);
-        QueuedUpload::new([1; 16], kind, Vec::new(), key, attempts)
+        QueuedUpload::new([1; 16], kind, String::new(), Vec::new(), None, key, attempts)
     }
 
     fn rejected(code: ErrorCode, retry_after_s: Option<u32>) -> GatewayError {
@@ -1345,6 +1371,20 @@ mod tests {
         // Sent at 1 s, answered at 6 s: 30 s of Retry-After outweigh the 20 ms backoff cap.
         let due = Timestamp::from_unix_millis(36_000);
         assert_eq!(queue.written(), Some(Written::Rescheduled(3, due)));
+        // The actor's timer waits exactly the stored schedule, Retry-After included.
+        let wait = std::time::Duration::from_secs(30);
+        assert_eq!(ready(service.next_wake()).ok(), Some(Some(wait)));
+    }
+
+    #[test]
+    fn an_empty_queue_arms_no_timer() {
+        let clock = Ticking::new();
+        let queue = Queue::default();
+        let unused = Answering { error: GatewayError::Unavailable, clock: &clock, took_ms: 0 };
+        let service =
+            FlushQueueApplicationService::new(&queue, unused, &clock, BackoffPolicy::new(10, 20));
+        assert_eq!(ready(service.flush_once(0)).ok(), Some(None));
+        assert_eq!(ready(service.next_wake()).ok(), Some(None));
     }
 
     #[test]

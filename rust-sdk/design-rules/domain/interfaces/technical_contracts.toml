@@ -19,12 +19,12 @@ name = "Technical Contracts"
 description = """
 A technical contract is a port to something the domain cannot own: the host's accessibility tree
 and action executor, the backend gateway and its plan stream, the signed-route verifier, the audio
-encoder, the image operations, the event bus. The trait is named after the capability, without a
-Contract suffix; the implementation lives in infrastructure or, for foreign-callback and
-report-only ports, in a composition-root adapter under `sdk/src/wiring/`. The device-step executor
-adds two ports: `RouteVerifier`, which admits a signed
-route before any action, and `PlanGateway`, which pulls the pending step, reports the redacted
-result and reads plan progress. No second DeviceSigner exists: the client credential is the
+encoder, the image operations, the event bus, the token's install and forget ports. The trait is
+named after the capability, without a Contract suffix; the implementation lives in infrastructure
+or, for foreign-callback and report-only ports, in a composition-root adapter under
+`sdk/src/wiring/`. The device-step executor adds two ports: `RouteVerifier`, which admits a signed
+route before any action, and `PlanGateway`, which pulls the pending steps with their stream
+sequence and reads plan progress. No second DeviceSigner exists: the client credential is the
 backend-issued device_token (D26); a route signature is verified, never minted on the device.
 """
 
@@ -44,15 +44,16 @@ must_read = [
 [contract_rules]
 capability_names = """\
     Name the capability, not the layer: ScreenSource, ActionExecutor, RunObserver, Classifier, \
-    ScreenMatcher, RouteVerifier, AudioEncoder, ImageOps, EventBus, TokenForgetter; no Contract \
-    suffix"""
+    ScreenMatcher, RouteVerifier, AudioEncoder, ImageOps, EventBus, TokenInstaller, \
+    TokenForgetter; no Contract suffix"""
 technical_services = """\
     The contract set is closed in v1: ScreenSource and ActionExecutor (agent, implemented by the \
     KioskController adapter), RunObserver (report-only), Classifier and ScreenMatcher (decide, \
     backend adapters), RouteVerifier (routes, over shared-signature-infrastructure), AudioEncoder \
     (audio, OpusEncoderAdapter over shared_codec_infrastructure::OpusEncoder), ImageOps (vision), \
     EventBus (events, broadcast adapter), and the gateway ports SessionGateway, DecisionGateway, \
-    ReportGateway, LoanGateway, MembersGateway, PlanGateway, InstructionStream and TokenForgetter"""
+    ReportGateway, LoanGateway, MembersGateway, PlanGateway, InstructionStream, TokenInstaller \
+    and TokenForgetter"""
 implemented_in_infrastructure = """\
     An adapter, repository, client or actor implements the trait in infrastructure; \
     foreign-callback and report-only ports (`ScreenSource`, `ActionExecutor`, `RunObserver`) are \
@@ -90,9 +91,10 @@ kernel_contracts = """\
     SystemClockAdapter and UuidIdFactory"""
 no_wire_types = """\
     A gateway contract speaks domain value objects (HandshakeResult, CheckoutHandoff, LoanView, \
-    PlanProgress) and never a shared-api-presentation or shared-api-infrastructure DTO; \
-    PlanGateway maps DeviceStepRequestDto and DeviceStepResultDto in \
-    shared-gateway-infrastructure"""
+    PlanProgress, PendingDeviceSteps) and never a shared-api-presentation or \
+    shared-api-infrastructure DTO; PlanGateway maps DeviceStepRequestDto and the pending pull's \
+    X-Stream-Sequence header in shared-gateway-infrastructure, and ReportGateway::deliver maps a \
+    queued row's stored kind, path and body there"""
 route_scope = """\
     RouteService::next_step takes a `RouteScope { loan_id, step_id }` and returns the next \
     verified route step for that step only; the free `(package, version, fingerprint)` recall and \
@@ -105,13 +107,18 @@ route_key_certificates = """\
     RouteKeyCertificatesHandler to persist the rows in the encrypted store (it is not an aggregate \
     repository and has no domain trait), so verification performs no I/O"""
 plan_gateway = """\
-    PlanGateway has exactly three methods: get_plan(loan_id) -> Result<PlanProgress, GatewayError> \
-    over PATH_TASK_PLAN, pending_device_steps() -> Result<Vec<DeviceStepRequest>, GatewayError> \
-    over PATH_DEVICE_STEPS_PENDING, and report_device_step(result) -> Result<(), GatewayError> \
-    over PATH_DEVICE_STEP_RESULT. `DeviceStepRequest` and `DeviceStepResult` are \
-    shared-gateway-domain value objects (the port may not name a business module); \
-    circulation-domain re-exports them for the executor. The report is idempotency-keyed and \
-    queued; a 409 LOAN_PLAN_STEP_SUPERSEDED is returned as GatewayError::Rejected, not retried"""
+    PlanGateway has exactly two methods: get_plan(loan_id) -> Result<PlanProgress, GatewayError> \
+    over PATH_TASK_PLAN, and pending_device_steps() -> Result<PendingDeviceSteps, GatewayError> \
+    over PATH_DEVICE_STEPS_PENDING. The pull returns its entries together with the device's \
+    `X-Stream-Sequence` response header (wire-contract.toml [headers.HEADER_STREAM_SEQUENCE]); \
+    the sequence is None only when a pre-sequence backend omits it, and the body stays \
+    Vec<DeviceStepRequestDto> with ResponseMetadata unchanged (wire-contract.toml \
+    [websocket_frames] stream_sequence, sequence_fallback). `DeviceStepRequest`, \
+    `PendingDeviceSteps` and `DeviceStepResult` are shared-gateway-domain value objects (the port \
+    may not name a business module); circulation-domain re-exports them for the executor. A \
+    device-step result is queued as an `UploadKind::DeviceStepResult` row and delivered by \
+    ReportGateway::deliver, not by a PlanGateway method; a 409 LOAN_PLAN_STEP_SUPERSEDED is \
+    returned as GatewayError::Rejected, not retried"""
 no_model = """\
     No contract names a model, a prompt or a provider; DecisionSource is { Rule, Route, Cache, \
     Backend }"""
@@ -138,7 +145,10 @@ composition-root `sdk/src/wiring/`?
 ✅ No DeviceSigner, no key provider, no AudioSource or NotificationSource?
 ✅ Does a gateway contract speak domain values, never a wire DTO?
 ✅ Does RouteVerifier answer a typed rejection and run before the first route action?
-✅ Does PlanGateway have exactly the three plan methods and keep wire DTOs in its adapter?
+✅ Does PlanGateway have exactly the two plan methods, return the pending pull's stream sequence
+   with its entries, and keep wire DTOs in its adapter?
+✅ Do TokenInstaller and TokenForgetter keep token install and wipe on domain ports, so
+   application never names HttpsBackendClient?
 ✅ Does the KioskController adapter map the five error variants one for one?
 """
 
@@ -166,6 +176,20 @@ use shared_actions_domain::models::types::enums::ActionOutcome;
 
 pub trait ActionExecutor: Send + Sync {
     fn perform(&self, action: &ResolvedAction) -> Result<ActionOutcome, ActionExecutorError>;
+}
+
+// crates/shared/gateway/domain/src/interfaces/technical_contracts/token_installer_contract.rs
+use crate::errors::GatewayError;
+use crate::models::value_objects::DeviceToken;
+
+/// The account service's narrow port for installing the verified session's device token. The
+/// gateway's HTTPS client implements it; the service injects the port and never names that
+/// client, so application keeps its no-infrastructure-import firewall (layer-dependencies.toml).
+pub trait TokenInstaller: Send + Sync {
+    fn install_token(
+        &self,
+        token: DeviceToken,
+    ) -> impl std::future::Future<Output = Result<(), GatewayError>> + Send;
 }
 
 // crates/shared/gateway/domain/src/interfaces/technical_contracts/token_forgetter_contract.rs
@@ -199,7 +223,7 @@ use shared_kernel_domain::LoanId;
 use shared_step_domain::models::entities::PlanProgress;
 
 use crate::errors::GatewayError;
-use crate::models::value_objects::{DeviceStepRequest, DeviceStepResult};
+use crate::models::value_objects::PendingDeviceSteps;
 
 pub trait PlanGateway: Send + Sync {
     fn get_plan(
@@ -207,14 +231,11 @@ pub trait PlanGateway: Send + Sync {
         loan_id: LoanId,
     ) -> impl std::future::Future<Output = Result<PlanProgress, GatewayError>> + Send;
 
+    /// The pending pull: its entries plus the device's `X-Stream-Sequence` header. The actor
+    /// fences step frames by that sequence; None means a backend from before the ordering point.
     fn pending_device_steps(
         &self,
-    ) -> impl std::future::Future<Output = Result<Vec<DeviceStepRequest>, GatewayError>> + Send;
-
-    fn report_device_step(
-        &self,
-        result: DeviceStepResult,
-    ) -> impl std::future::Future<Output = Result<(), GatewayError>> + Send;
+    ) -> impl std::future::Future<Output = Result<PendingDeviceSteps, GatewayError>> + Send;
 }
 
 // crates/shared/step/domain/src/interfaces/services/route_service.rs

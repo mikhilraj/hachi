@@ -19,11 +19,12 @@ name = "Every purpose-gated operation checks its consent purpose before the side
 description = """
 Consent is recorded per the shared API's consent-purpose type, with the notice version the user
 saw, in the
-`Consent` aggregate in the encrypted store, and the decision is uploaded as a critical item
-through `MembersGateway::put_consent` as `ConsentDecisionRequest { purpose, granted,
-notice_version }`. `ConsentService::is_granted(purpose)` is a sync, infallible read over an
-in-memory snapshot taken from that store, and every gated command calls it before touching the
-microphone, the accessibility tree, a notification, a call, usage data or the telemetry path.
+`Consent` aggregate in the encrypted store, and the decision is uploaded as a critical
+`UploadKind::ConsentDecision` row whose `ConsentDecisionRequest { purpose, granted,
+notice_version }` body `ReportGateway::deliver` sends under the session its flush read before the
+row. `ConsentService::is_granted(purpose)` is a sync, infallible read over an in-memory snapshot
+taken from that store, and every gated command calls it before touching the microphone, the
+accessibility tree, a notification, a call, usage data or the telemetry path.
 A purpose that arrives unknown from the wire is ignored and never granted. Withdrawal publishes
 `ConsentWithdrawnEvent`, which cancels runs, stops capture and drops the withdrawn purpose's
 queued uploads. Nothing about consent lives in `CoreConfigRecord`: the host cannot assert a
@@ -161,14 +162,17 @@ version after a successful flush.
 
 [upload]
 request = """
-`ConsentDecisionRequest { purpose, granted, notice_version }` through
-`MembersGateway::put_consent` over the product's consent-decision route
-(`product/contracts/wire-routes.toml [paths]`), one POST per decision, idempotency-keyed.
+`ConsentDecisionRequest { purpose, granted, notice_version }` is the body of one
+`UploadKind::ConsentDecision` row over the product's consent-decision route
+(`product/contracts/wire-routes.toml [paths]`, `PATH_PREFERENCES`), one queued POST per decision,
+idempotency-keyed. `ReportGateway::deliver` sends it through `post_in_session` under the session
+the flush read before the row, so no consent decision leaves under another account's bearer
+(`offline-queue.toml [routing]`).
 """
 priority = """
 A consent decision is a critical upload (`UploadKind::ConsentDecision`,
-`UploadPriority::Critical`): the offline queue never evicts it, and the flush actor sends it
-through `MembersGateway` (`offline-queue.toml [routing]`).
+`UploadPriority::Critical`): the offline queue never evicts it, and the flush delivers it like
+every other row (`offline-queue.toml [routing]`).
 """
 store_first = """
 The decision is recorded locally first and enqueued second, so a crash between the two keeps the
@@ -262,7 +266,8 @@ check = """
    for a `RunRequested` start alike?
 ✅ Is the notice version the one from `HandshakeResponse.consent_notice_versions`?
 ✅ Is the decision recorded in the `Consent` aggregate and uploaded as a critical
-   `ConsentDecisionRequest` through `MembersGateway`?
+   `UploadKind::ConsentDecision` row that `ReportGateway::deliver` sends under the flush's
+   session?
 ✅ Is an unknown purpose ignored and never granted, with no `unwrap_or(true)`?
 ✅ Does `ConsentWithdrawnEvent` cancel runs, stop capture and drop that purpose's uploads?
 ✅ Does `CoreConfigRecord` hold no consent field?
@@ -284,7 +289,7 @@ must_match = [
     "grep -rn 'consent_notice_versions' sdk/crates/members/application/src/",
     "grep -rn 'ConsentWithdrawnEvent' sdk/crates/circulation/application/src/",
     "grep -rn 'UploadKind::ConsentDecision' sdk/crates/replication/domain/src/",
-    "grep -rn 'put_consent' sdk/crates/shared/gateway/domain/src/",
+    "grep -rn 'UploadKind::ConsentDecision' sdk/crates/members/application/src/",
 ]
 counts = """
 One `is_granted` implementation (`ConsentSnapshotApplicationService`); one `Consent` aggregate
@@ -373,9 +378,8 @@ where = """
 The module whose manifest row owns the consent aggregate owns `ConsentRepository`, the two
 handlers and `ConsentSnapshotApplicationService` (`product/product.toml [[modules]]`);
 `shared-step-domain` owns the `ConsentService` contract; `shared-gateway-domain` owns
-`MembersGateway`
-(and `shared-gateway-infrastructure` maps `ConsentDecisionRequest`); the module that owns the
-upload queue owns the queue kind; the run
-module consumes `ConsentWithdrawnEvent` for run cancellation and every other module that records
-a purpose stops its own work.
+`MembersGateway` (its `list_consents` read) and `ReportGateway`, whose `deliver` sends every queued
+row; the module that owns the upload queue owns the queue kind; the run module consumes
+`ConsentWithdrawnEvent` for run cancellation and every other module that records a purpose stops
+its own work.
 """

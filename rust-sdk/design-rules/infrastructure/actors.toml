@@ -17,10 +17,10 @@ name = "Actors"
 description = """
 An actor is a long-lived task with one concern, a typed message enum, an mpsc channel and a
 CancellationToken, all from shared-async-infrastructure. The SDK has three: UploadFlushActor
-drains the offline
-queue by UploadKind, InstructionStreamActor owns the WebSocket reader and refreshes the task cache,
-and TelemetryBatchActor batches counters, timings and redacted crash reports. There is no
-supervision tree on a phone and no ractor.
+delivers every offline-queue row through ReportGateway::deliver and arms only the stored next-due
+time, InstructionStreamActor owns the WebSocket reader, runs the connection's recovery order and
+refreshes the task cache, and TelemetryBatchActor batches counters, timings and redacted crash
+reports. There is no supervision tree on a phone and no ractor.
 """
 
 [cross_cutting]
@@ -66,24 +66,26 @@ no_blocking = """\
     A blocking call inside the loop goes to spawn_blocking; the loop never blocks a runtime \
     worker"""
 actor_set = """\
-    UploadFlushActor (sync: drains the offline queue with backoff on connectivity and foreground \
-    signals, follows the queue's stored attempt count through BackoffPolicy::delay_for, pauses on \
-    Unauthenticated until SessionRestored and on UpdateRequired or ProtocolMismatch until \
-    HandshakeAccepted { allowed: true }; every flush path (connectivity, foreground, timer, \
-    FlushNow) calls the one guarded helper, so a 401 pauses the queue whichever path saw it, and a \
-    paused queue never re-runs forget_token; dispatches each upload by UploadKind: step reports, \
-    audio and telemetry over ReportGateway, consent decisions over MembersGateway), \
-    InstructionStreamActor (sync: owns the WebSocket reader, maps each frame to its one event, \
-    refreshes the tasks cache from PATH_TASKS and PATH_MESSAGES on every connect and reconnect, \
-    sends no acknowledgement), TelemetryBatchActor (sync: the one telemetry owner, at most every \
-    TELEMETRY_BATCH_INTERVAL_MS, consent-gated on the app's telemetry purpose, enqueues a \
-    non-critical upload)"""
+    UploadFlushActor (sync: drains the offline queue with backoff on connectivity, foreground and \
+    enqueue signals, follows the queue's own stored schedule through \
+    FlushQueueApplicationService::next_wake, pauses on Unauthenticated until SessionRestored and \
+    on UpdateRequired or ProtocolMismatch until HandshakeAccepted { allowed: true }; every flush \
+    path (connectivity, foreground, enqueue, timer, FlushNow) calls the one guarded helper, so a \
+    401 pauses the queue whichever path saw it, and a paused queue never re-runs forget_token; \
+    delivers every upload of every kind through ReportGateway::deliver under the session read \
+    before the row, and arms no timer while the queue is empty or paused), InstructionStreamActor \
+    (sync: owns the WebSocket reader, maps each frame to its one event, runs the recovery order \
+    of [instruction_stream] on every connect and reconnect, fences step frames by the pending \
+    pull's X-Stream-Sequence, keeps the tasks cache monotonic by updated_at_ms, and runs the \
+    refused-follow fallback cycles while unfollowed_tasks is non-empty), TelemetryBatchActor \
+    (sync: the one telemetry owner, at most every TELEMETRY_BATCH_INTERVAL_MS, consent-gated on \
+    the app's telemetry purpose, enqueues a non-critical upload)"""
 no_actor_for_everything = """\
     A one-shot operation is a service method, not an actor; an actor exists only for a loop with a \
     channel and a cancellation token"""
 no_business_rules = """\
-    The actor dispatches and retries; the decision to retry, the priority and the eviction order \
-    are application and domain rules it reads from the queue"""
+    The actor delivers and wakes; the decision to retry, the priority, the schedule and the \
+    eviction order are application and domain rules it reads from the queue"""
 no_model = "No actor names a model, prompt or provider"
 
 [quick_check]
@@ -96,6 +98,86 @@ check = """
 ✅ Is there no supervision tree and no actor for a one-shot operation?
 ✅ Does every flush path use the one helper that applies PauseReason::from_error, and does a
    paused queue never call the use case or forget_token again?
+✅ Does the flush arm only the stored next-due time (next_wake), so an empty or paused queue
+   arms no timer and never polls?
+✅ Does the actor hold step and status frames from connection open, refresh the task list,
+   subscribe every non-terminal task, send one Ping, and only on that Pong pull the pending
+   steps and refresh the list again?
+✅ Does it drop every step frame at or below the pull's X-Stream-Sequence, apply the rest in
+   sequence order, and run a fallback cycle on each later Pong while a follow is refused?
+✅ Does the tasks cache compare updated_at_ms/at_ms, so a stale frame or an older list read
+   never reopens a terminal task, and does a sequence-less answer take sequence_fallback?
+"""
+
+# ============================================================
+# THE INSTRUCTION STREAM'S RECOVERY STATE
+# ============================================================
+
+[instruction_stream]
+frame_mapping = """
+InstructionStreamActor owns the one WebSocket reader. It maps each ServerMessage to its one
+event, sends no acknowledgement, drops Unknown with its type logged, and holds every
+DeviceStepRequested, DeviceStepCancelled and LoanStatusChanged frame that arrives before its
+connection's recovery merge. It never calls the pending pull from the frame path: the pull runs
+only at the points recovery_order and refused_follows name.
+"""
+recovery_order = """
+Every connect and reconnect, including the stream's own reconnect after a drop, runs these steps
+in order once the connection is open, holding every DeviceStepRequested, DeviceStepCancelled and
+LoanStatusChanged frame it receives before step 4: (1) refresh the task list (PATH_TASKS);
+(2) send Subscribe for every non-terminal task it holds, most recent first, then one Ping;
+(3) on the Pong that answers that Ping (the backend handles client frames in order, so it proves
+every follow is live or refused by its Error), call the pending pull (PATH_DEVICE_STEPS_PENDING)
+and refresh the task list again (the post-follow refresh); (4) once both answer, reconcile the
+tasks cache from the post-follow refresh, apply the held LoanStatusChanged frames over it
+(task_status_merge), subscribe each non-terminal task the refresh lists that the connection has
+not subscribed, and merge the pull with the held step frames under its X-Stream-Sequence
+(sequence_fence), so each (step_id, attempt) reaches `agent` at most once; (5) pass later frames
+through the same fence and status rule. The same connect also refreshes the message list by its
+cursor (D39); that refresh touches no step state. A failed pull or refresh is retried on the same
+connection, still holding frames; a connection that closes first discards them, and the next
+connection starts again at step 1.
+"""
+sequence_fence = """
+Each pending pull's X-Stream-Sequence raises the connection's fence to that value. A
+DeviceStepRequested or DeviceStepCancelled whose sequence is at or below the fence is dropped,
+held or live, because the pull's one snapshot already holds its effect. The merge applies the
+snapshot whole before `agent` sees anything: a step the actor holds or runs that the pull does
+not list is dropped, or stopped as its DeviceStepCancelled would stop it, when its own number is
+at or below the pull's fence or the actor knew it before it sent the pull; the held frames above
+the fence then apply over the pulled entries in ascending sequence; and a pulled entry starts
+unless its (step_id, attempt) already ran or is running, a frame above the fence cancelled it, or
+its step has a newer attempt.
+"""
+sequence_fallback = """
+A rolling upgrade may pair this sdk with a backend from before the ordering point. A pull
+answered without X-Stream-Sequence sets no fence, and a step frame without sequence cannot be
+fenced. The actor applies such a DeviceStepCancelled as sequence_fence says, drops a
+DeviceStepRequested whose (step_id, attempt) the pull lists, and starts any other
+DeviceStepRequested, held or live, only once a later pull sent after that frame arrived lists its
+key; a key that pull omits was cancelled, finished or superseded before its read and is dropped.
+Once every backend stamps sequence, no frame takes this path.
+"""
+refused_follows = """
+The actor keeps unfollowed_tasks: every task whose Subscribe an Error answered (the backend
+echoes that Subscribe's correlation id) and every task it subscribes after step 2 until a later
+Pong proves it followed. While the set is non-empty, each Pong after the first runs one fallback
+cycle on the healthy connection: a pending pull merged under the same fence and a task-list
+refresh merged as step 4 merges the post-follow one. Every fallback refresh drops from the set
+each task it shows terminal or no longer lists, and subscribes each non-terminal task it lists
+that the connection has not subscribed. A task its Pong proves followed leaves the set after
+that cycle, whose pull covers what it missed. An unfollowed task's running step is stopped by
+the first fallback pull that no longer lists it. On a healthy connection a refused follow delays
+a dispatch by at most one heartbeat (WS_PING_INTERVAL_MS).
+"""
+task_status_merge = """
+The tasks cache keeps each task's status with the updated_at_ms it was last set from. A list
+entry applies when its updated_at_ms is at or above the cached one, and a LoanStatusChanged,
+held or live, when its at_ms is above the cached updated_at_ms, or equal to it when it moves the
+task to a terminal status. Neither ever moves a terminal task back to a non-terminal status, so
+neither a delayed stale frame nor a list read before a terminal frame arrived can reopen a
+closed task. The fallback refreshes merge the same way, and the backend stamps at_ms with the
+same updated_at_ms a transition commits.
 """
 
 [example]
@@ -122,33 +204,38 @@ use shared_gateway_domain::interfaces::technical_contracts::ReportGateway;
 use shared_kernel_domain::Clock;
 
 /*
-Purpose: UploadFlushActor drains the offline queue on connectivity and foreground signals. It owns
-the flush timing, not the upload logic: each message asks FlushQueueApplicationService to send the
-next eligible upload, and the actor decides when to ask again from the backoff policy. It is one
-actor per core, spawned by the sync wiring; the root keeps the handle, and its shutdown cancels the
-token, sends Shutdown and awaits the JoinHandle the handle owns. The actor never blocks a runtime
-worker: every upload is awaited, and the queue's store access runs in spawn_blocking inside the
-repository.
+Purpose: UploadFlushActor drains the offline queue on connectivity, foreground and enqueue
+signals. It owns the flush timing, not the upload logic: each eligible message asks
+FlushQueueApplicationService to send the next eligible upload, and the actor arms its one timer
+from the queue's own stored next-due time (next_wake), never from a local cadence. It is one
+actor per core, spawned by the sync wiring; the root keeps the handle, and its shutdown cancels
+the token, sends Shutdown and awaits the JoinHandle the handle owns. The actor never blocks a
+runtime worker: every upload is awaited, and the queue's store access runs in spawn_blocking
+inside the repository.
 
 Messages:
 - `FlushNow { respond }`: flush once now and answer the result
-- `ConnectivityChanged { state }`: record the new state and flush when online
+- `ConnectivityChanged { state }`: flush when the state is Online
 - `Foregrounded`: flush when the app returns to the foreground
+- `Enqueued`: flush a row the wiring enqueued while connected
+- `SessionRestored`: clear an auth pause and flush
+- `HandshakeAccepted { allowed }`: clear an update or protocol pause and flush
 - `Shutdown`: cancel the loop and exit
 
 Business Implications:
 - A queued report is retried by the flush use case with backoff, never lost
-- An offline device does not spin: the actor waits for a signal or the backoff timer
+- An offline device does not spin: the actor waits for a signal or the stored next-due time
+- An empty queue or a pause arms no timer, so the actor never polls the store
 - Shutdown stops the loop and drains every pending reply; the queue rows stay pending in the store
 
 Usage Context:
 - src/wiring/sync_wiring.rs spawns it once and keeps its handle
 - ReplicationApi::flush_now sends `FlushNow`
-- The connectivity and lifecycle subscriptions send the other messages
+- The connectivity, lifecycle and enqueue paths send the other messages
 
 Created_on: 23rd-Oct-2026
 Created_by: {developer.name}
-Updated_on: 26th-Oct-2026
+Updated_on: 11th-Dec-2026
 Updated_by: {developer.name}
 Reviewed_by: Tech Lead
 Review_date: N/A
@@ -215,6 +302,9 @@ pub enum UploadFlushMsg {
 
     /// Flush when the app returns to the foreground
     Foregrounded,
+
+    /// A row was enqueued while connected; flush it now
+    Enqueued,
 
     /// A login or verify stored a fresh token; clear the pause and flush
     SessionRestored,
@@ -292,15 +382,15 @@ impl PauseReason {
 }
 
 /*
-Purpose: UploadFlushActor spawns and runs the flush loop. It keeps the backoff policy, the queue's
-last attempt count and one pause reason, waits on the message channel, the backoff timer and the
+Purpose: UploadFlushActor spawns and runs the flush loop. It keeps the backoff policy, one pause
+reason and the queue-derived next-due timer, waits on the message channel, that timer and the
 cancellation token, and calls the flush use case once per eligible wake. It holds no queue and no
 store handle: the use case owns the queue, and the actor owns only timing and the pause.
 
 Pause Rules:
 - Unauthenticated pauses the queue; only SessionRestored clears it
 - UpdateRequired or ProtocolMismatch pauses the queue; HandshakeAccepted { allowed: true } clears it
-- While paused the actor calls no flush; FlushNow answers the pause error and the timer does nothing
+- While paused the actor calls no flush, FlushNow answers the pause error, and no timer is armed
 
 Construction Rules:
 - `spawn_upload_flush` creates a bounded channel, spawns the loop on the runtime and stores the
@@ -310,9 +400,9 @@ Construction Rules:
 Methods Overview:
 `spawn_upload_flush()`: spawns the actor
 `run()`: the select! loop
-`flush_once_and_update()`: the one guarded flush path, with the attempt and pause bookkeeping
+`flush_once_and_update()`: the one guarded flush path, with the pause and timer bookkeeping
 `flush_racing_cancel()`: races one flush against the token
-`delay_for()`: the next delay from the queue's attempt count through BackoffPolicy
+`next_wake()`: the stored next-due wait, or None when no row is pending
 
 Generics: Q: UploadQueueRepository, G: ReportGateway, C: Clock (all Send + Sync + 'static)
 Lifetimes: None
@@ -396,16 +486,16 @@ where
     }
 
     /*
-    Purpose: Runs the select! loop: biased on cancellation, then a message, then the backoff
-    sleep. A FlushNow message calls the use case and answers it; ConnectivityChanged and
-    Foregrounded schedule a flush when online and not paused; SessionRestored and an accepting
+    Purpose: Runs the select! loop: biased on cancellation, then a message, then the actor's one
+    timer. A FlushNow message calls the use case and answers it; ConnectivityChanged (Online),
+    Foregrounded and Enqueued schedule a flush when not paused; SessionRestored and an accepting
     HandshakeAccepted clear the pause and flush. Shutdown breaks the loop. Every flush races the
     cancellation token, and the loop drains the channel on exit, answering every pending FlushNow
-    with ShutDown. After a failure the delay is `BackoffPolicy::delay_for(attempt, sample)` for the
-    queue's own stored count from the last flush and a fresh random sample; a start, an empty
-    successful flush and a paused queue wait `BackoffPolicy::idle()`, the policy's non-zero base,
-    so a zero jitter draw never leaves the timer at zero, and a success resets the count to zero.
-    The queue itself is owned by the use case, so its rows stay pending.
+    with ShutDown. The timer is the queue's own stored schedule: `next_wake` answers the wait
+    until the earliest pending row is due (Retry-After included) or None when no row is pending,
+    so an empty queue or a pause arms no timer and the actor never polls. A pause disarms the
+    timer until its clearing message; a start reads only that stored next-due time. The queue
+    itself is owned by the use case, so its rows stay pending.
 
     Parameters:
     - `rx: mpsc::Receiver<UploadFlushMsg>`: the actor's channel
@@ -415,12 +505,13 @@ where
 
     Side Effects: Calls the flush use case, which sends uploads and writes the queue.
 
-    Performance: One wake per signal or backoff tick; no polling and no immediate first tick.
+    Performance: One wake per signal or stored next-due time; no polling and no immediate tick
+    while the queue is empty or paused.
 
     Thread Safety: Runs on one runtime worker; the handle may be cloned across threads.
 
-    Testing Support: A fake FlushQueueApplicationService counts the flushes and scripts a pause; a
-    paused runtime advances the backoff timer.
+    Testing Support: A fake FlushQueueApplicationService counts the flushes and scripts a pause;
+    a queue double answers next_wake with the stored due time.
 
     Visibility: private - spawn_upload_flush starts it.
 
@@ -431,7 +522,7 @@ where
 
     Created_on: 23rd-Oct-2026
     Created_by: {developer.name}
-    Updated_on: 26th-Oct-2026
+    Updated_on: 11th-Dec-2026
     Updated_by: {developer.name}
     Reviewed_by: Tech Lead
     Review_date: N/A
@@ -439,9 +530,9 @@ where
     Related_tickets: N/A
     */
     async fn run(self, mut rx: mpsc::Receiver<UploadFlushMsg>, cancel: CancellationToken) {
-        let mut attempt: u32 = 0;
-        let mut delay = self.backoff.idle();
         let mut paused: Option<PauseReason> = None;
+        // A start arms only the stored schedule; with no pending row the loop waits for a signal.
+        let mut wake = self.next_wake().await;
         loop {
             tokio::select! {
                 biased;
@@ -450,12 +541,7 @@ where
                     match message {
                         Some(UploadFlushMsg::FlushNow { respond }) => {
                             let result = self
-                                .flush_once_and_update(
-                                    &cancel,
-                                    &mut paused,
-                                    &mut attempt,
-                                    &mut delay,
-                                )
+                                .flush_once_and_update(&cancel, &mut paused, &mut wake)
                                 .await;
                             let _ = respond.send(result);
                         }
@@ -465,24 +551,23 @@ where
                                 shared_common_domain::ConnectivityState::Online
                             ) && paused.is_none()
                             {
-                                let _ = self.flush_once_and_update(
-                                    &cancel,
-                                    &mut paused,
-                                    &mut attempt,
-                                    &mut delay,
-                                )
-                                .await;
+                                let _ = self
+                                    .flush_once_and_update(&cancel, &mut paused, &mut wake)
+                                    .await;
                             }
                         }
                         Some(UploadFlushMsg::Foregrounded) => {
                             if paused.is_none() {
-                                let _ = self.flush_once_and_update(
-                                    &cancel,
-                                    &mut paused,
-                                    &mut attempt,
-                                    &mut delay,
-                                )
-                                .await;
+                                let _ = self
+                                    .flush_once_and_update(&cancel, &mut paused, &mut wake)
+                                    .await;
+                            }
+                        }
+                        Some(UploadFlushMsg::Enqueued) => {
+                            if paused.is_none() {
+                                let _ = self
+                                    .flush_once_and_update(&cancel, &mut paused, &mut wake)
+                                    .await;
                             }
                         }
                         Some(UploadFlushMsg::SessionRestored) => {
@@ -492,15 +577,9 @@ where
                             };
                             if clears {
                                 paused = None;
-                                attempt = 0;
-                                delay = self.backoff.idle();
-                                let _ = self.flush_once_and_update(
-                                    &cancel,
-                                    &mut paused,
-                                    &mut attempt,
-                                    &mut delay,
-                                )
-                                .await;
+                                let _ = self
+                                    .flush_once_and_update(&cancel, &mut paused, &mut wake)
+                                    .await;
                             }
                         }
                         Some(UploadFlushMsg::HandshakeAccepted { allowed }) => {
@@ -511,34 +590,19 @@ where
                                 };
                             if clears {
                                 paused = None;
-                                attempt = 0;
-                                delay = self.backoff.idle();
                                 let _ = self
-                                    .flush_once_and_update(
-                                        &cancel,
-                                        &mut paused,
-                                        &mut attempt,
-                                        &mut delay,
-                                    )
+                                    .flush_once_and_update(&cancel, &mut paused, &mut wake)
                                     .await;
                             }
                         }
                         Some(UploadFlushMsg::Shutdown) | None => break,
                     }
                 },
-                _ = tokio::time::sleep(delay) => {
+                _ = wait_for_wake(wake) => {
                     if paused.is_none() {
-                        let _ = self.flush_once_and_update(
-                            &cancel,
-                            &mut paused,
-                            &mut attempt,
-                            &mut delay,
-                        )
-                        .await;
-                    } else {
-                        // Edge case: a paused queue stays paused without spinning: it waits the
-                        // idle cadence, never a zero jitter draw.
-                        delay = self.backoff.idle();
+                        let _ = self
+                            .flush_once_and_update(&cancel, &mut paused, &mut wake)
+                            .await;
                     }
                 }
             }
@@ -551,15 +615,13 @@ where
         }
     }
 
-    /// The one flush path: checks the pause first, runs one flush and folds its report into the
-    /// attempt count, the delay and the pause. The report is the queue's highest stored attempt
-    /// count after the flush, or None for an empty successful flush.
+    /// The one flush path: checks the pause first, runs one flush and folds its outcome into the
+    /// pause and the timer. The timer is always the queue's stored schedule; a pause disarms it.
     async fn flush_once_and_update(
         &self,
         cancel: &CancellationToken,
         paused: &mut Option<PauseReason>,
-        attempt: &mut u32,
-        delay: &mut std::time::Duration,
+        wake: &mut Option<std::time::Duration>,
     ) -> Result<(), ApplicationError> {
         // Invariant: every flush path shares this guard, so a paused queue never calls the use
         // case and a 401 pauses it before another path re-runs forget_token.
@@ -571,27 +633,28 @@ where
             .await
             .unwrap_or(Err(ApplicationError::ShutDown));
         match &result {
-            // Edge case: an empty queue waits the non-zero idle cadence, so a zero jitter draw left
-            // by an earlier retry never makes it poll the store in a loop.
-            Ok(None) => *delay = self.backoff.idle(),
-            Ok(Some(next_attempt)) => {
-                // Invariant: the queue's own stored count drives the timer, not the actor's
-                // counter.
-                *attempt = *next_attempt;
-                *delay = self.backoff.delay_for(*attempt, jitter_sample());
-            }
             Err(error) => {
                 if let Some(reason) = PauseReason::from_error(error) {
+                    // Invariant: a pause arms no timer; its clearing message is the only wake.
                     *paused = Some(reason);
+                    *wake = None;
                 } else {
-                    // Edge case: a terminal failure backs off locally until the next report
-                    // resyncs the queue's own count.
-                    *attempt = (*attempt).saturating_add(1);
-                    *delay = self.backoff.delay_for(*attempt, jitter_sample());
+                    *wake = self.next_wake().await;
                 }
             }
+            // Business rule: every other outcome arms the queue's own stored next-due time.
+            Ok(_) => *wake = self.next_wake().await,
         }
         result.map(|_| ())
+    }
+
+    /// The wait until the earliest pending row is due, or None when no row is pending. A failed
+    /// read retries on the policy's first step, never on a fixed cadence.
+    async fn next_wake(&self) -> Option<std::time::Duration> {
+        match self.flush.next_wake().await {
+            Ok(wake) => wake,
+            Err(_) => Some(self.backoff.delay_for(0, jitter_sample())),
+        }
     }
 
     /// Races one flush against the shutdown token; None means the token won and the queue keeps
@@ -605,6 +668,15 @@ where
             _ = cancel.cancelled() => None,
             result = self.flush.flush_once(jitter_sample()) => Some(result),
         }
+    }
+}
+
+/// Awaits the actor's timer; with no due work it waits forever, so an empty or paused queue
+/// never calls the use case.
+async fn wait_for_wake(wake: Option<std::time::Duration>) {
+    match wake {
+        Some(wait) => tokio::time::sleep(wait).await,
+        None => std::future::pending::<()>().await,
     }
 }
 

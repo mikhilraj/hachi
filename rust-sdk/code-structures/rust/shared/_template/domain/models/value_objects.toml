@@ -1960,6 +1960,74 @@ impl DeviceStepRequest {
     }
 }
 
+// crates/shared/gateway/domain/src/models/value_objects/pending_device_steps.rs
+use crate::models::value_objects::DeviceStepRequest;
+
+/*
+Purpose: PendingDeviceSteps is the pending-steps pull's whole answer: the open device steps and
+the device's stream sequence the backend read in the same snapshot and returned in the
+X-Stream-Sequence response header. The sequence fences the DeviceStepRequested and
+DeviceStepCancelled frames the connection also receives, so a frame at or below it is already in
+this answer and is dropped; None means the backend predates the ordering point, and the actor
+takes the rolling-upgrade fallback.
+
+Fields:
+- steps: the open device steps, each keyed by (step_id, attempt)
+- stream_sequence: the device's last_seq read with the entries, None from an older backend
+
+Business Implications:
+- The pull is the source of truth after every connect and reconnect
+- A step dispatched and cancelled before the snapshot never starts
+
+Usage Context:
+- PlanGateway::pending_device_steps and the instruction stream's recovery merge
+- HttpsGatewayAdapter, which reads the header with the DTO entries
+
+Methods Overview:
+`steps()`: returns the pulled entries
+`stream_sequence()`: returns the fence, None when the backend sent no header
+
+Generics: None
+Lifetimes: None
+
+Created_on: 11th-Dec-2026
+Created_by: {developer.name}
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingDeviceSteps {
+    /// The open device steps read in the pull's one snapshot
+    steps: Vec<DeviceStepRequest>,
+
+    /// The device's stream sequence read with the entries; None only from an older backend
+    stream_sequence: Option<i64>,
+}
+
+impl PendingDeviceSteps {
+    /// Groups the pulled entries and the sequence the backend read with them.
+    pub fn new(steps: Vec<DeviceStepRequest>, stream_sequence: Option<i64>) -> Self {
+        Self {
+            steps,
+            stream_sequence,
+        }
+    }
+
+    /// Returns the pulled entries, each keyed by (step_id, attempt).
+    pub fn steps(&self) -> &[DeviceStepRequest] {
+        &self.steps
+    }
+
+    /// Returns the fence the pull set, or None when the backend sent no X-Stream-Sequence.
+    pub fn stream_sequence(&self) -> Option<i64> {
+        self.stream_sequence
+    }
+}
+
 // crates/shared/gateway/domain/src/models/value_objects/device_step_result.rs
 use shared_api_domain::{
     DeviceStepOutcome, ExtractedValue, RouteVerdict, ShelfListing, MAX_EXTRACTED_VALUES,
@@ -1986,8 +2054,8 @@ Business Implications:
 - The report is idempotency-keyed and critical
 
 Usage Context:
-- PlanGateway::report_device_step and the executor
-- The offline queue's DeviceStepResult row
+- The executor, which queues it as a DeviceStepResult row for its step's PATH_DEVICE_STEP_RESULT
+- ReportGateway::deliver, which sends that row under the session the flush read before it
 
 Methods Overview:
 `outcome()`: returns the step outcome
@@ -2129,14 +2197,14 @@ source. The wiring builds it once from the two constants; the builder is the che
 other value.
 
 Fields:
-- base_ms: the first retry delay and the idle cadence
+- base_ms: the first retry delay
 - cap_ms: the ceiling
 - jitter_per_mille: the jitter band, the whole delay (full jitter) by default
 
 Business Implications:
 - A retry never waits longer than the cap, and the default reaches it at the tenth attempt
 - Devices that reconnect together do not retry together
-- An empty or paused queue wakes at the base cadence, never in a loop
+- The policy times only failed deliveries: an empty or paused queue arms no timer at all
 
 Usage Context:
 - UploadFlushActor and the offline queue's attempt count
@@ -2145,7 +2213,6 @@ Usage Context:
 Methods Overview:
 `new()`: builds the default policy from the two constants
 `delay_for()`: one attempt's jittered delay for the caller's random sample
-`idle()`: the un-jittered base delay an empty or paused queue waits
 
 Generics: None
 Lifetimes: None
@@ -2161,7 +2228,7 @@ Related_tickets: N/A
 */
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BackoffPolicy {
-    /// The first retry delay and the idle cadence
+    /// The first retry delay
     base_ms: u32,
 
     /// The ceiling
@@ -2198,12 +2265,6 @@ impl BackoffPolicy {
             .unwrap_or(0);
         let jitter = sample.checked_rem(band.saturating_add(1)).unwrap_or(0);
         Duration::from_millis(ceiling.saturating_sub(jitter))
-    }
-
-    /// The idle cadence: the un-jittered base delay an empty or paused queue waits. It is never
-    /// zero, so an idle actor never wakes in a loop.
-    pub fn idle(&self) -> Duration {
-        Duration::from_millis(u64::from(self.base_ms.max(1)))
     }
 }
 
@@ -2368,12 +2429,6 @@ mod tests {
             .build()?;
         assert_eq!(policy.delay_for(2, u64::MAX), Duration::from_millis(400));
         Ok(())
-    }
-
-    #[test]
-    fn the_idle_cadence_is_the_base_and_never_zero() {
-        assert_eq!(BackoffPolicy::new(1_000, 900_000).idle(), Duration::from_millis(1_000));
-        assert!(!BackoffPolicy::new(0, 0).idle().is_zero());
     }
 }
 
@@ -2557,23 +2612,31 @@ example = """
 use crate::models::types::enums::UploadKind;
 use crate::models::types::primitives::IdempotencyKey;
 
+/// One durable upload: the request exactly as its kind's route takes it. `path` is the route's
+/// URL template with its segments filled in when the handler enqueued it (a device-step result's
+/// `{step_id}`), `body` is the encoded JSON body (an audio chunk's metadata part) and
+/// `attachment` is an audio chunk's Ogg part, None for every JSON route.
 #[derive(Clone, PartialEq, Eq)]
 pub struct QueuedUpload {
     id: [u8; 16],
     kind: UploadKind,
+    path: String,
     body: Vec<u8>,
+    attachment: Option<Vec<u8>>,
     idempotency_key: IdempotencyKey,
     attempts: u32,
 }
 
 impl QueuedUpload {
-    pub fn new(id: [u8; 16], kind: UploadKind, body: Vec<u8>,
-        idempotency_key: IdempotencyKey, attempts: u32) -> Self {
-        Self { id, kind, body, idempotency_key, attempts }
+    pub fn new(id: [u8; 16], kind: UploadKind, path: String, body: Vec<u8>,
+        attachment: Option<Vec<u8>>, idempotency_key: IdempotencyKey, attempts: u32) -> Self {
+        Self { id, kind, path, body, attachment, idempotency_key, attempts }
     }
     pub fn id(&self) -> [u8; 16] { self.id }
     pub fn kind(&self) -> UploadKind { self.kind }
+    pub fn path(&self) -> &str { &self.path }
     pub fn body(&self) -> &[u8] { &self.body }
+    pub fn attachment(&self) -> Option<&[u8]> { self.attachment.as_deref() }
     pub fn idempotency_key(&self) -> &IdempotencyKey { &self.idempotency_key }
     pub fn attempts(&self) -> u32 { self.attempts }
 }

@@ -61,9 +61,10 @@ adapter_set = """\
     EncryptedDatabaseAdapter (common; raw-key PRAGMA, PRAGMA order, migrate, one \
     Arc<std::sync::Mutex<Connection>> behind spawn_blocking), SystemClockAdapter (common; std \
     only, implements Clock), HttpsGatewayAdapter (gateway; implements SessionGateway, \
-    DecisionGateway, ReportGateway, LoanGateway, MembersGateway and PlanGateway over \
-    HttpsBackendClient), WsInstructionStreamAdapter (gateway; implements InstructionStream over \
-    BackendWsClient), BroadcastEventBusAdapter (events), ImageOpsAdapter (vision; grid lines, 5x7 \
+    DecisionGateway, ReportGateway, LoanGateway, MembersGateway, PlanGateway, TokenInstaller and \
+    TokenForgetter over HttpsBackendClient), WsInstructionStreamAdapter (gateway; implements \
+    InstructionStream over BackendWsClient), BroadcastEventBusAdapter (events), ImageOpsAdapter \
+    (vision; grid lines, 5x7 \
     glyph labels, crop and JPEG encode through shared_image_infrastructure), OpusEncoderAdapter \
     (audio; Opus in Ogg through shared_codec_infrastructure), BackendClassifierAdapter and \
     BackendScreenMatcherAdapter (decide; over DecisionGateway::classify_screen and \
@@ -104,11 +105,19 @@ route_cache = """\
     route. They are deleted by the wipe and by a handshake that no longer names them. A missing \
     certificate is a rejection, not an update prompt"""
 plan_gateway = """\
-    HttpsGatewayAdapter implements PlanGateway: get_plan maps PlanProgressDto -> PlanProgress, \
-    pending_device_steps maps the frame-shaped Vec<DeviceStepRequestDto> -> Vec<DeviceStepRequest> \
-    and report_device_step maps DeviceStepResult -> DeviceStepResultRequest. Only get_plan is \
-    abandon-safe; pending_device_steps runs on reconnect and report_device_step goes through the \
-    offline queue"""
+    HttpsGatewayAdapter implements PlanGateway: get_plan maps PlanProgressDto -> PlanProgress, and \
+    pending_device_steps maps the envelope's Vec<DeviceStepRequestDto> plus the response's \
+    X-Stream-Sequence header -> PendingDeviceSteps (None only when a pre-sequence backend omits \
+    the header); the body and ResponseMetadata are unchanged by the header. Only get_plan is \
+    abandon-safe; pending_device_steps is called on every connect and reconnect once the follows \
+    are live, and on each refused-follow fallback cycle"""
+report_gateway = """\
+    HttpsGatewayAdapter implements ReportGateway as the one send path for every queued row: it \
+    matches the row's UploadKind to its route (step report, device-step result, audio, telemetry, \
+    consent decision) with no wildcard arm, and sends the row's stored path, body and optional \
+    audio attachment through HttpsBackendClient::post_in_session under the SessionGeneration the \
+    flush read before the row, never through post. A device-step result is one of those rows, so \
+    no PlanGateway method and no MembersGateway consent method sends a queued upload"""
 headers = """\
     HttpsBackendClient sets HEADER_PROTOCOL_VERSION, Authorization: Bearer <device_token> on every \
     request except the seven routes of wire-contract.toml [auth] unauthenticated (PATH_HANDSHAKE, \
@@ -136,21 +145,23 @@ auth_failures = """
 The adapter never installs or clears the token: the client owns its whole life, and only the account
 service decides an install. The SessionGateway adapter's verify call returns the verified token;
 the account service's one install step, install_verified_session
-(application/orchestration/services.toml wear_sign_in_install), installs it through install_token
-under the SessionGate write side, after the session-generation check, the account transition and
-any wipe, so no bearer is exposed before the service accepts its session. Wipe calls forget_token
-through the gateway-domain
-TokenForgetter port; the client
-writes the persisted row before the in-memory Secret and clears both in the other order. On 401
-TOKEN_EXPIRED or UNAUTHENTICATED the client reuses forget_token, logs a failed store clear with
-allow-listed fields only, and still returns GatewayError::Unauthenticated, with no refresh and no
-retry; it never hides the 401 behind Unavailable. On PATH_SESSION_VERIFY there is no token to
-clear, so the same 401 arrives as GatewayError::CodeRefused (registry code UNAUTHENTICATED): the
-host asks for the code again or starts a new login, never re-runs login by itself. On 426 the
-client returns UpdateRequired (APP_UPDATE_REQUIRED) or ProtocolMismatch (anything else), never
-retried, and the adapter only maps the error; a final 429 becomes Rejected { code, retry_after_s }
-with that response's own code (RATE_LIMITED when it names no registered one) and retry_after_s
-from Retry-After. An unregistered body code, or one registered for another HTTP status, is
+(application/orchestration/services.toml wear_sign_in_install), installs it through the injected
+gateway-domain TokenInstaller port (HttpsBackendClient::install_token) under the SessionGate write
+side, after the session-generation check, the account transition and any wipe, so no bearer is
+exposed before the service accepts its session and application names no infrastructure type. Wipe
+calls forget_token through the gateway-domain TokenForgetter port. The client writes the persisted
+row before the in-memory Secret and clears both in the other order. On 401 TOKEN_EXPIRED or
+UNAUTHENTICATED an authenticated route calls on_unauthorized with the generation its request
+carried, which reuses forget_token only while that credential is still the active one, logs a
+failed store clear with allow-listed fields only, and still returns GatewayError::Unauthenticated,
+with no refresh and no retry; it never hides the 401 behind Unavailable, and the seven
+unauthenticated routes clear nothing. On PATH_SESSION_VERIFY there is no token to clear, so the
+same 401 arrives as GatewayError::CodeRefused (registry code UNAUTHENTICATED): the host asks for
+the code again or starts a new login, never re-runs login by itself. On 426 the client returns
+UpdateRequired (APP_UPDATE_REQUIRED) or ProtocolMismatch (anything else), never retried, and the
+adapter only maps the error; a final 429 becomes Rejected { code, retry_after_s } with that
+response's own code (RATE_LIMITED when it names no registered one) and retry_after_s from
+Retry-After. An unregistered body code, or one registered for another HTTP status, is
 MalformedResponse (BACKEND_UNAVAILABLE at the application edge); a non-503 5xx and a non-JSON
 error body are Unavailable.
 """

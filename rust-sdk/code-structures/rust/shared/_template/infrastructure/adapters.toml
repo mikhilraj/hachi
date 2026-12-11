@@ -524,9 +524,12 @@ use shared_api_domain::{Action, Confidence};
 use shared_api_infrastructure::errors::ConversionError;
 use shared_api_infrastructure::requests::DecideStepRequest;
 use shared_api_infrastructure::responses::{ApiResponse, DecisionResponse, ResponseStatus};
+use shared_common_domain::models::types::enums::UploadKind;
 use shared_common_domain::models::types::primitives::IdempotencyKey;
+use shared_common_domain::models::value_objects::QueuedUpload;
 use shared_gateway_domain::errors::GatewayError;
-use shared_gateway_domain::interfaces::technical_contracts::DecisionGateway;
+use shared_gateway_domain::interfaces::technical_contracts::{DecisionGateway, ReportGateway};
+use shared_gateway_domain::models::value_objects::SessionGeneration;
 use shared_kernel_domain::CorrelationId;
 use shared_step_domain::models::types::enums::DecisionSource;
 use shared_step_domain::models::value_objects::{Decision, DecisionRequest};
@@ -574,11 +577,12 @@ fn decode_decision(bytes: &[u8]) -> Result<Decision, GatewayError> {
 
 /*
 Purpose: HttpsGatewayAdapter implements SessionGateway, DecisionGateway, ReportGateway,
-LoanGateway and MembersGateway over the one HttpsBackendClient. It maps domain values to
-shared-api-infrastructure DTOs and back at this edge, validates the checkout hand-off, and maps
-the client's GatewayError without re-deciding it. It never builds a request with reqwest: the
-client owns the URL, the headers, the bearer token, the timeouts, the bounded retry and every
-status mapping, so the wire contract's `retries` rule applies in one place.
+LoanGateway, MembersGateway, PlanGateway, TokenInstaller and TokenForgetter over the one
+HttpsBackendClient. It maps domain values to shared-api-infrastructure DTOs and back at this
+edge, validates the checkout hand-off, and maps the client's GatewayError without re-deciding it.
+It never builds a request with reqwest: the client owns the URL, the headers, the bearer token,
+the timeouts, the bounded retry and every status mapping, so the wire contract's `retries` rule
+applies in one place.
 
 Request Rules:
 - The client owns the base URL, the headers and the retry; this adapter passes the path constant,
@@ -590,8 +594,14 @@ Request Rules:
   on an authenticated route cleared the credential that request carried, a 401 on one of the
   seven unauthenticated routes cleared nothing (on PATH_SESSION_VERIFY it is CodeRefused), and a
   426 is UpdateRequired or ProtocolMismatch by the client's one fallthrough
-- A queued upload goes through the client's post_in_session with the session the flush read
-  before the row, never through post, so it never leaves under another account's bearer
+- ReportGateway::deliver is the one send path for every queued row: it matches the row's
+  UploadKind to its route and sends the stored path, body and optional audio attachment through
+  the client's post_in_session with the session the flush read before the row, never through
+  post, so no queued row leaves under another account's bearer
+- pending_device_steps reads the pending pull's X-Stream-Sequence header with the envelope's
+  entries and maps both into PendingDeviceSteps; a missing header is None, never an error
+- The client implements TokenInstaller and TokenForgetter; this adapter only forwards those
+  ports' calls, and no adapter installs or clears a token on its own
 - A non-2xx 4xx body is Rejected with the body's registry code; a device-only code in a body is
   MalformedResponse, never a device error
 
@@ -716,6 +726,51 @@ impl DecisionGateway for HttpsGatewayAdapter {
         idempotency_key: &IdempotencyKey,
     ) -> Result<Decision, GatewayError> {
         HttpsGatewayAdapter::decide_step(self, request, correlation_id, idempotency_key).await
+    }
+}
+
+impl ReportGateway for HttpsGatewayAdapter {
+    /// The credential generation the flush reads before its row.
+    fn session(&self) -> SessionGeneration {
+        self.client.session()
+    }
+
+    /// Delivers one queued row through the client's session-bound send path: the row's stored
+    /// path, body and optional audio attachment, never through post. The row's id is the
+    /// delivery's stable correlation id, so every retry logs under one id.
+    async fn deliver(
+        &self,
+        upload: &QueuedUpload,
+        session: SessionGeneration,
+    ) -> Result<(), GatewayError> {
+        let correlation_id = CorrelationId::from_bytes(upload.id());
+        let body = match upload.kind() {
+            UploadKind::Audio => {
+                let Some(audio) = upload.attachment() else {
+                    // A kind that needs an attachment without one is a malformed row.
+                    return Err(GatewayError::Rejected {
+                        code: shared_api_domain::ERR_VALIDATION_FAILED,
+                        retry_after_s: None,
+                    });
+                };
+                RequestBody::Audio { metadata: upload.body(), audio }
+            }
+            UploadKind::StepReport
+            | UploadKind::DeviceStepResult
+            | UploadKind::Telemetry
+            | UploadKind::ConsentDecision => RequestBody::Json(upload.body()),
+        };
+        self.client
+            .post_in_session(
+                session,
+                upload.path(),
+                upload.path(),
+                &correlation_id,
+                upload.idempotency_key(),
+                body,
+            )
+            .await
+            .map(|_| ())
     }
 }
 

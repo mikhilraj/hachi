@@ -18,8 +18,8 @@ name = "A durable, idempotency-keyed upload queue with explicit online-only exce
 description = """
 `OfflineQueue` is an aggregate of `QueuedUpload` rows in the encrypted SQLite store: one row per
 logical POST, named by its `UploadId`, carrying the `IdempotencyKey` its handler minted once,
-its `UploadKind`, its `UploadPriority`, its attempt count, its next-attempt time and either an
-inline body or a path to an app-private body file. Delivery is at-least-once; the backend
+its `UploadKind`, its `UploadPriority`, its attempt count, its next-attempt time, its request
+path and either an inline body or an app-private body file. Delivery is at-least-once; the backend
 deduplicates on `(device_id, Idempotency-Key, body_hash)` for 24 h (D14). Critical items (step
 reports, consent decisions) are never evicted; audio and telemetry are evicted oldest-first at
 the caps. Backoff is exponential with jitter, capped at 15 minutes. Approval decisions, top-ups,
@@ -38,7 +38,9 @@ body that must be a file lives under `{data_dir}/queue/`.
 """
 aggregate = """
 `OfflineQueue` holds `QueuedUpload { upload_id, kind, priority, idempotency_key, body_hash,
-body, attempts, next_attempt_at, created_at }`.
+path, body, attachment, attempts, next_attempt_at, created_at }`: `path` is the kind's route with
+its segments filled in when the handler enqueued the row, `body` the JSON body (an audio chunk's
+metadata part) and `attachment` an audio chunk's Ogg part, empty for every JSON route.
 """
 delivery = """
 At-least-once: a row is marked in flight before the call and deleted only after a success
@@ -94,22 +96,32 @@ so two identical bodies are still two operations.
 # ============================================================
 
 [routing]
-step_report = "`UploadKind::StepReport` -> `ReportGateway::report_step` (`PATH_STEPS_REPORT`)"
+deliver = """
+Every queued row of every kind leaves through one port method, `ReportGateway::deliver(&row,
+session)`, under the `SessionGeneration` the flush read before the row ([flush] session_binding).
+The gateway adapter sends the row's stored path, body and optional audio attachment through the
+client's `post_in_session`, never `post`. No per-kind port sends a queued row: `PlanGateway` has
+no report method and `MembersGateway` no consent method, so no queued row can reach a send that
+is not session-bound.
+"""
+step_report = "`UploadKind::StepReport` -> `PATH_STEPS_REPORT`, a JSON body"
 device_step_result = """\
-    `UploadKind::DeviceStepResult` -> `PlanGateway::report_device_step` \
-    (`PATH_DEVICE_STEP_RESULT`); the result is one row, critical, idempotency-keyed and at most \
+    `UploadKind::DeviceStepResult` -> `PATH_DEVICE_STEP_RESULT`, its `{step_id}` filled in when \
+    the executor enqueued it; the result is one row, critical, idempotency-keyed and at most \
     `MAX_JSON_BODY_BYTES`"""
-audio = "`UploadKind::Audio` -> `ReportGateway::upload_audio` (`PATH_COVERS`, multipart, chunked)"
-telemetry = "`UploadKind::Telemetry` -> `ReportGateway::upload_telemetry` (`PATH_TELEMETRY`)"
+audio = """\
+    `UploadKind::Audio` -> `PATH_COVERS`, multipart (the `metadata` JSON part and the `audio` Ogg \
+    part), one chunk per row"""
+telemetry = "`UploadKind::Telemetry` -> `PATH_TELEMETRY`, a JSON body"
 consent_decision = """
-`UploadKind::ConsentDecision` -> `MembersGateway::put_consent` (`PATH_PREFERENCES`).
+`UploadKind::ConsentDecision` -> `PATH_PREFERENCES`, a `ConsentDecisionRequest` JSON body.
 """
 rule = """
-The flush actor matches every `UploadKind` explicitly; there is no wildcard arm and no default
-gateway. A new kind adds its port method and its row here before it adds a handler. A
-`DeviceStepResult` row that answers 409 LOAN_PLAN_STEP_SUPERSEDED or 404 LOAN_PLAN_STEP_NOT_FOUND
-is recorded locally
-as late/dropped and removed from the queue; it is never retried and never marks the run failed:
+The adapter's route match in `ReportGateway::deliver` names every `UploadKind` explicitly; there
+is no wildcard arm and no default route. A new kind adds its route here and its arm to that match
+before it adds a handler. A `DeviceStepResult` row that answers 409 LOAN_PLAN_STEP_SUPERSEDED or
+404 LOAN_PLAN_STEP_NOT_FOUND is recorded locally as late/dropped and removed from the queue; it is
+never retried and never marks the run failed:
 `FlushQueueApplicationService::flush_once` removes the row and reports it as done (`Some(0)`), and
 the same answer to another kind's row is an ordinary rejection.
 """
@@ -194,11 +206,10 @@ with `retry_after_s`), 503 and connection loss (`Unavailable`). One queued attem
 call, so the client's internal attempts do not advance the queue's attempt count or multiply its
 delay inside a flush. A 401 clears the token and pauses the queue (`Unauthenticated`); a 426
 (`UpdateRequired` or `ProtocolMismatch`) also pauses the queue, exactly like 401, because retrying
-an
-old build or protocol cannot succeed until the host updates (L-137); the status alone decides it,
-so a 426 whose body cannot be read is `ProtocolMismatch`, never a read error. The paused state is
-real
-([pause] above): the actor skips every flush, and only `SessionRestored` clears an auth pause while
+an old build or protocol cannot succeed until the host updates (L-137); the status alone decides
+it, so a 426 whose body cannot be read is `ProtocolMismatch`, never a read error. The paused state
+is real ([pause] below): the actor skips every flush, and only `SessionRestored` clears an auth
+pause while
 only `HandshakeAccepted { allowed: true }` clears an update or protocol pause. Neither 401 nor 426
 ever marks a row `Failed`, and a critical row is never moved out of `Pending` by either. A
 `403 CONSENT_REQUIRED` drops the item of that purpose; any other 4xx marks the row `Failed`, never
@@ -232,8 +243,8 @@ UploadFlushActor sets a real paused state on `Unauthenticated` and on
 `UpdateRequired` or `ProtocolMismatch`; it is actor state, not a queue row state.
 """
 skips = """
-While paused the actor calls no flush: a connectivity or foreground signal is ignored, the timer
-wakes without a call, and an explicit `FlushNow` answers the pause error. Every flush path calls
+While paused the actor calls no flush: a connectivity, foreground or enqueue signal is ignored, no
+timer is armed, and an explicit `FlushNow` answers the pause error. Every flush path calls
 the one helper that applies `PauseReason::from_error`, so a paused queue never calls the use case
 and never re-runs `forget_token`. The rows stay `Pending`.
 """
@@ -245,9 +256,17 @@ other message never clears the pause: a handshake that does not admit the build 
 pause in place, and an accepting handshake does not clear an auth pause.
 """
 not_failed = """
-The pause never marks a row `Failed` and never drops one. A start, an empty successful flush and
-a paused queue wait `BackoffPolicy::idle()`, the non-zero base delay, never a zero jitter draw, so
-an idle actor never polls the store in a loop.
+The pause never marks a row `Failed` and never drops one.
+"""
+no_idle_timer = """
+The actor arms no timer while the queue is empty or paused (performance-budgets.toml: a periodic
+timer stops when its work is empty). A start reads only the earliest pending row's stored
+next-due time, a flush that finds nothing due arms the timer for that time or not at all, and a
+pause disarms it until its clearing message. An enqueue, a connectivity or foreground signal, a
+`FlushNow` or the clearing message wakes the actor instead. Only a pending row arms the timer, at
+its stored next-due time, so a failed delivery still waits its exponential, jittered backoff and
+its `Retry-After`. A test counts zero `flush_once` calls while the queue stays empty or paused and
+one at once after an enqueue signal.
 """
 
 [flush]
@@ -255,7 +274,9 @@ triggers = [
     "`ConnectivityChangedEvent` reporting a connected network",
     "the host's foreground signal through `set_connectivity`",
     "`flush_now` from `ReplicationApi`",
-    "enqueuing a new item while connected",
+    "enqueuing a new item while connected (`UploadFlushMsg::Enqueued`)",
+    "the end of a pause (`SessionRestored`, `HandshakeAccepted { allowed: true }`)",
+    "the stored next-due time of the earliest pending row",
 ]
 single = """
 One flush at a time per process, guarded by an async mutex; a second trigger joins the running
@@ -363,7 +384,8 @@ any remaining copy.
 check = """
 ✅ Is one `IdempotencyKey` minted by the issuing handler and stored on the row, never by the queue?
 ✅ Does every retry send the same key and the same body, with the body hash stored?
-✅ Is every `UploadKind` routed to its one gateway port, with no wildcard arm?
+✅ Does every queued row leave through `ReportGateway::deliver` and `post_in_session`, under the
+   `SessionGeneration` read before the row, with every `UploadKind` matched to its one route?
 ✅ Are step reports and consent decisions critical and never evicted?
 ✅ Are audio and telemetry evicted oldest-first at `MAX_QUEUE_ITEMS`/`MAX_QUEUE_BYTES`?
 ✅ Is backoff exponential with jitter, capped at 15 minutes, resumed after a restart, and does
@@ -371,7 +393,8 @@ check = """
 ✅ Is one queued attempt one client call, so the client's own `MAX_ATTEMPTS` do not multiply the
    queue's delay inside a flush?
 ✅ Do 401 and 426 both pause the queue, and does neither mark a critical row `Failed`?
-✅ Do the four flush triggers exist, with one flush at a time?
+✅ Do the flush triggers exist, with one flush at a time and no timer while the queue is empty or
+   paused?
 ✅ Are approvals, top-ups, cancellations, reply drafts and data-rights requests online-only?
 ✅ Does `wipe` clear the rows and the body files?
 """
@@ -394,7 +417,8 @@ must_match = [
     "grep -rn 'TELEMETRY_BATCH_INTERVAL_MS' sdk/crates/replication/",
     "grep -rn 'WipeStoreCommand' sdk/crates/vault/application/src/orchestration/handlers/",
     "grep -rn 'TokenForgetter' sdk/crates/vault/application/src/orchestration/handlers/",
-    "grep -rn 'UploadKind::ConsentDecision' sdk/crates/replication/infrastructure/src/actors/",
+    "grep -rn 'UploadKind::ConsentDecision' sdk/crates/shared/gateway/infrastructure/src/adapters/",
+    "grep -rn 'post_in_session' sdk/crates/shared/gateway/infrastructure/src/adapters/",
 ]
 counts = """
 One `OfflineQueue` writer; one flush actor; one `TELEMETRY_BATCH_INTERVAL_MS` user; zero
@@ -416,21 +440,25 @@ bad_retry = """
 // ❌ A retry helper mints a new key for the same logical operation: the backend sees two POSTs.
 fn retry_report(&self, report: StepReportDto) -> Result<(), GatewayError> {
     let key = self.id_factory.new_idempotency_key()?; // a second operation, not a retry
-    self.report_gateway.report_step(report, key).await
+    // ❌ Direct send: no queued row, no stored key, no session read before the request.
+    self.client.post(PATH_STEPS_REPORT, "/", &self.correlation_id, &key, report.into()).await
 }
 """
 
 good_retry = """
 // ✅ One key, minted by the handler that owns the operation, kept by the row across retries.
 let key = self.id_factory.new_idempotency_key()?;
-self.enqueue.enqueue(EnqueueUploadCommand {
-    kind: UploadKind::StepReport,
-    priority: UploadPriority::Critical,
-    idempotency_key: key,
-    body: body.into(),
-})?;
-// The flush actor reads the row and sends `key` unchanged, attempt after attempt; the backend
-// deduplicates on (device_id, key, body_hash) and answers the stored result.
+self.enqueue.enqueue(EnqueueUploadCommand::new(
+    UploadKind::StepReport,
+    UploadPriority::Critical,
+    key,
+    PATH_STEPS_REPORT.to_owned(),
+    body.into(),
+    None,
+))?;
+// The flush reads the session, then the row, and ReportGateway::deliver sends `key` unchanged
+// under that session, attempt after attempt; the backend deduplicates on (device_id, key,
+// body_hash) and answers the stored result.
 """
 
 # ============================================================
@@ -446,7 +474,7 @@ Before making a POST retryable:
 3. Choose the kind and the priority; a critical item is one whose loss changes what the user
    sees or what the backend records.
 4. Choose the body form: inline under the threshold, a file above it.
-5. Add the kind's route to `[routing]` and its port method to the gateway.
+5. Add the kind's route to `[routing]` and its arm to the route match of `ReportGateway::deliver`.
 """
 
 when_reviewing = """

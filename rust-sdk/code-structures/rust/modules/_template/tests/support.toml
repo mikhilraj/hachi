@@ -648,8 +648,13 @@ impl TestCore {
 
     /// Seeds one eligible report, just as the enqueue path stores its key before delivery.
     pub fn seed_report(&self, body: Vec<u8>) -> (SeededQueue, IdempotencyKey) {
+        // Test code may spell the path it seeds: the fake gateway never sends the row, so this
+        // only has to be the kind's stored route, never a re-exported production constant.
+        const SEEDED_STEP_REPORT_PATH: &str = "/api/v1/steps/report";
         let key = IdempotencyKey::from_bytes(self.ids.new_id());
-        let row = QueuedUpload::new(self.ids.new_id(), UploadKind::StepReport, body, key, 0);
+        let path = SEEDED_STEP_REPORT_PATH.to_owned();
+        let row =
+            QueuedUpload::new(self.ids.new_id(), UploadKind::StepReport, path, body, None, key, 0);
         (SeededQueue::holding(row), key)
     }
 
@@ -716,6 +721,13 @@ impl UploadQueueRepository for SeededQueue {
         Ok(row.upload.clone().filter(|_| due))
     }
 
+    async fn earliest_due_at(&self) -> Result<Option<Timestamp>, RepositoryError> {
+        let row = self.0.lock().map_err(|_| RepositoryError::Unavailable)?;
+        let pending = !row.failed && row.upload.is_some();
+        // A row never rescheduled is due since it was seeded.
+        Ok(pending.then(|| row.due_at.unwrap_or(Timestamp::from_unix_millis(0))))
+    }
+
     async fn mark_sent(&self, id: [u8; 16], _: Timestamp) -> Result<(), RepositoryError> {
         self.update(id, |row| row.upload = None)
     }
@@ -725,8 +737,8 @@ impl UploadQueueRepository for SeededQueue {
         self.update(id, |row| {
             row.upload = row.upload.take().map(|upload| {
                 QueuedUpload::new(
-                    upload.id(), upload.kind(), upload.body().to_vec(),
-                    *upload.idempotency_key(), attempts,
+                    upload.id(), upload.kind(), upload.path().to_owned(), upload.body().to_vec(),
+                    upload.attachment().map(<[u8]>::to_vec), *upload.idempotency_key(), attempts,
                 )
             });
             row.due_at = Some(next_due_at);
@@ -748,7 +760,7 @@ mod tests {
 
     fn row(id: u8) -> QueuedUpload {
         let key = IdempotencyKey::from_bytes([9; 16]);
-        QueuedUpload::new([id; 16], UploadKind::StepReport, Vec::new(), key, 0)
+        QueuedUpload::new([id; 16], UploadKind::StepReport, String::new(), Vec::new(), None, key, 0)
     }
 
     fn ready<F: std::future::Future>(future: F) -> F::Output {
@@ -783,6 +795,8 @@ mod tests {
         let due = Timestamp::from_unix_millis(5_000);
         assert!(ready(queue.reschedule([1; 16], 1, due)).is_ok());
         assert_eq!(queue.due_at(), Some(due));
+        // The flush actor's timer waits for this time: the row is pending but not yet due.
+        assert_eq!(ready(queue.earliest_due_at()).ok().flatten(), Some(due));
         let early = ready(queue.next_due(Timestamp::from_unix_millis(4_999)));
         assert!(early.is_ok_and(|row| row.is_none()));
         let on_time = ready(queue.next_due(due));
@@ -790,6 +804,8 @@ mod tests {
         assert!(ready(queue.mark_failed([1; 16], due)).is_ok());
         assert!(queue.failed());
         assert!(ready(queue.next_due(due)).is_ok_and(|row| row.is_none()));
+        // A failed row is never due again, so it arms no timer.
+        assert!(ready(queue.earliest_due_at()).is_ok_and(|due_at| due_at.is_none()));
     }
 }
 """
