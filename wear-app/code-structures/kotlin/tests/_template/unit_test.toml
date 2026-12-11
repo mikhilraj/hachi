@@ -124,6 +124,18 @@ signature = "@Test fun `a short code is invalid`()"
 description = "ValidatorTest: a wrong-length code returns Invalid with the length resource"
 
 [[methods.common]]
+name = "rejects an expired device code"
+visibility = "internal"
+signature = "@Test fun `a code expiring at now is expired`()"
+description = "DeviceCodeValidatorTest: expiresAt equal to or before now returns Invalid with the expired resource; the blank, length, alphabet, valid-form and ß, ſ, ﬀ and ﬆ cases sit beside it"
+
+[[methods.common]]
+name = "rejects a folding pairing code"
+visibility = "internal"
+signature = "@Test fun `a long s never uppercases into a protocol letter`()"
+description = "PairingCodeValidatorTest: with CompanionProtocol's length and alphabet passed as the shell passes them, Valid, the required, length and shape messages, and ß, ſ, ﬀ and ﬆ are all asserted"
+
+[[methods.common]]
 name = "round-trips the snapshot"
 visibility = "internal"
 signature = "@Test fun `the serializer round-trips every field`()"
@@ -164,12 +176,15 @@ first_party = [
     "{project_package}.wear.core.data.snapshot.WearSnapshot",
     "{project_package}.wear.core.data.snapshot.WearSnapshotSerializer",
     "{project_package}.wear.core.common.logging.LogEvents",
+    "{project_package}.wear.core.data.companion.CompanionProtocol",
     "{project_package}.wear.core.testing.RecordingLogger",
     "{project_package}.wear.core.testing.FakeClock",
     "{project_package}.wear.core.testing.WearFixtures",
     "{project_package}.wear.core.ui.R",
     "{project_package}.wear.core.ui.formatting.RelativeTimeFormatter",
     "{project_package}.wear.core.ui.uimodels.UiText",
+    "{project_package}.wear.core.ui.validation.ValidationResult",
+    "{project_package}.wear.feature.enrolment.R",
     "{project_package}.wear.feature.{feature}.presentation.formatting.{Name}Formatter",
 ]
 external = [
@@ -341,19 +356,65 @@ private val VALID_UNTIL = Timestamp(WearFixtures.NOW.unixMillis + 60_000)
 private val LIMITS = DeviceCodeConstants
 
 // A code that cannot be one is rejected before the SDK is asked, so a typo does not become a
-// confusing poll; every case uses the shared limits and the fixed NOW.
+// confusing poll; every case uses the shared limits and the fixed NOW, and each Invalid case
+// asserts the one message the gate shows.
 internal class DeviceCodeValidatorTest {
-    private fun validate(input: String): ValidationResult =
-        DeviceCodeValidator.validate(input = input, expiresAt = VALID_UNTIL, now = WearFixtures.NOW)
+    private fun validate(
+        input: String,
+        expiresAt: Timestamp = VALID_UNTIL,
+    ): ValidationResult = DeviceCodeValidator.validate(input, expiresAt, WearFixtures.NOW)
 
     private fun messageOf(result: ValidationResult): Int =
         ((result as ValidationResult.Invalid).message as UiText.Resource).id
+
+    @Test
+    fun `an empty code is blank`() {
+        assertEquals(R.string.core_ui_code_blank, messageOf(validate("")))
+    }
+
+    @Test
+    fun `a whitespace-only code is blank`() {
+        assertEquals(R.string.core_ui_code_blank, messageOf(validate("   ")))
+    }
+
+    @Test
+    fun `a space inside the code is blank`() {
+        assertEquals(R.string.core_ui_code_blank, messageOf(validate("BCDF GHJK")))
+    }
 
     @Test
     fun `a short code is invalid`() {
         val result = validate("B".repeat(LIMITS.DEVICE_CODE_LENGTH - 1))
         assertTrue(result is ValidationResult.Invalid)
         assertEquals(R.string.core_ui_code_length, messageOf(result))
+    }
+
+    @Test
+    fun `a long code is invalid`() {
+        val long = "B".repeat(LIMITS.DEVICE_CODE_LENGTH + 1)
+        assertEquals(R.string.core_ui_code_length, messageOf(validate(long)))
+    }
+
+    @Test
+    fun `a vowel outside the alphabet is invalid`() {
+        assertEquals(R.string.core_ui_code_alphabet, messageOf(validate("BCDFGHJA")))
+    }
+
+    @Test
+    fun `a digit outside the alphabet is invalid`() {
+        assertEquals(R.string.core_ui_code_alphabet, messageOf(validate("BCDFGHJ1")))
+    }
+
+    @Test
+    fun `a code expiring at now is expired`() {
+        val result = validate("BCDFGHJK", expiresAt = WearFixtures.NOW)
+        assertEquals(R.string.core_ui_code_expired, messageOf(result))
+    }
+
+    @Test
+    fun `a code that expired before now is expired`() {
+        val past = Timestamp(WearFixtures.NOW.unixMillis - 1)
+        assertEquals(R.string.core_ui_code_expired, messageOf(validate("BCDFGHJK", past)))
     }
 
     @Test
@@ -364,6 +425,11 @@ internal class DeviceCodeValidatorTest {
     @Test
     fun `eight characters without a separator are valid`() {
         assertEquals("BCDFGHJK", (validate("BCDFGHJK") as ValidationResult.Valid).value)
+    }
+
+    @Test
+    fun `eight lower-case characters are valid and uppercased`() {
+        assertEquals(ValidationResult.Valid("BCDFGHJK"), validate("bcdfghjk"))
     }
 
     @Test
@@ -397,6 +463,112 @@ internal class DeviceCodeValidatorTest {
         val result = validate("BCDFGHJſ")
         assertTrue(result is ValidationResult.Invalid)
         assertEquals(R.string.core_ui_code_alphabet, messageOf(result))
+    }
+
+    @Test
+    fun `an ff ligature never uppercases into two wire letters`() {
+        assertEquals(R.string.core_ui_code_length, messageOf(validate("BCDFGHﬀ")))
+    }
+
+    @Test
+    fun `an st ligature never uppercases into two wire letters`() {
+        assertEquals(R.string.core_ui_code_length, messageOf(validate("bcdfghﬆ")))
+    }
+}
+
+// android/wear/feature/enrolment/src/test/kotlin/{project_package_path}/wear/feature/
+//   enrolment/presentation/validation/PairingCodeValidatorTest.kt
+/*
+# Pairing Code Validator Test
+*/
+
+package {project_package}.wear.feature.enrolment.presentation.validation
+
+import {project_package}.wear.core.data.companion.CompanionProtocol
+import {project_package}.wear.core.ui.uimodels.UiText
+import {project_package}.wear.core.ui.validation.ValidationResult
+import {project_package}.wear.feature.enrolment.R
+import org.junit.Assert.assertEquals
+import org.junit.Test
+
+// The protocol's pairing shape, passed as the shell's nav host passes it to EnrolmentRoute; the
+// feature's test and preview read CompanionProtocol, while its main code never imports it.
+private val LENGTH = CompanionProtocol.PAIRING_CODE_LENGTH
+
+private val ALPHABET = CompanionProtocol.PAIRING_CODE_ALPHABET
+
+// A companion payload that cannot be a protocol code is refused before adoption, and no non-ASCII
+// letter folds into a protocol letter; each Invalid case asserts the one message the entry shows.
+internal class PairingCodeValidatorTest {
+    private fun validate(input: String): ValidationResult =
+        PairingCodeValidator.validate(input = input, length = LENGTH, alphabet = ALPHABET)
+
+    private fun messageOf(result: ValidationResult): Int =
+        ((result as ValidationResult.Invalid).message as UiText.Resource).id
+
+    @Test
+    fun `a protocol code is trimmed and uppercased`() {
+        assertEquals(ValidationResult.Valid("BCDFGHJK"), validate("  bcdfghjk  "))
+    }
+
+    @Test
+    fun `every protocol letter is valid in either case`() {
+        ALPHABET.windowed(LENGTH).forEach { code ->
+            assertEquals(ValidationResult.Valid(code), validate(code))
+            assertEquals(ValidationResult.Valid(code), validate(code.lowercase()))
+        }
+    }
+
+    @Test
+    fun `a blank payload is required`() {
+        assertEquals(R.string.enrolment_pairing_required, messageOf(validate("   ")))
+    }
+
+    @Test
+    fun `a space inside the payload is required`() {
+        assertEquals(R.string.enrolment_pairing_required, messageOf(validate("BCDF GHJK")))
+    }
+
+    @Test
+    fun `a code one letter short has the wrong length`() {
+        val short = ALPHABET.take(LENGTH - 1)
+        assertEquals(R.string.enrolment_pairing_length, messageOf(validate(short)))
+    }
+
+    @Test
+    fun `a code one letter long has the wrong length`() {
+        val long = ALPHABET.take(LENGTH + 1)
+        assertEquals(R.string.enrolment_pairing_length, messageOf(validate(long)))
+    }
+
+    @Test
+    fun `a letter outside the protocol alphabet has the wrong shape`() {
+        assertEquals(R.string.enrolment_pairing_shape, messageOf(validate("BCDFGHJA")))
+    }
+
+    @Test
+    fun `a separator has the wrong shape`() {
+        assertEquals(R.string.enrolment_pairing_shape, messageOf(validate("BCD-FGHJ")))
+    }
+
+    @Test
+    fun `a sharp s never uppercases into two protocol letters`() {
+        assertEquals(R.string.enrolment_pairing_length, messageOf(validate("bcdfghß")))
+    }
+
+    @Test
+    fun `a long s never uppercases into a protocol letter`() {
+        assertEquals(R.string.enrolment_pairing_shape, messageOf(validate("BCDFGHJſ")))
+    }
+
+    @Test
+    fun `an ff ligature never uppercases into two protocol letters`() {
+        assertEquals(R.string.enrolment_pairing_length, messageOf(validate("BCDFGHﬀ")))
+    }
+
+    @Test
+    fun `an st ligature never uppercases into two protocol letters`() {
+        assertEquals(R.string.enrolment_pairing_length, messageOf(validate("bcdfghﬆ")))
     }
 }
 """

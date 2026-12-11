@@ -10,10 +10,11 @@ one shared S-54 device-code validator the shell's gate calls. `{Name}Validator.k
 object` with one `validate` function per shape; it returns `:wear:core:ui`'s public
 `ValidationResult`, never resolves the failure text, never logs the value and never keeps it. Every
 length, alphabet and lifetime comes from the shared `DeviceCodeConstants`, an SDK-supplied value or
-a caller parameter, never from an app literal: a feature receives `CompanionProtocol`'s pairing
-shape as parameters, because `:wear:core:data` owns it and a feature imports only that module's
-auth and snapshot ports. Every character is checked against its alphabet before the value is
-uppercased. The S-54 display-only fallback `userCode` returned by
+a caller parameter, never from an app literal: the shell's `{Project}WearNavHost` reads
+`CompanionProtocol`'s pairing shape and passes it through `enrolmentEntries` to `EnrolmentRoute`,
+the pairing validator's caller, because `:wear:core:data` owns that object and a feature's main code
+imports only that module's auth and snapshot ports. Every character is checked against its alphabet
+before the value is uppercased. The S-54 display-only fallback `userCode` returned by
 `Account.beginDeviceAuthorization()` (8 characters from `BCDFGHJKLMNPQRSTVWXZ`, displayed as
 `XXXX-XXXX`, never typed on the watch) is validated by `:wear:core:ui`, not by a feature: the
 shell's gate uses it for every product, and a feature is product data that some products do not
@@ -71,19 +72,22 @@ internal object {Name}Validator {
 }
 """
 notes = """
-The object has no state, so it is safe to call from any thread and a test needs no setup. Watch
-auth is display-only (S-54): the watch renders the QR code (`qrPayload`) and displays the 8-char
+The object has no state, so it is safe to call from any thread and a test needs no setup. Watch auth
+is display-only (S-54): the watch renders the QR code (`qrPayload`) and displays the 8-char
 `XXXX-XXXX` fallback `userCode` — nothing is typed on the watch. The S-54 device-code shape and
 expiry are not a feature rule: `:wear:core:ui`'s public `DeviceCodeValidator`, its
 `DeviceCodeConstants` and its `core_ui_code_*` messages own them, because `:wear:app`'s gate calls
 the validator for every product and a feature is product data that some products never ship. A
 feature validator stays `internal`, returns the shared public `ValidationResult`, and takes a
 pairing payload's length and alphabet as parameters: they are `CompanionProtocol`'s values, and
-`:wear:core:data` owns that object while a feature imports only its auth and snapshot ports, so the
-validator never imports it. It checks the length and then every character against the alphabet in
-either case before it uppercases with `Locale.ROOT`, exactly as `DeviceCodeValidator` does, so `ß`,
-`ſ` or a ligature never folds into a wire letter; it never declares a second result type and never
-copies a limit.
+`:wear:core:data` owns that object while a feature's main code imports only its auth and snapshot
+ports, so the validator never imports it. The one path is the shell's: `{Project}WearNavHost` reads
+`CompanionProtocol.PAIRING_CODE_LENGTH` and `PAIRING_CODE_ALPHABET`, `enrolmentEntries` hands them
+to `EnrolmentRoute`, and the route calls the validator with them; the feature's
+`PairingCodeValidatorTest` and its preview read the same constants, as the shell does. It checks the
+length and then every character against the alphabet in either case before it uppercases with
+`Locale.ROOT`, exactly as `DeviceCodeValidator` does, so `ß`, `ſ` or a ligature never folds into a
+wire letter; it never declares a second result type and never copies a limit.
 """
 
 # ============================================================
@@ -120,8 +124,8 @@ used only if the result becomes a single-field value type; the sealed result is 
 [properties]
 visibility = "private"
 mutability = "val"
-alphabet = "the alphabet parameter - the protocol's permitted characters (CompanionProtocol.PAIRING_CODE_ALPHABET, which :wear:core:data owns), passed by the caller; never a local set and never an import of the protocol object"
-limits = "a length is the length parameter (CompanionProtocol.PAIRING_CODE_LENGTH, passed by the caller); a device-code lifetime is the shared validator's expiresAt parameter, never a local constant"
+alphabet = "the alphabet parameter - the protocol's permitted characters (CompanionProtocol.PAIRING_CODE_ALPHABET, which :wear:core:data owns), read by the shell's nav host and passed through enrolmentEntries and EnrolmentRoute; never a local set and never an import of the protocol object"
+limits = "a length is the length parameter (CompanionProtocol.PAIRING_CODE_LENGTH, read by the shell and passed by EnrolmentRoute); a device-code lifetime is the shared validator's expiresAt parameter, never a local constant"
 notes = """
 A validator that needs a regex names it as a private `val` with a comment stating the rule it
 encodes; a digit count is a protocol constant or a parameter, never a literal. No property holds
@@ -139,7 +143,7 @@ shared_device_code = ":wear:core:ui's public DeviceCodeValidator.validate(input:
 name = "validate"
 visibility = "internal"
 signature = "fun validate(input: String, length: Int, alphabet: String): ValidationResult"
-description = "Checks a companion pairing code against the length and alphabet its caller passes (CompanionProtocol.PAIRING_CODE_LENGTH and PAIRING_CODE_ALPHABET, which :wear:core:data owns and a feature never imports): it trims the input, checks emptiness and the length, then every character against the alphabet in either case before it uppercases, so no non-ASCII letter folds into a wire letter"
+description = "Checks a companion pairing code against the length and alphabet its caller, EnrolmentRoute, passes (CompanionProtocol.PAIRING_CODE_LENGTH and PAIRING_CODE_ALPHABET, which :wear:core:data owns, the shell's nav host reads and a feature's main code never imports): it trims the input, checks emptiness and the length, then every character against the alphabet in either case before it uppercases, so no non-ASCII letter folds into a wire letter"
 
 [[methods.common]]
 name = "validate"
@@ -155,8 +159,8 @@ style = "none"
 notes = """
 A validator has no dependency: the shared `DeviceCodeConstants` are read by name, while a lifetime
 and a feature's protocol limits (`CompanionProtocol`'s length and alphabet, which `:wear:core:data`
-owns) are caller parameters. A validator that needed a `Context` to read a resource would be
-mocking the platform; it returns a `UiText` instead.
+owns, the shell reads and `EnrolmentRoute` passes on) are caller parameters. A validator that needed
+a `Context` to read a resource would be mocking the platform; it returns a `UiText` instead.
 """
 
 # ============================================================
@@ -489,8 +493,9 @@ public sealed interface ValidationResult {
 # Pairing Code Validator
 Checks a companion pairing payload's shape before the feature adopts it. The code arrives from the
 phone over the Data Layer, is never typed on the watch, and is checked only against the protocol
-length and alphabet its caller passes, each character before uppercasing, so a truncated or
-mistyped frame is refused locally and no non-ASCII letter folds into a wire letter. The validator
+length and alphabet its caller, EnrolmentRoute, passes from the shell, each character before
+uppercasing, so a truncated or mistyped frame is refused locally and no non-ASCII letter folds into
+a wire letter. The validator
 is internal to its feature, imports nothing from :wear:core:data and returns the shared
 :wear:core:ui ValidationResult; the S-54 device-code shape belongs to that module's public
 DeviceCodeValidator, not here.
@@ -551,11 +556,12 @@ import java.util.Locale
  * - `Invalid(message)`: the resource the screen shows, never the rejected code
  *
  * Limits:
- * The caller passes the length and the alphabet, `CompanionProtocol.PAIRING_CODE_LENGTH` and
- * `PAIRING_CODE_ALPHABET`. `:wear:core:data` owns `CompanionProtocol`, and a feature imports only
- * that module's auth and snapshot ports, so the validator takes the shape as parameters and never
- * imports the protocol object. It defines no length, no alphabet and no regex of its own; a
- * literal in this file would be a review finding.
+ * `EnrolmentRoute` passes the length and the alphabet, `CompanionProtocol.PAIRING_CODE_LENGTH` and
+ * `PAIRING_CODE_ALPHABET`, which the shell's nav host reads and hands to `enrolmentEntries`.
+ * `:wear:core:data` owns `CompanionProtocol`, and a feature's main code imports only that module's
+ * auth and snapshot ports, so the validator takes the shape as parameters and never imports the
+ * protocol object. It defines no length, no alphabet and no regex of its own; a literal in this
+ * file would be a review finding.
  *
  * Generics: None
  *
