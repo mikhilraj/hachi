@@ -1557,6 +1557,28 @@ struct PreferenceTransactionTests {
             #expect(b.value == a.value)
         }
     }
+
+    @Test("a synchronous change observer reads the value during a write")
+    func synchronousObserverReadsDuringWrite() throws {
+        let name = "tests.preferences." + UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: name))
+        defer { defaults.removePersistentDomain(forName: name) }
+        let repository = UserDefaultsPreferencesRepository(suite: defaults)
+        let observed = OSAllocatedUnfairLock(initialState: [AppPreferences]())
+        // A queue-less observer runs on the writing thread inside the suite write; it must be
+        // able to read the value without re-entering a lock the write holds.
+        let token = NotificationCenter.default.addObserver(
+            forName: UserDefaults.didChangeNotification, object: defaults, queue: nil,
+        ) { _ in
+            observed.withLock { $0.append(repository.value) }
+        }
+        defer { NotificationCenter.default.removeObserver(token) }
+        for index in 0..<6 {
+            repository.set(.defaults.with(showMenuBarExtra: index.isMultiple(of: 2)))
+        }
+        #expect(observed.withLock { $0.count } >= 6)
+        #expect(!repository.value.showMenuBarExtra)
+    }
 }
 """
 
@@ -1808,20 +1830,31 @@ struct TaskTimeoutTests {
         .timeLimit(.minutes(1)),
     )
     func timeoutBoundsCallerWait() async throws {
-        let (replies, requests) = AsyncStream<CheckedContinuation<Void, Never>>.makeStream()
-        await #expect(throws: CancellationError.self) {
-            try await TaskCancellation.withTimeout(.milliseconds(20)) {
-                await withCheckedContinuation { reply in requests.yield(reply) }
+        // A worker the scheduler has not started before the deadline never enters the operation,
+        // so it creates no continuation. Each attempt closes the request stream before waiting,
+        // which makes the iterator return nil instead of hanging, and the scenario is retried
+        // rather than waiting on a continuation nothing will send.
+        for _ in 0..<20 {
+            let (replies, requests) = AsyncStream<CheckedContinuation<Void, Never>>.makeStream()
+            await #expect(throws: CancellationError.self) {
+                try await TaskCancellation.withTimeout(.milliseconds(20)) {
+                    await withCheckedContinuation { (reply: CheckedContinuation<Void, Never>) in
+                        if case .terminated = requests.yield(reply) { reply.resume() }
+                    }
+                }
+            }
+            requests.finish()
+            // A continuation the operation yielded before the stream closed stays buffered, so
+            // the iterator returns it; one the worker never created leaves the stream empty.
+            var pending = replies.makeAsyncIterator()
+            if let reply = await pending.next() {
+                // The operation is still suspended: its continuation reaches this test only after
+                // the timeout returned, so a timeout that waited for it could never return.
+                reply.resume()
+                return
             }
         }
-        // The operation is still suspended: its continuation reaches this test only now, after
-        // the timeout returned, so a timeout that waited for the operation would never have
-        // returned at all.
-        var pending = replies.makeAsyncIterator()
-        let reply = await pending.next()
-        #expect(reply != nil)
-        reply?.resume()
-        requests.finish()
+        Issue.record("the operation never entered its continuation before the deadline")
     }
 }
 '''

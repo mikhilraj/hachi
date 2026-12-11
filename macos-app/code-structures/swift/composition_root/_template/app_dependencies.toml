@@ -128,12 +128,14 @@ public struct AppDependencies: Sendable {
         loginItem: LoginItemPort, logger: Logger,
         requestNotificationAuthorization: @escaping @MainActor @Sendable () async throws -> Bool,
         renewalDetail: RenewalDetailSource? = nil,
+        loansList: LoansListSource? = nil,
     ) -> AppDependencies {
         let messages = ErrorMessageMapper()
         return AppDependencies(
             loans: LoansDependencies(
                 loans: loans,
                 holds: holds,
+                list: loansList,
                 sdkState: sdkState,
                 preferences: preferencesRepository,
                 bookmarks: bookmarkStore,
@@ -244,8 +246,10 @@ notes = """
 One struct, one production factory. `live(sdk:)` is the only place the shell reads the SDK object's
 surfaces; it builds the stores, then one dependencies value per phase-1 feature, then the struct.
 The test factory lives in `{Project}AppShellTests`, so this main-target file never imports
-{Project}CoreTesting or {Project}SdkTestingSurfaces. The struct holds no factory, no closure and no
-optional: every field is a dependency the app actually uses.
+{Project}CoreTesting or {Project}SdkTestingSurfaces. The struct holds no factory closure that
+builds a surface and no optional: every field is a dependency the app actually uses, and the one
+stored callback, `requestNotificationAuthorization`, asks the system rather than building a
+surface.
 """
 
 [attributes]
@@ -285,9 +289,9 @@ notes = "The only place the shell reads a surface off the SDK object; it builds 
 [[methods.common]]
 name = "assemble"
 visibility = "internal"
-signature = "@MainActor static func assemble(loans:holds:approvals:fines:receipts:diagnostics:members:sdkState:events:capabilities:buildEnabled:permissionProbe:preferencesRepository:bookmarkStore:loginItem:logger:requestNotificationAuthorization:renewalDetail:)"
+signature = "@MainActor static func assemble(loans:holds:approvals:fines:receipts:diagnostics:members:sdkState:events:capabilities:buildEnabled:permissionProbe:preferencesRepository:bookmarkStore:loginItem:logger:requestNotificationAuthorization:renewalDetail:loansList:)"
 returns = "the same graph for live or test inputs"
-notes = "Distributes the injected state source, the event source, the capability set and the ports to the four features, hands the renewals feature the shared error table with RenewalsErrorMessages' own rows, and keeps the build-enabled set and the permission probe for the shell's capability snapshot; a DEBUG fixture passes its scripted renewal detail source and the probe that reports nothing."
+notes = "Distributes the injected state source, the event source, the capability set and the ports to the four features, hands the renewals feature the shared error table with RenewalsErrorMessages' own rows, and keeps the build-enabled set and the permission probe for the shell's capability snapshot; a DEBUG fixture passes its scripted renewal detail source, its scripted loans list source and the probe that reports nothing."
 
 [[methods.common]]
 name = "logger"
@@ -393,6 +397,7 @@ files = [
     "the test graph has one fake per field",
     "each feature receives only the fields it reads",
     "the configuration's logger carries a Report's correlation reference into the SDK's redacted export in DEBUG and in release",
+    "the loans-list fixture's shell renders a scroll view with the fixture's scripted rows",
 ]
 
 [edge_cases]
@@ -606,12 +611,14 @@ public struct AppDependencies: Sendable {
         loginItem: LoginItemPort, logger: Logger,
         requestNotificationAuthorization: @escaping @MainActor @Sendable () async throws -> Bool,
         renewalDetail: RenewalDetailSource? = nil,
+        loansList: LoansListSource? = nil,
     ) -> AppDependencies {
         let messages = ErrorMessageMapper()
         return AppDependencies(
             loans: LoansDependencies(
                 loans: loans,
                 holds: holds,
+                list: loansList,
                 sdkState: sdkState,
                 preferences: preferencesRepository,
                 bookmarks: bookmarkStore,
@@ -1282,12 +1289,13 @@ struct ShellLifecycleTests {
 
     /// Answers each read with the next scripted report, holding it until released when asked,
     /// and counts the reads it received. `waitUntilHolding` awaits the held read, so a test
-    /// needs no polling to know the shell reached the probe.
+    /// needs no polling to know the shell reached the probe; cancelling the waiter ends the wait
+    /// instead of stranding it on a continuation no read will send.
     private actor ScriptedPermissionProbe: DeviceControlPermissionProbe {
         private var reports: [DeviceControlPermissionReport?]
         private let holds: Bool
         private var held: CheckedContinuation<Void, Never>?
-        private var holdingWaiters: [CheckedContinuation<Void, Never>] = []
+        private var holdingWaiters: [CheckedContinuation<Void, any Error>] = []
         private(set) var reads: Int = 0
         private(set) var isHolding: Bool = false
 
@@ -1300,17 +1308,37 @@ struct ShellLifecycleTests {
             reads += 1
             if holds {
                 isHolding = true
-                for waiter in holdingWaiters { waiter.resume() }
+                let waiters = holdingWaiters
                 holdingWaiters.removeAll()
+                for waiter in waiters { waiter.resume() }
                 await withCheckedContinuation { held = $0 }
             }
             return reports.isEmpty ? nil : reports.removeFirst()
         }
 
-        /// Waits until a read has arrived and is being held.
-        func waitUntilHolding() async {
+        /// Waits until a read has arrived and is being held. A cancelled wait ends at once, so a
+        /// regression that never starts the read fails the test instead of hanging it.
+        func waitUntilHolding() async throws {
             if isHolding { return }
-            await withCheckedContinuation { holdingWaiters.append($0) }
+            try await withTaskCancellationHandler {
+                try await withCheckedThrowingContinuation { continuation in
+                    if isHolding || Task.isCancelled {
+                        continuation.resume()
+                    } else {
+                        holdingWaiters.append(continuation)
+                    }
+                }
+            } onCancel: {
+                Task { await self.cancelHoldingWaiters() }
+            }
+        }
+
+        /// Resumes every waiter with `CancellationError`; the read that would have resumed them
+        /// never arrived.
+        private func cancelHoldingWaiters() {
+            let waiters = holdingWaiters
+            holdingWaiters.removeAll()
+            for waiter in waiters { waiter.resume(throwing: CancellationError()) }
         }
 
         func release() {
@@ -1763,13 +1791,50 @@ struct ShellLifecycleTests {
         )
         let state = AppState(dependencies: dependencies)
         state.acceptDeviceControlConsent()
-        await probe.waitUntilHolding()
+        try await probe.waitUntilHolding()
         state.apply(.permissionChanged(.denied, permission: .automation))
         await probe.release()
         await state.awaitPermissionRefresh()
         #expect(state.capability.permission == .denied)
         #expect(state.capability.deniedPermission == .automation)
         #expect(await probe.reads == 1)
+    }
+
+    @Test("cancelling a wait for the held read ends it")
+    func waitUntilHoldingCancels() async throws {
+        let probe = ScriptedPermissionProbe([], holds: true)
+        // A detached task starts off the main actor, so the wait runs without the main actor's
+        // queue; a wait cancelled before it registers returns at the registration.
+        let waiting = Task.detached { try await probe.waitUntilHolding() }
+        waiting.cancel()
+        // The wait must end on its own; the timeout only reports a regression that strands it,
+        // so it fails the test instead of hanging the suite.
+        let ended = try? await TaskCancellation.withTimeout(.seconds(2)) {
+            await waiting.result
+        }
+        #expect(ended != nil)
+    }
+
+    @Test("the loans route mounts a scroll view the scroll test can measure")
+    func loansRouteMountsAScrollView() {
+        let dependencies = graph(.fixed(.ready))
+        let state = AppState(dependencies: dependencies)
+        state.resolveGate(.ready)
+        state.open(.loans(.list))
+        let host = SwiftUI.NSHostingView(rootView: RootView(
+            state: state, dependencies: dependencies, routeOverride: nil,
+        ))
+        let window = NSWindow(
+            contentRect: CGRect(x: 0, y: 0, width: 1280, height: 800),
+            styleMask: [.titled], backing: .buffered, defer: false,
+        )
+        window.contentView = host
+        host.layoutSubtreeIfNeeded()
+        func scrollCount(_ view: NSView) -> Int {
+            (view is NSScrollView ? 1 : 0) + view.subviews.reduce(0) { $0 + scrollCount($1) }
+        }
+        #expect(scrollCount(host) > 0)
+        window.contentView = nil
     }
 
     @Test("a grant of one permission keeps another's denial until all three are granted")
@@ -2009,7 +2074,8 @@ fixture_output_example = """
 // The DEBUG UI-test launch: the named fixture's graph, attached instead of the SDK's live graph.
 //
 // ## Provides
-// - `AppLaunchFixture`: the fixtures a `-uiTestFixture <name>` argument selects
+// - `AppLaunchFixture`: the fixtures a `-uiTestFixture <name>` argument selects, each scripting
+//   the renewal detail calls and the loans list rows it shows
 // - `AppDependencies.fixture(_:sdk:buildEnabled:)`: the scripted graph a fixture launch attaches
 // - `UITestLoginItem`: the inert login-item port a fixture launch or the disable switch injects
 //
@@ -2036,6 +2102,7 @@ fixture_output_example = """
 import Foundation
 import {Project}CoreCommon
 import {Project}CorePreferences
+import {Project}FeatureLoans
 import {Project}FeatureRenewals
 import {Project}Sdk
 
@@ -2115,6 +2182,19 @@ nonisolated enum AppLaunchFixture: String, Sendable {
         )
     }
 
+    /// The loans list's scripted read: one row per seeded loan, so the fixture's route renders a
+    /// scroll view with items the performance test can scroll. The ids are fixed and obviously
+    /// fake, and no SDK call is made.
+    var loansList: LoansListSource {
+        LoansListSource(read: {
+            (1...24).compactMap { index in
+                LoanId(rawValue: "LN-\\(1_000 + index)").map {
+                    LoansListSource.Row(loanId: $0, memberReference: "M-\\(1_000 + index)")
+                }
+            }
+        })
+    }
+
     /// The SDK refusal either decision meets: none for the pending renewal or the loans list, and
     /// the terminal code each terminal fixture scripts.
     private var decisionRefusal: SdkError? {
@@ -2138,11 +2218,11 @@ nonisolated enum AppLaunchFixture: String, Sendable {
 }
 
 extension AppDependencies {
-    /// The fixture's graph: the scripted renewal calls, the isolated stores seeded with the
-    /// fixture's preferences, the inert login item, a ready lifecycle, no SDK-reported event and
-    /// the build-enabled set the app target compiled in. The other surfaces are the SDK object's,
-    /// never initialised, so no SDK call is made and the SDK drops the DEBUG logger's mirrored
-    /// entries until it is ready; nil when the suite cannot be opened.
+    /// The fixture's graph: the scripted renewal calls and loans list, the isolated stores seeded
+    /// with the fixture's preferences, the inert login item, a ready lifecycle, no SDK-reported
+    /// event and the build-enabled set the app target compiled in. The remaining surfaces are the
+    /// SDK object's, never initialised, so no SDK call is made and the SDK drops the DEBUG logger's
+    /// mirrored entries until it is ready; nil when the suite cannot be opened.
     @MainActor
     static func fixture(
         _ fixture: AppLaunchFixture,
@@ -2161,6 +2241,7 @@ extension AppDependencies {
             loginItem: UITestLoginItem(), logger: logger(sdk: sdk),
             requestNotificationAuthorization: { false },
             renewalDetail: fixture.renewalDetail,
+            loansList: fixture.loansList,
         )
     }
 }

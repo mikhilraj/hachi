@@ -263,6 +263,7 @@ files = [
     "the graph test builds the struct from fakes and asserts each field",
     "a view model test builds its struct with one failing fake",
     "the architecture test asserts no feature builds a second graph",
+    "a fixture's scripted loans list source yields the rows its list route renders",
 ]
 
 [edge_cases]
@@ -556,9 +557,13 @@ phase_one_dependencies_example = """
 //
 // ## Provides
 // - `LoansDependencies`, `FinesDependencies` and `PreferencesDependencies`
+// - `LoansListSource`: the loans list's read call, live over the loans surface or scripted by a
+//   DEBUG launch fixture
 //
 // ## Related Files
-// - `../../{Project}AppShell/AppDependencies.swift`: the graph that builds each value
+// - `../../{Project}AppShell/AppDependencies.swift`: the graph that builds each value and the
+//   launch fixture that scripts the loans list
+// - `../Navigation/LoansDestination.swift`: the list route that reads the source
 //
 // ## Architecture Layer: Presentation (feature)
 // ## Bounded Context: dependencies
@@ -567,8 +572,8 @@ phase_one_dependencies_example = """
 //
 // Created_on: 5th-Nov-2026
 // Created_by: Rusty
-// Updated_on: N/A
-// Updated_by: N/A
+// Updated_on: 11th-Dec-2026
+// Updated_by: Rusty
 // Reviewed_by: Tech Lead
 // Review_date: N/A
 // Domain_expert: Product Owner
@@ -583,6 +588,7 @@ import {Project}Sdk
 public struct LoansDependencies: Sendable {
     public let loans: Loans
     public let holds: Holds
+    let list: LoansListSource
     public let sdkState: AppSdkState
     public let preferences: PreferencesRepository
     public let bookmarks: BookmarkStore
@@ -592,6 +598,7 @@ public struct LoansDependencies: Sendable {
     public init(
         loans: Loans,
         holds: Holds,
+        list: LoansListSource? = nil,
         sdkState: AppSdkState,
         preferences: PreferencesRepository,
         bookmarks: BookmarkStore,
@@ -600,11 +607,79 @@ public struct LoansDependencies: Sendable {
     ) {
         self.loans = loans
         self.holds = holds
+        self.list = list ?? LoansListSource(loans: loans)
         self.sdkState = sdkState
         self.preferences = preferences
         self.bookmarks = bookmarks
         self.messages = messages
         self.logger = logger
+    }
+}
+
+/// The loans list's read call, as a value the list route receives.
+///
+/// Purpose: Carries the one read the loans list makes. The live value forwards it to the SDK's
+/// `Loans` desk stream unchanged, so the list still reads the SDK directly; a DEBUG
+/// `-uiTestFixture` launch scripts the read, because `LoanSummary` has no public initialiser and
+/// a fixture seeds its state without an SDK call. A row carries public values only: the loan's
+/// id and the member reference the desk prints on a receipt.
+///
+/// Bindings Provided:
+/// - `read`: the desk's loaded loans as list rows, or a fixture's scripted rows
+///
+/// Lifetime: one value per feature dependencies value; it holds no state and no cache.
+///
+/// Forbidden: a cached read, a retried read and a second surface.
+///
+/// Created_on: 11th-Dec-2026
+/// Created_by: Rusty
+/// Updated_on: 11th-Dec-2026
+/// Updated_by: Rusty
+/// Reviewed_by: Tech Lead
+/// Review_date: N/A
+/// Domain_expert: Product Owner
+/// Related_tickets: N/A
+nonisolated public struct LoansListSource: Sendable {
+    /// One loan as the list shows it.
+    public struct Row: Sendable, Hashable, Identifiable {
+        /// The loan's identity.
+        public let loanId: LoanId
+        /// The member reference the desk prints on a receipt.
+        public let memberReference: String
+
+        public init(loanId: LoanId, memberReference: String) {
+            self.loanId = loanId
+            self.memberReference = memberReference
+        }
+
+        /// The identity `ForEach` uses.
+        public var id: LoanId { loanId }
+    }
+
+    let read: @Sendable () async throws -> [Row]
+
+    /// Builds the live source over the SDK's loans surface.
+    public init(loans: Loans) {
+        read = {
+            for await snapshot in loans.desk.changes() {
+                switch snapshot {
+                case .loading:
+                    continue
+                case .failed(let error):
+                    throw error
+                case .loaded(let summaries):
+                    return summaries.map {
+                        Row(loanId: $0.loanId, memberReference: $0.memberReference)
+                    }
+                }
+            }
+            throw CancellationError()
+        }
+    }
+
+    /// Builds a scripted source; a DEBUG UI-test fixture supplies the read.
+    public init(read: @escaping @Sendable () async throws -> [Row]) {
+        self.read = read
     }
 }
 
