@@ -71,13 +71,20 @@ base_url = """\
 plan_routes = """\
     HttpsBackendClient serves the three plan routes through their re-exported constants: \
     PATH_TASK_PLAN (GET, abandon-safe, off the decision deadline), PATH_DEVICE_STEPS_PENDING (GET \
-    on every connect and reconnect once the follows are live, and on each refused-follow fallback \
-    cycle, wire-contract.toml [websocket_frames] recovery_order, refused_follows) and \
+    on every connect and reconnect once the follows are live and the post-follow walk has \
+    completed, on each refused-follow fallback cycle and to confirm an unfenced step frame, \
+    wire-contract.toml [websocket_frames] recovery_order, refused_follows, sequence_fallback) and \
     PATH_DEVICE_STEP_RESULT (POST, idempotency-keyed, queued as UploadKind::DeviceStepResult, one \
     key across retries). The pending pull reads HEADER_STREAM_SEQUENCE (X-Stream-Sequence) from \
     the response with the envelope's entries and returns it with them; the body stays \
-    Vec<DeviceStepRequestDto> and ResponseMetadata is unchanged. A missing header is None, never \
-    an error: the actor takes the rolling-upgrade fallback (sequence_fallback). A 409 \
+    Vec<DeviceStepRequestDto> and ResponseMetadata is unchanged. The header is valid only as \
+    exactly one header line whose value, once HTTP has removed the optional whitespace around \
+    it, is one or more ASCII digits naming an i64 from 0 to i64::MAX: no sign, no inner space, \
+    no second value. A missing header, two or more lines (equal or not), a sign or any other \
+    character, or a value past i64::MAX is None, never an error: the client logs one warning \
+    with allow-listed field keys only, never the raw value, and the actor applies that answer \
+    with its fence inactive (sequence_fallback) while it keeps the highest valid value applied \
+    (sequence_fence). The actor keeps at most one pull in flight per connection. A 409 \
     LOAN_PLAN_STEP_SUPERSEDED is returned as Rejected { code } and is never retried; a 404 \
     LOAN_PLAN_NOT_FOUND (the plan route) or LOAN_PLAN_STEP_NOT_FOUND (the step route) is \
     Rejected { code } and dropped. No plan call carries a model, tier, route preference or route \
@@ -185,9 +192,10 @@ ws_upgrade = """\
 ws_frames = """\
     A ServerMessage maps to its one event; Unknown is dropped with its type logged and no \
     acknowledgement frame is sent. DeviceStepRequested and DeviceStepCancelled each carry an \
-    optional sequence (wire-contract.toml [websocket_frames] stream_sequence): the actor drops a \
-    frame whose sequence is at or below the last pending pull's X-Stream-Sequence, applies one \
-    above it over the snapshot, and takes sequence_fallback for a frame without a sequence. A \
+    optional sequence (wire-contract.toml [websocket_frames] stream_sequence): the actor fences a \
+    frame only while its fence is active and the frame's sequence is Some(n) with n at or above \
+    1, drops a fenced frame at or below the fence, applies one above it over the snapshot, and \
+    sends every other step frame, numbered or not, through sequence_fallback's confirming pull. A \
     frame over the re-exported MAX_WS_FRAME_BYTES (wire-contract.toml [websocket_frames] \
     frame_limit) is refused before it is buffered or parsed: ws_connect caps the frame and the \
     message size, the read fails, next_frame answers Unavailable, and the actor closes and \
@@ -238,11 +246,14 @@ contract says?
    install step and wipe as its two call sites?
 ✅ Is the reqwest client built with redirect::Policy::none(), and does a queued upload go through
    post_in_session with the session its flush read before the row?
-✅ Does the pending pull return its entries with X-Stream-Sequence (None when the backend omits
-   it), and does the pull run on every connect and reconnect once the follows are live and on each
-   refused-follow fallback cycle?
-✅ Does the actor drop each DeviceStepRequested or DeviceStepCancelled at or below the fence, and
-   take sequence_fallback for a frame without a sequence?
+✅ Does the pending pull return its entries with X-Stream-Sequence, None when the header is
+   missing or unusable (not exactly one line of ASCII digits naming an i64), logged with
+   allow-listed keys only, and does the pull run at most once in flight per connection: on every
+   connect and reconnect once the follows are live, on each refused-follow fallback cycle and to
+   confirm an unfenced step frame?
+✅ Does the actor drop each fenced DeviceStepRequested or DeviceStepCancelled at or below an active
+   fence, and send every frame through sequence_fallback while the fence is inactive or when the
+   frame's own sequence is None, 0 or negative?
 ✅ Do install_token and forget_token reach the client only through the TokenInstaller and
    TokenForgetter ports, never through the concrete client type from application?
 ✅ On 401 does only an authenticated route call on_unauthorized with the generation its request
@@ -279,6 +290,7 @@ use shared_async_infrastructure::tokio::sync::Mutex;
 use shared_async_infrastructure::tokio::time::{sleep, timeout};
 use shared_gateway_domain::errors::GatewayError;
 use shared_gateway_domain::interfaces::repositories::DeviceTokenRepository;
+use shared_gateway_domain::interfaces::technical_contracts::{TokenForgetter, TokenInstaller};
 use shared_gateway_domain::models::value_objects::{DeviceToken, SessionGeneration};
 use shared_http_infrastructure::reqwest;
 use shared_observability_infrastructure::tracing;
@@ -291,7 +303,7 @@ use crate::constants::gateway_constants::{
 use crate::models::config::GatewayConfig;
 use crate::repositories::sqlite_device_token_repository::SqliteDeviceTokenRepository;
 
-/// One request body: JSON, or the decision call's multipart pair.
+/// One request body: JSON, the decision call's multipart pair, or a queued audio chunk.
 pub enum RequestBody<'a> {
     /// A JSON body; the client sets application/json.
     Json(&'a [u8]),
@@ -301,6 +313,13 @@ pub enum RequestBody<'a> {
         request_json: String,
         /// The optional gridded JPEG, at most MAX_GRID_IMAGE_BYTES
         grid_image: &'a [u8],
+    },
+    /// A queued audio upload's multipart/form-data (wire-contract.toml [transport] audio_upload).
+    Audio {
+        /// The `metadata` part: the stored UploadAudioRequest JSON
+        metadata: &'a [u8],
+        /// The `audio` part: the stored Opus in Ogg chunk
+        audio: &'a [u8],
     },
 }
 
@@ -557,6 +576,22 @@ where
                         );
                     request.multipart(form)
                 }
+                RequestBody::Audio { metadata, audio } => {
+                    let form = reqwest::multipart::Form::new()
+                        .part(
+                            "metadata",
+                            reqwest::multipart::Part::bytes(metadata.to_vec())
+                                .mime_str("application/json")
+                                .map_err(|_| GatewayError::MalformedResponse)?,
+                        )
+                        .part(
+                            "audio",
+                            reqwest::multipart::Part::bytes(audio.to_vec())
+                                .mime_str("audio/ogg")
+                                .map_err(|_| GatewayError::MalformedResponse)?,
+                        );
+                    request.multipart(form)
+                }
             };
             let response = match within(deadline, request.send()).await {
                 Some(Ok(response)) => response,
@@ -615,6 +650,21 @@ where
         }
         // Invariant: every attempt above returns or retries, so only spent retries end here.
         Err(GatewayError::Unavailable)
+    }
+}
+
+impl<R: DeviceTokenRepository> TokenInstaller for HttpsBackendClient<R> {
+    /// The account service's install port: the same locked write, reached without the
+    /// application naming this client type.
+    async fn install_token(&self, token: DeviceToken) -> Result<(), GatewayError> {
+        HttpsBackendClient::install_token(self, token).await
+    }
+}
+
+impl<R: DeviceTokenRepository> TokenForgetter for HttpsBackendClient<R> {
+    /// The wipe handler's forget port: the same locked clear, reached through the domain trait.
+    async fn forget_token(&self) -> Result<(), GatewayError> {
+        HttpsBackendClient::forget_token(self).await
     }
 }
 

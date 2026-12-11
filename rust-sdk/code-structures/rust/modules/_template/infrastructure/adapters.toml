@@ -528,12 +528,14 @@ use shared_common_domain::models::types::enums::UploadKind;
 use shared_common_domain::models::types::primitives::IdempotencyKey;
 use shared_common_domain::models::value_objects::QueuedUpload;
 use shared_gateway_domain::errors::GatewayError;
+use shared_gateway_domain::interfaces::repositories::DeviceTokenRepository;
 use shared_gateway_domain::interfaces::technical_contracts::{DecisionGateway, ReportGateway};
 use shared_gateway_domain::models::value_objects::SessionGeneration;
 use shared_kernel_domain::CorrelationId;
 use shared_step_domain::models::types::enums::DecisionSource;
 use shared_step_domain::models::value_objects::{Decision, DecisionRequest};
 
+use crate::repositories::sqlite_device_token_repository::SqliteDeviceTokenRepository;
 use crate::services::clients::https_backend_client::{HttpsBackendClient, RequestBody};
 
 /// Maps the domain `DecisionRequest` to the outbound wire `DecideStepRequest` DTO inside the
@@ -577,12 +579,13 @@ fn decode_decision(bytes: &[u8]) -> Result<Decision, GatewayError> {
 
 /*
 Purpose: HttpsGatewayAdapter implements SessionGateway, DecisionGateway, ReportGateway,
-LoanGateway, MembersGateway, PlanGateway, TokenInstaller and TokenForgetter over the one
-HttpsBackendClient. It maps domain values to shared-api-infrastructure DTOs and back at this
-edge, validates the checkout hand-off, and maps the client's GatewayError without re-deciding it.
-It never builds a request with reqwest: the client owns the URL, the headers, the bearer token,
-the timeouts, the bounded retry and every status mapping, so the wire contract's `retries` rule
-applies in one place.
+LoanGateway, MembersGateway and PlanGateway over the one HttpsBackendClient; the client itself,
+not this adapter, implements the TokenInstaller and TokenForgetter ports. It maps domain values
+to shared-api-infrastructure DTOs and back at this edge, validates the checkout hand-off, and maps
+the client's GatewayError without re-deciding it. Like the client, it is generic over the token
+store, so a test substitutes a fake store without changing a caller. It never builds a request
+with reqwest: the client owns the URL, the headers, the bearer token, the timeouts, the bounded
+retry and every status mapping, so the wire contract's `retries` rule applies in one place.
 
 Request Rules:
 - The client owns the base URL, the headers and the retry; this adapter passes the path constant,
@@ -598,10 +601,12 @@ Request Rules:
   UploadKind to its route and sends the stored path, body and optional audio attachment through
   the client's post_in_session with the session the flush read before the row, never through
   post, so no queued row leaves under another account's bearer
-- pending_device_steps reads the pending pull's X-Stream-Sequence header with the envelope's
-  entries and maps both into PendingDeviceSteps; a missing header is None, never an error
-- The client implements TokenInstaller and TokenForgetter; this adapter only forwards those
-  ports' calls, and no adapter installs or clears a token on its own
+- pending_device_steps maps the envelope's entries and the client's strictly parsed
+  X-Stream-Sequence into PendingDeviceSteps: a missing, repeated, signed, malformed or
+  over-i64 header is None, logged with allow-listed keys only and never an error
+- HttpsBackendClient implements TokenInstaller and TokenForgetter; the account service's install
+  step and the wipe handler call those ports on the client, and no adapter installs, forwards or
+  clears a token
 - A non-2xx 4xx body is Rejected with the body's registry code; a device-only code in a body is
   MalformedResponse, never a device error
 
@@ -628,16 +633,31 @@ Review_date: N/A
 Domain_expert: Platform Engineer
 Related_tickets: N/A
 */
-#[derive(Clone)]
-pub struct HttpsGatewayAdapter {
+pub struct HttpsGatewayAdapter<R = SqliteDeviceTokenRepository>
+where
+    R: DeviceTokenRepository + Send + Sync + 'static,
+{
     /// The one HTTP client, shared so the adapter stays cloneable; it owns the token, the retry
     /// and every status mapping
-    client: Arc<HttpsBackendClient>,
+    client: Arc<HttpsBackendClient<R>>,
 }
 
-impl HttpsGatewayAdapter {
+impl<R> Clone for HttpsGatewayAdapter<R>
+where
+    R: DeviceTokenRepository + Send + Sync + 'static,
+{
+    /// Shares the one client; a clone never builds a second one.
+    fn clone(&self) -> Self {
+        Self { client: Arc::clone(&self.client) }
+    }
+}
+
+impl<R> HttpsGatewayAdapter<R>
+where
+    R: DeviceTokenRepository + Send + Sync + 'static,
+{
     /// Builds the adapter over the one shared client the wiring built.
-    pub fn new(client: Arc<HttpsBackendClient>) -> Self {
+    pub fn new(client: Arc<HttpsBackendClient<R>>) -> Self {
         Self { client }
     }
 
@@ -717,7 +737,10 @@ impl HttpsGatewayAdapter {
     }
 }
 
-impl DecisionGateway for HttpsGatewayAdapter {
+impl<R> DecisionGateway for HttpsGatewayAdapter<R>
+where
+    R: DeviceTokenRepository + Send + Sync + 'static,
+{
     /// Forwards one decision call; the client and then the upload queue own every retry.
     async fn decide_step(
         &self,
@@ -729,7 +752,10 @@ impl DecisionGateway for HttpsGatewayAdapter {
     }
 }
 
-impl ReportGateway for HttpsGatewayAdapter {
+impl<R> ReportGateway for HttpsGatewayAdapter<R>
+where
+    R: DeviceTokenRepository + Send + Sync + 'static,
+{
     /// The credential generation the flush reads before its row.
     fn session(&self) -> SessionGeneration {
         self.client.session()
@@ -747,7 +773,7 @@ impl ReportGateway for HttpsGatewayAdapter {
         let body = match upload.kind() {
             UploadKind::Audio => {
                 let Some(audio) = upload.attachment() else {
-                    // A kind that needs an attachment without one is a malformed row.
+                    // Edge case: a kind that needs an attachment without one is a malformed row.
                     return Err(GatewayError::Rejected {
                         code: shared_api_domain::ERR_VALIDATION_FAILED,
                         retry_after_s: None,
@@ -776,7 +802,131 @@ impl ReportGateway for HttpsGatewayAdapter {
 
 #[cfg(test)]
 mod tests {
+    use std::io::{Read, Write};
+    use std::sync::Mutex;
+
+    use shared_common_application::dtos::CoreConfigDto;
+    use shared_common_domain::models::types::enums::Environment;
+    use shared_gateway_domain::errors::RepositoryError;
+    use shared_gateway_domain::models::value_objects::DeviceToken;
+
+    use crate::models::config::GatewayConfig;
+
     use super::*;
+
+    /// An empty 200 envelope; the listener closes the connection after it.
+    const ACCEPTED: &str =
+        "HTTP/1.1 200 OK\\r\\nContent-Length: 2\\r\\nConnection: close\\r\\n\\r\\n{}";
+
+    /// A token store that accepts every write; the tests drive the client's credential.
+    struct Store;
+
+    impl DeviceTokenRepository for Store {
+        async fn load(&self) -> Result<Option<DeviceToken>, RepositoryError> {
+            Ok(None)
+        }
+
+        async fn save(&self, _: &DeviceToken) -> Result<(), RepositoryError> {
+            Ok(())
+        }
+
+        async fn clear(&self) -> Result<(), RepositoryError> {
+            Ok(())
+        }
+    }
+
+    /// A local HTTP/1.1 listener that keeps every request it reads, head and body, answers it
+    /// with ACCEPTED and closes the connection.
+    struct Recorder {
+        /// The listener's base URL
+        url: String,
+
+        /// Every request read so far, in arrival order
+        requests: Arc<Mutex<Vec<Vec<u8>>>>,
+    }
+
+    impl Recorder {
+        fn start() -> std::io::Result<Self> {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+            let url = format!("http://{}", listener.local_addr()?);
+            let requests = Arc::new(Mutex::new(Vec::new()));
+            let kept = Arc::clone(&requests);
+            std::thread::spawn(move || {
+                for mut stream in listener.incoming().flatten() {
+                    if let Ok(request) = read_request(&mut stream) {
+                        if let Ok(mut kept) = kept.lock() {
+                            kept.push(request);
+                        }
+                        let _ = stream.write_all(ACCEPTED.as_bytes());
+                    }
+                }
+            });
+            Ok(Self { url, requests })
+        }
+
+        /// Every request read so far, as text.
+        fn requests(&self) -> Vec<String> {
+            let Ok(kept) = self.requests.lock() else {
+                return Vec::new();
+            };
+            kept.iter().map(|request| String::from_utf8_lossy(request).into_owned()).collect()
+        }
+    }
+
+    /// Reads one request: its head, then the Content-Length bytes of its body.
+    fn read_request(stream: &mut std::net::TcpStream) -> std::io::Result<Vec<u8>> {
+        let mut request = Vec::new();
+        let mut byte = [0_u8; 1];
+        while !request.ends_with(b"\\r\\n\\r\\n") {
+            stream.read_exact(&mut byte)?;
+            request.extend_from_slice(&byte);
+        }
+        let head = String::from_utf8_lossy(&request).to_ascii_lowercase();
+        let length = head
+            .lines()
+            .find_map(|line| line.strip_prefix("content-length:"))
+            .and_then(|value| value.trim().parse::<usize>().ok())
+            .unwrap_or(0);
+        let mut body = vec![0_u8; length];
+        stream.read_exact(&mut body)?;
+        request.extend_from_slice(&body);
+        Ok(request)
+    }
+
+    /// An adapter over a client of `recorder`'s URL that holds account A's stored token.
+    fn adapter_at(recorder: &Recorder) -> Result<HttpsGatewayAdapter<Store>, GatewayError> {
+        let config = GatewayConfig::from_dto(&CoreConfigDto {
+            environment: Environment::Local { base_url: recorder.url.clone() },
+            data_dir: String::new(),
+            database_key: Vec::new(),
+            language_tag: String::new(),
+            host_app_version: String::new(),
+            device_token: None,
+        });
+        let stored = Some(DeviceToken::new("account-a"));
+        let client = HttpsBackendClient::new(
+            &config,
+            Arc::new(Store),
+            stored,
+            String::new(),
+            String::new(),
+        )?;
+        Ok(HttpsGatewayAdapter::new(Arc::new(client)))
+    }
+
+    /// One queued row of `kind` on its stored path, with its body and optional attachment.
+    fn queued(kind: UploadKind, path: &str, body: &[u8], audio: Option<&[u8]>) -> QueuedUpload {
+        let key = IdempotencyKey::from_bytes([4; 16]);
+        let audio = audio.map(<[u8]>::to_vec);
+        QueuedUpload::new([5; 16], kind, path.to_owned(), body.to_vec(), audio, key, 0)
+    }
+
+    /// A current-thread runtime for one test's calls.
+    fn runtime() -> std::io::Result<shared_async_infrastructure::tokio::runtime::Runtime> {
+        shared_async_infrastructure::tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+    }
 
     #[test]
     fn a_200_decision_uses_the_success_data() -> Result<(), Box<dyn std::error::Error>> {
@@ -800,6 +950,67 @@ mod tests {
         ] {
             assert!(matches!(decode_decision(body), Err(GatewayError::MalformedResponse)));
         }
+    }
+
+    #[test]
+    fn a_queued_row_leaves_only_under_the_session_read_before_it()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let recorder = Recorder::start()?;
+        let adapter = adapter_at(&recorder)?;
+        let runtime = runtime()?;
+        let row = queued(UploadKind::StepReport, "/api/v1/steps/report", b"{\\"step\\":1}", None);
+
+        // The flush read account A's session, then its row; account B signed in before the send.
+        let session = adapter.session();
+        runtime.block_on(adapter.client.install_token(DeviceToken::new("account-b")))?;
+        let stale = runtime.block_on(adapter.deliver(&row, session));
+        assert_eq!(stale, Err(GatewayError::Unauthenticated));
+        assert!(recorder.requests().is_empty(), "account A's row left under account B's bearer");
+
+        // Read under account B's own session, the row leaves on its stored path as JSON.
+        runtime.block_on(adapter.deliver(&row, adapter.session()))?;
+        let sent = recorder.requests();
+        let request = sent.first().ok_or("the row was never sent")?;
+        let lowered = request.to_ascii_lowercase();
+        assert!(request.starts_with("POST /api/v1/steps/report HTTP/1.1"), "{request}");
+        assert!(lowered.contains("authorization: bearer account-b"), "{request}");
+        assert!(lowered.contains("content-type: application/json"), "{request}");
+        assert!(request.ends_with("{\\"step\\":1}"), "{request}");
+        Ok(())
+    }
+
+    #[test]
+    fn an_audio_row_goes_out_as_its_metadata_and_audio_parts()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let recorder = Recorder::start()?;
+        let adapter = adapter_at(&recorder)?;
+        let row = queued(UploadKind::Audio, "/api/v1/covers", b"{\\"chunk\\":0}", Some(b"OggS"));
+        runtime()?.block_on(adapter.deliver(&row, adapter.session()))?;
+        let sent = recorder.requests();
+        let request = sent.first().ok_or("the row was never sent")?;
+        let lowered = request.to_ascii_lowercase();
+        assert!(lowered.contains("content-type: multipart/form-data; boundary="), "{request}");
+        // The wire contract's two parts: `metadata` (the JSON body) and `audio` (Opus in Ogg).
+        let metadata = concat!(
+            "name=\\"metadata\\"\\r\\ncontent-type: application/json\\r\\n\\r\\n",
+            "{\\"chunk\\":0}",
+        );
+        let audio = "name=\\"audio\\"\\r\\ncontent-type: audio/ogg\\r\\n\\r\\noggs";
+        assert!(lowered.contains(metadata), "{request}");
+        assert!(lowered.contains(audio), "{request}");
+        Ok(())
+    }
+
+    #[test]
+    fn an_audio_row_without_its_audio_is_refused_unsent()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let recorder = Recorder::start()?;
+        let adapter = adapter_at(&recorder)?;
+        let row = queued(UploadKind::Audio, "/api/v1/covers", b"{}", None);
+        let refused = runtime()?.block_on(adapter.deliver(&row, adapter.session()));
+        assert!(matches!(refused, Err(GatewayError::Rejected { .. })));
+        assert!(recorder.requests().is_empty());
+        Ok(())
     }
 }
 """

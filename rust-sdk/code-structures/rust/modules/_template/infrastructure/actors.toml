@@ -7,9 +7,9 @@ layer = "infrastructure"
 description = """\
     Supervised-by-token actors over the one shared_async_infrastructure runtime: the handle + \
     message enum + spawn loop pattern (mpsc, select!, CancellationToken); no ractor, no \
-    supervision tree on a phone. UploadFlushActor (the queue's stored schedule, no idle timer), \
-    InstructionStreamActor (the connection's recovery order, X-Stream-Sequence fence and \
-    refused-follow fallback) and TelemetryBatchActor"""
+    supervision tree on a phone. UploadFlushActor (the queue's stored schedule, no idle timer, a \
+    growing backoff after a failed queue access), InstructionStreamActor (the connection's \
+    recovery order, X-Stream-Sequence fence and refused-follow fallback) and TelemetryBatchActor"""
 rust_type = "struct"
 
 # ============================================================
@@ -153,37 +153,62 @@ visibility = "pub"
 frame_mapping = """\
     InstructionStreamActor maps each ServerMessage to its one event and sends no acknowledgement. \
     From the moment a connection opens it holds every DeviceStepRequested, DeviceStepCancelled \
-    and LoanStatusChanged frame until the connection's recovery merge, and never pulls the \
-    pending steps from the frame path"""
+    and LoanStatusChanged frame until the connection's recovery merge. The pending pull runs only \
+    at the points recovery_order and refused_follows name and as the one confirming pull an \
+    unfenced step frame triggers, never more than one in flight per connection"""
 recovery_order = """\
-    Every connect and reconnect: (1) refresh the task list (PATH_TASKS) and the message list by \
-    cursor; (2) Subscribe every non-terminal task, most recent first, then one Ping; (3) on that \
-    Ping's Pong, pull the pending steps (PATH_DEVICE_STEPS_PENDING) and refresh the task list \
-    again; (4) reconcile the cache from the second refresh and the held status frames, subscribe \
-    each non-terminal task the refresh lists that is not followed, and merge the pull with the \
-    held step frames under its X-Stream-Sequence, each (step_id, attempt) reaching `agent` at \
-    most once; (5) pass later frames through the same fence and status rule. A failed pull or \
-    refresh retries on the same connection while it holds the frames"""
+    Every connect and reconnect: (1) walk the task list (PATH_TASKS) completely, following \
+    ResponseMetadata.next_cursor until a page carries none; (2) Subscribe every non-terminal \
+    task, most recent first, then one Ping; (3) on that Ping's Pong, walk the task list again \
+    completely, and only once that walk has completed refresh the message list from its persisted \
+    cursor and pull the pending steps (PATH_DEVICE_STEPS_PENDING); (4) once all three have \
+    answered, reconcile the cache from the second walk and the held status frames, hand on each \
+    refreshed message once by message_id, subscribe each non-terminal task the walk lists that is \
+    not subscribed, merge the pull with the held step frames under its X-Stream-Sequence so each \
+    (step_id, attempt) reaches `agent` at most once, and only then drop from unfollowed_tasks what \
+    refused_follows allows; (5) pass later frames through the same fence and status rule. A \
+    failed page, message refresh or pull retries on the same connection while it holds the \
+    frames; a page that failed shows no task absent"""
 sequence_fence = """\
-    Each pull's X-Stream-Sequence is the connection's fence. A DeviceStepRequested or \
-    DeviceStepCancelled at or below it is dropped, held or live, because the pull's snapshot \
-    already holds its effect; frames above it apply over the snapshot in ascending sequence, and \
-    a pull's absent step is dropped or stopped only when its own number is at or below the fence \
-    or the actor knew it before it sent the pull. A pull without the header or a frame without \
-    sequence takes the fallback: the cancellation applies, a request the pull lists is dropped, \
-    and any other request starts only once a later pull sent after it arrived lists its key"""
+    One pull is in flight per connection; a trigger meanwhile is coalesced into one follow-up \
+    pull. A valid X-Stream-Sequence is exactly one header line of ASCII digits within i64. A \
+    response is obsolete, and discarded whole with nothing started, stopped or dropped, when its \
+    valid value is below the highest one applied, or when it equals that value or is unusable and \
+    its pull was sent before an applied pull. An applied valid value raises the fence to it (never \
+    lowers it) and makes it active; an applied unusable one makes it inactive and keeps the \
+    highest valid value. A frame is fenced only while the fence is active and its own sequence is \
+    Some(n) with n >= 1: one at or below the fence is dropped, held or live; held frames above it \
+    apply over the snapshot in ascending sequence; and a step the pull omits is dropped or stopped \
+    only when its own number is at or below the fence or the actor knew it before the pull"""
+sequence_fallback = """\
+    Every other step frame, numbered or not, takes the fallback: a DeviceStepCancelled applies and \
+    keeps its key from starting, a DeviceStepRequested the latest applied pull lists is dropped, \
+    and any other starts only once an applied pull sent after it arrived lists its key; the frame \
+    triggers that one coalesced pull, and a key the pull omits is dropped"""
 refused_follows = """\
-    The actor keeps unfollowed_tasks: a Subscribe an Error answered, and a task subscribed after \
-    step 2 until a later Pong proves it followed. While the set is non-empty, each later Pong runs \
-    one fallback cycle on the healthy connection: a pending pull fenced as step 4 and a task-list \
-    refresh merged as the post-follow refresh. The refresh drops terminal or absent tasks from \
-    the set and subscribes any non-terminal task not followed; a refused follow delays a dispatch \
-    by at most one heartbeat (WS_PING_INTERVAL_MS)"""
+    The actor keeps unfollowed_tasks: a task whose Subscribe an Error answered, and a task \
+    subscribed after step 2, which a Ping follows at once, until that Ping's Pong arrives with no \
+    Error for it. While the set is non-empty, and once after an Error that answers no Subscribe \
+    of the connection (a refused follow of a task the owner created while connected), each later \
+    Pong runs one fallback cycle on the healthy connection with step 3's reads in step 3's order: \
+    a complete task-list walk merged as the post-follow one, the message refresh, then a pending \
+    pull fenced as step 4. A task a complete walk shows terminal or no longer lists leaves the set \
+    only once that cycle's message refresh has completed and an applied pull sent after the walk \
+    lists none of its steps while the actor holds or runs none; a failed page drops nothing. A \
+    refused follow delays a dispatch by at most one heartbeat (WS_PING_INTERVAL_MS) and never \
+    strands it"""
+message_refresh = """\
+    The message refresh of every recovery and fallback cycle walks the product's message-list \
+    route (MessageListResponse, from the [data] paths file; the stack has no PATH_MESSAGES) from \
+    the persisted message cursor to the last page, persists the cursor that fetched the last page \
+    it read, and hands each message on once by message_id; a failed page keeps the cursor of the \
+    last complete page"""
 task_status_merge = """\
     The tasks cache keeps each status with its updated_at_ms. A list entry applies at or above the \
     cached value; a LoanStatusChanged, held or live, applies above it, or equal to it when moving \
-    the task to a terminal status. Neither ever reopens a terminal task, so a stale frame or an \
-    older list read cannot close and reopen a task out of order"""
+    a non-terminal task to a terminal status. Neither ever reopens a terminal task, so a stale \
+    frame or an older list read cannot close and reopen a task out of order; at_ms is the strictly \
+    increasing updated_at_ms the transition committed"""
 
 # ============================================================
 # EXAMPLES
@@ -391,33 +416,45 @@ impl PauseReason {
 
 /*
 Purpose: UploadFlushActor spawns and runs the flush loop. It keeps the backoff policy, one pause
-reason and the queue-derived next-due timer, waits on the message channel, that timer and the
-cancellation token, and calls the flush use case once per eligible wake. It holds no queue and no
-store handle: the use case owns the queue, and the actor owns only timing and the pause.
+reason, the armed timer and the count of consecutive failed flush cycles, waits on the message
+channel, that timer and the cancellation token, and calls the flush use case once per eligible
+wake. It holds no queue and no store handle: the use case owns the queue, and the actor owns only
+the timing, the pause and the failure backoff.
 
 Pause Rules:
 - Unauthenticated pauses the queue; only SessionRestored clears it
 - UpdateRequired or ProtocolMismatch pauses the queue; HandshakeAccepted { allowed: true } clears it
 - While paused the actor calls no flush, FlushNow answers the pause error, and no timer is armed
 
+Failure Rules:
+- A cycle fails when the flush answers any error but a pause or a terminal rejection (a queue
+  read or write failed, so its row may still be due), or when the stored schedule cannot be read
+- Each failed cycle counts one more consecutive failure, and the timer waits at least
+  BackoffPolicy::delay_for(consecutive_failures, sample): a row a failed write left due is never
+  resent at once, and the wait doubles up to the policy's cap
+- Clean progress (a row delivered, rescheduled, dropped or terminally rejected, or nothing due)
+  resets the count, and the timer follows the stored schedule again
+- A failed cycle that leaves no row pending still arms nothing
+
 Construction Rules:
 - `spawn_upload_flush` creates a bounded channel, spawns the loop on the runtime and stores the
   JoinHandle in the handle the root keeps
-- The actor is built once per core; a second core create after shutdown builds a new one
+- The actor starts with no pause, no timer and no failure; it is built once per core, and a
+  second core create after shutdown builds a new one
 
 Methods Overview:
 `spawn_upload_flush()`: spawns the actor
 `run()`: the select! loop
-`flush_once_and_update()`: the one guarded flush path, with the pause and timer bookkeeping
+`flush_once_and_update()`: the one guarded flush path, with the pause and failure bookkeeping
+`arm_timer()`: the stored next-due wait, floored by the backoff after a failed cycle
 `flush_racing_cancel()`: races one flush against the token
-`next_wake()`: the stored next-due wait, or None when no row is pending
 
 Generics: Q: UploadQueueRepository, G: ReportGateway, C: Clock (all Send + Sync + 'static)
 Lifetimes: None
 
 Created_on: 23rd-Oct-2026
 Created_by: {developer.name}
-Updated_on: 26th-Oct-2026
+Updated_on: 11th-Dec-2026
 Updated_by: {developer.name}
 Reviewed_by: Tech Lead
 Review_date: N/A
@@ -435,6 +472,15 @@ where
 
     /// The backoff policy read from the sync constants
     backoff: BackoffPolicy,
+
+    /// Why the queue is paused; None while it may flush
+    paused: Option<PauseReason>,
+
+    /// The armed timer's wait; None while no row is pending or the queue is paused
+    wake: Option<std::time::Duration>,
+
+    /// Flush cycles in a row whose queue access failed; clean progress resets it
+    consecutive_failures: u32,
 }
 
 impl<Q, G, C> UploadFlushActor<Q, G, C>
@@ -463,7 +509,7 @@ where
 
     Created_on: 23rd-Oct-2026
     Created_by: {developer.name}
-    Updated_on: 26th-Oct-2026
+    Updated_on: 11th-Dec-2026
     Updated_by: {developer.name}
     Reviewed_by: Tech Lead
     Review_date: N/A
@@ -475,13 +521,11 @@ where
         cancel: CancellationToken,
     ) -> UploadFlushHandle {
         let (tx, rx) = mpsc::channel(256);
-        let actor = Self {
-            flush,
-            backoff: BackoffPolicy::new(
-                replication_application::constants::BACKOFF_BASE_MS,
-                replication_application::constants::BACKOFF_CAP_MS,
-            ),
-        };
+        let backoff = BackoffPolicy::new(
+            replication_application::constants::BACKOFF_BASE_MS,
+            replication_application::constants::BACKOFF_CAP_MS,
+        );
+        let actor = Self::new(flush, backoff);
         let token = cancel.clone();
         let join = shared_async_infrastructure::tokio::spawn(async move {
             actor.run(rx, token).await;
@@ -493,17 +537,30 @@ where
         }
     }
 
+    /// Builds the actor's state: no pause, no armed timer and no failed cycle yet.
+    fn new(flush: FlushQueueApplicationService<Q, G, C>, backoff: BackoffPolicy) -> Self {
+        Self {
+            flush,
+            backoff,
+            paused: None,
+            wake: None,
+            consecutive_failures: 0,
+        }
+    }
+
     /*
     Purpose: Runs the select! loop: biased on cancellation, then a message, then the actor's one
     timer. A FlushNow message calls the use case and answers it; ConnectivityChanged (Online),
     Foregrounded and Enqueued schedule a flush when not paused; SessionRestored and an accepting
     HandshakeAccepted clear the pause and flush. Shutdown breaks the loop. Every flush races the
     cancellation token, and the loop drains the channel on exit, answering every pending FlushNow
-    with ShutDown. The timer is the queue's own stored schedule: `next_wake` answers the wait
-    until the earliest pending row is due (Retry-After included) or None when no row is pending,
-    so an empty queue or a pause arms no timer and the actor never polls. A pause disarms the
-    timer until its clearing message; a start reads only that stored next-due time. The queue
-    itself is owned by the use case, so its rows stay pending.
+    with ShutDown. The timer is the queue's own stored schedule: `arm_timer` arms the wait until
+    the earliest pending row is due (Retry-After included), or nothing when no row is pending, so
+    an empty queue or a pause arms no timer and the actor never polls. After a failed cycle the
+    wait is at least the failure backoff, which doubles per consecutive failure, so a row a failed
+    queue write left due is never resent in a loop. A pause disarms the timer until its clearing
+    message; a start reads only the stored next-due time. The queue itself is owned by the use
+    case, so its rows stay pending.
 
     Parameters:
     - `rx: mpsc::Receiver<UploadFlushMsg>`: the actor's channel
@@ -513,13 +570,13 @@ where
 
     Side Effects: Calls the flush use case, which sends uploads and writes the queue.
 
-    Performance: One wake per signal or stored next-due time; no polling and no immediate tick
-    while the queue is empty or paused.
+    Performance: One wake per signal or stored next-due time, and a growing backoff after a failed
+    cycle; no polling and no immediate tick while the queue is empty or paused.
 
     Thread Safety: Runs on one runtime worker; the handle may be cloned across threads.
 
-    Testing Support: A fake FlushQueueApplicationService counts the flushes and scripts a pause;
-    a queue double answers next_wake with the stored due time.
+    Testing Support: A scripted queue and backend count every read and delivery while the real
+    loop runs: an empty queue, an Enqueued signal, a pause, and a failed queue write or read.
 
     Visibility: private - spawn_upload_flush starts it.
 
@@ -537,10 +594,9 @@ where
     Domain_expert: Platform Engineer
     Related_tickets: N/A
     */
-    async fn run(self, mut rx: mpsc::Receiver<UploadFlushMsg>, cancel: CancellationToken) {
-        let mut paused: Option<PauseReason> = None;
-        // A start arms only the stored schedule; with no pending row the loop waits for a signal.
-        let mut wake = self.next_wake().await;
+    async fn run(mut self, mut rx: mpsc::Receiver<UploadFlushMsg>, cancel: CancellationToken) {
+        // Invariant: a start arms only the stored schedule; an empty queue waits for a signal.
+        self.arm_timer(false).await;
         loop {
             tokio::select! {
                 biased;
@@ -548,69 +604,55 @@ where
                 message = rx.recv() => {
                     match message {
                         Some(UploadFlushMsg::FlushNow { respond }) => {
-                            let result = self
-                                .flush_once_and_update(&cancel, &mut paused, &mut wake)
-                                .await;
+                            let result = self.flush_once_and_update(&cancel).await;
                             let _ = respond.send(result);
                         }
                         Some(UploadFlushMsg::ConnectivityChanged { state }) => {
                             if matches!(
                                 state,
                                 shared_common_domain::ConnectivityState::Online
-                            ) && paused.is_none()
+                            ) && self.paused.is_none()
                             {
-                                let _ = self
-                                    .flush_once_and_update(&cancel, &mut paused, &mut wake)
-                                    .await;
+                                let _ = self.flush_once_and_update(&cancel).await;
                             }
                         }
                         Some(UploadFlushMsg::Foregrounded) => {
-                            if paused.is_none() {
-                                let _ = self
-                                    .flush_once_and_update(&cancel, &mut paused, &mut wake)
-                                    .await;
+                            if self.paused.is_none() {
+                                let _ = self.flush_once_and_update(&cancel).await;
                             }
                         }
                         Some(UploadFlushMsg::Enqueued) => {
-                            if paused.is_none() {
-                                let _ = self
-                                    .flush_once_and_update(&cancel, &mut paused, &mut wake)
-                                    .await;
+                            if self.paused.is_none() {
+                                let _ = self.flush_once_and_update(&cancel).await;
                             }
                         }
                         Some(UploadFlushMsg::SessionRestored) => {
-                            let clears = match &paused {
+                            let clears = match &self.paused {
                                 Some(reason) => reason.cleared_by_session_restored(),
                                 None => true,
                             };
                             if clears {
-                                paused = None;
-                                let _ = self
-                                    .flush_once_and_update(&cancel, &mut paused, &mut wake)
-                                    .await;
+                                self.paused = None;
+                                let _ = self.flush_once_and_update(&cancel).await;
                             }
                         }
                         Some(UploadFlushMsg::HandshakeAccepted { allowed }) => {
                             let clears = allowed
-                                && match &paused {
+                                && match &self.paused {
                                     Some(reason) => reason.cleared_by_handshake(),
                                     None => true,
                                 };
                             if clears {
-                                paused = None;
-                                let _ = self
-                                    .flush_once_and_update(&cancel, &mut paused, &mut wake)
-                                    .await;
+                                self.paused = None;
+                                let _ = self.flush_once_and_update(&cancel).await;
                             }
                         }
                         Some(UploadFlushMsg::Shutdown) | None => break,
                     }
                 },
-                _ = wait_for_wake(wake) => {
-                    if paused.is_none() {
-                        let _ = self
-                            .flush_once_and_update(&cancel, &mut paused, &mut wake)
-                            .await;
+                _ = wait_for_wake(self.wake) => {
+                    if self.paused.is_none() {
+                        let _ = self.flush_once_and_update(&cancel).await;
                     }
                 }
             }
@@ -624,44 +666,57 @@ where
     }
 
     /// The one flush path: checks the pause first, runs one flush and folds its outcome into the
-    /// pause and the timer. The timer is always the queue's stored schedule; a pause disarms it.
+    /// pause, the failure count and the timer. A pause disarms the timer; every other outcome
+    /// arms the stored schedule, never sooner than the failure backoff after a failed cycle.
     async fn flush_once_and_update(
-        &self,
+        &mut self,
         cancel: &CancellationToken,
-        paused: &mut Option<PauseReason>,
-        wake: &mut Option<std::time::Duration>,
     ) -> Result<(), ApplicationError> {
         // Invariant: every flush path shares this guard, so a paused queue never calls the use case
         // and a 401 pauses it before another path re-runs forget_token.
-        if let Some(reason) = paused.as_ref() {
+        if let Some(reason) = self.paused.as_ref() {
             return Err(reason.error());
         }
         let result = self
             .flush_racing_cancel(cancel)
             .await
             .unwrap_or(Err(ApplicationError::ShutDown));
-        match &result {
-            Err(error) => {
-                if let Some(reason) = PauseReason::from_error(error) {
-                    // Invariant: a pause arms no timer; its clearing message is the only wake.
-                    *paused = Some(reason);
-                    *wake = None;
-                } else {
-                    *wake = self.next_wake().await;
-                }
-            }
-            // Business rule: every other outcome arms the queue's own stored next-due time.
-            Ok(_) => *wake = self.next_wake().await,
+        if let Some(reason) = result.as_ref().err().and_then(PauseReason::from_error) {
+            // Invariant: a pause arms no timer; its clearing message is the only wake.
+            self.paused = Some(reason);
+            self.wake = None;
+        } else {
+            // Business rule: progress (a row moved, nothing due, or a terminal rejection whose row
+            // left the due set) resets the count; any other error may have left its row due.
+            let failed = match &result {
+                Ok(_) | Err(ApplicationError::Rejected { .. }) => false,
+                Err(_) => true,
+            };
+            self.arm_timer(failed).await;
         }
         result.map(|_| ())
     }
 
-    /// The wait until the earliest pending row is due, or None when no row is pending. A failed
-    /// read retries on the policy's first step, never on a fixed cadence.
-    async fn next_wake(&self) -> Option<std::time::Duration> {
+    /// Arms the one timer from the queue's stored schedule. A failed cycle, or a schedule that
+    /// cannot be read, counts one more consecutive failure and waits at least that failure's
+    /// jittered backoff, so a row a failed write left due is never resent at once; clean
+    /// progress resets the count. With no pending row the timer stays disarmed.
+    async fn arm_timer(&mut self, failed: bool) {
         match self.flush.next_wake().await {
-            Ok(wake) => wake,
-            Err(_) => Some(self.backoff.delay_for(0, jitter_sample())),
+            Ok(wake) if !failed => {
+                self.consecutive_failures = 0;
+                self.wake = wake;
+            }
+            stored => {
+                self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+                let backoff = self.backoff.delay_for(self.consecutive_failures, jitter_sample());
+                self.wake = match stored {
+                    // Business rule: a pending row waits its stored time, never less than this.
+                    Ok(wake) => wake.map(|due| due.max(backoff)),
+                    // Edge case: an unreadable schedule may still hold a row; the backoff alone.
+                    Err(_) => Some(backoff),
+                };
+            }
         }
     }
 
@@ -697,58 +752,130 @@ fn jitter_sample() -> u64 {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
     use std::time::Duration;
 
-    use replication_domain::errors::RepositoryError;
+    use replication_domain::errors::{OfflineQueueError, RepositoryError};
+    use replication_domain::models::value_objects::BackoffPolicyBuilder;
+    use shared_common_domain::models::types::enums::UploadKind;
     use shared_common_domain::models::value_objects::QueuedUpload;
+    use shared_common_domain::IdempotencyKey;
     use shared_gateway_domain::errors::GatewayError;
     use shared_gateway_domain::models::value_objects::SessionGeneration;
     use shared_kernel_domain::Timestamp;
 
     use super::*;
 
-    /// A queue with one pending row due at `due_at_ms`, or no row at all; nothing is ever due at
-    /// the clock's one second.
-    struct Waiting(Option<i64>);
+    /// One test's queue and backend: the one row (pending or not, and when it is next due), which
+    /// queue access fails, what the backend answers, and every call the actor caused.
+    #[derive(Default)]
+    struct QueueScript {
+        /// Whether the one row is pending
+        pending: AtomicBool,
 
-    impl UploadQueueRepository for Waiting {
-        async fn next_due(&self, _: Timestamp) -> Result<Option<QueuedUpload>, RepositoryError> {
-            Ok(None)
+        /// When the pending row is next due, in unix ms; the clock stands at 1 000
+        due_at_ms: AtomicI64,
+
+        /// The backend's answer to a delivery; None is a 2xx
+        answer: std::sync::Mutex<Option<GatewayError>>,
+
+        /// mark_sent fails, as on a full disk
+        fail_sent: AtomicBool,
+
+        /// reschedule fails
+        fail_reschedule: AtomicBool,
+
+        /// next_due and earliest_due_at both fail
+        fail_reads: AtomicBool,
+
+        /// next_due calls: one per flush the use case ran
+        flushes: AtomicUsize,
+
+        /// earliest_due_at calls: one per arming of the timer
+        wakes: AtomicUsize,
+
+        /// Deliveries the backend received
+        sent: AtomicUsize,
+    }
+
+    impl QueueScript {
+        /// A script whose one row is pending and due now.
+        fn due() -> Arc<Self> {
+            let script = Self::default();
+            script.pending.store(true, Ordering::SeqCst);
+            Arc::new(script)
         }
 
-        async fn earliest_due_at(&self) -> Result<Option<Timestamp>, RepositoryError> {
-            Ok(self.0.map(Timestamp::from_unix_millis))
-        }
-
-        async fn mark_sent(&self, _: [u8; 16], _: Timestamp) -> Result<(), RepositoryError> {
-            Ok(())
-        }
-
-        async fn reschedule(&self, _: [u8; 16], _: u32, _: Timestamp)
-            -> Result<(), RepositoryError> {
-            Ok(())
-        }
-
-        async fn mark_failed(&self, _: [u8; 16], _: Timestamp) -> Result<(), RepositoryError> {
-            Ok(())
-        }
-
-        async fn remove(&self, _: [u8; 16]) -> Result<(), RepositoryError> {
+        /// Makes the backend answer every later delivery with `answer`; None is a 2xx.
+        fn answer_with(&self, answer: Option<GatewayError>) -> Result<(), &'static str> {
+            *self.answer.lock().map_err(|_| "a poisoned script")? = answer;
             Ok(())
         }
     }
 
-    /// A gateway the empty queue never reaches.
-    struct Unreached;
+    /// The queue and the backend of one script; the test keeps the script to read its counts.
+    #[derive(Clone)]
+    struct ScriptedQueue(Arc<QueueScript>);
 
-    impl ReportGateway for Unreached {
+    impl UploadQueueRepository for ScriptedQueue {
+        async fn next_due(&self, now: Timestamp) -> Result<Option<QueuedUpload>, RepositoryError> {
+            let script = &self.0;
+            script.flushes.fetch_add(1, Ordering::SeqCst);
+            if script.fail_reads.load(Ordering::SeqCst) {
+                return Err(RepositoryError::Unavailable);
+            }
+            let due = script.due_at_ms.load(Ordering::SeqCst) <= now.as_unix_millis();
+            Ok((due && script.pending.load(Ordering::SeqCst)).then(row))
+        }
+
+        async fn earliest_due_at(&self) -> Result<Option<Timestamp>, RepositoryError> {
+            let script = &self.0;
+            script.wakes.fetch_add(1, Ordering::SeqCst);
+            if script.fail_reads.load(Ordering::SeqCst) {
+                return Err(RepositoryError::Unavailable);
+            }
+            let due_at = Timestamp::from_unix_millis(script.due_at_ms.load(Ordering::SeqCst));
+            Ok(script.pending.load(Ordering::SeqCst).then_some(due_at))
+        }
+
+        async fn mark_sent(&self, _: [u8; 16], _: Timestamp) -> Result<(), RepositoryError> {
+            if self.0.fail_sent.load(Ordering::SeqCst) {
+                return Err(RepositoryError::Unavailable);
+            }
+            self.0.pending.store(false, Ordering::SeqCst);
+            Ok(())
+        }
+
+        async fn reschedule(&self, _: [u8; 16], _: u32, next_due_at: Timestamp)
+            -> Result<(), RepositoryError> {
+            if self.0.fail_reschedule.load(Ordering::SeqCst) {
+                return Err(RepositoryError::Unavailable);
+            }
+            self.0.due_at_ms.store(next_due_at.as_unix_millis(), Ordering::SeqCst);
+            Ok(())
+        }
+
+        async fn mark_failed(&self, _: [u8; 16], _: Timestamp) -> Result<(), RepositoryError> {
+            self.0.pending.store(false, Ordering::SeqCst);
+            Ok(())
+        }
+
+        async fn remove(&self, _: [u8; 16]) -> Result<(), RepositoryError> {
+            self.0.pending.store(false, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    impl ReportGateway for ScriptedQueue {
         fn session(&self) -> SessionGeneration {
             SessionGeneration::new(0)
         }
 
         async fn deliver(&self, _: &QueuedUpload, _: SessionGeneration)
             -> Result<(), GatewayError> {
-            Err(GatewayError::Unavailable)
+            self.0.sent.fetch_add(1, Ordering::SeqCst);
+            let answer = self.0.answer.lock().map_err(|_| GatewayError::Unavailable)?.clone();
+            answer.map_or(Ok(()), Err)
         }
     }
 
@@ -761,69 +888,289 @@ mod tests {
         }
     }
 
-    #[test]
-    fn an_empty_queue_arms_no_timer() -> Result<(), Box<dyn std::error::Error>> {
-        let backoff = BackoffPolicy::new(1_000, 900_000);
-        let actor = UploadFlushActor {
-            flush: FlushQueueApplicationService::new(Waiting(None), Unreached, Stopped, backoff),
-            backoff,
-        };
-        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
-        let mut paused = None;
-        // An earlier retry may have left any timer; an empty flush must disarm it, never poll.
-        let mut wake = Some(Duration::ZERO);
+    /// The one row every script holds.
+    fn row() -> QueuedUpload {
+        let key = IdempotencyKey::from_bytes([2; 16]);
+        QueuedUpload::new([1; 16], UploadKind::StepReport, String::new(), Vec::new(), None, key, 0)
+    }
+
+    /// An actor over `script` whose backoff starts at 20 ms and doubles with no jitter, so every
+    /// failure wait is exact: 40 ms after the first failed cycle, then 80, 160 and 320.
+    fn actor(
+        script: &Arc<QueueScript>,
+    ) -> Result<UploadFlushActor<ScriptedQueue, ScriptedQueue, Stopped>, OfflineQueueError> {
+        let backoff = BackoffPolicyBuilder::new()
+            .with_base_ms(20)
+            .with_cap_ms(60_000)
+            .with_jitter_per_mille(0)
+            .build()?;
+        let scripted = ScriptedQueue(Arc::clone(script));
+        let flush = FlushQueueApplicationService::new(scripted.clone(), scripted, Stopped, backoff);
+        Ok(UploadFlushActor::new(flush, backoff))
+    }
+
+    /// A current-thread runtime with the timer, as the sync wiring's own.
+    fn runtime() -> std::io::Result<tokio::runtime::Runtime> {
+        tokio::runtime::Builder::new_current_thread().enable_all().build()
+    }
+
+    /// Runs the real loop beside `driver`, which ends the run by cancelling `cancel`.
+    fn drive<F>(
+        actor: UploadFlushActor<ScriptedQueue, ScriptedQueue, Stopped>,
+        rx: mpsc::Receiver<UploadFlushMsg>,
+        cancel: &CancellationToken,
+        driver: F,
+    ) -> Result<(), Box<dyn std::error::Error>>
+    where
+        F: std::future::Future<Output = Result<(), &'static str>>,
+    {
+        let looping = actor.run(rx, cancel.clone());
+        let (_, driven) = runtime()?.block_on(async { tokio::join!(looping, driver) });
+        driven.map_err(Into::into)
+    }
+
+    /// Runs the real loop over `script` for `window` with no signal at all.
+    fn run_alone(
+        script: &Arc<QueueScript>,
+        window: Duration,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let (_signals, rx) = mpsc::channel(16);
         let cancel = CancellationToken::new();
-        let flushed = actor.flush_once_and_update(&cancel, &mut paused, &mut wake);
-        assert!(runtime.block_on(flushed).is_ok());
-        assert_eq!(wake, None);
-        assert!(paused.is_none());
+        drive(actor(script)?, rx, &cancel, async {
+            tokio::time::sleep(window).await;
+            cancel.cancel();
+            Ok::<(), &'static str>(())
+        })
+    }
+
+    #[test]
+    fn an_empty_flush_disarms_the_timer() -> Result<(), Box<dyn std::error::Error>> {
+        let script = Arc::new(QueueScript::default());
+        let mut actor = actor(&script)?;
+        // An earlier retry may have left any timer; an empty flush must disarm it, never poll.
+        actor.wake = Some(Duration::ZERO);
+        let cancel = CancellationToken::new();
+        assert!(runtime()?.block_on(actor.flush_once_and_update(&cancel)).is_ok());
+        assert_eq!(actor.wake, None);
+        assert!(actor.paused.is_none());
+        assert_eq!(actor.consecutive_failures, 0);
         Ok(())
     }
 
     #[test]
     fn a_pending_row_arms_its_stored_due_time() -> Result<(), Box<dyn std::error::Error>> {
-        let backoff = BackoffPolicy::new(1_000, 900_000);
-        let actor = UploadFlushActor {
-            flush: FlushQueueApplicationService::new(
-                Waiting(Some(4_000)),
-                Unreached,
-                Stopped,
-                backoff,
-            ),
-            backoff,
-        };
-        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
-        let mut paused = None;
-        let mut wake = None;
+        let script = QueueScript::due();
+        script.due_at_ms.store(4_000, Ordering::SeqCst);
+        let mut actor = actor(&script)?;
         let cancel = CancellationToken::new();
-        let flushed = actor.flush_once_and_update(&cancel, &mut paused, &mut wake);
-        assert!(runtime.block_on(flushed).is_ok());
+        assert!(runtime()?.block_on(actor.flush_once_and_update(&cancel)).is_ok());
         // The clock is stopped at 1 s, so the actor waits exactly the row's stored 3 s.
-        assert_eq!(wake, Some(Duration::from_millis(3_000)));
-        assert!(paused.is_none());
+        assert_eq!(actor.wake, Some(Duration::from_millis(3_000)));
+        assert_eq!(script.sent.load(Ordering::SeqCst), 0);
         Ok(())
     }
 
     #[test]
     fn a_paused_queue_calls_nothing_and_arms_no_timer()
     -> Result<(), Box<dyn std::error::Error>> {
-        let backoff = BackoffPolicy::new(1_000, 900_000);
-        let actor = UploadFlushActor {
-            flush: FlushQueueApplicationService::new(Waiting(None), Unreached, Stopped, backoff),
-            backoff,
-        };
-        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
-        let mut paused = Some(PauseReason::Unauthenticated);
-        let mut wake = None;
+        let script = QueueScript::due();
+        let mut actor = actor(&script)?;
+        actor.paused = Some(PauseReason::Unauthenticated);
         let cancel = CancellationToken::new();
-        let flushed = actor.flush_once_and_update(&cancel, &mut paused, &mut wake);
+        let flushed = runtime()?.block_on(actor.flush_once_and_update(&cancel));
         // The guard answers the pause error before the use case, so no flush is ever attempted.
-        assert!(matches!(
-            runtime.block_on(flushed),
-            Err(ApplicationError::Unauthenticated)
-        ));
-        assert_eq!(wake, None);
-        assert!(matches!(paused, Some(PauseReason::Unauthenticated)));
+        assert!(matches!(flushed, Err(ApplicationError::Unauthenticated)));
+        assert_eq!(script.flushes.load(Ordering::SeqCst), 0);
+        assert_eq!(actor.wake, None);
+        Ok(())
+    }
+
+    #[test]
+    fn a_401_pauses_the_queue_and_disarms_its_timer() -> Result<(), Box<dyn std::error::Error>> {
+        let script = QueueScript::due();
+        script.answer_with(Some(GatewayError::Unauthenticated))?;
+        let mut actor = actor(&script)?;
+        // The due row's stored wait is zero; the pause must leave no timer at all.
+        actor.wake = Some(Duration::ZERO);
+        let cancel = CancellationToken::new();
+        let flushed = runtime()?.block_on(actor.flush_once_and_update(&cancel));
+        assert!(matches!(flushed, Err(ApplicationError::Unauthenticated)));
+        assert!(matches!(actor.paused, Some(PauseReason::Unauthenticated)));
+        assert_eq!(actor.wake, None);
+        Ok(())
+    }
+
+    #[test]
+    fn each_failed_write_doubles_the_wait_and_a_clean_flush_resets_it()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let script = QueueScript::due();
+        script.fail_sent.store(true, Ordering::SeqCst);
+        let mut actor = actor(&script)?;
+        let runtime = runtime()?;
+        let cancel = CancellationToken::new();
+        for (failures, wait_ms) in [(1, 40), (2, 80), (3, 160)] {
+            let flushed = runtime.block_on(actor.flush_once_and_update(&cancel));
+            assert!(matches!(flushed, Err(ApplicationError::Unavailable)));
+            assert_eq!(actor.consecutive_failures, failures);
+            // The row the failed write left due waits the failure backoff, not its stored 0 ms.
+            assert_eq!(actor.wake, Some(Duration::from_millis(wait_ms)));
+        }
+        script.fail_sent.store(false, Ordering::SeqCst);
+        assert!(runtime.block_on(actor.flush_once_and_update(&cancel)).is_ok());
+        assert_eq!(actor.consecutive_failures, 0);
+        // The row was marked sent, so the empty queue arms nothing.
+        assert_eq!(actor.wake, None);
+        Ok(())
+    }
+
+    #[test]
+    fn an_unreadable_queue_waits_a_growing_backoff() -> Result<(), Box<dyn std::error::Error>> {
+        let script = QueueScript::due();
+        script.fail_reads.store(true, Ordering::SeqCst);
+        let mut actor = actor(&script)?;
+        let runtime = runtime()?;
+        let cancel = CancellationToken::new();
+        for (failures, wait_ms) in [(1, 40), (2, 80), (3, 160)] {
+            let flushed = runtime.block_on(actor.flush_once_and_update(&cancel));
+            assert!(matches!(flushed, Err(ApplicationError::Unavailable)));
+            assert_eq!(actor.consecutive_failures, failures);
+            assert_eq!(actor.wake, Some(Duration::from_millis(wait_ms)));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_terminal_rejection_is_progress_and_arms_no_backoff()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let script = QueueScript::due();
+        script.answer_with(Some(GatewayError::Rejected {
+            code: shared_api_domain::ERR_VALIDATION_FAILED,
+            retry_after_s: None,
+        }))?;
+        let mut actor = actor(&script)?;
+        actor.consecutive_failures = 3;
+        let cancel = CancellationToken::new();
+        let flushed = runtime()?.block_on(actor.flush_once_and_update(&cancel));
+        // The row was marked Failed before the rejection was reported, so the queue moved on.
+        assert!(matches!(flushed, Err(ApplicationError::Rejected { .. })));
+        assert_eq!(actor.consecutive_failures, 0);
+        assert_eq!(actor.wake, None);
+        Ok(())
+    }
+
+    #[test]
+    fn an_empty_queue_reads_its_schedule_once_and_never_polls()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let script = Arc::new(QueueScript::default());
+        run_alone(&script, Duration::from_millis(300))?;
+        // The start's one schedule read found no pending row: no timer, no flush and no send.
+        assert_eq!(script.wakes.load(Ordering::SeqCst), 1);
+        assert_eq!(script.flushes.load(Ordering::SeqCst), 0);
+        assert_eq!(script.sent.load(Ordering::SeqCst), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn an_enqueue_signal_flushes_once_and_then_arms_nothing()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let script = Arc::new(QueueScript::default());
+        let (signals, rx) = mpsc::channel(16);
+        let cancel = CancellationToken::new();
+        drive(actor(&script)?, rx, &cancel, async {
+            // The loop has read the empty schedule before the wiring enqueues a row.
+            while script.wakes.load(Ordering::SeqCst) == 0 {
+                tokio::task::yield_now().await;
+            }
+            script.pending.store(true, Ordering::SeqCst);
+            signals.send(UploadFlushMsg::Enqueued).await.map_err(|_| "the loop stopped")?;
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            cancel.cancel();
+            Ok::<(), &'static str>(())
+        })?;
+        assert_eq!(script.flushes.load(Ordering::SeqCst), 1);
+        assert_eq!(script.sent.load(Ordering::SeqCst), 1);
+        // The start's read and the one after the flush; the emptied queue armed nothing more.
+        assert_eq!(script.wakes.load(Ordering::SeqCst), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn a_paused_queue_reads_nothing_until_its_session_is_restored()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let script = QueueScript::due();
+        script.answer_with(Some(GatewayError::Unauthenticated))?;
+        let (signals, rx) = mpsc::channel(16);
+        let cancel = CancellationToken::new();
+        drive(actor(&script)?, rx, &cancel, async {
+            // The due row's 401 pauses the queue at its first flush.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert_eq!(script.flushes.load(Ordering::SeqCst), 1);
+            let online = shared_common_domain::ConnectivityState::Online;
+            for signal in [
+                UploadFlushMsg::Enqueued,
+                UploadFlushMsg::Foregrounded,
+                UploadFlushMsg::ConnectivityChanged { state: online },
+                UploadFlushMsg::HandshakeAccepted { allowed: true },
+            ] {
+                signals.send(signal).await.map_err(|_| "the loop stopped")?;
+            }
+            let (respond, reply) = oneshot::channel();
+            let flush_now = UploadFlushMsg::FlushNow { respond };
+            signals.send(flush_now).await.map_err(|_| "the loop stopped")?;
+            let answered = reply.await.map_err(|_| "FlushNow got no reply")?;
+            assert!(matches!(answered, Err(ApplicationError::Unauthenticated)));
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            // Four signals and a FlushNow later: no read, no send and no timer while paused.
+            assert_eq!(script.flushes.load(Ordering::SeqCst), 1);
+            assert_eq!(script.wakes.load(Ordering::SeqCst), 1);
+            // A sign-in clears the auth pause, and one flush delivers the row.
+            script.answer_with(None)?;
+            let restored = UploadFlushMsg::SessionRestored;
+            signals.send(restored).await.map_err(|_| "the loop stopped")?;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            cancel.cancel();
+            Ok::<(), &'static str>(())
+        })?;
+        assert_eq!(script.flushes.load(Ordering::SeqCst), 2);
+        assert_eq!(script.sent.load(Ordering::SeqCst), 2);
+        assert!(!script.pending.load(Ordering::SeqCst));
+        Ok(())
+    }
+
+    #[test]
+    fn a_failed_mark_sent_never_resends_the_row_at_once()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let script = QueueScript::due();
+        script.fail_sent.store(true, Ordering::SeqCst);
+        run_alone(&script, Duration::from_millis(500))?;
+        // Sent at about 0, 40, 120 and 280 ms: each failed write doubles the wait.
+        let sent = script.sent.load(Ordering::SeqCst);
+        assert!((2..=6).contains(&sent), "{sent} sends in 500 ms");
+        Ok(())
+    }
+
+    #[test]
+    fn a_failed_reschedule_never_resends_the_row_at_once()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let script = QueueScript::due();
+        script.answer_with(Some(GatewayError::Unavailable))?;
+        script.fail_reschedule.store(true, Ordering::SeqCst);
+        run_alone(&script, Duration::from_millis(500))?;
+        // A 503 whose retry could not be stored: the row stays due, and the actor backs off.
+        let sent = script.sent.load(Ordering::SeqCst);
+        assert!((2..=6).contains(&sent), "{sent} sends in 500 ms");
+        Ok(())
+    }
+
+    #[test]
+    fn an_unreadable_queue_backs_off_instead_of_polling()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let script = QueueScript::due();
+        script.fail_reads.store(true, Ordering::SeqCst);
+        run_alone(&script, Duration::from_millis(500))?;
+        // Flushes at about 40, 120 and 280 ms: the wait grows, never a fixed short cadence.
+        let flushes = script.flushes.load(Ordering::SeqCst);
+        assert!((1..=5).contains(&flushes), "{flushes} flushes in 500 ms");
         Ok(())
     }
 }
