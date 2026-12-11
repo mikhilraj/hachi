@@ -1295,7 +1295,6 @@ idempotency_store_adapter_example = """
 // idempotency_keys_schema): one INSERT ... ON CONFLICT claims a key atomically on the database
 // clock and reclaims an unanswered record whose lease ran out, or an answered record older than
 // the window, in the same statement; only the claiming request completes or releases its record.
-use shared_async_infrastructure::tokio;
 use shared_common_domain::errors::RepositoryError;
 use shared_common_domain::interfaces::technical_contracts::{IdempotencyClaim, IdempotencyStore};
 use shared_kernel_domain::{BoxFuture, DeviceId};
@@ -1369,8 +1368,9 @@ impl IdempotencyStore for PostgresIdempotencyStore {
     ) -> BoxFuture<'a, Result<IdempotencyClaim, RepositoryError>> {
         Box::pin(async move {
             let device = shared_id_infrastructure::to_uuid(*device.as_bytes());
-            // One extra attempt: a request's Drop guard releases its claim between this claim's
-            // INSERT and its read, and the retry must claim the freed key, never report Conflict
+            // One extra attempt: a request that ended without an answer (a 5xx or a panic)
+            // releases its claim between this claim's INSERT and its read, and the retry must
+            // claim the freed key, never report Conflict
             for _attempt in 0..2 {
                 let claimed = sqlx::query_scalar::<_, i64>(CLAIM_KEY)
                     .bind(device)
@@ -1455,28 +1455,6 @@ impl IdempotencyStore for PostgresIdempotencyStore {
             Ok(())
         })
     }
-
-    fn release_on_drop(&self, device: DeviceId, key: &str, claim_id: i64) {
-        // The request future is being dropped, so this cannot await: hand the delete to the
-        // runtime the request ran on. Without a runtime (a shutdown) the claim's short lease
-        // reclaims the record instead, so the key is never trapped for the 24-hour window
-        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
-            return;
-        };
-        let pool = self.pool.clone();
-        let key = key.to_owned();
-        runtime.spawn(async move {
-            let released = sqlx::query(RELEASE_KEY)
-                .bind(shared_id_infrastructure::to_uuid(*device.as_bytes()))
-                .bind(&key)
-                .bind(claim_id)
-                .execute(&pool)
-                .await;
-            if let Err(error) = released {
-                unavailable("release_on_drop")(error);
-            }
-        });
-    }
 }
 
 // crates/shared/common/infrastructure/src/constants/idempotency_constants.rs
@@ -1485,7 +1463,7 @@ impl IdempotencyStore for PostgresIdempotencyStore {
 pub const IDEMPOTENCY_WINDOW_HOURS: i32 = 24;
 
 /// The lease of an unanswered claim in seconds: a request that never records its answer (the
-/// process died, the release on drop never ran) is reclaimable after this, never after the window
+/// process died, or the record failed) is reclaimable after this, never after the window
 pub const IDEMPOTENCY_LEASE_SECONDS: i32 = 30;
 
 /// Log: the idempotency store could not be read or written

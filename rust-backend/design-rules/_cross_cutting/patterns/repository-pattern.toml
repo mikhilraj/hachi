@@ -251,10 +251,11 @@ impl PostgresLoanRepository {
     }
 }
 
-/// The single place where sqlx errors become the port error. Only the operation and the mapped
-/// kind are logged (infrastructure/repositories.toml converts_errors): the driver's error text,
-/// which can carry database-provided values, is never a log field and never stored.
-fn map_sqlx_error(operation: &'static str, error: sqlx::Error) -> RepositoryError {
+/// The single place where sqlx errors become the port error, PgLoanUnitOfWork's included. Only
+/// the operation and the mapped kind are logged (infrastructure/repositories.toml
+/// converts_errors): the driver's error text, which can carry database-provided values, is never
+/// a log field and never stored.
+pub(crate) fn map_sqlx_error(operation: &'static str, error: sqlx::Error) -> RepositoryError {
     let mapped = match &error {
         sqlx::Error::RowNotFound => RepositoryError::NotFound {
             resource: NotFoundResource::Loan,
@@ -272,81 +273,14 @@ fn db_id(bytes: &[u8; 16]) -> Uuid {
 
 impl LoanRepository for PostgresLoanRepository {
     async fn save(&self, owner: UserId, loan: &Loan) -> Result<(), RepositoryError> {
-        let model = LoanPersistenceFactory::to_persistence(owner, loan)?;
+        // The loan's writes in a transaction of their own; PgLoanUnitOfWork runs the same
+        // save_in inside its transaction, beside the outbox rows of the loan's events
         let mut tx = self
             .pool
             .begin()
             .await
             .map_err(|error| map_sqlx_error("save_begin", error))?;
-
-        if model.version == 0 {
-            // A new aggregate is inserted, and only a new one: an id that exists already is a
-            // unique violation, mapped to Conflict
-            sqlx::query(
-                "INSERT INTO loans (id, account_id, kind, title, note, status, cancellation_reason,
-                                    version, created_at_ms, updated_at_ms)
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
-            )
-            .bind(model.id)
-            .bind(model.account_id)
-            .bind(&model.kind)
-            .bind(&model.title)
-            .bind(&model.note)
-            .bind(&model.status)
-            .bind(&model.cancellation_reason)
-            .bind(model.version)
-            .bind(model.created_at_ms)
-            .bind(model.updated_at_ms)
-            .execute(&mut *tx)
-            .await
-            .map_err(|error| map_sqlx_error("save_insert", error))?;
-        } else {
-            // An existing aggregate is only updated, where the owner holds it at the version the
-            // caller loaded (L-138): a deleted, foreign or stale row matches no row, so a stale
-            // save never recreates a deleted loan
-            let rows = sqlx::query(
-                "UPDATE loans SET title = $3, note = $4, status = $5, cancellation_reason = $6,
-                                  version = $7, updated_at_ms = $8
-                 WHERE id = $1 AND account_id = $2 AND version = $9",
-            )
-            .bind(model.id)
-            .bind(model.account_id)
-            .bind(&model.title)
-            .bind(&model.note)
-            .bind(&model.status)
-            .bind(&model.cancellation_reason)
-            .bind(model.version)
-            .bind(model.updated_at_ms)
-            .bind(model.version - 1) // version > 0 on this branch, so no overflow
-            .execute(&mut *tx)
-            .await
-            .map_err(|error| map_sqlx_error("save_update", error))?
-            .rows_affected();
-
-            if rows == 0 {
-                // Nothing was written: answer before any child row is touched (the dropped
-                // transaction rolls back); absent and not-owned are the same 404 (L-138)
-                let owned: bool = sqlx::query_scalar(
-                    "SELECT EXISTS(SELECT 1 FROM loans WHERE id = $1 AND account_id = $2)",
-                )
-                .bind(model.id)
-                .bind(model.account_id)
-                .fetch_one(&mut *tx)
-                .await
-                .map_err(|error| map_sqlx_error("save_owner_check", error))?;
-                return Err(if owned {
-                    RepositoryError::Conflict
-                } else {
-                    RepositoryError::NotFound {
-                        resource: NotFoundResource::Loan,
-                    }
-                });
-            }
-        }
-
-        // The children are written only once the root row was inserted or updated
-        Self::save_loan_lines(&mut tx, model.id, loan.items()).await?;
-
+        Self::save_in(&mut tx, owner, loan).await?;
         tx.commit()
             .await
             .map_err(|error| map_sqlx_error("save_commit", error))?;
@@ -507,6 +441,85 @@ impl PostgresLoanRepository {
         tx.commit()
             .await
             .map_err(|error| map_sqlx_error(operation, error))
+    }
+
+    /// The writes of save inside the caller's transaction, shared by save (a transaction of its
+    /// own) and PgLoanUnitOfWork (beside the outbox rows of the loan's events): a new aggregate
+    /// (version 0) is inserted, an existing one updated where the owner holds it at the version
+    /// the caller loaded, then its lines are replaced.
+    pub(crate) async fn save_in(
+        tx: &mut Transaction<'_, Postgres>,
+        owner: UserId,
+        loan: &Loan,
+    ) -> Result<(), RepositoryError> {
+        let model = LoanPersistenceFactory::to_persistence(owner, loan)?;
+        if model.version == 0 {
+            // A new aggregate is inserted, and only a new one: an id that exists already is a
+            // unique violation, mapped to Conflict
+            sqlx::query(
+                "INSERT INTO loans (id, account_id, kind, title, note, status, cancellation_reason,
+                                    version, created_at_ms, updated_at_ms)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
+            )
+            .bind(model.id)
+            .bind(model.account_id)
+            .bind(&model.kind)
+            .bind(&model.title)
+            .bind(&model.note)
+            .bind(&model.status)
+            .bind(&model.cancellation_reason)
+            .bind(model.version)
+            .bind(model.created_at_ms)
+            .bind(model.updated_at_ms)
+            .execute(&mut **tx)
+            .await
+            .map_err(|error| map_sqlx_error("save_insert", error))?;
+        } else {
+            // An existing aggregate is only updated, where the owner holds it at the version the
+            // caller loaded (L-138): a deleted, foreign or stale row matches no row, so a stale
+            // save never recreates a deleted loan
+            let rows = sqlx::query(
+                "UPDATE loans SET title = $3, note = $4, status = $5, cancellation_reason = $6,
+                                  version = $7, updated_at_ms = $8
+                 WHERE id = $1 AND account_id = $2 AND version = $9",
+            )
+            .bind(model.id)
+            .bind(model.account_id)
+            .bind(&model.title)
+            .bind(&model.note)
+            .bind(&model.status)
+            .bind(&model.cancellation_reason)
+            .bind(model.version)
+            .bind(model.updated_at_ms)
+            .bind(model.version - 1) // version > 0 on this branch, so no overflow
+            .execute(&mut **tx)
+            .await
+            .map_err(|error| map_sqlx_error("save_update", error))?
+            .rows_affected();
+
+            if rows == 0 {
+                // Nothing was written: answer before any child row is touched (the caller's
+                // dropped transaction rolls back); absent and not-owned are the same 404 (L-138)
+                let owned: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT 1 FROM loans WHERE id = $1 AND account_id = $2)",
+                )
+                .bind(model.id)
+                .bind(model.account_id)
+                .fetch_one(&mut **tx)
+                .await
+                .map_err(|error| map_sqlx_error("save_owner_check", error))?;
+                return Err(if owned {
+                    RepositoryError::Conflict
+                } else {
+                    RepositoryError::NotFound {
+                        resource: NotFoundResource::Loan,
+                    }
+                });
+            }
+        }
+
+        // The children are written only once the root row was inserted or updated
+        Self::save_loan_lines(tx, model.id, loan.items()).await
     }
 
     /// Replaces the loan's lines inside the save transaction, in the aggregate's order, each
@@ -842,18 +855,31 @@ For operations that must commit several writes together — two aggregates, or a
 outbox record of its event — use a Unit of Work. The CONTRACT is a domain technical contract
 (the lending one is LoanUnitOfWork in code-structures/.../domain/interfaces/repositories.toml);
 the IMPLEMENTATION (the only code that sees transactions) is infrastructure. Application code
-never names sqlx.
+never names sqlx. The unit of work reuses the repository's writes through
+PostgresLoanRepository::save_in, the borrowed-transaction half of save (infrastructure_layer_impl),
+and the outbox relay is the only publisher of its rows (infrastructure/repositories.toml
+outbox_relay).
 
 // crates/lending/domain/src/interfaces/repositories/loan_repository.rs
 // LoanUnitOfWork: save_loan_with_events(owner, &Loan, &[OutboxEvent]) (the template's example)
 
 // crates/lending/infrastructure/src/repositories/pg_loan_unit_of_work.rs
+use lending_domain::errors::RepositoryError;
 use lending_domain::interfaces::repositories::{LoanUnitOfWork, OutboxEvent};
+use lending_domain::models::aggregates::Loan;
 use shared_kernel_domain::UserId;
-use shared_persistence_infrastructure::sqlx::PgPool;
+use shared_persistence_infrastructure::sqlx::{self, PgPool};
+
+use super::postgres_loan_repository::{PostgresLoanRepository, map_sqlx_error};
 
 pub struct PgLoanUnitOfWork {
     pool: PgPool,
+}
+
+impl PgLoanUnitOfWork {
+    pub fn new(pool: PgPool) -> Self {
+        Self { pool }
+    }
 }
 
 impl LoanUnitOfWork for PgLoanUnitOfWork {
@@ -890,7 +916,7 @@ impl LoanUnitOfWork for PgLoanUnitOfWork {
     }
 }
 
-// Usage in the create handler (generic over U: LoanUnitOfWork):
+// Usage in the create handler (generic over U: LoanUnitOfWork; the relay publishes the event):
 self.unit_of_work
     .save_loan_with_events(
         cmd.owner_id,

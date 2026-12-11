@@ -22,7 +22,7 @@ ids_via_factory = "Mint new ids with the shared_kernel_domain IdFactory contract
 scheduler_job_handlers = "A scheduler job handler is also an application handler: `{JobName}JobHandler` implements `shared_scheduler_domain::interfaces::technical_contracts::JobHandler` (the object-safe `fn handle<'a>(&'a self, job: &'a Job) -> BoxFuture<'a, Result<(), RepositoryError>> + Send`), returns `job_kind() -> &'static str` from a module constant, and is idempotent because the scheduler may deliver the same job twice after a restart. `PlanStepDeadlineJobHandler` is the agent split's one (code-structures/.../application/orchestration/handlers.toml [scheduler_job_handlers])."
 event_handlers = "An event handler reacts to another module's event without importing that module: `LoanEventsHandler` subscribes to `LoanCreated`, `LoanCancelled` and `ApprovalDecided` through shared-events-domain and calls the module's own application services; it never calls the publishing module's infrastructure and never writes that module's row. It is idempotent for the same reason a job handler is (module-communication.toml pattern_1_domain_events, pattern_4_agent_split)."
 not_a_second_use_case = "A job or event handler holds no business rule of its own: it loads the aggregate, checks that the work is still needed and delegates to the same application service the HTTP route uses."
-committed_effect = "A handler that saves a change and raises an event records the encoded event in the same database transaction as the save (the lending unit of work's save_loan_with_events, repository-pattern.toml transaction_management) and publishes it after the commit as a best effort: a failed publish is logged by the publisher adapter and retried from the committed outbox row. A committed save therefore always answers 2xx, never a 5xx, so idempotency_middleware.rs completes the operation's key and a retry replays the answer instead of releasing the key and running the save again."
+committed_effect = "A handler that saves a change and raises an event records the encoded event in the same database transaction as the save (the lending unit of work's save_loan_with_events, repository-pattern.toml transaction_management) and never publishes it itself: the outbox relay (infrastructure/repositories.toml outbox_relay) is the event's one publisher, so the event is published once, never by the handler and again by the relay, and a broker that fails or stalls never reaches the request. A committed save therefore always answers 2xx, never a 5xx, so idempotency_middleware.rs completes the operation's key and a retry replays the answer instead of releasing the key and running the save again."
 
 [dependency_injection]
 style = "generics"
@@ -33,7 +33,7 @@ code = """
 // crates/lending/application/src/orchestration/handlers/create_loan_handler.rs
 use lending_domain::events::LoanCreated;
 use lending_domain::interfaces::repositories::{LoanUnitOfWork, OutboxEvent};
-use lending_domain::interfaces::technical_contracts::{EventPublisherPort, EventSerializerPort};
+use lending_domain::interfaces::technical_contracts::EventSerializerPort;
 use lending_domain::models::aggregates::Loan;
 use lending_domain::models::types::identifiers::LoanId;
 use shared_kernel_domain::{Clock, IdFactory};
@@ -44,34 +44,30 @@ use crate::transformation::mappers::LoanItemMapper;
 use crate::transformation::validators::CreateLoanValidator;
 
 // Uses generics for zero-cost abstraction (compile-time monomorphization)
-pub struct CreateLoanHandler<U, E, S, F, C>
+pub struct CreateLoanHandler<U, S, F, C>
 where
     U: LoanUnitOfWork,
-    E: EventPublisherPort,
     S: EventSerializerPort<LoanCreated>,
     F: IdFactory,
     C: Clock,
 {
     unit_of_work: U,
-    event_bus: E,
     events: S,
     id_factory: F,
     clock: C,
     item_mapper: LoanItemMapper,
 }
 
-impl<U, E, S, F, C> CreateLoanHandler<U, E, S, F, C>
+impl<U, S, F, C> CreateLoanHandler<U, S, F, C>
 where
     U: LoanUnitOfWork,
-    E: EventPublisherPort,
     S: EventSerializerPort<LoanCreated>,
     F: IdFactory,
     C: Clock,
 {
-    pub fn new(unit_of_work: U, event_bus: E, events: S, id_factory: F, clock: C) -> Self {
+    pub fn new(unit_of_work: U, events: S, id_factory: F, clock: C) -> Self {
         Self {
             unit_of_work,
-            event_bus,
             events,
             id_factory,
             clock,
@@ -91,8 +87,9 @@ where
         let now = self.clock.now();
         let loan = Loan::new(loan_id, command.owner_id, items, command.note, now)?;
         // RepositoryError -> ApplicationError (#[from]). The loan and the outbox record of its
-        // event commit in one transaction: a publish that fails afterwards is retried from that
-        // committed record, so a committed save never answers 5xx and never loses its event
+        // event commit in one transaction, and the outbox relay publishes the event from that
+        // record: the handler never publishes it, so the event goes out once and a committed
+        // save never answers 5xx
         let event = LoanCreated::from_loan(&loan);
         let payload = self.events.serialize(&event)?;
         self.unit_of_work
@@ -102,9 +99,6 @@ where
                 &[OutboxEvent::new(event.event_type(), payload.as_str())],
             )
             .await?;
-        // Best effort after the commit: the publisher logs a failure and the relay republishes
-        // the committed outbox row, so the stored loan still answers its 2xx
-        let _published = self.event_bus.publish(event.event_type(), &payload).await;
         Ok(loan.id())
     }
 }

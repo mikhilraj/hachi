@@ -36,7 +36,8 @@ owner_of = "the external crate(s) this capability's infrastructure/ or presentat
 #       to_json_writer, to_json_value, from_json, from_json_slice, from_json_value,
 #       JsonValue, JsonError, json!, ts_rs (optional feature = "ts-export")}
 #   infra serde & driven capabilities: shared_serialization_infrastructure::{Encode, Decode, ...},
-#     shared_async_infrastructure::tokio, shared_persistence_infrastructure::sqlx,
+#     shared_async_infrastructure::{tokio, TokioTaskSpawner},
+#     shared_persistence_infrastructure::sqlx,
 #     shared_http_infrastructure::reqwest, shared_cache_infrastructure::redis,
 #     shared_observability_infrastructure::{tracing, TracingStructuredLogger, TracingRequestSpan},
 #     shared_crypto_infrastructure::Sha256Hasher, shared_regex_infrastructure::regex,
@@ -222,6 +223,27 @@ pub enum RaceOutcome<A, B> {
     Second(B),
 }
 
+/// How a spawned task ended without its output: it panicked, or the runtime cancelled it (a
+/// shutdown).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TaskFailure {
+    Panicked,
+    Cancelled,
+}
+
+/// Runs work as a task of its own, so a caller that is dropped (a request whose client
+/// disconnected) only stops waiting and never stops the work half-way. The task runs inside the
+/// caller's current span, so its log lines keep the request's correlation_id. Generic over the
+/// task's output, so presentation holds Arc<dyn TaskSpawner<Response>> and never names tokio.
+pub trait TaskSpawner<T>: Send + Sync {
+    /// Starts the task at once and answers its output, or how it ended without one; dropping
+    /// the answer detaches the task, which still runs to its end.
+    fn spawn(
+        &self,
+        task: Pin<Box<dyn Future<Output = T> + Send + 'static>>,
+    ) -> Pin<Box<dyn Future<Output = Result<T, TaskFailure>> + Send + 'static>>;
+}
+
 pub trait Hasher: Send + Sync {
     /// The SHA-256 digest of `input`, as bytes: the binary key of a poll bucket
     /// (rate_limit_buckets.bucket_key) and an idempotency record's body_hash
@@ -310,6 +332,37 @@ impl<T: 'static> RequestSpan<T> for TracingRequestSpan {
         request: Pin<Box<dyn Future<Output = T> + Send + 'a>>,
     ) -> Pin<Box<dyn Future<Output = T> + Send + 'a>> {
         Box::pin(request.instrument(tracing::info_span!("request", correlation_id)))
+    }
+}
+
+// crates/shared/async/infrastructure/src/lib.rs (excerpt)
+use std::future::Future;
+use std::pin::Pin;
+
+use shared_async_domain::{TaskFailure, TaskSpawner};
+use shared_observability_infrastructure::tracing::Instrument;
+
+/// The TaskSpawner port on tokio::spawn, inside the caller's current span: the answer awaits the
+/// task's JoinHandle, and dropping the answer detaches the task, which runs on (src/server/
+/// wiring passes Arc::new(TokioTaskSpawner))
+#[derive(Debug, Clone, Copy, Default)]
+pub struct TokioTaskSpawner;
+
+impl<T: Send + 'static> TaskSpawner<T> for TokioTaskSpawner {
+    fn spawn(
+        &self,
+        task: Pin<Box<dyn Future<Output = T> + Send + 'static>>,
+    ) -> Pin<Box<dyn Future<Output = Result<T, TaskFailure>> + Send + 'static>> {
+        let handle = tokio::spawn(task.in_current_span());
+        Box::pin(async move {
+            handle.await.map_err(|error| {
+                if error.is_panic() {
+                    TaskFailure::Panicked
+                } else {
+                    TaskFailure::Cancelled
+                }
+            })
+        })
     }
 }
 '''

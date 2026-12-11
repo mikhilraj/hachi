@@ -1650,6 +1650,7 @@ use shared_api_application::constants::{
     ERR_BACKEND_UNAVAILABLE, ERR_IDEMPOTENCY_CONFLICT, ERR_UNAUTHENTICATED, HEADER_IDEMPOTENCY_KEY,
     MAX_JSON_BODY_BYTES,
 };
+use shared_async_application::TaskSpawner;
 use shared_common_application::ports::{IdempotencyClaim, IdempotencyStore};
 use shared_crypto_application::Hasher;
 use shared_identity_application::dtos::{DeviceId, Principal};
@@ -1677,14 +1678,17 @@ pub enum ReplayPolicy {
     NoCopy,
 }
 
-/// The state of idempotency_middleware: the record store, the hasher of the request fingerprint
-/// and the route group's replay policy, built by the composition root (src/server/ wiring).
+/// The state of idempotency_middleware: the record store, the hasher of the request fingerprint,
+/// the task spawner a claimed request runs on and the route group's replay policy, built by the
+/// composition root (src/server/ wiring).
 #[derive(Clone)]
 pub struct IdempotencyMiddleware {
     /// The (device, Idempotency-Key) records of the window
     store: Arc<dyn IdempotencyStore>,
     /// The SHA-256 of the route path and the body (shared_crypto_application::Hasher)
     hasher: Arc<dyn Hasher>,
+    /// Runs a claimed request, and the settling of its claim, as tasks of their own
+    tasks: Arc<dyn TaskSpawner<Response>>,
     /// Replay for an ordinary POST, NoCopy for a credential route
     policy: ReplayPolicy,
 }
@@ -1693,38 +1697,14 @@ impl IdempotencyMiddleware {
     pub fn new(
         store: Arc<dyn IdempotencyStore>,
         hasher: Arc<dyn Hasher>,
+        tasks: Arc<dyn TaskSpawner<Response>>,
         policy: ReplayPolicy,
     ) -> Self {
         Self {
             store,
             hasher,
+            tasks,
             policy,
-        }
-    }
-}
-
-/// Gives a claimed key back if this request ends without recording an answer: the client's
-/// connection dropped, the task panicked or axum cancelled it. Dropping a future cannot await,
-/// so the store takes the delete synchronously and runs it on the runtime the request ran on; a
-/// delete that never runs is reclaimed by the claim's lease.
-struct ClaimGuard {
-    /// The store the claim lives in
-    store: Arc<dyn IdempotencyStore>,
-    /// The verified session's device the key is scoped to
-    device: DeviceId,
-    /// The client's key in its canonical hyphenated text
-    key: String,
-    /// The claim this request owns
-    claim_id: i64,
-    /// Whether the claim still waits for its answer; complete or release turns it off
-    armed: bool,
-}
-
-impl Drop for ClaimGuard {
-    fn drop(&mut self) {
-        if self.armed {
-            self.store
-                .release_on_drop(self.device, &self.key, self.claim_id);
         }
     }
 }
@@ -1734,10 +1714,11 @@ impl Drop for ClaimGuard {
 /// another route or a repeat after a credential route answered (NoCopy) answer 409
 /// IDEMPOTENCY_CONFLICT without running the handler, while the same key and body still running
 /// answers the retryable 503 BACKEND_UNAVAILABLE so the client retries instead of treating it as
-/// a conflict. A claim whose request ends without an answer is released as the request drops
-/// (connection loss, panic, cancellation); a crash leaves it to its 30-second lease. A 5xx is no
-/// answer: the key is given back, so a retry runs again. A missing or malformed key is 400
-/// VALIDATION_FAILED, a store outage 503.
+/// a conflict. The claimed request runs as a task of its own that settles the claim, so a client
+/// that disconnects or times out never stops it half-way: an operation that committed records
+/// its answer and the retry replays it. A 5xx or a panic is no answer: the key is given back, so
+/// a retry runs again; a crash leaves the claim to its 30-second lease. A missing or malformed
+/// key is 400 VALIDATION_FAILED, a store outage 503.
 pub async fn idempotency_middleware(
     State(state): State<Arc<IdempotencyMiddleware>>,
     request: Request,
@@ -1798,37 +1779,48 @@ pub async fn idempotency_middleware(
         }
     };
 
-    // The claim is given back if this request ends before it records an answer: the connection
-    // dropped, the task panicked or axum cancelled it
-    let mut claim = ClaimGuard {
-        store: Arc::clone(&state.store),
-        device,
-        key: key.clone(),
-        claim_id,
-        armed: true,
+    // The handler and the settling of its claim run as a task of their own: a client that
+    // disconnects or gives up at its timeout only stops this request waiting, never the
+    // operation half-way, so an operation that committed always records its answer
+    let request = Request::from_parts(parts, Body::from(bytes));
+    let settled = settle(Arc::clone(&state), device, key, claim_id, request, next);
+    state
+        .tasks
+        .spawn(Box::pin(settled))
+        .await
+        .map_err(|_| ApiError::InternalServerError)
+}
+
+/// Runs a claimed request as a task of its own and settles its claim from how it ended: an
+/// answer is recorded, and a 5xx, a panic or a cancelled task gives the key back. It runs
+/// detached from the client's connection, so a disconnect never skips the settling.
+async fn settle(
+    state: Arc<IdempotencyMiddleware>,
+    device: DeviceId,
+    key: String,
+    claim_id: i64,
+    request: Request,
+    next: Next,
+) -> Response {
+    let response = match state.tasks.spawn(Box::pin(next.run(request))).await {
+        Ok(response) if !response.status().is_server_error() => response,
+        ended => {
+            // No answer: the key is given back at once so a retry runs again. A failed release
+            // is logged by the store and leaves the key to its short lease; the 5xx (a 500 for a
+            // panic) still reaches the client
+            let _released = state.store.release(device, &key, claim_id).await;
+            return ended.unwrap_or_else(|_| ApiError::InternalServerError.into_response());
+        }
     };
 
-    let response = next
-        .run(Request::from_parts(parts, Body::from(bytes)))
-        .await;
-    // The handler answered: from here the claim is completed or explicitly released, and the
-    // guard must not give it back on a later error (a 2xx answer may already have committed)
-    claim.armed = false;
-    if response.status().is_server_error() {
-        // No answer: the key is given back at once so a retry runs again. A failed release is
-        // logged by the store and leaves the key to its short lease; the 5xx still reaches the
-        // client
-        let _released = state.store.release(device, &key, claim_id).await;
-        return Ok(response);
-    }
-
-    // The answer is recorded: its status always, its body only where it may be replayed. A failed
-    // record is logged by the store and leaves the key held, so a retry answers 409 and never
-    // runs the operation twice, while this answer still reaches the client
+    // The answer is recorded: its status always, its body only where it may be replayed. A
+    // failed record is logged by the store and leaves the claim unanswered: a retry answers the
+    // retryable 503 while the claim's 30-second lease runs and may run the operation again after
+    // it, while this answer still reaches the client
     let (parts, body) = response.into_parts();
-    let bytes = to_bytes(body, MAX_JSON_BODY_BYTES)
-        .await
-        .map_err(|_| ApiError::InternalServerError)?;
+    let Ok(bytes) = to_bytes(body, MAX_JSON_BODY_BYTES).await else {
+        return ApiError::InternalServerError.into_response();
+    };
     let stored = match state.policy {
         ReplayPolicy::Replay => Some(bytes.as_ref()),
         ReplayPolicy::NoCopy => None,
@@ -1837,7 +1829,7 @@ pub async fn idempotency_middleware(
         .store
         .complete(device, &key, claim_id, parts.status.as_u16(), stored)
         .await;
-    Ok(Response::from_parts(parts, Body::from(bytes)))
+    Response::from_parts(parts, Body::from(bytes))
 }
 
 /// The stored answer as the first request received it: its status and its JSON envelope.
