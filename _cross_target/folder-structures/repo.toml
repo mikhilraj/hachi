@@ -1441,14 +1441,24 @@ owner = "desktop"
 # `mktemp -d` under the git-ignored packaging/out/ and removed by an EXIT trap, so concurrent x64
 # and arm64 runs never read each other's script. It renders with plain POSIX sed (no -i),
 # replacing every {version} (APP_VERSION and OutFile) and {arch} (OutFile); a staged script that
-# still holds either placeholder stops the recipe, and a parsed check then reads the staged
-# directives themselves: the effective quoted APP_VERSION must equal the requested version and the
-# effective OutFile (its ${...} references resolved from the script's own !define lines) must name
-# packaging/out/{project}-desktop_<version>_<arch>-setup.exe, so a script carrying fixed values
-# instead of placeholders is refused, not published under a stale name. makensis then runs from
-# packaging/nsis/ with -NOCD on that private script, so the script-relative inputs (licence.rtf,
-# the default APP_BIN_DIR ..\..\target\release and the ..\out\ OutFile) resolve exactly as they do
-# for the committed script, and the installer lands at
+# still holds either placeholder stops the recipe. A parsed check then reads the staged script as
+# makensis does, line by line in order: a line ending in a backslash joins the next, ${...}
+# references outside blocks and macros expand to the values defined so far, and words split on
+# spaces and tabs, "...", '...' and `...` quoting with the $\" escapes, while a ; or # that
+# starts a word ends the line and /* ... */ is skipped, so a trailing comment after OutFile is
+# allowed. Every top-level !define of APP_VERSION, /redef and /ifndef ones included (a /ifndef
+# of a defined symbol changes nothing), must give it the requested version, and it must stay
+# defined; a plain !define of a defined symbol, a computed value (/date, /utcdate, /math, /file,
+# /intfmt) and a !define or !undef of a symbol APP_VERSION or OutFile uses inside an !if... or
+# !macro block are refused, as are !include, !cd, !searchparse, !searchreplace,
+# !getdllversion, !gettlbversion and !tempfile, whose effect the check cannot follow. Exactly
+# one top-level OutFile must remain, its symbols all defined and static, and its path, normalized
+# from the packaging/nsis/ working directory makensis -NOCD runs in, must be exactly
+# packaging/out/{project}-desktop_<version>_<arch>-setup.exe, so a stale version, a stale name or
+# another output directory (packaging/nsis/ included) is refused before makensis runs. makensis
+# then runs from packaging/nsis/ with -NOCD on that private script, so the script-relative
+# inputs (licence.rtf, the default APP_BIN_DIR ..\..\target\release and the ..\out\ OutFile)
+# resolve exactly as they do for the committed script, and the installer lands at
 # packaging/out/{project}-desktop_<version>_<arch>-setup.exe.
 run = '''
 case "$arch" in x64|arm64) ;; *) echo "pack-nsis: arch must be x64 or arm64, got '$arch'" >&2; \
@@ -1467,40 +1477,110 @@ cd desktop && mkdir -p packaging/out && S=$(mktemp -d packaging/out/nsis-stage.X
     if grep -Fq -e '{version}' -e '{arch}' "$S/installer.nsi"; then echo \
     'pack-nsis: the staged installer.nsi still holds {version} or {arch}' >&2; exit 1; fi && \
     python3 -c 'exec("\n".join(( \
-    "import os, sys", \
-    "path, version, outfile = sys.argv[1:4]", \
+    "import posixpath, re, sys", \
+    "path, version, expected = sys.argv[1:4]", \
+    "def fail(message):", \
+    "    sys.exit(\"pack-nsis: \" + message)", \
     "try:", \
-    "    text = open(path, encoding=\"utf-8\", errors=\"replace\").read()", \
+    "    text = open(path, encoding=\"utf-8-sig\", errors=\"replace\").read()", \
     "except OSError as error:", \
-    "    sys.exit(\"pack-nsis: unreadable staged script: \" + str(error))", \
-    "defs, outfiles = {}, []", \
-    "for line in text.splitlines():", \
-    "    parts = line.strip().split(None, 2)", \
-    "    if len(parts) == 3 and parts[0] == \"!define\":", \
-    "        value = parts[2]", \
-    "        if value[:1] == chr(34) and value[-1:] == chr(34):", \
-    "            defs.setdefault(parts[1], []).append(value[1:-1])", \
-    "    elif len(parts) == 2 and parts[0] == \"OutFile\":", \
-    "        outfiles.append(parts[1])", \
+    "    fail(\"unreadable staged script: \" + str(error))", \
+    "BLANK, QUOTES, ESC = \" \" + chr(9), chr(34) + chr(39) + chr(96), \"$\" + chr(92)", \
+    "OPEN = (\"!if\", \"!ifdef\", \"!ifndef\", \"!ifmacrodef\", \"!ifmacrondef\",", \
+    "        \"!macro\")", \
+    "OPAQUE = (\"!include\", \"!cd\", \"!searchparse\", \"!searchreplace\",", \
+    "          \"!getdllversion\", \"!gettlbversion\", \"!tempfile\")", \
+    "COMPUTED = (\"/date\", \"/utcdate\", \"/math\", \"/file\", \"/intfmt\")", \
+    "REF = re.compile(\"[$][{]([^}]*)[}]\")", \
+    "def words_of(line, block):", \
+    "    words, at, size = [], 0, len(line)", \
+    "    while at < size:", \
+    "        if block:", \
+    "            end = line.find(\"*/\", at)", \
+    "            if end < 0:", \
+    "                return words, True", \
+    "            at, block = end + 2, False", \
+    "        elif line[at] in BLANK:", \
+    "            at += 1", \
+    "        elif line[at] in \";#\":", \
+    "            break", \
+    "        elif line.startswith(\"/*\", at):", \
+    "            at, block = at + 2, True", \
+    "        else:", \
+    "            quote = line[at] if line[at] in QUOTES else \"\"", \
+    "            stops, end = quote or BLANK, at + len(quote)", \
+    "            while end < size and line[end] not in stops:", \
+    "                escaped = line[end:end + 2] == ESC and line[end + 2:end + 3] in QUOTES", \
+    "                end += 3 if escaped else 1", \
+    "            if quote and end >= size:", \
+    "                fail(\"the staged script has an unterminated string\")", \
+    "            words.append(line[at + len(quote):end])", \
+    "            at = end + len(quote)", \
+    "    return words, block", \
+    "def value_of(match):", \
+    "    name = match.group(1)", \
+    "    return match.group(0) if defs.get(name) is None else defs[name]", \
+    "defs, deps, volatile, versions, outfiles = {}, {}, set(), [], []", \
+    "depth, block, carried = 0, False, \"\"", \
+    "for raw in text.splitlines():", \
+    "    if raw.endswith(chr(92)):", \
+    "        carried += raw[:-1]", \
+    "        continue", \
+    "    line, carried, used = carried + raw, \"\", set()", \
+    "    if depth == 0:", \
+    "        for name in REF.findall(line):", \
+    "            used |= deps.get(name, set()) | set([name])", \
+    "        line = REF.sub(value_of, line)", \
+    "    words, block = words_of(line, block)", \
+    "    head = words[0].lower() if words else \"\"", \
+    "    if head in OPAQUE:", \
+    "        fail(\"the script uses \" + words[0] + \", which this check cannot follow\")", \
+    "    if head in OPEN:", \
+    "        depth += 1", \
+    "    elif head in (\"!endif\", \"!macroend\"):", \
+    "        depth -= 1", \
+    "    elif head in (\"!define\", \"!undef\") and len(words) > 1:", \
+    "        args, flags = words[1:], []", \
+    "        while len(args) > 1 and args[0].startswith(\"/\"):", \
+    "            flags.append(args.pop(0).lower())", \
+    "        name = args[0]", \
+    "        if depth:", \
+    "            volatile.add(name)", \
+    "        elif head == \"!undef\":", \
+    "            defs.pop(name, None)", \
+    "        elif \"/ifndef\" in flags and name in defs:", \
+    "            continue", \
+    "        elif name in defs and \"/redef\" not in flags:", \
+    "            fail(name + \" is defined twice without /redef\")", \
+    "        else:", \
+    "            computed = any(flag in COMPUTED for flag in flags)", \
+    "            defs[name] = None if computed else (args[1] if len(args) > 1 else \"\")", \
+    "            deps[name] = used", \
+    "            if name == \"APP_VERSION\":", \
+    "                versions.append((defs[name], used))", \
+    "    elif head == \"outfile\":", \
+    "        if depth or len(words) != 2:", \
+    "            fail(\"OutFile must name one path outside every block and macro\")", \
+    "        outfiles.append((words[1], used))", \
+    "if block or depth:", \
+    "    fail(\"the staged script leaves a comment, a block or a macro open\")", \
+    "if not versions or \"APP_VERSION\" not in defs or \"APP_VERSION\" in volatile:", \
+    "    fail(\"APP_VERSION needs a top-level !define outside every block and macro\")", \
+    "for value, used in versions:", \
+    "    if value != version or used & volatile:", \
+    "        shown = \"computed\" if value is None else value", \
+    "        fail(\"APP_VERSION is \" + shown + \" in one definition, not \" + version)", \
     "if len(outfiles) != 1:", \
-    "    sys.exit(\"pack-nsis: the staged script needs one OutFile\")", \
-    "versions = defs.get(\"APP_VERSION\", [])", \
-    "if len(versions) != 1:", \
-    "    sys.exit(\"pack-nsis: the staged script needs one APP_VERSION\")", \
-    "if versions[0] != version:", \
-    "    sys.exit(\"pack-nsis: APP_VERSION is \" + versions[0] + \", not \" + version)", \
-    "value = outfiles[0]", \
-    "for _ in range(len(defs) + 1):", \
-    "    for name, values in defs.items():", \
-    "        if len(values) == 1:", \
-    "            value = value.replace(\"${\" + name + \"}\", values[0])", \
-    "if \"${\" in value:", \
-    "    sys.exit(\"pack-nsis: OutFile names an undefined !define\")", \
-    "value = value.strip().strip(chr(34)).replace(chr(92), \"/\")", \
-    "if os.path.basename(value) != outfile:", \
-    "    sys.exit(\"pack-nsis: OutFile is \" + value + \", not \" + outfile)", \
+    "    fail(\"the staged script needs exactly one OutFile\")", \
+    "value, used = outfiles[0]", \
+    "if \"${\" in value or used & volatile:", \
+    "    fail(\"OutFile \" + value + \" uses an undefined, computed or conditional symbol\")", \
+    "target = posixpath.join(\"packaging/nsis\", value.replace(chr(92), \"/\"))", \
+    "target = posixpath.normpath(target)", \
+    "if target != expected:", \
+    "    fail(\"OutFile writes \" + target + \", not \" + expected)", \
     )))' "$S/installer.nsi" "$version" \
-    "{project}-desktop_${version}_${arch}-setup.exe" && \
+    "packaging/out/{project}-desktop_${version}_${arch}-setup.exe" && \
     cd packaging/nsis && makensis -NOCD "../out/${S#packaging/out/}/installer.nsi"'''
 
 [justfile_recipes.by_workspace.pack-appimage]
@@ -1532,7 +1612,9 @@ owner = "desktop"
 # above it, and its key, with trailing whitespace dropped, must be a GLib key name: a base of any
 # characters but [, ] and =, not starting or ending with a space, then at most one [locale] of
 # letters, digits, -, _, . and @ that ends the key, so a malformed localized key such as Name[en GB]
-# or Name[de fails. An Encoding key in the first group must be UTF-8. The [Desktop Entry] group
+# or Name[de fails. The first group must be [Desktop Entry]: the Desktop Entry Specification
+# allows only comments before it and GLib takes the first group as the start group, so an entry
+# whose [Desktop Entry] follows another group fails. An Encoding key in it must be UTF-8. That group
 # must carry Type=Application: a missing Type, a Type=Link with no URL and any other type fail,
 # because the AppImage publishes a launcher entry, not a link or an untyped entry. Groups of one
 # name merge, as GLib merges them, and a key repeated in a group fails. Values are read raw: only
@@ -1800,6 +1882,8 @@ cfg="$PWD/.code-generation-config/config/project.toml" && \
     "    if key in groups[current]:", \
     "        fail(f\"the .desktop group [{current}] repeats the key {key!r}\")", \
     "    groups[current][key] = value", \
+    "if first != \"Desktop Entry\":", \
+    "    fail(\"the first .desktop group must be [Desktop Entry]\")", \
     "entry = groups.get(\"Desktop Entry\")", \
     "if entry is None or \"Name\" not in entry:", \
     "    fail(\"the .desktop entry needs a [Desktop Entry] group with a Name key\")", \
@@ -2111,7 +2195,11 @@ cd backend && cargo run --release -p {project}-backend \
 # the jobs of its own builds only (the builds of the rows its product/product.toml [targets]
 # active lists; see the Justfile recipes header). A job's contributions.<row> table belongs to that
 # row: its lists join the job's lists of the same name (before, extra, nightly, runs), after them
-# and in table order, only when the app lists the row.
+# and in table order, only when the app lists the row. A command is written into its workflow
+# step line for line, as a recipe body is written into the Justfile: a long command is a TOML
+# literal string (''') whose lines end in a backslash, so the step's shell still runs one
+# command, and every line stays within 100 columns with its tokens expanded, at the token
+# lengths of the Justfile recipes header.
 # ---------------------------------------------------------------------------
 
 [ci]
@@ -2226,7 +2314,9 @@ runs = ["lint", "test"]
 # or artefact fails still fails the job; no member exists before graphics/Cargo.toml does, so the
 # job passes before graphics is adopted.
 before = [
-  'test ! -f graphics/android-cdylib/Cargo.toml || sudo apt-get install -y "mesa-vulkan-drivers=${LAVAPIPE_VERSION:?}"',
+  '''
+test ! -f graphics/android-cdylib/Cargo.toml || \
+    sudo apt-get install -y "mesa-vulkan-drivers=${LAVAPIPE_VERSION:?}"''',
   "test ! -f graphics/webgpu-cdylib/Cargo.toml || just build-graphics-web",
 ]
 extra = [
@@ -2252,7 +2342,11 @@ runs = ["lint", "test"]
 runner = "macos-26"
 before = [
   "sudo xcode-select -s /Applications/Xcode_26.app",
-  'out=$(xcodebuild -version) || exit $?; v=$(printf "%s\n" "$out" | sed -n 1p); test "$v" = "Xcode ${{PROJECT}_XCODE_VERSION:?}" || { echo "selected $v, not Xcode ${{PROJECT}_XCODE_VERSION}" >&2; exit 1; }',
+  '''
+out=$(xcodebuild -version) || exit $?; v=$(printf "%s\n" "$out" | sed -n 1p); \
+    test "$v" = "Xcode ${{PROJECT}_XCODE_VERSION:?}" || \
+    { echo "selected $v, not Xcode ${{PROJECT}_XCODE_VERSION}" \
+    >&2; exit 1; }''',
   "just build-sdk-ios",
 ]
 
@@ -2278,7 +2372,9 @@ before = ["just build-desktop-ui"]
 # MSIX_VERSION and the lane's MSIX_ARCH (x64 or arm64).
 # ubuntu-24.04 x64 builds and verifies the AppImage.
 extra = [
-  'test "$RUNNER_OS" != Windows || (cd sdk && cargo xtask check && cargo test -p {project}-core --features cabi)',
+  '''
+test "$RUNNER_OS" != Windows || \
+    (cd sdk && cargo xtask check && cargo test -p {project}-core --features cabi)''',
   "just build-desktop",
   'test "$RUNNER_OS" != Windows || just pack-msix "$MSIX_VERSION" "$MSIX_ARCH"',
   'test "$RUNNER_OS" != Windows || just pack-nsis "$MSIX_VERSION" "$MSIX_ARCH"',
@@ -2298,7 +2394,11 @@ runs = ["lint", "test"]
 runner = "macos-26"
 before = [
   "sudo xcode-select -s /Applications/Xcode_26.app",
-  'out=$(xcodebuild -version) || exit $?; v=$(printf "%s\n" "$out" | sed -n 1p); test "$v" = "Xcode ${{PROJECT}_XCODE_VERSION:?}" || { echo "selected $v, not Xcode ${{PROJECT}_XCODE_VERSION}" >&2; exit 1; }',
+  '''
+out=$(xcodebuild -version) || exit $?; v=$(printf "%s\n" "$out" | sed -n 1p); \
+    test "$v" = "Xcode ${{PROJECT}_XCODE_VERSION:?}" || \
+    { echo "selected $v, not Xcode ${{PROJECT}_XCODE_VERSION}" \
+    >&2; exit 1; }''',
   "just build-sdk-ios",
 ]
 
@@ -2315,7 +2415,11 @@ runs = ["lint", "test"]
 runner = "macos-26"
 before = [
   "sudo xcode-select -s /Applications/Xcode_26.app",
-  'out=$(xcodebuild -version) || exit $?; v=$(printf "%s\n" "$out" | sed -n 1p); test "$v" = "Xcode ${{PROJECT}_XCODE_VERSION:?}" || { echo "selected $v, not Xcode ${{PROJECT}_XCODE_VERSION}" >&2; exit 1; }',
+  '''
+out=$(xcodebuild -version) || exit $?; v=$(printf "%s\n" "$out" | sed -n 1p); \
+    test "$v" = "Xcode ${{PROJECT}_XCODE_VERSION:?}" || \
+    { echo "selected $v, not Xcode ${{PROJECT}_XCODE_VERSION}" \
+    >&2; exit 1; }''',
 ]
 
 [ci.jobs.drift]
@@ -2370,7 +2474,10 @@ runs = ["test ! -f graphics/Cargo.toml || (cd graphics && cargo audit)"]
 # [confirm] (L-125): the worker's lock tool and auditor. A uv lock is TOML, which pip-audit cannot
 # read, so the line exports it to requirements form first; the runner needs uv installed.
 runs = [
-  "cd workers/{worker_package} && uv export --frozen --no-emit-project -o audit-requirements.txt && uvx pip-audit --strict -r audit-requirements.txt",
+  '''
+cd workers/{worker_package} && \
+    uv export --frozen --no-emit-project -o audit-requirements.txt && \
+    uvx pip-audit --strict -r audit-requirements.txt''',
 ]
 
 [ci.jobs.audit.contributions.react-web]
