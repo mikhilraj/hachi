@@ -84,11 +84,18 @@ check = """
 [example]
 code = '''
 func load() async {
+    guard !Task.isCancelled else { return }
+    guard !state.isSubmitting, !state.isOutcome else { return }
+    readGeneration += 1
+    let generation = readGeneration
     state = .loading
     do {
+        try Task.checkCancellation()
         // The read only: opening or reopening the window never renews the loan.
         let review = try await source.read(id)
         try Task.checkCancellation()
+        guard generation == readGeneration, !state.isSubmitting, !state.isOutcome
+        else { return }
         guard let review else {
             state = .empty
             return
@@ -102,9 +109,25 @@ func load() async {
         return
     } catch let error as SdkError {
         guard !Task.isCancelled else { return }
-        state = .failed(message: ErrorMessageMapper().map(error), retryable: error.retryable)
+        guard generation == readGeneration, !state.isSubmitting, !state.isOutcome
+        else { return }
+        logger.log(.featureActionFailed, [.errorCode(error.code)])
+        if error.code == ErrorCodes.unauthenticated
+            || error.code == ErrorCodes.tokenExpired
+        {
+            callbacks.onSignInRequired()
+            return
+        }
+        let mapped = ErrorMessageMapper()
+        state = .failed(
+            message: mapped.map(error),
+            retryable: error.retryable,
+            unknownCode: !mapped.knows(error.code),
+        )
     } catch {
         guard !Task.isCancelled else { return }
+        guard generation == readGeneration, !state.isSubmitting, !state.isOutcome
+        else { return }
         state = .failed(message: CoreUIStrings.genericError, retryable: false)
     }
 }

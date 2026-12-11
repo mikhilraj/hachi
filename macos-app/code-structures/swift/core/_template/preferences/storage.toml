@@ -137,7 +137,13 @@ nonisolated public final class UserDefaultsPreferencesRepository: PreferencesRep
                 .union(match.flatMap { snapshot.reportedFallbacks[$0.key] } ?? [])
             let installed = domains.withLockUnchecked { registry in
                 guard registry.version == snapshot.version else { return false }
-                registry.entries = registry.entries.filter { $0.value.domain != nil }
+                // A released suite's diagnostic record is the only way a later reader of the
+                // same domain learns the fallback was already reported: keep its entry, while
+                // every other dead entry goes.
+                let reported = registry.reportedFallbacks
+                registry.entries = registry.entries.filter { candidate, entry in
+                    entry.domain != nil || !(reported[candidate] ?? []).isEmpty
+                }
                 if let match, match.key != key {
                     registry.entries.removeValue(forKey: match.key)
                     registry.reportedFallbacks.removeValue(forKey: match.key)
@@ -232,16 +238,21 @@ nonisolated public final class UserDefaultsPreferencesRepository: PreferencesRep
             return (value, state.reportedFallbacks.subtracting(alreadyReported))
         }
         if !fresh.isEmpty {
-            Self.remember(fresh, for: domainKey)
+            Self.remember(fresh, for: domain, key: domainKey)
         }
         return (value, fresh)
     }
 
     /// Keeps a reported key for the domain after this repository is released, so a later reader
-    /// of the same domain logs the same corrupt value once, not again.
-    private static func remember(_ keys: Set<String>, for key: Key) {
+    /// of the same domain logs the same corrupt value once, not again. The record goes under the
+    /// entry the domain is registered under now: a named reader may have re-keyed it since this
+    /// repository kept its handle, and a later reader looks the record up by that key.
+    private static func remember(
+        _ keys: Set<String>, for domain: Domain, key: Key,
+    ) {
         domains.withLockUnchecked { registry in
-            registry.reportedFallbacks[key, default: []].formUnion(keys)
+            let canonical = registry.entries.first { $0.value.domain === domain }?.key ?? key
+            registry.reportedFallbacks[canonical, default: []].formUnion(keys)
         }
     }
 
@@ -260,8 +271,9 @@ nonisolated public final class UserDefaultsPreferencesRepository: PreferencesRep
         }
     }
 
-    /// A stored boolean is one of Foundation's two boolean singletons; an integer or a Data
-    /// bridges to `Bool` without an error, so identity with the singletons is the type test.
+    /// Foundation's `as? Bool` accepts the integers `0` and `1` but returns `nil` for `Data`, so
+    /// a cast is the wrong type test. Identity with the two boolean singletons accepts only a
+    /// stored boolean: a number, `Data` or `String` under the key is a logged fallback.
     private static func boolean(_ stored: Any) -> Bool? {
         let object = stored as AnyObject
         guard object === (true as AnyObject) || object === (false as AnyObject) else { return nil }
@@ -436,7 +448,7 @@ name = "value"
 visibility = "public"
 signature = "var value: AppPreferences"
 returns = "the current preferences"
-notes = "Reads every key under the lock and falls back to the default for an unreadable value; a boolean key accepts only a stored boolean, so an integer or Data under it is a logged fallback, not a silent coercion."
+notes = "Reads every key under the lock and falls back to the default for an unreadable value; a boolean key accepts only a stored boolean, so a number, Data or String under it is a logged fallback, not a silent coercion."
 
 [[methods.common]]
 name = "set"
@@ -567,6 +579,7 @@ files = [
     "an integer or Data under firstRun logs one fallback and reads the default true",
     "a corrupt showMenuBarExtra, loginItemRequested or lastRoute logs one fallback per key",
     "a second reader opened after the first is released does not log the same fallback again",
+    "a released reader's fallback record survives an unrelated repository and a rename",
     "a subscription opened after an earlier reader's task was cancelled still receives later writes",
 ]
 
