@@ -1652,7 +1652,7 @@ use shared_api_application::constants::{
 };
 use shared_common_application::ports::{IdempotencyClaim, IdempotencyStore};
 use shared_crypto_application::Hasher;
-use shared_identity_application::dtos::Principal;
+use shared_identity_application::dtos::{DeviceId, Principal};
 use shared_web_presentation::axum::{
     body::{Body, to_bytes},
     extract::{Request, State},
@@ -1672,7 +1672,8 @@ pub enum ReplayPolicy {
     /// The same key and body replay the stored answer
     Replay,
     /// A route that answers with a one-time credential: no copy is kept, and the same key and
-    /// body answer 409 IDEMPOTENCY_CONFLICT, as another body does
+    /// body answer 409 IDEMPOTENCY_CONFLICT once the first request answered, as another body
+    /// does; while the first request still runs, a retry is retryable (503)
     NoCopy,
 }
 
@@ -1702,11 +1703,41 @@ impl IdempotencyMiddleware {
     }
 }
 
+/// Gives a claimed key back if this request ends without recording an answer: the client's
+/// connection dropped, the task panicked or axum cancelled it. Dropping a future cannot await,
+/// so the store takes the delete synchronously and runs it on the runtime the request ran on; a
+/// delete that never runs is reclaimed by the claim's lease.
+struct ClaimGuard {
+    /// The store the claim lives in
+    store: Arc<dyn IdempotencyStore>,
+    /// The verified session's device the key is scoped to
+    device: DeviceId,
+    /// The client's key in its canonical hyphenated text
+    key: String,
+    /// The claim this request owns
+    claim_id: i64,
+    /// Whether the claim still waits for its answer; complete or release turns it off
+    armed: bool,
+}
+
+impl Drop for ClaimGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.store
+                .release_on_drop(self.device, &self.key, self.claim_id);
+        }
+    }
+}
+
 /// Runs every POST once per (device, Idempotency-Key): the first request claims the key and its
 /// answer is recorded; the same key and body replay that answer (Replay), and a different body,
-/// another route, a request still running, or a repeat on a credential route (NoCopy) answer 409
-/// IDEMPOTENCY_CONFLICT without running the handler. A 5xx is no answer: the key is given back,
-/// so a retry runs again. A missing or malformed key is 400 VALIDATION_FAILED, a store outage 503.
+/// another route or a repeat after a credential route answered (NoCopy) answer 409
+/// IDEMPOTENCY_CONFLICT without running the handler, while the same key and body still running
+/// answers the retryable 503 BACKEND_UNAVAILABLE so the client retries instead of treating it as
+/// a conflict. A claim whose request ends without an answer is released as the request drops
+/// (connection loss, panic, cancellation); a crash leaves it to its 30-second lease. A 5xx is no
+/// answer: the key is given back, so a retry runs again. A missing or malformed key is 400
+/// VALIDATION_FAILED, a store outage 503.
 pub async fn idempotency_middleware(
     State(state): State<Arc<IdempotencyMiddleware>>,
     request: Request,
@@ -1748,6 +1779,14 @@ pub async fn idempotency_middleware(
     let claim = state.store.claim(device, &key, body_hash).await;
     let claim_id = match claim.map_err(unavailable)? {
         IdempotencyClaim::Claimed { claim_id } => claim_id,
+        IdempotencyClaim::InFlight => {
+            // The same body is still running under its lease: a retryable answer, never
+            // IDEMPOTENCY_CONFLICT, which the registry reserves for a different body or a
+            // consumed credential key (the sdk retries 503 with the same key)
+            return Err(ApiError::ServiceUnavailable {
+                code: ERR_BACKEND_UNAVAILABLE,
+            });
+        }
         IdempotencyClaim::Answered {
             status,
             body: Some(body),
@@ -1759,12 +1798,25 @@ pub async fn idempotency_middleware(
         }
     };
 
+    // The claim is given back if this request ends before it records an answer: the connection
+    // dropped, the task panicked or axum cancelled it
+    let mut claim = ClaimGuard {
+        store: Arc::clone(&state.store),
+        device,
+        key: key.clone(),
+        claim_id,
+        armed: true,
+    };
+
     let response = next
         .run(Request::from_parts(parts, Body::from(bytes)))
         .await;
+    // The handler answered: from here the claim is completed or explicitly released, and the
+    // guard must not give it back on a later error (a 2xx answer may already have committed)
+    claim.armed = false;
     if response.status().is_server_error() {
-        // No answer: the key is given back so a retry runs again. A failed release is logged by
-        // the store and leaves the key held until its window ends; the 5xx still reaches the
+        // No answer: the key is given back at once so a retry runs again. A failed release is
+        // logged by the store and leaves the key to its short lease; the 5xx still reaches the
         // client
         let _released = state.store.release(device, &key, claim_id).await;
         return Ok(response);

@@ -1293,28 +1293,37 @@ idempotency_store_adapter_example = """
 // crates/shared/common/infrastructure/src/adapters/postgres_idempotency_store.rs
 // The idempotency_keys rows (design-rules/infrastructure/models/persistence.toml
 // idempotency_keys_schema): one INSERT ... ON CONFLICT claims a key atomically on the database
-// clock and reclaims a record older than the window in the same statement; only the claiming
-// request completes or releases its record.
+// clock and reclaims an unanswered record whose lease ran out, or an answered record older than
+// the window, in the same statement; only the claiming request completes or releases its record.
+use shared_async_infrastructure::tokio;
 use shared_common_domain::errors::RepositoryError;
 use shared_common_domain::interfaces::technical_contracts::{IdempotencyClaim, IdempotencyStore};
 use shared_kernel_domain::{BoxFuture, DeviceId};
 use shared_observability_infrastructure::tracing;
 use shared_persistence_infrastructure::sqlx::{self, PgPool, Row};
 
-use crate::constants::{IDEMPOTENCY_WINDOW_HOURS, LOG_IDEMPOTENCY_STORE_FAILURE};
+use crate::constants::{
+    IDEMPOTENCY_LEASE_SECONDS, IDEMPOTENCY_WINDOW_HOURS, LOG_IDEMPOTENCY_STORE_FAILURE,
+};
 
-/// $1 the device, $2 the key, $3 the body hash, $4 the window in hours: a row comes back only
-/// when this request claimed the key (a new key, or a record older than the window)
+/// $1 the device, $2 the key, $3 the body hash, $4 the lease in seconds, $5 the window in hours:
+/// a row comes back only when this request claimed the key (a new key, an unanswered record whose
+/// lease ran out after a crash, or an answered record older than the window)
 const CLAIM_KEY: &str = "
-    INSERT INTO idempotency_keys AS record (device_id, idempotency_key, body_hash, created_at)
-    VALUES ($1, $2, $3, statement_timestamp())
+    INSERT INTO idempotency_keys AS record
+        (device_id, idempotency_key, body_hash, created_at, lease_expires_at)
+    VALUES ($1, $2, $3, statement_timestamp(),
+            statement_timestamp() + make_interval(secs => $4))
     ON CONFLICT (device_id, idempotency_key) DO UPDATE SET
         claim_id = DEFAULT,
         body_hash = EXCLUDED.body_hash,
         status_code = NULL,
         response_body = NULL,
-        created_at = EXCLUDED.created_at
-    WHERE record.created_at <= statement_timestamp() - make_interval(hours => $4)
+        created_at = EXCLUDED.created_at,
+        lease_expires_at = EXCLUDED.lease_expires_at
+    WHERE (record.status_code IS NULL AND record.lease_expires_at <= statement_timestamp())
+       OR (record.status_code IS NOT NULL
+           AND record.created_at <= statement_timestamp() - make_interval(hours => $5))
     RETURNING record.claim_id";
 
 /// What an unclaimable key holds: its body hash and, once answered, the answer
@@ -1360,37 +1369,50 @@ impl IdempotencyStore for PostgresIdempotencyStore {
     ) -> BoxFuture<'a, Result<IdempotencyClaim, RepositoryError>> {
         Box::pin(async move {
             let device = shared_id_infrastructure::to_uuid(*device.as_bytes());
-            let claimed = sqlx::query_scalar::<_, i64>(CLAIM_KEY)
-                .bind(device)
-                .bind(key)
-                .bind(body_hash.as_slice())
-                .bind(IDEMPOTENCY_WINDOW_HOURS)
-                .fetch_optional(&self.pool)
-                .await
-                .map_err(unavailable("claim"))?;
-            if let Some(claim_id) = claimed {
-                return Ok(IdempotencyClaim::Claimed { claim_id });
-            }
-            let held = sqlx::query(READ_KEY)
-                .bind(device)
-                .bind(key)
-                .fetch_optional(&self.pool)
-                .await
-                .map_err(unavailable("claim_read"))?;
-            // Released meanwhile, a different body, or the same body still running: a conflict
-            let Some(row) = held else {
-                return Ok(IdempotencyClaim::Conflict);
-            };
-            let stored_hash: Vec<u8> = row.try_get("body_hash").map_err(unavailable("claim"))?;
-            let status: Option<i32> = row.try_get("status_code").map_err(unavailable("claim"))?;
-            let body: Option<Vec<u8>> =
-                row.try_get("response_body").map_err(unavailable("claim"))?;
-            match status.and_then(|status| u16::try_from(status).ok()) {
-                Some(status) if stored_hash == body_hash => {
-                    Ok(IdempotencyClaim::Answered { status, body })
+            // One extra attempt: a request's Drop guard releases its claim between this claim's
+            // INSERT and its read, and the retry must claim the freed key, never report Conflict
+            for _attempt in 0..2 {
+                let claimed = sqlx::query_scalar::<_, i64>(CLAIM_KEY)
+                    .bind(device)
+                    .bind(key)
+                    .bind(body_hash.as_slice())
+                    .bind(IDEMPOTENCY_LEASE_SECONDS)
+                    .bind(IDEMPOTENCY_WINDOW_HOURS)
+                    .fetch_optional(&self.pool)
+                    .await
+                    .map_err(unavailable("claim"))?;
+                if let Some(claim_id) = claimed {
+                    return Ok(IdempotencyClaim::Claimed { claim_id });
                 }
-                _ => Ok(IdempotencyClaim::Conflict),
+                let held = sqlx::query(READ_KEY)
+                    .bind(device)
+                    .bind(key)
+                    .fetch_optional(&self.pool)
+                    .await
+                    .map_err(unavailable("claim_read"))?;
+                let Some(row) = held else {
+                    // Released between the claim and the read: go round and claim it
+                    continue;
+                };
+                let stored_hash: Vec<u8> =
+                    row.try_get("body_hash").map_err(unavailable("claim"))?;
+                let status: Option<i32> =
+                    row.try_get("status_code").map_err(unavailable("claim"))?;
+                let body: Option<Vec<u8>> =
+                    row.try_get("response_body").map_err(unavailable("claim"))?;
+                if stored_hash != body_hash {
+                    // Another body or route under this key is a conflict, answered or not
+                    return Ok(IdempotencyClaim::Conflict);
+                }
+                return Ok(match status.and_then(|status| u16::try_from(status).ok()) {
+                    Some(status) => IdempotencyClaim::Answered { status, body },
+                    // Unanswered with an unexpired lease: the first request is still running, so
+                    // the retry gets a retryable answer instead of a conflict
+                    None => IdempotencyClaim::InFlight,
+                });
             }
+            // The record kept being released between the two statements: still retryable
+            Ok(IdempotencyClaim::InFlight)
         })
     }
 
@@ -1433,12 +1455,38 @@ impl IdempotencyStore for PostgresIdempotencyStore {
             Ok(())
         })
     }
+
+    fn release_on_drop(&self, device: DeviceId, key: &str, claim_id: i64) {
+        // The request future is being dropped, so this cannot await: hand the delete to the
+        // runtime the request ran on. Without a runtime (a shutdown) the claim's short lease
+        // reclaims the record instead, so the key is never trapped for the 24-hour window
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let pool = self.pool.clone();
+        let key = key.to_owned();
+        runtime.spawn(async move {
+            let released = sqlx::query(RELEASE_KEY)
+                .bind(shared_id_infrastructure::to_uuid(*device.as_bytes()))
+                .bind(&key)
+                .bind(claim_id)
+                .execute(&pool)
+                .await;
+            if let Err(error) = released {
+                unavailable("release_on_drop")(error);
+            }
+        });
+    }
 }
 
 // crates/shared/common/infrastructure/src/constants/idempotency_constants.rs
 
 /// The idempotency window in hours (_cross_target wire-contract.toml [idempotency] window_hours)
 pub const IDEMPOTENCY_WINDOW_HOURS: i32 = 24;
+
+/// The lease of an unanswered claim in seconds: a request that never records its answer (the
+/// process died, the release on drop never ran) is reclaimable after this, never after the window
+pub const IDEMPOTENCY_LEASE_SECONDS: i32 = 30;
 
 /// Log: the idempotency store could not be read or written
 pub const LOG_IDEMPOTENCY_STORE_FAILURE: &str = "idempotency store failure";

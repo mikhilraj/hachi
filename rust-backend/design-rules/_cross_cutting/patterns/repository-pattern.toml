@@ -838,52 +838,66 @@ LoanDetailsDto::from_domain(&loan, &hold)
 [unit_of_work_pattern]
 
 transaction_management = """
-For operations spanning multiple aggregates, use a Unit of Work.
-The CONTRACT is a domain technical contract; the IMPLEMENTATION (the only code
-that sees transactions) is infrastructure. Application code never names sqlx.
+For operations that must commit several writes together — two aggregates, or an aggregate and the
+outbox record of its event — use a Unit of Work. The CONTRACT is a domain technical contract
+(the lending one is LoanUnitOfWork in code-structures/.../domain/interfaces/repositories.toml);
+the IMPLEMENTATION (the only code that sees transactions) is infrastructure. Application code
+never names sqlx.
 
-// crates/lending/domain/src/interfaces/technical_contracts/unit_of_work.rs
-use std::future::Future;
+// crates/lending/domain/src/interfaces/repositories/loan_repository.rs
+// LoanUnitOfWork: save_loan_with_events(owner, &Loan, &[OutboxEvent]) (the template's example)
 
+// crates/lending/infrastructure/src/repositories/pg_loan_unit_of_work.rs
+use lending_domain::interfaces::repositories::{LoanUnitOfWork, OutboxEvent};
 use shared_kernel_domain::UserId;
-
-use crate::errors::RepositoryError;
-use crate::models::aggregates::{Loan, Hold};
-
-pub trait UnitOfWork: Send + Sync {
-    /// Persist both aggregates atomically (all or nothing, owner-scoped per L-138)
-    fn save_loan_and_hold(
-        &self,
-        owner: UserId,
-        loan: &Loan,
-        hold: &Hold,
-    ) -> impl Future<Output = Result<(), RepositoryError>> + Send;
-}
-
-// crates/lending/infrastructure/src/repositories/pg_unit_of_work.rs
 use shared_persistence_infrastructure::sqlx::PgPool;
 
-pub struct PgUnitOfWork {
+pub struct PgLoanUnitOfWork {
     pool: PgPool,
 }
 
-impl UnitOfWork for PgUnitOfWork {
-    async fn save_loan_and_hold(
+impl LoanUnitOfWork for PgLoanUnitOfWork {
+    async fn save_loan_with_events(
         &self,
         owner: UserId,
         loan: &Loan,
-        hold: &Hold,
+        events: &[OutboxEvent],
     ) -> Result<(), RepositoryError> {
-        let mut tx = self.pool.begin().await.map_err(|error| map_sqlx_error("uow_begin", error))?;
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|error| map_sqlx_error("uow_begin", error))?;
+        // The aggregate and its lines, written inside the one transaction
         PostgresLoanRepository::save_in(&mut tx, owner, loan).await?;
-        HoldRepositoryImpl::save_in(&mut tx, owner, hold).await?;
-        tx.commit().await.map_err(|error| map_sqlx_error("uow_commit", error))?;
+        // One outbox row per encoded event, in that same transaction: the loan and the record of
+        // why it exists commit together or not at all
+        for event in events {
+            sqlx::query(
+                "INSERT INTO event_outbox (event_type, payload, created_at)
+                 VALUES ($1, $2, statement_timestamp())",
+            )
+            .bind(event.event_type())
+            .bind(event.payload())
+            .execute(&mut *tx)
+            .await
+            .map_err(|error| map_sqlx_error("uow_outbox", error))?;
+        }
+        tx.commit()
+            .await
+            .map_err(|error| map_sqlx_error("uow_commit", error))?;
         Ok(())
     }
 }
 
-// Usage in handler (generic over U: UnitOfWork):
-self.unit_of_work.save_loan_and_hold(cmd.owner_id, &loan, &hold).await?;
+// Usage in the create handler (generic over U: LoanUnitOfWork):
+self.unit_of_work
+    .save_loan_with_events(
+        cmd.owner_id,
+        &loan,
+        &[OutboxEvent::new(event.event_type(), payload.as_str())],
+    )
+    .await?;
 """
 
 [testing_repositories]
