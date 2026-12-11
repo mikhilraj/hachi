@@ -12,11 +12,14 @@
 category = "technical_adapter"
 layer = "composition_root"
 description = """
-The three Platform adapters. SystemClock is the kernel Clock over Date and ContinuousClock. OSLogLogger
-is the debug Logger over os.Logger, one category per app area and the only os.Logger call site.
-SDKForwardingLogger is the release Logger: it maps every AppLogField to its kernel LogField key and
-forwards each field's kernel key and text through the injected `Diagnostics`. Each adapter implements
-one port and holds no logic of its own.
+The three Platform adapters. SystemClock is the kernel Clock over Date and ContinuousClock.
+OSLogLogger is the debug Logger over os.Logger, one category per app area and the only os.Logger
+call site; in a Debug build it also hands each entry to an injected Logger mirror, the
+SDK-forwarding logger, so the SDK's redacted export carries the entries. SDKForwardingLogger is the
+release Logger: it maps every AppLogField to its kernel LogField key and forwards each field's
+kernel key and text through the injected `Diagnostics`. Both loggers write a failure event at the
+error level and every other event at the debug level. Each adapter implements one port and holds
+no logic of its own.
 """
 swift_type = "struct implementing a kernel or app port"
 file_pattern = "SystemClock.swift, OSLogLogger.swift, SDKForwardingLogger.swift"
@@ -67,15 +70,22 @@ nonisolated struct OSLogLogger: {Project}CoreCommon.Logger {
 
     private let logger: os.Logger
     private let subsystem: String
+    private let mirror: (any {Project}CoreCommon.Logger)?
 
-    init(subsystem: String) {
+    init(subsystem: String, forwardingTo mirror: (any {Project}CoreCommon.Logger)? = nil) {
         self.subsystem = subsystem
         self.logger = os.Logger(subsystem: subsystem, category: Self.category)
+        self.mirror = mirror
     }
 
     func log(_ event: LogEvents, _ fields: [AppLogField]) {
         let message = fields.map(Self.describe).joined(separator: " ")
-        logger.debug("\\(event.rawValue, privacy: .public) \\(message, privacy: .public)")
+        if event.isFailure {
+            logger.error("\\(event.rawValue, privacy: .public) \\(message, privacy: .public)")
+        } else {
+            logger.debug("\\(event.rawValue, privacy: .public) \\(message, privacy: .public)")
+        }
+        mirror?.log(event, fields)
     }
 
     private static func describe(_ field: AppLogField) -> String {
@@ -107,11 +117,15 @@ nonisolated struct SDKForwardingLogger: {Project}CoreCommon.Logger {
         }
         diagnostics.log(
             HostLogEntry(
-                level: .info,
+                level: Self.level(for: event),
                 event: event.rawValue,
                 fields: mapped,
             )
         )
+    }
+
+    private static func level(for event: LogEvents) -> LogLevel {
+        event.isFailure ? .error : .debug
     }
 
     private static func describe(_ field: AppLogField) -> String {
@@ -133,9 +147,13 @@ notes = """
 One adapter per port, one file. Each adapter is explicitly `nonisolated` so it conforms cleanly to
 nonisolated ports inside `{Project}AppShell`'s `.defaultIsolation(MainActor.self)` target.
 `OSLogLogger` is the only `os.Logger` call site; it writes a public event name and the typed fields,
-never a free-text message. `SDKForwardingLogger` is the release path: it aggregates every field into
-one `[LogField: String]` dictionary and emits one `HostLogEntry` per call through the injected
-`Diagnostics`, preserving empty-field events and dropping no field. `SystemClock` implements the
+never a free-text message, and then hands the same event and fields to its optional `mirror`, a
+`{Project}CoreCommon.Logger`, so `OSLogLogger.swift` imports only OSLog and `{Project}CoreCommon`
+and never the SDK. `SDKForwardingLogger` is the release path and the Debug mirror: it aggregates
+every field into one `[LogField: String]` dictionary and emits one `HostLogEntry` per call through
+the injected `Diagnostics`, preserving empty-field events and dropping no field. Both read
+`LogEvents.isFailure`: a failure is written at the error level and every other event at the debug
+level, never info or warning. `SystemClock` implements the
 kernel `Clock` over the system clock through the SDK's validating, throwing `Timestamp`
 initialiser: its throwing `init()` validates the epoch once, and `now()` returns that epoch only if
 the wall clock ever reads before 1970; a test injects `FakeClock` instead.
@@ -149,7 +167,8 @@ sendable = ["Sendable"]
 notes = """
 Each adapter is a `Sendable` struct with an immutable framework handle. No `@MainActor`: an adapter
 may be called from any actor. No `@Observable`: an adapter is not view state. No property wrapper.
-`OSLogLogger`'s `os.Logger` is thread-safe; `SDKForwardingLogger` forwards synchronously.
+`OSLogLogger`'s `os.Logger` is thread-safe and its mirror is a `Sendable` logger;
+`SDKForwardingLogger` forwards synchronously.
 """
 
 [properties]
@@ -159,19 +178,20 @@ handle = "the one framework value it wraps: a clock, an os.Logger or the SDK's D
 logic = "none: the adapter maps a value and calls one framework API"
 notes = """
 The adapter stores only its framework handle. It never stores a buffer, a queue or a cached log
-line. `OSLogLogger` stores its subsystem; `SDKForwardingLogger` stores the injected `Diagnostics`
-value; `SystemClock` stores only the validated epoch.
+line. `OSLogLogger` stores its subsystem and the optional mirror logger it forwards each entry to;
+`SDKForwardingLogger` stores the injected `Diagnostics` value; `SystemClock` stores only the
+validated epoch.
 """
 
 [methods]
-constructor = "OSLogLogger(subsystem:) and SDKForwardingLogger(diagnostics:); SystemClock's throwing init() validates its epoch"
+constructor = "OSLogLogger(subsystem:forwardingTo:), whose mirror defaults to nil, and SDKForwardingLogger(diagnostics:); SystemClock's throwing init() validates its epoch"
 
 [[methods.common]]
 name = "log"
 visibility = "internal"
 signature = "func log(_ event: LogEvents, _ fields: [AppLogField])"
 returns = "Void"
-notes = "The one logging call; the debug adapter writes OSLog, the release adapter forwards the field's kernel key and text."
+notes = "The one logging call; the debug adapter writes OSLog and hands the entry to its mirror, the release adapter forwards the field's kernel key and text. A LogEvents.isFailure event is written at the error level and every other event at the debug level."
 
 [[methods.common]]
 name = "now"
@@ -188,9 +208,10 @@ returns = "Void"
 notes = "SystemClock's sleep; a test uses FakeClock's advance instead."
 
 [dependency_injection]
-style = "constructor parameter for the subsystem and for the release adapter's Diagnostics"
+style = "constructor parameter for the subsystem, the debug adapter's mirror and the release adapter's Diagnostics"
 implementations = [
-    "the live app: OSLogLogger in Debug and SDKForwardingLogger in Release",
+    "the live app: OSLogLogger mirroring into SDKForwardingLogger in Debug, and SDKForwardingLogger in Release",
+    "before the SDK is ready: OSLogLogger without a mirror, in every configuration",
     "a test: RecordingLogger",
     "a test clock: FakeClock",
 ]
@@ -206,17 +227,18 @@ isolation = "nonisolated: an adapter may be called from any actor"
 cancellation = "the clock's sleep is cancellable; a log is fire-and-forget"
 sendable = "every adapter is Sendable"
 notes = """
-An adapter has no actor of its own. `OSLogLogger` relies on `os.Logger`'s thread safety;
-`SDKForwardingLogger` forwards a value; `SystemClock` wraps `Date` and `ContinuousClock`. None
-holds a continuation, and none awaits inside `log`.
+An adapter has no actor of its own. `OSLogLogger` relies on `os.Logger`'s thread safety and calls
+its mirror synchronously; `SDKForwardingLogger` forwards a value; `SystemClock` wraps `Date` and
+`ContinuousClock`. None holds a continuation, and none awaits inside `log`.
 """
 
 [imports]
 ordering = "alphabetical; Foundation and OSLog, then the SDK, then the first-party module"
 notes = """
-The debug adapter imports OSLog, the only file that may. The release adapter imports the SDK for
-`Diagnostics`; the kernel `LogField` arrives through the app's own `kernelKey`. Neither imports
-SwiftUI or a feature. `print`, `debugPrint`, `NSLog` and an `os_log` format string are findings
+The debug adapter imports OSLog, the only file that may, and `{Project}CoreCommon`; it never
+imports the SDK, because its mirror is typed as the app's own `Logger` port. The release adapter
+imports the SDK for `Diagnostics`; the kernel `LogField` arrives through the app's own `kernelKey`.
+Neither imports SwiftUI or a feature. `print`, `debugPrint`, `NSLog` and an `os_log` format string are findings
 anywhere else.
 """
 
@@ -224,7 +246,7 @@ anywhere else.
 same_target = "no import: a declaration in the same target is visible if internal"
 other_target = "import the module; only public declarations are reachable"
 sdk = "import {Project}Sdk for Diagnostics; never SdkKernel, a submodule or a generated binding"
-oslog = "import OSLog in OSLogLogger.swift only"
+oslog = "import OSLog in OSLogLogger.swift only; OSLogLogger.swift imports OSLog and {Project}CoreCommon and never {Project}Sdk"
 foundation = "Foundation for Date and Duration in SystemClock"
 first_party = "{Project}CoreCommon for Logger, AppLogField and LogEvents"
 forbidden = "SwiftUI, a feature, a second os.Logger site and a free-text log line"
@@ -268,6 +290,8 @@ review = "a log line with a user value is a blocking finding"
 [test_expectations]
 files = [
     "the release adapter maps every AppLogField to a kernel key",
+    "the release adapter writes a failure event at the error level and every other event at the debug level",
+    "the debug configuration's logger forwards a Report's correlation reference into the SDK's redacted export",
     "the debug adapter writes one category per app area",
     "the clock's now and sleep are the system's, and a test uses FakeClock",
 ]
@@ -278,7 +302,8 @@ cases = [
     "a field the kernel does not know does not compile",
     "the release adapter forwards the correlation id in the clear, because it is not PII",
     "the clock's sleep is cancellable",
-    "a second logger adapter is a finding",
+    "a second logger adapter is a finding; the debug adapter's mirror is the release adapter, not a fourth file",
+    "an info or warning level from either logger is a finding",
     "a log line is never built by string concatenation in a feature",
 ]
 notes = """
@@ -291,15 +316,17 @@ findings.
 output_example = """
 //
 // # SDK Forwarding Logger
-// The release logger: every AppLogField through the SDK's Diagnostics.
+// The release logger, and the debug logger's mirror: every AppLogField through Diagnostics.
 //
 // ## Provides
-// - `SDKForwardingLogger`: the release Logger adapter
+// - `SDKForwardingLogger`: the release Logger adapter, which the debug adapter also mirrors into
+// - `SDKForwardingLogger.level(for:)`: the event to SDK level mapping, error or debug
 // - `SDKForwardingLogger.describe(_:)`: the AppLogField to text mapping
 //
 // ## Related Files
-// - `OSLogLogger.swift`: the debug adapter
+// - `OSLogLogger.swift`: the debug adapter, which hands each entry to this logger
 // - `../../{Project}CoreCommon/Logging/AppLogField.swift`: the closed field set
+// - `../../{Project}CoreCommon/Logging/LogEvents.swift`: the events and their failure split
 //
 // ## Architecture Layer: Composition root
 // ## Bounded Context: app shell
@@ -318,8 +345,8 @@ output_example = """
 //
 // Created_on: 5th-Nov-2026
 // Created_by: Rusty
-// Updated_on: N/A
-// Updated_by: N/A
+// Updated_on: 11th-Dec-2026
+// Updated_by: Rusty
 // Reviewed_by: Tech Lead
 // Review_date: N/A
 // Domain_expert: macOS Platform Lead
@@ -331,10 +358,13 @@ import {Project}Sdk
 /// The release logger.
 ///
 /// Purpose: Forwards each app log field through the SDK's injected `Diagnostics`, so the release
-/// build writes no OSLog line and the fields stay typed. It maps every `AppLogField` to its kernel
-/// `LogField` key; the mapping is the fourth sanctioned SDK use.
+/// build writes no OSLog line and the fields stay typed, and so the SDK's redacted export carries
+/// every entry, a Report's correlation reference included. In a Debug build the debug adapter
+/// hands it each entry as its mirror, so the export carries the same entries there. It maps every
+/// `AppLogField` to its kernel `LogField` key; the mapping is the fourth sanctioned SDK use.
 ///
-/// Implements: `Logger.log(_:_:)`.
+/// Implements: `Logger.log(_:_:)`, at the SDK's `.error` level for a `LogEvents.isFailure` event
+/// and `.debug` for every other event, never `.info` or `.warning`.
 ///
 /// Isolation: synchronous and thread-safe; the focused `Diagnostics` value owns its queue.
 ///
@@ -344,8 +374,8 @@ import {Project}Sdk
 ///
 /// Created_on: 5th-Nov-2026
 /// Created_by: Rusty
-/// Updated_on: N/A
-/// Updated_by: N/A
+/// Updated_on: 11th-Dec-2026
+/// Updated_by: Rusty
 /// Reviewed_by: Tech Lead
 /// Review_date: N/A
 /// Domain_expert: macOS Platform Lead
@@ -364,11 +394,17 @@ nonisolated struct SDKForwardingLogger: {Project}CoreCommon.Logger {
         }
         diagnostics.log(
             HostLogEntry(
-                level: .info,
+                level: Self.level(for: event),
                 event: event.rawValue,
                 fields: mapped,
             )
         )
+    }
+
+    /// The SDK level for one event: `.error` for a failure and `.debug` for every other event, so
+    /// the release log holds no info or warning entry.
+    private static func level(for event: LogEvents) -> LogLevel {
+        event.isFailure ? .error : .debug
     }
 
     /// The text for one app field; the kernel key is the field's own.

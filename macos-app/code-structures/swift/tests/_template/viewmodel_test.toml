@@ -2431,9 +2431,10 @@ sign_in_tests_example = """
 // - `SignInViewModelTests`: a valid number and code sign in; an invalid number or code makes no
 //   call; a refused code stays on the code step with its own text, and any other refusal shows
 //   the error table's text; a call cancelled in flight changes nothing; Send a new code returns
-//   to the number; a failure of either call logs once and offers Report when it is not retryable
-//   or its code is unknown, and the form renders Report only then; both Settings destinations
-//   render the Settings page, Report's at its support section
+//   to the number; a failure of either call logs once, a Verify failure with its challenge's
+//   correlation reference, and offers Report when it is not retryable or its code is unknown,
+//   and the form renders Report only then; both Settings destinations render the Settings page,
+//   Report's at its support section, and every Report asks the support export for focus again
 // - `DeviceControlSettingsTests`: the Settings device-control row for every gate state, no row in a
 //   build or on a Mac without device control, the MAS build included, each refused permission's
 //   own explanation and pane, both languages' rows and the consent request
@@ -2620,8 +2621,14 @@ struct SignInViewModelTests {
         let logger = RecordingLogger()
         let reports = Reports()
         let model = model(members, logger: logger, reports: reports)
+        var reference: CorrelationId?
         if verifying {
             await model.sendCode(to: "+447700900123")
+            guard case .code(let challenge) = model.step else {
+                Issue.record("Expected the code step")
+                return
+            }
+            reference = challenge.correlationId
         }
         let unknown = ErrorCode("CODE_FROM_A_NEWER_RELEASE")
         #expect(!ErrorMessageMapper().knows(unknown))
@@ -2634,13 +2641,16 @@ struct SignInViewModelTests {
         #expect(model.notice == .failed(
             message: CoreUIStrings.genericError,
             retryable: true,
+            reference: reference,
             unknownCode: true,
         ))
         #expect(model.notice?.offersReport == true)
         #expect(logger.entries.map(\\.event) == [.featureActionFailed])
-        #expect(logger.entries.map(\\.fields) == [[.errorCode(unknown)]])
+        let fields: [AppLogField] = reference.map { [.correlationId($0), .errorCode(unknown)] }
+            ?? [.errorCode(unknown)]
+        #expect(logger.entries.map(\\.fields) == [fields])
         model.report()
-        #expect(reports.references == [nil])
+        #expect(reports.references == [reference])
 
         if verifying {
             await model.verify("123456")
@@ -2700,21 +2710,39 @@ struct SignInViewModelTests {
         ])
     }
 
-    @Test("an error that is not an SdkError shows the generic text with Report and logs once")
-    func unexpectedErrorReports() async {
+    @Test(
+        "an error that is not an SdkError shows the generic text with Report and logs once",
+        arguments: [false, true],
+    )
+    func unexpectedErrorReports(verifying: Bool) async {
         let logger = RecordingLogger()
         let reports = Reports()
-        let model = model(UnexpectedMembers(), logger: logger, reports: reports)
+        let model = model(
+            UnexpectedMembers(failsVerification: verifying),
+            logger: logger,
+            reports: reports,
+        )
         await model.sendCode(to: "+447700900123")
+        var reference: CorrelationId?
+        if verifying {
+            guard case .code(let challenge) = model.step else {
+                Issue.record("Expected the code step")
+                return
+            }
+            reference = challenge.correlationId
+            await model.verify("123456")
+        }
         #expect(model.notice == .failed(
             message: CoreUIStrings.genericError,
             retryable: false,
+            reference: reference,
             unknownCode: true,
         ))
         #expect(logger.entries.map(\\.event) == [.featureActionFailed])
-        #expect(logger.entries.map(\\.fields) == [[]])
+        let fields: [AppLogField] = reference.map { [.correlationId($0)] } ?? []
+        #expect(logger.entries.map(\\.fields) == [fields])
         model.report()
-        #expect(reports.references == [nil])
+        #expect(reports.references == [reference])
     }
 
     @Test("the form renders Report only for a failure that offers it")
@@ -2766,6 +2794,27 @@ struct SignInViewModelTests {
         }
     }
 
+    @Test("every Report asks the support export for focus again, from either Settings destination")
+    func everyReportRefocusesTheExport() {
+        let destinations: [(PreferencesDestination, Int)] = [(.list, 0), (.support, 1)]
+        for (destination, opened) in destinations {
+            var focus = SupportFocusRequests()
+            focus.open(destination)
+            #expect(focus.count == opened)
+            var counts: [Int] = []
+            for _ in 0..<3 {
+                focus.report()
+                counts.append(focus.count)
+            }
+            #expect(counts == [opened + 1, opened + 2, opened + 3])
+        }
+        var leaving = SupportFocusRequests()
+        leaving.open(.support)
+        leaving.report()
+        leaving.open(.list)
+        #expect(leaving.count == 2)
+    }
+
     /// Holds each member call until the test releases it, then answers like the SDK's fake.
     private actor HeldMembers: Members {
         private let fake = FakeMembers()
@@ -2802,19 +2851,26 @@ struct SignInViewModelTests {
         }
     }
 
-    /// Answers sign-in with an error that is not an `SdkError`.
+    /// Answers sign-in, or verification when asked, with an error that is not an `SdkError`.
     private actor UnexpectedMembers: Members {
         private let fake = FakeMembers()
+        private let failsVerification: Bool
+
+        init(failsVerification: Bool = false) {
+            self.failsVerification = failsVerification
+        }
 
         func language() async -> LanguageTag { await fake.language() }
 
         func setLanguage(tag: LanguageTag) async throws { try await fake.setLanguage(tag: tag) }
 
         func signIn(phone: PhoneNumber) async throws -> OtpChallenge {
-            throw URLError(.cannotDecodeContentData)
+            guard failsVerification else { throw URLError(.cannotDecodeContentData) }
+            return try await fake.signIn(phone: phone)
         }
 
         func verifyOtp(challenge: OtpChallenge, code: OtpCode) async throws {
+            guard !failsVerification else { throw URLError(.cannotDecodeContentData) }
             try await fake.verifyOtp(challenge: challenge, code: code)
         }
     }

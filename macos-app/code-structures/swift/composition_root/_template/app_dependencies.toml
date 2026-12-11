@@ -96,10 +96,18 @@ public struct AppDependencies: Sendable {
 
     @MainActor
     static func logger(sdk: {Project}Sdk) -> Logger {
+        logger(diagnostics: sdk.diagnostics)
+    }
+
+    @MainActor
+    static func logger(diagnostics: Diagnostics) -> Logger {
         #if DEBUG
-        OSLogLogger(subsystem: AppInfo.bundleIdentifier)
+        OSLogLogger(
+            subsystem: AppInfo.bundleIdentifier,
+            forwardingTo: SDKForwardingLogger(diagnostics: diagnostics),
+        )
         #else
-        SDKForwardingLogger(diagnostics: sdk.diagnostics)
+        SDKForwardingLogger(diagnostics: diagnostics)
         #endif
     }
 
@@ -286,14 +294,21 @@ name = "logger"
 visibility = "internal"
 signature = "@MainActor static func logger(sdk: {Project}Sdk) -> Logger"
 returns = "the configuration's logger"
-notes = "OSLogLogger in DEBUG and SDKForwardingLogger in release; the graph's features and AppState use it once the SDK is ready."
+notes = "logger(diagnostics:) over the SDK's diagnostics surface; the graph's features and AppState use it once the SDK is ready."
+
+[[methods.common]]
+name = "logger(diagnostics:)"
+visibility = "internal"
+signature = "@MainActor static func logger(diagnostics: Diagnostics) -> Logger"
+returns = "the configuration's logger over one diagnostics surface"
+notes = "OSLogLogger(subsystem:forwardingTo:) mirroring each entry into SDKForwardingLogger in DEBUG, and SDKForwardingLogger alone in release, so the SDK's redacted export, which the Settings support section saves, carries every entry, a Report's correlation reference included, in both configurations; a test passes its own Diagnostics and reads the export back."
 
 [[methods.common]]
 name = "preStartLogger"
 visibility = "internal"
 signature = "@MainActor static func preStartLogger() -> Logger"
 returns = "the logger AppState uses before the graph exists"
-notes = "OSLogLogger in every configuration: the SDK's diagnostics accept an entry only once the SDK is ready, so a release start failure forwarded there would be dropped exactly when initialisation failed; the delegate passes this logger to AppState, so sdkInitialiseFailed always reaches a sink."
+notes = "OSLogLogger without a mirror in every configuration: the SDK's diagnostics accept an entry only once the SDK is ready, so a start failure forwarded there would be dropped exactly when initialisation failed; the delegate passes this logger to AppState, so sdkInitialiseFailed always reaches a sink."
 
 [dependency_injection]
 style = "one value built once and passed by value; no container"
@@ -377,6 +392,7 @@ files = [
     "the live graph is built after the SDK initialises",
     "the test graph has one fake per field",
     "each feature receives only the fields it reads",
+    "the configuration's logger carries a Report's correlation reference into the SDK's redacted export in DEBUG and in release",
 ]
 
 [edge_cases]
@@ -402,7 +418,8 @@ output_example = """
 // ## Provides
 // - `AppDependencies`: the app's graph value
 // - `AppDependencies.live(sdk:)`: the live factory
-// - `AppDependencies.logger(sdk:)`: the configuration's logger once the SDK is ready
+// - `AppDependencies.logger(sdk:)`, `logger(diagnostics:)`: the configuration's logger once the
+//   SDK is ready, which forwards every entry to the SDK's redacted export
 // - `AppDependencies.preStartLogger()`: the OSLog logger used before the graph exists
 // - `AppDependencies.assemble(...)`: the one narrowing of the inputs to each feature
 // - `AppEventSource`: the SDK-reported connectivity and permission events
@@ -425,7 +442,8 @@ output_example = """
 // - `loans`, `renewals`, `fines`, `preferences`: one feature dependencies value each
 // - `preferencesRepository`, `bookmarkStore`: the UserDefaults stores, or fakes
 // - `loginItem`: `LoginItemController`, or an inert or fake port
-// - `logger`: `OSLogLogger` in DEBUG, `SDKForwardingLogger` in release, or `RecordingLogger`
+// - `logger`: `OSLogLogger` mirroring into `SDKForwardingLogger` in DEBUG, `SDKForwardingLogger` in
+//   release, or `RecordingLogger`
 // - `sdkState`, `events`, `capabilities`: the lifecycle, the reported events, the capability set
 // - `permissionProbe`: `UnreportedPermissionProbe`, or a test's scripted probe
 //
@@ -465,7 +483,8 @@ import {Project}Sdk
 /// - `preferencesRepository`: the live UserDefaults store, or a fake
 /// - `bookmarkStore`: the live bookmark store, or a fake
 /// - `loginItem`: the shell's `LoginItemController` behind `LoginItemPort`, or a fake
-/// - `logger`: the configuration's logger adapter
+/// - `logger`: the configuration's logger adapter, which forwards every entry to the SDK's
+///   redacted export in DEBUG and in release
 /// - `sdkState`: the live, fixed or scripted state source the shell observes for the gate
 /// - `events`: the SDK-reported connectivity and permission events, or a scripted list
 /// - `capabilities`: the SDK's capability set, read once after initialisation, or a test's set
@@ -544,20 +563,32 @@ public struct AppDependencies: Sendable {
         return LoginItemController(logger: logger)
     }
 
-    /// The configuration's logger once the SDK is ready: `OSLogLogger` in DEBUG and the
-    /// SDK-forwarding logger in release.
+    /// The configuration's logger once the SDK is ready, over the SDK's own diagnostics surface.
     @MainActor
     static func logger(sdk: {Project}Sdk) -> Logger {
+        logger(diagnostics: sdk.diagnostics)
+    }
+
+    /// The configuration's logger over one diagnostics surface: in DEBUG, `OSLogLogger` mirroring
+    /// each entry into the SDK-forwarding logger, and in release the SDK-forwarding logger alone,
+    /// so the redacted export the Settings support section saves carries a Report's reference in
+    /// every configuration. `logger(sdk:)` passes the SDK's surface; a test passes its own.
+    @MainActor
+    static func logger(diagnostics: Diagnostics) -> Logger {
         #if DEBUG
-        OSLogLogger(subsystem: AppInfo.bundleIdentifier)
+        OSLogLogger(
+            subsystem: AppInfo.bundleIdentifier,
+            forwardingTo: SDKForwardingLogger(diagnostics: diagnostics),
+        )
         #else
-        SDKForwardingLogger(diagnostics: sdk.diagnostics)
+        SDKForwardingLogger(diagnostics: diagnostics)
         #endif
     }
 
-    /// The logger the delegate's state uses before the graph exists: `OSLogLogger` in every
-    /// configuration, because the SDK's diagnostics accept an entry only once the SDK is ready, so
-    /// a release start failure forwarded there would be dropped exactly when initialisation failed.
+    /// The logger the delegate's state uses before the graph exists: `OSLogLogger` without a
+    /// mirror in every configuration, because the SDK's diagnostics accept an entry only once the
+    /// SDK is ready, so a start failure forwarded there would be dropped exactly when
+    /// initialisation failed.
     @MainActor
     static func preStartLogger() -> Logger {
         OSLogLogger(subsystem: AppInfo.bundleIdentifier)
@@ -824,9 +855,18 @@ struct ShellLifecycleTests {
         func register() -> LoginItemOutcome { .updated(.enabled) }
         func unregister() -> LoginItemOutcome { .updated(.notRegistered) }
         func openSystemSettingsLoginItems() {}
-        func exportRedactedLogs() -> RedactedLogBundle { .init(lines: [], dropped: 0) }
         let entries = OSAllocatedUnfairLock(initialState: [HostLogEntry]())
         func log(_ entry: HostLogEntry) { entries.withLock { $0.append(entry) } }
+
+        /// The export the SDK builds from the entries it received: one line per entry, the event
+        /// then each field's key and text.
+        func exportRedactedLogs() -> RedactedLogBundle {
+            let lines = entries.withLock { $0 }.map { entry in
+                ([entry.event] + entry.fields.map { "\($0.key.rawValue)=\($0.value)" }.sorted())
+                    .joined(separator: " ")
+            }
+            return RedactedLogBundle(lines: lines, dropped: 0)
+        }
     }
 
     private func graph(
@@ -1065,10 +1105,11 @@ struct ShellLifecycleTests {
             let refusal = SdkError.policyBlocked(code: ErrorCodes.permissionRequired, reason: token)
             let denial = AppEventSource.events(for: .failed(refusal))
             #expect(denial == [.permissionChanged(.denied, permission: permission)])
-            denial.forEach(state.apply)
-            #expect(state.capability.permission == .denied)
-            #expect(state.capability.deniedPermission == permission)
-            #expect(!DeviceControlGate.isEnabled(state.capability))
+            let refused = AppState(dependencies: dependencies)
+            denial.forEach(refused.apply)
+            #expect(refused.capability.permission == .denied)
+            #expect(refused.capability.deniedPermission == permission)
+            #expect(!DeviceControlGate.isEnabled(refused.capability))
         }
     }
 
@@ -1269,6 +1310,46 @@ struct ShellLifecycleTests {
         SDKForwardingLogger(diagnostics: diagnostics).log(.supportRequested, [.correlationId(id)])
         let entries = diagnostics.entries.withLock { $0 }
         #expect(entries.map(\.fields) == [[LogField("correlation_id"): raw]])
+    }
+
+    @Test("the configuration's logger carries a Report's reference into the SDK's redacted export")
+    func reportReachesTheSupportExport() throws {
+        let raw = "00000000-0000-4000-8000-000000000042"
+        let reference = try #require(CorrelationId(rawValue: raw))
+        let diagnostics = TestPorts()
+        let logger = AppDependencies.logger(diagnostics: diagnostics)
+        #if DEBUG
+        #expect(logger is OSLogLogger)
+        #else
+        #expect(logger is SDKForwardingLogger)
+        #endif
+        logger.log(.supportRequested, [.correlationId(reference)])
+        let exported = diagnostics.exportRedactedLogs().lines
+        #expect(exported == ["supportRequested correlation_id=\(raw)"])
+        #expect(diagnostics.entries.withLock { $0 }.map(\.level) == [.debug])
+        #expect(AppDependencies.preStartLogger() is OSLogLogger)
+    }
+
+    @Test("the forwarding logger writes failures at the error level and other events at debug")
+    func forwardedLevels() {
+        let failures: [LogEvents] = [
+            .sdkInitialiseFailed, .featureActionFailed, .notificationRejected,
+            .notificationAuthorizationFailed, .preferenceFallback,
+        ]
+        let routine: [LogEvents] = [
+            .appLaunch, .gateResolved, .routeOpened, .signOffSubmitted, .notificationRouted,
+            .supportRequested, .loginItemChanged, .preferenceChanged,
+        ]
+        let diagnostics = TestPorts()
+        let logger = SDKForwardingLogger(diagnostics: diagnostics)
+        for event in failures + routine {
+            logger.log(event, [])
+        }
+        let levels = diagnostics.entries.withLock { $0 }.map(\.level)
+        let expected = failures.map { _ in LogLevel.error } + routine.map { _ in LogLevel.debug }
+        #expect(levels == expected)
+        #expect(!levels.contains(.info) && !levels.contains(.warning))
+        #expect(failures.allSatisfy(\.isFailure) && !routine.contains(where: \.isFailure))
     }
 
     @Test("the update gate opens the release page or App Store listing when configured")
@@ -1497,7 +1578,7 @@ struct ShellLifecycleTests {
         #expect(presented == [.deviceControlConsent, .deviceControlConsent])
     }
 
-    @Test("a denial, a grant on the Settings page and a restriction on activation reach the gate")
+    @Test("an SDK denial reads nothing before consent; consent and activation then read the gate")
     func reportedPermissionReachesTheGate() async throws {
         let refusal = SdkError.policyBlocked(
             code: ErrorCodes.permissionRequired,
@@ -1528,7 +1609,16 @@ struct ShellLifecycleTests {
             state: state, dependencies: dependencies, routeOverride: .settings(.list),
         ))
         settings.layoutSubtreeIfNeeded()
+        delegate.applicationDidBecomeActive(
+            Notification(name: NSApplication.didBecomeActiveNotification),
+        )
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(await probe.reads == 0)
+        #expect(state.capability.deniedPermission == .screenRecording)
+
+        state.acceptDeviceControlConsent()
         try await waitUntil { state.capability.permission == .granted }
+        #expect(await probe.reads == 1)
         #expect(DeviceControlGate.reason(state.capability) == nil)
         #expect(state.capability.deniedPermission == nil)
 
@@ -1605,6 +1695,55 @@ struct ShellLifecycleTests {
         #expect(state.capability.permission == .denied)
         #expect(state.capability.deniedPermission == .automation)
         #expect(await probe.reads == 1)
+    }
+
+    @Test("a grant of one permission keeps another's denial until all three are granted")
+    func permissionsAreTrackedApart() {
+        let dependencies = graph(
+            .fixed(.ready), capabilities: [.appControl], buildEnabled: [.deviceControl],
+        )
+        let state = AppState(dependencies: dependencies)
+        state.acceptDeviceControlConsent()
+        state.apply(.permissionChanged(.denied, permission: .screenRecording))
+        state.apply(.permissionChanged(.granted, permission: .accessibility))
+        #expect(!DeviceControlGate.isEnabled(state.capability))
+        #expect(DeviceControlGate.reason(state.capability) == .denied)
+        #expect(state.capability.deniedPermission == .screenRecording)
+
+        state.apply(.permissionChanged(.granted, permission: .screenRecording))
+        #expect(!DeviceControlGate.isEnabled(state.capability))
+        #expect(DeviceControlGate.reason(state.capability) == .notDetermined)
+        #expect(state.capability.deniedPermission == nil)
+
+        state.apply(.permissionChanged(.granted, permission: .automation))
+        #expect(DeviceControlGate.isEnabled(state.capability))
+        #expect(DeviceControlGate.reason(state.capability) == nil)
+        #expect(state.capability.deniedPermission == nil)
+
+        let twice = AppState(dependencies: dependencies)
+        twice.apply(.permissionChanged(.denied, permission: .automation))
+        twice.apply(.permissionChanged(.denied, permission: .accessibility))
+        #expect(twice.capability.deniedPermission == .accessibility)
+        twice.apply(.permissionChanged(.granted, permission: .accessibility))
+        #expect(twice.capability.deniedPermission == .automation)
+    }
+
+    @Test("a denial that names no permission stays through one grant until a grant that names none")
+    func unnamedDenialNeedsAnAggregateGrant() {
+        let dependencies = graph(
+            .fixed(.ready), capabilities: [.appControl], buildEnabled: [.deviceControl],
+        )
+        let state = AppState(dependencies: dependencies)
+        state.apply(.permissionChanged(.denied, permission: nil))
+        state.apply(.permissionChanged(.granted, permission: .accessibility))
+        #expect(!DeviceControlGate.isEnabled(state.capability))
+        #expect(DeviceControlGate.reason(state.capability) == .denied)
+        #expect(state.capability.deniedPermission == nil)
+
+        state.apply(.permissionChanged(.granted, permission: nil))
+        #expect(DeviceControlGate.isEnabled(state.capability))
+        #expect(state.capability.permission == .granted)
+        #expect(state.capability.deniedPermission == nil)
     }
 
     @Test("a build with device control on an SDK without app control logs that reason once")
@@ -1885,7 +2024,8 @@ extension AppDependencies {
     /// The fixture's graph: the scripted renewal calls, the isolated stores seeded with the
     /// fixture's preferences, the inert login item, a ready lifecycle, no SDK-reported event and
     /// the build-enabled set the app target compiled in. The other surfaces are the SDK object's,
-    /// never initialised, so no SDK call is made; nil when the suite cannot be opened.
+    /// never initialised, so no SDK call is made and the SDK drops the DEBUG logger's mirrored
+    /// entries until it is ready; nil when the suite cannot be opened.
     @MainActor
     static func fixture(
         _ fixture: AppLaunchFixture,

@@ -1118,8 +1118,9 @@ nonisolated enum SignInStep: Equatable, Sendable {
 ///
 /// Purpose: One case per kind of text the form shows under the step: a hint the form or the SDK
 /// gave about the typed input, or a failed call with what the error contract needs: its text,
-/// whether submitting again may succeed, the correlation reference when the call supplied one and
-/// whether the error table knows its code. It never carries a raw `SdkError`.
+/// whether submitting again may succeed, the correlation reference of the challenge a failed
+/// Verify answered, nil for Send code, and whether the error table knows its code. It never
+/// carries a raw `SdkError`.
 ///
 /// Cases:
 /// - `hint(UiText)`: an invalid number or code, which makes no call, or a code the SDK refused as
@@ -1129,8 +1130,8 @@ nonisolated enum SignInStep: Equatable, Sendable {
 ///
 /// Created_on: 11th-Dec-2026
 /// Created_by: Rusty
-/// Updated_on: N/A
-/// Updated_by: N/A
+/// Updated_on: 11th-Dec-2026
+/// Updated_by: Rusty
 /// Reviewed_by: Tech Lead
 /// Review_date: N/A
 /// Domain_expert: Security Lead
@@ -1182,13 +1183,14 @@ nonisolated enum SignInNotice: Equatable, Sendable {
 /// `KernelConstants.otpCodeLength` digits stays on its step with the inline hint and makes no
 /// call; a code the SDK refused as wrong or expired (`UNAUTHENTICATED` or `TOKEN_EXPIRED`) stays
 /// on the code step with the wrong-code hint and is never a sign-out. Any other failure of either
-/// call logs `.featureActionFailed` once, with the SDK's code when there is one, and becomes
-/// `.failed`: an `SdkError`, including any other refusal such as `STORE_LOCKED`, maps through the
-/// injected `ErrorMessageMapper` with `retryable` from the error and `unknownCode` when the table
-/// does not know the code, and an error that is not an `SdkError` shows
-/// `CoreUIStrings.genericError` as unknown. Send code and Verify stay available to submit again,
-/// and Report hands the failure's reference to `onReport` when it is not retryable or its code is
-/// unknown.
+/// call logs `.featureActionFailed` once, with the challenge's correlation reference for a Verify
+/// failure and then the SDK's code when there is one, and becomes `.failed` with that reference:
+/// an `SdkError`, including any other refusal such as `STORE_LOCKED`, maps through the injected
+/// `ErrorMessageMapper` with `retryable` from the error and `unknownCode` when the table does not
+/// know the code, and an error that is not an `SdkError` shows `CoreUIStrings.genericError` as
+/// unknown. A Send code failure has no challenge, so its reference is nil. Send code and Verify
+/// stay available to submit again, and Report hands the failure's reference to `onReport` when it
+/// is not retryable or its code is unknown.
 ///
 /// Cancellation: a call whose task was cancelled changes nothing, whether it returns or throws,
 /// so a Settings window that closed mid-call never moves to the code step or to signed in.
@@ -1271,7 +1273,7 @@ final class SignInViewModel {
             guard !Task.isCancelled else { return }
             notice = .hint(UiText("preferences_sign_in_code_refused", bundle: .module))
         } catch {
-            fail(error)
+            fail(error, reference: challenge.correlationId)
         }
     }
 
@@ -1290,22 +1292,28 @@ final class SignInViewModel {
     }
 
     /// Logs a failed call once and shows its text with the Report details; a cancelled call
-    /// changes nothing.
-    private func fail(_ error: Error) {
+    /// changes nothing. A Verify failure passes its challenge's correlation reference, which the
+    /// log line carries before the error code and the failure keeps for Report; Send code has no
+    /// challenge yet, so its reference is nil.
+    private func fail(_ error: Error, reference: CorrelationId? = nil) {
         guard !(error is CancellationError), !Task.isCancelled else { return }
+        var fields: [AppLogField] = reference.map { [.correlationId($0)] } ?? []
         guard let sdkError = error as? SdkError else {
-            logger.log(.featureActionFailed, [])
+            logger.log(.featureActionFailed, fields)
             notice = .failed(
                 message: CoreUIStrings.genericError,
                 retryable: false,
+                reference: reference,
                 unknownCode: true,
             )
             return
         }
-        logger.log(.featureActionFailed, [.errorCode(sdkError.code)])
+        fields.append(.errorCode(sdkError.code))
+        logger.log(.featureActionFailed, fields)
         notice = .failed(
             message: messages.map(sdkError),
             retryable: sdkError.retryable,
+            reference: reference,
             unknownCode: !messages.knows(sdkError.code),
         )
     }
