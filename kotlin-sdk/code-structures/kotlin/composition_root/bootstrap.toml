@@ -163,7 +163,9 @@ the subtype by the variant. It has no `else` branch that hides a new variant.
 # IMPORTS
 # ============================================================
 [imports]
-kotlin = []
+kotlin = [
+    "java.util.concurrent.atomic.AtomicReference",
+]
 kotlinx = [
     "kotlinx.coroutines.CoroutineScope",
     "kotlinx.coroutines.SupervisorJob",
@@ -191,9 +193,10 @@ first_party = [
 ]
 
 [imports.rules]
-# Bootstrap imports its phase siblings, the shared common api types, the kernel, and the
-# coroutine primitives it uses to build the scope. It never imports a module adapter, an api
-# surface or the generated bindings; the phases and the wiring own those.
+# Bootstrap imports its phase siblings, the shared common api types, the kernel, the
+# coroutine primitives it uses to build the scope and the JDK AtomicReference that holds the
+# database key. It never imports a module adapter, an api surface or the generated bindings; the
+# phases and the wiring own those.
 first_party_root = "{project_package}"
 cross_layer = "{project_package}.sdk.kernel"
 same_layer_sibling = "super"
@@ -271,7 +274,7 @@ through BootstrapError.toSdkError, the one place a start-up failure becomes a pu
 
 Created_on: 22nd-Oct-2026
 Created_by: Rusty
-Updated_on: 8th-Dec-2026
+Updated_on: 9th-Dec-2026
 Updated_by: Rusty
 Reviewed_by: Tech Lead
 Review_date: N/A
@@ -279,6 +282,8 @@ Domain_expert: Product Owner
 Related_tickets: N/A
 */
 package {project_package}.sdk.bootstrap
+
+import java.util.concurrent.atomic.AtomicReference
 
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -356,7 +361,8 @@ import {project_package}.sdk.wiring.SdkGraph
  * resources of a failed start are released exactly once: a phase's `Err`, and an unexpected
  * exception from a phase or from publishing the graph, which becomes `CoreStartFailed(INTERNAL)`.
  * Cancellation is rethrown untouched, and a `shutdown` that already moved `state` off `Starting`
- * wins: a later failure or core changes nothing but its own release.
+ * wins: a later failure or core changes nothing but its own release. The start-up coroutine's
+ * `finally` zeroes the database key on every path, a `shutdown` during the key read included.
  *
  * Usage Context:
  * - `{Project}Sdk.initialize` and `shutdown`, the only callers of `start` and `shutdown`
@@ -365,7 +371,7 @@ import {project_package}.sdk.wiring.SdkGraph
  *
  * Created_on: 22nd-Oct-2026
  * Created_by: Rusty
- * Updated_on: 8th-Dec-2026
+ * Updated_on: 9th-Dec-2026
  * Updated_by: Rusty
  * Reviewed_by: Tech Lead
  * Review_date: N/A
@@ -722,6 +728,11 @@ internal object Bootstrap {
         config: SdkConfig,
         bootstrapConfig: BootstrapConfig,
     ) {
+        // Security rule: the one plaintext key buffer lives in this holder from the moment the
+        // provider returns it. KeystorePhase parks it here on io before its block returns, because
+        // withContext drops that value when shutdown() cancels the start-up, so the finally below
+        // zeroes it on every path (secrets-and-keystore.toml [database_key].handover).
+        val keyHolder = AtomicReference<ByteArray?>(null)
         try {
             // Business rule: the data directory is disk I/O, so it is resolved and created here on
             // the io dispatcher, never on the caller's thread inside start (threading.toml).
@@ -735,26 +746,22 @@ internal object Bootstrap {
             }
             // Business rule: the Keystore unwrap and the blob read block, so KeystorePhase reads
             // the key on the injected io dispatcher, never on default (threading.toml).
-            val databaseKey: ByteArray =
-                when (val result = KeystorePhase.run(config, components.dispatchers.io)) {
-                    is Outcome.Ok -> result.value
-                    is Outcome.Err -> return failAsync(result.error)
-                }
-            try {
-                when (val result = NativeLibraryPhase.run()) {
-                    is Outcome.Ok -> Unit
-                    is Outcome.Err -> return failAsync(result.error)
-                }
-                when (
-                    val result =
-                        CorePhase.run(components, bootstrapConfig, coreConfig, databaseKey, context)
-                ) {
-                    is Outcome.Ok -> publish(result.value)
-                    is Outcome.Err -> failAsync(result.error)
-                }
-            } finally {
-                // The one plaintext buffer: CoreConfig borrowed it, so this clears every reference.
-                databaseKey.fill(0)
+            val databaseKey: ByteArray = when (
+                val result = KeystorePhase.run(config, components.dispatchers.io, keyHolder)
+            ) {
+                is Outcome.Ok -> result.value
+                is Outcome.Err -> return failAsync(result.error)
+            }
+            when (val result = NativeLibraryPhase.run()) {
+                is Outcome.Ok -> Unit
+                is Outcome.Err -> return failAsync(result.error)
+            }
+            when (
+                val result =
+                    CorePhase.run(components, bootstrapConfig, coreConfig, databaseKey, context)
+            ) {
+                is Outcome.Ok -> publish(result.value)
+                is Outcome.Err -> failAsync(result.error)
             }
         } catch (cancelled: CancellationException) {
             // shutdown() cancelled the scope and has already set the state; never a failure here.
@@ -762,6 +769,9 @@ internal object Bootstrap {
         } catch (_: Exception) {
             // An unexpected phase exception still ends Starting, once, under the monitor.
             failAsync(BootstrapError.CoreStartFailed(ErrorCodes.INTERNAL))
+        } finally {
+            // CoreConfig borrowed the buffer, so this one fill(0) clears every reference to it.
+            keyHolder.get()?.fill(0)
         }
     }
 }
@@ -1484,13 +1494,15 @@ internal object ComponentsPhase : BootstrapPhase {
 Declares KeystorePhase, the first asynchronous start-up phase, which Bootstrap launches on the SDK
 scope once the synchronous phases passed. It obtains the database key through the keystore
 capability's KeyProvider on the injected io dispatcher, which unwraps the Keystore-wrapped key off
-the main thread, and returns the plaintext bytes in BootstrapOutcome<ByteArray>. Bootstrap owns that
-one buffer from then on: CorePhase borrows it for create, and Bootstrap zeroes it in a finally
-whatever happens. An unusable Keystore becomes KeystoreUnavailable, which ends the start-up in
-Failed; the phase writes the one INFO line through SdkLog and never logs a byte of the key.
+the main thread, parks the plaintext bytes in Bootstrap's key holder before its io block returns
+and returns them in BootstrapOutcome<ByteArray>. withContext drops the block's value when
+shutdown() cancels the start-up, so the holder, not the return value, carries the ownership:
+Bootstrap owns that one buffer, CorePhase borrows it for create, and Bootstrap's finally zeroes it
+on every path. An unusable Keystore becomes KeystoreUnavailable, which ends the start-up in Failed;
+the phase writes the one INFO line through SdkLog and never logs a byte of the key.
 
 ## Provides
-- The database key bytes for CorePhase, zeroed by Bootstrap after use
+- The database key bytes for CorePhase, parked in Bootstrap's holder, which Bootstrap zeroes
 - KeystoreUnavailable when the Keystore cannot supply the key
 
 ## Phases
@@ -1517,22 +1529,28 @@ Related_tickets: N/A
 */
 package {project_package}.sdk.bootstrap
 
+import java.util.concurrent.atomic.AtomicReference
+
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.withContext
 
+import {project_package}.sdk.kernel.models.types.results.Outcome
 import {project_package}.sdk.shared.common.api.params.SdkConfig
 
 /**
  * The fifth start-up phase: obtains the database key.
  *
  * Purpose: Obtains the database key through the keystore capability's KeyProvider on the injected
- * io dispatcher, which unwraps the Keystore-wrapped key off the main thread, and returns the
- * plaintext bytes. Bootstrap owns that one buffer from then on: CorePhase borrows it for create,
- * and Bootstrap zeroes it in a finally whatever happens. An unusable Keystore becomes
+ * io dispatcher, which unwraps the Keystore-wrapped key off the main thread, parks the plaintext
+ * bytes in Bootstrap's key holder before the io block returns and returns them too. withContext
+ * drops the block's value when shutdown() cancels the start-up, so the holder carries the
+ * ownership: Bootstrap owns that one buffer, CorePhase borrows it for create, and Bootstrap's
+ * finally zeroes it on every path, a cancelled read included. An unusable Keystore becomes
  * KeystoreUnavailable, which ends the start-up in Failed; the phase never logs a byte of the key.
  *
  * Responsibilities:
  * - Obtain the database key through KeyProvider, inside withContext(io)
+ * - Park the key in Bootstrap's holder before the io block returns
  * - Report an unusable Keystore
  *
  * Properties: `phaseName`, the stable diagnostic name of the phase; the object keeps no other state
@@ -1552,8 +1570,8 @@ import {project_package}.sdk.shared.common.api.params.SdkConfig
  *
  * Created_on: 9th-Dec-2026
  * Created_by: Rusty
- * Updated_on: N/A
- * Updated_by: N/A
+ * Updated_on: 9th-Dec-2026
+ * Updated_by: Rusty
  * Reviewed_by: Tech Lead
  * Review_date: N/A
  * Domain_expert: Product Owner
@@ -1563,11 +1581,19 @@ internal object KeystorePhase : BootstrapPhase {
     /** "keystore", the phase's diagnostic name. */
     public override val phaseName: String = "keystore"
 
-    /** Obtains the database key on `io`, the SDK scope's io dispatcher; Bootstrap zeroes it. */
+    /** Reads the database key on `io` into Bootstrap's `keyHolder`, which Bootstrap zeroes. */
     public suspend fun run(
         config: SdkConfig,
         io: CoroutineDispatcher,
-    ): BootstrapOutcome<ByteArray> = withContext(io) { ... }
+        keyHolder: AtomicReference<ByteArray?>,
+    ): BootstrapOutcome<ByteArray> = withContext(io) {
+        // The KeyProvider read: an Err is KeystoreUnavailable, and no byte of the key is logged.
+        val read: BootstrapOutcome<ByteArray> = ...
+        // Security rule: parked in the caller's holder before this block returns, because
+        // withContext drops the block's value when shutdown() cancels the start-up.
+        if (read is Outcome.Ok) keyHolder.set(read.value)
+        read
+    }
 }
 
 // android/sdk/runtime/src/main/kotlin/{project_package_path}/sdk/bootstrap/NativeLibraryPhase.kt
