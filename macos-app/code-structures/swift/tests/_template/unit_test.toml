@@ -1368,6 +1368,44 @@ struct PreferenceTransactionTests {
         #expect(logger.entries.count == 1)
     }
 
+    @Test("a fallback reported while a named reader promotes the domain is logged once")
+    func fallbackDuringPromotion() throws {
+        let name = "tests.preferences." + UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: name))
+        defer { defaults.removePersistentDomain(forName: name) }
+        let logger = RecordingLogger()
+        defaults.set(Data([0x01]), forKey: PreferenceKeys.firstRun)
+        do {
+            let injected = UserDefaultsPreferencesRepository(suite: defaults, logger: logger)
+            // The named reader matches the injected domain with a probe write after it read
+            // the registry; the injected reader reports the corrupt key at that write, so the
+            // record lands between the named reader's snapshot and its promotion.
+            let reported = OSAllocatedUnfairLock(initialState: false)
+            let observer = NotificationCenter.default.addObserver(
+                forName: UserDefaults.didChangeNotification, object: nil, queue: nil,
+            ) { _ in
+                let first = reported.withLock { done in
+                    let first = !done
+                    done = true
+                    return first
+                }
+                if first { _ = injected.value }
+            }
+            defer { NotificationCenter.default.removeObserver(observer) }
+            let named = try #require(
+                UserDefaultsPreferencesRepository(suiteName: name, logger: logger)
+            )
+            #expect(reported.withLock { $0 })
+            #expect(logger.entries.count == 1)
+            withExtendedLifetime((injected, named)) {}
+        }
+        let reopened = try #require(
+            UserDefaultsPreferencesRepository(suiteName: name, logger: logger)
+        )
+        #expect(reopened.value.firstRun)
+        #expect(logger.entries.count == 1)
+    }
+
     @Test("a standalone store publishes its fallback after releasing the transaction")
     func standaloneFrameDiagnostic() throws {
         let name = "tests.preferences." + UUID().uuidString

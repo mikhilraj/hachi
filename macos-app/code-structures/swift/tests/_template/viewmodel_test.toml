@@ -337,6 +337,66 @@ struct RenewalDetailViewModelTests {
         #expect(model.state == .loading)
     }
 
+    @Test("a load from an already cancelled task leaves the live read to assign its review")
+    func preCancelledLoadKeepsTheLiveRead() async throws {
+        let gate = ReadGate()
+        let reads = ReadCount()
+        let review = try review()
+        let surface = RenewalDetailSource(approvals: FakeApprovals())
+        let model = model(
+            RenewalDetailSource(
+                read: { _ in
+                    await reads.record()
+                    await gate.read()
+                    return review
+                },
+                approve: surface.approve,
+                deny: surface.deny,
+            )
+        )
+        let live = Task { await model.load() }
+        while await !gate.isHolding() {
+            await Task.yield()
+        }
+        await Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            await model.load()
+        }.value
+        await gate.release()
+        await live.value
+        #expect(await reads.count == 1)
+        guard case .review(_, false) = model.state else {
+            Issue.record("Expected the live read's unacknowledged review")
+            return
+        }
+    }
+
+    @Test("an error that is not an SdkError shows the generic text with Report and logs once")
+    func unexpectedReadErrorLogsOnce() async {
+        let logger = RecordingLogger()
+        let model = RenewalDetailViewModel(
+            id: id,
+            source: RenewalDetailSource(
+                read: { _ in throw URLError(.cannotDecodeContentData) },
+                approve: { _ in throw CancellationError() },
+                deny: { _ in throw CancellationError() },
+            ),
+            mapper: mapper(),
+            messages: ErrorMessageMapper(),
+            logger: logger,
+        )
+        var effects = model.effects().makeAsyncIterator()
+        await model.load()
+        #expect(model.state == .failed(
+            message: CoreUIStrings.genericError,
+            retryable: false,
+            unknownCode: true,
+        ))
+        #expect(logger.entries.map(\\.event) == [.featureActionFailed])
+        await model.onEvent(.reportClicked)
+        #expect(await effects.next() == .report(nil))
+    }
+
     @Test("an authentication refusal raises sign-in", arguments: [
         ErrorCodes.unauthenticated, ErrorCodes.tokenExpired,
     ])
@@ -1268,6 +1328,66 @@ struct RenewalDetailViewModelTests {
         #expect(model.state == .loading)
     }
 
+    @Test("a load from an already cancelled task leaves the live read to assign its review")
+    func preCancelledLoadKeepsTheLiveRead() async throws {
+        let gate = ReadGate()
+        let reads = ReadCount()
+        let review = try review()
+        let surface = RenewalDetailSource(approvals: FakeApprovals())
+        let model = model(
+            RenewalDetailSource(
+                read: { _ in
+                    await reads.record()
+                    await gate.read()
+                    return review
+                },
+                approve: surface.approve,
+                deny: surface.deny,
+            )
+        )
+        let live = Task { await model.load() }
+        while await !gate.isHolding() {
+            await Task.yield()
+        }
+        await Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            await model.load()
+        }.value
+        await gate.release()
+        await live.value
+        #expect(await reads.count == 1)
+        guard case .review(_, false) = model.state else {
+            Issue.record("Expected the live read's unacknowledged review")
+            return
+        }
+    }
+
+    @Test("an error that is not an SdkError shows the generic text with Report and logs once")
+    func unexpectedReadErrorLogsOnce() async {
+        let logger = RecordingLogger()
+        let model = RenewalDetailViewModel(
+            id: id,
+            source: RenewalDetailSource(
+                read: { _ in throw URLError(.cannotDecodeContentData) },
+                approve: { _ in throw CancellationError() },
+                deny: { _ in throw CancellationError() },
+            ),
+            mapper: mapper(),
+            messages: ErrorMessageMapper(),
+            logger: logger,
+        )
+        var effects = model.effects().makeAsyncIterator()
+        await model.load()
+        #expect(model.state == .failed(
+            message: CoreUIStrings.genericError,
+            retryable: false,
+            unknownCode: true,
+        ))
+        #expect(logger.entries.map(\\.event) == [.featureActionFailed])
+        await model.onEvent(.reportClicked)
+        #expect(await effects.next() == .report(nil))
+    }
+
     @Test("an authentication refusal raises sign-in", arguments: [
         ErrorCodes.unauthenticated, ErrorCodes.tokenExpired,
     ])
@@ -1586,6 +1706,251 @@ struct RenewalDetailViewModelTests {
     @MainActor
     private final class EffectHistory {
         var entries: [String] = []
+    }
+}
+"""
+
+history_tests_example = """
+//
+// # Renewal History View Model Tests
+// The read-only history window's states and its SDK error contract.
+//
+// ## Provides
+// - `RenewalHistoryViewModelTests`: a loaded count and the empty state; an `UNAUTHENTICATED` or
+//   `TOKEN_EXPIRED` read raises sign-in and logs once; an unknown retryable code offers Retry and
+//   Report and logs once; a known retryable code offers Retry only; the injected table's override
+//   keeps its text; an ordinary error shows the generic text with Report; a cancelled or an
+//   already cancelled read changes nothing; the desk's failed snapshot reaches the model through
+//   the feature's dependencies
+//
+// ## Related Files
+// - `../../../Sources/{Project}Feature{Feature}/ViewModels/RenewalHistoryViewModel.swift`: the
+//   model
+// - `../../../Sources/{Project}Feature{Feature}/Dependencies/RenewalsDependencies.swift`: the
+//   history read and the factory
+//
+// ## Architecture Layer: Testing (feature)
+// ## Bounded Context: renewals
+// ## Swift Package: {Project}Feature{Feature}Tests
+// ## Team: AI Developer
+//
+// Created_on: 11th-Dec-2026
+// Created_by: Rusty
+// Updated_on: N/A
+// Updated_by: N/A
+// Reviewed_by: Tech Lead
+// Review_date: N/A
+// Domain_expert: Product Owner
+// Related_tickets: N/A
+//
+@testable import {Project}Feature{Feature}
+import Foundation
+import Testing
+import {Project}CoreCommon
+import {Project}CorePreferences
+import {Project}CoreTesting
+import {Project}CoreUI
+import {Project}Sdk
+
+@Suite("Renewal history view model")
+@MainActor
+struct RenewalHistoryViewModelTests {
+    /// The reads a model made and the shell callbacks it raised.
+    private final class Calls {
+        var reads: Int = 0
+        var signIn: Int = 0
+        var reports: [CorrelationId?] = []
+    }
+
+    private let count = UiText.plain("Renewed twice")
+
+    private func loanId() throws -> LoanId {
+        try #require(LoanId(rawValue: "LN-1042"))
+    }
+
+    private func model(
+        read: @escaping @MainActor (LoanId) async throws -> UiText?,
+        messages: ErrorMessageMapper = ErrorMessageMapper(),
+        logger: RecordingLogger,
+        calls: Calls,
+    ) throws -> RenewalHistoryViewModel {
+        RenewalHistoryViewModel(
+            loanId: try loanId(),
+            read: read,
+            messages: messages,
+            logger: logger,
+            callbacks: RenewalsCallbacks(
+                onBack: {},
+                onSignInRequired: { calls.signIn += 1 },
+                onReport: { calls.reports.append($0) },
+            ),
+        )
+    }
+
+    @Test("a loaded read shows the count, and a desk without the loan shows the empty state")
+    func loadedAndEmpty() async throws {
+        let count = count
+        let loaded = try model(read: { _ in count }, logger: RecordingLogger(), calls: Calls())
+        await loaded.load()
+        #expect(loaded.state == .loaded(count))
+        let empty = try model(read: { _ in nil }, logger: RecordingLogger(), calls: Calls())
+        await empty.load()
+        #expect(empty.state == .empty)
+    }
+
+    @Test("an authentication refusal raises sign-in once and logs once", arguments: [
+        ErrorCodes.unauthenticated, ErrorCodes.tokenExpired,
+    ])
+    func authenticationRefusalRaisesSignIn(code: ErrorCode) async throws {
+        let logger = RecordingLogger()
+        let calls = Calls()
+        let model = try model(
+            read: { _ in throw SdkError.codeRefused(code: code) },
+            logger: logger,
+            calls: calls,
+        )
+        await model.load()
+        #expect(model.state == .loading)
+        #expect(calls.signIn == 1)
+        #expect(logger.entries.map(\\.event) == [.featureActionFailed])
+        model.report()
+        #expect(calls.reports.isEmpty)
+    }
+
+    @Test("an unknown retryable code offers Retry and Report and logs once", arguments: [
+        "CODE_FROM_A_NEWER_RELEASE", "UNKNOWN", "offline",
+    ])
+    func unknownRetryableCodeReports(raw: String) async throws {
+        let unknown = ErrorCode(raw)
+        #expect(!ErrorMessageMapper().knows(unknown))
+        let logger = RecordingLogger()
+        let calls = Calls()
+        let model = try model(
+            read: { _ in throw SdkError.unavailable(code: unknown) },
+            logger: logger,
+            calls: calls,
+        )
+        await model.load()
+        #expect(model.state == .failed(
+            message: CoreUIStrings.genericError,
+            retryable: true,
+            unknownCode: true,
+        ))
+        #expect(logger.entries.map(\\.event) == [.featureActionFailed])
+        #expect(calls.signIn == 0)
+        model.report()
+        #expect(calls.reports == [nil])
+    }
+
+    @Test("a known retryable code offers Retry without Report, and Retry reads again")
+    func knownRetryableCodeRetries() async throws {
+        let calls = Calls()
+        let count = count
+        let model = try model(
+            read: { _ in
+                calls.reads += 1
+                guard calls.reads > 1 else {
+                    throw SdkError.unavailable(code: ErrorCodes.backendUnavailable)
+                }
+                return count
+            },
+            logger: RecordingLogger(),
+            calls: calls,
+        )
+        await model.load()
+        #expect(model.state == .failed(
+            message: UiText("error_backend_unavailable", bundle: CoreUIStrings.bundle),
+            retryable: true,
+            unknownCode: false,
+        ))
+        #expect(!model.state.offersReport)
+        await model.load()
+        #expect(calls.reads == 2)
+        #expect(model.state == .loaded(count))
+    }
+
+    @Test("the injected table's override names the failure in the feature's own words")
+    func injectedTableOverride() async throws {
+        let override = UiText.plain("The renewal history is offline")
+        let model = try model(
+            read: { _ in throw SdkError.unavailable(code: ErrorCodes.backendUnavailable) },
+            messages: ErrorMessageMapper(overrides: [ErrorCodes.backendUnavailable: override]),
+            logger: RecordingLogger(),
+            calls: Calls(),
+        )
+        await model.load()
+        #expect(model.state == .failed(message: override, retryable: true, unknownCode: false))
+    }
+
+    @Test("an error that is not an SdkError shows the generic text with Report and logs once")
+    func unexpectedErrorReports() async throws {
+        let logger = RecordingLogger()
+        let calls = Calls()
+        let model = try model(
+            read: { _ in throw URLError(.cannotDecodeContentData) },
+            logger: logger,
+            calls: calls,
+        )
+        await model.load()
+        #expect(model.state == .failed(
+            message: CoreUIStrings.genericError,
+            retryable: false,
+            unknownCode: true,
+        ))
+        #expect(logger.entries.map(\\.event) == [.featureActionFailed])
+        model.report()
+        #expect(calls.reports == [nil])
+    }
+
+    @Test("a cancelled read and a read from an already cancelled task change nothing")
+    func cancelledReadsChangeNothing() async throws {
+        let logger = RecordingLogger()
+        let calls = Calls()
+        let model = try model(
+            read: { _ in
+                withUnsafeCurrentTask { $0?.cancel() }
+                throw SdkError.codeRefused(code: ErrorCodes.unauthenticated)
+            },
+            logger: logger,
+            calls: calls,
+        )
+        await Task { await model.load() }.value
+        await Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            await model.load()
+        }.value
+        #expect(model.state == .loading)
+        #expect(calls.signIn == 0)
+        #expect(logger.entries.isEmpty)
+    }
+
+    @Test("the desk's failed snapshot reaches the model through the feature's dependencies")
+    func failedDeskThroughDependencies() async throws {
+        let loans = FakeLoans()
+        await loans.setDesk(.failed(.codeRefused(code: ErrorCodes.tokenExpired)))
+        let logger = RecordingLogger()
+        let calls = Calls()
+        let dependencies = RenewalsDependencies(
+            renewal: FakeApprovals(),
+            loans: loans,
+            locale: Locale(identifier: "en_GB"),
+            sdkState: .fixed(.ready),
+            preferences: FakePreferencesRepository(),
+            bookmarks: FakeBookmarkStore(),
+            messages: ErrorMessageMapper(),
+            logger: logger,
+        )
+        let model = dependencies.makeHistoryViewModel(
+            loanId: try loanId(),
+            callbacks: RenewalsCallbacks(
+                onBack: {},
+                onSignInRequired: { calls.signIn += 1 },
+            ),
+        )
+        await model.load()
+        #expect(model.state == .loading)
+        #expect(calls.signIn == 1)
+        #expect(logger.entries.map(\\.event) == [.featureActionFailed])
     }
 }
 """
@@ -1991,9 +2356,14 @@ sign_in_tests_example = """
 //   the error table's text; a call cancelled in flight changes nothing; Send a new code returns
 //   to the number; both Settings destinations render the Settings page, Report's at its support
 //   section
+// - `DeviceControlSettingsTests`: the Settings device-control row for every gate state, no row in a
+//   build or on a Mac without device control, the MAS build included, both languages' rows and the
+//   consent request
 //
 // ## Related Files
 // - `../../../Sources/{Project}FeaturePreferences/ViewModels/SignInViewModel.swift`: the model
+// - `../../../Sources/{Project}FeaturePreferences/Windows/SettingsRoute.swift`: the device-control
+//   row
 //
 // ## Architecture Layer: Testing (feature)
 // ## Bounded Context: preferences
@@ -2011,6 +2381,7 @@ sign_in_tests_example = """
 //
 @testable import {Project}FeaturePreferences
 import Foundation
+import SwiftUI
 import Testing
 import {Project}CoreCommon
 import {Project}CoreTesting
@@ -2162,6 +2533,7 @@ struct SignInViewModelTests {
                 for: destination,
                 dependencies: dependencies,
                 callbacks: PreferencesCallbacks(),
+                capability: .initial,
             )
             let settings = try #require(view as? SettingsRoute)
             #expect(settings.destination == destination)
@@ -2212,6 +2584,87 @@ struct SignInViewModelTests {
         func openSystemSettingsLoginItems() {}
         func exportRedactedLogs() -> RedactedLogBundle { .init(lines: [], dropped: 0) }
         func log(_ entry: HostLogEntry) {}
+    }
+}
+
+@Suite("Settings device control")
+@MainActor
+struct DeviceControlSettingsTests {
+    @Test("each gate state has its own row, and a build or SDK without device control has none")
+    func rowPerGateState() {
+        #expect(DeviceControlSettingsRow(.buildDisabled) == nil)
+        #expect(DeviceControlSettingsRow(.sdkUnsupported) == nil)
+        #expect(DeviceControlSettingsRow(.notDetermined) == .consent)
+        #expect(DeviceControlSettingsRow(.denied) == .denied)
+        #expect(DeviceControlSettingsRow(.restricted) == .restricted)
+        #expect(DeviceControlSettingsRow(nil) == .enabled)
+        #expect(DeviceControlSettingsRow.consent.action == .reviewConsent)
+        #expect(DeviceControlSettingsRow.denied.action == .openSystemSettings)
+        #expect(DeviceControlSettingsRow.enabled.action == .openSystemSettings)
+        #expect(DeviceControlSettingsRow.restricted.action == nil)
+        #expect(DeviceControlSettingsRow.restricted.actionLabel == nil)
+        for row in [DeviceControlSettingsRow.consent, .denied, .enabled] {
+            #expect(row.actionLabel != nil)
+        }
+    }
+
+    @Test("the MAS build renders no device-control row, even when the SDK and permission allow it")
+    func masBuildRendersNothing() {
+        let mas = {Project}CoreCommon.CapabilitySnapshot(
+            buildEnabled: [],
+            sdkCapabilities: [.appControl],
+            permission: .granted,
+        )
+        let reason = DeviceControlGate.reason(mas)
+        #expect(reason == .buildDisabled)
+        #expect(Self.size(of: reason) == .zero)
+        #expect(Self.size(of: .sdkUnsupported) == .zero)
+        let shown: [CapabilityOffReason?] = [.notDetermined, .denied, .restricted, nil]
+        for reason in shown {
+            let size = Self.size(of: reason)
+            #expect(size.width > 0 && size.height > 0)
+        }
+    }
+
+    @Test("every device-control text has its own preferences catalog row in both languages")
+    func catalogIsComplete() {
+        let rows: [DeviceControlSettingsRow] = [.consent, .denied, .restricted, .enabled]
+        let texts = [DeviceControlSettingsRow.title] + rows.map(\\.message)
+            + rows.compactMap(\\.actionLabel)
+        #expect(texts.count == 8)
+        for text in texts {
+            guard case .resource(let resource) = text else {
+                Issue.record("a device-control label must be a catalog entry")
+                continue
+            }
+            let key = resource.key
+            let english = text.string(in: Locale(identifier: "en"))
+            let welsh = text.string(in: Locale(identifier: "cy"))
+            #expect(english != key, "\\(key) has no English row")
+            #expect(welsh != key && welsh != english, "\\(key) has no Welsh row")
+        }
+    }
+
+    @Test("Review asks the shell for the consent and no other row action does")
+    func reviewRequestsTheConsent() {
+        var requests = 0
+        let section = DeviceControlSection(
+            reason: .notDetermined,
+            onReviewConsent: { requests += 1 },
+        )
+        section.perform(.reviewConsent)
+        #expect(requests == 1)
+        let pane = SystemSettingsLauncher.url(for: .deviceControl)
+        #expect(pane?.scheme == "x-apple.systempreferences")
+    }
+
+    /// The size the row renders at; zero when it renders nothing.
+    private static func size(of reason: CapabilityOffReason?) -> CGSize {
+        let renderer = ImageRenderer(
+            content: DeviceControlSection(reason: reason, onReviewConsent: {}),
+        )
+        guard let image = renderer.cgImage else { return .zero }
+        return CGSize(width: image.width, height: image.height)
     }
 }
 """

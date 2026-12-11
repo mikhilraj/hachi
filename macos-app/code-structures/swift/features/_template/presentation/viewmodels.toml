@@ -21,7 +21,7 @@ model owns no navigation: an effect tells the Route what to do, and the Route de
 view and no AppKit type, so a test drives it without a renderer.
 """
 swift_type = "final class with @Observable and @MainActor"
-file_pattern = "{Screen}ViewModel.swift"
+file_pattern = "{Screen}ViewModel.swift; {Feature}HistoryViewModel.swift for the read-only history"
 source_set = "main"
 
 [formatting]
@@ -46,7 +46,7 @@ enum has no `default`, so a new intent is a compile error.
 
 [template]
 access = "internal"
-name_pattern = "{Screen}ViewModel"
+name_pattern = "{Screen}ViewModel, {Feature}HistoryUiState, {Feature}HistoryViewModel"
 mutability = "mutable state behind private(set)"
 body = """
 @Observable @MainActor
@@ -99,6 +99,7 @@ final class {Screen}ViewModel {
     }
 
     func load() async {
+        guard !Task.isCancelled else { return }
         guard !state.isSubmitting, !state.isOutcome else { return }
         readGeneration += 1
         let generation = readGeneration
@@ -176,13 +177,101 @@ final class {Screen}ViewModel {
 
     private func fail(_ error: Error, event: LogEvents) {
         guard let sdkError = error as? SdkError else {
-            state = .failed(message: CoreUIStrings.genericError, retryable: false)
+            logger.log(event, [])
+            state = .failed(
+                message: CoreUIStrings.genericError,
+                retryable: false,
+                unknownCode: true,
+            )
             return
         }
         logger.log(event, [.errorCode(sdkError.code)])
         if sdkError.code == ErrorCodes.unauthenticated || sdkError.code == ErrorCodes.tokenExpired {
             state = .loading
             emit(.signInRequired)
+            return
+        }
+        state = .failed(
+            message: messages.map(sdkError),
+            retryable: sdkError.retryable,
+            unknownCode: !messages.knows(sdkError.code),
+        )
+    }
+}
+
+nonisolated enum {Feature}HistoryUiState: Equatable, Sendable {
+    case loading
+    case loaded(UiText)
+    case empty
+    case failed(message: UiText, retryable: Bool, unknownCode: Bool)
+
+    var offersReport: Bool {
+        guard case .failed(_, let retryable, let unknownCode) = self else { return false }
+        return !retryable || unknownCode
+    }
+}
+
+@Observable @MainActor
+final class {Feature}HistoryViewModel {
+    private(set) var state: {Feature}HistoryUiState = .loading
+
+    private let loanId: LoanId
+    private let read: @MainActor (LoanId) async throws -> UiText?
+    private let messages: ErrorMessageMapper
+    private let logger: Logger
+    private let callbacks: {Feature}Callbacks
+
+    @ObservationIgnored private var readGeneration = 0
+
+    init(
+        loanId: LoanId,
+        read: @escaping @MainActor (LoanId) async throws -> UiText?,
+        messages: ErrorMessageMapper,
+        logger: Logger,
+        callbacks: {Feature}Callbacks,
+    ) {
+        self.loanId = loanId
+        self.read = read
+        self.messages = messages
+        self.logger = logger
+        self.callbacks = callbacks
+    }
+
+    func load() async {
+        guard !Task.isCancelled else { return }
+        readGeneration += 1
+        let generation = readGeneration
+        do {
+            let count = try await read(loanId)
+            guard !Task.isCancelled, generation == readGeneration else { return }
+            state = count.map({Feature}HistoryUiState.loaded) ?? .empty
+        } catch {
+            guard !Task.isCancelled, !(error is CancellationError),
+                generation == readGeneration
+            else { return }
+            fail(error)
+        }
+    }
+
+    func report() {
+        guard state.offersReport else { return }
+        callbacks.onReport(nil)
+    }
+
+    private func fail(_ error: Error) {
+        guard let sdkError = error as? SdkError else {
+            logger.log(.featureActionFailed, [])
+            state = .failed(
+                message: CoreUIStrings.genericError,
+                retryable: false,
+                unknownCode: true,
+            )
+            return
+        }
+        logger.log(.featureActionFailed, [.errorCode(sdkError.code)])
+        if sdkError.code == ErrorCodes.unauthenticated || sdkError.code == ErrorCodes.tokenExpired {
+            state = .loading
+            callbacks.onSignInRequired()
             return
         }
         state = .failed(
@@ -215,7 +304,10 @@ its expected origin, or a payment-app URI with its expected package.
 its main-actor action. Both subscribe to the same `EffectQueue`: each replaces its predecessor
 and receives the effects the previous collector left unclaimed. The injected
 fields are `private let` and typed as the surface protocol, the error table and the logger; no field
-is optional and no field is a singleton.
+is optional and no field is a singleton. The read-only history window has its own small model in
+its own file, `{Feature}HistoryViewModel`: it reads one loan's renewal count and maps a failed read
+through the same error contract, so an authentication refusal raises sign-in, a retryable error
+offers Retry, an unknown code offers Report and every failure logs once.
 """
 
 [attributes]
@@ -263,7 +355,7 @@ name = "load"
 visibility = "internal"
 signature = "func load() async"
 returns = "Void"
-notes = "Reads the surface once and moves state to review (unacknowledged), decided(status), expired, unsupported, empty or failed; it does nothing while a decision is in flight or an outcome is shown, only the newest read assigns, and a cancelled read leaves the state untouched, whichever error it threw."
+notes = "Reads the surface once and moves state to review (unacknowledged), decided(status), expired, unsupported, empty or failed; it does nothing while a decision is in flight or an outcome is shown, a load whose task is already cancelled returns before it takes a generation, so it never outdates a live read, only the newest read assigns, and a cancelled read leaves the state untouched, whichever error it threw."
 
 [[methods.common]]
 name = "isCurrentRead"
@@ -284,7 +376,7 @@ name = "fail"
 visibility = "private"
 signature = "private func fail(_ error: Error, event: LogEvents)"
 returns = "Void"
-notes = "Maps an SdkError to UiText (or CoreUIStrings.genericError for unexpected errors), logs the originating LogEvents once with structured fields and sets the failed case with the retryable flag and whether the shared table knows the code, so an unknown code offers Report beside Retry; an UNAUTHENTICATED or TOKEN_EXPIRED refusal raises signInRequired instead of a failure text."
+notes = "Maps an SdkError to UiText through the injected table, or an unexpected error to CoreUIStrings.genericError, non-retryable with an unknown code; logs the originating LogEvents once, with the error code when the error has one, and sets the failed case with the retryable flag and whether the table knows the code, so an unknown code offers Report beside Retry; an UNAUTHENTICATED or TOKEN_EXPIRED refusal raises signInRequired instead of a failure text."
 
 [[methods.common]]
 name = "emit"
@@ -327,21 +419,22 @@ exists so a DEBUG UI-test fixture scripts the window without an SDK call.
 
 [concurrency]
 isolation = "@MainActor; a background call is an explicit nonisolated decision"
-cancellation = "the Route's .task cancels the read; a cancelled call returns without reporting an error, only the newest read assigns, a decision whose task was cancelled before it reached the surface sends nothing, a decision invalidates every read in flight, and an interrupted decision emits reconcile so the Route's live effect task re-reads the approval before another decision is enabled"
+cancellation = "the Route's .task cancels the read; a load whose task is already cancelled returns before it takes a generation, a cancelled call returns without reporting an error, only the newest read assigns, a decision whose task was cancelled before it reached the surface sends nothing, a decision invalidates every read in flight, and an interrupted decision emits reconcile so the Route's live effect task re-reads the approval before another decision is enabled"
 sendable = "the class is main-actor isolated; its state value is Sendable"
 notes = """
 Every method is main-actor isolated, and an SDK call is awaited from there; the SDK performs its own
 work off the actor, so awaiting does not block the UI. A long map is the only reason to leave the
 actor, and then the mapping type is `Sendable` and the result returns to the actor before `state` is
-assigned. `load()` calls `Task.checkCancellation()` before the surface call and after it returns, and
-checks the task's cancellation before it maps an error, so a cancelled read that threw does not
-overwrite a newer state; a read generation keeps an older read's late answer from replacing a
-newer one, a decision in flight or a decision outcome. A decision interrupted by cancellation
-never leaves `.submitting`: the model moves to `.loading` and emits `reconcile`, and the Route's
-effect task, alive while the window is mounted, re-reads the authoritative approval before the
-decision controls come back, even when the decision's own task was the one cancelled. The model
-never uses `Task.detached`: a detached task would outlive the Route and could assign after
-disappear.
+assigned. `load()` returns at entry when its task is already cancelled, before it takes a read
+generation, so a cancelled appearance never outdates the read still in flight; it calls
+`Task.checkCancellation()` before the surface call and after it returns, and checks the task's
+cancellation before it maps an error, so a cancelled read that threw does not overwrite a newer
+state; a read generation keeps an older read's late answer from replacing a newer one, a decision in
+flight or a decision outcome. A decision interrupted by cancellation never leaves `.submitting`: the
+model moves to `.loading` and emits `reconcile`, and the Route's effect task, alive while the window
+is mounted, re-reads the authoritative approval before the decision controls come back, even when
+the decision's own task was the one cancelled. The model never uses `Task.detached`: a detached task
+would outlive the Route and could assign after disappear.
 """
 
 [imports]
@@ -409,6 +502,8 @@ files = [
     "one test per event transition with the next state and the one effect",
     "every SdkError path, including retryable, unauthorised and the two terminal codes",
     "the cancellation case leaves the state unchanged, an older read never replaces a decision, and an interrupted decision emits reconcile",
+    "a load from an already cancelled task makes no read and leaves the live read's answer to assign",
+    "an error that is not an SdkError shows the generic text with Report and logs once",
     "a decision queued as its window closed sends nothing, and a read in flight when a decision starts never replaces its failure",
     "a reopened effect collector still receives Close, Report, the hand-off and reconcile after the previous collector was cancelled",
 ]
@@ -508,20 +603,23 @@ import {Project}Sdk
 /// Isolation: `@MainActor`; the surface work is awaited from the main actor and never blocks it.
 ///
 /// Cancellation: the Route's `.task` cancels `load()`; a cancelled read leaves the state as it was,
-/// whichever error it threw. Each read takes a generation, and only the newest read may assign,
-/// never over a decision in flight or a decision outcome, so an older Retry cannot reopen a decided
-/// window; a decision takes a generation too, so a read in flight when it starts never replaces
-/// its outcome or its failure. A decision whose task was cancelled before it reached the source,
-/// such as one queued as the window closed, sends nothing and leaves the review as it was. An
-/// interrupted decision moves to `.loading` and emits `.reconcile`, so the re-read runs in the
-/// Route's live effect task even when the decision's own task was cancelled. Each appearance
-/// starts a fresh collector, which receives every effect its predecessor left unclaimed.
+/// whichever error it threw, and a load whose task was cancelled before it began returns before it
+/// takes a generation, so the read still in flight keeps its answer. Each read takes a generation,
+/// and only the newest read may assign, never over a decision in flight or a decision outcome, so
+/// an older Retry cannot reopen a decided window; a decision takes a generation too, so a read in
+/// flight when it starts never replaces its outcome or its failure. A decision whose task was
+/// cancelled before it reached the source, such as one queued as the window closed, sends nothing
+/// and leaves the review as it was. An interrupted decision moves to `.loading` and emits
+/// `.reconcile`, so the re-read runs in the Route's live effect task even when the decision's own
+/// task was cancelled. Each appearance starts a fresh collector, which receives every effect its
+/// predecessor left unclaimed.
 ///
 /// Error Handling: `RENEWAL_TIME_BOX_ENDED` is `.expired` and `RENEWAL_REQUEST_ALREADY_DECIDED` is
 /// `.alreadyDecided`, never a failure; every other `SdkError` maps through `ErrorMessageMapper`,
 /// `retryable` offers Retry, a non-retryable error or a code the table does not know offers
-/// Report, and the model logs once with the SDK error code. A kind the build cannot present is
-/// `.unsupported`, never a renewal.
+/// Report, and the model logs once with the SDK error code. An error that is not an `SdkError`
+/// shows `CoreUIStrings.genericError` with Report and logs once without a code. A kind the build
+/// cannot present is `.unsupported`, never a renewal.
 ///
 /// Created_on: 5th-Nov-2026
 /// Created_by: Rusty
@@ -590,6 +688,7 @@ final class RenewalDetailViewModel {
     }
 
     func load() async {
+        guard !Task.isCancelled else { return }
         guard !state.isSubmitting, !state.isOutcome else { return }
         readGeneration += 1
         let generation = readGeneration
@@ -680,13 +779,209 @@ final class RenewalDetailViewModel {
 
     private func fail(_ error: Error, event: LogEvents) {
         guard let sdkError = error as? SdkError else {
-            state = .failed(message: CoreUIStrings.genericError, retryable: false)
+            logger.log(event, [])
+            state = .failed(
+                message: CoreUIStrings.genericError,
+                retryable: false,
+                unknownCode: true,
+            )
             return
         }
         logger.log(event, [.errorCode(sdkError.code)])
         if sdkError.code == ErrorCodes.unauthenticated || sdkError.code == ErrorCodes.tokenExpired {
             state = .loading
             emit(.signInRequired)
+            return
+        }
+        state = .failed(
+            message: messages.map(sdkError),
+            retryable: sdkError.retryable,
+            unknownCode: !messages.knows(sdkError.code),
+        )
+    }
+}
+"""
+
+history_output_example = """
+//
+// # Renewal History View Model
+// The read-only renewal history window's state: reads one loan's renewal count and maps a failed
+// read through the SDK error contract.
+//
+// ## Provides
+// - `RenewalHistoryUiState`: the history window's loading, loaded, empty and failed states
+// - `RenewalHistoryViewModel`: the observable model the history Route owns with `@State`
+//
+// ## Related Files
+// - `../Windows/RenewalDetailRoute.swift`: `RenewalHistoryRoute`, which renders this model
+// - `../Dependencies/RenewalsDependencies.swift`: the history read and the factory that builds it
+// - `../Navigation/RenewalsCallbacks.swift`: the sign-in and Report callbacks the model calls
+//
+// ## Architecture Layer: Presentation (feature)
+// ## Bounded Context: renewals
+// ## Swift Package: {Project}Feature{Feature}
+// ## Team: AI Developer
+//
+// Created_on: 11th-Dec-2026
+// Created_by: Rusty
+// Updated_on: N/A
+// Updated_by: N/A
+// Reviewed_by: Tech Lead
+// Review_date: N/A
+// Domain_expert: Product Owner
+// Related_tickets: N/A
+//
+import Foundation
+import Observation
+import {Project}CoreCommon
+import {Project}CoreUI
+import {Project}Sdk
+
+/// The exclusive states of the read-only renewal history window.
+///
+/// Purpose: One case per state the history window can be in: progress until the read answers,
+/// the loan's renewal count, the empty state after a loaded read that does not list the loan, and
+/// a failure with its text, whether Retry is offered and whether the error table knows the code.
+/// A failure never carries a raw `SdkError` or a backend message.
+///
+/// Cases:
+/// - `loading`: the first render, and the state after an authentication refusal
+/// - `loaded(UiText)`: the loan's formatted renewal count
+/// - `empty`: a loaded read that does not list the loan
+/// - `failed(message: UiText, retryable: Bool, unknownCode: Bool)`: the error text, Retry when
+///   retryable, Report when not retryable or the code is unknown
+///
+/// Invariants: one case at a time; no case carries a surface, a view or a raw error.
+///
+/// Initial State: `.loading`, assigned in the view model's declaration.
+///
+/// Created_on: 11th-Dec-2026
+/// Created_by: Rusty
+/// Updated_on: N/A
+/// Updated_by: N/A
+/// Reviewed_by: Tech Lead
+/// Review_date: N/A
+/// Domain_expert: Product Owner
+/// Related_tickets: N/A
+nonisolated enum RenewalHistoryUiState: Equatable, Sendable {
+    case loading
+    case loaded(UiText)
+    case empty
+    case failed(message: UiText, retryable: Bool, unknownCode: Bool)
+
+    /// Whether the state offers Report: a failure that is not retryable or whose code is unknown.
+    var offersReport: Bool {
+        guard case .failed(_, let retryable, let unknownCode) = self else { return false }
+        return !retryable || unknownCode
+    }
+}
+
+/// The read-only renewal history model.
+///
+/// Purpose: Reads one loan's renewal count through the history read the feature's dependencies
+/// pass in and moves the window from progress to the count, the empty state or a failure. A failed
+/// read follows the SDK error contract the detail window follows, so the history window always
+/// offers a way back: sign-in after an authentication refusal, Retry for a retryable error and
+/// Report for one that is not retryable or whose code the table does not know.
+///
+/// UI State: `RenewalHistoryUiState`, starting at `.loading`; the Route reads `state` and never a
+/// second property for the same fact.
+///
+/// Events Handled:
+/// - `load()`: reads the count once; the Route's `.task` and Retry call it
+/// - `report()`: hands a failure that offers Report to the shell's support route
+///
+/// Effects Emitted:
+/// - none: the model calls the shell's `onSignInRequired` and `onReport` callbacks directly
+///
+/// Surfaces Used: the read `RenewalsDependencies.history(for:)` supplies, which awaits the first
+/// loaded snapshot of `Loans.desk` once per load.
+///
+/// Isolation: `@MainActor`; the read is awaited from the main actor and never blocks it.
+///
+/// Cancellation: the Route's `.task` cancels `load()`. A load whose task is already cancelled
+/// returns before it takes a generation, a cancelled read leaves the state as it was, whichever
+/// error it threw, and only the newest read assigns, so a Retry's late answer never replaces a
+/// newer one.
+///
+/// Error Handling: `UNAUTHENTICATED` and `TOKEN_EXPIRED` log once with the code, return the window
+/// to `.loading` and call `onSignInRequired`; every other `SdkError` logs once with its code and
+/// becomes `.failed` through the injected `ErrorMessageMapper`, with `retryable` from the error
+/// and `unknownCode` when the table does not know the code; an error that is not an `SdkError`
+/// logs once without a code and shows `CoreUIStrings.genericError` with Report.
+///
+/// Created_on: 11th-Dec-2026
+/// Created_by: Rusty
+/// Updated_on: N/A
+/// Updated_by: N/A
+/// Reviewed_by: Tech Lead
+/// Review_date: N/A
+/// Domain_expert: Product Owner
+/// Related_tickets: N/A
+@Observable @MainActor
+final class RenewalHistoryViewModel {
+    private(set) var state: RenewalHistoryUiState = .loading
+
+    private let loanId: LoanId
+    private let read: @MainActor (LoanId) async throws -> UiText?
+    private let messages: ErrorMessageMapper
+    private let logger: Logger
+    private let callbacks: RenewalsCallbacks
+
+    @ObservationIgnored private var readGeneration = 0
+
+    init(
+        loanId: LoanId,
+        read: @escaping @MainActor (LoanId) async throws -> UiText?,
+        messages: ErrorMessageMapper,
+        logger: Logger,
+        callbacks: RenewalsCallbacks,
+    ) {
+        self.loanId = loanId
+        self.read = read
+        self.messages = messages
+        self.logger = logger
+        self.callbacks = callbacks
+    }
+
+    /// Reads the loan's renewal count once and assigns only while it is the newest read.
+    func load() async {
+        guard !Task.isCancelled else { return }
+        readGeneration += 1
+        let generation = readGeneration
+        do {
+            let count = try await read(loanId)
+            guard !Task.isCancelled, generation == readGeneration else { return }
+            state = count.map(RenewalHistoryUiState.loaded) ?? .empty
+        } catch {
+            guard !Task.isCancelled, !(error is CancellationError),
+                generation == readGeneration
+            else { return }
+            fail(error)
+        }
+    }
+
+    /// Hands a failure that offers Report to the shell; every other state ignores the intent.
+    func report() {
+        guard state.offersReport else { return }
+        callbacks.onReport(nil)
+    }
+
+    /// Logs one failed read and shows its text, or raises sign-in for an authentication refusal.
+    private func fail(_ error: Error) {
+        guard let sdkError = error as? SdkError else {
+            logger.log(.featureActionFailed, [])
+            state = .failed(
+                message: CoreUIStrings.genericError,
+                retryable: false,
+                unknownCode: true,
+            )
+            return
+        }
+        logger.log(.featureActionFailed, [.errorCode(sdkError.code)])
+        if sdkError.code == ErrorCodes.unauthenticated || sdkError.code == ErrorCodes.tokenExpired {
+            state = .loading
+            callbacks.onSignInRequired()
             return
         }
         state = .failed(

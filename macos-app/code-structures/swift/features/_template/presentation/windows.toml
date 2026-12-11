@@ -139,44 +139,60 @@ struct {Feature}ListRoute: View {
 }
 
 struct {Feature}HistoryRoute: View {
-    let loanId: LoanId
-    let dependencies: {Feature}Dependencies
-    let callbacks: {Feature}Callbacks
+    @State private var model: {Feature}HistoryViewModel
+    @State private var events = EventTasks()
 
-    private enum Phase: Equatable {
-        case loading
-        case loaded(UiText)
-        case empty
-        case failed
+    @SwiftUI.Environment(\\.theme) private var theme
+
+    init(
+        loanId: LoanId,
+        dependencies: {Feature}Dependencies,
+        callbacks: {Feature}Callbacks,
+    ) {
+        _model = State(
+            initialValue: dependencies.makeHistoryViewModel(
+                loanId: loanId,
+                callbacks: callbacks,
+            ),
+        )
     }
 
-    @State private var phase: Phase = .loading
-
     var body: some View {
+        let model = self.model
+        let events = self.events
         Group {
-            switch phase {
+            switch model.state {
             case .loading:
                 ProgressView()
             case .loaded(let count):
                 Text(count)
             case .empty:
                 {Screen}EmptyState()
-            case .failed:
-                Text(CoreUIStrings.genericError)
+            case .failed(let message, let retryable, _):
+                VStack(spacing: theme.spacing.sm) {
+                    Text(message)
+                    HStack(spacing: theme.spacing.sm) {
+                        if retryable {
+                            {Project}Button(role: .secondary, action: {
+                                events.run { await model.load() }
+                            }) {
+                                Text(CoreUIStrings.retry)
+                            }
+                        }
+                        if model.state.offersReport {
+                            {Project}Button(role: .secondary, action: { model.report() }) {
+                                Text(CoreUIStrings.report)
+                            }
+                        }
+                    }
+                }
+                .padding(theme.spacing.lg)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .task(id: loanId) { await read() }
-    }
-
-    private func read() async {
-        do {
-            let count = try await dependencies.history(for: loanId)
-            phase = count.map(Phase.loaded) ?? .empty
-        } catch {
-            guard !Task.isCancelled, !(error is CancellationError) else { return }
-            phase = .failed
-        }
+        .task { await model.load() }
+        .onAppear { events.open() }
+        .onDisappear { events.close() }
     }
 }
 
@@ -771,7 +787,8 @@ output_example = """
 //
 // ## Related Files
 // - `../ViewModels/RenewalDetailViewModel.swift`: the state and intent entry point
-// - `../Dependencies/RenewalsDependencies.swift`: the history read the history route awaits
+// - `../ViewModels/RenewalHistoryViewModel.swift`: the history route's state and error handling
+// - `../Dependencies/RenewalsDependencies.swift`: the factory of both models and the history read
 // - `../Constants/RenewalsTags.swift`: the identifiers the review controls carry
 // - `../Constants/RenewalsPresentationConstants.swift`: the hold duration the controls use
 // - `../State/RenewalDetailUiState.swift`: the state this file renders
@@ -940,10 +957,24 @@ struct RenewalDetailRoute: View {
 
 /// Renders one loan's read-only renewal history when routed from `.history(LoanId)`.
 ///
-/// Purpose: Reads the loan's renewal count once through `RenewalsDependencies.history(for:)`
-/// and shows it; it shows progress until the read answers, the empty state only after a loaded
-/// read that does not list the loan, and the generic error after a failed read. It offers no
-/// decision control: the history is read-only across kinds.
+/// Purpose: The stateful history window. It creates `RenewalHistoryViewModel` from the loan id,
+/// the feature dependencies and the shell's callbacks, starts its read in `.task` and renders the
+/// model's state: progress until the read answers, the count, the empty state only after a loaded
+/// read that does not list the loan, or the failure's text with Retry when the error is retryable
+/// and Report when it is not or when its code is unknown. An authentication refusal raises the
+/// shell's sign-in through the model. It offers no decision control: the history is read-only
+/// across kinds.
+///
+/// Parameters:
+/// - `loanId: LoanId`: the loan whose renewals the window reads
+/// - `dependencies: RenewalsDependencies`: the history read, the error table and the logger
+/// - `callbacks: RenewalsCallbacks`: the sign-in and Report navigation the model calls
+///
+/// Concurrency: main-actor isolated; the first read runs in `.task`, which ends with the view, and
+/// each Retry runs in its own `EventTasks` task, which the sink cancels on disappearance.
+///
+/// Strings & Tokens: `renewals_detail_empty`, `CoreUIStrings.retry`, `CoreUIStrings.report` and
+/// the failure text the model maps; tokens `theme.spacing.sm`, `theme.spacing.lg`.
 ///
 /// Created_on: 5th-Nov-2026
 /// Created_by: Rusty
@@ -954,45 +985,60 @@ struct RenewalDetailRoute: View {
 /// Domain_expert: Product Owner
 /// Related_tickets: N/A
 struct RenewalHistoryRoute: View {
-    let loanId: LoanId
-    let dependencies: RenewalsDependencies
-    let callbacks: RenewalsCallbacks
+    @State private var model: RenewalHistoryViewModel
+    @State private var events = EventTasks()
 
-    /// The read's progress, a local fact of this read-only window.
-    private enum Phase: Equatable {
-        case loading
-        case loaded(UiText)
-        case empty
-        case failed
+    @SwiftUI.Environment(\\.theme) private var theme
+
+    init(
+        loanId: LoanId,
+        dependencies: RenewalsDependencies,
+        callbacks: RenewalsCallbacks,
+    ) {
+        _model = State(
+            initialValue: dependencies.makeHistoryViewModel(
+                loanId: loanId,
+                callbacks: callbacks,
+            ),
+        )
     }
 
-    @State private var phase: Phase = .loading
-
     var body: some View {
+        let model = self.model
+        let events = self.events
         Group {
-            switch phase {
+            switch model.state {
             case .loading:
                 ProgressView()
             case .loaded(let count):
                 Text(count)
             case .empty:
                 Text("renewals_detail_empty", bundle: .module)
-            case .failed:
-                Text(CoreUIStrings.genericError)
+            case .failed(let message, let retryable, _):
+                VStack(spacing: theme.spacing.sm) {
+                    Text(message)
+                    HStack(spacing: theme.spacing.sm) {
+                        if retryable {
+                            {Project}Button(role: .secondary, action: {
+                                events.run { await model.load() }
+                            }) {
+                                Text(CoreUIStrings.retry)
+                            }
+                        }
+                        if model.state.offersReport {
+                            {Project}Button(role: .secondary, action: { model.report() }) {
+                                Text(CoreUIStrings.report)
+                            }
+                        }
+                    }
+                }
+                .padding(theme.spacing.lg)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .task(id: loanId) { await read() }
-    }
-
-    private func read() async {
-        do {
-            let count = try await dependencies.history(for: loanId)
-            phase = count.map(Phase.loaded) ?? .empty
-        } catch {
-            guard !Task.isCancelled, !(error is CancellationError) else { return }
-            phase = .failed
-        }
+        .task { await model.load() }
+        .onAppear { events.open() }
+        .onDisappear { events.close() }
     }
 }
 
@@ -1669,11 +1715,13 @@ struct SignInScreen: View {
 preferences_output_example = """
 //
 // # Settings Route
-// The account, launch-at-login and diagnostics sections of Settings.
+// The account, launch-at-login, device-control and diagnostics sections of Settings.
 //
 // ## Provides
 // - `SettingsRoute`: the stateful entry the preferences builder renders for both destinations
 // - `LoginItemSection`: the launch-at-login request, system status and approval action
+// - `DeviceControlSettingsRow`, `DeviceControlSection`: the device-control row for each gate
+//   state, the way back the consent screen promises after Not now
 // - `SupportExportSection`: the support section and its export action
 //
 // ## Related Files
@@ -1705,7 +1753,8 @@ import {Project}Sdk
 /// The Settings page.
 ///
 /// Purpose: The one Settings destination: the account section with the sign-in form an
-/// authentication refusal needs, then the support section whose export carries the redacted
+/// authentication refusal needs, the menu bar and launch-at-login preferences, the device-control
+/// row for the gate's current state, then the support section whose export carries the redacted
 /// diagnostics a Report logged its reference into. `.list` leaves keyboard focus with the account
 /// section, and `.support`, the destination Report opens, focuses the export action. Close
 /// stays visible below both sections at every sign-in step.
@@ -1714,7 +1763,9 @@ import {Project}Sdk
 /// - `destination: PreferencesDestination`: the section to focus
 /// - `dependencies: PreferencesDependencies`: the member and diagnostics surfaces and the error
 ///   table
-/// - `callbacks: PreferencesCallbacks`: returns to the main route or closes the Settings window
+/// - `callbacks: PreferencesCallbacks`: returns to the main route or closes the Settings window,
+///   and asks the shell for the device-control consent
+/// - `capability: CapabilitySnapshot`: the shell's live snapshot the device-control row reads
 ///
 /// Created_on: 9th-Dec-2026
 /// Created_by: Rusty
@@ -1728,6 +1779,7 @@ struct SettingsRoute: View {
     let destination: PreferencesDestination
     let dependencies: PreferencesDependencies
     let callbacks: PreferencesCallbacks
+    let capability: {Project}CoreCommon.CapabilitySnapshot
 
     @SwiftUI.Environment(\\.theme) private var theme
 
@@ -1742,6 +1794,10 @@ struct SettingsRoute: View {
                     LoginItemSection(
                         loginItem: dependencies.loginItem,
                         preferences: dependencies.preferences,
+                    )
+                    DeviceControlSection(
+                        reason: DeviceControlGate.reason(capability),
+                        onReviewConsent: callbacks.onDeviceControlConsent,
                     )
                     Divider()
                     SupportExportSection(
@@ -1877,6 +1933,148 @@ struct LoginItemSection: View {
         .frame(maxWidth: .infinity, alignment: .topLeading)
         .onChange(of: scenePhase, initial: true) {
             if scenePhase == .active { settings.refresh() }
+        }
+    }
+}
+
+/// What the Settings page offers for device control in one gate state.
+///
+/// Purpose: The Settings return path the consent screen promises after Not now. The gate's reason
+/// decides the row: no row at all in a build or on a Mac without device control, the consent
+/// again while the person has not decided, the System Settings path after a denial, a plain
+/// status while the system restricts it, and the enabled status with the System Settings path to
+/// manage or revoke it.
+///
+/// Cases:
+/// - `consent`: the permission was never asked for; the row reopens the consent screen
+/// - `denied`: the person denied the permission; the row explains System Settings and opens it
+/// - `restricted`: the system restricts the permission; the row states it and offers no action
+/// - `enabled`: device control is on; the row opens System Settings to manage or revoke it
+///
+/// Invariants: `.buildDisabled`, the reason of every build without device control, the MAS build
+/// included, and `.sdkUnsupported` have no row, so Settings never names device control there.
+///
+/// Created_on: 11th-Dec-2026
+/// Created_by: Rusty
+/// Updated_on: N/A
+/// Updated_by: N/A
+/// Reviewed_by: Tech Lead
+/// Review_date: N/A
+/// Domain_expert: Security Lead
+/// Related_tickets: N/A
+enum DeviceControlSettingsRow: Equatable {
+    case consent
+    case denied
+    case restricted
+    case enabled
+
+    /// The row's heading.
+    static let title = UiText("preferences_device_control_title", bundle: .module)
+
+    /// The one action a row offers.
+    enum Action: Equatable {
+        /// Asks the shell to reopen the device-control consent.
+        case reviewConsent
+        /// Opens the System Settings pane where the permission is granted or revoked.
+        case openSystemSettings
+    }
+
+    /// The row for the gate's reason; nil when the build or the SDK has no device control.
+    init?(_ reason: CapabilityOffReason?) {
+        switch reason {
+        case .buildDisabled?, .sdkUnsupported?: return nil
+        case .notDetermined?: self = .consent
+        case .denied?: self = .denied
+        case .restricted?: self = .restricted
+        case nil: self = .enabled
+        }
+    }
+
+    /// The row's status or explanation.
+    var message: UiText {
+        switch self {
+        case .consent: UiText("preferences_device_control_off", bundle: .module)
+        case .denied: UiText("preferences_device_control_denied", bundle: .module)
+        case .restricted: UiText("preferences_device_control_restricted", bundle: .module)
+        case .enabled: UiText("preferences_device_control_on", bundle: .module)
+        }
+    }
+
+    /// The row's one action; nil while the system restricts the permission.
+    var action: Action? {
+        switch self {
+        case .consent: .reviewConsent
+        case .denied, .enabled: .openSystemSettings
+        case .restricted: nil
+        }
+    }
+
+    /// The label of the row's action; nil when the row offers none.
+    var actionLabel: UiText? {
+        switch self {
+        case .consent: UiText("preferences_device_control_review", bundle: .module)
+        case .denied: UiText("preferences_device_control_open_settings", bundle: .module)
+        case .enabled: UiText("preferences_device_control_manage", bundle: .module)
+        case .restricted: nil
+        }
+    }
+}
+
+/// The device-control row of the Settings page.
+///
+/// Purpose: Shows `DeviceControlSettingsRow` for the gate's reason: the heading, the status or
+/// the explanation and the one action. Review asks the shell to reopen the consent screen, and
+/// both System Settings actions open the pane through `{Project}CoreUI`'s
+/// `SystemSettingsLauncher`. The row renders nothing when the gate's reason has no row, so the MAS
+/// build shows no trace of device control. It never prompts for a permission.
+///
+/// Parameters:
+/// - `reason: CapabilityOffReason?`: `DeviceControlGate.reason(_:)` of the shell's snapshot
+/// - `onReviewConsent: @MainActor () -> Void`: the shell's request for the consent screen
+///
+/// Strings & Tokens: `DeviceControlSettingsRow.title` and the row's message and action texts;
+/// tokens `theme.spacing.sm`, `theme.spacing.lg`, `theme.typography.headline`,
+/// `theme.typography.body`.
+///
+/// Created_on: 11th-Dec-2026
+/// Created_by: Rusty
+/// Updated_on: N/A
+/// Updated_by: N/A
+/// Reviewed_by: Tech Lead
+/// Review_date: N/A
+/// Domain_expert: Security Lead
+/// Related_tickets: N/A
+struct DeviceControlSection: View {
+    let reason: CapabilityOffReason?
+    let onReviewConsent: @MainActor () -> Void
+
+    @SwiftUI.Environment(\\.theme) private var theme
+
+    var body: some View {
+        if let row = DeviceControlSettingsRow(reason) {
+            VStack(alignment: .leading, spacing: theme.spacing.sm) {
+                Text(DeviceControlSettingsRow.title)
+                    .font(theme.typography.headline)
+                Text(row.message)
+                    .font(theme.typography.body)
+                if let action = row.action, let label = row.actionLabel {
+                    {Project}Button(role: .secondary, action: { perform(action) }) {
+                        Text(label)
+                    }
+                }
+            }
+            .padding(theme.spacing.lg)
+            .frame(maxWidth: .infinity, alignment: .topLeading)
+        }
+    }
+
+    /// Runs the row's action: the shell's consent request or the System Settings pane.
+    func perform(_ action: DeviceControlSettingsRow.Action) {
+        switch action {
+        case .reviewConsent:
+            onReviewConsent()
+        case .openSystemSettings:
+            SystemSettingsLauncher.open(.deviceControl)
         }
     }
 }

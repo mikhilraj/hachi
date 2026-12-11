@@ -446,11 +446,13 @@ import {Project}FeatureRenewals
 ///
 /// Settings Window: the fixed Settings route belongs to the separate Settings window. It
 /// consumes no main-window request, and its Close closes that window and never moves the main
-/// window's route.
+/// window's route. Its device-control row's consent request is the shared one: the shell brings
+/// the main window forward, which presents the consent sheet.
 ///
 /// Window Chrome: none: `RootScene` and the feature Route own the chrome and the size.
 ///
-/// State: the window owns its help sheet and file error alert. AppState holds pending requests.
+/// State: the window owns its help sheet, its device-control consent sheet and its file error
+/// alert. AppState holds pending requests.
 ///
 /// Rendering: only the ready gate builds a feature; a failed start, a required update and an
 /// incompatible core render through `BlockingGateView`, the same view `RootScene` shows before a
@@ -463,10 +465,13 @@ import {Project}FeatureRenewals
 /// - `app_gate_notification_disclosure`, `app_gate_continue`: the first-run prompt and action
 /// - `app_help_file_and_settings`: the Help sheet message
 /// - `AppMenuStrings.help`: the Help sheet heading
+/// - `app_device_control_consent_title`, `app_device_control_consent_body`,
+///   `app_device_control_consent_continue`, `app_device_control_consent_settings`,
+///   `app_device_control_consent_not_now`: the device-control consent sheet Settings reopens
 /// - `CoreUIStrings.close`: the sheet and alert dismissal action
 /// - `CoreUIStrings.genericError`: the file error alert
-/// - `theme.typography.headline`: the Help sheet heading style
-/// - `theme.spacing.lg`: the Help sheet padding
+/// - `theme.typography.headline`: the Help and consent sheet heading style
+/// - `theme.spacing.md`, `theme.spacing.lg`: the consent sheet spacing and both sheets' padding
 ///
 /// Previews: `RootViewPreviews.swift` renders one route per feature with fake dependencies.
 ///
@@ -486,6 +491,7 @@ struct RootView: View {
     @Environment(\\.theme) private var theme
     @Environment(\\.dismissWindow) private var dismissWindow
     @State private var helpPage: HelpPage?
+    @State private var showingDeviceControlConsent = false
     @State private var showingFileError = false
 
     var body: some View {
@@ -527,6 +533,9 @@ struct RootView: View {
                             }
                             .padding(theme.spacing.lg)
                         }
+                        .sheet(isPresented: $showingDeviceControlConsent) {
+                            deviceControlConsent
+                        }
                         .alert(Text(CoreUIStrings.genericError), isPresented: $showingFileError) {
                             Button(action: {}) { Text(CoreUIStrings.close) }
                         }
@@ -543,13 +552,44 @@ struct RootView: View {
     }
 
     /// The preferences callbacks: the main window's shared ones, or, in the separate Settings
-    /// window, a Close that closes that window and leaves the main window's route as it is.
+    /// window, a Close that closes that window and leaves the main window's route as it is, with
+    /// the shared request for the device-control consent.
     static func preferencesCallbacks(
         shared: PreferencesCallbacks,
         inSettingsWindow: Bool,
         closeWindow: @escaping @MainActor () -> Void,
     ) -> PreferencesCallbacks {
-        inSettingsWindow ? PreferencesCallbacks(onBack: closeWindow) : shared
+        guard inSettingsWindow else { return shared }
+        return PreferencesCallbacks(
+            onBack: closeWindow,
+            onDeviceControlConsent: shared.onDeviceControlConsent,
+        )
+    }
+
+    /// The device-control consent Settings reopens: Continue and Open Settings open the System
+    /// Settings pane where the SDK's permission is granted, because the app starts no permission
+    /// prompt itself; Continue and Not now close the sheet, and Not now changes nothing.
+    private var deviceControlConsent: some View {
+        VStack(alignment: .leading, spacing: theme.spacing.md) {
+            Text(UiText("app_device_control_consent_title", bundle: .module))
+                .font(theme.typography.headline)
+            Text(UiText("app_device_control_consent_body", bundle: .module))
+            HStack(spacing: theme.spacing.md) {
+                Button(action: {
+                    SystemSettingsLauncher.open(.deviceControl)
+                    showingDeviceControlConsent = false
+                }) {
+                    Text(UiText("app_device_control_consent_continue", bundle: .module))
+                }
+                Button(action: { SystemSettingsLauncher.open(.deviceControl) }) {
+                    Text(UiText("app_device_control_consent_settings", bundle: .module))
+                }
+                Button(action: { showingDeviceControlConsent = false }) {
+                    Text(UiText("app_device_control_consent_not_now", bundle: .module))
+                }
+            }
+        }
+        .padding(theme.spacing.lg)
     }
 
     private enum HelpPage: String, Identifiable {
@@ -576,6 +616,8 @@ struct RootView: View {
             helpPage = .help
         case .privacyNotice:
             helpPage = .privacyNotice
+        case .deviceControlConsent:
+            showingDeviceControlConsent = true
         case .exportDiagnostics:
             do {
                 _ = try PreferencesNavigation.exportDiagnostics(using: dependencies.preferences)
@@ -622,6 +664,7 @@ struct RootView: View {
                     inSettingsWindow: isSettingsWindow,
                     closeWindow: { dismissWindow() },
                 ),
+                capability: state.capability,
             )
         }
     }
@@ -656,6 +699,8 @@ coreui_output_example = """
 // - `LinkLauncher`: the expected-origin HTTPS URL opener and the expected-package payment-app
 //   opener
 // - `ApplicationWorkspace`: the application lookup and launch the payment-app opener uses
+// - `SystemSettingsLauncher`: opens the System Settings pane where device control is granted or
+//   revoked
 // - `HoldResponder`, `HoldResponderView`: the AppKit responder that runs a hold-to-decide
 //   control's pointer and Space holds
 // - `ObserveEffects`: the modifier that collects one-shot effects while the Route is mounted
@@ -887,6 +932,47 @@ public enum LinkLauncher {
             return false
         }
         return await workspace.open(uri, application)
+    }
+}
+
+/// Opens the System Settings pane where the person grants or revokes device control.
+///
+/// Purpose: The app starts no permission prompt of its own. When the person needs to change device
+/// control, a feature passes the pane and this launcher opens it through `NSWorkspace`, so no
+/// feature builds a System Settings URL.
+///
+/// Created_on: 11th-Dec-2026
+/// Created_by: Rusty
+/// Updated_on: N/A
+/// Updated_by: N/A
+/// Reviewed_by: Tech Lead
+/// Review_date: N/A
+/// Domain_expert: Security Lead
+/// Related_tickets: N/A
+public enum SystemSettingsLauncher {
+    /// A System Settings pane a feature may open.
+    public enum Pane: Sendable {
+        /// Privacy & Security > Accessibility, where device control is allowed or revoked.
+        case deviceControl
+    }
+
+    /// The settings URL of the device-control pane; System Settings handles the scheme.
+    private static let deviceControlPane =
+        "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
+
+    /// Opens one pane; false when the workspace could not open it.
+    @MainActor
+    @discardableResult
+    public static func open(_ pane: Pane) -> Bool {
+        guard let url = url(for: pane) else { return false }
+        return NSWorkspace.shared.open(url)
+    }
+
+    /// The System Settings URL of one pane; nothing is opened.
+    public static func url(for pane: Pane) -> URL? {
+        switch pane {
+        case .deviceControl: URL(string: deviceControlPane)
+        }
     }
 }
 
