@@ -13,9 +13,12 @@ layer = "testing"
 description = """
 Pure Swift tests of mappers, formatters, validators, the two stores and the capability gate. A test
 builds a value from a fixture, calls the type once and asserts the result. It imports Swift Testing,
-its module and {Project}CoreTesting; it never imports AppKit, a view or an SDK surface. Every @Test
-name states given, when and then. Every error path the type maps is covered, including the unknown
-code and the stale bookmark.
+its module and {Project}CoreTesting; it never imports AppKit, a view or an SDK surface, except the
+three prescribed suites that create an off-screen `NSWindow` (`HoldResponderTests`,
+`SecureWindowSharingTests` and `WindowRestorationTests`) and `ButtonControlSizeTests`, which hosts
+the design-system button in an `NSHostingView` without a window. Every @Test name states given, when
+and then. Every error path the type maps is covered, including the unknown code and the stale
+bookmark.
 """
 swift_type = "Swift Testing @Suite with @Test functions"
 file_pattern = "{Name}UiMapperTests.swift, {Name}FormatterTests.swift, {Name}ValidatorTests.swift, UserDefaultsBookmarkStoreTests.swift, DeviceControlGateTests.swift"
@@ -118,7 +121,8 @@ a target that does not own the type under test instantiates the shape with its o
 fixture, never with a `{Project}CoreUI` type. A test builds a value, calls the type once and
 asserts the result. The fixture is shared; an invalid case is one named mutation. Every error
 path the type maps is a test: the unknown code, the stale bookmark, the malformed id. A test
-never reaches a view, a network, a real clock or a real file system.
+never reaches a network, a real clock or a real file system, and reaches a view or a window only in
+the prescribed suites the description names.
 """
 
 [attributes]
@@ -201,8 +205,11 @@ await.
 [imports]
 ordering = "@testable import first, then alphabetical standard and first-party imports"
 notes = """
-The test imports Testing, the module under test and CoreTesting. It never imports XCTest, a view or
-AppKit. It never constructs a live store or an SDK object; the fixture is the input.
+The test imports Testing, the module under test and CoreTesting. It never imports XCTest. AppKit
+is imported only by the route-support file, whose three prescribed suites create an off-screen
+`NSWindow` (`HoldResponderTests`, `SecureWindowSharingTests` and `WindowRestorationTests`); SwiftUI
+is imported only there and by `ButtonControlSizeTests`, which hosts the design-system button without
+a window. It never constructs a live store or an SDK object; the fixture is the input.
 """
 
 [imports.rules]
@@ -212,7 +219,7 @@ sdk = "never: the test imports its one module and {Project}CoreTesting; a fixtur
 foundation = "Foundation for Locale, Calendar and TimeZone only"
 first_party = "{Project}CoreTesting for the fixtures and the fakes"
 test_only = "import Testing; no XCTest"
-forbidden = "XCTest, AppKit, a view, a network and a real clock"
+forbidden = "XCTest, a network and a real clock; AppKit or a window outside the three prescribed off-screen window suites (HoldResponderTests, SecureWindowSharingTests and WindowRestorationTests); a view outside those suites and ButtonControlSizeTests"
 
 [documentation]
 comment_structure_ref = "comment-structures/features/_template/presentation/formatting/"
@@ -238,7 +245,7 @@ test_double = "the shared fixtures and a fresh suite"
 [testing]
 self = "a unit test is the test"
 negative = "the test asserts the error path as well as the success"
-review = "a test that needs a view, a network or a real clock is a finding"
+review = "a test that needs a view, a window, a network or a real clock is a finding, outside the three prescribed off-screen window suites and ButtonControlSizeTests"
 
 [verification]
 architecture_test = "UnitTestShapeTests in {Project}ArchitectureTests"
@@ -1579,6 +1586,61 @@ struct PreferenceTransactionTests {
         #expect(observed.withLock { $0.count } >= 6)
         #expect(!repository.value.showMenuBarExtra)
     }
+
+    @Test("a synchronous change observer reads a bookmark during a save and a removal")
+    func synchronousObserverReadsBookmarkDuringWrite() throws {
+        let name = "tests.preferences." + UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: name))
+        defer { defaults.removePersistentDomain(forName: name) }
+        let store = UserDefaultsBookmarkStore(suite: defaults)
+        let observed = OSAllocatedUnfairLock(initialState: [Bool]())
+        // The observer runs on the writing thread inside the save and the removal; it must read
+        // the bookmark without re-entering the lock that guards the store's suite.
+        let token = NotificationCenter.default.addObserver(
+            forName: UserDefaults.didChangeNotification, object: defaults, queue: nil,
+        ) { _ in
+            let stored = store.bookmark(for: BookmarkKeys.receipts) != nil
+            observed.withLock { $0.append(stored) }
+        }
+        defer { NotificationCenter.default.removeObserver(token) }
+        let grant = SecurityScopedBookmark(data: Data([0x01]), isStale: true)
+        store.save(grant, for: BookmarkKeys.receipts)
+        store.remove(BookmarkKeys.receipts)
+        let seen = observed.withLock { $0 }
+        #expect(seen.first == true)
+        #expect(seen.last == false)
+        #expect(store.bookmark(for: BookmarkKeys.receipts) == nil)
+    }
+
+    #if DEBUG
+    @Test("a synchronous change observer reads a peer's value while the fixture reset empties it")
+    func synchronousObserverReadsDuringFixtureReset() throws {
+        let name = "tests.preferences." + UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: name))
+        defer { defaults.removePersistentDomain(forName: name) }
+        let peer = try #require(UserDefaultsPreferencesRepository(suiteName: name))
+        peer.set(.defaults.with(firstRun: false))
+        let resetting = OSAllocatedUnfairLock(initialState: false)
+        let observed = OSAllocatedUnfairLock(initialState: [Bool]())
+        // The reset opens its own handle on the suite, so the observer hears every suite; the
+        // reset's own notification runs on this thread inside the removal, where reading the
+        // peer must not re-enter the domain's access lock.
+        let token = NotificationCenter.default.addObserver(
+            forName: UserDefaults.didChangeNotification, object: nil, queue: nil,
+        ) { _ in
+            guard resetting.withLock({ $0 }) else { return }
+            let firstRun = peer.value.firstRun
+            observed.withLock { $0.append(firstRun) }
+        }
+        defer { NotificationCenter.default.removeObserver(token) }
+        resetting.withLock { $0 = true }
+        let stores = IsolatedPreferenceStores(suiteName: name)
+        resetting.withLock { $0 = false }
+        #expect(stores != nil)
+        #expect(observed.withLock { $0 }.contains(true))
+        #expect(peer.value == .defaults)
+    }
+    #endif
 }
 """
 

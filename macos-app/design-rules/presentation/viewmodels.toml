@@ -105,11 +105,29 @@ code = '''
 final class RenewalDetailViewModel {
     private(set) var state: RenewalDetailUiState = .loading
     private(set) var banner: UiText?
-    private let renewal: Approvals
+    private(set) var title: UiText?
+
+    private let id: ApprovalId
+    private let source: RenewalDetailSource
+    private let mapper: RenewalReviewUiMapper
+    private let messages: ErrorMessageMapper
+    private let logger: Logger
     private let effectQueue = EffectQueue<RenewalDetailUiEffect>()
 
-    init(renewal: Approvals) {
-        self.renewal = renewal
+    @ObservationIgnored private var readGeneration = 0
+
+    init(
+        id: ApprovalId,
+        source: RenewalDetailSource,
+        mapper: RenewalReviewUiMapper,
+        messages: ErrorMessageMapper,
+        logger: Logger,
+    ) {
+        self.id = id
+        self.source = source
+        self.mapper = mapper
+        self.messages = messages
+        self.logger = logger
     }
 
     func effects() -> AsyncStream<RenewalDetailUiEffect> {
@@ -127,9 +145,9 @@ final class RenewalDetailViewModel {
         case .reviewAcknowledged:
             state = state.reviewed()
         case .approveConfirmed:
-            await approve()
+            await decide(source.approve)
         case .denyConfirmed:
-            await deny()
+            await decide(source.deny)
         case .reportClicked:
             report()
         case .closeClicked:
@@ -137,6 +155,112 @@ final class RenewalDetailViewModel {
         case .bannerShown(let message):
             banner = message
         }
+    }
+
+    func load() async {
+        guard !Task.isCancelled else { return }
+        guard !state.isSubmitting, !state.isOutcome else { return }
+        readGeneration += 1
+        let generation = readGeneration
+        do {
+            try Task.checkCancellation()
+            let review = try await source.read(id)
+            try Task.checkCancellation()
+            guard isCurrentRead(generation) else { return }
+            guard let review else {
+                state = .empty
+                return
+            }
+            guard let model = mapper.map(review, id: id) else {
+                state = .unsupported
+                return
+            }
+            title = model.title
+            state = .init(loaded: model)
+        } catch {
+            guard !Task.isCancelled, !(error is CancellationError) else { return }
+            guard isCurrentRead(generation) else { return }
+            fail(error, event: .featureActionFailed)
+        }
+    }
+
+    private func isCurrentRead(_ generation: Int) -> Bool {
+        generation == readGeneration && !state.isSubmitting && !state.isOutcome
+    }
+
+    private func decide(
+        _ call: @Sendable (ApprovalId) async throws -> RenewalDetailSource.Receipt,
+    ) async {
+        guard case .review(let model, true) = state, model.status == .pending,
+            !Task.isCancelled
+        else { return }
+        readGeneration += 1
+        state = .submitting
+        defer {
+            if state.isSubmitting {
+                state = .loading
+                emit(.reconcile)
+            }
+        }
+        do {
+            let receipt = try await call(id)
+            guard !Task.isCancelled else { return }
+            state = .decided(mapper.status(for: receipt.decision))
+            if let handoff = receipt.handoff {
+                emit(.init(handoff: handoff))
+            }
+        } catch where Task.isCancelled || error is CancellationError {
+            return
+        } catch let error as SdkError where error.code == ErrorCodes.renewalTimeBoxEnded {
+            state = .expired(model.kind)
+        } catch let error as SdkError where error.code == ErrorCodes.renewalRequestAlreadyDecided {
+            state = .alreadyDecided(model.kind)
+        } catch {
+            fail(error, event: .signOffSubmitted)
+        }
+    }
+
+    private func emit(_ effect: RenewalDetailUiEffect) {
+        effectQueue.send(effect)
+    }
+
+    private func report() {
+        guard case .failed(_, let retryable, let reference, let unknownCode) = state,
+            !retryable || unknownCode
+        else { return }
+        emit(.report(reference))
+    }
+
+    private func close() {
+        switch state {
+        case .decided, .expired, .alreadyDecided, .unsupported, .empty:
+            emit(.dismiss)
+        case .loading, .review, .submitting, .failed:
+            return
+        }
+    }
+
+    private func fail(_ error: Error, event: LogEvents) {
+        guard let sdkError = error as? SdkError else {
+            logger.log(event, [.errorCode(ErrorCodes.internal)])
+            state = .failed(
+                message: CoreUIStrings.genericError,
+                retryable: false,
+                unknownCode: true,
+            )
+            return
+        }
+        logger.log(event, [.errorCode(sdkError.code)])
+        if sdkError.code == ErrorCodes.unauthenticated || sdkError.code == ErrorCodes.tokenExpired {
+            state = .loading
+            emit(.signInRequired)
+            return
+        }
+        state = .failed(
+            message: messages.map(sdkError),
+            retryable: sdkError.retryable,
+            unknownCode: !messages.knows(sdkError.code),
+        )
     }
 }
 '''

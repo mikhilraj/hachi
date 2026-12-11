@@ -56,15 +56,17 @@ lifetime = "a store lives for the app's lifetime; a store per view is a finding"
 fallback = "an unreadable value falls back to the default and is logged once; a boolean key accepts only a stored boolean: Foundation's as? Bool accepts the integers 0 and 1 but returns nil for Data, so the store compares against the two boolean singletons and treats a number, Data or String under the key as a fallback"
 reset = "a DEBUG launch argument resets the suite for a UI test; a release build offers no reset"
 isolated_suite = "a DEBUG UI-test fixture gets its emptied suite from Storage's IsolatedPreferenceStores, which opens the suite, removes its domain and wraps it in both stores; the shell never calls UserDefaults itself"
+no_lock_across_write = "UserDefaults posts its change notification synchronously on the writing thread, so a store never holds its suite lock or a domain's access lock across a set, a removal or a domain reset; a synchronous observer reads either store there instead of re-entering a held lock"
 
 [invariant]
 statement = """
 A UserDefaults use outside Storage/, a path stored beside a bookmark, a non-atomic bookmark, an
-agent value or a silent reset is a defect.
+agent value, a silent reset or a store lock held across a UserDefaults write, removal or domain
+reset is a defect.
 """
 
 [enforcement]
-compliance_scan = "Read every Storage file and every UserDefaults use. Report a use outside the folder, a literal key, a stored path, a non-atomic bookmark, an agent value and a silent reset. Report the file and line."
+compliance_scan = "Read every Storage file and every UserDefaults use. Report a use outside the folder, a literal key, a stored path, a non-atomic bookmark, an agent value, a silent reset and a store lock held across a UserDefaults write, removal or domain reset. Report the file and line."
 architecture_tests = "PlacementTests checks declaration placement"
 unit_tests = "both stores are tested with a fresh suite: a round-trip, a missing key and a stale bookmark"
 
@@ -73,6 +75,7 @@ check = """
 ✅ Is the suite injected?
 ✅ Are only PreferenceKeys and BookmarkKeys used?
 ✅ Is a bookmark atomic?
+✅ Is every UserDefaults write, removal and reset made outside the store's locks?
 ✅ Is there no agent data?
 ✅ Does an unreadable value fall back and log once?
 """
@@ -92,28 +95,29 @@ nonisolated public final class UserDefaultsBookmarkStore: BookmarkStore {
     }
 
     public func save(_ bookmark: SecurityScopedBookmark, for key: BookmarkKey) {
-        suite.withLockUnchecked { $0.set(bookmark.data, forKey: key.value) }
+        let suite = suite.withLockUnchecked { $0 }
+        suite.set(bookmark.data, forKey: key.value)
     }
 
     public func remove(_ key: BookmarkKey) {
-        suite.withLockUnchecked { $0.removeObject(forKey: key.value) }
+        let suite = suite.withLockUnchecked { $0 }
+        suite.removeObject(forKey: key.value)
     }
 
     public func bookmark(for key: BookmarkKey) -> SecurityScopedBookmark? {
-        suite.withLockUnchecked { suite in
-            guard let data = suite.data(forKey: key.value) else { return nil }
-            var isStale = false
-            do {
-                _ = try URL(
-                    resolvingBookmarkData: data,
-                    options: .withSecurityScope,
-                    relativeTo: nil,
-                    bookmarkDataIsStale: &isStale,
-                )
-                return SecurityScopedBookmark(data: data, isStale: isStale)
-            } catch {
-                return SecurityScopedBookmark(data: data, isStale: true)
-            }
+        let suite = suite.withLockUnchecked { $0 }
+        guard let data = suite.data(forKey: key.value) else { return nil }
+        var isStale = false
+        do {
+            _ = try URL(
+                resolvingBookmarkData: data,
+                options: .withSecurityScope,
+                relativeTo: nil,
+                bookmarkDataIsStale: &isStale,
+            )
+            return SecurityScopedBookmark(data: data, isStale: isStale)
+        } catch {
+            return SecurityScopedBookmark(data: data, isStale: true)
         }
     }
 }

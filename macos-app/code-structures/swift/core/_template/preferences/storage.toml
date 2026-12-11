@@ -183,12 +183,12 @@ nonisolated public final class UserDefaultsPreferencesRepository: PreferencesRep
         clearing defaults: UserDefaults, fixtureDomain: String, logger: {Project}CoreCommon.Logger?,
     ) {
         self.init(defaults, name: fixtureDomain, logger: logger)
+        // Like a write, the removal posts its change notification synchronously, and an observer
+        // that reads a peer's `value` takes the access lock on this thread: empty the domain
+        // outside the access and suite locks, ordered with other writers by the writer lock.
         domain.writers.withLock {
-            domain.access.withLock { _ in
-                self.defaults.withLockUnchecked {
-                    $0.removePersistentDomain(forName: fixtureDomain)
-                }
-            }
+            let suite = self.defaults.withLockUnchecked { $0 }
+            suite.removePersistentDomain(forName: fixtureDomain)
         }
     }
     #endif
@@ -222,9 +222,10 @@ nonisolated public final class UserDefaultsPreferencesRepository: PreferencesRep
         let committed = domain.writers.withLock {
             let current = snapshot()
             let value = transform(current.value)
-            // The suite is written outside both domain locks: `UserDefaults` posts its change
-            // notification synchronously, and an observer that reads `value` takes them again on
-            // this thread. The writer lock still serializes transforms and their publications.
+            // The keys are written outside the access and suite locks: `UserDefaults` posts its
+            // change notification synchronously, and an observer that reads `value` takes both
+            // again on this thread. The writer lock serializes writers and their publications,
+            // but a concurrent reader can see one key of this write before the next.
             let suite = defaults.withLockUnchecked { $0 }
             write(value, to: suite)
             domain.access.withLock { state in
@@ -381,44 +382,45 @@ nonisolated public final class UserDefaultsBookmarkStore: BookmarkStore {
     }
 
     public func bookmark(for key: BookmarkKey) -> SecurityScopedBookmark? {
-        suite.withLockUnchecked { suite in
-            guard let data = suite.data(forKey: key.value) else { return nil }
-            var isStale = false
-            do {
-                _ = try URL(
-                    resolvingBookmarkData: data,
-                    options: .withSecurityScope,
-                    relativeTo: nil,
-                    bookmarkDataIsStale: &isStale,
-                )
-                return SecurityScopedBookmark(data: data, isStale: isStale)
-            } catch {
-                return SecurityScopedBookmark(data: data, isStale: true)
-            }
+        let suite = suite.withLockUnchecked { $0 }
+        guard let data = suite.data(forKey: key.value) else { return nil }
+        var isStale = false
+        do {
+            _ = try URL(
+                resolvingBookmarkData: data,
+                options: .withSecurityScope,
+                relativeTo: nil,
+                bookmarkDataIsStale: &isStale,
+            )
+            return SecurityScopedBookmark(data: data, isStale: isStale)
+        } catch {
+            return SecurityScopedBookmark(data: data, isStale: true)
         }
     }
 
     public func save(_ bookmark: SecurityScopedBookmark, for key: BookmarkKey) {
-        suite.withLockUnchecked { suite in
-            suite.set(bookmark.data, forKey: key.value)
-        }
+        let suite = suite.withLockUnchecked { $0 }
+        suite.set(bookmark.data, forKey: key.value)
     }
 
     public func remove(_ key: BookmarkKey) {
-        suite.withLockUnchecked { suite in
-            suite.removeObject(forKey: key.value)
-        }
+        let suite = suite.withLockUnchecked { $0 }
+        suite.removeObject(forKey: key.value)
     }
 }
 """
 notes = """
 One nonisolated final class per port, one file. The `UserDefaults` suite is wrapped in
 `OSAllocatedUnfairLock<UserDefaults>` (`import os`), which is unconditionally `Sendable` so neither
-store needs `@unchecked Sendable`. A write takes the lock, writes every key and yields the value in
-the same critical section, so concurrent writes publish in the order they are stored and the last
-value a consumer sees is the stored one. A bookmark read resolves the bookmark inside `do / catch` and returns
-`isStale: true` if resolving throws, so a revoked or corrupt bookmark is never silently reported as
-valid.
+store needs `@unchecked Sendable`. A preferences write holds its domain's writer lock while it
+writes every key and yields the value, so concurrent writes publish in the order they are stored
+and the last value a consumer sees is the stored one. The keys are written one `set` at a time,
+outside the access and suite locks, so a concurrent reader can see one key of a write before the
+next. `UserDefaults` posts its change notification synchronously on the writing thread, so neither
+store holds its access or suite lock across a write, a removal or the DEBUG fixture reset: a
+synchronous observer can read either store there. A bookmark read resolves the bookmark inside
+`do / catch` and returns `isStale: true` if resolving throws, so a revoked or corrupt bookmark is
+never silently reported as valid.
 """
 
 [attributes]
@@ -440,7 +442,7 @@ visibility = "public"
 suite = "the default, a named suite or an injected UserDefaults handle"
 keys = "PreferenceKeys and BookmarkKeys only; a string literal key is a finding"
 stream = "every write yields to the domain's AsyncStream subscribers in commit order"
-lock = "a writer lock per domain serializes read-modify-write and publication; its access lock protects snapshots, the fallback record and subscribers and is never held across a suite write"
+lock = "a writer lock per domain serializes read-modify-write and publication; its access lock protects snapshots, the fallback record and subscribers; no access or suite lock is held across a suite write, a removal or the DEBUG fixture reset"
 notes = """
 Every value read goes to the suite. Named and injected repositories publish each write, including
 an equal value, to their domain in commit order. The stream buffers the newest value for a slow
@@ -463,35 +465,35 @@ name = "set"
 visibility = "public"
 signature = "func set(_ value: AppPreferences)"
 returns = "Void"
-notes = "Writes every key outside the domain locks, so a synchronous change observer can read `value`, then yields the value once under the access lock; the writer lock keeps the last published value the stored one."
+notes = "Writes every key outside the access and suite locks, so a synchronous change observer can read `value`, then yields the value once under the access lock; the writer lock serializes writers and keeps the last published value the stored one, while a concurrent reader can see one key of the write before the next."
 
 [[methods.common]]
 name = "update"
 visibility = "public"
 signature = "func update(_ transform: @Sendable (AppPreferences) -> AppPreferences) -> AppPreferences"
 returns = "the stored value after the transform"
-notes = "Reads the stored keys, applies the transform, writes the result outside the domain locks and yields it under the access lock; the writer lock serializes the whole read-modify-write, so a one-field change keeps every field another writer stored."
+notes = "Reads the stored keys, applies the transform, writes the result outside the access and suite locks and yields it under the access lock; the writer lock serializes the whole read-modify-write against other writers, so a one-field change keeps every field another writer stored."
 
 [[methods.common]]
 name = "bookmark"
 visibility = "public"
 signature = "func bookmark(for key: BookmarkKey) -> SecurityScopedBookmark?"
 returns = "the stored bookmark or nil"
-notes = "Reads the Data and resolves the stale flag in one accessor; no path is returned."
+notes = "Reads the Data and resolves the stale flag in one accessor, outside the suite lock; no path is returned."
 
 [[methods.common]]
 name = "save"
 visibility = "public"
 signature = "func save(_ bookmark: SecurityScopedBookmark, for key: BookmarkKey)"
 returns = "Void"
-notes = "One atomic write per grant."
+notes = "One `set` per grant, made after the suite lock is released, so a synchronous change observer can read a bookmark during the write."
 
 [[methods.common]]
 name = "remove"
 visibility = "public"
 signature = "func remove(_ key: BookmarkKey)"
 returns = "Void"
-notes = "Removes one grant; a missing key is not an error."
+notes = "Removes one grant after the suite lock is released; a missing key is not an error."
 
 [dependency_injection]
 style = "constructor parameters for the suite and the app logger; a test supplies a fresh suite"
@@ -518,9 +520,10 @@ The domain writer lock serializes transforms and their publications. Readers onl
 access lock, released before caller code runs. A transform writes its keys outside the access and
 suite locks, because `UserDefaults` posts its change notification synchronously and an observer
 that reads `value` takes both locks again on the writing thread; a concurrent reader can therefore
-observe one write's keys one at a time, and the writer lock keeps each publish in commit order. Two
-transforms on different suites can read each other's last committed values. A repository lives for
-the app's lifetime.
+observe one write's keys one at a time, and the writer lock keeps each publish in commit order. The
+DEBUG fixture reset empties its domain the same way, under the writer lock alone, and the bookmark
+store releases its suite lock before each `set` or removal. Two transforms on different suites can
+read each other's last committed values. A repository lives for the app's lifetime.
 """
 
 [imports]
@@ -556,8 +559,9 @@ sections = [
 notes = """
 The store's DocC names its port and its suite. `Keys:` lists every key and its value type.
 `Atomic Write:` is required on both stores and states the writer lock, the suite write made outside
-the access lock and the stream yield. `Bookmark Lifetime:` is required on the bookmark store and
-states the stale behaviour.
+the access and suite locks, that a concurrent reader can see one key of a write before the next and
+the stream yield; it never promises a snapshot across keys. `Bookmark Lifetime:` is required on the
+bookmark store and states the stale behaviour.
 """
 
 [shape]
@@ -595,12 +599,16 @@ files = [
     "a fallback reported between a named reader's registry snapshot and its promotion logs once",
     "a subscription opened after an earlier reader's task was cancelled still receives later writes",
     "a synchronous change observer reads the value during a write across several writes",
+    "a synchronous change observer reads a bookmark during a save and during a removal",
+    "a synchronous change observer reads a peer repository's value while the DEBUG fixture reset empties the domain",
 ]
 
 [edge_cases]
 cases = [
     "an empty suite returns the defaults",
     "a synchronous change observer reads the value during a write instead of re-entering a held lock",
+    "a synchronous change observer reads a bookmark during a save or a removal instead of re-entering the suite lock",
+    "a synchronous change observer reads a peer repository during the DEBUG fixture reset instead of re-entering the access lock",
     "a concurrent read during a write can see the previous and new values of different keys",
     "a bookmark for an unknown key returns nil",
     "a stale bookmark returns isStale true and does not delete the data",
@@ -654,9 +662,9 @@ import {Project}CoreCommon
 /// Keys:
 /// - `BookmarkKeys.receipts`: the receipt-export folder grant
 ///
-/// Atomic Write: each save is one `set` made outside the suite lock, so a
-/// synchronous change observer can read a bookmark during the write; a read resolves the Data and
-/// the stale flag in one accessor.
+/// Atomic Write: each save or removal is one `UserDefaults` call made outside the suite lock, so a
+/// synchronous change observer can read a bookmark during it; a read resolves the Data and the
+/// stale flag in one accessor.
 ///
 /// Bookmark Lifetime: until the user removes the grant or the bookmark is stale; a stale bookmark
 /// offers a re-pick.

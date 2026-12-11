@@ -397,7 +397,7 @@ files = [
     "the test graph has one fake per field",
     "each feature receives only the fields it reads",
     "the configuration's logger carries a Report's correlation reference into the SDK's redacted export in DEBUG and in release",
-    "the loans-list fixture's shell renders a scroll view with the fixture's scripted rows",
+    "the loans-list fixture's own graph mounts one scroll view whose document outgrows its viewport only with the fixture's scripted rows",
 ]
 
 [edge_cases]
@@ -1289,60 +1289,76 @@ struct ShellLifecycleTests {
 
     /// Answers each read with the next scripted report, holding it until released when asked,
     /// and counts the reads it received. `waitUntilHolding` awaits the held read, so a test
-    /// needs no polling to know the shell reached the probe; cancelling the waiter ends the wait
-    /// instead of stranding it on a continuation no read will send.
+    /// needs no polling to know the shell reached the probe. Each wait registers under its own
+    /// token, so cancelling one wait ends that wait alone instead of stranding it on a
+    /// continuation no read will send.
     private actor ScriptedPermissionProbe: DeviceControlPermissionProbe {
+        private typealias Waiter = CheckedContinuation<Void, any Error>
+
+        /// Whether a read is held, and the registered waits by token. A cancellation handler runs
+        /// synchronously outside the actor, so this state lives behind a lock it can take.
+        nonisolated private struct Hold: Sendable {
+            var isHolding = false
+            var waiters: [UUID: Waiter] = [:]
+        }
+
         private var reports: [DeviceControlPermissionReport?]
         private let holds: Bool
         private var held: CheckedContinuation<Void, Never>?
-        private var holdingWaiters: [CheckedContinuation<Void, any Error>] = []
+        private let hold = OSAllocatedUnfairLock(initialState: Hold())
         private(set) var reads: Int = 0
-        private(set) var isHolding: Bool = false
 
         init(_ reports: [DeviceControlPermissionReport?], holds: Bool = false) {
             self.reports = reports
             self.holds = holds
         }
 
+        /// The waits registered and not yet resumed.
+        nonisolated var waitingCount: Int {
+            hold.withLock { $0.waiters.count }
+        }
+
         func readDeviceControlPermission() async -> DeviceControlPermissionReport? {
             reads += 1
             if holds {
-                isHolding = true
-                let waiters = holdingWaiters
-                holdingWaiters.removeAll()
-                for waiter in waiters { waiter.resume() }
+                hold.withLock { state in
+                    state.isHolding = true
+                    for waiter in state.waiters.values { waiter.resume() }
+                    state.waiters.removeAll()
+                }
                 await withCheckedContinuation { held = $0 }
             }
             return reports.isEmpty ? nil : reports.removeFirst()
         }
 
-        /// Waits until a read has arrived and is being held. A cancelled wait ends at once, so a
-        /// regression that never starts the read fails the test instead of hanging it.
+        /// Waits until a read has arrived and is being held. A wait whose task is already
+        /// cancelled throws `CancellationError` without registering, and cancelling a registered
+        /// wait throws it from that wait alone, so a regression that never starts the read fails
+        /// the test instead of hanging it.
         func waitUntilHolding() async throws {
-            if isHolding { return }
+            let token = UUID()
             try await withTaskCancellationHandler {
-                try await withCheckedThrowingContinuation { continuation in
-                    if isHolding || Task.isCancelled {
-                        continuation.resume()
-                    } else {
-                        holdingWaiters.append(continuation)
+                try await withCheckedThrowingContinuation { (continuation: Waiter) in
+                    // The handler removes the wait under the same lock, so a cancellation either
+                    // finds the wait registered or is seen here first.
+                    hold.withLock { state in
+                        if Task.isCancelled {
+                            continuation.resume(throwing: CancellationError())
+                        } else if state.isHolding {
+                            continuation.resume()
+                        } else {
+                            state.waiters[token] = continuation
+                        }
                     }
                 }
             } onCancel: {
-                Task { await self.cancelHoldingWaiters() }
+                hold.withLock { $0.waiters.removeValue(forKey: token) }?
+                    .resume(throwing: CancellationError())
             }
         }
 
-        /// Resumes every waiter with `CancellationError`; the read that would have resumed them
-        /// never arrived.
-        private func cancelHoldingWaiters() {
-            let waiters = holdingWaiters
-            holdingWaiters.removeAll()
-            for waiter in waiters { waiter.resume(throwing: CancellationError()) }
-        }
-
         func release() {
-            isHolding = false
+            hold.withLock { $0.isHolding = false }
             held?.resume()
             held = nil
         }
@@ -1800,42 +1816,111 @@ struct ShellLifecycleTests {
         #expect(await probe.reads == 1)
     }
 
-    @Test("cancelling a wait for the held read ends it")
-    func waitUntilHoldingCancels() async throws {
+    /// Yields until the probe holds `count` registered waits; the bound only ends a registration
+    /// that never happens. It runs off the main actor, like the waits it counts, so a parallel
+    /// suite holding the main actor never delays it.
+    nonisolated private static func waitForWaits(
+        _ count: Int, on probe: ScriptedPermissionProbe,
+    ) async throws {
+        for _ in 0..<100_000 where probe.waitingCount != count {
+            await Task.yield()
+        }
+        try #require(probe.waitingCount == count)
+    }
+
+    @Test("cancelling a registered wait for the held read throws CancellationError")
+    nonisolated func waitUntilHoldingCancels() async throws {
         let probe = ScriptedPermissionProbe([], holds: true)
-        // A detached task starts off the main actor, so the wait runs without the main actor's
-        // queue; a wait cancelled before it registers returns at the registration.
-        let waiting = Task.detached { try await probe.waitUntilHolding() }
+        let waiting = Task { try await probe.waitUntilHolding() }
+        defer { waiting.cancel() }
+        try await Self.waitForWaits(1, on: probe)
         waiting.cancel()
         // The wait must end on its own; the timeout only reports a regression that strands it,
         // so it fails the test instead of hanging the suite.
-        let ended = try? await TaskCancellation.withTimeout(.seconds(2)) {
-            await waiting.result
-        }
-        #expect(ended != nil)
+        let ended = try await TaskCancellation.withTimeout(.seconds(2)) { await waiting.result }
+        #expect(throws: CancellationError.self) { try ended.get() }
+        #expect(probe.waitingCount == 0)
     }
 
-    @Test("the loans route mounts a scroll view the scroll test can measure")
-    func loansRouteMountsAScrollView() {
-        let dependencies = graph(.fixed(.ready))
+    @Test("a wait whose task is already cancelled throws CancellationError without registering")
+    nonisolated func cancelledWaitNeverRegisters() async throws {
+        let probe = ScriptedPermissionProbe([], holds: true)
+        let ended = try await TaskCancellation.withTimeout(.seconds(2)) {
+            await withThrowingTaskGroup(of: Void.self) { group in
+                // A child added to a cancelled group starts cancelled, so the wait meets the
+                // cancellation before it can register.
+                group.cancelAll()
+                group.addTask { try await probe.waitUntilHolding() }
+                return await group.nextResult()
+            }
+        }
+        #expect(throws: CancellationError.self) { try ended?.get() }
+        #expect(probe.waitingCount == 0)
+    }
+
+    @Test("cancelling one wait leaves another registered until the probe holds a read")
+    nonisolated func cancellingOneWaitKeepsTheOther() async throws {
+        let probe = ScriptedPermissionProbe([], holds: true)
+        let first = Task { try await probe.waitUntilHolding() }
+        let second = Task { try await probe.waitUntilHolding() }
+        defer {
+            first.cancel()
+            second.cancel()
+        }
+        try await Self.waitForWaits(2, on: probe)
+        first.cancel()
+        let cancelled = try await TaskCancellation.withTimeout(.seconds(2)) { await first.result }
+        #expect(throws: CancellationError.self) { try cancelled.get() }
+        // The read starts only while the other wait is still registered, so a regression that
+        // ended it too fails here instead of holding a read nobody releases.
+        try #require(probe.waitingCount == 1)
+
+        let read = Task { await probe.readDeviceControlPermission() }
+        defer { read.cancel() }
+        let held = try await TaskCancellation.withTimeout(.seconds(2)) { await second.result }
+        await probe.release()
+        try held.get()
+        #expect(await read.value == nil)
+        #expect(await probe.reads == 1)
+    }
+
+    #if DEBUG
+    @Test("the loans-list fixture's own graph scrolls the fixture's seeded rows")
+    func loansRouteMountsAScrollView() async throws {
+        let fixture = AppLaunchFixture.loansList
+        let dependencies = try #require(AppDependencies.fixture(
+            fixture, sdk: {Project}Sdk.shared, buildEnabled: AppCapability.compiledIn,
+        ))
+        // Reopening the fixture's isolated stores empties its suite again, so the test leaves
+        // no fixture value behind.
+        defer { _ = fixture.stores() }
         let state = AppState(dependencies: dependencies)
-        state.resolveGate(.ready)
-        state.open(.loans(.list))
+        state.open(fixture.route)
+        try await waitUntil { state.isReady }
+        #expect(state.route == .loans(.list))
         let host = SwiftUI.NSHostingView(rootView: RootView(
             state: state, dependencies: dependencies, routeOverride: nil,
         ))
         let window = NSWindow(
-            contentRect: CGRect(x: 0, y: 0, width: 1280, height: 800),
+            contentRect: CGRect(x: 0, y: 0, width: 900, height: 500),
             styleMask: [.titled], backing: .buffered, defer: false,
         )
         window.contentView = host
-        host.layoutSubtreeIfNeeded()
-        func scrollCount(_ view: NSView) -> Int {
-            (view is NSScrollView ? 1 : 0) + view.subviews.reduce(0) { $0 + scrollCount($1) }
+        defer { window.contentView = nil }
+        func scrollViews(_ view: NSView) -> [NSScrollView] {
+            [view as? NSScrollView].compactMap { $0 } + view.subviews.flatMap(scrollViews)
         }
-        #expect(scrollCount(host) > 0)
-        window.contentView = nil
+        // The rows arrive from the list's own read task after the mount; only the fixture's
+        // rows make the document taller than the viewport, so an empty fixture fails here.
+        try await waitUntil {
+            host.layoutSubtreeIfNeeded()
+            return scrollViews(host).contains { scroll in
+                (scroll.documentView?.frame.height ?? 0) > scroll.contentView.bounds.height
+            }
+        }
+        #expect(scrollViews(host).count == 1)
     }
+    #endif
 
     @Test("a grant of one permission keeps another's denial until all three are granted")
     func permissionsAreTrackedApart() {
