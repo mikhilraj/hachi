@@ -13,7 +13,8 @@ category = "app_dependencies"
 layer = "composition_root"
 description = """
 The one dependency value: every surface and port the shell hands out, built once. `live(sdk:)` reads
-each surface, state and capability set off the {Project}Sdk object; the test factory lives in
+each surface, state and capability set off the {Project}Sdk object and keeps the device-control
+permission probe AppState re-reads after consent; the test factory lives in
 {Project}AppShellTests and builds the same struct from {Project}CoreTesting fakes. It is the only
 place a {Project}Sdk surface is obtained from the object (the second sanctioned use). It holds no
 factory, no container and no lazy value; each feature's {Feature}Dependencies is built from it.
@@ -60,12 +61,14 @@ public struct AppDependencies: Sendable {
     let events: AppEventSource
     let capabilities: Set<Capability>
     let buildEnabled: Set<AppCapability>
+    let permissionProbe: DeviceControlPermissionProbe
 
     @MainActor
     static func live(
         sdk: {Project}Sdk,
         arguments: LaunchArguments = .parse(),
         buildEnabled: Set<AppCapability> = AppCapability.compiledIn,
+        permissionProbe: DeviceControlPermissionProbe = UnreportedPermissionProbe(),
     ) -> AppDependencies {
         let logger = Self.logger(sdk: sdk)
         let preferencesRepository = UserDefaultsPreferencesRepository(logger: logger)
@@ -76,6 +79,7 @@ public struct AppDependencies: Sendable {
             receipts: sdk.receipts, diagnostics: sdk.diagnostics, members: sdk.members,
             sdkState: .live(sdk.state), events: .live(sdk.approvals),
             capabilities: sdk.capabilities, buildEnabled: buildEnabled,
+            permissionProbe: permissionProbe,
             preferencesRepository: preferencesRepository, bookmarkStore: bookmarkStore,
             loginItem: loginItem, logger: logger,
             requestNotificationAuthorization: NotificationPermissionRequester.requestAuthorization,
@@ -104,12 +108,14 @@ public struct AppDependencies: Sendable {
         OSLogLogger(subsystem: AppInfo.bundleIdentifier)
     }
 
-    /// Narrows the same injected ports and state to each feature.
+    /// Narrows the same injected ports and state to each feature; the renewals feature receives
+    /// the shared error table with its own `RenewalsErrorMessages` rows.
     @MainActor
     static func assemble(
         loans: Loans, holds: Holds, approvals: Approvals, fines: Fines,
         receipts: Receipts, diagnostics: Diagnostics, members: Members, sdkState: AppSdkState,
         events: AppEventSource, capabilities: Set<Capability>, buildEnabled: Set<AppCapability>,
+        permissionProbe: DeviceControlPermissionProbe,
         preferencesRepository: PreferencesRepository, bookmarkStore: BookmarkStore,
         loginItem: LoginItemPort, logger: Logger,
         requestNotificationAuthorization: @escaping @MainActor @Sendable () async throws -> Bool,
@@ -136,7 +142,7 @@ public struct AppDependencies: Sendable {
                 sdkState: sdkState,
                 preferences: preferencesRepository,
                 bookmarks: bookmarkStore,
-                messages: messages,
+                messages: RenewalsErrorMessages(shared: messages).mapper,
                 logger: logger,
             ),
             fines: FinesDependencies(
@@ -167,6 +173,7 @@ public struct AppDependencies: Sendable {
             events: events,
             capabilities: capabilities,
             buildEnabled: buildEnabled,
+            permissionProbe: permissionProbe,
         )
     }
 }
@@ -191,10 +198,6 @@ nonisolated enum AppEventSource: Sendable {
         }
     }
 
-    static let deviceControlPermissions: Set<String> = [
-        "accessibility", "screen_recording", "automation",
-    ]
-
     static func events(for read: Loadable<[PendingApproval]>) -> [AppEvent] {
         switch read {
         case .loaded:
@@ -202,13 +205,31 @@ nonisolated enum AppEventSource: Sendable {
         case .failed(let error) where error.code == ErrorCodes.offline:
             return [.connectivityChanged(.offline)]
         case .failed(.policyBlocked(let code, let reason))
-            where code == ErrorCodes.permissionRequired
-                && deviceControlPermissions.contains(reason):
-            return [.permissionChanged(.denied)]
+            where code == ErrorCodes.permissionRequired:
+            guard let permission = DeviceControlPermission(rawValue: reason) else { return [] }
+            return [.permissionChanged(.denied, permission: permission)]
         case .loading, .failed:
             return []
         }
     }
+}
+
+nonisolated struct DeviceControlPermissionReport: Sendable, Equatable {
+    let state: PermissionState
+    let permission: DeviceControlPermission?
+
+    init(state: PermissionState, permission: DeviceControlPermission? = nil) {
+        self.state = state
+        self.permission = permission
+    }
+}
+
+nonisolated protocol DeviceControlPermissionProbe: Sendable {
+    func readDeviceControlPermission() async -> DeviceControlPermissionReport?
+}
+
+nonisolated struct UnreportedPermissionProbe: DeviceControlPermissionProbe {
+    func readDeviceControlPermission() async -> DeviceControlPermissionReport? { nil }
 }
 """
 notes = """
@@ -249,16 +270,16 @@ constructor = "the memberwise initialiser; `live` is the one production factory"
 [[methods.common]]
 name = "live"
 visibility = "internal"
-signature = "@MainActor static func live(sdk: {Project}Sdk, arguments: LaunchArguments = .parse(), buildEnabled: Set<AppCapability> = AppCapability.compiledIn) -> AppDependencies"
+signature = "@MainActor static func live(sdk: {Project}Sdk, arguments: LaunchArguments = .parse(), buildEnabled: Set<AppCapability> = AppCapability.compiledIn, permissionProbe: DeviceControlPermissionProbe = UnreportedPermissionProbe()) -> AppDependencies"
 returns = "the live graph"
-notes = "The only place the shell reads a surface off the SDK object; it builds the stores first, then one feature struct per phase-1 module, and keeps the build-enabled set the delegate passes from the app target, whose compilation conditions are the only ones the configuration's xcconfig reaches."
+notes = "The only place the shell reads a surface off the SDK object; it builds the stores first, then one feature struct per phase-1 module, and keeps the build-enabled set the delegate passes from the app target, whose compilation conditions are the only ones the configuration's xcconfig reaches, and the device-control permission probe, whose default reports nothing because this SDK version publishes no device-control permission read."
 
 [[methods.common]]
 name = "assemble"
 visibility = "internal"
-signature = "@MainActor static func assemble(loans:holds:approvals:fines:receipts:diagnostics:members:sdkState:events:capabilities:buildEnabled:preferencesRepository:bookmarkStore:loginItem:logger:requestNotificationAuthorization:renewalDetail:)"
+signature = "@MainActor static func assemble(loans:holds:approvals:fines:receipts:diagnostics:members:sdkState:events:capabilities:buildEnabled:permissionProbe:preferencesRepository:bookmarkStore:loginItem:logger:requestNotificationAuthorization:renewalDetail:)"
 returns = "the same graph for live or test inputs"
-notes = "Distributes the injected state source, the event source, the capability set and the ports to the four features and keeps the build-enabled set for the shell's capability snapshot; a DEBUG fixture passes its scripted renewal detail source."
+notes = "Distributes the injected state source, the event source, the capability set and the ports to the four features, hands the renewals feature the shared error table with RenewalsErrorMessages' own rows, and keeps the build-enabled set and the permission probe for the shell's capability snapshot; a DEBUG fixture passes its scripted renewal detail source and the probe that reports nothing."
 
 [[methods.common]]
 name = "logger"
@@ -311,14 +332,14 @@ same_target = "no import: a declaration in the same target is visible if interna
 other_target = "import the module; only public declarations are reachable"
 sdk = "import {Project}Sdk for the object's surface accessors; never a submodule or a binding"
 foundation = "import Foundation for Locale, Calendar and TimeZone passed into feature dependencies"
-first_party = "every feature's dependencies, {Project}CoreCommon's LoginItemPort, {Project}CorePreferences' stores, {Project}CoreUI's ErrorMessageMapper and the SDK's surfaces"
+first_party = "every feature's dependencies, {Project}FeatureRenewals' RenewalsErrorMessages, {Project}CoreCommon's LoginItemPort and DeviceControlPermission, {Project}CorePreferences' stores, {Project}CoreUI's ErrorMessageMapper and the SDK's surfaces"
 test_only = "import Testing and @testable import {Project}AppShell only in the shell's test"
 forbidden = "AppKit, SwiftUI, a feature view and a concrete surface implementation"
 
 [documentation]
 comment_structure_ref = "comment-structures/composition_root/"
 use_comment_structure = true
-elements = ["file", "struct", "property"]
+elements = ["file", "struct", "enum", "protocol", "property"]
 role = "app_dependencies"
 sections = [
     "Purpose (minimum 60 words)",
@@ -385,6 +406,9 @@ output_example = """
 // - `AppDependencies.preStartLogger()`: the OSLog logger used before the graph exists
 // - `AppDependencies.assemble(...)`: the one narrowing of the inputs to each feature
 // - `AppEventSource`: the SDK-reported connectivity and permission events
+// - `DeviceControlPermissionReport`, `DeviceControlPermissionProbe`: the port AppState re-reads
+//   for the device-control permission the SDK reports
+// - `UnreportedPermissionProbe`: the live default probe, which reports nothing
 //
 // ## Related Files
 // - `AppDelegate.swift`: the builder of the live value
@@ -403,14 +427,15 @@ output_example = """
 // - `loginItem`: `LoginItemController`, or an inert or fake port
 // - `logger`: `OSLogLogger` in DEBUG, `SDKForwardingLogger` in release, or `RecordingLogger`
 // - `sdkState`, `events`, `capabilities`: the lifecycle, the reported events, the capability set
+// - `permissionProbe`: `UnreportedPermissionProbe`, or a test's scripted probe
 //
 // ## Lifetime
 // One value per launch, built after the SDK initialises and held by `AppState.attach`.
 //
 // Created_on: 5th-Nov-2026
 // Created_by: Rusty
-// Updated_on: N/A
-// Updated_by: N/A
+// Updated_on: 11th-Dec-2026
+// Updated_by: Rusty
 // Reviewed_by: Tech Lead
 // Review_date: N/A
 // Domain_expert: macOS Platform Lead
@@ -435,7 +460,8 @@ import {Project}Sdk
 ///
 /// Bindings Provided:
 /// - `loans`, `renewals`, `fines`, `preferences`: one feature dependencies value each, over the
-///   surfaces the product row names
+///   surfaces the product row names; the renewals value's error table carries
+///   `RenewalsErrorMessages`' own rows over the shared table
 /// - `preferencesRepository`: the live UserDefaults store, or a fake
 /// - `bookmarkStore`: the live bookmark store, or a fake
 /// - `loginItem`: the shell's `LoginItemController` behind `LoginItemPort`, or a fake
@@ -446,6 +472,8 @@ import {Project}Sdk
 /// - `buildEnabled`: the app capabilities the app target compiled in, which the delegate passes
 ///   from the entry point because only the app target sees the configuration's compilation
 ///   conditions; a package build or a test uses the package's `AppCapability.compiledIn`
+/// - `permissionProbe`: the port `AppState` re-reads for the device-control permission the SDK
+///   reports; `UnreportedPermissionProbe` until the SDK publishes that read, or a test's probe
 ///
 /// Lifetime: one value per launch, built after the SDK initialises and handed to
 /// `AppState.attach(dependencies:)`, which RootView reads.
@@ -455,8 +483,8 @@ import {Project}Sdk
 ///
 /// Created_on: 5th-Nov-2026
 /// Created_by: Rusty
-/// Updated_on: N/A
-/// Updated_by: N/A
+/// Updated_on: 11th-Dec-2026
+/// Updated_by: Rusty
 /// Reviewed_by: Tech Lead
 /// Review_date: N/A
 /// Domain_expert: macOS Platform Lead
@@ -476,14 +504,18 @@ public struct AppDependencies: Sendable {
     let events: AppEventSource
     let capabilities: Set<Capability>
     let buildEnabled: Set<AppCapability>
+    let permissionProbe: DeviceControlPermissionProbe
 
-    /// Builds the live graph from the SDK object, the launch's switches and the app capabilities
-    /// the app target compiled in; the package's own set is the default only for a package build.
+    /// Builds the live graph from the SDK object, the launch's switches, the app capabilities the
+    /// app target compiled in and the device-control permission probe; the package's own set is
+    /// the default only for a package build, and the probe's default reports nothing, because
+    /// this SDK version publishes no device-control permission read.
     @MainActor
     static func live(
         sdk: {Project}Sdk,
         arguments: LaunchArguments = .parse(),
         buildEnabled: Set<AppCapability> = AppCapability.compiledIn,
+        permissionProbe: DeviceControlPermissionProbe = UnreportedPermissionProbe(),
     ) -> AppDependencies {
         let logger = Self.logger(sdk: sdk)
         let preferencesRepository = UserDefaultsPreferencesRepository(logger: logger)
@@ -494,6 +526,7 @@ public struct AppDependencies: Sendable {
             receipts: sdk.receipts, diagnostics: sdk.diagnostics, members: sdk.members,
             sdkState: .live(sdk.state), events: .live(sdk.approvals),
             capabilities: sdk.capabilities, buildEnabled: buildEnabled,
+            permissionProbe: permissionProbe,
             preferencesRepository: preferencesRepository, bookmarkStore: bookmarkStore,
             loginItem: loginItem, logger: logger,
             requestNotificationAuthorization: NotificationPermissionRequester.requestAuthorization,
@@ -530,12 +563,14 @@ public struct AppDependencies: Sendable {
         OSLogLogger(subsystem: AppInfo.bundleIdentifier)
     }
 
-    /// Narrows the same injected ports and state to each feature.
+    /// Narrows the same injected ports and state to each feature; the renewals feature receives
+    /// the shared error table with its own `RenewalsErrorMessages` rows.
     @MainActor
     static func assemble(
         loans: Loans, holds: Holds, approvals: Approvals, fines: Fines,
         receipts: Receipts, diagnostics: Diagnostics, members: Members, sdkState: AppSdkState,
         events: AppEventSource, capabilities: Set<Capability>, buildEnabled: Set<AppCapability>,
+        permissionProbe: DeviceControlPermissionProbe,
         preferencesRepository: PreferencesRepository, bookmarkStore: BookmarkStore,
         loginItem: LoginItemPort, logger: Logger,
         requestNotificationAuthorization: @escaping @MainActor @Sendable () async throws -> Bool,
@@ -562,7 +597,7 @@ public struct AppDependencies: Sendable {
                 sdkState: sdkState,
                 preferences: preferencesRepository,
                 bookmarks: bookmarkStore,
-                messages: messages,
+                messages: RenewalsErrorMessages(shared: messages).mapper,
                 logger: logger,
             ),
             fines: FinesDependencies(
@@ -593,6 +628,7 @@ public struct AppDependencies: Sendable {
             events: events,
             capabilities: capabilities,
             buildEnabled: buildEnabled,
+            permissionProbe: permissionProbe,
         )
     }
 }
@@ -603,16 +639,18 @@ public struct AppDependencies: Sendable {
 /// no separate connectivity or permission stream, so the shell reads the approvals surface it
 /// already holds: a loaded read is online, a read refused with `OFFLINE` is offline, and a read
 /// refused with `PERMISSION_REQUIRED` whose reason names a device-control permission is the SDK's
-/// report that device control is denied. A refusal for any other permission, such as the
-/// microphone or local notifications, says nothing about device control and changes nothing. An
-/// approvals read carries no device TCC state, so a loaded read reports no permission at all: it
-/// never grants device control and never replaces a denial the SDK reported. A test or a DEBUG
-/// UI-test fixture scripts the events instead.
+/// report that device control is denied, kept with that `DeviceControlPermission` so Settings
+/// opens its pane. A refusal for any other permission, such as the microphone or local
+/// notifications, says nothing about device control and changes nothing. An approvals read
+/// carries no device TCC state, so a loaded read reports no permission at all: it never grants
+/// device control and never replaces a denial the SDK reported; a grant or a restriction reaches
+/// the snapshot only through the `DeviceControlPermissionProbe` `AppState` re-reads. A test or a
+/// DEBUG UI-test fixture scripts the events instead.
 ///
 /// Created_on: 5th-Nov-2026
 /// Created_by: Rusty
-/// Updated_on: N/A
-/// Updated_by: N/A
+/// Updated_on: 11th-Dec-2026
+/// Updated_by: Rusty
 /// Reviewed_by: Tech Lead
 /// Review_date: N/A
 /// Domain_expert: macOS Platform Lead
@@ -638,18 +676,13 @@ nonisolated enum AppEventSource: Sendable {
         }
     }
 
-    /// The `PERMISSION_REQUIRED` reasons that name a device-control permission: the macOS privacy
-    /// permissions behind the SDK's device-control capability. The SDK puts the refused
-    /// permission's stable token in the refusal's reason; any other token, such as `microphone` or
-    /// `local_notifications`, names another permission.
-    static let deviceControlPermissions: Set<String> = [
-        "accessibility", "screen_recording", "automation",
-    ]
-
     /// The events one pending-approvals read reports: a loaded read is online and says nothing
-    /// about the permission, a `PERMISSION_REQUIRED` refusal of a device-control permission is a
-    /// denial, any other refusal reports no permission, and a read that reports neither input
-    /// yields none.
+    /// about the permission, and a `PERMISSION_REQUIRED` refusal whose reason is a
+    /// `DeviceControlPermission` token (`accessibility`, `screen_recording` or `automation`) is a
+    /// denial of that permission, so Settings opens its pane. The SDK puts the refused
+    /// permission's stable token in the reason; any other token, such as `microphone` or
+    /// `local_notifications`, names another permission and reports nothing, and a read that
+    /// reports neither input yields none.
     static func events(for read: Loadable<[PendingApproval]>) -> [AppEvent] {
         switch read {
         case .loaded:
@@ -657,13 +690,88 @@ nonisolated enum AppEventSource: Sendable {
         case .failed(let error) where error.code == ErrorCodes.offline:
             return [.connectivityChanged(.offline)]
         case .failed(.policyBlocked(let code, let reason))
-            where code == ErrorCodes.permissionRequired
-                && deviceControlPermissions.contains(reason):
-            return [.permissionChanged(.denied)]
+            where code == ErrorCodes.permissionRequired:
+            guard let permission = DeviceControlPermission(rawValue: reason) else { return [] }
+            return [.permissionChanged(.denied, permission: permission)]
         case .loading, .failed:
             return []
         }
     }
+}
+
+/// One device-control permission state the SDK reported to the shell's probe.
+///
+/// Fields: `state`, the SDK's `PermissionState`, and `permission`, the `DeviceControlPermission`
+/// the state is about, or nil when the report names none, such as a grant of every permission.
+///
+/// Invariants: a value the SDK reported; the app never builds one from another surface's result.
+///
+/// Created_on: 11th-Dec-2026
+/// Created_by: Rusty
+/// Updated_on: N/A
+/// Updated_by: N/A
+/// Reviewed_by: Tech Lead
+/// Review_date: N/A
+/// Domain_expert: Security Lead
+/// Related_tickets: N/A
+nonisolated struct DeviceControlPermissionReport: Sendable, Equatable {
+    let state: PermissionState
+    let permission: DeviceControlPermission?
+
+    /// A report of one state, with the permission it names when it names one.
+    init(state: PermissionState, permission: DeviceControlPermission? = nil) {
+        self.state = state
+        self.permission = permission
+    }
+}
+
+/// The shell's port for the device-control permission state the SDK reports.
+///
+/// Purpose: The SDK owns the Accessibility, Screen Recording and Automation probes and publishes
+/// no grant on the approvals stream the shell observes, so `AppState` asks this port when the
+/// person can have changed the permission: after the consent, when the Settings page appears and
+/// when the app becomes active. The app never reads TCC itself: an adapter forwards only what the
+/// SDK reports.
+///
+/// Requirements: `readDeviceControlPermission()` returns the state the SDK reports now, with the
+/// permission it names, or nil when there is nothing to report; it never prompts and never opens
+/// System Settings.
+///
+/// Implementations: `UnreportedPermissionProbe`, the live default while the SDK publishes no
+/// device-control permission read; a test's scripted probe.
+///
+/// Created_on: 11th-Dec-2026
+/// Created_by: Rusty
+/// Updated_on: N/A
+/// Updated_by: N/A
+/// Reviewed_by: Tech Lead
+/// Review_date: N/A
+/// Domain_expert: Security Lead
+/// Related_tickets: N/A
+nonisolated protocol DeviceControlPermissionProbe: Sendable {
+    /// The permission state the SDK reports now, or nil when it reports none.
+    func readDeviceControlPermission() async -> DeviceControlPermissionReport?
+}
+
+/// The live default probe: reports nothing.
+///
+/// Purpose: This SDK version's facade publishes no device-control permission read, and the app
+/// may not read TCC itself, so the live graph's probe reports no state: the snapshot keeps the
+/// denial the SDK reported through its refusals and never infers a grant. An SDK version that
+/// publishes the read is adapted behind `DeviceControlPermissionProbe` and passed to
+/// `AppDependencies.live(sdk:arguments:buildEnabled:permissionProbe:)`.
+///
+/// Created_on: 11th-Dec-2026
+/// Created_by: Rusty
+/// Updated_on: N/A
+/// Updated_by: N/A
+/// Reviewed_by: Tech Lead
+/// Review_date: N/A
+/// Domain_expert: Security Lead
+/// Related_tickets: N/A
+nonisolated struct UnreportedPermissionProbe: DeviceControlPermissionProbe {
+    /// No report: the SDK publishes no device-control permission read.
+    func readDeviceControlPermission() async -> DeviceControlPermissionReport? { nil }
 }
 """
 
@@ -680,6 +788,7 @@ extension AppDependencies {
         loginItem: LoginItemPort, sdkState: AppSdkState = .fixed(.ready),
         events: AppEventSource = .fixed([]), capabilities: Set<Capability> = [],
         buildEnabled: Set<AppCapability> = AppCapability.compiledIn,
+        permissionProbe: DeviceControlPermissionProbe = UnreportedPermissionProbe(),
         preferences: FakePreferencesRepository = FakePreferencesRepository(),
         requestNotificationAuthorization: @escaping @MainActor @Sendable () async throws -> Bool
             = { false },
@@ -688,7 +797,7 @@ extension AppDependencies {
             loans: FakeLoans(), holds: holds, approvals: FakeApprovals(), fines: fines,
             receipts: receipts, diagnostics: diagnostics, members: FakeMembers(),
             sdkState: sdkState, events: events, capabilities: capabilities,
-            buildEnabled: buildEnabled,
+            buildEnabled: buildEnabled, permissionProbe: permissionProbe,
             preferencesRepository: preferences, bookmarkStore: FakeBookmarkStore(),
             loginItem: loginItem, logger: RecordingLogger(),
             requestNotificationAuthorization: requestNotificationAuthorization,
@@ -726,6 +835,7 @@ struct ShellLifecycleTests {
         events: AppEventSource = .fixed([]),
         capabilities: Set<Capability> = [],
         buildEnabled: Set<AppCapability> = AppCapability.compiledIn,
+        permissionProbe: DeviceControlPermissionProbe = UnreportedPermissionProbe(),
         preferences: FakePreferencesRepository? = nil,
         requestNotificationAuthorization: @escaping @MainActor @Sendable () async throws -> Bool
             = { false },
@@ -735,6 +845,7 @@ struct ShellLifecycleTests {
             holds: ports, fines: FinesStub(outstanding: MoneyFixtures.zero),
             receipts: ports, diagnostics: ports, loginItem: ports, sdkState: sdkState,
             events: events, capabilities: capabilities, buildEnabled: buildEnabled,
+            permissionProbe: permissionProbe,
             preferences: preferences
                 ?? FakePreferencesRepository(value: .defaults.with(firstRun: firstRun)),
             requestNotificationAuthorization: requestNotificationAuthorization,
@@ -911,7 +1022,9 @@ struct ShellLifecycleTests {
         )
         let reads = AppEventSource.events(for: .failed(denied))
             + AppEventSource.events(for: .loaded([]))
-        #expect(reads == [.permissionChanged(.denied), .connectivityChanged(.online)])
+        #expect(reads == [
+            .permissionChanged(.denied, permission: .accessibility), .connectivityChanged(.online),
+        ])
         let dependencies = graph(.fixed(.ready), events: .fixed(reads), capabilities: [.appControl])
         let state = AppState(dependencies: dependencies)
         try await waitUntil { state.capability.permission == .denied }
@@ -919,16 +1032,17 @@ struct ShellLifecycleTests {
         #expect(!DeviceControlGate.isEnabled(state.capability))
     }
 
-    @Test("only a device-control refusal denies device control; a microphone refusal leaves it")
+    @Test("each device-control refusal names its permission; another permission's denies nothing")
     func onlyDeviceControlRefusalsDeny() async throws {
         let microphone = SdkError.policyBlocked(
             code: ErrorCodes.permissionRequired,
             reason: "microphone",
         )
-        let accessibility = SdkError.policyBlocked(
+        let notifications = SdkError.policyBlocked(
             code: ErrorCodes.permissionRequired,
-            reason: "accessibility",
+            reason: "local_notifications",
         )
+        #expect(AppEventSource.events(for: .failed(notifications)).isEmpty)
         let microphoneEvents = AppEventSource.events(for: .failed(microphone))
         #expect(microphoneEvents.isEmpty)
         let dependencies = graph(
@@ -942,11 +1056,20 @@ struct ShellLifecycleTests {
         #expect(state.capability.permission == before)
         #expect(state.capability.permission != .denied)
 
-        let denial = AppEventSource.events(for: .failed(accessibility))
-        #expect(denial == [.permissionChanged(.denied)])
-        denial.forEach(state.apply)
-        #expect(state.capability.permission == .denied)
-        #expect(!DeviceControlGate.isEnabled(state.capability))
+        let tokens: [(String, DeviceControlPermission)] = [
+            ("accessibility", .accessibility),
+            ("screen_recording", .screenRecording),
+            ("automation", .automation),
+        ]
+        for (token, permission) in tokens {
+            let refusal = SdkError.policyBlocked(code: ErrorCodes.permissionRequired, reason: token)
+            let denial = AppEventSource.events(for: .failed(refusal))
+            #expect(denial == [.permissionChanged(.denied, permission: permission)])
+            denial.forEach(state.apply)
+            #expect(state.capability.permission == .denied)
+            #expect(state.capability.deniedPermission == permission)
+            #expect(!DeviceControlGate.isEnabled(state.capability))
+        }
     }
 
     @Test("opening a route keeps a preference another writer stored since the state last read")
@@ -1086,6 +1209,36 @@ struct ShellLifecycleTests {
     @MainActor
     private final class CloseCount {
         var count: Int = 0
+    }
+
+    /// Answers each read with the next scripted report, holding it until released when asked,
+    /// and counts the reads.
+    private actor ScriptedPermissionProbe: DeviceControlPermissionProbe {
+        private var reports: [DeviceControlPermissionReport?]
+        private let holds: Bool
+        private var held: CheckedContinuation<Void, Never>?
+        private(set) var reads: Int = 0
+        private(set) var isHolding: Bool = false
+
+        init(_ reports: [DeviceControlPermissionReport?], holds: Bool = false) {
+            self.reports = reports
+            self.holds = holds
+        }
+
+        func readDeviceControlPermission() async -> DeviceControlPermissionReport? {
+            reads += 1
+            if holds {
+                isHolding = true
+                await withCheckedContinuation { held = $0 }
+            }
+            return reports.isEmpty ? nil : reports.removeFirst()
+        }
+
+        func release() {
+            isHolding = false
+            held?.resume()
+            held = nil
+        }
     }
 
     /// Exercises the mounted SwiftUI button through the action its style receives.
@@ -1298,7 +1451,7 @@ struct ShellLifecycleTests {
 
     @Test("the SDK capability set and a reported permission reach the device-control gate")
     func reportedCapability() async throws {
-        let granted = AppEventSource.fixed([.permissionChanged(.granted)])
+        let granted = AppEventSource.fixed([.permissionChanged(.granted, permission: nil)])
         let dependencies = graph(.fixed(.ready), events: granted, capabilities: [.appControl])
         let state = AppState(dependencies: dependencies)
         #expect(state.capability.sdkCapabilities == [.appControl])
@@ -1320,7 +1473,7 @@ struct ShellLifecycleTests {
                 .fixed(.ready), capabilities: [.appControl], buildEnabled: buildEnabled,
             )
             let state = AppState(dependencies: dependencies)
-            state.apply(.permissionChanged(.granted))
+            state.apply(.permissionChanged(.granted, permission: nil))
             #expect(state.capability.buildEnabled == buildEnabled)
             #expect(state.capability.permission == .granted)
             #expect(DeviceControlGate.reason(state.capability) == reason)
@@ -1342,6 +1495,173 @@ struct ShellLifecycleTests {
         settingsWindow.onDeviceControlConsent()
         state.consumePendingPanel { presented.append($0) }
         #expect(presented == [.deviceControlConsent, .deviceControlConsent])
+    }
+
+    @Test("a denial, a grant on the Settings page and a restriction on activation reach the gate")
+    func reportedPermissionReachesTheGate() async throws {
+        let refusal = SdkError.policyBlocked(
+            code: ErrorCodes.permissionRequired,
+            reason: "screen_recording",
+        )
+        let reads = AppEventSource.events(for: .failed(refusal))
+            + AppEventSource.events(for: .loaded([]))
+        let probe = ScriptedPermissionProbe([
+            DeviceControlPermissionReport(state: .granted),
+            DeviceControlPermissionReport(state: .restricted),
+        ])
+        let dependencies = graph(
+            .fixed(.ready), events: .fixed(reads), capabilities: [.appControl],
+            buildEnabled: [.deviceControl], permissionProbe: probe,
+        )
+        let delegate = {Project}AppDelegate()
+        let state = delegate.state
+        state.attach(dependencies: dependencies)
+        #expect(DeviceControlGate.reason(state.capability) == .notDetermined)
+        try await waitUntil { state.capability.permission == .denied }
+        #expect(state.connectivity == .online)
+        #expect(DeviceControlGate.reason(state.capability) == .denied)
+        #expect(state.capability.deniedPermission == .screenRecording)
+        #expect(await probe.reads == 0)
+
+        state.resolveGate(.ready)
+        let settings = SwiftUI.NSHostingView(rootView: RootView(
+            state: state, dependencies: dependencies, routeOverride: .settings(.list),
+        ))
+        settings.layoutSubtreeIfNeeded()
+        try await waitUntil { state.capability.permission == .granted }
+        #expect(DeviceControlGate.reason(state.capability) == nil)
+        #expect(state.capability.deniedPermission == nil)
+
+        delegate.applicationDidBecomeActive(
+            Notification(name: NSApplication.didBecomeActiveNotification),
+        )
+        try await waitUntil { state.capability.permission == .restricted }
+        #expect(DeviceControlGate.reason(state.capability) == .restricted)
+        #expect(await probe.reads == 2)
+        withExtendedLifetime(settings) {}
+    }
+
+    @Test("no permission is read before consent or without device control; consent reads it")
+    func permissionIsReadOnlyAfterConsent() async throws {
+        let probe = ScriptedPermissionProbe([DeviceControlPermissionReport(state: .granted)])
+        let dependencies = graph(
+            .fixed(.ready), capabilities: [.appControl], buildEnabled: [.deviceControl],
+            permissionProbe: probe,
+        )
+        let state = AppState(dependencies: dependencies)
+        state.resolveGate(.ready)
+        state.refreshDeviceControlPermission()
+        let settings = SwiftUI.NSHostingView(rootView: RootView(
+            state: state, dependencies: dependencies, routeOverride: .settings(.list),
+        ))
+        settings.layoutSubtreeIfNeeded()
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(await probe.reads == 0)
+        #expect(DeviceControlGate.reason(state.capability) == .notDetermined)
+
+        state.acceptDeviceControlConsent()
+        try await waitUntil { state.capability.permission == .granted }
+        #expect(await probe.reads == 1)
+
+        let offStates: [(Set<AppCapability>, Set<Capability>)] = [
+            ([], [.appControl]),
+            ([.deviceControl], []),
+        ]
+        for (buildEnabled, capabilities) in offStates {
+            let quiet = ScriptedPermissionProbe([DeviceControlPermissionReport(state: .granted)])
+            let off = AppState(dependencies: graph(
+                .fixed(.ready), capabilities: capabilities, buildEnabled: buildEnabled,
+                permissionProbe: quiet,
+            ))
+            off.acceptDeviceControlConsent()
+            off.refreshDeviceControlPermission()
+            try await Task.sleep(for: .milliseconds(50))
+            #expect(await quiet.reads == 0)
+            #expect(off.capability.permission == nil)
+        }
+        withExtendedLifetime(settings) {}
+    }
+
+    @Test("a probe answer older than an SDK-reported denial never replaces it")
+    func olderProbeAnswerIsDropped() async throws {
+        let probe = ScriptedPermissionProbe(
+            [DeviceControlPermissionReport(state: .granted)],
+            holds: true,
+        )
+        let dependencies = graph(
+            .fixed(.ready), capabilities: [.appControl], buildEnabled: [.deviceControl],
+            permissionProbe: probe,
+        )
+        let state = AppState(dependencies: dependencies)
+        state.acceptDeviceControlConsent()
+        for _ in 0..<1_000 {
+            if await probe.isHolding { break }
+            await Task.yield()
+        }
+        try #require(await probe.isHolding)
+        state.apply(.permissionChanged(.denied, permission: .automation))
+        await probe.release()
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(state.capability.permission == .denied)
+        #expect(state.capability.deniedPermission == .automation)
+        #expect(await probe.reads == 1)
+    }
+
+    @Test("a build with device control on an SDK without app control logs that reason once")
+    func unsupportedCapabilityIsLoggedOnce() throws {
+        let unsupported = graph(.fixed(.ready), capabilities: [], buildEnabled: [.deviceControl])
+        let logger = try #require(unsupported.logger as? RecordingLogger)
+        let state = AppState(dependencies: unsupported)
+        state.attach(dependencies: unsupported)
+        #expect(DeviceControlGate.reason(state.capability) == .sdkUnsupported)
+        let reasons = logger.entries.filter { $0.event == .gateResolved }.map(\.fields)
+        #expect(reasons == [[.capability(.appControl)]])
+
+        let others: [(Set<AppCapability>, Set<Capability>)] = [
+            ([], []),
+            ([.deviceControl], [.appControl]),
+        ]
+        for (buildEnabled, capabilities) in others {
+            let dependencies = graph(
+                .fixed(.ready), capabilities: capabilities, buildEnabled: buildEnabled,
+            )
+            let quiet = try #require(dependencies.logger as? RecordingLogger)
+            _ = AppState(dependencies: dependencies)
+            #expect(quiet.entries.filter { $0.event == .gateResolved }.isEmpty)
+        }
+    }
+
+    @Test("the live renewals graph words an expired renewal with the feature's own text")
+    func renewalsGraphUsesTheFeatureTable() {
+        let dependencies = graph(.fixed(.ready))
+        let expired = SdkError.conflict(code: ErrorCodes.renewalTimeBoxEnded)
+        let english = Locale(identifier: "en")
+        let renewals = dependencies.renewals.messages.map(expired).string(in: english)
+        #expect(renewals == "This renewal has expired. Ask the circulation desk for a new one.")
+        #expect(dependencies.renewals.messages.knows(ErrorCodes.renewalTimeBoxEnded))
+        let shared = dependencies.loans.messages.map(expired).string(in: english)
+        #expect(shared == "This renewal has expired.")
+    }
+
+    @Test("a Settings Report logs its reference and keeps the route in either Settings window")
+    func settingsReportKeepsTheRoute() throws {
+        let dependencies = graph(.fixed(.ready))
+        let logger = try #require(dependencies.logger as? RecordingLogger)
+        let state = AppState(dependencies: dependencies)
+        state.resolveGate(.ready)
+        state.open(.settings(.list))
+        let raw = "00000000-0000-4000-8000-000000000042"
+        let reference = try #require(CorrelationId(rawValue: raw))
+        state.callbacks.preferences.onReport(reference)
+        let settingsWindow = RootView.preferencesCallbacks(
+            shared: state.callbacks.preferences,
+            inSettingsWindow: true,
+            closeWindow: {},
+        )
+        settingsWindow.onReport(nil)
+        #expect(state.route == .settings(.list))
+        let reports = logger.entries.filter { $0.event == .supportRequested }.map(\.fields)
+        #expect(reports == [[.correlationId(reference)], []])
     }
 
     @Test("the first ready gate restores a saved payload-free route once and falls back otherwise")
@@ -1459,8 +1779,8 @@ fixture_output_example = """
 //
 // Created_on: 5th-Nov-2026
 // Created_by: Rusty
-// Updated_on: N/A
-// Updated_by: N/A
+// Updated_on: 11th-Dec-2026
+// Updated_by: Rusty
 // Reviewed_by: Tech Lead
 // Review_date: N/A
 // Domain_expert: macOS Platform Lead
@@ -1578,7 +1898,7 @@ extension AppDependencies {
             loans: sdk.loans, holds: sdk.holds, approvals: sdk.approvals, fines: sdk.fines,
             receipts: sdk.receipts, diagnostics: sdk.diagnostics, members: sdk.members,
             sdkState: .fixed(.ready), events: .fixed([]), capabilities: [],
-            buildEnabled: buildEnabled,
+            buildEnabled: buildEnabled, permissionProbe: UnreportedPermissionProbe(),
             preferencesRepository: stores.preferences,
             bookmarkStore: stores.bookmarks,
             loginItem: UITestLoginItem(), logger: logger(sdk: sdk),

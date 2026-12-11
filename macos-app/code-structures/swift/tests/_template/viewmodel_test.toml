@@ -1028,8 +1028,8 @@ output_example = """
 //
 // Created_on: 5th-Nov-2026
 // Created_by: Rusty
-// Updated_on: N/A
-// Updated_by: N/A
+// Updated_on: 11th-Dec-2026
+// Updated_by: Rusty
 // Reviewed_by: Tech Lead
 // Review_date: N/A
 // Domain_expert: macOS Platform Lead
@@ -1721,7 +1721,8 @@ history_tests_example = """
 //   Report and logs once; a known retryable code offers Retry only; the injected table's override
 //   keeps its text; an ordinary error shows the generic text with Report; a cancelled or an
 //   already cancelled read changes nothing; the desk's failed snapshot reaches the model through
-//   the feature's dependencies
+//   the feature's dependencies; the feature's own error table words an expired renewal on both
+//   the detail and the history read
 //
 // ## Related Files
 // - `../../../Sources/{Project}Feature{Feature}/ViewModels/RenewalHistoryViewModel.swift`: the
@@ -1736,8 +1737,8 @@ history_tests_example = """
 //
 // Created_on: 11th-Dec-2026
 // Created_by: Rusty
-// Updated_on: N/A
-// Updated_by: N/A
+// Updated_on: 11th-Dec-2026
+// Updated_by: Rusty
 // Reviewed_by: Tech Lead
 // Review_date: N/A
 // Domain_expert: Product Owner
@@ -1952,6 +1953,44 @@ struct RenewalHistoryViewModelTests {
         #expect(calls.signIn == 1)
         #expect(logger.entries.map(\\.event) == [.featureActionFailed])
     }
+
+    @Test("the feature's error table words an expired renewal on the detail and history reads")
+    func featureTableWordsAnExpiredRenewal() async throws {
+        let expired = SdkError.conflict(code: ErrorCodes.renewalTimeBoxEnded)
+        let loans = FakeLoans()
+        await loans.setDesk(.failed(expired))
+        let dependencies = RenewalsDependencies(
+            renewal: FakeApprovals(),
+            loans: loans,
+            detail: RenewalDetailSource(
+                read: { _ in throw expired },
+                approve: { _ in throw expired },
+                deny: { _ in throw expired },
+            ),
+            locale: Locale(identifier: "en_GB"),
+            sdkState: .fixed(.ready),
+            preferences: FakePreferencesRepository(),
+            bookmarks: FakeBookmarkStore(),
+            messages: RenewalsErrorMessages().mapper,
+            logger: RecordingLogger(),
+        )
+        let detail = dependencies.makeViewModel(id: RenewalFixtures.approvalId)
+        await detail.load()
+        let history = dependencies.makeHistoryViewModel(loanId: try loanId(), callbacks: .noop)
+        await history.load()
+        guard case .failed(let detailText, _, _, _) = detail.state,
+            case .failed(let historyText, _, _) = history.state
+        else {
+            Issue.record("Both reads must fail with the feature's text")
+            return
+        }
+        let english = Locale(identifier: "en")
+        let feature = "This renewal has expired. Ask the circulation desk for a new one."
+        #expect(detailText.string(in: english) == feature)
+        #expect(historyText.string(in: english) == feature)
+        let shared = ErrorMessageMapper().map(expired).string(in: english)
+        #expect(shared == "This renewal has expired.")
+    }
 }
 """
 
@@ -1964,7 +2003,7 @@ route_identity_example = """
 // - `RenewalDetailRouteIdentityTests`: switching approvals in a mounted window builds a model that
 //   reads, and therefore decides, the new approval
 // - `RenewalDetailFocusTests`: an unacknowledged review focuses the checkbox and a failure
-//   focuses Retry or Report
+//   focuses Retry or Report; the Screen posts only the outcome announcement the model formats
 // - `DecisionHoldControlTests`: a mounted Deny control whose Space release reaches another view
 //   after focus moved decides nothing, and a full hold decides once
 //
@@ -1981,8 +2020,8 @@ route_identity_example = """
 //
 // Created_on: 5th-Nov-2026
 // Created_by: Rusty
-// Updated_on: N/A
-// Updated_by: N/A
+// Updated_on: 11th-Dec-2026
+// Updated_by: Rusty
 // Reviewed_by: Tech Lead
 // Review_date: N/A
 // Domain_expert: macOS Platform Lead
@@ -2134,7 +2173,9 @@ struct RenewalDetailFocusTests {
         var announcements: [String] = []
         func screen(_ state: RenewalDetailUiState) -> some View {
             RenewalDetailScreen(
-                state: state, onEvent: { _ in }, callbacks: .noop,
+                state: state,
+                outcomeAnnouncement: RenewalDetailViewModel.outcomeAnnouncement(for: state),
+                onEvent: { _ in }, callbacks: .noop,
                 announce: { announcements.append($0) },
             )
             .environment(\\.locale, Locale(identifier: language))
@@ -2168,6 +2209,42 @@ struct RenewalDetailFocusTests {
             host.layoutSubtreeIfNeeded()
             expected.append(message)
             #expect(announcements == expected)
+        }
+    }
+
+    @Test("the Screen posts only the announcement the model formats and names no code itself")
+    func screenPostsOnlyTheModelsAnnouncement() {
+        var announcements: [String] = []
+        func screen(_ state: RenewalDetailUiState, _ announcement: UiText?) -> RenewalDetailScreen {
+            RenewalDetailScreen(
+                state: state,
+                outcomeAnnouncement: announcement,
+                onEvent: { _ in },
+                callbacks: .noop,
+                announce: { announcements.append($0) },
+            )
+        }
+        let host = SwiftUI.NSHostingView(rootView: screen(.submitting, nil))
+        host.layoutSubtreeIfNeeded()
+        host.rootView = screen(.expired(.renewal), nil)
+        host.layoutSubtreeIfNeeded()
+        #expect(announcements.isEmpty)
+        host.rootView = screen(.submitting, nil)
+        host.layoutSubtreeIfNeeded()
+        host.rootView = screen(.decided(.approved), .plain("Approved by the model"))
+        host.layoutSubtreeIfNeeded()
+        #expect(announcements == ["Approved by the model"])
+
+        let english = Locale(identifier: "en_GB")
+        let expired = RenewalDetailViewModel.outcomeAnnouncement(for: .expired(.renewal))
+        #expect(expired?.string(in: english)
+            == "Expired (\\(ErrorCodes.renewalTimeBoxEnded.rawValue))")
+        let quiet: [RenewalDetailUiState] = [
+            .loading, .submitting, .unsupported, .empty,
+            .failed(message: .plain("Failed"), retryable: true),
+        ]
+        for state in quiet {
+            #expect(RenewalDetailViewModel.outcomeAnnouncement(for: state) == nil)
         }
     }
 
@@ -2354,11 +2431,12 @@ sign_in_tests_example = """
 // - `SignInViewModelTests`: a valid number and code sign in; an invalid number or code makes no
 //   call; a refused code stays on the code step with its own text, and any other refusal shows
 //   the error table's text; a call cancelled in flight changes nothing; Send a new code returns
-//   to the number; both Settings destinations render the Settings page, Report's at its support
-//   section
+//   to the number; a failure of either call logs once and offers Report when it is not retryable
+//   or its code is unknown, and the form renders Report only then; both Settings destinations
+//   render the Settings page, Report's at its support section
 // - `DeviceControlSettingsTests`: the Settings device-control row for every gate state, no row in a
-//   build or on a Mac without device control, the MAS build included, both languages' rows and the
-//   consent request
+//   build or on a Mac without device control, the MAS build included, each refused permission's
+//   own explanation and pane, both languages' rows and the consent request
 //
 // ## Related Files
 // - `../../../Sources/{Project}FeaturePreferences/ViewModels/SignInViewModel.swift`: the model
@@ -2372,8 +2450,8 @@ sign_in_tests_example = """
 //
 // Created_on: 9th-Dec-2026
 // Created_by: Rusty
-// Updated_on: N/A
-// Updated_by: N/A
+// Updated_on: 11th-Dec-2026
+// Updated_by: Rusty
 // Reviewed_by: Tech Lead
 // Review_date: N/A
 // Domain_expert: Security Lead
@@ -2391,8 +2469,22 @@ import {Project}Sdk
 @Suite("Settings sign-in")
 @MainActor
 struct SignInViewModelTests {
-    private func model(_ members: FakeMembers) -> SignInViewModel {
-        SignInViewModel(members: members, messages: ErrorMessageMapper())
+    /// The references the form's Report handed to the Settings page.
+    private final class Reports {
+        var references: [CorrelationId?] = []
+    }
+
+    private func model(
+        _ members: Members,
+        logger: RecordingLogger = RecordingLogger(),
+        reports: Reports = Reports(),
+    ) -> SignInViewModel {
+        SignInViewModel(
+            members: members,
+            messages: ErrorMessageMapper(),
+            logger: logger,
+            onReport: { reports.references.append($0) },
+        )
     }
 
     @Test("a valid number gets a code and the right code signs the person in")
@@ -2468,7 +2560,8 @@ struct SignInViewModelTests {
     func cancelledSignInChangesNothing(failure: ErrorCode?) async {
         let members = HeldMembers()
         if let failure { await members.failNext(with: failure) }
-        let model = SignInViewModel(members: members, messages: ErrorMessageMapper())
+        let logger = RecordingLogger()
+        let model = model(members, logger: logger)
         let send = Task { await model.sendCode(to: "+447700900123") }
         while await !members.isHolding {
             await Task.yield()
@@ -2479,6 +2572,7 @@ struct SignInViewModelTests {
         #expect(model.step == .phone)
         #expect(model.message == nil)
         #expect(!model.isSubmitting)
+        #expect(logger.entries.isEmpty)
     }
 
     @Test(
@@ -2487,7 +2581,8 @@ struct SignInViewModelTests {
     )
     func cancelledVerificationChangesNothing(failure: ErrorCode?) async {
         let members = HeldMembers()
-        let model = SignInViewModel(members: members, messages: ErrorMessageMapper())
+        let logger = RecordingLogger()
+        let model = model(members, logger: logger)
         let send = Task { await model.sendCode(to: "+447700900123") }
         while await !members.isHolding {
             await Task.yield()
@@ -2513,6 +2608,137 @@ struct SignInViewModelTests {
         }
         #expect(model.message == nil)
         #expect(!model.isSubmitting)
+        #expect(logger.entries.isEmpty)
+    }
+
+    @Test(
+        "an unknown failure of either call logs once and offers Report beside a new submit",
+        arguments: [false, true],
+    )
+    func unknownFailureReports(verifying: Bool) async {
+        let members = FakeMembers()
+        let logger = RecordingLogger()
+        let reports = Reports()
+        let model = model(members, logger: logger, reports: reports)
+        if verifying {
+            await model.sendCode(to: "+447700900123")
+        }
+        let unknown = ErrorCode("CODE_FROM_A_NEWER_RELEASE")
+        #expect(!ErrorMessageMapper().knows(unknown))
+        await members.failNext(with: .unavailable(code: unknown))
+        if verifying {
+            await model.verify("123456")
+        } else {
+            await model.sendCode(to: "+447700900123")
+        }
+        #expect(model.notice == .failed(
+            message: CoreUIStrings.genericError,
+            retryable: true,
+            unknownCode: true,
+        ))
+        #expect(model.notice?.offersReport == true)
+        #expect(logger.entries.map(\\.event) == [.featureActionFailed])
+        #expect(logger.entries.map(\\.fields) == [[.errorCode(unknown)]])
+        model.report()
+        #expect(reports.references == [nil])
+
+        if verifying {
+            await model.verify("123456")
+            #expect(model.step == .signedIn)
+        } else {
+            await model.sendCode(to: "+447700900123")
+            guard case .code = model.step else {
+                Issue.record("A new submit after a failure must reach the code step")
+                return
+            }
+        }
+        #expect(model.notice == nil)
+        #expect(logger.entries.count == 1)
+    }
+
+    @Test("Report follows the error contract, and a hint or a wrong code logs nothing")
+    func reportFollowsTheErrorContract() async {
+        let members = FakeMembers()
+        let logger = RecordingLogger()
+        let reports = Reports()
+        let model = model(members, logger: logger, reports: reports)
+        await model.sendCode(to: "07700")
+        #expect(model.notice?.offersReport == false)
+        model.report()
+
+        let unavailable = SdkError.unavailable(code: ErrorCodes.backendUnavailable)
+        await members.failNext(with: unavailable)
+        await model.sendCode(to: "+447700900123")
+        #expect(model.notice == .failed(
+            message: ErrorMessageMapper().map(unavailable),
+            retryable: true,
+            unknownCode: false,
+        ))
+        #expect(model.notice?.offersReport == false)
+        model.report()
+
+        let storeLocked = SdkError.codeRefused(code: ErrorCodes.storeLocked)
+        await members.failNext(with: storeLocked)
+        await model.sendCode(to: "+447700900123")
+        #expect(model.notice == .failed(
+            message: ErrorMessageMapper().map(storeLocked),
+            retryable: false,
+            unknownCode: false,
+        ))
+        model.report()
+
+        await model.sendCode(to: "+447700900123")
+        await members.failNextVerifyWithCodeRefused()
+        await model.verify("123456")
+        #expect(model.notice?.offersReport == false)
+        model.report()
+
+        #expect(reports.references == [nil])
+        #expect(logger.entries.map(\\.fields) == [
+            [.errorCode(ErrorCodes.backendUnavailable)],
+            [.errorCode(ErrorCodes.storeLocked)],
+        ])
+    }
+
+    @Test("an error that is not an SdkError shows the generic text with Report and logs once")
+    func unexpectedErrorReports() async {
+        let logger = RecordingLogger()
+        let reports = Reports()
+        let model = model(UnexpectedMembers(), logger: logger, reports: reports)
+        await model.sendCode(to: "+447700900123")
+        #expect(model.notice == .failed(
+            message: CoreUIStrings.genericError,
+            retryable: false,
+            unknownCode: true,
+        ))
+        #expect(logger.entries.map(\\.event) == [.featureActionFailed])
+        #expect(logger.entries.map(\\.fields) == [[]])
+        model.report()
+        #expect(reports.references == [nil])
+    }
+
+    @Test("the form renders Report only for a failure that offers it")
+    func formRendersReportOnlyWhenOffered() {
+        func height(_ notice: SignInNotice?) -> Int {
+            let renderer = ImageRenderer(content: SignInScreen(
+                step: .signedIn,
+                isSubmitting: false,
+                notice: notice,
+                onSendCode: { _ in },
+                onVerify: { _ in },
+                onStartOver: {},
+                onReport: {},
+            ))
+            return renderer.cgImage?.height ?? 0
+        }
+        let text = UiText.plain("The service is not available right now.")
+        let retryable = height(.failed(message: text, retryable: true, unknownCode: false))
+        let terminal = height(.failed(message: text, retryable: false, unknownCode: false))
+        let unknown = height(.failed(message: text, retryable: true, unknownCode: true))
+        #expect(retryable > 0)
+        #expect(terminal > retryable)
+        #expect(unknown == terminal)
+        #expect(height(.hint(text)) == retryable)
     }
 
     @Test("both Settings destinations render the Settings page, and .support focuses its export")
@@ -2576,6 +2802,23 @@ struct SignInViewModelTests {
         }
     }
 
+    /// Answers sign-in with an error that is not an `SdkError`.
+    private actor UnexpectedMembers: Members {
+        private let fake = FakeMembers()
+
+        func language() async -> LanguageTag { await fake.language() }
+
+        func setLanguage(tag: LanguageTag) async throws { try await fake.setLanguage(tag: tag) }
+
+        func signIn(phone: PhoneNumber) async throws -> OtpChallenge {
+            throw URLError(.cannotDecodeContentData)
+        }
+
+        func verifyOtp(challenge: OtpChallenge, code: OtpCode) async throws {
+            try await fake.verifyOtp(challenge: challenge, code: code)
+        }
+    }
+
     /// The inert diagnostics and login-item ports the destination needs and never calls.
     nonisolated private struct Ports: Diagnostics, LoginItemPort {
         var status: LoginItemStatus { .notRegistered }
@@ -2595,17 +2838,45 @@ struct DeviceControlSettingsTests {
         #expect(DeviceControlSettingsRow(.buildDisabled) == nil)
         #expect(DeviceControlSettingsRow(.sdkUnsupported) == nil)
         #expect(DeviceControlSettingsRow(.notDetermined) == .consent)
-        #expect(DeviceControlSettingsRow(.denied) == .denied)
+        #expect(DeviceControlSettingsRow(.denied) == .denied(.accessibility))
         #expect(DeviceControlSettingsRow(.restricted) == .restricted)
         #expect(DeviceControlSettingsRow(nil) == .enabled)
         #expect(DeviceControlSettingsRow.consent.action == .reviewConsent)
-        #expect(DeviceControlSettingsRow.denied.action == .openSystemSettings)
-        #expect(DeviceControlSettingsRow.enabled.action == .openSystemSettings)
+        #expect(DeviceControlSettingsRow.enabled.action == .openSystemSettings(.accessibility))
         #expect(DeviceControlSettingsRow.restricted.action == nil)
         #expect(DeviceControlSettingsRow.restricted.actionLabel == nil)
-        for row in [DeviceControlSettingsRow.consent, .denied, .enabled] {
+        for row in [DeviceControlSettingsRow.consent, .denied(.automation), .enabled] {
             #expect(row.actionLabel != nil)
         }
+    }
+
+    @Test("each refused permission has its own explanation and opens its own pane")
+    func deniedRowOpensTheRefusedPermissionsPane() {
+        let privacy = "x-apple.systempreferences:com.apple.preference.security?"
+        let panes: [(DeviceControlPermission, SystemSettingsLauncher.Pane, String, String)] = [
+            (.accessibility, .accessibility, "Privacy_Accessibility", "Accessibility"),
+            (.screenRecording, .screenRecording, "Privacy_ScreenCapture", "Screen Recording"),
+            (.automation, .automation, "Privacy_Automation", "Automation"),
+        ]
+        var english: Set<String> = []
+        var welsh: Set<String> = []
+        for (permission, pane, anchor, name) in panes {
+            let row = DeviceControlSettingsRow(.denied, deniedPermission: permission)
+            #expect(row == .denied(permission))
+            #expect(row?.action == .openSystemSettings(pane))
+            #expect(SystemSettingsLauncher.Pane(permission) == pane)
+            #expect(SystemSettingsLauncher.url(for: pane)?.absoluteString == privacy + anchor)
+            let text = row?.message.string(in: Locale(identifier: "en")) ?? ""
+            #expect(text.contains(name))
+            english.insert(text)
+            welsh.insert(row?.message.string(in: Locale(identifier: "cy")) ?? "")
+        }
+        #expect(english.count == 3)
+        #expect(welsh.count == 3 && welsh.isDisjoint(with: english))
+        let unnamed = DeviceControlSettingsRow(.denied, deniedPermission: nil)
+        #expect(unnamed?.action == .openSystemSettings(.accessibility))
+        let granted = DeviceControlSettingsRow(nil, deniedPermission: .automation)
+        #expect(granted == .enabled)
     }
 
     @Test("the MAS build renders no device-control row, even when the SDK and permission allow it")
@@ -2628,10 +2899,13 @@ struct DeviceControlSettingsTests {
 
     @Test("every device-control text has its own preferences catalog row in both languages")
     func catalogIsComplete() {
-        let rows: [DeviceControlSettingsRow] = [.consent, .denied, .restricted, .enabled]
+        let rows: [DeviceControlSettingsRow] = [
+            .consent, .denied(.accessibility), .denied(.screenRecording), .denied(.automation),
+            .restricted, .enabled,
+        ]
         let texts = [DeviceControlSettingsRow.title] + rows.map(\\.message)
             + rows.compactMap(\\.actionLabel)
-        #expect(texts.count == 8)
+        #expect(texts.count == 12)
         for text in texts {
             guard case .resource(let resource) = text else {
                 Issue.record("a device-control label must be a catalog entry")
@@ -2650,18 +2924,22 @@ struct DeviceControlSettingsTests {
         var requests = 0
         let section = DeviceControlSection(
             reason: .notDetermined,
+            deniedPermission: nil,
             onReviewConsent: { requests += 1 },
         )
         section.perform(.reviewConsent)
         #expect(requests == 1)
-        let pane = SystemSettingsLauncher.url(for: .deviceControl)
-        #expect(pane?.scheme == "x-apple.systempreferences")
+        for pane in [SystemSettingsLauncher.Pane.accessibility, .screenRecording, .automation] {
+            #expect(SystemSettingsLauncher.url(for: pane)?.scheme == "x-apple.systempreferences")
+        }
     }
 
     /// The size the row renders at; zero when it renders nothing.
     private static func size(of reason: CapabilityOffReason?) -> CGSize {
         let renderer = ImageRenderer(
-            content: DeviceControlSection(reason: reason, onReviewConsent: {}),
+            content: DeviceControlSection(
+                reason: reason, deniedPermission: nil, onReviewConsent: {},
+            ),
         )
         guard let image = renderer.cgImage else { return .zero }
         return CGSize(width: image.width, height: image.height)
