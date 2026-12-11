@@ -390,9 +390,24 @@ internal class DeviceCodeAuth @Inject constructor(
         }
     }
 
-    /** Drops the QR payload and user code only when they are still this attempt's own challenge */
+    /**
+     * Drops the displayed QR payload and user code when the attempt ends.
+     *
+     * A device-code state drops only itself, so a late cleanup never clears a newer attempt's
+     * challenge; a terminal state ends the one attempt the gate was running, whose challenge is
+     * the one still displayed, so no displayed secret outlives the gate.
+     */
     override fun end(attempt: AuthState) {
-        if (attempt is AuthState.DeviceCode) pending.compareAndSet(attempt, null)
+        if (attempt is AuthState.DeviceCode) {
+            pending.compareAndSet(attempt, null)
+        } else {
+            pending.set(null)
+        }
+    }
+
+    /** Drops the displayed challenge when a late companion sign-in replaces this path */
+    fun discardDisplayed() {
+        pending.set(null)
     }
 }
 
@@ -400,10 +415,12 @@ internal class DeviceCodeAuth @Inject constructor(
  * The composite WearAuth bound by AuthModule.
  *
  * Purpose: Tries companion pairing over the Data Layer first and falls back to S-54 QR-bound
- * `DeviceCodeAuth` only when companion pairing is unavailable: no token arrived, either because no
- * phone sent one or because the transport dropped a frame whose protocol version did not match. Any
- * other companion failure, such as an adoption the SDK refused, is the attempt's own error. While
- * the QR code shows, every poll first takes a token the phone sent late, so it still signs in.
+ * `DeviceCodeAuth` when companion pairing cannot sign this attempt in: no token arrived, or the
+ * backend refused the one that did (a wrong, spent or expired token answers 401 `UNAUTHENTICATED`
+ * and the member starts a fresh QR pairing instead of being locked out). Any other companion
+ * failure, such as an adoption the SDK refused for another reason, is the attempt's own error.
+ * While the QR code shows, every poll first takes a token the phone sent late, so it still
+ * signs in.
  *
  * Created_on: 5th-Nov-2026
  * Created_by: Rusty
@@ -427,9 +444,12 @@ internal class CompositeWearAuth @Inject constructor(
                 active.set(companionPairing)
                 paired
             }
-            // No token (no phone, or a mismatched frame the transport dropped) starts the QR path.
+            // No token, or a token the backend refused (401 UNAUTHENTICATED), starts the QR path:
+            // a fresh code is a new attempt, never a silent retry of the refused one.
             is Outcome.Err ->
-                if (paired.error.code == ErrorCodes.DEVICE_UNAVAILABLE) {
+                if (paired.error.code == ErrorCodes.DEVICE_UNAVAILABLE ||
+                    (!paired.error.retryable && paired.error.code == ErrorCodes.UNAUTHENTICATED)
+                ) {
                     active.set(deviceCode)
                     deviceCode.begin()
                 } else {
@@ -443,6 +463,8 @@ internal class CompositeWearAuth @Inject constructor(
             val paired = companionPairing.poll()
             if (paired is Outcome.Ok) {
                 active.set(companionPairing)
+                // The shown QR payload and user code are no longer needed; drop them now.
+                deviceCode.discardDisplayed()
                 return paired
             }
         }
@@ -486,6 +508,8 @@ internal class SdkWearSession @Inject constructor(
 
     override fun signedIn() {
         current.value = AuthState.SignedIn
+        // A sign-in emits no approvals value; one flush turns the tile's cache signed in now.
+        snapshotWriter.flushOnSignIn()
     }
 
     override fun signedOut() {
@@ -510,18 +534,24 @@ the `WearAuth` implementations (`CompanionPairingAuth`, `DeviceCodeAuth`, `Compo
 names the classes. `WearAuthGate` is `public` because the root composes it. The transport is a
 process singleton that registers its one Data Layer message listener at construction, so a phone
 frame on `CompanionProtocol.PATH` reaches `onMessage` on the same instance pairing reads from. The
-gate ends every attempt in a `finally` block through `WearAuth.end(attempt)`, which drops only that
-attempt's challenge, and it maps a failed `begin()` through `ErrorMessageMapper`. Before it shows a
-device code, and when a poll ends the attempt, the gate runs the code through the enrolment
-feature's public `DeviceCodeValidator` with the injected `Clock`: a malformed or expired code shows
-the validator's message with a retry, and a poll that ends a still-valid code shows that error's own
-text, never a blanket expired message. `DeviceCodeAuth.poll()` reads its own challenge before it
-polls and clears only that one (`compareAndSet`), so an older poll never drops a newer attempt's
-code. `CompositeWearAuth` falls back to the QR path only on `DEVICE_UNAVAILABLE` (no token, which
-covers a phone that sent a version-mismatched frame) and, while the QR code shows, takes a late
-companion token on each poll. `SdkWearSession` keeps only a conclusive session answer and runs the
-same whole-session reset (started-here records, then `WearSnapshotWriter.signOut()`) on sign-out and
-when its check settles signed-out.
+gate ends every attempt in a `finally` block through `WearAuth.end(attempt)`: a device-code state
+drops only that attempt's own challenge, a terminal state drops the one challenge still displayed,
+and the gate maps a failed `begin()` through `ErrorMessageMapper`. Before it shows a device code,
+and when a poll ends the attempt, the gate runs the code through `:wear:core:ui`'s public
+`DeviceCodeValidator` with the injected `Clock`: a malformed or expired code shows the validator's
+message with a retry, and a poll that ends a still-valid code shows that error's own text, never a
+blanket expired message. The validator is shared UI, not a feature, so the shell compiles for a
+product whose feature rows do not include an enrolment screen. `DeviceCodeAuth.poll()` reads its
+own challenge before it polls and clears only that one (`compareAndSet`), so an older poll never
+drops a newer attempt's code; when a late companion token signs in, `CompositeWearAuth` switches
+paths and drops the displayed device-code challenge at once. `CompositeWearAuth` falls back to the
+QR path on `DEVICE_UNAVAILABLE` (no token, which covers a phone that sent a version-mismatched
+frame) and on a refused non-retryable `UNAUTHENTICATED` token, because a fresh QR code is a new
+attempt rather than a lockout; any other companion error is the attempt's own error. While the QR
+code shows, it takes a late companion token on each poll. `SdkWearSession` keeps only a conclusive
+session answer and runs the same whole-session reset (started-here records, then
+`WearSnapshotWriter.signOut()`) on sign-out and when its check settles signed-out; a sign-in also
+asks the writer for one immediate flush, so the tile never stays on a signed-out snapshot.
 """
 
 # ============================================================
@@ -595,13 +625,13 @@ description = "The shell's display-only gate: calls WearAuth.begin(), polls Wear
 name = "begin"
 visibility = "public"
 signature = "override suspend fun begin(): Outcome<AuthState, WearAuthError>"
-description = "CompositeWearAuth tries CompanionPairingAuth and falls back to S-54 DeviceCodeAuth (Account.beginDeviceAuthorization()) only on ErrorCodes.DEVICE_UNAVAILABLE, the no-token answer that covers unavailability and a version-mismatched frame the transport dropped; any other companion error, such as a refused adoption, is returned as the attempt's error; SdkError maps to WearAuthError"
+description = "CompositeWearAuth tries CompanionPairingAuth and falls back to S-54 DeviceCodeAuth (Account.beginDeviceAuthorization()) on ErrorCodes.DEVICE_UNAVAILABLE, the no-token answer that covers unavailability and a version-mismatched frame the transport dropped, and on a refused non-retryable ErrorCodes.UNAUTHENTICATED token (wrong, spent or expired), where a fresh QR code starts a new attempt; any other companion error, such as a refused adoption for another reason, is returned as the attempt's error; SdkError maps to WearAuthError"
 
 [[methods.common]]
 name = "poll"
 visibility = "public"
 signature = "override suspend fun poll(): Outcome<AuthState, WearAuthError>"
-description = "Polls the active auth path: companion token adoption through Account.adoptCompanionToken or S-54 Account.pollDeviceAuthorization() returning Pending/Authorized with no token returned to host; while DeviceCodeAuth is active, CompositeWearAuth first polls CompanionPairingAuth so a token that arrives after the QR fallback signs in; DeviceCodeAuth reads its own pending challenge first and clears only that one (compareAndSet), so an older poll never drops a newer attempt's code"
+description = "Polls the active auth path: companion token adoption through Account.adoptCompanionToken or S-54 Account.pollDeviceAuthorization() returning Pending/Authorized with no token returned to host; while DeviceCodeAuth is active, CompositeWearAuth first polls CompanionPairingAuth so a token that arrives after the QR fallback signs in, and on that sign-in it switches paths and drops the displayed device-code challenge; DeviceCodeAuth reads its own pending challenge first and clears only that one (compareAndSet), so an older poll never drops a newer attempt's code"
 
 [[methods.common]]
 name = "WearAuthGateContent"
@@ -616,6 +646,12 @@ signature = "override suspend fun check(): Outcome<AuthState, WearAuthError>"
 description = "SdkWearSession: asks the SDK through Circulation.listApprovals(); a successful read answers SignedIn and SdkError.Unauthenticated answers SignedOut, and only those conclusive answers are kept for the process; the check that settles SignedOut runs the same whole-session reset as signedOut(), so a cold start never keeps the previous member's snapshot; any other SDK failure returns Err(WearAuthError) and keeps the session unresolved so the shell offers a retry"
 
 [[methods.common]]
+name = "signedIn"
+visibility = "public"
+signature = "override fun signedIn()"
+description = "SdkWearSession: publishes SignedIn and asks WearSnapshotWriter for one immediate foreground flush, so a sign-in that lands on the default surface writes signedIn=true to the tile's cache without waiting for an approvals change or the next process start"
+
+[[methods.common]]
 name = "signedOut"
 visibility = "public"
 signature = "override fun signedOut()"
@@ -625,7 +661,13 @@ description = "SdkWearSession: publishes SignedOut and runs the whole-session re
 name = "end"
 visibility = "public"
 signature = "override fun end(attempt: AuthState)"
-description = "Ends one attempt: DeviceCodeAuth drops its pending device code only when it is the attempt's own challenge, CompanionPairingAuth holds no challenge, and CompositeWearAuth ends the attempt on both paths; the gate calls it whenever an attempt stops"
+description = "Ends one attempt: DeviceCodeAuth drops a device-code challenge only when it is the attempt's own (compareAndSet), drops the still-displayed challenge when a terminal state ends the attempt, CompanionPairingAuth holds no challenge, and CompositeWearAuth ends the attempt on both paths; the gate calls it whenever an attempt stops"
+
+[[methods.common]]
+name = "discardDisplayed"
+visibility = "public"
+signature = "fun discardDisplayed()"
+description = "DeviceCodeAuth: drops the challenge the gate is displaying when a late companion token signs the watch in and CompositeWearAuth switches paths, so the singleton auth graph never keeps the qrPayload or userCode after they are replaced"
 
 # ============================================================
 # WEAR SCAFFOLD PARAMETERS (blueprint §8: [params])
@@ -716,8 +758,8 @@ first_party = [
     "{project_package}.wear.core.data.auth.WearAuth",
     "{project_package}.wear.core.data.auth.WearAuthError",
     "{project_package}.wear.core.ui.mappers.ErrorMessageMapper",
-    "{project_package}.wear.feature.enrolment.presentation.validation.DeviceCodeValidator",
-    "{project_package}.wear.feature.enrolment.presentation.validation.ValidationResult",
+    "{project_package}.wear.core.ui.validation.DeviceCodeValidator",
+    "{project_package}.wear.core.ui.validation.ValidationResult",
     "{project_package}.wear.app.snapshot.WearSnapshotWriter",
     "{project_package}.wear.core.data.companion.CompanionError",
     "{project_package}.wear.core.data.companion.CompanionMessage",
@@ -747,7 +789,10 @@ notes = """
 imports Play services (the capability and message clients and their `Task`, awaited by a private
 `suspendCancellableCoroutine` helper, so no Play services coroutine artefact is added); the release
 logger imports the SDK's diagnostics surface. The clock imports the kernel `Timestamp` only. The gate
-imports the design system's `SecureScreen`, `WearMessage` and `WearQrCode` from `:wear:core:ui`.
+imports the design system's `SecureScreen`, `WearMessage` and `WearQrCode`, and the shared
+`DeviceCodeValidator`, `ValidationResult` and `ErrorMessageMapper`, from `:wear:core:ui`; it imports
+no feature and no feature-owned validator, so `:wear:app` compiles for a product with no enrolment
+row.
 """
 
 [imports.rules]
@@ -1193,8 +1238,8 @@ private suspend fun <T> Task<T>.awaitOrNull(): T? =
 # Wear Auth Gate
 The display-only sign-in gate the root composes while the session is signed out. It begins one
 `WearAuth` attempt, polls it at the interval the device code carries, runs every device code
-through the enrolment feature's `DeviceCodeValidator` before it renders the scannable QR code with
-the `XXXX-XXXX` fallback code and the verification address inside `SecureScreen`, and calls
+through `:wear:core:ui`'s public `DeviceCodeValidator` before it renders the scannable QR code
+with the `XXXX-XXXX` fallback code and the verification address inside `SecureScreen`, and calls
 `onPaired` only when the flow reports `SignedIn`. Every attempt ends through `WearAuth.end`, so
 leaving composition or retrying drops the displayed secrets; each failure shows its own message.
 
@@ -1254,8 +1299,8 @@ import {project_package}.wear.core.ui.components.WearMessage
 import {project_package}.wear.core.ui.components.WearQrCode
 import {project_package}.wear.core.ui.mappers.ErrorMessageMapper
 import {project_package}.wear.core.ui.uimodels.UiText
-import {project_package}.wear.feature.enrolment.presentation.validation.DeviceCodeValidator
-import {project_package}.wear.feature.enrolment.presentation.validation.ValidationResult
+import {project_package}.wear.core.ui.validation.DeviceCodeValidator
+import {project_package}.wear.core.ui.validation.ValidationResult
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.seconds
 
@@ -1278,7 +1323,9 @@ private const val MIN_POLL_INTERVAL_SECONDS: Int = 1
  *
  * Parameters:
  * - `auth: WearAuth`: the sign-in port the app state reads from the Hilt graph
- * - `clock: Clock`: the kernel clock the validator checks each code's expiry against
+ * - `clock: Clock`: the kernel clock the validator checks each code's expiry against; the
+ *   instrumented `AuthGateTest` supplies a fixed test clock, so a synthetic code with a future
+ *   expiry renders deterministically and the graph's `FakeAccount` code is never asserted on
  * - `onPaired: () -> Unit`: the shell's callback that records the session as signed in
  * - `modifier: Modifier = Modifier`: the caller's modifier, applied to the gate's column
  *
@@ -1503,14 +1550,17 @@ check that keeps only a conclusive answer, so a recreated activity or a token th
 start never sends the member back to the pairing gate, and an offline check stays unresolved with a
 retry. Later answers are the gate's sign-in and a surface's sign-out. It holds no token, and both a
 sign-out and a check that finds the member signed out run the whole-session reset: the started-here
-records are cleared and the snapshot is reset, so no previous member's counts stay on the tile.
+records are cleared and the snapshot is reset, so no previous member's counts stay on the tile. A
+sign-in asks the writer for one immediate flush, because the gate's success emits no approvals value
+and the tile would otherwise stay signed out.
 
 ## Implements
 `WearSession` from `:wear:core:data`, over the SDK's `Circulation` surface, `StartedHereStore` and
 `WearSnapshotWriter`, probing the session with one approvals read.
 
 ## Threading
-The check suspends on the caller while the SDK answers; the transitions only set a state flow.
+The check suspends on the caller while the SDK answers; the transitions set a state flow, and a
+sign-in's one flush runs on the writer's IO scope without blocking the main thread.
 
 ## Architecture Layer: Composition root
 Composition root: an auth adapter bound by AuthModule.
@@ -1555,7 +1605,9 @@ import javax.inject.Singleton
  * recreated activity reads them instead of resetting to the pairing gate. A check that settles
  * signed out runs the same whole-session reset as `signedOut()`, so a cold start never leaves the
  * previous member's snapshot on disk. An offline or other failed read proves nothing: it returns an
- * error, nothing is kept and the shell offers a retry.
+ * error, nothing is kept and the shell offers a retry. `signedIn()` also asks the writer for one
+ * immediate flush, so a sign-in that emits no approvals value still turns the tile's cache signed
+ * in instead of leaving it on the signed-out snapshot until the next start.
  *
  * Wiring:
  * - `circulation`: the SDK surface whose authenticated read is the session check
@@ -1628,9 +1680,11 @@ internal class SdkWearSession
             return Outcome.Ok(current.value ?: answer)
         }
 
-        /** Records the gate's completed sign-in, which opens the nav host. */
+        /** Records the gate's completed sign-in and writes the tile's cache in one flush. */
         override fun signedIn() {
             current.value = AuthState.SignedIn
+            // The gate's sign-in emits no approvals value, so the tile is told to read now.
+            snapshotWriter.flushOnSignIn()
         }
 
         /** Records the sign-out and runs the whole-session reset. */

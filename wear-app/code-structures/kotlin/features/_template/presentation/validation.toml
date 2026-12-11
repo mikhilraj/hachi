@@ -5,17 +5,20 @@
 category = "validation"
 layer = "presentation"
 description = """
-Pure shape and lifetime validation on the watch: the S-54 display-only fallback `userCode` returned
-by `Account.beginDeviceAuthorization()` (8 characters from `BCDFGHJKLMNPQRSTVWXZ`, displayed as
-`XXXX-XXXX`, never typed on the watch), companion pairing payload shapes, and typed preferences.
-`{Name}Validator.kt` is an `object` with one `validate` function per shape and a sealed
-`ValidationResult`; it returns a `UiText` for the failure and never resolves it, never logs the
-value and never keeps it. Every length, alphabet and lifetime comes from the feature's constants
-(`EnrolmentPresentationConstants`, `CompanionProtocol`) or a caller parameter, never from an app
-literal. There is no phone-number, username, password, OTP, or typed pairing-code input on the watch.
+Pure shape validation on the watch: companion pairing payload shapes and typed preferences, plus the
+one shared S-54 device-code validator the shell's gate calls. `{Name}Validator.kt` is an `internal
+object` with one `validate` function per shape; it returns `:wear:core:ui`'s public
+`ValidationResult`, never resolves the failure text, never logs the value and never keeps it. Every
+length, alphabet and lifetime comes from a protocol constant (`CompanionProtocol`), the shared
+`DeviceCodeConstants`, an SDK-supplied value or a caller parameter, never from an app literal. The
+S-54 display-only fallback `userCode` returned by `Account.beginDeviceAuthorization()` (8
+characters from `BCDFGHJKLMNPQRSTVWXZ`, displayed as `XXXX-XXXX`, never typed on the watch) is
+validated by `:wear:core:ui`, not by a feature: the shell's gate uses it for every product, and a
+feature is product data that some products do not ship. There is no phone-number, username,
+password, OTP, or typed pairing-code input on the watch.
 """
 kotlin_type = "object"
-file_pattern = "{Name}Validator.kt"
+file_pattern = "{Name}Validator.kt; the shared DeviceCodeValidator.kt, DeviceCodeConstants.kt and ValidationResult.kt live in :wear:core:ui/validation"
 source_set = "main"
 
 # ============================================================
@@ -39,62 +42,52 @@ one_rule_per_statement = true
 # TEMPLATE STRUCTURE
 # ============================================================
 [template]
-visibility = "internal; public for DeviceCodeValidator and its ValidationResult, because :wear:app's WearAuthGate validates every device code before it shows one"
+visibility = "internal"           # :wear:core:ui's shared validator and result are public, below
 name_pattern = "{Name}Validator"
 mutability = "immutable"         # an object with no mutable field
 body = """
 internal object {Name}Validator {
 
-    fun validate(input: String, expiresAt: Timestamp, now: Timestamp): ValidationResult {
-        val limits = EnrolmentPresentationConstants
-        val trimmed = input.trim()
-        val separatorAt = limits.DEVICE_CODE_GROUP_SIZE
-        // The shape and the characters are checked before uppercasing, so ß or ſ never folds into
-        // a wire letter; only the XXXX-XXXX form may carry a separator, after character four.
-        val compact =
-            if (trimmed.length == limits.DEVICE_CODE_LENGTH + 1 &&
-                trimmed[separatorAt] == limits.DEVICE_CODE_SEPARATOR
-            ) {
-                trimmed.removeRange(separatorAt, separatorAt + 1)
-            } else {
-                trimmed
-            }
-        if (compact.isEmpty() || compact.any { it.isWhitespace() }) {
-            return ValidationResult.Invalid(UiText.Resource(R.string.enrolment_code_blank))
+    fun validate(input: String): ValidationResult {
+        val normalized = input.trim().replace("-", "").uppercase(Locale.ROOT)
+        if (normalized.isEmpty() || normalized.any { it.isWhitespace() }) {
+            return ValidationResult.Invalid(UiText.Resource(R.string.{feature}_pairing_required))
         }
-        if (compact.length != limits.DEVICE_CODE_LENGTH) {
-            return ValidationResult.Invalid(UiText.Resource(R.string.enrolment_code_length))
+        if (normalized.length != CompanionProtocol.PAIRING_CODE_LENGTH) {
+            return ValidationResult.Invalid(UiText.Resource(R.string.{feature}_pairing_length))
         }
-        val accepted =
-            limits.DEVICE_CODE_ALPHABET + limits.DEVICE_CODE_ALPHABET.lowercase(Locale.ROOT)
-        if (compact.any { it !in accepted }) {
-            return ValidationResult.Invalid(UiText.Resource(R.string.enrolment_code_alphabet))
-        }
-        val normalized = compact.uppercase(Locale.ROOT)
-        if (expiresAt.unixMillis <= now.unixMillis) {
-            return ValidationResult.Invalid(UiText.Resource(R.string.enrolment_code_expired))
+        if (!normalized.all { it in CompanionProtocol.PAIRING_CODE_ALPHABET }) {
+            return ValidationResult.Invalid(UiText.Resource(R.string.{feature}_pairing_shape))
         }
         return ValidationResult.Valid(normalized)
     }
-}
-
-internal sealed interface ValidationResult {
-    data class Valid(val value: String) : ValidationResult
-    data class Invalid(val message: UiText) : ValidationResult
 }
 """
 notes = """
 The object has no state, so it is safe to call from any thread and a test needs no setup. Watch
 auth is display-only (S-54): the watch renders the QR code (`qrPayload`) and displays the 8-char
-`XXXX-XXXX` fallback `userCode` — nothing is typed on the watch. Normalization trims ends and strips
-the optional `-` display separator; the length and the characters (the alphabet in upper or lower
-case, ASCII only) are checked before the code is uppercased with `Locale.ROOT`, so a non-ASCII
-letter such as `ß` or `ſ` can never fold into a wire letter, and then expiry is checked
-(`expiresAt.unixMillis > now.unixMillis`). `DeviceCodeValidator` and its `ValidationResult` are
-`public` because the shell's `WearAuthGate` in `:wear:app` runs every SDK-returned device code
-through it before display (input-validation.toml before_call): an `Invalid` result replaces the code
-with its message and a retry, so a malformed or expired code never reaches the screen.
+`XXXX-XXXX` fallback `userCode` — nothing is typed on the watch. The S-54 device-code shape and
+expiry are not a feature rule: `:wear:core:ui`'s public `DeviceCodeValidator`, its
+`DeviceCodeConstants` and its `core_ui_code_*` messages own them, because `:wear:app`'s gate calls
+the validator for every product and a feature is product data that some products never ship. A
+feature validator stays `internal`, returns the shared public `ValidationResult`, and reads a
+pairing payload's length and alphabet from `CompanionProtocol`; it never declares a second result
+type and never copies a limit.
 """
+
+# ============================================================
+# THE SHARED :wear:core:ui VALIDATOR (the shell calls this one)
+# ============================================================
+[core_ui_validation]
+module = ":wear:core:ui"
+package = "{project_package}.wear.core.ui.validation"
+files = "DeviceCodeConstants.kt, DeviceCodeValidator.kt, ValidationResult.kt"
+visibility = "public: :wear:app's gate and every feature validator use them; :wear:core:ui depends on no feature"
+constants = "DeviceCodeConstants: DEVICE_CODE_LENGTH (8), DEVICE_CODE_ALPHABET (BCDFGHJKLMNPQRSTVWXZ), DEVICE_CODE_GROUP_SIZE (4) and DEVICE_CODE_SEPARATOR ('-'), the one copy of the S-54 display shape"
+validator = "DeviceCodeValidator.validate(input: String, expiresAt: Timestamp, now: Timestamp): ValidationResult runs the S-54 display check: trim, strip the one separator of the XXXX-XXXX form, then check emptiness, length, the ASCII alphabet in either case (before uppercasing, so ß or ſ never folds into a wire letter) and expiresAt > now"
+result = "ValidationResult: the public sealed interface of Valid(value: String) and Invalid(message: UiText); a feature validator returns this same type and declares none of its own"
+strings = "core_ui_code_blank, core_ui_code_length, core_ui_code_alphabet and core_ui_code_expired in :wear:core:ui's values/strings.xml, mirrored in values-cy/ with the same positional placeholders"
+rule = ":wear:app's WearAuthGate imports only these shared types and validates every device code before display; no feature declares a DeviceCodeValidator, a second constant set or a second validation result, so :wear:app compiles for a product with zero feature rows"
 
 # ============================================================
 # ANNOTATIONS
@@ -116,12 +109,12 @@ used only if the result becomes a single-field value type; the sealed result is 
 [properties]
 visibility = "private"
 mutability = "val"
-alphabet = "private val ALPHABET = EnrolmentPresentationConstants.DEVICE_CODE_ALPHABET - the protocol's permitted characters, never a local set"
-limits = "the code's lifetime is the SDK's expiresAt parameter, never a local constant"
+alphabet = "private val ALPHABET = CompanionProtocol.PAIRING_CODE_ALPHABET - the protocol's permitted characters, never a local set"
+limits = "a length is CompanionProtocol.PAIRING_CODE_LENGTH; a device-code lifetime is the shared validator's expiresAt parameter, never a local constant"
 notes = """
 A validator that needs a regex names it as a private `val` with a comment stating the rule it
-encodes; a digit count is a feature protocol constant or a parameter, never a literal. No property
-holds the input value after the call: a code is not cached, logged or put in saved state.
+encodes; a digit count is a protocol constant or a parameter, never a literal. No property holds
+the input value after the call: a code is not cached, logged or put in saved state.
 """
 
 # ============================================================
@@ -129,18 +122,13 @@ holds the input value after the call: a code is not cached, logged or put in sav
 # ============================================================
 [methods]
 constructor = "object, no constructor"
-
-[[methods.common]]
-name = "validate"
-visibility = "public"
-signature = "fun validate(input: String, expiresAt: Timestamp, now: Timestamp): ValidationResult"
-description = "Accepts exactly 8 alphabet characters or the XXXX-XXXX display form with its one separator after character four (DEVICE_CODE_GROUP_SIZE), then checks length (8) and the ASCII alphabet (BCDFGHJKLMNPQRSTVWXZ in either case) before uppercasing, and lifetime against EnrolmentPresentationConstants; returns the normalized value or a UiText; :wear:app's WearAuthGate calls it on every device code before it shows the code and when a poll ends the attempt"
+shared_device_code = ":wear:core:ui's public DeviceCodeValidator.validate(input: String, expiresAt: Timestamp, now: Timestamp): ValidationResult owns the S-54 display shape and expiry; :wear:app's gate calls it and no feature declares a copy"
 
 [[methods.common]]
 name = "validate"
 visibility = "internal"
 signature = "fun validate(code: String): ValidationResult"
-description = "Checks the pairing code's shape; the phone supplies the alphabet the code comes from"
+description = "Checks the pairing code's shape against CompanionProtocol.PAIRING_CODE_LENGTH and PAIRING_CODE_ALPHABET after trimming; the phone supplies the code the alphabet comes from"
 
 [[methods.common]]
 name = "validate"
@@ -154,9 +142,9 @@ description = "Checks one typed preference (a short label) against its documente
 [dependency_injection]
 style = "none"
 notes = """
-A validator has no dependency: the clock is a parameter, the locale is `Locale.ROOT` for a code's
-normalization, and the limits are the feature's constants. A validator that needed a `Context` to
-read a resource would be mocking the platform; it returns a `UiText` instead.
+A validator has no dependency: the protocol constants are read by name, a lifetime is a caller
+parameter, and the limits are `CompanionProtocol`. A validator that needed a `Context` to read a
+resource would be mocking the platform; it returns a `UiText` instead.
 """
 
 # ============================================================
@@ -168,10 +156,10 @@ stdlib = [
 ]
 compose = []
 first_party = [
-    "{project_package}.sdk.kernel.models.types.primitives.Timestamp",
+    "{project_package}.wear.core.data.companion.CompanionProtocol",
     "{project_package}.wear.core.ui.uimodels.UiText",
+    "{project_package}.wear.core.ui.validation.ValidationResult",
     "{project_package}.wear.feature.{feature}.R",
-    "{project_package}.wear.feature.{feature}.presentation.constants.{Feature}PresentationConstants",
 ]
 external = []
 forbidden = [
@@ -179,18 +167,21 @@ forbidden = [
     "android.widget.EditText",
     "a regex with an unbounded quantifier",
     "a phone-number, username, password or OTP validator (the watch has no such field)",
+    "a feature-owned DeviceCodeValidator, DeviceCodeConstants or second ValidationResult (:wear:core:ui owns them)",
 ]
 notes = """
-The validator imports the feature's protocol constants, never a numeric literal; the resource ids
-come from the feature's `R`, and the strings are resolved at the render edge. It never imports a
-surface: a validator does not ask the backend whether a code is valid, only whether its shape is.
+The validator imports `CompanionProtocol`, never a numeric literal, and the shared public
+`ValidationResult` from `:wear:core:ui`; the resource ids come from the feature's `R`, and the
+strings are resolved at the render edge. It never imports a surface: a validator does not ask the
+backend whether a code is valid, only whether its shape is.
 """
 
 [imports.rules]
 resources = "a validator returns `UiText.Resource(R.string....)`; it never resolves the string"
-limits = "a digit or length limit is an SDK constant, a feature protocol constant or a parameter, never a literal in the validator"
+limits = "a digit or length limit is a protocol constant (`CompanionProtocol`, `DeviceCodeConstants`) or a parameter, never a literal in the validator"
 no_logging = "a validator never logs: the device code and the pairing code are input it must not copy anywhere"
 no_state = "a validator never stores the input; the caller holds the value and clears it after use"
+shared_result = "a feature validator returns :wear:core:ui's public ValidationResult and declares no second result type"
 
 [imports.ordering]
 groups = ["all"]
@@ -234,34 +225,32 @@ code and a typed preference are exactly the values the closed log set must not s
 # ============================================================
 [examples]
 output_example = """
-// android/wear/feature/enrolment/src/main/kotlin/{project_package_path}/wear/feature/
-//   enrolment/presentation/validation/DeviceCodeValidator.kt
+// android/wear/core/ui/src/main/kotlin/{project_package_path}/wear/core/ui/validation/
+//   DeviceCodeValidator.kt
 /*
 # Device Code Validator
 Checks the short device-authorization code the member reads on the watch and approves on the phone.
 The code is not an OTP: nothing is typed back into the watch, and the validator only rejects a code
 that cannot be one before the SDK is asked to poll. It never decides whether a code is authorized,
-which stays the backend's answer, and it never logs the code.
+which stays the backend's answer, and it never logs the code. It lives in :wear:core:ui because the
+shell's gate runs it for every product, including a product that ships no enrolment screen.
 
 ## Provides
 - `DeviceCodeValidator.validate(input, expiresAt, now)`: the normalized S-54 fallback code or a
   `UiText`
-- `ValidationResult`: the closed Valid or Invalid answer of one validation
 
-## Architecture Layer: Presentation
-Presentation: Compose, the design system and this feature's own UI types;
-no SDK model reaches a screen.
+## Architecture Layer: Core UI
+Core UI: shared Wear types with no feature, product or SDK surface import.
 
-## Bounded Context: enrolment
-enrolment, package {project_package}.wear.feature.enrolment.presentation.validation;
-this file's own declarations only.
+## Bounded Context: ui
+ui, package {project_package}.wear.core.ui.validation; this file's own declarations only.
 
 ## Gradle Project
-:wear:feature:enrolment
+:wear:core:ui
 
 ## Team: AI Developer
 
-Created_on: 5th-Nov-2026
+Created_on: 11th-Dec-2026
 Created_by: Rusty
 Updated_on: N/A
 Updated_by: N/A
@@ -271,11 +260,11 @@ Domain_expert: Security Lead
 Related_tickets: N/A
 */
 
-package {project_package}.wear.feature.enrolment.presentation.validation
+package {project_package}.wear.core.ui.validation
 
 import {project_package}.sdk.kernel.models.types.primitives.Timestamp
+import {project_package}.wear.core.ui.R
 import {project_package}.wear.core.ui.uimodels.UiText
-import {project_package}.wear.feature.enrolment.R
 import java.util.Locale
 
 /**
@@ -300,12 +289,14 @@ import java.util.Locale
  * - `Valid(normalized)`: the canonical code to display and poll with
  * - `Invalid(message)`: the resource the screen shows, never the rejected code
  *
- * Limits: Eight characters from the twenty-consonant alphabet, shown as two groups of four around
- * one hyphen.
+ * Limits:
+ * Every limit is read from `DeviceCodeConstants`, the one place the watch keeps the device code's
+ * shape, so a change is one edit and cannot drift. The validator defines no length, no alphabet and
+ * no regex of its own; a literal in this file would be a review finding.
  *
  * Generics: None
  *
- * Created_on: 5th-Nov-2026
+ * Created_on: 11th-Dec-2026
  * Created_by: Rusty
  * Updated_on: N/A
  * Updated_by: N/A
@@ -333,10 +324,10 @@ public object DeviceCodeValidator {
      * Returns: `Valid` with the canonical code, or `Invalid` with the first failing rule's message.
      *
      * Rules Checked:
-     * - blank or containing whitespace: the `enrolment_code_blank` message
-     * - not eight characters before uppercasing: the `enrolment_code_length` message
-     * - a character outside the alphabet in either case: the `enrolment_code_alphabet` message
-     * - expired at or before `now`: the `enrolment_code_expired` message
+     * - blank or containing whitespace: the `core_ui_code_blank` message
+     * - not eight characters before uppercasing: the `core_ui_code_length` message
+     * - a character outside the alphabet in either case: the `core_ui_code_alphabet` message
+     * - expired at or before `now`: the `core_ui_code_expired` message
      *
      * Result Variants:
      * - `Valid`: the canonical uppercase code without its separator
@@ -344,7 +335,7 @@ public object DeviceCodeValidator {
      *
      * Generics: None
      *
-     * Created_on: 5th-Nov-2026
+     * Created_on: 11th-Dec-2026
      * Created_by: Rusty
      * Updated_on: N/A
      * Updated_by: N/A
@@ -359,39 +350,74 @@ public object DeviceCodeValidator {
         expiresAt: Timestamp,
         now: Timestamp,
     ): ValidationResult {
-        val limits =
-            {project_package}.wear.feature.enrolment.presentation.constants
-                .EnrolmentPresentationConstants
         val trimmed = input.trim()
-        val separatorAt = limits.DEVICE_CODE_GROUP_SIZE
+        val separatorAt = DeviceCodeConstants.DEVICE_CODE_GROUP_SIZE
         // Shape and characters are checked before uppercasing, so ß or ſ never folds into a
         // wire letter; only the XXXX-XXXX form may carry a separator, after character four.
         val compact =
-            if (trimmed.length == limits.DEVICE_CODE_LENGTH + 1 &&
-                trimmed[separatorAt] == limits.DEVICE_CODE_SEPARATOR
+            if (trimmed.length == DeviceCodeConstants.DEVICE_CODE_LENGTH + 1 &&
+                trimmed[separatorAt] == DeviceCodeConstants.DEVICE_CODE_SEPARATOR
             ) {
                 trimmed.removeRange(separatorAt, separatorAt + 1)
             } else {
                 trimmed
             }
         if (compact.isEmpty() || compact.any { it.isWhitespace() }) {
-            return ValidationResult.Invalid(UiText.Resource(R.string.enrolment_code_blank))
+            return ValidationResult.Invalid(UiText.Resource(R.string.core_ui_code_blank))
         }
-        if (compact.length != limits.DEVICE_CODE_LENGTH) {
-            return ValidationResult.Invalid(UiText.Resource(R.string.enrolment_code_length))
+        if (compact.length != DeviceCodeConstants.DEVICE_CODE_LENGTH) {
+            return ValidationResult.Invalid(UiText.Resource(R.string.core_ui_code_length))
         }
         val accepted =
-            limits.DEVICE_CODE_ALPHABET + limits.DEVICE_CODE_ALPHABET.lowercase(Locale.ROOT)
+            DeviceCodeConstants.DEVICE_CODE_ALPHABET +
+                DeviceCodeConstants.DEVICE_CODE_ALPHABET.lowercase(Locale.ROOT)
         if (compact.any { it !in accepted }) {
-            return ValidationResult.Invalid(UiText.Resource(R.string.enrolment_code_alphabet))
+            return ValidationResult.Invalid(UiText.Resource(R.string.core_ui_code_alphabet))
         }
         val normalized = compact.uppercase(Locale.ROOT)
         if (expiresAt.unixMillis <= now.unixMillis) {
-            return ValidationResult.Invalid(UiText.Resource(R.string.enrolment_code_expired))
+            return ValidationResult.Invalid(UiText.Resource(R.string.core_ui_code_expired))
         }
         return ValidationResult.Valid(normalized)
     }
 }
+
+// android/wear/core/ui/src/main/kotlin/{project_package_path}/wear/core/ui/validation/
+//   ValidationResult.kt
+/*
+# Validation Result
+The answer of one validation: the canonical value to use or the text to show. Every validator in
+the watch returns this one sealed type, whether it lives in :wear:core:ui or in a feature, so a
+screen handles one result shape and never inspects a rule itself. :wear:core:ui owns the type
+because the shell's gate validates a device code for every product.
+
+## Provides
+- `ValidationResult`: the closed Valid or Invalid answer of one validation
+
+## Architecture Layer: Core UI
+Core UI: shared Wear types with no feature, product or SDK surface import.
+
+## Bounded Context: ui
+ui, package {project_package}.wear.core.ui.validation; this file's own declarations only.
+
+## Gradle Project
+:wear:core:ui
+
+## Team: AI Developer
+
+Created_on: 11th-Dec-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+
+package {project_package}.wear.core.ui.validation
+
+import {project_package}.wear.core.ui.uimodels.UiText
 
 /**
  * The answer of one validation, the value to use or the text to show.
@@ -414,13 +440,13 @@ public object DeviceCodeValidator {
  *
  * Generics: None
  *
- * Created_on: 5th-Nov-2026
+ * Created_on: 11th-Dec-2026
  * Created_by: Rusty
  * Updated_on: N/A
  * Updated_by: N/A
  * Reviewed_by: Tech Lead
  * Review_date: N/A
- * Domain_expert: Security Lead
+ * Domain_expert: Product Owner
  * Related_tickets: N/A
  */
 
@@ -440,5 +466,137 @@ public sealed interface ValidationResult {
          * string resource; immutable, read on any thread; never null, always a resource */
         public val message: UiText,
     ) : ValidationResult
+}
+
+// android/wear/feature/enrolment/src/main/kotlin/{project_package_path}/wear/feature/
+//   enrolment/presentation/validation/PairingCodeValidator.kt
+/*
+# Pairing Code Validator
+Checks a companion pairing payload's shape before the feature adopts it. The code arrives from the
+phone over the Data Layer, is never typed on the watch, and is checked only against the protocol
+length and alphabet so a truncated or mistyped frame is refused locally. The validator is internal
+to its feature and returns the shared :wear:core:ui ValidationResult; the S-54 device-code shape
+belongs to that module's public DeviceCodeValidator, not here.
+
+## Provides
+- `PairingCodeValidator`: the object with the `validate` method
+
+## Architecture Layer: Presentation
+Presentation: Compose, the design system and this feature's own UI types;
+no SDK model reaches a screen.
+
+## Bounded Context: enrolment
+enrolment, package {project_package}.wear.feature.enrolment.presentation.validation;
+this file's own declarations only.
+
+## Gradle Project
+:wear:feature:enrolment
+
+## Team: AI Developer
+
+Created_on: 11th-Dec-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+
+package {project_package}.wear.feature.enrolment.presentation.validation
+
+import {project_package}.wear.core.data.companion.CompanionProtocol
+import {project_package}.wear.core.ui.uimodels.UiText
+import {project_package}.wear.core.ui.validation.ValidationResult
+import {project_package}.wear.feature.enrolment.R
+import java.util.Locale
+
+/**
+ * Validates the shape of a companion pairing code.
+ *
+ * Purpose: The code arrives from the phone and is never typed on the watch, so the watch checks
+ * only that it could be a protocol code before the transport adopts it. The validator trims the
+ * input, drops display hyphens, uppercases with `Locale.ROOT` and checks the protocol length and
+ * alphabet, returning at the first failure so the screen shows one message. It never logs the code
+ * and never keeps it, and it returns the shared `ValidationResult` rather than a second result
+ * type.
+ *
+ * Rules Checked:
+ * - the input is trimmed, its display hyphens are dropped and it is uppercased once, first
+ * - blank or containing whitespace: the `enrolment_pairing_required` message
+ * - length differs from `CompanionProtocol.PAIRING_CODE_LENGTH`: the length message
+ * - a character outside `CompanionProtocol.PAIRING_CODE_ALPHABET`: the shape message
+ *
+ * Result Variants:
+ * - `Valid(normalized)`: the canonical code the feature may adopt
+ * - `Invalid(message)`: the resource the screen shows, never the rejected code
+ *
+ * Limits:
+ * Every limit is read from `CompanionProtocol`, the protocol constant the SDK owns, so a change is
+ * one edit and cannot drift. The validator defines no length, no alphabet and no regex of its own;
+ * a literal in this file would be a review finding.
+ *
+ * Generics: None
+ *
+ * Created_on: 11th-Dec-2026
+ * Created_by: Rusty
+ * Updated_on: N/A
+ * Updated_by: N/A
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Product Owner
+ * Related_tickets: N/A
+ */
+
+internal object PairingCodeValidator {
+    /**
+     * The normalized pairing code, or the one message the screen shows.
+     *
+     * Purpose: Checks one companion payload before the feature adopts it: it trims the input,
+     * drops the display hyphens, uppercases with the ROOT locale and then checks emptiness, the
+     * protocol length and the protocol alphabet in that order, returning at the first failure so
+     * the screen shows exactly one message. The code never enters a log, a saved-state key or a
+     * crash report, because the value is a pairing secret.
+     *
+     * Parameters:
+     * - `input`: the code as the companion transport received it
+     *
+     * Returns: `Valid` with the canonical code, or `Invalid` with the first failing rule's message.
+     *
+     * Rules Checked:
+     * - blank, or containing whitespace after the hyphens drop: the required message
+     * - length differs from `CompanionProtocol.PAIRING_CODE_LENGTH`: the length message
+     * - a character outside `CompanionProtocol.PAIRING_CODE_ALPHABET`: the shape message
+     *
+     * Result Variants:
+     * - `Valid`: the canonical uppercase code without its hyphens
+     * - `Invalid`: one string resource message, never the rejected code
+     *
+     * Generics: None
+     *
+     * Created_on: 11th-Dec-2026
+     * Created_by: Rusty
+     * Updated_on: N/A
+     * Updated_by: N/A
+     * Reviewed_by: Tech Lead
+     * Review_date: N/A
+     * Domain_expert: Product Owner
+     * Related_tickets: N/A
+     */
+
+    internal fun validate(input: String): ValidationResult {
+        val normalized = input.trim().replace("-", "").uppercase(Locale.ROOT)
+        if (normalized.isEmpty() || normalized.any { it.isWhitespace() }) {
+            return ValidationResult.Invalid(UiText.Resource(R.string.enrolment_pairing_required))
+        }
+        if (normalized.length != CompanionProtocol.PAIRING_CODE_LENGTH) {
+            return ValidationResult.Invalid(UiText.Resource(R.string.enrolment_pairing_length))
+        }
+        if (!normalized.all { it in CompanionProtocol.PAIRING_CODE_ALPHABET }) {
+            return ValidationResult.Invalid(UiText.Resource(R.string.enrolment_pairing_shape))
+        }
+        return ValidationResult.Valid(normalized)
+    }
 }
 """

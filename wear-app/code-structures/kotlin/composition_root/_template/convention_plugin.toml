@@ -192,21 +192,38 @@ internal fun Project.registerLocaleParityCheck() {
     val resources = layout.projectDirectory.dir("src/main/res")
     tasks.register("localeParityCheck") {
         group = VERIFICATION_GROUP
-        description = "Requires each product locale's strings file to declare the default keys."
+        description =
+            "Requires each product locale's strings file to declare the default keys and " +
+            "placeholders."
         doLast {
             val root = resources.asFile
-            val defaults = stringKeys(File(root, "values/strings.xml"))
+            val defaults = stringForms(File(root, "values/strings.xml"))
             if (defaults.isEmpty()) return@doLast
             (WEAR_UI_LOCALES - DEFAULT_UI_LOCALE).forEach { locale ->
                 val translated = File(root, "values-$locale/strings.xml")
                 if (!translated.isFile) {
-                    throw GradleException("${translated.path}: missing; defaults declare $defaults")
+                    throw GradleException(
+                        "${translated.path}: missing; defaults declare ${defaults.keys}",
+                    )
                 }
-                val keys = stringKeys(translated)
-                if (keys != defaults) {
-                    val missing = defaults - keys
-                    val extra = keys - defaults
+                val forms = stringForms(translated)
+                if (forms.keys != defaults.keys) {
+                    val missing = defaults.keys - forms.keys
+                    val extra = forms.keys - defaults.keys
                     throw GradleException("${translated.path}: missing $missing, extra $extra")
+                }
+                val mismatched =
+                    defaults.mapNotNull { (key, defaultForms) ->
+                        val expected = defaultForms.flatten().toSet()
+                        val actual = forms.getValue(key)
+                        if (actual.all { placeholders -> placeholders == expected }) {
+                            null
+                        } else {
+                            "$key expects $expected, found $actual"
+                        }
+                    }
+                if (mismatched.isNotEmpty()) {
+                    throw GradleException("${translated.path}: placeholder mismatch $mismatched")
                 }
             }
         }
@@ -257,19 +274,38 @@ private fun Project.registerCheck16KbAlignment() {
     }
 }
 
-private fun stringKeys(file: File): Set<String> {
-    if (!file.isFile) return emptySet()
+/** One format placeholder: a positional %1$s or a plain %d, matched without a backslash. */
+private val PLACEHOLDER: Regex = Regex("%([0-9]+[$])?[a-zA-Z]")
+
+/** Every key with each form's placeholders, read without external entities. */
+private fun stringForms(file: File): Map<String, List<Set<String>>> {
+    if (!file.isFile) return emptyMap()
     val factory = DocumentBuilderFactory.newInstance()
     factory.setFeature(XMLConstants.FEATURE_SECURE_PROCESSING, true)
     val document = factory.newDocumentBuilder().parse(file)
-    return listOf("string", "plurals")
-        .flatMap { tag ->
-            val nodes = document.getElementsByTagName(tag)
-            (0 until nodes.length).map { index ->
-                (nodes.item(index) as Element).getAttribute("name")
-            }
-        }.toSet()
+    val forms = linkedMapOf<String, MutableList<Set<String>>>()
+    listOf("string", "plurals").forEach { tag ->
+        val nodes = document.getElementsByTagName(tag)
+        (0 until nodes.length).forEach { index ->
+            val element = nodes.item(index) as Element
+            val texts =
+                if (tag == "plurals") {
+                    val items = element.getElementsByTagName("item")
+                    (0 until items.length).map { item -> items.item(item).textContent }
+                } else {
+                    listOf(element.textContent)
+                }
+            forms
+                .getOrPut(element.getAttribute("name")) { mutableListOf() }
+                .addAll(texts.map(::placeholdersOf))
+        }
+    }
+    return forms
 }
+
+/** The format placeholders of one string or plural item's text. */
+private fun placeholdersOf(text: String): Set<String> =
+    PLACEHOLDER.findAll(text).map { it.value }.toSet()
 
 private fun loadAlignments(image: ByteArray): List<Long>? {
     val readable =
@@ -333,8 +369,9 @@ Compose module, so a root invocation fans out); `tileCheck` delegates to
 instrumented ongoing tests on the Wear emulator lane; `localeParityCheck` (internal
 `registerLocaleParityCheck()`, which `.wear.library` also calls for every Android library module,
 `:wear:tile` included) iterates the product's UI locales other than the default and fails when a
-locale's `values-{lang}/strings.xml` is absent while `values/strings.xml` declares keys, or when its
-keys differ; and `check16KbAlignment` fails a packaged `.so` under `lib/` in the release APK whose
+locale's `values-{lang}/strings.xml` is absent while `values/strings.xml` declares keys, when its
+keys differ, or when a key's format placeholders (`%1$s`, `%d`, ...) differ from the default file's;
+and `check16KbAlignment` fails a packaged `.so` under `lib/` in the release APK whose
 ABI is not `arm64-v8a`, whose image is truncated, not 64-bit ELF or without a LOAD segment, or whose
 PT_LOAD alignment is not 16 KB, the SDK's core and JNA's `libjnidispatch.so` included.
 """
@@ -369,7 +406,7 @@ runner = "testInstrumentationRunner = {project_package}.wear.app.WearHiltTestRun
 libraries = "implementation of the catalog aliases androidx-wear-compose-navigation and androidx-lifecycle-runtime-compose, the two libraries :wear:app's own nav host, app state and activity import"
 app_version = "versionCode and versionName from the catalog's appVersionCode and appVersionName rows (the kotlin-app contract); BuildConfig.VERSION_NAME is SdkConfig.hostAppVersion and is never empty"
 locales = "WEAR_UI_LOCALES (en, cy) as androidResources.localeFilters with generateLocaleConfig = true; resources.properties sets unqualifiedResLocale=en-GB"
-task_names = "wearCheck, wearScreenshotCheck, tileCheck, ongoingCheck, localeParityCheck and check16KbAlignment are registered on :wear:app by the application plugin, each running its check or delegating to the owning task (validateDebugScreenshotTest, :wear:tile:testDebugUnitTest, connectedDebugAndroidTest); wearCheck reads testDebugUnitTest's classes and classpath without depending on the task, and registerLocaleParityCheck is internal so .wear.library registers localeParityCheck on every Android library module"
+task_names = "wearCheck, wearScreenshotCheck, tileCheck, ongoingCheck, localeParityCheck and check16KbAlignment are registered on :wear:app by the application plugin, each running its check or delegating to the owning task (validateDebugScreenshotTest, :wear:tile:testDebugUnitTest, connectedDebugAndroidTest); wearCheck reads testDebugUnitTest's classes and classpath without depending on the task, and registerLocaleParityCheck is internal so .wear.library registers localeParityCheck on every Android library module; the check compares each key's format placeholders as well as its name"
 notes = """
 The constants are the build's policy: an SDK level, a task name and a base package. A plugin never
 reads a product value from a module; the base package is the one value it reads, and a rename edits
@@ -815,8 +852,10 @@ private fun Project.registerVerificationTasks() {
  * Purpose: A product locale must ship every string the default locale ships, or the watch falls
  * back to English one string at a time. The task reads this module's `values/strings.xml` and
  * fails when a product locale's `values-{lang}/strings.xml` is absent while the defaults declare
- * keys, or when its string and plural keys miss or add one. The application plugin calls it for
- * `:wear:app`, and `{project}.wear.library` calls it for every Android library module, so
+ * keys, when its string and plural keys miss or add one, or when a key's format placeholders
+ * differ from the default file's, so a translation that drops `%1$s` fails the build. The
+ * application plugin calls it for `:wear:app`, and `{project}.wear.library` calls it for every
+ * Android library module, so
  * `:wear:tile` and every Compose module are covered and a root invocation fans out to all of them.
  *
  * Parameters:
@@ -827,8 +866,8 @@ private fun Project.registerVerificationTasks() {
  * Trust Boundary: The strings files are the module's own checked-in sources, and the parser runs
  * with secure processing on, so no external entity or document type a file declares is resolved.
  *
- * Errors: The task throws `GradleException` naming the locale file and the missing or extra keys;
- * a module without default strings passes.
+ * Errors: The task throws `GradleException` naming the locale file and the missing or extra keys,
+ * or the key whose placeholders differ; a module without default strings passes.
  *
  * Generics: None
  *
@@ -846,21 +885,38 @@ internal fun Project.registerLocaleParityCheck() {
     val resources = layout.projectDirectory.dir("src/main/res")
     tasks.register("localeParityCheck") {
         group = VERIFICATION_GROUP
-        description = "Requires each product locale's strings file to declare the default keys."
+        description =
+            "Requires each product locale's strings file to declare the default keys and " +
+            "placeholders."
         doLast {
             val root = resources.asFile
-            val defaults = stringKeys(File(root, "values/strings.xml"))
+            val defaults = stringForms(File(root, "values/strings.xml"))
             if (defaults.isEmpty()) return@doLast
             (WEAR_UI_LOCALES - DEFAULT_UI_LOCALE).forEach { locale ->
                 val translated = File(root, "values-$locale/strings.xml")
                 if (!translated.isFile) {
-                    throw GradleException("${translated.path}: missing; defaults declare $defaults")
+                    throw GradleException(
+                        "${translated.path}: missing; defaults declare ${defaults.keys}",
+                    )
                 }
-                val keys = stringKeys(translated)
-                if (keys != defaults) {
-                    val missing = defaults - keys
-                    val extra = keys - defaults
+                val forms = stringForms(translated)
+                if (forms.keys != defaults.keys) {
+                    val missing = defaults.keys - forms.keys
+                    val extra = forms.keys - defaults.keys
                     throw GradleException("${translated.path}: missing $missing, extra $extra")
+                }
+                val mismatched =
+                    defaults.mapNotNull { (key, defaultForms) ->
+                        val expected = defaultForms.flatten().toSet()
+                        val actual = forms.getValue(key)
+                        if (actual.all { placeholders -> placeholders == expected }) {
+                            null
+                        } else {
+                            "$key expects $expected, found $actual"
+                        }
+                    }
+                if (mismatched.isNotEmpty()) {
+                    throw GradleException("${translated.path}: placeholder mismatch $mismatched")
                 }
             }
         }
@@ -912,20 +968,38 @@ private fun Project.registerCheck16KbAlignment() {
     }
 }
 
-/** The string and plural keys one strings file declares, read without external entities. */
-private fun stringKeys(file: File): Set<String> {
-    if (!file.isFile) return emptySet()
+/** One format placeholder: a positional %1$s or a plain %d, matched without a backslash. */
+private val PLACEHOLDER: Regex = Regex("%([0-9]+[$])?[a-zA-Z]")
+
+/** Every key with each form's placeholders, read without external entities. */
+private fun stringForms(file: File): Map<String, List<Set<String>>> {
+    if (!file.isFile) return emptyMap()
     val factory = DocumentBuilderFactory.newInstance()
     factory.setFeature(XMLConstants.FEATURE_SECURE_PROCESSING, true)
     val document = factory.newDocumentBuilder().parse(file)
-    return listOf("string", "plurals")
-        .flatMap { tag ->
-            val nodes = document.getElementsByTagName(tag)
-            (0 until nodes.length).map { index ->
-                (nodes.item(index) as Element).getAttribute("name")
-            }
-        }.toSet()
+    val forms = linkedMapOf<String, MutableList<Set<String>>>()
+    listOf("string", "plurals").forEach { tag ->
+        val nodes = document.getElementsByTagName(tag)
+        (0 until nodes.length).forEach { index ->
+            val element = nodes.item(index) as Element
+            val texts =
+                if (tag == "plurals") {
+                    val items = element.getElementsByTagName("item")
+                    (0 until items.length).map { item -> items.item(item).textContent }
+                } else {
+                    listOf(element.textContent)
+                }
+            forms
+                .getOrPut(element.getAttribute("name")) { mutableListOf() }
+                .addAll(texts.map(::placeholdersOf))
+        }
+    }
+    return forms
 }
+
+/** The format placeholders of one string or plural item's text. */
+private fun placeholdersOf(text: String): Set<String> =
+    PLACEHOLDER.findAll(text).map { it.value }.toSet()
 
 /** Each PT_LOAD p_align of a 64-bit ELF; null when it is truncated, 32-bit or has no LOAD. */
 private fun loadAlignments(image: ByteArray): List<Long>? {
