@@ -988,7 +988,11 @@ async function redactorWasm(dir: string, browser: string): Promise<string> {
     return undefined;
   }
 
-  function invoke(closure: Closure, args: readonly ts.Expression[]): Value | undefined {
+  // Calls one closure; a value already resolved from a callback argument arrives as-is.
+  function call(
+    closure: Closure,
+    args: readonly { readonly given: boolean; readonly value: Value | undefined }[],
+  ): Value | undefined {
     const { fn } = closure;
     if (!fn.body || fn.asteriskToken || active.has(fn)) return;
     const outer = scope;
@@ -996,9 +1000,12 @@ async function redactorWasm(dir: string, browser: string): Promise<string> {
     active.add(fn);
     for (const [index, parameter] of fn.parameters.entries()) {
       const arg = args[index];
-      if (!arg && parameter.initializer) visit(parameter.initializer);
-      const input = arg ?? parameter.initializer;
-      bind(parameter.name, input && values.get(input));
+      if ((!arg || !arg.given) && parameter.initializer) {
+        visit(parameter.initializer);
+        bind(parameter.name, values.get(parameter.initializer));
+      } else {
+        bind(parameter.name, arg?.value);
+      }
     }
     visit(fn.body);
     active.delete(fn);
@@ -1007,6 +1014,13 @@ async function redactorWasm(dir: string, browser: string): Promise<string> {
     const value = values.get(fn.body);
     const async = fn.modifiers?.some((modifier) => modifier.kind === ts.SyntaxKind.AsyncKeyword);
     return async ? promiseOf(value) : value;
+  }
+
+  function invoke(closure: Closure, args: readonly ts.Expression[]): Value | undefined {
+    return call(
+      closure,
+      args.map((arg) => ({ given: true, value: values.get(arg) })),
+    );
   }
 
   function literalTruth(node: ts.Expression): boolean | undefined {
@@ -1018,6 +1032,77 @@ async function redactorWasm(dir: string, browser: string): Promise<string> {
     if (ts.isNumericLiteral(node)) return Number(node.text) !== 0;
     if (ts.isStringLiteralLike(node)) return node.text.length > 0;
     return undefined;
+  }
+
+  // A number or boolean from literals and the loop's own constant bindings; undefined is unknown.
+  function constantValue(
+    node: ts.Expression,
+    constants: ReadonlyMap<string, number | boolean>,
+  ): number | boolean | undefined {
+    if (ts.isParenthesizedExpression(node)) return constantValue(node.expression, constants);
+    if (node.kind === ts.SyntaxKind.TrueKeyword) return true;
+    if (node.kind === ts.SyntaxKind.FalseKeyword) return false;
+    if (ts.isNumericLiteral(node)) return Number(node.text);
+    if (ts.isIdentifier(node)) return constants.get(node.text);
+    if (ts.isPrefixUnaryExpression(node)) {
+      const operand = constantValue(node.operand, constants);
+      if (operand === undefined) return undefined;
+      if (node.operator === ts.SyntaxKind.ExclamationToken) return !operand;
+      if (typeof operand !== "number") return undefined;
+      if (node.operator === ts.SyntaxKind.MinusToken) return -operand;
+      if (node.operator === ts.SyntaxKind.PlusToken) return operand;
+      return undefined;
+    }
+    if (!ts.isBinaryExpression(node)) return undefined;
+    const operator = node.operatorToken.kind;
+    const left = constantValue(node.left, constants);
+    if (left === undefined) return undefined;
+    if (operator === ts.SyntaxKind.AmpersandAmpersandToken) {
+      return left ? constantValue(node.right, constants) : false;
+    }
+    if (operator === ts.SyntaxKind.BarBarToken) {
+      return left ? true : constantValue(node.right, constants);
+    }
+    const right = constantValue(node.right, constants);
+    if (right === undefined) return undefined;
+    const comparable = typeof left === "number" && typeof right === "number";
+    switch (operator) {
+      case ts.SyntaxKind.LessThanToken:
+        return comparable ? left < right : undefined;
+      case ts.SyntaxKind.LessThanEqualsToken:
+        return comparable ? left <= right : undefined;
+      case ts.SyntaxKind.GreaterThanToken:
+        return comparable ? left > right : undefined;
+      case ts.SyntaxKind.GreaterThanEqualsToken:
+        return comparable ? left >= right : undefined;
+      case ts.SyntaxKind.EqualsEqualsToken:
+      case ts.SyntaxKind.EqualsEqualsEqualsToken:
+        return left === right;
+      case ts.SyntaxKind.ExclamationEqualsToken:
+      case ts.SyntaxKind.ExclamationEqualsEqualsToken:
+        return left !== right;
+      default:
+        return undefined;
+    }
+  }
+
+  // The condition's value on a for loop's first iteration, folding its constant initializer, so a
+  // provably zero-iteration loop never reaches its body.
+  function firstIterationTruth(
+    initializer: ts.ForInitializer | undefined,
+    condition: ts.Expression | undefined,
+  ): boolean | undefined {
+    if (!condition) return true;
+    const constants = new Map<string, number | boolean>();
+    if (initializer && ts.isVariableDeclarationList(initializer)) {
+      for (const declaration of initializer.declarations) {
+        if (!declaration.initializer || !ts.isIdentifier(declaration.name)) continue;
+        const value = constantValue(declaration.initializer, constants);
+        if (value !== undefined) constants.set(declaration.name.text, value);
+      }
+    }
+    const value = constantValue(condition, constants);
+    return value === undefined ? literalTruth(condition) : Boolean(value);
   }
 
   // The DOM matches a listener by event type, callback identity and capture alone.
@@ -1121,8 +1206,12 @@ async function redactorWasm(dir: string, browser: string): Promise<string> {
       }
     }
     if (ts.isWhileStatement(node) && literalTruth(node.expression) === false) return false;
-    if (ts.isForStatement(node) && node.condition && literalTruth(node.condition) === false) {
+    if (ts.isForStatement(node)) {
       if (node.initializer) visit(node.initializer);
+      if (firstIterationTruth(node.initializer, node.condition) === false) return false;
+      if (node.condition) visit(node.condition);
+      if (node.incrementor) visit(node.incrementor);
+      visit(node.statement);
       return false;
     }
     ts.forEachChild(node, (child) => {
@@ -1213,6 +1302,15 @@ async function redactorWasm(dir: string, browser: string): Promise<string> {
       ) {
         const value = promiseOf(input && values.get(input));
         if (value) values.set(node, value);
+      } else if (ts.isPropertyAccessExpression(callee) && callee.name.text === "then" && input) {
+        // A then callback receives the resolved value and runs without an await; an uncalled
+        // helper that contains the chain stays unreachable because its call is never visited.
+        const pending = values.get(callee.expression);
+        const callback = values.get(input);
+        if (isPending(pending) && isClosure(callback)) {
+          const value = promiseOf(call(callback, [{ given: true, value: pending.resolved }]));
+          if (value) values.set(node, value);
+        }
       } else if (
         ts.isPropertyAccessExpression(callee) &&
         callee.name.text === "toString" &&

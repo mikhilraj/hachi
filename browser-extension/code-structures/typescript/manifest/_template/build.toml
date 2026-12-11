@@ -397,15 +397,16 @@ locales_writer_example = '''
 
 The i18n:build writer for both generated catalog sets. It compiles each UI catalog under
 src/messages/ to the FormatJS AST with this package's own @formatjs/cli (compile --ast) and writes
-those ASTs as literals into src/shared/i18n/compiledCatalogs.ts, the one module that t and the
-popup, options and injected catalog loaders read. It loads the default manifestMessages and each
-non-default locale's translation file, asks buildLocales for
-src/_locales/{toExtensionLocale(locale)}/messages.json and writes only those package-relative
-paths, after it removes every other _locales entry, so a locale dropped from the market leaves no
-generated file behind. Both validation steps use checkLocaleParity from @{project}/i18n/extension
-for keys, fields and ICU arguments, and every check and compile finishes before the first write.
-just export-extension-locales and just check-drift run the same build. The --ui flag compiles only
-the ignored TypeScript module so test and lint commands inspect the committed _locales files.
+those ASTs as literals into src/shared/i18n/compiledCatalogs.ts, with the MessageId union of the
+default catalog's keys, the one module that t and the popup, options and injected catalog loaders
+read. It loads the default manifestMessages and each non-default locale's translation file, asks
+buildLocales for src/_locales/{toExtensionLocale(locale)}/messages.json and writes only those
+package-relative paths, after it removes every other _locales entry, so a locale dropped from the
+market leaves no generated file behind. Both validation steps use checkLocaleParity from
+@{project}/i18n/extension for keys, fields and ICU arguments, and every check and compile finishes
+before the first write. just export-extension-locales and just check-drift run the same build. The
+--ui flag compiles only the ignored TypeScript module so test and lint commands inspect the
+committed _locales files.
 
 ## Provides
 - `writeLocales`: compiles the UI catalogs, then writes compiledCatalogs.ts and the _locales tree
@@ -479,7 +480,8 @@ const UI_MESSAGES_SOURCE = "src/messages/uiMessages.ts";
 const LOCALES_DIR = "src/_locales";
 
 /**
- * The generated, git-ignored module that holds every precompiled UI catalog.
+ * The generated, git-ignored module that holds every precompiled UI catalog and the MessageId
+ * union its keys define.
  * Used by: writeLocales, which rewrites it whole once every catalog compiled
  */
 const COMPILED_CATALOGS_FILE = "src/shared/i18n/compiledCatalogs.ts";
@@ -502,9 +504,10 @@ const GENERATED_HEADER = [
 /**
  * Purpose:
  * Builds every generated i18n output under `root`: it compiles each product locale's UI catalog to
- * the FormatJS AST for compiledCatalogs.ts, and it builds the committed _locales tree, where the
- * default locale comes from manifestMessages, every other locale from its parity-checked
- * translation file and each directory carries the toExtensionLocale name (en_GB for en-GB).
+ * the FormatJS AST for compiledCatalogs.ts, writes the MessageId union of the default catalog's
+ * keys, and it builds the committed _locales tree, where the default locale comes from
+ * manifestMessages, every other locale from its parity-checked translation file and each directory
+ * carries the toExtensionLocale name (en_GB for en-GB).
  *
  * Parameters:
  * - `root`: the extension package directory that holds src/messages, the translation files and
@@ -521,7 +524,7 @@ const GENERATED_HEADER = [
  *
  * Side Effects:
  * Extracts the UI descriptors, compiles each locale, removes stale src/_locales entries and writes
- * one messages.json per locale and the formatted compiledCatalogs.ts.
+ * one messages.json per locale and the formatted compiledCatalogs.ts with its MessageId union.
  *
  * Type Parameters:
  * None
@@ -643,16 +646,27 @@ async function checkUiCatalogs(root: string): Promise<void> {
   }
 }
 
-/** Compiles every UI catalog and formats the module with the package's own Prettier config. */
+/** Compiles every UI catalog, writes the MessageId union and formats the module. */
 async function compiledCatalogsModule(root: string): Promise<string> {
-  const entries = supportedLocales.map(
-    (locale) => `  ${JSON.stringify(locale)}: ${astLiteral(compileCatalog(root, locale))},`,
+  const catalogs = supportedLocales.map(
+    (locale) => [locale, compileCatalog(root, locale)] as const,
   );
+  const defaultCatalog = catalogs.find(([locale]) => locale === defaultLocale)?.[1];
+  if (defaultCatalog === undefined) throw new Error(`No ${defaultLocale} UI catalog`);
+  const ids = Object.keys(defaultCatalog);
+  if (ids.length === 0) throw new Error(`The ${defaultLocale} UI catalog has no messages`);
+  const entries = catalogs.map(
+    ([locale, catalog]) => `  ${JSON.stringify(locale)}: ${astLiteral(catalog)},`,
+  );
+  const union = ids.map((id) => JSON.stringify(id)).join(" | ");
   const source = [
     GENERATED_HEADER,
     'import type { SupportedLocale } from "@{project}/i18n/locale";',
     "",
     'import type { CompiledCatalog } from "./t";',
+    "",
+    "/** Every UI catalog key, derived from the compiled default-locale catalog. */",
+    `export type MessageId = ${union};`,
     "",
     "export const compiledCatalogs: Readonly<Record<SupportedLocale, CompiledCatalog>> = {",
     ...entries,
@@ -664,13 +678,13 @@ async function compiledCatalogsModule(root: string): Promise<string> {
 }
 
 /** Compiles one UI catalog to the FormatJS AST with @formatjs/cli compile --ast. */
-function compileCatalog(root: string, locale: SupportedLocale): unknown {
+function compileCatalog(root: string, locale: SupportedLocale): Readonly<Record<string, unknown>> {
   const output = execFileSync(
     process.execPath,
     [FORMATJS_CLI, "compile", `${UI_CATALOGS_DIR}/${locale}.json`, "--ast"],
     { cwd: root, encoding: "utf8", maxBuffer: Infinity },
   );
-  return JSON.parse(output);
+  return JSON.parse(output) as Readonly<Record<string, unknown>>;
 }
 
 /** Writes a compiled AST as a TypeScript literal; "__proto__" stays an own key. */

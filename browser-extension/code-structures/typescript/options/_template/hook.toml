@@ -479,7 +479,6 @@ import { useLayoutEffect, useRef, useState } from "react";
 import { {Project}ExtensionApi } from "../../shared/browser/{Project}ExtensionApi";
 import { NOTIFICATIONS_PERMISSION } from "../../shared/constants/permissionConstants";
 import { DEFAULT_THEME_PREFERENCE } from "../../shared/constants/themePreferences";
-import { toExtensionError } from "../../shared/errors/toExtensionError";
 import { messageTypes } from "../../shared/protocol";
 import { newRequestId } from "../../shared/protocol/newRequestId";
 import { useMessageClient } from "./useMessageClient";
@@ -492,8 +491,8 @@ import type {
   ThemePreference,
 } from "../../shared/protocol";
 
-/** The changed preferences, or the snapshot failure that prevented a consent write. */
-type PreferencesWrite = PreferencesSetRequest["payload"] | { readonly error: ExtensionError };
+/** One preferences.set payload: the changed locale, theme or opt-in, at least one of them. */
+type PreferencesWrite = PreferencesSetRequest["payload"];
 
 /**
  * Purpose:
@@ -511,8 +510,8 @@ type PreferencesWrite = PreferencesSetRequest["payload"] | { readonly error: Ext
  * Mutation:
  * `preferences.set` sends only the changed preference fields. Each write gets a new request id
  * and retry is disabled. `setTheme` saves one ThemePreference, and the notification toggle saves
- * a prompt result against the fresh revision requested at the click. A direct opt-out always
- * applies. Local reads and writes work offline.
+ * a prompt result against the revision the page held when the prompt opened, never one a reply
+ * that arrives later raised. A direct opt-out always applies. Local reads and writes work offline.
  *
  * Errors:
  * `VALIDATION_FAILED`, `PERMISSION_DENIED` and `PERMISSION_UNSUPPORTED` arrive as an
@@ -561,14 +560,12 @@ export function usePreferences() {
   const save = useMutation<PreferencesSetResponse, ExtensionError, PreferencesWrite>({
     scope: { id: messageTypes.preferencesSet },
     networkMode: "always",
-    mutationFn: async (payload) => {
-      if ("error" in payload) throw payload.error;
-      return client.request<PreferencesSetResponse>({
+    mutationFn: (payload) =>
+      client.request<PreferencesSetResponse>({
         type: messageTypes.preferencesSet,
         requestId: newRequestId(),
         payload,
-      });
-    },
+      }),
     retry: false,
     onSuccess: () => preferences.refetch(),
   });
@@ -583,24 +580,22 @@ export function usePreferences() {
       return;
     }
 
+    // Pin the revision the page already shows before the prompt opens, so an answer that arrives
+    // while it is open can never lift the prompt's basis to a choice another page stored after
+    // this click.
+    const expectedConsentRevision = preferences.data?.consentRevision;
+    if (expectedConsentRevision === undefined) return;
     setPendingPrompts((count) => count + 1);
-    // Start the snapshot first and open the native prompt on the same activation stack.
-    const snapshot = readPreferences()
-      .then(({ consentRevision }) => {
-        if (consentRevision !== null && typeof consentRevision !== "string") {
-          throw toExtensionError({ code: "VALIDATION_FAILED" });
+    void permissions
+      .request(NOTIFICATIONS_PERMISSION)
+      .catch(() => false)
+      .then((notificationsEnabled) => {
+        if (!mounted.current) return;
+        if (choice === latestChoice.current) {
+          save.mutate({ notificationsEnabled, expectedConsentRevision });
         }
-        return { expectedConsentRevision: consentRevision };
-      })
-      .catch((error: unknown) => ({ error: toExtensionError(error) }));
-    const grant = permissions.request(NOTIFICATIONS_PERMISSION).catch(() => false);
-    void Promise.all([snapshot, grant]).then(([result, notificationsEnabled]) => {
-      if (!mounted.current) return;
-      if (choice === latestChoice.current) {
-        save.mutate("error" in result ? result : { notificationsEnabled, ...result });
-      }
-      setPendingPrompts((count) => count - 1);
-    });
+        setPendingPrompts((count) => count - 1);
+      });
   };
 
   /** Called from a theme button's click: stores the chosen theme and nothing else. */
