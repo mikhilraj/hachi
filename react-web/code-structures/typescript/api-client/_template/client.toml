@@ -68,6 +68,7 @@ const NO_CONTENT_STATUS = 204;
 const UNAUTHORIZED_STATUS = 401;
 const UNAUTHENTICATED_CODE = "UNAUTHENTICATED";
 const TOKEN_EXPIRED_CODE = "TOKEN_EXPIRED";
+const AUTHORIZATION_HEADER = "Authorization";
 
 export type ApiClientOptions = {
   readonly baseUrl: string;
@@ -231,7 +232,8 @@ export class ApiClient implements ApiTransport {
     ensureCurrent(scope);
     this.observe(response, request.path);
     if (!response.ok) {
-      throw await this.failure(response, scope, request.correlationId);
+      const sentBearer = headers.has(AUTHORIZATION_HEADER);
+      throw await this.failure(response, scope, request.correlationId, sentBearer);
     }
     return response;
   }
@@ -271,7 +273,8 @@ export class ApiClient implements ApiTransport {
     ensureCurrent(operation.scope);
     this.observe(response, operation.path);
     if (!response.ok) {
-      throw await this.failure(response, operation.scope, operation.correlationId);
+      const sentBearer = headers.has(AUTHORIZATION_HEADER);
+      throw await this.failure(response, operation.scope, operation.correlationId, sentBearer);
     }
     if (response.status === NO_CONTENT_STATUS) {
       return { data: undefined as T };
@@ -309,11 +312,14 @@ export class ApiClient implements ApiTransport {
     response: Response,
     scope: OperationScope,
     sentCorrelationId: string,
+    sentBearer: boolean,
   ): Promise<ApiError> {
     const body = decodeErrorBody(await readBody(response, scope.signal));
     ensureCurrent(scope);
     const error = toApiError(response, body, sentCorrelationId);
     if (
+      sentBearer &&
+      this.options.session.state.kind === "signedIn" &&
       response.status === UNAUTHORIZED_STATUS &&
       (error.code === UNAUTHENTICATED_CODE || error.code === TOKEN_EXPIRED_CODE)
     ) {
@@ -654,15 +660,21 @@ const UNAUTHORIZED_STATUS = 401;
 
 /**
  * The registry code UNAUTHENTICATED - one of the two 401 codes that end the session.
- * Used by: ApiClient, which calls onUnauthorized for it before it throws
+ * Used by: ApiClient, which calls onUnauthorized for it on a bearer request before it throws
  */
 const UNAUTHENTICATED_CODE = "UNAUTHENTICATED";
 
 /**
  * The registry code TOKEN_EXPIRED - the other 401 code that ends the session.
- * Used by: ApiClient, which calls onUnauthorized for it before it throws
+ * Used by: ApiClient, which calls onUnauthorized for it on a bearer request before it throws
  */
 const TOKEN_EXPIRED_CODE = "TOKEN_EXPIRED";
+
+/**
+ * The bearer header name, "Authorization" - only an answer to a bearer request ends a session.
+ * Used by: ApiClient's error handling, which passes failure whether the attempt sent it
+ */
+const AUTHORIZATION_HEADER = "Authorization";
 
 /**
  * Purpose:
@@ -684,13 +696,16 @@ const TOKEN_EXPIRED_CODE = "TOKEN_EXPIRED";
  * - `onDeprecated`: the development-only logger called with the route when a response carries a
  *   Deprecation header,
  * - `onUnauthorized`: the one session-401 callback, called before the throw only when a request
- *   or a stream of the current session generation answers 401 with UNAUTHENTICATED or
- *   TOKEN_EXPIRED; main.tsx wires it to `signOutNow`, not to `Session.clear`.
+ *   or a stream that sent the bearer of the current signed-in session generation answers 401
+ *   with UNAUTHENTICATED or TOKEN_EXPIRED; main.tsx wires it to `signOutNow`, not to
+ *   `Session.clear`.
  *
  * Invariants:
  * `baseUrl` is absolute https (or an http loopback URL in a development build) and `fetch` is
  * the platform implementation outside tests; `onUnauthorized` receives no response, no token and
- * no correlation id, and never runs for an answer from an ended session generation.
+ * no correlation id, and never runs for an answer from an ended session generation or for a call
+ * sent without a bearer, so a refused sign-in (a wrong OTP code, a refused staff sign-in) reaches
+ * its caller and leaves the login generation running.
  *
  * Created_on: 27th-Oct-2026
  * Created_by: Rusty
@@ -716,7 +731,7 @@ export type ApiClientOptions = {
   readonly transport?: ApiTransport;
   /** The development-only logger the client calls with the route of a deprecated response. */
   readonly onDeprecated?: (route: string) => void;
-  /** The one session-401 callback, run once before the throw for the current generation only. */
+  /** The session-401 callback, run once before the throw for a bearer request of this session. */
   readonly onUnauthorized?: () => void;
 };
 
@@ -1361,7 +1376,8 @@ export class ApiClient implements ApiTransport {
    * Errors:
    * `ApiError` - `api` for a non-2xx answer, `network`, `aborted` (a cancelled call or an ended
    * session generation) or `parse`; a 401 with UNAUTHENTICATED or TOKEN_EXPIRED calls
-   * `onUnauthorized` before the throw, only for the current session generation.
+   * `onUnauthorized` before the throw, only when the stream sent the bearer of the current
+   * signed-in session generation.
    *
    * Side Effects:
    * Performs one fetch, reports a Deprecation header, may call `onUnauthorized` and leaves the
@@ -1392,7 +1408,8 @@ export class ApiClient implements ApiTransport {
     ensureCurrent(scope);
     this.observe(response, request.path);
     if (!response.ok) {
-      throw await this.failure(response, scope, request.correlationId);
+      const sentBearer = headers.has(AUTHORIZATION_HEADER);
+      throw await this.failure(response, scope, request.correlationId, sentBearer);
     }
     return response;
   }
@@ -1434,7 +1451,8 @@ export class ApiClient implements ApiTransport {
     ensureCurrent(operation.scope);
     this.observe(response, operation.path);
     if (!response.ok) {
-      throw await this.failure(response, operation.scope, operation.correlationId);
+      const sentBearer = headers.has(AUTHORIZATION_HEADER);
+      throw await this.failure(response, operation.scope, operation.correlationId, sentBearer);
     }
     if (response.status === NO_CONTENT_STATUS) {
       return { data: undefined as T };
@@ -1472,8 +1490,10 @@ export class ApiClient implements ApiTransport {
   /**
    * Purpose:
    * Reads one failed response's body, maps it to its ApiError and calls `onUnauthorized` only for
-   * the two codes that end a session, UNAUTHENTICATED and TOKEN_EXPIRED, and only while the
-   * operation's session generation is still the current one.
+   * a 401 with one of the two codes that end a session, UNAUTHENTICATED and TOKEN_EXPIRED, to an
+   * attempt that sent the bearer of a signed-in session, and only while the operation's session
+   * generation is still the current one; a sign-in call's refusal carries no bearer, so it reaches
+   * the caller as an ApiError and never ends the login generation it belongs to.
    *
    * Parameters:
    * - `response`: the failed response whose status, headers and untrusted body are mapped to the
@@ -1481,7 +1501,9 @@ export class ApiClient implements ApiTransport {
    * - `scope`: the operation's session generation and the caller's signal linked to it, checked
    *   after every await,
    * - `sentCorrelationId`: the correlation id sent on the request, used as fallback if the
-   *   response omits `X-Correlation-Id`.
+   *   response omits `X-Correlation-Id`,
+   * - `sentBearer`: whether the attempt sent an Authorization bearer; only such an answer can end
+   *   the session.
    *
    * Returns:
    * The ApiError the caller throws, with the status, the decoded code and the correlation id.
@@ -1512,11 +1534,14 @@ export class ApiClient implements ApiTransport {
     response: Response,
     scope: OperationScope,
     sentCorrelationId: string,
+    sentBearer: boolean,
   ): Promise<ApiError> {
     const body = decodeErrorBody(await readBody(response, scope.signal));
     ensureCurrent(scope);
     const error = toApiError(response, body, sentCorrelationId);
     if (
+      sentBearer &&
+      this.options.session.state.kind === "signedIn" &&
       response.status === UNAUTHORIZED_STATUS &&
       (error.code === UNAUTHENTICATED_CODE || error.code === TOKEN_EXPIRED_CODE)
     ) {
@@ -2150,7 +2175,8 @@ check = '''
 ✅ Does FetchTransport.onEvent capture generationSignal once and link it to its signal for the
    connect, the read and every delivery, so no buffered event follows a session change?
 ✅ Is the origin checked before the bearer is attached?
-✅ Does onUnauthorized run once only for a 401 UNAUTHENTICATED or TOKEN_EXPIRED, before the throw?
+✅ Does onUnauthorized run once only for a 401 UNAUTHENTICATED or TOKEN_EXPIRED to a request that
+   sent the bearer of a signed-in session, before the throw, and never for a refused sign-in call?
 ✅ Is a FormData body snapshotted once into a Request, each attempt sending a clone that keeps
    the browser's boundary and bytes, with no hand-written Content-Type?
 ✅ Does openStream report a Deprecation header before it branches on the status?

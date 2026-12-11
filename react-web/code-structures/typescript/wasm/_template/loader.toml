@@ -73,7 +73,6 @@ export type RedactorClientOptions = {
 export class RedactorClient {
   private worker: Worker | null = null;
   private ready: Promise<Worker> | null = null;
-  private restarting = false;
   private generation = new AbortController();
   private loanQueues = new Map<string, Promise<void>>();
 
@@ -115,7 +114,6 @@ export class RedactorClient {
     this.generation = new AbortController();
     this.worker = null;
     this.ready = null;
-    this.restarting = false;
     this.loanQueues = new Map<string, Promise<void>>();
     ended.abort();
     if (worker === null) {
@@ -166,16 +164,10 @@ export class RedactorClient {
       if (signal.aborted) {
         throw signedOutError();
       }
-      if (this.restarting || !isWorkerCrash(error)) {
+      if (!isWorkerCrash(error)) {
         throw error;
       }
-      this.restarting = true;
-      try {
-        this.resetWorker();
-        return await this.attempt(request, signal);
-      } finally {
-        this.restarting = false;
-      }
+      return this.attempt(request, signal);
     }
   }
 
@@ -187,11 +179,21 @@ export class RedactorClient {
     if (signal.aborted) {
       throw signedOutError();
     }
-    return this.send(worker, request, signal);
+    try {
+      return await this.send(worker, request, signal);
+    } catch (error: unknown) {
+      if (isWorkerCrash(error)) {
+        this.resetWorker(worker);
+      }
+      throw error;
+    }
   }
 
-  private resetWorker(): void {
-    this.worker?.terminate();
+  private resetWorker(worker: Worker): void {
+    if (this.worker !== worker) {
+      return;
+    }
+    worker.terminate();
     this.worker = null;
     this.ready = null;
   }
@@ -220,9 +222,7 @@ export class RedactorClient {
       const ready = this.handshake(worker, this.generation.signal).then(() => worker);
       this.ready = ready;
       void ready.catch(() => {
-        if (this.ready === ready) {
-          this.resetWorker();
-        }
+        this.resetWorker(worker);
       });
     }
     return this.ready;
@@ -489,20 +489,24 @@ export type RedactorClientOptions = {
  * Purpose:
  * Main-thread client for the redactor worker: lazily creates one module worker through the
  * `wasm-worker` Trusted Types policy, runs the `expectedApiVersion` handshake before any text,
- * and replaces a crashed worker once per request while never retrying `SDK_API_MISMATCH`.
+ * and retries each request once on the replacement of a worker that crashed under it, while never
+ * retrying `SDK_API_MISMATCH`.
  *
  * Properties:
  * - `options`: the worker URL and expected wasm API version passed to the constructor,
- * - `worker`: the current worker, null before the first call and after sign-out,
- * - `ready`: the handshake of the current worker, resolving to that initialised worker,
- * - `restarting`: true while a crashed worker is being replaced for one request,
+ * - `worker`: the current worker, null before the first call, after a crash and after sign-out,
+ * - `ready`: the handshake of the current worker, resolving to that initialised worker; every
+ *   request in flight shares it, so the requests a crash failed retry on one replacement,
  * - `generation`: the sign-in generation; `signOut` aborts it and starts the next one,
  * - `loanQueues`: each loan's settled request tail, so one request per loan is in flight; a
  *   sign-out replaces the map, so a new sign-in never waits behind the previous one's queue.
  *
  * Invariants:
  * One worker per instance; a rejected handshake is never cached; a request sends only to the
- * worker its own handshake initialised and only while its generation is current; one request per
+ * worker its own handshake initialised and only while its generation is current; a crashed
+ * worker is terminated and forgotten only while it is still the current one, so a request that
+ * saw the same crash later never resets the replacement, each request retries at most once, and
+ * a retry that crashes too terminates its worker, so no dead worker stays cached; one request per
  * loan is in flight, the next starting once it settles; `signOut()` rejects outstanding and queued
  * work and terminates the worker even if the sign-out message fails; no unredacted text falls
  * back on error.
@@ -519,7 +523,6 @@ export type RedactorClientOptions = {
 export class RedactorClient {
   private worker: Worker | null = null;
   private ready: Promise<Worker> | null = null;
-  private restarting = false;
   private generation = new AbortController();
   private loanQueues = new Map<string, Promise<void>>();
 
@@ -538,7 +541,9 @@ export class RedactorClient {
    * Errors:
    * The constructor does not throw; every method rejects with `WasmLoadError` when the worker, the
    * module or the version check fails, and a rejected `ready` is never cached. A crash
-   * (WASM_LOAD_FAILED or MESSAGE_ERROR) recreates the worker exactly once for that request.
+   * (WASM_LOAD_FAILED or MESSAGE_ERROR) retries that request once on the crashed worker's
+   * replacement, which every request the same crash failed shares; a retry that crashes too
+   * terminates that replacement and rejects, so the next call starts a fresh worker.
    *
    * Side Effects:
    * None in the constructor; the first request creates the worker and `signOut` terminates it.
@@ -735,7 +740,6 @@ export class RedactorClient {
     this.generation = new AbortController();
     this.worker = null;
     this.ready = null;
-    this.restarting = false;
     this.loanQueues = new Map<string, Promise<void>>();
     ended.abort();
     if (worker === null) {
@@ -780,7 +784,7 @@ export class RedactorClient {
     return response;
   }
 
-  /** Sends one request in its sign-in generation and replaces a crashed worker once for it. */
+  /** Sends one request in its sign-in generation and retries it once after a worker crash. */
   private async run(request: RedactorRequest, signal: AbortSignal): Promise<RedactorResponse> {
     try {
       return await this.attempt(request, signal);
@@ -788,20 +792,14 @@ export class RedactorClient {
       if (signal.aborted) {
         throw signedOutError();
       }
-      if (this.restarting || !isWorkerCrash(error)) {
+      if (!isWorkerCrash(error)) {
         throw error;
       }
-      this.restarting = true;
-      try {
-        this.resetWorker();
-        return await this.attempt(request, signal);
-      } finally {
-        this.restarting = false;
-      }
+      return this.attempt(request, signal);
     }
   }
 
-  /** Sends one request to the handshaken worker only while its sign-in generation is current. */
+  /** Sends to the handshaken worker while the generation is current; a crash retires that one. */
   private async attempt(request: RedactorRequest, signal: AbortSignal): Promise<RedactorResponse> {
     if (signal.aborted) {
       throw signedOutError();
@@ -810,12 +808,22 @@ export class RedactorClient {
     if (signal.aborted) {
       throw signedOutError();
     }
-    return this.send(worker, request, signal);
+    try {
+      return await this.send(worker, request, signal);
+    } catch (error: unknown) {
+      if (isWorkerCrash(error)) {
+        this.resetWorker(worker);
+      }
+      throw error;
+    }
   }
 
-  /** Terminates the current worker and forgets its handshake, so the next call starts a new one. */
-  private resetWorker(): void {
-    this.worker?.terminate();
+  /** Terminates and forgets a crashed worker while it is current, so the next call replaces it. */
+  private resetWorker(worker: Worker): void {
+    if (this.worker !== worker) {
+      return;
+    }
+    worker.terminate();
     this.worker = null;
     this.ready = null;
   }
@@ -847,9 +855,7 @@ export class RedactorClient {
       const ready = this.handshake(worker, this.generation.signal).then(() => worker);
       this.ready = ready;
       void ready.catch(() => {
-        if (this.ready === ready) {
-          this.resetWorker();
-        }
+        this.resetWorker(worker);
       });
     }
     return this.ready;
@@ -941,9 +947,7 @@ private_method_example = '''
       const ready = this.handshake(worker, this.generation.signal).then(() => worker);
       this.ready = ready;
       void ready.catch(() => {
-        if (this.ready === ready) {
-          this.resetWorker();
-        }
+        this.resetWorker(worker);
       });
     }
     return this.ready;
@@ -1178,7 +1182,8 @@ check = '''
 ✅ One primary export, named; a barrel only re-exports by name?
 ✅ The TSDoc sections of the element templates present, stakeholder include last?
 ✅ Imports in the order React, TanStack, @{project}/*, relative, types?
-✅ Does a crashed worker get replaced once for the failed request?
+✅ Does every request a crash failed retry once on one shared replacement, with a crashed worker
+   reset only while it is the current one and a crashed retry's worker terminated before it rejects?
 ✅ Is the worker entry a `?worker&url` import, resolved and passed through the Trusted Types helper?
 ✅ Does a request send only to the worker its own handshake initialised, and does signOut reject
    outstanding work with an AbortError instead of letting it resume on a new worker?

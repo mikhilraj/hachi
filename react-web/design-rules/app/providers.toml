@@ -36,9 +36,10 @@ exposes SessionContext above RouterProvider so public routes (/sign-in and /auth
 call useSession(), while app/session's SessionGate mounts inside the router's protected pathless
 layout route (routes/_authenticated.tsx) so an unauthenticated OIDC callback is never deadlocked.
 A provider never fetches, never mutates and never reads the URL; a 401 UNAUTHENTICATED or
-TOKEN_EXPIRED calls ApiClientOptions.onUnauthorized, wired once in main.tsx to app/session's
-signOutNow, which retires the token and then clears the OIDC values, cache, streams and worker
-before any listener runs.
+TOKEN_EXPIRED to a request that sent the signed-in session's bearer calls
+ApiClientOptions.onUnauthorized, wired once in main.tsx to app/session's signOutNow, which retires
+the token and then clears the OIDC values, cache and worker before any listener runs; a refused
+sign-in call sends no bearer, so it never changes the query store's key or remounts the form.
 """
 
 [cross_cutting]
@@ -59,13 +60,13 @@ no_fetch = "A provider never calls api-client, a query hook or a mutation; it wi
 children = "A provider renders {children} and at most a loading shell; it renders no route and no feature."
 context_typed = "A context has a named type and a use{Name} hook that throws a clear message outside its provider; no default value that hides a missing provider."
 session_gate = "SessionProvider provides SessionContext above RouterProvider; app/session's SessionGate mounts inside the router's protected pathless layout route (routes/_authenticated.tsx) so public /sign-in and /auth/callback routes stay reachable while signed out. For protected routes, a signed-out state renders the sign-in screen, an expired-token state has already run the teardown inside the Session (SessionOptions.onExpire, wired to detachSession) and the gate's optional onExpired only presents it, a session 401 runs signOutNow through ApiClientOptions.onUnauthorized and the token is never exposed to children."
-unauthorized = "ApiClientOptions.onUnauthorized is the one 401 path, wired in main.tsx to app/session's signOutNow and called only for a UNAUTHENTICATED or TOKEN_EXPIRED code; Session.clear drops only the token, and no provider subscribes to a second session callback and no hook catches a 401 to clear state."
+unauthorized = "ApiClientOptions.onUnauthorized is the one 401 path, wired in main.tsx to app/session's signOutNow and called only for a UNAUTHENTICATED or TOKEN_EXPIRED code answering a request that sent the signed-in session's bearer, so a wrong OTP code or a refused staff sign-in neither ends its login nor bumps the query store's key; Session.clear drops only the token, and no provider subscribes to a second session callback and no hook catches a 401 to clear state."
 background_sign_out = "onUnauthorized and the Session's onExpire and onReplace have no caller that awaits the teardown, so main.tsx wires them to signOutNow and detachSession with one rejection handler, which reports a failed cleanup step to the app's development-only logger, logDevelopment exported by app/errors/logDevelopment.ts, as sign_out_failed with allow-listed fields (actionKind, errorCode); a background sign-out never leaves an unhandled rejection."
 order = "The order is the list in folder-structures/app/providers.toml [providers] order; a new provider adds its entry in the same change."
 no_business_rule = "No provider decides whether an action is allowed; it wires the client that asks."
 
 [enforcement]
-test = "the app test asserts the tree order, the sign-in gate and that a 401 UNAUTHENTICATED or TOKEN_EXPIRED runs signOutNow while another 401 code does not."
+test = "the app test asserts the tree order, the sign-in gate, that a 401 UNAUTHENTICATED or TOKEN_EXPIRED to a bearer request runs signOutNow while another 401 code does not, and that a wrong OTP code's 401 leaves the query store's key and the mounted sign-in form unchanged."
 eslint = "boundaries: a provider imports app/ and packages only; it imports no feature, entity or route."
 review = "a provider that fetches, reads the environment or creates a second client is blocking."
 
@@ -78,8 +79,8 @@ check = """
 - Does the Session's onExpire run detachSession inside the expiry drop, with the gate's onExpired
   only presenting it, and its onReplace inside a beginLogin that replaces a held bearer?
 - Do onUnauthorized, onExpire and onReplace attach a rejection handler that reports a failure?
-- Is QueryClientProvider keyed by the session store's key, and does the stream registry take every
-  registered abort before it runs one?
+- Is QueryClientProvider keyed by the session store's key, and does every stream hook bind its
+  attempts to the session generation, with no separate stream registry?
 - Does the provider read no env, fetch and URL?
 - Is the context typed with a use hook?
 - Is the provider in the tree order?
@@ -108,19 +109,11 @@ const reportSignOutFailure = (error: unknown): void => {
   }
 };
 const queryClients = createSessionQueryClient(createQueryClient);
-// The stream hooks register each stream's abort here; abortAll takes every registered abort before
-// it runs one, so a stream that an abort listener opens for the next session stays open.
-const streamAborts = new Set<() => void>();
-const abortStreams = (): void => {
-  const registered = [...streamAborts];
-  streamAborts.clear();
-  for (const abort of registered) {
-    abort();
-  }
-};
+// No stream registry: each stream hook binds its attempts to the session generation it captured,
+// so the generation abort that ends every teardown stops them, and a stream opened for the next
+// session by an abort listener binds to the next generation and stays open.
 const teardown = {
   queryClients,
-  abortStreams,
   clearPendingOidcValues: () => {
     pkceStorage.clear();
   },
