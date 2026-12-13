@@ -287,7 +287,7 @@ signals. It owns the flush timing, not the upload logic: each eligible message a
 FlushQueueApplicationService to send the next eligible upload, and the actor arms its one timer
 from the queue's own stored next-due time (next_wake), never from a local cadence. It is one
 actor per core, spawned by the sync wiring; the root keeps the handle, and its shutdown cancels
-the token, sends Shutdown and awaits the JoinHandle the handle owns. The actor never blocks a
+the token and awaits the JoinHandle the handle owns. The actor never blocks a
 runtime worker: every upload is awaited, and the queue's store access runs in spawn_blocking
 inside the repository.
 
@@ -304,7 +304,7 @@ Business Implications:
 - A queued report is retried by the flush use case with backoff, never lost
 - An offline device does not spin: the actor waits for a signal or the stored next-due time
 - An empty queue or a pause arms no timer, so the actor never polls the store
-- Shutdown stops the loop and drains every pending reply; the queue rows stay pending in the store
+- Shutdown finishes the active flush, starts no further claim and drains pending replies
 
 Usage Context:
 - src/wiring/sync_wiring.rs spawns it once and keeps its handle
@@ -353,13 +353,10 @@ impl UploadFlushHandle {
         self.clone()
     }
 
-    /// Cancels the loop, sends the last message, drains the channel's replies and awaits the task.
-    /// A JoinError is never discarded: a panic logs a redacted diagnostic and cancels the token
-    /// the owning wiring shares, so its failure state or reconnect path runs; the queue rows stay
-    /// pending in the store for the next core.
+    /// Stop new claims and join the active flush through its bounded client call and final write.
+    /// A panic leaves any outstanding claim for the next owner's startup recovery.
     pub async fn shutdown(&self) {
         self.cancel.cancel();
-        let _ = self.tx.send(UploadFlushMsg::Shutdown).await;
         let join = self.join.lock().await.take();
         if let Some(join) = join {
             if let Err(error) = join.await {
@@ -367,7 +364,7 @@ impl UploadFlushHandle {
                     tracing::error!(
                         error_code = shared_api_application::constants::ERR_INTERNAL_PANIC
                             .as_str(),
-                        "upload flush actor ended with a JoinError; queued rows stay pending"
+                        "upload flush actor ended with a JoinError"
                     );
                     self.cancel.cancel();
                 } else {
@@ -493,7 +490,7 @@ Failure Rules:
   trigger checks that same deadline. The local backoff cap never shortens Retry-After
 - Clean progress (a row delivered, rescheduled, dropped or terminally rejected, or nothing due)
   resets the count and clears the deadline, and the timer follows the stored schedule again
-- A failed cycle that leaves no row pending still arms nothing
+- A failed recovery arms a retry even if no Pending row is visible yet
 - A pause supersedes the deadline; clearing the pause flushes at once
 
 Construction Rules:
@@ -508,7 +505,6 @@ Methods Overview:
 `flush_once_and_update()`: the one guarded flush path, with the pause and failure bookkeeping
 `arm_timer()`: the stored next-due wait and the failure-backoff deadline after a failed cycle
 `flush_due()`: whether the failure backoff has elapsed before any trigger sends
-`flush_racing_cancel()`: races one flush against the token
 
 Generics: Q: UploadQueueRepository, G: ReportGateway, C: Clock (all Send + Sync + 'static)
 Lifetimes: None
@@ -616,15 +612,15 @@ where
     answers Ok without sending during a failure backoff. Otherwise it runs one flush and
     answers its result. While unpaused, the actor can also flush on ConnectivityChanged
     (Online), Foregrounded and Enqueued. SessionRestored and an accepting
-    HandshakeAccepted clear the pause and flush. Shutdown breaks the loop. Every flush races the
-    cancellation token, and the loop drains the channel on exit, answering every pending FlushNow
+    HandshakeAccepted clear the pause and flush. Shutdown stops new claims. An active delivery
+    finishes or times out and writes its outcome before the loop drains each pending FlushNow
     with ShutDown. The timer is the queue's own stored schedule: `arm_timer` arms the wait until
     the earliest pending row is due (Retry-After included), or nothing when no row is pending, so
     an empty queue or a pause arms no timer and the actor never polls. After a failed cycle the
     wait covers both the growing failure backoff and any retry delay the queue could not store.
     Every trigger checks that absolute deadline before it calls the use case. A pause disarms
-    the timer until its clearing message. At startup the actor reads only the stored next-due
-    time. The use case owns the queue, so its rows stay pending.
+    the timer until its clearing message. The first schedule read recovers orphaned claims.
+    Failed recovery follows the same backoff as a failed schedule read.
 
     Parameters:
     - `rx: mpsc::Receiver<UploadFlushMsg>`: the actor's channel
@@ -659,7 +655,7 @@ where
     Related_tickets: N/A
     */
     async fn run(mut self, mut rx: mpsc::Receiver<UploadFlushMsg>, cancel: CancellationToken) {
-        // Invariant: a start arms only the stored schedule; an empty queue waits for a signal.
+        // next_wake recovers abandoned claims before reading the stored schedule.
         self.arm_timer(None).await;
         loop {
             tokio::select! {
@@ -733,6 +729,7 @@ where
             }
         }
 
+        rx.close();
         while let Ok(message) = rx.try_recv() {
             if let UploadFlushMsg::FlushNow { respond } = message {
                 let _ = respond.send(Err(ApplicationError::ShutDown));
@@ -752,11 +749,15 @@ where
         if let Some(reason) = self.paused.as_ref() {
             return Err(reason.error());
         }
+        if cancel.is_cancelled() {
+            return Err(ApplicationError::ShutDown);
+        }
+        // Cancellation stops the next flush. Never drop a claim or its final write mid-flight.
         let mut retry_floor = Duration::ZERO;
-        let result = self
-            .flush_racing_cancel(cancel, &mut retry_floor)
-            .await
-            .unwrap_or(Err(ApplicationError::ShutDown));
+        let result = self.flush.flush_once_with_retry(jitter_sample(), &mut retry_floor).await;
+        if cancel.is_cancelled() {
+            return result.map(|_| ());
+        }
         if let Some(reason) = result.as_ref().err().and_then(PauseReason::from_error) {
             // Invariant: a pause arms no timer and supersedes any failure backoff; its clearing
             // message is the only wake.
@@ -804,19 +805,6 @@ where
             || self.wake.is_none_or(|deadline| Instant::now() >= deadline)
     }
 
-    /// Races one flush against the shutdown token; None means the token won and the queue keeps
-    /// its row for the next core.
-    async fn flush_racing_cancel(
-        &self,
-        cancel: &CancellationToken,
-        retry_floor: &mut Duration,
-    ) -> Option<Result<Option<u32>, ApplicationError>> {
-        tokio::select! {
-            biased;
-            _ = cancel.cancelled() => None,
-            result = self.flush.flush_once_with_retry(jitter_sample(), retry_floor) => Some(result),
-        }
-    }
 }
 
 /// Awaits the actor's timer; with no due work it waits forever, so an empty or paused queue
@@ -842,6 +830,7 @@ mod tests {
     use replication_domain::errors::{OfflineQueueError, RepositoryError};
     use replication_domain::models::value_objects::BackoffPolicyBuilder;
     use shared_common_application::transformation::mappers::UploadRouteMapper;
+    use shared_common_domain::models::types::identifiers::UploadId;
     use shared_common_domain::models::value_objects::QueuedUpload;
     use shared_common_domain::IdempotencyKey;
     use shared_gateway_domain::errors::GatewayError;
@@ -850,12 +839,28 @@ mod tests {
 
     use super::*;
 
+    #[derive(Default, PartialEq, Eq, Debug, Clone, Copy)]
+    enum RowState {
+        #[default]
+        Empty,
+        Pending,
+        InFlight,
+        Failed,
+    }
+
     /// One test's queue and backend: the one row (pending or not, and when it is next due), which
     /// queue access fails, what the backend answers, and every call the actor caused.
     #[derive(Default)]
     struct QueueScript {
-        /// Whether the one row is pending
-        pending: AtomicBool,
+        /// A claim and its state transition share one lock.
+        state: std::sync::Mutex<RowState>,
+
+        /// When set, block the delivery until the shutdown request arrives.
+        finish_on_cancel: Option<CancellationToken>,
+
+        /// Simulate a failed release or startup recovery.
+        fail_release: AtomicBool,
+        fail_recovery: AtomicBool,
 
         /// When the pending row is next due, in unix ms; the clock stands at 1 000
         due_at_ms: AtomicI64,
@@ -869,10 +874,10 @@ mod tests {
         /// reschedule fails
         fail_reschedule: AtomicBool,
 
-        /// next_due and earliest_due_at both fail
+        /// claim_next_due and earliest_due_at both fail
         fail_reads: AtomicBool,
 
-        /// next_due calls: one per flush the use case ran
+        /// claim_next_due calls: one per flush the use case ran
         flushes: AtomicUsize,
 
         /// earliest_due_at calls: one per arming of the timer
@@ -885,9 +890,10 @@ mod tests {
     impl QueueScript {
         /// A script whose one row is pending and due now.
         fn due() -> Arc<Self> {
-            let script = Self::default();
-            script.pending.store(true, Ordering::SeqCst);
-            Arc::new(script)
+            Arc::new(Self {
+                state: std::sync::Mutex::new(RowState::Pending),
+                ..Self::default()
+            })
         }
 
         /// Makes the backend answer every later delivery with `answer`; None is a 2xx.
@@ -901,15 +907,41 @@ mod tests {
     #[derive(Clone)]
     struct ScriptedQueue(Arc<QueueScript>);
 
+    impl ScriptedQueue {
+        fn finish(&self, next: RowState) -> Result<(), RepositoryError> {
+            let mut state = self.0.state.lock().map_err(|_| RepositoryError::Unavailable)?;
+            assert_eq!(*state, RowState::InFlight);
+            *state = next;
+            Ok(())
+        }
+    }
+
     impl UploadQueueRepository for ScriptedQueue {
-        async fn next_due(&self, now: Timestamp) -> Result<Option<QueuedUpload>, RepositoryError> {
+        async fn recover_inflight(&self) -> Result<(), RepositoryError> {
+            if self.0.fail_recovery.load(Ordering::SeqCst) {
+                return Err(RepositoryError::Unavailable);
+            }
+            let mut state = self.0.state.lock().map_err(|_| RepositoryError::Unavailable)?;
+            if *state == RowState::InFlight {
+                *state = RowState::Pending;
+            }
+            Ok(())
+        }
+
+        async fn claim_next_due(&self, now: Timestamp)
+            -> Result<Option<QueuedUpload>, RepositoryError> {
             let script = &self.0;
             script.flushes.fetch_add(1, Ordering::SeqCst);
             if script.fail_reads.load(Ordering::SeqCst) {
                 return Err(RepositoryError::Unavailable);
             }
             let due = script.due_at_ms.load(Ordering::SeqCst) <= now.as_unix_millis();
-            Ok((due && script.pending.load(Ordering::SeqCst)).then(row))
+            let mut state = script.state.lock().map_err(|_| RepositoryError::Unavailable)?;
+            if due && *state == RowState::Pending {
+                *state = RowState::InFlight;
+                return Ok(Some(row()));
+            }
+            Ok(None)
         }
 
         async fn earliest_due_at(&self) -> Result<Option<Timestamp>, RepositoryError> {
@@ -919,34 +951,39 @@ mod tests {
                 return Err(RepositoryError::Unavailable);
             }
             let due_at = Timestamp::from_unix_millis(script.due_at_ms.load(Ordering::SeqCst));
-            Ok(script.pending.load(Ordering::SeqCst).then_some(due_at))
+            let state = script.state.lock().map_err(|_| RepositoryError::Unavailable)?;
+            Ok((*state == RowState::Pending).then_some(due_at))
         }
 
-        async fn mark_sent(&self, _: [u8; 16], _: Timestamp) -> Result<(), RepositoryError> {
+        async fn release(&self, _: UploadId) -> Result<(), RepositoryError> {
+            if self.0.fail_release.load(Ordering::SeqCst) {
+                return Err(RepositoryError::Unavailable);
+            }
+            self.finish(RowState::Pending)
+        }
+
+        async fn mark_sent(&self, _: UploadId, _: Timestamp) -> Result<(), RepositoryError> {
             if self.0.fail_sent.load(Ordering::SeqCst) {
                 return Err(RepositoryError::Unavailable);
             }
-            self.0.pending.store(false, Ordering::SeqCst);
-            Ok(())
+            self.finish(RowState::Empty)
         }
 
-        async fn reschedule(&self, _: [u8; 16], _: u32, next_due_at: Timestamp)
+        async fn reschedule(&self, _: UploadId, _: u32, next_due_at: Timestamp)
             -> Result<(), RepositoryError> {
             if self.0.fail_reschedule.load(Ordering::SeqCst) {
                 return Err(RepositoryError::Unavailable);
             }
             self.0.due_at_ms.store(next_due_at.as_unix_millis(), Ordering::SeqCst);
-            Ok(())
+            self.finish(RowState::Pending)
         }
 
-        async fn mark_failed(&self, _: [u8; 16], _: Timestamp) -> Result<(), RepositoryError> {
-            self.0.pending.store(false, Ordering::SeqCst);
-            Ok(())
+        async fn mark_failed(&self, _: UploadId, _: Timestamp) -> Result<(), RepositoryError> {
+            self.finish(RowState::Failed)
         }
 
-        async fn remove(&self, _: [u8; 16]) -> Result<(), RepositoryError> {
-            self.0.pending.store(false, Ordering::SeqCst);
-            Ok(())
+        async fn remove(&self, _: UploadId) -> Result<(), RepositoryError> {
+            self.finish(RowState::Empty)
         }
     }
 
@@ -958,6 +995,9 @@ mod tests {
         async fn deliver(&self, _: &QueuedUpload, _: SessionGeneration)
             -> Result<(), GatewayError> {
             self.0.sent.fetch_add(1, Ordering::SeqCst);
+            if let Some(cancel) = &self.0.finish_on_cancel {
+                cancel.cancelled().await;
+            }
             let answer = self.0.answer.lock().map_err(|_| GatewayError::Unavailable)?.clone();
             answer.map_or(Ok(()), Err)
         }
@@ -975,7 +1015,8 @@ mod tests {
     /// The one row every script holds.
     fn row() -> QueuedUpload {
         let key = IdempotencyKey::from_bytes([2; 16]);
-        QueuedUpload::new([1; 16], UploadRouteMapper::step_report(), Vec::new(), None, key, 0)
+        let id = UploadId::from_bytes([1; 16]);
+        QueuedUpload::new(id, UploadRouteMapper::step_report(), Vec::new(), None, key, 0)
     }
 
     /// An actor over `script` whose backoff starts at 20 ms and doubles with no jitter, so every
@@ -1092,6 +1133,79 @@ mod tests {
     }
 
     #[test]
+    fn startup_recovers_before_reading_the_schedule() -> Result<(), Box<dyn std::error::Error>> {
+        let script = Arc::new(QueueScript {
+            state: std::sync::Mutex::new(RowState::InFlight),
+            ..QueueScript::default()
+        });
+        script.fail_recovery.store(true, Ordering::SeqCst);
+        let mut actor = actor(&script)?;
+        let runtime = runtime()?;
+        let started = Instant::now();
+        runtime.block_on(actor.arm_timer(None));
+        assert_wake(actor.wake, started, Duration::from_millis(40));
+        assert_eq!(script.wakes.load(Ordering::SeqCst), 0);
+        script.fail_recovery.store(false, Ordering::SeqCst);
+        runtime.block_on(actor.arm_timer(None));
+        assert_eq!(*script.state.lock().map_err(|_| "a poisoned script")?, RowState::Pending);
+        assert!(actor.wake.is_some_and(|wake| wake <= Instant::now()));
+        Ok(())
+    }
+
+    #[test]
+    fn failed_release_still_pauses_and_recovers_on_resume()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let script = QueueScript::due();
+        script.answer_with(Some(GatewayError::UpdateRequired { min_app_version: "2".into() }))?;
+        script.fail_release.store(true, Ordering::SeqCst);
+        let (signals, rx) = mpsc::channel(2);
+        let cancel = CancellationToken::new();
+        drive(actor(&script)?, rx, &cancel, async {
+            while script.sent.load(Ordering::SeqCst) == 0 {
+                tokio::task::yield_now().await;
+            }
+            let (respond, reply) = oneshot::channel();
+            signals.send(UploadFlushMsg::FlushNow { respond }).await.map_err(|_| "closed")?;
+            assert!(matches!(reply.await, Ok(Err(ApplicationError::UpdateRequired { .. }))));
+            assert_eq!(*script.state.lock().map_err(|_| "a poisoned script")?, RowState::InFlight);
+            assert_eq!(script.sent.load(Ordering::SeqCst), 1);
+            script.answer_with(None)?;
+            let resume = UploadFlushMsg::HandshakeAccepted { allowed: true };
+            signals.send(resume).await.map_err(|_| "closed")?;
+            signals.send(UploadFlushMsg::Shutdown).await.map_err(|_| "closed")?;
+            Ok(())
+        })?;
+        assert_eq!(script.sent.load(Ordering::SeqCst), 2);
+        assert_eq!(*script.state.lock().map_err(|_| "a poisoned script")?, RowState::Empty);
+        Ok(())
+    }
+
+    #[test]
+    fn shutdown_finishes_the_active_claim_and_starts_no_other()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let cancel = CancellationToken::new();
+        let script = Arc::new(QueueScript {
+            state: std::sync::Mutex::new(RowState::Pending),
+            finish_on_cancel: Some(cancel.clone()),
+            ..QueueScript::default()
+        });
+        let (signals, rx) = mpsc::channel(2);
+        drive(actor(&script)?, rx, &cancel, async {
+            while script.sent.load(Ordering::SeqCst) == 0 {
+                tokio::task::yield_now().await;
+            }
+            let (respond, reply) = oneshot::channel();
+            signals.send(UploadFlushMsg::FlushNow { respond }).await.map_err(|_| "closed")?;
+            cancel.cancel();
+            assert!(matches!(reply.await, Ok(Err(ApplicationError::ShutDown))));
+            Ok(())
+        })?;
+        assert_eq!(script.flushes.load(Ordering::SeqCst), 1);
+        assert_eq!(*script.state.lock().map_err(|_| "a poisoned script")?, RowState::Empty);
+        Ok(())
+    }
+
+    #[test]
     fn each_failed_write_doubles_the_wait_and_a_clean_flush_resets_it()
     -> Result<(), Box<dyn std::error::Error>> {
         let script = QueueScript::due();
@@ -1174,7 +1288,7 @@ mod tests {
             while script.wakes.load(Ordering::SeqCst) == 0 {
                 tokio::task::yield_now().await;
             }
-            script.pending.store(true, Ordering::SeqCst);
+            *script.state.lock().map_err(|_| "a poisoned script")? = RowState::Pending;
             signals.send(UploadFlushMsg::Enqueued).await.map_err(|_| "the loop stopped")?;
             tokio::time::sleep(Duration::from_millis(300)).await;
             cancel.cancel();
@@ -1226,7 +1340,7 @@ mod tests {
         })?;
         assert_eq!(script.flushes.load(Ordering::SeqCst), 2);
         assert_eq!(script.sent.load(Ordering::SeqCst), 2);
-        assert!(!script.pending.load(Ordering::SeqCst));
+        assert_eq!(*script.state.lock().map_err(|_| "a poisoned script")?, RowState::Empty);
         Ok(())
     }
 
@@ -1262,7 +1376,7 @@ mod tests {
             Ok::<(), &'static str>(())
         })?;
         assert_eq!(script.sent.load(Ordering::SeqCst), 2);
-        assert!(!script.pending.load(Ordering::SeqCst));
+        assert_eq!(*script.state.lock().map_err(|_| "a poisoned script")?, RowState::Empty);
         Ok(())
     }
 

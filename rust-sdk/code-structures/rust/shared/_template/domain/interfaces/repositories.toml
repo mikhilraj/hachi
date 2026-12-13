@@ -392,32 +392,42 @@ pub trait LendingItemRepository: Send + Sync {
 
 // crates/replication/domain/src/interfaces/repositories/upload_queue_repository.rs
 use std::future::Future;
+use shared_common_domain::models::types::identifiers::UploadId;
 use shared_common_domain::models::value_objects::QueuedUpload;
 use shared_kernel_domain::Timestamp;
 use crate::errors::RepositoryError;
 
 pub trait UploadQueueRepository: Send + Sync {
-    /// Reads the highest-priority row whose next-due time has passed.
-    fn next_due(&self, now: Timestamp)
+    /// At exclusive startup or after an interrupted write, return orphaned InFlight rows
+    /// to Pending without changing ids, keys, payloads, attempts or due times.
+    fn recover_inflight(&self)
+        -> impl Future<Output = Result<(), RepositoryError>> + Send;
+    /// In one transaction select the first due Pending row by priority then FIFO and
+    /// commit Pending -> InFlight before returning it. Never hold a transaction over I/O.
+    fn claim_next_due(&self, now: Timestamp)
         -> impl Future<Output = Result<Option<QueuedUpload>, RepositoryError>> + Send;
     /// Reads the earliest next-due time of a row still pending, due or not; None when no row is
     /// pending, so the flush actor arms no timer for an empty queue.
     fn earliest_due_at(&self)
         -> impl Future<Output = Result<Option<Timestamp>, RepositoryError>> + Send;
-    /// Marks a delivered row sent.
-    fn mark_sent(&self, id: [u8; 16], now: Timestamp)
+    /// Release the claimed row to Pending on pause, preserving its attempts and due time.
+    /// All transitions by id require InFlight and must never recreate a wiped row.
+    fn release(&self, id: UploadId)
         -> impl Future<Output = Result<(), RepositoryError>> + Send;
-    /// Persists one failed attempt on the row before it is reported: the new attempt count and
+    /// Delete the delivered row and clean up its body file after commit.
+    fn mark_sent(&self, id: UploadId, now: Timestamp)
+        -> impl Future<Output = Result<(), RepositoryError>> + Send;
+    /// Return InFlight to Pending, atomically recording the new attempt count and
     /// the time the row is next due, which already includes any Retry-After the backend sent,
     /// so a restart resumes the schedule instead of resetting it.
-    fn reschedule(&self, id: [u8; 16], attempts: u32, next_due_at: Timestamp)
+    fn reschedule(&self, id: UploadId, attempts: u32, next_due_at: Timestamp)
         -> impl Future<Output = Result<(), RepositoryError>> + Send;
     /// Marks a row the backend refused for good Failed: it stays for the host's queue status
     /// and is never due again, so a terminal rejection is never resent in a loop.
-    fn mark_failed(&self, id: [u8; 16], now: Timestamp)
+    fn mark_failed(&self, id: UploadId, now: Timestamp)
         -> impl Future<Output = Result<(), RepositoryError>> + Send;
-    /// Deletes a row and its body file: the backend refused its purpose (403 CONSENT_REQUIRED).
-    fn remove(&self, id: [u8; 16])
+    /// Delete a consent refusal or a late device result and clean up its body file.
+    fn remove(&self, id: UploadId)
         -> impl Future<Output = Result<(), RepositoryError>> + Send;
 }
 """

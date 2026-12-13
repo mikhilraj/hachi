@@ -35,9 +35,9 @@ enum's Unknown, and an absent optional money value. Nothing panics on bad input.
 [core_principles]
 validate_at_boundaries = "Validate every input at the FFI record and the application command"
 collect_in_application = "Application validators return all rejected fields in Vec<ValidationError>"
-collect_at_ffi = "The FFI boundary collects Vec<ValidationError> and reports one Validation"
-single_error_shape = "ValidationError { field, message } is the only validation error type"
-no_domain_build = "A presentation crate never constructs a domain type directly; into_dto does it"
+collect_at_ffi = "The FFI boundary reports one Validation, using the first field for a list"
+single_error_shape = "Application validators use ValidationError { field, message }"
+no_domain_build = "Presentation projects records into application DTOs and commands"
 no_panics = "Bad input returns an error; no unwrap, expect, panic or slice index on input"
 unknown_is_data = """An enum's Unknown is handled by the per-enum rule; it is not a
 validation error unless the field is required"""
@@ -47,8 +47,10 @@ validation error unless the field is required"""
 # ============================================================
 [where_to_validate]
 records = """
-The presentation layer owns record validation. An inbound record implements
-into_dto(self) -> Result<{Name}Dto, Vec<ValidationError>> and checks:
+The presentation layer owns record validation. ScreenTreeRecord and ScreenshotRecord check
+the host payload before projection and return CirculationError::Validation directly on failure
+(see constraint-validation.toml). Records collecting multiple errors implement
+into_dto(self) -> Result<{Name}Dto, Vec<ValidationError>>. Record checks include
 
 - id syntax: every id field is hyphenated uuid text, parsed with shared_id_application::parse;
 - ranges: a u32 that must fit MAX_WAIT_MS, a step index, a per-mille confidence;
@@ -74,9 +76,9 @@ the collected list through From<Vec<ValidationError>> for ApplicationError.
 """
 
 domain = """
-The domain does NOT validate input shape: it receives typed values and enforces business
-rules. A domain constructor that parses a raw String is a violation; a constructor that
-rejects an empty step list is business validation and belongs there.
+The boundary checks the input shape and maps fields to typed values. Domain constructors
+enforce their own invariants, including bounded GoalText, the destination of CheckoutHandoff
+and a non-empty step list.
 """
 
 # ============================================================
@@ -138,7 +140,8 @@ On the C seam the same failure is {C_PREFIX}_STATUS_INVALID_ARGUMENT with the fi
 validation_boundaries = """
 | Boundary         | Strategy                   | Returns                        |
 |------------------|----------------------------|--------------------------------|
-| into_dto         | collect every field error  | Result<Dto, Vec<ValidationError>> |
+| screen callbacks | check before projection    | Result<Dto, CirculationError>     |
+| other into_dto   | collect every field error  | Result<Dto, Vec<ValidationError>> |
 | {Name}Validator  | collect every field error  | Result<(), Vec<ValidationError>>    |
 | {Object}Error    | one host-visible error     | Validation { code, field }     |
 | C ABI            | one status + detail        | INVALID_ARGUMENT + field       |
@@ -234,7 +237,7 @@ untrusted string stays UntrustedText until the domain decides what it may become
 [anti_patterns]
 building_domain_in_presentation = """
 ❌ let run_id = RunId::from_bytes(uuid::Uuid::new_v4().into_bytes());
-   let run = CirculationRun::new(run_id, ..)?;   // ❌ presentation built a domain type
+   let run = CirculationRun::new(run_id, loan_id, budget, placeholders, now);   // ❌ wrong layer
 
 ✅ record.into_dto()? builds the DTO; the application handler builds the aggregate.
 """
@@ -274,7 +277,8 @@ collapsing_errors = """
 # ============================================================
 [quick_check]
 check = """
-✅ Does every inbound record validate in into_dto and return Vec<ValidationError>?
+✅ Does each inbound record validate before projection, with direct CirculationError on screen
+   callbacks and Vec<ValidationError> when collecting fields?
 ✅ Does presentation never construct a domain type directly?
 ✅ Does every application command or DTO have a {Name}Validator that collects all rejected fields?
 ✅ Is ValidationError { field, message } the only validation error shape?
@@ -331,7 +335,7 @@ DismissLendingItemCommand { item_id: ItemId }   // the id was parsed in into_dto
 wrong = """
 ❌ A presentation crate building the aggregate:
 
-let run = CirculationRun::new(RunId::from_bytes(bytes), loan_id, goal, step, budget, now)?;   // ❌
+let run = CirculationRun::new(RunId::from_bytes(bytes), loan_id, budget, placeholders, now);  // ❌
 
 ❌ An unwrap on a host field:
 

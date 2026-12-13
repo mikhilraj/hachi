@@ -38,19 +38,32 @@ body that must be a file lives under `{data_dir}/queue/`.
 """
 aggregate = """
 `OfflineQueue` owns each row's identity (`UploadId`), priority, body hash, schedule and state.
-`QueuedUpload` is the immutable delivery value read from a row. Its row reference supplies the
-correlation bytes for delivery and tells the repository which row to update. All fields count
-for equality, including the attempt count. The value carries a checked `UploadRoute`, the original
-key, the JSON body (metadata for audio) and the optional Ogg attachment.
+`QueuedUpload` is an immutable delivery snapshot. The queue passes a fresh `UploadId` from
+`IdFactory` to `EnqueueUploadCommand::into_upload`. Snapshots and repository methods carry
+the typed id. Only storage and delivery correlation expose the bytes. Equality covers every
+field, including attempts, the typed route, the original key, the JSON body (metadata for
+audio) and the optional Ogg attachment.
 """
 delivery = """
-At-least-once: a row is marked in flight before the call and deleted only after a success
-answer. A crash resends it with the same key and the same body hash, and the backend answers
-the stored result instead of executing twice.
+At-least-once delivery starts with `claim_next_due(now)`. In one transaction select a due
+`Pending` row by priority then FIFO, validate the stored route and commit `InFlight` before
+returning its snapshot. No transaction spans the network call. A replay uses the original key,
+body and body hash so the backend can return the stored result.
 """
 state = """
-Three states: `Pending`, `InFlight` and `Failed` (a non-retryable answer, kept for the host's
-queue status and then dropped).
+Only `Pending` rows are claimable or visible to `earliest_due_at`. Only the owner of an
+`InFlight` claim may finalize it by `UploadId`. A validated success deletes it via `mark_sent`.
+`reschedule` atomically returns it to `Pending` with the new attempts and due time. A pause uses
+`release` to restore `Pending` without changing either value. Terminal rejection writes `Failed`
+for host status. Consent refusals and late device results use `remove`. No transition inserts
+a row or resurrects one deleted by a wipe.
+"""
+recovery = """
+Once the previous owner has stopped, the sole flush service runs `recover_inflight` before
+the first schedule read or claim. It atomically returns abandoned `InFlight` rows to `Pending`
+with the same id, key, payload, attempts and due time. Failed claims, interrupted flushes and
+failed outcome writes require the same recovery before the next read. A recovery failure
+backs off and retries even when the only row is still in flight. Never recover a live claim.
 """
 ordering = "FIFO within a priority; the flush actor drains critical rows before normal rows"
 survives = """
@@ -120,19 +133,19 @@ consent_decision = """
 `UploadKind::ConsentDecision` -> `PATH_PREFERENCES`, a `ConsentDecisionRequest` JSON body.
 """
 construction = """
-Create an `UploadRoute` before building `EnqueueUploadCommand` or `QueuedUpload`. Only
-`UploadRouteMapper` supplies production templates, taken from `shared_api_application::constants`.
-Its step constructors select the fixed report path or fill the result path from a `PlanStepId`.
-For any supplied kind and concrete path, including a restored row, call
-`UploadRouteMapper::to_domain` and reject a mismatch with a validation error before enqueue or
-delivery. Never take a template from input or storage. Keep malformed restored rows out of the
-pending set and mark them failed. Preserve the checked concrete path and key across retries.
+Create a typed `UploadRoute` before building `EnqueueUploadCommand` or `QueuedUpload`. Each
+variant determines its kind, and only a device result carries a parameter, a `PlanStepId`.
+No producer can supply a template or override a path. `UploadRouteMapper::path` renders the
+path for storage and delivery using only `shared_api_application::constants`. For any supplied
+pair, including a restored row, `UploadRouteMapper::to_domain` requires an exact byte-for-byte
+round trip through that projection. Reject mismatches before enqueue or delivery. Mark malformed
+restored rows failed and keep them out of the pending set.
 """
 rule = """
 In `ReportGateway::deliver`, an exhaustive match on `UploadKind` selects the canonical template
 and body format. There is no default route. On every send, including after a restart, require
 the stored path to equal that template exactly, with only `{step_id}` in `PATH_DEVICE_STEP_RESULT`
-replaced by a canonical hyphenated `PlanStepId`. Reject a mismatch with `ERR_VALIDATION_FAILED`
+replaced by the bound `PlanStepId` in canonical hyphenated form. Reject a mismatch with `ERR_VALIDATION_FAILED`
 before calling the client. Pass the template and checked concrete path separately to
 `post_in_session`. A new kind adds its route here and its match arm before it adds a handler.
 A `DeviceStepResult` row that answers 409 LOAN_PLAN_STEP_SUPERSEDED or
@@ -152,6 +165,10 @@ own wire attempts inside that call do not count as queue attempts.
 # ============================================================
 
 [priorities]
+derived = """
+`UploadPriority::from(kind)` determines the eviction class. Commands take no separate priority.
+On restore, derive it again from the validated kind. Never evict an active claim.
+"""
 critical = ["UploadKind::StepReport", "UploadKind::DeviceStepResult", "UploadKind::ConsentDecision"]
 normal = ["UploadKind::Audio", "UploadKind::Telemetry"]
 never_evicted = """
@@ -161,7 +178,7 @@ exceeded and `QueueStatusDto` says so; dropping a step report, a device-step res
 withdrawal would be worse.
 """
 eviction = """
-At `MAX_QUEUE_ITEMS` or `MAX_QUEUE_BYTES` the oldest normal row (audio or telemetry) is evicted
+At `MAX_QUEUE_ITEMS` or `MAX_QUEUE_BYTES` the oldest pending normal row (audio or telemetry) is evicted
 first, whatever its kind: a recording can be re-captured and a counter can be re-counted.
 Eviction deletes the row and its body file.
 """
@@ -225,13 +242,12 @@ delay inside a flush. A 401 clears the token and pauses the queue (`Unauthentica
 an old build or protocol cannot succeed until the host updates (L-137); the status alone decides
 it, so a 426 whose body cannot be read is `ProtocolMismatch`, never a read error. The paused state
 is real ([pause] below): the actor skips every flush, and only `SessionRestored` clears an auth
-pause while
-only `HandshakeAccepted { allowed: true }` clears an update or protocol pause. Neither 401 nor 426
-ever marks a row `Failed`, and a critical row is never moved out of `Pending` by either. A
+pause while only `HandshakeAccepted { allowed: true }` clears an update or protocol pause.
+Both 401 and 426 return a claimed row to `Pending` without advancing its schedule. A
 `403 CONSENT_REQUIRED` drops the item of that purpose; any other 4xx marks the row `Failed`, never
 a 401 or 426 (those are the two pauses above, and neither marks a critical row `Failed`).
-Every answer leaves the row in exactly one state before `flush_once` reports, so no refused row
-stays due at once: a retryable answer (connection loss, a 503, an undecodable body, or a 429 with
+On a successful queue write the outcome is durable before `flush_once` reports.
+For an unpaused queue, a retryable answer (connection loss, a 503, an undecodable body, or a 429 with
 or without `Retry-After`; a 429 with none gets the computed backoff alone) goes through
 `UploadQueueRepository::reschedule`, a `403 CONSENT_REQUIRED` removes the row and its body file
 through `UploadQueueRepository::remove`, and any other rejection marks it `Failed` through
@@ -257,14 +273,15 @@ schedule durable across restarts.
 
 [pause]
 set_by = """
-UploadFlushActor sets a real paused state on `Unauthenticated` and on
-`UpdateRequired` or `ProtocolMismatch`; it is actor state, not a queue row state.
+UploadFlushActor pauses on `Unauthenticated`, `UpdateRequired` or `ProtocolMismatch` even if
+`release` fails. In that case keep the claim for recovery before the first read on resume or
+restart. The pause belongs to the actor.
 """
 skips = """
 While paused the actor calls no flush: a connectivity, foreground or enqueue signal is ignored, no
 timer is armed, and an explicit `FlushNow` answers the pause error. Every flush path calls
 the one helper that applies `PauseReason::from_error`, so a paused queue never calls the use case
-and never re-runs `forget_token`. The rows stay `Pending`.
+and never re-runs `forget_token`.
 """
 cleared_by = """
 `Unauthenticated` clears only on a successful login or verify
@@ -277,18 +294,16 @@ not_failed = """
 The pause never marks a row `Failed` and never drops one.
 """
 no_idle_timer = """
-The actor arms no timer while the queue is empty or paused (performance-budgets.toml: a periodic
-timer stops when its work is empty). A start reads only the earliest pending row's stored
-next-due time, a flush that finds nothing due arms the timer for that time or not at all, and a
-pause disarms it until its clearing message. An enqueue, a connectivity or foreground signal, a
-`FlushNow` or the clearing message wakes the actor instead, and every such trigger checks the
-failure-backoff deadline before it calls the use case. Only a pending row arms the timer, at
-its stored next-due time, so a failed delivery still waits its exponential, jittered backoff and
-its `Retry-After`. A flush cycle whose queue read or write failed (`mark_sent`, `reschedule`,
-`remove` or `mark_failed`, or a `next_due` or `earliest_due_at` read) leaves that schedule
-unmoved, so the actor counts its consecutive failed cycles and waits for the latest of the
-stored due time, `BackoffPolicy::delay_for(consecutive_failures, sample)` and the retry delay
-a failed reschedule could not store. The local backoff cap never shortens `Retry-After`.
+An empty or paused queue arms no timer. After startup recovery or a completed flush the actor
+reads the earliest pending row's stored next-due time. An enqueue, connectivity or foreground
+signal, `FlushNow` or the message clearing a pause can wake the actor early. Each trigger
+checks the failure-backoff deadline first.
+On a failed `recover_inflight`, `claim_next_due`, `earliest_due_at`, `mark_sent`, `reschedule`,
+`remove` or `mark_failed`, the actor counts consecutive failed cycles. It waits for the latest
+of the stored due time, `BackoffPolicy::delay_for(consecutive_failures, sample)` and the
+retry delay a failed reschedule could not store. If recovery or a schedule read fails,
+arm the failure timer even when the pending set is unknown. The local backoff cap never
+shortens `Retry-After`.
 The actor computes an absolute deadline once per schedule read. Each `sleep_until(deadline)`
 uses that same instant across messages. The loop checks cancellation first and the timer
 before the channel, so ignored messages cannot postpone a due flush.
@@ -308,12 +323,14 @@ triggers = [
     "the stored next-due time of the earliest pending row",
 ]
 single = """
-One flush at a time per process, guarded by an async mutex; a second trigger joins the running
-flush instead of starting another.
+One actor owns the store's sole flush service. Each flush exclusively borrows the service
+through the final write. Other triggers wait in its bounded channel.
 """
 shutdown = """
-`shutdown` stops the flush actor's token, lets the in-flight row finish or time out and leaves
-the rest pending.
+`shutdown` cancels the token and awaits the actor. Stop taking new work. Let the active flush
+finish its bounded client call (including timeout) and persist the outcome before draining
+queued replies with `ShutDown`. A hard stop or failed write leaves any unfinished claim for
+startup recovery.
 """
 session_binding = """
 `flush_once` reads the session (`ReportGateway::session`, the client's credential generation)
@@ -415,7 +432,9 @@ check = """
 ✅ Does every retry send the same key and the same body, with the body hash stored?
 ✅ Does every queued row leave through `ReportGateway::deliver` and `post_in_session`, under the
    `SessionGeneration` read before the row, with every `UploadKind` matched to its one route?
-✅ Are step reports and consent decisions critical and never evicted?
+✅ Are claims durable before delivery, recovered before startup reads and released on pause?
+✅ Does shutdown await the active flush and stop new claims?
+✅ Is priority derived from the kind, with critical and in-flight rows protected from eviction?
 ✅ Are audio and telemetry evicted oldest-first at `MAX_QUEUE_ITEMS`/`MAX_QUEUE_BYTES`?
 ✅ Is backoff exponential with jitter, capped at 15 minutes, resumed after a restart, and does
    it honour `retry_after_s` even on a 429 with a code registered for another status?
@@ -484,7 +503,6 @@ good_retry = """
 let key = IdempotencyKey::from_bytes(self.id_factory.new_id());
 self.enqueue.enqueue(EnqueueUploadCommand::new(
     UploadRouteMapper::step_report(),
-    UploadPriority::Critical,
     key,
     body,
     None,
@@ -504,8 +522,7 @@ Before making a POST retryable:
 1. Is the operation safe to repeat with the same key? If not, it is online-only and belongs in
    `[never_queued]`. A credential-response route or a device-authorization token poll never is.
 2. Mint the key in the handler through `IdFactory`, once, and pass it to the queue.
-3. Choose the kind and the priority; a critical item is one whose loss changes what the user
-   sees or what the backend records.
+3. Choose the kind. The queue derives the priority from that kind.
 4. Choose the body form: inline under the threshold, a file above it.
 5. Add the kind's route to `[routing]`, the construction check and the independent match in
    `ReportGateway::deliver`.
@@ -536,9 +553,9 @@ must_read = [
 
 [local_notes]
 where = """
-`replication` owns `OfflineQueue`, `UploadId`, `UploadPriority`, `BackoffPolicy`,
+`replication` owns `OfflineQueue`, `UploadPriority`, `BackoffPolicy`,
 `SqliteUploadQueueRepository`, `UploadFlushActor` and `TelemetryBatchActor`. Its domain re-exports
-`UploadKind` from `shared-common-domain`, which owns that enum, the `QueuedUpload` and `UploadRoute`
+`UploadKind` from `shared-common-domain`, which owns that enum, `UploadId`, the `QueuedUpload` and `UploadRoute`
 value objects and `IdempotencyKey`. `shared-common-application` owns `UploadRouteMapper`.
 `shared-gateway-domain` owns `ReportGateway` and `SessionGeneration`.
 `shared-api-application` owns `HEADER_IDEMPOTENCY_KEY` and the `PATH_*` constants.

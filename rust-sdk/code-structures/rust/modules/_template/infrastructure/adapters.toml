@@ -529,14 +529,15 @@ use shared_api_infrastructure::requests::DecideStepRequest;
 use shared_api_infrastructure::responses::{
     ApiResponse, ConsentStateResponse, DecisionResponse, RecordingResponse, ResponseStatus,
 };
+use shared_common_application::transformation::mappers::UploadRouteMapper;
 use shared_common_domain::models::types::enums::UploadKind;
 use shared_common_domain::models::types::primitives::IdempotencyKey;
-use shared_common_domain::models::value_objects::QueuedUpload;
+use shared_common_domain::models::value_objects::{QueuedUpload, UploadRoute};
 use shared_gateway_domain::errors::GatewayError;
 use shared_gateway_domain::interfaces::repositories::DeviceTokenRepository;
 use shared_gateway_domain::interfaces::technical_contracts::{DecisionGateway, ReportGateway};
 use shared_gateway_domain::models::value_objects::SessionGeneration;
-use shared_kernel_domain::{CorrelationId, PlanStepId};
+use shared_kernel_domain::CorrelationId;
 use shared_step_domain::models::types::enums::DecisionSource;
 use shared_step_domain::models::value_objects::{Decision, DecisionRequest};
 
@@ -778,7 +779,23 @@ where
         upload: &QueuedUpload,
         session: SessionGeneration,
     ) -> Result<(), GatewayError> {
-        let correlation_id = CorrelationId::from_bytes(upload.id());
+        let path = UploadRouteMapper::path(upload.route());
+        self.deliver_at(upload, session, &path).await
+    }
+}
+
+impl<R> HttpsGatewayAdapter<R>
+where
+    R: DeviceTokenRepository + Send + Sync + 'static,
+{
+    /// Independently check the concrete path against the kind before the only client call.
+    async fn deliver_at(
+        &self,
+        upload: &QueuedUpload,
+        session: SessionGeneration,
+        path: &str,
+    ) -> Result<(), GatewayError> {
+        let correlation_id = CorrelationId::from_bytes(*upload.id().as_bytes());
         let (route_template, body) = match upload.kind() {
             UploadKind::StepReport => (PATH_STEPS_REPORT, RequestBody::Json(upload.body())),
             UploadKind::DeviceStepResult => {
@@ -799,8 +816,7 @@ where
                 (PATH_PREFERENCES, RequestBody::Json(upload.body()))
             }
         };
-        let path = upload.path();
-        if !upload_path_matches(route_template, path) {
+        if !upload_path_matches(upload.route(), route_template, path) {
             return Err(GatewayError::Rejected {
                 code: shared_api_domain::ERR_VALIDATION_FAILED,
                 retry_after_s: None,
@@ -821,17 +837,17 @@ where
 }
 
 /// Only a device-step result has a variable segment. Require the kernel id's canonical spelling.
-fn upload_path_matches(route_template: &str, path: &str) -> bool {
-    if route_template != PATH_DEVICE_STEP_RESULT {
+fn upload_path_matches(route: &UploadRoute, route_template: &str, path: &str) -> bool {
+    let UploadRoute::DeviceStepResult(step) = route else {
         return path == route_template;
-    }
+    };
     let Some((prefix, suffix)) = route_template.split_once("{step_id}") else {
         return false;
     };
     let Some(segment) = path.strip_prefix(prefix).and_then(|rest| rest.strip_suffix(suffix)) else {
         return false;
     };
-    PlanStepId::from_hyphenated(segment).is_some_and(|id| id.to_hyphenated() == segment)
+    segment == step.to_hyphenated()
 }
 
 /// Rejects an empty or inconsistent acknowledgement before the queue marks a row sent.
@@ -870,9 +886,9 @@ mod tests {
 
     use shared_common_application::dtos::CoreConfigDto;
     use shared_common_application::errors::ValidationError;
-    use shared_common_application::transformation::mappers::UploadRouteMapper;
     use shared_common_domain::models::types::enums::Environment;
-    use shared_common_domain::models::value_objects::UploadRouteTemplates;
+    use shared_common_domain::models::types::identifiers::UploadId;
+    use shared_kernel_domain::PlanStepId;
     use shared_gateway_domain::errors::RepositoryError;
     use shared_gateway_domain::models::value_objects::DeviceToken;
 
@@ -994,7 +1010,8 @@ mod tests {
         let route = UploadRouteMapper::to_domain(kind, path.to_owned())?;
         let key = IdempotencyKey::from_bytes([4; 16]);
         let audio = audio.map(<[u8]>::to_vec);
-        Ok(QueuedUpload::new([5; 16], route, body.to_vec(), audio, key, 0))
+        let id = UploadId::from_bytes([5; 16]);
+        Ok(QueuedUpload::new(id, route, body.to_vec(), audio, key, 0))
     }
 
     /// A current-thread runtime for one test's calls.
@@ -1058,41 +1075,44 @@ mod tests {
         Ok(())
     }
 
+    /// Pair a valid snapshot with an obsolete path solely at the adapter's test boundary.
+    fn stale_route_fixtures() -> [(UploadRoute, String); 6] {
+        let step = PlanStepId::from_bytes([0xab; 16]);
+        let retired = format!("/retired/{}/result", step.to_hyphenated());
+        let malformed = PATH_DEVICE_STEP_RESULT.replace("{step_id}", "one/two");
+        [
+            (UploadRoute::StepReport, PATH_TELEMETRY.to_owned()),
+            (UploadRoute::DeviceStepResult(step), retired),
+            (UploadRoute::DeviceStepResult(step), malformed),
+            (UploadRoute::Audio, PATH_STEPS_REPORT.to_owned()),
+            (UploadRoute::Telemetry, PATH_STEPS_REPORT.to_owned()),
+            (UploadRoute::ConsentDecision, PATH_COVERS.to_owned()),
+        ]
+    }
+
+    #[test]
+    fn a_canonical_path_for_another_step_cannot_replace_the_bound_step() {
+        let route = UploadRoute::DeviceStepResult(PlanStepId::from_bytes([1; 16]));
+        let other = UploadRoute::DeviceStepResult(PlanStepId::from_bytes([2; 16]));
+        let path = UploadRouteMapper::path(&other);
+        assert!(!upload_path_matches(&route, PATH_DEVICE_STEP_RESULT, &path));
+    }
+
     #[test]
     fn a_stored_path_cannot_redirect_a_queued_upload()
     -> Result<(), Box<dyn std::error::Error>> {
         let recorder = Recorder::start(ACCEPTED)?;
         let adapter = adapter_at(&recorder)?;
         let runtime = runtime()?;
-        // A restored row must first pass the current mapper. Simulate snapshots produced
-        // under an older contract to exercise the independent check inside deliver as well.
-        const OLD: UploadRouteTemplates = UploadRouteTemplates {
-            step_report: PATH_TELEMETRY,
-            device_step_result: "/retired/{step_id}/result",
-            audio: PATH_STEPS_REPORT,
-            telemetry: PATH_PREFERENCES,
-            consent_decision: PATH_COVERS,
-        };
-        let step = OLD.device_step_result(PlanStepId::from_bytes([0xab; 16]));
-        for template in [OLD.device_step_result, PATH_DEVICE_STEP_RESULT] {
-            let bad = template.replace("{step_id}", "one/two");
-            assert!(OLD.checked(UploadKind::DeviceStepResult, bad.clone()).is_none());
-            assert!(UploadRouteMapper::to_domain(UploadKind::DeviceStepResult, bad).is_err());
-        }
-        for (kind, path) in [
-            (UploadKind::StepReport, OLD.step_report),
-            (UploadKind::DeviceStepResult, step.path()),
-            (UploadKind::Audio, OLD.audio),
-            (UploadKind::Telemetry, OLD.telemetry),
-            (UploadKind::ConsentDecision, OLD.consent_decision),
-        ] {
-            assert!(UploadRouteMapper::to_domain(kind, path.to_owned()).is_err());
-            let route = OLD.checked(kind, path.to_owned()).ok_or("invalid old fixture")?;
+        for (route, path) in stale_route_fixtures() {
+            let kind = route.kind();
+            assert!(UploadRouteMapper::to_domain(kind, path.clone()).is_err());
             let audio = (kind == UploadKind::Audio).then(|| b"OggS".to_vec());
             let key = IdempotencyKey::from_bytes([4; 16]);
-            let row = QueuedUpload::new([5; 16], route, b"{}".to_vec(), audio, key, 0);
+            let id = UploadId::from_bytes([5; 16]);
+            let row = QueuedUpload::new(id, route, b"{}".to_vec(), audio, key, 0);
             assert_eq!(
-                runtime.block_on(adapter.deliver(&row, adapter.session())),
+                runtime.block_on(adapter.deliver_at(&row, adapter.session(), &path)),
                 Err(GatewayError::Rejected {
                     code: shared_api_domain::ERR_VALIDATION_FAILED,
                     retry_after_s: None,

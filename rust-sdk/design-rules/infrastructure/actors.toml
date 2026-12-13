@@ -71,7 +71,8 @@ no_blocking = """\
     worker"""
 actor_set = """\
     UploadFlushActor (sync: drains the offline queue with backoff on connectivity, foreground and \
-    enqueue signals, follows the queue's own stored schedule through \
+    enqueue signals, recovers abandoned InFlight claims at startup, finishes an active flush \
+    on shutdown and follows the queue's own stored schedule through \
     FlushQueueApplicationService::next_wake, pauses on Unauthenticated until SessionRestored and \
     on UpdateRequired or ProtocolMismatch until HandshakeAccepted { allowed: true }; every flush \
     path (connectivity, foreground, enqueue, timer, FlushNow) calls the one guarded helper, so a \
@@ -458,7 +459,7 @@ signals. It owns the flush timing, not the upload logic: each eligible message a
 FlushQueueApplicationService to send the next eligible upload, and the actor arms its one timer
 from the queue's own stored next-due time (next_wake), never from a local cadence. It is one
 actor per core, spawned by the sync wiring; the root keeps the handle, and its shutdown cancels
-the token, sends Shutdown and awaits the JoinHandle the handle owns. The actor never blocks a
+the token and awaits the JoinHandle the handle owns. The actor never blocks a
 runtime worker: every upload is awaited, and the queue's store access runs in spawn_blocking
 inside the repository.
 
@@ -475,7 +476,7 @@ Business Implications:
 - A queued report is retried by the flush use case with backoff, never lost
 - An offline device does not spin: the actor waits for a signal or the stored next-due time
 - An empty queue or a pause arms no timer, so the actor never polls the store
-- Shutdown stops the loop and drains every pending reply; the queue rows stay pending in the store
+- Shutdown finishes the active flush, starts no further claim and drains pending replies
 
 Usage Context:
 - src/wiring/sync_wiring.rs spawns it once and keeps its handle
@@ -524,13 +525,10 @@ impl UploadFlushHandle {
         self.clone()
     }
 
-    /// Cancels the loop, sends the last message, drains the channel's replies and awaits the task.
-    /// A JoinError is never discarded: a panic logs a redacted diagnostic and cancels the token
-    /// the owning wiring shares, so its failure state or reconnect path runs; the queue rows stay
-    /// pending in the store for the next core.
+    /// Stop new claims and join the active flush through its bounded client call and final write.
+    /// A panic leaves any outstanding claim for the next owner's startup recovery.
     pub async fn shutdown(&self) {
         self.cancel.cancel();
-        let _ = self.tx.send(UploadFlushMsg::Shutdown).await;
         let join = self.join.lock().await.take();
         if let Some(join) = join {
             if let Err(error) = join.await {
@@ -538,7 +536,7 @@ impl UploadFlushHandle {
                     tracing::error!(
                         error_code = shared_api_application::constants::ERR_INTERNAL_PANIC
                             .as_str(),
-                        "upload flush actor ended with a JoinError; queued rows stay pending"
+                        "upload flush actor ended with a JoinError"
                     );
                     self.cancel.cancel();
                 } else {
@@ -664,7 +662,7 @@ Failure Rules:
   trigger checks that same deadline. The local backoff cap never shortens Retry-After
 - Clean progress (a row delivered, rescheduled, dropped or terminally rejected, or nothing due)
   resets the count and clears the deadline, and the timer follows the stored schedule again
-- A failed cycle that leaves no row pending still arms nothing
+- A failed recovery arms a retry even if no Pending row is visible yet
 - A pause supersedes the deadline; clearing the pause flushes at once
 
 Construction Rules:
@@ -679,7 +677,6 @@ Methods Overview:
 `flush_once_and_update()`: the one guarded flush path, with the pause and failure bookkeeping
 `arm_timer()`: the stored next-due wait and the failure-backoff deadline after a failed cycle
 `flush_due()`: whether the failure backoff has elapsed before any trigger sends
-`flush_racing_cancel()`: races one flush against the token
 
 Generics: Q: UploadQueueRepository, G: ReportGateway, C: Clock (all Send + Sync + 'static)
 Lifetimes: None
@@ -787,15 +784,15 @@ where
     answers Ok without sending during a failure backoff. Otherwise it runs one flush and
     answers its result. While unpaused, the actor can also flush on ConnectivityChanged
     (Online), Foregrounded and Enqueued. SessionRestored and an accepting
-    HandshakeAccepted clear the pause and flush. Shutdown breaks the loop. Every flush races the
-    cancellation token, and the loop drains the channel on exit, answering every pending FlushNow
+    HandshakeAccepted clear the pause and flush. Shutdown stops new claims. An active delivery
+    finishes or times out and writes its outcome before the loop drains each pending FlushNow
     with ShutDown. The timer is the queue's own stored schedule: `arm_timer` arms the wait until
     the earliest pending row is due (Retry-After included), or nothing when no row is pending, so
     an empty queue or a pause arms no timer and the actor never polls. After a failed cycle the
     wait covers both the growing failure backoff and any retry delay the queue could not store.
     Every trigger checks that absolute deadline before it calls the use case. A pause disarms
-    the timer until its clearing message. At startup the actor reads only the stored next-due
-    time. The use case owns the queue, so its rows stay pending.
+    the timer until its clearing message. The first schedule read recovers orphaned claims.
+    Failed recovery follows the same backoff as a failed schedule read.
 
     Parameters:
     - `rx: mpsc::Receiver<UploadFlushMsg>`: the actor's channel
@@ -830,7 +827,7 @@ where
     Related_tickets: N/A
     */
     async fn run(mut self, mut rx: mpsc::Receiver<UploadFlushMsg>, cancel: CancellationToken) {
-        // Invariant: a start arms only the stored schedule; an empty queue waits for a signal.
+        // next_wake recovers abandoned claims before reading the stored schedule.
         self.arm_timer(None).await;
         loop {
             tokio::select! {
@@ -904,6 +901,7 @@ where
             }
         }
 
+        rx.close();
         while let Ok(message) = rx.try_recv() {
             if let UploadFlushMsg::FlushNow { respond } = message {
                 let _ = respond.send(Err(ApplicationError::ShutDown));
@@ -923,11 +921,15 @@ where
         if let Some(reason) = self.paused.as_ref() {
             return Err(reason.error());
         }
+        if cancel.is_cancelled() {
+            return Err(ApplicationError::ShutDown);
+        }
+        // Cancellation stops the next flush. Never drop a claim or its final write mid-flight.
         let mut retry_floor = Duration::ZERO;
-        let result = self
-            .flush_racing_cancel(cancel, &mut retry_floor)
-            .await
-            .unwrap_or(Err(ApplicationError::ShutDown));
+        let result = self.flush.flush_once_with_retry(jitter_sample(), &mut retry_floor).await;
+        if cancel.is_cancelled() {
+            return result.map(|_| ());
+        }
         if let Some(reason) = result.as_ref().err().and_then(PauseReason::from_error) {
             // Invariant: a pause arms no timer and supersedes any failure backoff; its clearing
             // message is the only wake.
@@ -975,19 +977,6 @@ where
             || self.wake.is_none_or(|deadline| Instant::now() >= deadline)
     }
 
-    /// Races one flush against the shutdown token; None means the token won and the queue keeps
-    /// its row for the next core.
-    async fn flush_racing_cancel(
-        &self,
-        cancel: &CancellationToken,
-        retry_floor: &mut Duration,
-    ) -> Option<Result<Option<u32>, ApplicationError>> {
-        tokio::select! {
-            biased;
-            _ = cancel.cancelled() => None,
-            result = self.flush.flush_once_with_retry(jitter_sample(), retry_floor) => Some(result),
-        }
-    }
 }
 
 /// Awaits the actor's timer; with no due work it waits forever, so an empty or paused queue

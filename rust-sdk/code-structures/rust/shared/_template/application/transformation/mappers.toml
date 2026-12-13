@@ -666,20 +666,10 @@ use shared_api_application::constants::{
     PATH_COVERS, PATH_DEVICE_STEP_RESULT, PATH_PREFERENCES, PATH_STEPS_REPORT, PATH_TELEMETRY,
 };
 use shared_common_domain::models::types::enums::UploadKind;
-use shared_common_domain::models::value_objects::{UploadRoute, UploadRouteTemplates};
+use shared_common_domain::models::value_objects::UploadRoute;
 use shared_kernel_domain::PlanStepId;
 
 use crate::errors::ValidationError;
-
-/// The only production route table. Read the contract here so domain stays independent of
-/// application and neither command data nor stored data can choose the templates.
-const ROUTES: UploadRouteTemplates = UploadRouteTemplates {
-    step_report: PATH_STEPS_REPORT,
-    device_step_result: PATH_DEVICE_STEP_RESULT,
-    audio: PATH_COVERS,
-    telemetry: PATH_TELEMETRY,
-    consent_decision: PATH_PREFERENCES,
-};
 
 /// Constructs new upload routes and checks persisted pairs against the current contract.
 #[derive(Debug, Clone, Default)]
@@ -688,19 +678,44 @@ pub struct UploadRouteMapper;
 impl UploadRouteMapper {
     /// A new step report always uses the fixed report path.
     pub fn step_report() -> UploadRoute {
-        ROUTES.step_report()
+        UploadRoute::StepReport
     }
 
     /// A new step result binds the kernel step id at enqueue.
     pub fn device_step_result(step: PlanStepId) -> UploadRoute {
-        ROUTES.device_step_result(step)
+        UploadRoute::DeviceStepResult(step)
     }
 
-    /// Check every externally supplied pair, including a restored row, before constructing
-    /// the command or delivery snapshot. A mismatch must never enter the pending set.
+    /// The path written to storage and reproduced byte for byte for delivery.
+    pub fn path(route: &UploadRoute) -> String {
+        match route {
+            UploadRoute::StepReport => PATH_STEPS_REPORT.to_owned(),
+            UploadRoute::DeviceStepResult(step) => {
+                PATH_DEVICE_STEP_RESULT.replace("{step_id}", &step.to_hyphenated())
+            }
+            UploadRoute::Audio => PATH_COVERS.to_owned(),
+            UploadRoute::Telemetry => PATH_TELEMETRY.to_owned(),
+            UploadRoute::ConsentDecision => PATH_PREFERENCES.to_owned(),
+        }
+    }
+
+    /// Reject a stored or supplied pair unless the typed route reproduces the entire path.
     pub fn to_domain(kind: UploadKind, path: String) -> Result<UploadRoute, ValidationError> {
-        ROUTES.checked(kind, path)
-            .ok_or_else(|| ValidationError::new("path", "does not match the upload kind"))
+        let mismatch = || ValidationError::new("path", "does not match the upload kind");
+        let route = match kind {
+            UploadKind::StepReport => Self::step_report(),
+            UploadKind::DeviceStepResult => {
+                let (prefix, suffix) = PATH_DEVICE_STEP_RESULT.split_once("{step_id}")
+                    .ok_or_else(mismatch)?;
+                let segment = path.strip_prefix(prefix).and_then(|rest| rest.strip_suffix(suffix))
+                    .ok_or_else(mismatch)?;
+                Self::device_step_result(PlanStepId::from_hyphenated(segment).ok_or_else(mismatch)?)
+            }
+            UploadKind::Audio => UploadRoute::Audio,
+            UploadKind::Telemetry => UploadRoute::Telemetry,
+            UploadKind::ConsentDecision => UploadRoute::ConsentDecision,
+        };
+        (Self::path(&route) == path).then_some(route).ok_or_else(mismatch)
     }
 }
 
@@ -717,13 +732,21 @@ mod tests {
             (UploadKind::ConsentDecision, PATH_PREFERENCES),
         ] {
             let restored = UploadRouteMapper::to_domain(kind, path.to_owned());
-            assert!(restored.is_ok_and(|route| route.kind() == kind && route.path() == path));
+            assert!(restored.is_ok_and(|route| route.kind() == kind
+                && UploadRouteMapper::path(&route) == path));
             assert!(UploadRouteMapper::to_domain(kind, format!("{path}/")).is_err());
+        }
+        for (kind, other) in [
+            (UploadKind::StepReport, PATH_TELEMETRY),
+            (UploadKind::Telemetry, PATH_STEPS_REPORT),
+        ] {
+            assert!(UploadRouteMapper::to_domain(kind, other.to_owned()).is_err());
         }
         let step = PlanStepId::from_bytes([0xab; 16]);
         let route = UploadRouteMapper::device_step_result(step);
         let kind = UploadKind::DeviceStepResult;
-        assert_eq!(UploadRouteMapper::to_domain(kind, route.path().to_owned()), Ok(route));
+        let path = UploadRouteMapper::path(&route);
+        assert_eq!(UploadRouteMapper::to_domain(kind, path), Ok(route));
         for segment in ["", "{step_id}", "one/two", &step.to_hyphenated().to_uppercase()] {
             let path = PATH_DEVICE_STEP_RESULT.replace("{step_id}", segment);
             assert!(UploadRouteMapper::to_domain(kind, path).is_err());

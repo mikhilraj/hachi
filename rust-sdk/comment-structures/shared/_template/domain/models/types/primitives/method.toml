@@ -34,12 +34,12 @@ the request body, the log field). Never describe the body line by line.
 """
 example = """
 Purpose: new() turns raw text into a GoalText, or refuses it with the reason. It trims once, then
-checks that the result is non-empty, at most MAX_GOAL_CHARS (512) characters, and free of C0/C1
-control characters and bidi overrides. It exists on the type because the bound must hold for the
+checks that the result is non-empty, at most MAX_GOAL_CHARS (512) characters, and free of forbidden
+controls and bidi overrides. It exists on the type because the bound must hold for the
 value's whole life and every path - the host's typed goal, the backend's RunRequested instruction
-and the row mapper's reload - has to enforce exactly the same rule. The callers map a failure to
-ApplicationError::Validation { field: "goal" } and re-ask or drop the instruction; a mapper maps it
-to its own decode error.
+and the row mapper's reload - has to enforce exactly the same rule. A handler reports a failure
+as ApplicationError::Validation with a ValidationError for "goal". A row mapper converts it to
+its own decode error.
 """
 
 [[sections]]
@@ -78,8 +78,8 @@ construction of the value, so the list ends with success.
 example = """
 1. Trim the input once with str::trim; keep the trimmed form for every later step
 2. Refuse an empty trimmed value with GoalTextError::Empty
-3. Count chars and refuse more than MAX_GOAL_CHARS (512) with TooLong { actual }
-4. Scan chars once and refuse a C0 or C1 control character with ControlCharacter
+3. Count chars and refuse more than MAX_GOAL_CHARS (512) with TooLong { max }
+4. Refuse C0 or C1 controls other than line feed with ControlCharacter
 5. Refuse a bidi override (U+202A..U+202E, U+2066..U+2069) with BidiOverride
 6. Wrap the trimmed String and return Ok(Self)
 """
@@ -116,10 +116,9 @@ its boundary and never matches on a string. Say which failures are not errors he
 example = """
 `GoalTextError::Empty`: the trimmed value is empty; the caller re-asks the user or drops the
 instruction as invalid
-`GoalTextError::TooLong { actual }`: more than 512 characters; the message names the actual count,
-never the text
-`GoalTextError::ControlCharacter`: a C0/C1 control character is present; the caller treats the
-input as corrupt, because the host should have sent plain text
+`GoalTextError::TooLong { max }`: the character count exceeds the cap. The message names the cap
+and omits the text
+`GoalTextError::ControlCharacter`: the caller rejects a C0/C1 control other than line feed
 `GoalTextError::BidiOverride`: a bidi override is present; same recovery as a control character
 """
 
@@ -249,8 +248,8 @@ what it must still check (existence, consent).
 example = """
 - `Ok(Self)`: a GoalText whose text is the once-trimmed input and whose invariant holds for its
   whole life
-- `Err(GoalTextError::Empty | TooLong | ControlCharacter | BidiOverride)`: no value is created;
-  the variant names the failure and the actual count where relevant
+- `Err(GoalTextError)`: Empty, TooLong { max }, ControlCharacter or BidiOverride.
+  TooLong carries the character cap
 - `as_str() -> &str`: a borrow of the validated text, valid while the value is borrowed
 """
 
@@ -320,7 +319,7 @@ trim, truncation or strip is refused, and which values are deliberately not vali
 example = """
 Validate once, at the boundary where the value enters the domain, and refuse rather than repair:
 a silent truncation or a stripped control character would change what the user asked, and a
-repaired value hides a host bug. The error names the field ("goal") and the count, never the text,
+repaired value hides a host bug. The handler reports the field ("goal") and omits the text
 so a log cannot leak user content. The check is deterministic and needs no network, no clock and no
 store. Existence, consent and ownership are not validated here; those are the handler's.
 """
@@ -332,21 +331,18 @@ required = true
 type = "code"
 min_words = 0
 description = """
-A short example of the call in context: the handler mapping the error, the accessor feeding a
-request, and the row reload. Use SDK vocabulary and no unwrap on a fallible call.
+Show the handler mapping the error, reading the character count and building the command.
+Show how the row mapper validates stored text on reload. Avoid unwrap on a fallible call.
 """
 example = """
-let goal = GoalText::new(text).map_err(|_| ApplicationError::Validation {
-    field: "goal".to_owned(),
+let goal = GoalText::new(text).map_err(|_| {
+    ApplicationError::Validation(vec![ValidationError::new("goal", "is invalid")])
 })?;
-let body = StartRunRequest {
-    goal: goal.as_str().to_owned(),
-    loan_id,
-};
-tracing::debug!(chars = goal.len(), "goal accepted");
+tracing::debug!(chars = goal.as_str().chars().count(), "goal accepted");
+let command = StartRunCommand::new(loan_id, goal, budget);
 
-// Reload: the same gate rejects a corrupt row.
-let stored = GoalText::new(row.goal_text()?)?;
+// On reload, the row mapper validates the stored text through the same constructor.
+let stored: Result<GoalText, GoalTextError> = GoalText::new(row_text);
 """
 
 [[sections]]
@@ -361,7 +357,7 @@ reads the text, the event that carries it, the sibling primitive's constructor. 
 """
 example = """
 - `as_str()`: the read path this constructor's result feeds
-- `len()`: the character count the request guard reads
+- `as_str().chars().count()`: the character count for diagnostics
 - `Redactor::redact()`: replaces spans before the goal leaves the device in a log or a draft
 - `OutlineLine::new()`: the sibling primitive with its own bound and byte budget
 """
@@ -379,7 +375,7 @@ is accepted and what is refused, and why each choice follows the rule.
 """
 example = """
 - "" and "   ": Empty, after the one trim
-- Exactly 512 chars: accepted; 513: TooLong { actual: 513 }
+- Exactly 512 chars pass. A 513th character returns TooLong { max: 512 }
 - 512 chars of a 2-byte script: accepted, because the count is chars not bytes
 - A single line feed between words: accepted; a carriage return or a NUL: ControlCharacter
 - A bidi override around a number: BidiOverride, so the text renders in the written order
@@ -398,7 +394,7 @@ Name the test kind and the fixture.
 """
 example = """
 - Each error variant: empty, whitespace-only, too long, control character, bidi override
-- Bound: 512 chars accepted, 513 refused, with the actual count in the error
+- Bound: 512 chars accepted, 513 refused, with the character cap in the error
 - Multi-byte: 512 two-byte chars accepted; the byte length exceeds 512 but the check passes
 - Round trip: a valid GoalText's as_str() passes new() again with no change
 - Property: for random UTF-8 strings, new() is Err or a value whose as_str() equals the trimmed

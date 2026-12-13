@@ -327,26 +327,30 @@ impl PixelBuffer {
 rule = """
 An inbound record's into_dto checks the caps before building its DTO. ScreenshotRecord takes
 max_long_edge from the callback and maps a ScannerError to CirculationError::Validation with
-the failing field. A record that collects several violations returns Vec<ValidationError> so
-the FFI boundary can report one Validation { code, field }.
+the failing field. ScreenTreeRecord checks the node count and root index before using the
+node_into_dto helper in screen_tree_record.rs to project each host node.
 
 // crates/circulation/presentation/src/records/screen_tree_record.rs
 impl ScreenTreeRecord {
-    pub fn into_dto(self) -> Result<ScreenTreeDto, Vec<ValidationError>> {
-        let mut errors = Vec::new();
-        if self.nodes.len() > DEVICE_MAX_TREE_NODES {
-            errors.push(ValidationError::new(
-                "nodes",
-                format!("at most {} nodes are allowed", DEVICE_MAX_TREE_NODES),
-            ));
+    /// Validates the flat tree envelope and projects each node into the application DTO.
+    pub fn into_dto(self) -> Result<ScreenTreeDto, CirculationError> {
+        if self.nodes.is_empty() || self.nodes.len() > DEVICE_MAX_TREE_NODES {
+            return Err(CirculationError::Validation {
+                code: ERR_VALIDATION_FAILED.as_str().to_owned(),
+                field: "nodes".to_owned(),
+            });
         }
-        if self.root as usize >= self.nodes.len() {
-            errors.push(ValidationError::new("root", "must index an existing node"));
+        if usize::from(self.root) >= self.nodes.len() {
+            return Err(CirculationError::Validation {
+                code: ERR_VALIDATION_FAILED.as_str().to_owned(),
+                field: "root".to_owned(),
+            });
         }
-        if !errors.is_empty() {
-            return Err(errors);
-        }
-        Ok(ScreenTreeDto::from(self))
+        Ok(ScreenTreeDto {
+            package_name: self.package_name,
+            nodes: self.nodes.into_iter().map(node_into_dto).collect(),
+            root: self.root,
+        })
     }
 }
 
@@ -444,9 +448,10 @@ check = """
 
 [examples]
 correct = """
-✅ A tree that cannot exceed its cap:
+✅ Build a bounded tree from the mapper's validated UiNode root.
 
-let tree = UiNodeTree::new(record.nodes, record.root)?;   // TooManyNodes / TooDeep / EmptyTree
+let mut tree = UiNodeTree::new();
+tree.add_root(root)?;   // TooManyNodes or TooDeep leaves the tree unchanged.
 
 ✅ An outline that cannot exceed its entries or bytes:
 

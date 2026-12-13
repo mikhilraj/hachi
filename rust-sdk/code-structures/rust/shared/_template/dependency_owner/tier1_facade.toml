@@ -63,6 +63,7 @@ consumers = """\
 #   async application bridge: shared_async_application::{RuntimeHandle, AbortOnDrop, TaskHandle,
 #   JoinError}
 #     (backed by pure-std shared_async_domain::{JoinError, TaskHandle, TaskSpawner})
+#     shared_async_infrastructure::RuntimeSpawner implements TaskSpawner for the owned runtime.
 #   helpers: shared_sqlite_infrastructure::{open_encrypted, SqliteError, Migration, migrate,
 #     PRAGMA_KEY_NAME, PRAGMA_CIPHER_PAGE_SIZE_NAME, CIPHER_PAGE_SIZE,
 #     PRAGMA_CIPHER_MEMORY_SECURITY_NAME, PRAGMA_CIPHER_MEMORY_SECURITY_VALUE,
@@ -425,11 +426,42 @@ impl<T> Drop for AbortOnDrop<T> {
 }
 
 // crates/shared/async/infrastructure/src/lib.rs - the ONLY crate naming tokio
+use std::any::Any;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+
 pub use shared_async_application::{AbortOnDrop, JoinError, RuntimeHandle, TaskHandle, TaskSpawner};
 pub use tokio;
 pub use tokio::runtime::{Handle, Runtime};
 pub use tokio_util::sync::CancellationToken;
 pub use tokio::task::{JoinHandle, JoinSet};
+
+/// Sends tasks to the runtime owned by CoreState.
+pub struct RuntimeSpawner {
+    handle: Handle,
+}
+
+impl RuntimeSpawner {
+    /// Clones only the scheduler handle so the core retains ownership of shutdown.
+    pub fn new(runtime: &Runtime) -> Self {
+        Self { handle: runtime.handle().clone() }
+    }
+}
+
+impl TaskSpawner for RuntimeSpawner {
+    fn spawn_any(
+        &self,
+        future: Pin<Box<dyn Future<Output = Box<dyn Any + Send>> + Send + 'static>>,
+    ) -> TaskHandle<Box<dyn Any + Send>> {
+        let task = self.handle.spawn(future);
+        let abort = task.abort_handle();
+        TaskHandle::new(
+            Box::pin(async move { task.await.map_err(|_| JoinError) }),
+            Arc::new(move || abort.abort()),
+        )
+    }
+}
 '''
 
 # The websocket and codec owners' facade surfaces: the first-party names the SDK uses instead of
