@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
-use std::io::{self, BufReader, Read};
+use std::io::{self, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -11,12 +11,15 @@ use crate::cache::{
 use crate::dir::{Dir, EntryIdentity, EntryKind};
 use crate::error::{HachiError, Result};
 use crate::gates::{GateOutput, run_check_config, run_repo_script};
+use sha2::{Digest, Sha256};
+
 use crate::pin::{
     CONFIG_DIR_NAME, DEFAULT_STACK_REPO, ENV_LOCAL_PATH, HachiPin, MANIFEST_FILE_NAME,
-    absolutize_path, atomic_copy_in, atomic_write_in, create_manifest_in, create_new_in,
-    discover_repo_root, local_path_override, normalize_sha256, read_manifest_at,
-    read_manifest_document_at, read_text_capped, redact_repo_url, stack_version_in_dir,
-    validate_repo_url, validate_version_ref, write_manifest_in, write_manifest_preserving_in,
+    absolutize_path, atomic_copy_in_with_identity, atomic_write_in, atomic_write_in_with_identity,
+    create_manifest_in, create_new_in, create_new_in_with_identity, discover_repo_root,
+    local_path_override, normalize_sha256, read_manifest_at, read_manifest_document_at,
+    read_text_capped, redact_repo_url, stack_version_in_dir, validate_repo_url,
+    validate_version_ref, write_manifest_in, write_manifest_preserving_in,
 };
 
 /// Safety cap when reading a stack's `STACK.md` for upgrade notes.
@@ -42,7 +45,7 @@ pub fn default_init_version() -> String {
 /// file, never by path. The destination is written the same way: the repository directory is
 /// opened once, and every directory below it is opened (or created) relative to its held parent,
 /// with every file created and renamed into place relative to its held directory (see
-/// [`atomic_copy_in`]).
+/// [`atomic_copy_in_with_identity`]).
 pub fn cmd_init(
     repo_dir: &Path,
     version: Option<String>,
@@ -174,6 +177,9 @@ pub fn cmd_init(
         };
         preflight_template_dir(entries, dst.as_ref().map(|found| &found.dir), force)?;
     }
+    // Every template file of this version, by its journal-relative components: a forced
+    // recovery removes owned files of the interrupted run that are not in this set.
+    let new_template_files = staged_file_rels(&staged_layers);
     let mut copied_files = 0usize;
     let mut skipped_files = 0usize;
     let mut journal = InitJournal::new(repo.try_clone()?);
@@ -195,8 +201,10 @@ pub fn cmd_init(
         }
         // Before the first template: a process ended by a signal from here on leaves this
         // marker behind, so the next plain `init` refuses rather than preserving templates
-        // whose version it cannot know (see `refuse_incomplete_init`).
-        write_init_marker(&config, &config_rel, &pin, force, &mut journal)?;
+        // whose version it cannot know (see `refuse_incomplete_init`). A stale marker this
+        // forced recovery replaces is read first: the files it lists as owned by the
+        // interrupted run are removed below when this version has no such template.
+        let previous_marker = write_init_marker(&config, &config_rel, &pin, force, &mut journal)?;
         for (layer, entries) in &staged_layers {
             let dst_found =
                 destination_dir(&config, layer, TemplatePass::Copy)?.ok_or_else(|| {
@@ -223,18 +231,24 @@ pub fn cmd_init(
                 &mut skipped_files,
             )?;
         }
+        // A forced recovery leaves no template of the interrupted run beside this version's
+        // pin: owned files the stale marker listed (or, for a marker without such a list,
+        // the regular files found in the template directories) that this version does not
+        // have are removed now, before the pin is published and the marker cleared.
+        remove_retired_owned_files(&repo, &previous_marker, &new_template_files, &mut journal)?;
         // Publish through a fresh look at the destination, and only while every directory and
         // template file this run wrote or preserved is still the one it is under: a layer (or
         // `config/project.toml`) replaced while the other layer copied must not receive this
         // pin beside files this run never put there.
         let current = revalidate_after_copy(&repo, &journal)?;
         publish_init_manifest(&current, &pin, force)?;
-        // The pin is published, so a marker that cannot be taken back (it was replaced
-        // meanwhile) is disclosed but does not undo the completed initialization.
-        for problem in journal.clear_marker() {
-            eprintln!("hachi: warning: the initialization marker could not be removed: {problem}");
-        }
+        // The pin is published: nothing past this point may undo the templates. The journal
+        // is disarmed first, before the marker is cleared or any warning is printed, so a
+        // failure there (a closed stderr included) can never roll a completed init back.
         journal.commit();
+        // A marker that cannot be taken back (it was replaced meanwhile) is disclosed but
+        // does not undo the completed initialization.
+        report_marker_problems(&journal.clear_marker());
         Ok(())
     })();
     if let Err(err) = copied {
@@ -323,21 +337,130 @@ fn refuse_incomplete_init(repo: &Dir, force: bool) -> Result<()> {
     }
 }
 
+/// One template file an interrupted `init` recorded in its marker as its own: where it wrote
+/// it (journal-relative components below the repository), the written file's identity, and the
+/// digest of the bytes it wrote.
+struct OwnedMarkerFile {
+    rel: Vec<String>,
+    identity: EntryIdentity,
+    sha256: String,
+}
+
+/// What the marker a forced recovery replaced said about the interrupted run's files.
+struct PreviousMarker {
+    owned: Vec<OwnedMarkerFile>,
+    /// A marker was present but listed no owned files: it predates the list (or its run ended
+    /// before its first template), so recovery falls back to what the template directories
+    /// hold (see [`remove_retired_owned_files`]).
+    legacy: bool,
+}
+
+/// The SHA-256 of `bytes` as lowercase hex.
+fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        hex.push_str(&format!("{byte:02x}"));
+    }
+    hex
+}
+
+/// The marker text for `version` and the files written so far: the version line, then one
+/// `owned <device> <inode> <sha256> <relative path>` line per written file, the path joined
+/// with `/` and last so a name holding spaces stays in one piece. The journal rewrites the
+/// marker with this text, atomically, as each template is published, so a run ended by a
+/// signal leaves a list of exactly the files it owned.
+fn render_init_marker(version: &str, files: &[JournalFile<'_>]) -> Vec<u8> {
+    let mut text = format!("version = \"{version}\"\n");
+    for file in files {
+        text.push_str(&format!(
+            "owned {} {} {} {}\n",
+            file.identity.volume(),
+            file.identity.index(),
+            sha256_hex(file.written),
+            file.rel.join("/")
+        ));
+    }
+    text.into_bytes()
+}
+
+/// The owned files a previous marker's bytes list (see [`render_init_marker`]), and whether it
+/// carried any `owned` line at all. A malformed `owned` line, or one naming a path outside
+/// the template directories, refuses recovery: ownership must be certain before a file is
+/// removed on a marker's say-so.
+fn parse_init_marker(bytes: &[u8], path: &Path) -> Result<(Vec<OwnedMarkerFile>, bool)> {
+    let malformed = |line: &str| {
+        HachiError::InvalidManifest(format!(
+            "refusing recovery: the initialization marker {} holds a malformed owned-file line ({line:?}); remove {} and its templates by hand, then rerun `hachi init --force`",
+            path.display(),
+            path.display()
+        ))
+    };
+    let text = std::str::from_utf8(bytes).map_err(|_| malformed(""))?;
+    let mut owned = Vec::new();
+    let mut saw_owned = false;
+    for line in text.lines() {
+        let Some(rest) = line.strip_prefix("owned ") else {
+            continue;
+        };
+        saw_owned = true;
+        let mut fields = rest.splitn(4, ' ');
+        let (Some(volume), Some(index), Some(sha256), Some(rel_text)) =
+            (fields.next(), fields.next(), fields.next(), fields.next())
+        else {
+            return Err(malformed(line));
+        };
+        let (Ok(volume), Ok(index)) = (volume.parse::<u64>(), index.parse::<u64>()) else {
+            return Err(malformed(line));
+        };
+        if sha256.len() != 64 || !sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(malformed(line));
+        }
+        let rel: Vec<String> = rel_text.split('/').map(str::to_string).collect();
+        let under_templates = rel.len() >= 3
+            && rel[0] == CONFIG_DIR_NAME
+            && matches!(rel[1].as_str(), "config" | "product")
+            && rel
+                .iter()
+                .all(|part| crate::dir::component_problem(part).is_none());
+        if !under_templates {
+            return Err(malformed(line));
+        }
+        owned.push(OwnedMarkerFile {
+            rel,
+            identity: EntryIdentity::new(volume, index),
+            sha256: sha256.to_ascii_lowercase(),
+        });
+    }
+    Ok((owned, saw_owned))
+}
+
 /// Write this run's in-progress marker into `config` and record it in `journal`, keeping any
-/// stale marker a forced recovery replaces so a failed recovery restores the warning it found.
+/// stale marker a forced recovery replaces so a failed recovery restores the warning it
+/// found. Returns what that stale marker recorded (see [`PreviousMarker`]). The identity
+/// recorded is the new marker's staging identity, read from its descriptor before
+/// publication, never a lookup of the destination afterwards.
 fn write_init_marker(
     config: &Dir,
     config_rel: &[String],
     pin: &HachiPin,
     force: bool,
     journal: &mut InitJournal<'_>,
-) -> Result<()> {
-    let written = format!("version = \"{}\"\n", pin.version).into_bytes();
+) -> Result<PreviousMarker> {
+    let written = render_init_marker(&pin.version, &[]);
     let path = config.path().join(INIT_IN_PROGRESS_FILE_NAME);
-    let original = match config.kind(INIT_IN_PROGRESS_FILE_NAME)? {
+    let mut previous = PreviousMarker {
+        owned: Vec::new(),
+        legacy: false,
+    };
+    let (original, identity) = match config.kind(INIT_IN_PROGRESS_FILE_NAME)? {
         None => {
-            create_new_in(config, INIT_IN_PROGRESS_FILE_NAME, &mut written.as_slice())?;
-            None
+            let identity = create_new_in_with_identity(
+                config,
+                INIT_IN_PROGRESS_FILE_NAME,
+                &mut written.as_slice(),
+            )?;
+            (None, identity)
         }
         Some(EntryKind::File) if force => {
             let (file, len) = config
@@ -348,9 +471,15 @@ fn write_init_marker(
                         path.display()
                     ))
                 })?;
-            let previous = read_exact_to_end(file, len, &path)?;
-            atomic_write_in(config, INIT_IN_PROGRESS_FILE_NAME, &written)?;
-            Some(previous)
+            let previous_bytes = read_exact_to_end(file, len, &path)?;
+            let (owned, saw_owned) = parse_init_marker(&previous_bytes, &path)?;
+            previous = PreviousMarker {
+                owned,
+                legacy: !saw_owned,
+            };
+            let identity =
+                atomic_write_in_with_identity(config, INIT_IN_PROGRESS_FILE_NAME, &written)?;
+            (Some(previous_bytes), identity)
         }
         Some(EntryKind::File) => {
             return Err(HachiError::InvalidManifest(format!(
@@ -372,18 +501,247 @@ fn write_init_marker(
             )));
         }
     };
-    let identity = config
-        .file_identity(INIT_IN_PROGRESS_FILE_NAME)?
-        .ok_or_else(|| {
-            HachiError::NotFound(format!(
-                "{} disappeared while `hachi init` wrote it",
-                path.display()
-            ))
-        })?;
     let mut rel = config_rel.to_vec();
     rel.push(INIT_IN_PROGRESS_FILE_NAME.to_string());
-    journal.set_marker(rel, written, original, identity);
+    journal.set_marker(
+        rel,
+        pin.version.clone(),
+        config.try_clone()?,
+        written,
+        original,
+        identity,
+    );
+    Ok(previous)
+}
+
+/// Every template file of the staged layers, by its journal-relative components below the
+/// repository (`.code-generation-config/<layer>/...`).
+fn staged_file_rels(staged_layers: &[(&str, Vec<StagedTemplate>)]) -> HashSet<Vec<String>> {
+    fn collect(entries: &[StagedTemplate], rel: &mut Vec<String>, out: &mut HashSet<Vec<String>>) {
+        for entry in entries {
+            match entry {
+                StagedTemplate::Dir { name, entries } => {
+                    rel.push(name.clone());
+                    collect(entries, rel, out);
+                    rel.pop();
+                }
+                StagedTemplate::File { name, .. } => {
+                    rel.push(name.clone());
+                    out.insert(rel.clone());
+                    rel.pop();
+                }
+            }
+        }
+    }
+    let mut out = HashSet::new();
+    for (layer, entries) in staged_layers {
+        let mut rel = vec![CONFIG_DIR_NAME.to_string(), (*layer).to_string()];
+        collect(entries, &mut rel, &mut out);
+    }
+    out
+}
+
+/// Remove the templates an interrupted `init` owned that this version no longer has, so a
+/// forced recovery never publishes the new pin beside a retired file of the old version.
+///
+/// Files the stale marker listed are removed only while they are still, by identity and by
+/// content digest, exactly the files that run wrote; anything else there (replaced, edited, a
+/// symlink, a directory) refuses recovery with the file left as it is. A marker without such
+/// a list (see [`PreviousMarker::legacy`]) cannot prove ownership, so recovery instead
+/// removes the regular files found in the template directories that this version does not
+/// have: a plain retry already refused to preserve any of them under a new pin, and `--force`
+/// is the directed recovery from that refusal. Every removal is journaled, so a later failure
+/// of this run puts the file back.
+fn remove_retired_owned_files(
+    root: &Dir,
+    previous: &PreviousMarker,
+    new_files: &HashSet<Vec<String>>,
+    journal: &mut InitJournal<'_>,
+) -> Result<()> {
+    for owned in &previous.owned {
+        if new_files.contains(&owned.rel) {
+            continue;
+        }
+        remove_owned_file(
+            root,
+            &owned.rel,
+            Some((owned.identity, owned.sha256.as_str())),
+            journal,
+        )?;
+    }
+    if previous.legacy {
+        let mut found = Vec::new();
+        for layer in ["config", "product"] {
+            let rel = vec![CONFIG_DIR_NAME.to_string(), layer.to_string()];
+            let Some(dir) = open_rel_dir(root, &rel)? else {
+                continue;
+            };
+            collect_template_files(&dir, &mut rel.clone(), &mut found)?;
+        }
+        for rel in found {
+            if !new_files.contains(&rel) {
+                remove_owned_file(root, &rel, None, journal)?;
+            }
+        }
+    }
     Ok(())
+}
+
+/// The journal-relative components of every regular file below the held directory `dir` (at
+/// `rel`), gathered through directory handles; symlinks and other non-regular entries are
+/// left alone and never followed.
+fn collect_template_files(
+    dir: &Dir,
+    rel: &mut Vec<String>,
+    out: &mut Vec<Vec<String>>,
+) -> Result<()> {
+    let mut names = Vec::new();
+    for raw in dir.entry_names()? {
+        // A name that is not UTF-8 cannot be a journal-relative component; it is no template
+        // this code wrote, so it is left as it is.
+        if let Ok(name) = raw.into_string() {
+            names.push(name);
+        }
+    }
+    names.sort();
+    for name in names {
+        match dir.kind(&name)? {
+            Some(EntryKind::File) => {
+                rel.push(name);
+                out.push(rel.clone());
+                rel.pop();
+            }
+            Some(EntryKind::Dir) => {
+                let Some(sub) = dir.open_dir(&name)? else {
+                    continue;
+                };
+                rel.push(name);
+                let outcome = collect_template_files(&sub, rel, out);
+                rel.pop();
+                outcome?;
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Remove one retired owned file at `rel` below `root`, journaling its bytes so a rollback can
+/// put it back. With `expected`, the file there must still be the interrupted run's file by
+/// identity and digest; without it, it must still be a regular file. The entry is captured by
+/// one atomic no-replace rename first, so what is verified and removed is that captured
+/// entry, never whatever a pathname names after a separate check; a file that fails
+/// verification is put back and recovery is refused. A file (or directory) already gone needs
+/// no removal.
+fn remove_owned_file(
+    root: &Dir,
+    rel: &[String],
+    expected: Option<(EntryIdentity, &str)>,
+    journal: &mut InitJournal<'_>,
+) -> Result<()> {
+    let path = rel_path(root, rel);
+    let refuse = |why: String| {
+        HachiError::InvalidManifest(format!(
+            "refusing recovery: {why}; nothing was published: remove {} and the stale templates by hand, then rerun `hachi init --force`",
+            path.display()
+        ))
+    };
+    let (parent_rel, name) = rel.split_at(rel.len() - 1);
+    let name = &name[0];
+    let Some(parent) = open_rel_dir(root, parent_rel)? else {
+        return Ok(());
+    };
+    match parent.kind(name)? {
+        None => return Ok(()),
+        Some(EntryKind::File) => {}
+        Some(EntryKind::Symlink) => {
+            return Err(refuse(format!(
+                "{} is a symlink, not a template the interrupted `hachi init` wrote",
+                path.display()
+            )));
+        }
+        Some(EntryKind::Dir | EntryKind::Other) => {
+            return Err(refuse(format!(
+                "{} is not a regular file, not a template the interrupted `hachi init` wrote",
+                path.display()
+            )));
+        }
+    }
+    let capture = capture_entry(&parent, name).map_err(|err| {
+        refuse(format!(
+            "{} could not be captured for removal ({err}) and is left as it is",
+            path.display()
+        ))
+    })?;
+    let captured_path = parent.path().join(&capture);
+    let verified = (|| -> Result<Option<Vec<u8>>> {
+        if parent.kind(&capture)? != Some(EntryKind::File) {
+            return Ok(None);
+        }
+        let Some((file, len)) = parent.open_file(&capture)? else {
+            return Ok(None);
+        };
+        if let Some((identity, sha256)) = expected {
+            let found =
+                crate::dir::file_identity(&file).map_err(|e| HachiError::io(&captured_path, e))?;
+            if found != identity {
+                return Ok(None);
+            }
+            let bytes = read_exact_to_end(file, len, &captured_path)?;
+            if sha256_hex(&bytes) != sha256 {
+                return Ok(None);
+            }
+            Ok(Some(bytes))
+        } else {
+            Ok(Some(read_exact_to_end(file, len, &captured_path)?))
+        }
+    })();
+    let bytes = match verified {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => {
+            return match restore_captured(&parent, &capture, name) {
+                Ok(()) => Err(refuse(format!(
+                    "{} was changed after the interrupted `hachi init` wrote it and is left as it is",
+                    path.display()
+                ))),
+                Err(err) => Err(refuse(format!(
+                    "{} was changed after the interrupted `hachi init` wrote it and could not be put back from {} ({err})",
+                    path.display(),
+                    captured_path.display()
+                ))),
+            };
+        }
+        Err(err) => {
+            let _ = restore_captured(&parent, &capture, name);
+            return Err(err);
+        }
+    };
+    parent.remove_file(&capture).map_err(|err| {
+        refuse(format!(
+            "{} could not be removed from {} ({err})",
+            path.display(),
+            captured_path.display()
+        ))
+    })?;
+    journal.record_removed(rel, bytes);
+    Ok(())
+}
+
+/// Disclose marker-cleanup problems on stderr after a completed init (see
+/// [`InitJournal::clear_marker`]).
+fn report_marker_problems(problems: &[String]) {
+    write_marker_problems(&mut io::stderr(), problems);
+}
+
+/// [`report_marker_problems`] to `out`. A write failure (a closed stderr, say) is ignored:
+/// diagnostics must never panic, least of all after the pin is published.
+fn write_marker_problems(out: &mut dyn Write, problems: &[String]) {
+    for problem in problems {
+        let _ = writeln!(
+            out,
+            "hachi: warning: the initialization marker could not be removed: {problem}"
+        );
+    }
 }
 
 /// The current `.code-generation-config/` to publish the pin into, after checking that every
@@ -486,20 +844,26 @@ fn publish_init_manifest(config: &Dir, pin: &HachiPin, force: bool) -> Result<()
     })
 }
 
-/// Write the template file `name` of the destination directory `dst` from `source`; return
-/// whether it was written (`false`: a file there is kept).
+/// Write the template file `name` of the destination directory `dst` from `source`.
 ///
-/// With `force` a regular file there is replaced (see [`atomic_copy_in`]). Without it the file is
-/// only ever created, all the way to the final write: a regular file that appeared after the
-/// destination was checked is kept, as one found by the check would be, and anything else there
-/// is refused; nothing is ever replaced (see [`create_new_in`]).
-fn publish_template(dst: &Dir, name: &str, source: &mut dyn Read, force: bool) -> Result<bool> {
+/// With `force` a regular file there is replaced (see [`atomic_copy_in_with_identity`]).
+/// Without it the file is only ever created, all the way to the final write: a regular file
+/// that appeared after the destination was checked is kept, as one found by the check would
+/// be, and anything else there is refused; nothing is ever replaced (see
+/// [`create_new_in_with_identity`]). A written file is reported with its staging identity,
+/// read from its descriptor before publication; a kept file as `None`.
+fn publish_template(
+    dst: &Dir,
+    name: &str,
+    source: &mut dyn Read,
+    force: bool,
+) -> Result<Option<EntryIdentity>> {
     if force {
-        return atomic_copy_in(dst, name, source).map(|()| true);
+        return atomic_copy_in_with_identity(dst, name, source).map(Some);
     }
-    match create_new_in(dst, name, source) {
-        Ok(()) => Ok(true),
-        Err(HachiError::AlreadyExists(_)) if dst.kind(name)? == Some(EntryKind::File) => Ok(false),
+    match create_new_in_with_identity(dst, name, source) {
+        Ok(identity) => Ok(Some(identity)),
+        Err(HachiError::AlreadyExists(_)) if dst.kind(name)? == Some(EntryKind::File) => Ok(None),
         Err(err) => Err(err),
     }
 }
@@ -848,12 +1212,14 @@ fn emit_gate_output(out: &GateOutput) {
     if !out.stdout.is_empty() {
         print!("{}", out.stdout);
     }
+    // Best-effort only: a closed stderr must never panic the process over diagnostics.
+    let mut stderr = io::stderr();
     if !out.stderr.is_empty() {
-        eprint!("{}", out.stderr);
+        let _ = write!(stderr, "{}", out.stderr);
     }
     if out.stdout_truncated || out.stderr_truncated {
         if !out.stderr.is_empty() && !out.stderr.ends_with('\n') {
-            eprintln!();
+            let _ = writeln!(stderr);
         }
         let which = match (out.stdout_truncated, out.stderr_truncated) {
             (true, true) => "stdout and stderr",
@@ -861,7 +1227,8 @@ fn emit_gate_output(out: &GateOutput) {
             (false, true) => "stderr",
             (false, false) => unreachable!(),
         };
-        eprintln!(
+        let _ = writeln!(
+            stderr,
             "hachi: warning: gate '{}' {which} output exceeded capture limit and was truncated",
             out.gate
         );
@@ -1065,18 +1432,19 @@ fn copy_staged_template_dir<'a>(
                 } else {
                     None
                 };
-                let written = publish_template(dst, name, &mut bytes.as_slice(), force)?;
-                if written {
-                    let dst_path = dst.path().join(name);
-                    let identity = dst.file_identity(name)?.ok_or_else(|| {
-                        HachiError::NotFound(format!(
-                            "{} disappeared while `hachi init` wrote it",
-                            dst_path.display()
-                        ))
-                    })?;
+                // The identity recorded is the staging identity `publish_template` read from
+                // the staging descriptor before publication: a lookup of the destination
+                // now could name a file another writer put there in between, and both the
+                // pre-publication revalidation and a rollback would then vouch for (or
+                // remove) that other writer's file.
+                let staging_identity = publish_template(dst, name, &mut bytes.as_slice(), force)?;
+                if let Some(identity) = staging_identity {
                     rel.push(name.clone());
                     journal.record(rel, identity, bytes.as_slice(), original);
                     rel.pop();
+                    // The marker lists this file as owned before the next template is
+                    // published, so an interrupted run leaves an exact ownership record.
+                    journal.sync_marker()?;
                     *copied += 1;
                 } else {
                     record_preserved(dst, name, rel, journal)?;
@@ -1123,6 +1491,9 @@ struct InitJournal<'a> {
     armed: bool,
     files: Vec<JournalFile<'a>>,
     preserved: Vec<JournalPreserved>,
+    /// Retired files of an interrupted run that this recovery removed, kept so a rollback
+    /// can put them back.
+    removed: Vec<JournalRemovedFile>,
     dirs: HashMap<Vec<String>, EntryIdentity>,
     created_dirs: Vec<JournalDirRecord>,
     created_dir_keys: HashSet<Vec<String>>,
@@ -1149,8 +1520,19 @@ struct JournalDirRecord {
     identity: EntryIdentity,
 }
 
+struct JournalRemovedFile {
+    rel: Vec<String>,
+    /// Exactly the bytes the removed file held.
+    bytes: Vec<u8>,
+}
+
 struct JournalMarker {
     rel: Vec<String>,
+    /// This run's pinned version, as written on the marker's first line.
+    version: String,
+    /// The marker's directory, held so the marker can be rewritten in place (see
+    /// [`InitJournal::sync_marker`]) without resolving its path again.
+    dir: Dir,
     written: Vec<u8>,
     original: Option<Vec<u8>>,
     identity: EntryIdentity,
@@ -1163,6 +1545,7 @@ impl<'a> InitJournal<'a> {
             armed: true,
             files: Vec::new(),
             preserved: Vec::new(),
+            removed: Vec::new(),
             dirs: HashMap::new(),
             created_dirs: Vec::new(),
             created_dir_keys: HashSet::new(),
@@ -1215,19 +1598,48 @@ impl<'a> InitJournal<'a> {
         });
     }
 
+    /// Record a retired file at `rel` that this recovery removed, with the bytes it held.
+    fn record_removed(&mut self, rel: &[String], bytes: Vec<u8>) {
+        self.removed.push(JournalRemovedFile {
+            rel: rel.to_vec(),
+            bytes,
+        });
+    }
+
     fn set_marker(
         &mut self,
         rel: Vec<String>,
+        version: String,
+        dir: Dir,
         written: Vec<u8>,
         original: Option<Vec<u8>>,
         identity: EntryIdentity,
     ) {
         self.marker = Some(JournalMarker {
             rel,
+            version,
+            dir,
             written,
             original,
             identity,
         });
+    }
+
+    /// Rewrite the marker, atomically, so it lists every file written so far as owned by
+    /// this run (see [`render_init_marker`]). Called as each template is published, so a
+    /// run ended by a signal leaves the list behind with the templates. The marker's
+    /// recorded bytes and identity follow the rewrite, whose identity again comes from its
+    /// staging descriptor before publication.
+    fn sync_marker(&mut self) -> Result<()> {
+        let Some(marker) = &mut self.marker else {
+            return Ok(());
+        };
+        let rendered = render_init_marker(&marker.version, &self.files);
+        let identity =
+            atomic_write_in_with_identity(&marker.dir, INIT_IN_PROGRESS_FILE_NAME, &rendered)?;
+        marker.written = rendered;
+        marker.identity = identity;
+        Ok(())
     }
 
     /// Take this run's marker back after its pin is published, identity-checked like a
@@ -1274,7 +1686,15 @@ impl<'a> InitJournal<'a> {
                 &mut problems,
             );
         }
-        if let Some(marker) = self.marker.take() {
+        for removed in std::mem::take(&mut self.removed).into_iter().rev() {
+            restore_removed_file(&self.root, &removed, &mut problems);
+        }
+        // The marker is taken back only when every template step above succeeded. While any
+        // of them failed, the destination may still hold a mix of two versions' templates,
+        // so the marker stays on disk and a later plain `init` keeps refusing (see
+        // `refuse_incomplete_init`) instead of preserving that mix under a new pin.
+        let rollback_complete = problems.is_empty();
+        if rollback_complete && let Some(marker) = self.marker.take() {
             roll_back_file(
                 &self.root,
                 &self.dirs,
@@ -1300,6 +1720,37 @@ impl Drop for InitJournal<'_> {
             self.armed = false;
             let _ = self.roll_back_inner();
         }
+    }
+}
+
+/// Put back one retired file a recovery removed, recording in `problems` why it was left
+/// out. The file is created only while its name is still free, so a file another writer put
+/// there meanwhile is never replaced.
+fn restore_removed_file(root: &Dir, removed: &JournalRemovedFile, problems: &mut Vec<String>) {
+    let path = rel_path(root, &removed.rel);
+    let (parent_rel, name) = removed.rel.split_at(removed.rel.len() - 1);
+    let name = &name[0];
+    let parent = match open_rel_dir(root, parent_rel) {
+        Ok(Some(parent)) => parent,
+        Ok(None) => {
+            problems.push(format!(
+                "{} could not be put back: its directory is gone",
+                path.display()
+            ));
+            return;
+        }
+        Err(err) => {
+            problems.push(format!("{}: {err}", path.display()));
+            return;
+        }
+    };
+    match create_new_in(&parent, name, &mut removed.bytes.as_slice()) {
+        Ok(()) => {}
+        Err(HachiError::AlreadyExists(_)) => problems.push(format!(
+            "{} was replaced by another writer while `hachi init` rolled back; left as it is",
+            path.display()
+        )),
+        Err(err) => problems.push(format!("{}: {err}", path.display())),
     }
 }
 
@@ -1424,6 +1875,11 @@ fn roll_back_file(
 
 /// Rename the entry `name` of `parent` to a fresh capture name, without replacing anything
 /// already at that name, and return the capture name.
+///
+/// Only the one atomic no-replace rename is used. Where the file system has none
+/// (`Unsupported`), the capture fails and the entry is left exactly where it is: checking
+/// that the capture name is free and then renaming plainly could replace an entry another
+/// writer creates in between, which is the very outcome the capture exists to prevent.
 fn capture_entry(parent: &Dir, name: &str) -> Result<String> {
     for _ in 0..128 {
         let capture = format!(
@@ -1435,12 +1891,6 @@ fn capture_entry(parent: &Dir, name: &str) -> Result<String> {
             Ok(()) => return Ok(capture),
             Err(HachiError::Io { source, .. }) if source.kind() == io::ErrorKind::AlreadyExists => {
                 continue;
-            }
-            Err(err @ HachiError::Io { .. }) if matches!(&err, HachiError::Io { source, .. } if source.kind() == io::ErrorKind::Unsupported) => {
-                if parent.kind(&capture)?.is_none() {
-                    parent.rename(name, parent, &capture)?;
-                    return Ok(capture);
-                }
             }
             Err(err) => return Err(err),
         }
@@ -1455,22 +1905,12 @@ fn capture_entry(parent: &Dir, name: &str) -> Result<String> {
 }
 
 /// Put an entry captured by [`roll_back_file`] back at `name` without replacing anything
-/// another writer has since put there.
+/// another writer has since put there. Only the one atomic no-replace rename is used, for
+/// the reason [`capture_entry`] gives: where it is missing, the captured entry stays at its
+/// capture path for recovery and the caller reports that, instead of a checked-then-plain
+/// rename that could replace a file created in between.
 fn restore_captured(parent: &Dir, capture: &str, name: &str) -> Result<()> {
-    match parent.rename_new(capture, parent, name) {
-        Ok(()) => Ok(()),
-        Err(err @ HachiError::Io { .. }) if matches!(&err, HachiError::Io { source, .. } if source.kind() == io::ErrorKind::Unsupported) =>
-        {
-            // No rename-without-replacing on this file system: a plain rename is used only
-            // while the destination is still empty.
-            if parent.kind(name)?.is_none() {
-                parent.rename(capture, parent, name)
-            } else {
-                Err(err)
-            }
-        }
-        Err(err) => Err(err),
-    }
+    parent.rename_new(capture, parent, name)
 }
 
 /// Remove one directory this run created, at `record.rel` below `root`, when it is still that
@@ -2106,6 +2546,318 @@ mod tests {
     }
 
     #[test]
+    fn the_journal_records_the_staging_identity_and_rejects_a_replaced_template() {
+        let base = journal_scratch("staging-identity-journal");
+        let cfg = base.join(CONFIG_DIR_NAME);
+        fs::create_dir_all(cfg.join("config")).expect("mkdir");
+        let repo = Dir::open(&base).expect("open repo");
+        let config = repo
+            .open_dir(CONFIG_DIR_NAME)
+            .expect("open config")
+            .expect("config exists");
+        let layer = config
+            .open_dir("config")
+            .expect("open layer")
+            .expect("layer exists");
+        let mut journal = InitJournal::new(repo.try_clone().expect("clone root"));
+        journal
+            .record_dir(&[CONFIG_DIR_NAME.to_string()], &config)
+            .expect("record config");
+        journal
+            .record_dir(&[CONFIG_DIR_NAME.to_string(), "config".to_string()], &layer)
+            .expect("record layer");
+        // The marker this run owns, so each published template is listed in it as owned.
+        let marker_bytes = render_init_marker("v2.0.0", &[]);
+        fs::write(cfg.join(INIT_IN_PROGRESS_FILE_NAME), &marker_bytes).expect("write marker");
+        journal.set_marker(
+            vec![
+                CONFIG_DIR_NAME.to_string(),
+                INIT_IN_PROGRESS_FILE_NAME.to_string(),
+            ],
+            "v2.0.0".to_string(),
+            config.try_clone().expect("clone config"),
+            marker_bytes,
+            None,
+            identity_of(&config, INIT_IN_PROGRESS_FILE_NAME),
+        );
+        // Published through the staging descriptor: the identity recorded is the staging
+        // file's, taken before its rename into place.
+        let identity = publish_template(&layer, "project.toml", &mut &b"template"[..], false)
+            .expect("publish")
+            .expect("written, not preserved");
+        journal.record(
+            &[
+                CONFIG_DIR_NAME.to_string(),
+                "config".to_string(),
+                "project.toml".to_string(),
+            ],
+            identity,
+            b"template",
+            None,
+        );
+        journal.sync_marker().expect("sync marker");
+        let (owned, saw_owned) = parse_init_marker(
+            &fs::read(cfg.join(INIT_IN_PROGRESS_FILE_NAME)).expect("read marker"),
+            Path::new("marker"),
+        )
+        .expect("parse marker");
+        assert!(saw_owned);
+        assert_eq!(owned.len(), 1);
+        assert_eq!(
+            owned[0].rel,
+            [
+                CONFIG_DIR_NAME.to_string(),
+                "config".to_string(),
+                "project.toml".to_string()
+            ]
+        );
+        assert_eq!(owned[0].identity, identity);
+        assert_eq!(owned[0].sha256, sha256_hex(b"template"));
+        revalidate_after_copy(&repo, &journal).expect("still as copied");
+
+        // Another writer replaces the published template, same bytes, new identity: the
+        // staging identity recorded above rejects it, and a rollback leaves it in place.
+        fs::write(cfg.join("config/staging.toml"), b"template").expect("write replacement");
+        fs::rename(
+            cfg.join("config/staging.toml"),
+            cfg.join("config/project.toml"),
+        )
+        .expect("replace template");
+        let err = revalidate_after_copy(&repo, &journal).expect_err("replaced template");
+        assert!(err.to_string().contains("was replaced"), "{err}");
+        let problems = journal.roll_back();
+        assert!(
+            problems
+                .iter()
+                .any(|problem| problem.contains("project.toml")),
+            "{problems:?}"
+        );
+        assert_eq!(
+            fs::read(cfg.join("config/project.toml")).expect("read replacement"),
+            b"template"
+        );
+        fs::remove_dir_all(&base).expect("cleanup");
+    }
+
+    #[test]
+    fn an_incomplete_rollback_keeps_the_marker_and_a_plain_retry_still_refuses() {
+        let setup = |label: &str| {
+            let base = journal_scratch(label);
+            let cfg = base.join(CONFIG_DIR_NAME);
+            fs::create_dir_all(cfg.join("config")).expect("mkdir");
+            fs::write(cfg.join("config/project.toml"), b"template").expect("write template");
+            let marker_bytes = render_init_marker("v2.0.0", &[]);
+            fs::write(cfg.join(INIT_IN_PROGRESS_FILE_NAME), &marker_bytes).expect("write marker");
+            let repo = Dir::open(&base).expect("open repo");
+            let config = repo
+                .open_dir(CONFIG_DIR_NAME)
+                .expect("open config")
+                .expect("config exists");
+            let layer = config
+                .open_dir("config")
+                .expect("open layer")
+                .expect("layer exists");
+            let mut journal = InitJournal::new(repo.try_clone().expect("clone root"));
+            journal.set_marker(
+                vec![
+                    CONFIG_DIR_NAME.to_string(),
+                    INIT_IN_PROGRESS_FILE_NAME.to_string(),
+                ],
+                "v2.0.0".to_string(),
+                config.try_clone().expect("clone config"),
+                marker_bytes,
+                None,
+                identity_of(&config, INIT_IN_PROGRESS_FILE_NAME),
+            );
+            journal.record(
+                &[
+                    CONFIG_DIR_NAME.to_string(),
+                    "config".to_string(),
+                    "project.toml".to_string(),
+                ],
+                identity_of(&layer, "project.toml"),
+                b"template",
+                None,
+            );
+            (base, cfg, repo, journal)
+        };
+
+        // The template cannot be rolled back (another writer changed it): the marker stays,
+        // so the leftover templates are never silently preserved by a plain retry.
+        let (base, cfg, repo, journal) = setup("incomplete-rollback-marker");
+        fs::write(cfg.join("config/project.toml"), b"theirs").expect("another writer");
+        let problems = journal.roll_back();
+        assert!(
+            !problems.is_empty(),
+            "the changed template was not reported"
+        );
+        assert!(
+            cfg.join(INIT_IN_PROGRESS_FILE_NAME).exists(),
+            "an incomplete rollback removed the recovery marker: {problems:?}"
+        );
+        let err = refuse_incomplete_init(&repo, false).expect_err("plain retry refused");
+        assert!(err.to_string().contains("did not finish"), "{err}");
+        refuse_incomplete_init(&repo, true).expect("forced recovery proceeds");
+        fs::remove_dir_all(&base).expect("cleanup");
+
+        // A complete rollback takes the marker back with the templates.
+        let (base, cfg, repo, journal) = setup("complete-rollback-marker");
+        let problems = journal.roll_back();
+        assert!(problems.is_empty(), "{problems:?}");
+        assert!(!cfg.join("config/project.toml").exists());
+        assert!(!cfg.join(INIT_IN_PROGRESS_FILE_NAME).exists());
+        refuse_incomplete_init(&repo, false).expect("no marker, no refusal");
+        fs::remove_dir_all(&base).expect("cleanup");
+    }
+
+    #[test]
+    fn a_completed_init_survives_a_closed_stderr_while_its_marker_is_cleared() {
+        struct ClosedStderr;
+        impl Write for ClosedStderr {
+            fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+                Err(io::Error::from(io::ErrorKind::BrokenPipe))
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Err(io::Error::from(io::ErrorKind::BrokenPipe))
+            }
+        }
+
+        let base = journal_scratch("closed-stderr-after-pin");
+        let cfg = base.join(CONFIG_DIR_NAME);
+        fs::create_dir_all(cfg.join("config")).expect("mkdir");
+        fs::write(cfg.join("config/project.toml"), b"template").expect("write template");
+        let marker_bytes = render_init_marker("v2.0.0", &[]);
+        fs::write(cfg.join(INIT_IN_PROGRESS_FILE_NAME), &marker_bytes).expect("write marker");
+        let repo = Dir::open(&base).expect("open repo");
+        let config = repo
+            .open_dir(CONFIG_DIR_NAME)
+            .expect("open config")
+            .expect("config exists");
+        let layer = config
+            .open_dir("config")
+            .expect("open layer")
+            .expect("layer exists");
+        let mut journal = InitJournal::new(repo.try_clone().expect("clone root"));
+        journal.set_marker(
+            vec![
+                CONFIG_DIR_NAME.to_string(),
+                INIT_IN_PROGRESS_FILE_NAME.to_string(),
+            ],
+            "v2.0.0".to_string(),
+            config.try_clone().expect("clone config"),
+            marker_bytes,
+            None,
+            identity_of(&config, INIT_IN_PROGRESS_FILE_NAME),
+        );
+        journal.record(
+            &[
+                CONFIG_DIR_NAME.to_string(),
+                "config".to_string(),
+                "project.toml".to_string(),
+            ],
+            identity_of(&layer, "project.toml"),
+            b"template",
+            None,
+        );
+        // The pin is published: disarm first, as `cmd_init` does, then clear the marker.
+        // The marker was replaced meanwhile, so clearing reports a problem, and reporting
+        // it to a closed stderr neither panics nor undoes the copied template.
+        fs::write(
+            cfg.join(INIT_IN_PROGRESS_FILE_NAME),
+            b"someone else's marker",
+        )
+        .expect("replace marker");
+        journal.commit();
+        let problems = journal.clear_marker();
+        assert!(!problems.is_empty(), "the replaced marker was not reported");
+        write_marker_problems(&mut ClosedStderr, &problems);
+        drop(journal);
+        assert_eq!(
+            fs::read(cfg.join("config/project.toml")).expect("template kept"),
+            b"template"
+        );
+        fs::remove_dir_all(&base).expect("cleanup");
+    }
+
+    #[test]
+    fn forced_recovery_removes_a_retired_owned_template_listed_in_the_marker() {
+        let retired_rel = vec![
+            CONFIG_DIR_NAME.to_string(),
+            "config".to_string(),
+            "retired.toml".to_string(),
+        ];
+        let kept_rel = vec![
+            CONFIG_DIR_NAME.to_string(),
+            "config".to_string(),
+            "project.toml".to_string(),
+        ];
+        let new_files: HashSet<Vec<String>> = [kept_rel.clone()].into_iter().collect();
+
+        // Still exactly the interrupted run's file: removed, and a rollback puts it back.
+        let base = journal_scratch("retired-owned-removal");
+        let cfg = base.join(CONFIG_DIR_NAME);
+        fs::create_dir_all(cfg.join("config")).expect("mkdir");
+        fs::write(cfg.join("config/retired.toml"), b"retired").expect("write retired");
+        fs::write(cfg.join("config/project.toml"), b"v2").expect("write kept");
+        let repo = Dir::open(&base).expect("open repo");
+        let layer = repo
+            .walk(&[CONFIG_DIR_NAME, "config"])
+            .expect("walk")
+            .expect("layer exists");
+        let previous = PreviousMarker {
+            owned: vec![OwnedMarkerFile {
+                rel: retired_rel.clone(),
+                identity: identity_of(&layer, "retired.toml"),
+                sha256: sha256_hex(b"retired"),
+            }],
+            legacy: false,
+        };
+        let mut journal = InitJournal::new(repo.try_clone().expect("clone root"));
+        remove_retired_owned_files(&repo, &previous, &new_files, &mut journal)
+            .expect("remove retired");
+        assert!(!cfg.join("config/retired.toml").exists());
+        assert_eq!(
+            fs::read(cfg.join("config/project.toml")).expect("kept stays"),
+            b"v2"
+        );
+        journal.commit();
+        drop(journal);
+        fs::remove_dir_all(&base).expect("cleanup");
+
+        // Changed since that run wrote it: recovery refuses and the file is left as it is.
+        let base = journal_scratch("retired-owned-changed");
+        let cfg = base.join(CONFIG_DIR_NAME);
+        fs::create_dir_all(cfg.join("config")).expect("mkdir");
+        fs::write(cfg.join("config/retired.toml"), b"retired").expect("write retired");
+        fs::write(cfg.join("config/project.toml"), b"v2").expect("write kept");
+        let repo = Dir::open(&base).expect("open repo");
+        let layer = repo
+            .walk(&[CONFIG_DIR_NAME, "config"])
+            .expect("walk")
+            .expect("layer exists");
+        let previous = PreviousMarker {
+            owned: vec![OwnedMarkerFile {
+                rel: retired_rel,
+                identity: identity_of(&layer, "retired.toml"),
+                sha256: sha256_hex(b"retired"),
+            }],
+            legacy: false,
+        };
+        fs::write(cfg.join("config/retired.toml"), b"edited").expect("edit retired");
+        let mut journal = InitJournal::new(repo.try_clone().expect("clone root"));
+        let err = remove_retired_owned_files(&repo, &previous, &new_files, &mut journal)
+            .expect_err("a changed retired file");
+        assert!(err.to_string().contains("refusing recovery"), "{err}");
+        assert_eq!(
+            fs::read(cfg.join("config/retired.toml")).expect("left as it is"),
+            b"edited"
+        );
+        journal.commit();
+        drop(journal);
+        fs::remove_dir_all(&base).expect("cleanup");
+    }
+
+    #[test]
     fn without_force_init_never_replaces_a_file_that_appeared_after_its_checks() {
         let base = std::env::temp_dir().join(format!(
             "hachi-commands-create-only-{}-{:?}",
@@ -2117,8 +2869,9 @@ mod tests {
         // Each file is put in place after the destination was checked, as an editor could.
         fs::write(base.join("project.toml"), "the editor's").expect("write");
         assert!(
-            !publish_template(&dst, "project.toml", &mut &b"template"[..], false)
+            publish_template(&dst, "project.toml", &mut &b"template"[..], false)
                 .expect("kept as found")
+                .is_none()
         );
         assert_eq!(
             fs::read_to_string(base.join("project.toml")).expect("read"),
@@ -2128,7 +2881,11 @@ mod tests {
         let err = publish_template(&dst, "taken-dir", &mut &b"template"[..], false)
             .expect_err("not a regular file");
         assert!(matches!(err, HachiError::AlreadyExists(_)), "{err}");
-        assert!(publish_template(&dst, "new.toml", &mut &b"template"[..], false).expect("new"));
+        assert!(
+            publish_template(&dst, "new.toml", &mut &b"template"[..], false)
+                .expect("new")
+                .is_some()
+        );
         assert_eq!(
             fs::read_to_string(base.join("new.toml")).expect("read"),
             "template"
@@ -2157,7 +2914,9 @@ mod tests {
                 .contains("version = \"v0.10.0\"")
         );
         assert!(
-            publish_template(&dst, "project.toml", &mut &b"template"[..], true).expect("forced")
+            publish_template(&dst, "project.toml", &mut &b"template"[..], true)
+                .expect("forced")
+                .is_some()
         );
         assert_eq!(
             fs::read_to_string(base.join("project.toml")).expect("read"),

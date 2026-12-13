@@ -11,7 +11,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use crate::cache::CacheLease;
-use crate::dir::{self, Dir, EntryKind};
+use crate::dir::{self, Dir, EntryIdentity, EntryKind};
 use crate::error::{HachiError, Result};
 
 /// Default git repository URL for the reusable `hachi` stack.
@@ -962,10 +962,36 @@ pub(crate) fn atomic_write_in(dir: &Dir, name: &str, bytes: &[u8]) -> Result<()>
     atomic_copy_in(dir, name, &mut &*bytes)
 }
 
+/// [`atomic_write_in`] that also returns the written file's identity, taken from its staging
+/// file descriptor before the staged file is renamed into place (see
+/// [`atomic_copy_in_with_identity`]).
+pub(crate) fn atomic_write_in_with_identity(
+    dir: &Dir,
+    name: &str,
+    bytes: &[u8],
+) -> Result<EntryIdentity> {
+    atomic_copy_in_with_identity(dir, name, &mut &*bytes)
+}
+
 /// [`atomic_write_in`] with the new contents streamed from `source` through a fixed-size buffer,
 /// so a large file is never held in memory whole. When reading `source` fails, nothing is
 /// replaced or created.
 pub(crate) fn atomic_copy_in(dir: &Dir, name: &str, source: &mut dyn Read) -> Result<()> {
+    atomic_write_with(dir, name, source, &access::copy).map(|_| ())
+}
+
+/// [`atomic_copy_in`] that also returns the written file's identity.
+///
+/// The identity comes from the staging file's own descriptor, read before the atomic rename
+/// that publishes it: a rename keeps the staged file's identity, so the value returned names
+/// exactly the file this call wrote. Looking the destination up by name after publication
+/// could instead name a file another writer put there in between, and a caller recording that
+/// identity (an init journal, say) would then vouch for the other writer's file.
+pub(crate) fn atomic_copy_in_with_identity(
+    dir: &Dir,
+    name: &str,
+    source: &mut dyn Read,
+) -> Result<EntryIdentity> {
     atomic_write_with(dir, name, source, &access::copy)
 }
 
@@ -981,16 +1007,17 @@ pub(crate) fn make_private(dir: &Dir) -> Result<()> {
 }
 
 /// [`atomic_write_in`] with the original's access control given to the replacement by
-/// `keep_access(original, replacement)` (injectable for tests).
+/// `keep_access(original, replacement)` (injectable for tests), returning the written file's
+/// staging identity (see [`atomic_copy_in_with_identity`]).
 fn atomic_write_with(
     dir: &Dir,
     name: &str,
     source: &mut dyn Read,
     keep_access: &dyn Fn(&File, &File) -> io::Result<()>,
-) -> Result<()> {
+) -> Result<EntryIdentity> {
     let path = dir.path().join(name);
     let original = match dir.kind(name)? {
-        None => return create_new_in(dir, name, source),
+        None => return create_new_in_with_identity(dir, name, source),
         Some(EntryKind::Symlink) => return Err(symlink_refused(&path)),
         Some(EntryKind::File) => dir.open_file(name)?.map(|(file, _)| file),
         Some(_) => None,
@@ -1020,7 +1047,8 @@ fn symlink_refused(path: &Path) -> HachiError {
 }
 
 /// Write what `source` holds into the private staging directory `stage`, give the staged file
-/// the access control of `original` and rename it over the entry `name` of `dir`.
+/// the access control of `original` and rename it over the entry `name` of `dir`, returning the
+/// staged file's identity as read from its descriptor before that rename publishes it.
 fn stage_and_replace(
     dir: &Dir,
     name: &str,
@@ -1028,10 +1056,10 @@ fn stage_and_replace(
     source: &mut dyn Read,
     original: File,
     keep_access: &dyn Fn(&File, &File) -> io::Result<()>,
-) -> Result<()> {
+) -> Result<EntryIdentity> {
     let path = dir.path().join(name);
     make_private(stage)?;
-    {
+    let identity = {
         let original_file = original;
         let staged_path = stage.path().join(STAGED_NAME);
         let mut staged = stage.create_file(STAGED_NAME, true)?;
@@ -1044,12 +1072,16 @@ fn stage_and_replace(
                 io::Error::new(err.kind(), format!("{err}; the file is left unchanged")),
             )
         })?;
-    }
+        // Before publication, from the staging descriptor itself: the rename below keeps this
+        // identity, so it names the file this call wrote and no later replacement of `name`.
+        dir::file_identity(&staged).map_err(|e| HachiError::io(&staged_path, e))?
+    };
     // Checked again right before the rename, so a symlink put there meanwhile is refused cleanly.
     if dir.kind(name)? == Some(EntryKind::Symlink) {
         return Err(symlink_refused(&path));
     }
-    stage.rename(STAGED_NAME, dir, name)
+    stage.rename(STAGED_NAME, dir, name)?;
+    Ok(identity)
 }
 
 /// Create the new entry `name` of `dir` with what `source` holds, never replacing, nor writing
@@ -1057,40 +1089,60 @@ fn stage_and_replace(
 ///
 /// The bytes go to a temporary file beside it, which is then renamed to `name` in one step that
 /// refuses an existing destination (see [`Dir::rename_new`]). A file system that has no such step
-/// (neither a no-replace rename nor hard links; exFAT on macOS, for example) gets `name` created
-/// exclusively instead, which every file system can do, and the staged bytes copied into it: a
-/// reader may then find the file before it is complete, but nothing is ever replaced. Either way
-/// an entry at `name`, even one created after the caller looked, is refused with
-/// [`HachiError::AlreadyExists`] and left exactly as it is, and a failed write leaves neither the
-/// temporary file nor a partial `name` behind.
+/// (exFAT on macOS, for example) gets `name` created exclusively instead, which every file system
+/// can do, and the staged bytes copied into it: a reader may then find the file before it is
+/// complete, but nothing is ever replaced. Either way an entry at `name`, even one created after
+/// the caller looked, is refused with [`HachiError::AlreadyExists`] and left exactly as it is, and
+/// a failed write leaves neither the temporary file nor a partial `name` behind.
 pub(crate) fn create_new_in(dir: &Dir, name: &str, source: &mut dyn Read) -> Result<()> {
+    create_new_in_with_identity(dir, name, source).map(|_| ())
+}
+
+/// [`create_new_in`] that also returns the written file's identity, taken from its staging file
+/// descriptor before the no-replace rename publishes it (see
+/// [`atomic_copy_in_with_identity`]). On the exclusive-create path the identity comes from the
+/// created file's own descriptor, which no rename follows.
+pub(crate) fn create_new_in_with_identity(
+    dir: &Dir,
+    name: &str,
+    source: &mut dyn Read,
+) -> Result<EntryIdentity> {
     create_new_with(dir, name, source, &|dir, from, to| {
         dir.rename_new(from, dir, to)
     })
 }
 
-/// [`create_new_in`] with the no-replace rename `rename_new(dir, from, to)` (injectable for tests).
+/// [`create_new_in`] with the no-replace rename `rename_new(dir, from, to)` (injectable for
+/// tests), returning the written file's staging identity.
 fn create_new_with(
     dir: &Dir,
     name: &str,
     source: &mut dyn Read,
     rename_new: &dyn Fn(&Dir, &str, &str) -> Result<()>,
-) -> Result<()> {
+) -> Result<EntryIdentity> {
     let tmp = temp_name("tmp");
-    let written = {
+    let staged_identity = {
         let mut staged = dir.create_file(&tmp, false)?;
-        io::copy(source, &mut staged)
+        let written = io::copy(source, &mut staged)
             .and_then(|_| staged.flush())
-            .map_err(|e| HachiError::io(dir.path().join(&tmp), e))
-    };
-    let published = match written.and_then(|()| rename_new(dir, &tmp, name)) {
-        // The temporary file is `name` now.
-        Ok(()) => return Ok(()),
-        Err(HachiError::Io { source, .. }) if source.kind() == io::ErrorKind::Unsupported => {
-            copy_into_new(dir, &tmp, name)
+            .map_err(|e| HachiError::io(dir.path().join(&tmp), e));
+        match written {
+            Ok(()) => match dir::file_identity(&staged) {
+                Ok(identity) => Ok(identity),
+                Err(err) => Err(HachiError::io(dir.path().join(&tmp), err)),
+            },
+            Err(err) => Err(err),
         }
-        Err(err) => Err(err),
     };
+    let published =
+        match staged_identity.and_then(|identity| rename_new(dir, &tmp, name).map(|()| identity)) {
+            // The temporary file is `name` now, still under its staging identity.
+            Ok(identity) => return Ok(identity),
+            Err(HachiError::Io { source, .. }) if source.kind() == io::ErrorKind::Unsupported => {
+                copy_into_new(dir, &tmp, name)
+            }
+            Err(err) => Err(err),
+        };
     let _ = dir.remove_file(&tmp);
     published.map_err(|err| match err {
         HachiError::Io { source, .. } if source.kind() == io::ErrorKind::AlreadyExists => {
@@ -1104,10 +1156,11 @@ fn create_new_with(
 }
 
 /// Copy the staged file `staged` of `dir` into its entry `name`, created exclusively, for a file
-/// system that cannot rename without replacing (see [`create_new_in`]). An entry already there
-/// is an error of kind `AlreadyExists`. A failed copy removes the entry again, while it is still
-/// the file this call created.
-fn copy_into_new(dir: &Dir, staged: &str, name: &str) -> Result<()> {
+/// system that cannot rename without replacing (see [`create_new_in`]), returning the created
+/// file's identity from its own descriptor. An entry already there is an error of kind
+/// `AlreadyExists`. A failed copy removes the entry again, while it is still the file this call
+/// created.
+fn copy_into_new(dir: &Dir, staged: &str, name: &str) -> Result<EntryIdentity> {
     let dest = dir.path().join(name);
     let (mut source, _) = dir.open_file(staged)?.ok_or_else(|| {
         HachiError::io(
@@ -1122,7 +1175,7 @@ fn copy_into_new(dir: &Dir, staged: &str, name: &str) -> Result<()> {
         }
         return Err(HachiError::io(&dest, err));
     }
-    Ok(())
+    dir::file_identity(&file).map_err(|e| HachiError::io(&dest, e))
 }
 
 /// Whether `path` still names the open `file` (the same device and inode), looked at without
@@ -1978,6 +2031,68 @@ channel = "#releases"
     }
 
     #[test]
+    fn the_returned_identity_is_the_staging_identity_from_before_publication() {
+        let dir = scratch("staging-identity");
+        let held = Dir::open(&dir).expect("open");
+        // A create-only write: the identity observed on the staging file, inside the rename
+        // step and so before publication, is exactly the identity the write returns.
+        let seen_before_rename = std::cell::Cell::new(None);
+        let observing = |dir: &Dir, from: &str, to: &str| {
+            let (staged, _) = dir
+                .open_file(from)
+                .expect("open staged file")
+                .expect("staged file is there");
+            seen_before_rename.set(Some(
+                crate::dir::file_identity(&staged).expect("staging identity"),
+            ));
+            drop(staged);
+            dir.rename_new(from, dir, to)
+        };
+        let created = create_new_with(&held, "created.toml", &mut &b"mine"[..], &observing)
+            .expect("a free name");
+        assert_eq!(Some(created), seen_before_rename.get());
+        assert_eq!(
+            held.file_identity("created.toml")
+                .expect("identity")
+                .expect("a regular file"),
+            created
+        );
+        // A file another writer puts at the destination after publication (the very same
+        // bytes under a new identity) is not the file the returned identity names: a caller
+        // that recorded the staging identity rejects it instead of adopting it, as a lookup
+        // of the destination after publication would have done.
+        fs::write(dir.join("replacement.toml"), b"mine").expect("write replacement");
+        fs::rename(dir.join("replacement.toml"), dir.join("created.toml"))
+            .expect("replace the published file");
+        let adopted = held
+            .file_identity("created.toml")
+            .expect("identity")
+            .expect("a regular file");
+        assert_ne!(adopted, created, "the replacement was adopted as ours");
+        // A replacing write keeps the same promise through its private staging directory.
+        fs::write(dir.join("replaced.toml"), b"old").expect("write original");
+        let replaced =
+            atomic_write_in_with_identity(&held, "replaced.toml", b"new").expect("replace");
+        assert_eq!(
+            held.file_identity("replaced.toml")
+                .expect("identity")
+                .expect("a regular file"),
+            replaced
+        );
+        fs::write(dir.join("replacement.toml"), b"new").expect("write replacement");
+        fs::rename(dir.join("replacement.toml"), dir.join("replaced.toml"))
+            .expect("replace the published file");
+        assert_ne!(
+            held.file_identity("replaced.toml")
+                .expect("identity")
+                .expect("a regular file"),
+            replaced,
+            "the replacement was adopted as ours"
+        );
+        fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    #[test]
     fn a_create_only_write_never_replaces_a_file_that_appears_meanwhile() {
         let dir = scratch("create-only");
         let held = Dir::open(&dir).expect("open");
@@ -1989,7 +2104,7 @@ channel = "#releases"
             editor_saves(dir, to);
             dir.rename_new(from, dir, to)
         };
-        // A file system with neither a no-replace rename nor hard links (exFAT on macOS).
+        // A file system with no no-replace rename (exFAT on macOS).
         let unsupported = |dir: &Dir, _: &str, to: &str| -> Result<()> {
             Err(HachiError::io(
                 dir.path().join(to),

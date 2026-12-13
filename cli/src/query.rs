@@ -555,6 +555,18 @@ fn open_query(repo_path: &Path, offline: bool) -> Result<QueryContext> {
     })
 }
 
+/// What the target registry declared (see [`load_registry_targets`]).
+struct RegistryTargets {
+    /// Target IDs registered as active (always including `_cross_target`).
+    registered: BTreeSet<String>,
+    /// Target IDs whose registry row was present but malformed, so they registered as
+    /// nothing: kept so an error about such a target can point at its registry entry.
+    malformed: BTreeSet<String>,
+    /// The registry file was there but could not be read or parsed (or held no `[targets]`
+    /// table), so no target it names could register.
+    unreadable: bool,
+}
+
 /// Load active registry target IDs from `_cross_target/folder-structures/repo.toml [targets]`,
 /// charging each to `budget` before it is kept.
 ///
@@ -565,19 +577,30 @@ fn load_registry_targets(
     stack: &QueryRoot,
     budget: &mut ResponseBudget,
     warnings: &mut Warnings,
-) -> Result<BTreeSet<String>> {
+) -> Result<RegistryTargets> {
     let mut registered = BTreeSet::new();
     budget.insert(&mut registered, ARBITER.to_string())?;
+    let mut malformed = BTreeSet::new();
     let rel = format!("{ARBITER}/folder-structures/repo.toml");
     let text = match stack.read_optional(&rel) {
         Ok(Some(text)) => text,
-        Ok(None) => return Ok(registered),
+        Ok(None) => {
+            return Ok(RegistryTargets {
+                registered,
+                malformed,
+                unreadable: false,
+            });
+        }
         Err(err) => {
             warnings.push(
                 budget,
                 format!("failed to read {rel}: {err}; treating only '{ARBITER}' as registered"),
             )?;
-            return Ok(registered);
+            return Ok(RegistryTargets {
+                registered,
+                malformed,
+                unreadable: true,
+            });
         }
     };
     let parsed: toml::Value = match toml::from_str(&text) {
@@ -590,7 +613,11 @@ fn load_registry_targets(
                     toml_error_position(&text, &err)
                 ),
             )?;
-            return Ok(registered);
+            return Ok(RegistryTargets {
+                registered,
+                malformed,
+                unreadable: true,
+            });
         }
     };
     let Some(tbl) = parsed.get("targets").and_then(|v| v.as_table()) else {
@@ -598,7 +625,11 @@ fn load_registry_targets(
             budget,
             format!("{rel} has no [targets] table; treating only '{ARBITER}' as registered"),
         )?;
-        return Ok(registered);
+        return Ok(RegistryTargets {
+            registered,
+            malformed,
+            unreadable: true,
+        });
     };
     for (id, row) in tbl {
         // A row is a table (`[targets.<id>]`) whose `status` is the string `"active"` or
@@ -615,12 +646,13 @@ fn load_registry_targets(
                     row.type_str()
                 ),
             )?;
+            budget.insert(&mut malformed, id.clone())?;
             continue;
         };
-        let active = match row.get("status") {
-            None => true,
-            Some(toml::Value::String(status)) if status == "active" => true,
-            Some(toml::Value::String(status)) if status == "later" => false,
+        let (active, malformed_row) = match row.get("status") {
+            None => (true, false),
+            Some(toml::Value::String(status)) if status == "active" => (true, false),
+            Some(toml::Value::String(status)) if status == "later" => (false, false),
             Some(toml::Value::String(_)) => {
                 warnings.push(
                     budget,
@@ -628,7 +660,7 @@ fn load_registry_targets(
                         "ignoring target '{id}' in {rel} [targets.{id}]: unknown `status` string, expected \"active\" or \"later\"; treating it as not registered"
                     ),
                 )?;
-                false
+                (false, true)
             }
             Some(status) => {
                 warnings.push(
@@ -638,19 +670,35 @@ fn load_registry_targets(
                         status.type_str()
                     ),
                 )?;
-                false
+                (false, true)
             }
         };
+        if malformed_row {
+            budget.insert(&mut malformed, id.clone())?;
+        }
         if active {
             budget.insert(&mut registered, id.clone())?;
         }
     }
-    Ok(registered)
+    Ok(RegistryTargets {
+        registered,
+        malformed,
+        unreadable: false,
+    })
 }
 
 /// What `product/product.toml` scopes a query to.
 struct ProductScope {
     active_targets: Vec<String>,
+    /// Every target `product/product.toml [targets] active` named, registered or not: kept
+    /// so an error about a listed-but-inactive target can say it is already listed.
+    listed_targets: BTreeSet<String>,
+    /// Listed targets kept inactive by a malformed registry row (see
+    /// [`RegistryTargets::malformed`]).
+    malformed_registry_targets: BTreeSet<String>,
+    /// The target registry could not be read or parsed (see
+    /// [`RegistryTargets::unreadable`]).
+    registry_unreadable: bool,
     /// Filled only when asked for (see [`load_product_scope`]).
     modules: Vec<ModuleSummary>,
     warnings: Vec<String>,
@@ -691,7 +739,12 @@ fn load_product_scope(
     budget: &mut ResponseBudget,
 ) -> Result<ProductScope> {
     let mut warnings = Warnings::new();
-    let registered = load_registry_targets(&ctx.stack, budget, &mut warnings)?;
+    let RegistryTargets {
+        registered,
+        malformed: malformed_registry_targets,
+        unreadable: registry_unreadable,
+    } = load_registry_targets(&ctx.stack, budget, &mut warnings)?;
+    let mut listed_targets: BTreeSet<String> = BTreeSet::new();
     let mut active_set: Vec<String> = vec![ARBITER.to_string()];
     let mut seen: BTreeSet<String> = BTreeSet::new();
     budget.insert(&mut seen, ARBITER.to_string())?;
@@ -703,8 +756,13 @@ fn load_product_scope(
         || ctx.resolved.app_root.join(product_rel),
         |app| app.path().join(product_rel),
     );
+    // No product file could be read, so no target is known to be listed: the registry
+    // details below only matter for a target the product file did list.
     let unscoped = |warnings: Warnings, active_targets: Vec<String>| ProductScope {
         active_targets,
+        listed_targets: BTreeSet::new(),
+        malformed_registry_targets: BTreeSet::new(),
+        registry_unreadable: false,
         modules: Vec::new(),
         warnings: warnings.list,
     };
@@ -771,6 +829,7 @@ fn load_product_scope(
                     )?;
                     continue;
                 }
+                budget.insert(&mut listed_targets, s.to_string())?;
                 if !registered.contains(s) {
                     warnings.push(
                         budget,
@@ -851,6 +910,9 @@ fn load_product_scope(
 
     Ok(ProductScope {
         active_targets: active_set,
+        listed_targets,
+        malformed_registry_targets,
+        registry_unreadable,
         modules,
         warnings: warnings.list,
     })
@@ -919,7 +981,7 @@ fn load_project_identity(
     Ok(Some(identity))
 }
 
-fn ensure_active_target(target: &str, active: &[String]) -> Result<()> {
+fn ensure_active_target(target: &str, scope: &ProductScope) -> Result<()> {
     let trimmed = target.trim();
     if trimmed.is_empty()
         || trimmed == "."
@@ -932,13 +994,62 @@ fn ensure_active_target(target: &str, active: &[String]) -> Result<()> {
             "invalid target identifier '{target}'"
         )));
     }
-    if active.iter().any(|t| t == trimmed) {
+    if scope.active_targets.iter().any(|t| t == trimmed) {
         Ok(())
     } else {
         Err(HachiError::InactiveTarget {
             target: trimmed.to_string(),
-            active: active.join(", "),
+            active: scope.active_targets.join(", "),
+            remediation: inactive_target_remediation(trimmed, scope),
         })
+    }
+}
+
+/// What to change so the listed-but-inactive `target` becomes active. A target the product
+/// file never listed gets the product activation list; one it already lists is inactive
+/// because of its registry entry, so the registry is where the fix belongs.
+fn inactive_target_remediation(target: &str, scope: &ProductScope) -> String {
+    if !scope.listed_targets.contains(target) {
+        return "edit .code-generation-config/product/product.toml [targets] active to enable it"
+            .to_string();
+    }
+    let registry = format!("{ARBITER}/folder-structures/repo.toml");
+    if scope.malformed_registry_targets.contains(target) {
+        format!(
+            "it is already listed in .code-generation-config/product/product.toml [targets] active, but its registry entry in the stack's {registry} [targets.{target}] is malformed (expected a table with status = \"active\" or \"later\"); fix that registry entry"
+        )
+    } else if scope.registry_unreadable {
+        format!(
+            "it is already listed in .code-generation-config/product/product.toml [targets] active, but the stack's target registry {registry} could not be read or parsed, so no target it names could be activated; fix that registry file"
+        )
+    } else {
+        format!(
+            "it is already listed in .code-generation-config/product/product.toml [targets] active, but it is not registered as active in the stack's {registry} [targets.{target}]; fix that registry entry (status = \"active\")"
+        )
+    }
+}
+
+/// What to change so a `_cross_target` rule binding `binds` applies to an active target. A
+/// bound target the product file already lists is inactive because of its registry entry
+/// (see [`inactive_target_remediation`]); otherwise the product activation list, or the
+/// rule's own binds, is where the fix belongs.
+fn inactive_rule_remediation(binds: &[String], scope: &ProductScope) -> String {
+    for bind in binds {
+        if scope.listed_targets.contains(bind) {
+            return format!(
+                "the rule binds '{bind}': {}",
+                inactive_target_remediation(bind, scope)
+            );
+        }
+    }
+    if binds.is_empty() {
+        "the rule's [metadata] binds names no target; add an active target to that binds list"
+            .to_string()
+    } else {
+        format!(
+            "enable one of the targets the rule binds ({}) in .code-generation-config/product/product.toml [targets] active, or fix the rule's [metadata] binds",
+            binds.join(", ")
+        )
     }
 }
 
@@ -1124,6 +1235,7 @@ pub fn project_context(repo_path: &Path, offline: bool) -> Result<ProjectContext
         active_targets,
         modules,
         warnings,
+        ..
     } = load_product_scope(&ctx, true, &mut budget)?;
     let identity = load_project_identity(ctx.app.as_ref(), &mut budget)?;
     let stack_version = ctx
@@ -1177,12 +1289,13 @@ pub fn list_rules(
 ) -> Result<RuleListResponse> {
     let ctx = open_query(repo_path, offline)?;
     let mut budget = ResponseBudget::new();
-    let active_targets = load_product_scope(&ctx, false, &mut budget)?.active_targets;
+    let scope = load_product_scope(&ctx, false, &mut budget)?;
+    let active_targets = &scope.active_targets;
 
     let target_trimmed = target.map(str::trim);
     let targets_to_scan: Vec<String> = match target_trimmed {
         Some(t) => {
-            ensure_active_target(t, &active_targets)?;
+            ensure_active_target(t, &scope)?;
             vec![t.to_string()]
         }
         None => active_targets.clone(),
@@ -1294,7 +1407,7 @@ pub fn list_rules(
     let total = rules.len();
     Ok(RuleListResponse {
         pinned_version: ctx.resolved.version,
-        active_targets,
+        active_targets: scope.active_targets,
         filter_target: target_trimmed.map(ToString::to_string),
         filter_category: category.map(|c| c.trim().to_string()),
         total,
@@ -1414,6 +1527,9 @@ struct RuleCandidate {
     display_path: String,
     stem: String,
     meta_id: String,
+    /// The targets `[metadata] binds` names (empty when it names none), kept so an inactive
+    /// `_cross_target` rule can be reported with the fix that applies to it.
+    binds: Vec<String>,
     active_applicable: bool,
 }
 
@@ -1461,9 +1577,9 @@ pub fn get_rule(
     offline: bool,
 ) -> Result<RuleDetailResponse> {
     let ctx = open_query(repo_path, offline)?;
-    let active_targets =
-        load_product_scope(&ctx, false, &mut ResponseBudget::new())?.active_targets;
-    ensure_active_target(target, &active_targets)?;
+    let scope = load_product_scope(&ctx, false, &mut ResponseBudget::new())?;
+    ensure_active_target(target, &scope)?;
+    let active_targets = &scope.active_targets;
     let target = target.trim();
 
     let query_id = rule_id.trim();
@@ -1484,7 +1600,7 @@ pub fn get_rule(
         attempts += 1;
         let mut budget = ResponseBudget::new();
         budget.charge_all(active_targets.iter().map(String::as_str))?;
-        let chosen = select_rule(&ctx, target, query_id, &active_set, &mut budget)?;
+        let chosen = select_rule(&ctx, target, query_id, &active_set, &scope, &mut budget)?;
         let chosen_root = if chosen.source == "stack" {
             &ctx.stack
         } else {
@@ -1510,9 +1626,13 @@ pub fn get_rule(
     // Enforce active-binding scoping for `_cross_target` rules too, by the same reading of
     // `[metadata] binds` the listing uses.
     if !rule_applies_to_active(target, &parsed, &active_set) {
+        let binds: Vec<String> = bound_targets(&parsed)
+            .map(|binds| binds.map(ToString::to_string).collect())
+            .unwrap_or_default();
         return Err(HachiError::InactiveTarget {
             target: format!("{ARBITER}:{query_id} (binds no active target)"),
             active: active_targets.join(", "),
+            remediation: inactive_rule_remediation(&binds, &scope),
         });
     }
 
@@ -1593,6 +1713,7 @@ fn select_rule(
     target: &str,
     query_id: &str,
     active_set: &BTreeSet<&str>,
+    scope: &ProductScope,
     budget: &mut ResponseBudget,
 ) -> Result<RuleCandidate> {
     let app = ctx.app.as_ref();
@@ -1617,6 +1738,10 @@ fn select_rule(
         budget.charge(rel_under_target.len().saturating_add(effective_id.len()))?;
         stack_rule_ids_by_rel.insert(rel_under_target.clone(), effective_id);
 
+        let binds: Vec<String> = bound_targets(&parsed)
+            .map(|binds| binds.map(ToString::to_string).collect())
+            .unwrap_or_default();
+        budget.charge_all(binds.iter().map(String::as_str))?;
         let candidate = RuleCandidate {
             source: "stack",
             display_path: format!("{target}/{rel_under_target}"),
@@ -1625,6 +1750,7 @@ fn select_rule(
             read_rel: rel,
             stem,
             meta_id,
+            binds,
             active_applicable: rule_applies_to_active(target, &parsed, active_set),
         };
         budget.charge_all(candidate.texts())?;
@@ -1662,6 +1788,10 @@ fn select_rule(
             }
         }
 
+        let binds: Vec<String> = bound_targets(&parsed)
+            .map(|binds| binds.map(ToString::to_string).collect())
+            .unwrap_or_default();
+        budget.charge_all(binds.iter().map(String::as_str))?;
         let candidate = RuleCandidate {
             source: "product-override",
             display_path: rel.clone(),
@@ -1670,6 +1800,7 @@ fn select_rule(
             read_rel: rel,
             stem,
             meta_id,
+            binds,
             active_applicable: rule_applies_to_active(target, &parsed, active_set),
         };
         budget.charge_all(candidate.texts())?;
@@ -1759,6 +1890,7 @@ fn select_rule(
                 candidate.effective_id()
             ),
             active: active_set.iter().copied().collect::<Vec<_>>().join(", "),
+            remediation: inactive_rule_remediation(&candidate.binds, scope),
         });
     }
     Err(HachiError::NotFound(format!(
@@ -1934,8 +2066,8 @@ pub fn get_folder_structure(
 ) -> Result<FolderStructureResponse> {
     let ctx = open_query(repo_path, offline)?;
     let mut budget = ResponseBudget::new();
-    let active_targets = load_product_scope(&ctx, false, &mut budget)?.active_targets;
-    ensure_active_target(target, &active_targets)?;
+    let scope = load_product_scope(&ctx, false, &mut budget)?;
+    ensure_active_target(target, &scope)?;
     let target = target.trim();
     let app = ctx.app.as_ref();
 
@@ -2085,8 +2217,8 @@ pub fn get_template(
 ) -> Result<TemplateResponse> {
     let ctx = open_query(repo_path, offline)?;
     let mut budget = ResponseBudget::new();
-    let active_targets = load_product_scope(&ctx, false, &mut budget)?.active_targets;
-    ensure_active_target(target, &active_targets)?;
+    let scope = load_product_scope(&ctx, false, &mut budget)?;
+    ensure_active_target(target, &scope)?;
     let target = target.trim();
     let app = ctx.app.as_ref();
 
@@ -2260,8 +2392,8 @@ pub fn get_compliance_checklist(
 ) -> Result<ComplianceChecklistResponse> {
     let ctx = open_query(repo_path, offline)?;
     let mut budget = ResponseBudget::new();
-    let active_targets = load_product_scope(&ctx, false, &mut budget)?.active_targets;
-    ensure_active_target(target, &active_targets)?;
+    let scope = load_product_scope(&ctx, false, &mut budget)?;
+    ensure_active_target(target, &scope)?;
     let target = target.trim();
 
     let mut documents = Vec::new();
@@ -2564,6 +2696,7 @@ mod tests {
             display_path: "t/design-rules/a.toml".to_string(),
             stem: "a".to_string(),
             meta_id: "rule-a".to_string(),
+            binds: Vec::new(),
             active_applicable: true,
         };
         let parse = |text: &str| toml::from_str::<toml::Value>(text).expect("toml");
@@ -3016,6 +3149,61 @@ mod tests {
             assert_eq!(names, ["kept"], "{label}");
             fs::remove_dir_all(&base).expect("cleanup");
         }
+    }
+
+    #[test]
+    fn a_listed_target_kept_inactive_by_a_malformed_registry_row_points_at_the_registry() {
+        assert!(
+            std::env::var_os(crate::pin::ENV_LOCAL_PATH).is_none(),
+            "unset HACHI_LOCAL_PATH to run the tests"
+        );
+        let base = scratch("malformed-registry-remediation");
+        let repo = legacy_query_app(
+            &base,
+            "name = \"repo\"\n[targets]\ngraphics = false\n[targets._cross_target]\nstatus = \"active\"\n[targets.rust-backend]\nstatus = \"active\"\n",
+            "[targets]\nactive = [\"_cross_target\", \"rust-backend\", \"graphics\"]\n",
+            &[(
+                "_cross_target/design-rules/arb.toml",
+                "[metadata]\nrule_id = \"arb-graphics\"\nbinds = [\"graphics\"]\n[rule]\nname = \"Arbiter graphics\"\n",
+            )],
+        );
+        // The target is already in the product activation list: every tool that refuses it
+        // must name its malformed registry entry, never the list it is already on.
+        for err in [
+            list_rules(&repo, Some("graphics"), None, true).expect_err("listed but inactive"),
+            get_rule(&repo, "graphics", "anything", true).expect_err("listed but inactive"),
+        ] {
+            assert!(matches!(err, HachiError::InactiveTarget { .. }), "{err}");
+            let message = err.to_string();
+            assert!(message.contains("already listed"), "{message}");
+            assert!(message.contains("malformed"), "{message}");
+            assert!(
+                message.contains("_cross_target/folder-structures/repo.toml")
+                    && message.contains("[targets.graphics]"),
+                "{message}"
+            );
+            assert!(
+                !message.contains("[targets] active to enable it"),
+                "told to add an already-listed target: {message}"
+            );
+        }
+        // So must an arbiter rule that binds only that target.
+        let err = get_rule(&repo, ARBITER, "arb-graphics", true).expect_err("inactive rule");
+        assert!(matches!(err, HachiError::InactiveTarget { .. }), "{err}");
+        let message = err.to_string();
+        assert!(message.contains("binds 'graphics'"), "{message}");
+        assert!(message.contains("already listed"), "{message}");
+        assert!(message.contains("malformed"), "{message}");
+        assert!(
+            message.contains("_cross_target/folder-structures/repo.toml")
+                && message.contains("[targets.graphics]"),
+            "{message}"
+        );
+        assert!(
+            !message.contains("[targets] active to enable it"),
+            "told to add an already-listed target: {message}"
+        );
+        fs::remove_dir_all(&base).expect("cleanup");
     }
 
     #[test]

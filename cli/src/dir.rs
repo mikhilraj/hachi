@@ -55,6 +55,14 @@ impl EntryIdentity {
     pub(crate) fn new(volume: u64, index: u64) -> Self {
         Self { volume, index }
     }
+
+    pub(crate) fn volume(self) -> u64 {
+        self.volume
+    }
+
+    pub(crate) fn index(self) -> u64 {
+        self.index
+    }
 }
 
 /// The identity of the opened file `file` (see [`EntryIdentity`]).
@@ -259,15 +267,15 @@ impl Dir {
     /// already there: an existing destination of any kind, a symlink included, yields an error
     /// of kind `AlreadyExists`, and no symlink is ever followed.
     ///
-    /// Where the platform and file system offer it, this is one atomic call that refuses an
-    /// existing destination: `renameatx_np` with `RENAME_EXCL` on Apple platforms, `renameat2`
-    /// with `RENAME_NOREPLACE` on Linux and Android, and on Windows a rename without its replace
-    /// flag. On Unix a file system without that call gets a hard link at `to` (which refuses an
-    /// existing one) and then the removal of `from`. A Unix file system with neither (exFAT on
-    /// macOS, for example; or hard links refused by a security policy, as SELinux refuses them in
-    /// an Android app sandbox), and platforms other than Unix and Windows, have no way to rename
-    /// without the risk of replacing an entry another process creates at `to` meanwhile: there
-    /// nothing is renamed, and the error is of kind `Unsupported` (see
+    /// This is one atomic call that refuses an existing destination: `renameatx_np` with
+    /// `RENAME_EXCL` on Apple platforms, `renameat2` with `RENAME_NOREPLACE` on Linux and
+    /// Android, and on Windows a rename without its replace flag. There is no fallback: a hard
+    /// link at `to` followed by the removal of `from` is two steps, and the removal could take
+    /// an entry another process put at `from` in between, and a look at `to` followed by a plain
+    /// rename could replace an entry created in between. Where the platform or file system has
+    /// no atomic no-replace rename (exFAT on macOS, for example), and on platforms other than
+    /// Unix and Windows, nothing is renamed and the error is of kind `Unsupported`, so the
+    /// caller fails safely without unlinking or replacing anything (see
     /// [`crate::pin::create_new_in`], which then creates the file exclusively in place).
     pub(crate) fn rename_new(&self, from: &str, to_dir: &Dir, to: &str) -> Result<()> {
         check_component(from, &self.path)?;
@@ -401,7 +409,7 @@ fn cannot_rename_new(dest: &Path) -> HachiError {
         dest,
         std::io::Error::new(
             std::io::ErrorKind::Unsupported,
-            "this file system can neither rename without replacing nor make hard links",
+            "this file system cannot rename without replacing",
         ),
     )
 }
@@ -923,53 +931,18 @@ mod imp {
         .map_err(|e| HachiError::io(to_dir.path.join(to), e))
     }
 
-    /// The ways [`rename_new`] renames without replacing, in the order it tries them: each one
-    /// only where every way before it is missing on this platform or file system.
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-    pub(super) enum NoReplace {
-        /// One system call that refuses an existing destination (see [`rename_native`]).
-        Native,
-        /// A hard link at the destination, which refuses an existing one, then the removal of the
-        /// source.
-        Link,
-    }
-
     pub(super) fn rename_new(from_dir: &Dir, from: &str, to_dir: &Dir, to: &str) -> Result<()> {
-        rename_new_from(NoReplace::Native, from_dir, from, to_dir, to)
-    }
-
-    /// [`rename_new`] starting with the way `first` (tests start with each one).
-    pub(super) fn rename_new_from(
-        first: NoReplace,
-        from_dir: &Dir,
-        from: &str,
-        to_dir: &Dir,
-        to: &str,
-    ) -> Result<()> {
         let (c_from, c_to) = (c_name(from_dir, from)?, c_name(to_dir, to)?);
         let (from_fd, to_fd) = (from_dir.fd.as_raw_fd(), to_dir.fd.as_raw_fd());
-        let dest = || to_dir.path.join(to);
-        if first < NoReplace::Link {
-            match rename_native(from_fd, &c_from, to_fd, &c_to) {
-                Err(err) if lacks_native_rename(&err) => {}
-                renamed => return renamed.map_err(|e| HachiError::io(dest(), e)),
-            }
+        let dest = to_dir.path.join(to);
+        match rename_native(from_fd, &c_from, to_fd, &c_to) {
+            Ok(()) => Ok(()),
+            // No atomic no-replace rename here. A hard link followed by an unlink, or a look
+            // followed by a plain rename, could unlink or replace an entry another process
+            // creates in between, so nothing is renamed and the caller fails safely.
+            Err(err) if lacks_native_rename(&err) => Err(cannot_rename_new(&dest)),
+            Err(err) => Err(HachiError::io(dest, err)),
         }
-        // SAFETY: both descriptors are open directories and both names are NUL-terminated.
-        let linked = unsafe { libc::linkat(from_fd, c_from.as_ptr(), to_fd, c_to.as_ptr(), 0) };
-        if linked == 0 {
-            return unlink_at(from_fd, &c_from, 0).map_err(|e| {
-                let _ = unlink_at(to_fd, &c_to, 0);
-                HachiError::io(from_dir.path.join(from), e)
-            });
-        }
-        let err = io::Error::last_os_error();
-        if !lacks_hard_links(&err) {
-            return Err(HachiError::io(dest(), err));
-        }
-        // Neither way is available. A look at `to` followed by a plain rename would replace an
-        // entry another process creates in between, so nothing is renamed.
-        Err(cannot_rename_new(&dest()))
     }
 
     /// Whether a native no-replace rename failed because this system or file system lacks it:
@@ -984,29 +957,6 @@ mod imp {
                 libc::EINVAL,
                 libc::ENOTSUP,
                 libc::EOPNOTSUPP,
-            ]
-            .contains(&code)
-        })
-    }
-
-    /// Whether `linkat` failed because the file system has no hard links, or none it allows
-    /// here: `EPERM` (Linux), `ENOTSUP` or `EOPNOTSUPP` (macOS), `EMLINK`, `EXDEV` or `ENOSYS`,
-    /// or `EACCES` from a security policy that refuses hard links, as SELinux does in an Android
-    /// app sandbox, where before API level 30 there is no native call either (see
-    /// [`rename_native`]). A destination directory that really is not writable answers `EACCES`
-    /// too: the caller's exclusive create that follows (see [`crate::pin::create_new_in`]) then
-    /// fails with `EACCES` itself, of kind `PermissionDenied`. An existing destination is
-    /// `EEXIST` instead.
-    pub(super) fn lacks_hard_links(err: &io::Error) -> bool {
-        err.raw_os_error().is_some_and(|code| {
-            [
-                libc::EPERM,
-                libc::EACCES,
-                libc::ENOTSUP,
-                libc::EOPNOTSUPP,
-                libc::EMLINK,
-                libc::EXDEV,
-                libc::ENOSYS,
             ]
             .contains(&code)
         })
@@ -3201,68 +3151,65 @@ mod tests {
     }
 
     #[test]
-    fn every_way_of_renaming_without_replacing_refuses_whatever_is_there() {
-        use imp::NoReplace;
-
+    fn renaming_without_replacing_refuses_whatever_is_there() {
         let base = scratch("rename-new");
         let outside = base.join("outside.toml");
         fs::write(&outside, "outside").expect("write");
-        // Each way on its own, as on a file system that lacks the ways before it.
-        for way in [NoReplace::Native, NoReplace::Link] {
-            let root = base.join(format!("{way:?}"));
-            fs::create_dir_all(root.join("taken-dir")).expect("mkdir");
-            symlink(&outside, root.join("taken-link")).expect("symlink");
-            symlink(base.join("missing"), root.join("dangling")).expect("symlink");
-            let dir = Dir::open(&root).expect("open");
+        let root = base.join("root");
+        fs::create_dir_all(root.join("taken-dir")).expect("mkdir");
+        symlink(&outside, root.join("taken-link")).expect("symlink");
+        symlink(base.join("missing"), root.join("dangling")).expect("symlink");
+        let dir = Dir::open(&root).expect("open");
 
-            fs::write(root.join("new"), "first").expect("write");
-            imp::rename_new_from(way, &dir, "new", &dir, "published").expect("a free name");
-            assert_eq!(
-                fs::read_to_string(root.join("published")).expect("read"),
-                "first"
-            );
-            assert!(
-                fs::symlink_metadata(root.join("new")).is_err(),
-                "{way:?}: the source name is still there"
-            );
-            assert_eq!(
-                fs::metadata(root.join("published")).expect("stat").nlink(),
-                1,
-                "{way:?}: the published file kept a second name"
-            );
+        fs::write(root.join("new"), "first").expect("write");
+        dir.rename_new("new", &dir, "published")
+            .expect("a free name");
+        assert_eq!(
+            fs::read_to_string(root.join("published")).expect("read"),
+            "first"
+        );
+        assert!(
+            fs::symlink_metadata(root.join("new")).is_err(),
+            "the source name is still there"
+        );
+        assert_eq!(
+            fs::metadata(root.join("published")).expect("stat").nlink(),
+            1,
+            "the published file kept a second name"
+        );
 
-            fs::write(root.join("new"), "second").expect("write");
-            for taken in ["published", "taken-dir", "taken-link", "dangling"] {
-                let err = imp::rename_new_from(way, &dir, "new", &dir, taken)
-                    .expect_err("an existing destination");
-                assert!(
-                    matches!(&err, HachiError::Io { source, .. } if source.kind() == std::io::ErrorKind::AlreadyExists),
-                    "{way:?} onto {taken}: {err}"
-                );
-            }
-            assert_eq!(
-                fs::read_to_string(root.join("new")).expect("the source stays"),
-                "second"
-            );
-            assert_eq!(
-                fs::read_to_string(root.join("published")).expect("read"),
-                "first"
-            );
-            assert!(root.join("taken-dir").is_dir());
-            assert_eq!(
-                fs::read_link(root.join("taken-link")).expect("still a symlink"),
-                outside
-            );
-            assert_eq!(
-                fs::read_link(root.join("dangling")).expect("still a symlink"),
-                base.join("missing")
-            );
+        fs::write(root.join("new"), "second").expect("write");
+        for taken in ["published", "taken-dir", "taken-link", "dangling"] {
+            let err = dir
+                .rename_new("new", &dir, taken)
+                .expect_err("an existing destination");
             assert!(
-                fs::symlink_metadata(base.join("missing")).is_err(),
-                "{way:?}: a dangling symlink was followed"
+                matches!(&err, HachiError::Io { source, .. } if source.kind() == std::io::ErrorKind::AlreadyExists),
+                "onto {taken}: {err}"
             );
-            assert_eq!(fs::read_to_string(&outside).expect("read"), "outside");
         }
+        assert_eq!(
+            fs::read_to_string(root.join("new")).expect("the source stays"),
+            "second"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("published")).expect("read"),
+            "first"
+        );
+        assert!(root.join("taken-dir").is_dir());
+        assert_eq!(
+            fs::read_link(root.join("taken-link")).expect("still a symlink"),
+            outside
+        );
+        assert_eq!(
+            fs::read_link(root.join("dangling")).expect("still a symlink"),
+            base.join("missing")
+        );
+        assert!(
+            fs::symlink_metadata(base.join("missing")).is_err(),
+            "a dangling symlink was followed"
+        );
+        assert_eq!(fs::read_to_string(&outside).expect("read"), "outside");
         fs::remove_dir_all(&base).expect("cleanup");
     }
 
@@ -3357,19 +3304,12 @@ mod tests {
     }
 
     #[test]
-    fn hard_links_refused_with_eacces_leave_the_exclusive_create_to_decide() {
-        // SELinux refuses `linkat` with `EACCES` in an Android app sandbox.
-        assert!(imp::lacks_hard_links(&io::Error::from_raw_os_error(
-            libc::EACCES
-        )));
-        assert!(!imp::lacks_hard_links(&io::Error::from_raw_os_error(
-            libc::EEXIST
-        )));
+    fn an_unwritable_destination_refuses_a_no_replace_rename_and_an_exclusive_create() {
         // SAFETY: reads the effective user ID only.
         if unsafe { libc::geteuid() } == 0 {
             return; // root writes to a directory whatever its mode
         }
-        let base = scratch("link-eacces");
+        let base = scratch("rename-new-eacces");
         let (from, to) = (base.join("from"), base.join("to"));
         fs::create_dir_all(&from).expect("mkdir");
         fs::create_dir_all(&to).expect("mkdir");
@@ -3379,21 +3319,12 @@ mod tests {
             Dir::open(&from).expect("open"),
             Dir::open(&to).expect("open"),
         );
-        // A directory that really is not writable refuses the hard link with `EACCES` too, so
-        // no way to rename is left...
-        let err = imp::rename_new_from(
-            imp::NoReplace::Link,
-            &from_dir,
-            "staged",
-            &to_dir,
-            "published",
-        )
-        .expect_err("an unwritable destination");
-        assert!(
-            matches!(&err, HachiError::Io { source, .. } if source.kind() == io::ErrorKind::Unsupported),
-            "{err}"
-        );
-        // ...and the exclusive create is refused there with `PermissionDenied`, leaving nothing
+        // A directory that really is not writable refuses the rename, and nothing is moved,
+        // linked or unlinked on the way to that refusal.
+        from_dir
+            .rename_new("staged", &to_dir, "published")
+            .expect_err("an unwritable destination");
+        // The exclusive create is refused there with `PermissionDenied`, leaving nothing
         // behind.
         let err = crate::pin::create_new_in(&to_dir, "published", &mut &b"mine"[..])
             .expect_err("an unwritable directory");

@@ -62,9 +62,16 @@ pub enum HachiError {
     PathEscape(String),
 
     #[error(
-        "target '{target}' is not active in this project (active targets: {active}); edit .code-generation-config/product/product.toml [targets] active to enable it"
+        "target '{target}' is not active in this project (active targets: {active}); {remediation}"
     )]
-    InactiveTarget { target: String, active: String },
+    InactiveTarget {
+        target: String,
+        active: String,
+        /// What to change so the target (or rule) becomes active. Computed where the cause
+        /// is known, so a target already listed for activation but kept inactive by a
+        /// malformed registry entry is never told to add itself to that list again.
+        remediation: String,
+    },
 
     #[error("invalid argument: {0}")]
     InvalidArgument(String),

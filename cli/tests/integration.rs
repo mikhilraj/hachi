@@ -2658,10 +2658,15 @@ fn mcp_protocol_strict_validation_cached_pin_legacy_subtree_and_failing_gates() 
     // The shell gates run only in a git work tree whose top level is the project.
     run_git(&legacy_app, &["init", "--quiet"]);
 
+    // The gate timeout is a per-server setting, so the truncation check below runs against
+    // this server with a generous 10s timeout: its gate only has to out-write the output
+    // cap, and under a parallel test load (process and interpreter startup included) that
+    // can take well over the 1s the timeout check further down is built on. That check gets
+    // its own server with the intentional 1s timeout.
     let mut child = Command::new(hachi_bin())
         .arg("mcp")
         .env("HACHI_CACHE_DIR", &cache_dir)
-        .env("HACHI_GATE_TIMEOUT_SECS", "1")
+        .env("HACHI_GATE_TIMEOUT_SECS", "10")
         .env_remove("HACHI_LOCAL_PATH")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -2750,7 +2755,9 @@ fn mcp_protocol_strict_validation_cached_pin_legacy_subtree_and_failing_gates() 
             .contains("boundary violation found")
     );
 
-    // Output byte cap (256 KiB) sets `truncated: true` and `stdout_truncated: true`.
+    // Output byte cap (256 KiB) sets `truncated: true` and `stdout_truncated: true`. This
+    // server's gate timeout is the generous one (10s, see its spawn above), separate from
+    // the intentional 1s timeout exercised below.
     let trunc_gate = call(
         &mut stdin,
         &mut reader,
@@ -2758,14 +2765,61 @@ fn mcp_protocol_strict_validation_cached_pin_legacy_subtree_and_failing_gates() 
         "hachi_run_gates",
         json!({ "repo_path": legacy_app.display().to_string(), "gate": "module-files" }),
     );
-    assert_eq!(trunc_gate["result"]["isError"], false);
+    assert_eq!(
+        trunc_gate["result"]["isError"], false,
+        "the truncation gate call itself failed: error={}",
+        trunc_gate["error"]
+    );
     let g2_json: Value =
         serde_json::from_str(trunc_gate["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
-    assert_eq!(g2_json["truncated"], true);
-    assert_eq!(g2_json["stdout_truncated"], true);
-    assert_eq!(g2_json["stdout"].as_str().unwrap().len(), 256 * 1024);
+    // Failure diagnostics name the small fields only: the full result holds the capped
+    // 256 KiB of stdout, which no failure report should dump. `timed_out` is serialized
+    // only when true, so anything but `true` (absent included) means it did not time out.
+    let g2_diag = format!(
+        "passed={} timed_out={} truncated={} stdout_truncated={} exit_code={} stdout_len={}",
+        g2_json["passed"],
+        g2_json["timed_out"],
+        g2_json["truncated"],
+        g2_json["stdout_truncated"],
+        g2_json["exit_code"],
+        g2_json["stdout"].as_str().map_or(0, str::len)
+    );
+    assert_ne!(
+        g2_json["timed_out"], true,
+        "the truncation gate timed out under the generous 10s gate timeout instead of reaching the output cap: {g2_diag}"
+    );
+    assert_eq!(
+        g2_json["truncated"], true,
+        "the truncation gate did not report truncation: {g2_diag}"
+    );
+    assert_eq!(
+        g2_json["stdout_truncated"], true,
+        "the truncation gate did not report stdout truncation: {g2_diag}"
+    );
+    assert_eq!(
+        g2_json["stdout"].as_str().unwrap().len(),
+        256 * 1024,
+        "the truncation gate did not return exactly the captured cap: {g2_diag}"
+    );
 
-    // Timeout (1s via HACHI_GATE_TIMEOUT_SECS) kills child and reports `timed_out: true`.
+    child.stdin = Some(stdin);
+    assert!(child.wait().expect("wait mcp").success());
+
+    // Timeout (1s via HACHI_GATE_TIMEOUT_SECS) kills child and reports `timed_out: true`,
+    // against its own server so no other check shares that tight a deadline.
+    let mut child = Command::new(hachi_bin())
+        .arg("mcp")
+        .env("HACHI_CACHE_DIR", &cache_dir)
+        .env("HACHI_GATE_TIMEOUT_SECS", "1")
+        .env_remove("HACHI_LOCAL_PATH")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn mcp for the timeout gate");
+    let mut stdin = child.stdin.take().expect("stdin");
+    let mut reader = BufReader::new(child.stdout.take().expect("stdout"));
+    mcp_handshake(&mut stdin, &mut reader);
     let timeout_gate = call(
         &mut stdin,
         &mut reader,
@@ -9400,6 +9454,134 @@ fn an_interrupted_init_is_never_mixed_into_a_later_plain_init() {
     assert_eq!(
         fs::read_to_string(cfg.join("product/product.toml")).expect("read product"),
         "[targets]\nactive = [\"_cross_target\"]\n# v2\n"
+    );
+    assert_eq!(
+        read_manifest(&cfg.join("hachi.toml"))
+            .expect("read pin")
+            .version,
+        "v2.0.0"
+    );
+    assert!(!cfg.join(".hachi-init-incomplete").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn forced_recovery_removes_a_retired_template_the_marker_lists_as_owned() {
+    use std::os::unix::fs::MetadataExt;
+
+    let tmp = TempDir::new("interrupted-init-retired-owned");
+    let local_stack = tmp.path().join("local-stack");
+    write_file(
+        &local_stack.join("_cross_target/folder-structures/repo.toml"),
+        "name = \"repo\"\n",
+    );
+    write_file(
+        &local_stack.join("templates/config/project.toml"),
+        "[project]\nname = \"v2\"\n",
+    );
+    write_file(
+        &local_stack.join("templates/product/product.toml"),
+        "[targets]\nactive = [\"_cross_target\"]\n# v2\n",
+    );
+    let app = tmp.path().join("app");
+    let cfg = app.join(".code-generation-config");
+    // What an interrupted init of v1 leaves: its templates, including a file v2 retired,
+    // and a marker listing that file as owned (identity and content digest included).
+    write_file(
+        &cfg.join("config/project.toml"),
+        "[project]\nname = \"v1\"\n",
+    );
+    write_file(&cfg.join("config/retired.toml"), "abc");
+    let retired_meta = fs::metadata(cfg.join("config/retired.toml")).expect("stat retired");
+    // The SHA-256 of "abc".
+    let retired_sha256 = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+    write_file(
+        &cfg.join(".hachi-init-incomplete"),
+        &format!(
+            "version = \"v1.0.0\"\nowned {} {} {} .code-generation-config/config/retired.toml\n",
+            retired_meta.dev(),
+            retired_meta.ino(),
+            retired_sha256
+        ),
+    );
+
+    let forced = hachi_cmd(&app)
+        .args(["init", "--force", "--version", "v2.0.0"])
+        .env("HACHI_LOCAL_PATH", &local_stack)
+        .output()
+        .expect("forced recovery");
+    assert!(
+        forced.status.success(),
+        "{}",
+        String::from_utf8_lossy(&forced.stderr)
+    );
+    assert!(
+        !cfg.join("config/retired.toml").exists(),
+        "the v1-only template was left behind under the v2 pin"
+    );
+    assert_eq!(
+        fs::read_to_string(cfg.join("config/project.toml")).expect("read project"),
+        "[project]\nname = \"v2\"\n"
+    );
+    assert_eq!(
+        read_manifest(&cfg.join("hachi.toml"))
+            .expect("read pin")
+            .version,
+        "v2.0.0"
+    );
+    assert!(!cfg.join(".hachi-init-incomplete").exists());
+}
+
+#[test]
+fn forced_recovery_removes_a_retired_template_left_by_a_marker_without_an_owned_list() {
+    let tmp = TempDir::new("interrupted-init-retired-legacy");
+    let local_stack = tmp.path().join("local-stack");
+    write_file(
+        &local_stack.join("_cross_target/folder-structures/repo.toml"),
+        "name = \"repo\"\n",
+    );
+    write_file(
+        &local_stack.join("templates/config/project.toml"),
+        "[project]\nname = \"v2\"\n",
+    );
+    write_file(
+        &local_stack.join("templates/product/product.toml"),
+        "[targets]\nactive = [\"_cross_target\"]\n# v2\n",
+    );
+    let app = tmp.path().join("app");
+    let cfg = app.join(".code-generation-config");
+    // An interrupted v1 init whose marker predates the owned-file list, with a v1-only file.
+    write_file(
+        &cfg.join("config/project.toml"),
+        "[project]\nname = \"v1\"\n",
+    );
+    write_file(&cfg.join("config/retired.toml"), "v1 only\n");
+    write_file(
+        &cfg.join("product/product.toml"),
+        "[targets]\nactive = [\"_cross_target\"]\n# v1\n",
+    );
+    write_file(
+        &cfg.join(".hachi-init-incomplete"),
+        "version = \"v1.0.0\"\n",
+    );
+
+    let forced = hachi_cmd(&app)
+        .args(["init", "--force", "--version", "v2.0.0"])
+        .env("HACHI_LOCAL_PATH", &local_stack)
+        .output()
+        .expect("forced recovery");
+    assert!(
+        forced.status.success(),
+        "{}",
+        String::from_utf8_lossy(&forced.stderr)
+    );
+    assert!(
+        !cfg.join("config/retired.toml").exists(),
+        "the v1-only template was left behind under the v2 pin"
+    );
+    assert_eq!(
+        fs::read_to_string(cfg.join("config/project.toml")).expect("read project"),
+        "[project]\nname = \"v2\"\n"
     );
     assert_eq!(
         read_manifest(&cfg.join("hachi.toml"))
