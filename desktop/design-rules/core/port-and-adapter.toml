@@ -22,18 +22,19 @@ shutdown) in shell-domain; shell-application wraps Arc<dyn CorePort> behind priv
 commands call AppState methods rather than touching CorePort directly (S-66). CabiCore implements
 CorePort in shell-infrastructure: the one extern "C" block, the lifecycle
 _new/_set_callbacks/_shutdown/_free, one private verb function per method, the JSON codec and the
-pending map keyed by CoreCorrelationId. Every data-path C ABI call (a verb, a bounded local
-read or a buffer free) runs on shared_tauri_infrastructure::async_runtime::spawn_blocking:
-of the fourteen awaited operations the four network-backed verbs (login, verify_otp,
-sign_out, decide_approval) return through a oneshot under COMMAND_TIMEOUT_MS, the four
+pending map keyed by CoreCorrelationId. Every data-path C ABI call runs on
+shared_tauri_infrastructure::async_runtime::spawn_blocking, including error detail reads and
+buffer cleanup for verbs and bounded local reads. Of the fourteen awaited operations the four
+network-backed verbs (login, verify_otp, sign_out, decide_approval) return through a oneshot
+under COMMAND_TIMEOUT_MS, the four
 bounded local reads (list_loans, get_loan, list_fines, export_logs) block on their worker
 until the C call returns, with no oneshot or timer, and the six unbound operations
 (place_hold, pay_fine, list_holds, cancel_hold, get_profile, update_profile) answer through
-the admission check with no C call; only the bounded lifecycle calls run on their documented
-startup and shutdown threads. The
-adapter compares {c_prefix}_abi_version() with EXPECTED_ABI_VERSION before _core_new, checks
+the admission check with no C call. Only the bounded lifecycle calls and their error detail
+reads and cleanup run on the documented startup and shutdown threads. The adapter compares
+{c_prefix}_abi_version() with EXPECTED_ABI_VERSION before _core_new, checks
 status before adopting the handle through the pub(super) unsafe CoreHandle::new, and mints each
-local read's correlation id from the platform's id source at entry. A record argument crosses as
+local read's correlation id only after checking admission. A record argument crosses as
 UTF-8 JSON in a by-value {c_prefix}_str_t (approve_step and deny_step take DecideApprovalRecord),
 a declared operation no SDK verb backs answers CAPABILITY_UNSUPPORTED without a C call, and
 IncompatibleCore stands in when the ABI check refuses the library.
@@ -67,10 +68,10 @@ records = "approve_step and deny_step take DecideApprovalRecord as JSON `{\"appr
 unbound = "a declared operation the linked core exports no verb for (place_hold, pay_fine, list_holds, cancel_hold, get_profile and update_profile today) answers CAPABILITY_UNSUPPORTED and calls nothing, and once shutdown closed admission it answers SHUT_DOWN like every bound operation (FakeCore answers the same); it is never mapped onto another verb such as create_task, whose kind is a loan kind"
 pending = "arm PendingMap::begin_dispatch() before a network-backed FFI call and PendingMap::begin_read() before a bounded local read, holding the read's guard across its C call (once shutdown closed admission either answers SHUT_DOWN and the C call never happens) and register id -> (CompletionKind, oneshot) inside spawn_blocking; the completion is decoded once, strictly, into the verb's declared return record (SessionRecord for verify_otp, LoginRecord with its string correlation_id for login, an approval with a decision that is one exact lowercase name, an empty result for sign_out) from result bytes copied unchanged, and the same result reaches the waiter and then the UI event (the registration hands that event to a blocking-pool worker, never emitting on the dispatch worker, so the timer starts without waiting on the EventSink), a shape mismatch (bytes that are not UTF-8, a positional array where a record is due) being INTERNAL for both; an early completion is buffered unemitted in its place, holding every later event, progress and notices included, until registration and dropped if no waiter registers before the last dispatch ends; a failed OPERATION_COMPLETED preserves its registry error code; the verb's future holds the returned Registration, so a dropped future removes its waiter, and shutdown first closes dispatch admission and waits for the admitted dispatches to register, then closes the map, resolving every outstanding waiter with SHUT_DOWN"
 timeout = "a network-backed verb (login, verify_otp, sign_out, decide_approval) awaits its oneshot with COMMAND_TIMEOUT_MS (provisional 30 s) [confirm] (S-25), from the moment the FFI call has returned its correlation id and the waiter is registered; on timeout the Registration removes the entry and the verb returns Unavailable. A bounded local read (list_loans, get_loan, list_fines, export_logs) has no oneshot and no timer: it blocks on its spawn_blocking worker until the C call returns. An unbound operation answers through the admission check with no C call"
-error_detail = "read {c_prefix}_last_error_detail once, on the same spawn_blocking thread, before it returns; INVALID_ARGUMENT keeps both its registry code (for example INVALID_CONFIG) and its field"
-local_id = "a bounded local read mints its correlation id at entry from CabiConfig's id source (platform::keyring::random_correlation_id, a random version-4 UUID per read) and attaches it to every failure and its log line; a process-local counter would repeat ids across restarts"
+error_detail = "read {c_prefix}_last_error_detail once before any other ABI call and release both detail buffers with _buf_free on the thread that received the failure. This is the spawn_blocking worker for data-path calls or the same startup or shutdown thread for bounded lifecycle calls. INVALID_ARGUMENT keeps both its registry code (for example INVALID_CONFIG) and its field"
+local_id = "after checking admission a bounded local read requests a fresh version-4 UUID from CabiConfig's id source (platform::keyring::random_correlation_id). A failed source returns INTERNAL without an id. Every failure after minting and its log line carry the same id"
 free = "release every {c_prefix}_buf_t with _buf_free on the same thread; a leaked buffer is a test failure"
-admission_first = "an entry point that checks or encodes its input (list_loans, get_loan, decide_approval) calls PendingMap::check_admission first, so after shutdown every operation answers SHUT_DOWN whatever its input (get_loan(\"bad\") included), never InvalidArgument; begin_dispatch and begin_read still gate the C call itself"
+admission_first = "list_loans, get_loan, list_fines and export_logs call PendingMap::check_admission before fallible id generation or input handling. decide_approval checks admission before validation. Closed admission returns SHUT_DOWN even for a failing id source or malformed input. begin_dispatch and begin_read still guard the C call itself"
 
 [json]
 home = "core/json.rs is the one codec over shared-json-infrastructure"
@@ -86,8 +87,8 @@ drop = "_core_shutdown then _core_free, once; CoreHandle::shutdown() returns Opt
 null = "a null pointer is CoreError::Internal at construction"
 
 [threading]
-spawn_blocking = "every data-path C ABI call (a verb, a bounded local read or a buffer free) runs on the Tauri runtime's blocking pool; no verb or read runs on the UI thread"
-lifecycle_exception = "the lifecycle calls are the one narrow exception, and they are bounded: _abi_version and _core_new run once on the startup thread before the window exists; _core_set_callbacks runs on the startup thread at install and on the shutdown thread for the NULL detach; _core_shutdown and _core_free run on the thread that finishes the shutdown order (RunEvent::Exit) and on the last CoreHandle drop. c-abi-contract.toml [blocking] forbids network or model work in every ABI call, _set_callbacks is bounded by SET_CALLBACKS_DRAIN_GRACE_MS and answers UNAVAILABLE past it, _core_shutdown returns without draining in-flight work, and _core_free waits without timeout only for callbacks already admitted, each bounded by CALLBACK_TIMEOUT_MS; the composition root's own drains are bounded by PUMP_DRAIN_TIMEOUT and NOTICE_DRAIN_TIMEOUT and an expiry is reported on stderr, so no lifecycle call can hold the UI thread or the shutdown order past its bound"
+spawn_blocking = "every verb and bounded local read runs on the Tauri runtime's blocking pool, including its _last_error_detail and _buf_free calls. No verb or read runs on the UI thread"
+lifecycle_exception = "the lifecycle calls are the one narrow exception, and they are bounded: _abi_version and _core_new run once on the startup thread before the window exists; _core_set_callbacks runs on the startup thread at install and on the shutdown thread for the NULL detach; _core_shutdown and _core_free run on the thread that finishes the shutdown order (RunEvent::Exit) and on the last CoreHandle drop. The bounded exception includes thread-local _last_error_detail retrieval and _buf_free cleanup of both returned buffers on the same lifecycle thread for failures from _core_new, _core_set_callbacks or _core_shutdown. c-abi-contract.toml [blocking] forbids network or model work in every ABI call, _set_callbacks is bounded by SET_CALLBACKS_DRAIN_GRACE_MS and answers UNAVAILABLE past it, _core_shutdown returns without draining in-flight work, and _core_free waits without timeout only for callbacks already admitted, each bounded by CALLBACK_TIMEOUT_MS; the composition root's own drains are bounded by PUMP_DRAIN_TIMEOUT and NOTICE_DRAIN_TIMEOUT and expiry reporting uses ShellLog::try_log with no I/O on the exit thread"
 one_runtime = "the Tauri runtime is the only one; no tokio Runtime is built"
 no_callback_call = "a callback never calls a verb; a re-entrant call is refused with CONFLICT"
 lock = "the pending map's lock is never held across an await"
@@ -102,7 +103,7 @@ contract = "tests/main.rs runs every CorePort method through the real CabiCore o
 timeout = "a test asserts a late completion is discarded and the pending entry removed"
 records = "a test asserts approve_step and deny_step receive `{\"approval_id\":\"...\"}` as a {c_prefix}_str_t and that an unbound operation makes no C call"
 cancellation = "a test drops an accepted verb's future and asserts the pending map is empty, and shuts the core down with a live waiter and asserts SHUT_DOWN at once"
-shutdown_input = "after shutdown, get_loan with a malformed id and with a valid id, and decide_approval with a malformed id or an unknown decision, all answer SHUT_DOWN and make no C call"
+shutdown_input = "after shutdown, all four local reads (including get_loan with a malformed or valid id) answer SHUT_DOWN without calling a failing id source or the C ABI. With admission open the failing source yields INTERNAL. After shutdown decide_approval with a malformed id or an unknown decision also returns SHUT_DOWN without a C call"
 
 [quick_check]
 check = """
@@ -130,11 +131,10 @@ code = '''
 // crates/shell/infrastructure/src/core/adapter.rs (excerpt)
 fn list_loans(&self, input: LoanListInput) -> BoxFuture<'_, Result<LoanListOutcome, CoreError>> {
     Box::pin(async move {
-        // Minted at entry: every failure below carries the read's id, not only the success.
+        // Closed admission takes precedence over id generation and input errors.
+        self.pending.check_admission()?;
         let correlation_id = Self::mint_correlation_id(self.mint_local_id)?;
         let read = async {
-            // After shutdown every read answers SHUT_DOWN, before its input is touched.
-            self.pending.check_admission()?;
             let request = shared_json_infrastructure::to_vec(&ListTasksRecord {
                 limit: input.limit,
             })

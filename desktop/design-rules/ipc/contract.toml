@@ -42,7 +42,7 @@ constant = "DESKTOP_IPC_VERSION: u32 = 1 in version.rs"
 seam = "versioning-compatibility.toml [[seams]] seam = \"desktop-ipc\""
 hello = "the hello command returns DESKTOP_IPC_VERSION, the app version and the core's ABI version"
 mismatch = "the UI shows the update-required state; every request carries an optional v, and the shell returns IPC_VERSION_MISMATCH (details expected and actual) from validate() for a command whose request declares a version other than DESKTOP_IPC_VERSION, before AppState sees it; a request without v declares nothing and is checked as before"
-baseline = "DESKTOP_IPC_VERSION = 1 is the pre-first-release baseline: v1 already carries delivery: Delivery on Event::Notice and Event::NotificationActivated, Event::UpdateRequired and DELIVERY_ACK_NAME, so no released v1 consumer lacks them"
+baseline = "DESKTOP_IPC_VERSION = 1 is the pre-first-release baseline: v1 already carries delivery: Delivery and pending_ids: Vec<u64> on Event::Notice and Event::NotificationActivated, Event::UpdateRequired and DELIVERY_ACK_NAME, so no released v1 consumer lacks them"
 bump = "once v1 ships, a removal, a rename, a change of an existing field's meaning or a new required command, event or field bumps the version; a new command, event or optional field is additive within v1"
 
 [commands]
@@ -62,7 +62,8 @@ completion = "OPERATION_COMPLETED carries the correlation id; the UI matches it 
 order = "the shell keeps the core's arrival order within each pump queue (FIFO): OPERATION_COMPLETED and terminal OPERATION_FAILED events take priority over progress and notice events still queued, and every event then leaves in the order the pump took it, so no event overtakes an earlier one: a completion that arrived before its waiter registered holds the progress and notice events behind it until its registration or cancellation releases them; the UI keeps arrival order too, stamping every event it keeps while no handler is subscribed (a retained delivery and a buffered transient event alike) with a monotonic arrival seq and draining both collections together in ascending seq order on subscription, so mixed progress, notices and routes keep their exact arrival order across a remount while each collection keeps its own eviction policy"
 listener_ready = "LISTENER_READY_NAME (\"desktop-listener-ready\") is a payload-free UI -> shell event: the UI's one document-lifetime transport subscription emits it once its EVENT_NAME listener is installed, and the shell then replays the latest update-required event and emits every kept notice and notification-activated route again, oldest first. The report belongs to one document: a document that starts loading (a reload or a navigation) clears it, so the shell keeps every event again until the new document reports, and a click during that gap reaches the new document"
 ui_order = "UiChannel keeps one FIFO order for every event the pump and the activation listener hand it: until the current document reports, notices, routes, progress, completions and failures all wait in it, and no event overtakes an earlier one; progress, completions and failures stay once emitted until the next document starts loading, so every later report of the current document replays them (a stale ready report also marks them sent, so one it sent leaves if another document starts loading before the genuine report), while notices and routes stay until acknowledged. Each lane has its own quota, so one never evicts another: 256 notices (EVENT_QUEUE_CAPACITY), 32 routes and 256 other events, each dropping its own oldest entry when full. One thread emits at a time, outside the lock, so no lock is held across an IPC emit. A failed emit, the update requirement's included, stops the order at that event and is retried with backoff (50 ms doubling to 2 s) while the same document listens; until that retry succeeds every new arrival waits behind the failed event instead of emitting at once (a ready report still replays at once); a page load or exit ends that document's retry and the new document schedules its own"
-acknowledgement = "Event::Notice and Event::NotificationActivated carry delivery: Delivery { id, document }: id grows by one per kept event and is never reused in the process, document is the shell's count of page loads at the emit. The UI handles an id once per document, tracking the ids a handler actually received in a bounded set pruned below a contiguous received-through mark that advances only over ids actually received, so an unseen lower id is never a replayed duplicate and an out-of-order replay delivers every unseen id; it emits DELIVERY_ACK_NAME (\"desktop-delivery-ack\") with that object unchanged, {\"id\":7,\"document\":2}, only after a registered handler actually received the delivery (a duplicate whose id a handler already received counts as received); a delivery no handler received waits in a retained map kept apart from the bounded transient buffer and bounded per class to the shell's quotas (256 notices, 32 routes, the oldest of a full class dropped without an acknowledgement or a received mark), so a remount or a later progress event never evicts it within quota and a burst with no handler cannot grow it without bound. The shell drops the event only when the stamp names the current document, so a stale ready report or an emit that reached no listener never consumes a delivery and an acknowledgement from a replaced document releases nothing. Delivery::from_ack accepts only that exact object, both keys present, each exactly once, and no other, each a non-negative integer: a hand-written de::Visitor reads the members itself, because serde_json's Value keeps only the last of two members with one name; an array, a missing, extra, repeated or mistyped member ({\"id\":\"bad\",\"id\":9,\"document\":3} included), a negative or fractional number or a string releases nothing"
+replay = "On every notice or route emit, including replay after reload, the shell snapshots pending_ids in FIFO order under the queue lock. The parser requires 1 to 288 strictly increasing positive safe integers including delivery.id. The first is lowestPendingId. Every smaller id and every gap through the last id is permanently retired by acknowledgement or quota eviction. Prune retired ids from receivedIds and retained without acknowledging them. Add only newly issued ids above prior snapshot coverage to the live set, so stale snapshots cannot restore retired ids. Even a pinned first id leaves at most 256 notices and 32 routes. Only delivery goes back in the acknowledgement."
+acknowledgement = "Event::Notice and Event::NotificationActivated carry delivery: Delivery { id, document }: id grows by one per kept event and is never reused in the process, document is the shell's count of page loads at the emit. The UI handles an id once per document, tracking only actually received ids in the live window, so an unseen lower live id is never a replayed duplicate and an out-of-order replay delivers every unseen live id; it emits DELIVERY_ACK_NAME (\"desktop-delivery-ack\") with that object unchanged, {\"id\":7,\"document\":2}, only after a registered handler actually received the delivery (a duplicate whose id a handler already received counts as received); a delivery no handler received waits in a retained map kept apart from the bounded transient buffer and bounded per class to the shell's quotas (256 notices, 32 routes, the oldest of a full class dropped without an acknowledgement or a received mark), so a remount or a later progress event never evicts it within quota and a burst with no handler cannot grow it without bound. An acknowledgement releases an event only when the stamp names the current document, so a stale ready report or an emit that reached no listener never consumes a delivery and an acknowledgement from a replaced document releases nothing. Delivery::from_ack accepts only that exact object, both keys present, each exactly once, and no other, each a non-negative integer: a hand-written de::Visitor reads the members itself, because serde_json's Value keeps only the last of two members with one name; an array, a missing, extra, repeated or mistyped member ({\"id\":\"bad\",\"id\":9,\"document\":3} included), a negative or fractional number or a string releases nothing"
 
 [errors]
 payload = "ErrorPayload { code, correlation_id, details } in errors.rs"
@@ -75,7 +76,7 @@ owner = "shared_json_presentation is the presentation serde gate (S-65); ipc der
 rename = "a serde rename is used only when the wire name differs from Rust and is recorded in the fixture"
 unknown_field = "an unknown field in a fixture is a test failure; forward compatibility is a version decision, not a silent ignore"
 null = "an absent Option is omitted or null per type, and the choice is tested"
-numbers = "a count is an integer, a duration is milliseconds with the unit in the name, an id is a string"
+numbers = "a count is an integer, a duration is milliseconds with the unit in the name, an operation id is a string. Delivery ids and document counters are integers"
 
 [fixtures]
 folder = "desktop/fixtures/ipc/"
@@ -86,6 +87,7 @@ readers = "the Rust contract test and the UI's Vitest test read the same files"
 drift = "cargo xtask check-ipc compares the constants and the fixture shapes"
 
 [tests]
+replay = "After a reload following acknowledgement and after quota eviction, deliver 50,000 events each and assert receivedIds never exceeds 288. Repeat with one old route still pending. A live replay of [2, 1, 2] delivers 2 then 1 once each. An older snapshot never reopens an evicted id."
 unit = "a test asserts every command constant is unique, ALL_COMMANDS equals the handler list as a set, every Event variant has a name, and the envelope version is one"
 fixture = "a test loads every fixture and asserts v equals DESKTOP_IPC_VERSION on every event fixture (*.event.json) and hello.response.json, and validates bare request/response shapes on operational command fixtures"
 version_only = "each of the seven commands with no input field answers a bare invoke (request None) and { request: { v: DESKTOP_IPC_VERSION } } alike, and refuses { request: { v: 2 } } with IPC_VERSION_MISMATCH before AppState or the core sees the call"
@@ -102,7 +104,7 @@ check = """
 - Does every event leave in the pump's order, so queued progress never overtakes a completion held for its waiter?
 - Is the listener report tied to the current document, so a notice or a route during a reload is kept for the next document?
 - Do notices, routes and later progress leave UiChannel in one FIFO order, with independent 256-notice and 32-route quotas and a backoff retry after a failed emit?
-- Does a notice or a route leave only on the current document's DELIVERY_ACK_NAME acknowledgement of its Delivery, and does the UI handle each id once through a bounded actually-received set (never a highest-id mark over an unseen id), keep undelivered deliveries in a per-class bounded retained map, and drain retained and buffered transient events together in arrival seq order?
+- Within quota does a notice or route leave only on the current document's DELIVERY_ACK_NAME acknowledgement of its Delivery, and does the UI handle each id once through a received set pruned by the shell’s pending_ids (at most 288, even across gaps), keep undelivered deliveries in a per-class bounded retained map, and drain retained and buffered transient events together in arrival seq order?
 - Do the Rust and UI tests read the same fixtures?
 """
 
@@ -140,6 +142,7 @@ pub enum Event {
         kind: NoticeKind,
         text: String,
         delivery: Delivery,
+        pending_ids: Vec<u64>,
     },
     TrayLabelsApplied,
     CoreStatus(CoreStatusPayload),
@@ -149,6 +152,7 @@ pub enum Event {
     NotificationActivated {
         route: String,
         delivery: Delivery,
+        pending_ids: Vec<u64>,
     },
 }
 

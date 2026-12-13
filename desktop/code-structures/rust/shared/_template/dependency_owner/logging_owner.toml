@@ -61,7 +61,7 @@ init = "init_log(path: PathBuf, level: LogLevel, max_files: usize, max_bytes: u6
 error = "LoggingError { Open }"
 target = "SHELL_LOG_TARGET, the one tracing target the file layer writes"
 flush = "RollingShellLog::flush enqueues one Flush request behind the accepted records on the bounded log channel and waits for the background writer thread (the one owner of the rolling file) to report its flush, returning LogFlushError when that flush fails or the writer is gone"
-try_log = "RollingShellLog::try_log renders the one allow-listed line and pushes it with try_send into the bounded log channel for the background writer thread, dropping and counting it when the channel is full or gone; it does no file write, rotation, flush or stderr I/O on the calling thread, so a shutdown diagnostic never waits on a stalled writer"
+try_log = "RollingShellLog::try_log applies the file layer's level filter before rendering an allow-listed line. It uses try_send to enqueue the line for the background writer, dropping and counting it when the channel is full or gone. It does no file write, rotation, flush or stderr I/O on the calling thread, so a shutdown diagnostic never waits on a stalled writer"
 macros = "trace!, debug!, info!, warn!, error! re-exported for infrastructure/composition-root lines"
 not_exported = "the tracing subscriber, ShellFileLayer and the other layer types, the appender guard type, a remote writer, or duplicate copies of shared-logging-domain types"
 
@@ -452,8 +452,9 @@ pub fn init_log(
         .name("shell-log-writer".to_owned())
         .spawn(move || run_log_writer(file, receiver))
         .map_err(|_| LoggingError::Open)?;
+    let level = tracing_level(level);
     let layer = ShellFileLayer {
-        level: tracing_level(level),
+        level,
         sender: sender.clone(),
         dropped: Arc::clone(&dropped),
     };
@@ -461,11 +462,18 @@ pub fn init_log(
         .with(layer)
         .try_init()
         .map_err(|_| LoggingError::Open)?;
-    Ok(Arc::new(RollingShellLog { sender, dropped }))
+    Ok(Arc::new(RollingShellLog {
+        level,
+        sender,
+        dropped,
+    }))
 }
 
-/// The ShellLog implementation: each line becomes one SHELL_LOG_TARGET event of the one subscriber.
+/// The ShellLog implementation filters both tracing events and direct records at the same level.
 struct RollingShellLog {
+    /// The file layer's verbosity limit for direct records.
+    level: Level,
+
     /// The bounded channel to the background writer thread.
     sender: SyncSender<LogMessage>,
 
@@ -531,6 +539,9 @@ impl ShellLog for RollingShellLog {
     /// disk or stderr stalls; state.shutdown_core() is therefore never held by diagnostics.
     fn try_log(&self, line: ShellLogLine) {
         let level = tracing_level(line.level);
+        if level > self.level {
+            return;
+        }
         let rendered = DeclaredFields::from_line(line).render(level);
         if self
             .sender

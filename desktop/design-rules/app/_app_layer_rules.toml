@@ -37,7 +37,7 @@ modules = ["app::composition_root", "app::window", "app::tray"]
 abi = "a {c_prefix}_* symbol or an extern block; app holds Arc<dyn CorePort> and CoreHandle"
 os_crate = "windows, zbus, keyring, zeroize, getrandom or std::fs; the platform traits own them"
 tauri_direct = "the bare tauri crate; app uses shared_tauri_presentation::tauri only"
-command_body = "a request validation, an AppState method call or an ipc conversion; commands/ owns the body"
+command_body = "commands/ owns request validation, use-case calls and command IPC conversions. The composition root wires AppState, maps CoreEvent to IPC events, reads delivery acknowledgements, calls AppState::notify on the notice worker and owns shutdown and logging."
 business = "a policy, a price, a permission or a status decision"
 inward = "no layer imports app/; the dependency points inward"
 second_builder = "a second Tauri Builder, a second AppState or a second runtime"
@@ -59,38 +59,40 @@ no_second_runtime = "the Tauri async runtime is the only one; no tokio Runtime i
 
 [responsibilities]
 run = "the one public entry; it builds the app and enters the event loop"
-state = "shell_application::AppState::new(...) holds the pure domain ports behind private fields (core, tray, key_store, notifier, startup, paths, log) and the packaged app_version run() passes in (APP_VERSION, the binary's own CARGO_PKG_VERSION); composition-root ProcessGuards holds Arc<CoreHandle> and SingleInstanceGuard"
+state = "shell_application::AppState::new(...) holds the pure domain ports behind private fields (core, tray, key_store, notifier, startup, paths, log) and the packaged app_version run() passes in (APP_VERSION, the binary's own CARGO_PKG_VERSION); ProcessGuards holds Option<Arc<CoreHandle>> (None for IncompatibleCore), Arc<SingleInstanceGuard> and the listener stop signal"
 handlers = "the one generate_handler! list names every command; a command missing or listed twice fails xtask check"
 window = "the one main window, the menu, TauriTrayAdapter and the tray; hide-on-close and focus-on-second-launch"
-lifecycle = "RunEvent::ExitRequested { code: None, .. } hides while explicit app.exit(0) (code: Some(_)) proceeds; RunEvent::Exit runs shutdown once, which lets the notice worker show the notices it accepted, and then detaches the UiChannel, clearing the shared AppHandle slot and stopping the notice worker"
-shutdown = "state.shutdown_core() -> UiChannel::finish_native (the accepted native notices shown, bounded by NOTICE_DRAIN_TIMEOUT; native admission closes at once when the pump drained and at the end of the bound otherwise, always before the verdict) -> state.log().flush() when both drained (on the blocking pool when only the notice drain expired; a pump drain deadline expiry is reported on stderr, never through the stalled log writer) -> remove tray -> drop ProcessGuards -> detach the UiChannel -> _free on the last CoreHandle drop"
-startup = "run() resolves paths, acquires single-instance and returns at once in a secondary process (forwarding its launch, never opening the log), and only then, in the first instance, opens logging (init_log), reads the key, installs Tauri's Tokio handle, builds the core and installs callbacks; setup() only configures Tauri.toml's tray/window, attaches AppHandle to UiChannel, listens for the UI's LISTENER_READY_NAME report, emits hello and starts the notice worker and both listeners"
+lifecycle = "RunEvent::ExitRequested with code None hides or minimizes the window. Explicit app.exit(0) proceeds. RunEvent::Exit runs shutdown once, then detaches UiChannel, clears the shared AppHandle slot and stops the notice worker."
+shutdown = "state.shutdown_core() -> UiChannel::finish_native (bounded by NOTICE_DRAIN_TIMEOUT, admission closed before the verdict) -> report native eviction and deadline warnings through try_log -> flush directly if neither wait expired, otherwise defer until the notice worker finishes -> remove tray -> drop ProcessGuards -> detach UiChannel -> _free on the last CoreHandle drop"
+startup = "run() resolves paths and settles single-instance ownership. The second process forwards its launch and returns. The first opens the log, reads the key, installs the runtime handle and calls start_core. Only a compatible CabiCore has a handle, pump and callbacks. setup() attaches the AppHandle, configures the tray and window, listens for LISTENER_READY_NAME and DELIVERY_ACK_NAME, emits hello or retains update-required for replay, then starts the notice worker and both listeners."
+incompatible = "On ABI refusal start_core supplies IncompatibleCore. The window stays on the update-required view. Only get_settings, set_settings, set_tray_labels and core_status remain available, including on the first refused hello. Core-backed commands including export_logs return CORE_INCOMPATIBLE."
 
 [quick_check]
 check = """
 - Does app build the core, the six facades and AppState exactly once?
 - Does app name no {c_prefix}_* symbol and no bare tauri crate?
 - Is the handler list complete and free of duplicates?
-- Is the shutdown order state.shutdown_core() -> finish_native (bounded; admission closed before its verdict) -> state.log().flush() (when both drained; on the blocking pool when only the notice drain expired) -> remove tray -> drop ProcessGuards -> detach the UiChannel -> _free on the last CoreHandle drop?
+- Does ABI refusal keep the four shell-local commands available without a core handle?
+- Does shutdown bound both waits, report losses through try_log, order the final flush after the last native attempt and defer it on expiry before releasing the tray and guards?
 - Does run() settle single-instance ownership, and return in a secondary process, before init_log opens the one rolling log?
 - Does no layer import app/?
 """
 
 [import_table]
 allowed = [
-  "shell_presentation::commands::{session,loans,holds,fines,account,settings,diagnostics} — the handler list",
-  "shell_domain::port::{CoreEvent, CoreNoticeKind, CorePort, EventSink, LogSink, TrayError, TrayLabels, TrayPort}",
-  "shell_application::AppState",
-  "shell_infrastructure::core::adapter::{CabiConfig, CabiCore, EXPECTED_ABI_VERSION}",
+  "shell_presentation::commands::{session,loans,holds,fines,account,settings,diagnostics,IpcError} — handler list and event error mapping",
+  "shell_domain::port::{CoreError, CoreEvent, CoreNoticeKind, CorePort, DrainOutcome, EventSink, LogSink, TrayError, TrayLabels, TrayPort}",
+  "shell_application::{AppState, ShellError}",
+  "shell_infrastructure::core::adapter::{CabiConfig, CabiCore, EXPECTED_ABI_VERSION, IncompatibleCore}",
   "shell_infrastructure::core::callbacks::CallbackSink",
-  "shell_infrastructure::core::events::EventPump",
+  "shell_infrastructure::core::events::{EVENT_QUEUE_CAPACITY, EventPump}",
   "shell_infrastructure::core::handle::CoreHandle",
   "shell_infrastructure::platform::{keyring,notifications,startup,single_instance,paths,logging}",
   "shell_presentation::ipc::{events,version}",
-  "shared_tauri_presentation::{App, AppHandle, Builder, Emitter, Manager, Menu, MenuEvent, MenuItem, RunEvent, TrayIcon, TrayIconBuilder, WebviewWindow, WebviewWindowBuilder, WindowEvent}",
+  "shared_tauri_presentation::{App, AppHandle, Builder, Emitter, Listener, Manager, Menu, MenuEvent, MenuItem, RunEvent, TrayIcon, TrayIconBuilder, WebviewWindow, WebviewWindowBuilder, WindowEvent}",
   "shared_tauri_infrastructure::async_runtime",
   "shared_logging_domain::{LogLevel, ShellLog, ShellLogLine}",
-  "shared_platform_domain::{ForwardedLaunch, PlatformError}",
+  "shared_platform_domain::{ForwardedLaunch, KeyStore, Notice, Notifier, PlatformError}",
 ]
 forbidden = [
   "tauri::* directly",
@@ -107,7 +109,8 @@ use shared_platform_domain::KeyStore;
 use shared_tauri_presentation::tauri;
 use shell_domain::port::CorePort;
 
-let core: Arc<dyn CorePort> = Arc::new(CabiCore::new(config)?);
+let started = start_core(config, &log_sink)?;
+let core: Arc<dyn CorePort> = started.port;
 let key_store: Arc<dyn KeyStore> = shell_infrastructure::platform::keyring::select()?;
 '''
 

@@ -95,13 +95,13 @@ code = '''
 const deliveryOf = (data) => (data.notice ?? data["notification-activated"])?.delivery;
 // the retained quotas, matching the shell's UiChannel lanes: 256 notices, 32 routes
 const MAX_RETAINED_DELIVERIES = { notice: 256, route: 32 };
-// the delivery ids a handler in this document actually received and has not yet pruned
-const receivedIds = new Set;
-// every id at or below this mark was actually received: it advances only over a run of
-// received ids, never over an unseen id, so the set stays bounded by the in-flight gap
-let receivedThrough = 0;
+// The shell sends all live ids in ascending order on every notice and route.
+// Their first id is the retirement watermark. The rest cover holes above it.
+const liveIds = new Set;
+const receivedIds = new Set; // only live ids a handler in this document received
+let knownThrough = 0; // highest id covered by a snapshot, never proof of receipt
 let nextSeq = 0; // the arrival sequence stamped on every event kept while no handler exists
-let handshake; // the page's one cached hello; a failed one is cleared so the next call retries
+let handshake; // the page's one cached hello; a transient failure clears it for the next call
 let pageSubscription; // the page's one listener and ready report, shared by every onEvent
 const handlers = []; // the subscribed handlers each event fans out to, in subscription order
 const buffered = []; // transient { seq, data } kept while no handler was subscribed, by seq
@@ -148,8 +148,12 @@ function startHandshake() {
 // are invoked, so the update-required view keeps its settings and its core status; a
 // core-backed command like export_logs is rejected without an invoke in that mode
 async function invokeChecked(command, args) {
-  if (incompatible && isShellLocal(command)) return invoke(command, args);
-  if (!(await startHandshake())) throw UPDATE_REQUIRED;
+  try {
+    if (!(await startHandshake())) throw UPDATE_REQUIRED;
+  } catch (error) {
+    // Every waiter sees the same typed refusal, including calls made before hello settled.
+    if (!incompatible || !isCoreIncompatible(error) || !isShellLocal(command)) throw error;
+  }
   return invoke(command, args);
 }
 
@@ -162,20 +166,34 @@ function deliver(handler, data) {
   }
 }
 
-// true only when a handler in this document actually received this id: a lower unseen id
-// is not a duplicate just because a higher id arrived first
-function isReceived(id) {
-  return id <= receivedThrough || receivedIds.has(id);
-}
-
-// records one actually received id, then prunes the contiguous run it completes: the mark
-// advances only over ids in the set, so an unseen id is never marked received
-function markReceived(id) {
-  receivedIds.add(id);
-  while (receivedIds.has(receivedThrough + 1)) {
-    receivedIds.delete(receivedThrough + 1);
-    receivedThrough += 1;
+// Only an id absent from a shell snapshot covering it can be retired. A late snapshot
+// cannot bring it back. Even a lost acknowledgement pinning the lowest pending id leaves
+// at most 256 notices and 32 routes in each set. Retirement never sends an acknowledgement.
+function applySnapshot({ delivery, pending_ids: ids }) {
+  const limit = MAX_RETAINED_DELIVERIES.notice + MAX_RETAINED_DELIVERIES.route;
+  if (!Array.isArray(ids) || ids.length > limit) return false;
+  const pending = new Set;
+  let through = 0;
+  for (const id of ids) {
+    if (!Number.isSafeInteger(id) || id <= through) return false;
+    pending.add(id);
+    through = id;
   }
+  if (!pending.has(delivery.id)) return false;
+
+  // Every id below ids[0] (lowestPendingId) and every gap up to the last id is retired.
+  for (const id of liveIds) {
+    if (id <= through && !pending.has(id)) {
+      liveIds.delete(id);
+      receivedIds.delete(id);
+      retained.delete(id);
+    }
+  }
+  for (const id of ids) {
+    if (id > knownThrough) liveIds.add(id);
+  }
+  knownThrough = Math.max(knownThrough, through);
+  return liveIds.has(delivery.id);
 }
 
 // keeps one undelivered delivery, bounded per class to the shell's quotas: a full class
@@ -195,13 +213,16 @@ function retainDelivery(delivery, entry) {
 }
 
 // hands one event to every subscribed handler. With no handler, a delivery is kept in the
-// bounded retained map (released only by its acknowledgement) while a transient event
+// bounded retained map until delivery or retirement while a transient event
 // enters the bounded buffer; both keep their arrival seq for the drain on subscription.
 // True when a handler received the event, so only then may its retained delivery be
 // acknowledged; an actually received id is true again, an unseen lower id never is.
 function dispatch(data) {
   const delivery = deliveryOf(data);
-  if (delivery && isReceived(delivery.id)) return true;
+  if (delivery) {
+    if (!applySnapshot(data.notice ?? data["notification-activated"])) return false;
+    if (receivedIds.has(delivery.id)) return true;
+  }
   if (handlers.length === 0) {
     const entry = { seq: ++nextSeq, data };
     if (delivery) {
@@ -212,7 +233,7 @@ function dispatch(data) {
     }
     return false;
   }
-  if (delivery) markReceived(delivery.id);
+  if (delivery) receivedIds.add(delivery.id);
   for (const handler of handlers.slice()) deliver(handler, data);
   return true;
 }

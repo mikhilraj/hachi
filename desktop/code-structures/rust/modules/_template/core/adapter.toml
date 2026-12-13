@@ -14,18 +14,18 @@ description = """
 The one C host in the repo. adapter.rs holds the one extern "C" block that declares the
 {c_prefix}_* functions, the CabiCore that implements CorePort over the opaque core handle, the
 lifecycle _new/_set_callbacks/_shutdown/_free, the JSON decode of every record and the pending map
-that matches a correlation id to its oneshot. Every data-path C ABI call (a verb, a bounded
-local read or a buffer free) runs on the Tauri runtime's spawn_blocking: of the fourteen
-awaited operations the four network-backed verbs (login, verify_otp, sign_out,
+that matches a correlation id to its oneshot. Verbs, bounded local reads and their error detail
+and buffer cleanup run on the Tauri runtime's spawn_blocking. Of the fourteen awaited
+operations the four network-backed verbs (login, verify_otp, sign_out,
 decide_approval) return through a oneshot under COMMAND_TIMEOUT_MS, the four bounded local
 reads (list_loans, get_loan, list_fines, export_logs) block on their worker until the C call
 returns, with no oneshot or timer, and the six unbound operations (place_hold, pay_fine,
 list_holds, cancel_hold, get_profile, update_profile) answer through the admission check
-with no C call; only the bounded lifecycle calls run on their documented startup and
-shutdown threads; a record argument crosses as UTF-8 JSON in a
-{c_prefix}_str_t. A declared operation no SDK verb backs answers CAPABILITY_UNSUPPORTED without a
-C call, and IncompatibleCore stands in when the ABI check refuses the library. It holds no second
-handle, no background thread of its own and no tauri type.
+with no C call. The bounded lifecycle exception includes _last_error_detail and _buf_free
+for lifecycle failures on the same startup or shutdown thread. A record argument crosses as
+UTF-8 JSON in a {c_prefix}_str_t. A declared operation no SDK verb backs answers
+CAPABILITY_UNSUPPORTED without a C call, and IncompatibleCore stands in when the ABI check
+refuses the library. It holds no second handle, no background thread of its own and no tauri type.
 """
 rust_type = "struct"
 
@@ -100,7 +100,7 @@ description = "The one shutdown's DrainOutcome: the first caller runs the shutdo
 [[fields.common]]
 name = "mint_local_id"
 type = "fn() -> Option<[u8; 16]>"
-description = "The platform randomness owner's id source (platform::keyring::random_correlation_id, injected through CabiConfig): each bounded local read mints a fresh random id, so no id repeats across reads or restarts"
+description = "The platform's random id source (platform::keyring::random_correlation_id, injected through CabiConfig). Each bounded local read checks admission before requesting a fresh id. Closed admission returns SHUT_DOWN without consulting the source. A missing id while open returns INTERNAL"
 
 [[fields.common]]
 name = "abi"
@@ -161,13 +161,13 @@ description = "Returns Ok for the live CabiCore; IncompatibleCore returns its st
 name = "list_loans"
 visibility = "pub"
 signature = "fn list_loans(&self, input: LoanListInput) -> BoxFuture<'_, Result<LoanListOutcome, CoreError>>"
-description = "The local-read shape: mint the read's correlation id at entry, encode the input via a private FFI wire record, call the symbol on spawn_blocking through read_buffer under its admission guard (SHUT_DOWN with no C call once shutdown closed admission), decode the out buffer and free it; every failure carries the minted id and is logged once"
+description = "Check admission before minting the read's correlation id or encoding the input via a private FFI wire record. Call the symbol on spawn_blocking through read_buffer under its admission guard, decode the out buffer and free it. Each failure after minting carries the id and is logged once"
 
 [[methods.common]]
 name = "get_loan"
 visibility = "pub"
 signature = "fn get_loan(&self, input: GetLoanInput) -> BoxFuture<'_, Result<LoanSummaryOutcome, CoreError>>"
-description = "The one-row local-read shape: mint the read's correlation id at entry, check admission (after shutdown SHUT_DOWN, before loan_id is parsed), parse loan_id into {c_prefix}_id_t, call _core_get_task(handle, &task_id, &mut out) on spawn_blocking, NULL-check out.ptr, decode the out buffer and free it; the success shape carries no id, every failure carries the minted one"
+description = "Check admission before minting the read's correlation id or parsing loan_id into {c_prefix}_id_t. Call _core_get_task(handle, &task_id, &mut out) on spawn_blocking under read_buffer's guard, NULL-check out.ptr, decode the out buffer and free it. The success shape carries no id. Each failure after minting carries the id"
 
 [[methods.common]]
 name = "decide_approval"
@@ -209,13 +209,13 @@ description = "The network-backed sign_out; fronts _core_sign_out(handle, &mut i
 name = "list_fines"
 visibility = "pub"
 signature = "fn list_fines(&self) -> BoxFuture<'_, Result<FineListOutcome, CoreError>>"
-description = "A bounded local read over _core_list_fine_alerts(handle, &mut out) through read_buffer, under its admission guard; mints the read's id at entry and decodes FineAlertRecord rows, and once shutdown closed admission it answers SHUT_DOWN with no C call"
+description = "Check admission before minting the read's id. Call _core_list_fine_alerts(handle, &mut out) under read_buffer's admission guard and decode the FineAlertRecord rows"
 
 [[methods.common]]
 name = "export_logs"
 visibility = "pub"
 signature = "fn export_logs(&self) -> BoxFuture<'_, Result<LogExportOutcome, CoreError>>"
-description = "A bounded local read over _core_export_redacted_logs(handle, &mut out) through read_buffer; the core owns the redacted ring, the shell copies its LogRecord rows"
+description = "Check admission before minting the read's id. Call _core_export_redacted_logs(handle, &mut out) under read_buffer's admission guard and copy the LogRecord rows from the core's redacted ring"
 
 [[methods.common]]
 name = "unbound_operations"
@@ -227,7 +227,7 @@ description = "Unbound until the SDK exports an operation that performs them: ea
 name = "shutdown"
 visibility = "pub"
 signature = "fn shutdown(&self) -> DrainOutcome"
-description = "Runs the shutdown order once, under one owner (OnceLock): closes admission first (a later verb or local read answers SHUT_DOWN without a C call) and waits for the admitted dispatches to register and the admitted reads to leave the C ABI, then detaches callbacks (the pump drains and flushes), closes the pending map with SHUT_DOWN for every outstanding waiter (their events leave on a blocking-pool worker, so a stalled EventSink never holds _core_shutdown), stops the core once and records a non-OK shutdown status through LogSink::try_log, which only try_sends to the background log writer with no I/O on this thread (dropping and counting on a full channel), so this call always reaches finish_native's native deadline; returns DeadlineExpired when either bounded wait expired, else Drained. An overlapping call waits for the owner and returns the same outcome, and a later call returns it again"
+description = "Runs the shutdown order once, under one owner (OnceLock): closes admission first (a later verb or local read answers SHUT_DOWN without a C call) and waits for the admitted dispatches to register and the admitted reads to leave the C ABI, then detaches callbacks and bounds the wait for pump drain and flush, closes the pending map with SHUT_DOWN for every outstanding waiter (their events leave on a blocking-pool worker, so a stalled EventSink never holds _core_shutdown), stops the core once and records a non-OK shutdown status through LogSink::try_log, which only try_sends to the background log writer with no I/O on this thread (dropping and counting on a full channel), so this call always reaches finish_native's native deadline; returns DeadlineExpired when either bounded wait expired, else Drained. An overlapping call waits for the owner and returns the same outcome, and a later call returns it again"
 
 [[methods.common]]
 name = "IncompatibleCore"
@@ -581,12 +581,13 @@ Invariants:
 - No verb runs on the UI thread
 - Every record a verb passes crosses as UTF-8 JSON in a {c_prefix}_str_t the verb keeps alive
 
-Thread Safety: Every verb runs on shared_tauri_infrastructure::async_runtime::spawn_blocking; the
-pending map's lock is
-never held across an await. A callback never calls a verb back into the ABI.
+Thread Safety: Every verb runs on shared_tauri_infrastructure::async_runtime::spawn_blocking.
+The pending map's lock is never held across an await. A callback never calls a verb into the ABI.
 
-Error Handling: A C status maps to one CoreError arm; the registry code is read from
-{c_prefix}_last_error_detail on the same spawn_blocking thread before it returns.
+Error Handling: Read {c_prefix}_last_error_detail before any other ABI call and release both
+detail buffers with {c_prefix}_buf_free on the thread that received the failure. For verbs and
+local reads this is the spawn_blocking worker. The bounded lifecycle exception includes both
+steps on the same startup or shutdown thread for lifecycle failures.
 
 Performance Considerations: A local read is bounded by the core's in-memory lookup; a
 network-backed verb returns after one call and its result is the one OPERATION_COMPLETED event.
@@ -598,6 +599,7 @@ Fields:
 handle: the one Arc<CoreHandle>; pending: correlation id -> oneshot; sink: the one CallbackSink;
 shutdown_outcome: the one shutdown's DrainOutcome; mint_local_id: the platform's id source for
 local reads.
+abi: CabiTable holds the injected ABI function pointers.
 
 Platform Support:
 - Windows 11 22H2+ and Linux x64: the same extern block; the rlib is linked in process
@@ -674,7 +676,7 @@ unsafe extern "C" {
         callbacks: *const {c_prefix}_core_callbacks_t,
     ) -> {c_prefix}_status_t;
 
-    /// Stops the core and drains its actors; idempotent.
+    /// Requests a bounded, idempotent stop without draining in-flight work.
     fn {c_prefix}_core_shutdown(core: *mut {c_prefix}_core_t) -> {c_prefix}_status_t;
 
     /// Releases the handle; NULL is a no-op.
@@ -786,7 +788,7 @@ struct CabiTable {
         callbacks: *const {c_prefix}_core_callbacks_t,
     ) -> {c_prefix}_status_t,
 
-    /// Stops the core and drains its actors; idempotent.
+    /// Requests a bounded, idempotent stop without draining in-flight work.
     core_shutdown: unsafe extern "C" fn(core: *mut {c_prefix}_core_t) -> {c_prefix}_status_t,
 
     /// Releases the handle; NULL is a no-op.
@@ -1158,9 +1160,8 @@ impl CabiCore {
             .filter(|code| !code.is_empty())
     }
 
-    /// Mints the id one bounded local read carries from the platform's id source: a fresh random
-    /// id per read, never a counter that restarts with the process. A local read returns no core
-    /// correlation id, and a failed id source fails the read rather than reuse an id.
+    /// Called only after check_admission. Each local read needs a fresh random id because
+    /// the core supplies none. An unavailable source fails the read with INTERNAL.
     fn mint_correlation_id(
         mint_local_id: fn() -> Option<[u8; 16]>,
     ) -> Result<CoreCorrelationId, CoreError> {
@@ -1331,18 +1332,19 @@ impl CorePort for CabiCore {
     }
 
     /*
-    Purpose: list_loans is the local-read shape. It mints the read's correlation id from the
-    platform's id source at entry, encodes LoanListInput via a private wire record, calls
+    Purpose: list_loans checks admission before requesting the read's correlation id from the
+    platform. It encodes LoanListInput via a private wire record, calls
     {c_prefix}_core_list_tasks on spawn_blocking, decodes the out buffer into LoanListOutcome and
     releases the buffer with _buf_free on the same thread.
 
     Parameters:
     - `input: LoanListInput`: the validated page input
 
-    Returns: Ok(LoanListOutcome) with the minted id, or the mapped CoreError carrying the same id.
+    Returns: Ok(LoanListOutcome) with the minted id, or a CoreError carrying the id if minted.
 
-    Error Handling: A NULL out, a malformed record or a failure status is a CoreError with the
-    minted id, also logged once; a buffer is always freed, even when the decode fails.
+    Error Handling: Closed admission returns SHUT_DOWN without consulting the id source. A NULL
+    out, a malformed record or a failure status carries the minted id and is logged once. The
+    buffer is always freed, even when the decode fails.
 
     Created_on: 5th-Nov-2026
     Created_by: Rusty
@@ -1358,10 +1360,9 @@ impl CorePort for CabiCore {
         input: LoanListInput,
     ) -> BoxFuture<'_, Result<LoanListOutcome, CoreError>> {
         Box::pin(async move {
+            self.pending.check_admission()?;
             let correlation_id = Self::mint_correlation_id(self.mint_local_id)?;
             let read = async {
-                // After shutdown every read answers SHUT_DOWN, before its input is touched.
-                self.pending.check_admission()?;
                 let request = shared_json_infrastructure::to_vec(&ListTasksRecord {
                     limit: input.limit,
                 })
@@ -1389,21 +1390,20 @@ impl CorePort for CabiCore {
     }
 
     /*
-    Purpose: get_loan is the one-row local-read shape. It mints the read's correlation id at entry,
-    checks admission, parses loan_id into {c_prefix}_id_t, calls {c_prefix}_core_get_task(handle,
-    &task_id, &mut out) on spawn_blocking, NULL-checks out.ptr, decodes the out buffer into
-    LoanSummaryOutcome and releases it with _buf_free on the same thread.
+    Purpose: get_loan checks admission, mints the read's correlation id and parses loan_id into
+    {c_prefix}_id_t. It calls {c_prefix}_core_get_task(handle, &task_id, &mut out) on
+    spawn_blocking, NULL-checks out.ptr, decodes the out buffer into LoanSummaryOutcome and
+    releases it with _buf_free on the same thread.
 
     Parameters:
     - `input: GetLoanInput`: the validated loan id input
 
-    Returns: Ok(LoanSummaryOutcome), whose shape carries no id, or the mapped CoreError carrying
-    the minted id.
+    Returns: Ok(LoanSummaryOutcome), whose shape carries no id, or a CoreError carrying the id
+    if minted.
 
-    Error Handling: Once shutdown closed admission the read answers SHUT_DOWN before loan_id is
-    parsed, whatever the input; otherwise an invalid id returns InvalidArgument; a NULL out, a
-    malformed record or a failure status is a CoreError; every failure carries the minted id and is
-    logged once, and a buffer is always freed, even when the decode fails.
+    Error Handling: Closed admission returns SHUT_DOWN before id generation or loan_id parsing.
+    After minting, every failure carries the id and is logged once, including InvalidArgument
+    for a malformed loan_id. A buffer is always freed, even when the decode fails.
 
     Created_on: 5th-Nov-2026
     Created_by: Rusty
@@ -1419,10 +1419,9 @@ impl CorePort for CabiCore {
         input: GetLoanInput,
     ) -> BoxFuture<'_, Result<LoanSummaryOutcome, CoreError>> {
         Box::pin(async move {
+            self.pending.check_admission()?;
             let correlation_id = Self::mint_correlation_id(self.mint_local_id)?;
             let read = async {
-                // Admission first: after shutdown a malformed id answers SHUT_DOWN too.
-                self.pending.check_admission()?;
                 let task_id = Self::parse_ffi_id(&input.loan_id, "loan_id")?;
                 let handle = Arc::clone(&self.handle);
                 let abi = self.abi;
@@ -1648,10 +1647,9 @@ impl CorePort for CabiCore {
     }
 
     /*
-    Purpose: list_fines is a bounded local read over the SDK's list_fine_alerts. It mints the
-    read's correlation id at entry, calls {c_prefix}_core_list_fine_alerts on spawn_blocking under
-    read_buffer's admission guard and decodes the FineAlertRecord rows into FineListOutcome,
-    releasing the buffer on the same thread.
+    Purpose: list_fines checks admission before minting the read's correlation id. It calls
+    {c_prefix}_core_list_fine_alerts on spawn_blocking under read_buffer's admission guard and
+    decodes the FineAlertRecord rows into FineListOutcome, releasing the buffer on the same thread.
 
     Error Handling: A NULL out, a malformed record or a failure status is a CoreError carrying the
     minted id, also logged once; after shutdown closed admission the read answers SHUT_DOWN and
@@ -1668,6 +1666,7 @@ impl CorePort for CabiCore {
     */
     fn list_fines(&self) -> BoxFuture<'_, Result<FineListOutcome, CoreError>> {
         Box::pin(async move {
+            self.pending.check_admission()?;
             let correlation_id = Self::mint_correlation_id(self.mint_local_id)?;
             let handle = Arc::clone(&self.handle);
             let abi = self.abi;
@@ -1711,8 +1710,8 @@ impl CorePort for CabiCore {
     the redacted ring, so the shell copies the records and adds nothing. It is not shell-local:
     AppState delegates it here, so while the core is incompatible IncompatibleCore refuses it
     with CORE_INCOMPATIBLE, the transport rejects it without an invoke and the update-required
-    view offers no log export. It mints the read's correlation id at entry and releases the
-    buffer on the same thread.
+    view offers no log export. It checks admission before minting the read's correlation id
+    and releases the buffer on the same thread as the C call.
 
     Error Handling: A NULL out, a malformed record or a failure status is a CoreError carrying the
     minted id, also logged once.
@@ -1728,6 +1727,7 @@ impl CorePort for CabiCore {
     */
     fn export_logs(&self) -> BoxFuture<'_, Result<LogExportOutcome, CoreError>> {
         Box::pin(async move {
+            self.pending.check_admission()?;
             let correlation_id = Self::mint_correlation_id(self.mint_local_id)?;
             let handle = Arc::clone(&self.handle);
             let abi = self.abi;
@@ -1757,11 +1757,9 @@ impl CorePort for CabiCore {
     non-OK shutdown status is recorded through LogSink::try_log, which only try_sends into a
     bounded channel for the background log writer thread, dropping and counting the line when
     the channel is full and doing no I/O here; shutdown therefore never waits on that writer
-    and always reaches finish_native's native deadline. One caller owns the order: an
-    overlapping call waits
-    for it and returns the same outcome, so only the owner resolves waiters with SHUT_DOWN and never
-    before its pump drained, and a later call returns that outcome again, so a drain that expired is
-    never reported Drained. `_core_shutdown` never runs a second time on Drop.
+    and always reaches finish_native's native deadline. Only the owner resolves waiters with
+    SHUT_DOWN, after the pump drains or its wait expires. Overlapping and later callers share
+    the same outcome. Drop never repeats `_core_shutdown`.
 
     Returns: DeadlineExpired when the admitted dispatches and reads or the pump outlasted their
     bound, which the composition root's shutdown order reports; Drained otherwise. Every call
@@ -1925,6 +1923,6 @@ check = """
 - Does a declared operation with no SDK verb answer CAPABILITY_UNSUPPORTED without a C call (never create_task with a non-loan kind)?
 - Is the registry code read once, on the same thread, before the status is mapped, and kept verbatim for INVALID_ARGUMENT?
 - Is the handle adopted only through unsafe CoreHandle::new at the successful _core_new, with a null handle mapped to Internal?
-- Does every local read mint a fresh random id from the injected platform id source at entry, and carry it on every failure?
+- Does every local read check admission before minting, return SHUT_DOWN without calling even a failing id source once closed, and carry its fresh random id on every failure after minting?
 - Does the adapter name no tauri app type, OS crate, TLS crate or network client?
 """
