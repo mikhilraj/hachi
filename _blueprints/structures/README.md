@@ -99,7 +99,7 @@ From `stack/_blueprints/_cross_target.md` §2.1 — what the config generates in
 │   └── xtask/                            # rust-sdk's enforcer (`cargo xtask check`) + `export-bindings` (`uniffi` cli) + `export-header` (`cbindgen`) + `route-keys` + `size-gate`
 │
 ├── android/                              # ONE Gradle build: settings.gradle.kts, build.gradle.kts, gradle.properties, gradle/libs.versions.toml and the build-logic/ skeleton are owned by _cross_target (monorepo-layout [android_build]); build-logic/convention/src/main/kotlin/{sdk,app,graphics,wear}/
-│   ├── sdk/                              # kotlin-sdk: 28 Gradle projects (kotlin-sdk §2.1, D18): runtime/ (:sdk:runtime, composition root, the ONE host coordinate {project}-sdk), kernel/ (:sdk:kernel), {module}/{layer}/ (:sdk:{module}:{layer}; layers domain | application | infrastructure | api), shared/{core,gate,common}/{layer}/, shared/{ffi,keystore,observability}/, testing/, testing-android/, fixture/; dependency-owners.toml
+│   ├── sdk/                              # kotlin-sdk: 31 Gradle projects (kotlin-sdk §2.1, D18): runtime/ (:sdk:runtime, composition root, the ONE host coordinate {project}-sdk), kernel/ (:sdk:kernel), {module}/{layer}/ (:sdk:{module}:{layer}; layers domain | application | infrastructure | api), shared/{core,gate,common}/{layer}/, shared/{ffi,keystore}/infrastructure/, shared/observability/{domain,application,infrastructure}/, testing/, testing-android/, fixture/; dependency-owners.toml
 │   ├── app/                              # kotlin-app composition root (:app)
 │   ├── feature/{feature}/                # kotlin-app feature modules (:feature:*)
 │   ├── core/{name}/                      # kotlin-app core modules (:core:*)

@@ -406,7 +406,10 @@ while IFS= read -r -d '' file; do
       continue
       ;;
   esac
-  [ -f "$file" ] || continue
+  if [ ! -f "$file" ]; then
+    printf 'rename.sh: cannot read tracked file %s: missing or not a regular file\n' "${file//$'\n'/\\n}" >&2
+    exit 2
+  fi
   # Generated UniFFI bindings (L-147, S-2): derived from the namespace by construction, rewritten
   # by `just export-bindings` or `just export-bindings-swift` on a rename and covered by
   # `just check-drift`; never scanned by hand. The generated C headers and modulemap are the same

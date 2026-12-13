@@ -307,13 +307,18 @@ check_python() {
             return 1
         }
 
-        # A docstring can join adjacent literals across lines inside parentheses.
+        # A docstring can join literals inside parentheses or with a backslash.
         # Openers must precede the first literal. After a closer, allow only more
         # closers and comments, so calls and other expressions still fail.
         function doc_line_ok(s,    i, n, c, three) {
+            doc_continued = 0
             n = length(s)
             for (i = 1; i <= n; i++) {
                 c = substr(s, i, 1)
+                if (c == "\\" && i == n) {
+                    doc_continued = 1
+                    return 1
+                }
                 if (doc != "") {
                     if (c == "\\") { i++; continue }
                     if (substr(s, i, length(doc)) == doc) {
@@ -356,7 +361,7 @@ check_python() {
             sub(/\r$/, "")
             if (FNR == 1) { sub(/^\357\273\277/, "") }
             line = $0
-            if (doc != "" || doc_paren || (!seen && line ~ /^[ \t]*(\(|[rRuU]?["\047])/)) {
+            if (doc != "" || doc_paren || doc_continued || (!seen && line ~ /^[ \t]*(\(|[rRuU]?["\047])/)) {
                 if (!doc_line_ok(line)) { fail_line(trim(strip_py_comment(line))) }
                 next
             }
@@ -432,8 +437,10 @@ check_python() {
         END {
             if (!reported && doc_paren) {
                 print file ":0: unclosed parenthesized docstring"
-            } else if (!reported && doc != "") {
+            } else if (!reported && (doc != "" || doc_continued)) {
                 print file ":0: unclosed docstring"
+            } else if (!reported && inimport == 1) {
+                print file ":0: unfinished import continuation"
             } else if (!reported && inimport == 2) {
                 print file ":0: unclosed parenthesized import"
             } else if (!reported && inall) {

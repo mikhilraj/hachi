@@ -149,11 +149,9 @@ class ServeConfigTests(unittest.TestCase):
         # SimpleHTTPRequestHandler serves the first regular index file. A directory
         # named index.html must not satisfy containment while an out-of-root
         # symlinked index.htm is the file the superclass would serve.
-        import functools
-        import http.server
-        import threading
-        import urllib.error
-        import urllib.request
+        import http.client
+        import socket
+        from unittest.mock import patch
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
             root = base / "root"
@@ -164,24 +162,18 @@ class ServeConfigTests(unittest.TestCase):
             secret = outside / "secret.htm"
             secret.write_text("outside secret\n", encoding="utf-8")
             (sub / "index.htm").symlink_to(secret)
-            old_root = serve_config.ROOT
-            serve_config.ROOT = root.resolve()
-            handler = functools.partial(serve_config.Handler, directory=str(root))
-            server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
-            thread = threading.Thread(target=server.serve_forever, daemon=True)
-            thread.start()
-            try:
-                port = server.server_address[1]
-                with self.assertRaises(urllib.error.HTTPError) as caught:
-                    urllib.request.urlopen(f"http://127.0.0.1:{port}/sub/", timeout=5)
-                self.assertIn(caught.exception.code, (403, 404))
-                body = caught.exception.read()
-                caught.exception.close()
-                self.assertNotIn(b"outside secret", body)
-            finally:
-                server.shutdown()
-                server.server_close()
-                serve_config.ROOT = old_root
+            # Exercise the HTTP handler without opening a listening port.
+            client, request = socket.socketpair()
+            with client, request, patch.object(serve_config, "ROOT", root.resolve()):
+                client.settimeout(5)
+                request.settimeout(5)
+                client.sendall(b"GET /sub/ HTTP/1.0\r\n\r\n")
+                serve_config.Handler(request, ("127.0.0.1", 0), None, directory=str(root))
+                request.shutdown(socket.SHUT_WR)
+                with http.client.HTTPResponse(client) as response:
+                    response.begin()
+                    self.assertIn(response.status, (403, 404))
+                    self.assertNotIn(b"outside secret", response.read())
 
 
 class GeneratorSizeTests(unittest.TestCase):
@@ -198,6 +190,18 @@ class GeneratorSizeTests(unittest.TestCase):
                 self.assertTrue(printed.getvalue().startswith(f"wrote {out} {size} bytes"), printed.getvalue())
 
 
+class BlueprintTests(unittest.TestCase):
+    def test_android_layout_matches_the_sdk_project_inventory(self):
+        blueprints = scripts_dir.parent / "_blueprints"
+        for name in ("kotlin-app.md", "structures/README.md"):
+            text = (blueprints / name).read_text(encoding="utf-8")
+            sdk = next(line for line in text.splitlines() if "sdk/" in line and "kotlin-sdk" in line
+                       and "Gradle projects" in line)
+            self.assertIn("31 Gradle projects", sdk)
+        self.assertIn("shared/{ffi,keystore}/infrastructure/", sdk)
+        self.assertIn("shared/observability/{domain,application,infrastructure}/", sdk)
+
+
 class MigratePathsTests(unittest.TestCase):
     OLD_LINE = "see .code-generation-config/rust-sdk/README.md\n"
     NEW_LINE = "see .code-generation-config/stack/rust-sdk/README.md\n"
@@ -212,7 +216,7 @@ class MigratePathsTests(unittest.TestCase):
         compiled = migrate_paths.patterns()
         for name in ("scripts/check_config.py", "scripts/clean_targets.txt"):
             with self.subTest(name=name):
-                other = f"{name}i {name}.bak {name}-old {name}/child stack/{name}"
+                other = f"{name}i {name}.bak {name}-old {name}/child stack/{name} {name}~ {name}+local"
                 line = f"`{name}` {name}:17 {other}\n"
                 rewritten, count, _ = migrate_paths.rewrite_line(line, compiled)
                 self.assertEqual(rewritten, f"`stack/{name}` stack/{name}:17 {other}\n")

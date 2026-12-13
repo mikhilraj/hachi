@@ -46,7 +46,7 @@ android/                               # ONE Gradle build (kotlin-sdk + kotlin-a
 │   └── convention/src/main/kotlin/
 │       ├── sdk/                       # kotlin-sdk's plugins ({project}.sdk.*): NOT governed here
 │       └── app/                       # kotlin-app's plugins ({project}.app.*): THIS target (§2.6)
-├── sdk/                               # kotlin-sdk target (28 Gradle projects, _cross_target D18): NOT governed here
+├── sdk/                               # kotlin-sdk target (31 Gradle projects, _cross_target D18): NOT governed here
 ├── app/                               # :app composition root                                   (this target)
 ├── baselineprofile/                   # :baselineprofile generator + macrobenchmarks            (this target)
 ├── core/{designsystem,ui,common,preferences,testing}/                 # :core:*  (this target)

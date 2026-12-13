@@ -3779,6 +3779,11 @@ def manifest_feature_scope(ctx, result):
         values = str_list(phases.get(key, default))
         if values is None:
             result.failures.append("%s: [phases] %s is not a list of feature ids" % (FEATURE_SCOPE_FILE, key))
+        else:
+            for feature in sorted(set(values) - ids):
+                result.failures.append(
+                    "%s: [phases] %s names unknown feature id %r" % (FEATURE_SCOPE_FILE, key, feature)
+                )
         return values
 
     phase_1 = phase_ids("phase_1")
@@ -5479,7 +5484,7 @@ class _DeclType:
 
     __slots__ = ("name", "kind", "lang", "target", "bases", "enclosing", "members", "fields",
                  "funcs", "cases", "statics", "inits", "required", "defaults", "body", "start",
-                 "end", "complete", "concrete", "file", "line", "excerpt", "exported")
+                 "end", "complete", "concrete", "file", "line", "excerpt", "exported", "receiver")
 
     def __init__(self, name, kind, lang, target):
         self.name = name
@@ -5505,6 +5510,7 @@ class _DeclType:
         self.line = 0
         self.excerpt = False
         self.exported = True
+        self.receiver = None
 
 
 def _decl_quote_is_string(lang):
@@ -6637,9 +6643,9 @@ def _decl_balanced(text, start):
     return text[start + 1:], len(text)
 
 
-def _decl_split_top(text, separator=","):
+def _decl_split_top(text, separator=",", *, expressions=False):
     parts, current, depth, angle, quote = [], [], 0, 0, None
-    for ch in text:
+    for i, ch in enumerate(text):
         if quote:
             current.append(ch)
             if ch == quote:
@@ -6655,7 +6661,9 @@ def _decl_split_top(text, separator=","):
             depth -= 1
             current.append(ch)
         elif ch == "<":
-            angle += 1
+            # A comparison in an argument must not swallow the next label.
+            if not expressions or angle or _decl_type_application_end(text, i) is not None:
+                angle += 1
             current.append(ch)
         elif ch == ">" and angle > 0 and current[-1] not in "-=":
             # The > of an arrow is not the end of a generic argument list.
@@ -6669,6 +6677,23 @@ def _decl_split_top(text, separator=","):
     if "".join(current).strip():
         parts.append("".join(current))
     return parts
+
+
+def _decl_type_application_end(text, pos):
+    """A balanced type list in an expression cannot cross an assignment."""
+    end = _decl_group_end(text, pos, 1)
+    if end is None or re.search(r"=(?!>)|,\s*\w+\s*:", text[pos + 1:end - 1]):
+        return None
+    return _DECL_SPACE.match(text, end).end()
+
+
+def _decl_constructor_calls(text, name_pattern):
+    for match in re.finditer(r"(?<![.\w`])(" + name_pattern + r")\s*(?=[(<])", text):
+        pos = match.end()
+        if text[pos] == "<":
+            pos = _decl_type_application_end(text, pos)
+        if pos is not None and text.startswith("(", pos):
+            yield match, pos
 
 
 def _decl_top_lines(body):
@@ -6877,7 +6902,8 @@ def _decl_kotlin_annotation_end(text, pos, *, receiver=False):
 
 
 def _decl_kotlin_callable(text, pos):
-    """Read optional type parameters, then the capitalised name after any receiver."""
+    """Return the callable name and the last named segment of its receiver."""
+    receiver = None
     part = re.compile(r"(" + _DECL_KOTLIN_SEGMENT + r")\s*")
     pos = _DECL_SPACE.match(text, pos).end()
     if text[pos:pos+1] == "<":
@@ -6892,7 +6918,8 @@ def _decl_kotlin_callable(text, pos):
         elif match := part.match(text, pos):
             name, pos = match.group(1).strip("`"), match.end()
             if text.startswith("(", pos):
-                return name if name[0].isupper() else None
+                return name, receiver
+            receiver = name
             if text.startswith("<", pos):
                 pos = _decl_group_end(text, pos, 1)
         else:
@@ -6903,7 +6930,7 @@ def _decl_kotlin_callable(text, pos):
         if not dot:
             break
         pos = dot.end()
-    return None
+    return None, None
 
 
 def _decl_match_kotlin_primary_ctor(text, pos):
@@ -6934,6 +6961,24 @@ def _decl_rust_imports(text):
     for statement in _DECL_RUST_USE.finditer(text):
         for leaf in _DECL_RUST_USE_LEAF.finditer(text, *statement.span(2)):
             yield leaf, statement.group(1) == "pub"
+
+
+def _decl_after_type_params(text, pos):
+    """Skip optional generic parameters and whitespace in a declaration header."""
+    pos = _DECL_SPACE.match(text, pos).end()
+    if text.startswith("<", pos):
+        pos = _decl_group_end(text, pos, 1)
+        if pos is None:
+            return None
+        pos = _DECL_SPACE.match(text, pos).end()
+    return pos
+
+
+def _decl_swift_extensions(cleaned):
+    for ext in re.finditer(r"\bextension\s+(?:[A-Z]\w*\.)*([A-Z]\w*)\b", cleaned):
+        _, opened, ended = _decl_brace_body(cleaned, ext.end())
+        if opened is not None:
+            yield opened, ended, ext.group(1)
 
 
 def _decl_parse(code, lang):
@@ -7024,7 +7069,12 @@ def _decl_parse(code, lang):
     for pattern in patterns:
         for match in re.finditer(pattern, cleaned):
             kind = match.groupdict().get("kind") or "type"
-            name = _decl_kotlin_callable(cleaned, match.end()) if kind == "fun" else match.group("name")
+            if kind == "fun":
+                name, receiver = _decl_kotlin_callable(cleaned, match.end())
+                if not receiver and not (name and name[0].isupper()):
+                    continue
+            else:
+                name = match.group("name")
             if lang == "kotlin" and kind != "fun":
                 name = name.strip("`")
             if not name or "Placeholder" in name:
@@ -7033,6 +7083,7 @@ def _decl_parse(code, lang):
             if lang in _DECL_MODIFIERS and _decl_is_private(cleaned, match.start(), lang):
                 declaration.exported = False
             if kind == "fun":
+                declaration.receiver = receiver
                 # A callable declares a call and nothing else: no bases, no constructor
                 # labels and no body members. K1 resolves `Name(` against it; a type
                 # position and K3 never see it (it lives in the callable bucket).
@@ -7150,6 +7201,12 @@ def _decl_parse(code, lang):
                 body, opened, ended = _decl_brace_body(cleaned, match.end())
                 declaration.body = body
                 declaration.start, declaration.end = opened, ended
+                if lang == "typescript" and kind in ("class", "interface"):
+                    header = cleaned[match.end():opened]
+                    start = _decl_after_type_params(header, 0)
+                    if start is not None:
+                        for bases in re.split(r"\b(?:extends|implements)\b", header[start:])[1:]:
+                            declaration.bases |= _decl_base_names(bases, name)
             declaration.inits = []
             if lang == "swift":
                 if kind == "protocol":
@@ -7181,7 +7238,7 @@ def _decl_parse(code, lang):
                     prop = re.match(
                         r"(?:@\w+(?:\([^)]*\))?\s+)*"
                         r"(?:(?:public|package|private|internal|fileprivate|open|final|static|class|override|mutating|nonisolated|consuming|borrowing|weak|unowned|lazy|dynamic)\s+|(?:private|internal|package)\(set\)\s+)*"
-                        r"(?:let|var)\s+(\w+)\s*(?::|$)", stripped
+                        r"(?:let|var)\s+(\w+)\s*(?::|=|$)", stripped
                     )
                     if prop:
                         declaration.members.add(prop.group(1))
@@ -7219,25 +7276,6 @@ def _decl_parse(code, lang):
                     declaration.members.add("init")
                     declaration.funcs.add("init")
             elif lang == "kotlin":
-                if kind == "interface":
-                    for line in _decl_top_lines(body):
-                        stripped = line.strip()
-                        func = re.match(
-                            r"(?:(?:public|private|internal|protected|override|open|abstract|suspend|inline|operator|infix|tailrec)\s+)*"
-                            r"fun\s+(\w+)\s*(\([^)]*\))?", stripped
-                        )
-                        if func:
-                            declaration.required.add((func.group(1), "method"))
-                            if "{" in stripped or "=" in stripped[len(func.group(0)):]:
-                                declaration.defaults.add((func.group(1), "method"))
-                        prop = re.match(
-                            r"(?:(?:public|private|internal|protected|override|open|abstract)\s+)*"
-                            r"(?:val|var)\s+(\w+)", stripped
-                        )
-                        if prop:
-                            declaration.required.add((prop.group(1), "property"))
-                            if "=" in stripped or "get(" in stripped:
-                                declaration.defaults.add((prop.group(1), "property"))
                 open_paren = _decl_match_kotlin_primary_ctor(tail, 0)
                 if open_paren is not None:
                     args, _ = _decl_balanced(tail, open_paren)
@@ -7253,13 +7291,30 @@ def _decl_parse(code, lang):
                     if prop:
                         declaration.members.add(prop.group(1))
                         declaration.fields.add(prop.group(1))
+                        if kind == "interface":
+                            member = (prop.group(1), "property")
+                            declaration.required.add(member)
+                            if "=" in stripped or "get(" in stripped:
+                                declaration.defaults.add(member)
                     func = re.match(
                         r"(?:(?:public|private|internal|protected|override|open|final|abstract|suspend|inline|operator|infix|tailrec)\s+)*"
-                        r"fun\s+(\w+)", stripped
+                        r"fun\b", stripped
                     )
                     if func:
-                        declaration.members.add(func.group(1))
-                        declaration.funcs.add(func.group(1))
+                        pos = _decl_after_type_params(stripped, func.end())
+                        method = re.compile(_DECL_KOTLIN_SEGMENT).match(stripped, pos) if pos is not None else None
+                        if not method:
+                            continue
+                        method_name = method.group().strip("`")
+                        declaration.members.add(method_name)
+                        declaration.funcs.add(method_name)
+                        if kind == "interface":
+                            member = (method_name, "method")
+                            declaration.required.add(member)
+                            paren = stripped.find("(", method.end())
+                            after = _decl_group_end(stripped, paren, 1) if paren >= 0 else None
+                            if after and re.search(r"[{=]", stripped[after:]):
+                                declaration.defaults.add(member)
                 for sec in re.finditer(
                     r"(?m)^\s*(?:@\w+(?:\([^)]*\))?\s+)*"
                     r"(?:(?:public|private|internal|protected|override)\s+)*constructor\s*\(",
@@ -7324,12 +7379,21 @@ def _decl_parse(code, lang):
                 for line in _decl_top_lines(body):
                     stripped = line.strip()
                     field = re.match(
-                        r"(?:(?:public|private|protected|readonly|static|abstract|override)\s+)*"
-                        r"(\w+)\??\s*[:(]", stripped
+                        r"(?P<modifiers>(?:(?:public|private|protected|readonly|static|abstract|override|async)\s+)*)"
+                        r"(?P<name>\w+)(?P<optional>\??)\s*(?=[:(<])", stripped
                     )
-                    if field:
-                        declaration.members.add(field.group(1))
-                        declaration.fields.add(field.group(1))
+                    if not field:
+                        continue
+                    member = field.group("name")
+                    declaration.members.add(member)
+                    pos = _decl_after_type_params(stripped, field.end())
+                    if pos is not None and stripped.startswith("(", pos):
+                        if kind == "interface" and not field.group("optional"):
+                            declaration.required.add((member, "method"))
+                        if not set(field.group("modifiers").split()) & {"private", "protected", "static", "abstract"}:
+                            declaration.funcs.add(member)
+                    else:
+                        declaration.fields.add(member)
             elif lang == "python":
                 for line in _decl_top_lines(body):
                     stripped = line.strip()
@@ -7344,12 +7408,7 @@ def _decl_parse(code, lang):
             found.append(declaration)
             decl_positions.append(match.start())
     # Record enclosing outer type names for nested declarations (and Swift extension blocks).
-    ext_spans = []
-    if lang == "swift":
-        for ext in re.finditer(r"\bextension\s+(?:[A-Z]\w*\.)*([A-Z]\w*)\b", cleaned):
-            _, opened, ended = _decl_brace_body(cleaned, ext.end())
-            if opened is not None and ended is not None:
-                ext_spans.append((opened, ended, ext.group(1)))
+    ext_spans = list(_decl_swift_extensions(cleaned)) if lang == "swift" else []
     if len(decl_positions) == len(found):
         for idx, decl in enumerate(found):
             pos = decl_positions[idx]
@@ -7868,9 +7927,34 @@ def _decl_staff_binding_sources(targets, languages, edges, declarations):
     return sources
 
 
+def _decl_generic_scope_end(text, start, lang):
+    """End a parameter binding at its body, or at the end of a bodyless signature."""
+    i = start
+    while i < len(text):
+        ch = text[i]
+        if ch == "{":
+            return _decl_brace_body(text, i)[2]
+        if ch in "([<":
+            after = _decl_group_end(text, i, 1)
+            if after is not None:
+                i = after
+                continue
+        if ch in ";})]" or (lang == "typescript" and ch == ","):
+            return i
+        if ch == "\n":
+            before = text[start:i].rstrip()
+            rest = text[i + 1:].lstrip()
+            if not (before.endswith((":", ",", "=", "->", "=>", "where", "extends", "implements"))
+                    or re.match(r"(?:[{:=(]|->|where\b|extends\b|implements\b|throws\b|async\b)", rest)
+                    or (not before and lang == "kotlin" and re.match(r"\w+\s*\(", rest))):
+                return i
+        i += 1
+    return i
+
+
 def _decl_generic_types(cleaned, lang):
     """Collect declared parameter names separately from uses in balanced type lists."""
-    params, uses = set(), []
+    params, uses = {}, []
     if lang not in ("swift", "kotlin", "rust", "typescript"):
         return params, uses
     identifier = _DECL_KOTLIN_SEGMENT if lang == "kotlin" else r"[A-Za-z_]\w*"
@@ -7889,7 +7973,11 @@ def _decl_generic_types(cleaned, lang):
     if anonymous:
         head += "|" + anonymous
     header = re.compile(r"\b(?:" + head + r")\s*<")
-    declarations = {match.end() - 1 for match in header.finditer(cleaned)}
+    declarations = {match.end() - 1: match for match in header.finditer(cleaned)}
+    extension_scopes = {}
+    if lang == "swift":
+        for opened, ended, owner in _decl_swift_extensions(cleaned):
+            extension_scopes.setdefault(owner, []).append((opened, ended))
     parameter = re.compile(r"\s*(?:(?:in|out|reified|const|each)\s+)*(" + identifier + r")")
     end = 0
     for opening in re.finditer(r"<(?![<=])", cleaned):
@@ -7923,13 +8011,18 @@ def _decl_generic_types(cleaned, lang):
                 continue
         end = after
         if declaration:
+            scopes = [(pos, _decl_generic_scope_end(cleaned, end, lang))]
+            if extension_scopes:
+                owner = re.match(r"(?:class|struct|enum|actor|protocol)\s+(\w+)", declarations[pos].group())
+                if owner:
+                    scopes.extend(extension_scopes.get(owner.group(1), ()))
             args = cleaned[pos + 1:end - 1]
             if lang == "rust":
                 args = re.sub(r"'\w+", "", args)
             for part in _decl_split_top(args):
                 bound = parameter.match(part)
                 if bound:
-                    params.add(bound.group(1).strip("`"))
+                    params.setdefault(bound.group(1).strip("`"), []).extend(scopes)
         for match in token.finditer(cleaned, pos + 1, end - 1):
             name = match.group().strip("`")
             if not name[:1].isupper():
@@ -7969,7 +8062,7 @@ def _decl_type_uses(code, lang):
     used_positions = set()
 
     def add(name, position, context):
-        if name in generic_params:
+        if any(start <= position < end for start, end in generic_params.get(name, ())):
             return
         if name in module_bindings:
             return
@@ -8452,6 +8545,7 @@ def _decl_scan(ctx):
         target: {lang: {} for lang in DECLARATIONS_LANGS} for target in targets
     }
     rust_use_aliases = {target: {} for target in targets}
+    kotlin_extensions = {target: {} for target in targets}
     # Kotlin functions are callables, not types: a `fun Name(` declaration resolves a call
     # `Name(..)` but never a type annotation `: Name`, and it carries no constructor labels.
     callables = {
@@ -8462,6 +8556,12 @@ def _decl_scan(ctx):
             if "/code-structures/" not in snippet.file:
                 continue
             for declaration in _decl_parse(snippet.text, snippet.lang):
+                if declaration.receiver:
+                    key = (declaration.receiver, declaration.name)
+                    extensions = kotlin_extensions[target]
+                    extensions[key] = extensions.get(key, False) or declaration.exported
+                    if not declaration.name[0].isupper():
+                        continue
                 table = callables if declaration.kind == "fun" else declarations
                 bucket = table[target][snippet.lang]
                 if snippet.lang == "rust" and declaration.kind == "typealias":
@@ -8645,10 +8745,17 @@ def _decl_scan(ctx):
                 types = visible.get(snippet.lang, {})
                 ancestors = list(_decl_ancestors(conformer.bases, types))
                 implemented = _decl_structured_members(ctx, snippet.file)
+                # More specific declarations replace ancestor defaults, even
+                # when another inheritance path reaches the same ancestor.
+                overridden = {}
+                for child in ancestors:
+                    if child.required:
+                        for base in _decl_ancestors(child.bases, types):
+                            overridden.setdefault(base.name, set()).update(child.required)
                 for parent in [conformer, *ancestors]:
                     if parent.kind in ("protocol", "interface"):
                         # A declaration of a requirement cannot also satisfy it.
-                        implemented.update(parent.defaults)
+                        implemented.update(parent.defaults - overridden.get(parent.name, set()))
                     else:
                         implemented.update((name, "method") for name in parent.funcs)
                         implemented.update((name, "property") for name in parent.fields)
@@ -8700,7 +8807,7 @@ def _decl_scan(ctx):
                 continue
             cleaned = _decl_clean(snippet.text, lang)
             name_pattern = _DECL_KOTLIN_TYPE_NAME if lang == "kotlin" else r"[A-Z]\w*"
-            for call in re.finditer(r"(?<![.\w`])(" + name_pattern + r")\s*(?:<[^<>\n]*>)?\s*\(", cleaned):
+            for call, open_paren in _decl_constructor_calls(cleaned, name_pattern):
                 position = call.start(1)
                 prefix = cleaned[max(0, position - 16):position]
                 if re.search(r"(?:\bfunc|\bfun|\bclass|\bstruct|\benum|\bprotocol|\binterface|\bobject|\btype)\s+$", prefix):
@@ -8715,9 +8822,9 @@ def _decl_scan(ctx):
                 if not declaration.inits or not any(labels for labels, _ in declaration.inits):
                     stats["k3_ctor_skipped"] += 1
                     continue
-                args, _ = _decl_balanced(cleaned, call.end() - 1)
+                args, _ = _decl_balanced(cleaned, open_paren)
                 words = []
-                for part in _decl_split_top(args):
+                for part in _decl_split_top(args, expressions=True):
                     part = part.strip()
                     if not part:
                         continue
@@ -8775,8 +8882,8 @@ def _decl_scan(ctx):
                         continue
                 else:
                     declaration = visible.get(lang, {}).get(type_name)
-                if (declaration is None or not declaration.complete
-                        or not declaration.concrete or not declaration.members):
+                if (declaration is None or not declaration.complete or not declaration.concrete
+                        or (not declaration.members and declaration.kind != "class")):
                     stats["k3_member_skipped"] += 1
                     continue
                 members = set(declaration.members) | set(declaration.cases)
@@ -8785,9 +8892,17 @@ def _decl_scan(ctx):
                     members |= parent.members
                     members.update(name for name, _ in parent.defaults)
                     is_view |= "View" in parent.bases
-                # SwiftUI supplies this modifier through a View extension.
-                if lang == "swift" and is_view and re.match(r"\s*\(", cleaned[access.end():]):
-                    members.add("environment")
+                if re.match(r"\s*\(", cleaned[access.end():]):
+                    # Extension calls do not implement interface requirements.
+                    if lang == "kotlin":
+                        key = (type_name, member)
+                        if key in kotlin_extensions[target] or any(
+                            kotlin_extensions.get(dep, {}).get(key) for dep in vis_targets
+                        ):
+                            members.add(member)
+                    elif is_view:
+                        # SwiftUI supplies this modifier through a View extension.
+                        members.add("environment")
                 if member in members or member in DECLARATIONS_UNIVERSAL_MEMBERS:
                     stats["k3_member_checked"] += 1
                     continue

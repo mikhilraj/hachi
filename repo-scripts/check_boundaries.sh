@@ -389,11 +389,18 @@ dependencies {
 EOF
 }
 
+self_test_export_api() {
+  self_test_add_file android/sdk/runtime/build.gradle.kts <<EOF
+dependencies { api(project(":sdk:$1:api")) }
+EOF
+}
+
 # Exercise each settings fragment against the same consumer of the feature API.
 self_test_public_api() {
   local diagnostic=":sdk:agent:api is not a public sdk project"
   if [ "$2" -eq 0 ]; then diagnostic="check-boundaries: OK"; fi
   self_test_new_case "settings-$ST_CASES"
+  self_test_export_api agent
   self_test_add_file android/settings.gradle.kts
   self_test_add_file android/app/build.gradle.kts <<'EOF'
 dependencies { implementation(project(":sdk:agent:api")) }
@@ -1746,8 +1753,16 @@ EOF
     "check-boundaries: OK" <<'EOF'
 dependencies {
     implementation(project(configuration = "default", path = ":sdk:kernel",))
+    implementation(project((":sdk:kernel")))
+    implementation(project(path = ((":sdk:kernel")), configuration = variant))
+    implementation(project(configuration = variant, path = ":sdk:runtime"))
     implementation(project(mapOf("path" to ":sdk:runtime", "configuration" to "default")))
 }
+EOF
+
+  self_test_one_file android/app/build.gradle.kts "grouping cannot hide a computed path" 1 \
+    "cannot derive the project(...) target" <<'EOF'
+dependencies { implementation(project((":sdk:kernel") + suffix)) }
 EOF
 
   self_test_new_case runtime-local-string
@@ -1907,6 +1922,19 @@ EOF
   self_test_seal
   self_test_run "an unlisted :sdk:shared:extra:api used by the app fails" 1 "not a public sdk project"
 
+  self_test_new_case gradle-private-feature
+  self_test_add_file android/settings.gradle.kts <<'EOF'
+include(":sdk:agent:api")
+EOF
+  self_test_add_file android/sdk/runtime/build.gradle.kts <<'EOF'
+dependencies { implementation(project(":sdk:agent:api")) }
+EOF
+  self_test_add_file android/app/build.gradle.kts <<'EOF'
+dependencies { implementation(project(":sdk:agent:api")) }
+EOF
+  self_test_seal
+  self_test_run "runtime implementation leaves an included feature private" 1 "not a public sdk project"
+
   self_test_new_case gradle-public-sdk
   self_test_add_file android/settings.gradle.kts <<'EOF'
 include(":sdk:kernel")
@@ -1920,6 +1948,7 @@ EOF
 dependencies {
     api(project(":sdk:kernel"))
     api(project(":sdk:agent:api"))
+    api(project(":sdk:device:api"))
     api(project(":sdk:shared:common:api"))
 }
 EOF
@@ -1955,14 +1984,10 @@ moduleLayers.forEach { (module, layers) ->
 }
 include(":app")
 EOF
-  self_test_add_file android/sdk/runtime/build.gradle.kts <<'EOF'
-dependencies {
-    api(project(":sdk:kernel"))
-}
-EOF
   self_test_add_file android/sdk/agent/api/build.gradle.kts <<'EOF'
 // fixture module
 EOF
+  self_test_export_api agent
   self_test_add_file android/app/build.gradle.kts <<'EOF'
 dependencies {
     implementation(project(":sdk:runtime"))
@@ -1984,17 +2009,13 @@ moduleLayers.forEach { (module, layers) ->
 }
 include(":app")
 EOF
-  self_test_add_file android/sdk/runtime/build.gradle.kts <<'EOF'
-dependencies {
-    api(project(":sdk:kernel"))
-}
-EOF
   self_test_add_file android/sdk/agent/api/build.gradle.kts <<'EOF'
 // fixture module
 EOF
   self_test_add_file android/sdk/ghost/api/build.gradle.kts <<'EOF'
 // fixture module
 EOF
+  self_test_export_api ghost
   self_test_add_file android/app/build.gradle.kts <<'EOF'
 dependencies {
     implementation(project(":sdk:ghost:api"))
@@ -2008,14 +2029,10 @@ EOF
   # in the C locale, so a non-UTF-8 byte in a comment cannot abort the moduleLayers expansion.
   self_test_new_case gradle-module-layers-api-whitespace
   self_test_add_file android/settings.gradle.kts < <(printf 'include(":sdk:kernel")\ninclude(":sdk:runtime")\n// caf\351\nval moduleLayers: Map<String, List<String>> = mapOf(\n    "agent" to listOf("domain", "api"),\n)\nmoduleLayers.forEach { (module, layers) ->\n    layers.forEach { layer -> include( ":sdk:$module:$layer" ) }\n}\ninclude(":app")\n')
-  self_test_add_file android/sdk/runtime/build.gradle.kts <<'EOF'
-dependencies {
-    api(project(":sdk:kernel"))
-}
-EOF
   self_test_add_file android/sdk/agent/api/build.gradle.kts <<'EOF'
 // fixture module
 EOF
+  self_test_export_api agent
   self_test_add_file android/app/build.gradle.kts <<'EOF'
 dependencies {
     implementation(project(":sdk:runtime"))
@@ -2045,6 +2062,7 @@ EOF
   self_test_add_file android/sdk/ghost/api/build.gradle.kts <<'EOF'
 // fixture module
 EOF
+  self_test_export_api ghost
   self_test_add_file android/app/build.gradle.kts <<'EOF'
 dependencies {
     implementation(project(":sdk:ghost:api"))
@@ -2076,6 +2094,7 @@ EOF
   self_test_add_file android/sdk/agent/api/build.gradle.kts <<'EOF'
 // fixture module
 EOF
+  self_test_export_api agent
   self_test_add_file android/app/build.gradle.kts <<'EOF'
 dependencies {
     implementation(project(":sdk:agent:api"))
@@ -2100,6 +2119,7 @@ EOF
   self_test_add_file android/sdk/agent/api/build.gradle.kts <<'EOF'
 // fixture module
 EOF
+  self_test_export_api agent
   self_test_add_file android/app/build.gradle.kts <<'EOF'
 dependencies {
     implementation(project(":sdk:agent:api"))
@@ -2124,6 +2144,7 @@ EOF
   self_test_add_file android/sdk/agent/api/build.gradle.kts <<'EOF'
 // fixture module
 EOF
+  self_test_export_api agent
   self_test_add_file android/app/build.gradle.kts <<'EOF'
 dependencies {
     implementation(project(":sdk:runtime"))
@@ -2146,6 +2167,7 @@ EOF
   self_test_add_file android/sdk/agent/api/build.gradle.kts <<'EOF'
 // fixture module
 EOF
+  self_test_export_api agent
   self_test_add_file android/app/build.gradle.kts <<'EOF'
 dependencies {
     implementation(project(":sdk:agent:api"))
@@ -2167,6 +2189,7 @@ EOF
   self_test_add_file android/sdk/agent/api/build.gradle.kts <<'EOF'
 // fixture module
 EOF
+  self_test_export_api agent
   self_test_add_file android/app/build.gradle.kts <<'EOF'
 dependencies {
     implementation(project(":sdk:agent:api"))
@@ -2189,6 +2212,7 @@ EOF
   self_test_add_file android/sdk/agent/api/build.gradle.kts <<'EOF'
 // fixture module
 EOF
+  self_test_export_api agent
   self_test_add_file android/app/build.gradle.kts <<'EOF'
 dependencies {
     implementation(project(":sdk:agent:api"))
@@ -2209,6 +2233,7 @@ EOF
   self_test_add_file android/sdk/agent/api/build.gradle.kts <<'EOF'
 // fixture module
 EOF
+  self_test_export_api agent
   self_test_add_file android/app/build.gradle.kts <<'EOF'
 dependencies {
     implementation(project(":sdk:agent:api"))
@@ -2233,6 +2258,7 @@ EOF
   self_test_add_file android/sdk/agent/api/build.gradle.kts <<'EOF'
 // fixture module
 EOF
+  self_test_export_api agent
   self_test_add_file android/app/build.gradle.kts <<'EOF'
 dependencies {
     implementation(project(":sdk:agent:api"))
@@ -2260,6 +2286,7 @@ EOF
   self_test_add_file android/sdk/agent/api/build.gradle.kts <<'EOF'
 // fixture module
 EOF
+  self_test_export_api agent
   self_test_add_file android/app/build.gradle.kts <<'EOF'
 dependencies {
     implementation(project(":sdk:agent:api"))
@@ -2284,6 +2311,7 @@ EOF
   self_test_add_file android/sdk/agent/api/build.gradle.kts <<'EOF'
 // fixture module
 EOF
+  self_test_export_api agent
   self_test_add_file android/app/build.gradle.kts <<'EOF'
 dependencies {
     implementation(project(":sdk:agent:api"))
@@ -2308,6 +2336,7 @@ EOF
   self_test_add_file android/sdk/agent/api/build.gradle.kts <<'EOF'
 // fixture module
 EOF
+  self_test_export_api agent
   self_test_add_file android/app/build.gradle.kts <<'EOF'
 dependencies {
     implementation(project(":sdk:agent:api"))
@@ -2333,6 +2362,7 @@ EOF
   self_test_add_file android/sdk/agent/api/build.gradle.kts <<'EOF'
 // fixture module
 EOF
+  self_test_export_api agent
   self_test_add_file android/app/build.gradle.kts <<'EOF'
 dependencies {
     implementation(project(":sdk:agent:api"))
@@ -2357,6 +2387,7 @@ EOF
   self_test_add_file android/sdk/agent/api/build.gradle.kts <<'EOF'
 // fixture module
 EOF
+  self_test_export_api agent
   self_test_add_file android/app/build.gradle.kts <<'EOF'
 dependencies {
     implementation(project(":sdk:agent:api"))
@@ -2381,6 +2412,7 @@ EOF
   self_test_add_file android/sdk/agent/api/build.gradle.kts <<'EOF'
 // fixture module
 EOF
+  self_test_export_api agent
   self_test_add_file android/app/build.gradle.kts <<'EOF'
 dependencies {
     implementation(project(":sdk:agent:api"))
@@ -2407,6 +2439,7 @@ EOF
   self_test_add_file android/sdk/agent/api/build.gradle.kts <<'EOF'
 // fixture module
 EOF
+  self_test_export_api agent
   self_test_add_file android/app/build.gradle.kts <<'EOF'
 dependencies {
     implementation(project(":sdk:agent:api"))
@@ -2434,6 +2467,7 @@ EOF
   self_test_add_file android/sdk/agent/api/build.gradle.kts <<'EOF'
 // fixture module
 EOF
+  self_test_export_api agent
   self_test_add_file android/app/build.gradle.kts <<'EOF'
 dependencies {
     implementation(project(":sdk:agent:api"))
@@ -2464,6 +2498,7 @@ EOF
   self_test_add_file android/sdk/agent/api/build.gradle.kts <<'EOF'
 // fixture module
 EOF
+  self_test_export_api agent
   self_test_add_file android/app/build.gradle.kts <<'EOF'
 dependencies {
     implementation(project(":sdk:runtime"))
@@ -2493,6 +2528,7 @@ EOF
   self_test_add_file android/sdk/auth/api/build.gradle.kts <<'EOF'
 // fixture module
 EOF
+  self_test_export_api auth
   self_test_add_file android/app/build.gradle.kts <<'EOF'
 dependencies {
     implementation(project(":sdk:auth:api"))
@@ -2505,6 +2541,14 @@ EOF
   self_test_one_file android/settings.gradle.kts "a relative include cannot hide a flat SDK project" 1 \
     "project :sdk:shared:ffi lacks a valid DDD layer suffix" <<'EOF'
 include("sdk:shared:ffi")
+EOF
+  self_test_one_file android/settings.gradle.kts "nested blocks cannot hide flat projects" 1 \
+    "project :sdk:shared:ffi lacks a valid DDD layer suffix" <<'EOF'
+if (true) { include(":sdk:shared:ffi") }
+EOF
+  self_test_public_api "nested settings includes register exported projects" 0 <<'EOF'
+if (enabled) { run { include(":sdk:agent:api") } }
+fileTree("sources") { if (enabled) { include(":sdk:shared:ffi") } }
 EOF
   self_test_public_api "a relative project include registers the public API" 0 <<'EOF'
 include("sdk:agent:api")
@@ -2597,6 +2641,7 @@ EOF
   self_test_add_file android/sdk/ghost/api/build.gradle.kts <<'EOF'
 // fixture module
 EOF
+  self_test_export_api ghost
   self_test_add_file android/app/build.gradle.kts <<'EOF'
 dependencies {
     implementation(project(":sdk:ghost:api"))
@@ -2960,6 +3005,22 @@ EOF
 dependencies { implementation(project(":sdk:shared:$st_variant")) }
 EOF
   done
+
+  for st_variant in common:infrastructure core:application; do
+    self_test_one_file android/sdk/agent/infrastructure/build.gradle.kts "feature infrastructure rejects shared:$st_variant" 1 \
+      ":sdk:agent:infrastructure may not depend on :sdk:shared:$st_variant" <<EOF
+dependencies { implementation(project(":sdk:shared:$st_variant")) }
+EOF
+  done
+  self_test_one_file android/sdk/agent/infrastructure/build.gradle.kts "feature infrastructure uses allowed peers" 0 \
+    "check-boundaries: OK" <<'EOF'
+dependencies {
+    implementation(project(":sdk:agent:application"))
+    implementation(project(":sdk:shared:core:domain"))
+    implementation(project(":sdk:shared:gate:domain"))
+    implementation(project(":sdk:shared:observability:infrastructure"))
+}
+EOF
 
   local shared_edge shared_src shared_dep
   for shared_edge in common/api:core:application common/infrastructure:core:domain \
@@ -7210,7 +7271,7 @@ gradle_project_decls() {
     # A project path must be a complete literal. Accept positional arguments,
     # named arguments and Gradle maps, including an optional configuration.
     # Never turn part of a computed expression into a public SDK project.
-    function project_path(call,   args, key, value, path, configuration) {
+    function project_path(call,   args, key, value, path, configuration, groups) {
       args = trim(substr(call, 2, length(call)-2))
       sub(/,[[:space:]]*$/, "", args)
       if (match(args, /^mapOf[[:space:]]*\(/)) {
@@ -7225,9 +7286,14 @@ gradle_project_decls() {
           key = (substr(args, 1, RLENGTH) ~ /path/ ? "path" : "configuration")
           args = trim(substr(args, RLENGTH+1))
         }
-        if (!match(args, /^("[^"$\\]*"|\047[^\047$\\]*\047)/)) return ""
-        value = substr(args, 2, RLENGTH-2)
+        groups = 0
+        while (sub(/^\([[:space:]]*/, "", args)) groups++
+        if (match(args, /^("[^"$\\]*"|\047[^\047$\\]*\047)/)) {
+          value = substr(args, 2, RLENGTH-2)
+        } else if (key != "configuration" || !match(args, /^[A-Za-z_][A-Za-z0-9_]*/)) return ""
         args = trim(substr(args, RLENGTH+1))
+        while (groups-- > 0)
+          if (!sub(/^\)[[:space:]]*/, "", args)) return ""
         if (key == "path") {
           if (path != "" || value !~ /^:[^[:cntrl:]]+$/) return ""
           path = value
@@ -8489,6 +8555,19 @@ if is_tracked "$GRADLE_SETTINGS" && [ -f "$GRADLE_SETTINGS" ]; then
                !shadows(inner, at, "layer") && !shadows(inner, at, "module")
     }
 
+    # Control flow preserves the settings receiver. File patterns in a
+    # fileTree or copy spec belong to that receiver, even inside a nested if.
+    function settings_include(at,   scope, head) {
+        if (word[at-1] == ".") return word[at-2] == "settings" && word[at-3] != "."
+        for (scope = parent[at]; scope; scope = parent[scope]) {
+            if (word[scope] != "{") continue
+            head = scope - 1
+            if (word[head] == ")") head = parent[head] - 1
+            if (word[head] ~ /^(fileTree|zipTree|tarTree|copy|copySpec|from|patternSet)$/) return 0
+        }
+        return 1
+    }
+
     function read_include(open_at,   i, end_at, key) {
         for (i = open_at+1; i < closing[open_at]; i = end_at+1) {
             end_at = arg_end(i, closing[open_at])
@@ -8513,8 +8592,7 @@ if is_tracked "$GRADLE_SETTINGS" && [ -f "$GRADLE_SETTINGS" ]; then
             }
             # A file tree and other DSL receivers have their own include methods.
             if (word[at] != "include" || word[at+1] != "(") continue
-            if (word[at-1] == "." && (word[at-2] != "settings" || word[at-3] == ".")) continue
-            if (!parent[at] || expands_modules(at)) read_include(at+1)
+            if (settings_include(at)) read_include(at+1)
         }
     }
   ' "$GRADLE_SETTINGS" > "$TMP/gradle_scan"
@@ -8647,10 +8725,8 @@ is_test_cfg() {
   return 1
 }
 
-# The public :sdk:* set the app may use: :sdk:runtime's sanctioned api(project(...)) calls (the same
-# scanner carries an api configuration across lines; internal SDK projects are never whitelisted),
-# the fixed :sdk:kernel, :sdk:shared:common:api, the literal :sdk:{module}:api includes and the
-# :api projects the moduleLayers map actually expands (N-7, S-68).
+# Settings register feature projects. Only runtime API dependencies export them to the app.
+cat "$TMP/gradle_literals" "$TMP/gradle_api_expanded" > "$TMP/gradle_includes"
 : > "$TMP/public_sdk"
 RUNTIME_BUILD="android/sdk/runtime/build.gradle.kts"
 is_tracked "$RUNTIME_BUILD" || RUNTIME_BUILD="android/sdk/runtime/build.gradle"
@@ -8663,6 +8739,9 @@ if is_tracked "$RUNTIME_BUILD" && [ -f "$RUNTIME_BUILD" ]; then
     fi
     case "$proj" in
       :sdk:*)
+        if [[ "$proj" =~ ^:sdk:[^:]+:api$ ]] && ! grep -Fxq -- "$proj" "$TMP/gradle_includes"; then
+          continue
+        fi
         if ! is_sdk_internal_proj "$proj"; then
           printf '%s\n' "$proj" >> "$TMP/public_sdk"
         fi
@@ -8671,13 +8750,6 @@ if is_tracked "$RUNTIME_BUILD" && [ -f "$RUNTIME_BUILD" ]; then
   done < "$TMP/runtime_decls"
 fi
 printf '%s\n' ':sdk:kernel' ':sdk:runtime' ':sdk:shared:common:api' >> "$TMP/public_sdk"
-cat "$TMP/gradle_literals" "$TMP/gradle_api_expanded" > "$TMP/gradle_includes"
-while IFS= read -r proj; do
-  [ -n "$proj" ] || continue
-  if [[ "$proj" =~ ^:sdk:([^:]+):api$ ]] && ! is_reserved_sdk_mod "${BASH_REMATCH[1]}"; then
-    printf '%s\n' "$proj" >> "$TMP/public_sdk"
-  fi
-done < "$TMP/gradle_includes"
 sort -u -o "$TMP/public_sdk" "$TMP/public_sdk"
 
 # S-68: every :sdk:* Gradle project must be one of the 5 fixed projects
@@ -8832,6 +8904,14 @@ while IFS=$'\t' read -r src_proj file; do
               violation "$file:$lineno: shared SDK project $src_proj may not depend on $proj"
             fi
             continue
+          fi
+          # Feature adapters may use only these shared contracts and observability.
+          if [[ "$src_proj" =~ ^:sdk:[^:]+:infrastructure$ && "$proj" == :sdk:shared:* ]]; then
+            case "$proj" in
+              :sdk:shared:core:domain|:sdk:shared:gate:domain|:sdk:shared:observability:domain|\
+              :sdk:shared:observability:application|:sdk:shared:observability:infrastructure) ;;
+              *) violation "$file:$lineno: $src_proj may not depend on $proj" ;;
+            esac
           fi
           # A feature API has a narrower set of peers than the general layer matrix.
           if [[ "$src_proj" =~ ^:sdk:[^:]+:api$ ]]; then

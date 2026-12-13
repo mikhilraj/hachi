@@ -78,8 +78,8 @@ PRESERVED = (
 SKIP_FILES = frozenset(("REASONIX.md",) + PRESERVED)
 SKIP_DIRS = frozenset((".git", ".reasonix", "__pycache__"))
 
-BOUNDARY = r"(?<![A-Za-z0-9_./-])"
-FILE_END = r"(?![\w/-]|\.[\w.-])"
+BOUNDARY = r"(?<![\w./+~-])"
+FILE_END = r"""(?=$|[\s`'")\]}>:;,!?#]|\.(?=\s|$))"""
 SENTINEL = "\x00MIGRATE_PRESERVE_%d\x00"
 
 
