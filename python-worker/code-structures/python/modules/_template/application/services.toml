@@ -431,7 +431,7 @@ class MediaSessionService:
         # before any attempt (still waiting for the leg's open call) leaves the late leg to
         # the caller that opened it (L-127(4)). Clears with _shutdown_exhausted.
         self._shutdown_attempted: set[tuple[_Leg, MediaSessionId]] = set()
-        # The last shutdown generation that attempted each still-tracked leg. A racing stop
+        # The last shutdown generation that attempted each still-tracked leg. A start or stop
         # keeps that outcome even if its cancellation cleanup runs after shutdown returns.
         # A later caller can retry the leg. A successful release removes its entry (L-127(4)).
         self._shutdown_handled: dict[tuple[_Leg, MediaSessionId], int] = {}
@@ -591,7 +591,11 @@ class MediaSessionService:
         Raises:
             PortError: the media attach or the speech start failed, after the failure cleanup.
         """
-        live = await self._open_legs(session=session, stream_url=stream_url, now_ms=now_ms)
+        # A shutdown can finish while either an open call or the opened delivery is pending.
+        handled_from = self._release_boundary()
+        live = await self._open_legs(
+            session=session, stream_url=stream_url, now_ms=now_ms, handled_from=handled_from
+        )
         if live.state in TERMINAL_STATES:
             return live
         opened_task = self._track_lifecycle(
@@ -608,8 +612,19 @@ class MediaSessionService:
             await self._wait_lifecycle(opened_task)
         except asyncio.CancelledError:
             opened_task.cancel()
-            await asyncio.gather(opened_task, return_exceptions=True)
-            await self._fail_session(session)
+            # No relay has started. Fail now and let both legs release while opened unwinds.
+            failed, delivery = self._mark_failed(live)
+            cleanup = asyncio.create_task(
+                self._release_failed(failed, delivery, handled_from=handled_from)
+            )
+            try:
+                await asyncio.gather(opened_task, return_exceptions=True)
+            finally:
+                # Further cancellation must not cut the release between speech and media.
+                while not cleanup.done():
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await asyncio.wait((cleanup,))
+                cleanup.result()
             raise
         # A retried start returned above, so this line fires only when this call opened a session.
         log_event(
@@ -964,6 +979,7 @@ class MediaSessionService:
         session: MediaSession,
         stream_url: str,
         now_ms: int,
+        handled_from: int,
     ) -> MediaSession:
         """Attaches media then speech, releasing late legs on stop race or failure.
 
@@ -975,6 +991,7 @@ class MediaSessionService:
             session: The STARTING session start_session registered and retains.
             stream_url: The telephony media endpoint the media leg attaches to.
             now_ms: The clock reading that stamped the registration.
+            handled_from: The first shutdown generation overlapping this start.
 
         Returns:
             The LIVE view, or the terminal view of a stop that won the race (L-127(2)).
@@ -1002,8 +1019,8 @@ class MediaSessionService:
                 return terminal
             live = self._registry.activate(session_id=media_session_id, at_ms=now_ms)
         except asyncio.CancelledError:
-            # L-126(3): a cancelled start still releases whatever it attached, then propagates.
-            await self._fail_session(session)
+            # Release an opening leg even if shutdown already tried to release the other leg.
+            await self._fail_session(session, handled_from=handled_from)
             raise
         except Exception:  # sanctioned start cleanup (L-126(3))
             terminal = await self._release_if_terminal(session, late_leg=opening_leg)
@@ -1012,7 +1029,7 @@ class MediaSessionService:
                 return terminal
             # L-126(3): release every tracked leg, mark FAILED and emit failed; the slot frees
             # once no leg is left unreleased.
-            await self._fail_session(session)
+            await self._fail_session(session, handled_from=handled_from)
             raise
         else:
             return live
@@ -1168,7 +1185,7 @@ class MediaSessionService:
         Args:
             session: The session to fail; its record is stored or retained.
             release_error: A release failure the caller already met; no release is retried then.
-            handled_from: The stop's shutdown boundary, or None for a new release.
+            handled_from: The caller's shutdown boundary, or None for a new release.
 
         Returns:
             The FAILED view, or the terminal view the session already had.
@@ -1226,7 +1243,7 @@ class MediaSessionService:
             failed: The failed view.
             delivery: The failed delivery its transition started, or None when it had none.
             release_error: A release failure the caller already met; no release is retried.
-            handled_from: The stop's shutdown boundary, or None for a new release.
+            handled_from: The caller's shutdown boundary, or None for a new release.
         """
         if release_error is None:
             with contextlib.suppress(PortError):
