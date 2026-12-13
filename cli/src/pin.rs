@@ -962,37 +962,55 @@ pub(crate) fn atomic_write_in(dir: &Dir, name: &str, bytes: &[u8]) -> Result<()>
     atomic_copy_in(dir, name, &mut &*bytes)
 }
 
-/// [`atomic_write_in`] that also returns the written file's identity, taken from its staging
-/// file descriptor before the staged file is renamed into place (see
-/// [`atomic_copy_in_with_identity`]).
-pub(crate) fn atomic_write_in_with_identity(
-    dir: &Dir,
-    name: &str,
-    bytes: &[u8],
-) -> Result<EntryIdentity> {
-    atomic_copy_in_with_identity(dir, name, &mut &*bytes)
-}
-
-/// [`atomic_write_in`] with the new contents streamed from `source` through a fixed-size buffer,
-/// so a large file is never held in memory whole. When reading `source` fails, nothing is
-/// replaced or created.
+/// [`atomic_write_in`] with the new contents streamed from `source` through a fixed-size buffer.
 pub(crate) fn atomic_copy_in(dir: &Dir, name: &str, source: &mut dyn Read) -> Result<()> {
-    atomic_write_with(dir, name, source, &access::copy).map(|_| ())
+    atomic_write_with(dir, name, source, &access::copy, Publication::Normal).map(|_| ())
 }
 
-/// [`atomic_copy_in`] that also returns the written file's identity.
-///
-/// The identity comes from the staging file's own descriptor, read before the atomic rename
-/// that publishes it: a rename keeps the staged file's identity, so the value returned names
-/// exactly the file this call wrote. Looking the destination up by name after publication
-/// could instead name a file another writer put there in between, and a caller recording that
-/// identity (an init journal, say) would then vouch for the other writer's file.
-pub(crate) fn atomic_copy_in_with_identity(
+/// A durable marker must reach disk before a journaled file becomes visible. Both require
+/// an atomic rename: an exclusive copy would publish a different inode before it was ready.
+pub(crate) enum Publication<'a> {
+    Normal,
+    Durable,
+    Journaled(&'a mut dyn FnMut(EntryIdentity) -> Result<()>),
+}
+
+impl Publication<'_> {
+    fn prepare(&mut self, staged: &File, path: &Path) -> Result<EntryIdentity> {
+        let identity = dir::file_identity(staged).map_err(|e| HachiError::io(path, e))?;
+        match self {
+            Self::Normal => {}
+            Self::Durable => staged.sync_all().map_err(|e| HachiError::io(path, e))?,
+            Self::Journaled(record) => record(identity)?,
+        }
+        Ok(identity)
+    }
+}
+
+/// Publish a staged file under its descriptor's identity. For durable writes also persist
+/// the rename through the held directory on Unix.
+pub(crate) fn publish_in(
     dir: &Dir,
     name: &str,
     source: &mut dyn Read,
+    replace: bool,
+    publication: Publication<'_>,
 ) -> Result<EntryIdentity> {
-    atomic_write_with(dir, name, source, &access::copy)
+    #[cfg(unix)]
+    let durable = matches!(publication, Publication::Durable);
+    let identity = if replace {
+        atomic_write_with(dir, name, source, &access::copy, publication)?
+    } else {
+        create_new_in_with_identity(dir, name, source, publication)?
+    };
+    #[cfg(unix)]
+    if durable {
+        dir.as_fd()
+            .try_clone_to_owned()
+            .and_then(|fd| File::from(fd).sync_all())
+            .map_err(|e| HachiError::io(dir.path(), e))?;
+    }
+    Ok(identity)
 }
 
 /// What the replacement is called inside its private staging directory.
@@ -1008,16 +1026,17 @@ pub(crate) fn make_private(dir: &Dir) -> Result<()> {
 
 /// [`atomic_write_in`] with the original's access control given to the replacement by
 /// `keep_access(original, replacement)` (injectable for tests), returning the written file's
-/// staging identity (see [`atomic_copy_in_with_identity`]).
+/// staging identity (see [`publish_in`]).
 fn atomic_write_with(
     dir: &Dir,
     name: &str,
     source: &mut dyn Read,
     keep_access: &dyn Fn(&File, &File) -> io::Result<()>,
+    publication: Publication<'_>,
 ) -> Result<EntryIdentity> {
     let path = dir.path().join(name);
     let original = match dir.kind(name)? {
-        None => return create_new_in_with_identity(dir, name, source),
+        None => return create_new_in_with_identity(dir, name, source, publication),
         Some(EntryKind::Symlink) => return Err(symlink_refused(&path)),
         Some(EntryKind::File) => dir.open_file(name)?.map(|(file, _)| file),
         Some(_) => None,
@@ -1030,7 +1049,15 @@ fn atomic_write_with(
     })?;
     let stage_name = temp_name("stage");
     let stage = dir.create_dir(&stage_name, true)?;
-    let replaced = stage_and_replace(dir, name, &stage, source, original, keep_access);
+    let replaced = stage_and_replace(
+        dir,
+        name,
+        &stage,
+        source,
+        original,
+        keep_access,
+        publication,
+    );
     if replaced.is_err() {
         let _ = stage.remove_file(STAGED_NAME);
     }
@@ -1056,6 +1083,7 @@ fn stage_and_replace(
     source: &mut dyn Read,
     original: File,
     keep_access: &dyn Fn(&File, &File) -> io::Result<()>,
+    mut publication: Publication<'_>,
 ) -> Result<EntryIdentity> {
     let path = dir.path().join(name);
     make_private(stage)?;
@@ -1074,7 +1102,7 @@ fn stage_and_replace(
         })?;
         // Before publication, from the staging descriptor itself: the rename below keeps this
         // identity, so it names the file this call wrote and no later replacement of `name`.
-        dir::file_identity(&staged).map_err(|e| HachiError::io(&staged_path, e))?
+        publication.prepare(&staged, &staged_path)?
     };
     // Checked again right before the rename, so a symlink put there meanwhile is refused cleanly.
     if dir.kind(name)? == Some(EntryKind::Symlink) {
@@ -1092,22 +1120,23 @@ fn stage_and_replace(
 /// (exFAT on macOS, for example) gets `name` created exclusively instead, which every file system
 /// can do, and the staged bytes copied into it: a reader may then find the file before it is
 /// complete, but nothing is ever replaced. Either way an entry at `name`, even one created after
-/// the caller looked, is refused with [`HachiError::AlreadyExists`] and left exactly as it is, and
-/// a failed write leaves neither the temporary file nor a partial `name` behind.
+/// the caller looked, is refused with [`HachiError::AlreadyExists`] and left exactly as it is.
+/// A staging failure creates no destination. A failed exclusive copy can leave a partial file.
 pub(crate) fn create_new_in(dir: &Dir, name: &str, source: &mut dyn Read) -> Result<()> {
-    create_new_in_with_identity(dir, name, source).map(|_| ())
+    create_new_in_with_identity(dir, name, source, Publication::Normal).map(|_| ())
 }
 
 /// [`create_new_in`] that also returns the written file's identity, taken from its staging file
 /// descriptor before the no-replace rename publishes it (see
-/// [`atomic_copy_in_with_identity`]). On the exclusive-create path the identity comes from the
+/// [`publish_in`]). On the exclusive-create path the identity comes from the
 /// created file's own descriptor, which no rename follows.
-pub(crate) fn create_new_in_with_identity(
+fn create_new_in_with_identity(
     dir: &Dir,
     name: &str,
     source: &mut dyn Read,
+    publication: Publication<'_>,
 ) -> Result<EntryIdentity> {
-    create_new_with(dir, name, source, &|dir, from, to| {
+    create_new_with(dir, name, source, publication, &|dir, from, to| {
         dir.rename_new(from, dir, to)
     })
 }
@@ -1118,31 +1147,35 @@ fn create_new_with(
     dir: &Dir,
     name: &str,
     source: &mut dyn Read,
+    mut publication: Publication<'_>,
     rename_new: &dyn Fn(&Dir, &str, &str) -> Result<()>,
 ) -> Result<EntryIdentity> {
     let tmp = temp_name("tmp");
+    let path = dir.path().join(&tmp);
     let staged_identity = {
         let mut staged = dir.create_file(&tmp, false)?;
-        let written = io::copy(source, &mut staged)
+        io::copy(source, &mut staged)
             .and_then(|_| staged.flush())
-            .map_err(|e| HachiError::io(dir.path().join(&tmp), e));
-        match written {
-            Ok(()) => match dir::file_identity(&staged) {
-                Ok(identity) => Ok(identity),
-                Err(err) => Err(HachiError::io(dir.path().join(&tmp), err)),
-            },
-            Err(err) => Err(err),
+            .map_err(|e| HachiError::io(&path, e))
+            .and_then(|()| publication.prepare(&staged, &path))
+    };
+    let identity = match staged_identity {
+        Ok(identity) => identity,
+        Err(err) => {
+            let _ = dir.remove_file(&tmp);
+            return Err(err);
         }
     };
-    let published =
-        match staged_identity.and_then(|identity| rename_new(dir, &tmp, name).map(|()| identity)) {
-            // The temporary file is `name` now, still under its staging identity.
-            Ok(identity) => return Ok(identity),
-            Err(HachiError::Io { source, .. }) if source.kind() == io::ErrorKind::Unsupported => {
-                copy_into_new(dir, &tmp, name)
-            }
-            Err(err) => Err(err),
-        };
+    let published = match rename_new(dir, &tmp, name) {
+        Ok(()) => return Ok(identity),
+        Err(HachiError::Io { source, .. })
+            if source.kind() == io::ErrorKind::Unsupported
+                && matches!(publication, Publication::Normal) =>
+        {
+            copy_into_new(dir, &tmp, name)
+        }
+        Err(err) => Err(err),
+    };
     let _ = dir.remove_file(&tmp);
     published.map_err(|err| match err {
         HachiError::Io { source, .. } if source.kind() == io::ErrorKind::AlreadyExists => {
@@ -1158,46 +1191,39 @@ fn create_new_with(
 /// Copy the staged file `staged` of `dir` into its entry `name`, created exclusively, for a file
 /// system that cannot rename without replacing (see [`create_new_in`]), returning the created
 /// file's identity from its own descriptor. An entry already there is an error of kind
-/// `AlreadyExists`. A failed copy removes the entry again, while it is still the file this call
-/// created.
+/// `AlreadyExists`.
 fn copy_into_new(dir: &Dir, staged: &str, name: &str) -> Result<EntryIdentity> {
-    let dest = dir.path().join(name);
     let (mut source, _) = dir.open_file(staged)?.ok_or_else(|| {
         HachiError::io(
             dir.path().join(staged),
             io::Error::new(io::ErrorKind::NotFound, "the staged file disappeared"),
         )
     })?;
-    let mut file = dir.create_file(name, false)?;
-    if let Err(err) = io::copy(&mut source, &mut file).and_then(|_| file.flush()) {
-        if still_names(&dest, &file) {
-            let _ = dir.remove_file(name);
-        }
-        return Err(HachiError::io(&dest, err));
-    }
-    dir::file_identity(&file).map_err(|e| HachiError::io(&dest, e))
+    copy_exclusively(dir, name, &mut source)
 }
 
-/// Whether `path` still names the open `file` (the same device and inode), looked at without
-/// following a symlink; assumed off Unix, where this cannot be told.
-fn still_names(path: &Path, file: &File) -> bool {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        match (fs::symlink_metadata(path), file.metadata()) {
-            (Ok(named), Ok(opened)) => (named.dev(), named.ino()) == (opened.dev(), opened.ino()),
-            _ => false,
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = (path, file);
-        true
-    }
+/// Never unlink `name` on failure. Another writer can replace it between an identity check
+/// and removal, or edit the same file in place.
+fn copy_exclusively(dir: &Dir, name: &str, source: &mut impl Read) -> Result<EntryIdentity> {
+    let mut file = dir.create_file(name, false)?;
+    io::copy(source, &mut file)
+        .and_then(|_| file.flush())
+        .map_err(|err| {
+            HachiError::io(
+                dir.path().join(name),
+                io::Error::new(
+                    err.kind(),
+                    format!(
+                        "{err}. The destination may be incomplete. Inspect it before retrying."
+                    ),
+                ),
+            )
+        })?;
+    dir::file_identity(&file).map_err(|e| HachiError::io(dir.path().join(name), e))
 }
 
 /// A unique name for a temporary entry: `.hachi-<label>-<pid>-<seq>-<nanos>`.
-fn temp_name(label: &str) -> String {
+pub(crate) fn temp_name(label: &str) -> String {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -1911,8 +1937,14 @@ channel = "#releases"
             ))
         };
         let held = Dir::open(&dir).expect("open");
-        let err = atomic_write_with(&held, "hachi.toml", &mut &b"replacement"[..], &refuse)
-            .expect_err("refused");
+        let err = atomic_write_with(
+            &held,
+            "hachi.toml",
+            &mut &b"replacement"[..],
+            &refuse,
+            Publication::Normal,
+        )
+        .expect_err("refused");
         assert!(err.to_string().contains("same owner"), "{err}");
         assert!(err.to_string().contains("left unchanged"), "{err}");
         assert_eq!(fs::read_to_string(&path).expect("read"), "original");
@@ -1922,7 +1954,14 @@ channel = "#releases"
             "no staging directory or temporary file is left"
         );
         // A new file needs no access control from anywhere.
-        atomic_write_with(&held, "new.toml", &mut &b"new"[..], &refuse).expect("create");
+        atomic_write_with(
+            &held,
+            "new.toml",
+            &mut &b"new"[..],
+            &refuse,
+            Publication::Normal,
+        )
+        .expect("create");
         fs::remove_dir_all(&dir).expect("cleanup");
     }
 
@@ -2048,8 +2087,14 @@ channel = "#releases"
             drop(staged);
             dir.rename_new(from, dir, to)
         };
-        let created = create_new_with(&held, "created.toml", &mut &b"mine"[..], &observing)
-            .expect("a free name");
+        let created = create_new_with(
+            &held,
+            "created.toml",
+            &mut &b"mine"[..],
+            Publication::Normal,
+            &observing,
+        )
+        .expect("a free name");
         assert_eq!(Some(created), seen_before_rename.get());
         assert_eq!(
             held.file_identity("created.toml")
@@ -2071,8 +2116,14 @@ channel = "#releases"
         assert_ne!(adopted, created, "the replacement was adopted as ours");
         // A replacing write keeps the same promise through its private staging directory.
         fs::write(dir.join("replaced.toml"), b"old").expect("write original");
-        let replaced =
-            atomic_write_in_with_identity(&held, "replaced.toml", b"new").expect("replace");
+        let replaced = publish_in(
+            &held,
+            "replaced.toml",
+            &mut &b"new"[..],
+            true,
+            Publication::Durable,
+        )
+        .expect("replace");
         assert_eq!(
             held.file_identity("replaced.toml")
                 .expect("identity")
@@ -2122,7 +2173,7 @@ channel = "#releases"
         ];
         for (label, rename) in renames {
             let name = format!("{}.toml", label.replace(' ', "-"));
-            let err = create_new_with(&held, &name, &mut &b"mine"[..], rename)
+            let err = create_new_with(&held, &name, &mut &b"mine"[..], Publication::Normal, rename)
                 .expect_err("a file appeared");
             assert!(
                 matches!(err, HachiError::AlreadyExists(_)),
@@ -2135,8 +2186,29 @@ channel = "#releases"
             );
         }
 
+        // A journaled staging identity cannot be transferred by exclusive copying.
+        let err = create_new_with(
+            &held,
+            "journaled.toml",
+            &mut &b"mine"[..],
+            Publication::Journaled(&mut |_| Ok(())),
+            &unsupported,
+        )
+        .expect_err("an atomic rename is required");
+        assert!(
+            matches!(err, HachiError::Io { source, .. } if source.kind() == io::ErrorKind::Unsupported)
+        );
+        assert!(!dir.join("journaled.toml").exists());
+
         // Without a way to rename without replacing, a free name is created exclusively in place.
-        create_new_with(&held, "free.toml", &mut &b"mine"[..], &unsupported).expect("free");
+        create_new_with(
+            &held,
+            "free.toml",
+            &mut &b"mine"[..],
+            Publication::Normal,
+            &unsupported,
+        )
+        .expect("free");
         assert_eq!(
             fs::read_to_string(dir.join("free.toml")).expect("read"),
             "mine"
@@ -2146,8 +2218,14 @@ channel = "#releases"
             // A symlink there is refused, never followed.
             std::os::unix::fs::symlink(dir.join("outside.toml"), dir.join("link.toml"))
                 .expect("symlink");
-            let err = create_new_with(&held, "link.toml", &mut &b"mine"[..], &unsupported)
-                .expect_err("a symlink");
+            let err = create_new_with(
+                &held,
+                "link.toml",
+                &mut &b"mine"[..],
+                Publication::Normal,
+                &unsupported,
+            )
+            .expect_err("a symlink");
             assert!(matches!(err, HachiError::AlreadyExists(_)), "{err}");
             assert!(
                 !dir.join("outside.toml").exists(),
@@ -2157,11 +2235,49 @@ channel = "#releases"
         }
         // A failed read creates nothing, and no temporary file is left behind either way.
         let mut failing = io::Read::chain(&b"partial"[..], FailingReader);
-        create_new_with(&held, "never.toml", &mut failing, &unsupported).expect_err("failed read");
+        create_new_with(
+            &held,
+            "never.toml",
+            &mut failing,
+            Publication::Normal,
+            &unsupported,
+        )
+        .expect_err("failed read");
         assert_eq!(
             entries(&dir),
             ["free.toml", "racing-without-a-way.toml", "racing.toml"]
         );
+        fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    #[test]
+    fn a_failed_exclusive_copy_leaves_the_destination_in_place() {
+        let dir = scratch("exclusive-copy");
+        let held = Dir::open(&dir).expect("open");
+        let mut failing = io::Read::chain(&b"partial"[..], FailingReader);
+        let err = copy_exclusively(&held, "partial", &mut failing).expect_err("failed copy");
+        assert!(err.to_string().contains("the source failed"), "{err}");
+        assert_eq!(
+            fs::read(dir.join("partial")).expect("partial file"),
+            b"partial"
+        );
+
+        // Even a matching file identity cannot establish ownership of an in-place edit.
+        struct EditThenFail<'a>(&'a Path);
+        impl Read for EditThenFail<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                fs::write(self.0, b"editor's save").expect("edit the open file");
+                FailingReader.read(buf)
+            }
+        }
+        let dest = held.path().join("edited");
+        let err = copy_exclusively(&held, "edited", &mut EditThenFail(&dest))
+            .expect_err("failed copy after edit");
+        assert!(
+            matches!(&err, HachiError::Io { path, .. } if path == &dest),
+            "{err}"
+        );
+        assert_eq!(fs::read(&dest).expect("edited file"), b"editor's save");
         fs::remove_dir_all(&dir).expect("cleanup");
     }
 
@@ -2336,7 +2452,14 @@ channel = "#releases"
             checked.set(true);
             access::copy(original, replacement)
         };
-        atomic_write_with(&held, "plain.toml", &mut &b"after"[..], &inspect).expect("replace");
+        atomic_write_with(
+            &held,
+            "plain.toml",
+            &mut &b"after"[..],
+            &inspect,
+            Publication::Normal,
+        )
+        .expect("replace");
         assert!(checked.get(), "the replacement was never staged");
         assert_eq!(fs::read_to_string(&plain).expect("read"), "after");
         assert!(
@@ -2385,7 +2508,14 @@ channel = "#releases"
             );
             access::copy(original, replacement)
         };
-        atomic_write_with(&held, "hachi.toml", &mut &b"after"[..], &inspect).expect("replace");
+        atomic_write_with(
+            &held,
+            "hachi.toml",
+            &mut &b"after"[..],
+            &inspect,
+            Publication::Normal,
+        )
+        .expect("replace");
         assert_eq!(fs::read_to_string(&path).expect("read"), "after");
         assert_eq!(
             fs::metadata(&path).expect("stat").permissions().mode() & 0o7777,

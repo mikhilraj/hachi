@@ -1,3 +1,4 @@
+use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -149,7 +150,7 @@ fn main() -> ExitCode {
     match result {
         Ok(code) => to_exit_code(code),
         Err(err) => {
-            eprintln!("hachi: {err}");
+            let _ = writeln!(io::stderr(), "hachi: {err}");
             to_exit_code(err.exit_code())
         }
     }

@@ -45,7 +45,7 @@ pub(crate) enum EntryKind {
 /// The identity of one file system entry: on Unix its device and inode, on Windows its volume
 /// serial and file index. A platform that cannot report either reports `(0, 0)` for a file and
 /// a hash of the canonical path for a directory, matching [`Dir::is_same_dir`]'s fallback there.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub(crate) struct EntryIdentity {
     volume: u64,
     index: u64,
@@ -54,14 +54,6 @@ pub(crate) struct EntryIdentity {
 impl EntryIdentity {
     pub(crate) fn new(volume: u64, index: u64) -> Self {
         Self { volume, index }
-    }
-
-    pub(crate) fn volume(self) -> u64 {
-        self.volume
-    }
-
-    pub(crate) fn index(self) -> u64 {
-        self.index
     }
 }
 

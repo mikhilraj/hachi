@@ -634,6 +634,81 @@ fn init_upgrade_local_override_and_legacy_subtree_fallback() {
     assert!(String::from_utf8_lossy(&leg_boundaries.stdout).contains("check-boundaries: OK"));
 }
 
+/// Drop the reader before spawning hachi so even the first write sees a broken pipe.
+fn closed_pipe() -> Stdio {
+    let (reader, writer) = std::io::pipe().expect("create pipe");
+    drop(reader);
+    writer.into()
+}
+
+#[test]
+fn closed_stdout_preserves_init_fetch_and_upgrade_results() {
+    let tmp = TempDir::new("closed-stdout");
+    let (repo_url, _, _) = create_fixture_stack_repo(tmp.path(), "origin-stack", "pipes");
+    let app = tmp.path().join("app");
+    let manifest = app.join(".code-generation-config/hachi.toml");
+    let run = |args: &[&str]| {
+        let output = hachi_cmd(&app)
+            .args(args)
+            .env("HACHI_CACHE_DIR", tmp.path().join("cache"))
+            .stdout(closed_pipe())
+            .output()
+            .expect("run hachi");
+        assert!(
+            output.status.success(),
+            "{args:?} returned {}: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+
+    run(&["init", "--version", "v0.8.0", "--repo", &repo_url]);
+    assert_eq!(
+        read_manifest(&manifest).expect("initial pin").version,
+        "v0.8.0"
+    );
+    assert!(
+        app.join(".code-generation-config/config/project.toml")
+            .is_file()
+    );
+    run(&["fetch"]);
+    run(&["fetch", "--print-root"]);
+    run(&["fetch", "--print-sha256"]);
+    run(&["upgrade", "v0.9.0", "--no-check"]);
+    assert_eq!(
+        read_manifest(&manifest).expect("updated pin").version,
+        "v0.9.0"
+    );
+}
+
+#[test]
+fn closed_output_pipes_preserve_gate_and_error_exit_codes() {
+    let tmp = TempDir::new("closed-output");
+    let app = tmp.path().join("app");
+    write_legacy_app(
+        &app,
+        &[(
+            "check_boundaries.sh",
+            "echo findings\necho diagnostic >&2\nexit 23\n",
+        )],
+    );
+    run_git(&app, &["init", "--quiet"]);
+    let gate = hachi_cmd(&app)
+        .arg("boundaries")
+        .stdout(closed_pipe())
+        .output()
+        .expect("run gate");
+    assert_eq!(gate.status.code(), Some(23));
+    assert_eq!(gate.stderr, b"diagnostic\n");
+
+    let error = hachi_cmd(&tmp.path().join("missing"))
+        .arg("fetch")
+        .stderr(closed_pipe())
+        .status()
+        .expect("run fetch with missing repository");
+    assert_eq!(error.code(), Some(2));
+}
+
 #[test]
 fn upgrade_notes_extractor_selects_semver_range_and_patch_to_minor() {
     let md = "\
@@ -9491,6 +9566,8 @@ fn forced_recovery_removes_a_retired_template_the_marker_lists_as_owned() {
         &cfg.join("config/project.toml"),
         "[project]\nname = \"v1\"\n",
     );
+    let custom = cfg.join("product/overrides/team/custom.toml");
+    write_file(&custom, "abc");
     write_file(&cfg.join("config/retired.toml"), "abc");
     let retired_meta = fs::metadata(cfg.join("config/retired.toml")).expect("stat retired");
     // The SHA-256 of "abc".
@@ -9529,11 +9606,12 @@ fn forced_recovery_removes_a_retired_template_the_marker_lists_as_owned() {
             .version,
         "v2.0.0"
     );
+    assert_eq!(fs::read(custom).expect("unlisted override"), b"abc");
     assert!(!cfg.join(".hachi-init-incomplete").exists());
 }
 
 #[test]
-fn forced_recovery_removes_a_retired_template_left_by_a_marker_without_an_owned_list() {
+fn forced_recovery_with_a_legacy_marker_only_overwrites_incoming_templates() {
     let tmp = TempDir::new("interrupted-init-retired-legacy");
     let local_stack = tmp.path().join("local-stack");
     write_file(
@@ -9575,9 +9653,9 @@ fn forced_recovery_removes_a_retired_template_left_by_a_marker_without_an_owned_
         "{}",
         String::from_utf8_lossy(&forced.stderr)
     );
-    assert!(
-        !cfg.join("config/retired.toml").exists(),
-        "the v1-only template was left behind under the v2 pin"
+    assert_eq!(
+        fs::read(cfg.join("config/retired.toml")).expect("unverified file must survive"),
+        b"v1 only\n"
     );
     assert_eq!(
         fs::read_to_string(cfg.join("config/project.toml")).expect("read project"),
@@ -9590,6 +9668,79 @@ fn forced_recovery_removes_a_retired_template_left_by_a_marker_without_an_owned_
         "v2.0.0"
     );
     assert!(!cfg.join(".hachi-init-incomplete").exists());
+}
+
+#[test]
+fn forced_recovery_never_removes_unlisted_consumer_files() {
+    let tmp = TempDir::new("consumer-overrides");
+    let stack = tmp.path().join("local-stack");
+    write_file(
+        &stack.join("_cross_target/folder-structures/repo.toml"),
+        "name = \"repo\"\n",
+    );
+    write_file(
+        &stack.join("templates/config/project.toml"),
+        "name = \"v2\"\n",
+    );
+    write_file(&stack.join("templates/product/product.toml"), "# v2\n");
+
+    for (label, marker, valid) in [
+        ("empty", r#"{"version":"v1.0.0","owned":[]}"#, true),
+        ("legacy", "version = \"v1.0.0\"\n", true),
+        ("unknown", "unrecognized marker\n", false),
+        ("truncated", r#"{"version":"v1.0.0","owned":["#, false),
+        (
+            "malformed",
+            "version = \"v1.0.0\"\nowned missing fields\n",
+            false,
+        ),
+    ] {
+        let app = tmp.path().join(label);
+        let cfg = app.join(".code-generation-config");
+        let custom = cfg.join("product/overrides/team/custom.toml");
+        write_file(&custom, "team = \"consumer\"\n");
+        write_file(&cfg.join("config/local.toml"), "# custom\n");
+        write_file(&cfg.join("config/project.toml"), "name = \"v1\"\n");
+        write_file(&cfg.join(".hachi-init-incomplete"), marker);
+
+        let out = hachi_cmd(&app)
+            .args(["init", "--force", "--version", "v2.0.0"])
+            .env("HACHI_LOCAL_PATH", &stack)
+            .output()
+            .expect("forced recovery");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.success(), valid, "{label}: {stderr}");
+        assert_eq!(
+            fs::read(&custom).expect("team override"),
+            b"team = \"consumer\"\n"
+        );
+        assert_eq!(
+            fs::read(cfg.join("config/local.toml")).expect("local config"),
+            b"# custom\n"
+        );
+        if valid {
+            assert_eq!(
+                read_manifest(&cfg.join("hachi.toml")).expect("pin").version,
+                "v2.0.0"
+            );
+            assert_eq!(
+                fs::read(cfg.join("config/project.toml")).expect("project"),
+                b"name = \"v2\"\n"
+            );
+            assert!(!cfg.join(".hachi-init-incomplete").exists());
+        } else {
+            assert!(stderr.contains("move the marker aside"), "{stderr}");
+            assert!(!cfg.join("hachi.toml").exists());
+            assert_eq!(
+                fs::read_to_string(cfg.join(".hachi-init-incomplete")).expect("marker"),
+                marker
+            );
+            assert_eq!(
+                fs::read(cfg.join("config/project.toml")).expect("project"),
+                b"name = \"v1\"\n"
+            );
+        }
+    }
 }
 
 #[cfg(unix)]
