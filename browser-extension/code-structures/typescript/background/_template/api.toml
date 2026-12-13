@@ -1104,8 +1104,9 @@ reply wait resolves. Deadline cases cover a held client, a queued expiry check, 
 reads and a 429 retry crossing the deadline. Other cases cover marker write failure, a single log
 from the expiry alarm and from verify, an alarm expiry without the API base URL, an unexpected alarm
 failure, a gate storage failure reaching only its own caller as STORAGE_UNAVAILABLE even beside a
-call that shares its correlation id and after expiry's own clear or marker write failed, an
-AbortError from a preflight read and a caller abort during a failing preflight read staying aborted,
+call that shares its correlation id and after expiry's own aggregated storage clear or marker write
+failed, an AbortError from a preflight read and a caller abort during a failing preflight read
+staying aborted,
 per-call signals linked by hand with AbortSignal.any absent, a stream refused before any read of
 its request or signal, a caller abort during a Retry-After wait, a cold status read, a bearer
 without a deadline, an empty session area, fresh sign-in and explicit sign-out. One case requires
@@ -1185,6 +1186,8 @@ let deviceIdGate: Gate | undefined;
 let clearGate: Gate | undefined;
 let responseGate: Gate | undefined;
 let markerError: Error | undefined;
+let sessionAreaFailure: unknown;
+let tornDownTabs: { readonly id: number; readonly message: unknown }[] = [];
 let reply: () => Response = tokenExpired;
 let afterLog: (() => void) | undefined;
 
@@ -1195,39 +1198,59 @@ const storageUnavailable: ExtensionError = {
   messageId: "error.STORAGE_UNAVAILABLE",
 };
 
-vi.mock("../session/sessionStore", () => ({
-  sessionStore: {
-    async getToken(): Promise<string | undefined> {
-      return stored.token;
+vi.mock("../session/sessionStore", async () => {
+  const actual = await vi.importActual<typeof import("../session/sessionStore")>(
+    "../session/sessionStore",
+  );
+  return {
+    sessionStore: {
+      async getToken(): Promise<string | undefined> {
+        return stored.token;
+      },
+      async setToken(token: string): Promise<void> {
+        stored = { ...stored, token };
+        writes.push(stored);
+      },
+      async getExpiresAtMs(): Promise<number | undefined> {
+        await deadlineReadGate?.pass();
+        return stored.expiresAtMs;
+      },
+      async setExpiresAtMs(expiresAtMs: number): Promise<void> {
+        stored = { ...stored, expiresAtMs };
+        writes.push(stored);
+        await deadlineGate?.pass();
+      },
+      async getExpired(): Promise<boolean> {
+        return stored.expired === true;
+      },
+      async setExpired(expired: boolean): Promise<void> {
+        if (expired && markerError !== undefined) throw markerError;
+        stored = { ...stored, expired };
+        writes.push(stored);
+      },
+      async clear(): Promise<void> {
+        await clearGate?.pass();
+        stored = {};
+        writes.push(stored);
+        events.push("cleared");
+        // Run the real all-settled teardown, so a storage failure crosses its aggregate boundary.
+        await actual.sessionStore.clear();
+      },
     },
-    async setToken(token: string): Promise<void> {
-      stored = { ...stored, token };
-      writes.push(stored);
-    },
-    async getExpiresAtMs(): Promise<number | undefined> {
-      await deadlineReadGate?.pass();
-      return stored.expiresAtMs;
-    },
-    async setExpiresAtMs(expiresAtMs: number): Promise<void> {
-      stored = { ...stored, expiresAtMs };
-      writes.push(stored);
-      await deadlineGate?.pass();
-    },
-    async getExpired(): Promise<boolean> {
-      return stored.expired === true;
-    },
-    async setExpired(expired: boolean): Promise<void> {
-      if (expired && markerError !== undefined) throw markerError;
-      stored = { ...stored, expired };
-      writes.push(stored);
-    },
+  };
+});
+
+vi.mock("../../shared/storage/sessionArea", () => ({
+  sessionArea: {
     async clear(): Promise<void> {
-      await clearGate?.pass();
-      stored = {};
-      writes.push(stored);
-      events.push("cleared");
+      // The real sessionStore.clear reads this facade; only the aggregate case makes it fail.
+      if (sessionAreaFailure !== undefined) throw sessionAreaFailure;
     },
   },
+}));
+
+vi.mock("../offscreen/dropRedactorMap", () => ({
+  dropRedactorMap: async (): Promise<void> => undefined,
 }));
 
 vi.mock("../../shared/storage/deviceIdStore", () => ({
@@ -1241,7 +1264,16 @@ vi.mock("../../shared/storage/deviceIdStore", () => ({
 
 vi.mock("../../shared/browser/{Project}ExtensionApi", () => ({
   {Project}ExtensionApi: {
-    alarms: { create: async (): Promise<void> => undefined },
+    alarms: {
+      create: async (): Promise<void> => undefined,
+      clear: async (): Promise<void> => undefined,
+    },
+    tabs: {
+      query: async (): Promise<readonly { readonly id: number }[]> => [{ id: 7 }],
+      sendMessage: async (id: number, message: unknown): Promise<void> => {
+        tornDownTabs.push({ id, message });
+      },
+    },
     // The installed manifest's version, which createApiClient sends as X-App-Version.
     runtime: { getManifest: () => ({ version: "2.3.4" }) },
   },
@@ -1343,6 +1375,8 @@ describe("backgroundSession and a 401", () => {
     clearGate = undefined;
     responseGate = undefined;
     markerError = undefined;
+    sessionAreaFailure = undefined;
+    tornDownTabs = [];
     reply = tokenExpired;
     afterLog = undefined;
   });
@@ -1836,27 +1870,30 @@ describe("backgroundSession and a 401", () => {
     }
   });
 
-  it("rejects a held call as STORAGE_UNAVAILABLE when expiry's clear fails", async () => {
+  it("reports a held call's expiry clear as STORAGE_UNAVAILABLE through the real teardown aggregate", async () => {
     stored = { token: OLD_TOKEN, expiresAtMs: NOW_MS + 1 };
     const owner = await openOwner();
     const client = await owner.apiClient();
     vi.setSystemTime(NOW_MS + 1);
     reply = success;
-    const clear = vi.spyOn(sessionStore, "clear");
-    clear.mockRejectedValueOnce(storageUnavailable);
 
-    try {
-      const request = client.request({ path: PATH_LOANS, method: "GET" });
+    sessionAreaFailure = storageUnavailable;
 
-      await expect(request).rejects.toBe(storageUnavailable);
-      await owner.settled();
-      expect(clear).toHaveBeenCalledTimes(1);
-      expect(sent).toEqual([]);
-      expect(logged).toEqual([storageUnavailable]);
-      expect(stored.expired).toBeUndefined();
-    } finally {
-      clear.mockRestore();
-    }
+    const request = client.request({ path: PATH_LOANS, method: "GET" });
+    const failure = await request.catch((error: unknown) => error);
+
+    // The gate met the real store's all-settled AggregateError, whose first coded failure is the
+    // unavailable session area; the mapper reports that storage failure, not a refused message.
+    expect(failure).toBeInstanceOf(AggregateError);
+    expect(toExtensionError(failure)).toMatchObject({
+      kind: "storage",
+      code: "STORAGE_UNAVAILABLE",
+    });
+    await owner.settled();
+    expect(events).toEqual(["cleared"]);
+    expect(sent).toEqual([]);
+    expect(logged).toEqual([storageUnavailable]);
+    expect(stored.expired).toBeUndefined();
   });
 
   it("rejects a held call as STORAGE_UNAVAILABLE when expiry's marker write fails", async () => {
@@ -2157,6 +2194,7 @@ describe("backgroundSession and a 401", () => {
     await owner.signOut();
 
     expect(stored).toEqual({});
+    expect(tornDownTabs).toEqual([{ id: 7, message: { kind: "capture.teardown" } }]);
     await expect(routeSessionStatusForTest()).resolves.toEqual({ kind: "signedOut" });
     expect(logged).toEqual([]);
   });

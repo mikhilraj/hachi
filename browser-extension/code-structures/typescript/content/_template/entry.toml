@@ -50,7 +50,9 @@ body = '''
  * Purpose:
  * Runs the capture bootstrap for the background's one capture.mount message: read the selection,
  * reject a disallowed origin or an empty or over-cap reading, and mount the injected panel once
- * with one idempotency key that every retry of this capture reuses.
+ * with one idempotency key that every retry of this capture reuses. After the mount it registers
+ * the page bridge, consumes each validated page selection through readMessage and remounts with
+ * that selection, and it stops the bridge whenever the owned host is torn down.
  *
  * Parameters:
  * - `allowlist`: the exact origins the product permits, checked before reading the selection
@@ -66,8 +68,10 @@ body = '''
  * instead of throwing.
  *
  * Side Effects:
- * Adds one host element with a closed Shadow root to the page and starts one React root inside it;
- * it writes nothing else on the page.
+ * Adds one host element with a closed Shadow root to the page and starts one React root inside it,
+ * and registers one window message listener after that deliberate mount; a validated page
+ * selection replaces the owned host, and the listener is removed when the host tears down. It
+ * writes nothing else on the page.
  *
  * Type Parameters:
  * None
@@ -93,12 +97,23 @@ export async function runContentScript(
   if (reading.kind === "rejected") return reading;
   const messages = await loadMessages(mount.locale);
   const idempotencyKey = crypto.randomUUID();
-  mountCaptureButton({
-    selection: reading.selection,
-    locale: mount.locale,
-    messages,
-    onCapture: (selection) => sendCapture(selection, mount.loanId, idempotencyKey),
-  });
+  let stopListening = (): void => undefined;
+
+  // Register only after the deliberate mount action; a page selection replaces the owned host and
+  // keeps the capture's one idempotency key, and any teardown stops the listener that fed it.
+  const open = (selection: PageSelection): void => {
+    stopListening();
+    mountCaptureButton({
+      selection,
+      locale: mount.locale,
+      messages,
+      onCapture: (confirmed) => sendCapture(confirmed, mount.loanId, idempotencyKey),
+      onClosed: () => stopListening(),
+    });
+    stopListening = pageBridge.listen(allowlist, open);
+  };
+
+  open(reading.selection);
   return { kind: "mounted" };
 }
 
@@ -145,8 +160,8 @@ sort_within_group = true
 type_imports = "separate (verbatimModuleSyntax)"
 
 relative = """\
-  the page bridge, the Shadow mount, the content allowlist constant and the shared protocol \
-  helpers (onCaptureMount, sendRequest, newRequestId, messageTypes)\
+  the page bridge, the Shadow mount and its sign-out unmount, the content allowlist constant and \
+  the shared protocol helpers (onCaptureMount, sendRequest, newRequestId, messageTypes)\
   """
 types = """\
   CaptureMountMessage, CaptureStartResponse, PageSelection and ExtensionError from \
@@ -248,13 +263,15 @@ output_example = '''
 # Content Script Entry
 
 Declares the injected classic bundle's one entry: when scripting.executeScript loads it, it supplies
-the capture.mount handler that runs the capture bootstrap. The Vite content build emits this file as
-one self-contained IIFE with no import statement, shared chunk or export. Each injection reuses the
-same isolated-world listener once it has been registered, and the handler answers the background
-with the mount outcome.
+the capture.mount handler that runs the capture bootstrap and the capture.teardown callback that
+removes the panel on sign-out or expiry. The Vite content build emits this file as one
+self-contained IIFE with no import statement, shared chunk or export. Each injection reuses the
+same isolated-world listener once it has been registered, the handler answers the background with
+the mount outcome, and the teardown runs the owned mount's own removal.
 
 ## Provides
-- the top-level onCaptureMount registration that runs runContentScript; the file has no export
+- the top-level onCaptureMount registration that runs runContentScript and unmountCaptureButton;
+  the file has no export
 
 ## Architecture Layer: content
 
@@ -280,10 +297,15 @@ Related_tickets: N/A
 
 import { CAPTURE_ORIGINS } from "../shared/constants/permissionConstants";
 import { onCaptureMount } from "../shared/protocol/onCaptureMount";
+import { unmountCaptureButton } from "./mount/mountCaptureButton";
 import { runContentScript } from "./runContentScript";
 
-// Injection supplies the handler; the mount message runs the capture.
-onCaptureMount((mount) => runContentScript(new Set(CAPTURE_ORIGINS), mount));
+// Injection supplies both callbacks; the mount message runs the capture and the background's
+// sign-out broadcast removes the panel and its page-bridge listener.
+onCaptureMount(
+  (mount) => runContentScript(new Set(CAPTURE_ORIGINS), mount),
+  unmountCaptureButton,
+);
 '''
 
 run_example = '''
@@ -342,7 +364,9 @@ import type { Messages, SupportedLocale } from "@{project}/i18n";
  * Purpose:
  * Runs the capture bootstrap for the background's one capture.mount message: read the selection,
  * reject a disallowed origin or an empty or over-cap reading, and mount the injected panel once
- * with one idempotency key that every retry of this capture reuses.
+ * with one idempotency key that every retry of this capture reuses. After the mount it registers
+ * the page bridge, consumes each validated page selection through readMessage and remounts with
+ * that selection, and it stops the bridge whenever the owned host is torn down.
  *
  * Parameters:
  * - `allowlist`: the exact origins the product permits, checked before reading the selection
@@ -358,8 +382,10 @@ import type { Messages, SupportedLocale } from "@{project}/i18n";
  * instead of throwing.
  *
  * Side Effects:
- * Adds one host element with a closed Shadow root to the page and starts one React root inside it;
- * it writes nothing else on the page.
+ * Adds one host element with a closed Shadow root to the page and starts one React root inside it,
+ * and registers one window message listener after that deliberate mount; a validated page
+ * selection replaces the owned host, and the listener is removed when the host tears down. It
+ * writes nothing else on the page.
  *
  * Type Parameters:
  * None
@@ -385,12 +411,23 @@ export async function runContentScript(
   if (reading.kind === "rejected") return reading;
   const messages = await loadMessages(mount.locale);
   const idempotencyKey = crypto.randomUUID();
-  mountCaptureButton({
-    selection: reading.selection,
-    locale: mount.locale,
-    messages,
-    onCapture: (selection) => sendCapture(selection, mount.loanId, idempotencyKey),
-  });
+  let stopListening = (): void => undefined;
+
+  // Register only after the deliberate mount action; a page selection replaces the owned host and
+  // keeps the capture's one idempotency key, and any teardown stops the listener that fed it.
+  const open = (selection: PageSelection): void => {
+    stopListening();
+    mountCaptureButton({
+      selection,
+      locale: mount.locale,
+      messages,
+      onCapture: (confirmed) => sendCapture(confirmed, mount.loanId, idempotencyKey),
+      onClosed: () => stopListening(),
+    });
+    stopListening = pageBridge.listen(allowlist, open);
+  };
+
+  open(reading.selection);
   return { kind: "mounted" };
 }
 
@@ -422,6 +459,7 @@ check = '''
 ✅ Does it read only the selection or the element beside the injected UI?
 ✅ Does it hold no token, no api-client and no fetch?
 ✅ Does it mount one host and answer the capture.mount message with mounted or the typed rejection?
+✅ Does the entry register the sign-out teardown that unmounts the owned panel?
 ✅ Is index.ts export-free and built as one self-contained classic IIFE with no import statement?
 ✅ Is there no declarative content script and no page-wide read?
 ✅ The TSDoc sections present in order, the stakeholder include last?

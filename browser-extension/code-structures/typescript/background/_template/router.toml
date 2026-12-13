@@ -65,10 +65,11 @@ import type { MessageSender, RouterResponse } from "../../shared/protocol/types"
 
 /**
  * Purpose:
- * Authenticates sender.id and classifies the sender context before parsing the envelope, rejects
- * an untrusted sender, an unknown operation (an own key of operations only, so an inherited name
- * such as toString is unknown) or a disallowed context, discards a session whose persisted
- * deadline has passed and delegates to dispatchRoute to validate the payload with the operation's
+ * Authenticates sender.id and classifies the sender context (a tab sender must be the top frame,
+ * frameId 0) before parsing the envelope, rejects an untrusted sender, an unknown operation (an
+ * own key of operations only, so an inherited name such as toString is unknown) or a disallowed
+ * context, discards a session whose persisted deadline has passed and delegates to dispatchRoute
+ * to validate the payload with the operation's
  * one validator and run the single handler. The checks run in the fixed order sender id, context,
  * envelope/operation, allowlist, the session deadline gate, validator, handler; the reply then
  * waits for every queued session transition, so a 401's teardown has finished before it returns.
@@ -149,7 +150,10 @@ function refuse(requestId: string, error: ExtensionError): RouterResponse {
   return failure(requestId, error);
 }
 
-/** Classifies the sender by exact extension URL before tab checks; fails closed with null. */
+/**
+ * Classifies the sender by exact extension URL before the tab checks; a tab sender counts as
+ * content only as the top frame (frameId 0), and every other sender fails closed with null.
+ */
 function contextOf(sender: MessageSender): SenderContext | null {
   const url = sender.url;
   if (url === undefined) return null;
@@ -165,7 +169,7 @@ function contextOf(sender: MessageSender): SenderContext | null {
   }
 
   const extensionOrigin = {Project}ExtensionApi.runtime.getURL("");
-  if (sender.tab !== undefined && !url.startsWith(extensionOrigin)) {
+  if (sender.tab !== undefined && sender.frameId === 0 && !url.startsWith(extensionOrigin)) {
     return "content";
   }
 
@@ -427,10 +431,11 @@ import type { MessageSender, RouterResponse } from "../../shared/protocol/types"
 
 /**
  * Purpose:
- * Authenticates sender.id and classifies the sender context before parsing the envelope, rejects
- * an untrusted sender, an unknown operation (an own key of operations only, so an inherited name
- * such as toString is unknown) or a disallowed context, discards a session whose persisted
- * deadline has passed and delegates to dispatchRoute to validate the payload with the operation's
+ * Authenticates sender.id and classifies the sender context (a tab sender must be the top frame,
+ * frameId 0) before parsing the envelope, rejects an untrusted sender, an unknown operation (an
+ * own key of operations only, so an inherited name such as toString is unknown) or a disallowed
+ * context, discards a session whose persisted deadline has passed and delegates to dispatchRoute
+ * to validate the payload with the operation's
  * one validator and run the single handler. The checks run in the fixed order sender id, context,
  * envelope/operation, allowlist, the session deadline gate, validator, handler; the reply then
  * waits for every queued session transition, so a 401's teardown has finished before it returns.
@@ -511,7 +516,10 @@ function refuse(requestId: string, error: ExtensionError): RouterResponse {
   return failure(requestId, error);
 }
 
-/** Classifies the sender by exact extension URL before tab checks; fails closed with null. */
+/**
+ * Classifies the sender by exact extension URL before the tab checks; a tab sender counts as
+ * content only as the top frame (frameId 0), and every other sender fails closed with null.
+ */
 function contextOf(sender: MessageSender): SenderContext | null {
   const url = sender.url;
   if (url === undefined) return null;
@@ -527,7 +535,7 @@ function contextOf(sender: MessageSender): SenderContext | null {
   }
 
   const extensionOrigin = {Project}ExtensionApi.runtime.getURL("");
-  if (sender.tab !== undefined && !url.startsWith(extensionOrigin)) {
+  if (sender.tab !== undefined && sender.frameId === 0 && !url.startsWith(extensionOrigin)) {
     return "content";
   }
 
@@ -1435,11 +1443,12 @@ preferences_get_route_example = '''
 /*
 # Route Preferences Get
 
-Returns the current browser host grants and remembered denials with the other options
-preferences. A browser-side revocation is reflected on the next read. It reads the host state
-through the serialized permission queue, the stored locale, theme and notification opt-in
-together, and reports the opt-in as enabled only while the browser still grants notifications.
-A browser without the notifications API reports the opt-in as unavailable.
+Returns the current browser host grants and remembered denials with the opaque per-install
+DeviceId and the other options preferences. A browser-side revocation is reflected on the next
+read. It reads the host state through the serialized permission queue, the DeviceId, the stored
+locale, theme and notification opt-in together, and reports the opt-in as enabled only while the
+browser still grants notifications. A browser without the notifications API reports the opt-in as
+unavailable.
 
 ## Provides
 - `routePreferencesGet`: the options and popup preference read route behind preferences.get
@@ -1453,9 +1462,9 @@ A browser without the notifications API reports the opt-in as unavailable.
 ## Team: Browser Extension Team
 
 Lifecycle: Runs in the background worker or event page on a validated options or popup message.
-Each call reads the stored locale, theme and notification opt-in and checks current browser grants,
-so the options page reflects any revocation on its next read and the popup opens in the saved UI
-locale.
+Each call reads the DeviceId, the stored locale, theme and notification opt-in and checks current
+browser grants, so the options page reflects any revocation on its next read, shows the opaque id
+from the typed response and the popup opens in the saved UI locale.
 
 Registrations:
 - None - dispatchRoute calls it for preferences.get from the options page and the popup only
@@ -1476,6 +1485,7 @@ import {
   OPTIONAL_HOST_PATTERNS,
 } from "../../shared/constants/permissionConstants";
 import { toExtensionError } from "../../shared/errors/toExtensionError";
+import { deviceIdStore } from "../../shared/storage/deviceIdStore";
 import { preferenceStore } from "../../shared/storage/preferenceStore";
 import { reconcileHostPermissions } from "./reconcileHostPermissions";
 
@@ -1485,8 +1495,8 @@ import type { SenderContext } from "./messageRouter";
 /**
  * Purpose:
  * Reads the options preferences and uses current browser grants to report site access. It runs the
- * host reconciliation, the stored locale, the stored theme and the stored opt-in together, and
- * reports the opt-in only while the notifications grant still holds.
+ * host reconciliation, the opaque DeviceId, the stored locale, the stored theme and the stored
+ * opt-in together, and reports the opt-in only while the notifications grant still holds.
  *
  * Parameters:
  * - `_payload`: the validated empty preferences.get payload, unused because the request carries no
@@ -1494,13 +1504,15 @@ import type { SenderContext } from "./messageRouter";
  * - `_context`: the classified options or popup sender, unused because both read the same values
  *
  * Returns:
- * The verified host patterns, remembered denials, locale, theme and notification state.
+ * The verified host patterns, remembered denials, the opaque DeviceId, locale, theme and
+ * notification state.
  *
  * Errors:
  * A browser or storage read failure is mapped to an ExtensionError.
  *
  * Side Effects:
- * Clears stale denial preferences for origins whose grant is now verified.
+ * Mints and persists the opaque DeviceId when install did not already do so, and clears stale
+ * denial preferences for origins whose grant is now verified.
  *
  * Type Parameters:
  * None
@@ -1526,8 +1538,9 @@ export async function routePreferencesGet(
 ): Promise<PreferencesGetResponse> {
   try {
     const { notifications, permissions } = {Project}ExtensionApi;
-    const [hosts, locale, theme, consent] = await Promise.all([
+    const [hosts, deviceId, locale, theme, consent] = await Promise.all([
       reconcileHostPermissions(OPTIONAL_HOST_PATTERNS, "read"),
+      deviceIdStore.getOrCreate(),
       preferenceStore.locale(),
       preferenceStore.theme(),
       preferenceStore.notificationConsent(),
@@ -1541,6 +1554,7 @@ export async function routePreferencesGet(
     return {
       patterns: hosts.granted,
       denied: hosts.denied,
+      deviceId,
       ...(locale === undefined ? {} : { locale }),
       ...(theme === undefined ? {} : { theme }),
       notificationsEnabled,
@@ -1655,7 +1669,10 @@ export async function routePreferencesSet(
 '''
 
 private_helper_example = '''
-/** Classifies the sender by exact extension URL before tab checks; fails closed with null. */
+/**
+ * Classifies the sender by exact extension URL before the tab checks; a tab sender counts as
+ * content only as the top frame (frameId 0), and every other sender fails closed with null.
+ */
 function contextOf(sender: MessageSender): SenderContext | null {
   const url = sender.url;
   if (url === undefined) return null;
@@ -1671,7 +1688,7 @@ function contextOf(sender: MessageSender): SenderContext | null {
   }
 
   const extensionOrigin = {Project}ExtensionApi.runtime.getURL("");
-  if (sender.tab !== undefined && !url.startsWith(extensionOrigin)) {
+  if (sender.tab !== undefined && sender.frameId === 0 && !url.startsWith(extensionOrigin)) {
     return "content";
   }
 

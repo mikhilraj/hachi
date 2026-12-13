@@ -40,9 +40,11 @@ name = "Check source, origin and shape before reading a page message"
 description = """
 The bridge listens for window.postMessage, checks event.source === window, event.origin ===
 location.origin and event.origin against one exact allowlist from configuration, validates the
-payload shape and the length cap, and forwards only allow-listed fields. It never forwards a route,
-a URL, a method, a header, a token, a storage key or an extension id, and it never trusts a field
-the page supplies as a command.
+payload shape and the length cap, and forwards only allow-listed fields. The listener is registered
+only after the deliberate capture.mount action, consumes each message through readMessage and is
+removed by its returned teardown when the panel closes or the extension signs out. It never
+forwards a route, a URL, a method, a header, a token, a storage key or an extension id, and it
+never trusts a field the page supplies as a command.
 """
 
 [checks]
@@ -52,6 +54,11 @@ shape = "the payload is an object with the known kind and no unexpected field"
 length = "the selection is at or below MAX_SELECTION_CHARS; a longer value is rejected, not truncated silently"
 reject = "a failed check returns a typed rejected reading and reads no further field"
 
+[lifecycle]
+registration = "the content bootstrap registers the listener only after the deliberate capture.mount action; script load alone registers nothing"
+consumption = "each message is passed to readMessage, and only a selection reading reaches the mount or the capture flow"
+teardown = "the registration returns one teardown that removes the listener when the owned panel closes, a new injection replaces it or the background's capture.teardown broadcast unmounts it"
+
 [allowlist]
 kind = "capture.selection is the only accepted page message kind"
 fields = ["text (the selected plain text)", "pageUrlOrigin (a checked origin, used only for the allowlist check)"]
@@ -60,6 +67,7 @@ forwarding = "the bridge builds a CaptureSendRequest from the allow-listed field
 
 [rules]
 three_checks = "source, origin and shape are checked in that order; a missing check is blocking."
+lifecycle = "The listener is registered only after the deliberate mount action, every message goes through readMessage, and the registration's teardown removes it; a listener registered at script load or left behind is blocking."
 exact_origin = "The allowlist is an exact origin match; a suffix, a wildcard or a subdomain match is a finding."
 no_command = "A page message is never executed, fetched or forwarded as a command."
 no_route = "A page message that names a route, a URL, a header or a token is rejected."
@@ -69,7 +77,7 @@ no_extension_id = "The page never learns the extension id or a storage key from 
 reject_log = "A rejection logs the reason only, never the payload (observability rule)."
 
 [enforcement]
-test = "an origin test covers a foreign source, a foreign origin, an off-allowlist origin, an unknown kind, an unexpected field and the length cap"
+test = "an origin test covers a foreign source, a foreign origin, an off-allowlist origin, an unknown kind, an unexpected field, the length cap, the deliberate registration and the listener teardown"
 review = "a missing check, a wildcard origin, a route or a token in a page message, or a silent truncation is blocking"
 
 [cross_cutting]
@@ -85,6 +93,7 @@ check = """
 - Does the bridge check event.source, event.origin and the exact allowlist?
 - Does it validate the shape and the length cap before it reads a field?
 - Can a page message name a route, a URL, a header or a token? (it must not)
+- Is the listener registered only after the deliberate action and removed by its teardown?
 - Does only an allow-listed field cross to the background?
 - Is a rejection logged without the payload?
 """
@@ -103,6 +112,16 @@ export const pageBridge = {
       return { kind: "rejected", reason: "length" };
     }
     return { kind: "selection", selection: { text: payload.text, origin: event.origin } };
+  },
+
+  // Registered only by the capture bootstrap after capture.mount; any teardown removes it.
+  listen(allowlist: ReadonlySet<string>, onSelection: (selection: PageSelection) => void) {
+    const listener = (event: MessageEvent): void => {
+      const reading = pageBridge.readMessage(event, allowlist);
+      if (reading.kind === "selection") onSelection(reading.selection);
+    };
+    window.addEventListener("message", listener);
+    return () => window.removeEventListener("message", listener);
   },
 } as const;
 '''

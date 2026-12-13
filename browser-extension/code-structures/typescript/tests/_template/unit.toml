@@ -897,13 +897,16 @@ output_example_capture_mount_listener = '''
 # Capture Mount Listener
 
 Checks reinjection and message validation through a synthetic extension runtime. One registration
-followed by a reinjection must leave exactly one runtime listener whose handler is the latest one;
-a message from a tab, from another extension or with a malformed body is ignored, and each
-accepted capture.mount message gets exactly one reply from that current handler, so a repeated
-injection never mounts the capture panel twice.
+followed by a reinjection must leave exactly one runtime listener whose callbacks are the latest
+ones; a message from a tab, from another extension or with a malformed body is ignored, each
+accepted capture.mount message gets exactly one reply from that current handler, and an accepted
+capture.teardown runs only the latest teardown callback. A repeated injection therefore never
+mounts the capture panel twice and a sign-out always removes the current one.
 
 ## Provides
-- A regression case for one listener, one current handler and one reply per accepted message
+- A regression case for one listener, one current handler and teardown and one reply per accepted
+  mount
+- The sign-out teardown case that removes the injected panel through the current callback
 
 ## Architecture Layer: tests
 
@@ -933,6 +936,7 @@ describe("onCaptureMount", () => {
   it("reuses the listener and dispatches only valid messages to the latest handler", async () => {
     const listeners: MountListener[] = [];
     const handledBy: string[] = [];
+    const tornDownBy: string[] = [];
     const replies: unknown[] = [];
     const id = "fixture-extension";
     const slot = Symbol.for("{project}.extension.captureMountListener");
@@ -951,10 +955,13 @@ describe("onCaptureMount", () => {
     try {
       Reflect.deleteProperty(globalThis, slot);
       for (const handler of ["first", "second", "latest"]) {
-        onCaptureMount(async () => {
-          handledBy.push(handler);
-          return { kind: "mounted" };
-        });
+        onCaptureMount(
+          async () => {
+            handledBy.push(handler);
+            return { kind: "mounted" };
+          },
+          () => tornDownBy.push(handler),
+        );
       }
 
       expect(listeners).toHaveLength(1);
@@ -974,7 +981,13 @@ describe("onCaptureMount", () => {
       expect(listener(mount, { id, tab: { id: 1 } }, sendResponse)).toBe(false);
       expect(listener({ ...mount, loanId: "" }, { id }, sendResponse)).toBe(false);
       expect(listener(Object.create(mount), { id }, sendResponse)).toBe(false);
+      const teardown = { kind: "capture.teardown" } as const;
+      expect(listener(teardown, { id: "other-fixture-extension" }, sendResponse)).toBe(false);
+      expect(listener(teardown, { id, tab: { id: 1 } }, sendResponse)).toBe(false);
+      expect(listener(Object.create(teardown), { id }, sendResponse)).toBe(false);
+      expect(listener({ kind: "capture.unknown" }, { id }, sendResponse)).toBe(false);
       expect(handledBy).toEqual([]);
+      expect(tornDownBy).toEqual([]);
       expect(replies).toEqual([]);
 
       const dispatchMount = () =>
@@ -991,18 +1004,97 @@ describe("onCaptureMount", () => {
       expect(handledBy).toEqual(["latest"]);
       expect(replies).toEqual([{ kind: "mounted" }]);
 
-      onCaptureMount(async () => {
-        throw new Error("Synthetic mount failure");
-      });
+      onCaptureMount(
+        async () => {
+          throw new Error("Synthetic mount failure");
+        },
+        () => tornDownBy.push("failure-handler"),
+      );
       expect(listeners).toHaveLength(1);
       await dispatchMount();
       expect(replies).toEqual([{ kind: "mounted" }, { kind: "rejected", reason: "shape" }]);
+
+      // The sign-out broadcast runs the latest teardown and never the first handler's.
+      expect(listener(teardown, { id }, sendResponse)).toBe(false);
+      expect(tornDownBy).toEqual(["failure-handler"]);
     } finally {
       if (priorSlot === undefined) Reflect.deleteProperty(globalThis, slot);
       else Object.defineProperty(globalThis, slot, priorSlot);
       if (browser === undefined) Reflect.deleteProperty(globalThis, "browser");
       else Object.defineProperty(globalThis, "browser", browser);
     }
+  });
+});
+'''
+
+output_example_capture_teardown = '''
+// @vitest-environment jsdom
+/*
+# Capture Teardown
+
+Checks the content side of the sign-out teardown: the mount owns one host and its closed callback,
+and unmountCaptureButton, which the capture listener runs for a capture.teardown broadcast, removes
+that host and runs the callback once even when it is called twice. A panel opened for a member
+therefore cannot survive a sign-out in a tab they left in the background.
+
+## Provides
+- The injected-panel unmount case for the sign-out teardown
+- The once-only closed callback case that stops the page-bridge listener
+
+## Architecture Layer: tests
+
+## Extension Context: content
+
+## Bounded Context: capture
+
+## Team: Browser Extension Team
+*/
+
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+import { mountCaptureButton, unmountCaptureButton } from "./mountCaptureButton";
+
+import type { Messages, SupportedLocale } from "@{project}/i18n";
+import type { PageSelection } from "../../shared/protocol/types";
+
+vi.mock("../../injected/root/mountInjectedRoot", () => ({
+  mountInjectedRoot: () => () => undefined,
+}));
+vi.mock("../../shared/i18n/t", () => ({ t: () => "Capture panel" }));
+vi.mock("./captureStyles", () => ({ captureStyles: [], captureStylesCss: "" }));
+
+const selection: PageSelection = { text: "fixture selection", origin: "https://library.test" };
+const locale: SupportedLocale = "en-GB";
+const messages = {} as Messages;
+
+describe("capture teardown", () => {
+  afterEach(() => {
+    unmountCaptureButton();
+  });
+
+  it("unmounts the injected panel for the sign-out teardown", () => {
+    mountCaptureButton({ selection, locale, messages, onCapture: async () => null });
+    expect(document.body.querySelector('[role="dialog"]')).not.toBeNull();
+
+    unmountCaptureButton();
+
+    expect(document.body.querySelector('[role="dialog"]')).toBeNull();
+  });
+
+  it("runs the closed callback once, so its page-bridge listener is removed", () => {
+    const onClosed = vi.fn();
+    mountCaptureButton({
+      selection,
+      locale,
+      messages,
+      onCapture: async () => null,
+      onClosed,
+    });
+
+    unmountCaptureButton();
+    unmountCaptureButton();
+
+    expect(onClosed).toHaveBeenCalledTimes(1);
   });
 });
 '''
@@ -1787,6 +1879,7 @@ it.each([false, true])(
         return {
           patterns: [],
           denied: [],
+          deviceId: "fixture-device-id",
           notificationsAvailable: true,
           notificationsEnabled: false,
           consentRevision: null,
@@ -1843,6 +1936,7 @@ it("reads preferences and sends an opt-out while offline", async () => {
   request.mockImplementation(async (message: PreferencesGetRequest | PreferencesSetRequest) => {
     if (message.type === "preferences.get") {
       return {
+        deviceId: "fixture-device-id",
         notificationsEnabled: writes.length === 0,
         notificationsAvailable: true,
         consentRevision: null,
@@ -2264,6 +2358,7 @@ const page: MessageSender = {
   id: EXTENSION_ID,
   url: "https://library.test.invalid/shelf",
   tab: { id: 7 },
+  frameId: 0,
 };
 
 describe("messageRouter refusals", () => {
@@ -2309,6 +2404,13 @@ describe("messageRouter refusals", () => {
       dispatches: [],
     },
     {
+      refusal: "a child-frame sender",
+      request: { type: "session.status", requestId: "test-child-frame", payload: {} },
+      sender: { ...page, frameId: 1 },
+      code: "EXTENSION_MESSAGE_REFUSED",
+      dispatches: [],
+    },
+    {
       refusal: "an invalid payload",
       request: { type: "session.status", requestId: "test-r5", payload: { extra: true } },
       sender: popup,
@@ -2322,6 +2424,16 @@ describe("messageRouter refusals", () => {
     expect(logged).toHaveLength(1);
     expect(response.ok ? undefined : response.error).toEqual(logged[0]);
     expect(dispatched).toEqual(testCase.dispatches);
+  });
+
+  it("accepts the top frame's content sender and dispatches its operation", async () => {
+    const response = await messageRouter(
+      { type: "session.status", requestId: "test-top-frame", payload: {} },
+      page,
+    );
+
+    expect(dispatched).toEqual(["session.status"]);
+    expect(response).toMatchObject({ ok: false, error: { code: "VALIDATION_FAILED" } });
   });
 });
 '''
@@ -2427,7 +2539,8 @@ budget_regression_example = '''
 # Store Packaging Tests
 
 Exercise the release budget gate against four small browser outputs and one archive. A changed
-worker URL or a renamed or extra WASM file must fail the same gate that measures their sizes.
+worker URL, a renamed or extra WASM file or a bundle naming an analytics or crash-reporting host
+must fail the same gate that measures their sizes, while a lookalike or unrelated host passes.
 The package CLI also rejects a staged Firefox manifest from the previous version.
 
 ## Provides
@@ -2530,6 +2643,26 @@ describe("store packaging", () => {
   it("measures the hashed WASM named by each worker", async () => {
     const lines = await checkBudgets(root, true);
     expect(lines.filter((line) => line.includes(" redactorWasm "))).toHaveLength(4);
+  });
+
+  it.each([
+    ["an analytics host", "https://www.google-analytics.com/collect"],
+    ["a crash-reporting host", "https://o1.ingest.sentry.io/api/1/envelope"],
+  ])("rejects a bundle naming %s", async (_label, url) => {
+    await writeFile(path.join(root, "dist", "edge", "popup", "index.js"), `fetch("${url}");`);
+    await expect(checkBudgets(root, true)).rejects.toThrow(
+      "names the analytics or crash-reporting host",
+    );
+  });
+
+  it.each([
+    "https://library.test.invalid/analytics",
+    "https://notgoogle-analytics.com/collect",
+    "https://metrics.sentry.example/collect",
+    'const label = "analytics";',
+  ])("accepts a bundle that names no analytics or crash-reporting host: %s", async (source) => {
+    await writeFile(path.join(root, "dist", "edge", "popup", "index.js"), source);
+    await expect(checkBudgets(root, true)).resolves.toBeDefined();
   });
 
   it("rejects a renamed WASM module", async () => {
@@ -2770,7 +2903,7 @@ it.each(["fresh", "held-after-dispatch", "held-before-dispatch"] as const)(
     vi.stubGlobal("browser", {
       notifications: {},
       permissions: { request: prompt, contains: async () => true },
-      storage: { local: { get: async () => ({}) }, sync },
+      storage: { local: { get: async () => ({}), set: async () => undefined }, sync },
     });
     const mount = (usePage: typeof usePreferences) => {
       const client = new QueryClient();
@@ -2805,6 +2938,8 @@ it.each(["fresh", "held-after-dispatch", "held-before-dispatch"] as const)(
     try {
       await waitFor(() => expect(pageA.result.current.data?.notificationsEnabled).toBe(false));
       await waitFor(() => expect(pageB.result.current.data?.notificationsEnabled).toBe(false));
+      // The typed preferences read supplies the opaque device id the account section shows.
+      expect(pageA.result.current.data?.deviceId).toEqual(expect.any(String));
       if (mode !== "fresh") {
         const held = new Promise<void>((resolve) => {
           releaseRead = resolve;

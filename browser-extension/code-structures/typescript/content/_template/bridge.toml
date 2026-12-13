@@ -14,8 +14,9 @@ description = '''
 One pageBridge file: readMessage checks event.source, event.origin and the exact origin allowlist
 before it reads a field, validates the payload shape and the length cap and returns a PageSelection
 or a typed rejection; readSelection checks pageLocation.origin against the exact allowlist BEFORE
-reading document.getSelection() and applies the same length cap. It never forwards a route, a URL,
-a header or a token.
+reading document.getSelection() and applies the same length cap; listen registers the window
+listener only after the deliberate mount action, consumes each message through readMessage and
+returns the teardown that removes it. It never forwards a route, a URL, a header or a token.
 '''
 typescript_type = "page bridge module"
 file_pattern = "pageBridge.ts"
@@ -50,7 +51,7 @@ body = '''
 import { MAX_SELECTION_CHARS } from "../../shared/constants/pageLimitConstants";
 import { parsePageSelection } from "./parsePageSelection";
 
-import type { PageReading } from "../../shared/protocol/types";
+import type { PageReading, PageSelection } from "../../shared/protocol/types";
 
 /**
  * Purpose:
@@ -61,10 +62,12 @@ import type { PageReading } from "../../shared/protocol/types";
  * Properties:
  * - `readSelection` checks the current origin before reading the active DOM selection.
  * - `readMessage` checks the sender, origin and payload before returning selected text.
+ * - `listen` registers the window message listener after the deliberate mount action, consumes
+ *   each message through `readMessage` and returns the teardown that removes the listener.
  *
  * Invariants:
- * Both paths return the same bounded result and refuse input that fails validation at the content
- * boundary.
+ * All paths return the same bounded result and refuse input that fails validation at the content
+ * boundary; the listener is never registered at script load.
  *
  * Created_on: 5th-Nov-2026
  * Created_by: Rusty
@@ -105,6 +108,18 @@ export const pageBridge = {
       kind: "selection",
       selection: { text: payload.text, origin: event.origin },
     };
+  },
+
+  listen(
+    allowlist: ReadonlySet<string>,
+    onSelection: (selection: PageSelection) => void,
+  ): () => void {
+    const listener = (event: MessageEvent): void => {
+      const reading = pageBridge.readMessage(event, allowlist);
+      if (reading.kind === "selection") onSelection(reading.selection);
+    };
+    window.addEventListener("message", listener);
+    return () => window.removeEventListener("message", listener);
   },
 } as const;
 '''
@@ -227,11 +242,13 @@ output_example = '''
 Declares the content script's one bridge: readMessage checks event.source, event.origin and the
 exact origin allowlist before it reads the payload, validates the shape and the length cap and
 returns a PageSelection or a typed rejection; readSelection checks pageLocation.origin against the
-exact allowlist before reading document.getSelection() and applies the same cap. Nothing the page
-supplies can name a route, a URL, a header or a token.
+exact allowlist before reading document.getSelection() and applies the same cap; listen registers
+the window listener only after the deliberate capture.mount action and returns the teardown that
+removes it when the panel closes or the extension signs out. Nothing the page supplies can name a
+route, a URL, a header or a token.
 
 ## Provides
-- `pageBridge`: the readMessage and readSelection calls that validate every page value first
+- `pageBridge`: the readMessage, readSelection and listen calls that validate every page value first
 - `PageReading`: the selection or rejection union that runContentScript branches on
 - `PageSelection`: the validated plain-text value the mount receives, capped at MAX_SELECTION_CHARS
 
@@ -259,7 +276,7 @@ Related_tickets: N/A
 import { MAX_SELECTION_CHARS } from "../../shared/constants/pageLimitConstants";
 import { parsePageSelection } from "./parsePageSelection";
 
-import type { PageReading } from "../../shared/protocol/types";
+import type { PageReading, PageSelection } from "../../shared/protocol/types";
 
 /**
  * Purpose:
@@ -270,10 +287,12 @@ import type { PageReading } from "../../shared/protocol/types";
  * Properties:
  * - `readSelection` checks the current origin before reading the active DOM selection.
  * - `readMessage` checks the sender, origin and payload before returning selected text.
+ * - `listen` registers the window message listener after the deliberate mount action, consumes
+ *   each message through `readMessage` and returns the teardown that removes the listener.
  *
  * Invariants:
- * Both paths return the same bounded result and refuse input that fails validation at the content
- * boundary.
+ * All paths return the same bounded result and refuse input that fails validation at the content
+ * boundary; the listener is never registered at script load.
  *
  * Created_on: 5th-Nov-2026
  * Created_by: Rusty
@@ -387,6 +406,55 @@ export const pageBridge = {
       selection: { text: payload.text, origin: event.origin },
     };
   },
+
+  /**
+   * Purpose:
+   * Registers the page listener only after the deliberate capture.mount action and consumes every
+   * message through readMessage, so the three checks run before any field is read. It returns the
+   * teardown that removes the listener when the panel closes, the tab navigates or the extension
+   * signs out.
+   *
+   * Parameters:
+   * - `allowlist`: the exact origins the product permits, never a wildcard
+   * - `onSelection`: receives only a validated, capped PageSelection; a rejection calls nothing
+   *
+   * Returns:
+   * The teardown that removes this one window message listener.
+   *
+   * Errors:
+   * None - a rejected page message is a value readMessage returns, never a throw.
+   *
+   * Side Effects:
+   * Adds one window message listener and removes it in the returned teardown; it never writes to
+   * the page.
+   *
+   * Type Parameters:
+   * None
+   *
+   * Execution Context:
+   * content; the isolated world, registered by runContentScript only after the background's
+   * capture.mount reached the tab the member chose.
+   *
+   * Created_on: 5th-Nov-2026
+   * Created_by: Rusty
+   * Updated_on: N/A
+   * Updated_by: N/A
+   * Reviewed_by: Tech Lead
+   * Review_date: N/A
+   * Domain_expert: Tech Lead
+   * Related_tickets: N/A
+   */
+  listen(
+    allowlist: ReadonlySet<string>,
+    onSelection: (selection: PageSelection) => void,
+  ): () => void {
+    const listener = (event: MessageEvent): void => {
+      const reading = pageBridge.readMessage(event, allowlist);
+      if (reading.kind === "selection") onSelection(reading.selection);
+    };
+    window.addEventListener("message", listener);
+    return () => window.removeEventListener("message", listener);
+  },
 } as const;
 '''
 
@@ -395,6 +463,8 @@ check = '''
 ✅ Header: /* */ with bare lines, ## Architecture Layer, ## Extension Context, ## Team?
 ✅ Does the bridge check event.source, event.origin and the exact allowlist?
 ✅ Does it validate the shape and the length cap before it reads a field?
+✅ Is the window listener registered only after the deliberate capture.mount action?
+✅ Does listen consume through readMessage and return the one listener teardown?
 ✅ Can a page message name a route, a URL, a header or a token? (it must not)
 ✅ Does only an allow-listed field cross to the background?
 ✅ Is a rejection logged without the payload?

@@ -509,9 +509,11 @@ mapping_example = '''
 
 Maps any caught value to the one ExtensionError union, so a listener never returns a raw throw. A
 registry or known transport code becomes a freshly built variant with only kind, code, message id
-and an optional correlation id, and every other value becomes EXTENSION_MESSAGE_REFUSED. The
-incoming object is never returned as it is, so no extra field or stack trace crosses a message
-boundary.
+and an optional correlation id, and every other value becomes EXTENSION_MESSAGE_REFUSED. An
+AggregateError, which the all-settled session teardown raises, contributes the first failure that
+carries a code, so a failed storage clear still surfaces as STORAGE_UNAVAILABLE rather than a
+refused message; the incoming object is never returned as it is, so no extra field or stack trace
+crosses a message boundary.
 
 ## Provides
 - `toExtensionError`: the total mapping from any caught value to one fresh ExtensionError
@@ -549,7 +551,9 @@ import type { ExtensionError } from "./ExtensionError";
  *
  * Returns:
  * A new ExtensionError with its registry message id; never a raw string, never the input object
- * and never a field outside the four permitted ones.
+ * and never a field outside the four permitted ones. An AggregateError from an all-settled
+ * teardown contributes its first failure that carries a string code, so a typed storage failure
+ * is not flattened into a refusal.
  *
  * Errors:
  * None - the mapping is total.
@@ -701,17 +705,33 @@ export function toExtensionError(error: unknown, correlationId?: string): Extens
   }
 }
 
-/** Reads only a string code and a string correlationId from a caught value; nothing else. */
+/**
+ * Reads only a string code and a string correlationId from a caught value, or from the first
+ * coded failure an AggregateError's errors array carries; nothing else.
+ */
 function extractCodedError(
   value: unknown,
+  seen: Set<object> = new Set(),
 ): { readonly code: string; readonly correlationId?: string } | null {
   if (typeof value !== "object" || value === null || Array.isArray(value)) return null;
-  if (!Object.hasOwn(value, "code")) return null;
-  const candidate = value as { readonly code?: unknown; readonly correlationId?: unknown };
-  if (typeof candidate.code !== "string") return null;
-  return Object.hasOwn(candidate, "correlationId") && typeof candidate.correlationId === "string"
-    ? { code: candidate.code, correlationId: candidate.correlationId }
-    : { code: candidate.code };
+  if (seen.has(value)) return null;
+  seen.add(value);
+  if (Object.hasOwn(value, "code")) {
+    const candidate = value as { readonly code?: unknown; readonly correlationId?: unknown };
+    if (typeof candidate.code === "string") {
+      return Object.hasOwn(candidate, "correlationId") &&
+        typeof candidate.correlationId === "string"
+        ? { code: candidate.code, correlationId: candidate.correlationId }
+        : { code: candidate.code };
+    }
+  }
+  const nested = (value as { readonly errors?: unknown }).errors;
+  if (!Array.isArray(nested)) return null;
+  for (const failure of nested) {
+    const coded = extractCodedError(failure, seen);
+    if (coded !== null) return coded;
+  }
+  return null;
 }
 '''
 

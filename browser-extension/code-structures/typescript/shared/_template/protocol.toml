@@ -442,9 +442,8 @@ export type ExtensionRequest =
  * - `PermissionsRequestResponse`: the granted and denied host patterns after the browser prompt
  *   settled
  * - `PermissionsRemoveResponse`: the revoked host patterns and the remembered denials that remain
- * - `PreferencesGetResponse`: the remembered host patterns, the locale, the theme and the
- *   notification opt-in
- *   state
+ * - `PreferencesGetResponse`: the remembered host patterns, the opaque DeviceId, the locale, the
+ *   theme and the notification opt-in state
  * - `PreferencesSetResponse`: the saved acknowledgement returned once the preferences are stored
  * - `DataExportResponse`: the export acceptance timestamp and the correlation id shown to the
  *   member
@@ -1292,14 +1291,16 @@ capture_mount_listener_example = '''
 /*
 # Content Capture Mount Handler
 
-The content script's one runtime listener: it accepts capture.mount messages from its own
-extension's background, never from a tab, and answers with the mount outcome. Each injection of the
-classic bundle supplies the handler before the background sends its one mount message. A repeated
-injection reuses the registered listener and only swaps its handler, so one tab never runs two
-capture mounts.
+The content script's one runtime listener: it accepts capture.mount and capture.teardown messages
+from its own extension's background, never from a tab, answers a mount with its outcome and runs
+the teardown callback for a sign-out or expiry broadcast. Each injection of the classic bundle
+supplies both callbacks before the background sends its one mount message. A repeated injection
+reuses the registered listener and only swaps its callbacks, so one tab never runs two capture
+mounts and a sign-out always reaches the current mount.
 
 ## Provides
-- `onCaptureMount`: registers one capture.mount listener and updates its handler on reinjection
+- `onCaptureMount`: registers one capture listener and updates its mount and teardown callbacks on
+  reinjection
 
 ## Architecture Layer: shared
 
@@ -1323,32 +1324,39 @@ import { supportedLocales } from "@{project}/i18n/locale";
 
 import { {Project}ExtensionApi } from "../browser/{Project}ExtensionApi";
 
-import type { CaptureMountMessage, CaptureStartResponse, MessageSender } from "./types";
+import type {
+  CaptureMountMessage,
+  CaptureStartResponse,
+  CaptureTeardownMessage,
+  MessageSender,
+} from "./types";
 
 /**
- * The isolated world's slot for the capture.mount handler across repeated injections.
- * Used by: onCaptureMount, so each injection updates the same runtime listener's handler
+ * The isolated world's slot for the capture.mount handler and teardown across repeated injections.
+ * Used by: onCaptureMount, so each injection updates the same runtime listener's callbacks
  */
 const LISTENER_SLOT: unique symbol = Symbol.for("{project}.extension.captureMountListener");
 
 /**
  * Purpose:
- * Registers the listener that turns the background's one capture.mount message into a mount: it
- * checks the sender is this extension and not a tab, validates the message and answers the
- * background's tabs.sendMessage with the handler's outcome.
+ * Registers the listener that turns the background's capture.mount message into a mount and its
+ * capture.teardown broadcast into an unmount: it checks the sender is this extension and not a
+ * tab, validates the message kind and answers a mount with the handler's outcome.
  *
  * Parameters:
  * - `handler`: reads the selection, mounts the panel and resolves the CaptureStartResponse
+ * - `onTeardown`: removes the injected panel and its page-bridge listener when the session ends
  *
  * Returns:
- * Nothing; the listener answers each accepted message asynchronously.
+ * Nothing; the listener answers each accepted mount asynchronously and runs the teardown
+ * callback for a teardown message.
  *
  * Errors:
  * None - an unrelated or malformed message is ignored, and a handler failure answers the
  * background with a rejected outcome rather than leaving it waiting.
  *
  * Side Effects:
- * Adds one runtime.onMessage listener in the isolated world and updates its handler on later
+ * Adds one runtime.onMessage listener in the isolated world and updates its callbacks on later
  * injections; it writes nothing on the page.
  *
  * Type Parameters:
@@ -1357,7 +1365,7 @@ const LISTENER_SLOT: unique symbol = Symbol.for("{project}.extension.captureMoun
  * Execution Context:
  * shared; called once by the content entry each time the classic bundle is injected, in the
  * isolated world of the tab the popup's capture.start targeted, before the background sends
- * capture.mount.
+ * capture.mount and before any later capture.teardown broadcast.
  *
  * Created_on: 5th-Nov-2026
  * Created_by: Rusty
@@ -1370,20 +1378,26 @@ const LISTENER_SLOT: unique symbol = Symbol.for("{project}.extension.captureMoun
  */
 export function onCaptureMount(
   handler: (mount: CaptureMountMessage) => Promise<CaptureStartResponse>,
+  onTeardown: () => void,
 ): void {
   const isolatedWorld = globalThis as typeof globalThis & {
-    [LISTENER_SLOT]?: { handler: typeof handler };
+    [LISTENER_SLOT]?: { handler: typeof handler; onTeardown: typeof onTeardown };
   };
   const existing = isolatedWorld[LISTENER_SLOT];
   if (existing !== undefined) {
     existing.handler = handler;
+    existing.onTeardown = onTeardown;
     return;
   }
 
-  const slot = { handler };
+  const slot = { handler, onTeardown };
   const runtime = {Project}ExtensionApi.runtime;
   runtime.onMessage.addListener((message: unknown, sender: MessageSender, sendResponse) => {
     if (sender.id !== runtime.id || sender.tab !== undefined) return false;
+    if (isCaptureTeardownMessage(message)) {
+      slot.onTeardown();
+      return false;
+    }
     if (!isCaptureMountMessage(message)) return false;
     slot
       .handler(message)
@@ -1405,6 +1419,15 @@ function isCaptureMountMessage(value: unknown): value is CaptureMountMessage {
     message["loanId"].length > 0 &&
     Object.hasOwn(message, "locale") &&
     supportedLocales.some((tag) => tag === message["locale"])
+  );
+}
+
+/** Checks the sign-out broadcast: an own kind field carrying the one known teardown kind. */
+function isCaptureTeardownMessage(value: unknown): value is CaptureTeardownMessage {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+  return (
+    Object.hasOwn(value, "kind") &&
+    (value as { readonly kind?: unknown }).kind === "capture.teardown"
   );
 }
 '''

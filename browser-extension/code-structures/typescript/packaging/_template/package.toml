@@ -704,7 +704,8 @@ each dist/{browser}/ it gzips the popup and background entry chunks with their s
 the Vite manifest), the injected classic content bundle, every CSS file and the single hashed
 .wasm referenced by the redactor worker. It checks the raw size of each dist/packages/*.zip
 that exists and requires an archive under --zip. A missing build input, an extra .wasm, a broken
-worker asset reference or a remote script import fails the run. A size breach throws BudgetBreach.
+worker asset reference, a remote script import or an analytics or crash-reporting host fails the
+run. A size breach throws BudgetBreach.
 
 ## Provides
 - `checkBudgets`: measures every budget against budgets and returns one line per check
@@ -757,7 +758,7 @@ const ENTRY_BUDGETS = [
 
 /**
  * A static, bare or dynamic import, an importScripts or Worker call or a script src naming a URL.
- * Used by: rejectRemoteImports, which fails a built .js, .mjs or .html file one of them matches
+ * Used by: rejectRemoteReferences, which fails a built .js, .mjs or .html file one of them matches
  */
 const REMOTE_IMPORTS = [
   /\b(?:import|export)\b[^;"'`]*\bfrom\s*["'`](?:https?:)?\/\//,
@@ -765,6 +766,42 @@ const REMOTE_IMPORTS = [
   /\b(?:importScripts|(?:Shared)?Worker)\s*\(\s*["'`](?:https?:)?\/\//,
   /<script\b[^>]*\bsrc\s*=\s*["']?(?:https?:)?\/\//i,
 ] as const;
+
+/**
+ * The analytics, session-replay and crash-reporting hosts a release bundle must never name.
+ * Used by: firstTelemetryHost, which fails the first built script or page that references one
+ */
+const TELEMETRY_HOSTS = [
+  "google-analytics.com",
+  "googletagmanager.com",
+  "doubleclick.net",
+  "segment.io",
+  "segment.com",
+  "mixpanel.com",
+  "amplitude.com",
+  "fullstory.com",
+  "hotjar.com",
+  "posthog.com",
+  "heap.io",
+  "smartlook.com",
+  "sentry.io",
+  "bugsnag.com",
+  "rollbar.com",
+  "logrocket.com",
+  "newrelic.com",
+  "datadoghq.com",
+] as const;
+
+/**
+ * Returns the first analytics or crash-reporting host a built file names, or undefined.
+ * Used by: rejectRemoteReferences, so a bundle that would contact telemetry fails check-budgets
+ */
+function firstTelemetryHost(text: string): string | undefined {
+  return TELEMETRY_HOSTS.find((host) => {
+    const escaped = host.replace(/\./g, "\\.");
+    return new RegExp(String.raw`(?:^|[^a-z0-9-])${escaped}(?:[/:?#"'\s]|$)`, "i").test(text);
+  });
+}
 
 /**
  * Purpose:
@@ -809,8 +846,8 @@ type ViteChunk = {
  * Errors:
  * `BudgetBreach` naming the first breach; an Error naming the missing browser output, Vite
  * manifest, extension manifest or entry, a redactor worker or WASM count, name or reference
- * mismatch, the first built file that names a remote script or URL import, or a missing archive
- * under --zip; and any read failure.
+ * mismatch, the first built file that names a remote script, a URL import or an analytics or
+ * crash-reporting host, or a missing archive under --zip; and any read failure.
  *
  * Side Effects:
  * Reads dist/ and dist/packages/ only; it writes nothing and changes no build output.
@@ -838,7 +875,7 @@ export async function checkBudgets(root: string, requireZips: boolean): Promise<
     const viteManifest = await readRequired(dir, path.join(".vite", "manifest.json"), browser);
     const manifest = JSON.parse(viteManifest) as Readonly<Record<string, ViteChunk>>;
     await readRequired(dir, "manifest.json", browser);
-    await rejectRemoteImports(dir, browser);
+    await rejectRemoteReferences(dir, browser);
     for (const { budget, entry } of ENTRY_BUDGETS) {
       const files = staticClosure(manifest, entry);
       const bytes = await gzipBytes(dir, files);
@@ -1441,13 +1478,22 @@ async function readRequired(dir: string, file: string, browser: string): Promise
   }
 }
 
-/** Fails the first built script or page that names a remote script or a URL import. */
-async function rejectRemoteImports(dir: string, browser: string): Promise<void> {
+/**
+ * Fails the first built script or page that names a remote script, a URL import or an analytics
+ * or crash-reporting host.
+ */
+async function rejectRemoteReferences(dir: string, browser: string): Promise<void> {
   const entries = await readdir(dir, { recursive: true });
   for (const file of entries.filter((entry) => /\.(?:m?js|html)$/.test(entry)).sort()) {
     const text = await readFile(path.join(dir, file), "utf8");
     if (REMOTE_IMPORTS.some((pattern) => pattern.test(text))) {
       throw new Error(`dist/${browser}/${file} names a remote script or a URL import`);
+    }
+    const telemetryHost = firstTelemetryHost(text);
+    if (telemetryHost !== undefined) {
+      throw new Error(
+        `dist/${browser}/${file} names the analytics or crash-reporting host ${telemetryHost}`,
+      );
     }
   }
 }

@@ -19,7 +19,8 @@ LoansGetResponse are the parsed popup list and its one-loan detail (the generate
 SessionStatusRequest, SessionStatusResponse, PermissionsRequest,
 PreferencesGetRequest, PreferencesGetResponse, PreferencesSetRequest, PreferencesSetResponse and
 the popup's CaptureStartRequest and CaptureStartResponse are the small message shapes,
-CaptureMountMessage is the background's one message to the injected content script,
+CaptureMountMessage is the background's mount message to the injected content script and
+CaptureTeardownMessage is the sign-out broadcast that removes the panel,
 CaptureSendResponse is the accepted capture, PageSelection and PageReading are the validated page \
   bridge value and its
 result, MessageSender mirrors only the sender fields the router reads, RouterResponse is the tagged
@@ -251,7 +252,8 @@ export type SessionStatusRequest = {
  * Unknown Handling:
  * Only routeSessionStatus builds this union and only the popup reads it, both compiled from this
  * one declaration, so a new kind is added here together with its branch in the popup's screen
- * switch. No variant carries the bearer or a raw session response.
+ * switch. No variant carries the bearer, a raw session response or the opaque DeviceId; the
+ * options account section reads the DeviceId through preferences.get instead.
  *
  * Created_on: 5th-Nov-2026
  * Created_by: Rusty
@@ -627,8 +629,9 @@ export type CaptureStartResponse =
 
 /**
  * Purpose:
- * The one message the background sends to the content script it just injected: which loan the
- * capture attaches to and which locale the panel renders in. It is sent once per injection.
+ * The mount message the background sends to the content script it just injected: which loan the
+ * capture attaches to and which locale the panel renders in. It is sent once per injection, and a
+ * later capture.teardown message ends the mount it started.
  *
  * Properties:
  * - `kind`: always `capture.mount`, the one message kind the content listener accepts
@@ -652,6 +655,33 @@ export type CaptureMountMessage = {
   readonly kind: "capture.mount";
   readonly loanId: LoanId;
   readonly locale: SupportedLocale;
+};
+
+/**
+ * Purpose:
+ * The one teardown message the background broadcasts to every open tab when the session ends, so
+ * an injected capture panel is removed on sign-out or expiry even in a tab the member left in the
+ * background. The content listener accepts it only from this extension's own background and runs
+ * the mount teardown, which also removes the page-bridge listener.
+ *
+ * Properties:
+ * - `kind`: always `capture.teardown`, the one teardown kind the content listener accepts
+ *
+ * Invariants:
+ * It carries no loan id, token, URL, route or tab id; a content script never answers it with a
+ * capture outcome and never mounts a panel for it.
+ *
+ * Created_on: 5th-Nov-2026
+ * Created_by: Rusty
+ * Updated_on: N/A
+ * Updated_by: N/A
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Tech Lead
+ * Related_tickets: N/A
+ */
+export type CaptureTeardownMessage = {
+  readonly kind: "capture.teardown";
 };
 
 /**
@@ -744,8 +774,9 @@ export type PageReading =
 
 /**
  * Purpose:
- * The sender fields the router reads: the extension id, the document URL and the tab identifier.
- * It mirrors only those three fields, so the raw browser sender type never leaves shared/browser/.
+ * The sender fields the router reads: the extension id, the document URL, the tab identifier and
+ * the frame identifier. It mirrors only those four fields, so the raw browser sender type never
+ * leaves shared/browser/.
  *
  * Properties:
  * - `id`: the sending extension's id (absent for non-extension senders), compared strictly against
@@ -753,6 +784,8 @@ export type PageReading =
  * - `url`: the sender document's URL, matched against runtime.getURL(...) before tab checks
  * - `tab`: present for a content script and for an open_in_tab options page; contextOf matches
  *   exact extension options/popup URLs first and treats only non-extension tab URLs as content
+ * - `frameId`: zero for the top frame and positive for a child frame, set only for a tab sender;
+ *   contextOf accepts a content sender only as the top frame, so an injected subframe is refused
  *
  * Invariants:
  * No field holds a token, a storage key or a page value; an unclassified sender is rejected before
@@ -774,6 +807,7 @@ export type MessageSender = {
     readonly id?: number;
     readonly url?: string;
   };
+  readonly frameId?: number;
 };
 
 /**
@@ -1045,13 +1079,16 @@ export type PreferencesGetRequest = {
 /**
  * Purpose:
  * The `preferences.get` response: the remembered host patterns, the same shape the permission
- * request returns, plus the stored UI locale, the stored theme and the notification opt-in state,
- * never the token.
- * routePreferencesGet builds it from live grants.
+ * request returns, plus the opaque per-install DeviceId, the stored UI locale, the stored theme
+ * and the notification opt-in state, never the token. routePreferencesGet builds it from live
+ * grants and the local device-id store, so the options account section reads the id through the
+ * typed router and never imports storage itself.
  *
  * Properties:
  * - `patterns`: the host patterns verified by the browser with permissions.contains after revoking
  * - `denied`: the remembered denials for currently ungranted hosts, read from storage.local
+ * - `deviceId`: the opaque per-install id from storage.local, minted once and rotated only by the
+ *   explicit forget-this-device action; it is not the token and names no member
  * - `locale`: the stored UI locale, absent until the member picks one
  * - `theme`: the stored ThemePreference, absent until the member picks one
  * - `notificationsEnabled`: the stored opt-in, true only while the notifications grant holds
@@ -1059,7 +1096,8 @@ export type PreferencesGetRequest = {
  * - `consentRevision`: identifies the stored choice, null until the first versioned write
  *
  * Invariants:
- * The value carries no token and no page content; a missing grant is an empty list.
+ * The value carries no token and no page content; the device id is opaque and per install, and a
+ * missing grant is an empty list.
  *
  * Created_on: 5th-Nov-2026
  * Created_by: Rusty
@@ -1071,6 +1109,7 @@ export type PreferencesGetRequest = {
  * Related_tickets: N/A
  */
 export type PreferencesGetResponse = PermissionsPreferencesResponse & {
+  readonly deviceId: string;
   readonly locale?: SupportedLocale;
   readonly theme?: ThemePreference;
   readonly notificationsEnabled: boolean;
@@ -1295,8 +1334,9 @@ export type CaptureSender = {
  * - `userId`: the wire SessionResponse.user_id, an opaque identifier the popup never parses
  *
  * Invariants:
- * No field holds the device token; the popup receives this shape only, and no name or phone number
- * is added to it.
+ * No field holds the device token; the popup receives this shape only, and no name, phone number
+ * or opaque per-install DeviceId is added to it. The options account section reads the DeviceId
+ * through preferences.get, which the background already scopes to the trusted options page.
  *
  * Created_on: 5th-Nov-2026
  * Created_by: Rusty
@@ -1354,6 +1394,7 @@ allowed_secondary = [
   "CaptureStartRequest",
   "CaptureStartResponse",
   "CaptureMountMessage",
+  "CaptureTeardownMessage",
   "DataExportRequest",
   "DataExportResponse",
   "DataEraseRequest",
@@ -1475,13 +1516,14 @@ operation.
 ## Provides
 - `LoanItem` and `LoansListResponse`: the parsed popup list, with the branded `id`
 - `LoansGetRequest` and `LoansGetResponse`: the one-loan detail message pair the popup sends
-- `MessageSender`: the three sender fields the router reads to classify a message
+- `MessageSender`: the four sender fields the router reads to classify a message
 - `RouterResponse`: the tagged success or failure envelope the router returns to every caller
 - `HostPattern`, `PermissionsRequest`, `PermissionsRequestResponse`,
   `PermissionsPreferencesResponse`, `PreferencesGetRequest`, `PreferencesGetResponse`,
   `PreferencesSetRequest` and `PreferencesSetResponse`: the options operations' local shapes
-- `CaptureStartRequest`, `CaptureStartResponse` and `CaptureMountMessage`: the popup's capture
-  start, its outcome and the background's one message to the injected content script
+- `CaptureStartRequest`, `CaptureStartResponse`, `CaptureMountMessage` and
+  `CaptureTeardownMessage`: the popup's capture start, its outcome, the background's mount message
+  to the injected content script and the sign-out broadcast that removes the panel
 - `CaptureSender`: the port the capture route calls, implemented over ApiClient.request
 - `MemberSummary`: the display-safe member value the session state returns, holding only the userId
 
@@ -2169,7 +2211,8 @@ export type SessionStatusRequest = {
  * Unknown Handling:
  * Only routeSessionStatus builds this union and only the popup reads it, both compiled from this
  * one declaration, so a new kind is added here together with its branch in the popup's screen
- * switch. No variant carries the bearer or a raw session response.
+ * switch. No variant carries the bearer, a raw session response or the opaque DeviceId; the
+ * options account section reads the DeviceId through preferences.get instead.
  *
  * Created_on: 5th-Nov-2026
  * Created_by: Rusty
@@ -2246,8 +2289,9 @@ export type CaptureStartResponse =
 
 /**
  * Purpose:
- * The one message the background sends to the content script it just injected: which loan the
- * capture attaches to and which locale the panel renders in. It is sent once per injection.
+ * The mount message the background sends to the content script it just injected: which loan the
+ * capture attaches to and which locale the panel renders in. It is sent once per injection, and a
+ * later capture.teardown message ends the mount it started.
  *
  * Properties:
  * - `kind`: always `capture.mount`, the one message kind the content listener accepts
@@ -2271,6 +2315,33 @@ export type CaptureMountMessage = {
   readonly kind: "capture.mount";
   readonly loanId: LoanId;
   readonly locale: SupportedLocale;
+};
+
+/**
+ * Purpose:
+ * The one teardown message the background broadcasts to every open tab when the session ends, so
+ * an injected capture panel is removed on sign-out or expiry even in a tab the member left in the
+ * background. The content listener accepts it only from this extension's own background and runs
+ * the mount teardown, which also removes the page-bridge listener.
+ *
+ * Properties:
+ * - `kind`: always `capture.teardown`, the one teardown kind the content listener accepts
+ *
+ * Invariants:
+ * It carries no loan id, token, URL, route or tab id; a content script never answers it with a
+ * capture outcome and never mounts a panel for it.
+ *
+ * Created_on: 5th-Nov-2026
+ * Created_by: Rusty
+ * Updated_on: N/A
+ * Updated_by: N/A
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Tech Lead
+ * Related_tickets: N/A
+ */
+export type CaptureTeardownMessage = {
+  readonly kind: "capture.teardown";
 };
 
 /**
@@ -2363,8 +2434,9 @@ export type PageReading =
 
 /**
  * Purpose:
- * The sender fields the router reads: the extension id, the document URL and the tab identifier.
- * It mirrors only those three fields, so the raw browser sender type never leaves shared/browser/.
+ * The sender fields the router reads: the extension id, the document URL, the tab identifier and
+ * the frame identifier. It mirrors only those four fields, so the raw browser sender type never
+ * leaves shared/browser/.
  *
  * Properties:
  * - `id`: the sending extension's id (absent for non-extension senders), compared strictly against
@@ -2372,6 +2444,8 @@ export type PageReading =
  * - `url`: the sender document's URL, matched against runtime.getURL(...) before tab checks
  * - `tab`: present for a content script and for an open_in_tab options page; contextOf matches
  *   exact extension options/popup URLs first and treats only non-extension tab URLs as content
+ * - `frameId`: zero for the top frame and positive for a child frame, set only for a tab sender;
+ *   contextOf accepts a content sender only as the top frame, so an injected subframe is refused
  *
  * Invariants:
  * No field holds a token, a storage key or a page value; an unclassified sender is rejected before
@@ -2393,6 +2467,7 @@ export type MessageSender = {
     readonly id?: number;
     readonly url?: string;
   };
+  readonly frameId?: number;
 };
 
 /**
@@ -2606,13 +2681,16 @@ export type PreferencesGetRequest = {
 /**
  * Purpose:
  * The `preferences.get` response: the remembered host patterns, the same shape the permission
- * request returns, plus the stored UI locale, the stored theme and the notification opt-in state,
- * never the token.
- * routePreferencesGet builds it from live grants.
+ * request returns, plus the opaque per-install DeviceId, the stored UI locale, the stored theme
+ * and the notification opt-in state, never the token. routePreferencesGet builds it from live
+ * grants and the local device-id store, so the options account section reads the id through the
+ * typed router and never imports storage itself.
  *
  * Properties:
  * - `patterns`: the host patterns verified by the browser with permissions.contains after revoking
  * - `denied`: the remembered denials for currently ungranted hosts, read from storage.local
+ * - `deviceId`: the opaque per-install id from storage.local, minted once and rotated only by the
+ *   explicit forget-this-device action; it is not the token and names no member
  * - `locale`: the stored UI locale, absent until the member picks one
  * - `theme`: the stored ThemePreference, absent until the member picks one
  * - `notificationsEnabled`: the stored opt-in, true only while the notifications grant holds
@@ -2620,7 +2698,8 @@ export type PreferencesGetRequest = {
  * - `consentRevision`: identifies the stored choice, null until the first versioned write
  *
  * Invariants:
- * The value carries no token and no page content; a missing grant is an empty list.
+ * The value carries no token and no page content; the device id is opaque and per install, and a
+ * missing grant is an empty list.
  *
  * Created_on: 5th-Nov-2026
  * Created_by: Rusty
@@ -2632,6 +2711,7 @@ export type PreferencesGetRequest = {
  * Related_tickets: N/A
  */
 export type PreferencesGetResponse = PermissionsPreferencesResponse & {
+  readonly deviceId: string;
   readonly locale?: SupportedLocale;
   readonly theme?: ThemePreference;
   readonly notificationsEnabled: boolean;
@@ -2739,8 +2819,9 @@ export type CaptureSender = {
  * - `userId`: the wire SessionResponse.user_id, an opaque identifier the popup never parses
  *
  * Invariants:
- * No field holds the device token; the popup receives this shape only, and no name or phone number
- * is added to it.
+ * No field holds the device token; the popup receives this shape only, and no name, phone number
+ * or opaque per-install DeviceId is added to it. The options account section reads the DeviceId
+ * through preferences.get, which the background already scopes to the trusted options page.
  *
  * Created_on: 5th-Nov-2026
  * Created_by: Rusty

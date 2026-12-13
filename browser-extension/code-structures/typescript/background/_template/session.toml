@@ -14,7 +14,8 @@ layer = "background"
 description = '''
 One session file: the sessionStore adapter over storage.session, or the sign-in, verify and
 sign-out flow that uses it. It reads and writes the bearer, the persisted expiry marker, the
-reconcile cursor and the pending-capture mark and never returns the token to another context.
+reconcile cursor and the pending-capture mark, tells every open tab to remove its capture panel on
+sign-out, and never returns the token to another context.
 '''
 typescript_type = "session store module"
 file_pattern = """\
@@ -54,15 +55,18 @@ import { storageKeys } from "../../shared/constants/storageKeys";
 import { sessionArea } from "../../shared/storage/sessionArea";
 import { dropRedactorMap } from "../offscreen/dropRedactorMap";
 
-import type { SessionStatusResponse } from "../../shared/protocol/types";
+import type {
+  CaptureTeardownMessage,
+  SessionStatusResponse,
+} from "../../shared/protocol/types";
 
 /**
  * Purpose:
  * The background's one token adapter and the sole importer of shared/storage/sessionArea.ts. It
  * reads and writes the bearer, the local expiry bound, the persisted expiry marker, the reconcile
  * cursor and the pending-capture mark in storage.session, and on sign-out clears storage.session,
- * drops the redactor placeholder map across Chromium offscreen and Firefox/Safari background hosts
- * and clears all three named alarms.
+ * drops the redactor placeholder map across Chromium offscreen and Firefox/Safari background hosts,
+ * clears all three named alarms and broadcasts the capture.teardown message to every open tab.
  *
  * Parameters:
  * - `setExpired`: takes whether the teardown that just ran followed an expiry, not a sign-out
@@ -78,12 +82,14 @@ import type { SessionStatusResponse } from "../../shared/protocol/types";
  *
  * Side Effects:
  * setToken stores the bearer, setExpiresAtMs stores the local deadline and setExpired persists the
- * expiry reason across worker wakes. clear starts all five cleanups at once (the session area, the
- * redactor map via dropRedactorMap and the three named alarms), lets every one settle and then
- * rejects with one AggregateError naming each failure, so a redactor error never skips an alarm
- * clear. Explicit sign-out therefore clears the expiry marker too. Writes are confined to
- * storage.session; after a sign-out the next successful verify awaits ensureScheduledAlarms, which
- * recreates the cleared capture-reconcile and opted-in due-date alarms before verify returns.
+ * expiry reason across worker wakes. clear starts all five cleanups and the best-effort
+ * capture.teardown broadcast at once (the session area, the redactor map via dropRedactorMap, the
+ * three named alarms and every open tab), lets every one settle and then rejects with one
+ * AggregateError naming each cleanup failure, so a redactor error never skips an alarm clear; a
+ * broadcast that cannot reach a tab leaves sign-out complete. Explicit sign-out therefore clears
+ * the expiry marker too. Writes are confined to storage.session; after a sign-out the next
+ * successful verify awaits ensureScheduledAlarms, which recreates the cleared capture-reconcile and
+ * opted-in due-date alarms before verify returns.
  *
  * Type Parameters:
  * None
@@ -156,6 +162,7 @@ export const sessionStore = {
       alarms?.clear(alarmNames.captureReconcile),
       alarms?.clear(alarmNames.dueDate),
       alarms?.clear(alarmNames.sessionExpiry),
+      notifyCaptureTeardown(),
     ]);
     const failures = outcomes.flatMap((outcome) =>
       outcome.status === "rejected" ? [outcome.reason] : [],
@@ -163,6 +170,26 @@ export const sessionStore = {
     if (failures.length > 0) throw new AggregateError(failures, "Session teardown incomplete");
   },
 } as const;
+
+/**
+ * Tells every open tab's isolated world to remove the capture panel this session opened, so a
+ * sign-out or expiry never leaves an injected host behind. It reads only tab ids and is
+ * best-effort: a host without the tabs capability, a tab query failure or a tab whose content
+ * listener is gone leaves the broadcast unsent for that tab and never blocks the sign-out.
+ */
+async function notifyCaptureTeardown(): Promise<void> {
+  const tabs = {Project}ExtensionApi.tabs;
+  if (tabs === undefined) return;
+  const message: CaptureTeardownMessage = { kind: "capture.teardown" };
+  const open = await tabs.query({}).catch(() => []);
+  await Promise.allSettled(
+    open.flatMap((tab) =>
+      tab.id === undefined
+        ? []
+        : [Promise.resolve().then(() => tabs.sendMessage(tab.id, message))],
+    ),
+  );
+}
 
 /**
  * Purpose:
@@ -217,8 +244,8 @@ sort_within_group = true
 type_imports = "separate (verbatimModuleSyntax)"
 
 first_party = """\
-  the storage constants, the extension-API facade, the protocol member summary and the generated \
-  session types\
+  the storage constants, the extension-API facade, the protocol member summary and capture \
+  teardown type, and the generated session types\
   """
 
 [imports.forbidden]
@@ -327,7 +354,8 @@ Declares the background's one store for the token, local expiry, expiry marker, 
 pending-capture mark.
 The bearer lives in storage.session; setToken stores it and clear drops the redactor map as well.
 The store never returns the token to the router. Its clear runs the full sign-out teardown, the
-session area, the redactor map and all three named alarms, and reports every failure together.
+session area, the redactor map, all three named alarms and the capture.teardown broadcast to every
+open tab, and reports every failure together.
 
 ## Provides
 - `sessionStore`: the one token, deadline, expiry marker, cursor and pending-mark adapter
@@ -364,15 +392,18 @@ import { storageKeys } from "../../shared/constants/storageKeys";
 import { sessionArea } from "../../shared/storage/sessionArea";
 import { dropRedactorMap } from "../offscreen/dropRedactorMap";
 
-import type { SessionStatusResponse } from "../../shared/protocol/types";
+import type {
+  CaptureTeardownMessage,
+  SessionStatusResponse,
+} from "../../shared/protocol/types";
 
 /**
  * Purpose:
  * The background's one token adapter and the sole importer of shared/storage/sessionArea.ts. It
  * reads and writes the bearer, the local expiry bound, the persisted expiry marker, the reconcile
  * cursor and the pending-capture mark in storage.session, and on sign-out clears storage.session,
- * drops the redactor placeholder map across Chromium offscreen and Firefox/Safari background hosts
- * and clears all three named alarms.
+ * drops the redactor placeholder map across Chromium offscreen and Firefox/Safari background hosts,
+ * clears all three named alarms and broadcasts the capture.teardown message to every open tab.
  *
  * Parameters:
  * - `setExpired`: takes whether the teardown that just ran followed an expiry, not a sign-out
@@ -388,12 +419,14 @@ import type { SessionStatusResponse } from "../../shared/protocol/types";
  *
  * Side Effects:
  * setToken stores the bearer, setExpiresAtMs stores the local deadline and setExpired persists the
- * expiry reason across worker wakes. clear starts all five cleanups at once (the session area, the
- * redactor map via dropRedactorMap and the three named alarms), lets every one settle and then
- * rejects with one AggregateError naming each failure, so a redactor error never skips an alarm
- * clear. Explicit sign-out therefore clears the expiry marker too. Writes are confined to
- * storage.session; after a sign-out the next successful verify awaits ensureScheduledAlarms, which
- * recreates the cleared capture-reconcile and opted-in due-date alarms before verify returns.
+ * expiry reason across worker wakes. clear starts all five cleanups and the best-effort
+ * capture.teardown broadcast at once (the session area, the redactor map via dropRedactorMap, the
+ * three named alarms and every open tab), lets every one settle and then rejects with one
+ * AggregateError naming each cleanup failure, so a redactor error never skips an alarm clear; a
+ * broadcast that cannot reach a tab leaves sign-out complete. Explicit sign-out therefore clears
+ * the expiry marker too. Writes are confined to storage.session; after a sign-out the next
+ * successful verify awaits ensureScheduledAlarms, which recreates the cleared capture-reconcile and
+ * opted-in due-date alarms before verify returns.
  *
  * Type Parameters:
  * None
@@ -466,6 +499,7 @@ export const sessionStore = {
       alarms?.clear(alarmNames.captureReconcile),
       alarms?.clear(alarmNames.dueDate),
       alarms?.clear(alarmNames.sessionExpiry),
+      notifyCaptureTeardown(),
     ]);
     const failures = outcomes.flatMap((outcome) =>
       outcome.status === "rejected" ? [outcome.reason] : [],
@@ -473,6 +507,26 @@ export const sessionStore = {
     if (failures.length > 0) throw new AggregateError(failures, "Session teardown incomplete");
   },
 } as const;
+
+/**
+ * Tells every open tab's isolated world to remove the capture panel this session opened, so a
+ * sign-out or expiry never leaves an injected host behind. It reads only tab ids and is
+ * best-effort: a host without the tabs capability, a tab query failure or a tab whose content
+ * listener is gone leaves the broadcast unsent for that tab and never blocks the sign-out.
+ */
+async function notifyCaptureTeardown(): Promise<void> {
+  const tabs = {Project}ExtensionApi.tabs;
+  if (tabs === undefined) return;
+  const message: CaptureTeardownMessage = { kind: "capture.teardown" };
+  const open = await tabs.query({}).catch(() => []);
+  await Promise.allSettled(
+    open.flatMap((tab) =>
+      tab.id === undefined
+        ? []
+        : [Promise.resolve().then(() => tabs.sendMessage(tab.id, message))],
+    ),
+  );
+}
 
 /**
  * Purpose:
@@ -752,7 +806,7 @@ check = '''
 ✅ Header: /* */ with bare lines, ## Architecture Layer, ## Extension Context, ## Team?
 ✅ Is sessionStore the only token reader, imported only by background/session/, router/ and api/?
 ✅ Does setToken store the bearer in storage.session and return nothing beyond the write?
-✅ Does clear remove the session and the redactor map?
+✅ Does clear remove the session, the redactor map and the alarms, and broadcast the panel teardown?
 ✅ Is the token absent from local, sync, a cookie, a URL, a log and a response?
 ✅ Is the store rebuilt from storage on every wake?
 ✅ The TSDoc sections present in order, the stakeholder include last?
