@@ -5,6 +5,7 @@ use std::path::{Component, Path, PathBuf};
 use serde::Serialize;
 
 use crate::cache::resolve_stack;
+use crate::casefold::case_fold;
 use crate::dir::{self, Dir, EntryKind};
 use crate::error::{HachiError, Result};
 use crate::gates::{GateOutput, run_named_gate};
@@ -559,6 +560,12 @@ fn open_query(repo_path: &Path, offline: bool) -> Result<QueryContext> {
     })
 }
 
+/// A second spelling can open the arbiter directory on a case-insensitive file system
+/// while being treated as a local target, whose rules do not require active bindings.
+fn aliases_arbiter(id: &str) -> bool {
+    id != ARBITER && case_fold(id) == ARBITER
+}
+
 /// What the target registry declared (see [`load_registry_targets`]).
 struct RegistryTargets {
     /// Target IDs registered as active (always including `_cross_target`).
@@ -640,6 +647,15 @@ fn load_registry_targets(
             warnings.push(
                 budget,
                 format!("ignoring invalid target identifier '{id}' in {rel} [targets]"),
+            )?;
+            continue;
+        }
+        if aliases_arbiter(id) {
+            warnings.push(
+                budget,
+                format!(
+                    "ignoring target '{id}' in {rel} [targets]: conflicts with the reserved target '{ARBITER}'"
+                ),
             )?;
             continue;
         }
@@ -1031,6 +1047,9 @@ fn ensure_active_target(target: &str, scope: &ProductScope) -> Result<()> {
 /// file never listed gets the product activation list; one it already lists is inactive
 /// because of its registry entry, so the registry is where the fix belongs.
 fn inactive_target_remediation(target: &str, scope: &ProductScope) -> String {
+    if aliases_arbiter(target) {
+        return format!("use the reserved target's exact spelling '{ARBITER}'");
+    }
     if !scope.listed_targets.contains(target) {
         return "edit .code-generation-config/product/product.toml [targets] active to enable it"
             .to_string();
@@ -2993,6 +3012,45 @@ mod tests {
     const ACTIVE_PRODUCT: &str = "[targets]\nactive = [\"_cross_target\", \"rust-backend\"]\n";
 
     const REGISTRY: &str = "name = \"repo\"\n[targets._cross_target]\nstatus = \"active\"\n[targets.rust-backend]\nstatus = \"active\"\n[targets.graphics]\nstatus = \"active\"\n";
+
+    #[test]
+    fn arbiter_aliases_cannot_bypass_active_bindings() {
+        let base = scratch("arbiter-aliases");
+        let repo = legacy_query_app(
+            &base,
+            "[targets._CROSS_TARGET]\nstatus = \"active\"\n[targets.\"_croß_target\"]\n",
+            "[targets]\nactive = [\"_CROSS_TARGET\", \"_croß_target\"]\n",
+            &[
+                ("_cross_target/design-rules/global.toml", "[metadata]\n"),
+                (
+                    "_cross_target/design-rules/inactive.toml",
+                    "[metadata]\nbinds = [\"graphics\"]\n",
+                ),
+            ],
+        );
+        let listed = list_rules(&repo, None, None, true).expect("unfiltered list");
+        assert_eq!(listed.active_targets, [ARBITER]);
+        assert_eq!(listed.total, 1);
+        assert_eq!(listed.rules[0].rule_id, "global");
+        for alias in ["_CROSS_TARGET", "_croß_target"] {
+            assert!(
+                listed.warnings.iter().any(|warning| {
+                    warning.contains(alias) && warning.contains("reserved target")
+                })
+            );
+            for err in [
+                list_rules(&repo, Some(alias), None, true).expect_err("alias filter"),
+                get_rule(&repo, alias, "inactive", true).expect_err("alias lookup"),
+            ] {
+                assert!(matches!(
+                    err,
+                    HachiError::InactiveTarget { target, remediation, .. }
+                        if target == alias && remediation.contains(ARBITER)
+                ));
+            }
+        }
+        fs::remove_dir_all(&base).expect("cleanup");
+    }
 
     #[test]
     fn malformed_binds_are_reported_and_excluded_while_absent_binds_stay_global() {

@@ -861,14 +861,19 @@ pub fn write_manifest(path: &Path, pin: &HachiPin) -> Result<()> {
         fs::create_dir_all(parent).map_err(|e| HachiError::io(parent, e))?;
     }
     let (dir, name) = open_parent(path)?;
-    write_manifest_text(&dir, name, &text)
+    write_manifest_text(&dir, name, &text, Publication::Normal)
 }
 
 /// Render and atomically write the pin manifest `name` of the opened directory `dir` (see
 /// [`atomic_write_in`]), refusing a symlink or directory in its place.
-pub(crate) fn write_manifest_in(dir: &Dir, name: &str, pin: &HachiPin) -> Result<()> {
+pub(crate) fn write_manifest_in(
+    dir: &Dir,
+    name: &str,
+    pin: &HachiPin,
+    publication: Publication<'_>,
+) -> Result<()> {
     let text = render_manifest(pin)?;
-    write_manifest_text(dir, name, &text)
+    write_manifest_text(dir, name, &text, publication)
 }
 
 /// Render and write the pin manifest `name` of the opened directory `dir` as a new file only
@@ -888,7 +893,7 @@ pub(crate) fn write_manifest_preserving_in(
     document: &toml::Table,
 ) -> Result<()> {
     let text = render_manifest_preserving(pin, document)?;
-    write_manifest_text(dir, name, &text)
+    write_manifest_text(dir, name, &text, Publication::Normal)
 }
 
 /// Refuse a rendered manifest this code could not read back: reading one is capped at
@@ -906,7 +911,12 @@ fn ensure_manifest_fits(text: &str) -> Result<()> {
     Ok(())
 }
 
-fn write_manifest_text(dir: &Dir, name: &str, text: &str) -> Result<()> {
+fn write_manifest_text(
+    dir: &Dir,
+    name: &str,
+    text: &str,
+    publication: Publication<'_>,
+) -> Result<()> {
     ensure_manifest_fits(text)?;
     let path = dir.path().join(name);
     match dir.kind(name)? {
@@ -918,7 +928,7 @@ fn write_manifest_text(dir: &Dir, name: &str, text: &str) -> Result<()> {
             "manifest path '{}' is a directory",
             path.display()
         ))),
-        _ => atomic_write_in(dir, name, text.as_bytes()),
+        _ => publish_in(dir, name, &mut text.as_bytes(), true, publication).map(|_| ()),
     }
 }
 
@@ -981,7 +991,7 @@ fn render_manifest_preserving(pin: &HachiPin, document: &toml::Table) -> Result<
     Ok(rendered)
 }
 
-/// Atomically write `bytes` to the entry `name` of the opened directory `dir`, never through a
+/// Atomically stream `source` to the entry `name` of the opened directory `dir`, never through a
 /// symlink, and with every step relative to that held directory handle.
 ///
 /// When `name` already holds a regular file, the replacement is staged in a private directory
@@ -999,13 +1009,13 @@ fn render_manifest_preserving(pin: &HachiPin, document: &toml::Table) -> Result<
 /// name meanwhile (see [`create_new_in`]), so it gets the usual creation mode and inherited ACL.
 /// A caller that must never replace a file, not even one that appears after it looked, calls
 /// [`create_new_in`] itself.
-pub(crate) fn atomic_write_in(dir: &Dir, name: &str, bytes: &[u8]) -> Result<()> {
-    atomic_copy_in(dir, name, &mut &*bytes)
-}
-
-/// [`atomic_write_in`] with the new contents streamed from `source` through a fixed-size buffer.
-pub(crate) fn atomic_copy_in(dir: &Dir, name: &str, source: &mut dyn Read) -> Result<()> {
-    atomic_write_with(dir, name, source, &access::copy, Publication::Normal).map(|_| ())
+fn atomic_write_in(
+    dir: &Dir,
+    name: &str,
+    source: &mut dyn Read,
+    publication: Publication<'_>,
+) -> Result<EntryIdentity> {
+    atomic_write_with(dir, name, source, &access::copy, publication)
 }
 
 /// A durable marker must reach disk before a journaled file becomes visible. Both require
@@ -1042,7 +1052,7 @@ pub(crate) fn publish_in(
     #[cfg(unix)]
     let durable = matches!(publication, Publication::Durable);
     let identity = if replace {
-        atomic_write_with(dir, name, source, &access::copy, publication)?
+        atomic_write_in(dir, name, source, publication)?
     } else {
         create_new_in_with_identity(dir, name, source, publication)?
     };
@@ -1758,7 +1768,13 @@ mod tests {
     #[cfg(unix)]
     fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
         let dir = Dir::open(path.parent().expect("parent")).expect("open the directory");
-        atomic_write_in(&dir, path.file_name().unwrap().to_str().unwrap(), bytes)
+        atomic_write_in(
+            &dir,
+            path.file_name().unwrap().to_str().unwrap(),
+            &mut &*bytes,
+            Publication::Normal,
+        )
+        .map(|_| ())
     }
 
     fn entries(dir: &Path) -> Vec<String> {
@@ -2122,7 +2138,7 @@ channel = "#releases"
                 left: LEN,
                 largest_request: 0,
             };
-            atomic_copy_in(&held, name, &mut source).expect("copy");
+            atomic_write_in(&held, name, &mut source, Publication::Normal).expect("copy");
             assert_eq!(
                 fs::metadata(dir.join(name)).expect("stat").len(),
                 LEN as u64
@@ -2136,7 +2152,8 @@ channel = "#releases"
         // A source that fails part-way creates and replaces nothing.
         let failing = |name: &str| {
             let mut source = io::Read::chain(&b"partial"[..], FailingReader);
-            atomic_copy_in(&held, name, &mut source).expect_err("a failed read")
+            atomic_write_in(&held, name, &mut source, Publication::Normal)
+                .expect_err("a failed read")
         };
         failing("never.bin");
         failing("replaced.bin");

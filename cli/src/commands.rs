@@ -228,7 +228,7 @@ pub fn cmd_init(
         // `config/project.toml`) replaced while the other layer copied must not receive this
         // pin beside files this run never put there.
         let current = revalidate_after_copy(&repo, &journal)?;
-        publish_init_manifest(&current, &pin, force)?;
+        publish_init_manifest(&current, &pin, force, journal.marker.as_mut())?;
         // The pin is published: nothing past this point may undo the templates. The journal
         // is disarmed first, before the marker is cleared or any warning is printed, so a
         // failure there (a closed stderr included) can never roll a completed init back.
@@ -337,6 +337,14 @@ struct OwnedMarkerFile {
     rel: Vec<String>,
     identity: EntryIdentity,
     sha256: String,
+    /// A backup and its destination share the same parent. Preserve the actual
+    /// directory entry spelling, which can differ from the incoming template.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    restore_as: Option<String>,
+    /// The backup immediately preceding this publication, until rollback
+    /// withdraws the destination claim.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    replaces: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -344,6 +352,9 @@ struct OwnedMarkerFile {
 struct InitMarker {
     version: String,
     owned: Vec<OwnedMarkerFile>,
+    /// Only the atomic publication of this staged pin commits replacements.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pin: Option<EntryIdentity>,
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -351,6 +362,10 @@ fn sha256_hex(bytes: &[u8]) -> String {
 }
 
 impl InitMarker {
+    fn has_backups(&self) -> bool {
+        self.owned.iter().any(|file| file.restore_as.is_some())
+    }
+
     /// A publication intent stores destination and staging records consecutively.
     /// If the staged inode is still there, drop just its prospective destination
     /// before persisting the retry marker. The staged file may move during cleanup.
@@ -358,7 +373,8 @@ impl InitMarker {
         let mut records = std::mem::take(&mut self.owned).into_iter().peekable();
         while let Some(dest) = records.next() {
             let parent = &dest.rel[..dest.rel.len() - 1];
-            if let Some(staged) = records.peek()
+            if dest.restore_as.is_none()
+                && let Some(staged) = records.peek()
                 && staged.identity == dest.identity
                 && staged.sha256 == dest.sha256
                 && let Some(parts) = staged.rel.strip_prefix(parent)
@@ -408,11 +424,14 @@ fn parse_legacy_marker(text: &str) -> Option<InitMarker> {
             rel,
             identity: EntryIdentity::new(volume, index),
             sha256,
+            restore_as: None,
+            replaces: None,
         });
     }
     Some(InitMarker {
         version: version.to_string(),
         owned,
+        pin: None,
     })
 }
 
@@ -430,6 +449,9 @@ fn parse_init_marker(bytes: &[u8], path: &Path) -> Result<InitMarker> {
         // Serde also accepts structs as positional sequences. Only named fields can
         // confer ownership, including inside each record and its file identity.
         let value: serde_json::Value = serde_json::from_slice(bytes).map_err(|_| malformed())?;
+        if value.get("pin").is_some_and(|pin| !pin.is_object()) {
+            return Err(malformed());
+        }
         let owned = value
             .as_object()
             .and_then(|marker| marker.get("owned"))
@@ -440,6 +462,9 @@ fn parse_init_marker(bytes: &[u8], path: &Path) -> Result<InitMarker> {
                 .as_object()
                 .and_then(|file| file.get("identity"))
                 .is_some_and(serde_json::Value::is_object)
+                || ["restore_as", "replaces"]
+                    .iter()
+                    .any(|key| record.get(key).is_some_and(|value| !value.is_string()))
             {
                 return Err(malformed());
             }
@@ -463,6 +488,30 @@ fn parse_init_marker(bytes: &[u8], path: &Path) -> Result<InitMarker> {
             return Err(malformed());
         }
         file.sha256.make_ascii_lowercase();
+        if let Some(name) = &file.restore_as {
+            let backup = rel.last().expect("validated path");
+            if !backup.starts_with(".hachi-retired-")
+                || !crate::pin::is_init_artifact(backup)
+                || crate::dir::component_problem(name).is_some()
+                || case_fold(name) == case_fold(backup)
+                || file.replaces.is_some()
+            {
+                return Err(malformed());
+            }
+        }
+    }
+    for (index, file) in marker.owned.iter().enumerate() {
+        if let Some(backup) = &file.replaces {
+            let Some(previous) = marker.owned[..index].last() else {
+                return Err(malformed());
+            };
+            let (name, parent) = file.rel.split_last().expect("validated path");
+            if previous.rel.split_last() != Some((backup, parent))
+                || previous.restore_as.as_deref().map(case_fold) != Some(case_fold(name))
+            {
+                return Err(malformed());
+            }
+        }
     }
     Ok(marker)
 }
@@ -487,10 +536,24 @@ fn write_init_marker(
                         path.display()
                     ))
                 })?;
+            let identity =
+                crate::dir::file_identity(&file).map_err(|e| HachiError::io(&path, e))?;
             let bytes = read_exact_to_end(file, len, &path)?;
             let mut marker = parse_init_marker(&bytes, &path)?;
             marker.resolve_staged_intents(&journal.root)?;
-            Some(marker)
+            // Finish the interrupted run before taking ownership for this one.
+            // A recovery failure must leave its latest marker in place.
+            let mut recovery = InitJournal::new(journal.root.try_clone()?);
+            recovery.armed = false;
+            recovery.marker = Some(JournalMarker {
+                data: marker,
+                dir: config.try_clone()?,
+                written: bytes,
+                previous: None,
+                identity,
+            });
+            recovery.restore_originals()?;
+            Some(recovery.marker.take().expect("recovery marker").data)
         }
         Some(EntryKind::File) => {
             return Err(HachiError::InvalidManifest(format!(
@@ -514,6 +577,7 @@ fn write_init_marker(
     let dir = config.try_clone()?;
     let data = InitMarker {
         version: version.to_string(),
+        pin: None,
         owned: previous
             .as_ref()
             .map(|marker| marker.owned.clone())
@@ -774,9 +838,27 @@ fn rel_path(root: &Dir, rel: &[String]) -> PathBuf {
 /// manifest is only ever created, all the way to the final write: one that appeared after the
 /// checks above (an editor saving it, say, which the init lock does not hold off) is refused and
 /// kept as it is, never replaced (see [`create_manifest_in`]).
-fn publish_init_manifest(config: &Dir, pin: &HachiPin, force: bool) -> Result<()> {
+fn publish_init_manifest(
+    config: &Dir,
+    pin: &HachiPin,
+    force: bool,
+    marker: Option<&mut JournalMarker>,
+) -> Result<()> {
     if force {
-        return write_manifest_in(config, MANIFEST_FILE_NAME, pin);
+        if let Some(marker) = marker.filter(|m| m.data.has_backups()) {
+            // A stop after the pin rename but before cleanup must never undo a
+            // committed replacement, even when reinitializing the same version.
+            return write_manifest_in(
+                config,
+                MANIFEST_FILE_NAME,
+                pin,
+                Publication::Journaled(&mut |identity, _| {
+                    marker.data.pin = Some(identity);
+                    marker.save()
+                }),
+            );
+        }
+        return write_manifest_in(config, MANIFEST_FILE_NAME, pin, Publication::Normal);
     }
     create_manifest_in(config, MANIFEST_FILE_NAME, pin).map_err(|err| match err {
         HachiError::AlreadyExists(_) => HachiError::AlreadyExists(format!(
@@ -1541,10 +1623,15 @@ struct JournalMarker {
 }
 
 impl JournalMarker {
+    fn save(&mut self) -> Result<()> {
+        self.verify()?;
+        (self.written, self.identity) = self.data.persist(&self.dir, true)?;
+        Ok(())
+    }
+
     /// The replacement is now at its recorded rollback name. Withdraw only its
     /// destination claim before putting a possibly unowned consumer file there.
     fn release_destination(&mut self, rel: &[String], identity: EntryIdentity) -> Result<()> {
-        self.verify()?;
         let index = self
             .data
             .owned
@@ -1552,11 +1639,10 @@ impl JournalMarker {
             .rposition(|entry| entry.rel == rel && entry.identity == identity)
             .expect("recorded publication");
         let entry = self.data.owned.remove(index);
-        let persisted = self.data.persist(&self.dir, true);
-        if persisted.is_err() {
+        if let Err(err) = self.save() {
             self.data.owned.insert(index, entry);
+            return Err(err);
         }
-        (self.written, self.identity) = persisted?;
         Ok(())
     }
 
@@ -1583,6 +1669,106 @@ impl InitJournal {
             .chain(self.preserved.iter().map(|file| (&file.rel, file.identity)))
     }
 
+    /// Replay replacements in reverse order. Only the backup belongs to the
+    /// journal; any older claim on the original name must stand on its own.
+    fn restore_originals(&mut self) -> Result<()> {
+        let marker = self.marker.as_ref().expect("recovery marker");
+        marker.verify()?;
+        let committed = marker.data.pin.is_some()
+            && marker.data.pin == marker.dir.file_identity(MANIFEST_FILE_NAME)?;
+        if !committed && marker.data.has_backups() {
+            // Releasing a destination removes only the record after its backup,
+            // so the indices of earlier records stay valid.
+            for index in (0..marker.data.owned.len()).rev() {
+                let records = &self.marker.as_ref().expect("recovery marker").data.owned;
+                let backup = &records[index];
+                let Some(name) = &backup.restore_as else {
+                    continue;
+                };
+                let original = HeldFile {
+                    captured_rel: backup.rel.clone(),
+                    name: name.clone(),
+                    identity: backup.identity,
+                    sha256: backup.sha256.clone(),
+                };
+                let publication = records
+                    .get(index + 1)
+                    .filter(|f| f.replaces.is_some())
+                    .cloned();
+                self.restore_original(&original, publication.as_ref())?;
+                self.marker.as_mut().expect("recovery marker").data.owned[index].restore_as = None;
+            }
+        }
+        // Only redundant links and committed backups can now be retired.
+        let data = &mut self.marker.as_mut().expect("recovery marker").data;
+        data.pin = None;
+        for file in &mut data.owned {
+            file.restore_as = None;
+            file.replaces = None;
+        }
+        Ok(())
+    }
+
+    fn restore_original(
+        &mut self,
+        original: &HeldFile,
+        publication: Option<&OwnedMarkerFile>,
+    ) -> Result<()> {
+        let (backup, dirs) = original.captured_rel.split_last().expect("backup path");
+        let parent = reopen_recorded_dir(&self.root, &self.dirs, dirs)?;
+        let current = parent.file_identity(&original.name)?;
+        let conflict = || {
+            HachiError::InvalidManifest(format!(
+                "refusing recovery: cannot safely restore {} from {}. Inspect both files before retrying",
+                parent.path().join(&original.name).display(),
+                parent.path().join(backup).display()
+            ))
+        };
+        if current != Some(original.identity)
+            && !file_matches(&parent, backup, original.identity, &original.sha256)?
+        {
+            return Err(conflict());
+        }
+        if let Some(identity) = current
+            && identity != original.identity
+        {
+            // Rollback had not reached this replacement yet. Use the same
+            // journaled capture and no-replace restore as a live rollback.
+            let file = publication.ok_or_else(conflict)?;
+            if identity != file.identity
+                || !file_matches(&parent, &original.name, identity, &file.sha256)?
+            {
+                return Err(conflict());
+            }
+            self.record_dir(dirs, &parent)?;
+            let mut problems = Vec::new();
+            roll_back_file(
+                self,
+                &file.rel,
+                &file.sha256,
+                Some(original),
+                identity,
+                &mut problems,
+            );
+            if !problems.is_empty() {
+                return Err(HachiError::InvalidManifest(problems.join("; ")));
+            }
+            return Ok(());
+        }
+        // The replacement was never published, was already captured, or the
+        // original was already restored. Withdraw the claim before any rename.
+        if let Some(file) = publication {
+            self.marker
+                .as_mut()
+                .expect("recovery marker")
+                .release_destination(&file.rel, file.identity)?;
+        }
+        if current.is_none() {
+            original.restore(&parent)?;
+        }
+        Ok(())
+    }
+
     /// Preserve the inode under an exclusive, journaled name while the original
     /// stays at its destination until the atomic replacement. Only the new name
     /// belongs to this run, even when the original has other hard links.
@@ -1595,7 +1781,15 @@ impl InitJournal {
         let capture = temp_name("retired");
         let mut captured_rel = dirs.to_vec();
         captured_rel.push(capture.clone());
-        self.record_intent(&captured_rel, identity, &sha256, &[])?;
+        let marker = self.marker.as_mut().expect("marker before replacement");
+        marker.data.owned.push(OwnedMarkerFile {
+            rel: captured_rel.clone(),
+            identity,
+            sha256: sha256.clone(),
+            restore_as: Some(stored.clone()),
+            replaces: None,
+        });
+        marker.save()?;
         parent.hard_link(name, &capture)?;
         self.pending = Some(HeldFile {
             captured_rel,
@@ -1678,11 +1872,12 @@ impl InitJournal {
             .marker
             .as_mut()
             .expect("marker installed before copying");
-        marker.verify()?;
         marker.data.owned.push(OwnedMarkerFile {
             rel: rel.to_vec(),
             identity,
             sha256: sha256.to_string(),
+            restore_as: None,
+            replaces: self.pending.as_ref().map(|held| held.capture().to_string()),
         });
         // Until the rename, these bytes are still at the staging path. Persist
         // both alternatives atomically. The next write no longer needs that
@@ -1694,14 +1889,15 @@ impl InitJournal {
                 rel: staged,
                 identity,
                 sha256: sha256.to_string(),
+                restore_as: None,
+                replaces: None,
             });
         }
-        let persisted = marker.data.persist(&marker.dir, true);
+        let persisted = marker.save();
         if !staging.is_empty() {
             marker.data.owned.pop();
         }
-        (marker.written, marker.identity) = persisted?;
-        Ok(())
+        persisted
     }
 
     /// A forced retry must be able to retire the file even if this process stops
@@ -1984,6 +2180,17 @@ fn roll_back_file(
                 parent.path().join(original.capture()).display()
             ));
             return;
+        }
+        // A later undo can move this same entry again (case-only aliases).
+        // The next marker write must not request a second restore of this link.
+        if let Some(marker) = &mut journal.marker
+            && let Some(backup) = marker
+                .data
+                .owned
+                .iter_mut()
+                .rfind(|f| f.rel == original.captured_rel)
+        {
+            backup.restore_as = None;
         }
         if !matches!(file_matches(&parent, &capture, identity, sha256), Ok(true)) {
             problems.push(format!(
@@ -2754,19 +2961,19 @@ mod tests {
         journal.armed = false;
     }
 
-    fn publish_recovery_pin(journal: &InitJournal) -> Dir {
+    fn publish_recovery_pin(journal: &mut InitJournal) -> Dir {
         let config = revalidate_after_copy(&journal.root, journal).expect("revalidate");
         let pin = HachiPin {
             repo: DEFAULT_STACK_REPO.to_string(),
             version: "v2.0.0".into(),
             sha256: None,
         };
-        publish_init_manifest(&config, &pin, true).expect("publish");
+        publish_init_manifest(&config, &pin, true, journal.marker.as_mut()).expect("publish");
         config
     }
 
     fn finish_recovery(mut journal: InitJournal) {
-        let config = publish_recovery_pin(&journal);
+        let config = publish_recovery_pin(&mut journal);
         let problems = journal.commit();
         assert!(problems.is_empty(), "{problems:?}");
         assert!(!config.path().join(INIT_IN_PROGRESS_FILE_NAME).exists());
@@ -2993,13 +3200,19 @@ mod tests {
         let name = "old.toml";
         fs::write(layer.path().join(name), b"consumer").expect("original");
         let original = identity_of(&layer, name);
+        let rel = [CONFIG_DIR_NAME.into(), "config".into(), name.into()];
+        first.hold_original(&layer, &rel).expect("hold original");
+        assert_eq!(
+            read_marker(&base).owned[0].restore_as.as_deref(),
+            Some(name)
+        );
         let stage_name = temp_name("stage");
         let stage = layer.create_dir(&stage_name, true).expect("stage");
         let staged = stage.path().join("replacement");
         fs::write(&staged, b"new").expect("staged");
         first
             .record_intent(
-                &[CONFIG_DIR_NAME.into(), "config".into(), name.into()],
+                &rel,
                 identity_of(&stage, "replacement"),
                 &sha256_hex(b"new"),
                 &[&stage_name, "replacement"],
@@ -3079,6 +3292,119 @@ mod tests {
             );
             fs::remove_dir_all(base).expect("cleanup");
         }
+    }
+
+    #[test]
+    fn forced_retry_restores_consumer_files_when_rollback_stops_between_renames() {
+        for released in [false, true] {
+            let base = journal_scratch("interrupted-restore");
+            let mut failed = begin_copy(&base, "v1", true);
+            let layer = Dir::open(&base.join(CONFIG_DIR_NAME).join("config")).expect("layer");
+            let path = layer.path().join("Local.toml");
+            fs::write(&path, b"consumer").expect("original");
+            let before = identity_of(&layer, "Local.toml");
+            let name = if layer.path().join("local.toml").exists() {
+                "local.toml"
+            } else {
+                "Local.toml"
+            };
+            let linked = layer.path().join("linked.toml");
+            fs::hard_link(&path, &linked).expect("consumer link");
+            fs::create_dir(layer.path().join("blocked")).expect("obstruct later write");
+            copy_config(
+                &mut failed,
+                &[
+                    template("linked.toml", b"first"),
+                    template(name, b"second"),
+                    template("blocked", b"later"),
+                ],
+                true,
+            )
+            .expect_err("later write must fail");
+            let file = failed.files.pop().expect("last replacement");
+            failed
+                .capture_file(&layer, &file.rel, file.identity, &file.sha256)
+                .expect("capture replacement");
+            if released {
+                failed
+                    .marker
+                    .as_mut()
+                    .expect("marker")
+                    .release_destination(&file.rel, file.identity)
+                    .expect("withdraw destination");
+            }
+            assert!(!path.exists());
+            interrupt(failed);
+            fs::remove_dir(layer.path().join("blocked")).expect("unblock");
+
+            // The new version omits both names. Recovery must finish even the
+            // replacement that rollback had not reached before it stopped.
+            let mut retry = begin_copy(&base, "v2", true);
+            copy_config(&mut retry, &[template("new.toml", b"new")], true).expect("retry");
+            remove_retired_owned_files(&mut retry).expect("retire");
+            finish_recovery(retry);
+            assert_eq!(fs::read(&path).expect("restored"), b"consumer");
+            assert_eq!(identity_of(&layer, "Local.toml"), before);
+            assert_eq!(identity_of(&layer, "linked.toml"), before);
+            let mut names = layer.entry_names().expect("names");
+            names.sort();
+            assert_eq!(names, ["Local.toml", "linked.toml", "new.toml"]);
+            fs::remove_dir_all(base).expect("cleanup");
+        }
+    }
+
+    #[test]
+    fn retry_keeps_a_concurrent_save_and_the_unrestored_backup() {
+        let base = journal_scratch("restore-conflict");
+        let mut failed = begin_copy(&base, "v1", true);
+        let config = Dir::open(&base.join(CONFIG_DIR_NAME)).expect("config");
+        let layer = config.open_dir("config").expect("open").expect("layer");
+        let path = layer.path().join("local.toml");
+        fs::write(&path, b"consumer").expect("original");
+        let before = identity_of(&layer, "local.toml");
+        copy_config(&mut failed, &[template("local.toml", b"new")], true).expect("replace");
+        let file = failed.files.pop().expect("replacement");
+        failed
+            .capture_file(&layer, &file.rel, file.identity, &file.sha256)
+            .expect("capture");
+        let backup = file.original.expect("backup");
+        interrupt(failed);
+
+        fs::write(&path, b"new").expect("concurrent save with same bytes");
+        let saved = identity_of(&layer, "local.toml");
+        let mut blocked = InitJournal::new(Dir::open(&base).expect("repo"));
+        write_init_marker(&config, "v2", true, &mut blocked).expect_err("concurrent save");
+        assert!(blocked.roll_back().is_empty());
+        assert_eq!(identity_of(&layer, "local.toml"), saved);
+        assert_eq!(identity_of(&layer, backup.capture()), before);
+        assert!(config.path().join(INIT_IN_PROGRESS_FILE_NAME).exists());
+
+        fs::remove_file(&path).expect("clear conflict");
+        let mut retry = begin_copy(&base, "v2", true);
+        assert_eq!(identity_of(&layer, "local.toml"), before);
+        remove_retired_owned_files(&mut retry).expect("retire");
+        finish_recovery(retry);
+        assert_eq!(layer.entry_names().expect("layer"), ["local.toml"]);
+        fs::remove_dir_all(base).expect("cleanup");
+    }
+
+    #[test]
+    fn interrupted_cleanup_does_not_undo_a_committed_replacement() {
+        let base = journal_scratch("committed-replacement");
+        let mut first = begin_copy(&base, "v2.0.0", true);
+        let layer = base.join(CONFIG_DIR_NAME).join("config");
+        let path = layer.join("local.toml");
+        fs::write(&path, b"consumer").expect("original");
+        copy_config(&mut first, &[template("local.toml", b"new")], true).expect("replace");
+        publish_recovery_pin(&mut first);
+        interrupt(first);
+
+        let mut retry = begin_copy(&base, "v3", true);
+        assert_eq!(fs::read(&path).expect("committed template"), b"new");
+        remove_retired_owned_files(&mut retry).expect("retire");
+        finish_recovery(retry);
+        assert_eq!(fs::read_dir(layer).expect("layer").count(), 0);
+        fs::remove_dir_all(base).expect("cleanup");
     }
 
     #[test]
@@ -3186,7 +3512,7 @@ mod tests {
 
         let mut second = begin_copy(&base, "v2", true);
         remove_retired_owned_files(&mut second).expect("retire");
-        publish_recovery_pin(&second);
+        publish_recovery_pin(&mut second);
         assert_eq!(second.removed.len(), 2);
         second
             .unlink_held(&second.removed[0])
@@ -3211,7 +3537,7 @@ mod tests {
         interrupt(first);
         let mut second = begin_copy(&base, "v2", true);
         remove_retired_owned_files(&mut second).expect("retire");
-        let config = publish_recovery_pin(&second);
+        let config = publish_recovery_pin(&mut second);
         let held = rel_path(&second.root, &second.removed[0].captured_rel);
         let replacement = held.with_file_name("replacement");
         fs::write(&replacement, b"same").expect("new inode");
@@ -3641,7 +3967,7 @@ mod tests {
             sha256: None,
         };
         fs::write(base.join(MANIFEST_FILE_NAME), "# the editor's pin\n").expect("write");
-        let err = publish_init_manifest(&dst, &pin, false).expect_err("a manifest appeared");
+        let err = publish_init_manifest(&dst, &pin, false, None).expect_err("a manifest appeared");
         assert!(
             matches!(&err, HachiError::AlreadyExists(message) if message.contains("--force")),
             "{err}"
@@ -3651,7 +3977,7 @@ mod tests {
             "# the editor's pin\n"
         );
         // `--force` replaces both.
-        publish_init_manifest(&dst, &pin, true).expect("forced");
+        publish_init_manifest(&dst, &pin, true, None).expect("forced");
         assert!(
             fs::read_to_string(base.join(MANIFEST_FILE_NAME))
                 .expect("read")
