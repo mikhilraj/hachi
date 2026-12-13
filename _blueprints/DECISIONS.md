@@ -1,7 +1,7 @@
 # Decisions ledger
 
 The stack record of the decisions this config needs before and during generation. Seeded on
-22nd-Oct-2026 from `_audit.md` §5 (items 1–50) and from every open question still present in the
+22nd-Oct-2026 from the audit's §5 (items 1–50) and from every open question still present in the
 six blueprints: `[confirm]` and its variants, rust-backend Q-n, kotlin-app X-n and K-n, c-lib CT-n
 and RS-n, the D-n rows still marked, and kotlin-sdk's open §9a requests. Rows tagged "given
 answer" use the answers supplied with the task that wrote this ledger (product name, organisation

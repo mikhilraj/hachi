@@ -10,7 +10,7 @@ registry, the model-opacity, wire-contract and worker-boundary rules, and the qu
 answers from the decisions ledger. Part A is the delta the task asked for; Part B restates the eleven
 standard blueprint sections in delta form so the config generator has one place to read. The final
 section points to the unpublished history record of how the three reviews were applied, the consistency
-fixes that reconcile this blueprint with `_cross_target.md`, and the audit fixes of revision 3 (`_blueprints/_audit.md` findings and
+fixes that reconcile this blueprint with `_cross_target.md`, and the audit fixes of revision 3 (the audit's findings and
 `stack/_blueprints/DECISIONS.md` rows), against `_cross_target.md` revision 3, whose §9.3 delta table
 (rows 1–14) is applied in full in B7.
 

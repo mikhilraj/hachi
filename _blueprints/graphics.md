@@ -3,7 +3,7 @@
 Stack blueprint. The generated config under `stack/graphics/` is the source of truth for the stack; this file keeps the design rationale. Product sections live in `product/_blueprints/` (split step 9).
 
 Target folder (to be generated after the owner approves this draft): `.code-generation-config/stack/graphics/`
-Model to follow: `.code-generation-config/stack/rust-sdk/` for the Rust workspace (crate layout, owner discipline, xtask enforcer, `ffi/` rules) and `stack/_blueprints/react-web.md` revision 2 (the sibling that already describes the web side, `packages/wasm-graphics` and `graphics-webgpu`); `stack/_blueprints/kotlin-sdk.md` for how a native library is packaged and loaded on Android (`jniLibs`, `checkNativeLibraries`, 16 KB alignment, `cargo ndk`).
+Model to follow: `.code-generation-config/stack/rust-sdk/` for the Rust workspace (crate layout, owner discipline, xtask enforcer, `ffi/` rules) and `stack/_blueprints/react-web.md` revision 2 (the sibling that already describes the web side, `packages/wasm-graphics` and the `webgpu-*` crates); `stack/_blueprints/kotlin-sdk.md` for how a native library is packaged and loaded on Android (`jniLibs`, `checkNativeLibraries`, 16 KB alignment, `cargo ndk`).
 Shared config: `.code-generation-config/config/{project,mode,developer,reviewer}.toml`.
 Arbiter: `stack/_blueprints/_cross_target.md`. Where this blueprint and `_cross_target` disagree, `_cross_target` wins; every change this blueprint needs from `_cross_target`, `kotlin-app`, `kotlin-sdk` or `react-web` is listed once, in §9.4, as a change request and is never applied silently.
 Decisions: `.code-generation-config/stack/_blueprints/DECISIONS.md` is the one decisions ledger. This blueprint writes no ledger row. It applies the decided **L-150** (heavy graphics: `graphics-core` plus one thin renderer per platform calling the GPU API directly, never wgpu), **L-154** (the `graphics` target: its workspace and crates, the Gradle project `:graphics`, one WGSL shader source translated by naga as a build tool, Metal directly on iOS, GPU compute in every renderer from the start, no text drawn) and **L-155** (the Android boundary: JNI registered from `JNI_OnLoad`, table-checked handles, panics caught, lazy loading), and the decided **S-35** (the size and frame-time budgets of §17, confirmed by the owner on 9th-Nov-2026 and filling the decided L-156). It cites **L-14** (the core `.so` budget this stack stays outside), **L-148** (module files only name their children), **L-149** (the web client architecture) and the decided **L-151** (react-web budgets, confirmed on 9th-Nov-2026). The owner kept the remaining defaults; S-39 to S-49 are confirmed on 9th-Nov-2026 (§19).
@@ -44,7 +44,7 @@ Tokens used throughout (never hard-code the name; `just rename-check` fails a li
 - A Cargo path dependency on `../sdk/`, `../backend/`, `../contracts/` or `../c/`; a Gradle dependency of `:graphics` on any `:sdk:*`, `:core:*`, `:feature:*` or `:app` project (§9.3).
 - `wgpu`, or any other cross-platform GPU abstraction (L-150). `naga` appears only as a build tool inside `xtask` (validation and translation of the WGSL source), never in a shipped crate (§5.2, L-154).
 - An HTTP, WebSocket or gRPC client, a socket, a file read of user data, a database (`[banned.single_client_path]`, `[banned.any_client]`); any ads, analytics, crash-reporting or model-provider SDK.
-- A GPU API type in `graphics-core`'s public API (§10.3); an `ash` type outside `graphics-vulkan`; a `jni` or `ndk` type outside `graphics-android`; a `web-sys` type outside `graphics-webgpu`.
+- A GPU API type in `graphics-core`'s public API (§10.3); an `ash` type outside `graphics-vulkan`; a `jni` or `ndk` type outside `graphics-android`; a `web-sys` type outside `webgpu-infrastructure`.
 - Hand-written `unsafe` outside `graphics-vulkan` and `graphics-android`, and any `unsafe` block without a `// SAFETY:` line (§5.4).
 - An exported symbol other than `JNI_OnLoad` in `lib{project}_graphics.so` (§11.1); `System.loadLibrary` anywhere in `android/` outside `:graphics` (kotlin-app §1 keeps its "no `System.loadLibrary`" rule).
 - Business rules, PII handling, user-visible text, inline colours or durations (P3): colours and motion durations arrive from the host's tokens.
@@ -72,14 +72,17 @@ graphics/                                  # registry id graphics; workspace 4 (
 │   │   └── shaders/
 │   │       └── spirv/{kind}.{stage}.spv   # generated from shaders/ by naga (`just build-graphics-shaders`), committed, drift-checked (§2.4)
 │   ├── android/                           # package graphics-android (cdylib, lib name {project}_graphics): JNI binding, composition root for Android
+│   ├── webgpu/                            # the web split: webgpu-infrastructure renders, webgpu-presentation exports (S-65)
+│   │   ├── infrastructure/                # package webgpu-infrastructure (rlib): the WebGPU renderer and compute adapter through web-sys; the one crate naming web-sys/js-sys
+│   │   │   └── shaders/wgsl/{kind}.wgsl   # generated: naga's validated, normalised WGSL, include_str!-ed; committed, drift-checked
+│   │   └── presentation/                  # package webgpu-presentation (rlib): the #[wasm_bindgen] exports in src/exports/
 │   └── render-metal/                      # package graphics-metal (L-154): Metal directly; created with the Swift targets (§14); shaders/msl/{kind}.metal generated by naga then
-├── webgpu-cdylib/                         # package webgpu-cdylib (cdylib + rlib, lib name {project}_graphics_web): WebGPU through web-sys, wasm-bindgen exports; composition root for the web, at the workspace root outside crates/
-│   └── shaders/wgsl/{kind}.wgsl           # generated: naga's validated, normalised WGSL, include_str!-ed; committed, drift-checked
+├── webgpu-cdylib/                         # package webgpu-cdylib (cdylib + rlib, lib name {project}_graphics_web): the web composition root outside crates/, wiring webgpu-infrastructure into webgpu-presentation via a #[wasm_bindgen(start)] factory hook
 ├── xtask/                                 # package xtask: check, build-android, build-web, build-shaders, export-kotlin, golden, bless, bench, size-gate
 └── tests/golden/{vulkan,webgpu}/{scene}.png   # blessed expected images (hand-reviewed test data, not generated artefacts); compute is checked against the CPU reference, not PNGs
 ```
 
-`Cargo.toml [workspace] members = ["crates/core", "crates/testing", "crates/render-vulkan", "crates/android", "webgpu-cdylib", "xtask"]`. `graphics-vulkan` and `graphics-android` are `cfg(target_os = "android")`-gated at the crate root except for the offscreen path the golden tests use on the Linux host (§15.2); `webgpu-cdylib` compiles only for `wasm32-unknown-unknown` (`cargo xtask check` runs its clippy with `--target wasm32-unknown-unknown`).
+`Cargo.toml [workspace] members = ["crates/core", "crates/testing", "crates/render-vulkan", "crates/android", "crates/webgpu/infrastructure", "crates/webgpu/presentation", "webgpu-cdylib", "xtask"]`. `graphics-vulkan` and `graphics-android` are `cfg(target_os = "android")`-gated at the crate root except for the offscreen path the golden tests use on the Linux host (§15.2); `webgpu-cdylib` compiles only for `wasm32-unknown-unknown` (`cargo xtask check` runs its clippy with `--target wasm32-unknown-unknown`).
 
 ### 2.2 The Android project `android/graphics/` (Gradle project `:graphics`)
 
@@ -115,7 +118,9 @@ android/build-logic/convention/src/main/kotlin/graphics/{Project}GraphicsLibrary
 | `graphics-testing` | the shared test scenes and compute inputs, image and buffer comparison with tolerances, golden-file loading and blessing | `graphics-core` (with `cpu-reference`), `png` | used by both renderers' golden tests and by core's tests; never a normal dependency |
 | `graphics-vulkan` | the Vulkan renderer implementing `Renderer`; instance, device, swapchain, sync, memory, pipelines | `graphics-core`, `ash` | the one owner of `ash` and of every Vulkan `unsafe` (§5.4) |
 | `graphics-android` | the cdylib: `JNI_OnLoad`, the registered natives, the session handle table, `ANativeWindow` acquisition, panic containment | `graphics-core`, `graphics-vulkan`, `jni`, `ndk` (default features off); `log` and `android_logger` behind the `debug-validation` feature only | the one owner of the JNI boundary; keeps `jni` and `ndk` out of the renderer so the renderer can run headless on a Linux host (§15.2) |
-| `graphics-webgpu` | the WebGPU renderer implementing `Renderer`, and the `#[wasm_bindgen]` exports in `src/exports/` | `graphics-core`, `wasm-bindgen`, `wasm-bindgen-futures`, `js-sys`, `web-sys` (only the WebGPU, `OffscreenCanvas`, worker and `console` features) | the web renderer of L-150; on the web the binding needs no `unsafe`, so renderer and binding share a crate (D6) |
+| `webgpu-infrastructure` | the WebGPU renderer and compute adapter implementing `Renderer` | `graphics-domain`, `graphics-application`, `shared-math-domain`, `shared-math-infrastructure`, `thiserror`, `wasm-bindgen-futures`, `js-sys`, `web-sys` (only the WebGPU, `OffscreenCanvas`, worker and `console` features) | the web renderer of L-150; the one owner of `web-sys` and `js-sys` (S-65) |
+| `webgpu-presentation` | the `#[wasm_bindgen]` exports in `src/exports/` (`WebGpuSession`, `WebSceneBuilder`, `graphics_api_version`) | `graphics-application`, `thiserror`, `wasm-bindgen`, `wasm-bindgen-futures` | the web platform boundary; depends strictly on the application layer (S-65) |
+| `webgpu-cdylib` | the web composition root outside `crates/`: wires `webgpu-infrastructure` into `webgpu-presentation` through a `#[wasm_bindgen(start)]` factory hook; lib `{project}_graphics_web` | `webgpu-presentation`, `webgpu-infrastructure`, `graphics-application`, `wasm-bindgen` | the composition root S-65 keeps outside `crates/`; wasm32-unknown-unknown only |
 | `xtask` | the enforcer and the build driver | `naga` (WGSL front end; SPIR-V, WGSL and later MSL back ends), `png`, std process calls to `cargo ndk`, `wasm-bindgen`, `wasm-opt` | build-time only; never a dependency of a shipped crate |
 | `graphics-metal` | the Metal renderer implementing `Renderer` (L-154) | `graphics-core`, `objc2-metal` | iOS; created with the Swift targets (§14) |
 
@@ -123,7 +128,7 @@ android/build-logic/convention/src/main/kotlin/graphics/{Project}GraphicsLibrary
 
 | Output | Generator (recipe) | Committed | Drift / gate |
 |---|---|---|---|
-| `graphics/crates/render-vulkan/shaders/spirv/*.spv` and `graphics/crates/render-webgpu/shaders/wgsl/*.wgsl` (one run, every backend's output from the one source in `graphics/shaders/`) | `cd graphics && cargo xtask build-shaders` (`just build-graphics-shaders`): naga parses and validates each WGSL file, then writes SPIR-V 1.3 (Vulkan 1.1) and normalised WGSL; MSL joins with `graphics-metal` | yes | `just check-drift`; naga's version is fixed by `graphics/Cargo.lock`, so the output is reproducible |
+| `graphics/crates/vulkan/infrastructure/shaders/spirv/*.spv` and `graphics/crates/webgpu/infrastructure/shaders/wgsl/*.wgsl` (one run, every backend's output from the one source in `graphics/shaders/`) | `cd graphics && cargo xtask build-shaders` (`just build-graphics-shaders`): naga parses and validates each WGSL file, then writes SPIR-V 1.3 (Vulkan 1.1) and normalised WGSL; MSL joins with `graphics-metal` | yes | `just check-drift`; naga's version is fixed by `graphics/Cargo.lock`, so the output is reproducible |
 | `android/graphics/src/main/kotlin/{project_package_path}/graphics/generated/GraphicsAbi.kt` and `android/graphics/src/test/resources/codec/*.bin` (one run, two outputs) | `cd graphics && cargo xtask export-kotlin` (`just export-graphics-kotlin`) | yes | `just check-drift` |
 | `android/graphics/src/main/jniLibs/{abi}/lib{project}_graphics.so` | `just build-graphics-android` | no (git-ignored, CI-built) | `cargo xtask size-gate` and `checkGraphicsLibraries` (size, 16 KB alignment, one exported symbol) |
 | `web/packages/wasm-graphics/pkg/` (`.wasm`, JS glue, `.d.ts`) | `just build-graphics-web` | no (git-ignored, CI-built) | `cargo xtask size-gate` (gzip size) |
@@ -139,18 +144,18 @@ The outputs are committed rather than built in `build.rs`, so `cargo build`, `ca
 | Layer | Crates | Analogue in rust-sdk | Holds |
 |---|---|---|---|
 | core | `graphics-core` | domain + application | pure data and pure functions: no I/O, no clock (time arrives as `FrameTime`), no thread, no GPU, no `unsafe` |
-| renderer | `graphics-vulkan`, `graphics-webgpu` (`src/render/`) | infrastructure | one adapter per GPU API implementing `graphics_core::render::Renderer` |
-| binding | `graphics-android`, `graphics-webgpu` (`src/exports/`) | bindings | the platform boundary: handles, status codes, panic containment, the composition root of that platform |
+| renderer | `graphics-vulkan`, `webgpu-infrastructure` (`src/render/`) | infrastructure | one adapter per GPU API implementing `graphics_core::render::Renderer` |
+| binding | `graphics-android`, `webgpu-presentation` (`src/exports/`) | bindings | the platform boundary: handles, status codes, panic containment, composed by `webgpu-cdylib` on the web |
 | Kotlin host | `:graphics` | kotlin-sdk's `:sdk:runtime` | the `SurfaceView`, the render thread, lifecycle, lazy load, the fallback decision |
 
 ### 3.2 Dependency directions (`design-rules/layer-dependencies.toml`)
 
-`binding → renderer → core`; `binding → core`; `testing → core`; renderer tests → `testing` (dev only). Forbidden: `core →` anything in the workspace; `graphics-vulkan ↔ graphics-webgpu`; `graphics-vulkan → graphics-android`; any crate → `xtask`. `cargo xtask check` reads `cargo metadata` and fails any other edge, and any external crate a crate names that `dependency-owners.toml` does not grant it (§5.5).
+`binding → renderer → core`; `binding → core`; `testing → core`; renderer tests → `testing` (dev only). Forbidden: `core →` anything in the workspace; `graphics-vulkan ↔ webgpu-infrastructure`; `graphics-vulkan → graphics-android`; any crate → `xtask`. `cargo xtask check` reads `cargo metadata` and fails any other edge, and any external crate a crate names that `dependency-owners.toml` does not grant it (§5.5).
 
 ### 3.3 Composition roots
 
 - **Android:** `graphics-android`'s `JNI_OnLoad` (registers the natives, records the API version) and `create_session` (builds the `VulkanRenderer`, the core `Engine`, inserts the session in the handle table). Nothing else constructs a renderer.
-- **Web:** `graphics-webgpu`'s `#[wasm_bindgen] WebGpuSession::create(canvas)`.
+- **Web:** `webgpu-presentation`'s `#[wasm_bindgen] WebGpuSession::create(canvas)`, composed with the renderer by `webgpu-cdylib`.
 - **Kotlin:** `DefaultGraphicsRuntime`, bound by kotlin-app's `:app` DI module as `GraphicsRuntime` (change request K2); feature code sees only the interfaces.
 
 ---
@@ -177,7 +182,7 @@ The outputs are committed rather than built in `build.rs`, so `cargo build`, `ca
 
 `graphics-vulkan/src/`: `renderer/` (`VulkanRenderer`, the `Renderer` impl), `vk/` (the only folder with `unsafe`: `instance.rs`, `device.rs`, `surface.rs`, `swapchain.rs`, `sync.rs`, `memory.rs`, `pipeline.rs`, `compute.rs`, `commands.rs`, `debug.rs`), `shaders/` (`include_bytes!` table keyed by `PipelineKind`), `offscreen/` (headless target for golden tests), `errors/` (`VulkanError`), `constants/` (`MAX_FRAMES_IN_FLIGHT = 2`, `ACQUIRE_TIMEOUT_NS`).
 `graphics-android/src/`: `exports/` (`jni_onload.rs`, one file per registered native), `session/` (`SessionTable`, `Session`), `window/` (`ANativeWindow` acquisition), `status/` (`GraphicsStatus` codes), `panic/` (`contain` around every native).
-`graphics-webgpu/src/`: `render/` (`WebGpuRenderer`), `compute/` (compute pipelines and passes), `exports/` (`WebGpuSession`, `WebSceneBuilder`, `graphics_api_version`), `errors/`.
+`webgpu-infrastructure/src/`: `render/` (`WebGpuRenderer`), `compute/` (compute pipelines and passes), `errors/`; `webgpu-presentation/src/exports/`: `WebGpuSession`, `WebSceneBuilder`, `graphics_api_version`.
 
 ### 4.3 Kotlin categories (`:graphics`)
 
@@ -209,7 +214,7 @@ Every external crate has exactly one owning crate (§2.3), and no GPU or platfor
 | `jni` | `graphics-android` | `JNIEnv`, `RegisterNatives`, direct `ByteBuffer` access |
 | `ndk` (default features off) | `graphics-android` | `NativeWindow::from_surface` with RAII release |
 | `log`, `android_logger` | `graphics-android`, feature `debug-validation` only | validation-layer messages to logcat in debug builds; absent from release |
-| `wasm-bindgen`, `wasm-bindgen-futures`, `js-sys`, `web-sys` | `graphics-webgpu` | the WebGPU and worker bindings; `web-sys` pinned exactly, since its WebGPU API is behind `web_sys_unstable_apis` |
+| `wasm-bindgen`, `wasm-bindgen-futures`, `js-sys`, `web-sys` | `webgpu-infrastructure` (`js-sys`, `web-sys`, `wasm-bindgen-futures`), `webgpu-presentation` (`wasm-bindgen`, `wasm-bindgen-futures`), `webgpu-cdylib` (`wasm-bindgen` for the start hook) | the WebGPU and worker bindings; `web-sys` pinned exactly, since its WebGPU API is behind `web_sys_unstable_apis` |
 | `png` | `graphics-testing`, `xtask` | golden images (dev and build only) |
 | `naga` | `xtask` | the shader build tool (L-154): parses and validates the WGSL source, writes SPIR-V, normalised WGSL and later MSL; never shipped (L-150 bans wgpu, not this translator) |
 | `criterion` | `graphics-core` (dev-dependency, `benches/`) | CPU step benchmarks (§15.4) |
@@ -221,7 +226,7 @@ Every external crate has exactly one owning crate (§2.3), and no GPU or platfor
 ### 5.4 Unsafe policy
 
 - `graphics-core`, `graphics-testing`, `xtask`: `#![forbid(unsafe_code)]`.
-- `graphics-webgpu`: `#![deny(unsafe_code)]` at the crate root; no hand-written `unsafe` (the `#[wasm_bindgen]` expansions are the macro's, not ours; `cargo xtask check` greps the source for the `unsafe` keyword and fails on any hit).
+- `webgpu-infrastructure` and `webgpu-presentation`: `#![deny(unsafe_code)]` at the crate root; no hand-written `unsafe` (the `#[wasm_bindgen]` expansions are the macro's, not ours; `cargo xtask check` greps the source for the `unsafe` keyword and fails on any hit).
 - `graphics-vulkan` (the owner-style boundary around `ash`): `unsafe` only under `src/vk/`; `ash` types are `pub(crate)` and never appear in the public API, which is `VulkanRenderer` (implementing `Renderer`), `VulkanConfig` and the `NativeWindowHandle` newtype. `NativeWindowHandle::from_raw` is the one `pub unsafe fn`; its `# Safety` doc states the contract (a valid `ANativeWindow*` with an acquired reference that outlives the surface built from it). Every Vulkan object is wrapped in an RAII owner whose `Drop` destroys it, and the destruction order is written in one place (`vk/teardown.rs`, waited on `vkDeviceWaitIdle`).
 - `graphics-android`: `unsafe` only under `src/exports/` and `src/window/`; every registered native body runs inside `panic::contain` (`std::panic::catch_unwind`), which returns `GraphicsStatus::PANIC` and poisons the session (the next call returns `INVALID_HANDLE`, and the Kotlin host falls back). The release profile keeps `panic = "unwind"` for that reason (D12).
 - Workspace lints (`[workspace.lints]`): `unsafe_op_in_unsafe_fn = "deny"`, `clippy::undocumented_unsafe_blocks = "deny"`, `clippy::multiple_unsafe_ops_per_block = "deny"`, `clippy::missing_safety_doc = "deny"`. Every `unsafe` block carries one `// SAFETY:` line naming the invariant and where it is established (for example `// SAFETY: fence was created on self.device and is not in use: wait_for_fences returned for it above`).
@@ -291,7 +296,7 @@ pub trait Renderer { /* … */ }
 - `graphics-android` `function` (each registered native): `JNI Signature` (as `RegisterNatives` declares it), `Calling Thread` (the render thread only, or any thread for `nativeApiVersion`), `Panic Safety`, `Status Codes`.
 - `graphics-core` `method` of `Engine` and `layout` functions: `Frame Budget` (the CPU cost per frame against §17, and the cap constant that bounds it), `Determinism` (same inputs and `FrameTime` give the same `DrawList` and `WorkList`).
 - `graphics-core` `ComputeKind` variants and `compute/reference/` functions: `Kernel Semantics` (inputs, outputs, element types, the exact rule the GPU kernel and the CPU reference both follow), `Tolerance` (exact for integer outputs, the stated relative error for float outputs), `Workgroup` (size and the dispatch-count formula).
-- `graphics-webgpu` exports: `JS Signature`, `Worker Only` (the export runs in the dedicated worker), `Device Loss`.
+- `webgpu-presentation` exports: `JS Signature`, `Worker Only` (the export runs in the dedicated worker), `Device Loss`.
 - Kotlin `GraphicsSession`/`DefaultGraphicsSession`: `Lifecycle` (which surface and lifecycle callbacks drive which native call), `Threading`.
 - `wgsl-module.toml`: `Pipeline` (the `PipelineKind`), `Entry Points`, `Bindings` (group, binding, type, read or read-write), `Inputs & Outputs` (locations and formats; for compute, the buffers read and written), `Portability` (features avoided because a back end cannot translate them: no float atomics, no subgroup operations, `f16` only behind a capability), `Reference` (for a compute kind, the CPU reference function), then the stakeholder lines.
 - Word minimums copy the rust-backend analogue per section, as rust-sdk §8 does; `Safety` takes 20 words minimum.
@@ -462,7 +467,7 @@ On Android one JNI call per scene update carries a direct `ByteBuffer`: a little
 
 ### 10.6 Adoption mechanics
 
-The first adopting feature creates the workspace, the crates it needs (always `graphics-core`; `graphics-vulkan` and `graphics-android` for an Android feature; `graphics-webgpu` for a web feature) and the Kotlin project or the web package, and every renderer it creates carries the compute path from the start (L-154), even if its first feature dispatches no job; a later feature adds a layout and, when needed, a `RenderKind` or `ComputeKind`. `graphics-metal` is created with the Swift targets, not by an Android or web adoption.
+The first adopting feature creates the workspace, the crates it needs (always `graphics-core`; `graphics-vulkan` and `graphics-android` for an Android feature; `webgpu-infrastructure`, `webgpu-presentation` and `webgpu-cdylib` for a web feature) and the Kotlin project or the web package, and every renderer it creates carries the compute path from the start (L-154), even if its first feature dispatches no job; a later feature adds a layout and, when needed, a `RenderKind` or `ComputeKind`. `graphics-metal` is created with the Swift targets, not by an Android or web adoption.
 
 ---
 
@@ -547,7 +552,7 @@ One WGSL source per kind in `graphics/shaders/` (L-154). `cargo xtask build-shad
 
 ---
 
-## 13. The web renderer and build (`graphics-webgpu`)
+## 13. The web renderer and build (`webgpu-infrastructure`, `webgpu-presentation` and `webgpu-cdylib`)
 
 ### 13.1 Renderer
 
@@ -595,8 +600,8 @@ JVM tests: `SceneEncoder` against the generated fixtures (byte equality); the li
 
 `[justfile_recipes.fan_out.graphics]` (owner `graphics`):
 
-- `lint = "cd graphics && cargo fmt --all --check && cargo clippy --workspace --exclude graphics-webgpu --all-targets -- -D warnings && cargo clippy -p graphics-webgpu --target wasm32-unknown-unknown -- -D warnings && cargo xtask check"`
-- `test = "cd graphics && cargo test --workspace --exclude graphics-webgpu && cargo xtask golden vulkan"`
+- `lint = "test ! -f graphics/Cargo.toml || (cd graphics && cargo fmt --all --check && cargo clippy --workspace --exclude android-presentation --exclude android-cdylib --exclude webgpu-infrastructure --exclude webgpu-presentation --exclude webgpu-cdylib --all-targets -- -D warnings && { test ! -f android-cdylib/Cargo.toml || cargo clippy -p android-presentation -p android-cdylib --target aarch64-linux-android -- -D warnings; } && { test ! -f webgpu-cdylib/Cargo.toml || cargo clippy -p webgpu-infrastructure -p webgpu-presentation -p webgpu-cdylib --target wasm32-unknown-unknown -- -D warnings; } && cargo xtask check)"`
+- `test = "test ! -f graphics/Cargo.toml || (cd graphics && cargo test --workspace --exclude android-presentation --exclude android-cdylib --exclude webgpu-infrastructure --exclude webgpu-presentation --exclude webgpu-cdylib && { test ! -f android-cdylib/Cargo.toml || cargo xtask golden vulkan; })"`
 - `fmt = "cd graphics && cargo fmt --all"`
 
 The `:graphics` Gradle tasks run in the `android` fan-out (`contributors += ["graphics"]`, `checkGraphicsLibraries` in its `lint`; its JVM tests in `test`). By workspace (`workspace = "graphics"`, one `cd` line each): `build-graphics-android` → `cd graphics && cargo xtask build-android` (`cargo ndk -t arm64-v8a -t x86_64 -P 30 -o ../android/graphics/src/main/jniLibs build --release -p graphics-android`, then strip and size-gate); `build-graphics-web` → `cd graphics && cargo xtask build-web`; `build-graphics-shaders` → `cd graphics && cargo xtask build-shaders`; `export-graphics-kotlin` → `cd graphics && cargo xtask export-kotlin`. `check-drift` gains the SPIR-V, `GraphicsAbi.kt` and the codec fixtures (each regenerated to a temp location and diffed). `rename-check` covers both roots through the registry.
@@ -612,7 +617,7 @@ The `:graphics` Gradle tasks run in the `android` fan-out (`contributors += ["gr
 | Budget | Value | Gate |
 |---|---|---|
 | `lib{project}_graphics.so`, stripped, each ABI | ≤ 1.5 MiB | `cargo xtask size-gate`, `checkGraphicsLibraries` |
-| `graphics-webgpu` `.wasm` gzip + glue | ≤ 500 KB, inside react-web's per-route ≤ 1.5 MB (L-151) | `cargo xtask size-gate` |
+| `webgpu-cdylib` `.wasm` gzip + glue | ≤ 500 KB, inside react-web's per-route ≤ 1.5 MB (L-151) | `cargo xtask size-gate` |
 | Frame time, 60 Hz display (p95 over the journey) | ≤ 16.7 ms; janky frames ≤ 5 % | Macrobenchmark / manual web gate |
 | Frame time, 90 or 120 Hz display | the display's interval at p90; the session may cap at 60 fps under thermal pressure | same |
 | CPU per frame (`Engine::step` + recording) | ≤ 4 ms p95 on the reference device | Macrobenchmark trace sections |
@@ -638,7 +643,7 @@ L-154 and L-155 are decided; L-156 is decided and S-35 is confirmed by the owner
 | D3 | `Renderer` trait over a plain-data `WorkList` and `DrawList` and a closed `PipelineKind` set (`Render` and `Compute` families) | the GPU abstraction never leaks into core; each backend owns its pipelines and shaders |
 | D4 | Android boundary is JNI with `RegisterNatives` (L-155) | a `Surface` → `ANativeWindow` needs JNI; the per-frame call is hot; one exported symbol |
 | D5 | Generation-checked handle table instead of raw pointers across JNI | a stale or forged handle is an error, not memory unsafety |
-| D6 | On the web, renderer and wasm-bindgen exports share `graphics-webgpu`; on Android the binding is its own crate | the web side needs no `unsafe`; the Android split keeps `jni`/`ndk` out of a renderer that must run headless on Linux |
+| D6 | The web renderer is `webgpu-infrastructure` and the wasm-bindgen exports are `webgpu-presentation`, composed by the root `webgpu-cdylib`; Android has the same split (`vulkan-infrastructure`, `android-presentation`, `android-cdylib`) | strict 4-layer DDD (S-65) keeps renderers in infrastructure and platform boundaries in presentation, and the cdylib roots outside `crates/` own the platform wiring; `jni`/`ndk` never reach a renderer that must run headless on Linux |
 | D7 | Text never drawn by this target; label anchors to the host's UI | script shaping, the app's locale set and accessibility stay on the platform; no font stack shipped |
 | D8 | Idle detection; frames only while something moves | battery on the low-end reference device |
 | D9 | Host converts domain values to plain numbers; no `contracts/` edge | keeps the target outside every wire rule; `graphics → none` in the edge table |

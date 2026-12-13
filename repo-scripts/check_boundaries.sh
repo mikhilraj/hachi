@@ -1959,6 +1959,58 @@ EOF
   self_test_run "a multi-line moduleLayers entry and template include is public" 0 \
     "check-boundaries: OK"
 
+  # An include(...) spelled inside an ordinary Kotlin string literal is text, not a call: it
+  # never expands moduleLayers, so the app's :sdk:agent:api stays non-public.
+  self_test_new_case gradle-module-layers-include-in-string
+  self_test_add_file android/settings.gradle.kts <<'EOF'
+include(":sdk:kernel")
+include(":sdk:runtime")
+val moduleLayers: Map<String, List<String>> = mapOf(
+    "agent" to listOf("domain", "api"),
+)
+val note = "include(':sdk:$module:$layer')"
+include(":app")
+EOF
+  self_test_add_file android/sdk/agent/api/build.gradle.kts <<'EOF'
+// fixture module
+EOF
+  self_test_add_file android/app/build.gradle.kts <<'EOF'
+dependencies {
+    implementation(project(":sdk:agent:api"))
+}
+EOF
+  self_test_seal
+  self_test_run "an include(...) inside a string literal never expands moduleLayers" 1 \
+    "not a public sdk project"
+
+  # A one-line moduleLayers initializer expands exactly as a multi-line one does, including when
+  # the live template include(...) that follows spans lines.
+  self_test_new_case gradle-module-layers-one-line-map
+  self_test_add_file android/settings.gradle.kts <<'EOF'
+include(":sdk:kernel")
+include(":sdk:runtime")
+val moduleLayers = mapOf("auth" to listOf("domain", "presentation", "api"))
+moduleLayers.forEach { (module, layers) ->
+    layers.forEach { layer ->
+        include(
+            ":sdk:$module:$layer"
+        )
+    }
+}
+include(":app")
+EOF
+  self_test_add_file android/sdk/auth/api/build.gradle.kts <<'EOF'
+// fixture module
+EOF
+  self_test_add_file android/app/build.gradle.kts <<'EOF'
+dependencies {
+    implementation(project(":sdk:auth:api"))
+}
+EOF
+  self_test_seal
+  self_test_run "a one-line moduleLayers map and multi-line template include is public" 0 \
+    "check-boundaries: OK"
+
   self_test_new_case gradle-settings-nested-block-comment
   self_test_add_file android/settings.gradle.kts <<'EOF'
 include(":sdk:kernel")
@@ -4914,6 +4966,16 @@ static const char *s = R"(text
 int x;
 EOF
 
+  # C++11 [lex.string] allows a double quote in the d-char delimiter, so R"a"b( ... )a"b" is a
+  # raw string (clang++ -fsyntax-only accepts it): the /* inside it opens no comment and must
+  # not hide the following cross-workspace include.
+  self_test_one_file c/tests/a.cpp "a quote in a raw-string delimiter does not hide an include" 1 \
+    "include edge c-lib -> rust-backend" <<'EOF'
+static const char *s = R"a"b( /* still text
+more text )a"b";
+#include <backend/crates/x.h>
+EOF
+
   # Only a tracked iOS helper runs: an untracked copy must not change the verdict.
   self_test_new_case ios-untracked-helper-ignored
   self_test_add_file ios/swift-sdk/Sources/CoreShim/shim.c <<'EOF'
@@ -7696,48 +7758,69 @@ if is_tracked "$GRADLE_SETTINGS" && [ -f "$GRADLE_SETTINGS" ]; then
       if (in_raw != "") out = out "\""
       return out
     }
+    # A quoted Kotlin literal (the stripped line keeps strings as "..." or '...' with their
+    # escapes) is skipped whole, so an include(...) spelled inside it never matches.
+    function skip_string(s, i,   n, q, c) {
+      q = substr(s, i, 1)
+      n = length(s)
+      i++
+      while (i <= n) {
+        c = substr(s, i, 1)
+        if (c == "\\") { i += 2; continue }
+        if (c == q) return i + 1
+        i++
+      }
+      return i
+    }
+    # Scan one stripped line for live include(...) calls outside comments and strings, and print
+    # each quoted argument. A literal in an ordinary string is never an include call.
+    function scan_includes(s,   i, n, c, j, q) {
+      i = 1
+      n = length(s)
+      while (i <= n) {
+        c = substr(s, i, 1)
+        if (!in_inc) {
+          if (c == "\"" || c == "\047") { i = skip_string(s, i); continue }
+          if (substr(s, i, 7) == "include" && (i == 1 || substr(s, i - 1, 1) !~ /[A-Za-z0-9_]/)) {
+            j = i + 7
+            while (j <= n && substr(s, j, 1) ~ /[[:space:]]/) j++
+            if (substr(s, j, 1) == "(") {
+              in_inc = 1
+              depth = 1
+              i = j + 1
+              continue
+            }
+          }
+          i++
+          continue
+        }
+        if (c == "\"" || c == "\047") {
+          q = c
+          j = i + 1
+          while (j <= n) {
+            c = substr(s, j, 1)
+            if (c == "\\") { j += 2; continue }
+            if (c == q) {
+              print substr(s, i + 1, j - i - 1)
+              j++
+              break
+            }
+            j++
+          }
+          i = j
+          continue
+        }
+        if (c == "(") depth++
+        else if (c == ")") {
+          depth--
+          if (depth == 0) in_inc = 0
+        }
+        i++
+      }
+    }
     BEGIN { in_block = 0; in_raw = ""; in_inc = 0; depth = 0 }
     {
-      line = strip_comment($0)
-      while (length(line) > 0) {
-        if (!in_inc) {
-          if (match(line, /(^|[^A-Za-z0-9_])include[[:space:]]*\(/)) {
-            in_inc = 1
-            depth = 1
-            line = substr(line, RSTART + RLENGTH)
-          } else {
-            break
-          }
-        }
-        q_char = ""
-        q_start = 0
-        closed_at = 0
-        for (i = 1; i <= length(line); i++) {
-          c = substr(line, i, 1)
-          if (q_char != "") {
-            if (c == "\\") { i++; continue }
-            if (c == q_char) {
-              print substr(line, q_start, i - q_start)
-              q_char = ""
-            }
-          } else if (c == "\"" || c == "\047") {
-            q_char = c
-            q_start = i + 1
-          } else {
-            if (c == "(") depth++
-            else if (c == ")") {
-              depth--
-              if (depth == 0) { closed_at = i; break }
-            }
-          }
-        }
-        if (closed_at > 0) {
-          in_inc = 0
-          line = substr(line, closed_at + 1)
-        } else {
-          break
-        }
-      }
+      scan_includes(strip_comment($0))
     }
   ' "$GRADLE_SETTINGS")
 fi
@@ -7746,10 +7829,12 @@ sort -u -o "$TMP/gradle_literals" "$TMP/gradle_literals"
 # N-7: the moduleLayers map is the exact source of the :sdk:{module}:api projects the
 # settings file includes. A stray android/sdk/<unknown>/api build file does not become
 # public just because :sdk:*:* would match it. The scan reads the settings file with
-# Kotlin // and /* ... */ comments stripped (block comments nest, as in Kotlin), and an
-# include(...) call or a map entry may span lines, so a commented-out entry never expands
-# and a multi-line template include still does. The buffered expansion is printed only
-# when a live include(":sdk:$module:$layer") template call was seen.
+# Kotlin // and /* ... */ comments stripped (block comments nest, as in Kotlin) and with
+# string and char literals skipped whole, so an include(...) spelled inside an ordinary
+# literal never counts as a call. An include(...) call or a map entry may span lines, so a
+# commented-out entry never expands and a multi-line template include still does. The map
+# initializer may be one line or many. The buffered expansion is printed only when a live
+# include(":sdk:$module:$layer") template call was seen.
 : > "$TMP/gradle_api_expanded"
 if is_tracked "$GRADLE_SETTINGS" && [ -f "$GRADLE_SETTINGS" ]; then
   LC_ALL=C awk '
@@ -7824,82 +7909,157 @@ if is_tracked "$GRADLE_SETTINGS" && [ -f "$GRADLE_SETTINGS" ]; then
       if (in_raw != "") out = out "\""
       return out
     }
-    function emit_layers(text,   layer) {
+    # A quoted Kotlin literal (the stripped line keeps strings as "..." or '...' with their
+    # escapes) is skipped whole, so an include(...) spelled inside it never matches.
+    function skip_string(s, i,   n, q, c) {
+      q = substr(s, i, 1)
+      n = length(s)
+      i++
+      while (i <= n) {
+        c = substr(s, i, 1)
+        if (c == "\\") { i += 2; continue }
+        if (c == q) return i + 1
+        i++
+      }
+      return i
+    }
+    # Scan one stripped line for live include(...) calls outside comments and strings. A string
+    # argument is compared only when it belongs to a real call, so an include(...) spelled inside
+    # an ordinary literal never sets saw and never drives the moduleLayers expansion.
+    function scan_includes(s,   i, n, c, j, q) {
+      i = 1
+      n = length(s)
+      while (i <= n) {
+        c = substr(s, i, 1)
+        if (!in_inc) {
+          if (c == "\"" || c == "\047") { i = skip_string(s, i); continue }
+          if (substr(s, i, 7) == "include" && (i == 1 || substr(s, i - 1, 1) !~ /[A-Za-z0-9_]/)) {
+            j = i + 7
+            while (j <= n && substr(s, j, 1) ~ /[[:space:]]/) j++
+            if (substr(s, j, 1) == "(") {
+              in_inc = 1
+              depth = 1
+              i = j + 1
+              continue
+            }
+          }
+          i++
+          continue
+        }
+        if (c == "\"" || c == "\047") {
+          q = c
+          j = i + 1
+          while (j <= n) {
+            c = substr(s, j, 1)
+            if (c == "\\") { j += 2; continue }
+            if (c == q) {
+              if (substr(s, i + 1, j - i - 1) == ":sdk:$module:$layer") saw = 1
+              j++
+              break
+            }
+            j++
+          }
+          i = j
+          continue
+        }
+        if (c == "(") depth++
+        else if (c == ")") {
+          depth--
+          if (depth == 0) in_inc = 0
+        }
+        i++
+      }
+    }
+    # The index of the ")" closing the "(" at open_at, or 0; parens inside strings never count.
+    function find_close(s, open_at,   i, n, d, c, q) {
+      n = length(s)
+      d = 0
+      q = ""
+      for (i = open_at; i <= n; i++) {
+        c = substr(s, i, 1)
+        if (q != "") {
+          if (c == "\\") { i++; continue }
+          if (c == q) q = ""
+          continue
+        }
+        if (c == "\"" || c == "\047") q = c
+        else if (c == "(") d++
+        else if (c == ")") {
+          d--
+          if (d == 0) return i
+        }
+      }
+      return 0
+    }
+    function emit_layers(text, mod,   layer) {
       while (match(text, /"[^"]+"/)) {
         layer = substr(text, RSTART + 1, RLENGTH - 2)
-        if (layer == "api") expanded[++n_expanded] = ":sdk:" module ":api"
+        if (layer == "api") expanded[++n_expanded] = ":sdk:" mod ":api"
         text = substr(text, RSTART + RLENGTH)
       }
     }
-    BEGIN { in_block = 0; in_raw = ""; in_map = 0; want_map = 0; in_list = 0; module = ""; entry_buf = ""; in_inc = 0; depth = 0; saw = 0; n_expanded = 0 }
+    # Every complete "key" to listOf(...) entry of the map text expands its layers, whether the
+    # initializer was written on one line or spread across many.
+    function extract_entries(text,   pos, rest, key, open_at, close_at) {
+      pos = 1
+      while (pos <= length(text)) {
+        rest = substr(text, pos)
+        if (!match(rest, /"[^"]*"[[:space:]]*to[[:space:]]*listOf[[:space:]]*\(/)) break
+        key = substr(rest, RSTART, RLENGTH)
+        sub(/^"/, "", key)
+        sub(/".*$/, "", key)
+        open_at = RSTART + RLENGTH - 1
+        close_at = find_close(rest, open_at)
+        if (close_at == 0) break
+        emit_layers(substr(rest, open_at + 1, close_at - open_at - 1), key)
+        pos += close_at
+      }
+    }
+    BEGIN {
+      in_block = 0; in_raw = ""; in_inc = 0; depth = 0; saw = 0; n_expanded = 0
+      want_map = 0; in_map = 0; map_text = ""; map_depth = 0; map_done = 0
+    }
     {
       stripped = strip_comment($0)
-      scan = stripped
-      while (length(scan) > 0) {
-        if (!in_inc) {
-          if (match(scan, /(^|[^A-Za-z0-9_])include[[:space:]]*\(/)) {
-            in_inc = 1
-            depth = 1
-            scan = substr(scan, RSTART + RLENGTH)
-          } else {
-            break
-          }
-        }
-        q_char = ""
-        q_start = 0
-        closed_at = 0
-        for (i = 1; i <= length(scan); i++) {
-          c = substr(scan, i, 1)
-          if (q_char != "") {
-            if (c == "\\") { i++; continue }
-            if (c == q_char) {
-              if (substr(scan, q_start, i - q_start) == ":sdk:$module:$layer") saw = 1
-              q_char = ""
-            }
-          } else if (c == "\"" || c == "\047") {
-            q_char = c
-            q_start = i + 1
-          } else {
-            if (c == "(") depth++
-            else if (c == ")") {
-              depth--
-              if (depth == 0) { closed_at = i; break }
-            }
-          }
-        }
-        if (closed_at > 0) {
-          in_inc = 0
-          scan = substr(scan, closed_at + 1)
-        } else {
-          break
-        }
-      }
+      scan_includes(stripped)
+      if (map_done) next
       line = stripped
       if (!in_map) {
-        if (line ~ /moduleLayers/) want_map = 1
-        if (want_map && line ~ /mapOf[[:space:]]*\(/) { in_map = 1; want_map = 0 }
-        next
-      }
-      if (!in_list) {
-        if (entry_buf ~ /^[[:space:]]*$/ && line ~ /^[[:space:]]*\)[[:space:]]*$/) { in_map = 0; entry_buf = ""; next }
-        entry_buf = entry_buf " " line
-        if (match(entry_buf, /"[^"]+"[[:space:]]*to[[:space:]]*listOf[[:space:]]*\(/)) {
-          q = entry_buf
-          sub(/^[^"]*"/, "", q)
-          sub(/".*/, "", q)
-          module = q
-          in_list = 1
-          rest = substr(entry_buf, RSTART + RLENGTH)
-          entry_buf = ""
-          emit_layers(rest)
-          if (rest ~ /\)/) in_list = 0
+        if (!want_map) {
+          if (!match(line, /(^|[^A-Za-z0-9_])moduleLayers([^A-Za-z0-9_]|$)/)) next
+          want_map = 1
+          line = substr(line, RSTART + RLENGTH)
         }
-        next
+        if (!match(line, /mapOf[[:space:]]*\(/)) next
+        in_map = 1
+        map_depth = 1
+        line = substr(line, RSTART + RLENGTH)
       }
-      emit_layers(line)
-      if (line ~ /\)/) in_list = 0
+      i = 1
+      n = length(line)
+      q = ""
+      while (i <= n) {
+        c = substr(line, i, 1)
+        if (q != "") {
+          map_text = map_text c
+          if (c == "\\") { map_text = map_text substr(line, i + 1, 1); i += 2; continue }
+          if (c == q) q = ""
+          i++
+          continue
+        }
+        if (c == "\"" || c == "\047") { q = c; map_text = map_text c; i++; continue }
+        if (c == "(") map_depth++
+        else if (c == ")") {
+          map_depth--
+          if (map_depth == 0) { in_map = 0; map_done = 1; break }
+        }
+        map_text = map_text c
+        i++
+      }
+      if (!map_done) map_text = map_text " "
     }
     END {
+      if (map_text != "") extract_entries(map_text)
       if (saw) {
         for (k = 1; k <= n_expanded; k++) print expanded[k]
       }
@@ -8383,7 +8543,10 @@ c_includes() {
           continue
         }
         # A C++ raw string ([u8|u|U|L]R"delim( ... )delim") never opens a comment or a
-        # regular string: /*, // and " inside its body are literal text.
+        # regular string: /*, // and " inside its body are literal text. The d-char delimiter
+        # is at most 16 characters and may itself hold a double quote (C++11 [lex.string]),
+        # as in R"a"b( ... )a"b"; it excludes space, parentheses, backslash and the control
+        # characters (tab, new-line and the vertical tab and form feed).
         rpos = 0
         if (c == "R" && substr(line, i + 1, 1) == "\"") rpos = i
         else if (c == "u" && substr(line, i + 1, 3) == "8R\"") rpos = i + 2
@@ -8395,8 +8558,10 @@ c_includes() {
           while (j <= n) {
             ch = substr(line, j, 1)
             if (ch == "(") break
-            if (ch == " " || ch == "\t" || ch == ")" || ch == "\\" || ch == "\"") { ok = 0; break }
+            if (ch == " " || ch == "\t" || ch == "\r" || ch == "\n" || ch == "\v" ||
+                ch == "\f" || ch == ")" || ch == "\\") { ok = 0; break }
             delim = delim ch
+            if (length(delim) > 16) { ok = 0; break }
             j++
           }
           if (ok && j <= n && substr(line, j, 1) == "(") {

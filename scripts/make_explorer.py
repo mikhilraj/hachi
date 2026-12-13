@@ -156,7 +156,24 @@ function isVisible(el) {{
 }}
 
 function visibleItems() {{
-  return [...document.getElementById('tree').querySelectorAll('[role="treeitem"]')].filter(isVisible);
+  return [...document.querySelectorAll('[role="treeitem"]')].filter(isVisible);
+}}
+
+// WAI-ARIA roving tabindex: exactly one treeitem is in the page's Tab order. The active
+// item (the first visible one after a build) carries tabindex="0"; every other treeitem
+// carries -1, and focus movement or a tree rebuild moves the 0 with the active item.
+let activeItem = null;
+function setActiveItem(item) {{
+  if (!item || item === activeItem) return;
+  if (activeItem) activeItem.tabIndex = -1;
+  activeItem = item;
+  activeItem.tabIndex = 0;
+}}
+function resetActiveItem() {{
+  const items = visibleItems();
+  activeItem = null;
+  for (const item of items) item.tabIndex = -1;
+  if (items[0]) setActiveItem(items[0]);
 }}
 
 // Arrow keys move through the visible tree items; Right expands or steps into a
@@ -200,7 +217,7 @@ function render(node, base, open) {{
   for (const [name, sub] of dirs) {{
     const li = document.createElement('li');
     li.className = 'dir';
-    li.tabIndex = 0;
+    li.tabIndex = -1;
     li.setAttribute('role', 'treeitem');
     const span = document.createElement('span');
     span.textContent = name + '/ ';
@@ -216,7 +233,7 @@ function render(node, base, open) {{
       inner.style.display = collapsing ? 'none' : '';
       li.setAttribute('aria-expanded', String(!collapsing));
     }};
-    span.onclick = toggle;
+    span.onclick = () => {{ setActiveItem(li); toggle(); }};
     keyActivate(li, toggle);
     li.appendChild(span); li.appendChild(inner); ul.appendChild(li);
   }}
@@ -224,9 +241,9 @@ function render(node, base, open) {{
     const li = document.createElement('li');
     li.className = 'file';
     li.textContent = name;
-    li.tabIndex = 0;
+    li.tabIndex = -1;
     li.setAttribute('role', 'treeitem');
-    li.onclick = () => load(base + name, li);
+    li.onclick = () => {{ setActiveItem(li); load(base + name, li); }};
     keyActivate(li, () => load(base + name, li));
     ul.appendChild(li);
   }}
@@ -263,7 +280,13 @@ async function load(path, el) {{
 
 const tree = document.getElementById('tree');
 tree.addEventListener('keydown', treeKeydown);
+// Focus landing on a treeitem (arrow keys, click, or script) makes it the roving tab stop.
+tree.addEventListener('focusin', (event) => {{
+  const item = event.target.closest ? event.target.closest('[role="treeitem"]') : null;
+  if (item) setActiveItem(item);
+}});
 tree.appendChild(render(buildTree(FILES), '', 2));
+resetActiveItem();
 if (location.hash) {{
   let want = '';
   try {{
@@ -280,6 +303,7 @@ q.oninput = () => {{
   const list = t ? FILES.filter(p => p.toLowerCase().includes(t)) : FILES;
   tree.innerHTML = '';
   tree.appendChild(render(buildTree(list), '', t ? 4 : 2));
+  resetActiveItem();
 }};
 </script>
 </body></html>"""
