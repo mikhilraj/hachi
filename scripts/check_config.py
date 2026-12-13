@@ -6701,17 +6701,17 @@ def _decl_type_application_end(text, pos):
     if end is None:
         return None
     args = text[pos + 1:end - 1]
-    brace_depth = 0
+    depth = 0
     for ch in args:
-        if ch == "{":
-            brace_depth += 1
-        elif ch == "}":
-            if brace_depth == 0:
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            if depth == 0:
                 return None
-            brace_depth -= 1
-        elif ch == ";" and brace_depth == 0:
+            depth -= 1
+        elif ch == ";" and depth == 0:
             return None
-    if brace_depth != 0:
+    if depth != 0:
         return None
     # A new argument label ends a comparison, but labels inside a tuple
     # belong to the type argument itself.

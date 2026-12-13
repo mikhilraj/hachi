@@ -2811,6 +2811,34 @@ class Impl : Reader"""
         findings, _ = self._scan_one("kotlin", "kotlin-app", kt)
         self.assertEqual([f for f in findings if f["kind"] == "K2"], [])
 
+    def test_comparison_before_parenthesized_or_bracketed_gt_does_not_swallow_members(self):
+        compose_kt = """interface Validatable { val isValid: Boolean }
+class StateHolder(val score: Int) : Validatable {
+    val isLow = score < 10
+    override var isValid by mutableStateOf(score > 0)
+}"""
+        findings, _ = self._scan_one("kotlin", "kotlin-app", compose_kt)
+        self.assertEqual([f for f in findings if f["kind"] == "K2"], [])
+
+        param_kt = """class Box(
+    val ok: Boolean = LIMIT < 10,
+    val size: Int,
+    @Check(1 > 0) val other: Int
+)
+val b = Box(ok = true, size = 1, other = 2)"""
+        findings, _ = self._scan_one("kotlin", "kotlin-app", param_kt)
+        self.assertEqual([f for f in findings if f["kind"] == "K3"], [])
+
+        decorator_ts = """interface Form { read(): number; reset(): void }
+class FormImpl implements Form {
+    ok = LIMIT < 10
+    @Check((v: number) => v > 0)
+    read() { return 1 }
+    reset() {}
+}"""
+        findings, _ = self._scan_one("typescript", "react-web", decorator_ts)
+        self.assertEqual([f for f in findings if f["kind"] == "K2"], [])
+
 
 if __name__ == "__main__":
     unittest.main()
