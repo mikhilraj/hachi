@@ -25,7 +25,7 @@ header_pattern = "{C_PREFIX}_NATIVE_NODISCARD {c_prefix}_native_status_t {c_pref
 lifecycle = "The state queries take no parameters and have no preconditions or postconditions. The void state initialiser and reset document their state pointer, preconditions and postconditions. Only status-returning prototypes use @retval."
 placement = "in {c_prefix}_native_{feature}.h, above the prototype; this is the one declaration shared-native-infrastructure's unsafe extern \"C\" block repeats."
 symbols = "Only {c_prefix}_native_{feature}_* names, hidden visibility, absent from lib{project}_core's dynamic table. The public ABI never sees this prototype."
-rules = "Fixed-width parameters and float / {c_prefix}_native_f32_span_t for admitted native hot paths only; no double crosses the FFI; an input span is borrowed for the call and never retained; an out pointer is written only on OK, except that a two-call output span receives its required count in out->len on BUFFER_TOO_SMALL; the body allocates nothing, does no I/O and keeps no mutable static state."
+rules = "Fixed-width parameters and float / {c_prefix}_native_f32_span_t for admitted native hot paths only; no double crosses the FFI; an input span is borrowed for the call and never retained; an out pointer is written only on OK, except that a variable-length out span receives its required count in out->len on BUFFER_TOO_SMALL, while a fixed-length output the caller sizes from its own arguments takes a pointer and a capacity and answers a short capacity with INVALID_ARGUMENT; the body allocates nothing, does no I/O and keeps no mutable static state."
 [[sections]]
 order = 1
 name = "Purpose"
@@ -34,12 +34,13 @@ type = "text"
 tag = "@brief"
 description = "One sentence naming the function and the step it performs, then a paragraph of at least 40 words: what it computes, what it validates, which state it reads and writes, and what the Rust wrapper does with the result. The paragraph is untagged text directly after @brief. Minimum 40 words."
 validation = "min_length:40"
-example = """@brief Transforms one caller-supplied frame into the caller's out buffer.
+example = """@brief Writes the peaks of one caller-supplied frame into the caller's out span.
  *
- * Reads the input span, applies the feature's transform and writes one float result per input
- * sample. It validates the span, the state magic and the out capacity before writing a sample, so
- * a refused call leaves the out buffer untouched. The Rust wrapper calls it once per frame and
- * maps the native status onto the sdk error type."""
+ * Reads the borrowed input span, counts the samples above both neighbours and, on the second call,
+ * writes the count peak values as floats. How many peaks a frame holds depends on its sample
+ * values, so the caller cannot size the output before the call and uses the two-call protocol;
+ * the wrapper grows its Vec to the required count. A refused call leaves the out buffer untouched
+ * except for the required count on the sizing call."""
 [[sections]]
 order = 2
 name = "Input parameters"
@@ -58,11 +59,11 @@ name = "Output parameters"
 required = false
 type = "list"
 tag = "@param[out]"
-description = "Every out parameter in signature order: what it holds on OK, its capacity, and the two-call rule. A typed span's len is the capacity on entry, the required count after BUFFER_TOO_SMALL and the written count on OK; any other failure leaves it untouched. Omit the section for a function with no out parameter."
+description = "Every out parameter in signature order: what it holds on OK, its capacity, and the sizing rule that matches it. A variable-length typed span's len is the capacity on entry, the required count after BUFFER_TOO_SMALL and the written count on OK; any other failure leaves it untouched. A fixed-length output the caller sizes from its own arguments documents the required capacity instead, and a smaller capacity is INVALID_ARGUMENT before any write. Omit the section for a function with no out parameter."
 allow_none = true
 none_meaning = "This function has no out parameter; it reads its state and returns a status only."
 validation = "min_items:1"
-example = "@param[out] out  Writable {c_prefix}_native_f32_span_t * (one float per input sample). out->len is capacity on entry, required count on {C_PREFIX}_NATIVE_STATUS_BUFFER_TOO_SMALL, and written count on {C_PREFIX}_NATIVE_STATUS_OK."
+example = "@param[out] out  Writable {c_prefix}_native_f32_span_t *; the peak count depends on the samples. out->len is capacity on entry, required count on {C_PREFIX}_NATIVE_STATUS_BUFFER_TOO_SMALL, and written count on {C_PREFIX}_NATIVE_STATUS_OK."
 [[sections]]
 order = 4
 name = "Return"
@@ -73,7 +74,7 @@ description = "What the {c_prefix}_native_status_t return means: OK when the out
 allow_none = true
 none_meaning = "state_init and state_reset are void ([scope] lifecycle) and carry no @return; every other prototype describes its return."
 validation = "min_length:10"
-example = "{C_PREFIX}_NATIVE_STATUS_OK when *out holds one result per input sample; otherwise the status of the first failed check, with no partial write."
+example = "{C_PREFIX}_NATIVE_STATUS_OK when out->ptr holds every peak and out->len is the written count; otherwise the status of the first failed check, with no partial write."
 [[sections]]
 order = 5
 name = "Errors"
@@ -84,9 +85,9 @@ description = "One @retval per reachable native code, complete, in numeric order
 allow_none = true
 none_meaning = "Only a status-returning prototype uses @retval ([scope] lifecycle); the state queries return a size and the void initialiser and reset return nothing."
 validation = "min_items:2"
-example = """@retval {C_PREFIX}_NATIVE_STATUS_OK                out->ptr holds one float per input sample
+example = """@retval {C_PREFIX}_NATIVE_STATUS_OK                out->ptr holds every peak; out->len is the written count
  * @retval {C_PREFIX}_NATIVE_STATUS_INVALID_ARGUMENT  NULL pointer, bad span or missing state magic
- * @retval {C_PREFIX}_NATIVE_STATUS_BUFFER_TOO_SMALL  out->len < input.len; out->len set to required
+ * @retval {C_PREFIX}_NATIVE_STATUS_BUFFER_TOO_SMALL  out->len < the peak count; out->len set to it
  * @retval {C_PREFIX}_NATIVE_STATUS_OVERFLOW          a checked size or index calculation overflowed"""
 [[sections]]
 order = 6
@@ -98,7 +99,7 @@ description = "What the caller guarantees before the call: the state was initial
 allow_none = true
 none_meaning = "The state queries take no parameter and have no precondition ([scope] lifecycle); every other prototype states one."
 validation = "min_length:12"
-example = "state was returned by {c_prefix}_native_{feature}_state_init, input.ptr is readable for input.len samples, and out->ptr is writable for out->len floats."
+example = "state was returned by {c_prefix}_native_{feature}_state_init, input.ptr is readable for input.len samples, out->ptr is writable for out->len floats (or {NULL, 0} on call 1), and state, input and out->ptr are pairwise disjoint."
 [[sections]]
 order = 7
 name = "Postconditions"
@@ -109,7 +110,7 @@ description = "What holds on return, per status: on OK the out buffer holds the 
 allow_none = true
 none_meaning = "The state queries take no parameter and have no postcondition ([scope] lifecycle); every other prototype states one."
 validation = "min_length:12"
-example = "On {C_PREFIX}_NATIVE_STATUS_OK out->ptr holds one result per sample and state counters advanced; on {C_PREFIX}_NATIVE_STATUS_BUFFER_TOO_SMALL only out->len changed, to the required count; on any other status *out and state are unchanged; no pointer is retained."
+example = "On {C_PREFIX}_NATIVE_STATUS_OK out->ptr holds every peak and state counters advanced; on {C_PREFIX}_NATIVE_STATUS_BUFFER_TOO_SMALL only out->len changed, to the required count; on any other status *out and state are unchanged; no pointer is retained."
 [[sections]]
 order = 8
 name = "Ownership"
@@ -138,8 +139,9 @@ description = "The steps the implementation takes, in order: validate the state 
 validation = "min_length:25"
 example = """@par Algorithm
  * Validate the state magic, the pointers and the input sample count against the feature's range;
- * check out->len against input.len; then run one pass that scales each int16_t sample into a float
- * and writes one float per input sample, updating out->len on OK."""
+ * count the samples above both neighbours in one read-only pass; on a sizing call write that count
+ * to out->len and return; otherwise compare out->len with it and run a second pass that writes each
+ * peak as a float, then advance the state and set out->len to the written count."""
 [[sections]]
 order = 11
 name = "Bounds"
@@ -149,9 +151,9 @@ tag = "@par Bounds"
 description = "The arithmetic that keeps every index and length in range: the validated sample count bounds the loop, the out capacity is compared before the first write, and every size multiplication goes through the checked helpers. State the exact ranges. Minimum 25 words."
 validation = "min_length:25"
 example = """@par Bounds
- * input.len is validated into 160..960 samples, so the loop index stays below 960; out->len is
- * compared with input.len before any write; every size calculation runs through the checked
- * helpers, so no overflow or out-of-bounds store is reachable."""
+ * input.len is validated into 160..960 samples, so every loop index stays below 960; the peak count
+ * is at most input.len and is compared with out->len before the first write; every size calculation
+ * runs through the checked helpers, so no overflow or out-of-bounds store is reachable."""
 [[sections]]
 order = 12
 name = "Performance"
@@ -161,8 +163,9 @@ tag = "@par Performance"
 description = "The measured cost: time per frame on the admitted device class, allocation count (zero), and the state size. Point at the admission record for the numbers instead of repeating a benchmark table. Minimum 15 words."
 validation = "min_length:15"
 example = """@par Performance
- * 0.6 ms per 960-sample frame on the admitted 3 GB device, no allocation and no syscall; the state
- * is a fixed-size caller-owned block. The numbers are recorded in the header's @par Admission."""
+ * About 0.7 ms per 960-sample frame on the admitted 3 GB device: one read-only counting pass and
+ * one writing pass, no allocation and no syscall; the state is a fixed-size caller-owned block.
+ * The numbers are recorded in the header's @par Admission."""
 [[sections]]
 order = 13
 name = "Since"
@@ -180,55 +183,62 @@ path = ".code-generation-config/stack/_cross_target/comment-structures/_stakehol
 
 [examples]
 complete = '''/**
- * @brief Transforms one caller-supplied frame into the caller's out buffer.
+ * @brief Writes the peaks of one caller-supplied frame into the caller's out span.
  *
- * Reads the input span, applies the transform and writes one float result per input sample. It
- * validates the span, the state magic and out->len before writing a sample, so a refused call
- * leaves the out buffer untouched; the Rust wrapper maps the native status to an sdk error.
+ * Reads the borrowed input span, counts the samples above both neighbours and, on the second
+ * call, writes the count peak values as floats. How many peaks a frame holds depends on its
+ * sample values, so the caller cannot size the output before the call and uses the two-call
+ * protocol; the Rust wrapper grows its Vec to the required count and maps a refusal to an sdk
+ * error. A call that fits writes every peak, so the out span is never partially written.
  *
  * @param[in,out] state  Caller-allocated state block from state_init; updated on OK. Never NULL.
  * @param[in]     input  Borrowed {c_prefix}_native_i16_span_t of 160..960 samples for this call.
- * @param[out]    out    Writable {c_prefix}_native_f32_span_t *; out->len is capacity on entry,
- *                       set to required count on BUFFER_TOO_SMALL and written count on OK.
- * @return {C_PREFIX}_NATIVE_STATUS_OK when out->ptr is filled, else the first failed check.
- * @retval {C_PREFIX}_NATIVE_STATUS_OK                out->ptr holds one float per input sample
+ * @param[out]    out    Writable {c_prefix}_native_f32_span_t *; the peak count depends on the
+ *                       samples. out->len is capacity on entry, the required count on
+ *                       BUFFER_TOO_SMALL and the written count on OK.
+ * @return {C_PREFIX}_NATIVE_STATUS_OK when out->ptr holds every peak, else the first failed check.
+ * @retval {C_PREFIX}_NATIVE_STATUS_OK                out->ptr holds every peak; out->len is written
  * @retval {C_PREFIX}_NATIVE_STATUS_INVALID_ARGUMENT  a pointer was NULL or the span was invalid
- * @retval {C_PREFIX}_NATIVE_STATUS_BUFFER_TOO_SMALL  out->len < input.len; out->len = required
+ * @retval {C_PREFIX}_NATIVE_STATUS_BUFFER_TOO_SMALL  out->len < the peak count; out->len = count
  * @retval {C_PREFIX}_NATIVE_STATUS_OVERFLOW          a checked size computation overflowed
  * @pre  state came from state_init; input.ptr is readable for input.len samples; out->ptr is
- *       writable for out->len floats (or {NULL, 0} on Call 1).
- * @post On OK out->ptr holds out->len floats and state advanced; on BUFFER_TOO_SMALL out->len holds
- *       the required count and buffers are unchanged; on other errors nothing changed.
+ *       writable for out->len floats (or {NULL, 0} on call 1); state, input and out->ptr are
+ *       pairwise disjoint.
+ * @post On OK out->ptr holds every peak and state advanced; on BUFFER_TOO_SMALL out->len holds the
+ *       required count and buffers are unchanged; on other errors nothing changed.
  * @note Ownership: The caller owns the state and out buffer; the function allocates nothing and
  * retains no pointer.
  * @note Thread-safety: Reentrant and lock-free; different threads may call it on different state
  * blocks at once.
  *
  * @par Algorithm
- * Check the state magic, the pointers and input.len, then compare out->len against input.len; run
- * one pass scaling each int16_t sample into a float and storing it into out->ptr.
+ * Check the state magic, the pointers and input.len; count the samples above both neighbours in a
+ * read-only pass; compare out->len with that count and, when it fits, run a second pass that
+ * writes each peak as a float into out->ptr, then advance the state.
  *
  * @par Bounds
- * input.len is validated into 160..960 samples, so the index stays below 960; out->len is compared
- * with input.len before any write; checked helpers guard every size computation.
+ * input.len is validated into 160..960 samples, so every index stays below 960; the peak count is
+ * at most input.len and is compared with out->len before the first write; checked helpers guard
+ * every size computation.
  *
  * @par Performance
- * 0.6 ms per 960-sample frame on the admitted 3 GB device, no allocation, no syscall.
+ * About 0.7 ms per 960-sample frame on the admitted 3 GB device: one counting pass and one writing
+ * pass, no allocation, no syscall.
  *
  * @since {sdk_version}
  *
  * Created_on: 5th-Nov-2026
  * Created_by: Rusty
- * Updated_on: N/A
- * Updated_by: N/A
+ * Updated_on: 13th-Dec-2026
+ * Updated_by: Rusty
  * Reviewed_by: Tech Lead
  * Review_date: N/A
  * Domain_expert: Product Owner
  * Related_tickets: N/A
  */
 {C_PREFIX}_NATIVE_NODISCARD {c_prefix}_native_status_t
-{c_prefix}_native_{feature}_process(void *state, {c_prefix}_native_i16_span_t input,
-                                    {c_prefix}_native_f32_span_t *out);'''
+{c_prefix}_native_{feature}_peaks(void *state, {c_prefix}_native_i16_span_t input,
+                                  {c_prefix}_native_f32_span_t *out);'''
 
 [quick_check]
 check = """
@@ -238,4 +248,5 @@ check = """
 ✅ @pre, @post, @par Algorithm, @par Bounds and @par Performance present?
 ✅ @par Bounds is at least 25 words and names the checked arithmetic?
 ✅ @since {sdk_version}, one stakeholder include entry, no generated-header claim?
+✅ The example's out is variable-length and uses the two-call protocol; a fixed-length out would take a capacity and refuse a short one with INVALID_ARGUMENT?
 """

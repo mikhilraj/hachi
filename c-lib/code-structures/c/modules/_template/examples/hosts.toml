@@ -25,7 +25,7 @@ path = "c/examples/{example}/main.c"
 one_file = true
 version_check = "if ({c_prefix}_abi_version() != {C_PREFIX}_ABI_VERSION) { ...; return 1; }"
 config_keys = ["{PROJECT}_DATA_DIR", "{PROJECT}_DATABASE_KEY_HEX", "{PROJECT}_DEVICE_TOKEN", "{PROJECT}_LANGUAGE_TAG", "{PROJECT}_HOST_APP_VERSION", "{PROJECT}_ENVIRONMENT", "{PROJECT}_BASE_URL"]
-data_dir = "{PROJECT}_DATA_DIR is the absolute path to a writable, app-private directory."
+data_dir = "{PROJECT}_DATA_DIR is the absolute path to a writable, app-private directory, read through read_env into caller-owned stack storage."
 language_default = "language_tag is a required BCP-47 tag (CoreConfigRecord's LanguageTag), so an empty view is refused by core_new. When {PROJECT}_LANGUAGE_TAG is absent, main points the view at the static text \"<market.default_locale>\", which the generator expands to product/contracts/market.toml [market] default_locale, so the default environment creates the core. No locale tag is typed into this template (S-51)."
 create = "{c_prefix}_core_new(&config, &core)"
 callbacks = "a table with on_event and a read_screen stub and the host record as user_data; the other members NULL"
@@ -53,6 +53,7 @@ host_state_init = "Zeroes the completion slot and creates the mutex and the cond
 host_state_destroy = "Destroys the two synchronisation objects; called only after {c_prefix}_core_free returned."
 wait_for_completion = "Waits under the lock until a completion is recorded or the monotonic deadline passes (UTC on Windows), then returns 0 only for the matching id with status OK."
 read_screen = "The request/response stub: answers UNSUPPORTED, which the core reports as a missing capability."
+read_env = "A static helper that copies one {PROJECT}_* environment variable into caller-owned stack storage at once: getenv_s on MSVC (where /WX makes getenv C4996) and getenv plus an immediate copy elsewhere, so no later lookup can overwrite the value (C11 7.22.4.6)."
 hex_nibble = "A static helper that converts one hex digit to 0..15, or -1; it never reads past the string."
 parse_key = "A static helper that turns 64 hex characters into the 32-byte store key; exits 1 on a malformed value."
 environment_from = "A static helper that maps the optional environment text to LOCAL, STAGING or PRODUCTION."
@@ -176,7 +177,8 @@ enum {
     HOST_KEY_BYTES = 32,
     HOST_KEY_HEX_CHARS = 64,
     HOST_WAIT_SECONDS = 30,
-    HOST_NANOSECONDS_PER_SECOND = 1000000000
+    HOST_NANOSECONDS_PER_SECOND = 1000000000,
+    HOST_ENV_CAP = 4096
 };
 
 /**
@@ -546,6 +548,61 @@ static {c_prefix}_status_t {C_PREFIX}_CALL read_screen(void *user_data,
 }
 
 /**
+ * @brief Copies one {PROJECT}_* environment variable into caller-owned storage.
+ *
+ * Looks the variable up once and copies it into the caller's fixed stack buffer before any later
+ * lookup can run, so a subsequent getenv call cannot overwrite the text (C11 7.22.4.6). On MSVC,
+ * where /WX makes getenv's C4996 deprecation fatal, it uses getenv_s: a sizing call first, so a
+ * value longer than the buffer is refused without invoking the invalid-parameter handler. An
+ * absent value and one that does not fit both return 0, and main treats either as a missing key.
+ *
+ * @param[in]  name  The variable name, a static string; read only.
+ * @param[out] out   The caller-owned buffer that receives the value and its terminator, if it fits.
+ * @param[in]  cap   The size of out in bytes; a value of cap bytes or more does not fit.
+ * @return 1 when the value was copied; 0 when the variable is absent or does not fit.
+ * @note Thread-safety: Reads the process environment and touches only caller storage and the
+ * environment; safe on any thread that does not modify the environment at the same time.
+ *
+ * @par Usage
+ * Called once per optional and required key at the start of main, before {c_prefix}_core_new; each
+ * value lives in its own stack buffer until main returns.
+ *
+ * Created_on: 13th-Dec-2026
+ * Created_by: Rusty
+ * Updated_on: N/A
+ * Updated_by: N/A
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Product Owner
+ * Related_tickets: N/A
+ */
+static int read_env(const char *name, char *out, size_t cap) {
+#if defined(_MSC_VER)
+    size_t required = 0U;
+
+    // The sizing call accepts a NULL buffer; a missing variable leaves required at 0.
+    (void)getenv_s(&required, NULL, 0U, name);
+    if (required == 0U || required > cap) {
+        return 0;
+    }
+    return getenv_s(&required, out, cap, name) == 0 ? 1 : 0;
+#else
+    const char *value = getenv(name);
+    size_t length;
+
+    if (value == NULL) {
+        return 0;
+    }
+    length = strlen(value) + 1U;
+    if (length > cap) {
+        return 0;
+    }
+    memcpy(out, value, length);
+    return 1;
+#endif
+}
+
+/**
  * @brief Converts one hex digit to its value.
  *
  * Decodes an ASCII hexadecimal character from the environment key string into a 4-bit nibble. It
@@ -747,13 +804,13 @@ static void report_sync_failure(const char *call, {c_prefix}_status_t status) {
  * Related_tickets: N/A
  */
 int main(void) {
-    const char *data_dir = getenv("{PROJECT}_DATA_DIR");
-    const char *key_hex = getenv("{PROJECT}_DATABASE_KEY_HEX");
-    const char *device_token = getenv("{PROJECT}_DEVICE_TOKEN");
-    const char *environment = getenv("{PROJECT}_ENVIRONMENT");
-    const char *base_url = getenv("{PROJECT}_BASE_URL");
-    const char *language = getenv("{PROJECT}_LANGUAGE_TAG");
-    const char *host_version = getenv("{PROJECT}_HOST_APP_VERSION");
+    char data_dir[HOST_ENV_CAP] = {0};
+    char key_hex[HOST_ENV_CAP] = {0};
+    char device_token[HOST_ENV_CAP] = {0};
+    char environment[HOST_ENV_CAP] = {0};
+    char base_url[HOST_ENV_CAP] = {0};
+    char language[HOST_ENV_CAP] = {0};
+    char host_version[HOST_ENV_CAP] = {0};
     const char *request_text = "{\"kind\":\"print_book\",\"title\":\"Book loan\","
                                "\"amount\":{\"minor_units\":19900,\"currency\":\"GBP\"},"
                                "\"member_card_number\":\"<CARD_1>\"}";
@@ -766,6 +823,13 @@ int main(void) {
     {c_prefix}_status_t status;
     host_state_t state;
     uint8_t key[HOST_KEY_BYTES];
+    int have_data_dir;
+    int have_key_hex;
+    int have_device_token;
+    int have_environment;
+    int have_base_url;
+    int have_language;
+    int have_host_version;
     int state_ready = 0;
     int exit_code = 1;
 
@@ -773,11 +837,20 @@ int main(void) {
     memset(&callbacks, 0, sizeof callbacks);
     memset(&correlation, 0, sizeof correlation);
 
+    // Copy every value at once, so a later lookup cannot overwrite an earlier one.
+    have_data_dir = read_env("{PROJECT}_DATA_DIR", data_dir, sizeof data_dir);
+    have_key_hex = read_env("{PROJECT}_DATABASE_KEY_HEX", key_hex, sizeof key_hex);
+    have_device_token = read_env("{PROJECT}_DEVICE_TOKEN", device_token, sizeof device_token);
+    have_environment = read_env("{PROJECT}_ENVIRONMENT", environment, sizeof environment);
+    have_base_url = read_env("{PROJECT}_BASE_URL", base_url, sizeof base_url);
+    have_language = read_env("{PROJECT}_LANGUAGE_TAG", language, sizeof language);
+    have_host_version = read_env("{PROJECT}_HOST_APP_VERSION", host_version, sizeof host_version);
+
     if ({c_prefix}_abi_version() != {C_PREFIX}_ABI_VERSION) {
         (void)fprintf(stderr, "ABI version mismatch\n");
         return 1;
     }
-    if (data_dir == NULL || key_hex == NULL) {
+    if (have_data_dir == 0 || have_key_hex == 0) {
         (void)fprintf(stderr,
                       "Set {PROJECT}_DATA_DIR to an absolute path to a writable, app-private "
                       "directory and set {PROJECT}_DATABASE_KEY_HEX.\n");
@@ -791,11 +864,11 @@ int main(void) {
     config.data_dir.len = strlen(data_dir);
     config.database_key.ptr = key;
     config.database_key.len = sizeof key;
-    if (device_token != NULL) {
+    if (have_device_token != 0) {
         config.device_token.ptr = (const uint8_t *)device_token;
         config.device_token.len = strlen(device_token);
     }
-    if (language != NULL) {
+    if (have_language != 0) {
         config.language_tag.ptr = (const uint8_t *)language;
         config.language_tag.len = strlen(language);
     } else {
@@ -804,7 +877,7 @@ int main(void) {
         config.language_tag.ptr = (const uint8_t *)default_language;
         config.language_tag.len = strlen(default_language);
     }
-    if (host_version != NULL) {
+    if (have_host_version != 0) {
         config.host_app_version.ptr = (const uint8_t *)host_version;
         config.host_app_version.len = strlen(host_version);
     } else {
@@ -812,11 +885,11 @@ int main(void) {
         config.host_app_version.ptr = (const uint8_t *)default_version;
         config.host_app_version.len = strlen(default_version);
     }
-    if (base_url != NULL) {
+    if (have_base_url != 0) {
         config.base_url.ptr = (const uint8_t *)base_url;
         config.base_url.len = strlen(base_url);
     }
-    config.environment = environment_from(environment);
+    config.environment = environment_from(have_environment != 0 ? environment : NULL);
 
     if (host_state_init(&state) != 0) {
         (void)fprintf(stderr, "could not prepare the host record\n");
@@ -878,6 +951,7 @@ cleanup:
 check = """
 ✅ Checks {c_prefix}_abi_version() before creating the core?
 ✅ Reads only {PROJECT}_* environment variables, never a literal path, host or credential?
+✅ Copies each value into caller-owned stack storage with read_env before the next lookup: getenv_s on MSVC (no C4996 under /WX), getenv plus an immediate copy elsewhere?
 ✅ Uses only <{project}_core.h>, hosted libc, <time.h> and the platform mutex/condition-variable header (with <unistd.h> on POSIX for _POSIX_CLOCK_SELECTION); creates no thread?
 ✅ Is the deadline monotonic on POSIX (pthread_condattr_setclock with CLOCK_MONOTONIC and clock_gettime) and on Apple (pthread_cond_timedwait_relative_np for what is left of a CLOCK_MONOTONIC deadline), with the Windows TIME_UTC deadline documented?
 ✅ Checks every status, and a non-OK one exits 1 (id_to_string and shutdown included); frees every buffer and the handle on every path?
