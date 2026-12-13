@@ -2698,13 +2698,13 @@ class DeclRegressionGuardTests(unittest.TestCase):
             )
             (root / "_cross_target/design-rules/organization").mkdir(parents=True)
             (root / "_cross_target/design-rules/organization/target-dependencies.toml").write_text(
-                "[edges]\n" + "\n".join(edges_lines) + "\n", encoding="utf-8"
+                "[dependency_flow.edges]\n" + "\n".join(edges_lines) + "\n", encoding="utf-8"
             )
             (root / check_config.DECLARATIONS_ALLOW_FILE).parent.mkdir(parents=True, exist_ok=True)
             (root / check_config.DECLARATIONS_ALLOW_FILE).write_text("", encoding="utf-8")
             p = root / target / "code-structures" / lang / "sample.toml"
             p.parent.mkdir(parents=True)
-            p.write_text(f'body = """\n{code}\n"""\n', encoding="utf-8")
+            p.write_text(f'output_example = """\n{code}\n"""\n', encoding="utf-8")
             return check_config._decl_scan(check_config.Context(root, stack_root=root))
 
     def test_comparison_in_class_body_does_not_hide_later_members(self):
@@ -2766,12 +2766,50 @@ let b = BoxB(size: 2, other: 4)"""
         self.assertEqual([f for f in findings if f["kind"] == "K3"], [])
 
     def test_kotlin_member_call_with_later_dependency_target_does_not_crash(self):
-        kt = """class Box(val value: Int)
-fun use(b: Box) { b.value }"""
+        kt = """class Box(val value: Int) {
+    fun size(): Int = value
+}
+fun use(b: Box) { b.size() }"""
         findings, _ = self._scan_one(
             "kotlin", "kotlin-app", kt, extra_targets={"graphics": ("later", "kotlin")}
         )
         self.assertEqual([f for f in findings if f["kind"] == "K3"], [])
+
+    def test_multiline_and_object_generics_do_not_split_members(self):
+        ts = """interface Handler<T> { (value: T): void }
+interface Result<T> { ok: boolean; value: T }
+interface Service {
+    cache: Record<string, Array<{ id: string }>>
+    handlers: Map<{ id: string }, Handler<string>>
+    load(): Promise<
+        ReadonlyArray<
+            Result<{ id: string }>
+        >
+    >
+    pick<
+        K extends string,
+    >(key: K): string
+}
+class Impl implements Service {
+    cache = new Map()
+    handlers = new Map()
+    async load() { return [] }
+    pick<
+        K extends string,
+    >(key: K) { return key }
+}"""
+        findings, _ = self._scan_one("typescript", "react-web", ts)
+        self.assertEqual([f for f in findings if f["kind"] == "K2"], [])
+
+        kt = """interface Reader {
+    fun read(): Map<
+        String,
+        Int
+    > = emptyMap()
+}
+class Impl : Reader"""
+        findings, _ = self._scan_one("kotlin", "kotlin-app", kt)
+        self.assertEqual([f for f in findings if f["kind"] == "K2"], [])
 
 
 if __name__ == "__main__":
