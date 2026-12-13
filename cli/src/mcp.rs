@@ -477,7 +477,11 @@ impl McpServer {
                 to_pretty_json(&res)
             }
             "hachi_list_rules" => {
-                let target = opt_str("target")?;
+                let target = if args.contains_key("target") {
+                    Some(req_str("target")?)
+                } else {
+                    None
+                };
                 let category = opt_str("category")?;
                 let res = query::list_rules(repo_path()?, target, category, offline)
                     .map_err(ToolCallError::ToolError)?;
@@ -1070,6 +1074,18 @@ mod tests {
     #[derive(Serialize)]
     struct Text {
         text: String,
+    }
+
+    #[test]
+    fn list_rules_rejects_an_explicitly_blank_target() {
+        let mut server = McpServer::new(true);
+        for target in ["", " \t\n"] {
+            let args = json!({ "repo_path": "/", "target": target });
+            assert!(matches!(
+                server.dispatch_tool("hachi_list_rules", args.as_object().expect("arguments")),
+                Err(ToolCallError::InvalidParams(msg)) if msg.contains("'target'")
+            ));
+        }
     }
 
     #[test]

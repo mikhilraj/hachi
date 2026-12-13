@@ -18,8 +18,8 @@ use crate::pin::{
     CONFIG_DIR_NAME, DEFAULT_STACK_REPO, ENV_LOCAL_PATH, HachiPin, MANIFEST_FILE_NAME, Publication,
     absolutize_path, create_manifest_in, discover_repo_root, local_path_override, normalize_sha256,
     publish_in, read_manifest_at, read_manifest_document_at, read_text_capped, redact_repo_url,
-    restore_file_in, stack_version_in_dir, temp_name, validate_repo_url, validate_version_ref,
-    write_manifest_in, write_manifest_preserving_in,
+    stack_version_in_dir, temp_name, validate_repo_url, validate_version_ref, write_manifest_in,
+    write_manifest_preserving_in,
 };
 
 /// Safety cap when reading a stack's `STACK.md` for upgrade notes.
@@ -351,6 +351,29 @@ fn sha256_hex(bytes: &[u8]) -> String {
 }
 
 impl InitMarker {
+    /// A publication intent stores destination and staging records consecutively.
+    /// If the staged inode is still there, drop just its prospective destination
+    /// before persisting the retry marker. The staged file may move during cleanup.
+    fn resolve_staged_intents(&mut self, root: &Dir) -> Result<()> {
+        let mut records = std::mem::take(&mut self.owned).into_iter().peekable();
+        while let Some(dest) = records.next() {
+            let parent = &dest.rel[..dest.rel.len() - 1];
+            if let Some(staged) = records.peek()
+                && staged.identity == dest.identity
+                && staged.sha256 == dest.sha256
+                && let Some(parts) = staged.rel.strip_prefix(parent)
+                && crate::pin::is_staging_path(parts)
+                && let Some((name, dirs)) = staged.rel.split_last()
+                && let Some(dir) = open_rel_dir(root, dirs)?
+                && file_matches(&dir, name, staged.identity, &staged.sha256)?
+            {
+                continue;
+            }
+            self.owned.push(dest);
+        }
+        Ok(())
+    }
+
     fn persist(&self, dir: &Dir, replace: bool) -> Result<(Vec<u8>, EntryIdentity)> {
         let bytes = serde_json::to_vec(self).map_err(|err| {
             HachiError::InvalidManifest(format!("cannot encode the initialization marker: {err}"))
@@ -465,7 +488,9 @@ fn write_init_marker(
                     ))
                 })?;
             let bytes = read_exact_to_end(file, len, &path)?;
-            Some(parse_init_marker(&bytes, &path)?)
+            let mut marker = parse_init_marker(&bytes, &path)?;
+            marker.resolve_staged_intents(&journal.root)?;
+            Some(marker)
         }
         Some(EntryKind::File) => {
             return Err(HachiError::InvalidManifest(format!(
@@ -648,7 +673,7 @@ fn remove_owned_file(
     if !matches!(verified, Ok(true)) && restore_captured(&parent, &capture, name).is_ok() {
         return Err(verified.err().unwrap_or_else(refuse));
     }
-    journal.removed.push(JournalRemovedFile {
+    journal.removed.push(HeldFile {
         captured_rel,
         name: name.clone(),
         identity,
@@ -1375,41 +1400,34 @@ fn copy_staged_template_dir(
                     *skipped += 1;
                     continue;
                 }
-                // What a forced replacement is about to erase, kept so a later failure can put it
-                // back.
                 rel.push(name.clone());
-                let original = if force && dst.kind(name)? == Some(EntryKind::File) {
-                    let dst_path = dst.path().join(name);
-                    let (file, len) = dst.open_file(name)?.ok_or_else(|| {
-                        HachiError::NotFound(format!(
-                            "{} disappeared while `hachi init` read it",
-                            dst_path.display()
-                        ))
-                    })?;
-                    let identity = crate::dir::file_identity(&file)
-                        .map_err(|e| HachiError::io(&dst_path, e))?;
-                    let stored = stored_file_name(dst, name, identity)?;
-                    let bytes = read_exact_to_end(file, len, &dst_path)?;
-                    let owner = journal.previous_owner(dst, &stored, identity, &bytes)?;
-                    Some(OriginalFile {
-                        name: stored,
-                        bytes,
-                        owner,
-                    })
-                } else {
-                    None
-                };
+                let replacing = force && dst.kind(name)? == Some(EntryKind::File);
+                if replacing {
+                    journal.hold_original(dst, rel)?;
+                }
                 let published = publish_template(
                     dst,
                     name,
                     &mut bytes.as_slice(),
-                    force,
-                    &mut |identity, staging| journal.record_intent(rel, identity, sha256, staging),
+                    replacing,
+                    &mut |identity, staging| {
+                        journal.record_intent(rel, identity, sha256, staging)?;
+                        if let Some(held) = &journal.pending
+                            && (dst.file_identity(held.capture())? != Some(held.identity)
+                                || !file_matches(dst, name, held.identity, &held.sha256)?)
+                        {
+                            return Err(template_changed(&dst.path().join(name)));
+                        }
+                        Ok(())
+                    },
                 )?;
+                if force && published.is_none() {
+                    return Err(template_changed(&dst.path().join(name)));
+                }
                 if let Some(identity) = published {
-                    let replaced = original.is_some();
+                    let original = journal.pending.take();
                     journal.record(rel, identity, sha256.clone(), original);
-                    if replaced {
+                    if replacing {
                         journal.finish_replacement(dst, rel, identity, sha256)?;
                     }
                 }
@@ -1459,30 +1477,24 @@ fn record_preserved(
 struct InitJournal {
     root: Dir,
     armed: bool,
+    /// Until the rename succeeds, undo only the extra link, never the destination.
+    pending: Option<HeldFile>,
     files: Vec<JournalFile>,
     preserved: Vec<JournalPreserved>,
     /// Retired files of an interrupted run that this recovery removed, kept so a rollback
     /// can put them back.
-    removed: Vec<JournalRemovedFile>,
+    removed: Vec<HeldFile>,
     dirs: HashMap<Vec<String>, EntryIdentity>,
     created_dirs: Vec<JournalDirRecord>,
     created_dir_keys: HashSet<Vec<String>>,
     marker: Option<JournalMarker>,
 }
 
-struct OriginalFile {
-    /// The directory entry's spelling before replacement, even for a consumer file.
-    name: String,
-    bytes: Vec<u8>,
-    /// Index in the previous marker, if the entry, inode and bytes all matched.
-    owner: Option<usize>,
-}
-
 struct JournalFile {
     rel: Vec<String>,
     sha256: String,
-    /// What the file held before this run replaced it (`None` when this run created it).
-    original: Option<OriginalFile>,
+    /// The original inode (`None` when this run created the file).
+    original: Option<HeldFile>,
     /// The file as this run wrote it.
     identity: EntryIdentity,
 }
@@ -1497,11 +1509,27 @@ struct JournalDirRecord {
     identity: EntryIdentity,
 }
 
-struct JournalRemovedFile {
+struct HeldFile {
     captured_rel: Vec<String>,
     name: String,
     identity: EntryIdentity,
     sha256: String,
+}
+
+impl HeldFile {
+    fn capture(&self) -> &str {
+        self.captured_rel.last().expect("capture path")
+    }
+
+    fn restore(&self, parent: &Dir) -> Result<()> {
+        if parent.file_identity(self.capture())? != Some(self.identity) {
+            return Err(HachiError::InvalidManifest(format!(
+                "{} disappeared or was replaced",
+                parent.path().join(self.capture()).display()
+            )));
+        }
+        restore_captured(parent, self.capture(), &self.name)
+    }
 }
 
 struct JournalMarker {
@@ -1513,6 +1541,25 @@ struct JournalMarker {
 }
 
 impl JournalMarker {
+    /// The replacement is now at its recorded rollback name. Withdraw only its
+    /// destination claim before putting a possibly unowned consumer file there.
+    fn release_destination(&mut self, rel: &[String], identity: EntryIdentity) -> Result<()> {
+        self.verify()?;
+        let index = self
+            .data
+            .owned
+            .iter()
+            .rposition(|entry| entry.rel == rel && entry.identity == identity)
+            .expect("recorded publication");
+        let entry = self.data.owned.remove(index);
+        let persisted = self.data.persist(&self.dir, true);
+        if persisted.is_err() {
+            self.data.owned.insert(index, entry);
+        }
+        (self.written, self.identity) = persisted?;
+        Ok(())
+    }
+
     fn verify(&self) -> Result<()> {
         if !file_matches(
             &self.dir,
@@ -1536,38 +1583,34 @@ impl InitJournal {
             .chain(self.preserved.iter().map(|file| (&file.rel, file.identity)))
     }
 
-    /// Check ownership while the original entry still exists. Its spelling can
-    /// differ from both the marker and the incoming file.
-    fn previous_owner(
-        &self,
-        dir: &Dir,
-        name: &str,
-        identity: EntryIdentity,
-        bytes: &[u8],
-    ) -> Result<Option<usize>> {
-        if let Some(previous) = self
-            .marker
-            .as_ref()
-            .and_then(|marker| marker.previous.as_ref())
-        {
-            let key = (dir.identity()?, name.to_string());
-            let digest = sha256_hex(bytes);
-            for (index, entry) in previous.owned.iter().enumerate() {
-                if entry.identity == identity
-                    && entry.sha256 == digest
-                    && template_entry(&self.root, &entry.rel)?.as_ref() == Some(&key)
-                {
-                    return Ok(Some(index));
-                }
-            }
-        }
-        Ok(None)
+    /// Preserve the inode under an exclusive, journaled name while the original
+    /// stays at its destination until the atomic replacement. Only the new name
+    /// belongs to this run, even when the original has other hard links.
+    fn hold_original(&mut self, parent: &Dir, rel: &[String]) -> Result<()> {
+        let (name, dirs) = rel.split_last().expect("template path");
+        let changed = || template_changed(&parent.path().join(name));
+        let identity = parent.file_identity(name)?.ok_or_else(changed)?;
+        let stored = stored_file_name(parent, name, identity)?;
+        let sha256 = file_digest(parent, name, identity)?.ok_or_else(changed)?;
+        let capture = temp_name("retired");
+        let mut captured_rel = dirs.to_vec();
+        captured_rel.push(capture.clone());
+        self.record_intent(&captured_rel, identity, &sha256, &[])?;
+        parent.hard_link(name, &capture)?;
+        self.pending = Some(HeldFile {
+            captured_rel,
+            name: stored,
+            identity,
+            sha256,
+        });
+        Ok(())
     }
 
     fn new(root: Dir) -> Self {
         Self {
             root,
             armed: true,
+            pending: None,
             files: Vec::new(),
             preserved: Vec::new(),
             removed: Vec::new(),
@@ -1605,7 +1648,7 @@ impl InitJournal {
         rel: &[String],
         identity: EntryIdentity,
         sha256: String,
-        original: Option<OriginalFile>,
+        original: Option<HeldFile>,
     ) {
         self.files.push(JournalFile {
             rel: rel.to_vec(),
@@ -1706,45 +1749,6 @@ impl InitJournal {
         Ok(())
     }
 
-    /// If rollback recreates a template from a prior run, its new inode is ours only
-    /// when both the identity and bytes we saved matched that run's ownership record.
-    fn restore_original(
-        &mut self,
-        parent: &Dir,
-        capture: &str,
-        rel: &[String],
-        original: &OriginalFile,
-    ) -> Result<()> {
-        let name = &original.name;
-        let Some(index) = original.owner else {
-            restore_file_in(parent, capture, name, &original.bytes, Publication::Normal)?;
-            return Ok(());
-        };
-        let digest = sha256_hex(&original.bytes);
-        let mut restored = rel.to_vec();
-        *restored.last_mut().expect("template name") = name.clone();
-        let identity = restore_file_in(
-            parent,
-            capture,
-            name,
-            &original.bytes,
-            Publication::Journaled(&mut |id, staging| {
-                self.record_intent(&restored, id, &digest, staging)
-            }),
-        )?;
-        if let Some(previous) = self
-            .marker
-            .as_mut()
-            .and_then(|marker| marker.previous.as_mut())
-        {
-            // Only the completed rollback drops the superseded inode. Until then
-            // record_intent keeps both possibilities in the on-disk marker.
-            previous.owned[index].identity = identity;
-            previous.owned[index].rel = restored;
-        }
-        Ok(())
-    }
-
     fn finish_marker(&mut self, restore: bool, problems: &mut Vec<String>) {
         let Some(marker) = self.marker.take() else {
             return;
@@ -1776,7 +1780,7 @@ impl InitJournal {
 
     /// The capture is already under a unique, recorded name. Keep it there until
     /// unlink so an interrupted cleanup always leaves a path the next run knows.
-    fn unlink_retired(&self, removed: &JournalRemovedFile) -> Result<()> {
+    fn unlink_held(&self, removed: &HeldFile) -> Result<()> {
         let (capture, parent_rel) = removed.captured_rel.split_last().expect("capture path");
         let parent = reopen_recorded_dir(&self.root, &self.dirs, parent_rel)?;
         if parent.kind(capture)?.is_none() {
@@ -1797,8 +1801,12 @@ impl InitJournal {
     fn commit(&mut self) -> Vec<String> {
         self.armed = false;
         let mut problems = Vec::new();
-        for removed in std::mem::take(&mut self.removed) {
-            if let Err(err) = self.unlink_retired(&removed) {
+        for removed in self
+            .removed
+            .iter()
+            .chain(self.files.iter().filter_map(|file| file.original.as_ref()))
+        {
+            if let Err(err) = self.unlink_held(removed) {
                 problems.push(err.to_string());
             }
         }
@@ -1818,6 +1826,11 @@ impl InitJournal {
 
     fn roll_back_inner(&mut self) -> Vec<String> {
         let mut problems = Vec::new();
+        if let Some(held) = self.pending.take()
+            && let Err(err) = self.unlink_held(&held)
+        {
+            problems.push(err.to_string());
+        }
         for file in std::mem::take(&mut self.files).into_iter().rev() {
             roll_back_file(
                 self,
@@ -1894,17 +1907,11 @@ fn reopen_recorded_dir(
 fn restore_removed_file(
     root: &Dir,
     dirs: &HashMap<Vec<String>, EntryIdentity>,
-    removed: &JournalRemovedFile,
+    removed: &HeldFile,
 ) -> Result<()> {
-    let (capture, parent_rel) = removed.captured_rel.split_last().expect("capture path");
+    let (_, parent_rel) = removed.captured_rel.split_last().expect("capture path");
     let parent = reopen_recorded_dir(root, dirs, parent_rel)?;
-    if parent.file_identity(capture)? != Some(removed.identity) {
-        return Err(HachiError::InvalidManifest(format!(
-            "{} disappeared or was replaced",
-            parent.path().join(capture).display()
-        )));
-    }
-    restore_captured(&parent, capture, &removed.name)
+    removed.restore(&parent)
 }
 
 /// Undo one journaled file at `rel` below `root`, recording in `problems` why it was left.
@@ -1918,7 +1925,7 @@ fn roll_back_file(
     journal: &mut InitJournal,
     rel: &[String],
     sha256: &str,
-    original: Option<&OriginalFile>,
+    original: Option<&HeldFile>,
     identity: EntryIdentity,
     problems: &mut Vec<String>,
 ) {
@@ -1963,9 +1970,19 @@ fn roll_back_file(
     }
     // Keep the capture unchanged until unlink, even when restoring an older file.
     if let Some(original) = original {
-        if let Err(err) = journal.restore_original(&parent, &capture, rel, original) {
+        if let Some(marker) = &mut journal.marker
+            && let Err(err) = marker.release_destination(rel, identity)
+        {
             let _ = restore_captured(&parent, &capture, name);
             problems.push(format!("{}: {err}", path.display()));
+            return;
+        }
+        if let Err(err) = original.restore(&parent) {
+            problems.push(format!(
+                "{} could not be restored from {}: {err}",
+                path.display(),
+                parent.path().join(original.capture()).display()
+            ));
             return;
         }
         if !matches!(file_matches(&parent, &capture, identity, sha256), Ok(true)) {
@@ -2428,6 +2445,17 @@ mod tests {
             .expect("a regular file")
     }
 
+    fn held_original(dir: &Dir, name: &str) -> HeldFile {
+        let capture = temp_name("retired");
+        fs::write(dir.path().join(&capture), b"old").expect("held original");
+        HeldFile {
+            identity: identity_of(dir, &capture),
+            captured_rel: vec![capture],
+            name: name.into(),
+            sha256: sha256_hex(b"old"),
+        }
+    }
+
     #[test]
     fn rolling_back_a_failed_init_removes_creates_and_restores_replaced_files() {
         let base = journal_scratch("basic");
@@ -2442,18 +2470,13 @@ mod tests {
             sha256_hex(b"new"),
             None,
         );
-        // A file this run replaced, with its previous bytes kept.
-        fs::write(base.join("replaced.toml"), b"old").expect("write old");
+        // A file this run replaced, with its original inode kept.
         fs::write(base.join("replaced.toml"), b"new").expect("replace");
         journal.record(
             &["replaced.toml".to_string()],
             identity_of(&dst, "replaced.toml"),
             sha256_hex(b"new"),
-            Some(OriginalFile {
-                name: "replaced.toml".into(),
-                bytes: b"old".to_vec(),
-                owner: None,
-            }),
+            Some(held_original(&dst, "replaced.toml")),
         );
         // A file another writer changed after this run wrote it: left as it is.
         fs::write(base.join("changed.toml"), b"new").expect("write changed");
@@ -2514,11 +2537,7 @@ mod tests {
             &["different.toml".to_string()],
             identity_of(&dst, "different.toml"),
             sha256_hex(b"new"),
-            Some(OriginalFile {
-                name: "different.toml".into(),
-                bytes: b"old".to_vec(),
-                owner: None,
-            }),
+            Some(held_original(&dst, "different.toml")),
         );
         fs::write(base.join("staging2.toml"), b"theirs").expect("write staging2");
         let different_replacement = identity_of(&dst, "staging2.toml");
@@ -2967,6 +2986,45 @@ mod tests {
     }
 
     #[test]
+    fn recovery_preserves_the_consumer_when_a_replacement_never_published() {
+        let base = journal_scratch("unpublished-replacement");
+        let mut first = begin_copy(&base, "v1", true);
+        let layer = Dir::open(&base.join(CONFIG_DIR_NAME).join("config")).expect("layer");
+        let name = "old.toml";
+        fs::write(layer.path().join(name), b"consumer").expect("original");
+        let original = identity_of(&layer, name);
+        let stage_name = temp_name("stage");
+        let stage = layer.create_dir(&stage_name, true).expect("stage");
+        let staged = stage.path().join("replacement");
+        fs::write(&staged, b"new").expect("staged");
+        first
+            .record_intent(
+                &[CONFIG_DIR_NAME.into(), "config".into(), name.into()],
+                identity_of(&stage, "replacement"),
+                &sha256_hex(b"new"),
+                &[&stage_name, "replacement"],
+            )
+            .expect("intent before rename");
+        interrupt(first);
+
+        let mut retry = begin_copy(&base, "v2", true);
+        remove_retired_owned_files(&mut retry).expect("retire only the staged file");
+        assert!(!staged.exists());
+        // After the capture the evidence is no longer at the staging path.
+        interrupt(retry);
+        let mut retry = begin_copy(&base, "v3", true);
+        remove_retired_owned_files(&mut retry).expect("finish cleanup");
+        finish_recovery(retry);
+        assert_eq!(identity_of(&layer, name), original);
+        assert_eq!(
+            fs::read(layer.path().join(name)).expect("original"),
+            b"consumer"
+        );
+        assert_eq!(stage.entry_names().expect("stage").len(), 0);
+        fs::remove_dir_all(base).expect("cleanup");
+    }
+
+    #[test]
     fn failed_marker_updates_never_publish_templates() {
         for force in [false, true] {
             let base = journal_scratch("marker-write-failure");
@@ -2993,6 +3051,66 @@ mod tests {
     }
 
     #[test]
+    fn rollback_before_publication_only_removes_the_verified_backup() {
+        for edited in [false, true] {
+            let base = journal_scratch("unpublished-backup");
+            let mut journal = begin_copy(&base, "v1", true);
+            let cfg = base.join(CONFIG_DIR_NAME);
+            let layer = Dir::open(&cfg.join("config")).expect("layer");
+            let name = "project.toml";
+            let path = layer.path().join(name);
+            fs::write(&path, b"original").expect("original");
+            let rel = [CONFIG_DIR_NAME.into(), "config".into(), name.into()];
+            journal.record_dir(&rel[..2], &layer).expect("record layer");
+            journal.hold_original(&layer, &rel).expect("link backup");
+            let held = rel_path(
+                &journal.root,
+                &journal.pending.as_ref().expect("backup").captured_rel,
+            );
+            if edited {
+                fs::write(&path, b"edited").expect("concurrent edit");
+            }
+            assert_eq!(journal.roll_back().is_empty(), !edited);
+            assert_eq!(held.exists(), edited);
+            assert_eq!(cfg.join(INIT_IN_PROGRESS_FILE_NAME).exists(), edited);
+            assert_eq!(
+                fs::read_to_string(&path).expect("consumer file"),
+                if edited { "edited" } else { "original" }
+            );
+            fs::remove_dir_all(base).expect("cleanup");
+        }
+    }
+
+    #[test]
+    fn interrupted_rollback_does_not_claim_the_restored_consumer_file() {
+        let base = journal_scratch("restored-consumer");
+        let mut failed = begin_copy(&base, "v1", true);
+        let layer = base.join(CONFIG_DIR_NAME).join("config");
+        let path = layer.join("local.toml");
+        fs::write(&path, b"consumer").expect("original");
+        copy_config(&mut failed, &[template("local.toml", b"new")], true).expect("replace");
+        let file = failed.files.pop().expect("replacement");
+        let mut problems = Vec::new();
+        roll_back_file(
+            &mut failed,
+            &file.rel,
+            &file.sha256,
+            file.original.as_ref(),
+            file.identity,
+            &mut problems,
+        );
+        assert!(problems.is_empty(), "{problems:?}");
+        interrupt(failed);
+
+        let mut retry = begin_copy(&base, "v2", true);
+        remove_retired_owned_files(&mut retry).expect("retire");
+        finish_recovery(retry);
+        assert_eq!(fs::read(&path).expect("consumer"), b"consumer");
+        assert_eq!(fs::read_dir(layer).expect("layer").count(), 1);
+        fs::remove_dir_all(base).expect("cleanup");
+    }
+
+    #[test]
     fn interrupted_template_rollback_leaves_only_recorded_files_for_retry() {
         let base = journal_scratch("interrupted-template-rollback");
         let mut first = begin_copy(&base, "v1", false);
@@ -3016,9 +3134,7 @@ mod tests {
                 .capture_file(&layer, &file.rel, file.identity, &file.sha256)
                 .expect("capture");
             if let Some(original) = &file.original {
-                failed
-                    .restore_original(&layer, &capture, &file.rel, original)
-                    .expect("restore original");
+                original.restore(&layer).expect("restore original");
             }
             let mut held = file.rel;
             *held.last_mut().expect("template name") = capture.clone();
@@ -3073,7 +3189,7 @@ mod tests {
         publish_recovery_pin(&second);
         assert_eq!(second.removed.len(), 2);
         second
-            .unlink_retired(&second.removed[0])
+            .unlink_held(&second.removed[0])
             .expect("first unlink");
         let remaining = rel_path(&second.root, &second.removed[1].captured_rel);
         interrupt(second);
@@ -3278,6 +3394,51 @@ mod tests {
                 finish_recovery(retry);
                 assert!(!layer.join(stored).exists());
             }
+            fs::remove_dir_all(base).expect("cleanup");
+        }
+    }
+
+    #[test]
+    fn failed_forced_copy_restores_owned_and_unowned_hard_links() {
+        for owned in [true, false] {
+            let base = journal_scratch("linked-original");
+            let layer = base.join(CONFIG_DIR_NAME).join("config");
+            let name = "project.toml";
+            let path = layer.join(name);
+            if owned {
+                let mut first = begin_copy(&base, "v1", false);
+                copy_config(&mut first, &[template(name, b"old")], false).expect("copy");
+                interrupt(first);
+            } else {
+                fs::create_dir_all(&layer).expect("layer");
+                fs::write(&path, b"old").expect("consumer file");
+            }
+            let other = base.join("other.toml");
+            fs::hard_link(&path, &other).expect("link");
+            let dir = Dir::open(&layer).expect("layer");
+            let before = identity_of(&dir, name);
+            let mut failed = begin_copy(&base, "v2", true);
+            fs::create_dir(layer.join("blocked")).expect("obstruct later write");
+            copy_config(
+                &mut failed,
+                &[template(name, b"new"), template("blocked", b"later")],
+                true,
+            )
+            .expect_err("later write must fail");
+            assert_ne!(identity_of(&dir, name), before);
+            assert_eq!(fs::read(&other).expect("other link"), b"old");
+            assert!(failed.roll_back().is_empty());
+            assert_eq!(identity_of(&dir, name), before);
+            let file = File::open(&other).expect("other link");
+            assert_eq!(crate::dir::file_identity(&file).expect("identity"), before);
+            assert_eq!(crate::dir::link_count(&file).expect("links"), 2);
+            assert_eq!(fs::read(&path).expect("restored"), b"old");
+            assert_eq!(dir.entry_names().expect("entries").len(), 2);
+            let mut retry = begin_copy(&base, "v3", true);
+            remove_retired_owned_files(&mut retry).expect("retire");
+            finish_recovery(retry);
+            assert_eq!(path.exists(), !owned);
+            assert_eq!(fs::read(&other).expect("untouched"), b"old");
             fs::remove_dir_all(base).expect("cleanup");
         }
     }

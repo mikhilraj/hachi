@@ -863,6 +863,11 @@ fn load_product_scope(
                     seen.insert(s.to_string());
                     active_set.push(s.to_string());
                 }
+            } else {
+                warnings.push(
+                    budget,
+                    format!("ignoring non-string entry in {product_rel} [targets] active"),
+                )?;
             }
         }
     } else {
@@ -3314,6 +3319,27 @@ mod tests {
             "{:?}",
             ctx.warnings
         );
+        fs::remove_dir_all(&base).expect("cleanup");
+    }
+
+    #[test]
+    fn non_string_active_targets_are_skipped_with_one_warning() {
+        let base = scratch("non-string-targets");
+        let repo = legacy_query_app(
+            &base,
+            REGISTRY,
+            "[targets]\nactive = [42, \"rust-backend\", false]\n",
+            &[],
+        );
+        let ctx = project_context(&repo, true).expect("context");
+        let listed = list_rules(&repo, None, None, true).expect("list");
+        assert_eq!(ctx.active_targets, [ARBITER, "rust-backend"]);
+        assert_eq!(listed.active_targets, ctx.active_targets);
+        assert_eq!(
+            ctx.warnings,
+            ["ignoring non-string entry in product/product.toml [targets] active"]
+        );
+        assert_eq!(listed.warnings, ctx.warnings);
         fs::remove_dir_all(&base).expect("cleanup");
     }
 

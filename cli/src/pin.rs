@@ -1059,6 +1059,17 @@ pub(crate) fn publish_in(
 /// What the replacement is called inside its private staging directory.
 const STAGED_NAME: &str = "replacement";
 
+/// Relative names passed to a journaled publication before the final rename.
+pub(crate) fn is_staging_path(parts: &[String]) -> bool {
+    match parts {
+        [tmp] => tmp.starts_with(".hachi-tmp-") && is_init_artifact(tmp),
+        [dir, file] => {
+            file == STAGED_NAME && dir.starts_with(".hachi-stage-") && is_init_artifact(dir)
+        }
+        _ => false,
+    }
+}
+
 /// Make the directory `dir`, just created private (see [`Dir::create_dir`]), its owner's alone,
 /// checked: on Unix mode `0700` without any ACL entry (one inherited from its parent is removed,
 /// so nothing created inside inherits one either); on Windows the protected owner-only DACL it
@@ -1104,42 +1115,6 @@ fn atomic_write_with(
     }
     let _ = dir.remove_dir(&stage_name);
     replaced.map(|()| identity)
-}
-
-/// Restore a file at its vacated name with the captured template's access control.
-/// Never put consumer bytes at the holding name reserved for removal on recovery.
-pub(crate) fn restore_file_in(
-    dir: &Dir,
-    capture: &str,
-    name: &str,
-    bytes: &[u8],
-    publication: Publication<'_>,
-) -> Result<EntryIdentity> {
-    let path = dir.path().join(name);
-    let (original, _) = dir.open_file(capture)?.ok_or_else(|| {
-        HachiError::NotFound(format!(
-            "{} disappeared",
-            dir.path().join(capture).display()
-        ))
-    })?;
-    let (stage, stage_name, identity) = stage_replacement(
-        dir,
-        &path,
-        &mut &*bytes,
-        original,
-        &access::copy,
-        publication,
-    )?;
-    // Leave the private copy for manual recovery if another writer saved at this name.
-    stage.rename_new(STAGED_NAME, dir, name).map_err(|err| {
-        HachiError::StackTree(format!(
-            "could not restore {}; its previous contents are kept at {}: {err}",
-            path.display(),
-            stage.path().join(STAGED_NAME).display()
-        ))
-    })?;
-    let _ = dir.remove_dir(&stage_name);
-    Ok(identity)
 }
 
 fn symlink_refused(path: &Path) -> HachiError {
@@ -1314,14 +1289,12 @@ pub(crate) fn is_init_artifact(name: &str) -> bool {
             .next()
             .is_some_and(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
     }) && parts.next().is_some_and(|prefix| {
-        [
-            ".hachi-tmp",
-            ".hachi-stage",
-            ".hachi-retired",
-            ".hachi-rollback",
-        ]
-        .iter()
-        .any(|label| prefix.eq_ignore_ascii_case(label))
+        // Include volumes that compare uppercase names (e.g. dotless i) and
+        // volumes that apply full case folding (e.g. the st ligature).
+        matches!(
+            crate::casefold::case_fold(&prefix.to_uppercase()).as_str(),
+            ".hachi-tmp" | ".hachi-stage" | ".hachi-retired" | ".hachi-rollback"
+        )
     })
 }
 
@@ -1761,6 +1734,15 @@ mod tests {
     use std::io::Write;
 
     use super::*;
+
+    #[test]
+    fn artifact_names_match_unicode_case_aliases_but_require_numeric_suffixes() {
+        assert!(is_init_artifact(".hachi-ſtage-123-2-456"));
+        assert!(is_init_artifact(".hachi-ﬆage-123-2-456"));
+        assert!(is_init_artifact(".hachı-tmp-123-2-456"));
+        assert!(is_init_artifact(".hachi-rollbacK-123-2-456"));
+        assert!(!is_init_artifact(".hachi-ſtage-123-notes-456"));
+    }
 
     fn scratch(label: &str) -> PathBuf {
         let dir = env::temp_dir().join(format!(

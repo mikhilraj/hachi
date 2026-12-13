@@ -9670,10 +9670,21 @@ fn interrupted_template_staging_is_invisible_after_forced_recovery() {
         replacement,
         ".hachi-stage-123-2-456",
         ".HACHI-TMP-123-1-456",
+        ".hachi-ſtage-123-2-456",
+        ".hachi-ﬆage-123-2-456/replacement",
     ] {
         let response = template(&format!("domain/{path}"));
         assert_eq!(response["result"]["isError"], true, "{response}");
     }
+    let alias = "domain/.hachi-ſtage-123-2-456/replacement";
+    write_file(
+        &stack.join("_cross_target/code-structures").join(alias),
+        "stack template",
+    );
+    let response = template(alias);
+    let payload = tool_payload(&response);
+    assert_eq!(payload["content"], "stack template");
+    assert!(payload["product_override"].is_null());
     session.finish();
     for path in [staged, replacement] {
         assert_eq!(

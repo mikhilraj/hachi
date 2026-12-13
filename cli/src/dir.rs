@@ -248,6 +248,14 @@ impl Dir {
         imp::create_file_with_mode(self, name, mode)
     }
 
+    /// Give a file a second name in this directory without following a symlink
+    /// or replacing any existing entry at the new name.
+    pub(crate) fn hard_link(&self, from: &str, to: &str) -> Result<()> {
+        check_component(from, &self.path)?;
+        check_component(to, &self.path)?;
+        imp::hard_link(self, from, to)
+    }
+
     /// Rename the entry `from` of this directory to `to` in `to_dir`, replacing a file there in
     /// one atomic step.
     pub(crate) fn rename(&self, from: &str, to_dir: &Dir, to: &str) -> Result<()> {
@@ -902,6 +910,20 @@ mod imp {
             .map_err(|e| HachiError::io(dir.path.join(name), e))
     }
 
+    pub(super) fn hard_link(dir: &Dir, from: &str, to: &str) -> Result<()> {
+        let (source, link) = (c_name(dir, from)?, c_name(dir, to)?);
+        let fd = dir.fd.as_raw_fd();
+        // SAFETY: the directory descriptor is open and both names are NUL-terminated.
+        if unsafe { libc::linkat(fd, source.as_ptr(), fd, link.as_ptr(), 0) } == 0 {
+            Ok(())
+        } else {
+            Err(HachiError::io(
+                dir.path.join(to),
+                io::Error::last_os_error(),
+            ))
+        }
+    }
+
     /// `renameat(from_dir, from, to_dir, to)`, which replaces a file at `to` and never follows a
     /// symlink at either name.
     fn rename_at(from_dir: RawFd, from: &CStr, to_dir: RawFd, to: &CStr) -> io::Result<()> {
@@ -1547,7 +1569,7 @@ mod imp {
         information: usize,
     }
 
-    /// `FILE_RENAME_INFO`, whose file name runs on past the struct.
+    /// `FILE_RENAME_INFO` and `FILE_LINK_INFORMATION` share this layout.
     #[repr(C)]
     struct RenameInfo {
         flags: u32,
@@ -1570,6 +1592,13 @@ mod imp {
             options: u32,
             ea_buffer: *const c_void,
             ea_length: u32,
+        ) -> i32;
+        fn NtSetInformationFile(
+            handle: Handle,
+            io_status: *mut IoStatusBlock,
+            info: *const c_void,
+            size: u32,
+            class: i32,
         ) -> i32;
         fn RtlNtStatusToDosError(status: i32) -> u32;
     }
@@ -2425,42 +2454,98 @@ mod imp {
         .map_err(|e| HachiError::io(dir.path.join(name), e))
     }
 
-    pub(super) fn rename(from_dir: &Dir, from: &str, to_dir: &Dir, to: &str) -> Result<()> {
-        let shown = to_dir.path.join(to);
-        let file = nt_open(&from_dir.handle, from, DELETE, FILE_OPEN, 0, 0, null())
-            .map_err(|e| HachiError::io(from_dir.path.join(from), e))?;
+    /// An initially non-replacing name, relative to the held destination directory.
+    fn name_buffer(dir: &Dir, to: &str) -> Result<(Vec<u64>, u32)> {
         let name: Vec<u16> = to.encode_utf16().collect();
         let name_bytes = name.len() * 2;
-        let header = offset_of!(RenameInfo, file_name);
-        // The header, the name and its terminating NUL.
-        let size = header + name_bytes + 2;
+        let size = offset_of!(RenameInfo, file_name) + name_bytes + 2;
         let (Ok(size_u32), Ok(name_bytes_u32)) = (u32::try_from(size), u32::try_from(name_bytes))
         else {
             return Err(HachiError::io(
-                &shown,
+                dir.path.join(to),
                 io::Error::new(io::ErrorKind::InvalidInput, "file name too long"),
             ));
         };
         let mut buffer = vec![0u64; size.div_ceil(8)];
+        let info = buffer.as_mut_ptr().cast::<RenameInfo>();
+        // SAFETY: the aligned buffer holds the header, the name and its terminating NUL.
+        unsafe {
+            (&raw mut (*info).root_directory).write(dir.handle.as_raw_handle());
+            (&raw mut (*info).file_name_length).write(name_bytes_u32);
+            ptr::copy_nonoverlapping(
+                name.as_ptr(),
+                (&raw mut (*info).file_name).cast::<u16>(),
+                name.len(),
+            );
+        }
+        Ok((buffer, size_u32))
+    }
+
+    pub(super) fn hard_link(dir: &Dir, from: &str, to: &str) -> Result<()> {
+        const FILE_LINK_INFORMATION: i32 = 11;
+        let file = nt_open(
+            &dir.handle,
+            from,
+            DELETE,
+            FILE_OPEN,
+            FILE_NON_DIRECTORY_FILE,
+            0,
+            null(),
+        )
+        .map_err(|e| HachiError::io(dir.path.join(from), e))?;
+        let (buffer, size) = name_buffer(dir, to)?;
+        let mut io_status = IoStatusBlock {
+            status: null_mut(),
+            information: 0,
+        };
+        // SAFETY: the synchronous file handle, status block and non-replacing
+        // FILE_LINK_INFORMATION buffer are valid for the duration of the call.
+        let status = unsafe {
+            NtSetInformationFile(
+                file.as_raw_handle(),
+                &mut io_status,
+                buffer.as_ptr().cast(),
+                size,
+                FILE_LINK_INFORMATION,
+            )
+        };
+        if status < 0 {
+            // SAFETY: converts a status code without accessing any memory.
+            let code = unsafe { RtlNtStatusToDosError(status) };
+            return Err(HachiError::io(
+                dir.path.join(to),
+                io::Error::from_raw_os_error(code as i32),
+            ));
+        }
+        Ok(())
+    }
+
+    pub(super) fn rename(from_dir: &Dir, from: &str, to_dir: &Dir, to: &str) -> Result<()> {
+        rename_with(
+            from_dir,
+            from,
+            to_dir,
+            to,
+            FILE_RENAME_FLAG_REPLACE_IF_EXISTS,
+        )
+    }
+
+    pub(super) fn rename_new(from_dir: &Dir, from: &str, to_dir: &Dir, to: &str) -> Result<()> {
+        rename_with(from_dir, from, to_dir, to, 0)
+    }
+
+    fn rename_with(from_dir: &Dir, from: &str, to_dir: &Dir, to: &str, replace: u32) -> Result<()> {
+        let file = nt_open(&from_dir.handle, from, DELETE, FILE_OPEN, 0, 0, null())
+            .map_err(|e| HachiError::io(from_dir.path.join(from), e))?;
+        let (mut buffer, size) = name_buffer(to_dir, to)?;
         let mut set = |class: i32, flags: u32| -> io::Result<()> {
             let info = buffer.as_mut_ptr().cast::<RenameInfo>();
-            // SAFETY: `buffer` is aligned for `RenameInfo` and holds `size` bytes: the header,
-            // the name and its NUL (left zero).
-            unsafe {
+            // SAFETY: `info` points to the aligned, initialized name buffer.
+            let ok = unsafe {
                 (&raw mut (*info).flags).write(flags);
-                (&raw mut (*info).root_directory).write(to_dir.handle.as_raw_handle());
-                (&raw mut (*info).file_name_length).write(name_bytes_u32);
-                ptr::copy_nonoverlapping(
-                    name.as_ptr(),
-                    (&raw mut (*info).file_name).cast::<u16>(),
-                    name.len(),
-                );
-            }
-            // SAFETY: `info` points to `size` initialized bytes.
-            if unsafe {
-                SetFileInformationByHandle(file.as_raw_handle(), class, info.cast(), size_u32)
-            } == 0
-            {
+                SetFileInformationByHandle(file.as_raw_handle(), class, info.cast(), size)
+            };
+            if ok == 0 {
                 Err(io::Error::last_os_error())
             } else {
                 Ok(())
@@ -2468,61 +2553,13 @@ mod imp {
         };
         match set(
             FILE_RENAME_INFO_EX,
-            FILE_RENAME_FLAG_REPLACE_IF_EXISTS | FILE_RENAME_FLAG_POSIX_SEMANTICS,
+            replace | FILE_RENAME_FLAG_POSIX_SEMANTICS,
         ) {
-            // `ReplaceIfExists`, a `BOOLEAN` in the first byte.
-            Err(err) if unsupported(&err) => set(FILE_RENAME_INFO, 1),
+            // The older API takes ReplaceIfExists as a BOOLEAN in the first byte.
+            Err(err) if unsupported(&err) => set(FILE_RENAME_INFO, replace),
             result => result,
         }
-        .map_err(|e| HachiError::io(&shown, e))
-    }
-
-    pub(super) fn rename_new(from_dir: &Dir, from: &str, to_dir: &Dir, to: &str) -> Result<()> {
-        let shown = to_dir.path.join(to);
-        let file = nt_open(&from_dir.handle, from, DELETE, FILE_OPEN, 0, 0, null())
-            .map_err(|e| HachiError::io(from_dir.path.join(from), e))?;
-        let name: Vec<u16> = to.encode_utf16().collect();
-        let name_bytes = name.len() * 2;
-        let header = offset_of!(RenameInfo, file_name);
-        let size = header + name_bytes + 2;
-        let (Ok(size_u32), Ok(name_bytes_u32)) = (u32::try_from(size), u32::try_from(name_bytes))
-        else {
-            return Err(HachiError::io(
-                &shown,
-                io::Error::new(io::ErrorKind::InvalidInput, "file name too long"),
-            ));
-        };
-        let mut buffer = vec![0u64; size.div_ceil(8)];
-        let mut set = |class: i32, flags: u32| -> io::Result<()> {
-            let info = buffer.as_mut_ptr().cast::<RenameInfo>();
-            // SAFETY: `buffer` is aligned for `RenameInfo` and holds `size` bytes: the header,
-            // the name and its NUL (left zero).
-            unsafe {
-                (&raw mut (*info).flags).write(flags);
-                (&raw mut (*info).root_directory).write(to_dir.handle.as_raw_handle());
-                (&raw mut (*info).file_name_length).write(name_bytes_u32);
-                ptr::copy_nonoverlapping(
-                    name.as_ptr(),
-                    (&raw mut (*info).file_name).cast::<u16>(),
-                    name.len(),
-                );
-            }
-            // SAFETY: `info` points to `size` initialized bytes.
-            if unsafe {
-                SetFileInformationByHandle(file.as_raw_handle(), class, info.cast(), size_u32)
-            } == 0
-            {
-                Err(io::Error::last_os_error())
-            } else {
-                Ok(())
-            }
-        };
-        match set(FILE_RENAME_INFO_EX, FILE_RENAME_FLAG_POSIX_SEMANTICS) {
-            // `ReplaceIfExists = 0` (`BOOLEAN` in the first byte) refuses an existing destination.
-            Err(err) if unsupported(&err) => set(FILE_RENAME_INFO, 0),
-            result => result,
-        }
-        .map_err(|e| HachiError::io(&shown, e))
+        .map_err(|e| HachiError::io(to_dir.path.join(to), e))
     }
 
     /// Delete the entry `name` of `dir`, opened without following a reparse point: with POSIX
@@ -2856,6 +2893,11 @@ mod imp {
             .map_err(|e| HachiError::io(&path, e))
     }
 
+    pub(super) fn hard_link(dir: &Dir, from: &str, to: &str) -> Result<()> {
+        let dest = dir.path.join(to);
+        fs::hard_link(dir.path.join(from), &dest).map_err(|e| HachiError::io(&dest, e))
+    }
+
     pub(super) fn rename(from_dir: &Dir, from: &str, to_dir: &Dir, to: &str) -> Result<()> {
         let dest = to_dir.path.join(to);
         fs::rename(from_dir.path.join(from), &dest).map_err(|e| HachiError::io(&dest, e))
@@ -3138,6 +3180,10 @@ mod tests {
             "data"
         );
         assert!(!root.join("g").exists(), "written through the old path");
+        dir.hard_link("g", "held").expect("link through handle");
+        assert!(dir.hard_link("g", "held").is_err(), "never replaces");
+        assert_eq!(file.metadata().expect("linked").nlink(), 2);
+        dir.remove_file("held").expect("remove link");
         dir.remove_file("g").expect("remove");
         assert!(dir.entry_names().expect("names").is_empty());
         fs::remove_dir_all(&base).expect("cleanup");
