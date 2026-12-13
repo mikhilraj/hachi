@@ -298,6 +298,7 @@ one_primary = true
 style = "named"
 allowed_secondary = [
   "BackgroundSession",
+  "CaptureGeneration",
   "isReportedSessionFailure",
 ]
 barrel = '''
@@ -744,8 +745,9 @@ Sign-in, sign-out, expiry and a 401's teardown run one at a time, so overlapping
 interleave their storage or alarm writes.
 
 ## Provides
-- `backgroundSession`: apiClient, startSession, signOut, discardExpiredSession, captureGeneration
-  and settled over the one live Session
+- `backgroundSession`: apiClient, startSession, signOut, discardExpiredSession, status,
+  captureGeneration, saveCaptureState and settled over the one live Session
+- `CaptureGeneration`: the session nonce and its wake-local signal for the background routes
 - `BackgroundSession`: the owner's type, which verifySession receives instead of importing the owner
 - `isReportedSessionFailure`: tells a caller the owner logged a session or device ID storage failure
 
@@ -760,13 +762,14 @@ interleave their storage or alarm writes.
 Lifecycle: The owner is rebuilt on every wake from storage.session: restore() loads the bearer, a
 bearer stored without its deadline is expired, the persisted deadline gates the first
 session-dependent dispatch and nothing outlives the worker. The ApiClient is built on the first
-apiClient call, so expiry and sign-out never need the API base URL. startSession saves the bearer,
-then its deadline, then clears any prior expiry marker and schedules session-expiry, so a worker
-that dies mid-sign-in leaves the new bearer under the older deadline or none and never extends the
-old one; a failure after the bearer is set clears it again. A 401 to a signed-in request queues its
+apiClient call, so expiry and sign-out never need the API base URL. startSession clears the
+previous session, saves the bearer and binding, writes the deadline, resets the expiry marker
+and schedules session-expiry. An interruption before the deadline write leaves an incomplete
+session that expires on the next wake. A failed sign-in write clears the partial session.
+A 401 to a signed-in request queues its
 teardown for the session generation that answered it, persists the expiry marker after teardown and
 is skipped when a later sign-in or sign-out replaced that generation; a signed-out 401 changes
-nothing. routeSessionStatus reads sessionStore.getToken() and, when signed out, awaits getExpired()
+nothing. routeSessionStatus uses status, which reads the binding or awaits getExpired()
 to return reason expired only for that persisted marker; explicit sign-out clears it with
 storage.session.
 
@@ -793,6 +796,13 @@ import { sessionStore } from "../session/sessionStore";
 import { createApiClient } from "./createApiClient";
 
 import type { ApiClient } from "@{project}/api-client";
+import type { SessionStatusResponse } from "../../shared/protocol/types";
+
+/** A wake-local cancellation signal paired with the non-secret nonce restored across wakes. */
+export type CaptureGeneration = {
+  readonly signal: AbortSignal;
+  readonly captureNonce: string;
+};
 
 /** This wake's one live session, opened once from storage.session and shared by every caller. */
 let live: Promise<LiveSession> | null = null;
@@ -844,18 +854,20 @@ type LiveSession = {
  *   for login or verify. The fetch wrapper runs the same gate for every attempt, so a held client
  *   or retry crossing the deadline stops before dispatch
  * - `startSession`: after a successful verify and every earlier transition, sets the bearer on the
- *   live Session without an expiry of its own and awaits its queued save, then persists the local
+ *   live Session after teardown. It saves the verified binding before the local
  *   deadline, clears a prior expiry marker and schedules the session-expiry alarm; a failure after
  *   the bearer is set clears it, awaits that teardown and rethrows the original failure
  * - `signOut`: after every earlier transition, clears the live Session and awaits its queued
  *   teardown (storage, redactor map and all three alarms), removing the expiry marker and surfacing
  *   that teardown's failure
  * - `discardExpiredSession`: expires the session and persists its reason when the deadline has
- *   passed or a bearer is stored without one, so every cold wake gates session-dependent work on
+ *   passed or a bearer lacks a deadline or binding. Each wake gates session-dependent work on
  *   the same bound without building the ApiClient; it reads the clock after storage unless a
  *   timestamp is supplied, resolves false when nothing needed teardown and rejects if teardown or
  *   marker persistence fails
- * - `captureGeneration`: returns the signed-in generation's signal without exposing the bearer
+ * - `status`: reads the current verified member or the signed-out marker in transition order
+ * - `saveCaptureState`: commits a cursor or pending mark only for the signal that started the work
+ * - `captureGeneration`: pairs the current signal and persisted nonce without exposing the bearer
  *   or building a client. Session.clear and setToken abort it before any queued storage writes
  * - `settled`: resolves once every transition queued so far, a 401's teardown included, has
  *   settled; the router awaits it before it replies, so no surface reads a stale session
@@ -893,16 +905,31 @@ export const backgroundSession = {
     return liveSession.apiClient;
   },
 
-  startSession(token: string, nowMs: number = Date.now()): Promise<void> {
+  startSession(token: string, userId: string, nowMs: number = Date.now()): Promise<void> {
     return serialize(async () => {
+      if (
+        typeof token !== "string" ||
+        token.trim() === "" ||
+        typeof userId !== "string" ||
+        userId.trim() === ""
+      ) {
+        throw toExtensionError({ code: "VALIDATION_FAILED" });
+      }
       const { session } = await openLiveSession();
+      // Abort the old generation and finish its cleanup before publishing the next bearer.
+      if (session.state.kind === "signedIn") {
+        await clearSession(session);
+      } else {
+        // A previous failed clear may have left storage or the redactor host dirty.
+        await session.persisted().catch(() => clearSession(session));
+      }
       const expiresAtMs = nowMs + SESSION_LIFETIME_MS;
       // No expiry on the Session: the gate and the alarm own the deadline and persist the marker.
-      // The bearer is saved before its deadline, so a worker stopped between the two writes leaves
-      // the new bearer under the older deadline or none, never the old bearer under the new one.
+      // A wake before both values are saved sees no deadline and expires the partial sign-in.
       session.setToken(token);
       try {
         await session.persisted();
+        await trackSessionStorage(sessionStore.setBinding(userId));
         await sessionStore.setExpiresAtMs(expiresAtMs);
         await sessionStore.setExpired(false);
         await requireAlarms().create(alarmNames.sessionExpiry, { when: expiresAtMs });
@@ -922,10 +949,36 @@ export const backgroundSession = {
     return discardExpired(nowMs);
   },
 
-  captureGeneration(): Promise<AbortSignal | undefined> {
+  status(): Promise<SessionStatusResponse> {
+    return serialize(async (): Promise<SessionStatusResponse> => {
+      const { session } = await openLiveSession();
+      const binding = await activeBinding(session);
+      if (binding !== undefined) return { kind: "signedIn", member: { userId: binding.userId } };
+      return (await trackSessionStorage(sessionStore.getExpired()))
+        ? { kind: "signedOut", reason: "expired" }
+        : { kind: "signedOut" };
+    });
+  },
+
+  captureGeneration(): Promise<CaptureGeneration | undefined> {
     return serialize(async () => {
       const { session } = await openLiveSession();
-      return session.state.kind === "signedIn" ? session.generationSignal : undefined;
+      const binding = await activeBinding(session);
+      if (binding === undefined) return undefined;
+      return { signal: session.generationSignal, captureNonce: binding.captureNonce };
+    });
+  },
+
+  saveCaptureState(
+    signal: AbortSignal,
+    change: { cursor: string } | { pending: boolean },
+  ): Promise<void> {
+    return serialize(async () => {
+      const { session } = await openLiveSession();
+      if (signal.aborted || signal !== session.generationSignal) return;
+      if (session.state.kind !== "signedIn") return;
+      if ("cursor" in change) await sessionStore.setReconcileCursor(change.cursor);
+      else await sessionStore.setCapturePending(change.pending);
     });
   },
 
@@ -994,23 +1047,25 @@ export function isReportedSessionFailure(error: unknown): boolean {
   return typeof error === "object" && error !== null && reportedFailures.has(error);
 }
 
-/** Expires a passed or missing deadline inside the queue, sampling time after the read. */
+/** Runs the same serialized check for dispatch, startup, alarms and each fetch attempt. */
 function discardExpired(nowMs?: number): Promise<boolean> {
-  return serialize(async () => {
-    const expiresAtMs = await trackSessionStorage(sessionStore.getExpiresAtMs());
-    const currentMs = nowMs ?? Date.now();
-    if (expiresAtMs !== undefined && currentMs < expiresAtMs) return false;
-    if (expiresAtMs === undefined) {
-      const token = await trackSessionStorage(sessionStore.getToken());
-      if (token === undefined) return false;
+  return serialize(async () => (await checkExpiry(nowMs)).expired);
+}
+
+/** Called inside the queue. Read the clock after storage and expire any partial sign-in. */
+async function checkExpiry(nowMs?: number) {
+  const deadline = await trackSessionStorage(sessionStore.getExpiresAtMs());
+  if (deadline === undefined) {
+    const token = await trackSessionStorage(sessionStore.getToken());
+    if (token === undefined) return { expired: false, binding: undefined };
+  } else {
+    const binding = await trackSessionStorage(sessionStore.getBinding());
+    if (binding !== undefined && (nowMs ?? Date.now()) < deadline) {
+      return { expired: false, binding };
     }
-    // A cold open already expired a restored bearer without a deadline; this clears the rest.
-    const liveSession = await openLiveSession();
-    if (liveSession.session.state.kind === "signedIn" || (await hasStoredSession())) {
-      await expireSession(liveSession.session);
-    }
-    return true;
-  });
+  }
+  await expireSession((await openLiveSession()).session);
+  return { expired: true, binding: undefined };
 }
 
 /** Runs one session transition after every earlier one settles, so no two of them interleave. */
@@ -1043,11 +1098,13 @@ async function restoreLiveSession(): Promise<LiveSession> {
     },
   });
   await session.restore();
-  if (session.state.kind === "signedIn") {
-    const expiresAtMs = await trackSessionStorage(sessionStore.getExpiresAtMs());
-    if (expiresAtMs === undefined) await expireSession(session);
-  }
   return { session, apiClient: undefined };
+}
+
+/** A stored binding alone never signs a member in without a restored bearer. */
+async function activeBinding(session: Session) {
+  if (session.state.kind !== "signedIn") return undefined;
+  return (await checkExpiry()).binding;
 }
 
 /** Queues a signed-in request's 401 teardown behind earlier transitions, for its generation. */
@@ -1060,12 +1117,6 @@ function expireUnauthorizedSession(session: Session): void {
   void serialize(async () => {
     if (!generation.aborted && session.state.kind === "signedIn") await expireSession(session);
   }).catch(() => undefined);
-}
-
-/** Reports whether storage.session still holds a bearer or a deadline that expiry must clear. */
-async function hasStoredSession(): Promise<boolean> {
-  if ((await trackSessionStorage(sessionStore.getToken())) !== undefined) return true;
-  return (await trackSessionStorage(sessionStore.getExpiresAtMs())) !== undefined;
 }
 
 /** Clears an expired Session and persists its reason, rejecting on either storage failure. */
@@ -1182,15 +1233,21 @@ import { FIXTURE_IDEMPOTENCY_KEY, FIXTURE_LOAN_ID } from "../../shared/testing/f
 import { sessionStore } from "../session/sessionStore";
 
 import type { ExtensionError } from "../../shared/errors/ExtensionError";
+import type { CaptureMountMessage } from "../../shared/protocol/types";
 import type { SessionState } from "../session/sessionStore";
 import type { BackgroundSession } from "./backgroundSession";
 
 const NOW_MS = 1_700_000_000_000;
 const OLD_TOKEN = "test-old-token";
 const NEW_TOKEN = "test-new-token";
+const OLD_BINDING = { userId: "first-member", captureNonce: "original-nonce" };
+const NEW_USER_ID = "second-member";
 
 type Stored = {
   readonly token?: string;
+  readonly binding?: { readonly userId: string; readonly captureNonce: string };
+  readonly cursor?: string;
+  readonly pending?: boolean;
   readonly expiresAtMs?: number;
   readonly expired?: boolean;
 };
@@ -1217,6 +1274,9 @@ let deliveryGate: Gate | undefined;
 let responseGate: Gate | undefined;
 let markerError: Error | undefined;
 let sessionAreaFailure: unknown;
+let mounted: CaptureMountMessage[];
+let redactions: number;
+let mapDrops: number;
 let tornDownTabs: { readonly id: number; readonly message: unknown }[] = [];
 let reply: () => Response = tokenExpired;
 let afterLog: (() => void) | undefined;
@@ -1234,6 +1294,16 @@ vi.mock("../session/sessionStore", async () => {
   );
   return {
     sessionStore: {
+      ...actual.sessionStore,
+      async setReconcileCursor(cursor: string) {
+        stored = { ...stored, cursor };
+      },
+      async getCapturePending() {
+        return stored.pending === true;
+      },
+      async setCapturePending(pending: boolean) {
+        stored = { ...stored, pending };
+      },
       async getToken(): Promise<string | undefined> {
         return stored.token;
       },
@@ -1260,9 +1330,6 @@ vi.mock("../session/sessionStore", async () => {
       },
       async clear(signedOut: AbortSignal): Promise<void> {
         await clearGate?.pass();
-        stored = {};
-        writes.push(stored);
-        events.push("cleared");
         // Run the real all-settled teardown, so a storage failure crosses its aggregate boundary.
         await actual.sessionStore.clear(signedOut);
       },
@@ -1272,19 +1339,36 @@ vi.mock("../session/sessionStore", async () => {
 
 vi.mock("../../shared/storage/sessionArea", () => ({
   sessionArea: {
+    async get() {
+      return stored.binding;
+    },
+    async set(_key: string, binding: NonNullable<Stored["binding"]>) {
+      stored = { ...stored, binding };
+      writes.push(stored);
+    },
     async clear(): Promise<void> {
+      stored = {};
+      writes.push(stored);
+      events.push("cleared");
       // The real sessionStore.clear reads this facade; only the aggregate case makes it fail.
       if (sessionAreaFailure !== undefined) throw sessionAreaFailure;
     },
   },
 }));
 
+vi.mock("../../shared/storage/preferenceStore", () => ({
+  preferenceStore: { notificationsEnabled: async () => false },
+}));
+
 vi.mock("../offscreen/dropRedactorMap", () => ({
-  dropRedactorMap: async (): Promise<void> => undefined,
+  async dropRedactorMap() {
+    mapDrops++;
+  },
 }));
 
 vi.mock("../offscreen/redactText", () => ({
   async redactText(): Promise<string> {
+    redactions++;
     await redactionGate?.pass();
     return "redacted";
   },
@@ -1305,6 +1389,7 @@ vi.mock("../../shared/storage/deviceIdStore", () => ({
 vi.mock("../../shared/browser/{Project}ExtensionApi", () => ({
   {Project}ExtensionApi: {
     alarms: {
+      get: async () => undefined,
       create: async (): Promise<void> => undefined,
       clear: async (): Promise<void> => undefined,
     },
@@ -1319,7 +1404,11 @@ vi.mock("../../shared/browser/{Project}ExtensionApi", () => ({
         await queryGate?.pass();
         return [{ id: 7 }, {}];
       },
-      sendMessage: async (id: number, message: unknown): Promise<void> => {
+      async sendMessage(id: number, message: CaptureMountMessage | { kind: "capture.teardown" }) {
+        if (message.kind === "capture.mount") {
+          mounted.push(message);
+          return { kind: "mounted" };
+        }
         tornDownTabs.push({ id, message });
         await deliveryGate?.pass();
       },
@@ -1393,15 +1482,10 @@ async function openOwner(): Promise<BackgroundSession> {
   return (await import("./backgroundSession")).backgroundSession;
 }
 
-/**
- * Reads session status exactly as the route does, with a synthetic member for its signed-in arm.
- */
-async function routeSessionStatusForTest(): Promise<SessionState> {
-  if ((await sessionStore.getToken()) !== undefined) {
-    return { kind: "signedIn", member: { userId: "test-user" } };
-  }
-  if (await sessionStore.getExpired()) return { kind: "signedOut", reason: "expired" };
-  return { kind: "signedOut" };
+/** Load the real status route in the same module graph as the latest worker wake. */
+async function readStatus(): Promise<SessionState> {
+  const { routeSessionStatus } = await import("../router/routeSessionStatus");
+  return routeSessionStatus({}, "popup");
 }
 
 describe("backgroundSession and a 401", () => {
@@ -1414,7 +1498,7 @@ describe("backgroundSession and a 401", () => {
       await responseGate?.pass();
       return reply();
     });
-    stored = { token: OLD_TOKEN, expiresAtMs: NOW_MS + SESSION_LIFETIME_MS };
+    stored = { token: OLD_TOKEN, binding: OLD_BINDING, expiresAtMs: NOW_MS + SESSION_LIFETIME_MS };
     writes = [];
     events = [];
     sent = [];
@@ -1431,6 +1515,9 @@ describe("backgroundSession and a 401", () => {
     responseGate = undefined;
     markerError = undefined;
     sessionAreaFailure = undefined;
+    mounted = [];
+    redactions = 0;
+    mapDrops = 0;
     tornDownTabs = [];
     reply = tokenExpired;
     afterLog = undefined;
@@ -1462,7 +1549,7 @@ describe("backgroundSession and a 401", () => {
     const staleCall = client.request({ path: PATH_LOANS, method: "GET" });
     await responseGate.entered;
     deadlineGate = gate();
-    const signIn = owner.startSession(NEW_TOKEN, NOW_MS);
+    const signIn = owner.startSession(NEW_TOKEN, NEW_USER_ID, NOW_MS);
     await deadlineGate.entered;
 
     // The new bearer replaced the call's generation, so its late 401 tears nothing down.
@@ -1474,6 +1561,7 @@ describe("backgroundSession and a 401", () => {
 
     expect(stored).toEqual({
       token: NEW_TOKEN,
+      binding: { userId: NEW_USER_ID, captureNonce: expect.any(String) },
       expiresAtMs: NOW_MS + SESSION_LIFETIME_MS,
       expired: false,
     });
@@ -1481,7 +1569,7 @@ describe("backgroundSession and a 401", () => {
       (write) => write.token === OLD_TOKEN && write.expiresAtMs === NOW_MS + SESSION_LIFETIME_MS,
     );
     expect(oldBearerNewDeadline).toEqual([]);
-    expect(events).toEqual([]);
+    expect(events).toEqual(["cleared"]);
     responseGate = undefined;
     reply = success;
     await client.request({ path: PATH_LOANS, method: "GET" });
@@ -1491,8 +1579,8 @@ describe("backgroundSession and a 401", () => {
 
   it("never extends the old bearer when the worker stops between sign-in writes", async () => {
     const oldDeadlineMs = NOW_MS + 1_000;
-    stored = { token: OLD_TOKEN, expiresAtMs: oldDeadlineMs };
-    await (await openOwner()).startSession(NEW_TOKEN, NOW_MS);
+    stored = { token: OLD_TOKEN, binding: OLD_BINDING, expiresAtMs: oldDeadlineMs };
+    await (await openOwner()).startSession(NEW_TOKEN, NEW_USER_ID, NOW_MS);
     // Every write is a state a worker stopped mid-sign-in can leave; a cold wake restarts from it.
     const stoppedStates = [...writes];
     expect(stoppedStates.length).toBeGreaterThan(1);
@@ -1531,7 +1619,7 @@ describe("backgroundSession and a 401", () => {
     expect(writes).toEqual([]);
     expect(events).toEqual([]);
     await expect(sessionStore.getExpired()).resolves.toBe(false);
-    await expect(routeSessionStatusForTest()).resolves.toEqual({ kind: "signedOut" });
+    await expect(readStatus()).resolves.toEqual({ kind: "signedOut" });
     expect(logged).toEqual([]);
   });
 
@@ -1580,14 +1668,14 @@ describe("backgroundSession and a 401", () => {
   });
 
   it("persists expiry after the local deadline and surfaces it on a cold status read", async () => {
-    stored = { token: OLD_TOKEN, expiresAtMs: NOW_MS };
+    stored = { token: OLD_TOKEN, binding: OLD_BINDING, expiresAtMs: NOW_MS };
     const owner = await openOwner();
 
     await expect(owner.discardExpiredSession(NOW_MS)).resolves.toBe(true);
     await owner.settled();
 
     expect(stored).toEqual({ expired: true });
-    await expect(routeSessionStatusForTest()).resolves.toEqual({
+    await expect(readStatus()).resolves.toEqual({
       kind: "signedOut",
       reason: "expired",
     });
@@ -1597,7 +1685,7 @@ describe("backgroundSession and a 401", () => {
   it("expires through the gate when a request goes out past the sign-in deadline", async () => {
     stored = {};
     const owner = await openOwner();
-    await owner.startSession(NEW_TOKEN, NOW_MS);
+    await owner.startSession(NEW_TOKEN, NEW_USER_ID, NOW_MS);
     vi.setSystemTime(NOW_MS + SESSION_LIFETIME_MS);
     reply = success;
 
@@ -1607,7 +1695,7 @@ describe("backgroundSession and a 401", () => {
     expect(sent).toEqual([]);
     expect(stored).toEqual({ expired: true });
     expect(events).toEqual(["cleared"]);
-    await expect(routeSessionStatusForTest()).resolves.toEqual({
+    await expect(readStatus()).resolves.toEqual({
       kind: "signedOut",
       reason: "expired",
     });
@@ -1617,7 +1705,7 @@ describe("backgroundSession and a 401", () => {
   it("aborts a held client's request past the deadline before it reaches the network", async () => {
     stored = {};
     const owner = await openOwner();
-    await owner.startSession(NEW_TOKEN, NOW_MS);
+    await owner.startSession(NEW_TOKEN, NEW_USER_ID, NOW_MS);
     const client = await owner.apiClient();
     vi.setSystemTime(NOW_MS + SESSION_LIFETIME_MS);
     reply = success;
@@ -1629,7 +1717,7 @@ describe("backgroundSession and a 401", () => {
     expect(sent).toEqual([]);
     expect(events).toEqual(["cleared"]);
     expect(stored).toEqual({ expired: true });
-    await expect(routeSessionStatusForTest()).resolves.toEqual({
+    await expect(readStatus()).resolves.toEqual({
       kind: "signedOut",
       reason: "expired",
     });
@@ -1637,7 +1725,7 @@ describe("backgroundSession and a 401", () => {
   });
 
   it("checks the deadline after waiting behind an earlier session transition", async () => {
-    stored = { token: OLD_TOKEN, expiresAtMs: NOW_MS + 1 };
+    stored = { token: OLD_TOKEN, binding: OLD_BINDING, expiresAtMs: NOW_MS + 1 };
     const owner = await openOwner();
     const client = await owner.apiClient();
     const read = gate();
@@ -1663,7 +1751,7 @@ describe("backgroundSession and a 401", () => {
   });
 
   it("samples the clock after reading the stored deadline", async () => {
-    stored = { token: OLD_TOKEN, expiresAtMs: NOW_MS + 1 };
+    stored = { token: OLD_TOKEN, binding: OLD_BINDING, expiresAtMs: NOW_MS + 1 };
     const owner = await openOwner();
     const client = await owner.apiClient();
     const read = gate();
@@ -1681,7 +1769,7 @@ describe("backgroundSession and a 401", () => {
   });
 
   it("runs the expiry gate after the pending device ID read", async () => {
-    stored = { token: OLD_TOKEN, expiresAtMs: NOW_MS + 1 };
+    stored = { token: OLD_TOKEN, binding: OLD_BINDING, expiresAtMs: NOW_MS + 1 };
     const owner = await openOwner();
     const client = await owner.apiClient();
     const read = gate();
@@ -1699,7 +1787,7 @@ describe("backgroundSession and a 401", () => {
   });
 
   it("logs and propagates a failed expiry marker write after teardown", async () => {
-    stored = { token: OLD_TOKEN, expiresAtMs: NOW_MS };
+    stored = { token: OLD_TOKEN, binding: OLD_BINDING, expiresAtMs: NOW_MS };
     const owner = await openOwner();
     markerError = new Error("expiry marker write failed");
 
@@ -1731,7 +1819,7 @@ describe("backgroundSession and a 401", () => {
 
   it("expires an elapsed bearer through the alarm when the API base URL is missing", async () => {
     vi.stubEnv("VITE_{PROJECT}_EXTENSION_API_BASE_URL", undefined);
-    stored = { token: OLD_TOKEN, expiresAtMs: NOW_MS };
+    stored = { token: OLD_TOKEN, binding: OLD_BINDING, expiresAtMs: NOW_MS };
     vi.resetModules();
     const { sessionExpiryAlarm } = await import("../alarms/sessionExpiryAlarm");
     const { backgroundSession } = await import("./backgroundSession");
@@ -1743,7 +1831,7 @@ describe("backgroundSession and a 401", () => {
     expect(events).toEqual(["cleared"]);
     expect(stored).toEqual({ expired: true });
     expect(logged).toEqual([]);
-    await expect(routeSessionStatusForTest()).resolves.toEqual({
+    await expect(readStatus()).resolves.toEqual({
       kind: "signedOut",
       reason: "expired",
     });
@@ -1929,7 +2017,7 @@ describe("backgroundSession and a 401", () => {
   });
 
   it("reports a held call's expiry clear as STORAGE_UNAVAILABLE through the real teardown aggregate", async () => {
-    stored = { token: OLD_TOKEN, expiresAtMs: NOW_MS + 1 };
+    stored = { token: OLD_TOKEN, binding: OLD_BINDING, expiresAtMs: NOW_MS + 1 };
     const owner = await openOwner();
     const client = await owner.apiClient();
     vi.setSystemTime(NOW_MS + 1);
@@ -1955,7 +2043,7 @@ describe("backgroundSession and a 401", () => {
   });
 
   it("rejects a held call as STORAGE_UNAVAILABLE when expiry's marker write fails", async () => {
-    stored = { token: OLD_TOKEN, expiresAtMs: NOW_MS + 1 };
+    stored = { token: OLD_TOKEN, binding: OLD_BINDING, expiresAtMs: NOW_MS + 1 };
     const owner = await openOwner();
     const client = await owner.apiClient();
     vi.setSystemTime(NOW_MS + 1);
@@ -2142,7 +2230,7 @@ describe("backgroundSession and a 401", () => {
     vi.setSystemTime(NOW_MS);
     stored = {};
     const owner = await openOwner();
-    await owner.startSession(NEW_TOKEN, NOW_MS);
+    await owner.startSession(NEW_TOKEN, NEW_USER_ID, NOW_MS);
     vi.setSystemTime(NOW_MS + SESSION_LIFETIME_MS - 500);
     const client = await owner.apiClient();
     reply = rateLimited;
@@ -2156,7 +2244,7 @@ describe("backgroundSession and a 401", () => {
     expect(sent).toEqual([`Bearer ${NEW_TOKEN}`]);
     expect(events).toEqual(["cleared"]);
     expect(stored).toEqual({ expired: true });
-    await expect(routeSessionStatusForTest()).resolves.toEqual({
+    await expect(readStatus()).resolves.toEqual({
       kind: "signedOut",
       reason: "expired",
     });
@@ -2167,7 +2255,7 @@ describe("backgroundSession and a 401", () => {
     stored = { expired: true };
     await openOwner();
 
-    await expect(routeSessionStatusForTest()).resolves.toEqual({
+    await expect(readStatus()).resolves.toEqual({
       kind: "signedOut",
       reason: "expired",
     });
@@ -2183,7 +2271,7 @@ describe("backgroundSession and a 401", () => {
 
     expect(sent).toEqual([]);
     expect(stored).toEqual({ expired: true });
-    await expect(routeSessionStatusForTest()).resolves.toEqual({
+    await expect(readStatus()).resolves.toEqual({
       kind: "signedOut",
       reason: "expired",
     });
@@ -2210,7 +2298,7 @@ describe("backgroundSession and a 401", () => {
 
     expect(stored).toEqual({ expired: true });
     expect(events).toEqual(["cleared"]);
-    await expect(routeSessionStatusForTest()).resolves.toEqual({
+    await expect(readStatus()).resolves.toEqual({
       kind: "signedOut",
       reason: "expired",
     });
@@ -2225,20 +2313,150 @@ describe("backgroundSession and a 401", () => {
 
     expect(stored).toEqual({});
     expect(writes).toEqual([]);
-    await expect(routeSessionStatusForTest()).resolves.toEqual({ kind: "signedOut" });
+    await expect(readStatus()).resolves.toEqual({ kind: "signedOut" });
   });
 
   it("clears a prior expired marker when a new session starts", async () => {
     stored = { expired: true };
     const owner = await openOwner();
 
-    await owner.startSession(NEW_TOKEN, NOW_MS);
+    await owner.startSession(NEW_TOKEN, NEW_USER_ID, NOW_MS);
 
     expect(stored).toEqual({
       token: NEW_TOKEN,
+      binding: { userId: NEW_USER_ID, captureNonce: expect.any(String) },
       expiresAtMs: NOW_MS + SESSION_LIFETIME_MS,
       expired: false,
     });
+  });
+
+  it("restores and replaces the verified member through session.status", async () => {
+    stored = {};
+    const owner = await openOwner();
+    const { verifySession } = await import("../session/verifySession");
+    const data = { device_token: OLD_TOKEN, user_id: OLD_BINDING.userId };
+    reply = () => new Response(JSON.stringify({ status: "success", data }));
+    const member = { userId: data.user_id };
+    await expect(verifySession(owner, "+15550000000", "000000")).resolves.toEqual({ member });
+    expect(logged).toEqual([]);
+    await expect(readStatus()).resolves.toEqual({ kind: "signedIn", member });
+    const restored = await openOwner();
+    await expect(readStatus()).resolves.toEqual({ kind: "signedIn", member });
+    await restored.startSession(NEW_TOKEN, NEW_USER_ID, NOW_MS);
+    await openOwner();
+    await expect(readStatus()).resolves.toEqual({
+      kind: "signedIn",
+      member: { userId: NEW_USER_ID },
+    });
+  });
+
+  it("expires an incomplete binding and rolls back a failed binding write", async () => {
+    stored = { ...stored, binding: { ...OLD_BINDING, userId: "" } };
+    const owner = await openOwner();
+    await expect(readStatus()).resolves.toEqual({ kind: "signedOut", reason: "expired" });
+    expect(stored).toEqual({ expired: true });
+    const save = vi.spyOn(sessionStore, "setBinding").mockRejectedValueOnce(storageUnavailable);
+    try {
+      const starting = owner.startSession(NEW_TOKEN, NEW_USER_ID, NOW_MS);
+      await expect(starting).rejects.toBe(storageUnavailable);
+      await openOwner();
+      await expect(readStatus()).resolves.toEqual({ kind: "signedOut" });
+      expect(stored).toEqual({});
+    } finally {
+      save.mockRestore();
+    }
+  });
+
+  it("requires successful cleanup before publishing the next sign-in", async () => {
+    const owner = await openOwner();
+    sessionAreaFailure = storageUnavailable;
+    const replacement = owner.startSession(NEW_TOKEN, NEW_USER_ID, NOW_MS);
+    await expect(replacement).rejects.toThrow(AggregateError);
+    expect(writes.some((value) => value.token === NEW_TOKEN)).toBe(false);
+    sessionAreaFailure = undefined;
+    await owner.startSession(NEW_TOKEN, NEW_USER_ID, NOW_MS);
+    expect(mapDrops).toBe(2);
+    expect(stored.token).toBe(NEW_TOKEN);
+  });
+
+  it("clears the cursor, pending mark and map and ignores late writes", async () => {
+    stored = { ...stored, cursor: "old-cursor", pending: true };
+    const owner = await openOwner();
+    const prior = await owner.captureGeneration();
+    if (!prior) throw new Error("Missing initial session");
+    clearGate = gate();
+    const replacing = owner.startSession(NEW_TOKEN, NEW_USER_ID, NOW_MS);
+    await clearGate.entered;
+    expect(prior.signal.aborted).toBe(true);
+    expect(stored.token).toBe(OLD_TOKEN);
+    const late = owner.saveCaptureState(prior.signal, { pending: true });
+    const cursor = owner.saveCaptureState(prior.signal, { cursor: "late" });
+    clearGate.open();
+    await Promise.all([replacing, late, cursor]);
+    expect(mapDrops).toBe(1);
+    expect(writes[0]).toEqual({});
+    expect(stored.token).toBe(NEW_TOKEN);
+    expect(stored.cursor).toBeUndefined();
+    expect(stored.pending).toBeUndefined();
+    expect(stored.binding?.captureNonce).not.toBe(prior.captureNonce);
+  });
+
+  it.each(["query", "delivery"])(
+    "refuses the original panel after a new sign-in while teardown %s waits",
+    async (step) => {
+      const owner = await openOwner();
+      const { routeCaptureStart } = await import("../router/routeCaptureStart");
+      await routeCaptureStart({ loanId: FIXTURE_LOAN_ID, locale: defaultLocale }, "popup");
+      const [panel] = mounted;
+      if (!panel) throw new Error("Missing capture mount");
+      const pending = gate();
+      if (step === "query") queryGate = pending;
+      else deliveryGate = pending;
+      try {
+        const signOut = owner.signOut();
+        await pending.entered;
+        await signOut;
+        await owner.startSession(NEW_TOKEN, OLD_BINDING.userId, NOW_MS);
+        const restarted = await openOwner();
+        const { routeCaptureSend } = await import("../router/routeCaptureSend");
+        const payload = {
+          text: "original selection",
+          loanId: panel.loanId,
+          captureNonce: panel.captureNonce,
+          idempotencyKey: FIXTURE_IDEMPOTENCY_KEY,
+        };
+        const generation = await restarted.captureGeneration();
+        expect(generation?.signal.aborted).toBe(false);
+        await expect(routeCaptureSend(payload, "content", generation)).rejects.toMatchObject({
+          code: "EXTENSION_MESSAGE_REFUSED",
+        });
+        expect(redactions).toBe(0);
+        expect(sendCapture).not.toHaveBeenCalled();
+      } finally {
+        pending.open();
+      }
+    },
+  );
+
+  it("accepts an original mount after only a worker restart", async () => {
+    await openOwner();
+    const { routeCaptureStart } = await import("../router/routeCaptureStart");
+    await routeCaptureStart({ loanId: FIXTURE_LOAN_ID, locale: defaultLocale }, "popup");
+    const [panel] = mounted;
+    if (!panel) throw new Error("Missing capture mount");
+    const restarted = await openOwner();
+    const { routeCaptureSend } = await import("../router/routeCaptureSend");
+    await routeCaptureSend(
+      {
+        text: "selection",
+        loanId: panel.loanId,
+        captureNonce: panel.captureNonce,
+        idempotencyKey: FIXTURE_IDEMPOTENCY_KEY,
+      },
+      "content",
+      await restarted.captureGeneration(),
+    );
+    expect(sendCapture).toHaveBeenCalledTimes(1);
   });
 
   it.each(["sign-out", "replacement", "expiry"])(
@@ -2252,7 +2470,7 @@ describe("backgroundSession and a 401", () => {
       if (transition === "expiry") vi.setSystemTime(NOW_MS + SESSION_LIFETIME_MS);
       else {
         await owner.signOut();
-        if (transition === "replacement") await owner.startSession(NEW_TOKEN, NOW_MS);
+        if (transition === "replacement") await owner.startSession(NEW_TOKEN, NEW_USER_ID, NOW_MS);
       }
       injectionGate.open();
 
@@ -2268,6 +2486,7 @@ describe("backgroundSession and a 401", () => {
       const { routeCaptureSend } = await import("../router/routeCaptureSend");
       const generation = await owner.captureGeneration();
       const payload = {
+        captureNonce: OLD_BINDING.captureNonce,
         text: "selection",
         loanId: FIXTURE_LOAN_ID,
         idempotencyKey: FIXTURE_IDEMPOTENCY_KEY,
@@ -2277,13 +2496,16 @@ describe("backgroundSession and a 401", () => {
       await redactionGate.entered;
       if (transition === "expiry") vi.setSystemTime(NOW_MS + SESSION_LIFETIME_MS);
       if (transition === "sign-out") await owner.signOut();
-      if (transition === "replacement") await owner.startSession(NEW_TOKEN, NOW_MS);
+      if (transition === "replacement") await owner.startSession(NEW_TOKEN, NEW_USER_ID, NOW_MS);
       redactionGate.open();
 
       if (transition === "no change") {
         await expect(submission).resolves.toMatchObject({ captureId: "test-capture" });
         expect(sendCapture).toHaveBeenCalledTimes(1);
-        expect(sendCapture).toHaveBeenCalledWith({ ...payload, text: "redacted" }, generation);
+        expect(sendCapture).toHaveBeenCalledWith(
+          { text: "redacted", loanId: payload.loanId, idempotencyKey: payload.idempotencyKey },
+          generation?.signal,
+        );
       } else {
         await expect(submission).rejects.toMatchObject({
           kind: "refused",
@@ -2304,7 +2526,7 @@ describe("backgroundSession and a 401", () => {
       if (step === "query") queryGate = pending;
       else deliveryGate = pending;
       const signOut = owner.signOut();
-      const signIn = owner.startSession(NEW_TOKEN, NOW_MS);
+      const signIn = owner.startSession(NEW_TOKEN, NEW_USER_ID, NOW_MS);
       await pending.entered;
       await Promise.all([signOut, signIn]);
       expect(stored.token).toBe(NEW_TOKEN);
@@ -2322,6 +2544,7 @@ describe("backgroundSession and a 401", () => {
   it("clears the expired marker on explicit sign-out", async () => {
     stored = {
       token: OLD_TOKEN,
+      binding: OLD_BINDING,
       expiresAtMs: NOW_MS + SESSION_LIFETIME_MS,
       expired: true,
     };
@@ -2331,7 +2554,7 @@ describe("backgroundSession and a 401", () => {
 
     expect(stored).toEqual({});
     expect(tornDownTabs).toEqual([{ id: 7, message: { kind: "capture.teardown" } }]);
-    await expect(routeSessionStatusForTest()).resolves.toEqual({ kind: "signedOut" });
+    await expect(readStatus()).resolves.toEqual({ kind: "signedOut" });
     expect(logged).toEqual([]);
   });
 });

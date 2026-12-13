@@ -45,11 +45,26 @@ bracket_spacing = true
 [template]
 body = '''
 describe("validateCaptureSend", () => {
+  it("requires an own nonempty capture nonce", () => {
+    const payload = {
+      text: "sample",
+      loanId: FIXTURE_LOAN_ID,
+      idempotencyKey: FIXTURE_IDEMPOTENCY_KEY,
+    };
+    expect(validateCaptureSend(payload).kind).toBe("invalid");
+    for (const captureNonce of [null, " ", 1]) {
+      expect(validateCaptureSend({ ...payload, captureNonce }).kind).toBe("invalid");
+    }
+    const inherited = Object.assign(Object.create({ captureNonce: crypto.randomUUID() }), payload);
+    expect(validateCaptureSend(inherited).kind).toBe("invalid");
+  });
+
   it("rejects a selection longer than the cap", () => {
     const result = validateCaptureSend({
       text: "x".repeat(MAX_SELECTION_CHARS + 1),
       loanId: FIXTURE_LOAN_ID,
       idempotencyKey: FIXTURE_IDEMPOTENCY_KEY,
+      captureNonce: crypto.randomUUID(),
     });
     expect(result).toMatchObject({
       kind: "invalid",
@@ -62,6 +77,7 @@ describe("validateCaptureSend", () => {
       text: "x".repeat(MAX_SELECTION_CHARS),
       loanId: FIXTURE_LOAN_ID,
       idempotencyKey: FIXTURE_IDEMPOTENCY_KEY,
+      captureNonce: crypto.randomUUID(),
     });
     expect(result).toMatchObject({ kind: "valid" });
   });
@@ -196,11 +212,26 @@ import { FIXTURE_IDEMPOTENCY_KEY, FIXTURE_LOAN_ID } from "../../testing/fixtures
 import { validateCaptureSend } from "./validateCaptureSend";
 
 describe("validateCaptureSend", () => {
+  it("requires an own nonempty capture nonce", () => {
+    const payload = {
+      text: "sample",
+      loanId: FIXTURE_LOAN_ID,
+      idempotencyKey: FIXTURE_IDEMPOTENCY_KEY,
+    };
+    expect(validateCaptureSend(payload).kind).toBe("invalid");
+    for (const captureNonce of [null, " ", 1]) {
+      expect(validateCaptureSend({ ...payload, captureNonce }).kind).toBe("invalid");
+    }
+    const inherited = Object.assign(Object.create({ captureNonce: crypto.randomUUID() }), payload);
+    expect(validateCaptureSend(inherited).kind).toBe("invalid");
+  });
+
   it("rejects a selection longer than the cap", () => {
     const result = validateCaptureSend({
       text: "x".repeat(MAX_SELECTION_CHARS + 1),
       loanId: FIXTURE_LOAN_ID,
       idempotencyKey: FIXTURE_IDEMPOTENCY_KEY,
+      captureNonce: crypto.randomUUID(),
     });
     expect(result).toMatchObject({
       kind: "invalid",
@@ -213,6 +244,7 @@ describe("validateCaptureSend", () => {
       text: "x".repeat(MAX_SELECTION_CHARS),
       loanId: FIXTURE_LOAN_ID,
       idempotencyKey: FIXTURE_IDEMPOTENCY_KEY,
+      captureNonce: crypto.randomUUID(),
     });
     expect(result).toMatchObject({ kind: "valid" });
   });
@@ -970,6 +1002,7 @@ describe("onCaptureMount", () => {
 
       const mount: CaptureMountMessage = {
         kind: "capture.mount",
+        captureNonce: crypto.randomUUID(),
         loanId: FIXTURE_LOAN_ID,
         locale: defaultLocale,
       };
@@ -979,6 +1012,7 @@ describe("onCaptureMount", () => {
 
       expect(listener(mount, { id: "other-fixture-extension" }, sendResponse)).toBe(false);
       expect(listener(mount, { id, tab: { id: 1 } }, sendResponse)).toBe(false);
+      expect(listener({ ...mount, captureNonce: "" }, { id }, sendResponse)).toBe(false);
       expect(listener({ ...mount, loanId: "" }, { id }, sendResponse)).toBe(false);
       expect(listener(Object.create(mount), { id }, sendResponse)).toBe(false);
       const teardown = { kind: "capture.teardown" } as const;
@@ -1130,9 +1164,10 @@ describe("capture teardown", () => {
         }),
       );
 
+    const captureNonce = crypto.randomUUID();
     await runContentScript(
       new Set([location.origin]),
-      { kind: "capture.mount", loanId: FIXTURE_LOAN_ID, locale },
+      { kind: "capture.mount", loanId: FIXTURE_LOAN_ID, locale, captureNonce },
       new AbortController().signal,
     );
     const first = panels[0];
@@ -1151,6 +1186,8 @@ describe("capture teardown", () => {
     await second.onCapture(second.selection);
     const [original, replacement, retry] = send.mock.calls.map(([request]) => request.payload);
     expect(original?.text).toBe(selection.text);
+    expect(original?.captureNonce).toBe(captureNonce);
+    expect(replacement?.captureNonce).toBe(captureNonce);
     expect(replacement?.text).toBe("replacement");
     expect(replacement?.idempotencyKey).not.toBe(original?.idempotencyKey);
     expect(retry).toEqual(replacement);
@@ -1611,6 +1648,15 @@ vi.mock("../session/reconcileCursorStore", () => ({
         throw { code: failure.code, correlationId, message: "test storage failure" };
       }
       return storedCursor;
+    },
+  },
+}));
+
+vi.mock("../api/backgroundSession", () => ({
+  isReportedSessionFailure: () => false,
+  backgroundSession: {
+    async captureGeneration() {
+      return { signal: new AbortController().signal, captureNonce: crypto.randomUUID() };
     },
   },
 }));
@@ -2406,6 +2452,56 @@ describe("routePreferencesSet", () => {
 });
 '''
 
+notification_click_example = '''
+// src/background/listeners/registerNotificationListeners.test.ts
+import { afterEach, expect, it, vi } from "vitest";
+
+import { notificationIds } from "../../shared/constants/notificationConstants";
+import { logExtensionError } from "../../shared/errors/logExtensionError";
+
+vi.mock("../../shared/errors/logExtensionError", () => ({ logExtensionError: vi.fn() }));
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+  vi.clearAllMocks();
+});
+
+it.each(["chrome", "browser"])("opens Options once per known click on %s", async (api) => {
+  vi.resetModules();
+  vi.stubGlobal("browser", undefined);
+  const listeners: ((id: string) => void)[] = [];
+  const openOptionsPage = vi.fn((done?: () => void) => {
+    if (api === "browser") return Promise.resolve();
+    return done?.();
+  });
+  const runtime = { openOptionsPage };
+  vi.stubGlobal(api, { runtime });
+  const { registerNotificationListeners } = await import("./registerNotificationListeners");
+  registerNotificationListeners();
+  expect(listeners).toHaveLength(0);
+  const notifications = {
+    onClicked: { addListener: (listener: (id: string) => void) => listeners.push(listener) },
+  };
+  vi.stubGlobal(api, { runtime, notifications });
+  registerNotificationListeners();
+  registerNotificationListeners();
+  expect(listeners).toHaveLength(1);
+  const [click] = listeners;
+  if (!click) throw new Error("Missing click listener");
+  click("https://example.invalid/");
+  expect(openOptionsPage).not.toHaveBeenCalled();
+  click(notificationIds.dueDate);
+  click(notificationIds.renewalDecision);
+  expect(openOptionsPage).toHaveBeenCalledTimes(2);
+  expect(openOptionsPage.mock.calls[0]).toEqual(api === "chrome" ? [expect.any(Function)] : []);
+  openOptionsPage.mockImplementationOnce(() => {
+    throw new Error("Options unavailable");
+  });
+  click(notificationIds.dueDate);
+  await vi.waitFor(() => expect(logExtensionError).toHaveBeenCalledTimes(1));
+});
+'''
+
 output_example_router_refusal_log = '''
 /*
 # messageRouter.test
@@ -2461,8 +2557,8 @@ vi.mock("../../shared/browser/{Project}ExtensionApi", () => ({
 
 vi.mock("../api/backgroundSession", () => ({
   backgroundSession: {
-    async captureGeneration(): Promise<AbortSignal | undefined> {
-      return generation;
+    async captureGeneration() {
+      return generation && { signal: generation, captureNonce: crypto.randomUUID() };
     },
     async discardExpiredSession(): Promise<boolean> {
       return expired;
@@ -3297,7 +3393,12 @@ describe.each(["host", "router"])("%s receives the message first", (first) => {
     const request = {
       type: "capture.send",
       requestId: "surface",
-      payload: { text: "sample", loanId: FIXTURE_LOAN_ID, idempotencyKey: FIXTURE_IDEMPOTENCY_KEY },
+      payload: {
+        text: "sample",
+        loanId: FIXTURE_LOAN_ID,
+        idempotencyKey: FIXTURE_IDEMPOTENCY_KEY,
+        captureNonce: crypto.randomUUID(),
+      },
     };
     expect(await deliver(request, page, router)).toEqual([
       {

@@ -81,10 +81,13 @@ selection_only = "A page-wide read is blocking; only the selected text or the el
 redact_first = "Unredacted text must never leave the browser (never reaching the wire, storage, logs or store listings); content sends the validated plain-text PageSelection to background via capture.send and background redacts it through the WASM host before sending — a wire send before redaction is blocking."
 session = """
 The router refuses capture.send when its deadline gate expires the session. The route requires
-the original signed-in generation before redaction and checks it again after the final deadline
+the original signed-in generation and matching captureNonce before redaction and checks it again after the final deadline
 read, immediately before captureSender.send. The sender passes that signal to the background
 client's request even if acquiring the client took another await. A new sign-in never adopts a
-pending capture. The signal stays in the background and never enters the message or wire body.
+pending capture. Each sign-in mints a random, non-secret nonce in storage.session. The isolated
+content closure echoes only its mount nonce, including on selection changes and retries. A worker
+wake restores that nonce. A late or lost teardown cannot authorize a stale panel. Never put this
+nonce in the DOM, page bridge, logs, redactor or wire body. The signal stays in the background.
 """
 one_send = "Each confirmation sends the previewed selection once. A retry reuses that selection's Idempotency-Key. A replacement never inherits confirmation, pending state or a key."
 replacement = "Each panel owns its page-bridge listener. Closing a panel removes only its listener, once. A late result from a retired panel cannot close its replacement or change its state."
@@ -93,7 +96,7 @@ cap = "The length cap is enforced before the selection is copied."
 failure = "A redactor or transport failure refuses the send and shows a message id plus the reference id."
 
 [enforcement]
-test = "a capture test asserts the selection cap, the redaction-before-send order, the fail-closed path and the reconcile path. Replace a selection while a send is pending and verify fresh confirmation, distinct keys, stable retries and a working replacement listener after the old result arrives. Hold redaction across expiry, sign-out and direct session replacement. Each case must refuse without calling the sender"
+test = "a capture test asserts the selection cap, the redaction-before-send order, the fail-closed path and the reconcile path. Replace a selection while a send is pending and verify fresh confirmation, distinct keys, stable retries and a working replacement listener after the old result arrives. Hold redaction across expiry, sign-out and direct session replacement. Each case must refuse without calling the sender. Delay tab discovery or delivery, sign in again and confirm from the original panel after a worker restart. Require refusal before redaction, and accept the same mount across a restart without a session change."
 review = "an automatic capture, a page-wide read, an unredacted send, a second send for one capture or a raw DOM value is blocking"
 
 [cross_cutting]
@@ -126,26 +129,32 @@ import { redactText } from "../offscreen/redactText";
 
 import type { CaptureSendRequest } from "../../shared/protocol/CaptureSendRequest";
 import type { CaptureSendResponse } from "../../shared/protocol/types";
+import type { CaptureGeneration } from "../api/backgroundSession";
 import type { SenderContext } from "./messageRouter";
 
 export async function routeCaptureSend(
   payload: CaptureSendRequest["payload"],
   _context: SenderContext,
-  generation?: AbortSignal,
+  generation?: CaptureGeneration,
 ): Promise<CaptureSendResponse> {
-  if (generation === undefined || generation.aborted) {
+  if (
+    generation === undefined ||
+    generation.signal.aborted ||
+    generation.captureNonce !== payload.captureNonce
+  ) {
     throw toExtensionError({ code: "EXTENSION_MESSAGE_REFUSED" });
   }
   const redacted = await redactText(payload.text, payload.loanId);
   // Skip a replacement's deadline. The deadline read itself can also end this generation.
   if (
-    generation.aborted ||
+    generation.signal.aborted ||
     (await backgroundSession.discardExpiredSession()) ||
-    generation.aborted
+    generation.signal.aborted
   ) {
     throw toExtensionError({ code: "EXTENSION_MESSAGE_REFUSED" });
   }
-  return captureSender.send({ ...payload, text: redacted }, generation);
+  const { loanId, idempotencyKey } = payload;
+  return captureSender.send({ text: redacted, loanId, idempotencyKey }, generation.signal);
 }
 '''
 

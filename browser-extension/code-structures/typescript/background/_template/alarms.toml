@@ -51,7 +51,7 @@ body = '''
  * by ensureScheduledAlarms using alarmPeriodsMinutes constants (never inline literals).
  *
  * Parameters:
- * None - the cursor comes from storage.session.
+ * None - the handler reads the cursor from storage.session for the current generation.
  *
  * Returns:
  * Resolves without a value after reconciliation finishes or its failure has been logged.
@@ -63,7 +63,7 @@ body = '''
  * One cursor refetch; it never opens a stream and never captures the page again.
  *
  * Type Parameters:
- * None
+ * None - this function has no generic type parameters.
  *
  * Execution Context:
  * background, on the capture-reconcile alarm's wake: a fresh service worker or event page runs the
@@ -80,10 +80,12 @@ body = '''
  */
 export async function captureReconcileAlarm(): Promise<void> {
   try {
+    const generation = await backgroundSession.captureGeneration();
+    if (generation === undefined) return;
     const cursor = await reconcileCursorStore.getReconcileCursor();
-    await reconcileFromCursor(cursor);
+    if (!generation.signal.aborted) await reconcileFromCursor(cursor, generation.signal);
   } catch (error: unknown) {
-    logExtensionError(toExtensionError(error));
+    if (!isReportedSessionFailure(error)) logExtensionError(toExtensionError(error));
   }
 }
 '''
@@ -244,6 +246,7 @@ Related_tickets: N/A
 
 import { logExtensionError } from "../../shared/errors/logExtensionError";
 import { toExtensionError } from "../../shared/errors/toExtensionError";
+import { backgroundSession, isReportedSessionFailure } from "../api/backgroundSession";
 import { reconcileFromCursor } from "../api/reconcileFromCursor";
 import { reconcileCursorStore } from "../session/reconcileCursorStore";
 
@@ -254,7 +257,7 @@ import { reconcileCursorStore } from "../session/reconcileCursorStore";
  * by ensureScheduledAlarms using alarmPeriodsMinutes constants (never inline literals).
  *
  * Parameters:
- * None - the cursor comes from storage.session.
+ * None - the handler reads the cursor from storage.session for the current generation.
  *
  * Returns:
  * Resolves without a value after reconciliation finishes or its failure has been logged.
@@ -266,7 +269,7 @@ import { reconcileCursorStore } from "../session/reconcileCursorStore";
  * One cursor refetch; it never opens a stream and never captures the page again.
  *
  * Type Parameters:
- * None
+ * None - this function has no generic type parameters.
  *
  * Execution Context:
  * background, on the capture-reconcile alarm's wake: a fresh service worker or event page runs the
@@ -283,10 +286,12 @@ import { reconcileCursorStore } from "../session/reconcileCursorStore";
  */
 export async function captureReconcileAlarm(): Promise<void> {
   try {
+    const generation = await backgroundSession.captureGeneration();
+    if (generation === undefined) return;
     const cursor = await reconcileCursorStore.getReconcileCursor();
-    await reconcileFromCursor(cursor);
+    if (!generation.signal.aborted) await reconcileFromCursor(cursor, generation.signal);
   } catch (error: unknown) {
-    logExtensionError(toExtensionError(error));
+    if (!isReportedSessionFailure(error)) logExtensionError(toExtensionError(error));
   }
 }
 '''
@@ -294,6 +299,12 @@ export async function captureReconcileAlarm(): Promise<void> {
 alarm_changes_example = '''
 /*
 # Serialize Recurring Alarm Changes
+
+Orders changes to the recurring capture and due-date alarms within one background wake. Alarm
+reconciliation reads the surviving schedule before deciding which entries to create or clear.
+Session teardown must finish after those changes so a delayed create cannot revive an alarm
+after sign-out. Each caller receives its own result or error. The session store and scheduler
+supply the operations and keep ownership of their browser calls.
 
 ## Provides
 - `serializeAlarmChanges`: orders reconciliation and sign-out without importing either caller
@@ -307,17 +318,56 @@ alarm_changes_example = '''
 ## Team: Browser Extension Team
 
 Lifecycle: Only the settled tail of this wake's operations is retained. A later wake rebuilds
-the schedule from storage.
+the schedule from storage and starts with an empty queue before accepting new work.
 
 Registrations:
-- None
+- None - the session store and scheduler call this helper without registering events.
+
+Created_on: 5th-Nov-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Tech Lead
+Related_tickets: N/A
 */
 
 let reconciles: Promise<void> = Promise.resolve();
 
 /**
- * Orders recurring alarm changes within this wake. Teardown queues both clears behind any
- * outstanding reads and creates. Each caller sees its own failure without blocking later work.
+ * Purpose:
+ * Runs one recurring alarm change after all earlier changes have settled. Both teardown clears
+ * wait for outstanding reads and creates, even when an earlier reconciliation rejected after
+ * completing only part of its work.
+ *
+ * Parameters:
+ * - `change`: the asynchronous scheduling or cleanup operation to run in arrival order
+ *
+ * Returns:
+ * A promise for the result of this caller's own change.
+ *
+ * Errors:
+ * Propagates the change's rejection to its caller while allowing later work to proceed.
+ *
+ * Side Effects:
+ * Advances the queue and invokes the caller's change exactly once.
+ *
+ * Type Parameters:
+ * - `T`: the value produced when the queued change succeeds
+ *
+ * Execution Context:
+ * Runs in the background service worker or event page during one wake. Scheduling and session
+ * teardown share this queue without waiting for work from any previous worker.
+ *
+ * Created_on: 5th-Nov-2026
+ * Created_by: Rusty
+ * Updated_on: N/A
+ * Updated_by: N/A
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Tech Lead
+ * Related_tickets: N/A
  */
 export function serializeAlarmChanges<T>(change: () => Promise<T>): Promise<T> {
   const run = reconciles.then(change);
@@ -403,7 +453,7 @@ import { serializeAlarmChanges } from "./serializeAlarmChanges";
  * due-date when the stored opt-in is off; it adds no listener.
  *
  * Type Parameters:
- * None
+ * None - this function has no generic type parameters.
  *
  * Execution Context:
  * background; invoked by onInstalled and onStartup in the service worker or the event page after
@@ -497,7 +547,7 @@ import { backgroundSession, isReportedSessionFailure } from "../api/backgroundSe
  * fires before the deadline changes nothing.
  *
  * Parameters:
- * None - the deadline comes from storage.session.
+ * None - the session owner reads the local deadline from storage.session.
  *
  * Returns:
  * Nothing when the check and any sign-out finish.
@@ -511,7 +561,7 @@ import { backgroundSession, isReportedSessionFailure } from "../api/backgroundSe
  * Signs out through backgroundSession when the deadline has passed; otherwise none.
  *
  * Type Parameters:
- * None
+ * None - this function has no generic type parameters.
  *
  * Execution Context:
  * background, on the session-expiry alarm's wake: a fresh service worker or event page restores the
@@ -539,8 +589,10 @@ export async function sessionExpiryAlarm(): Promise<void> {
 private_helper_example = '''
 /** Reads the stored cursor and refetches the pending capture once. */
 async function reconcilePendingCapture(): Promise<void> {
+  const generation = await backgroundSession.captureGeneration();
+  if (generation === undefined) return;
   const cursor = await reconcileCursorStore.getReconcileCursor();
-  await reconcileFromCursor(cursor);
+  if (!generation.signal.aborted) await reconcileFromCursor(cursor, generation.signal);
 }
 '''
 

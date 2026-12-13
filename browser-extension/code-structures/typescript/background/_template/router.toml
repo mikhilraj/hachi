@@ -61,6 +61,7 @@ import { dispatchRoute } from "./dispatchRoute";
 
 import type { ExtensionError } from "../../shared/errors/ExtensionError";
 import type { OperationName } from "../../shared/protocol/operations";
+import type { CaptureGeneration } from "../api/backgroundSession";
 import type { MessageSender, RouterResponse } from "../../shared/protocol/types";
 
 /**
@@ -141,7 +142,7 @@ export async function messageRouter(
   const expired = await backgroundSession.discardExpiredSession();
   if (
     (expired && (operationName === "capture.start" || submitting)) ||
-    (submitting && (generation === undefined || generation.aborted))
+    (submitting && (generation === undefined || generation.signal.aborted))
   ) {
     return refuse(parsed.requestId, notAllowed(operationName));
   }
@@ -221,7 +222,7 @@ export type SenderContext = "popup" | "options" | "content";
  * Properties:
  * - `request`: the validated request the operation's validator returned, never the raw envelope
  * - `context`: the sender's classified context, already checked against the allowlist
- * - `generation`: only capture.send requires the submitting session's signal
+ * - `generation`: only capture.send requires the signed-in signal and persisted nonce
  *
  * Invariants:
  * A handler never dispatches a second operation, never fetches a caller-supplied URL and never
@@ -239,7 +240,7 @@ export type SenderContext = "popup" | "options" | "content";
 export type RouteHandler<Request, Response> = (
   request: Request,
   context: SenderContext,
-  generation?: AbortSignal,
+  generation?: CaptureGeneration,
 ) => Promise<Response>;
 '''
 
@@ -440,6 +441,7 @@ import { dispatchRoute } from "./dispatchRoute";
 
 import type { ExtensionError } from "../../shared/errors/ExtensionError";
 import type { OperationName } from "../../shared/protocol/operations";
+import type { CaptureGeneration } from "../api/backgroundSession";
 import type { MessageSender, RouterResponse } from "../../shared/protocol/types";
 
 /**
@@ -520,7 +522,7 @@ export async function messageRouter(
   const expired = await backgroundSession.discardExpiredSession();
   if (
     (expired && (operationName === "capture.start" || submitting)) ||
-    (submitting && (generation === undefined || generation.aborted))
+    (submitting && (generation === undefined || generation.signal.aborted))
   ) {
     return refuse(parsed.requestId, notAllowed(operationName));
   }
@@ -600,7 +602,7 @@ export type SenderContext = "popup" | "options" | "content";
  * Properties:
  * - `request`: the validated request the operation's validator returned, never the raw envelope
  * - `context`: the sender's classified context, already checked against the allowlist
- * - `generation`: only capture.send requires the submitting session's signal
+ * - `generation`: only capture.send requires the signed-in signal and persisted nonce
  *
  * Invariants:
  * A handler never dispatches a second operation, never fetches a caller-supplied URL and never
@@ -618,7 +620,7 @@ export type SenderContext = "popup" | "options" | "content";
 export type RouteHandler<Request, Response> = (
   request: Request,
   context: SenderContext,
-  generation?: AbortSignal,
+  generation?: CaptureGeneration,
 ) => Promise<Response>;
 '''
 
@@ -680,6 +682,7 @@ import { routeSessionVerify } from "./routeSessionVerify";
 
 import type { ExtensionError } from "../../shared/errors/ExtensionError";
 import type { OperationName } from "../../shared/protocol/operations";
+import type { CaptureGeneration } from "../api/backgroundSession";
 import type { SenderContext } from "./messageRouter";
 
 /**
@@ -695,7 +698,7 @@ import type { SenderContext } from "./messageRouter";
  *   operations[operationName].validate
  * - `context`: the classified SenderContext that messageRouter already checked against
  *   allowedContexts
- * - `generation`: the signed-in signal pinned for capture.send, never read from the payload
+ * - `generation`: the signal and nonce pinned for capture.send, never read from the payload
  *
  * Returns:
  * A discriminated dispatch outcome carrying the handler's scoped data or the validator's typed
@@ -729,7 +732,7 @@ export async function dispatchRoute(
   operationName: OperationName,
   payload: unknown,
   context: SenderContext,
-  generation: AbortSignal | undefined,
+  generation: CaptureGeneration | undefined,
 ): Promise<
   | { readonly ok: true; readonly data: unknown }
   | { readonly ok: false; readonly error: ExtensionError }
@@ -1019,6 +1022,34 @@ export function untrustedSender(): ExtensionError {
 }
 '''
 
+notification_click_route_example = '''
+// src/background/router/routeNotificationClick.ts
+import { {Project}ExtensionApi } from "../../shared/browser/{Project}ExtensionApi";
+import { notificationIds } from "../../shared/constants/notificationConstants";
+
+/** This native event never accepts a URL or registers a surface message operation. */
+export async function routeNotificationClick(id: string): Promise<void> {
+  if (id !== notificationIds.dueDate && id !== notificationIds.renewalDecision) return;
+  await {Project}ExtensionApi.runtime.openOptionsPage();
+}
+'''
+
+session_status_route_example = '''
+// src/background/router/routeSessionStatus.ts
+import { backgroundSession } from "../api/backgroundSession";
+
+import type { SessionStatusRequest, SessionStatusResponse } from "../../shared/protocol/types";
+import type { SenderContext } from "./messageRouter";
+
+/** Read the member and signed-out reason through the same queue that replaces the session. */
+export function routeSessionStatus(
+  _payload: SessionStatusRequest["payload"],
+  _context: SenderContext,
+): Promise<SessionStatusResponse> {
+  return backgroundSession.status();
+}
+'''
+
 capture_start_route_example = '''
 /*
 # Route Capture Start
@@ -1121,12 +1152,12 @@ export async function routeCaptureStart(
     throw toExtensionError({ code: "PERMISSION_UNSUPPORTED" });
   }
   const generation = await backgroundSession.captureGeneration();
-  if (generation === undefined || generation.aborted) {
+  if (generation === undefined || generation.signal.aborted) {
     throw toExtensionError({ code: "EXTENSION_MESSAGE_REFUSED" });
   }
   const [tab] = await tabs.query({ active: true, lastFocusedWindow: true });
   const tabId = tab?.id;
-  if (tabId === undefined || generation.aborted) {
+  if (tabId === undefined || generation.signal.aborted) {
     throw toExtensionError({ code: "EXTENSION_MESSAGE_REFUSED" });
   }
   try {
@@ -1134,11 +1165,12 @@ export async function routeCaptureStart(
   } catch {
     throw toExtensionError({ code: "PERMISSION_DENIED" });
   }
-  if ((await backgroundSession.discardExpiredSession()) || generation.aborted) {
+  if ((await backgroundSession.discardExpiredSession()) || generation.signal.aborted) {
     throw toExtensionError({ code: "EXTENSION_MESSAGE_REFUSED" });
   }
   const mount: CaptureMountMessage = {
     kind: "capture.mount",
+    captureNonce: generation.captureNonce,
     loanId: payload.loanId,
     locale: payload.locale,
   };

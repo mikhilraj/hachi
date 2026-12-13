@@ -48,8 +48,8 @@ is not exposed and the router never returns the token.
 
 [store]
 path = "src/background/session/sessionStore.ts"
-reads = "getToken, getExpiresAtMs, getExpired, getReconcileCursor, getCapturePending"
-writes = "setToken, setExpiresAtMs, setExpired, setReconcileCursor, setCapturePending, clear"
+reads = "getToken, getBinding, getExpiresAtMs, getExpired, getReconcileCursor, getCapturePending"
+writes = "setToken, setBinding, setExpiresAtMs, setExpired, setReconcileCursor, setCapturePending, clear"
 clear = """
 clear(signedOut) starts storage.session.clear(), the browser-agnostic dropRedactorMap() and the
 sessionExpiry clear immediately. It queues captureReconcile and dueDate clears behind outstanding
@@ -68,14 +68,13 @@ the persisted deadline first and checks for a stored bearer when the deadline is
 
 [flow]
 login = "session.login sends the phone number; otp_expires_at_ms (epoch milliseconds) and resend_after_ms (a delay in milliseconds from the response) drive the popup's resend timer; no challenge id is on the wire or in the store"
-verify = "session.verify spends the OTP and hands the device_token to backgroundSession.startSession, which waits for any earlier session transition, sets the bearer on the one live Session (saving it to storage.session), then persists the local deadline, clears any prior expiry marker and schedules session-expiry, clearing the bearer again if a write or the alarm fails; verify then awaits ensureScheduledAlarms, because sign-out cleared the recurring alarms, and only then returns the member summary"
+verify = "session.verify spends the OTP and hands device_token and user_id to backgroundSession.startSession, which waits for any earlier session transition, awaits clearSession on direct replacement, sets the bearer on the one live Session (saving it to storage.session), stores user_id with a new random capture nonce, then persists the local deadline, clears any prior expiry marker and schedules session-expiry, clearing the bearer again if a write or the alarm fails; verify then awaits ensureScheduledAlarms, because sign-out cleared the recurring alarms, and only then returns the member summary"
 wrong_code = "a 401 UNAUTHENTICATED to the signed-out verify request expires nothing; verify rethrows it as the typed auth error, so the popup shows the refused code and starts a new login (L-137)"
 expiry_alarm = '''
-startSession saves the bearer, then persists the local deadline in Unix milliseconds (sign-in time
+startSession saves the bearer and binding, then persists the local deadline in Unix milliseconds (sign-in time
 plus SESSION_LIFETIME_MS), clears any prior SESSION_EXPIRED marker and schedules session-expiry at
-that deadline. A worker stopped between those writes leaves the new bearer under the older deadline
-or none, so the restore or the gate expires it; the old bearer never gains the new deadline. The
-router checks backgroundSession.discardExpiredSession before each dispatch,
+that deadline. A worker stopped before the deadline write leaves an incomplete session that
+expires on the next wake. The old bearer never gains the new deadline. The router checks backgroundSession.discardExpiredSession before each dispatch,
 and the listeners check it on install and startup. apiClient() throws ApiError.aborted() if its
 gate just expired the session. Already signed-out storage permits acquisition for login or verify.
 Each fetch attempt checks after reading the DeviceId, so a held client or a retry crossing the
@@ -88,7 +87,8 @@ persists SESSION_EXPIRED through setExpired(true). A failed marker write is logg
 from the transition. The deadline gate propagates storage failures. The fetch wrapper turns them
 into a non-retryable abort before dispatch.
 The detached 401 hook catches the logged failure, and the caller receives the wire error.
-routeSessionStatus reads sessionStore.getToken() and, when signed out, awaits sessionStore.getExpired()
+routeSessionStatus uses the serialized owner to restore the verified user_id from SESSION_BINDING.
+A bearer without a valid binding expires. When signed out the owner awaits sessionStore.getExpired()
 to return { kind: "signedOut", reason: "expired" } only when the marker is true and
 { kind: "signedOut" } otherwise.
 '''
@@ -100,7 +100,7 @@ The DeviceId stays unless the user forgets it.
 """
 
 [headers]
-authorization = "Authorization: Bearer from the stored token; the api-client adds it"
+authorization = "The api-client adds Authorization: Bearer only when signed in."
 device_id = "X-Device-Id from storage.local; a per-install opaque id, never derived from the member"
 app_version = "X-App-Version: {project}-extension/<version>"
 credentials = "credentials: 'omit' on every request"
@@ -132,7 +132,9 @@ finish. A query released after sign-in must send nothing. Delay injection or red
 after sign-out, direct session replacement or expiry. Verify that the previous generation sends
 neither capture.mount nor the capture itself. Cover the persisted marker after a 401 and local
 deadline, a cold-wake expired status, explicit sign-out clearing the marker, fresh sign-in
-resetting it and a restored bearer without a deadline expiring.
+resetting it and a restored bearer without a deadline expiring. Directly replace a session with a
+cursor and pending capture. Verify map teardown and an idle cadence, and reject late writes from
+the prior generation. A failed cleanup blocks the sign-in and must succeed before a later retry.
 Hold an ApiClient across the deadline, and let a 429 Retry-After wait cross it: both attempts past
 the deadline abort with nothing sent, and the marker is persisted after teardown.
 """
@@ -169,6 +171,28 @@ export const sessionStore = {
   async setToken(token: string): Promise<void> {
     await sessionArea.set(storageKeys.SESSION_TOKEN, token);
   },
+  async getBinding() {
+    const value = await sessionArea.get<unknown>(storageKeys.SESSION_BINDING);
+    if (typeof value !== "object" || value === null) return undefined;
+    const { userId, captureNonce } = value as { userId?: unknown; captureNonce?: unknown };
+    if (
+      !Object.hasOwn(value, "userId") ||
+      typeof userId !== "string" ||
+      userId.trim() === "" ||
+      !Object.hasOwn(value, "captureNonce") ||
+      typeof captureNonce !== "string" ||
+      captureNonce.trim() === ""
+    ) {
+      return undefined;
+    }
+    return { userId, captureNonce };
+  },
+
+  async setBinding(userId: string): Promise<void> {
+    const captureNonce = crypto.randomUUID();
+    await sessionArea.set(storageKeys.SESSION_BINDING, { userId, captureNonce });
+  },
+
   async getExpiresAtMs(): Promise<number | undefined> {
     return sessionArea.get<number>(storageKeys.SESSION_EXPIRES_AT_MS);
   },

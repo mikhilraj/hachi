@@ -45,13 +45,14 @@ the mechanism for work that must survive the worker.
 """
 
 [alarms]
-capture_reconcile = { name = "capture-reconcile", period = "1 minute while the stored pending-capture mark is set, otherwise 15 minutes", handler = "captureReconcileAlarm.ts", job = "refetch from the cursor and finish or drop a pending capture", pending = "the capture send sets reconcileCursorStore's pending-capture mark in storage.session when its response is lost and the reconcile lifts it once the capture is finished or dropped; each then runs ensureScheduledAlarms, which takes the cadence from the stored mark rather than from the surviving alarm" }
+capture_reconcile = { name = "capture-reconcile", period = "1 minute while the stored pending-capture mark is set, otherwise 15 minutes", handler = "captureReconcileAlarm.ts", job = "refetch from the cursor and finish or drop a pending capture", pending = "the capture send sets the pending-capture mark in storage.session when its response is lost and the reconcile lifts it once the capture is finished or dropped; each then runs ensureScheduledAlarms, which takes the cadence from the stored mark rather than from the surviving alarm" }
 due_date = { name = "due-date", period = "daily", handler = "dueDateAlarm.ts", job = "compute the due-date view and, with the opt-in, notify" }
 session_expiry = { name = "session-expiry", period = "at the local session bound, one-shot", handler = "sessionExpiryAlarm.ts", job = "mark the session expired and clear the session" }
 one_purpose = "one alarm per purpose; no unnamed alarm and no second alarm for the same job"
 names = "kebab-case constants in shared/constants/alarmConstants.ts"
 
 [handler]
+generation = "Pin the signed-in generation before reading the cursor. Pass its signal to reconcileFromCursor and its request. Persist results and lost-response marks only through backgroundSession.saveCaptureState with that same signal. This orders writes with teardown and ignores late results after replacement."
 shape = "onAlarm(name) switches on the constant and calls one handler; the handler rebuilds its state from storage"
 idempotent = "a handler may run after a missed period and does not double-apply a capture"
 bounded = "one bounded unit of work; a long loop is split across periods"
@@ -96,13 +97,15 @@ export async function captureReconcileAlarm(): Promise<void> {
   try {
     await reconcilePendingCapture();
   } catch (error: unknown) {
-    logExtensionError(toExtensionError(error));
+    if (!isReportedSessionFailure(error)) logExtensionError(toExtensionError(error));
   }
 }
 
 async function reconcilePendingCapture(): Promise<void> {
+  const generation = await backgroundSession.captureGeneration();
+  if (generation === undefined) return;
   const cursor = await reconcileCursorStore.getReconcileCursor();
-  await reconcileFromCursor(cursor);
+  if (!generation.signal.aborted) await reconcileFromCursor(cursor, generation.signal);
 }
 '''
 

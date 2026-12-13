@@ -72,6 +72,7 @@ import type {
  * Parameters:
  * - `setExpired`: takes whether the teardown that just ran followed an expiry, not a sign-out
  * - `clear`: takes the signed-out generation's signal, aborted by the next session change
+ * - `setBinding`: takes the verified user id and generates its independent capture nonce
  * - Every other write takes only the one value it stores under its own storageKeys member
  *
  * Returns:
@@ -83,7 +84,8 @@ import type {
  * clear rejects with an AggregateError of every failed cleanup after all of them settle.
  *
  * Side Effects:
- * setToken stores the bearer, setExpiresAtMs stores the local deadline and setExpired persists the
+ * setToken stores the bearer and setBinding pairs its verified user id with a fresh capture nonce.
+ * setExpiresAtMs stores the local deadline and setExpired persists the
  * expiry reason across worker wakes. clear queues the two recurring alarm clears behind any
  * pending reconcile and immediately starts the session area, redactor map and expiry alarm
  * cleanups. It waits for those cleanups and reports failures together in one AggregateError.
@@ -121,6 +123,28 @@ export const sessionStore = {
 
   async setToken(token: string): Promise<void> {
     await sessionArea.set(storageKeys.SESSION_TOKEN, token);
+  },
+
+  async getBinding() {
+    const value = await sessionArea.get<unknown>(storageKeys.SESSION_BINDING);
+    if (typeof value !== "object" || value === null) return undefined;
+    const { userId, captureNonce } = value as { userId?: unknown; captureNonce?: unknown };
+    if (
+      !Object.hasOwn(value, "userId") ||
+      typeof userId !== "string" ||
+      userId.trim() === "" ||
+      !Object.hasOwn(value, "captureNonce") ||
+      typeof captureNonce !== "string" ||
+      captureNonce.trim() === ""
+    ) {
+      return undefined;
+    }
+    return { userId, captureNonce };
+  },
+
+  async setBinding(userId: string): Promise<void> {
+    const captureNonce = crypto.randomUUID();
+    await sessionArea.set(storageKeys.SESSION_BINDING, { userId, captureNonce });
   },
 
   async getExpiresAtMs(): Promise<number | undefined> {
@@ -178,7 +202,7 @@ export const sessionStore = {
 } as const;
 
 /**
- * Asks each tab to remove its capture panel on sign-out or expiry. Only tab ids are read.
+ * Asks each tab to remove its panel on replacement, sign-out or expiry. Only tab ids are read.
  * Missing listeners and failed deliveries are independent of each other and of session cleanup.
  */
 async function notifyCaptureTeardown(signedOut: AbortSignal): Promise<void> {
@@ -206,7 +230,7 @@ async function notifyCaptureTeardown(signedOut: AbortSignal): Promise<void> {
  * - `member`: the display-safe member summary when signed in, carrying only the opaque userId
  *
  * Invariants:
- * routeSessionStatus reads sessionStore.getToken() and, when signed out, awaits
+ * routeSessionStatus reads the verified user id through the serialized owner, which awaits
  * sessionStore.getExpired(): true returns `{ kind: "signedOut", reason: "expired" }`, while false
  * returns `{ kind: "signedOut" }`. Explicit sign-out clears the marker and startSession resets it.
  * The signed-in member summary contains only the opaque userId. No variant carries a name,
@@ -413,6 +437,7 @@ import type {
  * Parameters:
  * - `setExpired`: takes whether the teardown that just ran followed an expiry, not a sign-out
  * - `clear`: takes the signed-out generation's signal, aborted by the next session change
+ * - `setBinding`: takes the verified user id and generates its independent capture nonce
  * - Every other write takes only the one value it stores under its own storageKeys member
  *
  * Returns:
@@ -424,7 +449,8 @@ import type {
  * clear rejects with an AggregateError of every failed cleanup after all of them settle.
  *
  * Side Effects:
- * setToken stores the bearer, setExpiresAtMs stores the local deadline and setExpired persists the
+ * setToken stores the bearer and setBinding pairs its verified user id with a fresh capture nonce.
+ * setExpiresAtMs stores the local deadline and setExpired persists the
  * expiry reason across worker wakes. clear queues the two recurring alarm clears behind any
  * pending reconcile and immediately starts the session area, redactor map and expiry alarm
  * cleanups. It waits for those cleanups and reports failures together in one AggregateError.
@@ -462,6 +488,28 @@ export const sessionStore = {
 
   async setToken(token: string): Promise<void> {
     await sessionArea.set(storageKeys.SESSION_TOKEN, token);
+  },
+
+  async getBinding() {
+    const value = await sessionArea.get<unknown>(storageKeys.SESSION_BINDING);
+    if (typeof value !== "object" || value === null) return undefined;
+    const { userId, captureNonce } = value as { userId?: unknown; captureNonce?: unknown };
+    if (
+      !Object.hasOwn(value, "userId") ||
+      typeof userId !== "string" ||
+      userId.trim() === "" ||
+      !Object.hasOwn(value, "captureNonce") ||
+      typeof captureNonce !== "string" ||
+      captureNonce.trim() === ""
+    ) {
+      return undefined;
+    }
+    return { userId, captureNonce };
+  },
+
+  async setBinding(userId: string): Promise<void> {
+    const captureNonce = crypto.randomUUID();
+    await sessionArea.set(storageKeys.SESSION_BINDING, { userId, captureNonce });
   },
 
   async getExpiresAtMs(): Promise<number | undefined> {
@@ -519,7 +567,7 @@ export const sessionStore = {
 } as const;
 
 /**
- * Asks each tab to remove its capture panel on sign-out or expiry. Only tab ids are read.
+ * Asks each tab to remove its panel on replacement, sign-out or expiry. Only tab ids are read.
  * Missing listeners and failed deliveries are independent of each other and of session cleanup.
  */
 async function notifyCaptureTeardown(signedOut: AbortSignal): Promise<void> {
@@ -547,7 +595,7 @@ async function notifyCaptureTeardown(signedOut: AbortSignal): Promise<void> {
  * - `member`: the display-safe member summary when signed in, carrying only the opaque userId
  *
  * Invariants:
- * routeSessionStatus reads sessionStore.getToken() and, when signed out, awaits
+ * routeSessionStatus reads the verified user id through the serialized owner, which awaits
  * sessionStore.getExpired(): true returns `{ kind: "signedOut", reason: "expired" }`, while false
  * returns `{ kind: "signedOut" }`. Explicit sign-out clears the marker and startSession resets it.
  * The signed-in member summary contains only the opaque userId. No variant carries a name,
@@ -570,14 +618,14 @@ reconcile_cursor_example = '''
 # Reconcile Cursor Store
 
 Declares the narrow capture-reconcile view of the session store that background alarms receive: it
-reads and saves the last capture-reconcile cursor and the pending-capture mark in storage.session
+reads the last capture-reconcile cursor and the pending-capture mark in storage.session
 and nothing else. The bearer, its deadline and the expiry marker stay private to sessionStore, so
 alarm code resumes a bounded reconciliation after a wake without any path to the token, and
 ensureScheduledAlarms picks the one-minute cadence from the stored mark even when the alarm itself
 was lost. It keeps no copy of either value between calls and adds no storage key of its own.
 
 ## Provides
-- `reconcileCursorStore`: the reconcile cursor and pending-capture mark reads and writes, which
+- `reconcileCursorStore`: the reconcile cursor and pending-capture mark reads, which
   reach only those two values through sessionStore
 
 ## Architecture Layer: background
@@ -588,11 +636,11 @@ was lost. It keeps no copy of either value between calls and adds no storage key
 
 ## Team: Browser Extension Team
 
-Lifecycle: The store holds no state of its own: every call reads or writes storage.session
+Lifecycle: The store holds no state of its own: every call reads storage.session
 through sessionStore, so a cursor or mark saved before the worker stopped is the one the next wake
-reads, and expiry or explicit sign-out clears both with the rest of the session area. The capture
-send marks a capture pending when its response is lost and the reconcile clears the mark once the
-capture is finished or dropped; each then runs ensureScheduledAlarms to set the cadence.
+reads, and replacement, expiry or explicit sign-out clears both with the rest of storage.session.
+The sender marks a capture pending after a lost response. Reconciliation clears the mark when
+the capture finishes or is dropped. Each then runs ensureScheduledAlarms to set the cadence.
 
 Registrations:
 - None - the file registers no listener; captureReconcileAlarm and ensureScheduledAlarms call it
@@ -617,12 +665,10 @@ import { sessionStore } from "./sessionStore";
  *
  * Properties:
  * - `getReconcileCursor` reads the last stored cursor or resolves to undefined.
- * - `setReconcileCursor` saves the cursor from the latest bounded reconciliation operation.
  * - `isCapturePending` resolves true only while a stored mark says a capture awaits its outcome.
- * - `setCapturePending` stores or lifts that mark before ensureScheduledAlarms sets the cadence.
  *
  * Invariants:
- * All reads and writes use sessionStore. The alarm module receives only cursor operations and
+ * Writes go through backgroundSession.saveCaptureState with the original signal. The alarm
  * cannot read a token.
  *
  * Created_on: 5th-Nov-2026
@@ -636,9 +682,7 @@ import { sessionStore } from "./sessionStore";
  */
 export const reconcileCursorStore = {
   getReconcileCursor: (): Promise<string | undefined> => sessionStore.getReconcileCursor(),
-  setReconcileCursor: (cursor: string): Promise<void> => sessionStore.setReconcileCursor(cursor),
   isCapturePending: (): Promise<boolean> => sessionStore.getCapturePending(),
-  setCapturePending: (pending: boolean): Promise<void> => sessionStore.setCapturePending(pending),
 } as const;
 '''
 
@@ -745,8 +789,8 @@ capture starts from an empty map.
 ## Team: Browser Extension Team
 
 Lifecycle: The map lives only in the offscreen document or the background redactor and dies with
-it; this teardown runs inside sessionStore.clear on sign-out and expiry, and a host that already
-closed has nothing left to drop.
+it. Session replacement, sign-out and expiry call sessionStore.clear. A host that already closed
+has nothing left to drop.
 
 Registrations:
 - None - the file registers no listener; sessionStore.clear calls it during teardown

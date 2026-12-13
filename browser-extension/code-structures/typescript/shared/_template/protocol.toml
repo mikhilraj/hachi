@@ -64,6 +64,7 @@ body = '''
  * - `payload.text`: the validated plain text, at or below MAX_SELECTION_CHARS, which background
  *   redacts through the WASM host before leaving the browser
  * - `payload.loanId`: the generated branded loan id, already parsed before the request is sent
+ * - `payload.captureNonce`: the opaque nonce from the original capture.mount message
  * - `payload.idempotencyKey`: minted once per logical capture and reused on retry
  *
  * Invariants:
@@ -85,6 +86,7 @@ export type CaptureSendRequest = {
     readonly text: string;
     readonly loanId: LoanId;
     readonly idempotencyKey: string;
+    readonly captureNonce: string;
   };
 };
 '''
@@ -269,6 +271,7 @@ import type { LoanId } from "@{project}/generated-types";
  * - `payload.text`: the validated plain text, at or below MAX_SELECTION_CHARS, which background
  *   redacts through the WASM host before leaving the browser
  * - `payload.loanId`: the generated branded loan id, already parsed before the request is sent
+ * - `payload.captureNonce`: the opaque nonce from the original capture.mount message
  * - `payload.idempotencyKey`: minted once per logical capture and reused on retry
  *
  * Invariants:
@@ -290,6 +293,7 @@ export type CaptureSendRequest = {
     readonly text: string;
     readonly loanId: LoanId;
     readonly idempotencyKey: string;
+    readonly captureNonce: string;
   };
 };
 '''
@@ -654,6 +658,60 @@ export const operations = {
  * Related_tickets: N/A
  */
 export type OperationName = keyof typeof operations;
+'''
+
+capture_send_validator_example = '''
+// src/shared/protocol/validators/validateCaptureSend.ts
+import { MAX_SELECTION_CHARS } from "../../constants/pageLimitConstants";
+import { toExtensionError } from "../../errors/toExtensionError";
+import { validateLoansGet } from "./validateLoansGet";
+
+import type { ExtensionError } from "../../errors/ExtensionError";
+import type { CaptureSendRequest } from "../CaptureSendRequest";
+
+/** Rebuild the exact submission shape. The background alone can compare the mount nonce. */
+export function validateCaptureSend(
+  value: unknown,
+):
+  | { readonly kind: "valid"; readonly value: CaptureSendRequest["payload"] }
+  | { readonly kind: "invalid"; readonly error: ExtensionError } {
+  const invalid = {
+    kind: "invalid",
+    error: toExtensionError({ code: "VALIDATION_FAILED" }),
+  } as const;
+  if (
+    typeof value !== "object" ||
+    value === null ||
+    Array.isArray(value) ||
+    Reflect.ownKeys(value).length !== 4 ||
+    !Object.hasOwn(value, "text") ||
+    !Object.hasOwn(value, "loanId") ||
+    !Object.hasOwn(value, "idempotencyKey") ||
+    !Object.hasOwn(value, "captureNonce")
+  ) {
+    return invalid;
+  }
+  const { text, loanId, idempotencyKey, captureNonce } = value as Readonly<Record<string, unknown>>;
+  if (
+    typeof text !== "string" ||
+    text.length === 0 ||
+    typeof idempotencyKey !== "string" ||
+    idempotencyKey.trim() === "" ||
+    typeof captureNonce !== "string" ||
+    captureNonce.trim() === ""
+  ) {
+    return invalid;
+  }
+  if (text.length > MAX_SELECTION_CHARS) {
+    return { kind: "invalid", error: toExtensionError({ code: "PAGE_SELECTION_TOO_LARGE" }) };
+  }
+  const loan = validateLoansGet({ loanId });
+  if (loan.kind !== "valid") return invalid;
+  return {
+    kind: "valid",
+    value: { text, loanId: loan.value.loanId, idempotencyKey, captureNonce },
+  };
+}
 '''
 
 capture_start_validator_example = '''
@@ -1421,13 +1479,17 @@ export function onCaptureMount(
   };
 }
 
-/** Checks the background's mount message: the kind, a loan id and a supported locale only. */
+/** Checks the background's mount message: the kind, nonce, loan id and supported locale. */
 function isCaptureMountMessage(value: unknown): value is CaptureMountMessage {
   if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
   const message = value as Readonly<Record<string, unknown>>;
   return (
     Object.hasOwn(message, "kind") &&
+    Reflect.ownKeys(value).length === 4 &&
     message["kind"] === "capture.mount" &&
+    Object.hasOwn(message, "captureNonce") &&
+    typeof message["captureNonce"] === "string" &&
+    message["captureNonce"].trim() !== "" &&
     Object.hasOwn(message, "loanId") &&
     typeof message["loanId"] === "string" &&
     message["loanId"].length > 0 &&
