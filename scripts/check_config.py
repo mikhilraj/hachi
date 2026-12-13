@@ -6696,11 +6696,13 @@ def _decl_split_top(text, separator=",", *, expressions=False):
 
 
 def _decl_type_application_end(text, pos):
-    """A balanced type list in an expression cannot cross an assignment."""
+    """A balanced type list in an expression cannot cross an assignment or block boundary."""
     end = _decl_group_end(text, pos, 1)
     if end is None:
         return None
     args = text[pos + 1:end - 1]
+    if any(ch in args for ch in "{};\n"):
+        return None
     # A new argument label ends a comparison, but labels inside a tuple
     # belong to the type argument itself.
     if re.search(r"=(?!>)", args) or any(
@@ -7023,7 +7025,7 @@ def _decl_typescript_members(declaration, body):
     """Collect required interface signatures and public instance implementations."""
     interface = declaration.kind == "interface"
     field = re.compile(
-        r"\s*(?P<modifiers>(?:(?:public|private|protected|readonly|static|abstract|override|async|get)\s+)*)"
+        r"\s*(?P<modifiers>(?:(?:public|private|protected|readonly|static|abstract|override|async|get|accessor)\s+)*)"
         r"(?P<name>\w+)\s*(?P<optional>\??)!?\s*(?=[:(<=])"
     )
 
@@ -7055,6 +7057,7 @@ def _decl_typescript_members(declaration, body):
             callable_member = bool(re.search(
                 r"(?:^:|=)\s*(?:async\s+)?(?:<[^>]+>\s*)?(?:\([^)]*\)|\w+)\s*(?::[^=]+)?=>",
                 part[pos:],
+                re.S,
             ))
         member_kind = "method" if callable_member else "property"
         if interface:
@@ -7346,8 +7349,16 @@ def _decl_parse(code, lang):
                         declaration.members.add(field)
                         declaration.fields.add(field)
                         suffix = stripped[prop.end():]
-                        defaulted = "=" in suffix
-                        if not defaulted and "{" not in suffix:
+                        brace = suffix.find("{")
+                        head = suffix[:brace] if brace >= 0 else suffix
+                        defaulted = "=" in head
+                        observer = brace >= 0 and bool(
+                            re.search(
+                                rf"\b{binding}\s+{re.escape(field)}\s*:[^={{;]*\{{\s*(?:willSet|didSet)\b",
+                                body,
+                            )
+                        )
+                        if not defaulted and (brace < 0 or observer):
                             init_labels.append(field)
                             init_required.add(field)
                         elif defaulted and binding == "var":
@@ -8873,6 +8884,11 @@ def _decl_scan(ctx):
                     else:
                         implemented.update({(name, "method") for name in parent.funcs}
                                            - overridden.get(parent.name, set()))
+                        if snippet.lang == "typescript":
+                            # A class method can satisfy a callable property requirement
+                            # typed via an alias or call-signature interface.
+                            implemented.update({(name, "property") for name in parent.funcs}
+                                               - overridden.get(parent.name, set()))
                         implemented.update((name, "property") for name in parent.fields)
                         implemented.update((name, "static property") for name in parent.statics)
                 for protocol in _decl_ancestors(declaration.bases, types):
@@ -9019,7 +9035,7 @@ def _decl_scan(ctx):
                     key = (type_name, member)
                     pos = _decl_after_type_params(cleaned, access.end())
                     if pos is not None and cleaned.startswith(("(", "{"), pos) and (
-                        any(key in kotlin_extensions[dep] for dep in vis_targets)
+                        any(key in kotlin_extensions.get(dep, ()) for dep in vis_targets)
                         or key in private_extensions.get(snippet.file, ())
                         or any(a <= access.start() < b for a, b in local_extensions.get((snippet, key), ()))
                     ):

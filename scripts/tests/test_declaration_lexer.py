@@ -2677,5 +2677,102 @@ class StrictToml10Tests(unittest.TestCase):
                          [(3, check_config.TOML10_TRAILING)])
 
 
+class DeclRegressionGuardTests(unittest.TestCase):
+    def _scan_one(self, lang, target, code, extra_targets=None):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target_rows = [
+                f'[targets.{target}]\nstatus = "active"\nlanguages = ["{lang}"]\nroots = ["src/"]\n'
+            ]
+            edges_lines = []
+            for extra, (status, extra_lang) in (extra_targets or {}).items():
+                target_rows.append(
+                    f'[targets.{extra}]\nstatus = "{status}"\nlanguages = ["{extra_lang}"]\nroots = ["{extra}/"]\n'
+                )
+            if extra_targets:
+                deps = ", ".join(f'"{k}"' for k in extra_targets)
+                edges_lines.append(f'{target} = [{deps}]')
+            (root / "_cross_target/folder-structures").mkdir(parents=True)
+            (root / "_cross_target/folder-structures/repo.toml").write_text(
+                "\n".join(target_rows), encoding="utf-8"
+            )
+            (root / "_cross_target/design-rules/organization").mkdir(parents=True)
+            (root / "_cross_target/design-rules/organization/target-dependencies.toml").write_text(
+                "[edges]\n" + "\n".join(edges_lines) + "\n", encoding="utf-8"
+            )
+            (root / check_config.DECLARATIONS_ALLOW_FILE).parent.mkdir(parents=True, exist_ok=True)
+            (root / check_config.DECLARATIONS_ALLOW_FILE).write_text("", encoding="utf-8")
+            p = root / target / "code-structures" / lang / "sample.toml"
+            p.parent.mkdir(parents=True)
+            p.write_text(f'body = """\n{code}\n"""\n', encoding="utf-8")
+            return check_config._decl_scan(check_config.Context(root, stack_root=root))
+
+    def test_comparison_in_class_body_does_not_hide_later_members(self):
+        kt = """interface Reader { fun read(): Int }
+class Gauge(val level: Int) : Reader {
+    private val isLow = level < 10
+    fun check(): Boolean { return level > 0 }
+    override fun read() = level
+}
+fun use(g: Gauge) { g.check(); g.read() }"""
+        findings, _ = self._scan_one("kotlin", "kotlin-app", kt)
+        self.assertEqual([f for f in findings if f["kind"] in ("K2", "K3")], [])
+
+        ts = """interface Resettable { read(): number; reset(): void }
+class Counter implements Resettable {
+    ok = a < b
+    read() { return x > 1 ? 1 : 2 }
+    reset() {}
+}"""
+        findings, _ = self._scan_one("typescript", "react-web", ts)
+        self.assertEqual([f for f in findings if f["kind"] == "K2"], [])
+
+    def test_typescript_callable_property_aliases_and_accessor_satisfy_interface(self):
+        ts = """type ReadFn = () => string
+interface Fn { (): string }
+interface Handler<T> { (value: T): void }
+interface Spec {
+    read: ReadFn
+    onChange: Handler<string>
+    invoke: Fn
+    lazy: (x: number)
+        => number
+    size: number
+}
+class Impl implements Spec {
+    accessor size = 1
+    read() { return "ok" }
+    onChange(value: string) {}
+    invoke() { return "ok" }
+    lazy(x: number) { return x }
+}"""
+        findings, _ = self._scan_one("typescript", "react-web", ts)
+        self.assertEqual([f for f in findings if f["kind"] == "K2"], [])
+
+    def test_swift_observed_properties_stay_in_memberwise_init(self):
+        sw = """struct BoxA {
+    var size: Int {
+        didSet { }
+    }
+    var other: Int
+}
+struct BoxB {
+    var size: Int { willSet { } }
+    var other: Int
+}
+let a = BoxA(size: 2, other: 4)
+let b = BoxB(size: 2, other: 4)"""
+        findings, _ = self._scan_one("swift", "swift-app", sw)
+        self.assertEqual([f for f in findings if f["kind"] == "K3"], [])
+
+    def test_kotlin_member_call_with_later_dependency_target_does_not_crash(self):
+        kt = """class Box(val value: Int)
+fun use(b: Box) { b.value }"""
+        findings, _ = self._scan_one(
+            "kotlin", "kotlin-app", kt, extra_targets={"graphics": ("later", "kotlin")}
+        )
+        self.assertEqual([f for f in findings if f["kind"] == "K3"], [])
+
+
 if __name__ == "__main__":
     unittest.main()
