@@ -5,7 +5,7 @@
 [metadata]
 category = "handles"
 layer = "abi"
-description = "The lifetime unit of the C ABI: one opaque typedef per object with the struct tag equal to the typedef name, plus the lifecycle three new, shutdown and free. A host creates the handle with new, installs callbacks, uses the object verbs, calls shutdown and finally free. After shutdown every other status-returning call that passes its re-entry, NULL and UTF-8 checks (argument-validation.toml [validation_order] Steps 0-2) answers SHUT_DOWN; shutdown itself is idempotent and answers OK. free is void and NULL-safe: called outside a callback it closes admission and returns only when every admitted callback has returned, so the host's user_data is safe to retire; called from a callback on the delivering thread it is deferred."
+description = "The lifetime unit of the C ABI: one opaque typedef per object with the struct tag equal to the typedef name, plus the lifecycle three new, shutdown and free. A host creates the handle with new, installs callbacks, uses the object verbs, calls shutdown and finally free. After shutdown every other status-returning call that passes its re-entry, NULL and UTF-8 checks (argument-validation.toml [validation_order] Steps 0-2) answers SHUT_DOWN; shutdown itself is idempotent and answers OK. free is void and NULL-safe: called outside a callback it closes admission and returns only when all admitted callbacks have drained, so the host's user_data is safe to retire; called from a callback on the delivering thread it is deferred."
 c_kind = "opaque_typedef"
 
 [formatting]
@@ -29,9 +29,9 @@ opaque_rule = "The struct is declared and never defined in the header: a host ca
 one_live = "One live handle per process: a second new answers CONFLICT and creates no partial object."
 after_shutdown = "After shutdown every other status-returning call answers SHUT_DOWN once Steps 0-2 of the validation order pass; until then a re-entrant call still answers CONFLICT, a NULL required pointer NULL_POINTER and a malformed view INVALID_UTF8. shutdown itself is idempotent and answers OK; free remains legal and required."
 free_null = "free(NULL) is a no-op; double free is undefined and documented."
-free_quiescence = "Called outside the delivering callback, free keeps admission closed and waits, with no timeout, for every admitted callback to return before it releases the handle and returns (c-abi-contract.toml [handles] free_external). CALLBACK_TIMEOUT_MS never bounds this wait: it expires one request's reply, and a late call is still in flight until it returns."
+free_quiescence = "Called outside the delivering callback, free keeps admission closed and waits, with no timeout, for all admitted callbacks to drain before it releases the handle and returns (c-abi-contract.toml [handles] free_external). The drain includes the copy or final discard of each response after host return. CALLBACK_TIMEOUT_MS bounds only the wait for one reply."
 registration_serialised = "Changes to the callback registration are serialised per handle; once free has started closing the handle, a concurrent set_callbacks cannot publish a table or reopen admission (c-abi-contract.toml [handles] drain)."
-free_deferral = "Called from a callback on the delivering thread, free closes admission, marks the handle for release and returns immediately; the library releases the handle once that callback and all other admitted callbacks return, and the host keeps user_data alive through the last callback return (c-abi-contract.toml [handles] free_from_callback)."
+free_deferral = "Called from a callback on the delivering thread, free closes admission, marks the handle for release and returns immediately; the library releases the handle after the full drain, and the host keeps user_data alive through that drain (c-abi-contract.toml [handles] free_from_callback)."
 shutdown_no_quiescence = "shutdown stops the sdk and starts no new callback after OK, but it is not a drain: a callback admitted earlier may still be returning, so user_data stays valid until free completes."
 
 [qualifiers]
@@ -48,7 +48,7 @@ config = "The config struct is {c_prefix}_core_config_t, rendered by the vocabul
 [functions]
 new = "Creates the handle from a validated config; writes *out only on OK."
 shutdown = "Stops the sdk so no new callback starts; idempotent (a second call answers OK), while every other status-returning call that passes its re-entry, NULL and UTF-8 checks answers SHUT_DOWN. It does not promise that an admitted callback has returned."
-free = "Closes admission, waits for every admitted callback to return, then releases the handle; NULL-safe; from the delivering thread it marks the handle and returns at once."
+free = "Closes admission, waits for all admitted callbacks to drain, then releases the handle; NULL-safe; from the delivering thread it marks the handle and returns at once."
 
 [includes]
 system = []
@@ -113,10 +113,9 @@ output_example = """/* {c_prefix}_core_config_t is declared by the vocabulary gr
  * - {c_prefix}_core_new: creates the handle from a {c_prefix}_core_config_t
  * - {c_prefix}_core_shutdown: stops the sdk (idempotent); every other later call that passes
  *   its re-entry, NULL-pointer and UTF-8 checks answers {C_PREFIX}_STATUS_SHUT_DOWN
- * - {c_prefix}_core_free: waits for admitted callbacks to return, then releases the handle; a
- *   no-op for NULL. Called from a callback on the delivering thread it returns at once and the
- *   release stays pending until the last admitted callback returns, so that return is not
- *   permission to retire user_data
+ * - {c_prefix}_core_free: drains callbacks and releases the handle. NULL is a no-op. From the
+ *   delivering callback it returns at once and defers release. Keep user_data alive through
+ *   the full drain, including the copy or final discard of any host-owned response.
  * @note Ownership: The library allocates the handle in {c_prefix}_core_new and only
  * {c_prefix}_core_free releases it; the host never frees the pointer itself or uses it after free.
  * @note Thread-safety: Internally synchronised and callable from any thread without a host lock;
@@ -217,7 +216,7 @@ typedef struct {c_prefix}_core_t {c_prefix}_core_t;
  * @note Thread-safety: Callable from any thread without a host lock; re-entry from a callback on
  * the delivering thread answers {C_PREFIX}_STATUS_CONFLICT.
  * @note Blocking: Returns once the sdk's own work has stopped and never waits on the network; it
- * is free, not shutdown, that waits for admitted callbacks to return.
+ * is free, not shutdown, that waits for the full callback drain.
  * @note Panic-safety: The body is wrapped in catch_unwind; a panic is reported as
  * {C_PREFIX}_STATUS_PANIC and never unwinds across the boundary.
  * @since {sdk_version}
@@ -232,27 +231,26 @@ typedef struct {c_prefix}_core_t {c_prefix}_core_t;
 /**
  * @brief Releases the handle and everything it owns.
  *
- * Closes callback admission, waits for every callback already admitted to return and then
- * releases the allocation made by {c_prefix}_core_new. When free returns no callback is executing
- * and none will start, so the host may retire its user_data. A NULL handle is a no-op. The one
- * exception is a call from a callback on the delivering thread, which cannot wait on itself: it
- * closes admission, marks the handle for release and returns at once, and the library releases
- * the handle once that callback and every other admitted callback has returned.
+ * Closes callback admission and drains all admitted callbacks before releasing the allocation
+ * made by {c_prefix}_core_new. The drain includes the copy or final discard of each host-owned
+ * response after the callback returns. Keep user_data valid until the drain completes. A NULL
+ * handle is a no-op. From the delivering callback, free closes admission, marks the handle for
+ * release and returns at once. The library releases the handle after the full drain.
  *
  * @param[in]  core     The core handle.
  * @return None (void): free cannot fail, and a NULL handle is a no-op.
  * @note Pre: core is NULL, a live handle, or a shut-down handle; the host does not touch it
  *      afterwards.
  * @note Post: Called outside a callback: the handle is released and no callback is executing or
- *       will start. Called from a callback: the release is pending until the last admitted
- *       callback returns, and user_data must stay valid until then.
+ *       will start. From the delivering callback, release is deferred until the full drain.
+ *       Keep user_data valid until then.
  * @note Side effects:
  * Frees the handle and its owned resources; a deferred release completes on an sdk thread.
  * @note Ownership: free is the only function that releases the handle; free(NULL) is a no-op and
  * double free is undefined.
  * @note Thread-safety: Callable from any thread without a host lock; from the delivering thread the
  * release is deferred, never refused.
- * @note Blocking: Waits, with no timeout, until every admitted callback has returned; a host
+ * @note Blocking: Waits, with no timeout, until all admitted callbacks have drained; a host
  * callback that never returns blocks free. CALLBACK_TIMEOUT_MS does not bound this wait.
  * @note Panic-safety: The body is wrapped in catch_unwind; a panic is caught and cannot cross the
  * boundary.
@@ -271,7 +269,7 @@ check = """
 ✅ new takes const {c_prefix}_core_config_t * and {c_prefix}_core_t **out; *out only on OK?
 ✅ Every declaration carries {C_PREFIX}_API and {C_PREFIX}_CALL; shutdown returns a status with {C_PREFIX}_MUST_USE; free is void and NULL-safe?
 ✅ After shutdown every other status-returning call answers SHUT_DOWN once its re-entry, NULL and UTF-8 checks pass (those statuses come first), a second shutdown is idempotent (OK), and free is still legal?
-✅ An external free returns only when every admitted callback has returned, with no timeout; the delivering-thread deferral is the one documented exception?
+✅ An external free returns only when all admitted callbacks have drained, with no timeout; the delivering-thread deferral is the one documented exception?
 ✅ No drain is described as bounded by CALLBACK_TIMEOUT_MS, and shutdown is not described as a drain?
 ✅ The handle parameter is named core (L-112), never `handle`; no function takes a handle by value?
 ✅ @since {sdk_version} on every declaration; no stakeholder line?

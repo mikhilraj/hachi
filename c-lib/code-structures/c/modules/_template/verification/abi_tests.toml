@@ -6,7 +6,7 @@
 [metadata]
 category = "abi_tests"
 layer = "verification"
-description = "One C test executable per file: static test functions, each one concern, called from main by {C_PREFIX}_RUN, with the header-only harness counting every failure. The file tests the public header against lib{project}_core on a CI host with no device and no backend: NULL_POINTER on every pointer parameter, INVALID_UTF8 on every view with the exact error detail, NOT_FOUND for an unknown run, CONFLICT for a second live core, SHUT_DOWN after shutdown, every callback-table shape, and the fixed cases of the singleton tests. All five files of the fixed set have a complete body here. Only the @file block is required; static test functions and main are exempt from item blocks."
+description = "One C test executable per file: static test functions, each one concern, called from main by {C_PREFIX}_RUN, with the header-only harness counting every failure. The file tests the public header against lib{project}_core on a CI host with no device and no backend: NULL_POINTER on every required pointer, INVALID_UTF8 on every string view the call reads with the exact error detail, NOT_FOUND for an unknown run, CONFLICT for a second live core, SHUT_DOWN after shutdown, every callback-table shape, and the fixed cases of the singleton tests. All five files of the fixed set have a complete body here. Only the @file block is required; static test functions and main are exempt from item blocks."
 c_kind = "test_file"
 
 [formatting]
@@ -51,7 +51,7 @@ not_applicable = "A test file has no fields; its fixtures are local values."
 
 [functions]
 main = "Runs every static test function once with {C_PREFIX}_RUN and returns {C_PREFIX}_TEST_EXIT()."
-tests = "One static function per concern: lifecycle, the second live core, the callback-table shapes, the log levels, the local command, every verb's NULL/UTF-8 refusals with their detail, every config view's nonempty NULL refusal, the unknown run, shutdown, the status table, the buffers, the version or the layout."
+tests = "One static function per concern: lifecycle, the second live core, the callback-table shapes, the log levels, the local command, every verb's NULL/UTF-8 refusals with their detail, each unconditional config view's nonempty NULL refusal, the ignored production base_url, the unknown run, shutdown, the status table, the buffers, the version or the layout."
 fill_config = "test_core.c only: fills a synthetic {c_prefix}_core_config_t over the data directory and an all-zero key."
 fill_env = "test_core.c only: copies one {PROJECT}_* environment variable into caller-owned storage at once: getenv_s on MSVC (where /WX makes getenv C4996) and getenv plus an immediate copy elsewhere, so no later lookup can overwrite it (C11 7.22.4.6)."
 init_core = "test_core.c only: reads {PROJECT}_DATA_DIR through fill_env, creates the core and asserts OK; returns NULL after recording the failure."
@@ -115,6 +115,7 @@ output_example = '''/**
  * - Config: every unconditional string view rejected when it is not valid UTF-8, and each
  *   unconditional view, database_key included, refused with NULL_POINTER when its pointer is NULL
  *   and its length positive, with *out still at its sentinel
+ * - PRODUCTION ignores base_url even with malformed UTF-8 or a nonempty NULL view
  *
  * @par Fixtures
  * - config: a synthetic {c_prefix}_core_config_t pointing at the fresh data directory CTest
@@ -367,7 +368,6 @@ static void test_config_invalid_utf8(void) {
         {C_PREFIX}_ASSERT_TRUE(core == unwritten_core);
         expect_detail("VALIDATION_FAILED", field_names[i]);
     }
-    // base_url is read only for LOCAL, which a release build refuses; it is not exercised here.
 }
 
 static void test_config_null_views(void) {
@@ -405,6 +405,31 @@ static void test_config_null_views(void) {
     {C_PREFIX}_ASSERT_STATUS({C_PREFIX}_STATUS_NULL_POINTER,
                              {c_prefix}_core_new(&config, &core));
     {C_PREFIX}_ASSERT_TRUE(core == unwritten_core);
+}
+
+static void test_production_ignores_base_url(void) {
+    static const uint8_t bad[] = {0xFFU};
+    static const {c_prefix}_str_t urls[] = {{bad, sizeof bad}, {NULL, 1U}};
+    char dir[TEST_ENV_CAP] = {0};
+    const uint8_t key[TEST_KEY_BYTES] = {0};
+    {c_prefix}_core_config_t config;
+    size_t i;
+    int have_dir = fill_env("{PROJECT}_DATA_DIR", dir, sizeof dir);
+
+    {C_PREFIX}_ASSERT_TRUE(have_dir);
+    if (have_dir == 0) {
+        return;
+    }
+    // Only LOCAL reads base_url. The production config skips both pointer and UTF-8 checks.
+    fill_config(&config, dir, key);
+    for (i = 0; i < sizeof urls / sizeof urls[0]; i++) {
+        {c_prefix}_core_t *core = NULL;
+
+        config.base_url = urls[i];
+        {C_PREFIX}_ASSERT_STATUS({C_PREFIX}_STATUS_OK, {c_prefix}_core_new(&config, &core));
+        {C_PREFIX}_ASSERT_NOT_NULL(core);
+        {c_prefix}_core_free(core);
+    }
 }
 
 static void test_set_callbacks_shapes(void) {
@@ -604,6 +629,7 @@ int main(void) {
     {C_PREFIX}_RUN(test_second_core_conflict);
     {C_PREFIX}_RUN(test_config_invalid_utf8);
     {C_PREFIX}_RUN(test_config_null_views);
+    {C_PREFIX}_RUN(test_production_ignores_base_url);
     {C_PREFIX}_RUN(test_set_callbacks_shapes);
     {C_PREFIX}_RUN(test_log_levels);
     {C_PREFIX}_RUN(test_local_command);
@@ -1037,8 +1063,9 @@ test_layout = '''/**
  * - Pointer-free: the id (16), money (16, currency at 8), the timestamp and the status
  * - Pointer-bearing: the views and the buffer (2 words), the error detail (4 words)
  * - Member offsets: every named member of the views, the buffer, the detail, money, the event,
- *   the log record, the screenshot, the action and the config, largest-first with no interior
- *   padding, so swapping two members of one type (language and device_class) fails the build
+ *   the log record, the action and the config, largest-first with no interior padding
+ * - The published {c_prefix}_screenshot_t layout is the exception to largest-first ordering.
+ *   Its width, height, stride and format occupy 16 bytes, followed immediately by pixels.
  * - Callbacks table: six pointer-sized members, each offset pinned, so swapping two members
  *   fails the build although the size is unchanged
  * - Trailing padding: the whole sizes of the event, the log record, the action and the config,
@@ -1172,6 +1199,7 @@ _Static_assert(offsetof({c_prefix}_log_record_t, duration_ms) == 48 + 14 * sizeo
 _Static_assert(offsetof({c_prefix}_log_record_t, level) == 56 + 14 * sizeof(size_t), "log.level");
 _Static_assert(offsetof({c_prefix}_log_record_t, step_index) == 60 + 14 * sizeof(size_t),
                "log.step_index");
+// The published screenshot layout places the pixel view after four 32-bit fields.
 _Static_assert(offsetof({c_prefix}_screenshot_t, width) == 0, "screenshot.width");
 _Static_assert(offsetof({c_prefix}_screenshot_t, height) == 4, "screenshot.height");
 _Static_assert(offsetof({c_prefix}_screenshot_t, stride) == 8, "screenshot.stride");
@@ -1246,7 +1274,8 @@ check = """
 ✅ One executable per file, with main calling {C_PREFIX}_RUN and returning {C_PREFIX}_TEST_EXIT()?
 ✅ Only the @file block is present; static tests and main carry no item block?
 ✅ Includes: <{project}_core.h>, "{c_prefix}_test.h", then system headers; no <assert.h>, no <dlfcn.h>?
-✅ NULL_POINTER on every pointer parameter (a non-empty view with a NULL pointer included), INVALID_UTF8 on every view, SHUT_DOWN after shutdown (the callback setter included), and NULL_POINTER and INVALID_UTF8 still first on a shut-down handle?
+✅ NULL_POINTER on every required pointer (including nonempty NULL views the call reads), INVALID_UTF8 on every string view the call reads, SHUT_DOWN after shutdown (the callback setter included), and NULL_POINTER and INVALID_UTF8 still first on a shut-down handle?
+✅ Does core_new succeed in PRODUCTION with malformed UTF-8 in base_url and again with {NULL, 1}? Does the test free each handle before creating another?
 ✅ Each unconditional config view, database_key included, tried as {NULL, N>0} and refused with NULL_POINTER while *out keeps its sentinel?
 ✅ {PROJECT}_DATA_DIR copied into caller-owned storage by fill_env at once: getenv_s on MSVC (no C4996 under /WX), getenv plus an immediate copy elsewhere?
 ✅ The exact error detail (registry code and field) after INVALID_UTF8, the unknown run, the second live core and every SHUT_DOWN refusal, each read at once before the next call can overwrite it?

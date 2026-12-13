@@ -83,7 +83,7 @@ return = "{c_prefix}_status_t: OK or a status that maps to a variant of the prod
 out_view = "`{c_prefix}_bytes_t *out_tree`, `{c_prefix}_screenshot_t *out`, `{c_prefix}_action_outcome_t *out`; host-owned, kept valid when the callback returns and until the library's next call into the same member, copied by the library at once on return"
 null_member = "answers {C_PREFIX}_STATUS_UNSUPPORTED; for take_screenshot the core falls back to tree-only observation"
 status_mapping = "the contract's mapping (OK reads the view; UNAUTHORIZED, UNSUPPORTED, UNAVAILABLE, INTERNAL and every other status) is c-abi-contract [callbacks.status_mapping]'s; this file cites it and does not restate it"
-deadline = "every member returns within CALLBACK_TIMEOUT_MS; a late result is discarded and the library records TimedOut, so a host never returns a timeout status itself; the late call is still in flight until the host function returns"
+deadline = "every member returns within CALLBACK_TIMEOUT_MS; a late result is discarded and the library records TimedOut, so a host never returns a timeout status itself; the late invocation stays in flight through return and discard"
 perform_request = "`*action` is library-owned until the callback returns; the host does not retain it"
 
 # ============================================================
@@ -102,12 +102,12 @@ doxygen = "every typedef's block carries `@note Deadline:` naming the constant"
 # ============================================================
 
 [registration]
-set_callbacks = "called from a callback on the delivering thread it answers {C_PREFIX}_STATUS_CONFLICT with REENTRANT_CALL before changing admission or the table; otherwise it closes callback admission, waits for the callbacks already admitted under the previous table to return, then publishes the copy (or clears for NULL), reopens admission and returns OK. The host must finish initializing user_data before the call: once the copy is published and admission reopens, an sdk thread may invoke a callback before set_callbacks returns"
+set_callbacks = "called from a callback on the delivering thread it answers {C_PREFIX}_STATUS_CONFLICT with REENTRANT_CALL before changing admission or the table; otherwise it closes callback admission, waits for the previous table to drain, then publishes the copy (or clears for NULL), reopens admission and returns OK. The host must finish initializing user_data before the call: once the copy is published and admission reopens, an sdk thread may invoke a callback before set_callbacks returns"
 drain_timeout = "on a drain timeout set_callbacks returns {C_PREFIX}_STATUS_UNAVAILABLE with DEVICE_UNAVAILABLE, leaves the previous table installed and restores its admission; the proposed callbacks and user_data are never used on failure (c-abi-contract.toml [handles] replace_or_clear)"
 serialised = "changes to the registration are serialised per handle; once `_free` has started closing the handle, a concurrent `set_callbacks` cannot publish a table or reopen admission (c-abi-contract.toml [handles] drain)"
-in_flight = "a callback remains in flight until the host function actually returns, even if its request/response deadline has expired"
-free_external = "called outside the delivering callback, `_free` keeps admission closed and waits, with no timeout, for every admitted callback to return before it releases the handle and returns to the host"
-free_from_callback = "`_free` is void: from the delivering thread it closes admission, marks the handle for release and returns immediately; the library releases the handle once that callback and all other admitted callbacks return, and the host keeps user_data alive through the last callback return"
+in_flight = "Each callback is in flight from admission through host return. A request/response invocation stays in flight until the library finishes copying the host-owned view and its referenced bytes or finally discards the result without further access, even after a timeout. Until then the library cannot call the same member again on that handle or complete a drain for replacement, clear or `_free`. The table and `user_data` stay live."
+free_external = "called outside the delivering callback, `_free` keeps admission closed and waits, with no timeout, for all admitted callbacks to drain before it releases the handle and returns to the host"
+free_from_callback = "`_free` is void: from the delivering thread it closes admission, marks the handle for release and returns immediately; the host keeps user_data alive until all admitted callbacks have drained and the library releases the handle"
 user_data_lifetime = "the host keeps the previous user_data valid until a successful replacement, a successful clear or a completed free; shutdown is not a drain and retires nothing"
 reentry = "any other call on a handle from the delivering thread while a callback is executing is re-entry and is refused with {C_PREFIX}_STATUS_CONFLICT; there is no legal-inside-a-callback list"
 another_thread = "a host that must call the sdk in response to a callback does so from another thread"
@@ -131,7 +131,7 @@ check = """
 ✅ any member may be NULL; every member returns within CALLBACK_TIMEOUT_MS
 ✅ set_callbacks from the delivering thread answers CONFLICT and changes nothing
 ✅ set_callbacks closes admission, drains, then publishes; UNAVAILABLE on a drain timeout leaves the previous table installed
-✅ an external _free returns only after every admitted callback has returned; no timeout
+✅ an external _free waits for the full drain, including response copies and discards, without a timeout
 ✅ _free from the delivering thread is deferred; any other re-entry answers CONFLICT
 ✅ user_data stays valid until a successful replacement or clear, or a completed free
 ✅ the handle-free functions are not re-entry
@@ -156,7 +156,8 @@ static void {C_PREFIX}_CALL on_event(void *user_data, const {c_prefix}_agent_eve
     }
 }
 
-/* ✅ request/response: a status and a host-owned out view, copied on return. */
+/* The library copies host->tree_json on return. Until the copy or final discard finishes,
+ * another read_screen cannot start on this handle and the table cannot drain. */
 static {c_prefix}_status_t {C_PREFIX}_CALL read_screen(void *user_data,
                                                        {c_prefix}_bytes_t *out_tree) {
     struct host *host = user_data;
@@ -181,7 +182,7 @@ if (status == {C_PREFIX}_STATUS_OK) {
 }
 status = {c_prefix}_core_set_callbacks(core, NULL);   // clears, after the old table drained
 if (status == {C_PREFIX}_STATUS_OK) {
-    // no member of the old table is executing or will be called: `host` may be retired
+    // All views were copied or discarded. It is safe to retire host.tree_json and host.
 } else {
     // report the failure; nothing changed, the old table is still installed and `host` in use
 }

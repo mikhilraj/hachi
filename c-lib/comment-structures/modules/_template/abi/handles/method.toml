@@ -29,7 +29,7 @@ functions = ["{c_prefix}_core_new (new)", "{c_prefix}_core_shutdown (shutdown)",
 handle_parameter = "The handle parameter is named after the object: '{c_prefix}_{object}_t *{object}', which is '{c_prefix}_core_t *core' for the one object the ABI exposes (L-112)."
 handle_doc_line = "@param[in]  core     The core handle."
 free_exception = "free is void and has no status: its block carries no @return status and no @retval; the @return section says 'None (void).'"
-quiescence = "free called outside a callback closes admission and returns only when every admitted callback has returned, with no timeout; free called from a callback on the delivering thread closes admission, marks the handle for release and returns at once (c-abi-contract.toml [handles] free_external, free_from_callback). shutdown is not a drain. No section of this template bounds a drain by CALLBACK_TIMEOUT_MS: that constant expires one request's reply, and a late host call stays in flight until it returns."
+quiescence = "free called outside a callback closes admission and returns only when all admitted callbacks have drained, with no timeout; free called from a callback on the delivering thread closes admission, marks the handle for release and returns at once (c-abi-contract.toml [handles] free_external, free_from_callback). shutdown is not a drain. No section of this template bounds a drain by CALLBACK_TIMEOUT_MS: that constant expires one request's reply, and a late call stays in flight through host return and final discard."
 authored_in = "In shared-cabi-presentation, the seven doc-line kinds of c-abi-contract.toml [generation] and the untagged Purpose paragraph after @brief are /// lines. Every pub unsafe extern \"C\" fn also carries its # Safety section in /// lines after @since, as required by clippy::missing_safety_doc. cbindgen copies these lines into the header. Stakeholder lines stay in the Rust non-doc block."
 
 # Section 1: Purpose
@@ -39,7 +39,7 @@ name = "Purpose"
 required = true
 type = "text"
 tag = "@brief"
-description = "One sentence naming the lifecycle step, then one detailed paragraph of at least 40 words. For new: what the config carries, the validation order the library judges (re-entry, NULL, UTF-8, then that exactly one live handle is allowed, and only then general range and length validation, so the live-handle check precedes that general validation), that base_url is read and validated only when environment is LOCAL and ignored otherwise, that database_key is a byte view excluded from UTF-8 validation unlike the string views, and what the host does with the out pointer. For shutdown: what stops, that no new callback starts afterwards while an admitted one may still be returning, which calls answer SHUT_DOWN, and that free is still required. For free: that it closes admission, waits for every admitted callback to return and then releases the allocation, with the delivering-thread deferral as the one exception. The paragraph is untagged text directly after @brief and reaches the header."
+description = "One sentence naming the lifecycle step, then one detailed paragraph of at least 40 words. For new: what the config carries, the validation order the library judges (re-entry, NULL, UTF-8, then that exactly one live handle is allowed, and only then general range and length validation, so the live-handle check precedes that general validation), that base_url is read and validated only when environment is LOCAL and ignored otherwise, that database_key is a byte view excluded from UTF-8 validation unlike the string views, and what the host does with the out pointer. For shutdown: what stops, that no new callback starts afterwards while an admitted one may still be returning, which calls answer SHUT_DOWN, and that free is still required. For free: that it closes admission, waits for all admitted callbacks to drain and then releases the allocation, with the delivering-thread deferral as the one exception. The paragraph is untagged text directly after @brief and reaches the header."
 validation = "min_length:40"
 example = """@brief Creates the core handle from a validated configuration.
  *
@@ -153,7 +153,7 @@ name = "Postconditions"
 required = false
 type = "text"
 tag = "@note Post:"
-description = "What holds on return, per status. For new: on OK exactly one live handle exists and *out owns it; on failure no new handle was created, *out is left unwritten and any already-live handle stays live (a second creation answers CONFLICT while the original remains). For shutdown: on OK no new callback starts, a repeat shutdown is idempotent and answers OK, every other status-returning call that passes its re-entry, NULL and UTF-8 checks answers SHUT_DOWN, and user_data stays valid until free completes. For free called outside a callback: the handle is released and no callback is executing or will start (or NULL was a no-op). For free called from a callback: the release is pending until the last admitted callback returns."
+description = "What holds on return, per status. For new: on OK exactly one live handle exists and *out owns it; on failure no new handle was created, *out is left unwritten and any already-live handle stays live (a second creation answers CONFLICT while the original remains). For shutdown: on OK no new callback starts, a repeat shutdown is idempotent and answers OK, every other status-returning call that passes its re-entry, NULL and UTF-8 checks answers SHUT_DOWN, and user_data stays valid until free completes. For free called outside a callback: the handle is released and no callback is executing or will start (or NULL was a no-op). For free called from a callback: release is pending until all admitted callbacks drain, including the copy or final discard of each response."
 allow_none = true
 none_meaning = "No postcondition beyond the return value."
 example = "On {C_PREFIX}_STATUS_OK exactly one live handle exists and *out is the only way to reach it; on failure no handle was created, *out is unwritten and any existing handle stays live."
@@ -199,9 +199,9 @@ name = "Blocking"
 required = true
 type = "text"
 tag = "@note Blocking:"
-description = "The blocking promise: new and shutdown use local state only and never wait on the network, a backend or a model. shutdown does not wait for an admitted host callback; say that free does. free waits, with no timeout, until every admitted callback has returned, so a host callback that never returns blocks it; say so instead of claiming 'never blocks', and say that CALLBACK_TIMEOUT_MS does not bound the wait. Never describe a drain as a five-second wait."
+description = "new and shutdown use local state only and never wait for network or backend work. shutdown does not wait for callbacks. An external free waits without a timeout for all admitted callbacks to drain, including response copies and discards. A host callback that never returns blocks it. CALLBACK_TIMEOUT_MS bounds only the wait for a reply."
 validation = "min_length:12"
-example = "@note Blocking: Returns in bounded time and never waits on the network. free is the exception: it waits, with no timeout, until every admitted callback has returned."
+example = "@note Blocking: An external free waits without a timeout for all admitted callbacks to drain, including the copy or final discard of each response."
 
 # Section 13: Panic Safety
 [[sections]]
@@ -347,7 +347,7 @@ complete_shutdown = """/**
  * @note Thread-safety: Callable from any thread without a host lock; re-entry from the delivering
  * thread answers {C_PREFIX}_STATUS_CONFLICT.
  * @note Blocking: Returns once the sdk's own work has stopped and never waits on the network; it
- * is free, not shutdown, that waits for admitted callbacks to return.
+ * is free, not shutdown, that waits for the full callback drain.
  * @note Panic-safety: The body is wrapped in catch_unwind; a panic is reported as
  * {C_PREFIX}_STATUS_PANIC and never unwinds across the boundary.
  * @since {sdk_version}
@@ -362,22 +362,20 @@ complete_shutdown = """/**
 complete_free = """/**
  * @brief Releases the handle and everything it owns.
  *
- * Closes callback admission, waits for every callback already admitted to return and then
- * releases the allocation made by {c_prefix}_core_new. When free returns no callback is executing
- * and none will start, so the host may retire its user_data. A NULL handle is a no-op. The one
- * exception is a call from a callback on the delivering thread, which cannot wait on itself: it
- * closes admission, marks the handle for release and returns at once, and the library releases
- * the handle once that callback and every other admitted callback has returned; the host must
- * still treat the handle as gone when free returns.
+ * Closes callback admission and drains all admitted callbacks before releasing the allocation
+ * made by {c_prefix}_core_new. The drain includes the copy or final discard of each host-owned
+ * response after the callback returns. Keep user_data valid until the drain completes. A NULL
+ * handle is a no-op. From the delivering callback, free closes admission, marks the handle for
+ * release and returns at once. The library releases the handle after the full drain. The host
+ * must stop using the handle when free returns.
  *
  * @param[in]  core     The core handle.
- * @return None (void). A release deferred from the delivering thread completes after the last
- *         admitted callback returns.
+ * @return None (void). A deferred release completes after the full callback drain.
  * @note Pre: core is NULL, a live handle, or a shut-down handle; the host does not touch it after
  *      the call.
  * @note Post: Called outside a callback: the handle is released and no callback is executing or
- *       will start. Called from a callback: the release is pending until the last admitted
- *       callback returns, and user_data must stay valid until then.
+ *       will start. From the delivering callback, release is deferred until the full drain.
+ *       Keep user_data valid until then.
  * @note Side effects:
  * Frees the handle and its owned resources; a deferred release completes on an sdk thread after
  * free returns.
@@ -385,7 +383,7 @@ complete_free = """/**
  * double free is undefined.
  * @note Thread-safety: Callable from any thread without a host lock; from the delivering thread
  * the release is deferred, never refused.
- * @note Blocking: Waits, with no timeout, until every admitted callback has returned, and never
+ * @note Blocking: Waits, with no timeout, until all admitted callbacks have drained, and never
  * waits on the network; a host callback that never returns blocks free. CALLBACK_TIMEOUT_MS does
  * not bound this wait.
  * @note Panic-safety: The body is wrapped in catch_unwind; a panic is caught and cannot cross the

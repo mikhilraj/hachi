@@ -23,10 +23,10 @@ one of its callbacks is executing is re-entry and is refused with
 `{C_PREFIX}_STATUS_CONFLICT`; there is no legal-inside-a-callback list. `set_callbacks` called
 from that thread answers `CONFLICT` before admission or the table changes; `_free` called from it
 closes admission, marks the handle for release and returns at once, and the library releases the
-handle once every admitted callback has returned. From any other thread `set_callbacks` and
-`_free` close callback admission and wait for the callbacks already admitted to return: that is
-what makes the host's `user_data` safe to retire. C holds no global mutable state; the only
-per-thread state is the thread-local error detail.
+handle once all admitted callbacks have drained. From any other thread `set_callbacks` and
+`_free` close admission and wait for that drain, including the copy or discard of each
+host-owned response. The host keeps `user_data` alive throughout. C holds no global mutable state.
+The only per-thread state is the thread-local error detail.
 """
 
 [cross_cutting]
@@ -44,13 +44,13 @@ any_thread = "Every handle function may be called from any thread; the library's
 no_thread_confinement = "There is no create-thread-only rule and no thread-local handle: a host that creates the core on one thread may use it on another."
 serialised = "Calls on one handle are serialised inside the library; the host does not need its own mutex around the handle."
 shutdown = "`shutdown` can be called from any thread and is idempotent (a repeat `shutdown` answers `{C_PREFIX}_STATUS_OK`); after it returns, every other status-returning call that passes its re-entry, NULL and UTF-8 checks answers `{C_PREFIX}_STATUS_SHUT_DOWN` (validation/argument-validation.toml [validation_order]), and `_free` remains `void`."
-free = "`_free` closes callback admission and returns once every admitted callback has returned and none will start, with no timeout, except when it is called from a callback on the delivering thread."
+free = "`_free` closes callback admission and returns once all admitted callbacks have drained and none will start, with no timeout, except when it is called from a callback on the delivering thread."
 
 [callback_threads]
 delivery = "Callbacks run on sdk threads owned by the library, never on the thread that called `set_callbacks`."
 documented = "Every typedef's Doxygen block carries `@note Thread-safety:` naming the delivery thread."
 host_work = "The host does its work in the callback and returns promptly; it must not block the sdk thread."
-timeout = "Every request/response member returns within `CALLBACK_TIMEOUT_MS`; a late result is discarded by the library, but the late call is still in flight until it returns (patterns/callback-registration.toml)."
+timeout = "Every request/response member returns within `CALLBACK_TIMEOUT_MS`; the library discards a late result under the same in-flight protection ([quiescence])."
 another_thread = "A host that must call the sdk in response to a callback does so from another thread; a call on the delivering thread is re-entry."
 
 [reentrancy]
@@ -58,17 +58,17 @@ rule = "A call on a handle from the delivering thread, while one of its callback
 refused = "It is refused with `{C_PREFIX}_STATUS_CONFLICT`; the call changes nothing."
 detection = "The library detects the delivering thread with a thread-local marker (shared-cabi-presentation); the host does not need to detect it."
 set_callbacks = "`{c_prefix}_core_set_callbacks` from the delivering thread answers `CONFLICT` before admission or the table changes; from any other thread it closes admission, waits for the previous table to drain and returns `OK` once the copy is published, or `UNAVAILABLE` on a drain timeout with the previous table still installed."
-free_from_callback = "`_free` is `void`: from the delivering thread it closes admission, marks the handle for release and returns at once; the library releases the handle once that callback and all other admitted callbacks return, and the host keeps `user_data` alive through the last callback return."
+free_from_callback = "`_free` is `void`: from the delivering thread it closes admission, marks the handle for release and returns at once; the library releases the handle only after all admitted callbacks drain. The host keeps `user_data` alive through that drain."
 after_free = "The host must not touch the handle after `_free`, from either thread."
 handle_free_functions = "`{c_prefix}_status_message`, `{c_prefix}_last_error_detail`, `{c_prefix}_buf_free`, `{c_prefix}_abi_version` and `{c_prefix}_id_to_string` touch no handle; they are not re-entry and may be called from a callback."
 null_table = "`set_callbacks` with a NULL table clears the table; the rule above applies unchanged."
 
 [quiescence]
 admission = "`set_callbacks` and `_free` close callback admission on the handle before they drain: no new callback starts while either waits (c-abi-contract.toml [handles] drain)."
-in_flight = "A callback is in flight from its admission until the host function actually returns. An expired request/response deadline does not end it: the library has stopped waiting for the reply, not for the call."
+in_flight = "An invocation is in flight from admission through host return. For request/response members it stays in flight until the library finishes copying the host-owned response view and its referenced bytes or finally discards the result without further access. Until then the library cannot invoke the same member again on that handle or complete a drain for replacement, clear or `_free`. Neither a reply deadline nor a drain timeout ends this protection."
 registration_serialised = "Changes to a handle's callback registration are serialised per handle: one `set_callbacks` or `_free` works on it at a time. Once `_free` has started closing the handle, a concurrent `set_callbacks` can neither publish a table nor reopen admission (c-abi-contract.toml [handles] drain)."
 set_callbacks = "The replacement is published only after the previous table has drained. A drain timeout answers `UNAVAILABLE`, restores admission to the previous table and never uses the proposed members or `user_data`."
-free_external = "Called outside the delivering callback, `_free` waits for every admitted callback to return, with no timeout, and only then releases the handle and returns."
+free_external = "Called outside the delivering callback, `_free` waits for all admitted callbacks to drain, with no timeout, and only then releases the handle and returns."
 three_waits = "The per-request deadline (`CALLBACK_TIMEOUT_MS`, one reply), the drain of `set_callbacks` (the library's drain timeout, a failure status on expiry) and the drain of an external `_free` (no timeout) are three different waits; the delivering-thread deferral is not a wait at all. No rule, template or doc line gives one of them another's bound."
 user_data = "`user_data` stays valid until a successful replacement, a successful clear or a completed `_free`; `shutdown` is not a drain and retires nothing."
 
@@ -90,7 +90,7 @@ check = """
 ✅ a call on the delivering thread is made from another thread instead
 ✅ set_callbacks from the delivering thread answers CONFLICT and changes nothing
 ✅ set_callbacks from another thread closes admission, drains, then publishes; a drain timeout changes nothing
-✅ _free from another thread returns only after every admitted callback has returned
+✅ _free from another thread waits for the full drain, including response copies and discards
 ✅ _free from the delivering thread marks the handle and returns at once
 ✅ the handle-free functions are called from a callback without re-entry
 ✅ C has no mutable global and no mutable function-static

@@ -23,7 +23,7 @@ must_read = [
 
 [rule]
 name = "Opaque handle typedef, construction, shutdown and release"
-description = "The lifetime unit of the ABI is one opaque typedef per object with the struct tag equal to the typedef name, plus the lifecycle four: new (a const config in, a handle out), set_callbacks (the callback table), shutdown (a status, idempotent) and free (void, NULL-safe). After shutdown every other status-returning call on the handle answers SHUT_DOWN once its re-entry, NULL and UTF-8 checks pass (validation/argument-validation.toml [validation_order] Steps 0-2), a second shutdown answers OK, and free still releases it. An external free returns only when every admitted callback has returned. No function takes a handle by value and no host ever sees the struct layout."
+description = "The lifetime unit of the ABI is one opaque typedef per object with the struct tag equal to the typedef name, plus the lifecycle four: new (a const config in, a handle out), set_callbacks (the callback table), shutdown (a status, idempotent) and free (void, NULL-safe). After shutdown every other status-returning call on the handle answers SHUT_DOWN once its re-entry, NULL and UTF-8 checks pass (validation/argument-validation.toml [validation_order] Steps 0-2), a second shutdown answers OK, and free still releases it. An external free returns only when all admitted callbacks have drained. No function takes a handle by value and no host ever sees the struct layout."
 
 # ============================================================
 # HEADER CONTRACT
@@ -59,9 +59,9 @@ new = "`{c_prefix}_core_new(const {c_prefix}_core_config_t *config, {c_prefix}_c
 set_callbacks = "`{c_prefix}_core_set_callbacks({c_prefix}_core_t *core, const {c_prefix}_core_callbacks_t *callbacks)` copies the table at the call, so the host may free its own table struct afterwards; a NULL table clears it. It closes callback admission, drains the previous table and only then publishes the copy; a drain timeout answers {C_PREFIX}_STATUS_UNAVAILABLE and leaves the previous table installed (abi/callbacks). Called from a callback on the delivering thread it answers {C_PREFIX}_STATUS_CONFLICT before admission or the table changes. It is fallible and {C_PREFIX}_MUST_USE like every lifecycle call but free."
 shutdown = "`{c_prefix}_core_shutdown({c_prefix}_core_t *core)` fronts {Project}Core::shutdown. On OK the handle is shut down: no new callback starts, every other status-returning call on it answers {C_PREFIX}_STATUS_SHUT_DOWN once its re-entry, NULL and UTF-8 checks pass (a re-entrant call still answers CONFLICT, a NULL required pointer NULL_POINTER and a malformed view INVALID_UTF8), and free still releases it. shutdown is not a drain: a callback admitted earlier may still be returning, so the host keeps user_data valid until free completes. Delivering-thread re-entry answers {C_PREFIX}_STATUS_CONFLICT with REENTRANT_CALL before NULL is checked. NULL answers {C_PREFIX}_STATUS_NULL_POINTER; shutdown itself is idempotent and a second call answers {C_PREFIX}_STATUS_OK (matching rust-sdk)."
 free = "`{C_PREFIX}_API void {C_PREFIX}_CALL {c_prefix}_core_free({c_prefix}_core_t *core)` releases the handle. free(NULL) is a no-op. It returns void because there is no status a host could act on; double free is undefined behaviour and is documented as such."
-free_drains = "Called outside the delivering callback, _free keeps admission closed and waits for every admitted callback to return before it releases the handle and returns to the host; the wait has no timeout, because a void function cannot report an expiry (c-abi-contract.toml [handles] free_external). A callback remains in flight until the host function actually returns, even if its request/response deadline has expired, so CALLBACK_TIMEOUT_MS never bounds this wait."
+free_drains = "Called outside the delivering callback, _free keeps admission closed and waits for all admitted callbacks to drain before it releases the handle and returns to the host; the wait has no timeout, because a void function cannot report an expiry (c-abi-contract.toml [handles] free_external). The drain includes the copy or final discard of any host-owned response after the host function returns (abi/callbacks). CALLBACK_TIMEOUT_MS never bounds this wait."
 registration_serialised = "Changes to the callback registration are serialised per handle. Once _free has started closing the handle, a concurrent set_callbacks cannot publish a table or reopen admission, so a release in progress is never undone by a replacement that raced it (c-abi-contract.toml [handles] drain)."
-free_from_callback = "Called from a callback on the delivering thread, _free cannot wait on itself: it closes admission, marks the handle for release and returns immediately. The library releases the handle once that callback and all other admitted callbacks return, and the host keeps user_data alive through the last callback return (c-abi-contract.toml [handles] free_from_callback). The deferral is the one case in which free returns before quiescence; it is never a refusal and never a timeout."
+free_from_callback = "Called from a callback on the delivering thread, _free cannot wait on itself: it closes admission, marks the handle for release and returns immediately. The library releases the handle after the full drain, and the host keeps user_data alive through that drain (c-abi-contract.toml [handles] free_from_callback). The deferral is the one case in which free returns before quiescence; it is never a refusal and never a timeout."
 user_data_retirement = "A host retires a table's user_data at exactly three points: after set_callbacks returns OK for a replacement, after set_callbacks returns OK for a NULL clear, or after free completes (an external free: when it returns). shutdown is not one of them."
 after_free = "The host must not touch the handle after calling _free, either way. Documented on the function and in the banner."
 any_thread = "Every handle is internally synchronised and callable from any thread; there is no thread affinity and no create-on-one-thread rule."
@@ -88,7 +88,7 @@ status_returns = "new and shutdown are `#[unsafe(no_mangle)] pub unsafe extern \
 check = """
 ✅ One opaque typedef per object, tag == typedef name, no struct body?
 ✅ Exactly new / shutdown / free; new takes a const config and writes **out only on OK?
-✅ free is void and NULL-safe; outside a callback it returns only after every admitted callback has returned (no timeout); from the delivering thread it is deferred?
+✅ free is void and NULL-safe; outside a callback it returns only after all admitted callbacks have drained (no timeout); from the delivering thread it is deferred?
 ✅ shutdown is not documented as a drain, and user_data stays valid until a successful replacement or clear or a completed free?
 ✅ After the re-entry, NULL and UTF-8 checks, later status calls answer SHUT_DOWN, and repeat shutdown answers OK?
 ✅ No handle by value, no size, no thread affinity?
@@ -143,7 +143,7 @@ status = {c_prefix}_core_shutdown(core);
 if (status != {C_PREFIX}_STATUS_OK) {
     // report the status; free is still required and still releases the handle
 }
-{c_prefix}_core_free(core);                    // returns once every admitted callback has returned
+{c_prefix}_core_free(core);                    // returns once all admitted callbacks have drained
 core = NULL;                                   // only now may the host retire its user_data
 
 /* ❌ patterns the rule forbids */
