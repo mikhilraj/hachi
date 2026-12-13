@@ -105,7 +105,7 @@ description = "The platform's random id source (platform::keyring::random_correl
 [[fields.common]]
 name = "abi"
 type = "CabiTable"
-description = "The one function-pointer table over every {c_prefix}_* symbol the adapter calls: CabiTable::production() fills it from the extern block, and an adapter/ABI unit test fills it with recording functions, so the ABI-version check, init, a verb call, JSON decoding, a NULL out buffer, shutdown and free run with no real core library loaded; HandleAbi carries only shutdown and free into CoreHandle"
+description = "The one function-pointer table over every {c_prefix}_* symbol the adapter calls: CabiTable::production() fills it from the extern block, and an adapter/ABI unit test fills it with recording functions, so the ABI-version check, init, a verb call, JSON decoding, a NULL out buffer, shutdown and free run with no real core library loaded. HandleAbi carries shutdown, last_error_detail, buf_free and core_free into CoreHandle"
 
 # ============================================================
 # METHODS
@@ -125,7 +125,7 @@ description = "Compares {c_prefix}_abi_version() with EXPECTED_ABI_VERSION, then
 name = "install_callbacks"
 visibility = "pub"
 signature = "pub fn install_callbacks(&mut self, sink: Arc<CallbackSink>) -> Result<(), CoreError>"
-description = "Stores the one CallbackSink and calls _core_set_callbacks with the five trampolines"
+description = "Checks admission before installing the CallbackSink and its five trampolines. After shutdown it returns SHUT_DOWN without a C call"
 
 [[methods.common]]
 name = "handle"
@@ -227,7 +227,7 @@ description = "Unbound until the SDK exports an operation that performs them: ea
 name = "shutdown"
 visibility = "pub"
 signature = "fn shutdown(&self) -> DrainOutcome"
-description = "Runs the shutdown order once, under one owner (OnceLock): closes admission first (a later verb or local read answers SHUT_DOWN without a C call) and waits for the admitted dispatches to register and the admitted reads to leave the C ABI, then attempts a NULL detach and bounds the wait for pump drain and flush, closes the pending map with SHUT_DOWN for every outstanding waiter (their events leave on a blocking-pool worker, so a stalled EventSink never holds _core_shutdown), and stops the core once. A failed detach leaves the sink alive through _core_free. Each failed detach or shutdown immediately reads and frees its own detail on this thread. LogSink::try_log sends the code to the background writer without I/O here, dropping and counting on a full channel, so this call always reaches finish_native's native deadline. Returns DeadlineExpired when either bounded wait expired, else Drained. An overlapping call waits for the owner and returns the same outcome, and a later call returns it again"
+description = "Runs the shutdown order once, under one owner (OnceLock): closes admission first (a later verb or local read answers SHUT_DOWN without a C call) and waits for the admitted dispatches to register and the admitted reads to leave the C ABI, then attempts a NULL detach and bounds the wait for pump drain and flush, closes the pending map with SHUT_DOWN for every outstanding waiter (their events leave on a blocking-pool worker, so a stalled EventSink never holds _core_shutdown), and stops the core once. A failed detach leaves the sink alive through _core_free. Each failed detach or shutdown immediately reads and frees its own detail on this thread. When a sink exists, LogSink::try_log sends the code to the background writer without I/O here, dropping and counting on a full channel, so this call always reaches finish_native's native deadline. Returns DeadlineExpired when either bounded wait expired, else Drained. An overlapping call waits for the owner and returns the same outcome, and a later call returns it again"
 
 [[methods.common]]
 name = "IncompatibleCore"
@@ -248,8 +248,8 @@ version for the SDK), then calls CabiCore::new. CabiCore owns the one CoreHandle
 clones; commands never construct it. Tests never load a real core library: command tests inject
 tests/support/FakeCore as Arc<dyn CorePort>, adapter/ABI unit tests call CabiCore::with_abi with a
 full CabiTable of recording function pointers (ABI version, init, a verb call, a JSON or NULL out
-buffer, buf_free, last_error_detail, shutdown, free), a HandleAbi recording table covers only the
-shutdown and free Drop calls, and completion-pump tests drive the real PendingMap and EventPump
+buffer, buf_free, last_error_detail, shutdown, free), a HandleAbi recording table covers shutdown,
+diagnostic cleanup and free, and completion-pump tests drive the real PendingMap and EventPump
 through a test callback harness, never FakeCore::emit().
 """
 
@@ -557,9 +557,9 @@ fn unbound<T: Send + 'static>(pending: &PendingMap) -> BoxFuture<'static, Result
 Purpose: CabiCore is the one production CorePort. It owns the shared CoreHandle, the pending map of
 correlation ids and the one CallbackSink, and it is the only place in the shell that names a
 {c_prefix}_* symbol. A local read encodes the request, calls the symbol on spawn_blocking under
-the pending map's admission guard, decodes
-the out buffer and releases it; a network-backed verb returns a correlation id at once and stores
-its oneshot before it returns.
+the pending map's admission guard, decodes the out buffer and releases it. For a network-backed
+verb the C call returns a correlation id. The worker registers its oneshot before returning and
+the adapter awaits the registered completion.
 
 Responsibilities:
 - Compare {c_prefix}_abi_version() with EXPECTED_ABI_VERSION before _core_new
@@ -590,12 +590,14 @@ local reads this is the spawn_blocking worker. The bounded lifecycle exception i
 steps on the same startup or shutdown thread. A failed NULL detach and a failed _core_shutdown
 each have their own detail. Read and free it before continuing, even without a log sink.
 
-Performance Considerations: A local read is bounded by the core's in-memory lookup; a
-network-backed verb returns after one call and its result is the one OPERATION_COMPLETED event.
+Performance Considerations: A local read is bounded by the core's in-memory lookup. After the
+worker registers the correlation id, a network-backed verb awaits its OPERATION_COMPLETED result
+under COMMAND_TIMEOUT_MS.
 
 Lifecycle:
-new -> set_callbacks -> the first verb. On exit, clear_callbacks() attempts a NULL detach
-before _core_shutdown. The last handle drop calls _core_free.
+new -> set_callbacks -> the first verb. Explicit shutdown and Drop share the same shutdown order,
+even if callback installation failed. Detach an installed table before _core_shutdown. The last
+handle drop calls _core_free.
 
 Fields:
 handle: the one Arc<CoreHandle>; pending: correlation id -> oneshot; sink: the one CallbackSink;
@@ -761,8 +763,8 @@ Purpose: CabiTable is the adapter's one function-pointer table: one field per {c
 the shell calls, with the header's exact signature. Production fills it from the extern block
 above through CabiTable::production(); an adapter/ABI unit test fills it with its own recording
 functions, so the ABI-version check, init, a verb call, the JSON decode of a returned or NULL out
-buffer, shutdown and free are all driven without loading a real core library. CoreHandle still
-takes only the two calls Drop owns, through HandleAbi.
+buffer, shutdown and free are all driven without loading a real core library. HandleAbi carries
+the lifecycle calls and their diagnostic cleanup into CoreHandle.
 
 Created_on: 13th-Dec-2026
 Created_by: Rusty
@@ -941,13 +943,15 @@ impl CabiCore {
         Self::map_status(status, &abi)?;
         drop(config);
         // SAFETY: the successful _core_new above wrote raw and hands its ownership to this one
-        // CoreHandle; nothing else frees it, and the table holds this library's _core_shutdown and
-        // _core_free. A null raw is refused with CoreError::Internal.
+        // CoreHandle. Its lifecycle and diagnostic functions all come from this library.
+        // A null raw is refused with CoreError::Internal.
         let handle = unsafe {
             CoreHandle::new(
                 raw,
                 HandleAbi {
                     shutdown: abi.core_shutdown,
+                    last_error_detail: abi.last_error_detail,
+                    buf_free: abi.buf_free,
                     free: abi.core_free,
                 },
             )
@@ -976,6 +980,8 @@ impl CabiCore {
     /// Installs the one CallbackSink and the five trampolines; a second call replaces the table
     /// and drops the previous sink strictly after `_core_set_callbacks` drains it.
     pub fn install_callbacks(&mut self, sink: Arc<CallbackSink>) -> Result<(), CoreError> {
+        // Once shutdown has detached the table, Drop will not run that step again.
+        self.pending.check_admission()?;
         let callbacks = sink.to_ffi();
         let mut guard = self.sink.lock().unwrap_or_else(|e| e.into_inner());
         let previous = guard.replace(Arc::clone(&sink));
@@ -1318,7 +1324,9 @@ impl CabiCore {
 
 impl Drop for CabiCore {
     fn drop(&mut self) {
-        let _ = self.clear_callbacks();
+        // Startup can fail before a sink is installed. The same once-only shutdown still
+        // consumes its thread-local diagnostic before the last handle can free the core.
+        self.shutdown();
     }
 }
 
@@ -1918,6 +1926,7 @@ check = """
 - Is every buffer released with _buf_free and every pending entry removed on completion, timeout or a dropped future (Registration), with SHUT_DOWN for the rest at shutdown?
 - Does a unit test inject a full CabiTable (version, init, a verb, a NULL out buffer, buf_free, last_error_detail, shutdown, free) instead of loading a real core library?
 - Does shutdown close admission before it detaches the callbacks, so a verb or a local read refused with SHUT_DOWN never reaches the C ABI, and does every local read hold its admission guard across the C call?
+- Does Drop reuse shutdown even after failed callback installation, consuming each failure's detail once and freeing both buffers before _core_free, with or without a sink?
 - Does every entry point that checks its input (list_loans, get_loan, decide_approval) check admission first, so after shutdown a malformed id answers SHUT_DOWN, never InvalidArgument?
 - Does a verb's registration hand the events it releases to a blocking-pool worker, so a stalled EventSink never holds it before its COMMAND_TIMEOUT_MS wait?
 - Does to_ffi pass the packaged app version CabiConfig received from the composition root as host_app_version, never this crate's CARGO_PKG_VERSION?

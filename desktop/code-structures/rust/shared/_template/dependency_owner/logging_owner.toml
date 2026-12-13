@@ -54,13 +54,13 @@ no_third_party_sink = "no analytics, crash-reporting or remote log sink is regis
 no_payload = "the subscriber's formatter writes the LogField set only; no payload, token or user text"
 shell_target = "ShellFileLayer is enabled only for SHELL_LOG_TARGET events and renders only the declared fields; a dependency's event, any message, any other field and every span field never reach shell.log"
 size_cap = "the final redacted bytes of a record are bounded to max_bytes before any rotation; an oversized record becomes the short OVERSIZED marker"
-rotation_errors = "a failed rotation, reopen or write is returned and leaves no writer open; the next record reopens shell.log, and the byte count only grows by bytes written"
+rotation_errors = "a failed rotation, reopen or write leaves no writer open. The next record reopens shell.log and the byte count grows only by bytes written. The writer retains the first error until a flush reply delivers it"
 
 [facade]
 init = "init_log(path: PathBuf, level: LogLevel, max_files: usize, max_bytes: u64) -> Result<Arc<dyn ShellLog>, LoggingError>"
 error = "LoggingError { Open }"
 target = "SHELL_LOG_TARGET, the one tracing target the file layer writes"
-flush = "RollingShellLog::flush enqueues one Flush request behind the accepted records on the bounded log channel and waits for the background writer thread (the one owner of the rolling file) to report its flush, returning LogFlushError when that flush fails or the writer is gone"
+flush = "RollingShellLog::flush enqueues one Flush request behind the accepted records on the bounded log channel. The writer flushes the active file and reports any rotation, reopen or write failure since the last acknowledgement, even after a successful write. A pending failure, failed flush or missing writer returns LogFlushError"
 try_log = "RollingShellLog::try_log applies the file layer's level filter before rendering an allow-listed line. It uses try_send to enqueue the line for the background writer, dropping and counting it when the channel is full or gone. It does no file write, rotation, flush or stderr I/O on the calling thread, so a shutdown diagnostic never waits on a stalled writer"
 macros = "trace!, debug!, info!, warn!, error! re-exported for infrastructure/composition-root lines"
 not_exported = "the tracing subscriber, ShellFileLayer and the other layer types, the appender guard type, a remote writer, or duplicate copies of shared-logging-domain types"
@@ -165,13 +165,21 @@ enum LogMessage {
 /// The background writer loop: it alone touches the rolling file, so no caller thread ever
 /// writes, rotates, flushes or writes to stderr while recording a line.
 fn run_log_writer(mut file: SizeRotatingFile, receiver: Receiver<LogMessage>) {
+    // Keep the first failure until acknowledged, even if a later record reopens the file.
+    let mut pending_error = None;
     while let Ok(message) = receiver.recv() {
         match message {
             LogMessage::Record(line) => {
-                let _ = file.write_record(&line);
+                if let Err(error) = file.write_record(&line) {
+                    pending_error.get_or_insert(error);
+                }
             }
             LogMessage::Flush(reply) => {
-                let _ = reply.send(file.flush_current());
+                let flushed = file.flush_current();
+                let result = pending_error.take().map_or(flushed, Err);
+                if let Err(unsent) = reply.send(result) {
+                    pending_error = unsent.0.err();
+                }
             }
         }
     }
@@ -552,8 +560,8 @@ impl ShellLog for RollingShellLog {
         }
     }
 
-    /// Flushes behind every accepted record: the request joins the same bounded channel in
-    /// order and this call waits only for the writer thread to report that one flush.
+    /// Queues a flush behind accepted records and waits for the writer to report any
+    /// unacknowledged record failure or failure of the flush itself.
     fn flush(&self) -> Result<(), LogFlushError> {
         let (reply, answer) = sync_channel(1);
         self.sender
@@ -574,7 +582,7 @@ shared_logging_domain::ShellLog over one rolling file and redacting formatter.
 Invariants:
 - One subscriber per process, with one file layer for SHELL_LOG_TARGET
 - The formatter writes the LogField set only: no message, no other field and no span field
-- No record exceeds max_bytes, and a failed rotation or reopen is returned, never acknowledged
+- No record exceeds max_bytes. The next flush reports any failed rotation, reopen or write
 - No third-party sink and no remote writer
 - Domain ports live exclusively in shared-logging-domain; presentation reaches them via
   shared-logging-application
@@ -700,7 +708,8 @@ check = """
 - Is there exactly one subscriber and one rolling file per process?
 - Is the file layer enabled only for SHELL_LOG_TARGET, writing no dependency event, message or span field?
 - Does the formatter write only the LogField allow-list with zero payload, token or user text?
-- Is every record bounded to max_bytes before rotation, and is a failed rotation, reopen or write returned and retried?
+- Is every record bounded to max_bytes before rotation, and does the next record reopen the file after a failure?
+- If a rotation, reopen or write fails and a later record succeeds before flush, does that flush return LogFlushError and the next clean flush succeed?
 - Does flush return LogFlushError so shutdown records a failed flush once?
 - Does the owner row match dependency-owners.toml?
 """

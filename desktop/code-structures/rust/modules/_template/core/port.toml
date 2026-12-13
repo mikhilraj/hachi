@@ -1,8 +1,8 @@
 # ============================================================
 # CODE STRUCTURE: core / port
 # ============================================================
-# CorePort (one method per command), CoreEvent, EventSink, LogSink, CoreError and the BoxFuture
-# alias: the core layer's public edge, which names neither tauri nor a C ABI symbol.
+# CorePort (14 operations and three synchronous methods), CoreEvent, EventSink, LogSink, CoreError
+# and the BoxFuture alias form the core layer's public edge, free of tauri and C ABI symbols.
 # Source: desktop.md section 3 rules 2 and 6, section 4 row 5, section 7.3;
 # folder-structures/core/port.toml; design-rules/core/port-and-adapter.toml.
 # Depth reference: stack/c-lib/code-structures/c/modules/_template/abi/functions.toml (section 8).
@@ -34,7 +34,8 @@ bracket_style = "same_line"
 line_length = 100
 comment_before_each_field = true
 comment_before_each_method = true
-# the trait, enum, structs and impls take /* */; methods and fields take ///
+# Traits, enums, structs, impls, methods and functions take /* */. Fields take ///.
+# A private helper may use a two-line /// doc in place of the block.
 # (comment-conventions/formatting.toml [usage])
 comment_style = "multi_line_block"
 fields_before_methods = true
@@ -72,8 +73,8 @@ not_applicable = "CorePort is a trait. Its methods are listed below; the two sin
 # METHODS
 # ============================================================
 [methods]
-shape = "fn {verb}(&self, request: {Request}) -> BoxFuture<'_, Result<{Outcome}, CoreError>"
-one_per_command = "a method is added only with its command; no generic execute(verb, json) method exists"
+shape = "fn {verb}(&self, request: {Request}) -> BoxFuture<'_, Result<{Outcome}, CoreError>>"
+one_per_command = "each core-backed command has one operational method. There is no generic execute(verb, json) method"
 no_tauri = "the trait names no tauri type; the two sinks carry the outbound direction"
 
 [[methods.common]]
@@ -690,13 +691,12 @@ pub enum CoreOutcome {
 }
 
 /*
-Purpose: CorePort is the shell's contract with the in-process core. It has one async method per
-user operation and returns the layer's typed CoreError. The methods are synchronous in shape but
-return BoxFuture because the adapter awaits a oneshot from the Tauri runtime; the trait stays
-Tauri-free and testable.
+Purpose: CorePort is the shell's contract with the in-process core. Its 14 operational methods
+return BoxFuture so callers can await a typed outcome or CoreError. The two handshake methods
+and shutdown are synchronous. The trait stays Tauri-free and testable.
 
 Responsibilities:
-- Declare one method per command, with a shell request and outcome type
+- Declare one method per core-backed command, with typed input where needed and a typed outcome
 - Return CoreError, never panic and never leak a C ABI type
 - Keep the outbound direction behind EventSink and LogSink
 
@@ -706,18 +706,20 @@ Collaborators:
 - PumpTask, which uses the EventSink and LogSink ports
 
 Invariants:
-- One method per command; no generic execute(verb, json)
+- Only 14 of the 19 IPC commands have operational methods. There is no generic execute(verb, json)
 - Every method is Send and every future is Send
-- No method is added without its command, adapter verb and fixture
+- Each operational method has a command, adapter implementation and fixture
 
 Thread Safety: CorePort is Send + Sync; implementations are called from the Tauri runtime and may
 dispatch blocking work internally.
 
-Error Handling: Every method returns Result<_, CoreError>; a C status maps to one CoreError arm in
-adapter.rs before it leaves core/.
+Error Handling: Every fallible method returns Result<_, CoreError>. The adapter maps a C status
+to one CoreError arm before it leaves core/.
 
-Performance Considerations: A bounded local read returns once from in-memory state; a
-network-backed verb returns a correlation id at once and its result arrives as one event.
+Performance Considerations: A bounded local read runs on a blocking worker without a timer.
+For a network-backed verb, the adapter registers the correlation id returned by the C ABI and
+awaits the completion on a oneshot under COMMAND_TIMEOUT_MS. The pending map resolves the
+waiter before emitting the same result through EventSink.
 
 Examples:
 let loans = state.list_loans(request.into()).await?;
@@ -725,7 +727,7 @@ let loans = state.list_loans(request.into()).await?;
 Methods:
 - expected_abi_version and compatibility: the handshake's version and the startup refusal
 - list_loans, get_loan, decide_approval, login, verify_otp, sign_out, list_holds, place_hold,
-  cancel_hold, list_fines, pay_fine, get_profile, update_profile and export_logs: one per command
+  cancel_hold, list_fines, pay_fine, get_profile, update_profile and export_logs: 14 operations
 - shutdown: once, returning the DrainOutcome for admitted calls and the pump
 - Each async method returns BoxFuture<'_, Result<_, CoreError>> and is Send
 
@@ -812,8 +814,8 @@ pub trait CorePort: Send + Sync {
 
 /*
 Purpose: CoreEvent is the shell's typed domain event, decoded from the core's AgentEventRecord JSON
-by core/json.rs and pumped by core/events.rs. It carries the correlation id of the operation that
-produced it and no provider or model word. The composition root's TauriEventSink maps CoreEvent to
+by core/json.rs and pumped by core/events.rs. Operation events carry their correlation id.
+No event includes a provider or model word. The composition root's TauriEventSink maps CoreEvent to
 ipc::events::Event and emits it through AppHandle::emit, keeping shell-infrastructure free of ipc.
 
 Variants:
@@ -899,10 +901,9 @@ Purpose: EventSink is the outbound event port. The app implements it over the Ta
 pump calls emit synchronously and never blocks. It is object-safe and Send + Sync so the pump can
 hold Arc<dyn EventSink>.
 
-Thread Safety: PumpTask calls emit on Tauri's Tokio blocking pool. The adapter's blocking FFI
-worker also emits a buffered completion when its waiter registers. The sink must be non-blocking:
-the app's sink queues a notice's native copy for one ordered notice worker and never calls the OS
-notifier inside emit, so a slow notifier cannot hold the pump or the completions behind it.
+Thread Safety: PumpTask calls emit on Tauri's blocking pool. When a waiter registers, a separate
+worker emits any buffered completion. To keep emit non-blocking, the app's sink queues the native
+copy for one ordered notice worker. A slow OS notifier cannot hold the pump or later completions.
 
 Created_on: 5th-Nov-2026
 Created_by: Rusty
@@ -1110,10 +1111,10 @@ impl CoreError {
 # ============================================================
 [quick_check]
 check = """
-- Is CorePort one method per command, with no generic execute?
+- Does CorePort have one operational method for each of the 14 core-backed commands and no generic execute?
 - Does it name no tauri type, no OS type and no {c_prefix}_* symbol?
 - Are EventSink and LogSink object-safe, Send + Sync and non-blocking, with no OS notifier call inside EventSink::emit and a LogSink::try_log that only try_sends to a background writer, with no I/O on the caller?
-- Does every method return CoreError and every future Send?
+- Does every fallible method use CoreError and is every future Send?
 - Is the trait implemented by CabiCore (or IncompatibleCore on an ABI mismatch) in production and FakeCore in tests?
 - Is the timeout owned by the adapter, not the trait?
 - Does CoreCorrelationId::new refuse an empty or blank id, as ipc's CorrelationId does?

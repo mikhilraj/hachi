@@ -11,7 +11,7 @@ description = """
 The one owning wrapper around the opaque C core handle. CoreHandle is constructed only after a
 non-null _core_new, is Send + Sync because c-abi-contract.toml guarantees the core internally
 synchronizes concurrent verb calls across threads while Arc ownership ensures Drop runs _shutdown
-first, then _free exclusively once all shared references end. It exposes no raw pointer to a caller
+if needed, cleans up any resulting diagnostic and calls _free once all shared references end. It exposes no raw pointer to a caller
 and is never cloned.
 """
 
@@ -33,7 +33,7 @@ creates_directory = false
 requires_mod_file = false
 nesting_level = 0
 one_owner = true
-drop_order = "_core_shutdown(ptr) then _core_free(ptr); the order is fixed and asserted by a test"
+drop_order = "_core_shutdown(ptr) once, same-thread cleanup of any shutdown diagnostic, then _core_free(ptr) once"
 no_clone = "CoreHandle is not Clone and does not expose a copy of the pointer; a second owner is a second core"
 no_public_raw = "as_ptr is pub(crate); a caller outside core/ uses CorePort, never a pointer"
 no_null = "the type cannot hold null: NonNull plus the constructor's check"
@@ -42,12 +42,12 @@ double_free = "Drop runs once; a second shutdown is a no-op because shutdown() s
 
 [rules]
 unsafe = "unsafe inside core/handle.rs is restricted strictly to the pub(super) unsafe fn new (with a # Safety section), unsafe impl Send, unsafe impl Sync, CoreHandle::shutdown(&self) and impl Drop, each with // SAFETY:, while #![deny(unsafe_code)] applies outside core/{adapter,callbacks,handle,json}.rs"
-shutdown = "CoreHandle::shutdown() returns Option<{c_prefix}_status_t> (Some(status) on a first non-OK shutdown so CabiCore::shutdown records it through LogSink::try_log, which only try_sends to the background log writer with no I/O on the caller); Drop calls let _ = self.shutdown(); without logging and still calls _core_free"
-no_panic = "Drop never panics or logs (it runs after state.log().flush()); an FFI shutdown status is discarded in Drop and _core_free still runs"
+shutdown = "CoreHandle::shutdown() returns Option<{c_prefix}_status_t> (Some(status) on a first non-OK shutdown so CabiCore::shutdown can consume the detail and report its code via non-blocking LogSink::try_log when a sink exists). If Drop receives Some(status), it reads _last_error_detail and releases both returned buffers with _buf_free on this thread before _core_free"
+no_panic = "Drop never panics or logs. The final flush may already have run. Even if _last_error_detail fails, Drop still calls _core_free"
 lifetime = "the handle outlives every verb; the adapter holds it in a field and joins in-flight work before drop"
 
 [tests]
-unit = "a test constructs a fake pointer, drops the handle and asserts the recorded call order is shutdown then free"
+unit = "drop a handle with a recording table. Expect shutdown then free on success. On failure expect shutdown, last_error_detail, buf_free(code), buf_free(field), free on one thread, without logging. A prior shutdown must never be repeated"
 null = "a test asserts new(null) returns CoreError::Internal"
 contract = "tests/main.rs drops the real handle after a completed operation and asserts no callback arrives afterwards"
 
@@ -62,11 +62,28 @@ pub struct CoreHandle {
 drop = '''
 impl Drop for CoreHandle {
     fn drop(&mut self) {
-        let _ = self.shutdown();
+        if self.shutdown().is_some() {
+            // A handle can drop before CabiCore is built. Consume the diagnostic without
+            // allocating a log line or depending on a sink.
+            let empty = || {c_prefix}_buf_t { ptr: std::ptr::null_mut(), len: 0 };
+            let mut detail = {c_prefix}_error_detail_t { code: empty(), field: empty() };
+            // SAFETY: detail is a live out slot. Only success transfers ownership of both
+            // buffers, which we release once through the same library before _core_free.
+            unsafe {
+                if (self.abi.last_error_detail)(&mut detail) == {C_PREFIX}_STATUS_OK {
+                    (self.abi.buf_free)(&mut detail.code);
+                    (self.abi.buf_free)(&mut detail.field);
+                }
+            }
+        }
+        // SAFETY: the pointer came from _core_new, is non-null, and this is the one owner; the
+        // shutdown call has run. _core_free waits for any callbacks still in flight.
         unsafe { (self.abi.free)(self.ptr.as_ptr()) };
+        // _core_free has returned: no callback can run any more, so a retained user_data may go.
         let retained = std::mem::take(self.retained.get_mut().unwrap_or_else(|e| e.into_inner()));
         drop(retained);
     }
-}'''
+}
+'''
 safety = "// SAFETY: the pointer came from _core_new and is freed exactly once, here."
 rule = "design-rules/core/port-and-adapter.toml"

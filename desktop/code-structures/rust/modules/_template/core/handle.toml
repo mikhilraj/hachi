@@ -14,9 +14,9 @@ The one owning wrapper around the opaque C core handle. CoreHandle is constructe
 adapter's successful _core_new, through a pub(super) unsafe adopting constructor whose safety
 contract is unique ownership of that live handle. It is Send + Sync because c-abi-contract.toml
 guarantees the core handle's verbs are internally synchronized for concurrent cross-thread calls
-while Arc ownership ensures Drop runs _core_shutdown then _core_free exclusively after all shared
-references end. It exposes no raw pointer to a caller, is never cloned, and runs the two FFI calls
-exactly once.
+while Arc ownership ensures Drop runs _core_free exclusively after all shared references end.
+Drop runs _core_shutdown if the adapter has not done so, consumes any failure detail on that
+thread and always frees the core. The handle exposes no raw pointer to a caller and is never cloned.
 """
 rust_type = "struct"
 
@@ -81,7 +81,7 @@ description = "Set by shutdown(); a second _core_shutdown is skipped and Drop st
 [[fields.common]]
 name = "abi"
 type = "HandleAbi"
-description = "The shutdown/free function-pointer table supplied by adapter.rs (or a recording table in unit tests)"
+description = "The shutdown, last_error_detail, buf_free and core_free function pointers supplied by adapter.rs (or a recording table in unit tests)"
 
 [[fields.common]]
 name = "retained"
@@ -124,7 +124,7 @@ description = "Calls _core_shutdown once, sets the flag and returns Some(status)
 name = "drop"
 visibility = "private"
 signature = "impl Drop for CoreHandle"
-description = "Calls let _ = self.shutdown(); then _core_free exactly once; log-free because Drop runs after state.log().flush()"
+description = "If Drop performs the first shutdown and it fails, read _last_error_detail and release both returned buffers on this thread. Always call _core_free once without logging, since the final flush may already have run"
 
 # ============================================================
 # DEPENDENCY INJECTION
@@ -142,7 +142,7 @@ fabricated pointer except the handle's own unit test, which records the call ord
 # ============================================================
 # IMPORTS
 # ============================================================
-# handle.rs names the opaque C type and its status type; the two FFI functions are declared in
+# handle.rs names the opaque C type and the shutdown diagnostic types. The functions are declared in
 # adapter.rs and arrive through the function-pointer table the adapter fills, which a test replaces.
 [imports]
 std = [
@@ -151,7 +151,9 @@ std = [
     "std::sync::{Arc, Mutex}",
 ]
 external = [
+    "{project}_core::cabi::{c_prefix}_buf_t",
     "{project}_core::cabi::{c_prefix}_core_t",
+    "{project}_core::cabi::{c_prefix}_error_detail_t",
     "{project}_core::cabi::{c_prefix}_status_t",
     "{project}_core::cabi::{C_PREFIX}_STATUS_OK",
     "shell_domain::port::CoreError",
@@ -209,21 +211,28 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use {project}_core::cabi::{C_PREFIX}_STATUS_OK;
+use {project}_core::cabi::{c_prefix}_buf_t;
 use {project}_core::cabi::{c_prefix}_core_t;
+use {project}_core::cabi::{c_prefix}_error_detail_t;
 use {project}_core::cabi::{c_prefix}_status_t;
 
 use shell_domain::port::CoreError;
 
 use crate::core::callbacks::CallbackSink;
 
-/// The two FFI calls Drop makes; adapter.rs fills the production table from CabiTable and a unit
-/// test uses a recording one. HandleAbi covers shutdown and free only; the ABI-version check, init,
-/// a verb call and the JSON decode are driven through adapter.rs's full CabiTable. Keeping the
-/// declarations in adapter.rs leaves this file with no extern block.
+/// The calls Drop needs, including cleanup if shutdown fails before the adapter takes ownership.
+/// adapter.rs fills this table from CabiTable, keeping the extern block in one place.
 #[derive(Clone, Copy)]
 pub struct HandleAbi {
     /// Calls _core_shutdown once.
     pub shutdown: unsafe extern "C" fn(*mut {c_prefix}_core_t) -> {c_prefix}_status_t,
+
+    /// Retrieves the calling thread's diagnostic before any other ABI call.
+    pub last_error_detail:
+        unsafe extern "C" fn(*mut {c_prefix}_error_detail_t) -> {c_prefix}_status_t,
+
+    /// Releases each buffer returned by last_error_detail.
+    pub buf_free: unsafe extern "C" fn(*mut {c_prefix}_buf_t),
 
     /// Calls _core_free once.
     pub free: unsafe extern "C" fn(*mut {c_prefix}_core_t),
@@ -259,15 +268,14 @@ runs exclusively after all shared verb borrows have completed.
 
 Error Handling: new() maps a null pointer to CoreError::Internal. shutdown() returns
 Some(status) on a first non-OK _core_shutdown so CabiCore::shutdown can record it through
-LogSink::try_log, which only try_sends to the background log writer with no I/O here, while Drop
-discards the return value without logging and still calls _core_free.
+LogSink::try_log when a sink exists. Whichever caller receives Some(status) must retrieve
+the detail and release both buffers on that thread before any other ABI call.
 
-Performance Considerations: Two FFI calls at shutdown and none on the command path.
+Performance Considerations: Only a failed shutdown needs the additional diagnostic calls.
 
 Drop Order:
-let _ = self.shutdown(); then _core_free(ptr), exactly once; then the retained CallbackSinks drop,
-because _core_free returns only after every admitted callback has returned; log-free because Drop
-runs after flush.
+Call shutdown() and clean up any failure it reports without logging. Call _core_free(ptr) exactly
+once, then release the retained CallbackSinks after every admitted callback has returned.
 
 Examples:
 // SAFETY: raw is the live handle the successful _core_new just wrote; nothing else owns it.
@@ -290,7 +298,7 @@ pub struct CoreHandle {
     /// Set when shutdown() ran, so a second call skips _core_shutdown.
     shutdown: AtomicBool,
 
-    /// The two FFI calls; production uses the C ABI, a test uses its recording table.
+    /// Lifecycle and diagnostic calls from the same core library.
     abi: HandleAbi,
 
     /// The user_data of a callback table whose NULL clear failed: the core may still call it, so
@@ -315,7 +323,7 @@ impl CoreHandle {
     ///
     /// `ptr` must be null or the live handle a successful `_core_new` call just wrote, owned by no
     /// other CoreHandle and freed by no other path, so this value's Drop is its only `_core_free`;
-    /// `abi` must hold the `_core_shutdown` and `_core_free` of the library that created it.
+    /// every function in `abi` must come from the library that created it.
     pub(super) unsafe fn new(
         ptr: *mut {c_prefix}_core_t,
         abi: HandleAbi,
@@ -348,9 +356,8 @@ impl CoreHandle {
     does nothing, and Drop still runs _core_free exactly once.
 
     Threading: This is the documented lifecycle exception to the data-path spawn_blocking rule: it
-    runs on the thread that finishes the shutdown order (RunEvent::Exit), never on the UI data
-    path. The C ABI contract forbids network or model work in every call. When CabiCore reports
-    a failure, it reads _last_error_detail and calls _buf_free on that same shutdown thread.
+    runs on the shutdown thread or during startup cleanup. The caller receiving Some(status)
+    reads _last_error_detail and calls _buf_free on that same thread before continuing.
 
     Side Effects: Requests a bounded stop without draining in-flight work.
 
@@ -371,9 +378,7 @@ impl CoreHandle {
         if self.shutdown.swap(true, Ordering::AcqRel) {
             return None;
         }
-        // SAFETY: the pointer came from _core_new and is live until Drop. Returning a non-OK
-        // status lets CabiCore::shutdown record it through LogSink::try_log (one try_send to
-        // the background writer, no I/O here), while Drop discards it and still frees.
+        // SAFETY: the pointer came from _core_new and is live until _core_free.
         let status = unsafe { (self.abi.shutdown)(self.ptr.as_ptr()) };
         if status == {C_PREFIX}_STATUS_OK {
             None
@@ -394,8 +399,8 @@ work runs inside it.
 
 Ownership: The Box the C ABI allocated is released by _core_free; the handle holds no second copy.
 
-Panic Safety: The body does not unwrap, allocate, log or panic; Drop runs after state.log().flush()
-and always proceeds directly to _core_free.
+Panic Safety: Drop never logs or copies diagnostic strings. Even if detail retrieval fails,
+it still calls _core_free.
 
 Created_on: 5th-Nov-2026
 Created_by: Rusty
@@ -408,7 +413,20 @@ Related_tickets: N/A
 */
 impl Drop for CoreHandle {
     fn drop(&mut self) {
-        let _ = self.shutdown();
+        if self.shutdown().is_some() {
+            // A handle can drop before CabiCore is built. Consume the diagnostic without
+            // allocating a log line or depending on a sink.
+            let empty = || {c_prefix}_buf_t { ptr: std::ptr::null_mut(), len: 0 };
+            let mut detail = {c_prefix}_error_detail_t { code: empty(), field: empty() };
+            // SAFETY: detail is a live out slot. Only success transfers ownership of both
+            // buffers, which we release once through the same library before _core_free.
+            unsafe {
+                if (self.abi.last_error_detail)(&mut detail) == {C_PREFIX}_STATUS_OK {
+                    (self.abi.buf_free)(&mut detail.code);
+                    (self.abi.buf_free)(&mut detail.field);
+                }
+            }
+        }
         // SAFETY: the pointer came from _core_new, is non-null, and this is the one owner; the
         // shutdown call has run. _core_free waits for any callbacks still in flight.
         unsafe { (self.abi.free)(self.ptr.as_ptr()) };
@@ -429,5 +447,6 @@ check = """
 - Is the handle not Clone and is as_ptr pub(crate)?
 - Are the two unsafe impls justified by the C ABI's threading rule?
 - Does shutdown skip a second call and return Option<{c_prefix}_status_t> so CabiCore::shutdown records a non-OK status through try_log while Drop stays log-free, both on the documented bounded lifecycle exception?
-- Does the file declare no ABI function and take its function table (shutdown and free only) from adapter.rs?
+- Does the file declare no ABI function and take shutdown, last_error_detail, buf_free and core_free from adapter.rs?
+- On a failed fallback shutdown, does Drop read the detail and release both returned buffers before _core_free without logging or repeating an earlier shutdown?
 """
