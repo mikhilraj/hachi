@@ -64,8 +64,10 @@ ui = "the UI maps code -> localized message; the shell sends no message"
 no_leak = "no message, stack, token, payload or user text in the payload"
 
 [transport]
-ui = "web/apps/desktop/src/transport/tauri.ts maps each ApiOperation to one shell command without retries. All callers await the same cached hello. A transient failure clears it for the next call. An IPC version mismatch shows the update-required view and blocks every invoke. A CORE_INCOMPATIBLE refusal shows that view and permits get_settings, set_settings, set_tray_labels and core_status for every initial waiter and subsequent call. The transport propagates the original refusal for core-backed commands without invoking them. This includes export_logs, which reads the core-owned redacted ring through CorePort::export_logs. IncompatibleCore refuses it and the view offers no log export."
-listen = "@tauri-apps/api/event listen reads Envelope<Event>; the UI's parser validates v and data"
+ui = "web/apps/desktop/src/transport/tauri.ts maps each ApiOperation to one shell command without retries. All callers await the same cached hello. Only a transient failure clears it for the next call."
+ipc_mismatch = "A wrong version in a hello reply or event, or an IPC_VERSION_MISMATCH rejection from hello or any command, records a single failure for the document before showing the update-required view. Check it immediately before every invoke. It blocks even shell-local commands and a new hello, including after a remount or a previously successful handshake."
+core_incompatible = "A CORE_INCOMPATIBLE hello refusal alone shows that view and permits get_settings, set_settings, set_tray_labels and core_status for every initial waiter and subsequent call. The transport propagates the original refusal for core-backed commands without invoking them. This includes export_logs, which reads the core-owned redacted ring through CorePort::export_logs. IncompatibleCore refuses it and the view offers no log export."
+listen = "@tauri-apps/api/event listen reads Envelope<Event>. Read and compare v before interpreting the version-specific data so an unfamiliar payload cannot hide a mismatch."
 ready = "the page's one subscription awaits listen, then emits LISTENER_READY_NAME (EVENTS.listenerReady, no payload); if the ready emit fails it calls unlisten() and rethrows, and the next onEvent subscribes again, so the shell never delivers to a listener the UI gave up. onEvent awaits the hello handshake and that shared subscription, adds its handler and returns a function that removes only that handler"
 replay = "On every notice or route emit, including replay after reload, the shell snapshots pending_ids in FIFO order under the queue lock. The parser requires 1 to 288 strictly increasing positive safe integers including delivery.id. The first is lowestPendingId. Every smaller id and every gap through the last id is permanently retired by acknowledgement or quota eviction. Prune retired ids from receivedIds and retained without acknowledging them. Add only newly issued ids above prior snapshot coverage to the live set, so stale snapshots cannot restore retired ids. Even a pinned first id leaves at most 256 notices and 32 routes. Only delivery goes back in the acknowledgement."
 ack = "a notice or a notification-activated event carries delivery { id, document }: onEvent hands each id to a registered handler once per document, tracking only actually received ids in the live window, so an unseen lower live id is never treated as a replayed duplicate and an out-of-order replay delivers every unseen live id; it emits DELIVERY_ACK_NAME (EVENTS.deliveryAck, \"desktop-delivery-ack\") with that delivery object unchanged only after a registered handler actually received the delivery (a duplicate whose id a handler already received counts as received). For a retained id, keep its original arrival seq and replace the event only if its document stamp increases. A delivery no handler received stays in a retained map kept apart from the bounded transient buffer and bounded per class to the shell's quotas (MAX_RETAINED_DELIVERIES: 256 notices, 32 routes, the oldest of a full class dropped without an acknowledgement or a received mark), so a remount, a reload or a later progress event never evicts it within quota and a burst with no handler cannot grow it without bound, and the shell keeps the event until acknowledgement or quota eviction"
@@ -91,6 +93,7 @@ check = """
 - Does onEvent compare v with DESKTOP_IPC_VERSION, hand the handler envelope.data, handle each delivery id once through a received set pruned by the shell’s pending_ids (at most 288, even across gaps) and acknowledge every kept notice and route only after a registered handler received it, with an undelivered delivery kept apart from the bounded transient buffer in a per-class bounded retained map?
 - After the last handler unsubscribes, does update-required survive 256 progress events and reach the next handler in ascending arrival seq order with the buffered events and retained deliveries?
 - Does each new handler receive only the latest update requirement, even when another handler received it live?
+- In separate documents, do a wrong-version hello reply, a wrong-version event after hello, and IPC_VERSION_MISMATCH from hello or an operational command each show the update view and stop all further invokes, including hello and shell-local calls?
 - Does a CORE_INCOMPATIBLE hello rejection allow concurrent initial shell-local calls and show the update-required view immediately while only the shell-local commands (get_settings, set_settings, set_tray_labels, core_status) stay invocable and the core-backed export_logs stays unavailable?
 - Is the error payload exactly code, correlation_id and details?
 - Do the Rust and UI contract tests read the same fixtures?
@@ -126,7 +129,7 @@ const handlers = []; // the subscribed handlers each event fans out to, in subsc
 const buffered = []; // transient { seq, data } kept while no handler was subscribed, by seq
 const retained = new Map(); // undelivered deliveries by id -> { seq, data }, bounded per class
 let latestUpdate; // one { seq, data } for the document, independent of both quotas
-let incompatible = false; // a CORE_INCOMPATIBLE hello: only the shell-local commands stay open
+let ipcMismatch; // the document's first IPC failure, independent of a core ABI refusal
 
 // the commands the shell answers locally, without the core: settings, tray labels and status
 // stay reachable behind the update-required view. export_logs is not one of them: it reads
@@ -140,21 +143,36 @@ const isShellLocal = (command) =>
 // the shell's typed CORE_INCOMPATIBLE rejection: the linked core failed the ABI check
 const isCoreIncompatible = (error) => error?.code === "CORE_INCOMPATIBLE";
 
-// the cached hello handshake: true once the shell speaks this UI's DESKTOP_IPC_VERSION
+function blockIpc(error = UPDATE_REQUIRED) {
+  if (ipcMismatch !== undefined) return;
+  ipcMismatch = error;
+  showUpdateRequired();
+}
+
+// Check at the native boundary, even if a mismatch arrived while awaiting a cached hello.
+async function invokeIpc(command, args) {
+  if (ipcMismatch !== undefined) throw ipcMismatch;
+  try {
+    return await invoke(command, args);
+  } catch (error) {
+    if (error?.code === "IPC_VERSION_MISMATCH") blockIpc(error);
+    throw error;
+  }
+}
+
+// Cache both a successful hello and a terminal refusal for this document.
 function startHandshake() {
-  handshake ??= invoke(COMMANDS.hello).then(
+  if (ipcMismatch !== undefined) return Promise.resolve(false);
+  handshake ??= invokeIpc(COMMANDS.hello, undefined).then(
     (reply) => {
       if (isCompatibleHello(reply)) return true;
-      showUpdateRequired();
+      blockIpc();
       return false;
     },
     (error) => {
-      // an ABI refusal rejects hello itself: show the update-required view now, exactly like
-      // the successful-handshake mismatch branch, and keep the error typed for the caller
       if (isCoreIncompatible(error)) {
-        incompatible = true;
         showUpdateRequired();
-      } else {
+      } else if (ipcMismatch === undefined) {
         // a transient failure is cleared so the next call retries the handshake
         handshake = undefined;
       }
@@ -169,12 +187,12 @@ function startHandshake() {
 // core-backed command like export_logs is rejected without an invoke in that mode
 async function invokeChecked(command, args) {
   try {
-    if (!(await startHandshake())) throw UPDATE_REQUIRED;
+    await startHandshake();
   } catch (error) {
     // Every waiter sees the same typed refusal, including calls made before hello settled.
-    if (!incompatible || !isCoreIncompatible(error) || !isShellLocal(command)) throw error;
+    if (!isCoreIncompatible(error) || !isShellLocal(command)) throw error;
   }
-  return invoke(command, args);
+  return invokeIpc(command, args);
 }
 
 // calls one handler; a throw is reported if available and never stops the other handlers
@@ -274,8 +292,9 @@ function acknowledge(data) {
 // installs the page's one listener, then reports it ready; a failed report removes it again
 async function subscribePage() {
   const unlisten = await listen(EVENTS.any, (event) => {
+    if (ipcMismatch !== undefined) return;
     const envelope = parseEnvelope(event.payload);
-    if (envelope.v !== DESKTOP_IPC_VERSION) return showUpdateRequired();
+    if (envelope.v !== DESKTOP_IPC_VERSION) return blockIpc();
     // never acknowledge before a registered handler received it; a kept event stays with the
     // shell and is replayed, and a delivery no handler received waits in the retained map
     if (dispatch(envelope.data)) acknowledge(envelope.data);
@@ -293,12 +312,13 @@ async function subscribePage() {
 export const TauriTransport = {
   listLoans: (request) => invokeChecked(COMMANDS.listLoans, { request }),
   onEvent: async (handler) => {
-    if (!(await startHandshake())) return () => {};
+    if (!(await startHandshake()) || ipcMismatch !== undefined) return () => {};
     pageSubscription ??= subscribePage().catch((error) => {
       pageSubscription = undefined;
       throw error;
     });
     await pageSubscription;
+    if (ipcMismatch !== undefined) return () => {};
     handlers.push(handler);
     // Replay the latest update to this handler in arrival order with any queued events.
     const pending = [...retained.values(), ...buffered.splice(0)];

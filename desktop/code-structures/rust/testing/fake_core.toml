@@ -13,7 +13,7 @@ category = "fake_core"
 layer = "testing"
 rust_type = "struct"
 description = """
-The one test-support package at desktop/tests/support/. FakeCore implements CorePort from a script:
+The test-support library in the desktop/tests package. FakeCore implements CorePort from a script:
 it returns a recorded outcome or a CoreError, records every call in order and can emit an event
 through the sink; its first shutdown drains every tracked pending id, emitting one SHUT_DOWN
 OperationFailed per id after releasing its lock, and every later operational call answers SHUT_DOWN.
@@ -53,9 +53,10 @@ test_code = "a #[cfg(test)] module and a tests/ file open with a //! title; item
 visibility = "pub"
 file = "desktop/tests/support/{fake_core,fake_tray_port,fake_key_store,fake_notifier,fake_startup,fake_single_instance}.rs"
 name_pattern = "Fake{Port}"
-companion = "the one tests/main.rs program and its TempDirs helper"
+companion = "tests/support/mod.rs is the library root. Put each Fake{Port} in its named file, keep Answer, Call and TempDirs with FakeCore, and put RecordingLog in recording_log.rs."
 mutability = "scripted; a test sets the next answer before it calls"
-package = "desktop/tests: package {project}-desktop-tests, one [[test]] name = \"contract\" at main.rs"
+package = "desktop/tests/Cargo.toml declares [lib] name = \"desktop_test_support\", path = \"support/mod.rs\" and one [[test]] named contract at main.rs in {project}-desktop-tests"
+exports = "support/mod.rs declares the child modules and publicly re-exports Answer, Call, FakeCore, the other doubles and TempDirs. Leave these exports and modules available without cfg(test) so both the contract target and inline command tests can import them."
 no_mock = "no mockall, mockito or other mocking library; the doubles are hand-written"
 
 [derives]
@@ -66,7 +67,7 @@ note = "FakeCore does not derive Debug or Clone (it holds Mutex<VecDeque<Answer>
 
 [fields]
 default_visibility = "pub"
-accessor_pattern = "pub(crate) accessor"
+accessor_pattern = "pub accessor for assertions in consuming test targets"
 
 [[fields.common]]
 name = "script"
@@ -195,8 +196,7 @@ failure) and removes that root on drop, never a directory it did not create.
 # ============================================================
 # IMPORTS
 # ============================================================
-# tests/ is outside the shipping crate; it imports shell_domain and shared_platform_domain,
-# never tauri, a real OS adapter or a network client.
+# The doubles implement domain ports outside the shipping crates.
 [imports]
 std = [
     "std::collections::{HashSet, VecDeque}",
@@ -205,13 +205,14 @@ std = [
     "std::sync::{Arc, Mutex}",
 ]
 external = [
+    "shared_logging_domain::{LogFlushError, ShellLog, ShellLogLine}",
     "shared_platform_domain::{ForwardedLaunch, KeyStore, Notice, Notifier, Paths, PlatformError, SingleInstance, Startup}",
     "shell_domain::port::{BoxFuture, CancelHoldInput, CancelHoldOutcome, CoreCorrelationId, CoreError, CoreEvent, CorePort, DecideApprovalInput, DecideApprovalOutcome, DrainOutcome, EventSink, FineListOutcome, GetLoanInput, HoldListInput, HoldListOutcome, LoanListInput, LoanListOutcome, LoanSummaryOutcome, LogExportOutcome, LoginInput, LoginOutcome, PayFineInput, PayFineOutcome, PlaceHoldInput, PlaceHoldOutcome, ProfileOutcome, SessionOutcome, SignOutOutcome, TrayError, TrayLabels, TrayPort, UpdateProfileInput, VerifyOtpInput}",
 ]
 crate = []
 
 [imports.rules]
-scope = "the one test package {project}-desktop-tests; tests/support/ is a module of it"
+scope = "The [lib] target desktop_test_support uses normal dependencies for its domain ports. Inline command tests use the library via shell-presentation's [dev-dependencies]. tests/main.rs imports it as the package library."
 cross_layer = "shell_domain::port for domain ports and outcomes; never imports ipc::commands or tauri (S-66)"
 same_layer_sibling = "super"
 same_layer_deep = "crate"
@@ -248,6 +249,61 @@ must_read = [
 # COMPLETE EXAMPLE
 # ============================================================
 [examples]
+support_root = '''
+//! # Test doubles shared by inline command tests and the contract program
+
+mod fake_core;
+mod fake_key_store;
+mod fake_notifier;
+mod fake_single_instance;
+mod fake_startup;
+mod fake_tray_port;
+mod recording_log;
+
+pub use fake_core::{Answer, Call, FakeCore, TempDirs};
+pub use fake_key_store::FakeKeyStore;
+pub use fake_notifier::FakeNotifier;
+pub use fake_single_instance::FakeSingleInstance;
+pub use fake_startup::FakeStartup;
+pub use fake_tray_port::FakeTrayPort;
+pub use recording_log::RecordingLog;
+'''
+recording_log = '''
+//! # In-memory command log
+
+use std::sync::Mutex;
+
+use shared_logging_domain::{LogFlushError, ShellLog, ShellLogLine};
+
+/// Records the lines written through AppState so tests can check their order and contents.
+#[derive(Default)]
+pub struct RecordingLog {
+    lines: Mutex<Vec<ShellLogLine>>,
+}
+
+impl RecordingLog {
+    /// Returns a snapshot without holding the lock during assertions.
+    pub fn lines(&self) -> Vec<ShellLogLine> {
+        self.lines.lock().expect("recording log").clone()
+    }
+}
+
+impl ShellLog for RecordingLog {
+    fn log(&self, line: ShellLogLine) {
+        self.lines.lock().expect("recording log").push(line);
+    }
+
+    fn try_log(&self, line: ShellLogLine) {
+        if let Ok(mut lines) = self.lines.try_lock() {
+            lines.push(line);
+        }
+    }
+
+    fn flush(&self) -> Result<(), LogFlushError> {
+        Ok(())
+    }
+}
+'''
 output_example = '''
 //! # Scripted CorePort test double
 //!
@@ -371,9 +427,9 @@ pub enum Call {
 
 /*
 Purpose: FakeCore is the one test double for CorePort. It is scripted: the test queues one Answer
-per expected call, the fake pops the next one and records the call. emit(event) sends a completion
-through the sink the app installed, so a test can prove the pump resolves the pending oneshot
-without a real core. It never sleeps, never opens a socket and never touches the real library.
+per expected call, the fake pops the next one and records the call. emit(event) delivers a domain
+event directly to the installed EventSink for command-layer tests. It bypasses PendingMap,
+EventPump and the oneshot. The fake never sleeps, opens a socket or touches the real library.
 
 Responsibilities:
 - Answer each CorePort call from the script, in order

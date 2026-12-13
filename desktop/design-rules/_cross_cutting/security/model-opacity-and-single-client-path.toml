@@ -40,6 +40,7 @@ core_to_backend = "the core's shared-gateway-infrastructure is the one HTTP/WebS
 no_second_client = "no HTTP, WebSocket, gRPC or SSE client in the shell or the UI; no second core copy"
 no_tls = "the shell links no TLS crate; the core uses rustls + webpki-roots (L-12, D25)"
 transport = "the UI's TauriTransport maps ApiOperation -> command; it does not retry, because the core owns retries and idempotency"
+compatibility = "Follow command-and-event-contract.toml [transport]. A wrong-version hello reply or event and an IPC_VERSION_MISMATCH rejection from any invoke, including hello, each show the update view and block all invokes for the rest of the document. Only a CORE_INCOMPATIBLE hello refusal leaves the four shell-local commands available."
 fetch_ban = "no fetch, WebSocket or EventSource in web/apps/desktop; the ESLint rule in web/eslint.config.js enforces it"
 csp = "the webview CSP allows no network origin: no http:, https:, ws: or wss: in connect-src"
 
@@ -107,7 +108,7 @@ const handlers = []; // the subscribed handlers each event fans out to, in subsc
 const buffered = []; // transient { seq, data } kept while no handler was subscribed, by seq
 const retained = new Map(); // undelivered deliveries by id -> { seq, data }, bounded per class
 let latestUpdate; // one { seq, data } for the document, independent of both quotas
-let incompatible = false; // a CORE_INCOMPATIBLE hello: only the shell-local commands stay open
+let ipcMismatch; // the document's first IPC failure, independent of a core ABI refusal
 
 // the commands the shell answers locally, without the core: settings, tray labels and status
 // stay reachable behind the update-required view. export_logs is not one of them: it reads
@@ -121,21 +122,36 @@ const isShellLocal = (command) =>
 // the shell's typed CORE_INCOMPATIBLE rejection: the linked core failed the ABI check
 const isCoreIncompatible = (error) => error?.code === "CORE_INCOMPATIBLE";
 
-// the cached hello handshake: true once the shell speaks this UI's DESKTOP_IPC_VERSION
+function blockIpc(error = UPDATE_REQUIRED) {
+  if (ipcMismatch !== undefined) return;
+  ipcMismatch = error;
+  showUpdateRequired();
+}
+
+// Check at the native boundary, even if a mismatch arrived while awaiting a cached hello.
+async function invokeIpc(command, args) {
+  if (ipcMismatch !== undefined) throw ipcMismatch;
+  try {
+    return await invoke(command, args);
+  } catch (error) {
+    if (error?.code === "IPC_VERSION_MISMATCH") blockIpc(error);
+    throw error;
+  }
+}
+
+// Cache both a successful hello and a terminal refusal for this document.
 function startHandshake() {
-  handshake ??= invoke(COMMANDS.hello).then(
+  if (ipcMismatch !== undefined) return Promise.resolve(false);
+  handshake ??= invokeIpc(COMMANDS.hello, undefined).then(
     (reply) => {
       if (isCompatibleHello(reply)) return true;
-      showUpdateRequired();
+      blockIpc();
       return false;
     },
     (error) => {
-      // an ABI refusal rejects hello itself: show the update-required view now, exactly like
-      // the successful-handshake mismatch branch, and keep the error typed for the caller
       if (isCoreIncompatible(error)) {
-        incompatible = true;
         showUpdateRequired();
-      } else {
+      } else if (ipcMismatch === undefined) {
         // a transient failure is cleared so the next call retries the handshake
         handshake = undefined;
       }
@@ -150,12 +166,12 @@ function startHandshake() {
 // core-backed command like export_logs is rejected without an invoke in that mode
 async function invokeChecked(command, args) {
   try {
-    if (!(await startHandshake())) throw UPDATE_REQUIRED;
+    await startHandshake();
   } catch (error) {
     // Every waiter sees the same typed refusal, including calls made before hello settled.
-    if (!incompatible || !isCoreIncompatible(error) || !isShellLocal(command)) throw error;
+    if (!isCoreIncompatible(error) || !isShellLocal(command)) throw error;
   }
-  return invoke(command, args);
+  return invokeIpc(command, args);
 }
 
 // calls one handler; a throw is reported if available and never stops the other handlers
@@ -255,8 +271,9 @@ function acknowledge(data) {
 // installs the page's one listener, then reports it ready; a failed report removes it again
 async function subscribePage() {
   const unlisten = await listen(EVENTS.any, (event) => {
+    if (ipcMismatch !== undefined) return;
     const envelope = parseEnvelope(event.payload);
-    if (envelope.v !== DESKTOP_IPC_VERSION) return showUpdateRequired();
+    if (envelope.v !== DESKTOP_IPC_VERSION) return blockIpc();
     // never acknowledge before a registered handler received it; a kept event stays with the
     // shell and is replayed, and a delivery no handler received waits in the retained map
     if (dispatch(envelope.data)) acknowledge(envelope.data);
@@ -274,12 +291,13 @@ async function subscribePage() {
 export const TauriTransport = {
   listLoans: (request) => invokeChecked(COMMANDS.listLoans, { request }),
   onEvent: async (handler) => {
-    if (!(await startHandshake())) return () => {};
+    if (!(await startHandshake()) || ipcMismatch !== undefined) return () => {};
     pageSubscription ??= subscribePage().catch((error) => {
       pageSubscription = undefined;
       throw error;
     });
     await pageSubscription;
+    if (ipcMismatch !== undefined) return () => {};
     handlers.push(handler);
     // Replay the latest update to this handler in arrival order with any queued events.
     const pending = [...retained.values(), ...buffered.splice(0)];
