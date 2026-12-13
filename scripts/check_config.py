@@ -3867,7 +3867,8 @@ def check_manifest(ctx):
                 result.failures.append(
                     "%s: feature id %r is not in %s" % (label, value, FEATURE_SCOPE_FILE)
                 )
-            else:
+            elif phase == 1:
+                # A phase-2 row is recorded only; it never covers a phase-1 feature.
                 covered.add(value)
 
         layers = row.get("layers")
@@ -3945,7 +3946,7 @@ def check_manifest(ctx):
             result.failures.append("%s: roles is not a list of role names" % label)
             roles = []
         for value in roles:
-            if value not in MANIFEST_ROLES:
+            if not isinstance(value, str) or value not in MANIFEST_ROLES:
                 result.failures.append(
                     "%s: role %r is not one of %s" % (label, value, ", ".join(sorted(MANIFEST_ROLES)))
                 )

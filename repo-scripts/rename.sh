@@ -78,24 +78,183 @@ usage() {
   printf 'usage: %s --check\n' "$0" >&2
 }
 
-# The first string value of a key, decoded as TOML reads it: a basic string takes
-# its escapes (\" \\ \b \t \n \f \r \e \xHH \uXXXX \UXXXXXXXX), a literal string none.
+# The string value of a key, decoded as TOML reads it: a basic string takes its
+# escapes (\" \\ \b \t \n \f \r \e \xHH \uXXXX \UXXXXXXXX), a literal string none.
+# The key is read from the [project] table when that table sets it, else from an
+# [identity] table, else from a bare key before any table header. A key under any
+# other table never counts, wherever in the file it stands, and a value may use a
+# triple-quoted string on one line or over several.
 toml_value() {
-  TOML_KEY="$2" perl -ne '
-    next unless /^\s*(?:"\Q$ENV{TOML_KEY}\E"|\x27\Q$ENV{TOML_KEY}\E\x27|\Q$ENV{TOML_KEY}\E)\s*=\s*(.*)$/;
-    my $rest = $1;
-    if ($rest =~ /^"((?:[^"\\]|\\.)*)"/) {
-      my $value = $1;
+  TOML_KEY="$2" perl -0777 -ne '
+    sub decode_basic {
+      my ($value) = @_;
       my %escape = (b => "\b", t => "\t", n => "\n", f => "\f", r => "\r", e => "\e", "\"" => "\"", "\\" => "\\");
       $value =~ s{\\(?:x([0-9A-Fa-f]{2})|u([0-9A-Fa-f]{4})|U([0-9A-Fa-f]{8})|(.))}{
         defined $4 ? ($escape{$4} // "\\$4") : do { my $char = chr(hex($1 // $2 // $3)); utf8::encode($char); $char }
       }ge;
-      print $value;
-      exit;
+      return $value;
     }
-    if ($rest =~ /^\x27([^\x27]*)\x27/) {
-      print $1;
-      exit;
+    sub parse_string {
+      my ($text, $pos) = @_;
+      my $len = length($text);
+      my $three = substr($text, $pos, 3);
+      if ($three eq "\"\"\"" || $three eq "\x27\x27\x27") {
+        my $basic = ($three eq "\"\"\"") ? 1 : 0;
+        my $qchar = substr($three, 0, 1);
+        my $start = $pos + 3;
+        if (substr($text, $start, 2) eq "\r\n") { $start += 2 }
+        elsif (substr($text, $start, 1) eq "\n") { $start++ }
+        my $i = $start;
+        while ($i < $len) {
+          my $c = substr($text, $i, 1);
+          if ($basic && $c eq "\\") { $i += 2; next }
+          if (substr($text, $i, 3) eq $three) {
+            my $run = 0;
+            $run++ while substr($text, $i + $run, 1) eq $qchar;
+            my $content_end = $i;
+            my $after = $i + 3;
+            if ($run > 3 && $run <= 5) { $content_end = $i + $run - 3; $after = $i + $run }
+            my $raw = substr($text, $start, $content_end - $start);
+            if ($basic) {
+              $raw =~ s/\\[ \t]*\r?\n[ \t\r\n]*//g;
+              return (decode_basic($raw), $after, 1);
+            }
+            return ($raw, $after, 1);
+          }
+          $i++;
+        }
+        return (undef, $pos, 0);
+      }
+      my $qchar = substr($text, $pos, 1);
+      if ($qchar ne "\"" && $qchar ne "\x27") { return (undef, $pos, 0) }
+      my $basic = ($qchar eq "\"") ? 1 : 0;
+      my $i = $pos + 1;
+      while ($i < $len) {
+        my $c = substr($text, $i, 1);
+        if ($c eq "\n") { return (undef, $pos, 0) }
+        if ($basic && $c eq "\\") { $i += 2; next }
+        if ($c eq $qchar) {
+          my $raw = substr($text, $pos + 1, $i - $pos - 1);
+          return ($basic ? decode_basic($raw) : $raw, $i + 1, 1);
+        }
+        $i++;
+      }
+      return (undef, $pos, 0);
+    }
+    sub skip_value {
+      my ($text, $pos) = @_;
+      my $len = length($text);
+      my $depth = 0;
+      my $i = $pos;
+      while ($i < $len) {
+        my $c = substr($text, $i, 1);
+        if ($c eq "\"" || $c eq "\x27") {
+          my ($value, $after, $ok) = parse_string($text, $i);
+          $i = $ok ? $after : $i + 1;
+          next;
+        }
+        if ($c eq "#") {
+          my $nl = index($text, "\n", $i);
+          return $len if $nl < 0;
+          return $nl if $depth == 0;
+          $i = $nl + 1;
+          next;
+        }
+        if ($c eq "[" || $c eq "{") { $depth++ }
+        elsif ($c eq "]" || $c eq "}") { $depth-- if $depth > 0 }
+        elsif ($c eq "\n" && $depth == 0) { return $i }
+        $i++;
+      }
+      return $len;
+    }
+    sub parse_key {
+      my ($text, $pos) = @_;
+      my $len = length($text);
+      my @parts;
+      my $p = $pos;
+      while (1) {
+        $p++ while $p < $len && substr($text, $p, 1) =~ /[ \t]/;
+        return (undef, $pos) if $p >= $len;
+        my $c = substr($text, $p, 1);
+        if ($c eq "\"" || $c eq "\x27") {
+          my ($value, $after, $ok) = parse_string($text, $p);
+          return (undef, $pos) unless $ok;
+          push @parts, $value;
+          $p = $after;
+        } elsif (substr($text, $p) =~ /^([A-Za-z0-9_-]+)/) {
+          push @parts, $1;
+          $p += length($1);
+        } else {
+          return (undef, $pos);
+        }
+        $p++ while $p < $len && substr($text, $p, 1) =~ /[ \t]/;
+        if ($p < $len && substr($text, $p, 1) eq ".") { $p++; next }
+        last;
+      }
+      return (join("\x1f", @parts), $p);
+    }
+    my $wanted = $ENV{TOML_KEY};
+    my $text = $_;
+    my $len = length($text);
+    my $scope = "";
+    my %found;
+    my $pos = 0;
+    while ($pos < $len) {
+      my $ch = substr($text, $pos, 1);
+      if ($ch =~ /\s/) { $pos++; next }
+      if ($ch eq "#") {
+        my $nl = index($text, "\n", $pos);
+        $pos = ($nl < 0) ? $len : $nl + 1;
+        next;
+      }
+      if ($ch eq "[") {
+        my $is_array = (substr($text, $pos, 2) eq "[[") ? 1 : 0;
+        my ($joined, $after) = parse_key($text, $pos + ($is_array ? 2 : 1));
+        my $taken = 0;
+        if (defined $joined) {
+          my $p = $after;
+          $p++ while $p < $len && substr($text, $p, 1) =~ /[ \t]/;
+          my $close = $is_array ? "]]" : "]";
+          if (substr($text, $p, length($close)) eq $close) {
+            $scope = join(".", split(/\x1f/, $joined));
+            $pos = $p + length($close);
+            $taken = 1;
+          }
+        }
+        $pos++ unless $taken;
+        next;
+      }
+      my ($joined, $after_key) = parse_key($text, $pos);
+      if (!defined $joined) { $pos++; next }
+      my $p = $after_key;
+      $p++ while $p < $len && substr($text, $p, 1) =~ /[ \t]/;
+      if ($p >= $len || substr($text, $p, 1) ne "=") { $pos = $after_key; next }
+      $p++;
+      $p++ while $p < $len && substr($text, $p, 1) =~ /[ \t]/;
+      my @segments = split(/\x1f/, $joined);
+      my $key_name = $segments[$#segments];
+      my $effective_scope = $scope;
+      if (@segments > 1) {
+        my $parent = join(".", @segments[0 .. $#segments - 1]);
+        $effective_scope = ($scope eq "") ? $parent : $scope . "." . $parent;
+      }
+      my $vch = ($p < $len) ? substr($text, $p, 1) : "";
+      if ($vch eq "\"" || $vch eq "\x27") {
+        my ($value, $after, $ok) = parse_string($text, $p);
+        if ($ok) {
+          if ($key_name eq $wanted && !exists $found{$effective_scope}) {
+            $found{$effective_scope} = $value;
+          }
+          $pos = $after;
+        } else {
+          $pos = skip_value($text, $p);
+        }
+      } else {
+        $pos = skip_value($text, $p);
+      }
+    }
+    for my $candidate ("project", "identity", "") {
+      if (exists $found{$candidate}) { print $found{$candidate}; last }
     }
   ' "$1"
 }

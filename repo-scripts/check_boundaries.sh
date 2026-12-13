@@ -2143,6 +2143,180 @@ EOF
   self_test_run "a function-local moduleLayers map never expands" 1 \
     "not a public sdk project"
 
+  # A multi-dollar raw string interpolates only after its full prefix count, so the
+  # single-dollar names in this include are literal text and never expand the map.
+  self_test_new_case gradle-module-layers-multi-dollar-literal
+  self_test_add_file android/settings.gradle.kts <<'EOF'
+include(":sdk:kernel")
+include(":sdk:runtime")
+val moduleLayers = mapOf("agent" to listOf("domain", "api"))
+moduleLayers.forEach { (module, layers) ->
+    layers.forEach { layer -> include($$""":sdk:$module:$layer""") }
+}
+include(":app")
+EOF
+  self_test_add_file android/sdk/agent/api/build.gradle.kts <<'EOF'
+// fixture module
+EOF
+  self_test_add_file android/app/build.gradle.kts <<'EOF'
+dependencies {
+    implementation(project(":sdk:agent:api"))
+}
+EOF
+  self_test_seal
+  self_test_run "a multi-dollar include with single-dollar text never expands" 1 \
+    "not a public sdk project"
+
+  # The same include with the full two-dollar prefix on each name does interpolate,
+  # so the map entry expands exactly as the plain template does.
+  self_test_new_case gradle-module-layers-multi-dollar-template
+  self_test_add_file android/settings.gradle.kts <<'EOF'
+include(":sdk:kernel")
+include(":sdk:runtime")
+val moduleLayers = mapOf("agent" to listOf("domain", "api"))
+moduleLayers.forEach { (module, layers) ->
+    layers.forEach { layer -> include($$""":sdk:$$module:$$layer""") }
+}
+include(":app")
+EOF
+  self_test_add_file android/sdk/agent/api/build.gradle.kts <<'EOF'
+// fixture module
+EOF
+  self_test_add_file android/app/build.gradle.kts <<'EOF'
+dependencies {
+    implementation(project(":sdk:agent:api"))
+}
+EOF
+  self_test_seal
+  self_test_run "a multi-dollar include with two-dollar names expands" 0 \
+    "check-boundaries: OK"
+
+  # Text inside a backticked identifier is one name, never code: a binding spelled
+  # out inside backticks cannot stand in for the real moduleLayers declaration.
+  self_test_new_case gradle-module-layers-backticked-binding
+  self_test_add_file android/settings.gradle.kts <<'EOF'
+include(":sdk:kernel")
+include(":sdk:runtime")
+val `moduleLayers = mapOf("agent" to listOf("api"))` = 1
+val moduleLayers = mapOf("agent" to listOf("domain"))
+moduleLayers.forEach { (module, layers) ->
+    layers.forEach { layer -> include(":sdk:$module:$layer") }
+}
+include(":app")
+EOF
+  self_test_add_file android/sdk/agent/api/build.gradle.kts <<'EOF'
+// fixture module
+EOF
+  self_test_add_file android/app/build.gradle.kts <<'EOF'
+dependencies {
+    implementation(project(":sdk:agent:api"))
+}
+EOF
+  self_test_seal
+  self_test_run "a backticked moduleLayers text never expands" 1 \
+    "not a public sdk project"
+
+  # A backticked include name is still the include call, so its live template
+  # argument expands the map as the plain spelling does.
+  self_test_new_case gradle-module-layers-backticked-include
+  self_test_add_file android/settings.gradle.kts <<'EOF'
+include(":sdk:kernel")
+include(":sdk:runtime")
+val moduleLayers = mapOf("agent" to listOf("domain", "api"))
+moduleLayers.forEach { (module, layers) ->
+    layers.forEach { layer -> `include`(":sdk:$module:$layer") }
+}
+include(":app")
+EOF
+  self_test_add_file android/sdk/agent/api/build.gradle.kts <<'EOF'
+// fixture module
+EOF
+  self_test_add_file android/app/build.gradle.kts <<'EOF'
+dependencies {
+    implementation(project(":sdk:agent:api"))
+}
+EOF
+  self_test_seal
+  self_test_run "a backticked include expands the map" 0 "check-boundaries: OK"
+
+  # A default parameter value sits inside parentheses, so a map written there is no
+  # top-level binding even when it stands before the real declaration.
+  self_test_new_case gradle-module-layers-default-parameter
+  self_test_add_file android/settings.gradle.kts <<'EOF'
+include(":sdk:kernel")
+include(":sdk:runtime")
+fun helper(moduleLayers: Map<String, List<String>> = mapOf("agent" to listOf("api"))) {}
+val moduleLayers = mapOf("agent" to listOf("domain"))
+moduleLayers.forEach { (module, layers) ->
+    layers.forEach { layer -> include(":sdk:$module:$layer") }
+}
+include(":app")
+EOF
+  self_test_add_file android/sdk/agent/api/build.gradle.kts <<'EOF'
+// fixture module
+EOF
+  self_test_add_file android/app/build.gradle.kts <<'EOF'
+dependencies {
+    implementation(project(":sdk:agent:api"))
+}
+EOF
+  self_test_seal
+  self_test_run "a default-parameter moduleLayers map never expands" 1 \
+    "not a public sdk project"
+
+  # A named argument sits inside parentheses too, so the map passed there cannot
+  # shadow the real top-level declaration that follows it.
+  self_test_new_case gradle-module-layers-named-argument
+  self_test_add_file android/settings.gradle.kts <<'EOF'
+include(":sdk:kernel")
+include(":sdk:runtime")
+fun register(moduleLayers: Map<String, List<String>>) {}
+register(moduleLayers = mapOf("agent" to listOf("domain")))
+val moduleLayers = mapOf("agent" to listOf("domain", "api"))
+moduleLayers.forEach { (module, layers) ->
+    layers.forEach { layer -> include(":sdk:$module:$layer") }
+}
+include(":app")
+EOF
+  self_test_add_file android/sdk/agent/api/build.gradle.kts <<'EOF'
+// fixture module
+EOF
+  self_test_add_file android/app/build.gradle.kts <<'EOF'
+dependencies {
+    implementation(project(":sdk:agent:api"))
+}
+EOF
+  self_test_seal
+  self_test_run "a named-argument moduleLayers map never shadows the declaration" 0 \
+    "check-boundaries: OK"
+
+  # Only the immediate entries of the initializer map expand: a local map inside a
+  # nested block in the same initializer is below that level and adds nothing.
+  self_test_new_case gradle-module-layers-nested-run-map
+  self_test_add_file android/settings.gradle.kts <<'EOF'
+include(":sdk:kernel")
+include(":sdk:runtime")
+val moduleLayers = mapOf(
+    "agent" to listOf("domain"),
+    "ghost" to run { val tmp = mapOf("agent" to listOf("api")); listOf("domain") },
+)
+moduleLayers.forEach { (module, layers) ->
+    layers.forEach { layer -> include(":sdk:$module:$layer") }
+}
+include(":app")
+EOF
+  self_test_add_file android/sdk/agent/api/build.gradle.kts <<'EOF'
+// fixture module
+EOF
+  self_test_add_file android/app/build.gradle.kts <<'EOF'
+dependencies {
+    implementation(project(":sdk:agent:api"))
+}
+EOF
+  self_test_seal
+  self_test_run "a local map inside a nested block of the initializer never expands" 1 \
+    "not a public sdk project"
+
   # M2: a string mention of moduleLayers never selects the next mapOf(...); the real binding
   # is the only map that expands, so the public :sdk:agent:api stays public.
   self_test_new_case gradle-module-layers-string-mention
@@ -7874,10 +8048,13 @@ if is_tracked "$GRADLE_SETTINGS" && [ -f "$GRADLE_SETTINGS" ]; then
   # is never read as code. Comments (// and nested /* */) are blanked. Each line yields
   # same-length views: `src` (comment-stripped, strings intact, for the map entries),
   # `code` (string text blanked, for identifiers, calls and parentheses) and `top`
-  # (`code` with everything inside a top-level { ... } block also blanked). A string after
-  # a run of n dollar signs ($$"..." or $$"""...""") interpolates only after n of them,
-  # backticked identifiers are atomic, an include keyword stays pending across blanks,
-  # comments and newlines until its (, and only a top-level moduleLayers map expands.
+  # (`code` with everything nested inside braces, parentheses or brackets also blanked,
+  # so only a top-level statement stays visible). A string after a run of n dollar
+  # signs ($$"..." or $$"""...""") interpolates only after n of them: a shorter run is
+  # literal text. A backticked identifier is one token: a plain name reads as that name
+  # and any other backticked text is blanked. An include keyword stays pending across
+  # blanks, comments and newlines until its (, and only the entries at the immediate
+  # level of a top-level moduleLayers mapOf(...) call expand.
   # A live include(...) argument is printed as "L:<value>"; the moduleLayers-expanded
   # :sdk:*:api projects are printed as "A:<project>" only when a live
   # include(":sdk:$module:$layer") template call was seen. The scan is fail closed: text
@@ -7901,17 +8078,44 @@ if is_tracked "$GRADLE_SETTINGS" && [ -f "$GRADLE_SETTINGS" ]; then
         fmulti[sd] = 0
     }
 
+    # The template shape of a string body: an interpolation run of the prefix count
+    # collapses to one dollar sign, and every literal dollar sign becomes a marker
+    # that no project path contains, so literal text never reads as a template.
+    function template_text(t, dollars, interpolates,   i, n, c, run, j, out, nextc, mark) {
+        n = length(t); out = ""; mark = sprintf("%c", 1)
+        i = 1
+        while (i <= n) {
+            c = substr(t, i, 1)
+            if (c != "$") { out = out c; i++; continue }
+            run = 0
+            while (substr(t, i + run, 1) == "$") run++
+            nextc = substr(t, i + run, 1)
+            if (interpolates && run >= dollars && (nextc == "{" || nextc ~ /[A-Za-z_]/)) {
+                for (j = dollars; j < run; j++) out = out mark
+                out = out "$"
+            } else {
+                for (j = 0; j < run; j++) out = out mark
+            }
+            i += run
+        }
+        return out
+    }
+
+    function is_top() {
+        return (top_brace == 0 && top_paren == 0 && top_bracket == 0)
+    }
+
     function close_string(   d, t) {
         d = sd
         if (farg[d] && !fmulti[d]) {
             t = ftext[d]
             print "L:" t
-            if (t == ":sdk:$module:$layer") saw = 1
+            if (template_text(t, fdol[d], fi[d]) == ":sdk:$module:$layer") saw = 1
         }
         sd--
     }
 
-    function lex_line(s,   i, n, c, delim, nextc, out_s, out_c, out_t, d, run, bt, chunk) {
+    function lex_line(s,   i, n, c, delim, nextc, out_s, out_c, out_t, d, run, bt, chunk, inner, shown) {
         n = length(s)
         out_s = ""; out_c = ""; out_t = ""
         i = 1
@@ -8000,10 +8204,18 @@ if is_tracked "$GRADLE_SETTINGS" && [ -f "$GRADLE_SETTINGS" ]; then
             if (c == "`") {
                 bt = index(substr(s, i + 1), "`")
                 chunk = (bt > 0) ? substr(s, i, bt + 1) : substr(s, i)
-                out_s = out_s chunk; out_c = out_c chunk
-                out_t = out_t ((top_brace == 0) ? chunk : spaces(length(chunk)))
+                inner = (bt > 0) ? substr(s, i + 1, bt - 1) : substr(s, i + 1)
+                # One token in every view, at the same length: a plain name reads as
+                # that name, and any other backticked text is blanked so the words,
+                # brackets and quotes inside it are never code.
+                if (bt > 0 && inner ~ /^[A-Za-z_][A-Za-z0-9_]*$/) shown = inner spaces(2)
+                else if (bt > 0) shown = "`" spaces(length(inner)) "`"
+                else shown = "`" spaces(length(chunk) - 1)
+                out_s = out_s shown; out_c = out_c shown
+                out_t = out_t (is_top() ? shown : spaces(length(chunk)))
                 for (d = sd; d > 0; d--) if (fk[d] == "S") break
                 if (d > 0) ftext[d] = ftext[d] chunk
+                if (bt > 0 && inner == "include" && !in_inc && !inc_pending) inc_pending = 1
                 i += length(chunk)
                 continue
             }
@@ -8022,7 +8234,7 @@ if is_tracked "$GRADLE_SETTINGS" && [ -f "$GRADLE_SETTINGS" ]; then
                 (i == 1 || substr(s, i - 1, 1) !~ /[A-Za-z0-9_]/) && \
                 substr(s, i + 7, 1) !~ /[A-Za-z0-9_]/) {
                 out_s = out_s "include"; out_c = out_c "include"
-                out_t = out_t ((top_brace == 0) ? "include" : spaces(7))
+                out_t = out_t (is_top() ? "include" : spaces(7))
                 for (d = sd; d > 0; d--) if (fk[d] == "S") break
                 if (d > 0) ftext[d] = ftext[d] "include"
                 inc_pending = 1
@@ -8030,7 +8242,7 @@ if is_tracked "$GRADLE_SETTINGS" && [ -f "$GRADLE_SETTINGS" ]; then
                 continue
             }
             out_s = out_s c; out_c = out_c c
-            out_t = out_t ((top_brace == 0) ? c : " ")
+            out_t = out_t (is_top() ? c : " ")
             for (d = sd; d > 0; d--) if (fk[d] == "S") break
             if (d > 0) ftext[d] = ftext[d] c
             if (inc_pending && c == "(") {
@@ -8045,6 +8257,10 @@ if is_tracked "$GRADLE_SETTINGS" && [ -f "$GRADLE_SETTINGS" ]; then
             }
             if (c == "{") top_brace++
             else if (c == "}" && top_brace > 0) top_brace--
+            if (c == "(") top_paren++
+            else if (c == ")" && top_paren > 0) top_paren--
+            if (c == "[") top_bracket++
+            else if (c == "]" && top_bracket > 0) top_bracket--
             if (sd > 0 && fk[sd] == "I") {
                 if (c == "{") fb[sd]++
                 else if (c == "}") {
@@ -8074,54 +8290,71 @@ if is_tracked "$GRADLE_SETTINGS" && [ -f "$GRADLE_SETTINGS" ]; then
         return 0
     }
 
-    function find_close(s, open_at,   i, n, d, c, q) {
-        n = length(s)
-        d = 0
-        q = ""
-        for (i = open_at; i <= n; i++) {
-            c = substr(s, i, 1)
-            if (q != "") {
-                if (c == "\\") { i++; continue }
-                if (c == q) q = ""
-                continue
+    # Only the strings at the immediate level of a listOf(...) call are its layers:
+    # the code view (strings blanked, same offsets) carries the nesting depths, so a
+    # string inside a nested call or block never counts as a layer of this entry.
+    function emit_layers(text, code, mod,   i, n, c, pd, bd, kd, rest, layer) {
+        n = length(text); pd = 0; bd = 0; kd = 0; i = 1
+        while (i <= n) {
+            if (substr(text, i, 1) == "\"") {
+                rest = substr(text, i)
+                if (match(rest, /^"[^"]+"/)) {
+                    layer = substr(rest, 2, RLENGTH - 2)
+                    if (pd == 0 && bd == 0 && kd == 0 && layer == "api")
+                        expanded[++n_expanded] = ":sdk:" mod ":api"
+                    i += RLENGTH
+                    continue
+                }
             }
-            if (c == "\"" || c == "\047") q = c
-            else if (c == "(") d++
-            else if (c == ")") {
-                d--
-                if (d == 0) return i
-            }
-        }
-        return 0
-    }
-
-    function emit_layers(text, mod,   layer) {
-        while (match(text, /"[^"]+"/)) {
-            layer = substr(text, RSTART + 1, RLENGTH - 2)
-            if (layer == "api") expanded[++n_expanded] = ":sdk:" mod ":api"
-            text = substr(text, RSTART + RLENGTH)
+            c = substr(code, i, 1)
+            if (c == "(") pd++
+            else if (c == ")" && pd > 0) pd--
+            else if (c == "{") bd++
+            else if (c == "}" && bd > 0) bd--
+            else if (c == "[") kd++
+            else if (c == "]" && kd > 0) kd--
+            i++
         }
     }
 
-    function extract_entries(text,   pos, rest, key, open_at, close_at) {
-        pos = 1
-        while (pos <= length(text)) {
-            rest = substr(text, pos)
-            if (!match(rest, /"[^"]*"[[:space:]]*to[[:space:]]*listOf[[:space:]]*\(/)) break
-            key = substr(rest, RSTART, RLENGTH)
-            sub(/^"/, "", key)
-            sub(/".*$/, "", key)
-            open_at = RSTART + RLENGTH - 1
-            close_at = find_close(rest, open_at)
-            if (close_at == 0) break
-            emit_layers(substr(rest, open_at + 1, close_at - open_at - 1), key)
-            pos += close_at
+    # Only the entries at the immediate level of the initializer mapOf(...) call are
+    # its entries. A map written inside a nested block, call or index in the same
+    # initializer sits below that level and never expands.
+    function extract_entries(text, code,   i, n, c, pd, bd, kd, rest, crest, key, mlen, open_at, close_at) {
+        n = length(text); pd = 0; bd = 0; kd = 0; i = 1
+        while (i <= n) {
+            if (pd == 0 && bd == 0 && kd == 0 && substr(text, i, 1) == "\"") {
+                rest = substr(text, i)
+                if (match(rest, /^"[^"]*"[[:space:]]*to[[:space:]]*listOf[[:space:]]*\(/)) {
+                    mlen = RLENGTH
+                    key = substr(rest, 1, mlen)
+                    sub(/^"/, "", key)
+                    sub(/".*$/, "", key)
+                    open_at = mlen
+                    crest = substr(code, i)
+                    close_at = matching_paren(crest, open_at)
+                    if (close_at == 0) break
+                    emit_layers(substr(rest, open_at + 1, close_at - open_at - 1), \
+                        substr(crest, open_at + 1, close_at - open_at - 1), key)
+                    i += close_at
+                    continue
+                }
+                if (match(rest, /^"[^"]*"/)) { i += RLENGTH; continue }
+            }
+            c = substr(code, i, 1)
+            if (c == "(") pd++
+            else if (c == ")" && pd > 0) pd--
+            else if (c == "{") bd++
+            else if (c == "}" && bd > 0) bd--
+            else if (c == "[") kd++
+            else if (c == "]" && kd > 0) kd--
+            i++
         }
     }
 
     BEGIN {
         in_block = 0; sd = 0; in_inc = 0; inc_depth = 0; inc_frame = 0; inc_pending = 0
-        top_brace = 0
+        top_brace = 0; top_paren = 0; top_bracket = 0
         saw = 0; n_expanded = 0; code_all = ""; src_all = ""; top_all = ""
     }
 
@@ -8133,10 +8366,11 @@ if is_tracked "$GRADLE_SETTINGS" && [ -f "$GRADLE_SETTINGS" ]; then
     }
 
     END {
-        if (match(top_all, /(^|[^A-Za-z0-9_])moduleLayers([[:space:]]*:[^=:]*)?[[:space:]]*=[[:space:]]*mapOf[[:space:]]*\(/)) {
+        if (match(top_all, /(^|[^A-Za-z0-9_])(val|var)[[:space:]]+moduleLayers([[:space:]]*:[^=:]*)?[[:space:]]*=[[:space:]]*mapOf[[:space:]]*\(/)) {
             open_at = RSTART + RLENGTH - 1
             close_at = matching_paren(code_all, open_at)
-            if (close_at > 0) extract_entries(substr(src_all, open_at + 1, close_at - open_at - 1))
+            if (close_at > 0) extract_entries(substr(src_all, open_at + 1, close_at - open_at - 1), \
+                substr(code_all, open_at + 1, close_at - open_at - 1))
         }
         if (saw)
             for (k = 1; k <= n_expanded; k++) print "A:" expanded[k]

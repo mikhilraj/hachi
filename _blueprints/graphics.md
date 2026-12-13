@@ -168,7 +168,7 @@ The outputs are committed rather than built in `build.rs`, so `cargo build`, `ca
 
 ### 3.2 Dependency directions (`design-rules/layer-dependencies.toml`)
 
-`presentation → application → domain`; `infrastructure → domain` (and `infrastructure → application`); presentation never names infrastructure (only the composition roots wire both). Forbidden: `domain →` anything in the workspace; `vulkan-infrastructure ↔ webgpu-infrastructure`; any crate → `xtask`. `cargo xtask check` reads `cargo metadata` and fails any other edge, and any external crate a crate names that `dependency-owners.toml` does not grant it (§5.5).
+`presentation → application → domain`; `infrastructure → domain` (and `infrastructure → application`); `graphics-domain → shared-math-domain` (the pure-std math types of §2.3) is the one workspace edge out of the domain; presentation never names infrastructure (only the composition roots wire both). Forbidden: `domain →` anything else in the workspace; `vulkan-infrastructure ↔ webgpu-infrastructure`; any crate → `xtask`. `cargo xtask check` reads `cargo metadata` and fails any other edge, and any external crate a crate names that `dependency-owners.toml` does not grant it (§5.5).
 
 ### 3.3 Composition roots
 
@@ -212,7 +212,7 @@ Rust: rust-sdk's `file-naming` rules, cited. Shaders: `shaders/render/{render_ki
 
 ### 4.5 The module-file rule (L-148)
 
-`lib.rs` and every `mod.rs` hold only `mod`/`pub mod`, `use`/`pub use`, comments and attributes. There is no sanctioned macro exception in this workspace: `JNI_OnLoad` lives in `exports/jni_onload.rs` and each `#[wasm_bindgen]` item in its own file under `exports/`. Kotlin: one top-level type per file, `{Noun}.kt` the public interface and `Default{Noun}.kt` the internal implementation. `scripts/check_module_files.sh` gains the two roots (change request X7).
+`lib.rs` and every `mod.rs` hold only `mod`/`pub mod`, `use`/`pub use`, comments and attributes. There is no sanctioned macro exception in this workspace: the exported `JNI_OnLoad` lives in `android-cdylib/src/jni_onload.rs` (declared as `pub mod jni_onload` in its `lib.rs`) and delegates to `android-presentation`'s `exports/jni_onload.rs`, which owns the registration logic; each `#[wasm_bindgen]` item lives in its own file under `exports/`. Kotlin: one top-level type per file, `{Noun}.kt` the public interface and `Default{Noun}.kt` the internal implementation. `scripts/check_module_files.sh` gains the two roots (change request X7).
 
 ---
 

@@ -1228,6 +1228,34 @@ class RepositoryScriptTests(unittest.TestCase):
                               [f"{name}:0: {text}"
                                for name, (_, text) in unfinished.items()])
 
+    def test_module_files_python_nested_parenthesized_docstring(self):
+        # Nested parentheses around a docstring close by count: every opener needs its
+        # own closer, whether the closers share the docstring line or follow on theirs.
+        valid = {
+            "pkg/nestok/__init__.py": '(("Package docs."))\nfrom .m import x\n',
+            "pkg/nesttriple/__init__.py": '(("""Package docs."""))\nfrom .m import x\n',
+            "pkg/nestlines/__init__.py": '((\n    "Package docs."\n))\nfrom .m import x\n',
+            "pkg/nestsplit/__init__.py": '(("Package docs."\n)\n)\nfrom .m import x\n',
+        }
+        for name, source in valid.items():
+            path = self.root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(source, encoding="utf-8")
+        self.assertEqual(self.check_script("check_module_files.sh", 0),
+                         ["check_module_files: no violations"])
+        # One closer short leaves the docstring unclosed at end of file.
+        unfinished = {
+            "pkg/nestshort/__init__.py": '(("Package docs.")\n',
+            "pkg/nesttripleshort/__init__.py": '(("""Package docs.""")\n',
+        }
+        for name, source in unfinished.items():
+            path = self.root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(source, encoding="utf-8")
+        self.assertCountEqual(self.check_script("check_module_files.sh", 1),
+                              [f"{name}:0: unclosed parenthesized docstring"
+                               for name in unfinished])
+
     def test_module_files_with_crlf(self):
         files = {
             "src/mod.rs": "pub mod a;\npub use a::Foo;",
@@ -1781,6 +1809,42 @@ class RepositoryScriptTests(unittest.TestCase):
                          ["notes.md:1:the AcmeA app",
                           "rename-check: 1 occurrence(s) outside the derived-identifier positions"])
 
+    def test_rename_reads_identity_from_its_table_and_triple_quoted_urls(self):
+        cfg = self.root / ".code-generation-config/config"
+        cfg.mkdir(parents=True)
+        notes = self.root / "docs/notes.md"
+        notes.parent.mkdir(parents=True)
+        # An earlier table that also sets display_name never supplies the identity:
+        # its value is plain text for the scan, and the project display name is not.
+        (cfg / "project.toml").write_text(
+            '[meta]\ndisplay_name = "Zebra"\n'
+            '[project]\nname = "orbit"\ndisplay_name = "Orbit Labs"\n'
+            'env_prefix = "ORBIT"\nc_prefix = "orbit"\n', encoding="utf-8")
+        notes.write_text("the Zebra release\n", encoding="utf-8")
+        self.assertEqual(self.check_script("rename.sh", 0, "--check"), ["rename-check: OK"])
+        notes.write_text("the Orbit Labs release\n", encoding="utf-8")
+        # The project name and the display name are scanned as separate values.
+        self.assertEqual(self.check_script("rename.sh", 1, "--check"),
+                         ["docs/notes.md:1:the Orbit Labs release"] * 2 +
+                         ["rename-check: 2 occurrence(s) outside the derived-identifier positions"])
+        notes.unlink()
+        # A triple-quoted production URL still gives its host to the scan, in the
+        # one-line basic form, over several lines, and as a literal string.
+        for url in ('"""https://api.zebra-cloud.example.com/v1"""',
+                    '"""\nhttps://api.zebra-cloud.example.com/v1\n"""',
+                    "'''https://api.zebra-cloud.example.com/v1'''"):
+            with self.subTest(url=url):
+                (cfg / "project.toml").write_text(
+                    '[project]\nname = "orbit"\ndisplay_name = "Orbit"\n'
+                    'env_prefix = "ORBIT"\nc_prefix = "orbit"\n'
+                    f"base_url_production = {url}\n", encoding="utf-8")
+                notes.write_text("see api.zebra-cloud.example.com\n", encoding="utf-8")
+                self.assertEqual(
+                    self.check_script("rename.sh", 1, "--check"),
+                    ["docs/notes.md:1:see api.zebra-cloud.example.com",
+                     "rename-check: 1 occurrence(s) outside the derived-identifier positions"])
+                notes.unlink()
+
     def test_rename_fails_when_a_tracked_file_cannot_be_read(self):
         if os.geteuid() == 0:
             self.skipTest("root reads a file with mode 000")
@@ -1823,6 +1887,51 @@ class RepositoryScriptTests(unittest.TestCase):
         self.assertEqual(self.check_script("rename.sh", 1, "--check"),
                          ["desktop/packaging/AppxManifest.xml:2:<DisplayName>Acme Labs</DisplayName>"] * 2 +
                          ["rename-check: 2 occurrence(s) outside the derived-identifier positions"])
+
+class ManifestCoverageTests(unittest.TestCase):
+    def copied_library(self, tmp):
+        stack = Path(check_config.__file__).resolve().parent.parent
+        app = Path(tmp) / "app"
+        shutil.copytree(stack / "examples/library", app)
+        return stack, app
+
+    def test_phase_2_module_does_not_cover_a_phase_1_feature(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            stack, app = self.copied_library(tmp)
+            manifest = app / "product/product.toml"
+            text = manifest.read_text(encoding="utf-8").replace(', "LF-03"', "")
+            text += ('\n[[modules]]\nname = "laterbox"\ntarget = "rust-backend"\nphase = 2\n'
+                     'features = ["LF-03"]\n'
+                     'layers = ["domain", "application", "infrastructure", "presentation"]\n')
+            manifest.write_text(text, encoding="utf-8")
+            ctx = check_config.Context(app, app_root=app, stack_root=stack)
+            result = check_config.check_manifest(ctx)
+        self.assertIn("product/product.toml: phase-1 feature LF-03 has no module",
+                      result.failures)
+        self.assertNotIn("product/product.toml: phase-1 feature LF-01 has no module",
+                         result.failures)
+        self.assertNotIn("product/product.toml: phase-1 feature LF-02 has no module",
+                         result.failures)
+
+    def test_todo_reports_a_non_string_role_instead_of_raising(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            stack, app = self.copied_library(tmp)
+            manifest = app / "product/product.toml"
+            text = manifest.read_text(encoding="utf-8").replace(
+                'roles = ["permission-module"]',
+                'roles = [{ name = "permission-module" }]')
+            manifest.write_text(text, encoding="utf-8")
+            output = io.StringIO()
+            with mock.patch.object(check_config, "CHECKS", (check_config.check_manifest,)), \
+                    redirect_stdout(output):
+                status = check_config.main(
+                    ["--stack-root", str(stack), "--app-root", str(app), "--todo"])
+        lines = output.getvalue().splitlines()
+        self.assertEqual(status, 1)
+        self.assertTrue(any("role {" in line and "is not one of" in line for line in lines),
+                        lines)
+        self.assertIn("todo: no fill left; 0 of 1 checks passed (failed: manifest)", lines)
+
 
 class TodoReportTests(unittest.TestCase):
     def test_todo_names_checks_as_the_report_does(self):
