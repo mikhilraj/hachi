@@ -9,8 +9,8 @@ use crate::dir::{self, Dir, EntryKind};
 use crate::error::{HachiError, Result};
 use crate::gates::{GateOutput, run_named_gate};
 use crate::pin::{
-    ResolutionMode, ResolvedStack, discover_repo_root, read_text_capped, redact_repo_url,
-    stack_version_in_md, toml_error_position,
+    ResolutionMode, ResolvedStack, discover_repo_root, is_init_artifact, read_text_capped,
+    redact_repo_url, stack_version_in_md, toml_error_position,
 };
 
 const ARBITER: &str = "_cross_target";
@@ -364,12 +364,14 @@ fn collect_files(
                 .saturating_add(QUERY_DIRECTORY_TRAVERSAL_CHARGE),
         )?;
     }
+    let in_overrides = rel_dir.starts_with("product/overrides/");
     let mut names: Vec<String> = Vec::new();
     dir.for_each_entry(&mut |name| {
         budget.charge(name.len())?;
         if let Ok(name) = name.into_string()
             && name != ".DS_Store"
             && name != "__pycache__"
+            && !(in_overrides && is_init_artifact(&name))
             && dir::component_problem(&name).is_none()
         {
             names.push(name);
@@ -634,6 +636,13 @@ fn load_registry_targets(
         });
     };
     for (id, row) in tbl {
+        if !valid_target_identifier(id) {
+            warnings.push(
+                budget,
+                format!("ignoring invalid target identifier '{id}' in {rel} [targets]"),
+            )?;
+            continue;
+        }
         // A row is a table (`[targets.<id>]`) whose `status` is the string `"active"` or
         // `"later"`. Anything else in its place -- a bare `graphics = false` under
         // `[targets]`, a `status = false`, another type, or an unknown string -- names no
@@ -692,7 +701,7 @@ fn load_registry_targets(
 /// What `product/product.toml` scopes a query to.
 struct ProductScope {
     active_targets: Vec<String>,
-    /// Every target `product/product.toml [targets] active` named, registered or not: kept
+    /// Every valid ID `product/product.toml [targets] active` named, registered or not: kept
     /// so an error about a listed-but-inactive target can say it is already listed.
     listed_targets: BTreeSet<String>,
     /// Listed targets kept inactive by a malformed registry row (see
@@ -828,6 +837,13 @@ fn load_product_scope(
                         budget,
                         "product/product.toml [targets] active still contains a template placeholder"
                             .to_string(),
+                    )?;
+                    continue;
+                }
+                if !valid_target_identifier(s) {
+                    warnings.push(
+                        budget,
+                        format!("ignoring invalid target identifier '{s}' in {product_rel} [targets] active"),
                     )?;
                     continue;
                 }
@@ -983,15 +999,14 @@ fn load_project_identity(
     Ok(Some(identity))
 }
 
+/// Target IDs name a single directory and may never contain a double dot.
+fn valid_target_identifier(id: &str) -> bool {
+    dir::component_problem(id).is_none() && !id.contains("..")
+}
+
 fn ensure_active_target(target: &str, scope: &ProductScope) -> Result<()> {
     let trimmed = target.trim();
-    if trimmed.is_empty()
-        || trimmed == "."
-        || trimmed == ".."
-        || trimmed.contains('/')
-        || trimmed.contains('\\')
-        || trimmed.contains("..")
-    {
+    if !valid_target_identifier(trimmed) {
         return Err(HachiError::PathEscape(format!(
             "invalid target identifier '{target}'"
         )));
@@ -1067,8 +1082,7 @@ fn read_override(
         .map(|content| OverrideDocument { path: rel, content }))
 }
 
-const MALFORMED_BINDS: &str =
-    "malformed metadata.binds (expected a nonempty array of nonblank target names)";
+const MALFORMED_BINDS: &str = "malformed metadata.binds (metadata must be a table and binds, if present, must be a nonempty array of nonblank target names)";
 
 /// Validate `metadata.binds` on every rule and override. Only cross-target rules use
 /// a valid array to restrict which targets the rule applies to.
@@ -1081,7 +1095,13 @@ enum RuleBindings<'a> {
 
 impl<'a> RuleBindings<'a> {
     fn read(target: &str, parsed: &'a toml::Value) -> Self {
-        let Some(value) = parsed.get("metadata").and_then(|meta| meta.get("binds")) else {
+        let Some(metadata) = parsed.get("metadata") else {
+            return Self::Unbound;
+        };
+        let Some(metadata) = metadata.as_table() else {
+            return Self::Malformed;
+        };
+        let Some(value) = metadata.get("binds") else {
             return Self::Unbound;
         };
         let Some(items) = value.as_array() else {
@@ -1426,6 +1446,7 @@ pub fn list_rules(
     }
 
     let total = rules.len();
+    warnings.list.extend(scope.warnings);
     Ok(RuleListResponse {
         pinned_version: ctx.resolved.version,
         active_targets: scope.active_targets,
@@ -2237,13 +2258,19 @@ pub fn get_template(
     let scope = load_product_scope(&ctx, false, &mut budget)?;
     ensure_active_target(target, &scope)?;
     let target = target.trim();
-    let app = ctx.app.as_ref();
 
     // Validate caller path BEFORE prefixing any directory so absolute paths like "/etc/passwd"
     // or backslash traversal always fail with PathEscape. The path keeps its exact
     // spelling: `normal ` names a different file than `normal`.
     let normalized = normalize_relative_input(rel_path)?;
-    let joined = path_components(&normalized).join("/");
+    let parts = path_components(&normalized);
+    // A write can stop before its staging file is journaled. Exclude it from
+    // override reads and directory requests, even beside a real stack template.
+    let app = ctx
+        .app
+        .as_ref()
+        .filter(|_| !parts.iter().any(|name| is_init_artifact(name)));
+    let joined = parts.join("/");
     let trimmed = joined.as_str();
 
     // The listing request is an omitted or empty `path` (or one naming the template root itself,
@@ -3016,6 +3043,55 @@ mod tests {
     }
 
     #[test]
+    fn non_table_metadata_never_makes_a_rule_or_override_unrestricted() {
+        let base = scratch("non-table-metadata");
+        let inactive = "_cross_target/design-rules/inactive.toml";
+        let scalar = "_cross_target/design-rules/scalar.toml";
+        let shared = "rust-backend/design-rules/shared.toml";
+        let repo = legacy_query_app(
+            &base,
+            REGISTRY,
+            ACTIVE_PRODUCT,
+            &[
+                (inactive, "[[metadata]]\nbinds = [\"graphics\"]\n"),
+                (scalar, "metadata = false\n"),
+                (shared, "[rule]\nname = \"No metadata\"\n"),
+            ],
+        );
+        let override_path = format!("product/overrides/{shared}");
+        write(
+            &repo.join(".code-generation-config").join(&override_path),
+            "[[metadata]]\nbinds = []\n",
+        );
+
+        let listed = list_rules(&repo, None, None, true).expect("list");
+        assert_eq!(listed.total, 1);
+        assert_eq!(listed.rules[0].path, shared);
+        assert!(!listed.rules[0].has_product_override);
+        let rule = get_rule(&repo, "rust-backend", "shared", true).expect("stack rule");
+        assert!(rule.product_override.is_none());
+        for (target, path) in [
+            (ARBITER, inactive),
+            (ARBITER, scalar),
+            ("rust-backend", override_path.as_str()),
+        ] {
+            assert!(
+                listed.warnings.iter().any(|warning| {
+                    warning.contains(path) && warning.contains("malformed metadata.binds")
+                }),
+                "{:?}",
+                listed.warnings
+            );
+            let err = get_rule(&repo, target, path, true).expect_err("non-table metadata");
+            assert!(
+                err.to_string().contains("malformed metadata.binds"),
+                "{err}"
+            );
+        }
+        fs::remove_dir_all(&base).expect("cleanup");
+    }
+
+    #[test]
     fn malformed_local_binds_exclude_rules_and_same_path_overrides() {
         let base = scratch("malformed-local-binds");
         let invalid = "rust-backend/design-rules/invalid.toml";
@@ -3238,6 +3314,45 @@ mod tests {
             "{:?}",
             ctx.warnings
         );
+        fs::remove_dir_all(&base).expect("cleanup");
+    }
+
+    #[test]
+    fn invalid_target_identifiers_never_enter_the_active_scope() {
+        let base = scratch("invalid-target-id");
+        let repo = legacy_query_app(
+            &base,
+            "[targets.\"backend/\"]\n[targets.\"name..part\"]\n[targets.\"drive:name\"]\n[targets.rust-backend]\n",
+            "[targets]\nactive = [\"backend/\", \"name..part\", \"drive:name\", \" rust-backend \"]\n\n\
+             [[modules]]\nname = \"bad\"\ntarget = \"backend/\"\n",
+            &[
+                ("backend/design-rules/hidden.toml", "[metadata]\n"),
+                ("rust-backend/design-rules/visible.toml", "[metadata]\n"),
+            ],
+        );
+        let ctx = project_context(&repo, true).expect("context");
+        assert_eq!(ctx.active_targets, [ARBITER, "rust-backend"]);
+        assert!(ctx.modules.is_empty());
+        let listed = list_rules(&repo, None, None, true).expect("unfiltered list");
+        assert_eq!(listed.active_targets, ctx.active_targets);
+        assert_eq!(listed.total, 1);
+        assert_eq!(listed.rules[0].rule_id, "visible");
+        for id in ["backend/", "name..part", "drive:name"] {
+            let problem = format!("invalid target identifier '{id}'");
+            for warnings in [&ctx.warnings, &listed.warnings] {
+                assert!(
+                    warnings.iter().any(|w| w.contains(&problem)),
+                    "{warnings:?}"
+                );
+            }
+            for err in [
+                list_rules(&repo, Some(id), None, true).expect_err("invalid filter"),
+                get_rule(&repo, id, "hidden", true).expect_err("invalid lookup"),
+            ] {
+                assert!(matches!(err, HachiError::PathEscape(_)), "{err}");
+                assert!(err.to_string().contains(&problem), "{err}");
+            }
+        }
         fs::remove_dir_all(&base).expect("cleanup");
     }
 

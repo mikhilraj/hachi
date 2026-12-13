@@ -7,6 +7,7 @@ use std::sync::Arc;
 use crate::cache::{
     ensure_cached, pinned_commit_id, resolve_stack, resolved_from_cached, working_tree_sha256,
 };
+use crate::casefold::case_fold;
 use crate::dir::{Dir, EntryIdentity, EntryKind};
 use crate::error::{HachiError, Result};
 use crate::gates::{GateOutput, run_check_config, run_repo_script};
@@ -504,8 +505,64 @@ fn write_init_marker(
     Ok(())
 }
 
-/// Only recorded paths absent from this run are candidates. Multiple pending writes to
-/// one path are alternatives, and only a matching identity and digest can authorize removal.
+/// Resolve the spelling of a file already opened or statted by `name`. An exact entry
+/// always wins, even when a second, separately named hard link has the same identity.
+/// Only accept a different spelling when the directory and both lookups agree.
+fn stored_file_name(dir: &Dir, name: &str, identity: EntryIdentity) -> Result<String> {
+    let mut exact = false;
+    let mut alternatives = Vec::new();
+    let folded = case_fold(name);
+    dir.for_each_entry(&mut |raw| {
+        if raw == name {
+            exact = true;
+        } else if !exact
+            && let Ok(other) = raw.into_string()
+            && case_fold(&other) == folded
+        {
+            alternatives.push(other);
+        }
+        Ok(())
+    })?;
+    // If the requested entry vanished during the scan, a remaining hard link
+    // must never be mistaken for its spelling.
+    if dir.file_identity(name)? != Some(identity) {
+        return Err(template_changed(&dir.path().join(name)));
+    }
+    if exact {
+        return Ok(name.to_string());
+    }
+    if identity != EntryIdentity::new(0, 0)
+        && let [other] = alternatives.as_slice()
+        && dir.file_identity(other)? == Some(identity)
+    {
+        return Ok(other.clone());
+    }
+    Err(template_changed(&dir.path().join(name)))
+}
+
+/// A marker path identifies a directory entry, not all links to the same inode.
+fn template_entry(root: &Dir, rel: &[String]) -> Result<Option<(EntryIdentity, String)>> {
+    let (name, parent_rel) = rel.split_last().expect("validated template path");
+    let Some(parent) = open_rel_dir(root, parent_rel)? else {
+        return Ok(None);
+    };
+    if parent.kind(name)?.is_none() {
+        return Ok(None);
+    }
+    let identity = parent.file_identity(name)?.ok_or_else(|| {
+        HachiError::InvalidManifest(format!(
+            "refusing recovery: {} is no longer a regular file",
+            parent.path().join(name).display()
+        ))
+    })?;
+    Ok(Some((
+        parent.identity()?,
+        stored_file_name(&parent, name, identity)?,
+    )))
+}
+
+/// Group all possible publications by the live entry before moving any file. Two
+/// interrupted writes can leave competing spellings in either order in the marker.
 fn remove_retired_owned_files(journal: &mut InitJournal) -> Result<()> {
     let marker = journal
         .marker
@@ -514,43 +571,40 @@ fn remove_retired_owned_files(journal: &mut InitJournal) -> Result<()> {
     let Some(previous) = &marker.previous else {
         return Ok(());
     };
-    let incoming: HashSet<_> = journal.destinations().map(|(rel, _)| rel).collect();
+    let incoming: HashSet<_> = journal
+        .destinations()
+        .map(|(rel, _)| {
+            let (name, parent) = rel.split_last().expect("template path");
+            (journal.dirs[parent], name.clone())
+        })
+        .collect();
+    // Use one relative path per parent, including when directory names changed case.
+    let mut parents = HashMap::new();
     let mut retired = BTreeMap::<_, Vec<_>>::new();
     for owned in &previous.owned {
-        if !incoming.contains(&owned.rel) {
-            retired
-                .entry(owned.rel.clone())
-                .or_default()
-                .push((owned.identity, owned.sha256.clone()));
+        let Some(entry) = template_entry(&journal.root, &owned.rel)? else {
+            continue;
+        };
+        if incoming.contains(&entry) {
+            continue;
         }
+        let (parent, name) = entry;
+        let parent_rel = parents.entry(parent).or_insert_with(|| {
+            let rel = &owned.rel[..owned.rel.len() - 1];
+            journal.dirs.entry(rel.to_vec()).or_insert(parent);
+            rel
+        });
+        let mut rel = parent_rel.to_vec();
+        rel.push(name);
+        retired
+            .entry(rel)
+            .or_default()
+            .push((owned.identity, owned.sha256.clone()));
     }
     for (rel, candidates) in retired {
         remove_owned_file(journal, rel, &candidates)?;
     }
     Ok(())
-}
-
-/// Another spelling must still resolve to this file. A separate hard link to the
-/// same inode does not give the marker ownership of that directory entry.
-fn aliases_file(root: &Dir, dir: &Dir, rel: &[String], identity: EntryIdentity) -> Result<bool> {
-    if identity == EntryIdentity::new(0, 0) {
-        return Ok(false);
-    }
-    let (name, parent_rel) = rel.split_last().expect("validated template path");
-    let Some(parent) = open_rel_dir(root, parent_rel)? else {
-        return Ok(false);
-    };
-    if !parent.is_same_dir(dir)? {
-        return Ok(false);
-    }
-    let Some((file, _)) = parent.open_file(name)? else {
-        return Ok(false);
-    };
-    let io_error = |e| HachiError::io(parent.path().join(name), e);
-    Ok(
-        crate::dir::file_identity(&file).map_err(io_error)? == identity
-            && crate::dir::link_count(&file).map_err(io_error)? == 1,
-    )
 }
 
 /// Capture the original inode until commit. Record the holding name too, so a second
@@ -568,28 +622,12 @@ fn remove_owned_file(
         ))
     };
     let (name, parent_rel) = rel.split_last().expect("validated template path");
-    let Some(parent) = open_rel_dir(&journal.root, parent_rel)? else {
-        return Ok(());
-    };
+    let parent = reopen_recorded_dir(&journal.root, &journal.dirs, parent_rel)?;
     if parent.kind(name)?.is_none() {
         return Ok(());
     }
     let identity = parent.file_identity(name)?.ok_or_else(refuse)?;
-    // On a case-insensitive volume an old spelling may now name a new template.
-    if let Some((incoming, _)) = journal.destinations().find(|(_, id)| *id == identity)
-        && aliases_file(&journal.root, &parent, incoming, identity)?
-    {
-        return Ok(());
-    }
     if !candidates.iter().any(|(id, _)| *id == identity) {
-        // A second interruption can leave records for both spellings. Let the
-        // spelling recorded for the live file perform its own digest check.
-        if journal
-            .previous_alias(&parent, &rel, identity, identity)?
-            .is_some()
-        {
-            return Ok(());
-        }
         return Err(refuse());
     }
     let sha256 = file_digest(&parent, name, identity)?.ok_or_else(refuse)?;
@@ -599,11 +637,10 @@ fn remove_owned_file(
     {
         return Err(refuse());
     }
-    journal.record_dir(parent_rel, &parent)?;
     let capture = temp_name("retired");
     let mut captured_rel = parent_rel.to_vec();
     captured_rel.push(capture.clone());
-    journal.record_intent(&captured_rel, identity, &sha256)?;
+    journal.record_intent(&captured_rel, identity, &sha256, &[])?;
     parent.rename_new(name, &parent, &capture)?;
     // A concurrent save may have won the race to the original name. Return whatever
     // was actually captured before refusing recovery, without clobbering a later save.
@@ -732,7 +769,7 @@ fn publish_template(
     name: &str,
     source: &mut dyn Read,
     force: bool,
-    record: &mut dyn FnMut(EntryIdentity) -> Result<()>,
+    record: &mut dyn FnMut(EntryIdentity, &[&str]) -> Result<()>,
 ) -> Result<Option<EntryIdentity>> {
     match publish_in(dst, name, source, force, Publication::Journaled(record)) {
         Ok(identity) => Ok(Some(identity)),
@@ -1351,24 +1388,29 @@ fn copy_staged_template_dir(
                     })?;
                     let identity = crate::dir::file_identity(&file)
                         .map_err(|e| HachiError::io(&dst_path, e))?;
+                    let stored = stored_file_name(dst, name, identity)?;
                     let bytes = read_exact_to_end(file, len, &dst_path)?;
+                    let owner = journal.previous_owner(dst, &stored, identity, &bytes)?;
                     Some(OriginalFile {
-                        identity,
+                        name: stored,
                         bytes,
-                        alias: None,
+                        owner,
                     })
                 } else {
                     None
                 };
-                let published =
-                    publish_template(dst, name, &mut bytes.as_slice(), force, &mut |identity| {
-                        journal.record_intent(rel, identity, sha256)
-                    })?;
+                let published = publish_template(
+                    dst,
+                    name,
+                    &mut bytes.as_slice(),
+                    force,
+                    &mut |identity, staging| journal.record_intent(rel, identity, sha256, staging),
+                )?;
                 if let Some(identity) = published {
-                    let replaced = original.as_ref().map(|file| file.identity);
+                    let replaced = original.is_some();
                     journal.record(rel, identity, sha256.clone(), original);
-                    if let Some(replaced) = replaced {
-                        journal.finish_replacement(dst, rel, replaced, identity, sha256)?;
+                    if replaced {
+                        journal.finish_replacement(dst, rel, identity, sha256)?;
                     }
                 }
                 rel.pop();
@@ -1429,10 +1471,11 @@ struct InitJournal {
 }
 
 struct OriginalFile {
-    identity: EntryIdentity,
+    /// The directory entry's spelling before replacement, even for a consumer file.
+    name: String,
     bytes: Vec<u8>,
-    /// The previous marker's spelling, resolved against the replacement inode.
-    alias: Option<Vec<String>>,
+    /// Index in the previous marker, if the entry, inode and bytes all matched.
+    owner: Option<usize>,
 }
 
 struct JournalFile {
@@ -1493,27 +1536,28 @@ impl InitJournal {
             .chain(self.preserved.iter().map(|file| (&file.rel, file.identity)))
     }
 
-    /// Match ownership against the original inode, but check that the old spelling
-    /// resolves to the live entry. A separate hard link still names the old inode
-    /// after replacement, even when the original had several links.
-    fn previous_alias(
+    /// Check ownership while the original entry still exists. Its spelling can
+    /// differ from both the marker and the incoming file.
+    fn previous_owner(
         &self,
         dir: &Dir,
-        rel: &[String],
-        original: EntryIdentity,
-        live: EntryIdentity,
-    ) -> Result<Option<Vec<String>>> {
+        name: &str,
+        identity: EntryIdentity,
+        bytes: &[u8],
+    ) -> Result<Option<usize>> {
         if let Some(previous) = self
             .marker
             .as_ref()
             .and_then(|marker| marker.previous.as_ref())
         {
-            for entry in &previous.owned {
-                if entry.identity == original
-                    && entry.rel != rel
-                    && aliases_file(&self.root, dir, &entry.rel, live)?
+            let key = (dir.identity()?, name.to_string());
+            let digest = sha256_hex(bytes);
+            for (index, entry) in previous.owned.iter().enumerate() {
+                if entry.identity == identity
+                    && entry.sha256 == digest
+                    && template_entry(&self.root, &entry.rel)?.as_ref() == Some(&key)
                 {
-                    return Ok(Some(entry.rel.clone()));
+                    return Ok(Some(index));
                 }
             }
         }
@@ -1585,6 +1629,7 @@ impl InitJournal {
         rel: &[String],
         identity: EntryIdentity,
         sha256: &str,
+        staging: &[&str],
     ) -> Result<()> {
         let marker = self
             .marker
@@ -1596,7 +1641,23 @@ impl InitJournal {
             identity,
             sha256: sha256.to_string(),
         });
-        (marker.written, marker.identity) = marker.data.persist(&marker.dir, true)?;
+        // Until the rename, these bytes are still at the staging path. Persist
+        // both alternatives atomically. The next write no longer needs that
+        // temporary name, so keep only the destination in the running journal.
+        if !staging.is_empty() {
+            let mut staged = rel[..rel.len() - 1].to_vec();
+            staged.extend(staging.iter().map(|part| part.to_string()));
+            marker.data.owned.push(OwnedMarkerFile {
+                rel: staged,
+                identity,
+                sha256: sha256.to_string(),
+            });
+        }
+        let persisted = marker.data.persist(&marker.dir, true);
+        if !staging.is_empty() {
+            marker.data.owned.pop();
+        }
+        (marker.written, marker.identity) = persisted?;
         Ok(())
     }
 
@@ -1614,38 +1675,23 @@ impl InitJournal {
             if self.marker.is_some() {
                 let mut held = parent_rel.to_vec();
                 held.push(capture.to_string());
-                self.record_intent(&held, identity, sha256)?;
+                self.record_intent(&held, identity, sha256, &[])?;
             }
             Ok(())
         })
     }
 
-    /// Resolve the previous spelling while the published inode is fresh, before
-    /// another hard link can obscure the alias during rollback.
+    /// A case-insensitive volume can retain the old directory entry's spelling.
+    /// If needed, reinsert the published inode at the vacant name.
     fn finish_replacement(
         &mut self,
         parent: &Dir,
         rel: &[String],
-        replaced: EntryIdentity,
         identity: EntryIdentity,
         sha256: &str,
     ) -> Result<()> {
-        let alias = self.previous_alias(parent, rel, replaced, identity)?;
-        self.files
-            .last_mut()
-            .and_then(|file| file.original.as_mut())
-            .expect("recorded replacement")
-            .alias = alias;
-
-        // A case-insensitive volume can retain the old directory entry's spelling.
-        // Reinsert the published inode at the vacant name.
         let name = rel.last().expect("template name");
-        let mut exact = false;
-        parent.for_each_entry(&mut |entry| {
-            exact |= entry == name.as_str();
-            Ok(())
-        })?;
-        if exact {
+        if stored_file_name(parent, name, identity)? == *name {
             return Ok(());
         }
         let capture = self.capture_file(parent, rel, identity, sha256)?;
@@ -1669,30 +1715,22 @@ impl InitJournal {
         rel: &[String],
         original: &OriginalFile,
     ) -> Result<()> {
-        let rel = original.alias.as_deref().unwrap_or(rel);
-        let name = rel.last().expect("original name");
-        let digest = sha256_hex(&original.bytes);
-        let index = self
-            .marker
-            .as_ref()
-            .and_then(|marker| marker.previous.as_ref())
-            .and_then(|previous| {
-                previous.owned.iter().position(|entry| {
-                    entry.rel == rel
-                        && entry.identity == original.identity
-                        && entry.sha256 == digest
-                })
-            });
-        let Some(index) = index else {
+        let name = &original.name;
+        let Some(index) = original.owner else {
             restore_file_in(parent, capture, name, &original.bytes, Publication::Normal)?;
             return Ok(());
         };
+        let digest = sha256_hex(&original.bytes);
+        let mut restored = rel.to_vec();
+        *restored.last_mut().expect("template name") = name.clone();
         let identity = restore_file_in(
             parent,
             capture,
             name,
             &original.bytes,
-            Publication::Journaled(&mut |id| self.record_intent(rel, id, &digest)),
+            Publication::Journaled(&mut |id, staging| {
+                self.record_intent(&restored, id, &digest, staging)
+            }),
         )?;
         if let Some(previous) = self
             .marker
@@ -1702,6 +1740,7 @@ impl InitJournal {
             // Only the completed rollback drops the superseded inode. Until then
             // record_intent keeps both possibilities in the on-disk marker.
             previous.owned[index].identity = identity;
+            previous.owned[index].rel = restored;
         }
         Ok(())
     }
@@ -2411,9 +2450,9 @@ mod tests {
             identity_of(&dst, "replaced.toml"),
             sha256_hex(b"new"),
             Some(OriginalFile {
-                identity: identity_of(&dst, "replaced.toml"),
+                name: "replaced.toml".into(),
                 bytes: b"old".to_vec(),
-                alias: None,
+                owner: None,
             }),
         );
         // A file another writer changed after this run wrote it: left as it is.
@@ -2476,9 +2515,9 @@ mod tests {
             identity_of(&dst, "different.toml"),
             sha256_hex(b"new"),
             Some(OriginalFile {
-                identity: identity_of(&dst, "different.toml"),
+                name: "different.toml".into(),
                 bytes: b"old".to_vec(),
-                alias: None,
+                owner: None,
             }),
         );
         fs::write(base.join("staging2.toml"), b"theirs").expect("write staging2");
@@ -2729,7 +2768,9 @@ mod tests {
         .expect("copy");
         let identity = identity_of(&layer, "project.toml");
         let owned = read_marker(&base).owned;
-        assert_eq!(owned.len(), 1);
+        assert_eq!(owned.len(), 2);
+        assert_eq!(owned[1].identity, identity);
+        assert!(crate::pin::is_init_artifact(&owned[1].rel[2]));
         assert_eq!(
             owned[0].rel,
             [
@@ -2860,11 +2901,23 @@ mod tests {
         let rel = [CONFIG_DIR_NAME.to_string(), "config".into(), name.into()];
         for (index, bytes) in [b"first", b"other"].into_iter().enumerate() {
             let digest = sha256_hex(bytes);
-            let identity =
-                publish_template(&layer, name, &mut bytes.as_slice(), index > 0, &mut |id| {
-                    journal.record_intent(&rel, id, &digest)?;
+            let identity = publish_template(
+                &layer,
+                name,
+                &mut bytes.as_slice(),
+                index > 0,
+                &mut |id, staging| {
+                    journal.record_intent(&rel, id, &digest, staging)?;
                     let owned = read_marker(&base).owned;
-                    assert_eq!(owned.len(), index + 1);
+                    assert_eq!(owned.len(), index + 2);
+                    let staged = &owned[index + 1];
+                    assert_eq!(staged.rel[2..], *staging);
+                    assert_eq!(staged.identity, id);
+                    assert_eq!(staged.sha256, digest);
+                    assert_eq!(
+                        fs::read(rel_path(&journal.root, &staged.rel)).expect("staged"),
+                        bytes
+                    );
                     assert_eq!(owned[index].identity, id);
                     assert_eq!(owned[index].rel, rel);
                     assert_eq!(owned[index].sha256, digest);
@@ -2874,9 +2927,10 @@ mod tests {
                         assert_eq!(fs::read(&path).expect("still first"), b"first");
                     }
                     Ok(())
-                })
-                .expect("publish")
-                .expect("written");
+                },
+            )
+            .expect("publish")
+            .expect("written");
             assert_eq!(identity_of(&layer, name), identity);
         }
         // No post-rename updates. The next run can still retire the published file.
@@ -2885,6 +2939,30 @@ mod tests {
         remove_retired_owned_files(&mut retry).expect("retire");
         finish_recovery(retry);
         assert!(!path.exists());
+        fs::remove_dir_all(base).expect("cleanup");
+    }
+
+    #[test]
+    fn recovery_removes_only_the_recorded_staging_file() {
+        let base = journal_scratch("staging-retry");
+        let mut first = begin_copy(&base, "v1", false);
+        copy_config(&mut first, &[template("old.toml", b"old")], false).expect("copy");
+        let owned = read_marker(&base).owned;
+        let dest = rel_path(&first.root, &owned[0].rel);
+        let staged = rel_path(&first.root, &owned[1].rel);
+        // Recreate the instant between persisting the intent and renaming the
+        // staged inode. A similarly named consumer file is outside that intent.
+        fs::rename(&dest, &staged).expect("restore pre-rename state");
+        let consumer = staged.with_file_name(temp_name("tmp"));
+        fs::hard_link(&staged, &consumer).expect("independent consumer link");
+        interrupt(first);
+
+        let mut retry = begin_copy(&base, "v2", true);
+        remove_retired_owned_files(&mut retry).expect("retire staging file");
+        finish_recovery(retry);
+        assert!(!dest.exists());
+        assert!(!staged.exists());
+        assert_eq!(fs::read(consumer).expect("consumer link"), b"old");
         fs::remove_dir_all(base).expect("cleanup");
     }
 
@@ -3038,10 +3116,10 @@ mod tests {
             interrupt(first);
 
             let mut second = begin_copy(&base, "v2.0.0", true);
-            assert_eq!(read_marker(&base).owned.len(), 1);
+            assert_eq!(read_marker(&base).owned.len(), 2);
             let incoming = [template("project.toml", b"v2")];
             copy_config(&mut second, &incoming, true).expect("copy v2");
-            assert_eq!(read_marker(&base).owned.len(), 2);
+            assert_eq!(read_marker(&base).owned.len(), 4);
             if after_capture {
                 remove_retired_owned_files(&mut second).expect("capture");
             }
@@ -3137,7 +3215,7 @@ mod tests {
                 assert_eq!(stored_names(), ["Project.toml"]);
                 assert_eq!(fs::read(layer.join("Project.toml")).expect("old"), b"first");
                 let owned = read_marker(&base).owned;
-                assert_eq!(owned.len(), 1);
+                assert_eq!(owned.len(), 2);
                 assert_eq!(owned[0].rel[2], "Project.toml");
                 let dir = Dir::open(&layer).expect("open layer");
                 assert_eq!(owned[0].identity, identity_of(&dir, "Project.toml"));
@@ -3150,6 +3228,55 @@ mod tests {
             assert!(stored_names().is_empty());
             if outcome == "rollback-linked" {
                 assert_eq!(fs::read(link).expect("consumer link"), b"first");
+            }
+            fs::remove_dir_all(base).expect("cleanup");
+        }
+    }
+
+    #[test]
+    fn failed_replacement_restores_the_consumers_directory_entry_spelling() {
+        for (stored, previously_owned) in [("Project.toml", false), ("PROJECT.toml", true)] {
+            let base = journal_scratch("original-spelling");
+            let layer = base.join(CONFIG_DIR_NAME).join("config");
+            if previously_owned {
+                let mut first = begin_copy(&base, "v1", false);
+                copy_config(&mut first, &[template("Project.toml", b"old")], false).expect("copy");
+                interrupt(first);
+                fs::rename(layer.join("Project.toml"), layer.join("renamed")).expect("move");
+                fs::rename(layer.join("renamed"), layer.join(stored)).expect("rename");
+            } else {
+                fs::create_dir_all(&layer).expect("layer");
+                fs::write(layer.join(stored), b"old").expect("consumer file");
+            }
+
+            let mut failed = begin_copy(&base, "v2", true);
+            fs::create_dir(layer.join("obstruction")).expect("obstruct later write");
+            copy_config(
+                &mut failed,
+                &[
+                    template("project.toml", b"new"),
+                    template("obstruction", b"later"),
+                ],
+                true,
+            )
+            .expect_err("later write must fail");
+            assert_eq!(
+                fs::read(layer.join("project.toml")).expect("published"),
+                b"new"
+            );
+            assert!(failed.roll_back().is_empty());
+            fs::remove_dir(layer.join("obstruction")).expect("remove obstruction");
+            let names = Dir::open(&layer)
+                .expect("layer")
+                .entry_names()
+                .expect("names");
+            assert_eq!(names, [stored]);
+            assert_eq!(fs::read(layer.join(stored)).expect("restored"), b"old");
+            if previously_owned && layer.join("Project.toml").exists() {
+                let mut retry = begin_copy(&base, "v3", true);
+                remove_retired_owned_files(&mut retry).expect("retire restored entry");
+                finish_recovery(retry);
+                assert!(!layer.join(stored).exists());
             }
             fs::remove_dir_all(base).expect("cleanup");
         }
@@ -3216,7 +3343,7 @@ mod tests {
         );
         assert_eq!(fs::read(&path).expect("concurrent save"), b"editor");
         assert_eq!(fs::read(&held).expect("held original"), b"retired");
-        assert_eq!(read_marker(&base).owned.len(), 2);
+        assert_eq!(read_marker(&base).owned.len(), 3);
         fs::remove_dir_all(base).expect("cleanup");
     }
 
@@ -3312,7 +3439,7 @@ mod tests {
                 "project.toml",
                 &mut &b"template"[..],
                 false,
-                &mut |_| Ok(())
+                &mut |_, _| Ok(())
             )
             .expect("kept as found")
             .is_none()
@@ -3322,15 +3449,23 @@ mod tests {
             "the editor's"
         );
         fs::create_dir(base.join("taken-dir")).expect("mkdir");
-        let err = publish_template(&dst, "taken-dir", &mut &b"template"[..], false, &mut |_| {
-            Ok(())
-        })
+        let err = publish_template(
+            &dst,
+            "taken-dir",
+            &mut &b"template"[..],
+            false,
+            &mut |_, _| Ok(()),
+        )
         .expect_err("not a regular file");
         assert!(matches!(err, HachiError::AlreadyExists(_)), "{err}");
         assert!(
-            publish_template(&dst, "new.toml", &mut &b"template"[..], false, &mut |_| Ok(
-                ()
-            ))
+            publish_template(
+                &dst,
+                "new.toml",
+                &mut &b"template"[..],
+                false,
+                &mut |_, _| Ok(())
+            )
             .expect("new")
             .is_some()
         );
@@ -3367,7 +3502,7 @@ mod tests {
                 "project.toml",
                 &mut &b"template"[..],
                 true,
-                &mut |_| Ok(())
+                &mut |_, _| Ok(())
             )
             .expect("forced")
             .is_some()

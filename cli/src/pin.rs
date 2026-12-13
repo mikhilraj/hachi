@@ -1013,16 +1013,18 @@ pub(crate) fn atomic_copy_in(dir: &Dir, name: &str, source: &mut dyn Read) -> Re
 pub(crate) enum Publication<'a> {
     Normal,
     Durable,
-    Journaled(&'a mut dyn FnMut(EntryIdentity) -> Result<()>),
+    /// Record both possible locations before the rename. The staging components
+    /// are relative to the same held directory as the destination.
+    Journaled(&'a mut dyn FnMut(EntryIdentity, &[&str]) -> Result<()>),
 }
 
 impl Publication<'_> {
-    fn prepare(&mut self, staged: &File, path: &Path) -> Result<EntryIdentity> {
+    fn prepare(&mut self, staged: &File, path: &Path, staging: &[&str]) -> Result<EntryIdentity> {
         let identity = dir::file_identity(staged).map_err(|e| HachiError::io(path, e))?;
         match self {
             Self::Normal => {}
             Self::Durable => staged.sync_all().map_err(|e| HachiError::io(path, e))?,
-            Self::Journaled(record) => record(identity)?,
+            Self::Journaled(record) => record(identity, staging)?,
         }
         Ok(identity)
     }
@@ -1174,7 +1176,7 @@ fn stage_replacement(
         })?;
         // Before publication, from the staging descriptor itself: the rename below keeps this
         // identity, so it names the file this call wrote and no later replacement of `name`.
-        publication.prepare(&staged, &staged_path)
+        publication.prepare(&staged, &staged_path, &[&stage_name, STAGED_NAME])
     })();
     if prepared.is_err() {
         let _ = stage.remove_file(STAGED_NAME);
@@ -1228,7 +1230,7 @@ fn create_new_with(
         io::copy(source, &mut staged)
             .and_then(|_| staged.flush())
             .map_err(|e| HachiError::io(&path, e))
-            .and_then(|()| publication.prepare(&staged, &path))
+            .and_then(|()| publication.prepare(&staged, &path, &[&tmp]))
     };
     let identity = match staged_identity {
         Ok(identity) => identity,
@@ -1301,6 +1303,26 @@ pub(crate) fn temp_name(label: &str) -> String {
         .as_nanos();
     let seq = TMP_NONCE.fetch_add(1, Ordering::Relaxed);
     format!(".hachi-{label}-{}-{seq}-{nanos}", std::process::id())
+}
+
+/// Temporary entries that can be left in a template tree by an interrupted write.
+/// A matching name excludes an entry from queries, but never authorizes its removal.
+pub(crate) fn is_init_artifact(name: &str) -> bool {
+    let mut parts = name.rsplitn(4, '-');
+    (0..3).all(|_| {
+        parts
+            .next()
+            .is_some_and(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
+    }) && parts.next().is_some_and(|prefix| {
+        [
+            ".hachi-tmp",
+            ".hachi-stage",
+            ".hachi-retired",
+            ".hachi-rollback",
+        ]
+        .iter()
+        .any(|label| prefix.eq_ignore_ascii_case(label))
+    })
 }
 
 /// Move the file `tmp` over `dest` in one native atomic rename.
@@ -2318,7 +2340,7 @@ channel = "#releases"
             &held,
             "journaled.toml",
             &mut &b"mine"[..],
-            Publication::Journaled(&mut |_| Ok(())),
+            Publication::Journaled(&mut |_, _| Ok(())),
             &unsupported,
         )
         .expect_err("an atomic rename is required");

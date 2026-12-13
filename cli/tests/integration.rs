@@ -9604,6 +9604,85 @@ fn an_interrupted_init_is_never_mixed_into_a_later_plain_init() {
     assert!(!cfg.join(".hachi-init-incomplete").exists());
 }
 
+#[test]
+fn interrupted_template_staging_is_invisible_after_forced_recovery() {
+    let tmp = TempDir::new("interrupted-staging");
+    let stack = tmp.path().join("stack");
+    write_file(
+        &stack.join("_cross_target/folder-structures/repo.toml"),
+        "[targets._cross_target]\n",
+    );
+    write_file(&stack.join("templates/config/project.toml"), "[project]\n");
+    write_file(
+        &stack.join("templates/product/product.toml"),
+        "[targets]\nactive = [\"_cross_target\"]\n",
+    );
+    let app = tmp.path().join("app");
+    let cfg = app.join(".code-generation-config");
+    let dir = cfg.join("product/overrides/_cross_target/code-structures/domain");
+    // Termination before the pre-rename callback leaves no ownership record for these bytes.
+    write_file(
+        &cfg.join(".hachi-init-incomplete"),
+        r#"{"version":"v1","owned":[]}"#,
+    );
+    let staged = ".hachi-tmp-123-1-456";
+    let replacement = ".hachi-stage-123-2-456/replacement";
+    for path in [staged, replacement] {
+        write_file(&dir.join(path), "abandoned v1 bytes");
+    }
+    write_file(&dir.join(".hachi-tmp-notes"), "consumer template");
+    let out = hachi_cmd(&app)
+        .args(["init", "--force", "--version", "v2"])
+        .env("HACHI_LOCAL_PATH", &stack)
+        .output()
+        .expect("recover");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!cfg.join(".hachi-init-incomplete").exists());
+    assert_eq!(
+        read_manifest(&cfg.join("hachi.toml")).expect("pin").version,
+        "v2"
+    );
+    let mut session = McpSession::spawn(|cmd| {
+        cmd.env("HACHI_LOCAL_PATH", &stack);
+    });
+    let mut template = |path: &str| {
+        session.call(
+            "hachi_get_template",
+            json!({"repo_path": app, "target": "_cross_target", "path": path}),
+        )
+    };
+    for path in ["", "domain"] {
+        assert_eq!(
+            tool_payload(&template(path))["available_templates"],
+            json!(["code-structures/domain/.hachi-tmp-notes"])
+        );
+    }
+    assert_eq!(
+        tool_payload(&template("domain/.hachi-tmp-notes"))["content"],
+        "consumer template"
+    );
+    for path in [
+        staged,
+        replacement,
+        ".hachi-stage-123-2-456",
+        ".HACHI-TMP-123-1-456",
+    ] {
+        let response = template(&format!("domain/{path}"));
+        assert_eq!(response["result"]["isError"], true, "{response}");
+    }
+    session.finish();
+    for path in [staged, replacement] {
+        assert_eq!(
+            fs::read(dir.join(path)).expect("unowned"),
+            b"abandoned v1 bytes"
+        );
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn forced_recovery_rejects_malformed_ownership_even_with_matching_file_metadata() {
@@ -9724,6 +9803,69 @@ fn forced_recovery_removes_a_retired_template_the_marker_lists_as_owned() {
     );
     assert_eq!(fs::read(custom).expect("unlisted override"), b"abc");
     assert!(!cfg.join(".hachi-init-incomplete").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn forced_recovery_retires_both_spellings_without_removing_a_consumer_hard_link() {
+    use sha2::{Digest, Sha256};
+    use std::os::unix::fs::MetadataExt;
+
+    for (first, second) in [
+        ("Project.toml", "project.toml"),
+        ("project.toml", "Project.toml"),
+    ] {
+        let tmp = TempDir::new("retired-case-change");
+        let stack = tmp.path().join("stack");
+        write_file(&stack.join("_cross_target/folder-structures/repo.toml"), "");
+        write_file(&stack.join("templates/config/new.toml"), "new");
+        write_file(&stack.join("templates/product/product.toml"), "new");
+        let app = tmp.path().join("app");
+        let cfg = app.join(".code-generation-config");
+        let layer = cfg.join("config");
+        // Both interrupted writes left records. On a case-insensitive volume the
+        // second rename replaced the first inode, so only the newer record matches.
+        let publish = |name: &str, content: &str| {
+            let staged = layer.join("staged");
+            write_file(&staged, content);
+            fs::rename(staged, layer.join(name)).expect("publish template");
+            let meta = fs::metadata(layer.join(name)).expect("template metadata");
+            json!({
+                "rel": [".code-generation-config", "config", name],
+                "identity": {"volume": meta.dev(), "index": meta.ino()},
+                "sha256": format!("{:x}", Sha256::digest(content)),
+            })
+        };
+        let owned = [publish(first, "first"), publish(second, "second")];
+        let marker = cfg.join(".hachi-init-incomplete");
+        write_file(
+            &marker,
+            &json!({"version": "v2", "owned": owned}).to_string(),
+        );
+        let consumer = layer.join("local.toml");
+        fs::hard_link(layer.join(second), &consumer).expect("consumer link");
+        let live = fs::metadata(&consumer).expect("linked template");
+        assert_eq!(live.nlink(), 2);
+
+        let out = hachi_cmd(&app)
+            .args(["init", "--force", "--version", "v3"])
+            .env("HACHI_LOCAL_PATH", &stack)
+            .output()
+            .expect("forced recovery");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(0), "{first} to {second}: {stderr}");
+        assert!(!layer.join(first).exists());
+        assert!(!layer.join(second).exists());
+        assert_eq!(fs::read(&consumer).expect("consumer link"), b"second");
+        let kept = fs::metadata(&consumer).expect("consumer metadata");
+        assert_eq!(kept.ino(), live.ino());
+        assert_eq!(kept.nlink(), 1);
+        assert_eq!(
+            read_manifest(&cfg.join("hachi.toml")).expect("pin").version,
+            "v3"
+        );
+        assert!(!marker.exists());
+    }
 }
 
 #[test]
