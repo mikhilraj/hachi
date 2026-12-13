@@ -69,11 +69,11 @@ example = '''- `handle` (`Arc<CoreHandle>`): the shared RAII owner of the raw co
   `_shutdown`
 - `pending` (`PendingMap`): the race-safe network-backed waiter map keyed by correlation id
 - `sink` (`Mutex<Option<Arc<CallbackSink>>>`): the active CallbackSink installed by
-  `_set_callbacks`, detached via NULL before drop
+  `_set_callbacks`. If NULL detach fails, `CoreHandle` keeps it until `_core_free` returns
 - `shutdown_outcome` (`OnceLock<DrainOutcome>`): the one shutdown's outcome; its first caller
   runs the order and every overlapping or later call returns it
-- `mint_local_id` (`fn() -> Option<[u8; 16]>`): the platform randomness source injected through
-  `CabiConfig::mint_local_id` to mint a fresh correlation ID for each bounded local read
+- `mint_local_id` (`fn() -> Option<[u8; 16]>`): the id source from `CabiConfig`. Each bounded
+  local read checks admission and mints a fresh correlation id before calling the C ABI
 - `abi` (`CabiTable`): the one function-pointer table over the extern block, injected through
   `CabiCore::with_abi` (`CabiTable::production()` in production, a recording table in tests);
   every ABI call, `map_status`/`read_detail` included, goes through it'''
@@ -88,11 +88,14 @@ format = "## Responsibilities\n- {item}"
 description = "What the struct does for every call."
 validation = "min_items:4"
 example = '''## Responsibilities
-- Implement every `CorePort` method with one verb call
+- Map the four network-backed verbs and four bounded local reads of `CorePort` to the C ABI
+- Refuse the six unbound operations (`list_holds`, `place_hold`, `cancel_hold`, `pay_fine`,
+  `get_profile` and `update_profile`) without a C call. Return `CAPABILITY_UNSUPPORTED` while
+  admission is open and `SHUT_DOWN` once it closes
 - Encode the request as UTF-8 JSON through `shared-json-infrastructure`
 - Decode the returned record once and free the out buffer
 - Insert and remove pending senders around a network-backed verb
-- Map every status to `CoreError` with the registry code
+- Preserve the registry code in `CoreError` and in warnings for detach and shutdown failures
 - Make `shutdown()` idempotent and map the core's post-shutdown `{C_PREFIX}_STATUS_SHUT_DOWN` /
   `"SHUT_DOWN"` refusal via `map_status` / `last_error_detail`'''
 
@@ -132,8 +135,7 @@ example = '''## Invariants
 - No lock is held across a verb, an await or a callback
 - Every out buffer is freed exactly once, on the thread that received it
 - Once `shutdown()` has closed admission, `CabiCore` refuses every later verb, local read and
-  unbound operation itself with `"SHUT_DOWN"` before any C ABI call, so no call enters the core
-  between `_core_shutdown` and `_core_free`
+  unbound operation with `"SHUT_DOWN"` before id generation or any data-path C ABI call
 - The adapter never calls a verb from a callback'''
 
 # Section 7: Thread Safety
@@ -146,7 +148,7 @@ description = "The synchronization of the fields and the callback-thread rule."
 validation = "min_length:30"
 example = '''`CabiCore` is `Send + Sync`. The handle is internally synchronised by the core; `pending` is a
 `PendingMap` locked only for O(1) map operations; `sink` is a `Mutex<Option<Arc<CallbackSink>>>`
-detached via `_core_set_callbacks(NULL)` before drop. A verb runs on `spawn_blocking` and its
+held through `_core_set_callbacks(NULL)`. A verb runs on `spawn_blocking` and its
 completion is copied and enqueued by the installed callback on the delivering thread.
 `PumpTask::run` resolves a registered waiter on Tauri's Tokio blocking pool. If the pump buffered
 an early completion, the blocking FFI worker resolves it when it registers the waiter.'''
@@ -159,14 +161,13 @@ required = true
 type = "text"
 description = "Every failure source and its CoreError variant."
 validation = "min_length:30"
-example = '''A non-OK status becomes `CoreError` with the code from `last_error_detail`, read on the calling
-thread; the status is the fallback. An encode failure is `CoreError::InvalidArgument`; a decode
-failure is
-`CoreError::internal("INTERNAL")`. A timeout is `CoreError::Unavailable { correlation_id }`. A
-shutdown
-race is `CoreError::internal("SHUT_DOWN")` from the status detail. A missing pending entry is
-logged at debug and
-dropped. No path panics or unwraps.'''
+example = '''Read `last_error_detail` on the calling thread before the next ABI call and free both buffers.
+Startup and operation failures preserve the registry code in `CoreError`, falling back to the
+status. Detach and shutdown failures each use `try_log` to report the code when a sink exists.
+An encode failure is `CoreError::InvalidArgument` and a decode failure is
+`CoreError::internal("INTERNAL")`. A timeout is `CoreError::Unavailable { correlation_id }`.
+A shutdown race is `CoreError::internal("SHUT_DOWN")` from the status detail. A completion
+without a pending entry is logged at debug and dropped. No path panics or unwraps.'''
 
 # Section 9: Performance Considerations
 [[sections]]
@@ -206,7 +207,8 @@ format = "## Examples\n- {example}"
 description = "A succeeded local call and a completed network-backed call."
 validation = "min_items:2"
 example = '''## Examples
-- `list_loans` calls `_core_list_tasks`, decodes the rows, frees the buffer and mints the read id
+- `list_loans` checks admission, mints the read's correlation id, then calls `_core_list_tasks`,
+  decodes the rows and frees the buffer
 - `decide_approval` calls `_core_approve_step` or `_core_deny_step` by the decision, registers
   the returned correlation id with its sender before the worker returns, then awaits it; the
   pump resolves it with the outcome from `OPERATION_COMPLETED`
@@ -246,21 +248,24 @@ constructor exists outside the composition root.
   `_shutdown`
 - `pending` (`PendingMap`): the race-safe network-backed waiter map keyed by correlation id
 - `sink` (`Mutex<Option<Arc<CallbackSink>>>`): the active CallbackSink installed by
-  `_set_callbacks`, detached via NULL before drop
+  `_set_callbacks`. If NULL detach fails, `CoreHandle` keeps it until `_core_free` returns
 - `shutdown_outcome` (`OnceLock<DrainOutcome>`): the one shutdown's outcome; its first caller
   runs the order and every overlapping or later call returns it
-- `mint_local_id` (`fn() -> Option<[u8; 16]>`): the platform randomness source injected through
-  `CabiConfig::mint_local_id` to mint a fresh correlation ID for each bounded local read
+- `mint_local_id` (`fn() -> Option<[u8; 16]>`): the id source from `CabiConfig`. Each bounded
+  local read checks admission and mints a fresh correlation id before calling the C ABI
 - `abi` (`CabiTable`): the one function-pointer table over the extern block, injected through
   `CabiCore::with_abi` (`CabiTable::production()` in production, a recording table in tests);
   every ABI call, `map_status`/`read_detail` included, goes through it
 
 ## Responsibilities
-- Implement every `CorePort` method with one verb call
+- Map the four network-backed verbs and four bounded local reads of `CorePort` to the C ABI
+- Refuse the six unbound operations (`list_holds`, `place_hold`, `cancel_hold`, `pay_fine`,
+  `get_profile` and `update_profile`) without a C call. Return `CAPABILITY_UNSUPPORTED` while
+  admission is open and `SHUT_DOWN` once it closes
 - Encode the request as UTF-8 JSON through `shared-json-infrastructure`
 - Decode the returned record once and free the out buffer
 - Insert and remove pending senders around a network-backed verb
-- Map every status to `CoreError` with the registry code
+- Preserve the registry code in `CoreError` and in warnings for detach and shutdown failures
 - Make `shutdown()` idempotent and map the core's post-shutdown `{C_PREFIX}_STATUS_SHUT_DOWN` /
   `"SHUT_DOWN"` refusal via `map_status` / `last_error_detail`
 
@@ -282,27 +287,25 @@ constructor exists outside the composition root.
 - No lock is held across a verb, an await or a callback
 - Every out buffer is freed exactly once, on the thread that received it
 - Once `shutdown()` has closed admission, `CabiCore` refuses every later verb, local read and
-  unbound operation itself with `"SHUT_DOWN"` before any C ABI call, so no call enters the core
-  between `_core_shutdown` and `_core_free`
+  unbound operation with `"SHUT_DOWN"` before id generation or any data-path C ABI call
 - The adapter never calls a verb from a callback
 
 ## Thread Safety
 `CabiCore` is `Send + Sync`. The handle is internally synchronised by the core; `pending` is a
 `PendingMap` locked only for O(1) map operations; `sink` is a `Mutex<Option<Arc<CallbackSink>>>`
-detached via `_core_set_callbacks(NULL)` before drop. A verb runs on `spawn_blocking` and its
+held through `_core_set_callbacks(NULL)`. A verb runs on `spawn_blocking` and its
 completion is copied and enqueued by the installed callback on the delivering thread.
 `PumpTask::run` resolves a registered waiter on Tauri's Tokio blocking pool. If the pump buffered
 an early completion, the blocking FFI worker resolves it when it registers the waiter.
 
 ## Error Handling
-A non-OK status becomes `CoreError` with the code from `last_error_detail`, read on the calling
-thread; the status is the fallback. An encode failure is `CoreError::InvalidArgument`; a decode
-failure is
-`CoreError::internal("INTERNAL")`. A timeout is `CoreError::Unavailable { correlation_id }`. A
-shutdown
-race is `CoreError::internal("SHUT_DOWN")` from the status detail. A missing pending entry is
-logged at debug and
-dropped. No path panics or unwraps.
+Read `last_error_detail` on the calling thread before the next ABI call and free both buffers.
+Startup and operation failures preserve the registry code in `CoreError`, falling back to the
+status. Detach and shutdown failures each use `try_log` to report the code when a sink exists.
+An encode failure is `CoreError::InvalidArgument` and a decode failure is
+`CoreError::internal("INTERNAL")`. A timeout is `CoreError::Unavailable { correlation_id }`.
+A shutdown race is `CoreError::internal("SHUT_DOWN")` from the status detail. A completion
+without a pending entry is logged at debug and dropped. No path panics or unwraps.
 
 ## Performance Considerations
 A local call allocates its JSON request, its out buffer and its record; the buffer is freed at
@@ -317,7 +320,8 @@ completion at registration. Completing or canceling a waiter removes it from the
 - macOS later: the same adapter; a new platform adapter is a separate concern
 
 ## Examples
-- `list_loans` calls `_core_list_tasks`, decodes the rows, frees the buffer and mints the read id
+- `list_loans` checks admission, mints the read's correlation id, then calls `_core_list_tasks`,
+  decodes the rows and frees the buffer
 - `decide_approval` calls `_core_approve_step` or `_core_deny_step` by the decision, registers
   the returned correlation id with its sender before the worker returns, then awaits it; the
   pump resolves it with the outcome from `OPERATION_COMPLETED`

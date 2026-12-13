@@ -68,7 +68,7 @@ ui = "web/apps/desktop/src/transport/tauri.ts maps each ApiOperation to one shel
 listen = "@tauri-apps/api/event listen reads Envelope<Event>; the UI's parser validates v and data"
 ready = "the page's one subscription awaits listen, then emits LISTENER_READY_NAME (EVENTS.listenerReady, no payload); if the ready emit fails it calls unlisten() and rethrows, and the next onEvent subscribes again, so the shell never delivers to a listener the UI gave up. onEvent awaits the hello handshake and that shared subscription, adds its handler and returns a function that removes only that handler"
 replay = "On every notice or route emit, including replay after reload, the shell snapshots pending_ids in FIFO order under the queue lock. The parser requires 1 to 288 strictly increasing positive safe integers including delivery.id. The first is lowestPendingId. Every smaller id and every gap through the last id is permanently retired by acknowledgement or quota eviction. Prune retired ids from receivedIds and retained without acknowledging them. Add only newly issued ids above prior snapshot coverage to the live set, so stale snapshots cannot restore retired ids. Even a pinned first id leaves at most 256 notices and 32 routes. Only delivery goes back in the acknowledgement."
-ack = "a notice or a notification-activated event carries delivery { id, document }: onEvent hands each id to a registered handler once per document, tracking only actually received ids in the live window, so an unseen lower live id is never treated as a replayed duplicate and an out-of-order replay delivers every unseen live id; it emits DELIVERY_ACK_NAME (EVENTS.deliveryAck, \"desktop-delivery-ack\") with that delivery object unchanged only after a registered handler actually received the delivery (a duplicate whose id a handler already received counts as received); a delivery no handler received stays in a retained map kept apart from the bounded transient buffer and bounded per class to the shell's quotas (MAX_RETAINED_DELIVERIES: 256 notices, 32 routes, the oldest of a full class dropped without an acknowledgement or a received mark), so a remount, a reload or a later progress event never evicts it within quota and a burst with no handler cannot grow it without bound, and the shell keeps the event until acknowledgement or quota eviction"
+ack = "a notice or a notification-activated event carries delivery { id, document }: onEvent hands each id to a registered handler once per document, tracking only actually received ids in the live window, so an unseen lower live id is never treated as a replayed duplicate and an out-of-order replay delivers every unseen live id; it emits DELIVERY_ACK_NAME (EVENTS.deliveryAck, \"desktop-delivery-ack\") with that delivery object unchanged only after a registered handler actually received the delivery (a duplicate whose id a handler already received counts as received). For a retained id, keep its original arrival seq and replace the event only if its document stamp increases. A delivery no handler received stays in a retained map kept apart from the bounded transient buffer and bounded per class to the shell's quotas (MAX_RETAINED_DELIVERIES: 256 notices, 32 routes, the oldest of a full class dropped without an acknowledgement or a received mark), so a remount, a reload or a later progress event never evicts it within quota and a burst with no handler cannot grow it without bound, and the shell keeps the event until acknowledgement or quota eviction"
 transient = "a progress, completion or failure event carries no delivery: onEvent hands every copy to the handler, a replay included, so the handler tolerates a repeat; the shell keeps such an event once emitted only until the next document starts loading, and because a stale ready report from a replaced document also counts as a send, one emitted after it is lost when another document starts loading before the genuine report (within quota only an acknowledgement releases a notice or route). Such an event is the only kind the bounded MAX_BUFFERED_EVENTS buffer holds and may drop; an undelivered notice or route is never in it"
 subscription = "every onEvent shares one page-lifetime subscription: one native listener and one LISTENER_READY_NAME report per document however many handlers subscribe; the transport fans each event out to the subscribed handlers and keeps what arrives while none is subscribed for the next one (transient events bounded by MAX_BUFFERED_EVENTS, retained deliveries bounded per class by MAX_RETAINED_DELIVERIES, each kept entry stamped with a monotonic arrival seq), and on subscription it drains both collections together in ascending seq order while keeping their independent eviction policies, so mixed progress, notices and routes keep their exact arrival order across a remount, a component remount never unlistens and a click cannot fall into an unsubscribe gap, and a reload or a navigation, the one gap left, is bridged by the shell, which keeps notices and routes until the new document reports"
 no_http = "no fetch, WebSocket or EventSource in the UI; the shell is the only path to the core"
@@ -217,7 +217,12 @@ function applySnapshot({ delivery, pending_ids: ids }) {
 // drops its oldest kept entry without acknowledging it or marking it received, so no
 // unseen delivery is ever released and an unbounded burst cannot grow the map
 function retainDelivery(delivery, entry) {
-  if (retained.has(delivery.id)) return;
+  const kept = retained.get(delivery.id);
+  if (kept) {
+    // An in-flight emit and a replay can arrive in either order. Keep the first arrival seq.
+    if (delivery.document > deliveryOf(kept.data).document) kept.data = entry.data;
+    return;
+  }
   const notice = !!entry.data.notice;
   const limit = notice
     ? MAX_RETAINED_DELIVERIES.notice
@@ -292,7 +297,7 @@ export const TauriTransport = {
     handlers.push(handler);
     // everything kept while no handler existed drains in arrival seq order across both
     // collections, so a notice, a route and the progress between them keep their order;
-    // a delivery is acknowledged and dropped from the retained map only now
+    // only now acknowledge the newest stamp and drop the delivery from the retained map
     const pending = [...retained.values(), ...buffered.splice(0)].sort(
       (a, b) => a.seq - b.seq,
     );

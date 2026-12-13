@@ -66,8 +66,11 @@ example = '''//! ## Responsibilities
 //! - Declare the C ABI functions once, with the exact header signatures and no rename table
 //! - Compare `{c_prefix}_abi_version()` with the header's `{C_PREFIX}_ABI_VERSION` before `_new`
 //! - Call `_new`, then `_set_callbacks`, and keep the returned handle in `CoreHandle`
-//! - Map every `CorePort` method to one verb and decode its record; refuse an unbound operation
-//!   with `CAPABILITY_UNSUPPORTED` instead of borrowing another verb such as `_core_create_task`
+//! - Map the four network-backed verbs and four bounded local reads of `CorePort` to the C ABI
+//!   and decode each returned record once
+//! - Refuse the six unbound operations (`list_holds`, `place_hold`, `cancel_hold`, `pay_fine`,
+//!   `get_profile` and `update_profile`) without a C call. Return `CAPABILITY_UNSUPPORTED` while
+//!   admission is open and `SHUT_DOWN` once it closes. Never substitute `_core_create_task`
 //! - Pass `approve_step`/`deny_step` their `DecideApprovalRecord` as JSON in a `{c_prefix}_str_t`
 //! - Keep `correlation id -> oneshot sender` for network-backed verbs, resolved by the event pump
 //! - Run every verb on `spawn_blocking`, read `last_error_detail` on the same thread, then return
@@ -93,7 +96,8 @@ example = '''//! ## Contains
 //! - `pending`: the race-safe `PendingMap` shared with `EventPump`
 //! - `map_status`, `read_detail`, `copy_detail`, `read_detail_code`: the status and
 //!   thread-local detail helpers
-//! - `mint_correlation_id`: requests a fresh random id after a local read checks admission
+//! - `mint_correlation_id`: each local read checks admission, then requests a fresh random id
+//!   before calling the C ABI
 //! - `dispatch` and `read_buffer`: the one network-backed and the one local-read verb body
 //! - `IncompatibleCore`: the stand-in that answers `CORE_INCOMPATIBLE` after an ABI refusal'''
 
@@ -139,8 +143,10 @@ example = '''//! ## Invariants
 //! - `_core_shutdown` requests a bounded stop without draining in-flight work. It runs once,
 //!   before `_core_free`. Closed admission refuses later verbs, local reads and unbound operations
 //!   with `"SHUT_DOWN"` before id generation or any C ABI call
-//! - The bounded lifecycle exception covers `_last_error_detail` and `_buf_free` for both detail
-//!   buffers on the same startup or shutdown thread that received the failure
+//! - A failed `_core_set_callbacks(NULL)` leaves the old table installed. `CoreHandle` keeps
+//!   its `CallbackSink` alive until `_core_free` returns
+//! - For each lifecycle failure, the startup or shutdown thread reads `_last_error_detail`
+//!   through `CabiTable` before any other ABI call and frees both buffers with `_buf_free`
 //! - Every returned buffer is freed with `{c_prefix}_buf_free` on the same thread that received it'''
 
 # Section 7: Thread Safety
@@ -168,14 +174,16 @@ name = "Error Handling"
 required = true
 type = "text"
 format = "//! ## Error Handling\n//! {text}"
-description = "How a status, a decode failure and a panic become CoreError."
+description = "How the adapter maps call failures to CoreError and reports lifecycle failures."
 validation = "min_length:35"
-example = '''//! A non-OK `{c_prefix}_status_t` becomes `CoreError` with the code read from
-//! `{c_prefix}_last_error_detail` on the same thread; the status name is only the fallback. An
-//! invalid UTF-8 or JSON record is `CoreError::internal("INTERNAL")`, never a panic. A
-//! panic caught around `_core_new` becomes `CoreError::internal("INTERNAL_PANIC")` and
-//! does not unwind. A missing pending entry at
-//! completion is logged at debug and dropped: a late completion is not a command failure.'''
+example = '''//! For startup and operation failures, `CoreError` carries the registry code from
+//! `{c_prefix}_last_error_detail` on the calling thread, falling back to the status.
+//! On a failed NULL detach, `clear_callbacks` reads the detail, frees `code` and `field`, then
+//! reports the code through non-blocking `try_log` before `_core_shutdown`. A failed shutdown
+//! gets its own detail and cleanup. Both warnings use `INTERNAL` if the code is unavailable.
+//! Invalid UTF-8 or JSON returns `CoreError::internal("INTERNAL")`. A panic caught around
+//! `_core_new` becomes `CoreError::internal("INTERNAL_PANIC")`. A completion without a pending
+//! entry is logged at debug and dropped.'''
 
 # Section 9: Performance Considerations
 [[sections]]
@@ -216,11 +224,13 @@ format = "//! ## Examples\n//! - {example}"
 description = "Concrete adapter calls and their outcomes."
 validation = "min_items:3"
 example = '''//! ## Examples
-//! - `list_loans` calls `{c_prefix}_core_list_tasks`, decodes the rows and mints the read's id
+//! - `list_loans` checks admission, mints the read's correlation id, then calls
+//!   `{c_prefix}_core_list_tasks`, decodes the rows and frees the buffer
 //! - `get_loan` calls `{c_prefix}_core_get_task`, decodes the one row and frees the buffer
 //! - `decide_approval` calls `{c_prefix}_core_approve_step` or `_core_deny_step` by the decision,
 //!   inserts the pending sender, awaits it
-//! - `shutdown()` calls `{c_prefix}_core_shutdown`, then the handle's Drop calls `_free`'''
+//! - `shutdown()` attempts a NULL detach before `{c_prefix}_core_shutdown`. The last handle
+//!   drop calls `_core_free`'''
 
 # Stakeholder Metadata Sections
 [[sections]]
@@ -245,8 +255,11 @@ complete = '''//! # Core Adapter
 //! - Declare the C ABI functions once, with the exact header signatures and no rename table
 //! - Compare `{c_prefix}_abi_version()` with the header's `{C_PREFIX}_ABI_VERSION` before `_new`
 //! - Call `_new`, then `_set_callbacks`, and keep the returned handle in `CoreHandle`
-//! - Map every `CorePort` method to one verb and decode its record; refuse an unbound operation
-//!   with `CAPABILITY_UNSUPPORTED` instead of borrowing another verb such as `_core_create_task`
+//! - Map the four network-backed verbs and four bounded local reads of `CorePort` to the C ABI
+//!   and decode each returned record once
+//! - Refuse the six unbound operations (`list_holds`, `place_hold`, `cancel_hold`, `pay_fine`,
+//!   `get_profile` and `update_profile`) without a C call. Return `CAPABILITY_UNSUPPORTED` while
+//!   admission is open and `SHUT_DOWN` once it closes. Never substitute `_core_create_task`
 //! - Pass `approve_step`/`deny_step` their `DecideApprovalRecord` as JSON in a `{c_prefix}_str_t`
 //! - Keep `correlation id -> oneshot sender` for network-backed verbs, resolved by the event pump
 //! - Run every verb on `spawn_blocking`, read `last_error_detail` on the same thread, then return
@@ -263,7 +276,8 @@ complete = '''//! # Core Adapter
 //! - `pending`: the race-safe `PendingMap` shared with `EventPump`
 //! - `map_status`, `read_detail`, `copy_detail`, `read_detail_code`: the status and
 //!   thread-local detail helpers
-//! - `mint_correlation_id`: requests a fresh random id after a local read checks admission
+//! - `mint_correlation_id`: each local read checks admission, then requests a fresh random id
+//!   before calling the C ABI
 //! - `dispatch` and `read_buffer`: the one network-backed and the one local-read verb body
 //! - `IncompatibleCore`: the stand-in that answers `CORE_INCOMPATIBLE` after an ABI refusal
 //!
@@ -292,8 +306,10 @@ complete = '''//! # Core Adapter
 //! - `_core_shutdown` requests a bounded stop without draining in-flight work. It runs once,
 //!   before `_core_free`. Closed admission refuses later verbs, local reads and unbound operations
 //!   with `"SHUT_DOWN"` before id generation or any C ABI call
-//! - The bounded lifecycle exception covers `_last_error_detail` and `_buf_free` for both detail
-//!   buffers on the same startup or shutdown thread that received the failure
+//! - A failed `_core_set_callbacks(NULL)` leaves the old table installed. `CoreHandle` keeps
+//!   its `CallbackSink` alive until `_core_free` returns
+//! - For each lifecycle failure, the startup or shutdown thread reads `_last_error_detail`
+//!   through `CabiTable` before any other ABI call and frees both buffers with `_buf_free`
 //! - Every returned buffer is freed with `{c_prefix}_buf_free` on the same thread that received it
 //!
 //! ## Thread Safety
@@ -307,12 +323,14 @@ complete = '''//! # Core Adapter
 //! blocking FFI worker resolves a buffered early completion when it registers its waiter.
 //!
 //! ## Error Handling
-//! A non-OK `{c_prefix}_status_t` becomes `CoreError` with the code read from
-//! `{c_prefix}_last_error_detail` on the same thread; the status name is only the fallback. An
-//! invalid UTF-8 or JSON record is `CoreError::internal("INTERNAL")`, never a panic. A
-//! panic caught around `_core_new` becomes `CoreError::internal("INTERNAL_PANIC")` and
-//! does not unwind. A missing pending entry at
-//! completion is logged at debug and dropped: a late completion is not a command failure.
+//! For startup and operation failures, `CoreError` carries the registry code from
+//! `{c_prefix}_last_error_detail` on the calling thread, falling back to the status.
+//! On a failed NULL detach, `clear_callbacks` reads the detail, frees `code` and `field`, then
+//! reports the code through non-blocking `try_log` before `_core_shutdown`. A failed shutdown
+//! gets its own detail and cleanup. Both warnings use `INTERNAL` if the code is unavailable.
+//! Invalid UTF-8 or JSON returns `CoreError::internal("INTERNAL")`. A panic caught around
+//! `_core_new` becomes `CoreError::internal("INTERNAL_PANIC")`. A completion without a pending
+//! entry is logged at debug and dropped.
 //!
 //! ## Performance Considerations
 //! A local verb allocates the out buffer, decodes it once and frees it. A network-backed verb
@@ -327,11 +345,13 @@ complete = '''//! # Core Adapter
 //! - macOS later: no adapter change; the same C ABI and the same pending map
 //!
 //! ## Examples
-//! - `list_loans` calls `{c_prefix}_core_list_tasks`, decodes the rows and mints the read's id
+//! - `list_loans` checks admission, mints the read's correlation id, then calls
+//!   `{c_prefix}_core_list_tasks`, decodes the rows and frees the buffer
 //! - `get_loan` calls `{c_prefix}_core_get_task`, decodes the one row and frees the buffer
 //! - `decide_approval` calls `{c_prefix}_core_approve_step` or `_core_deny_step` by the decision,
 //!   inserts the pending sender, awaits it
-//! - `shutdown()` calls `{c_prefix}_core_shutdown`, then the handle's Drop calls `_free`
+//! - `shutdown()` attempts a NULL detach before `{c_prefix}_core_shutdown`. The last handle
+//!   drop calls `_core_free`
 //!
 //! Created_on: 5th-Nov-2026
 //! Created_by: Rusty

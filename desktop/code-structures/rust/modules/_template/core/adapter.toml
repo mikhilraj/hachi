@@ -227,7 +227,7 @@ description = "Unbound until the SDK exports an operation that performs them: ea
 name = "shutdown"
 visibility = "pub"
 signature = "fn shutdown(&self) -> DrainOutcome"
-description = "Runs the shutdown order once, under one owner (OnceLock): closes admission first (a later verb or local read answers SHUT_DOWN without a C call) and waits for the admitted dispatches to register and the admitted reads to leave the C ABI, then detaches callbacks and bounds the wait for pump drain and flush, closes the pending map with SHUT_DOWN for every outstanding waiter (their events leave on a blocking-pool worker, so a stalled EventSink never holds _core_shutdown), stops the core once and records a non-OK shutdown status through LogSink::try_log, which only try_sends to the background log writer with no I/O on this thread (dropping and counting on a full channel), so this call always reaches finish_native's native deadline; returns DeadlineExpired when either bounded wait expired, else Drained. An overlapping call waits for the owner and returns the same outcome, and a later call returns it again"
+description = "Runs the shutdown order once, under one owner (OnceLock): closes admission first (a later verb or local read answers SHUT_DOWN without a C call) and waits for the admitted dispatches to register and the admitted reads to leave the C ABI, then attempts a NULL detach and bounds the wait for pump drain and flush, closes the pending map with SHUT_DOWN for every outstanding waiter (their events leave on a blocking-pool worker, so a stalled EventSink never holds _core_shutdown), and stops the core once. A failed detach leaves the sink alive through _core_free. Each failed detach or shutdown immediately reads and frees its own detail on this thread. LogSink::try_log sends the code to the background writer without I/O here, dropping and counting on a full channel, so this call always reaches finish_native's native deadline. Returns DeadlineExpired when either bounded wait expired, else Drained. An overlapping call waits for the owner and returns the same outcome, and a later call returns it again"
 
 [[methods.common]]
 name = "IncompatibleCore"
@@ -564,7 +564,7 @@ its oneshot before it returns.
 Responsibilities:
 - Compare {c_prefix}_abi_version() with EXPECTED_ABI_VERSION before _core_new
 - Call _new, _set_callbacks, _shutdown and _free in the contract's order
-- Map every C status to one CoreError arm on the same thread
+- Map call failures to CoreError and report detach and shutdown failures through try_log
 - Resolve one pending completion per correlation id
 - Refuse a declared operation no SDK verb backs with CAPABILITY_UNSUPPORTED, calling nothing, and
   with SHUT_DOWN once shutdown closed admission, like every other operation
@@ -587,13 +587,15 @@ The pending map's lock is never held across an await. A callback never calls a v
 Error Handling: Read {c_prefix}_last_error_detail before any other ABI call and release both
 detail buffers with {c_prefix}_buf_free on the thread that received the failure. For verbs and
 local reads this is the spawn_blocking worker. The bounded lifecycle exception includes both
-steps on the same startup or shutdown thread for lifecycle failures.
+steps on the same startup or shutdown thread. A failed NULL detach and a failed _core_shutdown
+each have their own detail. Read and free it before continuing, even without a log sink.
 
 Performance Considerations: A local read is bounded by the core's in-memory lookup; a
 network-backed verb returns after one call and its result is the one OPERATION_COMPLETED event.
 
 Lifecycle:
-new -> set_callbacks -> the first verb; shutdown -> drop the handle -> _free.
+new -> set_callbacks -> the first verb. On exit, clear_callbacks() attempts a NULL detach
+before _core_shutdown. The last handle drop calls _core_free.
 
 Fields:
 handle: the one Arc<CoreHandle>; pending: correlation id -> oneshot; sink: the one CallbackSink;
@@ -624,7 +626,7 @@ pub struct CabiCore {
     /// The race-safe correlation id -> completion waiter map shared with EventPump.
     pending: PendingMap,
 
-    /// The active CallbackSink installed by _set_callbacks; detached via NULL before drop.
+    /// The installed CallbackSink. CoreHandle keeps it through _core_free if NULL detach fails.
     sink: Mutex<Option<Arc<CallbackSink>>>,
 
     /// The one shutdown's outcome: its first caller runs the order, an overlapping caller waits
@@ -992,9 +994,8 @@ impl CabiCore {
         Ok(())
     }
 
-    /// Detaches callbacks with NULL and closes the stored sink's pump, returning its DrainOutcome.
-    /// A successful clear drops the sink; a failed clear hands it to CoreHandle, which releases it
-    /// only after _core_free, because the core may call the old table until then.
+    /// Attempts a NULL detach and closes the pump. On failure the core can still call the
+    /// installed table, so CoreHandle must keep its user_data alive through _core_free.
     fn clear_callbacks(&self) -> DrainOutcome {
         let mut guard = self.sink.lock().unwrap_or_else(|e| e.into_inner());
         let Some(previous) = guard.take() else {
@@ -1004,14 +1005,25 @@ impl CabiCore {
         let status =
             unsafe { (self.abi.core_set_callbacks)(self.handle.as_ptr(), std::ptr::null()) };
         drop(guard);
-        let drained = previous.pump.close();
-        if status == {C_PREFIX}_STATUS_OK {
-            drop(previous);
-        } else {
-            // The core still has the old table: user_data lives until _core_free has returned.
-            self.handle.retain_until_free(previous);
+        if status != {C_PREFIX}_STATUS_OK {
+            let line = self.lifecycle_failure("core_clear_callbacks");
+            self.handle.retain_until_free(Arc::clone(&previous));
+            previous.log.try_log(line);
         }
-        drained
+        previous.pump.close()
+    }
+
+    /// Read and free both thread-local detail buffers before the next ABI call. Only the
+    /// registry code goes to the non-blocking log writer.
+    fn lifecycle_failure(&self, action: &str) -> ShellLogLine {
+        let code = Self::read_detail_code(&self.abi).unwrap_or_else(|| "INTERNAL".to_owned());
+        ShellLogLine {
+            level: LogLevel::Warn,
+            action_kind: Some(action.to_owned()),
+            status: Some("failed".to_owned()),
+            error_code: Some(code),
+            ..ShellLogLine::empty()
+        }
     }
 
     /// The shutdown order shutdown() runs once: admission, the callback detach and the pump drain,
@@ -1025,22 +1037,13 @@ impl CabiCore {
             .map(|sink| Arc::clone(&sink.log));
         let admitted = self.pending.close_admission();
         let drained = self.clear_callbacks();
-        // The callbacks are detached, so no completion can arrive any more.
+        // Invariant: the pump rejects new events even if the callback table is still installed.
         self.pending.close();
-        if let (Some(_), Some(log)) = (self.handle.shutdown(), log) {
-            let code = Self::read_detail_code(&self.abi).unwrap_or_else(|| "INTERNAL".to_owned());
-            let line = ShellLogLine {
-                level: LogLevel::Warn,
-                action_kind: Some("core_shutdown".to_owned()),
-                status: Some("failed".to_owned()),
-                error_code: Some(code),
-                ..ShellLogLine::empty()
-            };
-            // No I/O on this thread: try_log only try_sends to the background log writer,
-            // dropping and counting the line when its bounded channel is full, so a stalled
-            // writer, disk or stderr can never hold state.shutdown_core() here. It then
-            // reaches finish_native's native deadline at once.
-            log.try_log(line);
+        if self.handle.shutdown().is_some() {
+            let line = self.lifecycle_failure("core_shutdown");
+            if let Some(log) = log {
+                log.try_log(line);
+            }
         }
         if admitted == DrainOutcome::Drained {
             drained
@@ -1750,16 +1753,15 @@ impl CorePort for CabiCore {
     /*
     Purpose: shutdown() first closes admission, so a verb or a local read called from now on answers
     SHUT_DOWN without reaching the C ABI, and waits for each admitted dispatch to register its
-    waiter and each admitted read to leave the C ABI. It then detaches callbacks with NULL (the pump
-    hands on and flushes what it accepted), closes the pending map so every outstanding waiter
-    answers SHUT_DOWN with its correlation id (their events leave on a blocking-pool worker, never
-    on this thread), and stops the core through CoreHandle's AtomicBool-guarded shutdown. A first
-    non-OK shutdown status is recorded through LogSink::try_log, which only try_sends into a
-    bounded channel for the background log writer thread, dropping and counting the line when
-    the channel is full and doing no I/O here; shutdown therefore never waits on that writer
-    and always reaches finish_native's native deadline. Only the owner resolves waiters with
-    SHUT_DOWN, after the pump drains or its wait expires. Overlapping and later callers share
-    the same outcome. Drop never repeats `_core_shutdown`.
+    waiter and each admitted read to leave the C ABI. It attempts a NULL detach and closes the
+    pump. If detach fails, CoreHandle retains the sink until _core_free returns. Closing the
+    pending map answers each outstanding waiter with SHUT_DOWN and its correlation id. Their
+    events leave on a blocking-pool worker. CoreHandle's AtomicBool guards the final stop.
+    LogSink::try_log reports detach and shutdown failures separately. It uses try_send on the
+    background writer's bounded channel and counts any dropped line. No I/O here can delay
+    finish_native's native deadline. Only the owner resolves waiters after the pump drains or
+    its wait expires. Overlapping and later callers share the same outcome. Drop never repeats
+    `_core_shutdown`.
 
     Returns: DeadlineExpired when the admitted dispatches and reads or the pump outlasted their
     bound, which the composition root's shutdown order reports; Drained otherwise. Every call
