@@ -14,9 +14,9 @@ vulkan-infrastructure implements graphics_domain::render::Renderer with Vulkan 1
   (loaded at
 run time, never linked against libvulkan.so). Every Vulkan object lives under src/vk/ behind an RAII
 owner whose Drop destroys it in the one teardown order (vk/teardown.rs, waited on
-vkDeviceWaitIdle). No ash type appears in the public API: a caller builds a VulkanRenderer with a
-VulkanConfig and a NativeWindowHandle, and every other type is pub(crate). The crate also builds
-headless on the Linux host for the goldens (§15.2).
+vkDeviceWaitIdle). No ash type appears in the public API. Android builds a VulkanRenderer with a
+VulkanConfig and a NativeWindowHandle. Linux goldens use the offscreen target without a window
+(§15.2). Every other type is pub(crate).
 """
 
 [crate]
@@ -57,8 +57,8 @@ files = [
 owns = """\
   the only folder in vulkan-infrastructure with unsafe: the ash calls, \
   NativeWindowHandle::from_raw (re-exported at the crate root), the RAII owners, the swapchain, \
-  the per-frame sync, the allocator, the pipelines, the compute dispatch and the one barrier \
-  derivation"""
+  the per-frame sync, the allocator, the pipelines and their cache in pipeline.rs, the compute \
+  dispatch and the one barrier derivation"""
 doc_file = "design-rules/vulkan/synchronisation.toml"
 
 [[categories]]
@@ -114,14 +114,24 @@ barriers = """\
   No hand-written barrier outside vk/commands.rs, which derives every barrier from the jobs' \
   reads/writes lists (§12.3)"""
 sync = """\
-  MAX_FRAMES_IN_FLIGHT = 2, per-frame command pool/buffer and image_available/in_flight objects, \
-  one render_finished semaphore per swapchain image"""
+  Android presentation uses MAX_FRAMES_IN_FLIGHT = 2, per-frame command pool/buffer and \
+  image_available/in_flight objects, one render_finished semaphore per swapchain image"""
 no_client = """\
-  No HTTP, WebSocket, gRPC, file or database access; the renderer reads only the plain DrawList \
-  and WorkList"""
-headless = """\
-  The offscreen path builds and runs on the Linux host with no surface; only the surface path is \
-  cfg(target_os = \"android\")"""
+  No HTTP, WebSocket, gRPC or database access. The only file access is the Android pipeline \
+  cache in the app's cacheDir, owned by vk/pipeline.rs. The renderer consumes plain DrawList \
+  and WorkList values"""
+pipeline_cache = """
+At nativeCreate, vk/pipeline.rs may read opaque cache bytes without calling Vulkan. On the first
+surface, select and create the device before creating its VkPipelineCache. Use saved bytes only
+if the header matches the vendor ID, device ID and pipeline-cache UUID. Otherwise start empty.
+At nativeDestroy, write back an existing cache before device teardown.
+"""
+headless = """
+Both paths require Vulkan 1.1 and one GRAPHICS + COMPUTE queue family. Only Android presentation
+(cfg(target_os = "android")) enables VK_KHR_surface and VK_KHR_android_surface and requires
+VK_KHR_swapchain and present support for the surface on that family. Linux goldens skip those
+extensions and present queries, render without a surface or swapchain and use no cache file.
+"""
 
 [enforcement]
 xtask = """\
@@ -142,10 +152,11 @@ check = """
 - Is ash named only here, and only under src/vk/?
 - Is the public API only VulkanRenderer, VulkanConfig and NativeWindowHandle?
 - Does every unsafe block carry one // SAFETY: line?
-- Are the two frames in flight and the per-image render_finished semaphores present?
+- Does Android use two frames in flight and one render_finished semaphore per swapchain image?
 - Is every barrier derived from reads/writes, only in vk/commands.rs?
-- Is the pipeline cache read from and written to cacheDir, keyed by vendor/device/UUID?
-- Does the offscreen path run on the Linux host with no swapchain?
+- Does only vk/pipeline.rs access files, limited to the Android pipeline cache in cacheDir?
+- Does cache creation wait for device selection and check saved bytes against vendor/device/UUID?
+- Do Linux goldens run without surface extensions, present queries or a swapchain?
 """
 
 [example]
@@ -170,10 +181,7 @@ match acquire {
         let presented = self.present(index);
         Ok(self.finish_submitted(suboptimal, presented))
     }
-    Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
-        self.recreate()?;
-        Ok(FrameStatus::Skipped)
-    }
+    Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => self.recreate_before_submit(),
     Err(vk::Result::TIMEOUT | vk::Result::NOT_READY) => Ok(FrameStatus::Skipped),
     Err(vk::Result::ERROR_SURFACE_LOST_KHR) => Ok(FrameStatus::SurfaceLost),
     Err(vk::Result::ERROR_DEVICE_LOST) => Ok(FrameStatus::DeviceLost),

@@ -176,9 +176,10 @@ impl ShaderTree {
     /// Fails a missing or an extra source or output in either current family (the same complete
     /// SPIR-V and normalised WGSL sets build always writes), and a source whose reflected entry
     /// points (exact name and stage pairs), bindings (every one of which an entry point must use,
-    /// a sampled texture and a sampler told apart by type), Bin2d record and parameter members
-    /// (names in order, u32 words) or workgroup size differ from its kind's declaration in
-    /// graphics-domain, or whose uniform block is larger than the UNIFORM_BLOCK_BYTES slot.
+    /// a sampled texture and a sampler told apart by type), vertex inputs, storage strides,
+    /// Bin2d record and parameter members (names in order, u32 words) or workgroup size
+    /// differ from its kind's declaration in graphics-domain. The uniform block must fit
+    /// one UNIFORM_BLOCK_BYTES slot.
     pub fn check(&self) -> Result<(), XtaskError> {
         self.check_sources()?;
         let spirv: Vec<(PipelineKind, PathBuf)> = PipelineKind::ALL
@@ -194,6 +195,7 @@ impl ShaderTree {
         for kind in PipelineKind::ALL {
             let (module, info) = validate(&self.source(kind))?;
             check_entry_points(kind, &module)?;
+            check_vertex_inputs(kind, &module)?;
             if reflected_bindings(kind, &module, &info)? != kind.bindings() {
                 return Err(XtaskError::Layout { kind, detail: "bindings" });
             }
@@ -293,6 +295,40 @@ fn check_entry_points(kind: PipelineKind, module: &naga::Module) -> Result<(), X
     Ok(())
 }
 
+/// Match every consumed attribute to the interleaved host Vertex. A shader may omit unused
+/// attributes. Built-ins such as vertex_index come from the API, outside the vertex buffer.
+fn check_vertex_inputs(kind: PipelineKind, module: &naga::Module) -> Result<(), XtaskError> {
+    let mismatch = || XtaskError::Layout { kind, detail: "vertex inputs" };
+    let check = |binding: Option<&naga::Binding>, ty: naga::Handle<naga::Type>| {
+        let location = match binding {
+            Some(naga::Binding::BuiltIn(_)) => return Ok(()),
+            Some(naga::Binding::Location { location, .. }) => *location,
+            None => return Err(mismatch()),
+        };
+        let TypeInner::Vector { size, scalar: Scalar::F32 } = module.types[ty].inner else {
+            return Err(mismatch());
+        };
+        let compatible = Vertex::ATTRIBUTES.into_iter()
+            .any(|(slot, _, components)| slot == location && components == size as u8);
+        if !compatible {
+            return Err(mismatch());
+        }
+        Ok(())
+    };
+    for entry in module.entry_points.iter().filter(|entry| entry.stage == ShaderStage::Vertex) {
+        for arg in &entry.function.arguments {
+            if let TypeInner::Struct { members, .. } = &module.types[arg.ty].inner {
+                for member in members {
+                    check(member.binding.as_ref(), member.ty)?;
+                }
+            } else {
+                check(arg.binding.as_ref(), arg.ty)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Writes one output to a temporary sibling and renames it into place.
 fn publish(path: &Path, bytes: &[u8]) -> Result<(), XtaskError> {
     if let Some(parent) = path.parent() {
@@ -369,11 +405,9 @@ fn reflected_bindings(
 /// u32 members swapped (day and hour, base and count) keep every type, offset and stride and would
 /// read the host's words backwards. naga validates any layout the kernel reads consistently, so a
 /// fourth record member would read 16-byte strides over the host's 12-byte records. Every other
-/// kind fixes no element: its kernel bounds each array by arrayLength.
+/// kind binds runtime arrays of one-word elements. arrayLength alone cannot prove that minimum.
 fn check_elements(kind: PipelineKind, module: &naga::Module) -> Result<(), XtaskError> {
-    if kind != PipelineKind::Compute(ComputeKind::Bin2d) {
-        return Ok(());
-    }
+    let PipelineKind::Compute(compute) = kind else { return Ok(()) };
     // The type the global bound at group 0, `binding`, declares.
     let bound = |binding: u32| {
         module.global_variables.iter().find_map(|(_, global)| {
@@ -388,16 +422,22 @@ fn check_elements(kind: PipelineKind, module: &naga::Module) -> Result<(), Xtask
         }
         _ => None,
     };
-    let record = bound(0).and_then(element).is_some_and(|(inner, stride)| {
-        stride == BIN_2D_RECORD_BYTES && named_words(module, inner, &BIN_2D_RECORD_FIELDS)
-    });
-    let bins = bound(1).and_then(element).is_some_and(|(inner, stride)| {
-        stride == WORD_BYTES && *inner == TypeInner::Atomic(Scalar::U32)
-    });
-    if !(record && bins) {
-        return Err(XtaskError::Layout { kind, detail: "storage elements" });
+    for (binding, minimum) in (0..).zip(compute.min_binding_bytes()) {
+        let Some((inner, stride)) = bound(binding).and_then(element) else {
+            return Err(XtaskError::Layout { kind, detail: "storage elements" });
+        };
+        let matches = match (compute, binding) {
+            (ComputeKind::Bin2d, 0) => named_words(module, inner, &BIN_2D_RECORD_FIELDS),
+            (ComputeKind::Bin2d, 1) => *inner == TypeInner::Atomic(Scalar::U32),
+            _ => true,
+        };
+        if !matches || stride != minimum {
+            return Err(XtaskError::Layout { kind, detail: "storage elements" });
+        }
     }
-    if !bound(2).is_some_and(|inner| named_words(module, inner, &BIN_2D_PARAM_FIELDS)) {
+    if compute == ComputeKind::Bin2d
+        && !bound(2).is_some_and(|inner| named_words(module, inner, &BIN_2D_PARAM_FIELDS))
+    {
         return Err(XtaskError::Layout { kind, detail: "uniform members" });
     }
     Ok(())
@@ -458,6 +498,44 @@ fn files_under(dir: &Path) -> Result<Vec<PathBuf>, XtaskError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vertex_inputs_match_the_host_in_arguments_and_structs() {
+        let kind = PipelineKind::Render(RenderKind::SolidFill);
+        let source = "
+            struct Input { @builtin(vertex_index) index: u32, @location(0) p: vec2<f32> }
+            @vertex fn vs_main(input: Input, @location(1) colour: vec4<f32>)
+                -> @builtin(position) vec4<f32> { return vec4<f32>(1.0); }
+        ";
+        let check = |text: &str| {
+            let module = naga::front::wgsl::parse_str(text).expect("valid vertex syntax");
+            check_vertex_inputs(kind, &module)
+        };
+        assert!(check(source).is_ok());
+        for invalid in [
+            source.replace("vec2<f32>", "vec2<u32>"),
+            source.replace("colour: vec4", "colour: vec2"),
+            source.replace("location(1)", "location(3)"),
+        ] {
+            assert!(matches!(check(&invalid),
+                Err(XtaskError::Layout { detail: "vertex inputs", .. })));
+        }
+    }
+
+    #[test]
+    fn ring_output_must_fit_a_single_word_binding() {
+        let kind = PipelineKind::Compute(ComputeKind::RingTessellate);
+        let check = |array: &str| {
+            let source = format!("@group(0) @binding(0) var<storage, read_write> out: {array};");
+            let module = naga::front::wgsl::parse_str(&source).expect("valid storage syntax");
+            check_elements(kind, &module)
+        };
+        assert!(check("array<f32>").is_ok());
+        for invalid in ["array<vec4<f32>>", "array<u32, 1>"] {
+            assert!(matches!(check(invalid),
+                Err(XtaskError::Layout { detail: "storage elements", .. })));
+        }
+    }
 
     /// The committed Bin2d source, read from graphics/shaders/ beside this crate.
     fn bin_2d_source() -> String {
@@ -528,8 +606,8 @@ Variants:
 - `Shader`: the source path and the naga message that failed.
 - `MissingShader`: the PipelineKind with no source or committed output.
 - `ExtraShader`: a source or output no PipelineKind owns.
-- `Layout`: the PipelineKind whose reflected entry points, bindings, uniform size, Bin2d storage
-  elements or workgroup size differ from its declaration.
+- `Layout`: the PipelineKind whose reflected entry points, vertex inputs, bindings, uniform size,
+  storage elements or workgroup size differ from its declaration.
 - `Toml`: the artefact file that is not valid TOML and the parser's message.
 - `Budget`: the artefact file and the key it lacks or holds with another type.
 - `Size`: the artefact path, its measured bytes and its budget.
@@ -619,7 +697,8 @@ Does each stage file carry the stage its suffix prescribes, from exactly the dec
 Is the WGSL banner the canonical shaders/{family}/{stem}.wgsl path, whatever the build root?
 Does check fail a missing or extra output, an unregistered source, a swapped entry point, a
 swapped texture and sampler, a bound binding no entry point uses (declared or surplus), a uniform
-over UNIFORM_BLOCK_BYTES, a Bin2d record or bin unlike the host's and a drifted layout?
+over UNIFORM_BLOCK_BYTES, a vertex input unlike Vertex, a storage stride unlike its binding
+minimum and a Bin2d record, bin or parameter block unlike the host's?
 """
 
 [agent_instructions]

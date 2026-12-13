@@ -56,17 +56,23 @@ composite_alpha = "INHERIT when supported, else OPAQUE"
 clipped = "true; an off-screen region is discarded"
 
 [recreation]
-out_of_date = """\
-  VK_ERROR_OUT_OF_DATE_KHR on acquire: destroy the swapchain-dependent objects, recreate, and \
-  return FrameStatus::Skipped without drawing"""
+out_of_date = """
+On VK_ERROR_OUT_OF_DATE_KHR during acquire, call VulkanRenderer::recreate_before_submit.
+No image was acquired. Leave the fence signalled and retain the frame's work and uploads.
+Successful recreation returns FrameStatus::Skipped, including when the extent parks the target.
+Return FrameStatus::DeviceLost immediately on device loss and FrameStatus::SurfaceLost on
+surface loss or another out-of-date target. Propagate other errors, including out of memory.
+Every failed recreation removes the target and records the need for recovery. Later renders
+report DeviceLost until teardown or SurfaceLost until a successful resize, without acquiring.
+"""
 suboptimal = """\
   VK_SUBOPTIMAL_KHR on acquire or present: present once, then recreate before the next acquire. \
   The frame reports FrameStatus::Submitted because the recreated target (at the same size \
   included) has presented nothing and its images are undefined, so the engine retires the \
   submitted work once and redraws the new target instead of going idle"""
 old_swapchain = """\
-  the new swapchain receives the old one in oldSwapchain, and the old one is destroyed after the \
-  new creation succeeds"""
+  keep the old owner alive through creation and pass its handle as oldSwapchain. Drop it after \
+  the attempt even on failure. A retired swapchain can never be acquired again"""
 resize = """\
   resize(size) is called before the first render and after every surface size change; it \
   recreates at the new size and the current transform. A half turn changes no size: it arrives as \
@@ -81,7 +87,8 @@ Check the rotated currentExtent or the clamped requested size before vkCreateSwa
 Swapchain::create returns Ok(None), surface_size returns None and render skips acquisition until
 a resize supplies a usable target. Parking during recreation after submit still reports Submitted.
 Propagate PARKED_BIT on the resize or frame result and suspend callbacks until a usable resize.
-Keep the redraw owed. A dropped target with a deferred loss needs a reporting callback instead.
+Keep the redraw owed. A failed recreation never sets PARKED_BIT. After submission the dropped
+target still needs a callback to report the loss.
 """
 after_submit = """
 Publish the readback batch first. VulkanRenderer::finish_submitted reports Submitted on every
@@ -101,6 +108,17 @@ validation = """\
   the validation layer flags a present without ownership, a semaphore reuse and a swapchain image \
   in use at recreate; a message fails the androidTest suite"""
 goldens = "the offscreen path bypasses the swapchain entirely and shares none of its state (§15.2)"
+acquire_tests = """
+Force OUT_OF_DATE on acquire, then inject each recreation result. Check no submit, no readback
+publication, no work retirement and no reuse of the retired handle in every case.
+- A usable target skips once and can acquire next frame. Only a zero extent skips and parks.
+- Device loss returns DeviceLost now and on every subsequent render. Verify resize, upload,
+  compute and polling make no further device calls.
+- Surface loss returns SurfaceLost now and until successful resize. Check a usable resize can
+  draw again and a zero-extent resize can park.
+- Out of memory returns its error now. The next render reports SurfaceLost for the absent target.
+For the same losses after submission, verify Submitted first and the loss on the next render.
+"""
 
 [quick_check]
 check = """
@@ -110,6 +128,7 @@ check = """
 - Is the extent the natural orientation's, and do the clip transform and every scissor turn by the
   rotation the swapchain reports?
 - Does OUT_OF_DATE recreate before drawing and SUBOPTIMAL recreate after presenting?
+- Does a failed recreation during acquire report loss or error without setting PARKED_BIT?
 - Are the old swapchain and its dependants destroyed in the right order?
 - Do zero requested or effective dimensions park before creation and acquisition?
 """
@@ -131,10 +150,7 @@ match unsafe {
         let presented = self.present(index);
         Ok(self.finish_submitted(suboptimal, presented))
     }
-    Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
-        self.recreate()?;
-        Ok(FrameStatus::Skipped)
-    }
+    Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => self.recreate_before_submit(),
     Err(vk::Result::TIMEOUT | vk::Result::NOT_READY) => Ok(FrameStatus::Skipped),
     Err(vk::Result::ERROR_SURFACE_LOST_KHR) => Ok(FrameStatus::SurfaceLost),
     Err(vk::Result::ERROR_DEVICE_LOST) => Ok(FrameStatus::DeviceLost),

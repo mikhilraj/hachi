@@ -193,6 +193,9 @@ impl WebGpuRenderer {
         work.check(self.caps).map_err(|_| WebGpuError::Work)?;
         if let Some((list, _)) = draw {
             list.check(work).map_err(|_| WebGpuError::Work)?;
+            // Check the geometry about to be written against the actual pending uploads.
+            self.buffers.pending_delta().check(work, list, self.caps)
+                .map_err(|_| WebGpuError::Work)?;
         }
         // Encoding sees only held resources, including on the headless path without upload.
         let list = draw.map(|(list, _)| list);
@@ -754,15 +757,16 @@ fn draw_entries(
 
 /// Vertex's position, colour and uv at shader locations 0, 1 and 2.
 fn vertex_attributes() -> Result<[web_sys::GpuVertexAttribute; 3], WebGpuError> {
-    let offset = |bytes: usize| u32::try_from(bytes).map_err(|_| WebGpuError::Pipeline);
-    let position = offset(std::mem::offset_of!(Vertex, position))?;
-    let colour = offset(std::mem::offset_of!(Vertex, colour))?;
-    let uv = offset(std::mem::offset_of!(Vertex, uv))?;
-    Ok([
-        GpuVertexAttribute::new(GpuVertexFormat::Float32x2, position, 0),
-        GpuVertexAttribute::new(GpuVertexFormat::Float32x4, colour, 1),
-        GpuVertexAttribute::new(GpuVertexFormat::Float32x2, uv, 2),
-    ])
+    let [position, colour, uv] = Vertex::ATTRIBUTES.map(|(location, offset, components)| {
+        let offset = u32::try_from(offset).map_err(|_| WebGpuError::Pipeline)?;
+        let format = match components {
+            2 => GpuVertexFormat::Float32x2,
+            4 => GpuVertexFormat::Float32x4,
+            _ => return Err(WebGpuError::Pipeline),
+        };
+        Ok(GpuVertexAttribute::new(format, offset, location))
+    });
+    Ok([position?, colour?, uv?])
 }
 
 // graphics/crates/webgpu/infrastructure/src/render/device.rs
@@ -856,6 +860,13 @@ struct StagedCopy {
 }
 
 impl FrameBuffers {
+    /// All resource payloads delivered since the last submit, including repeated writes.
+    pub(crate) fn pending_delta(&self) -> ResourceDelta<'_> {
+        ResourceDelta {
+            buffers: &self.uploaded, textures: &self.uploaded_textures, pipelines: &[],
+        }
+    }
+
     /// The delivered buffer and texture prefix lengths, in that order. A nonmatching slice
     /// replaces its own prefix and leaves the other one intact.
     pub(crate) fn delivered(&self, delta: ResourceDelta<'_>) -> [usize; 2] {
@@ -1228,14 +1239,7 @@ impl FrameBuffers {
         let usage = web_sys::gpu_buffer_usage::UNIFORM | web_sys::gpu_buffer_usage::COPY_DST;
         refill(device, &mut self.uniforms, usage, &uniforms)?;
         if let Some(list) = draw {
-            let vertices: Vec<u8> = list
-                .vertices
-                .iter()
-                .flat_map(|vertex| vertex.position.iter().chain(&vertex.colour).chain(&vertex.uv))
-                .flat_map(|value| value.to_le_bytes())
-                .collect();
-            let indices: Vec<u8> =
-                list.indices.iter().flat_map(|index| index.to_le_bytes()).collect();
+            let [vertices, indices] = list.packed_geometry();
             let usage = web_sys::gpu_buffer_usage::VERTEX | web_sys::gpu_buffer_usage::COPY_DST;
             refill(device, &mut self.vertices, usage, &vertices)?;
             let usage = web_sys::gpu_buffer_usage::INDEX | web_sys::gpu_buffer_usage::COPY_DST;
@@ -1498,6 +1502,7 @@ Do creation and resize check both canvas edges against max_texture_size before a
 Is there one encoder and one submit per frame, with compute passes before the encoded draws?
 Does every draw set its own scissor, vertex source and declared bindings?
 Does upload resolve the prospective buffers, textures and pipelines before writing anything?
+Do the complete vertex and index writes fit alongside pending changes and all uniform slots?
 Does encoding check the held state, including logical READBACK usage, even for headless compute?
 Does the session peak include old and new resources, staged writes, persistent frame buffers,
 the target and outstanding and incoming readbacks, counting each source's full integer size?

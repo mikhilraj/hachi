@@ -363,6 +363,7 @@ fn buffer_info(buffer: vk::Buffer, range: u64) -> [vk::DescriptorBufferInfo; 1] 
 pub(crate) struct FrameBuffers {
     pub(crate) delivered: ResourceChanges,
     pub(super) transfers: Vec<BufferTransfer>,
+    pub(super) draw_transfers: Vec<BufferTransfer>,
     pub(super) retired: Vec<ResourceId>,
     pub(crate) by_id: Vec<HeldBuffer>,
     pub(super) vertices: Option<DrawBuffer>,
@@ -411,6 +412,36 @@ pub(super) struct BufferTransfer {
 }
 
 impl FrameBuffers {
+    /// Fill the end of the private ring prefix with indices and then vertices below them.
+    /// Uniform slots occupy the beginning. Retries replace only these two draw copies.
+    pub(super) fn stage_geometry(
+        &mut self,
+        draw: &DrawList,
+        prefix: &mut [u8],
+    ) -> Result<(), VulkanError> {
+        self.draw_transfers.clear();
+        let [vertices, indices] = draw.packed_geometry();
+        let mut end = prefix.len();
+        for (held, bytes) in [(&self.indices, indices), (&self.vertices, vertices)] {
+            if bytes.is_empty() {
+                continue;
+            }
+            let target = held.as_ref().ok_or(VulkanError::StaleResource)?;
+            let size = u64::try_from(bytes.len()).map_err(|_| VulkanError::Work)?;
+            if size > target.capacity {
+                return Err(VulkanError::StaleResource);
+            }
+            let start = end.checked_sub(bytes.len()).ok_or(VulkanError::Work)?;
+            let offset = u64::try_from(start).map_err(|_| VulkanError::Work)?;
+            prefix[start..end].copy_from_slice(&bytes);
+            self.draw_transfers.push(BufferTransfer {
+                source: Some((self.uniforms, offset)), target: target.buffer, offset: 0, size,
+            });
+            end = start;
+        }
+        Ok(())
+    }
+
     /// Apply one checked change to the private batch. All handles are owned by the allocator.
     pub(super) fn stage_buffer(
         &mut self,
@@ -760,12 +791,14 @@ impl CommandRecorder {
         // whose fence this one never waited, or written by a job that had no reader there.
         let draws_buffer =
             draw.commands.iter().any(|drawn| matches!(drawn.source, VertexSource::Buffer { .. }));
-        if !buffers.transfers.is_empty() || !work.jobs.is_empty()
+        if !buffers.transfers.is_empty() || !buffers.draw_transfers.is_empty()
+            || !work.jobs.is_empty()
             || !work.readbacks.is_empty() || draws_buffer
         {
             record_barrier(&self.device, command, frame_entry(), &[]);
         }
         self.record_transfers(command, &buffers.transfers);
+        self.record_transfers(command, &buffers.draw_transfers);
         for (job_index, job) in work.jobs.iter().enumerate() {
             self.record_clears(command, buffers, work, job)?;
             // A job of no workgroups (an empty Bin2d split, [0, 1, 1]) runs no invocation: it

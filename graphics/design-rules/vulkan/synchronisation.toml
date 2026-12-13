@@ -36,6 +36,11 @@ count = "MAX_FRAMES_IN_FLIGHT = 2 (a named constant, not a literal)"
 slot = """\
   each slot owns a command pool, a primary command buffer, an image_available semaphore and an \
   in_flight fence"""
+timeout = """
+ACQUIRE_TIMEOUT_NS bounds normal image acquisition. Slot and image fences have separate bounded
+waits. The timeout does not bound the entire render call. Recovery, swapchain recreation and
+teardown can wait longer in vkDeviceWaitIdle, even when triggered from render().
+"""
 wait = """\
   before staging uploads, wait on the slot's fence (ACQUIRE_TIMEOUT_NS) without resetting it; \
   then check and resolve the frame before anything is acquired (WorkList::check with the device's \
@@ -51,8 +56,9 @@ wait = """\
   never times out on a fence no submission will signal"""
 aborted_acquire = """\
   an acquire that fails acquires nothing and leaves the fence signalled: OUT_OF_DATE recreates the \
-  swapchain and returns Skipped, TIMEOUT and NOT_READY return Skipped, SURFACE_LOST returns \
-  SurfaceLost and DEVICE_LOST returns DeviceLost; there is nothing to undo"""
+  swapchain and returns Skipped only on successful recreation. TIMEOUT and NOT_READY return \
+  Skipped. During acquire or recreation, SURFACE_LOST returns SurfaceLost and DEVICE_LOST \
+  returns DeviceLost immediately and on subsequent calls until teardown"""
 abandoned_frame = """\
   a failure after a successful acquire and before a successful submit (recording, \
   vkEndCommandBuffer or vkQueueSubmit itself) abandons the frame explicitly: the fence is reset if \
@@ -164,9 +170,9 @@ The renewals screen's usage-rings frame, in the order the renderer records it:
    pipeline and vertex buffer; a rejected frame returns its error here, nothing acquired and
    `in_flight[slot]` still signalled;
 3. `acquire_next_image` with the swapchain, timeout, slot semaphore and a null fence: on
-   OUT_OF_DATE recreate and return Skipped, and on TIMEOUT or NOT_READY return Skipped, each with
-   nothing acquired and `in_flight[slot]` still signalled, so the next frame never deadlocks;
-   on SUBOPTIMAL keep the index and recreate after present;
+   OUT_OF_DATE call recreate_before_submit and propagate its status or error. On TIMEOUT or
+   NOT_READY return Skipped. In each case nothing was acquired and the slot fence stays signalled.
+   On SUBOPTIMAL keep the index and recreate after present;
 4. wait `images_in_flight[index]` if it is not null, then reset and begin the slot's command
    buffer;
 5. record the frame-entry barrier, ordered uploads and the engine's `ring_tessellate` job
@@ -226,12 +232,13 @@ code = '''
 // draw's VertexSource::Buffer at VERTEX_INPUT.
 let draws_buffer =
     draw.commands.iter().any(|drawn| matches!(drawn.source, VertexSource::Buffer { .. }));
-if !buffers.transfers.is_empty() || !work.jobs.is_empty()
+if !buffers.transfers.is_empty() || !buffers.draw_transfers.is_empty() || !work.jobs.is_empty()
     || !work.readbacks.is_empty() || draws_buffer
 {
     record_barrier(&self.device, command, frame_entry(), &[]);
 }
 self.record_transfers(command, &buffers.transfers);
+self.record_transfers(command, &buffers.draw_transfers);
 for (job_index, job) in work.jobs.iter().enumerate() {
     self.record_clears(command, buffers, work, job)?;   // over the declared bytes only
     if job.runs() {

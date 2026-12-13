@@ -21,8 +21,8 @@ description = """
 The in-crate memory.rs allocator owns device-local blocks by resource class and memory type,
 one host-visible coherent ring of MAX_FRAME_UPLOAD_BYTES per frame slot for uploads and uniforms,
 and host-visible cached memory for readbacks. pipeline.rs creates one
-VkPipeline per PipelineKind from the committed SPIR-V, through a VkPipelineCache persisted in the
-app's cacheDir and discarded when its header's vendor id, device id or pipeline-cache UUID differs.
+VkPipeline per PipelineKind from the committed SPIR-V through a device-specific VkPipelineCache.
+On Android, vk/pipeline.rs alone persists the cache in the app's cacheDir.
 """
 
 [allocator]
@@ -36,16 +36,15 @@ suballocation = """\
   a resource gets a range inside its class's block; the allocator's AllocationTable records it \
   under a ResourceId it issues from a free slot (slot plus generation, never zero), and the same \
   id releases it after its last use. A stale id is VulkanError::StaleResource"""
-upload_ring = """\
-  one host-visible coherent ring of MAX_FRAME_UPLOAD_BYTES per frame slot; upload and uniform \
-  writes go through it and are ordered by the frame's fence. The ring carries both: every upload \
-  is a whole-word range, and WorkList::check (jobs) and DrawList::check (jobs and draws) sum each \
-  upload rounded up to WORD_BYTES plus one UNIFORM_BLOCK_BYTES slot per uniform block within \
-  MAX_FRAME_UPLOAD_BYTES in checked arithmetic before any allocation, so the allocator never \
-  overruns the ring. ResourceDelta::check(work, draw, caps) checks each buffer payload against \
-  a declared upload range, checks nonzero texture edges against max_texture_size and exact \
-  RGBA8 row and payload lengths, and sums every buffer and texture payload plus the job and draw \
-  uniform slots against that same limit, including repeated writes"""
+upload_ring = """
+Each frame slot owns a host-visible coherent ring of MAX_FRAME_UPLOAD_BYTES, protected by its
+fence. Before allocation, WorkList::check and DrawList::check bound the declared word-aligned
+uploads, all job and draw uniform slots and both full geometry slices (Vertex and u32 indices).
+ResourceDelta::check counts the same slots and geometry plus every buffer and texture write,
+including repeated writes, in checked arithmetic against the same limit. Validate each buffer
+payload against its declared range, nonzero texture edges against max_texture_size and exact
+RGBA8 row and payload lengths.
+"""
 readback = """\
   host-visible cached memory, one allocation per outstanding readback, released when its result is \
   polled"""
@@ -76,10 +75,19 @@ submission fence signals. Only then destroy the old handles and release their ra
 retry = """
 Validate the full delta. Match delivered buffer and texture prefixes independently by value.
 Plan and stage only their suffixes, keeping the last complete image per changed texture id.
-Keep the same slot across unsubmitted attempts. Stage payloads down from the ring end, leaving
-the beginning for uniform slots. Preserve previous staging, copies and prefixes on any failure.
+Keep the same slot across unsubmitted attempts. Reserve draw.frame_data_bytes(work) at the start
+of the ring for uniform slots, then all vertices, then all indices. Stage resource changes down
+from the ring end. Check each subtraction against that reserved prefix, including when the slot
+already holds earlier changes. Preserve previous staging, copies and prefixes on any failure.
 Publish a batch atomically after all binds and staging succeed. Clear delivery on queue submit
 before present, even without readbacks. A failed present still consumes those changes once.
+"""
+geometry = """
+On every attempt, even when neither persistent draw buffer grows, replace the pending geometry
+copies in the private batch. The ring has TRANSFER_SRC usage. Copy each nonempty slice from its
+word-aligned offset to byte zero of its TRANSFER_DST buffer before drawing. Use record_transfers
+for visibility at VERTEX_INPUT (VERTEX_ATTRIBUTE_READ and INDEX_READ). Keep the ring and both old
+and new allocations charged until freed. Reusing capacity saves an allocation, never a write.
 """
 trim = """
 Free empty blocks and the pipeline cache's in-memory copy. Never reclaim a live handle, a
@@ -93,12 +101,17 @@ one_per_kind = """\
 source = """\
   the committed SPIR-V in crates/vulkan/infrastructure/shaders/spirv/, embedded by include_bytes!; \
   the build never compiles a shader (§12.6)"""
-cache = """\
-  a VkPipelineCache loaded from cacheDir at nativeCreate and written back on nativeDestroy; a \
-  header mismatch (vendor id, device id or pipeline-cache UUID) discards it and starts empty"""
+cache = """
+The sole Android file access in this crate is vk/pipeline.rs reading and writing the cacheDir
+pipeline-cache file. At nativeCreate it may read opaque bytes. Only after device selection on
+the first surface does it create VkPipelineCache, using those bytes only for a valid header
+matching vendor id, device id and pipeline-cache UUID. Otherwise start empty. Save a live cache
+on nativeDestroy before device teardown. Headless Linux uses an empty in-memory cache without I/O.
+"""
 creation = """\
   create first-use pipelines during upload preflight through the session cache and publish \
-  them together only after upload succeeds. Never create a pipeline in render()"""
+  them together only after upload succeeds. Never create pipelines, shader modules or descriptor \
+  layouts inside render() or during command recording"""
 states = """\
   the graphics pipeline fixes the vertex layout, the SRGB attachment format, the 4x MSAA state and \
   the blend state; a second pipeline for one kind is a violation"""
@@ -120,8 +133,8 @@ trim = "onTrimMemory calls nativeTrimMemory; the next frame re-creates only what
 check = """
 - Is every GPU resource allocated from the in-crate allocator, with no third-party one?
 - Is the upload ring MAX_FRAME_UPLOAD_BYTES per frame slot and host-visible coherent?
-- Is there one pipeline per PipelineKind, created lazily and never in the frame loop?
-- Is the pipeline cache persisted in cacheDir and discarded on a header mismatch?
+- Is each first-use pipeline created in upload preflight, outside render() and command recording?
+- Does Android persist the cache in cacheDir and discard saved bytes on a header mismatch?
 - Does preflight charge whole backing blocks, including holes, concurrent growth and staging?
 - Does each replacement copy its overlap before applying patches, with sources kept to the fence?
 - Are both delivered prefixes retained on skips and retired once on submit?
@@ -131,12 +144,12 @@ check = """
 code = '''
 // vk/memory.rs, Allocator::upload. The private batch owns new blocks and handles until
 // commit. Dropping it on error unwinds new binds and discards only the suffix ring writes.
-if plan.buffers.is_empty() && plan.textures.is_empty() && plan.draw.is_empty() {
-    return Ok(());
-}
 let mut next = buffers.clone();
-let mut batch = self.begin_upload(&plan.table.blocks[self.table.blocks.len()..])?;
-for (capacity, (allocation, resource)) in plan.draw {
+// begin_upload reserves exactly frame_bytes below the slot's existing staged changes.
+// stage_bytes and bind_and_stage_texture reject any overlap with this private prefix.
+let blocks = &plan.table.blocks[self.table.blocks.len()..];
+let mut batch = self.begin_upload(blocks, plan.frame_bytes)?;
+for (capacity, (allocation, resource)) in plan.growth {
     let slot = match resource.class {
         ResourceClass::Vertex => &mut next.vertices,
         ResourceClass::Index => &mut next.indices,
@@ -168,16 +181,15 @@ for (change, (allocation, image)) in plan.textures {
     }
     next.textures.push(HeldTexture { id: change.id, view, allocation });
 }
+next.stage_geometry(plan.draw, batch.frame_prefix())?;
 self.commit(batch, plan.table);
 *buffers = next;
 
-// pipeline.rs: the cache is device-specific and discarded on any header change.
-let cache = PipelineCache::load_or_empty(
-    &cache_dir,
-    device.vendor_id(),
-    device.device_id(),
-    device.pipeline_cache_uuid(),
-)?;
+// vk/pipeline.rs on Android: read bytes at nativeCreate, without a device.
+let bytes = PipelineCache::read_bytes(&cache_dir).unwrap_or_default();
+// On first surface, create for the selected device after checking its header fields.
+let cache = PipelineCache::create_for_device(&device, &bytes)?;
+// First use during upload preflight.
 let pipeline = cache.pipeline_for(PipelineKind::Render(RenderKind::Gradient), &spirv)?;
 '''
 
@@ -189,11 +201,11 @@ read_first = [
 ]
 do = [
   "allocate every resource from the in-crate allocator and account it",
-  "create one pipeline per kind and cache it in cacheDir",
+  "create one pipeline per kind and persist the cache in cacheDir on Android",
   "free staging memory and the cache copy on memory pressure",
 ]
 never = [
   "add a third-party GPU allocator without a ledger row",
-  "create a pipeline in the frame loop or a second one for a kind",
+  "create a pipeline inside render() or command recording, or a second one for a kind",
   "compile a shader at build time",
 ]

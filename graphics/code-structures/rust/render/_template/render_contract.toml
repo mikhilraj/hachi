@@ -68,11 +68,13 @@ Contract:
 - surface_size is the target's own size and pre-rotation, which a resize or a render that
   recreated the target may change: the binding lays each frame out on it, so the projection and
   the scissor turn by the rotation the target was created with
-- render never blocks longer than one acquire timeout; a lost surface or device is a FrameStatus
-- a render that recreates its presentation target internally (a suboptimal swapchain, at the
-  same size included) reports Submitted for that frame, so the binding retires the submitted
-  work and redraws the new target instead of reporting the frame idle; after a successful
-  submission render returns a status, never an error, so submitted work is never replayed
+- normal image acquisition waits at most one acquire timeout. Fence waits have their own bounds.
+  Recovery, swapchain recreation and teardown may wait for device idle beyond that timeout.
+  A lost surface or device is a FrameStatus.
+- before submission, successful recreation skips the frame. Report a loss during recreation
+  immediately and keep device loss latched until teardown.
+- after submission, recreation (even at the same size) reports Submitted so the binding retires
+  the work and redraws the new target. Return any loss on the next render.
 - upload receives every resource change queued since the last submitted frame: a frame the
   renderer did not submit is delivered again with the same changes first
 
@@ -296,7 +298,7 @@ impl ResourceDelta<'_> {
     }
 
     /// Preflight every write before a backend changes any resource. The same declared range
-    /// may cover several writes. Each consumes its own bytes alongside the job and draw slots.
+    /// may cover several writes. Count each, plus all geometry and the job and draw slots.
     pub fn check(
         &self,
         work: &WorkList,
@@ -304,7 +306,7 @@ impl ResourceDelta<'_> {
         caps: RendererCaps,
     ) -> Result<(), CoreError> {
         let error = |kind| CoreError::Work { at: "ResourceDelta::check", kind };
-        let mut total = WorkList::uniform_bytes(draw.uniform_slots(work)?)?;
+        let mut total = draw.frame_data_bytes(work)?;
         for change in self.buffers {
             let bytes = u64::try_from(change.bytes.len()).map_err(|_| error(WorkError::Range))?;
             let end = change.offset.checked_add(bytes).ok_or_else(|| error(WorkError::Range))?;
@@ -575,6 +577,13 @@ pub struct Vertex {
 }
 
 impl Vertex {
+    /// Shader location, byte offset and f32 component count for both backends and reflection.
+    pub const ATTRIBUTES: [(u32, usize, u8); 3] = [
+        (0, std::mem::offset_of!(Self, position), 2),
+        (1, std::mem::offset_of!(Self, colour), 4),
+        (2, std::mem::offset_of!(Self, uv), 2),
+    ];
+
     /// A fill vertex at `point`; a fill's paint comes from its draw's uniform block.
     pub const fn from_point(point: [f32; 2]) -> Self {
         Self { position: point, colour: [0.0; 4], uv: [0.0; 2] }
@@ -601,12 +610,28 @@ pub struct DrawList {
 }
 
 impl DrawList {
-    /// The slot count shared by the declared ranges and the actual resource writes.
-    pub(crate) fn uniform_slots(&self, work: &WorkList) -> Result<usize, CoreError> {
-        work.jobs
-            .len()
-            .checked_add(self.commands.len())
+    /// The ring prefix shared by both budget checks. Upload each complete slice once, even
+    /// when several commands share it. A compute buffer already on the device adds no bytes.
+    pub fn frame_data_bytes(&self, work: &WorkList) -> Result<u64, CoreError> {
+        let slots = work.jobs.len().checked_add(self.commands.len())
+            .ok_or(CoreError::LimitExceeded { cap: "MAX_FRAME_UPLOAD_BYTES" })?;
+        let vertices = std::mem::size_of_val(self.vertices.as_slice());
+        let indices = std::mem::size_of_val(self.indices.as_slice());
+        let uniforms = WorkList::uniform_bytes(slots)?;
+        vertices.checked_add(indices)
+            .and_then(|bytes| u64::try_from(bytes).ok())
+            .and_then(|bytes| uniforms.checked_add(bytes))
             .ok_or(CoreError::LimitExceeded { cap: "MAX_FRAME_UPLOAD_BYTES" })
+    }
+
+    /// The two checked draw payloads, in interleaved Vertex and u32 index order.
+    pub fn packed_geometry(&self) -> [Vec<u8>; 2] {
+        let vertices = self.vertices.iter()
+            .flat_map(|vertex| vertex.position.iter().chain(&vertex.colour).chain(&vertex.uv))
+            .flat_map(|value| value.to_le_bytes())
+            .collect();
+        let indices = self.indices.iter().flat_map(|index| index.to_le_bytes()).collect();
+        [vertices, indices]
     }
 
     /// Checks every command before a backend records it against the frame's work: a render kind;
@@ -614,12 +639,13 @@ impl DrawList {
     /// range names one of `vertices`; a Buffer source naming a VERTEX buffer the work declares,
     /// with room for its `count` vertices; and a sampled texture on exactly the Composite draws.
     /// It also checks the declared upload ring budget of the drawn frame: work's aligned uploads
-    /// plus one UNIFORM_BLOCK_BYTES slot per compute job and per draw, within
+    /// plus all geometry and one UNIFORM_BLOCK_BYTES slot per compute job and per draw, within
     /// MAX_FRAME_UPLOAD_BYTES in checked arithmetic, before a backend allocates or records.
     pub fn check(&self, work: &WorkList) -> Result<(), CoreError> {
         let error = |kind| CoreError::Work { at: "DrawList::check", kind };
-        let slots = self.uniform_slots(work)?;
-        if WorkList::upload_ring_bytes(&work.uploads, slots)? > MAX_FRAME_UPLOAD_BYTES {
+        let declared = WorkList::upload_ring_bytes(&work.uploads, 0)?;
+        let total = self.frame_data_bytes(work)?.checked_add(declared);
+        if total.is_none_or(|bytes| bytes > MAX_FRAME_UPLOAD_BYTES) {
             return Err(CoreError::LimitExceeded { cap: "MAX_FRAME_UPLOAD_BYTES" });
         }
         let vertex_count =
@@ -659,6 +685,58 @@ impl DrawList {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod upload_tests {
+    use super::*;
+
+    #[test]
+    fn geometry_shares_the_budget_with_repeated_writes_and_uniforms() {
+        let caps = RendererCaps {
+            max_texture_size: 4096, msaa_samples: 4, timestamp_support: false,
+            max_storage_buffer_bytes: 1 << 27, max_workgroup_invocations: 256,
+            max_workgroups_per_dimension: 65_535,
+        };
+        let draw = DrawList {
+            vertices: vec![Vertex::from_point([0.0, 0.0]); 3],
+            indices: vec![0, 1, 2],
+            commands: vec![DrawCommand {
+                pipeline: PipelineKind::Render(RenderKind::SolidFill),
+                source: VertexSource::DrawList(0..3),
+                clip: None, uniforms: UniformBlock::ZERO, texture: None,
+            }],
+        };
+        let half = (MAX_FRAME_UPLOAD_BYTES - u64::from(UNIFORM_BLOCK_BYTES)) / 2;
+        let desc = BufferDesc { id: BufferId::new(0), size: half, usage: BufferUsage::STORAGE };
+        let mut work = WorkList {
+            buffers: vec![desc], uploads: vec![(desc.id, 0..desc.size)],
+            jobs: vec![], readbacks: vec![],
+        };
+        let bytes = vec![0; usize::try_from(half).expect("half a ring fits")];
+        let change = BufferChange { desc, offset: 0, bytes };
+        let mut changes = ResourceChanges {
+            buffers: vec![change.clone(), change], ..Default::default()
+        };
+        let [vertices, indices] = draw.packed_geometry();
+        assert_eq!((vertices.len(), indices.len()), (96, 12));
+        let prefix = draw.frame_data_bytes(&work).expect("one triangle and one draw");
+        assert_eq!(prefix, 256 + 96 + 12);
+        assert_eq!(2 * half + prefix, 1_048_684);
+        // One declared range fits. Two writes plus 256 uniform and 108 geometry bytes
+        // need 1,048,684 bytes. Shortening just the second write by 108 fits exactly.
+        assert!(draw.check(&work).is_ok());
+        let over = |result| matches!(result,
+            Err(CoreError::LimitExceeded { cap: "MAX_FRAME_UPLOAD_BYTES" }));
+        assert!(over(changes.delta().check(&work, &draw, caps)));
+        let exact = changes.buffers[1].bytes.len() - vertices.len() - indices.len();
+        changes.buffers[1].bytes.truncate(exact);
+        assert!(changes.delta().check(&work, &draw, caps).is_ok());
+        changes.buffers[1].bytes.extend_from_slice(&0_u32.to_le_bytes());
+        assert!(over(changes.delta().check(&work, &draw, caps)));
+        work.uploads.push((desc.id, 0..desc.size));
+        assert!(over(draw.check(&work)));
     }
 }
 

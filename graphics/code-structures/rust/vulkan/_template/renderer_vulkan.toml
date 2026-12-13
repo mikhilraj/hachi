@@ -40,6 +40,8 @@ elements = ["module", "struct", "impl", "method", "function", "inline-constant"]
 blueprint = "stack/_blueprints/graphics.md §10.3 and §12.1"
 design_rules = [
   ".code-generation-config/stack/graphics/design-rules/vulkan/instance-device.toml",
+  ".code-generation-config/stack/graphics/design-rules/vulkan/swapchain.toml",
+  ".code-generation-config/stack/graphics/design-rules/vulkan/device-loss.toml",
   ".code-generation-config/stack/graphics/design-rules/core/render-contract.toml",
 ]
 folder_structures = ".code-generation-config/stack/graphics/folder-structures/workspace.toml"
@@ -70,7 +72,7 @@ Properties:
 - instance and device: the Vulkan instance, owning the loader, and the logical device.
 - swapchain: the presentation target, None while detached, parked or waiting for recovery.
 - wanted_size: the latest size supplied by the host, also used for internal recreation.
-- deferred_loss: a pending surface loss or a terminal device loss.
+- deferred_loss: a surface loss until successful resize or a device loss until teardown.
 - recorder: the command recorder with the session's resolved pipelines and layouts.
 - buffers.delivered: buffer and texture changes staged since the last submission.
 - sync, allocator, cache and shaders: the frame fences and semaphores, the buffer allocator, the
@@ -132,7 +134,8 @@ pub struct VulkanConfig {
 pub use crate::vk::surface::NativeWindowHandle;
 
 impl VulkanRenderer {
-    /// Only an absent target with no loss to deliver may suspend the frame callback.
+    /// Sample after resize or render on an attached surface. Only a successful creation
+    /// returning Ok(None) leaves an absent target without a loss.
     pub fn is_parked(&self) -> bool {
         self.swapchain.is_none() && self.deferred_loss.is_none()
     }
@@ -144,32 +147,55 @@ impl VulkanRenderer {
         Ok(())
     }
 
-    /// Keep the old owner alive through creation. Swapchain::create returns Ok(None) for a
-    /// parked surface. A failed create must never leave a retired oldSwapchain acquirable.
+    /// A failed target needs recovery even if the current call returns a more specific error.
+    fn lose_target(&mut self, error: &VulkanError) {
+        self.swapchain = None;
+        self.deferred_loss = Some(match error {
+            VulkanError::Device => FrameStatus::DeviceLost,
+            _ => FrameStatus::SurfaceLost,
+        });
+    }
+
+    /// Keep the old owner alive through creation. Never reacquire a retired oldSwapchain.
     fn recreate(&mut self) -> Result<(), VulkanError> {
         let old = self.swapchain.take();
-        self.swapchain = self.device.create_swapchain(self.wanted_size, old.as_ref())?;
-        Ok(())
+        match self.device.create_swapchain(self.wanted_size, old.as_ref()) {
+            Ok(next) => {
+                self.swapchain = next; // Ok(None) is an unusable extent.
+                self.deferred_loss = None;
+                Ok(())
+            }
+            Err(error) => {
+                self.lose_target(&error);
+                Err(error)
+            }
+        }
+    }
+
+    /// OUT_OF_DATE on acquire leaves the frame unsubmitted. Deliver loss on this render.
+    pub(crate) fn recreate_before_submit(&mut self) -> Result<FrameStatus, VulkanError> {
+        match self.recreate() {
+            Ok(()) => Ok(FrameStatus::Skipped),
+            Err(VulkanError::Device) => Ok(FrameStatus::DeviceLost),
+            Err(VulkanError::Surface | VulkanError::Swapchain) => Ok(FrameStatus::SurfaceLost),
+            Err(error) => Err(error),
+        }
     }
 
     /// Called only after submission and readback publication. The boolean from queue_present
     /// signals a suboptimal present independently of the one from acquire_next_image.
-    fn finish_submitted(
+    pub(crate) fn finish_submitted(
         &mut self,
         suboptimal: bool,
         presented: Result<bool, VulkanError>,
     ) -> FrameStatus {
-        let failure = match presented {
+        match presented {
             Ok(false) if !suboptimal => return FrameStatus::Presented,
-            Ok(_) | Err(VulkanError::Swapchain) => self.recreate().err(),
-            Err(error) => Some(error),
-        };
-        if let Some(error) = failure {
-            self.swapchain = None;
-            self.deferred_loss = Some(match error {
-                VulkanError::Device => FrameStatus::DeviceLost,
-                _ => FrameStatus::SurfaceLost,
-            });
+            Ok(_) | Err(VulkanError::Swapchain) => {
+                // recreate records any loss for the next render. Submission takes priority.
+                let _ = self.recreate();
+            }
+            Err(error) => self.lose_target(&error),
         }
         FrameStatus::Submitted
     }
@@ -221,16 +247,15 @@ impl Renderer for VulkanRenderer {
     }
     fn render(&mut self, frame: &FrameOutput<'_>) -> Result<FrameStatus, Self::Error> {
         if let Some(loss) = self.deferred_loss {
-            if loss == FrameStatus::SurfaceLost {
-                self.deferred_loss = None;
-            }
             return Ok(loss);
         }
         if self.swapchain.is_none() {
             return Ok(FrameStatus::Skipped);
         }
         let status = self.render_frame(frame)?;
-        if status == FrameStatus::DeviceLost {
+        if matches!(status, FrameStatus::DeviceLost | FrameStatus::SurfaceLost) {
+            // Direct acquire losses invalidate the target just like recreation failures.
+            self.swapchain = None;
             self.deferred_loss = Some(status);
         }
         Ok(status)
@@ -361,6 +386,8 @@ Is the public API only VulkanRenderer, VulkanConfig and NativeWindowHandle?
 Is from_raw the one pub unsafe fn with a # Safety section?
 Do rejected plans leave both delivery prefixes and the published pipelines untouched?
 Does a deferred device loss block resize, dispatch and polling without hiding its status?
+Does failed recreation on acquire report loss immediately without retiring any work?
+Does SurfaceLost survive until a successful resize, including one with a zero effective extent?
 Does parking preserve the redraw without suspending delivery of a pending loss?
 """
 
@@ -368,6 +395,8 @@ Does parking preserve the redraw without suspending delivery of a pending loss?
 read_first = [
   "graphics.md §10.3 and §12.1",
   "design-rules/vulkan/instance-device.toml",
+  "design-rules/vulkan/swapchain.toml",
+  "design-rules/vulkan/device-loss.toml",
   "comment-structures/renderer/_template/vulkan/"
 ]
 do = [

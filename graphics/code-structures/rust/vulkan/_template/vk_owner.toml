@@ -80,7 +80,8 @@ The swapchain is used only on the renderer's one render thread.
 
 Lifetime & Teardown:
 After vkDeviceWaitIdle, vk/teardown.rs destroys the views and semaphores before the swapchain,
-then the surface.
+then the surface. The acquire timeout bounds normal image acquisition only. Device-idle waits
+for recovery, recreation or teardown may take longer.
 
 GPU Synchronisation:
 - the per-image render_finished semaphores, waited by present
@@ -457,9 +458,9 @@ Properties:
 - `DebugMessenger`: the VkDebugUtilsMessengerEXT kept for the instance's lifetime
 
 Invariants:
-One pipeline per kind; a pipeline is created lazily and never in the frame loop, and a failed
-creation is an error, never a pipeline; every resource gets its own ResourceId from the table and
-is accounted until released; the messenger exists only when the instance enabled VK_EXT_debug_utils.
+Create each kind's pipeline on first use during upload preflight, outside render() and command
+recording. Failed creation returns an error. The table tracks each ResourceId until release.
+The messenger exists only when the instance enabled VK_EXT_debug_utils.
 
 Thread Safety:
 Send (required by AndroidSessionPort: SessionPort + Send for SessionTable), not Sync: every owner
@@ -751,7 +752,10 @@ type Reservation = (ResourceId, PlannedResource);
 
 pub(crate) struct UploadPlan<'a> {
     table: AllocationTable,
-    draw: Vec<(u64, Reservation)>,
+    // Reserve the ring prefix for uniforms and both payloads even without allocation growth.
+    frame_bytes: u64,
+    draw: &'a DrawList,
+    growth: Vec<(u64, Reservation)>,
     buffers: Vec<(&'a BufferChange, Option<Reservation>)>,
     textures: Vec<(&'a TextureChange, Reservation)>,
 }
@@ -789,8 +793,12 @@ impl Allocator {
         buffers: &FrameBuffers,
         delta: &ResourceDelta<'a>,
         work: &WorkList,
-        draw: &DrawList,
+        draw: &'a DrawList,
     ) -> Result<UploadPlan<'a>, VulkanError> {
+        let frame_bytes = draw.frame_data_bytes(work).map_err(|_| VulkanError::Work)?;
+        if frame_bytes > MAX_FRAME_UPLOAD_BYTES {
+            return Err(VulkanError::Work);
+        }
         let replacements = buffers.check_prospective(delta, work, draw)?;
         // A stale owner must fail before a new reservation can reuse its slot.
         let held = buffers.by_id.iter().map(|entry| entry.allocation);
@@ -802,7 +810,9 @@ impl Allocator {
         }
         let mut plan = UploadPlan {
             table: self.table.clone(),
-            draw: Vec::new(),
+            frame_bytes,
+            draw,
+            growth: Vec::new(),
             buffers: Vec::new(),
             textures: Vec::new(),
         };
@@ -818,7 +828,7 @@ impl Allocator {
             if size > held.as_ref().map_or(0, |b| b.capacity) {
                 let usage = usage | Flags::TRANSFER_DST;
                 let resource = PlannedResource::buffer(&self.device, size, usage, class)?;
-                plan.draw.push((size, self.reserve(&mut plan.table, resource)?));
+                plan.growth.push((size, self.reserve(&mut plan.table, resource)?));
             }
         }
         for (change, replace) in delta.buffers.iter().zip(replacements) {
@@ -885,6 +895,7 @@ impl Allocator {
         buffers.delivered.buffers.clear();
         buffers.delivered.textures.clear();
         buffers.transfers.clear();
+        buffers.draw_transfers.clear();
         let retired = std::mem::take(&mut buffers.retired);
         if !prepared.readbacks.is_empty() || !retired.is_empty() {
             self.pending.push(ReadbackBatch {
@@ -1200,16 +1211,17 @@ fn vertex_binding() -> Result<vk::VertexInputBindingDescription, VulkanError> {
 
 /// Vertex's position, colour and uv at locations 0, 1 and 2.
 fn vertex_attributes() -> Result<[vk::VertexInputAttributeDescription; 3], VulkanError> {
-    let attribute = |location: u32, format: vk::Format, offset: usize| {
+    let [position, colour, uv] = Vertex::ATTRIBUTES.map(|(location, offset, components)| {
         let offset = u32::try_from(offset).map_err(|_| VulkanError::Pipeline)?;
+        let format = match components {
+            2 => vk::Format::R32G32_SFLOAT,
+            4 => vk::Format::R32G32B32A32_SFLOAT,
+            _ => return Err(VulkanError::Pipeline),
+        };
         let described: vk::VertexInputAttributeDescription = Default::default();
-        Ok::<_, VulkanError>(described.location(location).binding(0).format(format).offset(offset))
-    };
-    Ok([
-        attribute(0, vk::Format::R32G32_SFLOAT, std::mem::offset_of!(Vertex, position))?,
-        attribute(1, vk::Format::R32G32B32A32_SFLOAT, std::mem::offset_of!(Vertex, colour))?,
-        attribute(2, vk::Format::R32G32_SFLOAT, std::mem::offset_of!(Vertex, uv))?,
-    ])
+        Ok(described.location(location).binding(0).format(format).offset(offset))
+    });
+    Ok([position?, colour?, uv?])
 }
 
 // graphics/crates/vulkan/infrastructure/src/vk/debug.rs
