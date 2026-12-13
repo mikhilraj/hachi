@@ -559,13 +559,13 @@ WebGPU through `web-sys` (`--cfg=web_sys_unstable_apis` in `graphics/.cargo/conf
 
 ### 13.3 Build (`just build-graphics-web`)
 
-One line, `cd graphics && cargo xtask build-web`: `cargo build -p graphics-webgpu --profile wasm-release --target wasm32-unknown-unknown` (`opt-level = "s"`, `lto = "fat"`, `codegen-units = 1`, `panic = "abort"`, `strip = true`) ; `wasm-bindgen --target web --out-name {project}_graphics_web` with `wasm-bindgen-cli` checked to equal the locked `wasm-bindgen` version; `wasm-opt -Oz`; the size gate (gzip of `.wasm` plus glue against `[graphics] wasm_gzip_budget_bytes`); copy into `web/packages/wasm-graphics/pkg/` (git-ignored). The shaders it embeds are naga's validated output (§2.4); the golden tests also read `createShaderModule`'s compilation info and fail on any message.
+One line, `cd graphics && cargo xtask build-web`: `cargo build -p webgpu-cdylib --profile wasm-release --target wasm32-unknown-unknown` (`opt-level = "s"`, `lto = "fat"`, `codegen-units = 1`, `panic = "abort"`, `strip = true`) ; `wasm-bindgen --target web --out-name {project}_graphics_web` with `wasm-bindgen-cli` checked to equal the locked `wasm-bindgen` version; `wasm-opt -Oz`; the size gate (gzip of `.wasm` plus glue against `[graphics] wasm_gzip_budget_bytes`); copy into `web/packages/wasm-graphics/pkg/` (git-ignored). The shaders it embeds are naga's validated output (§2.4); the golden tests also read `createShaderModule`'s compilation info and fail on any message.
 
 ---
 
 ## 14. iOS: the reserved slot
 
-Decided (L-154): iOS renders through Metal directly, never through MoltenVK. `crates/render-metal/` (package `graphics-metal`) is created with the Swift targets (`_cross_target` §11, D19): a thin renderer implementing `Renderer` with render and compute pipelines (`MTLRenderPipelineState`, `MTLComputePipelineState`), through `objc2-metal` . Its shaders are the same WGSL source: `cargo xtask build-shaders` gains naga's MSL back end and writes `shaders/msl/{kind}.metal`, committed and drift-checked, compiled into a `.metallib` by the iOS build. The Swift ↔ Rust boundary and the iOS packaging are decided with the Swift targets. No type in `graphics-core` assumes Vulkan or WebGPU, so the Metal renderer adds a backend and changes no core API. `ios/` stays in `[tree] reserved`.
+Decided (L-154): iOS renders through Metal directly, never through MoltenVK. `crates/render-metal/` (package `graphics-metal`) is created with the Swift targets (`_cross_target` §11, D19): a thin renderer implementing `Renderer` with render and compute pipelines (`MTLRenderPipelineState`, `MTLComputePipelineState`), through `objc2-metal` . Its shaders are the same WGSL source: `cargo xtask build-shaders` gains naga's MSL back end and writes `shaders/msl/{kind}.metal`, committed and drift-checked, compiled into a `.metallib` by the iOS build. The Swift ↔ Rust boundary and the iOS packaging are decided with the Swift targets. No type in `graphics-core` assumes Vulkan or WebGPU, so the Metal renderer adds a backend and changes no core API. `ios/` is a registry root entry, not a reserved slot: `[tree] reserved` is empty.
 
 ---
 

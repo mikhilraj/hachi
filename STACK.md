@@ -523,8 +523,8 @@ declared another type name there renames it; nothing else in `config/` or `produ
 app's feature module, its screens and its domain error codes keep the app's names.
 
 0.4.0 also makes every TOML file valid TOML 1.0. Up to 0.3.0, 138 templates of the Swift app targets
-used inline tables that span lines, which only Python 3.14 and later accept, so the checker failed
-on Python 3.11 to 3.13. The parsed values are unchanged, and check 1 now fails a TOML 1.1-only
+used inline tables that span lines, which only Python 3.15 and later accept, so the checker failed
+on Python 3.11 to 3.14. The parsed values are unchanged, and check 1 now fails a TOML 1.1-only
 construct on every Python version.
 
 0.4.1 pins the Python worker's build backend to one exact version in `[build-system] requires`

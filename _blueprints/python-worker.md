@@ -77,9 +77,9 @@ Dependency direction: `api → application`; `infrastructure → application` (i
 
 ## 5. Dependency firewall
 
-Allowed third-party: `fastapi`, `uvicorn`, `httpx`, `pydantic`, `pydantic-settings`, `pipecat-ai` (the media
-pipeline), and the speech provider's package or the telephony provider's package only if that provider has
-no HTTP API. Everything else is reached through stdlib or these owners.
+Allowed third-party: `anyio`, `fastapi`, `uvicorn`, `httpx`, `idna`, `pydantic`, `pydantic-settings`, and the
+speech provider's package or the telephony provider's package only if that provider has no HTTP API.
+Everything else is reached through stdlib or these owners.
 
 Banned, compliance-scanned: any model-provider SDK or HTTP call to a model provider (a vendor word of
 `product/contracts/providers.toml [grep_patterns] provider_words`, and provider hosts in code); ORMs
@@ -106,35 +106,39 @@ Element kinds: `module`, `class`, `dataclass`, `function`, `method`, `enum`, `ex
 
 | sub-folder | files |
 |---|---:|
-| `folder-structures/` | 13 |
-| `design-rules/` | 15 |
-| `code-structures/python/` | 10 |
+| `folder-structures/` | 25 |
+| `design-rules/` | 16 |
+| `code-structures/python/` | 17 |
 | `comment-structures/python/` | 13 |
 | `compliance-test-prompts-for-llm-agent/` | 1 |
-| **total** | **52** |
+| **total** | **72** |
 
-### 7.1 folder-structures/ (13)
+### 7.1 folder-structures/ (25)
 
-`api/{routes,schemas}.toml`, `application/{services,sessions}.toml`,
-`infrastructure/{telephony,speech,http,config}.toml`, `constants/worker_contract.toml`,
-`observability/logging.toml`, `testing/unit.toml`, `tooling/{pyproject,ruff}.toml`.
+`api/{dependencies,main,routes,schemas,tool_routes,tool_schemas}.toml`,
+`application/{errors,models,ports,services,sessions,tool_ports,tool_services}.toml`,
+`constants/{tools,worker_contract}.toml`,
+`infrastructure/{config,http,signing,speech,telephony,tools}.toml`, `observability/logging.toml`,
+`testing/unit.toml`, `tooling/{pyproject,ruff}.toml`.
 
-### 7.2 design-rules/ (15)
+### 7.2 design-rules/ (16)
 
 `_cross_cutting/{layer-dependencies,constants-placement}.toml`,
 `_cross_cutting/dependencies/external-dependencies.toml`,
 `_cross_cutting/error-handling/errors.toml`, `_cross_cutting/observability/logging.toml`,
 `_cross_cutting/security/redaction-handoff.toml`, `_cross_cutting/configuration/env.toml`,
-`_cross_cutting/organization/worker-contract.toml`, `_cross_cutting/naming/naming.toml`,
+`_cross_cutting/organization/{server-tools,worker-contract}.toml`, `_cross_cutting/naming/naming.toml`,
 `_cross_cutting/type-system/type-hints.toml`, `_cross_cutting/build/tooling.toml`,
 `_cross_cutting/testing/testing-strategy.toml`, `api/_api_layer_rules.toml`,
 `application/_application_layer_rules.toml`, `infrastructure/_infrastructure_layer_rules.toml`.
 
-### 7.3 code-structures/python/ (10)
+### 7.3 code-structures/python/ (17)
 
-`modules/_template/api/{routes,schemas}.toml`, `modules/_template/application/{services,sessions}.toml`,
-`modules/_template/infrastructure/{clients,config}.toml`, `shared/_template/observability/logging.toml`,
-`shared/_template/testing/conftest.toml`, `shared/_template/tooling/{pyproject,ruff}.toml`.
+`modules/_template/api/{dependencies,main,routes,schemas}.toml`,
+`modules/_template/application/{errors,ports,services,sessions}.toml`,
+`modules/_template/infrastructure/{clients,config,http}.toml`, `modules/_template/tools.toml`,
+`shared/_template/observability/logging.toml`, `shared/_template/testing/{conftest,tests}.toml`,
+`shared/_template/tooling/{pyproject,ruff}.toml`.
 
 ### 7.4 comment-structures/python/ (13)
 
@@ -150,7 +154,7 @@ One template per element kind, mirroring the code templates: `modules/_template/
 ### 7.5 compliance-test-prompts-for-llm-agent/ (1)
 
 `design-rules-compliance-prompts.md`: the scan roots (`workers/{worker_package}/src/`, `workers/{worker_package}/tests/`,
-`workers/{worker_package}/pyproject.toml`, `workers/{worker_package}/ruff.toml`), one row per `rule_id` (15), the usage
+`workers/{worker_package}/pyproject.toml`, `workers/{worker_package}/ruff.toml`), one row per `rule_id` (16), the usage
 instructions and the master prompt naming `.code-generation-config/stack/python-worker/design-rules/` and, for
 inherited rules, `.code-generation-config/stack/_cross_target/design-rules/`.
 

@@ -23,6 +23,15 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         if any(part.startswith(".") for part in parts):
             return False
         translated = pathlib.Path(self.translate_path(self.path))
+        if translated.is_dir():
+            # SimpleHTTPRequestHandler serves index.html/index.htm from a directory
+            # request, so the file it will actually open is the one to contain: a
+            # symlinked index can leave ROOT even when the directory does not.
+            for index in ("index.html", "index.htm"):
+                candidate = translated / index
+                if candidate.exists():
+                    translated = candidate
+                    break
         try:
             resolved = translated.resolve(strict=False)
             rel = resolved.relative_to(ROOT)

@@ -33,7 +33,11 @@ const script = require('node:fs').readFileSync(process.argv[2], 'utf8');
 function page() {
   const elements = {};
   const stub = id => ({ id, textContent: '', className: '', style: {}, children: [],
-                        appendChild(child) { this.children.push(child); }, classList: { add() {}, remove() {} } });
+                        listeners: {},
+                        appendChild(child) { this.children.push(child); },
+                        setAttribute(name, value) { this[name] = String(value); },
+                        addEventListener(type, handler) { this.listeners[type] = handler; },
+                        classList: { add() {}, remove() {} } });
   const requests = [];
   const context = vm.createContext({
     AbortController, setTimeout, location: { hash: '' },
@@ -117,6 +121,14 @@ class ExplorerTests(unittest.TestCase):
         # README links the committed page, so it must carry the generator's guard too.
         committed = scripts_dir.parent / "_blueprints" / "structures" / "explorer.html"
         self.assert_newest_request_wins(committed.read_text(encoding="utf-8"))
+
+    def test_tree_items_are_focusable_and_keyboard_activatable(self):
+        page = make_explorer.explorer_html(["docs/a.txt"], ["docs"])
+        script = page.split("<script>", 1)[1].split("</script>", 1)[0]
+        self.assertIn("event.key === 'Enter' || event.key === ' '", script)
+        self.assertIn("'treeitem'", script)
+        self.assertIn("tabIndex = 0", script)
+        self.assertIn('role="tree"', page)
 
 
 class GeneratorSizeTests(unittest.TestCase):

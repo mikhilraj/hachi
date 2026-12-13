@@ -42,7 +42,8 @@
 #
 # C includes: every tracked .c, .h, .cc, .hpp, .cxx and .cpp file is read byte for byte (a NUL
 # byte is dropped, as clang ignores it, and a UTF-8 byte order mark may open the first line), and
-# a line is a directive when it starts, after blanks, with # include and a <...> or "..." spelling.
+# a line is a directive when it starts, after blanks, with # include and a <...> or "..." spelling
+# and it is not inside a /* ... */ comment a previous line opened (a string or // never opens one).
 # The compiler's -I folders are not known, so after any leading ./ is dropped a spelling resolves
 # in this order: an absolute path as written; a spelling that starts with ../ from the including
 # file's folder; a quoted spelling to a tracked file beside the including file; the repo-root
@@ -304,6 +305,12 @@ edge_allowed() {
     $1 == from && $2 == to { found = 1 }
     END { exit(found ? 0 : 1) }
   ' "$TMP/edges"
+}
+
+# Every scan reads only tracked paths: a working-tree file git does not track is not
+# configuration and must not add, remove or re-point a project.
+is_tracked() {
+  LC_ALL=C grep -Fxq -- "$1" "$TMP/files"
 }
 
 # --------------------------------------------------------------- self-test ----
@@ -1001,6 +1008,14 @@ version = "0.1.0"
 EOF
   self_test_seal
   self_test_run "backend/crates/domain/Cargo.toml without module segment fails (S-65)" 1 "not strictly enclosed"
+
+  # m2: only a basename Cargo.toml is a manifest; a file that merely ends in Cargo.toml is no
+  # manifest and its dependencies are never parsed.
+  self_test_one_file backend/reference-Cargo.toml \
+    "a file whose name merely ends in Cargo.toml is not a manifest" 0 "check-boundaries: OK" <<'EOF'
+[dependencies]
+foo = { path = "../sdk" }
+EOF
 
   self_test_new_case ddd-build-dep-fails-dev-dep-passes
   self_test_add_file backend/crates/orders/presentation/Cargo.toml <<'EOF'
@@ -1863,6 +1878,28 @@ EOF
   self_test_run "a stray :sdk:ghost:api is not public through the wildcard include" 1 \
     "not a public sdk project"
 
+  # m3 / m4: Gradle accepts blanks inside include( ... ), and the settings scan reads the file
+  # in the C locale, so a non-UTF-8 byte in a comment cannot abort the moduleLayers expansion.
+  self_test_new_case gradle-module-layers-api-whitespace
+  self_test_add_file android/settings.gradle.kts < <(printf 'include(":sdk:kernel")\ninclude(":sdk:runtime")\n// caf\351\nval moduleLayers: Map<String, List<String>> = mapOf(\n    "agent" to listOf("domain", "api"),\n)\nmoduleLayers.forEach { (module, layers) ->\n    layers.forEach { layer -> include( ":sdk:$module:$layer" ) }\n}\ninclude(":app")\n')
+  self_test_add_file android/sdk/runtime/build.gradle.kts <<'EOF'
+dependencies {
+    api(project(":sdk:kernel"))
+}
+EOF
+  self_test_add_file android/sdk/agent/api/build.gradle.kts <<'EOF'
+// fixture module
+EOF
+  self_test_add_file android/app/build.gradle.kts <<'EOF'
+dependencies {
+    implementation(project(":sdk:runtime"))
+    implementation(project(":sdk:agent:api"))
+}
+EOF
+  self_test_seal
+  self_test_run "a moduleLayers include with blanks and a non-UTF-8 comment is public" 0 \
+    "check-boundaries: OK"
+
   # N-8: [forbidden_edges] android_to_sdk_projects binds android/{app,feature,core}, so
   # :baselineprofile is not subject to the app public-:sdk:* rule.
   self_test_new_case gradle-baselineprofile-public-exempt
@@ -2284,6 +2321,22 @@ include(
 EOF
   self_test_seal
   self_test_run "S-68 multi-line include(...) catches flat :sdk:shared:*" 1 \
+    "lacks a valid DDD layer suffix"
+
+  # M2: only a tracked settings file is configuration. The same git index passes while the
+  # working tree holds an untracked settings.gradle.kts, and fails once it is tracked.
+  self_test_new_case settings-untracked
+  self_test_add_file README.md <<'EOF'
+fixture
+EOF
+  self_test_seal
+  self_test_add_file android/settings.gradle.kts <<'EOF'
+include(":sdk:flat")
+EOF
+  self_test_run "an untracked settings.gradle.kts does not change the verdict" 0 \
+    "check-boundaries: OK"
+  self_test_seal
+  self_test_run "the same settings.gradle.kts tracked fails" 1 \
     "lacks a valid DDD layer suffix"
 
   self_test_new_case gradle-s68-invalid-4seg-shared
@@ -4705,6 +4758,45 @@ EOF
   self_test_run "ios comments by their language's marker pass, after a byte order mark too" 0 \
     "check-boundaries: OK"
 
+  # m1: a directive inside a multi-line /* ... */ comment is not read; a real directive after
+  # the comment closes is, and a string or // comment holding "/*" opens no block comment.
+  self_test_one_file c/tests/a.c "an include commented out in a block comment is not read" 0 \
+    "check-boundaries: OK" <<'EOF'
+/*
+#include <backend/crates/x.h>
+*/
+int x;
+EOF
+  self_test_one_file c/tests/a.c "an include after a closed block comment is read" 1 \
+    "include edge c-lib -> rust-backend" <<'EOF'
+/*
+ * nothing
+ */
+#include <backend/crates/x.h>
+EOF
+  self_test_one_file c/tests/a.c "a string holding /* does not open a block comment" 1 \
+    "include edge c-lib -> rust-backend" <<'EOF'
+static const char *s = "/*";
+#include <backend/crates/x.h>
+EOF
+
+  # M1: a quoted C include clang resolves beside the including ios header is package-local and
+  # is no cross-workspace reference; the same spelling without that file still fails.
+  self_test_new_case ios-package-local-c-include
+  self_test_add_file ios/swift-sdk/Sources/CoreFFI/include/backend/codec.h <<'EOF'
+/* package-local codec */
+EOF
+  self_test_add_file ios/swift-sdk/Sources/CoreFFI/include/api.h <<'EOF'
+#include "backend/codec.h"
+EOF
+  self_test_seal
+  self_test_run "a package-local quoted C include inside ios/ passes" 0 "check-boundaries: OK"
+  self_test_one_file ios/swift-sdk/Sources/CoreFFI/include/api.h \
+    "a quoted ios include that resolves to a repo-root workspace fails" 1 \
+    "include edge swift-sdk -> rust-backend" <<'EOF'
+#include "backend/codec.h"
+EOF
+
   self_test_lexer_cases
 
   # Inject a fatal expansion at the first fixture setup in a child shell. Bash
@@ -4789,7 +4881,7 @@ while IFS= read -r manifest; do
   [ -f "$manifest" ] || continue
   CARGO_MANIFESTS+=("$manifest")
   printf '%s\n' "$manifest" >> "$TMP/cargo_manifests"
-done < <(LC_ALL=C grep -E 'Cargo\.toml$' "$TMP/files" || true)
+done < <(LC_ALL=C grep -E '(^|/)Cargo\.toml$' "$TMP/files" || true)
 
 if [ "${#CARGO_MANIFESTS[@]}" -gt 0 ]; then
   # A row names its manifest by number in $TMP/cargo_manifests, because a tracked path
@@ -7385,7 +7477,9 @@ gradle_project_decls() {
 GRADLE_SETTINGS="android/settings.gradle.kts"
 : > "$TMP/gradle_literals"
 : > "$TMP/gradle_projects"
-if [ -f "$GRADLE_SETTINGS" ]; then
+# Only a tracked settings file is configuration: an untracked copy in the working tree must
+# not add or remove a project.
+if is_tracked "$GRADLE_SETTINGS" && [ -f "$GRADLE_SETTINGS" ]; then
   while IFS= read -r inc; do
     [ -n "$inc" ] || continue
     case "$inc" in
@@ -7398,7 +7492,7 @@ if [ -f "$GRADLE_SETTINGS" ]; then
       *'$'*|*'*'*) ;;
       *) printf '%s\n' "$inc" >> "$TMP/gradle_literals" ;;
     esac
-  done < <(awk '
+  done < <(LC_ALL=C awk '
     function strip_comment(s,   i, n, c, nx, quote, out) {
       out = ""
       quote = ""
@@ -7518,10 +7612,12 @@ sort -u -o "$TMP/gradle_literals" "$TMP/gradle_literals"
 # settings file includes. A stray android/sdk/<unknown>/api build file does not become
 # public just because :sdk:*:* would match it.
 : > "$TMP/gradle_api_expanded"
-# The pattern is literal Gradle source, not a shell expansion.
+# The pattern is literal Gradle source, not a shell expansion; Gradle accepts blanks before
+# the quotation mark and before the closing parenthesis.
 # shellcheck disable=SC2016
-if [ -f "$GRADLE_SETTINGS" ] && LC_ALL=C grep -a -Fq -- 'include(":sdk:$module:$layer")' "$GRADLE_SETTINGS"; then
-  awk '
+if is_tracked "$GRADLE_SETTINGS" && [ -f "$GRADLE_SETTINGS" ] &&
+   LC_ALL=C grep -aEq -- 'include[[:space:]]*\([[:space:]]*":sdk:\$module:\$layer"[[:space:]]*\)' "$GRADLE_SETTINGS"; then
+  LC_ALL=C awk '
     function emit_layers(text,   layer) {
       while (match(text, /"[^"]+"/)) {
         layer = substr(text, RSTART + 1, RLENGTH - 2)
@@ -7644,8 +7740,8 @@ is_test_cfg() {
 # :api projects the moduleLayers map actually expands (N-7, S-68).
 : > "$TMP/public_sdk"
 RUNTIME_BUILD="android/sdk/runtime/build.gradle.kts"
-[ -f "$RUNTIME_BUILD" ] || RUNTIME_BUILD="android/sdk/runtime/build.gradle"
-if [ -f "$RUNTIME_BUILD" ]; then
+is_tracked "$RUNTIME_BUILD" || RUNTIME_BUILD="android/sdk/runtime/build.gradle"
+if is_tracked "$RUNTIME_BUILD" && [ -f "$RUNTIME_BUILD" ]; then
   while IFS=$'\t' read -r lineno cfg proj; do
     [ -n "$lineno" ] || continue
     if ! is_api_cfg "$cfg" || is_test_cfg "$cfg"; then
@@ -7970,10 +8066,6 @@ while IFS=$'\t' read -r root target; do
 done < "$TMP/roots" > "$TMP/include_prefixes"
 printf '%s/\n' "$CFG" >> "$TMP/include_prefixes"
 
-is_tracked() {
-  LC_ALL=C grep -Fxq -- "$1" "$TMP/files"
-}
-
 # A repo-root path is tracked or lies under an include prefix, so a header that a build
 # generates there (an untracked file) still counts.
 is_repo_root_include() {
@@ -8002,12 +8094,41 @@ own_target_header() {
 
 # One "line<TAB>delimiter<TAB>spelling" row per directive, read byte for byte in the C locale:
 # NUL bytes are dropped first (clang ignores them, and awk and read would end the line there),
-# and a UTF-8 byte order mark may open the first line.
+# and a UTF-8 byte order mark may open the first line. A block comment spanning lines hides
+# the directives it contains: a line that opens inside /* ... */ is not a directive, and a
+# string literal or a // comment never opens one.
 c_includes() {
   LC_ALL=C tr -d '\000' < "./$1" | LC_ALL=C awk '
+    function track_comments(line,   i, n, c, q) {
+      i = 1
+      n = length(line)
+      q = ""
+      while (i <= n) {
+        c = substr(line, i, 1)
+        if (in_block) {
+          if (c == "*" && substr(line, i + 1, 1) == "/") { in_block = 0; i += 2 }
+          else i++
+          continue
+        }
+        if (q != "") {
+          if (c == "\\") { i += 2; continue }
+          if (c == q) q = ""
+          i++
+          continue
+        }
+        if (c == "\"" || c == "\047") { q = c; i++; continue }
+        if (c == "/" && substr(line, i + 1, 1) == "/") break
+        if (c == "/" && substr(line, i + 1, 1) == "*") { in_block = 1; i += 2; continue }
+        i++
+      }
+    }
+    BEGIN { in_block = 0 }
     {
       line = $0
       if (FNR == 1) sub(/^\357\273\277/, "", line)
+      started_in_block = in_block
+      track_comments(line)
+      if (started_in_block) next
       if (!match(line, /^[[:space:]]*#[[:space:]]*include[[:space:]]*[<"]/)) next
       opener = substr(line, RLENGTH, 1)
       closer = (opener == "<") ? ">" : "\""
@@ -8016,6 +8137,12 @@ c_includes() {
       if (end > 1) print FNR "\t" opener "\t" substr(rest, 1, end - 1)
     }'
 }
+
+# Quoted includes the C resolver reads beside the including file, as "file:line" keys. The
+# iOS text scan below skips exactly these: clang reads the package-local header, and the
+# include scan above has already decided the edge, so the line is no cross-workspace
+# reference.
+: > "$TMP/c_local_includes"
 
 while IFS= read -r file; do
   # A tracked file deleted from the working tree has no directives to read.
@@ -8054,6 +8181,7 @@ while IFS= read -r file; do
           # The compiler reads a quoted spelling beside the including file first. Only a
           # tracked file counts, so an untracked shadow cannot hide a repo-root include.
           resolved="$local_resolved"
+          printf '%s:%s\n' "$file" "$lineno" >> "$TMP/c_local_includes"
         elif [ -n "$root_rel" ] && is_repo_root_include "$root_rel"; then
           dep_target="$(target_for_path "$root_rel")"
           if [ -n "$src_target" ] && [ "$dep_target" != "$src_target" ] &&
@@ -9647,8 +9775,9 @@ fi
 # XCFramework and the generated bindings, never a source path. The package-level checker reads
 # Package.swift through `swift package dump-package` and fails an edge the target table does not
 # allow; this loop fails a text reference to another workspace from an ios/ file, and the C
-# include scan above fails an include from ios/swift-sdk/ into rust-sdk. A line is a comment only
-# by its own language's marker: // in .swift, .c and .h (where a # line is a directive such as
+# include scan above fails an include from ios/swift-sdk/ into rust-sdk. A quoted C include
+# that scan resolved beside the including header is package-local and is skipped here. A line
+# is a comment only by its own language's marker: // in .swift, .c and .h (where a # line is a directive such as
 # #include), # in .toml, .py and .sh. The grep reads bytes (-a, C locale), so a NUL byte or a
 # byte that is not UTF-8 never turns a match into a silent binary-file skip.
 if [ -f "ios/swift-sdk/Scripts/check_boundaries.py" ]; then
@@ -9673,6 +9802,12 @@ while IFS= read -r file; do
     case "$trimmed" in
       "$comment_marker"*) continue ;;
     esac
+    # A quoted C include that clang resolves beside the including header is a package-local
+    # file, not a cross-workspace reference; the C include scan resolved and recorded it.
+    if [ "$comment_marker" = "//" ] &&
+       LC_ALL=C grep -Fxq -- "$file:$lineno" "$TMP/c_local_includes"; then
+      continue
+    fi
     violation "$file:$lineno: an ios file reaches another workspace" \
       "(the swift-sdk edge is artefact-only: [dependency_flow.edges])"
   done < <(LC_ALL=C grep -a -nE '\.\./backend|(^|[^A-Za-z0-9_])backend/|\.\./contracts|(^|[^A-Za-z0-9_])contracts/crates|\.\./sdk|(^|[^A-Za-z0-9_])sdk/crates' "./$file" || true)

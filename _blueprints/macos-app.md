@@ -4,7 +4,7 @@
 |---|---|
 | Title | `macos-app` (SwiftUI macOS app, Swift 6.2, AppKit at the seams) |
 | Revision | revision 3 (4th-Nov-2026) |
-| Target folder | `.code-generation-config/stack/macos-app/` (286 files, generated 5th-Nov-2026) |
+| Target folder | `.code-generation-config/stack/macos-app/` (287 files, generated 5th-Nov-2026) |
 | Code root | `macos/macos-app/`, with a new `macos/` tree entry (S-16) |
 | Model to follow | `.code-generation-config/stack/swift-app/` (291 files; section structure and depth, not its platform) |
 | Arbiter | `.code-generation-config/stack/_blueprints/_cross_target.md` |
@@ -141,7 +141,7 @@ macos/macos-app/App/                                  # the Xcode app target: no
 ├── Info.plist                            # CFBundleDisplayName, CFBundleName, {Project}DownloadURL, {Project}AppStoreID, LSMinimumSystemVersion 14.0, NSAppleEventsUsageDescription, LSUIElement false
 ├── InfoPlist.xcstrings                   # every shipped locale for every usage-description key
 ├── PrivacyInfo.xcprivacy                 # no tracking; UserDefaults CA92.1; no collected data
-├── {Project}-DeveloperID.entitlements    # an empty <dict/>; hardened runtime is a build setting; Automation is a TCC prompt
+├── {Project}-DeveloperID.entitlements    # Apple Events only; hardened runtime is a build setting; Automation is a TCC prompt
 ├── {Project}-MAS.entitlements            # app-sandbox; network.client; user-selected files; app-scope bookmarks
 ├── Assets.xcassets/                      # AppIcon (macOS sizes), AccentColor
 └── Resources/                            # the shell's Localizable.xcstrings
@@ -211,7 +211,7 @@ One project, `macos/macos-app/{Project}.xcodeproj`, hand-maintained (no XcodeGen
 
 - **Developer ID first.** `scripts/release-devid.sh` archives, exports with `Distribution/DeveloperID/ExportOptions.plist`, submits with `xcrun notarytool submit` using the keychain profile named by `{PROJECT}_NOTARY_PROFILE`, and waits, staples with `xcrun stapler staple`, and gates on `codesign --verify --deep --strict` and `spctl --assess --type execute`. The `.zip` is made with `ditto -c -k --keepParent`.
 - **Mac App Store designed in.** `scripts/release-mas.sh` archives with `Release-MAS`, exports with `Distribution/MAS/ExportOptions.plist`, and uploads with `xcrun altool --upload-app` using an App Store Connect API key from the environment. The App Store performs review and distribution; the app does not notarize a MAS build.
-- **Entitlements.** `App/{Project}-DeveloperID.entitlements` is an empty `<dict/>`: outside the sandbox, the Automation TCC prompt is driven by `NSAppleEventsUsageDescription`, and hardened runtime is a build setting, not an entitlement. It exists so both configurations have an explicit entitlements file. `App/{Project}-MAS.entitlements` carries `com.apple.security.app-sandbox`, `com.apple.security.network.client`, `com.apple.security.files.user-selected.read-write` and `com.apple.security.files.bookmarks.app-scope`; Automation, Accessibility and Screen Recording are off. There is no app group and no keychain access group at v1: no extension needs one, and the SDK uses the legacy keychain on macOS.
+- **Entitlements.** `App/{Project}-DeveloperID.entitlements` enables only `com.apple.security.automation.apple-events`: the Apple Events exception the hardened runtime requires before Automation can request TCC consent, which `NSAppleEventsUsageDescription` describes. Hardened runtime is a build setting, not an entitlement. The file is committed so both configurations have an explicit entitlements file. `App/{Project}-MAS.entitlements` carries `com.apple.security.app-sandbox`, `com.apple.security.network.client`, `com.apple.security.files.user-selected.read-write` and `com.apple.security.files.bookmarks.app-scope`, and the automation entitlement is forbidden there; Accessibility and Screen Recording are off in both. There is no app group and no keychain access group at v1: no extension needs one, and the SDK uses the legacy keychain on macOS.
 - **No secrets in the repo.** Team id, notary profile, App Store Connect key id/issuer/key path and the MAS provisioning profile are environment values. The scripts fail with a clear message when one is absent; they never embed a value.
 - **`[confirm] (S-26)`.** The MAS provisioning-profile name and the App Store Connect team key are account values that do not exist until the product's App Store Connect record does; the configuration is designed, the values are filled at scaffold/release time.
 
@@ -654,7 +654,7 @@ Every element template ends with ONE `[[sections]] type = "include" path = ".cod
 
 ## 7. File inventory
 
-Sub-folders keep rust-backend's five names: `folder-structures/`, `design-rules/`, `code-structures/swift/`, `comment-structures/`, `compliance-test-prompts-for-llm-agent/`. The composition root is `composition_root` in all four structured sub-folders. Totals: **41 + 79 + 48 + 117 + 1 = 286 files**, **78 `rule_id`s** and **82 compliance rows**. The count is this target's: more macOS categories (windows, presence, distribution, sandbox, file access, device control) than swift-app, fewer extension and notification-service files, no mirror.
+Sub-folders keep rust-backend's five names: `folder-structures/`, `design-rules/`, `code-structures/swift/`, `comment-structures/`, `compliance-test-prompts-for-llm-agent/`. The composition root is `composition_root` in all four structured sub-folders. Totals: **41 + 79 + 49 + 117 + 1 = 287 files**, **78 `rule_id`s** and **82 compliance rows**. The count is this target's: more macOS categories (windows, presence, distribution, sandbox, file access, device control) than swift-app, fewer extension and notification-service files, no mirror.
 
 ### 7.1 `folder-structures/` (41 files)
 
@@ -1067,8 +1067,8 @@ No new `[[seams]]` row. The UniFFI seam version is unchanged; the app is not a h
 | `_cross_target/comment-structures/_element_map.toml [element_map.view]` (`:122`) and `[element_map.language_only]` (`:162`) | the two Swift cells say `view.toml (every SwiftUI target: swift-app, macos-app and watchos-app)`; the two new `scene`/`command` rows are added with `source_element = "none"`, `none` for every other language, and the Swift `scene.toml`/`command.toml` for macos-app (swift-app carries neither) |
 | `_cross_target/comment-structures/_rendering.toml:88` | `[languages.swift] targets` becomes `["swift-sdk", "swift-app", "macos-app", "watchos-app"]` |
 | `_blueprints/_cross_target.md:335`, `:452`, `:456-475`, `:478-492` | `:335` "all eleven" becomes "all sixteen"; `:452` becomes "all sixteen / the fifteen non-worker / the eleven active plus the five later" and adds the five ids (`browser-extension`, `desktop`, `macos-app`, `watchos-app`, `wear-app`); the 20 file rows at `:456-475` and the inner-scope rows at `:478-492` gain the five verdicts. `status = "later"` does not change the id count |
-| `GENERATION.md:48`, `:52-70` (table `:56-65`) | add the five rows when the folders are generated: `stack/browser-extension/` 20 / 40 / 30 / 55 / 1 = 146; `stack/desktop/` 14 / 45 / 26 / 39 / 1 = 125; `stack/macos-app/` 41 / 79 / 48 / 117 / 1 = 286; `stack/watchos-app/` 27 / 67 / 33 / 57 / 1 = 185; `stack/wear-app/` 31 / 62 / 34 / 83 / 1 = 211. The `macos-app` row has 78 `rule_id`s and 82 compliance rows |
-| `_report.md:30-33` | update the size and the counts after the rows land: 1,191 lines, 19,441 words and 154,199 bytes; 286 files, 78 `rule_id`s and 82 compliance rows; 286 vs swift-app's 291 (0.98×) |
+| `GENERATION.md:48`, `:52-70` (table `:56-65`) | add the five rows when the folders are generated: `stack/browser-extension/` 20 / 40 / 30 / 55 / 1 = 146; `stack/desktop/` 14 / 45 / 26 / 39 / 1 = 125; `stack/macos-app/` 41 / 79 / 49 / 117 / 1 = 287; `stack/watchos-app/` 27 / 67 / 33 / 57 / 1 = 185; `stack/wear-app/` 31 / 62 / 34 / 83 / 1 = 211. The `macos-app` row has 78 `rule_id`s and 82 compliance rows |
+| `_report.md:30-33` | update the size and the counts after the rows land: 1,191 lines, 19,441 words and 154,199 bytes; 287 files, 78 `rule_id`s and 82 compliance rows; 287 vs swift-app's 291 (0.99×) |
 | `DECISIONS.md:256` | S-22 is written (the safety-critical row above) |
 
 **What must not change.** The 686-file verdict sweep is not run: check 10 reads only the 20 files under `stack/_cross_target/design-rules/` (`GENERATION.md` §7 check 10, `check_config.py:1804`, S-16). swift-sdk's and swift-app's own design-rules files keep the id lists they were generated with; only the text edits above touch them. `wire-contract.toml [clients]` gains no `macos-app` entry: the app is not a client. `swift-app`'s `swift-package-conventions.toml:58` is not changed: it governs swift-app's own package, which stays iOS-only; the macOS package is this target's, and the SDK package gets both floors. This is the one place this blueprint does not follow the macOS memo (§5.4), which listed that line as changing; the memo's sentence is scoped to `swift-app`, not to the stack.

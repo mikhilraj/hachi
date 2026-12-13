@@ -676,7 +676,7 @@ The sibling edits CD-5 names: `wear-app.md` §9a.3 replaces "None." with a citat
 `folder-structures/generated/artefacts.toml` (the data file):
 
 - new `[extension]` table after line 317: the four store ids (`chrome-web-store`, `edge-add-ons`, `addons.mozilla.org`, `app-store-connect`), the pinned floors and ids of §1.1, the package output names of §2.5, and the size budget (`[confirm] (S-24)`).
-- the same pass adds `[desktop]`, `[macos]`, `[watchos]` and `[wear]` after line 317; `[ios]` (lines 299–316) gains the macOS fields and keeps `committed_generated_files = 34`.
+- the same pass adds `[desktop]`, `[macos]`, `[watchos]` and `[wear]` after line 317; `[ios]` (lines 299–316) gains the macOS fields and keeps `committed_generated_files` (2N + M + 8; 34 when N = 11 and M = 4).
 - the IPC fixtures are `[hand_authored.desktop_ipc_fixtures]` with `path = "desktop/fixtures/ipc/"`, `why = "the versioned command and event contract examples"`, `check = "cargo xtask check-ipc + the web app's Vitest contract test"`, `assertions = [...]`, `readers = "the Rust contract test and web/apps/desktop's Vitest test"`, not a new `[[artefacts]]` row (the desktop request).
 
 `stack/react-web/folder-structures/web-workspace.toml` (react-web's, change request C-1):
@@ -727,7 +727,7 @@ Paths are relative to `_cross_target/design-rules/`; the short names sit in thei
 | `organization/generated-artefacts.toml:18` | file `binds` gains `browser-extension` |
 | `organization/generated-artefacts.toml:36-55` | the description's built-output list names the extension packages |
 | `folder-structures/generated/artefacts.toml [[artefacts]]` | the extension-locales row joins the table (the row of §9a.5); the rule file keeps no `[committed.*]` copy |
-| `folder-structures/generated/artefacts.toml [ios]` | `[extension]` goes after `[ios]`; `[ios]` gains the macOS fields, `committed_generated_files = 34` stays |
+| `folder-structures/generated/artefacts.toml [ios]` | `[extension]` goes after `[ios]`; `[ios]` gains the macOS fields, `committed_generated_files` (2N + M + 8; 34 when N = 11 and M = 4) stays |
 | `naming/project-identity.toml:17` | file `binds` gains `browser-extension` |
 | `naming/project-identity.toml [invariant] user_facing`, `[tokens.display_name] used_in`, `[never_hard_code] user_facing_name` and `[enforcement] positions` position 9 | the `{display_name}` wording becomes "the one place per platform: `app_name` on Android, `CFBundleDisplayName` (and `CFBundleName` on macOS) on Apple platforms, and the extension manifest `name` on the browser extension" |
 | `naming/project-identity.toml:64` | `{project}` `used_in` gains `@{project}/extension` and `{project}-extension` |
@@ -784,7 +784,7 @@ Also in the same pass:
 ### 9a.7 `react-web` package changes
 
 - **C-1** `web-workspace.toml` as §9a.5 (the shared workspace root).
-- **RE-1** `web/packages/wasm-redactor`: expose `createRedactor({ wasmUrl, workerFactory })`; the web app keeps its `new URL(..., import.meta.url)` defaults, the extension passes `runtime.getURL("wasm/redactor_bg.wasm")` and a worker URL from the offscreen/background host. No second redactor wrapper.
+- **RE-1** `web/packages/wasm-redactor`: the one entry point is `new RedactorClient({ expectedApiVersion })`; the package imports its worker as a Vite `?worker&url` entry and resolves it against the host's own origin, so the web app and the extension's offscreen/background hosts pass no `workerUrl` (the optional `workerUrl` exists only for a test stub) and no `workerFactory`. The extension passes only the committed `EXPECTED_WASM_API_VERSION`, and the client starts the package's bundled `assets/redactor.worker-<hash>.js` beside the bundled `shared_wasm_presentation_bg-<hash>.wasm`; there is no copy step and no second redactor wrapper.
 - **RE-2** `web/packages/api-client`: expose a `TokenStore` port (`load`, `save`, `clear`) on `Session`, and keep the package DOM-free (no `window`/`document`, `fetch` and `crypto` only) so it runs unchanged in a service worker; the web app passes the in-memory store, the extension passes a `storage.session` store. No `api-client` dependency on a browser-extension API.
 - **RE-3** `web/packages/i18n`: export the `_locales` message-id map and the parity helper the extension's `export-extension-locales` recipe reads, plus a framework-free `errors` subpath (`errorMessageId`, the `error.{CODE}` ids) so the background bundle does not pull in React; no runtime change for the web apps.
 
@@ -819,7 +819,7 @@ A proposed value is written `[confirm] (S-24)`; the ledger row S-17 is decided a
 | D17 | Release order Chrome/Edge, Firefox, Safari; Safari through the App Store Connect ZIP packager; no Xcode wrapper in slice 1 | S-17; the packager removes Xcode, not necessarily the macOS upload step |
 | D18 | Tests: Vitest + Testing Library + MSW for unit/component; Playwright persistent Chromium context for e2e; `web-ext lint`/smoke for Firefox; Safari manual/TestFlight | S-17; a WebKit extension harness is not proven |
 | D19 | Store review per §1.1 and §5.3: single purpose, minimum permissions, privacy policy, no remote code, readable/minified-not-obfuscated code, AMO source ZIP, Firefox `data_collection_permissions`, Safari guideline 4.4 | the memo's store rules |
-| D20 | Budgets `[confirm] (S-24)`: popup initial JS ≤ 150 KB gzip, injected ≤ 60 KB, background ≤ 80 KB, CSS ≤ 25 KB, redactor `.wasm` ≤ 150 KB (the existing gate), package ZIP ≤ 5 MB | no ledger row yet; the numbers are the extension's defaults |
+| D20 | Budgets `[confirm] (S-24)`: popup initial JS ≤ 150 KB gzip, injected ≤ 100 KB, background ≤ 80 KB, CSS ≤ 25 KB, redactor `.wasm` ≤ 150 KB (the existing gate), package ZIP ≤ 5 MB | no ledger row yet; the numbers are the extension's defaults, and the injected budget sits about 15% above the ~87 KB reference build (React and react-dom/client alone gzip to about 66 KB) |
 | D21 | No telemetry, no analytics, no crash-reporting SDK; the correlation id is shown as the reference id; logs only the allow-listed fields in development | `_cross_target` D15, `observability-correlation.toml` |
 
 Assumptions: the `web/` workspace root and lockfile stay `react-web`'s and accept one more package; `web/packages/*` exports are stable; the backend CORS configuration can name the three extension origins per environment; `storage.session` exists on every floor; Chromium has `offscreen`; the Safari packager accepts the ZIP with the Safari overlay; the Firefox ID and the Chromium key are set before the first store submission; the AMO `data_collection_permissions` schema is rechecked at generation because Mozilla's next policy set takes effect on 1st-Dec-2026.

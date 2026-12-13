@@ -251,4 +251,4 @@ names follow each element rule (`{aggregate_name}.rs`, `{repository_name}_reposi
 | Gradle project | `:sdk:{module}:{layer}` → `sdk/{module}/{layer}/`; app `:feature:{name}` → `feature/{name}/` |
 | Kotlin screen set | `{Screen}Route.kt`, `{Screen}Screen.kt`, `{Screen}ViewModel.kt`, `{Screen}Key` in `{Feature}Navigation.kt` |
 | C header | `c/include/{project}_core.h`, one `{c_prefix}_core_t` handle |
-| Python module | `src/{worker}/…`, snake_case, one package per layer |
+| Python module | `src/{worker_package}/…`, snake_case, one package per layer |

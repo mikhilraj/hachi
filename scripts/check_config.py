@@ -650,12 +650,16 @@ def strict_toml10_findings(text):
 
     Strings (basic, literal and both multi-line forms) and comments are
     skipped, so braces in a code sample are not inline tables.  Arrays may
-    span lines in TOML 1.0; an inline table may not, including one nested in a
-    multi-line array.
+    span lines in TOML 1.0, including as an inline table's value; an inline
+    table itself may not, including one nested in a multi-line array.
     """
     findings = []
     masked = list(text)
     n = len(text)
+    # Open square brackets outside strings and comments.  A newline is legal
+    # inside an inline table only while it sits inside one of the table's own
+    # array values; a frame records the depth at which its '{' opened.
+    brackets = 0
 
     def add(pos, message):
         findings.append((text.count("\n", 0, pos) + 1, message))
@@ -679,7 +683,10 @@ def strict_toml10_findings(text):
         ch = text[i]
         if ch == "\n":
             for frame in stack:
-                if not frame[1]:
+                # TOML 1.0 allows an array value to span lines inside an inline
+                # table; only a newline at the table's own bracket depth is
+                # the 1.1 inline-table construct.
+                if not frame[1] and frame[4] == brackets:
                     frame[1] = True
                     add(frame[0], TOML10_NEWLINE)
             masked[i] = "\n"
@@ -746,8 +753,13 @@ def strict_toml10_findings(text):
             blank(start, i)
             continue
         masked[i] = ch
+        if ch == "[":
+            brackets += 1
+        elif ch == "]":
+            if brackets:
+                brackets -= 1
         if ch == "{":
-            stack.append([i, False, "", i])
+            stack.append([i, False, "", i, brackets])
             if len(stack) > 1:
                 stack[-2][2] = "{"
                 stack[-2][3] = i
@@ -5230,7 +5242,7 @@ DECLARATIONS_DATA_MAPPINGS = (
         "tables": ("api_presentation.handoff.dto",),
         "pattern": "names",
         "languages": ("rust", "kotlin", "swift", "typescript"),
-        "rule": "stack/_cross_target/design-rules/contracts/wire-contract.toml:56",
+        "rule": "stack/_cross_target/design-rules/contracts/wire-contract.toml:65",
         "note": "the hand-off DTO the wire contract's [data] inventory names",
     },
     {
@@ -5239,7 +5251,7 @@ DECLARATIONS_DATA_MAPPINGS = (
         "pattern": "keys",
         "languages": ("rust", "kotlin", "swift", "typescript"),
         "rule": "stack/_cross_target/folder-structures/contracts/api_domain.toml:27; "
-                "stack/_cross_target/design-rules/contracts/shared-vocabularies.toml:183",
+                "stack/_cross_target/design-rules/contracts/shared-vocabularies.toml:182",
         "note": "one domain enum per [vocabulary.enums] key; the Kotlin and Swift mirrors keep the name",
     },
     {
@@ -5274,7 +5286,7 @@ DECLARATIONS_DATA_MAPPINGS = (
         "pattern": "row_fields",
         "fields": ("request", "response"),
         "languages": ("rust", "kotlin", "swift", "typescript"),
-        "rule": "stack/_cross_target/design-rules/contracts/wire-contract.toml:56",
+        "rule": "stack/_cross_target/design-rules/contracts/wire-contract.toml:63",
         "note": "the request and response DTOs the product path rows name",
     },
     {
@@ -5301,8 +5313,8 @@ DECLARATIONS_DATA_MAPPINGS = (
         "pattern": "record_tokens",
         "extra_names": ("Environment", "CredentialText"),
         "languages": ("rust", "kotlin", "swift"),
-        "rule": "stack/rust-sdk/design-rules/presentation/records.toml:45; "
-                "stack/rust-sdk/design-rules/presentation/records.toml:46",
+        "rule": "stack/rust-sdk/design-rules/presentation/records.toml:56; "
+                "stack/rust-sdk/design-rules/presentation/records.toml:59",
         "note": "the product's UniFFI record set; a generated record keeps its name in the bindings",
     },
     {
@@ -5310,7 +5322,7 @@ DECLARATIONS_DATA_MAPPINGS = (
         "tables": ("events.list",),
         "pattern": "event_tokens",
         "languages": ("rust", "kotlin", "swift"),
-        "rule": "stack/rust-sdk/design-rules/_cross_cutting/organization/module-communication.toml:157",
+        "rule": "stack/rust-sdk/design-rules/_cross_cutting/organization/module-communication.toml:146",
         "note": "every cross-module event is a {EventName}Event",
     },
     {
@@ -5318,7 +5330,7 @@ DECLARATIONS_DATA_MAPPINGS = (
         "tables": ("aggregates.set",),
         "pattern": "aggregate_tokens",
         "languages": ("rust",),
-        "rule": "stack/rust-sdk/design-rules/domain/models/aggregates.toml:49",
+        "rule": "stack/rust-sdk/design-rules/domain/models/aggregates.toml:61",
         "note": "the product's aggregate set; each name before its parenthetical",
     },
     {
@@ -5326,7 +5338,7 @@ DECLARATIONS_DATA_MAPPINGS = (
         "tables": ("exports.objects",),
         "pattern": "keys_and_facades",
         "languages": ("rust", "kotlin", "swift"),
-        "rule": "stack/rust-sdk/design-rules/presentation/exports.toml:43",
+        "rule": "stack/rust-sdk/design-rules/presentation/exports.toml:45",
         "note": "one {Resource}Api per exported object, and its {Resource}Facade",
     },
     {
@@ -5344,7 +5356,7 @@ DECLARATIONS_DATA_MAPPINGS = (
         "pattern": "category_lines",
         "languages": ("kotlin", "swift"),
         "rule": "stack/kotlin-sdk/design-rules/_cross_cutting/naming/type-naming.toml:62; "
-                "stack/kotlin-sdk/design-rules/_cross_cutting/organization/folder-structure-rules.toml:145",
+                "stack/kotlin-sdk/design-rules/_cross_cutting/organization/folder-structure-rules.toml:148",
         "note": "the kernel's enum, value-class and category inventory; the Swift kernel mirrors the same names",
     },
     {
@@ -5361,7 +5373,7 @@ DECLARATIONS_DATA_MAPPINGS = (
         "tables": ("surfaces.list", "api_models.mirror_without_suffix"),
         "pattern": "names_or_camel",
         "languages": ("swift",),
-        "rule": "stack/swift-sdk/folder-structures/testing.toml:54; "
+        "rule": "stack/swift-sdk/folder-structures/testing.toml:58; "
                 "stack/swift-sdk/design-rules/api/models.toml:37",
         "note": "the public surfaces and the core records the Swift api models mirror",
     },

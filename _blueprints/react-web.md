@@ -102,7 +102,7 @@ web/                                       # pnpm workspace root (registry id re
 ```
 src/
 ├── main.tsx                 # composition root entry: creates the root, mounts <App/>; wiring only (P9)
-├── app/                     # composition root: providers (QueryClient, Router, IntlProvider, ThemeProvider), the router instance, the session gate, error boundary, env reading
+├── app/                     # composition root: providers (QueryClient, Router, IntlProvider, {Project}ThemeProvider), the router instance, the session gate, error boundary, env reading
 ├── routes/                  # TanStack Router file routes: one file per URL; loaders prefetch queries; a route composes features and entities, holds no logic of its own
 ├── features/{feature}/      # one user capability: its components, hooks (mutations), local state, validation; public API through index.ts
 ├── entities/{entity}/       # one backend resource: query keys, query hooks, edge parsers, the parsed model (`model/{Name}.ts`), presentational components of that resource; public API through index.ts
@@ -568,7 +568,7 @@ Tens of thousands of points, custom scenes or 3D are built first in TypeScript (
 - `test = "cd web && pnpm -r run test && pnpm -r run build && pnpm run check-budgets"`
 - `fmt = "cd web && pnpm exec prettier --write . && pnpm exec eslint . --fix"`
 
-By workspace (one `cd` line each): `export-ts-types` → `cd contracts && cargo xtask export-ts-types`; `export-staff-ts-types` → `cd backend && cargo xtask export-staff-ts-types`; `build-wasm-redactor` → `cd sdk && cargo xtask build-wasm`; `build-wasm-graphics` (deferred, L-150) → `cd graphics && cargo xtask build-wasm-webgpu`. `check-drift` regenerates both TS outputs to a temp location and diffs them. `dev` gains `cd web && pnpm --filter @{project}/staff-console dev` as one of its lines (its body is written with the scaffold).
+By workspace (one `cd` line each): `export-ts-types` → `cd contracts && cargo run -p xtask --features ts-export -- export-ts-types`; `export-staff-ts-types` → `cd backend && cargo run -p xtask --features ts-export -- export-staff-ts-types` (the `cargo xtask` alias cannot select the `ts-export` feature); `build-wasm-redactor` → `cd sdk && cargo xtask build-wasm`; `build-wasm-graphics` (deferred, L-150) → `cd graphics && cargo xtask build-web`. `check-drift` regenerates both TS outputs to a temp location and diffs them. `dev` gains `cd web && pnpm --filter @{project}/staff-console dev` as one of its lines (its body is written with the scaffold).
 
 ### 12.3 CI
 

@@ -282,8 +282,9 @@ embeds it; neither project imports the other. The watch app declares
 `WKCompanionAppBundleIdentifier = {bundle_id}` and `WKRunsIndependentlyOfCompanionApp = NO`; the iOS app
 declares nothing about the watch. `ios/watchos-app/scripts/check-embed.sh` asserts the four settings
 that make the embed true (the workspace reference, the target dependency, the copy phase and the two
-bundle ids) and the version parity of the two apps, and `just archive-ios` runs it before
-`xcodebuild archive`.
+bundle ids), `check-embed.sh project` runs before `xcodebuild archive`, and `check-embed.sh
+archive <path>` runs on the produced `.xcarchive` to assert the embedded app and the version
+parity of the two apps inside it.
 
 **App Groups.** The watch app and its widget share `group.{bundle_id}.watchkitapp`, a watch-only group;
 the iOS app's `group.{bundle_id}` is untouched. The phone and the watch cannot share a container —
@@ -304,7 +305,9 @@ Three scripts, and nothing else:
 - `check-boundaries.sh` — reads `Package.swift` and greps every `import` line; fails an edge the firewall
   does not allow (§5.4) and any import of WatchConnectivity outside `Platform/WatchSessionClient.swift`
   or of WidgetKit outside `Platform/WidgetCenterReloader.swift` and the complications target.
-- `check-embed.sh` — the four embed assertions of §2.7, run by `just archive-ios`.
+- `check-embed.sh` — the four embed assertions of §2.7 in `project` mode before `xcodebuild
+  archive`, and the archive assertions in `archive <path>` mode on the produced `.xcarchive`
+  (the embedded watch app and the two versions), both run by `just archive-ios`.
 
 No script runs at Xcode build time: a build needs no network, no generated source and no second
 definition.
@@ -320,7 +323,7 @@ target proposes rows, it does not edit the file. The `watchos` build is its own;
 | `[justfile_recipes.fan_out.watchos]` `lint` | `cd ios/watchos-app && xcrun swift-format lint --strict --recursive App Sources Tests Widgets Package.swift && ./scripts/check-manifests.sh && ./scripts/check-boundaries.sh` |
 | `[justfile_recipes.fan_out.watchos]` `test` | `cd ios/watchos-app && rm -rf build/watch.xcresult && xcodebuild test -workspace {Project}Watch.xcworkspace -scheme {project}-watch -testPlan {Project}Watch -destination 'platform=watchOS Simulator,name={watch_simulator},OS=latest' -derivedDataPath build/DerivedData -resultBundlePath build/watch.xcresult` |
 | `[justfile_recipes.fan_out.watchos]` `fmt` | `cd ios/watchos-app && xcrun swift-format format --in-place --recursive App Sources Tests Widgets Package.swift` |
-| `[justfile_recipes.by_workspace]` `archive-ios` | `cd ios/watchos-app && ./scripts/check-embed.sh && cd ../swift-app && xcodebuild archive -workspace {Project}.xcworkspace -scheme {project} -archivePath build/{Project}.xcarchive -destination 'generic/platform=iOS' -derivedDataPath build/DerivedData` (owner `swift-app`; the check reads the iOS workspace and project read-only; the archive must contain `Watch/{Project}Watch.app`) |
+| `[justfile_recipes.by_workspace]` `archive-ios` | `cd ios/watchos-app && ./scripts/check-embed.sh project && cd ../swift-app && xcodebuild archive -workspace {Project}.xcworkspace -scheme {project} -archivePath build/{Project}.xcarchive -destination 'generic/platform=iOS' -derivedDataPath build/DerivedData && cd ../watchos-app && ./scripts/check-embed.sh archive ../swift-app/build/{Project}.xcarchive` (owner `swift-app`; the project mode reads the iOS workspace and project read-only, the archive mode reads the `.xcarchive` the same invocation just produced; the archive must contain `Watch/{Project}Watch.app` and equal versions) |
 | `[ci.jobs.watchos]` | `fan_out = "watchos"`, `runs = ["lint", "test"]`, `runner = "macos-26"`, `before = ["sudo xcode-select -s /Applications/Xcode_26.app"]`. No `build-sdk-ios` and no Rust targets: the watch links nothing from `sdk/` |
 
 `xcodebuild` needs a workspace only if the package's test targets must be scheme members; for this
@@ -1271,7 +1274,7 @@ no row here is confirm-later (see the header).
 | D23 | File names PascalCase = primary declaration; config category spelling lower_snake; emitted folders use `{category_dir}` | The Swift conventions and the config's 1:1 category map |
 | D24 | The identity derives as `{bundle_id}.watchkitapp` (app), `{bundle_id}.watchkitapp.widgets` (widget) and `group.{bundle_id}.watchkitapp` (App Group); `{display_name}` expands only into the watch app's `CFBundleDisplayName`; `{Project}Watch*` is added to `project-identity.toml` position 15 | One configured base, one derivation, and a rename that rewrites positions rather than files |
 | D25 | The build: one project with synchronized folders, three xcconfigs, one scheme, one test plan and three scripts; no XcodeGen/Tuist, no run-script build phase and no generated source at build time | One build definition, reviewable in a diff; the embed is the one cross-project setting and it is checked by a script |
-| D26 | The iOS app embeds the watch app through a workspace reference, a target dependency and an Embed Watch Content phase; `just archive-ios` checks the embed and the version parity before `xcodebuild archive`; the watch job never builds the SDK | S-20's build-time edge; the watch compiles in its own job, and the archive is the one place the two roots meet |
+| D26 | The iOS app embeds the watch app through a workspace reference, a target dependency and an Embed Watch Content phase; `just archive-ios` runs `check-embed.sh project` before `xcodebuild archive` and `check-embed.sh archive` on the produced `.xcarchive` right after it, so the version parity is asserted on the two Info.plists inside the archive; the watch job never builds the SDK | S-20's build-time edge; the watch compiles in its own job, and the archive is the one place the two roots meet |
 
 **Decided values** (accepted from S-20 and S-16; no marker):
 
