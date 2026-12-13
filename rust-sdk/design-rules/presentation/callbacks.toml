@@ -114,12 +114,13 @@ timeout = """\
     shared-api-domain, re-exported by shared_api_application::constants and through \
     shared_common_application::constants for the root package {project}-core so sdk/Cargo.toml \
     never names a contracts crate directly, never defined under sdk/). The waiter and the blocking \
-    task share one absolute Instant deadline and one Arc<AtomicBool> claim. On timeout the waiter \
-    sets the claim, returns TimedOut and discards any late result. A task that wins the claim \
-    checks the deadline immediately before calling the host. If it has expired, the task sends \
-    Err(KioskControllerError::TimedOut) and skips the call. This check is best effort. The OS \
-    can suspend the thread between the check and the call, and a timeout cannot cancel a host \
-    call in progress."""
+    task share one absolute Instant deadline and one Arc<AtomicBool> claim. The waiter computes \
+    the remaining time inside block_in_place and checks the deadline again after receiving. It \
+    discards any result observed at or after the deadline, including host errors. On timeout it \
+    sets the claim and returns TimedOut. The winning task checks the deadline immediately \
+    before calling the host. If it has expired, the task sends Err(KioskControllerError::TimedOut) \
+    and skips the call. This last check is best effort. The OS can suspend the thread between the \
+    check and the call, and a timeout cannot cancel a host call in progress."""
 one_directional = """\
     A callback never calls an exported method on its own stack: the host posts to its own scope \
     and calls after returning"""
@@ -340,8 +341,12 @@ impl ActionExecutor for KioskControllerAdapter {
             }
             let _ = tx.send(controller.perform(record));
         });
-        let wait = deadline.saturating_duration_since(Instant::now());
-        match tokio::task::block_in_place(|| rx.recv_timeout(wait)) {
+        let received = tokio::task::block_in_place(|| {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            rx.recv_timeout(remaining)
+        });
+        match received {
+            Ok(_) if Instant::now() >= deadline => Err(ActionExecutorError::TimedOut),
             Ok(Ok(outcome)) => Ok(outcome_record_to_domain(outcome)),
             Ok(Err(error)) => Err(map_controller_error(error)),
             Err(RecvTimeoutError::Timeout) => {

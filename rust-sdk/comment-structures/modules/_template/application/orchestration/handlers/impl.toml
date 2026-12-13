@@ -10,7 +10,7 @@ comment_format = "multi_line_block"  # /* */
 line_prefix = ""
 description = """\
     A handler's inherent impl holds its constructor and its one handle method; the block states \
-    the workflow the handler runs and the invariants it keeps around the service it delegates to"""
+    the workflow the handler runs and the order of validation, consent and persistence"""
 
 [format]
 comment_style = "/* */"
@@ -29,18 +29,13 @@ description = """\
     What the impl provides: construction from the wiring and the one handle method that runs the \
     handler's workflow. Name the ordering invariant it keeps. Minimum 80 words."""
 example = """
-Inherent impl of StartRunHandler, holding its constructor and its single handle method. The
-constructor stores the six dependencies the wiring chose and performs no I/O; handle runs the
-handler's workflow in a fixed order - consent, id minting, load, service call, save, publish, map -
-and returns RunStatusDto. The impl exists so the ordering lives in one readable place: consent
-before
-the store, so a refused purpose never loads a run; save before publish, so a subscriber never sees
-an
-end the store does not have; and the facade's call after both, so the host's status matches the
-store.
-It holds no business rule and no loop: the service owns the observe-decide-act iteration, and a
-change
-to the decision order is made there, never here."""
+StartRunHandler::new stores the four dependencies supplied by the wiring. It performs no I/O.
+The single handle method validates the command and checks the fixed START_RUN_PURPOSES list
+before minting a RunId or accessing the repository. This order keeps a rejected request from
+consuming an id or creating a row. For an accepted request the handler builds a fresh
+CirculationRun, saves it once and returns RunStatusDto::from_run only after the save succeeds.
+The caller receives the initial status of the stored run. Execution of individual steps belongs
+to the run service."""
 
 # Section 2: Handler Workflow
 [[sections]]
@@ -53,13 +48,10 @@ description = """\
     The exact sequence handle runs, with its early returns and its one save. Repeat the order \
     because it is the impl's contract."""
 example = """
-(1) Read the command's fields through its accessors; (2) check consent for both purposes and return
-ConsentRequired { purpose } at the first refusal; (3) mint the CorrelationId and the RunId; (4) load
-the run by task id or create it; (5) call RunCirculationApplicationService::run; (6) save the
-run; (7) publish RunFinishedEvent when the status is terminal, only after the save succeeded;
-(8) map it to RunStatusDto. Every failure returns through `?`, so a failed save publishes
-nothing; steps 4-7 are not retried at this level, because a retry would repeat the consent check
-and mint a second id."""
+Validate the goal and budget with GoalValidator. Check MemberCardScan and then LoanHistory
+through ConsentService, returning ConsentRequired { purpose } at the first refusal. Mint one
+RunId, create a CirculationRun with the command's loan id and budget, an empty PlaceholderMap and
+the current timestamp, then await runs.save(&run). Map the saved run to RunStatusDto."""
 
 # Section 3: Error Handling
 [[sections]]
@@ -72,15 +64,10 @@ description = """\
     How the impl maps and propagates failures, and what it deliberately does not do (no status \
     codes, no technical strings)."""
 example = """
-handle returns Result<RunStatusDto, ApplicationError>; the constructor is infallible. Consent
-refusal
-is ConsentRequired { purpose }, a missing run is RunNotFound, a repository failure is the wrapped
-RepositoryError and the service's Decision, ActionExecutor or Gateway failure propagates unchanged.
-`#[from]` performs every conversion through `?`, so no `map_err` call appears. The impl never maps
-to a
-registry code or an HTTP status: the presentation crate owns the one mapping, and a handler that
-chose a
-code would make two mappings disagree."""
+The constructor is infallible. The handle method returns Result<RunStatusDto, ApplicationError>.
+Validation errors convert to Validation through `?`. A missing grant returns ConsentRequired with
+the first missing purpose. A failed save propagates as Repository through `?`. The handler
+makes no retry and leaves registry code mapping to presentation."""
 
 # Section 4: Performance Considerations
 [[sections]]
@@ -89,15 +76,11 @@ name = "Performance Considerations"
 required = false
 type = "text"
 allow_none = true
-none_meaning = "No cost beyond the load, the service call and the save."
+none_meaning = "No cost beyond the handler's calls to its dependencies."
 description = "The impl's cost, what it does not do per step, and the budget it must not spend."
 example = """
-One load and one save per handle call, both under spawn_blocking, plus the service's loop under the
-step budget. The impl allocates the DTO, the event and the run only when it creates one. It does not
-re-read the command, does not clone the run and does not serialize anything. handle is called once
-per
-host call or once per instruction frame, so its own cost is negligible against the step's 150 ms CPU
-budget."""
+The two consent checks read an in-memory snapshot. The only await is the repository save.
+The handler builds the DTO from the same run without cloning the aggregate or reading it back."""
 
 # Section 5: Methods Overview
 [[sections]]
@@ -108,12 +91,9 @@ type = "list"
 item_format = "`{method_name}`: {implementation_approach}"
 description = "Every method in the impl and how it works."
 example = """
-- `new(runs, consent, agent, ids, clock, events)`: stores the six dependencies, no I/O and no checks
-- `handle(&self, command: StartRunCommand)`: runs the workflow above and returns RunStatusDto
-- `load_or_create(&self, command: &StartRunCommand) -> Result<CirculationRun, ApplicationError>`:
-  private helper that finds the run by task id or builds it with the command's goal and budget
-- `publish_end(&self, run: &CirculationRun)`: private helper that publishes RunFinishedEvent only
-  for a terminal status
+- `new(runs, ids, clock, consents)`: stores the four dependencies without performing I/O
+- `handle(&self, command: StartRunCommand)`: validates, checks both grants, creates and saves one
+  run and returns its RunStatusDto
 """
 
 # Section 6: Generics
@@ -123,13 +103,10 @@ name = "Generics"
 required = true
 type = "text"
 min_words = 15
-description = "The impl's type parameters, which repeat the struct's bounds."
+description = "The impl's type parameters and the bound on each dependency."
 example = """
-`R: CirculationRunRepository`, `C: ConsentService`, `A: RunCirculationApplicationService`, `I:
-IdFactory`,
-`K: Clock`, `E: EventBus`, repeated on the impl block as Rust requires. No method adds a parameter:
-the handler is generic over its dependencies, not over its message, because one handler serves one
-concrete command type."""
+The impl binds `R: CirculationRunRepository`, `I: IdFactory`, `C: Clock` and `G: ConsentService`.
+Both methods use those four parameters and the handler accepts only StartRunCommand."""
 
 # Section 7: Lifetimes
 [[sections]]
@@ -149,5 +126,5 @@ type = "include"
 path = ".code-generation-config/stack/_cross_target/comment-structures/_stakeholder_metadata.toml"
 
 [notes]
-ordering = "Consent before the load, save before the publish; the order is the impl's contract."
+ordering = "Validate and check consent before minting the run id. Save before returning the status."
 no_status_code = "The impl never maps an error to a code or a status; the presentation crate does."

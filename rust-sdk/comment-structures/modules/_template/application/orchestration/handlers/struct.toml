@@ -10,7 +10,7 @@ comment_format = "multi_line_block"  # /* */
 line_prefix = ""
 description = """\
     A handler is the one entry point for one message: generic over the service, repository and \
-    port it calls, it checks consent, loads what the message names, delegates the use case and \
+    port it calls, it validates the input, checks the required grants, calls the domain and \
     returns a DTO"""
 
 [format]
@@ -27,22 +27,16 @@ required = true
 type = "text"
 min_words = 80
 description = """\
-    What the handler does, which message it owns, which service it delegates to and what it \
-    returns. Say the one-to-one rule and why the handler, not the service, holds the consent \
-    check and the load. Minimum 80 words."""
+    What the handler does, which message it owns, which dependencies it calls and what it \
+    returns. Explain the one-to-one rule and the order of the required consent \
+    checks and store calls. Minimum 80 words."""
 example = """
-StartRunHandler is the one handler for StartRunCommand: it checks consent for `loan_history`
-and `loan_history`, mints the RunId through the IdFactory contract, loads the task's CirculationRun
-or
-creates it, asks RunCirculationApplicationService to run it and returns RunStatusDto. It exists so
-the
-facade's dispatch stays one-to-one by message type and so the consent check, the id minting and the
-aggregate load happen once, before any service runs: a service that checked consent itself would
-repeat the check on every resume. The handler holds no business rule and no loop; the service owns
-the loop, the budget and the decision order. It is generic over its three dependencies so the wiring
-monomorphizes the calls and a test substitutes scripted doubles with the same type parameters. It is
-the only place that maps a command to a service call, so a new seam (a backend frame, a test) reuses
-it rather than re-implementing the sequence."""
+StartRunHandler handles one StartRunCommand and returns the initial RunStatusDto. It validates
+the goal and budget and checks MemberCardScan and LoanHistory in that order. Both grants are
+required before the handler can mint a run id or write a row. The purpose list belongs to the
+handler, so the wiring cannot omit a required grant. A valid command creates one CirculationRun
+and saves it once. The facade and the instruction dispatcher use the same handler, keeping
+the validation, consent checks and save order identical for both callers."""
 
 # Section 2: Handler Type
 [[sections]]
@@ -55,14 +49,8 @@ description = """\
     Whether the handler is a command handler or a query handler, and what that means for its \
     effects and its return."""
 example = """
-A command handler: it may write through a repository and may call a port that reaches the backend,
-and
-it returns the DTO the use case produced. It is not a query handler, so it does not promise to be
-free
-of side effects, and it is not a service, so it does not own a loop, a budget or a decision order.
-The
-distinction matters at the facade: a command handler is behind a state-changing facade method
-(run-to-completion at the FFI seam), a query handler behind an abandon-safe read."""
+This command handler creates and persists one run. It returns a status DTO built from the new
+aggregate after the repository confirms the write."""
 
 # Section 3: Service Dependencies
 [[sections]]
@@ -75,15 +63,10 @@ description = """\
     Every dependency the handler holds, with its generic parameter and bound and what the handler \
     calls it for."""
 example = """
-- `runs: R where R: CirculationRunRepository`: loads or creates the run and saves it after the
-  service returns
-- `consent: C where C: ConsentService`: checks `member_card_scan` and `loan_history` before the run
-  starts
-- `agent: A where A: RunCirculationApplicationService`: runs the observe-decide-act loop and returns
-  the status
-- `ids: I where I: IdFactory`: mints the RunId and the CorrelationId, never a local UUID call
-- `clock: K where K: Clock`: provides the Timestamp the run's transition records
-- `events: E where E: EventBus`: publishes RunFinishedEvent when the run ends
+- `runs: R where R: CirculationRunRepository`: saves the new run
+- `ids: I where I: IdFactory`: mints the RunId
+- `clock: C where C: Clock`: supplies the creation timestamp
+- `consents: G where G: ConsentService`: checks the two entries in START_RUN_PURPOSES
 """
 
 # Section 4: Handler Workflow
@@ -96,19 +79,10 @@ min_words = 40
 description = """\
     The step sequence the handler performs, in order, with the decision points and the early \
     returns. This is the handler's own workflow, not the service's loop."""
-example = """Workflow: (1) read the command's loan_id and goal; (2) check `member_card_scan` and
-`loan_history` through ConsentService, returning ConsentRequired { purpose } on the first failure;
-(3) mint the CorrelationId and the RunId through IdFactory; (4) load the CirculationRun by task id,
-    or
-create one with the command's GoalText and StepBudget; (5) call
-RunCirculationApplicationService::run with
-the run and the goal; (6) on a terminal status, publish RunFinishedEvent through the EventBus; (7)
-save the run through CirculationRunRepository; (8) map the run to RunStatusDto and return it. A
-failure at
-any step returns early through `?`; the run is saved in step 7 only, so a failure in step 5 leaves
-the
-stored run at its previous step and a retry re-enters the same loop. The handler never inspects the
-screen, never chooses an action and never evaluates a policy."""
+example = """GoalValidator checks the goal and budget. ConsentService must grant MemberCardScan and
+LoanHistory before the handler requests an id. It then builds the CirculationRun from the new
+RunId, loan id, budget, empty PlaceholderMap and current timestamp. It awaits one save and
+returns RunStatusDto::from_run on success."""
 
 # Section 5: Event Publishing
 [[sections]]
@@ -117,18 +91,12 @@ name = "Event Publishing"
 required = true
 type = "text"
 allow_none = true
-none_meaning = "Publishes nothing - the use case it delegates to owns every event."
+none_meaning = "The handler publishes no events."
 description = """\
     Which events the handler publishes and when, or why none. Name the event type and the \
     condition."""
 example = """
-Publishes one event and delegates the rest: RunFinishedEvent when the run reaches Done, Failed or
-Cancelled, after the repository save succeeds, so a subscriber never sees an end the store does not
-have. The service publishes the per-step events (StepCompletedEvent, ApprovalRequestedEvent) as it
-records them, and the handler never duplicates one. A handler that published an event before the
-save
-would let a subscriber act on a run the store would not return on restart, so the order is save then
-publish, and a publish failure is logged rather than rolled back."""
+None. The handler creates the run and returns its initial status after saving it."""
 
 # Section 6: Error Handling
 [[sections]]
@@ -141,15 +109,10 @@ description = """\
     Which ApplicationError variants the handler can return, how it gets them and what it adds. No \
     handler declares its own error type."""
 example = """
-Returns Result<RunStatusDto, ApplicationError> with the crate's one enum: ConsentRequired { purpose
-}
-from the consent check, RunNotFound when a named run has no row, the wrapped `{Aggregate}Error` from
-the aggregate's transition, a wrapped RepositoryError from the load or the save, and the service's
-own
-Decision, ActionExecutor or Gateway failure propagated unchanged through `?`. The handler adds no
-variant of its own and maps no error to a status code: the presentation crate owns the one
-ApplicationError -> {Object}Error mapping and therefore the registry code. A technical cause is
-already logged by the infrastructure adapter and is never carried in the variant."""
+GoalValidator failures become ApplicationError::Validation. The first missing consent returns
+ApplicationError::ConsentRequired { purpose }. Both paths return before id creation. A save
+failure propagates as ApplicationError::Repository, so the caller receives no status for an
+unsaved run."""
 
 # Section 7: Thread Safety
 [[sections]]
@@ -178,16 +141,13 @@ name = "Performance Considerations"
 required = false
 type = "text"
 allow_none = true
-none_meaning = "No cost beyond one load, one service call and one save."
+none_meaning = "No cost beyond the calls to its dependencies."
 description = """\
     The handler's cost against the per-step CPU budget and the store's I/O, and what it \
     deliberately does not do."""
-example = """Two store operations and one service call: a load by primary key and a save, both under
-spawn_blocking, plus whatever the use case does under the step budget. The handler adds no scan, no
-clone of the run and no serialization. StartRunHandler's cost is dominated by the service's loop,
-not
-by the handler, and the handler's own allocations are the DTO and the event. It does not re-read the
-task view per step: the service reads the context once per iteration."""
+example = """
+The two consent checks use an in-memory snapshot. The repository save is the only store call.
+The handler maps the saved run directly to a DTO without loading a second copy."""
 
 # Section 9: Testing Support
 [[sections]]
@@ -199,15 +159,10 @@ min_words = 25
 description = """\
     How the handler is tested: generic dependencies replaced with scripted doubles, one assertion \
     per branch, no runtime and no store."""
-example = """Every dependency is a type parameter, so a unit test builds the handler over doubles:
-MockCirculationRunRepository returning a fixture run, StubConsentService granting or refusing a
-purpose,
-SpyEventBus recording the published event and a FixedClock. The tests assert the order (consent
-before
-the load, save before the publish), the early return on a refused consent and the propagated
-variant.
-No test needs a real SQLite file, a network or a runtime beyond a minimal dev-only test runtime; the
-integration path in `sdk/tests/main.rs` uses a real store when the wiring itself is under test."""
+example = """
+An in-memory repository, a fixed clock, a deterministic id factory and a consent snapshot
+replace the four dependencies. Refuse each purpose in turn and assert that no run was saved.
+Grant both and assert a successful status and exactly one stored run."""
 
 # Section 10: Usage Context
 [[sections]]
@@ -237,13 +192,8 @@ description = """\
     note that each has its own /// line."""
 note = "Every field carries its own inline /// comment (inline-field.toml)."
 example = """
-Two groups: the one use-case service the handler delegates to (`lending`) and the collaborators it
-needs around it (`runs`, `consent`, `ids`, `clock`, `events`). Every field is a generic type
-parameter,
-private, and stored once at construction; the handler never builds a collaborator inside `handle`.
-The
-grouping is deliberate: the service is the use case, the rest are the load, the guard, the identity
-and the report, in the order the workflow uses them."""
+The private fields `runs`, `ids`, `clock` and `consents` hold the four dependencies supplied
+by the wiring. Every invocation creates its run locally and shares only the stored dependencies."""
 
 # Section 12: Generics
 [[sections]]
@@ -256,11 +206,8 @@ description = """\
     The handler's type parameters and bounds, and why generics rather than Arc<dyn> inside the \
     application layer."""
 example = """
-`R: CirculationRunRepository`, `C: ConsentService`, `A: RunCirculationApplicationService`, `I:
-IdFactory`,
-`K: Clock`, `E: EventBus`. Generics, not `Arc<dyn Trait>`, so every call is monomorphized and
-inlinable and a test substitutes a double without a trait object. The one dyn seam is the facade the
-presentation crate holds, not the handler's dependencies."""
+The four dependencies have bounds `R: CirculationRunRepository`, `I: IdFactory`, `C: Clock` and
+`G: ConsentService`. Tests can supply a double for each one independently."""
 
 # Section 13: Lifetimes
 [[sections]]
@@ -283,7 +230,7 @@ path = ".code-generation-config/stack/_cross_target/comment-structures/_stakehol
 [notes]
 one_message = "One handler per message; the message type is the handler's whole reason to exist."
 save_then_publish = """\
-    Save the aggregate before publishing the end event, so a subscriber cannot see an end the \
-    store lacks."""
+    If a handler publishes an event, it saves the aggregate first so a subscriber can read the \
+    committed change."""
 no_business_rule = """\
-    A handler checks consent and loads; the domain and the service own the rules and the loop."""
+    A handler checks consent. The domain and the service own the rules and the loop."""

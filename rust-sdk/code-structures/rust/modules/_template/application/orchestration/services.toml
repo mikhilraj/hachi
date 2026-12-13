@@ -81,7 +81,7 @@ name = "run"
 visibility = "pub"
 signature = """
 pub async fn run<B>(
-    &self, run: &mut CirculationRun, scope: &RouteScope, build_request: &B,
+    &self, run: &mut CirculationRun, binding: StepBinding, build_request: &B,
 ) -> Result<RunStatusDto, ApplicationError>
 where
     B: Fn(&StepContext, &CirculationRun) -> Result<DecisionRequest, ApplicationError> + Sync
@@ -126,6 +126,7 @@ std = ["std::sync::Arc"]
 external = [
     "shared_kernel_domain::{BoxFuture, Clock, LoanId}",
     "shared_api_domain::StepOutcome",
+    "shared_step_domain::models::value_objects::{DecisionRequest, RouteScope, StepBinding}",
     "shared_common_domain::{RunId, RunStatus}",
     """\
         shared_step_domain::{PlaceholderMap, PolicyService, PolicyVerdict, RouteService, \
@@ -334,9 +335,8 @@ Error Handling: Every method returns Result<_, ApplicationError>. A device failu
 a policy block is a report not an error, a budget end is BudgetExhausted and a decision failure
 maps through DecisionError. Nothing is logged with user content: only the allow-listed fields.
 
-Input Validation: N/A - the commands and queries were validated at the presentation edge; the
-service
-checks the budget and the run status, which are its own state.
+Input Validation: Before observing the screen, the service compares the admitted StepBinding
+with the run's binding. It derives a RouteScope only when the binding includes a step id.
 
 Output Transformation: Returns RunStatusDto for the run's state and reports StepOutcome for each
 step; no aggregate leaves the crate.
@@ -484,7 +484,7 @@ where
 
     Parameters:
     - `run: &mut CirculationRun`: the run to advance
-    - `binding`: the task, plan, step and attempt from the admitted instruction
+    - `binding: StepBinding`: the task, plan, step and attempt from the admitted instruction
     - `build_request`: builds the decision input for the observed screen
 
     Returns:
@@ -511,7 +511,7 @@ where
 
     Panics: None
 
-    Generics: None
+    Generics: B builds a DecisionRequest from the step context and run and must be Sync.
     Lifetimes: None
 
     Created_on: 23rd-Oct-2026
@@ -636,13 +636,13 @@ where
 
     Parameters:
     - `run: &mut CirculationRun`: the resumed run
-    - `binding` and `build_request`: the same step identity and request builder as run()
+    - `binding: StepBinding` and `build_request`: the same identity and builder as run()
 
     Returns: As run().
 
     Panics: None
 
-    Generics: None
+    Generics: B builds a DecisionRequest from the step context and run and must be Sync.
     Lifetimes: None
 
     Created_on: 23rd-Oct-2026
@@ -1186,8 +1186,9 @@ impl Disposition {
     /// rejection fails; an auth or update answer keeps the row for the pause.
     fn of(kind: UploadKind, error: &GatewayError) -> Self {
         match error {
-            GatewayError::Unavailable | GatewayError::MalformedResponse => {
-                Self::Retry { retry_after_s: None }
+            GatewayError::Unavailable => Self::Retry { retry_after_s: None },
+            GatewayError::MalformedResponse { retry_after_s } => {
+                Self::Retry { retry_after_s: *retry_after_s }
             }
             GatewayError::Rejected { code, .. }
                 if kind == UploadKind::DeviceStepResult && is_late_step(*code) =>
@@ -1420,6 +1421,22 @@ mod tests {
     }
 
     #[test]
+    fn a_malformed_429_keeps_the_server_minimum() {
+        let clock = Ticking::new();
+        let queue = Queue::holding(row(0));
+        let malformed = Answering {
+            error: GatewayError::MalformedResponse { retry_after_s: Some(30) },
+            clock: &clock,
+            took_ms: 5_000,
+        };
+        let service =
+            FlushQueueApplicationService::new(&queue, malformed, &clock, BackoffPolicy::new(10, 20));
+        assert_eq!(ready(service.flush_once(0)).ok(), Some(Some(1)));
+        let due = Timestamp::from_unix_millis(36_000);
+        assert_eq!(queue.written(), Some(Written::Rescheduled(1, due)));
+    }
+
+    #[test]
     fn an_empty_queue_arms_no_timer() {
         let clock = Ticking::new();
         let queue = Queue::default();
@@ -1455,8 +1472,11 @@ mod tests {
     fn a_malformed_acknowledgement_keeps_the_row_for_retry() {
         let clock = Ticking::new();
         let queue = Queue::holding(row_of(UploadKind::StepReport, 0));
-        let malformed =
-            Answering { error: GatewayError::MalformedResponse, clock: &clock, took_ms: 0 };
+        let malformed = Answering {
+            error: GatewayError::MalformedResponse { retry_after_s: None },
+            clock: &clock,
+            took_ms: 0,
+        };
         let service =
             FlushQueueApplicationService::new(&queue, malformed, &clock, BackoffPolicy::new(10, 20));
         assert_eq!(ready(service.flush_once(0)).ok(), Some(Some(1)));

@@ -411,7 +411,6 @@ use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use shared_api_domain::{ERR_APP_UPDATE_REQUIRED, ERR_RATE_LIMITED};
-use shared_kernel_domain::ErrorCode;
 use shared_api_application::constants::{
     DECISION_TIMEOUT_MS, HEADER_APP_VERSION, HEADER_CORRELATION_ID, HEADER_DEVICE_ID,
     HEADER_IDEMPOTENCY_KEY, HEADER_PROTOCOL_VERSION, PATH_DEVICE_AUTHORIZATIONS,
@@ -765,13 +764,13 @@ where
                             "request",
                             reqwest::multipart::Part::text(request_json.clone())
                                 .mime_str("application/json")
-                                .map_err(|_| GatewayError::MalformedResponse)?,
+                                .map_err(|_| GatewayError::MalformedResponse { retry_after_s: None })?,
                         )
                         .part(
                             "grid_image",
                             reqwest::multipart::Part::bytes(grid_image.to_vec())
                                 .mime_str("image/jpeg")
-                                .map_err(|_| GatewayError::MalformedResponse)?,
+                                .map_err(|_| GatewayError::MalformedResponse { retry_after_s: None })?,
                         );
                     request.multipart(form)
                 }
@@ -781,13 +780,13 @@ where
                             "metadata",
                             reqwest::multipart::Part::bytes(metadata.to_vec())
                                 .mime_str("application/json")
-                                .map_err(|_| GatewayError::MalformedResponse)?,
+                                .map_err(|_| GatewayError::MalformedResponse { retry_after_s: None })?,
                         )
                         .part(
                             "audio",
                             reqwest::multipart::Part::bytes(audio.to_vec())
                                 .mime_str("audio/ogg")
-                                .map_err(|_| GatewayError::MalformedResponse)?,
+                                .map_err(|_| GatewayError::MalformedResponse { retry_after_s: None })?,
                         );
                     request.multipart(form)
                 }
@@ -843,10 +842,10 @@ where
                 500..=599 => return Err(GatewayError::Unavailable),
                 _ => {
                     let error = rejection(deadline, response).await;
-                    // Business rule: only a 429 the registry accepts is retried, never sooner than
-                    // its Retry-After.
+                    // The status controls retry eligibility even when the body code is invalid.
                     let retry_after_s = match &error {
-                        GatewayError::Rejected { retry_after_s, .. } if status == 429 => {
+                        GatewayError::Rejected { retry_after_s, .. }
+                        | GatewayError::MalformedResponse { retry_after_s } if status == 429 => {
                             *retry_after_s
                         }
                         _ => return Err(error),
@@ -959,7 +958,7 @@ async fn read_body(
 ) -> Result<Vec<u8>, GatewayError> {
     let declared = response.content_length().map(usize::try_from);
     if declared.is_some_and(|len| len.map_or(true, |len| len > MAX_RESPONSE_BYTES)) {
-        return Err(GatewayError::MalformedResponse);
+        return Err(GatewayError::MalformedResponse { retry_after_s: None });
     }
     let mut body = Vec::new();
     while let Some(chunk) = within(deadline, response.chunk())
@@ -968,7 +967,7 @@ async fn read_body(
         .map_err(|_| GatewayError::Unavailable)?
     {
         if body.len().saturating_add(chunk.len()) > MAX_RESPONSE_BYTES {
-            return Err(GatewayError::MalformedResponse);
+            return Err(GatewayError::MalformedResponse { retry_after_s: None });
         }
         body.try_reserve_exact(chunk.len())
             .map_err(|_| GatewayError::Unavailable)?;
@@ -1013,45 +1012,21 @@ fn decode_upgrade_error(bytes: &[u8], min_app_version: String) -> GatewayError {
     }
 }
 
+/// Resolve the body against its own status. A malformed code cannot cancel a 429's minimum wait.
 fn decode_rejection(status: u16, bytes: &[u8], retry_after_s: Option<u32>) -> GatewayError {
+    let retry_after_s = retry_after_s.filter(|_| status == 429);
     let code = envelope_error_code(bytes);
-    let registered = match status {
-        429 => rate_limited_code(code.as_deref().unwrap_or_default(), status),
-        _ => code.as_deref().ok_or(GatewayError::Unavailable)
-            .and_then(|text| registry_code(text, status)),
-    };
+    let registered = code.as_deref().and_then(|text| {
+        shared_api_domain::ALL_ERROR_CODES.iter().find(|entry| entry.code.as_str() == text)
+    });
     match registered {
-        Ok(code) => GatewayError::Rejected {
-            code,
-            retry_after_s: if status == 429 { retry_after_s } else { None },
-        },
-        Err(error) => error,
-    }
-}
-
-/// Resolves a body code to the registry constant. The registry must give the code exactly the
-/// HTTP status that carried it: an unregistered code, a device-only code (no http_status) and a
-/// code registered for another status are malformed on the wire.
-fn registry_code(text: &str, status: u16) -> Result<ErrorCode, GatewayError> {
-    shared_api_domain::ALL_ERROR_CODES
-        .iter()
-        .find(|entry| entry.code.as_str() == text)
-        .filter(|entry| entry.http_status == Some(status))
-        .map(|entry| entry.code)
-        .ok_or(GatewayError::MalformedResponse)
-}
-
-/// Resolves one 429 response's own code: an absent or unregistered code is RATE_LIMITED, a
-/// code the registry gives this status is kept, and a device-only code or one registered for
-/// another status is malformed.
-fn rate_limited_code(text: &str, status: u16) -> Result<ErrorCode, GatewayError> {
-    match shared_api_domain::ALL_ERROR_CODES
-        .iter()
-        .find(|entry| entry.code.as_str() == text)
-    {
-        None => Ok(ERR_RATE_LIMITED),
-        Some(entry) if entry.http_status == Some(status) => Ok(entry.code),
-        Some(_) => Err(GatewayError::MalformedResponse),
+        Some(entry) if entry.http_status == Some(status) => {
+            GatewayError::Rejected { code: entry.code, retry_after_s }
+        }
+        // Only absent and unknown codes qualify for the fallback.
+        None if status == 429 => GatewayError::Rejected { code: ERR_RATE_LIMITED, retry_after_s },
+        None if code.is_none() => GatewayError::Unavailable,
+        _ => GatewayError::MalformedResponse { retry_after_s },
     }
 }
 
@@ -1493,6 +1468,20 @@ mod tests {
         let paused = GatewayError::ProtocolMismatch { min_app_version: String::new() };
         assert_eq!(runtime()?.block_on(call), Err(paused));
         Ok(())
+    }
+
+    #[test]
+    fn a_wrong_status_code_cannot_cancel_retry_after() {
+        let body = br#"{"status":"error","error":{
+            "code":"IDEMPOTENCY_CONFLICT","message":"conflict","details":[]}}"#;
+        assert_eq!(
+            decode_rejection(429, body, Some(30)),
+            GatewayError::MalformedResponse { retry_after_s: Some(30) },
+        );
+        assert!(matches!(
+            decode_rejection(409, body, Some(30)),
+            GatewayError::Rejected { retry_after_s: None, .. }
+        ));
     }
 
     #[test]

@@ -113,9 +113,9 @@ random source below the attempt's ceiling, never a value read from a clock. The 
 by MAX_ATTEMPTS (3) and
 RETRY_BUDGET_MS (2 000 ms) inside the call's own timeout: no attempt starts once the budget is
 spent, a zero remainder included, or when its wait would not fit in what is left. A 429 waits at
-least Retry-After, or gives up at once with Rejected { code, retry_after_s } when that wait would
-exceed the remaining budget. A final 429 is that Rejected answer with its own response's code,
-never an earlier attempt's, and a final 503 or transport failure is Unavailable. A connection
+least Retry-After or returns immediately if the wait would exhaust the remaining budget. A final
+429 preserves its own minimum on Rejected or MalformedResponse, even if an earlier attempt had a
+different code or delay. A final 503 or transport failure is Unavailable. A connection
 drop while a success response's body is being delivered is that same connection loss: the 2xx
 body is read inside the attempt, and its transport failure retries an eligible idempotent call
 under the same key, while the one-attempt credential routes and every token poll return
@@ -180,16 +180,14 @@ redirects = """\
     keyed POST on a 307 or 308 inside one send(), past a credential route's attempt limit of one. \
     A 3xx is answered as the rejection it is (Unavailable), never followed"""
 rejected = """
-Any other registered ErrorResponse code becomes GatewayError::Rejected { code,
-retry_after_s: None } verbatim when the registry gives that code the response's own HTTP status;
-429 carries retry_after_s from Retry-After and the 429 response's own code (RATE_LIMITED when its
-body has none or an unregistered one), and a final 429 keeps that answer for the queue to honour.
-An unregistered body code, a device-only code and a code registered for another HTTP status are
-GatewayError::MalformedResponse (which maps to BACKEND_UNAVAILABLE), except that a 429 with no or
-an unregistered code is RATE_LIMITED. A non-503 5xx is Unavailable, and a non-JSON error body is
-Unavailable. The status and Retry-After are read from the head before the body, so a 429 whose
-body is unreadable, oversized or cut by the deadline is still Rejected { RATE_LIMITED,
-retry_after_s } and the queue still waits for the server's stated time.
+For other rejections, keep a code registered for the response status verbatim in
+GatewayError::Rejected { code, retry_after_s }. A device-only code or a code registered for
+a different status yields GatewayError::MalformedResponse { retry_after_s }, which maps to
+BACKEND_UNAVAILABLE. Only a 429 supplies retry_after_s, read from Retry-After before decoding
+the body. Both variants preserve that minimum for client retries and queue rescheduling.
+A missing or unregistered code on a 429 defaults to RATE_LIMITED, including when the body is
+unreadable, oversized or cut by the deadline. On other rejection statuses an unregistered
+code is malformed and an unreadable body is Unavailable. A non-503 5xx is Unavailable.
 """
 ws_upgrade = """\
     BackendWsClient sends Authorization: Bearer <device_token> and HEADER_PROTOCOL_VERSION on the \
@@ -249,7 +247,8 @@ contract says?
 ✅ Does an unregistered body code, or one registered for another HTTP status, become
    MalformedResponse, while a 429 without a registered code is RATE_LIMITED, a non-503 5xx is
    Unavailable and a non-JSON error body is Unavailable?
-✅ Does a final 429 report its own response's code, never an earlier attempt's?
+✅ Does a final 429 use its own code and minimum, preserving Retry-After on MalformedResponse
+   even for a device-only code or one registered for another status?
 ✅ Does no attempt start once RETRY_BUDGET_MS is spent, and does the call's deadline bound every
    body read as well as every send, an already-expired deadline never polling the step?
 ✅ Does a transport drop while a success response's body is being delivered retry an eligible
@@ -291,7 +290,6 @@ use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use shared_api_domain::{ERR_APP_UPDATE_REQUIRED, ERR_RATE_LIMITED};
-use shared_kernel_domain::ErrorCode;
 use shared_api_application::constants::{
     DECISION_TIMEOUT_MS, HEADER_APP_VERSION, HEADER_CORRELATION_ID, HEADER_DEVICE_ID,
     HEADER_IDEMPOTENCY_KEY, HEADER_PROTOCOL_VERSION, PATH_DEVICE_AUTHORIZATIONS,
@@ -580,13 +578,13 @@ where
                             "request",
                             reqwest::multipart::Part::text(request_json.clone())
                                 .mime_str("application/json")
-                                .map_err(|_| GatewayError::MalformedResponse)?,
+                                .map_err(|_| GatewayError::MalformedResponse { retry_after_s: None })?,
                         )
                         .part(
                             "grid_image",
                             reqwest::multipart::Part::bytes(grid_image.to_vec())
                                 .mime_str("image/jpeg")
-                                .map_err(|_| GatewayError::MalformedResponse)?,
+                                .map_err(|_| GatewayError::MalformedResponse { retry_after_s: None })?,
                         );
                     request.multipart(form)
                 }
@@ -596,13 +594,13 @@ where
                             "metadata",
                             reqwest::multipart::Part::bytes(metadata.to_vec())
                                 .mime_str("application/json")
-                                .map_err(|_| GatewayError::MalformedResponse)?,
+                                .map_err(|_| GatewayError::MalformedResponse { retry_after_s: None })?,
                         )
                         .part(
                             "audio",
                             reqwest::multipart::Part::bytes(audio.to_vec())
                                 .mime_str("audio/ogg")
-                                .map_err(|_| GatewayError::MalformedResponse)?,
+                                .map_err(|_| GatewayError::MalformedResponse { retry_after_s: None })?,
                         );
                     request.multipart(form)
                 }
@@ -658,10 +656,10 @@ where
                 500..=599 => return Err(GatewayError::Unavailable),
                 _ => {
                     let error = rejection(deadline, response).await;
-                    // Business rule: only a 429 the registry accepts is retried, never sooner than
-                    // its Retry-After.
+                    // The status controls retry eligibility even when the body code is invalid.
                     let retry_after_s = match &error {
-                        GatewayError::Rejected { retry_after_s, .. } if status == 429 => {
+                        GatewayError::Rejected { retry_after_s, .. }
+                        | GatewayError::MalformedResponse { retry_after_s } if status == 429 => {
                             *retry_after_s
                         }
                         _ => return Err(error),
@@ -765,7 +763,7 @@ async fn read_body(
 ) -> Result<Vec<u8>, GatewayError> {
     let declared = response.content_length().map(usize::try_from);
     if declared.is_some_and(|len| len.map_or(true, |len| len > MAX_RESPONSE_BYTES)) {
-        return Err(GatewayError::MalformedResponse);
+        return Err(GatewayError::MalformedResponse { retry_after_s: None });
     }
     let mut body = Vec::new();
     while let Some(chunk) = within(deadline, response.chunk())
@@ -774,7 +772,7 @@ async fn read_body(
         .map_err(|_| GatewayError::Unavailable)?
     {
         if body.len().saturating_add(chunk.len()) > MAX_RESPONSE_BYTES {
-            return Err(GatewayError::MalformedResponse);
+            return Err(GatewayError::MalformedResponse { retry_after_s: None });
         }
         body.try_reserve_exact(chunk.len())
             .map_err(|_| GatewayError::Unavailable)?;
@@ -817,45 +815,21 @@ fn decode_upgrade_error(bytes: &[u8], min_app_version: String) -> GatewayError {
     }
 }
 
+/// Resolve the body against its own status. A malformed code cannot cancel a 429's minimum wait.
 fn decode_rejection(status: u16, bytes: &[u8], retry_after_s: Option<u32>) -> GatewayError {
+    let retry_after_s = retry_after_s.filter(|_| status == 429);
     let code = envelope_error_code(bytes);
-    let registered = match status {
-        429 => rate_limited_code(code.as_deref().unwrap_or_default(), status),
-        _ => code.as_deref().ok_or(GatewayError::Unavailable)
-            .and_then(|text| registry_code(text, status)),
-    };
+    let registered = code.as_deref().and_then(|text| {
+        shared_api_domain::ALL_ERROR_CODES.iter().find(|entry| entry.code.as_str() == text)
+    });
     match registered {
-        Ok(code) => GatewayError::Rejected {
-            code,
-            retry_after_s: if status == 429 { retry_after_s } else { None },
-        },
-        Err(error) => error,
-    }
-}
-
-/// Resolves a body code to the registry constant. The registry must give the code exactly the
-/// HTTP status that carried it: an unregistered code, a device-only code (no http_status) and a
-/// code registered for another status are malformed on the wire.
-fn registry_code(text: &str, status: u16) -> Result<ErrorCode, GatewayError> {
-    shared_api_domain::ALL_ERROR_CODES
-        .iter()
-        .find(|entry| entry.code.as_str() == text)
-        .filter(|entry| entry.http_status == Some(status))
-        .map(|entry| entry.code)
-        .ok_or(GatewayError::MalformedResponse)
-}
-
-/// Resolves one 429 response's own code: an absent or unregistered code is RATE_LIMITED, a
-/// code the registry gives this status is kept, and a device-only code or one registered for
-/// another status is malformed.
-fn rate_limited_code(text: &str, status: u16) -> Result<ErrorCode, GatewayError> {
-    match shared_api_domain::ALL_ERROR_CODES
-        .iter()
-        .find(|entry| entry.code.as_str() == text)
-    {
-        None => Ok(ERR_RATE_LIMITED),
-        Some(entry) if entry.http_status == Some(status) => Ok(entry.code),
-        Some(_) => Err(GatewayError::MalformedResponse),
+        Some(entry) if entry.http_status == Some(status) => {
+            GatewayError::Rejected { code: entry.code, retry_after_s }
+        }
+        // Only absent and unknown codes qualify for the fallback.
+        None if status == 429 => GatewayError::Rejected { code: ERR_RATE_LIMITED, retry_after_s },
+        None if code.is_none() => GatewayError::Unavailable,
+        _ => GatewayError::MalformedResponse { retry_after_s },
     }
 }
 

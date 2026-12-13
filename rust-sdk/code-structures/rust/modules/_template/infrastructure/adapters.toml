@@ -519,7 +519,10 @@ impl AudioEncoder for OpusEncoderAdapter {
 
 use std::sync::Arc;
 
-use shared_api_application::constants::{MAX_GRID_IMAGE_BYTES, PATH_STEPS_DECIDE};
+use shared_api_application::constants::{
+    MAX_GRID_IMAGE_BYTES, PATH_COVERS, PATH_DEVICE_STEP_RESULT, PATH_PREFERENCES,
+    PATH_STEPS_DECIDE, PATH_STEPS_REPORT, PATH_TELEMETRY,
+};
 use shared_api_domain::{Action, Confidence};
 use shared_api_infrastructure::errors::ConversionError;
 use shared_api_infrastructure::requests::DecideStepRequest;
@@ -533,7 +536,7 @@ use shared_gateway_domain::errors::GatewayError;
 use shared_gateway_domain::interfaces::repositories::DeviceTokenRepository;
 use shared_gateway_domain::interfaces::technical_contracts::{DecisionGateway, ReportGateway};
 use shared_gateway_domain::models::value_objects::SessionGeneration;
-use shared_kernel_domain::CorrelationId;
+use shared_kernel_domain::{CorrelationId, PlanStepId};
 use shared_step_domain::models::types::enums::DecisionSource;
 use shared_step_domain::models::value_objects::{Decision, DecisionRequest};
 
@@ -562,19 +565,21 @@ fn to_wire_request(request: &DecisionRequest) -> DecideStepRequest {
 fn decode_decision(bytes: &[u8]) -> Result<Decision, GatewayError> {
     let envelope: ApiResponse<DecisionResponse> =
         shared_serialization_infrastructure::from_json_slice(bytes)
-            .map_err(|_| GatewayError::MalformedResponse)?;
+            .map_err(|_| GatewayError::MalformedResponse { retry_after_s: None })?;
     let (ResponseStatus::Success, Some(response), None) =
         (envelope.status, envelope.data, envelope.error)
     else {
-        return Err(GatewayError::MalformedResponse);
+        return Err(GatewayError::MalformedResponse { retry_after_s: None });
     };
     let confidence = Confidence::new(response.confidence)
-        .map_err(|_| GatewayError::MalformedResponse)?;
+        .map_err(|_| GatewayError::MalformedResponse { retry_after_s: None })?;
     let action = match Action::try_from(response.action) {
         Ok(action) => Some(action),
         // Edge case: the cascade treats an unknown action as no decision, so it cannot execute it.
         Err(ConversionError::Unknown { .. }) => None,
-        Err(ConversionError::InvalidField { .. }) => return Err(GatewayError::MalformedResponse),
+        Err(ConversionError::InvalidField { .. }) => {
+            return Err(GatewayError::MalformedResponse { retry_after_s: None });
+        }
     };
     Ok(Decision::new(action, DecisionSource::Backend, confidence))
 }
@@ -600,9 +605,9 @@ Request Rules:
   seven unauthenticated routes cleared nothing (on PATH_SESSION_VERIFY it is CodeRefused), and a
   426 is UpdateRequired or ProtocolMismatch by the client's one fallthrough
 - ReportGateway::deliver is the one send path for every queued row: it matches the row's
-  UploadKind to its route and sends the stored path, body and optional audio attachment through
-  the client's post_in_session with the session the flush read before the row, never through
-  post, so no queued row leaves under another account's bearer
+  UploadKind to its route template, verifies the stored path, then sends the template, path,
+  body and optional audio attachment through the client's post_in_session with the session the
+  flush read before the row, so no queued row leaves under another account's bearer
 - A 2xx delivery succeeds only after the adapter validates the route's success envelope.
   A malformed response leaves the row pending for retry
 - pending_device_steps maps the envelope's entries and the client's strictly parsed
@@ -611,8 +616,8 @@ Request Rules:
 - HttpsBackendClient implements TokenInstaller and TokenForgetter; the account service's install
   step and the wipe handler call those ports on the client, and no adapter installs, forwards or
   clears a token
-- A non-2xx 4xx body is Rejected with the body's registry code; a device-only code in a body is
-  MalformedResponse, never a device error
+- A final 429 with a missing or unregistered code defaults to RATE_LIMITED. A device-only code
+  or a code for a different status is MalformedResponse. Both outcomes preserve Retry-After
 
 Business Implications:
 - One network path, one TLS stack, one place to redact a log line and one token owner
@@ -681,14 +686,15 @@ where
     Returns:
     Ok(Decision) with its source and confidence, or Err(GatewayError): Unauthenticated,
     CodeRefused (only on PATH_SESSION_VERIFY), UpdateRequired, ProtocolMismatch,
-    Rejected { code, retry_after_s }, MalformedResponse or Unavailable.
+    Rejected { code, retry_after_s }, MalformedResponse { retry_after_s } or Unavailable.
 
     Error Handling: The client retries the keyed call under MAX_ATTEMPTS on 429, 503 and
     connection loss; on a 401 it clears only the credential an authenticated request carried
     (an unauthenticated route clears nothing); it maps a 426
     with APP_UPDATE_REQUIRED to UpdateRequired and anything else to ProtocolMismatch; a final
-    429 keeps Retry-After; a body code that is not a registered wire code is MalformedResponse
-    (BACKEND_UNAVAILABLE at the application edge); this adapter only decodes the 2xx body.
+    429 defaults to RATE_LIMITED for a missing or unregistered code. Device-only codes and codes
+    for a different status yield MalformedResponse. Either way the client preserves Retry-After.
+    This adapter only decodes the 2xx body.
 
     Side Effects: One client call (up to MAX_ATTEMPTS wire requests on a retryable failure); no
     local write of its own, because the HTTP client owns the token clear on 401.
@@ -718,7 +724,7 @@ where
         let wire_request = to_wire_request(request);
         let path = PATH_STEPS_DECIDE.replace("{task_id}", &wire_request.task_id);
         let request_json = shared_serialization_infrastructure::to_json(&wire_request)
-            .map_err(|_| GatewayError::MalformedResponse)?;
+            .map_err(|_| GatewayError::MalformedResponse { retry_after_s: None })?;
         let grid_image = request.grid_image().map(|image| image.bytes());
         let body = match grid_image {
             Some(jpeg) if jpeg.len() <= MAX_GRID_IMAGE_BYTES as usize => RequestBody::Multipart {
@@ -765,16 +771,19 @@ where
         self.client.session()
     }
 
-    /// Delivers one queued row through the client's session-bound send path: the row's stored
-    /// path, body and optional audio attachment, never through post. The row's id is the
-    /// delivery's stable correlation id, so every retry logs under one id.
+    /// Selects the route by kind and checks the stored path before a session-bound send.
+    /// The row's id is the delivery's stable correlation id across retries.
     async fn deliver(
         &self,
         upload: &QueuedUpload,
         session: SessionGeneration,
     ) -> Result<(), GatewayError> {
         let correlation_id = CorrelationId::from_bytes(upload.id());
-        let body = match upload.kind() {
+        let (route_template, body) = match upload.kind() {
+            UploadKind::StepReport => (PATH_STEPS_REPORT, RequestBody::Json(upload.body())),
+            UploadKind::DeviceStepResult => {
+                (PATH_DEVICE_STEP_RESULT, RequestBody::Json(upload.body()))
+            }
             UploadKind::Audio => {
                 let Some(audio) = upload.attachment() else {
                     // Edge case: a kind that needs an attachment without one is a malformed row.
@@ -783,18 +792,25 @@ where
                         retry_after_s: None,
                     });
                 };
-                RequestBody::Audio { metadata: upload.body(), audio }
+                (PATH_COVERS, RequestBody::Audio { metadata: upload.body(), audio })
             }
-            UploadKind::StepReport
-            | UploadKind::DeviceStepResult
-            | UploadKind::Telemetry
-            | UploadKind::ConsentDecision => RequestBody::Json(upload.body()),
+            UploadKind::Telemetry => (PATH_TELEMETRY, RequestBody::Json(upload.body())),
+            UploadKind::ConsentDecision => {
+                (PATH_PREFERENCES, RequestBody::Json(upload.body()))
+            }
         };
+        let path = upload.path();
+        if !upload_path_matches(route_template, path) {
+            return Err(GatewayError::Rejected {
+                code: shared_api_domain::ERR_VALIDATION_FAILED,
+                retry_after_s: None,
+            });
+        }
         let bytes = self.client
             .post_in_session(
                 session,
-                upload.path(),
-                upload.path(),
+                route_template,
+                path,
                 &correlation_id,
                 upload.idempotency_key(),
                 body,
@@ -802,6 +818,20 @@ where
             .await?;
         decode_upload_response(upload.kind(), &bytes)
     }
+}
+
+/// Only a device-step result has a variable segment. Require the kernel id's canonical spelling.
+fn upload_path_matches(route_template: &str, path: &str) -> bool {
+    if route_template != PATH_DEVICE_STEP_RESULT {
+        return path == route_template;
+    }
+    let Some((prefix, suffix)) = route_template.split_once("{step_id}") else {
+        return false;
+    };
+    let Some(segment) = path.strip_prefix(prefix).and_then(|rest| rest.strip_suffix(suffix)) else {
+        return false;
+    };
+    PlanStepId::from_hyphenated(segment).is_some_and(|id| id.to_hyphenated() == segment)
 }
 
 /// Rejects an empty or inconsistent acknowledgement before the queue marks a row sent.
@@ -813,7 +843,11 @@ fn decode_upload_response(kind: UploadKind, bytes: &[u8]) -> Result<(), GatewayE
         UploadKind::Audio => upload_data::<RecordingResponse>(bytes)?.is_some(),
         UploadKind::ConsentDecision => upload_data::<ConsentStateResponse>(bytes)?.is_some(),
     };
-    if valid { Ok(()) } else { Err(GatewayError::MalformedResponse) }
+    if valid {
+        Ok(())
+    } else {
+        Err(GatewayError::MalformedResponse { retry_after_s: None })
+    }
 }
 
 /// Decodes the route's response type and checks the status and error together.
@@ -822,10 +856,10 @@ where
     for<'de> ApiResponse<T>: shared_serialization_infrastructure::Decode<'de>,
 {
     let envelope: ApiResponse<T> = shared_serialization_infrastructure::from_json_slice(bytes)
-        .map_err(|_| GatewayError::MalformedResponse)?;
+        .map_err(|_| GatewayError::MalformedResponse { retry_after_s: None })?;
     match (envelope.status, envelope.error) {
         (ResponseStatus::Success, None) => Ok(envelope.data),
-        _ => Err(GatewayError::MalformedResponse),
+        _ => Err(GatewayError::MalformedResponse { retry_after_s: None }),
     }
 }
 
@@ -985,7 +1019,10 @@ mod tests {
             br#"{"status":"success","data":{"action":{"kind":"tap","target":3},"confidence":95},
                 "error":{"code":"INTERNAL","message":"failed","details":[]}}"#,
         ] {
-            assert!(matches!(decode_decision(body), Err(GatewayError::MalformedResponse)));
+            assert!(matches!(
+                decode_decision(body),
+                Err(GatewayError::MalformedResponse { retry_after_s: None }),
+            ));
         }
     }
 
@@ -995,7 +1032,7 @@ mod tests {
         let recorder = Recorder::start(ACCEPTED)?;
         let adapter = adapter_at(&recorder)?;
         let runtime = runtime()?;
-        let row = queued(UploadKind::StepReport, "/api/v1/steps/report", b"{\\"step\\":1}", None);
+        let row = queued(UploadKind::StepReport, PATH_STEPS_REPORT, b"{\\"step\\":1}", None);
 
         // The flush read account A's session, then its row; account B signed in before the send.
         let session = adapter.session();
@@ -1009,7 +1046,7 @@ mod tests {
         let sent = recorder.requests();
         let request = sent.first().ok_or("the row was never sent")?;
         let lowered = request.to_ascii_lowercase();
-        assert!(request.starts_with("POST /api/v1/steps/report HTTP/1.1"), "{request}");
+        assert!(request.starts_with(&format!("POST {PATH_STEPS_REPORT} HTTP/1.1")), "{request}");
         assert!(lowered.contains("authorization: bearer account-b"), "{request}");
         assert!(lowered.contains("content-type: application/json"), "{request}");
         assert!(request.ends_with("{\\"step\\":1}"), "{request}");
@@ -1017,12 +1054,54 @@ mod tests {
     }
 
     #[test]
+    fn a_stored_path_cannot_redirect_a_queued_upload()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let recorder = Recorder::start(ACCEPTED)?;
+        let adapter = adapter_at(&recorder)?;
+        let runtime = runtime()?;
+        let bad_step = PATH_DEVICE_STEP_RESULT.replace("{step_id}", "one/two");
+        for row in [
+            queued(UploadKind::StepReport, PATH_TELEMETRY, b"{}", None),
+            queued(UploadKind::DeviceStepResult, PATH_DEVICE_STEP_RESULT, b"{}", None),
+            queued(UploadKind::DeviceStepResult, &bad_step, b"{}", None),
+            queued(UploadKind::Audio, PATH_STEPS_REPORT, b"{}", Some(b"OggS")),
+            queued(UploadKind::Telemetry, PATH_PREFERENCES, b"{}", None),
+            queued(UploadKind::ConsentDecision, PATH_COVERS, b"{}", None),
+        ] {
+            assert_eq!(
+                runtime.block_on(adapter.deliver(&row, adapter.session())),
+                Err(GatewayError::Rejected {
+                    code: shared_api_domain::ERR_VALIDATION_FAILED,
+                    retry_after_s: None,
+                }),
+            );
+        }
+        assert!(recorder.requests().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn a_device_step_result_uses_the_concrete_step_path()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let recorder = Recorder::start(ACCEPTED)?;
+        let adapter = adapter_at(&recorder)?;
+        let step = PlanStepId::from_bytes([0xab; 16]).to_hyphenated();
+        let path = PATH_DEVICE_STEP_RESULT.replace("{step_id}", &step);
+        let row = queued(UploadKind::DeviceStepResult, &path, b"{}", None);
+        runtime()?.block_on(adapter.deliver(&row, adapter.session()))?;
+        let sent = recorder.requests();
+        let request = sent.first().ok_or("the step result was never sent")?;
+        assert!(request.starts_with(&format!("POST {path} HTTP/1.1")), "{request}");
+        Ok(())
+    }
+
+    #[test]
     fn an_empty_object_on_200_is_not_an_acknowledgement() -> Result<(), Box<dyn std::error::Error>> {
         let recorder = Recorder::start("{}")?;
         let adapter = adapter_at(&recorder)?;
-        let row = queued(UploadKind::StepReport, "/api/v1/steps/report", b"{}", None);
+        let row = queued(UploadKind::StepReport, PATH_STEPS_REPORT, b"{}", None);
         let result = runtime()?.block_on(adapter.deliver(&row, adapter.session()));
-        assert_eq!(result, Err(GatewayError::MalformedResponse));
+        assert_eq!(result, Err(GatewayError::MalformedResponse { retry_after_s: None }));
         Ok(())
     }
 
@@ -1036,7 +1115,10 @@ mod tests {
                 br#"{"status":"success","error":{"code":"INTERNAL","message":"failed","details":[]}}"#,
                 br#"{"status":"success","data":{}}"#,
             ] {
-                assert_eq!(decode_upload_response(kind, body), Err(GatewayError::MalformedResponse));
+                assert_eq!(
+                    decode_upload_response(kind, body),
+                    Err(GatewayError::MalformedResponse { retry_after_s: None }),
+                );
             }
         }
         let consent = br#"{"status":"success","data":{"consents":[]}}"#;
@@ -1044,7 +1126,7 @@ mod tests {
         for kind in [UploadKind::Audio, UploadKind::ConsentDecision] {
             assert_eq!(
                 decode_upload_response(kind, ACCEPTED.as_bytes()),
-                Err(GatewayError::MalformedResponse),
+                Err(GatewayError::MalformedResponse { retry_after_s: None }),
             );
         }
     }
@@ -1054,7 +1136,7 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let recorder = Recorder::start(RECORDED)?;
         let adapter = adapter_at(&recorder)?;
-        let row = queued(UploadKind::Audio, "/api/v1/covers", b"{\\"chunk\\":0}", Some(b"OggS"));
+        let row = queued(UploadKind::Audio, PATH_COVERS, b"{\\"chunk\\":0}", Some(b"OggS"));
         runtime()?.block_on(adapter.deliver(&row, adapter.session()))?;
         let sent = recorder.requests();
         let request = sent.first().ok_or("the row was never sent")?;
@@ -1076,7 +1158,7 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let recorder = Recorder::start(RECORDED)?;
         let adapter = adapter_at(&recorder)?;
-        let row = queued(UploadKind::Audio, "/api/v1/covers", b"{}", None);
+        let row = queued(UploadKind::Audio, PATH_COVERS, b"{}", None);
         let refused = runtime()?.block_on(adapter.deliver(&row, adapter.session()));
         assert!(matches!(refused, Err(GatewayError::Rejected { .. })));
         assert!(recorder.requests().is_empty());

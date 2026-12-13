@@ -36,15 +36,12 @@ description = """\
     words. State the deadline and the thread the implementation uses, and what the method does \
     not do (no conversion in the domain, no record, no wire type)."""
 example = """
-Description: Reads the host's current accessibility tree once and returns it as the domain's
-ScreenSnapshot. The method takes no argument and returns an `impl Future` of
-`Result<ScreenSnapshot, ActionExecutorError>` with `+ Send`; the adapter calls the host's
-KioskController under spawn_blocking, converts the returned ScreenTreeRecord to a DTO to a
-ScreenSnapshot and validates it against DEVICE_MAX_TREE_NODES and DEVICE_MAX_TREE_DEPTH. The caller
-is the agent application service, which reads the screen before it resolves an action, and the route
-replay, which matches a stored fingerprint. The port is async because the foreign call may wait; it
-is bounded by CALLBACK_TIMEOUT_MS, never blocks the caller's thread and never lets a record, a wire
-DTO or a provider type cross into the domain."""
+Description: `read_screen` takes only `&self` and synchronously returns
+`Result<ScreenSnapshot, ActionExecutorError>`. The application service uses the snapshot to
+resolve an action or match a stored fingerprint. KioskControllerAdapter runs the host call on a
+`spawn_blocking` thread under CALLBACK_TIMEOUT_MS and builds the snapshot from the validated
+accessibility tree. The domain receives no host record or application DTO. Pixels require a
+separate `take_screenshot` call."""
 
 # Section 2: Algorithm
 [[sections]]
@@ -58,15 +55,13 @@ description = """\
     sentence beginning 'Straightforward implementation' for a simple read. Name the foreign call, \
     the conversion and the validation; do not describe the host's internals."""
 example = """
-1. Mark the IN_CALLBACK thread-local and dispatch the host's read_screen on a spawn_blocking thread
-2. Await the foreign result within CALLBACK_TIMEOUT_MS; on a timeout return TimedOut and discard the
-   late answer
-3. Map KioskControllerError to ActionExecutorError variant for variant
-4. Convert ScreenTreeRecord -> ScreenTreeDto -> ScreenSnapshot through the application layer's
-   mapper
-5. Validate the tree against the device caps in into_dto; a malformed tree is Unexpected, never a
-   panic
-6. Clear the thread-local and return the snapshot"""
+1. Set the absolute deadline and dispatch a blocking task. After claiming the call, the task sets
+   IN_CALLBACK and checks the deadline immediately before invoking the host's read_screen.
+2. Wait in block_in_place for the remaining time. Discard results observed at or after the
+   deadline and return TimedOut. The task restores IN_CALLBACK when the host call exits.
+3. Map KioskControllerError to ActionExecutorError variant for variant.
+4. Convert ScreenTreeRecord -> ScreenTreeDto -> UiNodeTree. Invalid trees yield Unexpected.
+5. Build the ScreenSnapshot with the tree's fingerprint and classifications."""
 
 # Section 3: Technical Requirements
 [[sections]]
@@ -105,14 +100,10 @@ description = """\
     node and depth caps, the UTF-8 text, the root index. State what is rejected and with which \
     error variant. The domain never trusts an unbounded tree."""
 example = """
-1. Reject a record whose node count exceeds DEVICE_MAX_TREE_NODES and whose depth exceeds
-   DEVICE_MAX_TREE_DEPTH with Unexpected
-2. Reject a root index outside the node list with Unexpected
-3. Decode each text and content_description as UTF-8; a malformed value is Unexpected, never a lossy
-   replacement
-4. Check that every child index points into the node list; a dangling index is Unexpected
-5. Trust the host's package name and bounds after the shape checks; the domain re-checks the screen
-   class, not the pixels
+1. In into_dto, reject an empty tree, a node count above DEVICE_MAX_TREE_NODES or an invalid root.
+2. In AccessibilityTreeMapper, verify unique element ids, valid child indices, a single connected
+   tree and depth within DEVICE_MAX_TREE_DEPTH. Map any validation failure to Unexpected.
+3. Use the host record's UTF-8 strings as untrusted text.
 """
 
 # Section 5: Side Effects
@@ -129,8 +120,7 @@ description = """\
     and set the thread-local; it never triggers a host action, writes a row or emits an event. \
     Say so, and name any effect that does occur."""
 example = """None on the host or the store: the method reads the tree and returns it. The adapter
-sets and clears the IN_CALLBACK thread-local, and on a failure it logs one redacted line through
-shared_observability_infrastructure; it emits no event and performs no action."""
+sets and restores IN_CALLBACK on the blocking thread. It emits no event and performs no action."""
 
 # Section 6: Technical Errors
 [[sections]]
@@ -150,14 +140,13 @@ description = """\
 example = """
 - ActionExecutorError::Denied: the host lacks a permission the read needs; the run cannot observe
   and ends with a clear reason
-- ActionExecutorError::Unsupported: the device or API level cannot serve the read; the agent falls
-  back to tree-only observation
+- ActionExecutorError::Unsupported: the device or API level cannot provide the accessibility tree
 - ActionExecutorError::Interrupted: the screen changed under the call or the service is momentarily
   unavailable; the caller may retry once
-- ActionExecutorError::TimedOut: the host did not answer within CALLBACK_TIMEOUT_MS; the late result
-  is discarded
-- ActionExecutorError::Unexpected: a malformed record or a foreign exception; the adapter logs the
-  redacted class and the variant carries no field, never screen text
+- ActionExecutorError::TimedOut: the waiter did not observe a result before the deadline and
+  discards any late reply
+- ActionExecutorError::Unexpected: a malformed record or a foreign exception; this variant carries
+  no host string or screen text
 - No record, reqwest, tungstenite or uniffi type appears in the return
 """
 
@@ -188,15 +177,13 @@ required = true
 type = "text"
 min_words = 20
 description = """\
-    What is guaranteed after the call: a validated snapshot inside the caps or a typed error, the \
-    thread-local cleared, no partial snapshot returned, and no lock or callback left behind. \
+    Describe the bounded snapshot or typed error returned by the call, \
+    how the task restores the thread-local and what may still be running on timeout. \
     State the invariant a caller may rely on."""
 example = """
-Post-conditions: On Ok, the returned ScreenSnapshot is complete and inside DEVICE_MAX_TREE_NODES and
-DEVICE_MAX_TREE_DEPTH, and its text is valid UTF-8. On Err, no snapshot is returned and the variant
-names the failure. The IN_CALLBACK thread-local is cleared on every path and no lock is left held;
-the caller may retry once on Interrupted or TimedOut and must not retry on Denied or a malformed
-record."""
+Post-conditions: A successful call returns a complete ScreenSnapshot within DEVICE_MAX_TREE_NODES
+and DEVICE_MAX_TREE_DEPTH. Errors carry no partial snapshot. A timeout may leave a host call in
+progress. The guard restores IN_CALLBACK on the blocking thread when the call exits."""
 
 # Section 9: Performance
 [[sections]]
@@ -209,10 +196,9 @@ description = """\
     The cost in time and space with its reason: one host call, the tree's bounded size, the \
     conversion allocation, the 5,000 ms deadline and the absence of a network round trip. State \
     the device budget the adapter must respect."""
-example = """One host call bounded by CALLBACK_TIMEOUT_MS (5,000 ms) plus O(n) conversion in the
-tree's node count, which DEVICE_MAX_TREE_NODES caps at 1,500; the snapshot allocates once and no
-network or model work runs, so the read stays inside the observation budget and never holds a lock
-across the await."""
+example = """The adapter waits for one host call under CALLBACK_TIMEOUT_MS (5,000 ms). Record
+conversion and mapping operate on at most DEVICE_MAX_TREE_NODES (1,500) nodes. The caller holds
+no lock during the wait."""
 
 # Section 10: Thread Safety
 [[sections]]
@@ -224,11 +210,10 @@ min_words = 10
 description = """\
     Every concurrency guarantee: any sdk task may call it, the implementation is Send + Sync, the \
     foreign call runs on spawn_blocking, the IN_CALLBACK marker prevents re-entrancy, and no lock \
-    is held across the await. Name the calling thread explicitly."""
-example = """Thread-safe: any sdk task may call through an Arc<dyn ScreenSource>; the adapter is
-Send + Sync, the host call runs on a spawn_blocking thread with a 1 MiB stack, and the IN_CALLBACK
-thread-local makes a re-entrant exported call return Reentrant instead of deadlocking. No lock is
-held across the await, and the host object is an Arc<dyn KioskController>."""
+    is held across the call. Name the calling thread explicitly."""
+example = """Thread-safe: any SDK task may call the Send + Sync adapter. It dispatches the host
+call to a spawn_blocking thread with a 1 MiB stack. The IN_CALLBACK marker makes a re-entrant
+export return Reentrant. The caller waits in block_in_place without holding a lock."""
 
 # Section 11: Technical Impact
 [[sections]]
@@ -241,11 +226,9 @@ description = """\
     What the call changes in the system: the observation path for the run, the fallback when the \
     read is unsupported, the deadline the run's budget accounts for, and the failure that ends \
     the run. State the impact in system terms, not user-facing prose."""
-example = """Technical Impact: The read is the run's only view of the screen, so a failure stops
-observation until the next read; Unsupported switches the run to tree-only observation for its
-remainder; TimedOut or Interrupted costs one retry inside the run's budget. The adapter's conversion
-is the one place the device caps are enforced, so a record that passes here is safe for the rest of
-the SDK."""
+example = """Technical Impact: A failed tree read leaves the run without the current snapshot,
+so it cannot resolve an action against that screen. An Unsupported result from the separate
+screenshot request still allows observation from a valid tree."""
 
 # Section 12: Technical Standards
 [[sections]]
@@ -278,8 +261,7 @@ description = """\
     takes only `&self`; say what the receiver represents and what the method deliberately does \
     not take (a screen id, a timeout, a max size, because the caps and the deadline are fixed)."""
 example = """
-`&self`: the ScreenSource adapter, held behind an Arc; the method borrows it, does not consume it
-  and does not mutate it
+`&self`: the ScreenSource adapter borrowed for this read
 No other parameter: the read is for the current screen, the caps come from DEVICE_MAX_* and the
 deadline from CALLBACK_TIMEOUT_MS, so a caller cannot widen either
 """
@@ -297,9 +279,9 @@ description = """\
     the typed variants. Say what the caller does with each and why a vanished target is an \
     outcome rather than an error where that applies."""
 example = """
-`impl Future<Output = Result<ScreenSnapshot, ActionExecutorError>> + Send`: resolves to
-  Ok(ScreenSnapshot) with the validated tree, or to Denied, Unsupported, Interrupted, TimedOut or
-  Unexpected { detail }; a vanished target is not an error here, because this port only reads
+`Result<ScreenSnapshot, ActionExecutorError>` returns the validated snapshot for action resolution
+  or a fieldless error (Denied, Unsupported, Interrupted, TimedOut or Unexpected). No action runs
+  during this read.
 """
 
 # Section 15: Generics
@@ -328,12 +310,10 @@ min_words = 5
 allow_none = true
 none_meaning = "No lifetime parameters beyond the elided `&self` borrow."
 description = """\
-    Lifetime parameters of the method and what borrowed data they represent. The future borrows \
-    `&self`, owns the snapshot and returns it, so there are no explicit lifetimes; say whether \
-    the returned snapshot borrows the adapter."""
-example = """None beyond the elided `&self` borrow on the future. The returned ScreenSnapshot is
-owned and carries owned values, so it outlives the call and may be stored after the adapter is
-dropped."""
+    Lifetime parameters of the method and the data they borrow. State whether the returned \
+    snapshot borrows the adapter."""
+example = """None beyond the elided `&self` borrow for the synchronous call. The returned
+ScreenSnapshot owns its data and may outlive the adapter."""
 
 # The eight stakeholder lines, expanded by the generator from _cross_target. Never re-declare them.
 [[sections]]

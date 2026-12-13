@@ -480,14 +480,17 @@ to = "GatewayError::UpdateRequired | ProtocolMismatch"
 from = "status 429 with a missing or unregistered code"
 to = "GatewayError::Rejected { code: RATE_LIMITED, retry_after_s }"
 [[infrastructure_error_mapping.reqwest.row]]
+from = "status 429 with a device-only code or a code registered for a different status"
+to = "GatewayError::MalformedResponse { retry_after_s }"
+[[infrastructure_error_mapping.reqwest.row]]
 from = "any other rejection with an ErrorResponse code registered for that status"
-to = "GatewayError::Rejected { code }"
+to = "GatewayError::Rejected { code, retry_after_s }"
 [[infrastructure_error_mapping.reqwest.row]]
 from = "status 5xx with no body"
 to = "GatewayError::Unavailable"
 [[infrastructure_error_mapping.reqwest.row]]
 from = "decode failure of a 2xx body"
-to = "GatewayError::MalformedResponse"
+to = "GatewayError::MalformedResponse { retry_after_s: None }"
 detail = """
 The log carries the method, the path template (PATH_*, never an expanded URL with a query),
 the status and the registry code; never the request body and never the Authorization header.
@@ -504,10 +507,10 @@ from = "Io, Tls"
 to = "GatewayError::Unavailable"
 [[infrastructure_error_mapping.tungstenite.row]]
 from = "Protocol, Capacity"
-to = "GatewayError::MalformedResponse"
+to = "GatewayError::MalformedResponse { retry_after_s: None }"
 [[infrastructure_error_mapping.tungstenite.row]]
 from = "a frame that is not valid UTF-8 or JSON"
-to = "GatewayError::MalformedResponse, frame dropped"
+to = "GatewayError::MalformedResponse { retry_after_s: None }, frame dropped"
 [[infrastructure_error_mapping.tungstenite.row]]
 from = "an unknown frame type"
 to = "no error: log the type and drop the frame (D39)"
@@ -604,7 +607,8 @@ GatewayError::Rejected { code, retry_after_s }. Only a 429 takes retry_after_s f
 It uses that response's own code, falling back to RATE_LIMITED for a missing or unregistered
 code. Other unregistered rejection codes give GatewayError::MalformedResponse
 (BACKEND_UNAVAILABLE at the application edge). Device-only codes and codes registered for a
-different status are malformed even on a 429. A non-503 5xx is Unavailable. The adapter and
+different status are malformed even on a 429. MalformedResponse { retry_after_s } preserves
+the 429 minimum for both client and queue retries. A non-503 5xx is Unavailable. The adapter and
 From<GatewayError> for ApplicationError preserve the rejection. Only presentation's
 From<ApplicationError> for {Object}Error maps it to a closer variant at the FFI edge, such as
 *_NOT_FOUND -> NotFound or INVALID_LOAN_TRANSITION -> Conflict. A code-only CONSENT_REQUIRED
@@ -694,13 +698,18 @@ result = "Rejected { code, retry_after_s }"
 token = "kept"
 code = "RATE_LIMITED"
 [[gateway_wire_errors.row]]
+wire = "429 with a device-only or wrong-status code"
+result = "MalformedResponse { retry_after_s }"
+token = "kept"
+code = "BACKEND_UNAVAILABLE"
+[[gateway_wire_errors.row]]
 wire = "5xx with no body"
 result = "Unavailable"
 token = "kept"
 code = "BACKEND_UNAVAILABLE"
 [[gateway_wire_errors.row]]
 wire = "a 2xx body that does not decode"
-result = "MalformedResponse"
+result = "MalformedResponse { retry_after_s: None }"
 token = "kept"
 code = "BACKEND_UNAVAILABLE"
 
@@ -860,14 +869,22 @@ fn a_429_keeps_its_code_and_retry_after() {
     // A parsed code registered for a different status must never take the fallback.
     let wrong = br#"{"status":"error","error":{
         "code":"IDEMPOTENCY_CONFLICT","message":"conflict","details":[]}}"#;
-    assert!(matches!(decode_rejection(429, wrong, None), GatewayError::MalformedResponse));
+    for delay in [None, Some(17)] {
+        assert_eq!(
+            decode_rejection(429, wrong, delay),
+            GatewayError::MalformedResponse { retry_after_s: delay },
+        );
+    }
 }
 
 #[test]
 fn an_unregistered_conflict_code_is_a_malformed_response() {
     let body = br#"{"status":"error","error":{
         "code":"CODE_FROM_A_NEWER_RELEASE","message":"newer release","details":[]}}"#;
-    assert!(matches!(decode_rejection(409, body, None), GatewayError::MalformedResponse));
+    assert_eq!(
+        decode_rejection(409, body, None),
+        GatewayError::MalformedResponse { retry_after_s: None },
+    );
 }
 """
 cabi_tests = """
@@ -995,7 +1012,7 @@ At each boundary:
 □ Does the gateway keep each rejection code registered for its HTTP status verbatim in Rejected?
   Does a 429 with a missing or unregistered code use RATE_LIMITED and that response's Retry-After?
   Do other unregistered rejection codes give MalformedResponse? Are device-only codes and codes
-  registered for a different status malformed even on a 429?
+  registered for a different status malformed even on a 429, preserving its Retry-After?
 □ Does no lower layer name a higher layer's error type?
 □ Is every new variant present in all three tables (domain, presentation, C)?
 □ Is the detail redacted (no screen text, goal, notification text, number, token)?

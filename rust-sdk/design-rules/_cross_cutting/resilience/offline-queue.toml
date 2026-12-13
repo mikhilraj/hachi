@@ -103,8 +103,8 @@ The gateway adapter sends the row's stored path, body and optional audio attachm
 client's `post_in_session`, never `post`. No per-kind port sends a queued row: `PlanGateway` has
 no report method and `MembersGateway` no consent method, so no queued row can reach a send that
 is not session-bound. Before the queue marks a row sent, the adapter validates the route's
-success envelope. A malformed 2xx body returns `GatewayError::MalformedResponse` and follows
-the retry schedule.
+success envelope. A malformed 2xx body returns `GatewayError::MalformedResponse { retry_after_s: None }`
+and follows the retry schedule.
 """
 step_report = "`UploadKind::StepReport` -> `PATH_STEPS_REPORT`, a JSON body"
 device_step_result = """\
@@ -119,9 +119,13 @@ consent_decision = """
 `UploadKind::ConsentDecision` -> `PATH_PREFERENCES`, a `ConsentDecisionRequest` JSON body.
 """
 rule = """
-The adapter's route match in `ReportGateway::deliver` names every `UploadKind` explicitly; there
-is no wildcard arm and no default route. A new kind adds its route here and its arm to that match
-before it adds a handler. A `DeviceStepResult` row that answers 409 LOAN_PLAN_STEP_SUPERSEDED or
+In `ReportGateway::deliver`, an exhaustive match on `UploadKind` selects the canonical template
+and body format. There is no default route. On every send, including after a restart, require
+the stored path to equal that template exactly, with only `{step_id}` in `PATH_DEVICE_STEP_RESULT`
+replaced by a canonical hyphenated `PlanStepId`. Reject a mismatch with `ERR_VALIDATION_FAILED`
+before calling the client. Pass the template and checked concrete path separately to
+`post_in_session`. A new kind adds its route here and its match arm before it adds a handler.
+A `DeviceStepResult` row that answers 409 LOAN_PLAN_STEP_SUPERSEDED or
 404 LOAN_PLAN_STEP_NOT_FOUND is recorded locally as late/dropped and removed from the queue; it is
 never retried and never marks the run failed:
 `FlushQueueApplicationService::flush_once` removes the row and reports it as done (`Some(0)`), and
@@ -191,20 +195,20 @@ jitter. A unit test feeds one attempt many samples and asserts both the bounds a
 distinct delay.
 """
 retry_after = """
-The gateway client turns a 429's `Retry-After` into `GatewayError::Rejected { code, retry_after_s:
-Option<u32> }` after its own bounded attempts. The queue stores the larger of `retry_after_s` and
-the computed jittered delay; a server answer with no header leaves the computed delay. The client
-reads a 429's status and Retry-After from the head before its body, so a body that is unreadable,
-oversized or cut by the call's deadline never drops them.
+The client reads a 429's `Retry-After` before the body. Each retry honours that minimum.
+A missing or unregistered code, including an unreadable, oversized or late body, falls back to
+`Rejected { code: RATE_LIMITED, retry_after_s }`. A device-only code or one registered for a
+different status yields `MalformedResponse { retry_after_s }`. Both carry the same header value
+as a valid 429. The queue stores the larger of that minimum and the computed jittered delay.
+Without a parseable header the computed delay applies.
 """
 retryable = """
 The gateway client retries every idempotency-keyed call on 429, 503 and connection loss with
 jittered backoff, always with the same key, under `MAX_ATTEMPTS` and `RETRY_BUDGET_MS` (never the
 five credential-response routes or a device-authorization token poll, which are online-only and
-recover with a fresh key; `[never_queued]` credential_responses); a final
-429 surfaces as `Rejected` with `retry_after_s`, a final 503 or connection loss as `Unavailable`.
-The queue then retries the item on its own schedule across flushes: it retries 429 (`Rejected`
-with `retry_after_s`), 503 and connection loss (`Unavailable`). One queued attempt is one client
+recover with a fresh key per `[never_queued]` credential_responses). The queue retries every
+final 429 (`Rejected` or `MalformedResponse`, both with `retry_after_s`), 503 and connection
+loss (`Unavailable`) on its own schedule across flushes. One queued attempt is one client
 call, so the client's internal attempts do not advance the queue's attempt count or multiply its
 delay inside a flush. A 401 clears the token and pauses the queue (`Unauthenticated`); a 426
 (`UpdateRequired` or `ProtocolMismatch`) also pauses the queue, exactly like 401, because retrying
@@ -234,7 +238,7 @@ instead of resetting it. `attempts` counts queued client calls, not the client's
 attempts. `FlushQueueApplicationService::flush_once` writes a retryable failure through
 `UploadQueueRepository::reschedule(id, attempts, next_due_at)` before it reports: the new count
 and a next-due time that is the larger of `BackoffPolicy::delay_for(attempts, sample)` and the
-response's `Retry-After`, counted from the moment the answer arrived (the clock is read after the
+response's `Retry-After` even for a malformed 429, counted from the answer (the clock is read after the
 delivery returns), so neither the persisted schedule nor the delivery's own duration ever undercuts
 the backend's wait. If `reschedule` fails, `flush_once_with_retry` returns the queue error
 and gives the actor the same minimum delay in memory. Only a successful write makes that
@@ -404,7 +408,7 @@ check = """
 ✅ Are step reports and consent decisions critical and never evicted?
 ✅ Are audio and telemetry evicted oldest-first at `MAX_QUEUE_ITEMS`/`MAX_QUEUE_BYTES`?
 ✅ Is backoff exponential with jitter, capped at 15 minutes, resumed after a restart, and does
-   it honour `retry_after_s` when a 429 carries it?
+   it honour `retry_after_s` even on a 429 with a code registered for another status?
 ✅ Is one queued attempt one client call, so the client's own `MAX_ATTEMPTS` do not multiply the
    queue's delay inside a flush?
 ✅ Do 401 and 426 both pause the queue, and does neither mark a critical row `Failed`?

@@ -35,16 +35,12 @@ description = """\
     the implementation. At least 50 words. State what it deliberately does not expose (a record, \
     a wire DTO, a provider type, a signer) and where the adapter lives."""
 example = """
-Description: ScreenSource is the capability the agent domain needs from the host: read the current
-accessibility tree once and return the domain's ScreenSnapshot, already bounded by the device caps.
-Only the host can see the tree, so the domain declares the port and the composition root
-(sdk/src/wiring/) implements it
-with KioskControllerAdapter, which calls the host's KioskController and converts the record to a
-DTO to a ScreenSnapshot. The trait is RPITIT async because the read crosses the FFI and may wait for
-the host; the adapter runs the foreign call under spawn_blocking with CALLBACK_TIMEOUT_MS and maps
-KioskControllerError to ActionExecutorError variant for variant. It deals in domain values only:
-no ScreenTreeRecord, no ScreenTreeDto, no provider or model type, and no signer - the client
-credential is the backend-issued device_token."""
+Description: ScreenSource gives the domain two synchronous operations. A tree read returns a
+bounded ScreenSnapshot. A separate screenshot request returns a PixelBuffer. Only the host can
+read the screen, so the composition root (sdk/src/wiring/) supplies KioskControllerAdapter.
+The adapter runs each KioskController call on a blocking thread under CALLBACK_TIMEOUT_MS, maps
+records through application DTOs to domain values, and converts KioskControllerError to
+ActionExecutorError. The domain sees only its own types."""
 
 # Section 2: Technical Requirements
 [[sections]]
@@ -55,20 +51,18 @@ type = "list"
 min_words = 8
 item_prefix = "- "
 description = """\
-    The technical constraints the port and its adapter must satisfy, one bullet each: the RPITIT \
-    shape, Send + Sync, the deadline, the thread the foreign call runs on, the record-to-domain \
-    conversion, the thread-local, and the no-blocking rule. These are requirements a reviewer can \
+    List the port and adapter requirements in separate bullets. Cover sync or RPITIT \
+    async, Send + Sync, the deadline, the thread the foreign call runs on, the record-to-domain \
+    conversion, the thread-local and how the adapter waits. These are requirements a reviewer can \
     check."""
 example = """
-- RPITIT async: `read_screen` returns an `impl Future` of the port's `Result` (a
-  `ScreenSnapshot` or an `ActionExecutorError`) with `+ Send`; never async-trait
-- `Send + Sync`, so an Arc<dyn ScreenSource> is shareable across tasks
+- Both methods are synchronous and return a Result with ActionExecutorError on failure
+- The adapter is `Send + Sync` and can be shared across tasks
 - The adapter runs the foreign call on a spawn_blocking thread with a 1 MiB stack, never the host's
   main thread
-- The call is bounded by CALLBACK_TIMEOUT_MS (5,000 ms, imported from shared_api_domain); a late
-  answer is discarded as TimedOut
-- The adapter validates the record's tree against DEVICE_MAX_TREE_NODES and DEVICE_MAX_TREE_DEPTH in
-  into_dto and maps a malformed record to Unexpected
+- The waiter discards any result observed at or after the CALLBACK_TIMEOUT_MS deadline as TimedOut
+- Record conversion checks node count and root index. The mapper checks tree structure and depth.
+  A malformed tree yields Unexpected and invalid screenshot pixels yield Interrupted
 - The IN_CALLBACK thread-local is set around the foreign call; a re-entrant exported call returns
   Reentrant
 - No lock is held across the call and the port never blocks the caller's thread on network or model
@@ -89,15 +83,13 @@ description = """\
     that applies, no panic across the FFI, and a bounded call. A guarantee must be enforced by \
     the shape or the adapter."""
 example = """
-- A successful read returns a complete ScreenSnapshot inside the device caps, or a typed
-  ActionExecutorError
+- A successful call returns a bounded ScreenSnapshot or a validated PixelBuffer
 - The error vocabulary is exactly Denied, Unsupported, Interrupted, TimedOut and Unexpected; a
   vanished target is never an error
-- A capability the device lacks is Unsupported, which the agent reads as a request to fall back to
-  tree-only observation
+- Unsupported on take_screenshot allows the caller to fall back to tree-only observation
 - No panic crosses the FFI: the adapter converts a foreign panic to Unexpected and the C seam
   returns PANIC
-- The call returns within CALLBACK_TIMEOUT_MS or fails with TimedOut; it never waits forever
+- A timeout stops the wait but cannot cancel a host call already in progress
 - The trait is Send + Sync and safe to call from the run's task
 """
 
@@ -114,11 +106,9 @@ description = """\
     conversion, the error mapping, the deadline, the thread-local and the redaction of a detail. \
     A responsibility that belongs to the caller is not listed here."""
 example = """
-- Implement the port in the composition root (sdk/src/wiring/circulation_wiring.rs:
-  KioskControllerAdapter) and inject it through module
-  wiring
-- Convert ScreenTreeRecord -> ScreenTreeDto -> ScreenSnapshot through the application layer's
-  mapper; never leak a record into the domain
+- Wire KioskControllerAdapter in sdk/src/wiring/circulation_wiring.rs
+- Convert ScreenTreeRecord -> ScreenTreeDto -> UiNodeTree and build the ScreenSnapshot
+- Convert ScreenshotRecord -> ScreenshotDto -> PixelBuffer on a separate call
 - Map KioskControllerError to ActionExecutorError variant for variant: Denied -> Denied,
   Unsupported -> Unsupported, Interrupted -> Interrupted, TimedOut -> TimedOut, Unexpected ->
   Unexpected
@@ -145,7 +135,7 @@ example = """
 - The agent application service reads the screen before it resolves an action
 - A route replay reads the screen to match the stored fingerprint before it replays a step
 - The decision cascade reads the outline from the snapshot, not the port a second time
-- An Unsupported read falls back to tree-only observation for the rest of the run
+- An Unsupported screenshot request allows the caller to continue with the tree alone
 - Tests replace the port with a fake that returns a fixture snapshot or a chosen error
 """
 
@@ -162,10 +152,9 @@ description = """\
     State which are RPITIT async and which are sync, and note the report-only port's \
     returning-nothing method where the file defines one."""
 example = """
-- `read_screen(&self)`: RPITIT async returning `Result<ScreenSnapshot, ActionExecutorError>`; one
-  tree read per call
-- No synchronous read: the host call is asynchronous and bounded
-- No report method on this port: RunObserver is the report-only port, and it returns nothing
+- `read_screen(&self)` returns `Result<ScreenSnapshot, ActionExecutorError>` synchronously.
+- `take_screenshot(&self, max_long_edge: u32)` returns `Result<PixelBuffer, ActionExecutorError>`
+  synchronously, with the requested cap on the long edge.
 """
 
 # Section 7: Generics
@@ -195,11 +184,10 @@ min_words = 6
 allow_none = true
 none_meaning = "No lifetime parameters on the trait."
 description = """\
-    Lifetime parameters of the trait and what borrowed data they would represent. The port owns \
-    its values across the await and returns an owned domain value, so it has no lifetime; say \
-    whether the future borrows `&self`."""
-example = """None. The trait declares no lifetime; read_screen borrows `&self` for the future and
-returns an owned ScreenSnapshot, so the snapshot outlives the call and the caller may store it."""
+    Describe the receiver borrow, ownership of returned values and any lifetime parameters. \
+    For an async port, state whether its future borrows `&self`."""
+example = """None. Each synchronous method borrows `&self` for the call and returns an owned
+ScreenSnapshot or PixelBuffer that can outlive the adapter."""
 
 # The eight stakeholder lines, expanded by the generator from _cross_target. Never re-declare them.
 [[sections]]

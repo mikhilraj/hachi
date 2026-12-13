@@ -179,8 +179,11 @@ reentrancy = """\
     Reentrant on the UniFFI side and CONFLICT on the C side. The adapter sets the IN_CALLBACK \
     marker around every foreign call."""
 timeout = """\
-    CALLBACK_TIMEOUT_MS is imported from shared_api_application; Rust sets TimedOut when a \
-    callback misses it, stops waiting and discards the late result."""
+    The adapter uses CALLBACK_TIMEOUT_MS via shared_common_application::constants to set one \
+    absolute deadline. The waiter computes the remaining time inside block_in_place and rejects \
+    any result observed at or after the deadline as TimedOut. The blocking task checks the same \
+    deadline immediately before the host call. This best-effort check cannot cancel a call in \
+    progress."""
 
 # ============================================================
 # EXAMPLES
@@ -426,8 +429,12 @@ impl KioskControllerAdapter {
             }
             let _ = tx.send(call(controller));
         });
-        let wait = deadline.saturating_duration_since(Instant::now());
-        match tokio::task::block_in_place(|| rx.recv_timeout(wait)) {
+        let received = tokio::task::block_in_place(|| {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            rx.recv_timeout(remaining)
+        });
+        match received {
+            Ok(_) if Instant::now() >= deadline => Err(ActionExecutorError::TimedOut),
             Ok(Ok(value)) => Ok(value),
             Ok(Err(error)) => Err(map_controller_error(error)),
             Err(RecvTimeoutError::Timeout) => {

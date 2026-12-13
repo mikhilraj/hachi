@@ -34,13 +34,10 @@ description = """\
     core's lifetime."""
 example = """
 `KioskControllerAdapter` wraps the host's `Arc<dyn KioskController>` and implements the lending
-module's
-`ScreenSource` and `ActionExecutor` over it: it converts each record into the application DTO the
-ports speak, runs the foreign call on a blocking thread under `CALLBACK_TIMEOUT_MS`, and maps every
-`KioskControllerError` onto `ActionExecutorError`. It is the only type that knows both sides, so
-the core never names the foreign trait and the host never sees a domain port. It holds no business
-rule and
-lives as long as the core."""
+module's `ScreenSource` and `ActionExecutor` ports. It maps records through application DTOs to
+domain values and runs foreign calls on a blocking thread under `CALLBACK_TIMEOUT_MS`. It maps
+`KioskControllerError` to `ActionExecutorError`. The adapter connects the host to the domain ports
+without exposing them to the host. It holds no business rule and lives as long as the core."""
 
 # Section 2: Adapter Role
 [[sections]]
@@ -54,11 +51,9 @@ description = """\
     root's `start` phase and injected into the module), or an owned helper of another adapter. \
     State the direction of the conversion (host trait to domain port) and who constructs it."""
 example = """
-A port adapter: `bootstrap/start.rs` builds it from the `Arc<dyn KioskController>` it received in
-`create` and passes it to the lending module's wiring, which injects it as `Arc<dyn ScreenSource>`
-and
-`Arc<dyn ActionExecutor>`. The direction is host trait to domain port, never the reverse: the host's
-trait stays on the presentation side of the dependency edge."""
+The composition root builds `KioskControllerAdapter` around the host's `Arc<dyn KioskController>`
+and supplies it to `ExecuteStepHandler` for both `ScreenSource` and `ActionExecutor`. The host
+implements only the presentation trait."""
 
 # Section 3: Mapping
 [[sections]]
@@ -72,10 +67,10 @@ description = """\
     which record is lifted, which DTO is produced, and which record is lowered for the return. \
     State where a validation happens (the mapper, not the adapter) when one does."""
 example = """
-- `read_screen`: `ScreenTreeRecord` -> `ScreenTreeDto` -> the domain `UiNodeTree`; the node-index
-  check happens in the mapper
-- `take_screenshot`: `ScreenshotRecord` -> `PixelBuffer`, rejecting a stride that does not match the
-  width
+- `read_screen`: `ScreenTreeRecord` -> `ScreenTreeDto` -> `UiNodeTree` -> `ScreenSnapshot`.
+  The mapper checks the tree structure before the snapshot builder runs.
+- `take_screenshot`: `ScreenshotRecord` -> `ScreenshotDto` -> `PixelBuffer`. An invalid pixel
+  buffer yields `Interrupted`.
 - `perform`: `ResolvedAction` -> `ActionRecord` -> `ActionOutcomeRecord` -> `ActionOutcome`
 """
 
@@ -89,15 +84,12 @@ min_words = 20
 description = """\
     Which thread the adapter runs the foreign call on, how it gets there, and what it does with \
     the thread's identity: a `spawn_blocking` with a 1 MiB stack, the `IN_CALLBACK` marker set \
-    around the call, and the deadline awaited outside it. State that the adapter itself is called \
+    around the call, and the deadline enforced by the caller. The adapter itself is called \
     from the runtime's worker threads."""
 example = """
-The adapter is called on a runtime worker thread and immediately hands the foreign call to
-`spawn_blocking`, so the runtime keeps serving other tasks while the host reads its screen; that
-blocking thread carries a 1 MiB stack, the size Android gives a thread that may call into the host
-through JNA. The adapter sets the thread-local `IN_CALLBACK` marker around the call and clears it
-after, and it awaits
-the deadline on the caller's side, never inside the blocking closure."""
+A runtime worker calls the adapter, which dispatches the host call to a `spawn_blocking` thread
+with a 1 MiB stack. That thread sets `IN_CALLBACK` and checks the deadline just before the call.
+The caller waits in `block_in_place` and discards results observed at or after the deadline."""
 
 # Section 5: Reentrancy
 [[sections]]
@@ -148,14 +140,11 @@ min_words = 25
 description = """\
     How each `KioskControllerError` maps onto the port's error, and how a `TimedOut`, an \
     `Unexpected` and a malformed record are reported. State that the host's `reason` and `detail` \
-    strings are logged redacted and never carried into the domain error."""
+    strings stay out of the domain error and any logs must be redacted."""
 example = """`Denied { reason }` becomes the fieldless `ActionExecutorError::Denied`, `Unsupported`
 becomes `Unsupported`, `Interrupted` becomes `Interrupted`, `TimedOut` becomes `TimedOut`, and
-`Unexpected { detail }` becomes the fieldless `Unexpected`; the domain variants carry no host
-string, and the `reason` and `detail` are logged through `shared_observability_infrastructure` (in
-the composition-root adapter) with the redactor applied. A malformed record (a node index out of
-range, a screenshot stride that contradicts its width) is reported as `Unexpected` with a stable
-code, because it is a host bug the core cannot act on."""
+`Unexpected { detail }` becomes `Unexpected`. The adapter drops host strings during conversion.
+An invalid tree yields `Unexpected` and a malformed screenshot yields `Interrupted`."""
 
 # Section 8: Thread Safety
 [[sections]]
@@ -169,12 +158,9 @@ description = """\
     Sync`, the adapter adds no mutable state, and the marker is thread-local. State whether the \
     adapter caches anything and how that cache is guarded."""
 example = """
-The adapter is `Send + Sync` because it holds only `Arc<dyn KioskController>`, which the trait
-requires to
-be `Send + Sync`, and adds no mutable state of its own; the `IN_CALLBACK` marker is thread-local, so
-it needs no lock. It caches nothing: a tree is read per call, never held across one, which is what
-lets two
-runs share one adapter without a lock across an await."""
+The callback and snapshot builder are `Send + Sync`. Each call has its own channel and claim,
+and `IN_CALLBACK` is local to the blocking thread. The adapter caches no tree and holds no lock
+while calling the host."""
 
 # Section 9: Testing Support
 [[sections]]
@@ -207,11 +193,12 @@ description = """\
     runtime handle it spawns on, a timeout value read from the imported constant. State that no \
     field carries a record the host returned."""
 example = """
-`device`: `Arc<dyn KioskController>`, the host's implementation, kept for the adapter's lifetime
-`timeout`: `Duration`, built once from `CALLBACK_TIMEOUT_MS`, so the deadline is not re-derived per
-call
-`CallbackState`: the `Arc` holding the callback table, the admission state, the in-flight count
-and the state a delivering-thread `_free` parks for the last guard on the C side
+`controller`: `Arc<dyn KioskController>` holds the host implementation
+`runtime`: `tokio::runtime::Handle` dispatches each blocking call
+`timeout`: `DurationMillis` holds the imported `CALLBACK_TIMEOUT_MS` budget. Each call computes
+its own absolute deadline from this duration.
+`build_snapshot`: the shared function that builds a `ScreenSnapshot` from a validated `UiNodeTree`
+`project_action`: the function that projects a `ResolvedAction` into an `ActionRecord`
 """
 
 # Section 11: Generics

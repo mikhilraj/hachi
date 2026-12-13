@@ -33,12 +33,10 @@ description = """\
     every port method shares it. State that the port methods themselves live in `trait_impl.toml`.\
     """
 example = """
-Provides the adapter's own machinery: `new(device, timeout)`, which the composition root's `start`
-phase
-calls, and `call_with_deadline`, the one helper every port method uses to run a foreign call on a
-blocking thread with the `IN_CALLBACK` guard and the timeout applied. The port behaviours themselves
-— `read_screen`, `take_screenshot`, `perform` — are trait impls and are documented by
-`callbacks/trait_impl.toml`, so this block never repeats them."""
+The composition root calls `new` with the controller, runtime handle, snapshot builder and action
+projection. The adapter stores the timeout budget. Its private `run_foreign` helper applies a
+fresh deadline and an `IN_CALLBACK` guard to each host call. The port methods `read_screen`,
+`take_screenshot` and `perform` are documented in `callbacks/trait_impl.toml`."""
 
 # Section 2: Implementation Type
 [[sections]]
@@ -52,12 +50,8 @@ description = """\
     else, and why the methods live there rather than in a trait. State that an inherent method is \
     never exported and is not part of the port."""
 example = """
-An inherent impl: a constructor and two private helpers, none of them part of a port and none
-exported
-through UniFFI. It exists because the four port methods share one guarded call, and the guard must
-be
-written once: a second copy would be the place a deadline or the `IN_CALLBACK` clear is forgotten.\
-"""
+The constructor and `run_foreign` are inherent methods. The three port methods share the same
+guarded call. Neither helper is exported through UniFFI."""
 
 # Section 3: Foreign Call
 [[sections]]
@@ -68,15 +62,14 @@ type = "text"
 min_words = 25
 description = """\
     How one host call is made: the closure handed to `spawn_blocking`, the marker set around it, \
-    the timeout raced outside it, and what happens to a result that arrives after the deadline. \
+    the shared deadline, and what happens to a result that arrives after the deadline. \
     State that the closure owns what it needs, so nothing borrows across the thread."""
 example = """
-One call is: clone the `Arc<dyn KioskController>`, move it into a `spawn_blocking` closure, set the
-thread-local `IN_CALLBACK` guard inside that closure, call the host method, drop the guard, and
-return the record. Outside the closure the adapter races the join handle against `timeout`; a join
-that loses is left to finish and its result is dropped, which is what makes a late answer harmless.
-The closure
-owns everything it uses, so nothing borrows across the thread boundary."""
+The `spawn_blocking` closure owns a cloned `Arc<dyn KioskController>` and its call arguments.
+It takes the atomic claim, enters `CallbackScope` and checks the deadline immediately before
+calling the host. If the claim was already taken it exits. If the deadline has passed it sends
+`KioskControllerError::TimedOut` and skips the host. Otherwise it sends the host result through
+a single-slot channel. The guard restores `IN_CALLBACK` even on unwind."""
 
 # Section 4: Mapping
 [[sections]]
@@ -105,15 +98,15 @@ required = true
 type = "text"
 min_words = 18
 description = """\
-    How the deadline is applied in this impl: the `Duration` the constructor stored, the race \
-    against the join handle, and the `TimedOut` the adapter returns when it wins. State that the \
-    deadline is applied outside the blocking closure, never inside it."""
+    Explain how the adapter turns a stored duration into a per-call deadline, checks admission \
+    and rejects late results. State what timing out means for a call already in progress."""
 example = """
-The constructor stores `Duration::from_millis(CALLBACK_TIMEOUT_MS)`. Each call races the join handle
-against that duration; when the duration wins the adapter returns `KioskControllerError::TimedOut`
-and drops the receiver, and the blocking closure finishes unobserved. The race runs outside the
-closure,
-because a timeout inside it could not interrupt a host that never returns."""
+`new` stores `DurationMillis::new(CALLBACK_TIMEOUT_MS)`. Each `run_foreign` call sets one
+absolute `Instant` deadline before dispatch. The waiter computes the remaining time inside
+`block_in_place` and checks the deadline again after receiving. On expiry it prevents unclaimed
+work from starting, discards any late result and returns `ActionExecutorError::TimedOut`. The
+task's final check is best effort. The OS may suspend it before host entry, and an ongoing call
+cannot be cancelled."""
 
 # Section 6: Error Handling
 [[sections]]
@@ -123,16 +116,12 @@ required = true
 type = "text"
 min_words = 20
 description = """\
-    What the helpers return on failure, and how a `JoinError` (a panicking host) and a deadline \
-    are turned into an error rather than a panic or a default record. State that the adapter does \
-    not retry a host call itself."""
+    Describe how the helper maps host errors, channel disconnection and timeout to the port's \
+    typed errors. State that the adapter does not retry a host call."""
 example = """
-A host failure returns the host's own `KioskControllerError`, unchanged; a `JoinError` from a
-panicking
-closure becomes `Unexpected { detail }` with a stable code; a lost race becomes `TimedOut`. The
-adapter never returns a default record and does not retry: a retry is the agent's decision, bounded
-by the step
-budget, and a silent second call would double an action on the screen."""
+The adapter maps timely `KioskControllerError` values to `ActionExecutorError` by variant.
+A disconnected channel yields `Unexpected`. An expired wait or a result observed at or after the
+deadline yields `TimedOut`. The adapter never retries a host operation."""
 
 # Section 7: Helper Methods
 [[sections]]
@@ -142,13 +131,11 @@ required = true
 type = "list"
 item_format = "`{helper}()`: {what it isolates and why it is one function}"
 description = """\
-    The private helpers of the impl and the one thing each isolates: the marker guard, the \
-    deadline race, the record mapping. Each takes one `///` line, never a second block."""
+    Name the helper shared by the three port methods and the checks it centralizes. Use a \
+    single `///` line per helper."""
 example = """
-`call_with_deadline()`: the one place the blocking thread, the marker and the deadline are combined
-`with_callback_marker()`: sets `IN_CALLBACK` and clears it in a `Drop` guard, so an unwind cannot
-leave it set `map_device_error()`: maps the five host variants onto the port's error, keeping the
-code stable
+`run_foreign()`: dispatches each host call, scopes `IN_CALLBACK` with `CallbackScope`, and waits
+within the shared deadline
 """
 
 # Section 8: Thread Safety
@@ -159,15 +146,13 @@ required = true
 type = "text"
 min_words = 15
 description = """\
-    Why the impl is safe on the runtime's threads and what it never holds across an await. State \
-    the one shared counter and its ordering, or `None` when the impl is stateless."""
+    Describe the per-call claim, its memory ordering and how the adapter avoids holding a \
+    lock across the host call."""
 example = """
-The impl is stateless apart from the host trait object and the stored `Duration`, so any worker
-thread
-may call it. It holds no lock across an `.await`: the record conversion happens on the caller's side
-before the call and after the join. The C seam's callback registration is the only shared state:
-its table, admission state and in-flight count change only under one lock, and a condition
-variable wakes whoever drains when the last admitted call returns."""
+Each call has its own channel and `Arc<AtomicBool>` claim. The task uses an `AcqRel` swap and
+the waiter stores `true` with `Release` on receive timeout. The blocking thread calls the host
+without holding a lock. The C seam's callback table, admission state and in-flight count change
+under one lock, and the last admitted call wakes any drain waiter."""
 
 # Section 9: Testing Support
 [[sections]]
@@ -177,14 +162,13 @@ required = true
 type = "text"
 min_words = 15
 description = """\
-    How the impl's machinery is tested directly: the constructor, the deadline race, the marker \
+    How the impl is tested directly, including the constructor, the shared deadline, the marker \
     guard's clear-on-unwind, and the error mapping. State which fake makes each case observable."""
 example = """
-The constructor and the guard are tested directly: a `SlowDevice` proves the deadline race returns
-`TimedOut`, a `PanickingDevice` proves a `JoinError` becomes `Unexpected`, and a test that panics
-inside the guard proves `IN_CALLBACK` is cleared on unwind. The mapping is table-tested, one row per
-host
-variant, so a new variant cannot be mapped silently."""
+Use a slow host to check that the constructor's timeout budget limits the wait. Delay the waiter
+to check that it discards both late successes and late errors. A queued call must skip host
+entry after timeout. A panicking fake disconnects the channel and exercises `Unexpected` and
+guard restoration. Check each host error mapping separately."""
 
 # Section 10: Performance Considerations
 [[sections]]
@@ -198,11 +182,9 @@ description = """\
     one mapping. State that a blocking hand-off is not free and why it is still the right choice \
     here."""
 example = """
-Per call: one `Arc` clone, one `spawn_blocking` hand-off, one thread-local guard and one mapping.
-The
-hand-off costs a few microseconds and a blocking thread, which is the price of never blocking the
-runtime's worker; the deadline keeps a slow host from holding that thread longer than
-`CALLBACK_TIMEOUT_MS`. Nothing in the impl allocates beyond the record it returns."""
+Each call clones the controller handle, allocates a claim and a bounded channel, and schedules
+one blocking task. This keeps the host call off runtime workers. `CALLBACK_TIMEOUT_MS` limits the
+wait. A slow host may keep its blocking thread occupied after the waiter returns."""
 
 # Section 11: Generics
 [[sections]]
@@ -226,6 +208,7 @@ path = ".code-generation-config/stack/_cross_target/comment-structures/_stakehol
 
 [guidelines]
 guard_in_a_drop = true
+# The waiter owns recv_timeout. The blocking task checks the same deadline before host entry.
 timeout_outside_the_closure = true
 no_retry_in_the_adapter = true
 one_guarded_call_for_every_port_method = true

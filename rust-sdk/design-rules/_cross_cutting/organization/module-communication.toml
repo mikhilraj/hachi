@@ -136,8 +136,10 @@ in code-structures/rust/modules/_template/application/orchestration/services.tom
 # ============================================================
 [events]
 home = "crates/shared/events/domain/src/events/"
-port = """EventBus, the technical contract in
-crates/shared/events/domain/src/interfaces/technical_contracts/"""
+port = """EventBus is declared in
+crates/shared/events/domain/src/interfaces/technical_contracts/event_bus_contract.rs.
+The authoritative trait is [examples.event_bus] in
+code-structures/rust/modules/_template/domain/interfaces/technical_contracts.toml."""
 adapter = "the broadcast adapter in crates/shared/events/infrastructure/src/adapters/"
 wiring = "src/wiring/events_wiring.rs subscribes every consumer"
 
@@ -149,25 +151,69 @@ kernel, [api] and lower shared types.
 """
 
 bus_shape = """
-// crates/shared/events/domain/src/interfaces/technical_contracts/event_bus.rs
-use shared_kernel_domain::BoxFuture;
+// crates/shared/events/infrastructure/src/adapters/broadcast_event_bus_adapter.rs
+use std::sync::{Arc, Mutex};
 
-pub trait EventBus: Send + Sync {
-    fn publish(&self, event: DomainEvent) -> BoxFuture<'_, Result<(), EventBusError>>;
-    fn subscribe(&self, sink: Arc<dyn EventSink>) -> SubscriptionId;
+use shared_events_domain::errors::EventBusError;
+use shared_events_domain::events::DomainEvent;
+use shared_events_domain::interfaces::technical_contracts::{EventBus, EventSink};
+use shared_events_domain::models::types::identifiers::SubscriptionId;
+use shared_kernel_domain::{BoxFuture, IdFactory};
+
+type Registrations = Vec<(SubscriptionId, Arc<dyn EventSink>)>;
+
+pub struct BroadcastEventBusAdapter<I> {
+    /// Clones share the registrations made by the composition root.
+    sinks: Arc<Mutex<Registrations>>,
+    /// The kernel factory mints one id per registration.
+    ids: Arc<I>,
 }
 
-// The broadcast adapter fans one published event out to every subscriber in registration
-// sequence, on the one sdk runtime. A subscriber never runs under a lock and never blocks the
-// publisher: the adapter hands each event to the subscriber's own channel or dispatch task.
+impl<I> Clone for BroadcastEventBusAdapter<I> {
+    fn clone(&self) -> Self {
+        Self { sinks: Arc::clone(&self.sinks), ids: Arc::clone(&self.ids) }
+    }
+}
+
+impl<I> BroadcastEventBusAdapter<I> {
+    pub fn new(ids: I) -> Self {
+        Self { sinks: Arc::new(Mutex::new(Vec::new())), ids: Arc::new(ids) }
+    }
+}
+
+impl<I: IdFactory> EventBus for BroadcastEventBusAdapter<I> {
+    fn publish(&self, event: DomainEvent) -> BoxFuture<'_, Result<(), EventBusError>> {
+        Box::pin(async move {
+            let sinks = self.sinks.lock().map_err(|_| EventBusError::Unavailable)?.clone();
+            // The lock is released before any queue is touched.
+            let mut result = Ok(());
+            for (_, sink) in sinks {
+                if let Err(error) = sink.enqueue(event.clone()) {
+                    result = Err(error);
+                }
+            }
+            result
+        })
+    }
+
+    fn subscribe(&self, sink: Arc<dyn EventSink>) -> SubscriptionId {
+        let id = SubscriptionId::from_bytes(self.ids.new_id());
+        let mut sinks = self.sinks.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        sinks.push((id, sink));
+        id
+    }
+}
 """
 
 delivery_rules = """
 - Publish after the aggregate has been saved, never before: a subscriber that reacts to a
   StepCompletedEvent must be able to read the step it names.
-- One published event reaches every subscriber exactly once per subscription; the adapter
-  does not retry. A subscriber that must survive a restart writes its own outbox row (the
-  sync module's offline queue owns that concern).
+- Take a snapshot of the subscriptions in registration order and release the lock. Attempt
+  each enqueue once, even when an earlier queue refused the event. Each consumer runs on
+  its own dispatch task on the one sdk runtime. Success means every queue accepted the event.
+- A failed handoff returns EventBusError. The application reports a local device failure and
+  leaves the saved row intact. Never retry the broadcast, as some queues may have accepted it.
+  A subscriber that must survive a restart writes its own outbox row.
 - An event is report-only: it carries what happened, never a request for an outcome. A
   module that needs an answer calls a stage contract, not a publish.
 - A subscription is registered in src/wiring/events_wiring.rs, never in a library
@@ -336,13 +382,26 @@ use shared_events_domain::events::NotificationObservedEvent;
 // ClassifyNotificationHandler's complete generic implementation is in
 // code-structures/rust/modules/_template/application/orchestration/handlers.toml.
 // It accepts NotificationObservedEvent, constructs LendingItem from domain text, saves through
-// LendingItemRepository, then publishes LendingDigestUpdatedEvent through EventBus.
+// LendingItemRepository, then awaits EventBus::publish for LendingDigestUpdatedEvent.
+// It maps a failed handoff to ApplicationError::Device and leaves the saved item intact.
 // It never calls circulation-application or fines-application directly.
 
 ✅ src/wiring/events_wiring.rs registers the lending module and fines on the same event:
 
-bus.subscribe(Arc::new(lending_subscription));
-bus.subscribe(Arc::new(fines_subscription));
+use std::sync::Arc;
+
+use shared_events_domain::interfaces::technical_contracts::{EventBus, EventSink};
+use shared_events_domain::models::types::identifiers::SubscriptionId;
+
+fn subscribe_notifications(
+    bus: &impl EventBus,
+    lending_subscription: impl EventSink + 'static,
+    fines_subscription: impl EventSink + 'static,
+) -> (SubscriptionId, SubscriptionId) {
+    let lending = bus.subscribe(Arc::new(lending_subscription));
+    let fines = bus.subscribe(Arc::new(fines_subscription));
+    (lending, fines)
+}
 """
 
 [local_notes]

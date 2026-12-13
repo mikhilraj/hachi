@@ -118,11 +118,14 @@ plan_gateway = """\
     does not list triggers a confirming pull. An unfenced DeviceStepCancelled applies at once. \
     This fallback applies before the first valid fence even on sequenced backends"""
 report_gateway = """\
-    HttpsGatewayAdapter implements ReportGateway as the one send path for every queued row: it \
-    matches the row's UploadKind to its route (step report, device-step result, audio, telemetry, \
-    consent decision) with no wildcard arm, and sends the row's stored path, body and optional \
-    audio attachment through HttpsBackendClient::post_in_session under the SessionGeneration the \
-    flush read before the row, never through post. A device-step result is one of those rows, so \
+    HttpsGatewayAdapter implements ReportGateway as the one send path for every queued row. \
+    A match on UploadKind with no wildcard selects the PATH_* template and body format. Before any \
+    client call, the stored path must match that template exactly, with only {step_id} in \
+    PATH_DEVICE_STEP_RESULT replaced by a canonical hyphenated PlanStepId. A mismatch returns \
+    Rejected with ERR_VALIDATION_FAILED without sending. The adapter passes the template and \
+    checked concrete path separately, with the body and optional audio attachment, through \
+    HttpsBackendClient::post_in_session under the SessionGeneration the flush read before the \
+    row, never through post. A device-step result is one of those rows, so \
     no PlanGateway method and no MembersGateway consent method sends a queued upload. Every 2xx \
     must decode as ApiResponse with status Success and no error. Step reports, device-step \
     results and telemetry have no data. The audio and consent examples require RecordingResponse \
@@ -169,20 +172,20 @@ unauthenticated routes clear nothing. On PATH_SESSION_VERIFY there is no token t
 same 401 arrives as GatewayError::CodeRefused (registry code UNAUTHENTICATED): the host asks for
 the code again or starts a new login, never re-runs login by itself. On 426 the client returns
 UpdateRequired (APP_UPDATE_REQUIRED) or ProtocolMismatch (anything else), never retried, and the
-adapter only maps the error; a final 429 becomes Rejected { code, retry_after_s } with that
-response's own code (RATE_LIMITED when it names no registered one) and retry_after_s from
-Retry-After. An unregistered body code, or one registered for another HTTP status, is
-MalformedResponse (BACKEND_UNAVAILABLE at the application edge); a non-503 5xx and a non-JSON
-error body are Unavailable.
+adapter only maps the error. A final 429 becomes Rejected with the response's registered 429
+code, defaulting to RATE_LIMITED for a missing or unregistered code. A device-only code or one
+registered for a different status yields MalformedResponse (BACKEND_UNAVAILABLE at the application
+edge). Both variants preserve the 429's Retry-After in retry_after_s. For other ordinary 4xx
+responses an unregistered code is MalformedResponse and a non-JSON error body is Unavailable.
+A non-503 5xx is Unavailable.
 """
 timeout_and_retry = """
-The client owns the timeout and retries every idempotency-keyed call with jittered backoff on
-429, 503 and connection loss, always with the same key, under MAX_ATTEMPTS and RETRY_BUDGET_MS;
-the whole call, retries included, stays inside HTTP_TIMEOUT_MS or the re-exported
-DECISION_TIMEOUT_MS plus its connect margin. A final 429 is Rejected { code, retry_after_s } with
-that response's registered 429 code (RATE_LIMITED as the fallback), a final 503 or connection loss
-is Unavailable. The offline queue then schedules
-its own retry of the item across flushes and honours the retry_after_s. An adapter never loops a
+The client owns the timeout and retries eligible idempotency-keyed calls with jittered backoff on
+a retryable 429, 503 or connection loss, using the same key under MAX_ATTEMPTS and RETRY_BUDGET_MS.
+The whole call, retries included, stays inside HTTP_TIMEOUT_MS or the re-exported
+DECISION_TIMEOUT_MS plus its connect margin. The queue honours retry_after_s for both Rejected
+and MalformedResponse on a final 429. A final 503 or connection loss is Unavailable. The offline
+queue schedules its own retry of the item across flushes. An adapter never loops a
 request itself. The five credential-response routes (PATH_SESSION_COMPANION_TOKENS,
 PATH_DEVICE_AUTHORIZATIONS, PATH_SESSION_VERIFY, PATH_SESSION_COMPANION and the consuming
 PATH_DEVICE_AUTHORIZATION_TOKEN poll) are never resent under the same key, because a repeat

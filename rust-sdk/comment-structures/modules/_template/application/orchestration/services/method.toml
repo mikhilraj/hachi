@@ -56,8 +56,8 @@ description = """\
 example = """
 - `run: &mut CirculationRun`: the run to advance; the caller owns it for the duration, so no second
   loop can hold the same run
-- `goal: &GoalText`: the validated goal the decision request carries; it is redacted before any
-  outline leaves the device
+- `binding: StepBinding` carries the admitted task, plan, step and attempt. It must match the run.
+- `build_request: &B` builds the decision input from the observed step and the run on a route miss.
 - The method takes the aggregate by mutable reference rather than by value, so a parked run stays
   available to `resume`
 """
@@ -118,9 +118,8 @@ example = """
   an error
 - `policy.evaluate(&action, &context)`: sync and infallible, after a route or decision supplies
   the action
-- `routes.next_step(scope, position, fingerprint)`: once per iteration; a miss falls through to
-  the decision
-  tier
+- `routes.next_step(scope, position, fingerprint)` uses the scope derived from the binding
+  when there is a step id and no approved action to replay
 - `decisions.decide(&request)`: only on a route miss, under DECISION_TIMEOUT_MS and the retry bound
 - `observer.on_step_finished(..)`: after the step is recorded, never before, so the report matches
   the store
@@ -149,15 +148,13 @@ name = "Input Validation"
 required = true
 type = "text"
 allow_none = true
-none_meaning = "None - the run and the goal are typed and already validated."
-description = "What the method checks itself: only its own state, never the caller's input."
+none_meaning = "None - no additional checks are needed."
+description = "Which inputs must agree with the aggregate before the method can proceed."
 example = """
-Checks its own state and nothing else: that the run is still Running and that the budget is not
-exhausted. It does not re-validate the goal, the snapshot or the action, because GoalText,
-ScreenSnapshot and ResolvedAction can only exist in a valid state, and the outline's caps were
-enforced
-by OutlineBuilder. A snapshot that violates a cap is a bug in the mapper, not a caller error, and is
-reported as an internal failure rather than a validation one."""
+Compare the admitted StepBinding with run.binding() before observing the screen. Any difference
+in task, plan, step or attempt returns ApplicationError::Validation. A legacy binding matches
+only another legacy binding for the same task. Each iteration checks the status and remaining
+budget before reading the screen."""
 
 # Section 8: Return Value
 [[sections]]
@@ -289,12 +286,9 @@ type = "list"
 item_prefix = "- "
 description = "Who calls the method and when; the resume path and the single-step path."
 example = """
-- StartRunHandler calls it once after consent and the run load
-- DecideApprovalHandler calls `resume` after the backend acknowledged the decision
-- The facade's `start_run` reaches it through StartRunHandler, not directly
+- The device-step executor passes the binding from the admitted ExecuteDeviceStepCommand
+- After acknowledgement, the caller passes the same binding to `resume`
 - A unit test calls it with a fixture run and scripted doubles
-- ExecuteStepHandler calls it for one iteration through the same loop's step path, so the order is
-  not duplicated
 """
 
 # Section 15: Examples
@@ -306,9 +300,10 @@ type = "code"
 description = "A short illustration with a fixture run and synthetic values."
 example = """
 ```rust
-let budget = StepBudget::new(12)?;
-let mut run = CirculationRun::new(run_id, loan_id, budget, placeholders, now);
-let status = service.run(&mut run, &scope, &build_request).await?;
+let binding = command.binding();
+let mut run = CirculationRun::with_binding(run_id, binding, command.budget, placeholders, now);
+runs.save(&run).await?;
+let status = service.run(&mut run, binding, &build_request).await?;
 assert!(matches!(status.status, RunStatus::Done | RunStatus::AwaitingApproval));
 ```
 """
@@ -324,13 +319,8 @@ description = """\
     The method's visibility and why: pub for a method the facade or a handler calls, private for \
     a helper only the loop uses."""
 example = """
-`pub` for `run` and `resume`: StartRunHandler, DecideApprovalHandler and the facade's blanket impl
-call
-them, and they are the service's use-case surface. The helpers (`decide`, `observe`) are private:
-only
-the loop calls them, and a test exercises them through `run`. A `pub(crate)` method is used only
-when a
-sibling module in the same crate needs it, which no method here does."""
+Both `run` and `resume` are public so the executor can start or continue the loop with the
+admitted binding and the same request builder."""
 
 # Section 17: Panics
 [[sections]]
@@ -358,7 +348,7 @@ type = "text"
 allow_none = true
 none_meaning = "No method-level generic parameters - the struct's parameters apply."
 description = "Generic parameters of the method, or 'None'."
-example = "None"
+example = "`B` is a Sync function from &StepContext and &CirculationRun to Result<DecisionRequest, ApplicationError>."
 
 # Section 19: Lifetimes
 [[sections]]
