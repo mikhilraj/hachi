@@ -146,8 +146,8 @@ status becomes deleted), and one helper, `map_sqlx_error`, turns every sqlx erro
 technical-free RepositoryError.
 
 Ownership (L-138): every client-route read or write takes the principal's UserId and filters by it
-in the query (owner_id), the create-user phone-hash lookup included
-(find_by_phone_hash_for_owner). A row the caller does not own matches no row and is reported as
+in the query (owner_id), including the phone-hash lookup inside save_user_with_claim.
+A row the caller does not own matches no row and a write targeting it is reported as
 RepositoryError::NotFound { resource: NotFoundResource::User }; a loan, approval or recording
 repository passes its own NotFoundResource variant, and presentation answers that resource's 404
 code. It is never Forbidden. Only find_by_phone_hash, the unauthenticated login lookup, has no
@@ -161,10 +161,11 @@ Implements: UserRepository trait from crates/user/domain/src/interfaces/reposito
 user_domain::interfaces::repositories::UserRepository)
 
 Technical Details:
-Database: PostgreSQL, one users table
+Database: PostgreSQL, users and the idempotency_keys row for authenticated registrations
 Connection Pool: shared_persistence_infrastructure::sqlx::PgPool, created by
 DatabaseConnectionFactory
-Transaction Isolation: Read Committed (the PostgreSQL default); one implicit transaction each
+Transaction Isolation: Read Committed (the PostgreSQL default). The registration lookup runs in
+a new statement after the insert so it can see a concurrent winner.
 Schema: users keyed by id, with owner_id, a phone_hash unique among live rows (a partial unique
 index WHERE status != 'deleted', so a deleted user frees its phone hash) and held only as the
 canonical 64 lowercase hex digits (the users_phone_hash_canonical CHECK, after migration 1114
@@ -183,17 +184,16 @@ Performance Considerations:
   (`INSERT ... ON CONFLICT (phone_hash) WHERE status != 'deleted' DO NOTHING`) vs `version > 0`
   (owner-scoped optimistic `UPDATE`, with an `EXISTS` check only on 0 affected rows to
   distinguish Conflict from NotFound)
-- User creation is an upsert keyed by phone_hash among live rows: `save` maps a zero-row insert
-  to RepositoryError::Conflict (it returns `()`, not a User), and handle_create_user re-fetches the
-  winning row with find_by_phone_hash_for_owner, so the caller's own race never surfaces Conflict
-  and another owner's row is never returned
+- `save_user_with_claim` resolves the live row by phone hash and owner after the insert, then
+  records that row's id on the live claim before commit. The same owner always gets the stored
+  winner, even when the insert affected zero rows
 - `list` pages with a keyset cursor (id > after_id) and LIMIT, never OFFSET; the optional status
   predicate applies before the LIMIT
 
 Error Handling: `map_sqlx_error` is the single place where a sqlx error becomes the port
 error: RowNotFound → NotFound, a unique violation → Conflict, everything else → Unavailable
-(the phone_hash creation race never raises one: ON CONFLICT DO NOTHING turns it into a zero-row
-insert that `save` reports as Conflict for handle_create_user to re-fetch).
+(ON CONFLICT DO NOTHING absorbs the phone_hash creation race). A failed fence returns
+Unavailable and rolls back any insert.
 It logs only the operation and the mapped error kind through shared_observability_infrastructure
 (infrastructure/repositories.toml secret_never_logged): the driver's error text, which can carry
 database-provided values, never reaches a log field or the variant. A zero-row optimistic update
@@ -208,6 +208,7 @@ Methods:
 `find_by_id`: Loads one owner's user that is not deleted, by id (trait method)
 `find_by_phone_hash`: Loads a user that is not deleted, by phone hash, for login only
 `find_by_phone_hash_for_owner`: Loads one owner's user that is not deleted, by phone hash
+`save_user_with_claim`: Registers a user and records the persisted id in the same transaction
 `save`: Inserts or updates one owner's user with an optimistic version check (trait method)
 `delete`: Soft-deletes one owner's user by setting its status (trait method)
 `list`: Loads one cursor page of one owner's users, by id, optionally in one status
@@ -231,15 +232,13 @@ pub struct PostgresUserRepository {
 }
 
 /*
-Description: Inherent constructor of PostgresUserRepository. It only stores the connection
-pool that the composition root created with DatabaseConnectionFactory and injected; no query
-runs and no connection is taken, so construction is infallible. The persistence operations
-live in the UserRepository implementation below, and the error mapping in the private
-`map_sqlx_error` helper of this file.
+Description: Inherent constructor of PostgresUserRepository and the shared insert helper.
+The constructor stores the pool supplied by the composition root without opening a connection.
 
-Database Operations: None at construction; the UserRepository methods run the queries
+Database Operations: insert_in inserts one row unless a live user holds the phone hash.
 
-Transaction Management: None - the constructor runs no statement
+Transaction Management: insert_in runs on the caller's transaction for registration or
+directly on the pool for a single-statement save.
 
 Data Mapping Strategy: None - the constructor maps nothing; the trait methods map through
 UserModel
@@ -247,16 +246,17 @@ UserModel
 Connection Management: The injected PgPool is stored as is; it is reference-counted, so the
 repository shares one pool with every other holder.
 
-Error Translation: None - the constructor cannot fail
+Error Translation: The constructor is infallible. insert_in uses map_sqlx_error.
 
 Performance Optimizations:
 - The pool is shared, never created per repository
 
 Methods Overview:
 `new`: Stores the injected connection pool
+`insert_in`: Writes the candidate and returns the affected row count.
 
-Generics: None
-Lifetimes: None
+Generics: insert_in accepts a PostgreSQL executor.
+Lifetimes: 'e is the executor borrow.
 
 Created_on: 29th-Sep-2026
 Created_by: Rusty
@@ -322,6 +322,34 @@ impl PostgresUserRepository {
     pub fn new(pool: PgPool) -> Self {
         Self { pool }
     }
+
+    /// A zero-row insert means a live account holds the hash. The caller decides whether
+    /// to resolve that account in this transaction or to report a plain save conflict.
+    async fn insert_in<'e>(
+        executor: impl sqlx::PgExecutor<'e>,
+        model: &UserModel,
+    ) -> Result<u64, RepositoryError> {
+        let result = sqlx::query(
+            r#"
+            INSERT INTO users (id, owner_id, phone_hash, name, status, version,
+                               created_at_ms, updated_at_ms)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+            ON CONFLICT (phone_hash) WHERE status != 'deleted' DO NOTHING
+            "#,
+        )
+        .bind(model.id)
+        .bind(model.owner_id)
+        .bind(&model.phone_hash)
+        .bind(&model.name)
+        .bind(&model.status)
+        .bind(model.version)
+        .bind(model.created_at_ms)
+        .bind(model.updated_at_ms)
+        .execute(executor)
+        .await
+        .map_err(|e| map_sqlx_error("save_insert", e))?;
+        Ok(result.rows_affected())
+    }
 }
 
 /// The single place where sqlx errors become the port error.
@@ -348,8 +376,8 @@ fn db_id(bytes: &[u8; 16]) -> shared_id_infrastructure::Uuid {
 }
 
 /*
-Description: Implementation of the UserRepository trait for PostgreSQL. Each method runs one
-statement through sqlx (via shared_persistence_infrastructure) with bound parameters, reads rows
+Description: Implementation of the UserRepository trait for PostgreSQL. It runs statements
+through sqlx (via shared_persistence_infrastructure) with bound parameters, reads rows
 into UserModel and rebuilds the aggregate with UserModel::to_domain, and sends every sqlx error
 through `map_sqlx_error`. A status filter hides deleted users and an owner_id filter enforces
 ownership (L-138). The methods are async fns in the trait impl (RPITIT), with no async-trait crate.
@@ -357,11 +385,9 @@ ownership (L-138). The methods are async fns in the trait impl (RPITIT), with no
 Database Operations:
 - SELECT by id and owner_id, by phone_hash and owner_id, or by phone_hash alone for login,
   excluding deleted users
-- `save` branches on version: for new users (`version == 0`),
-  `INSERT ... ON CONFLICT (phone_hash) WHERE status != 'deleted' DO NOTHING` turns a phone hash a
-  live user holds into a zero-row insert, which `save` returns as RepositoryError::Conflict for
-  handle_create_user to re-fetch within the caller's own users; a deleted user's phone hash
-  conflicts with nothing. For existing users (`version > 0`), `UPDATE users ... WHERE id = $1 AND
+- `save_user_with_claim` and plain `save` share the version-zero insert. The partial index
+  excludes deleted rows. Registration locks the live owned result and records its actual id,
+  including on a zero-row insert. For existing users (`version > 0`), `UPDATE users ... WHERE id = $1 AND
   owner_id = $2 AND version = $8 AND status != 'deleted'` enforces L-138 ownership and optimistic
   locking, followed by an `EXISTS` probe when 0 rows match
 - UPDATE of the status (`AND status != 'deleted'`), as the soft delete, filtered by owner_id;
@@ -370,7 +396,8 @@ Database Operations:
   owner's page
 - SELECT COUNT(*) of one owner's users that are not deleted
 
-Transaction Management: Every read/delete/insert is a single implicit PostgreSQL transaction.
+Transaction Management: Authenticated registration commits the insert, owner-scoped lookup and
+claim marker in one transaction. An expired, replaced or already used fence aborts the write.
 Optimistic locking keeps concurrent writers apart on updates (`version > 0`): the `UPDATE` only
 matches a live row whose stored version is one below the new one (`version = $8`) and whose
 owner_id matches the principal; when 0 rows are affected, an `EXISTS` lookup on `(id, owner_id)`
@@ -380,16 +407,15 @@ Data Mapping Strategy: UserModel is the intermediate representation: UserModel::
 writes, bound column by column, and the hand-written FromRow plus UserModel::to_domain for
 reads, whose failure is already RepositoryError::Unavailable; page_size is cast to BIGINT.
 
-Connection Management: Every statement acquires a connection from the shared PgPool and
-returns it when it completes; an exhausted pool surfaces as PoolTimedOut, which maps to
-Unavailable.
+Connection Management: A transaction uses one pooled connection throughout. PoolTimedOut maps
+to Unavailable.
 
 Error Translation:
 - sqlx::Error::RowNotFound → RepositoryError::NotFound { resource: NotFoundResource::User }
 - sqlx::Error::Database (unique violation) → RepositoryError::Conflict
-- Zero rows affected by the `save` insert (a live user holds the phone_hash) →
-  RepositoryError::Conflict, which handle_create_user answers by re-fetching the user within the
-  caller's own users
+- Zero-row plain `save` insert → RepositoryError::Conflict. Authenticated registration instead
+  resolves the stored user, or returns None if another owner holds the hash
+- Zero-row claim update → RepositoryError::Unavailable
 - A version that does not fit the BIGINT column → RepositoryError::Unavailable from
   UserModel::from_domain, before any statement runs
 - Any other sqlx::Error (pool timeout, I/O, decode) → RepositoryError::Unavailable
@@ -400,8 +426,7 @@ Error Translation:
 - Zero rows updated by `delete` → RepositoryError::NotFound { resource: NotFoundResource::User }
 
 Performance Optimizations:
-- Single statement on the hot path (`version == 0` insert or `version > 0` optimistic `UPDATE`); the
-  `EXISTS` disambiguation query runs only when an update affects 0 rows
+- The `EXISTS` disambiguation query runs only when an optimistic update affects 0 rows
 - Bound parameters let PostgreSQL reuse statement plans
 - Only the listed columns are selected
 - The keyset page uses the id index and never scans or counts the rows before it
@@ -411,6 +436,7 @@ Methods Overview:
 `find_by_phone_hash`: SELECT by phone_hash for login, `None` when absent or deleted
 `find_by_phone_hash_for_owner`: SELECT by phone_hash and owner_id, `None` when absent, deleted or
   another owner's
+`save_user_with_claim`: Insert if absent, lock the owner's live result and fence its marker
 `save`: Phone-hash insert (`version == 0`, `ON CONFLICT (phone_hash) WHERE status != 'deleted'
   DO NOTHING`) or owner-scoped optimistic `UPDATE` (`version > 0`, `EXISTS` check on 0 rows)
 `delete`: Soft delete filtered by owner_id; NotFound when no row matched
@@ -490,38 +516,72 @@ impl UserRepository for PostgresUserRepository {
         row.map(|model| model.to_domain()).transpose()
     }
 
-    /// The one write method: for a new phone-OTP account (version == 0), inserts with
-    /// ON CONFLICT (phone_hash) WHERE status != 'deleted' DO NOTHING and returns
-    /// RepositoryError::Conflict when 0 rows are affected, so the caller re-fetches the live
-    /// user within its own users (avoiding phantom ids); a deleted user's phone hash conflicts
-    /// with nothing. For an existing account (version > 0), performs an owner-scoped optimistic
-    /// update (L-138); a version beyond the BIGINT range fails before any statement runs.
+    /// The authenticated POST commits only the persisted, owned id. Dropping the transaction
+    /// on any early return rolls back the insert and the marker together.
+    async fn save_user_with_claim(
+        &self,
+        claim_id: i64,
+        owner: UserId,
+        user: &User,
+    ) -> Result<Option<User>, RepositoryError> {
+        let model = UserModel::from_domain(owner, user)?;
+        if model.version != 0 {
+            return Err(RepositoryError::Conflict);
+        }
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| map_sqlx_error("register_begin", e))?;
+        Self::insert_in(&mut *tx, &model).await?;
+
+        // At READ COMMITTED a new statement sees a concurrent winner the INSERT waited for.
+        // Lock the owned row through commit, including when this request inserted it.
+        let stored = sqlx::query_as::<_, UserModel>(
+            r#"
+            SELECT id, owner_id, phone_hash, name, status, version, created_at_ms, updated_at_ms
+            FROM users
+            WHERE phone_hash = $1 AND owner_id = $2 AND status != 'deleted'
+            FOR SHARE
+            "#,
+        )
+        .bind(&model.phone_hash)
+        .bind(model.owner_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| map_sqlx_error("register_lookup", e))?;
+        let Some(stored) = stored else {
+            return Ok(None);
+        };
+        let result = stored.to_domain()?;
+
+        // Fence after any wait on the user row. A reclaim, expiry or previous commit aborts
+        // this transaction even if our insert succeeded.
+        let fenced = sqlx::query(
+            "UPDATE idempotency_keys SET committed_resource_id = $2
+             WHERE claim_id = $1 AND status_code IS NULL AND committed_resource_id IS NULL
+               AND lease_expires_at > clock_timestamp()",
+        )
+        .bind(claim_id)
+        .bind(stored.id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| map_sqlx_error("register_claim", e))?;
+        if fenced.rows_affected() != 1 {
+            return Err(RepositoryError::Unavailable);
+        }
+        tx.commit()
+            .await
+            .map_err(|e| map_sqlx_error("register_commit", e))?;
+        Ok(Some(result))
+    }
+
+    /// Ordinary aggregate save. Authenticated registration always uses save_user_with_claim.
     async fn save(&self, owner: UserId, user: &User) -> Result<(), RepositoryError> {
         let model = UserModel::from_domain(owner, user)?;
 
         if model.version == 0 {
-            let rows_affected = sqlx::query(
-                r#"
-                INSERT INTO users (id, owner_id, phone_hash, name, status, version,
-                                   created_at_ms, updated_at_ms)
-                VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-                ON CONFLICT (phone_hash) WHERE status != 'deleted' DO NOTHING
-                "#,
-            )
-            .bind(model.id)
-            .bind(model.owner_id)
-            .bind(&model.phone_hash)
-            .bind(&model.name)
-            .bind(&model.status)
-            .bind(model.version)
-            .bind(model.created_at_ms)
-            .bind(model.updated_at_ms)
-            .execute(&self.pool)
-            .await
-            .map_err(|e| map_sqlx_error("save_insert", e))?
-            .rows_affected();
-
-            if rows_affected == 0 {
+            if Self::insert_in(&self.pool, &model).await? == 0 {
                 return Err(RepositoryError::Conflict);
             }
             return Ok(());

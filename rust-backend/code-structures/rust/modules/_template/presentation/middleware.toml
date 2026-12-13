@@ -1431,9 +1431,9 @@ impl RateLimitMiddleware {
         request: Request,
     ) -> Result<(Request, Option<[u8; 32]>), ApiError> {
         let (parts, body) = request.into_parts();
-        let bytes = to_bytes(body, MAX_JSON_BODY_BYTES).await.map_err(|_| {
-            ApiError::PayloadTooLarge(u64::try_from(MAX_JSON_BODY_BYTES).unwrap_or(u64::MAX))
-        })?;
+        let bytes = to_bytes(body, MAX_JSON_BODY_BYTES)
+            .await
+            .map_err(|error| ApiError::from_body_read(error, MAX_JSON_BODY_BYTES))?;
         let hash = std::str::from_utf8(&bytes)
             .ok()
             .and_then(|text| from_json::<DeviceTokenRequest>(text).ok())
@@ -1463,7 +1463,8 @@ Parameters:
 `next`: the rest of the middleware chain and the handler
 
 Returns: Ok with the response of the chain, or Err(ApiError::TooManyRequests),
-Err(ApiError::PayloadTooLarge) for a poll body over MAX_JSON_BODY_BYTES, or
+Err(ApiError::PayloadTooLarge) for a poll body over MAX_JSON_BODY_BYTES,
+Err(ApiError::Validation) for a poll body that cannot be read, or
 Err(ApiError::InternalServerError) when ConnectInfo is not wired.
 
 Errors: Err(ApiError::TooManyRequests { retry_after_s }) once a bucket of the request is over its
@@ -1656,6 +1657,7 @@ use shared_api_application::constants::{
     PATH_STEPS_DECIDE,
 };
 use shared_async_application::{RaceOutcome, TaskSpawner, TickerFactory, race};
+pub use shared_common_application::ports::ReplayPolicy;
 use shared_common_application::ports::{ClaimWrite, IdempotencyClaim, IdempotencyStore};
 use shared_crypto_application::Hasher;
 use shared_identity_application::dtos::{DeviceId, Principal};
@@ -1673,18 +1675,6 @@ use crate::constants::server_constants::{
     MULTIPART_FORM_DATA,
 };
 use crate::responses::errors::ApiError;
-
-/// Whether a route group's answers may be replayed (_cross_target wire-contract.toml
-/// [idempotency] credential_responses).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ReplayPolicy {
-    /// The same key and body replay the stored answer
-    Replay,
-    /// A route that answers with a one-time credential: no copy is kept, and the same key and
-    /// body answer 409 IDEMPOTENCY_CONFLICT once the first request answered, as another body
-    /// does; while the first request still runs, a retry is retryable (503)
-    NoCopy,
-}
 
 /// The state of idempotency_middleware: the record store, the hasher of the request fingerprint,
 /// the spawner for settlement, the ticker that renews the running claim's lease and
@@ -1754,16 +1744,17 @@ pub async fn idempotency_middleware(
     // covers the route path and the body, so another route or body under the key is a conflict
     let (parts, body) = request.into_parts();
     let limit = body_limit(&parts);
-    let bytes = to_bytes(body, limit).await.map_err(|_| {
-        ApiError::PayloadTooLarge(u64::try_from(limit).unwrap_or(u64::MAX))
-    })?;
+    let bytes = to_bytes(body, limit)
+        .await
+        .map_err(|error| ApiError::from_body_read(error, limit))?;
     let route = state.hasher.sha256(parts.uri.path().as_bytes());
     let body_hash = state.hasher.sha256(&[route.as_slice(), &bytes].concat());
 
     let unavailable = |_| ApiError::ServiceUnavailable {
         code: ERR_BACKEND_UNAVAILABLE,
     };
-    let claim = state.store.claim(device, &key, body_hash).await;
+    // The store must know the route policy before granting a recovery lease.
+    let claim = state.store.claim(device, &key, body_hash, state.policy).await;
     let claim = match claim.map_err(unavailable)? {
         IdempotencyClaim::Claimed(claim) => claim,
         IdempotencyClaim::InFlight => {
@@ -1784,13 +1775,6 @@ pub async fn idempotency_middleware(
             });
         }
     };
-
-    // A committed credential cannot be minted again, even if its first response was lost.
-    if state.policy == ReplayPolicy::NoCopy && claim.committed_resource_id.is_some() {
-        return Err(ApiError::Conflict {
-            code: ERR_IDEMPOTENCY_CONFLICT,
-        });
-    }
 
     // Only settlement is detached from the client. The handler belongs to that task.
     let mut request = Request::from_parts(parts, Body::from(bytes));
@@ -1818,23 +1802,24 @@ async fn settle(
     let unavailable = || ApiError::ServiceUnavailable {
         code: ERR_BACKEND_UNAVAILABLE,
     }.into_response();
-    let mut running = Box::pin(next.run(request));
-    let mut renewals = state
-        .tickers
-        .every(Duration::from_secs(IDEMPOTENCY_LEASE_RENEW_SECONDS));
-    let response = loop {
-        match race(&mut running, renewals.tick()).await {
-            RaceOutcome::First(response) => break response,
-            RaceOutcome::Second(()) => match state.store.renew(device, &key, claim_id).await {
+    // Race the entire renewal loop against the handler. A renewal can wait for the
+    // claim row locked by the handler's transaction, which must keep running to commit.
+    let renew_until_lost = async {
+        let mut renewals = state
+            .tickers
+            .every(Duration::from_secs(IDEMPOTENCY_LEASE_RENEW_SECONDS));
+        loop {
+            renewals.tick().await;
+            match state.store.renew(device, &key, claim_id).await {
                 Ok(ClaimWrite::Written) => continue,
-                Ok(ClaimWrite::Lost) | Err(_) => {
-                    // Cancel the handler. A transaction already sent to the database is also
-                    // fenced by claim_id and writes its resource id in the same commit.
-                    drop(running);
-                    return unavailable();
-                }
-            },
+                Ok(ClaimWrite::Lost) | Err(_) => return,
+            }
         }
+    };
+    let response = match race(renew_until_lost, next.run(request)).await {
+        // The losing future is dropped immediately. Any write already sent is fenced.
+        RaceOutcome::First(()) => return unavailable(),
+        RaceOutcome::Second(response) => response,
     };
 
     if is_transient(response.status()) {

@@ -98,12 +98,13 @@ use std::sync::Arc;
 
 use shared_api_presentation::constants::{PATH_HEALTH, PATH_USER, PATH_USERS};
 use shared_api_presentation::responses::{ApiResponse, HealthResponse};
+use shared_common_application::ports::MutationClaim;
 use shared_id_application::IdFactory;
 use shared_time_application::Clock;
 use shared_web_presentation::axum::extract::rejection::{JsonRejection, QueryRejection};
 use shared_web_presentation::axum::extract::{Path, Query, State};
 use shared_web_presentation::axum::middleware::from_fn_with_state;
-use shared_web_presentation::axum::{Json, Router, http::StatusCode, routing};
+use shared_web_presentation::axum::{Extension, Json, Router, http::StatusCode, routing};
 use user_application::ports::UserRepository;
 
 use crate::constants::server_constants::READINESS_CHECK_PATH;
@@ -294,14 +295,14 @@ where
 }
 
 /*
-Description: Handles POST PATH_USERS: takes the AppState, the authenticated principal (L-138) and
-the CreateUserRequest body as axum's Result extractor, turns a body that does not decode into
-ApiError with ?, and forwards the principal and decoded body to UserController::create_user, which
-converts it, calls the application service and answers 201 Created with the user.
+Description: Handles POST PATH_USERS. Extracts the authenticated principal (L-138) and the
+middleware's claim before decoding the CreateUserRequest body. Forwards all three values to
+UserController::create_user, which calls the service and answers 201 Created with the user.
 
 Parameters:
 `state` - the AppState, extracted with State; its user_controller serves the request
 `user` - the AuthenticatedUser extracted from the verified bearer session; supplies owner_id (L-138)
+`claim` - trusted MutationClaim installed by idempotency_middleware for this authenticated POST
 `body` - the request body as Result<Json<CreateUserRequest>, JsonRejection>; a body that is not
   JSON of that shape, or is over the route's DefaultBodyLimit, leaves through ApiError's
   From<JsonRejection> as 400 VALIDATION_FAILED or 413 PAYLOAD_TOO_LARGE in the error envelope
@@ -314,7 +315,7 @@ BadRequest (400) for another broken rule and ServiceUnavailable (503) when the u
 be reached (phone-OTP user creation is an upsert keyed by phone_hash, so duplicates never answer
 409 Conflict).
 
-Side Effects: None of its own; the controller's service call stores or upserts the user.
+Side Effects: The service records the resulting user id in the same transaction as any insert.
 
 Generics: R: UserRepository, I: IdFactory, C: Clock - the AppState's parameters, fixed by the
 composition root to the concrete adapters
@@ -332,6 +333,7 @@ Related_tickets: N/A
 pub async fn create_user_handler<R, I, C>(
     State(state): State<AppState<R, I, C>>,
     user: AuthenticatedUser,
+    Extension(claim): Extension<MutationClaim>,
     body: Result<Json<CreateUserRequest>, JsonRejection>,
 ) -> Result<(StatusCode, Json<ApiResponse<CreateUserResponse>>), ApiError>
 where
@@ -339,7 +341,7 @@ where
     I: IdFactory,
     C: Clock,
 {
-    state.user_controller.create_user(user, body?).await
+    state.user_controller.create_user(user, claim, body?).await
 }
 
 /*
@@ -691,8 +693,8 @@ where
 {
     // The last layer added runs first: the bearer check, then the per-user limiter, which reads
     // the Principal the check inserted, then the idempotency check, which scopes every
-    // authenticated POST's key to that Principal's device. All wrap the user routes only; the
-    // probes stay outside.
+    // authenticated POST's key to that Principal's device and supplies the MutationClaim
+    // extracted by create_user_handler. The probes stay outside these layers.
     let authenticated = user_routes(state)
         .layer(from_fn_with_state(idempotency, idempotency_middleware))
         .layer(from_fn_with_state(rate_limit, rate_limit_middleware))

@@ -475,7 +475,7 @@ pub trait CachePort: Send + Sync {
     ) -> impl std::future::Future<Output = Result<bool, RepositoryError>> + Send;
 }
 
-use crate::models::types::identifiers::EventId;
+use shared_events_domain::models::types::identifiers::EventId;
 
 /*
 Description: Technical contract for publishing domain events to a message broker or event bus.
@@ -1067,8 +1067,8 @@ idempotency_store_port_example = """
 // the hooks routes) are outside this port: they carry no Principal to key a record on and are
 // protected by their rate limits, single-use credentials and provider delivery ids. Object-safe
 // (BoxFuture) because IdempotencyMiddleware holds it as Arc<dyn IdempotencyStore>;
-// shared_common_application::ports re-exports the port, ClaimWrite, IdempotencyClaim and
-// MutationClaim for presentation and application commands.
+// shared_common_application::ports re-exports the port, ClaimWrite, IdempotencyClaim,
+// MutationClaim and ReplayPolicy for presentation and application commands.
 use shared_kernel_domain::{BoxFuture, DeviceId};
 
 use crate::errors::RepositoryError;
@@ -1092,6 +1092,15 @@ pub struct MutationClaim {
     pub committed_resource_id: Option<[u8; 16]>,
 }
 
+/// How to handle the result of a committed operation on retry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReplayPolicy {
+    /// Keep the answer and recover an unfinished response by resource id.
+    Replay,
+    /// Keep no credential bytes. A committed operation consumes the key for the window.
+    NoCopy,
+}
+
 /// What claiming a key finds.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IdempotencyClaim {
@@ -1103,7 +1112,7 @@ pub enum IdempotencyClaim {
     /// The same key with the same body is still running under a live lease: the middleware
     /// answers a retryable status, never a conflict
     InFlight,
-    /// The key is held by a different body (a different route included)
+    /// A different fingerprint or a consumed one-time credential.
     Conflict,
 }
 
@@ -1111,12 +1120,14 @@ pub trait IdempotencyStore: Send + Sync {
     /// Claims (device, key) for body_hash in one atomic statement, so of two concurrent requests
     /// with one key only one runs; otherwise reports what the key holds. The claim carries a
     /// fresh claim_id that fences every later write: only its owner may renew, complete or
-    /// release the record.
+    /// release the record. A live attempt stays InFlight. Within the window an expired
+    /// committed NoCopy attempt returns Conflict without granting another lease.
     fn claim<'a>(
         &'a self,
         device: DeviceId,
         key: &'a str,
         body_hash: [u8; 32],
+        policy: ReplayPolicy,
     ) -> BoxFuture<'a, Result<IdempotencyClaim, RepositoryError>>;
 
     /// Extends the lease of a claim that is still running, so a request slower than one lease

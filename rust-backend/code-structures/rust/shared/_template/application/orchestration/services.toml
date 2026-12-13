@@ -168,9 +168,9 @@ returned UserId when one more came back, (4) maps each user to a UserListItemDto
 page in a UserListDto. delete_user soft-deletes the owner's user with delete(command.owner_id,
 command.user_id). Every step returns early through ? on the first error.
 
-Transaction Management: N/A - no transactional requirements: each use case writes at most once
-(the handler's save, or the delete), so that repository call is its own unit of work; list_users
-reads its page in one call.
+Transaction Management: The repository commits a registration and its result marker together.
+The service forwards the trusted claim unchanged. Updates and deletes each use one repository
+write, and list_users reads its page in one call.
 
 Error Handling: Every method returns Result<_, ApplicationError>, the crate's module-level error.
 RepositoryError from the port converts into ApplicationError::Repository and ValidationError into
@@ -247,9 +247,9 @@ where
 /*
 Purpose: Inherent impl of UserApplicationService holding its constructor and the five user use
 cases: create_user, get_user and update_user delegate to UserHandlers, while list_users and
-delete_user coordinate the UserRepository port (and UserMapper for the page) themselves. There is
-no transaction manager, because each use case writes at most once, and every error reaches the
-caller as the module-level ApplicationError through ? and #[from].
+delete_user coordinate the UserRepository port (and UserMapper for the page) themselves.
+The repository owns the registration transaction. Every error reaches the caller as the
+module-level ApplicationError through ? and #[from].
 
 Use Case Orchestration:
 - Delegation: create_user, get_user and update_user hand the command or query to UserHandlers;
@@ -374,13 +374,12 @@ where
     /*
     Purpose: Runs the create-user use case by handing the CreateUserCommand to
     UserHandlers::handle_create_user and narrowing the UserDto it returns to the
-    CreateUserResponseDto of the create route. The handler validates the command, looks the
-    phone_hash up within the caller's own users (phone-OTP upsert semantics, L-138), creates the
-    User aggregate and saves it; this method adds only the response conversion.
+    CreateUserResponseDto of the create route. The handler recovers a recorded result by owner
+    and id or registers the user under the claim. This method adds only response conversion.
 
     Parameters:
-    - `command: CreateUserCommand`: the owner id, keyed phone hash and display name as decoded by
-      presentation; passed to the handler untouched
+    - `command: CreateUserCommand`: the trusted claim, owner id, keyed phone hash and display
+      name, passed to the handler untouched
 
     Workflow Orchestration: (1) Await handlers.handle_create_user(command), (2) convert the UserDto
     with CreateUserResponseDto::from.
@@ -392,26 +391,25 @@ where
     - `handlers.handle_create_user()`: the only call; the handler reaches the UserRepository, the
       IdFactory and the Clock itself
 
-    Transaction Management: N/A - no transactional operations: the handler's single save is its own
-    unit of work.
+    Transaction Management: save_user_with_claim commits the stored user's id on the active
+    claim in the same transaction as any insert. Recovery reads the owned user by id only.
 
-    Input Validation: N/A - no input validation required here: the handler runs
-    CreateUserValidator before any domain call.
+    Input Validation: The handler runs CreateUserValidator for fresh registrations.
 
     Return Value: Ok(CreateUserResponseDto) with the caller's new or existing user's id and name.
     Err(ApplicationError) with the handler's failure: Validation for a rejected field,
     UserNotFound when another owner's live user holds the phone hash, Repository for a storage
     failure.
 
-    Side Effects: Those of the handler: at most one new user saved through the repository. The
-    method itself changes nothing.
+    Side Effects: A fresh claim records one result and creates at most one user. Recovery has
+    no write side effects.
 
     Error Handling: Returns the handler's ApplicationError unchanged; no mapping, logging or retry
     here.
 
     Thread Safety: Takes &self and only awaits the handler, so concurrent calls are safe when the
     parameters are Sync. Concurrent registrations of one owner with the same phone_hash converge
-    in the handler.
+    inside the repository transaction.
 
     Testing Support: A fake repository shows the new user's id and name in the response, the same
     response for a second registration of the same owner, and UserNotFound for another owner's
@@ -419,7 +417,7 @@ where
 
     Usage Context:
     - UserController::create_user (POST PATH_USERS), after it has built the command from the
-      request body
+      authenticated principal, middleware claim and request body
 
     Visibility: pub - the entry point presentation calls to create a user.
 
@@ -768,7 +766,9 @@ use lending_domain::events::LoanCreated;
 use lending_domain::interfaces::repositories::{LoanRepository, LoanUnitOfWork, OutboxEvent};
 use lending_domain::interfaces::technical_contracts::EventSerializerPort;
 use lending_domain::models::aggregates::Loan;
-use lending_domain::models::types::identifiers::{AccountId, EventId, LoanId};
+use lending_domain::models::types::identifiers::LoanId;
+use shared_events_domain::models::types::identifiers::EventId;
+use shared_identity_domain::models::types::identifiers::AccountId;
 use shared_kernel_domain::{BoxFuture, Clock, IdFactory, UserId};
 
 use crate::constants::{FIELD_ACCOUNT_ID, FIELD_CURSOR, MSG_ACCOUNT_ID_REQUIRED, MSG_INVALID_CURSOR};

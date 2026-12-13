@@ -10,7 +10,7 @@
 #   + crates/shared/{capability}/infrastructure/ (the ONLY crate naming the wrapped external
 # crate(s))
 #   + optional crates/shared/{capability}/application/ when presentation consumes that capability.
-# - HTTP presentation framework: crates/shared/web/presentation/ (axum, tower, tower-http).
+# - HTTP presentation framework: crates/shared/web/presentation/ (axum, http-body-util, tower, tower-http).
 # - Wire / infra serialization: contracts/crates/shared/serialization/presentation/ and
 #   contracts/crates/shared/serialization/infrastructure/ (domain and application NEVER touch
 # serde).
@@ -31,7 +31,7 @@ owner_of = "the external crate(s) this capability's infrastructure/ or presentat
 
 # FACADE SURFACE: each capability's exported names are declared ONCE in
 # [owner_facades] of design-rules/_cross_cutting/dependencies/external-dependency-wrapping.toml;
-#   presentation frameworks & wire serde: shared_web_presentation::{axum, tower, tower_http},
+#   presentation frameworks & wire serde: shared_web_presentation::{axum, LengthLimitError, tower, tower_http},
 #     shared_serialization_presentation::{Encode, Decode, to_json, to_json_pretty,
 #       to_json_writer, to_json_value, from_json, from_json_slice, from_json_value,
 #       JsonValue, JsonError, json!, ts_rs (optional feature = "ts-export")}
@@ -54,7 +54,7 @@ examples = [
     "serde/serde_json -> ../contracts/crates/shared/serialization/{presentation,infrastructure} (shared_serialization_presentation / shared_serialization_infrastructure)",
     "chrono -> crates/shared/time/{domain,application,infrastructure} (shared_time_domain / shared_time_infrastructure)",
     "uuid -> crates/shared/id/{domain,application,infrastructure} (shared_id_domain / shared_id_infrastructure)",
-    "axum/tower/tower-http -> crates/shared/web/presentation (shared_web_presentation)",
+    "axum/http-body-util/tower/tower-http -> crates/shared/web/presentation (shared_web_presentation)",
     "sqlx -> crates/shared/persistence/{domain,infrastructure} (shared_persistence_domain / shared_persistence_infrastructure)",
     "tokio -> crates/shared/async/{domain,application,infrastructure} (shared_async_domain / shared_async_infrastructure)",
 ]
@@ -164,6 +164,18 @@ mod tests {
 }
 '''
 
+[examples.web_body_limit]
+example = '''
+# crates/shared/web/presentation/Cargo.toml (excerpt)
+[dependencies]
+axum.workspace = true
+http-body-util.workspace = true
+
+// crates/shared/web/presentation/src/lib.rs (excerpt)
+pub use axum;
+pub type LengthLimitError = http_body_util::LengthLimitError;
+'''
+
 [examples.capability_ports]
 example = '''
 // First-party capability domain ports (crates/shared/{capability}/domain/src/lib.rs),
@@ -221,6 +233,20 @@ pub trait TickerFactory: Send + Sync {
 pub enum RaceOutcome<A, B> {
     First(A),
     Second(B),
+}
+
+/// Poll both futures in the caller's task and drop the loser on return. The first
+/// future wins ties, so a ready cancellation takes priority over further work.
+pub async fn race<A: Future, B: Future>(first: A, second: B) -> RaceOutcome<A::Output, B::Output> {
+    let mut first = std::pin::pin!(first);
+    let mut second = std::pin::pin!(second);
+    std::future::poll_fn(move |cx| {
+        if let std::task::Poll::Ready(value) = first.as_mut().poll(cx) {
+            return std::task::Poll::Ready(RaceOutcome::First(value));
+        }
+        second.as_mut().poll(cx).map(RaceOutcome::Second)
+    })
+    .await
 }
 
 /// How a spawned task ended without its output: it panicked, or the runtime cancelled it (a

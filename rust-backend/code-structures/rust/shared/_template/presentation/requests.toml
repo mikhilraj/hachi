@@ -64,7 +64,7 @@ accessor_pattern = "pub_field"
 name = "into_command"
 visibility = "pub"
 signature = "pub fn into_command(self, {path_params}) -> Result<{Action}Command, Vec<ValidationError>>"
-description = "The one conversion of a request (inherent method, no conversion trait): validates the raw HTTP input, collecting every rejected field as the single ValidationError shape, and converts it into the application command (queries: into_query). Id text is parsed with shared_id_application::parse; a malformed id is ValidationError::new(field, MSG_INVALID_ID), and every field name and message is a FIELD_* / MSG_* constant, never an inline literal. Controllers propagate with ? (ApiError: From<Vec<ValidationError>>, 400)"
+description = "The one conversion of a request (inherent method, no conversion trait): validates the raw HTTP input, collecting every rejected field as the single ValidationError shape, and converts it into the application command (queries: into_query(self, ..) -> Result<{Name}Query, Vec<ValidationError>>). Id text is parsed with shared_id_application::parse; a malformed id is ValidationError::new(field, MSG_INVALID_ID), and every field name and message is a FIELD_* / MSG_* constant, never an inline literal. Controllers propagate with ? (ApiError: From<Vec<ValidationError>>, 400)"
 
 # ============================================================
 # IMPORTS
@@ -110,6 +110,7 @@ use_comment_structure = true
 output_example = """
 // crates/user/presentation/src/requests/create_user_request.rs
 use shared_api_application::dtos::UserId;
+use shared_common_application::ports::MutationClaim;
 use shared_serialization_presentation::Decode;
 // The application validator reports the same fields, so their names are its constants (one
 // definition); MSG_REQUIRED is reported only at this edge and is this crate's.
@@ -125,18 +126,17 @@ user: phone_hash (keyed SHA-256 of the verified phone number) and display name. 
 shared_serialization_presentation::Decode with #[serde(crate =
 "shared_serialization_presentation::__serde")]
 so the body is deserialized without importing serde, and converts into CreateUserCommand through
-into_command(self, owner_id) -> Result<CreateUserCommand, Vec<ValidationError>>, which binds the
-authenticated principal's UserId (L-138) and checks that each field was given. It carries no user
-id in the body, so nothing is parsed with shared_id_application. Every rejected field is collected
-as ValidationError { field, message } and rendered as 400 Bad Request by ApiError. Living in
+into_command(self, owner_id, claim), which checks that each field was given. The principal's
+UserId (L-138) and MutationClaim come only from authenticated request context. Each rejected field
+is collected as ValidationError { field, message } and rendered as 400 Bad Request by ApiError. Living in
 requests/create_user_request.rs keeps the HTTP contract in one place, separate from the
 controller and from the application command it feeds.
 
 Request Type: Command request - JSON body converted into an application command
 
 Target Command: Converts into CreateUserCommand (crates/user/application/src/messages/commands/)
-through CreateUserCommand::new(owner_id, phone_hash, name): the principal's owner_id and the two
-body fields are passed through as given.
+through CreateUserCommand::new(claim, owner_id, phone_hash, name). Only the last two fields
+come from the body.
 
 Field Transformations: None - phone_hash and name are passed through as given; the conversion only
 checks that they are not blank (phone-OTP identity carries no password)
@@ -166,7 +166,7 @@ Null Handling: Both fields are non-Option: an absent field or an explicit null f
 is reported as 400.
 
 Testing Support: Unit tests construct CreateUserRequest values directly and assert
-into_command(owner_id): valid input -> CreateUserCommand; a blank phone_hash and name -> two
+into_command(owner_id, claim): valid input -> CreateUserCommand; a blank phone_hash and name -> two
 ValidationErrors (phone_hash, name) in the returned Vec. Decoding tests use
 shared_serialization_presentation::from_json with fixture JSON.
 
@@ -197,20 +197,20 @@ Related_tickets: N/A
 pub struct CreateUserRequest(pub shared_api_presentation::CreateUserRequest);
 
 /*
-Purpose: Implementation block for CreateUserRequest providing into_command(self, owner_id) ->
+Purpose: Implementation block for CreateUserRequest providing into_command(self, owner_id, claim) ->
 Result<CreateUserCommand, Vec<ValidationError>>, the single place where the POST PATH_USERS body
-becomes an application command. It binds the authenticated principal's owner_id (L-138), checks
+becomes an application command. It binds the middleware claim and principal's owner_id (L-138), checks
 that phone_hash and name are not blank, collects every rejected field as
 ValidationError { field, message } so one response reports them all, and returns the
 Vec<ValidationError> when any check fails. Digest shape and name length rules stay in the
 application and domain, so the conversion never duplicates them.
 
-Implementation Type: Inherent impl: into_command(self, owner_id) conversion
+Implementation Type: Inherent impl: into_command(self, owner_id, claim) conversion
 
-Conversion Method: into_command(self, owner_id): (1) push ValidationError::new(FIELD_PHONE_HASH,
+Conversion Method: into_command(self, owner_id, claim): (1) push ValidationError::new(FIELD_PHONE_HASH,
 MSG_REQUIRED) when the trimmed phone_hash is empty, (2) the same for name (FIELD_NAME), (3) return
-Err(errors) if any check failed, otherwise CreateUserCommand::new(owner_id, phone_hash, name). The
-method consumes self and never touches repositories or domain services.
+Err(errors) if any check failed, otherwise CreateUserCommand::new(claim, owner_id, phone_hash, name).
+The method consumes self and never touches repositories or domain services.
 
 Validation Logic: Presence checks only, hand-written (no validator crate): a blank phone_hash or
 name. They protect the application from missing input; digest shape and business rules are checked
@@ -227,10 +227,9 @@ Type Conversions: None
 
 Associated Types: None
 
-Testing Support: Unit tests build requests directly and assert: valid input -> CreateUserCommand
-with owner_id and the two values; a blank phone_hash -> ValidationError { field: "phone_hash", ...
-};
-a blank phone_hash and name -> two errors in field order.
+Testing Support: Valid input preserves the supplied claim, owner_id and both body values.
+Blank phone_hash and name produce two errors in field order. Extra JSON fields cannot override
+the authenticated owner or claim.
 
 Thread Safety: Thread-safe - conversion consumes self and touches no shared state
 
@@ -240,12 +239,13 @@ Trait Bounds: None
 
 Usage Example: Controller usage:
 async fn create_user(
+    &self,
     user: AuthenticatedUser,
-    body: Result<Json<CreateUserRequest>, JsonRejection>,
+    claim: MutationClaim,
+    Json(request): Json<CreateUserRequest>,
 ) -> Result<(StatusCode, Json<ApiResponse<CreateUserResponse>>), ApiError> {
-    let Json(request) = body?;
-    let command = request.into_command(user.user_id())?; // Vec<ValidationError> -> ApiError (400)
-    let created = create_user_handler.handle(command).await?;
+    let command = request.into_command(user.user_id(), claim)?;
+    let created = self.service.create_user(command).await?;
     Ok((StatusCode::CREATED, Json(ApiResponse::success(CreateUserResponse::from(created)))))
 }
 
@@ -266,8 +266,9 @@ impl CreateUserRequest {
 
     Parameters:
     `owner_id` - the authenticated principal's UserId extracted from AuthenticatedUser (L-138)
+    `claim` - the MutationClaim extracted from the middleware's request extension
 
-    Returns: CreateUserCommand::new(owner_id, phone_hash, name) when every field was given.
+    Returns: CreateUserCommand::new(claim, owner_id, phone_hash, name) when every field was given.
 
     Errors: Vec<ValidationError> with one ValidationError::new(field, MSG_REQUIRED) per missing
     field, in field order (phone_hash, name); the controller's ? turns it into
@@ -287,7 +288,11 @@ impl CreateUserRequest {
     Domain_expert: API Architect
     Related_tickets: N/A
     */
-    pub fn into_command(self, owner_id: UserId) -> Result<CreateUserCommand, Vec<ValidationError>> {
+    pub fn into_command(
+        self,
+        owner_id: UserId,
+        claim: MutationClaim,
+    ) -> Result<CreateUserCommand, Vec<ValidationError>> {
         let mut errors = Vec::new();
 
         if self.0.phone_hash.trim().is_empty() {
@@ -302,7 +307,12 @@ impl CreateUserRequest {
             return Err(errors);
         }
 
-        Ok(CreateUserCommand::new(owner_id, self.0.phone_hash, self.0.name))
+        Ok(CreateUserCommand::new(
+            claim,
+            owner_id,
+            self.0.phone_hash,
+            self.0.name,
+        ))
     }
 }
 
@@ -498,6 +508,7 @@ impl UpdateUserRequest {
 // crates/user/presentation/src/requests/list_users_request.rs
 use shared_api_application::dtos::UserId;
 use shared_serialization_presentation::Decode;
+use user_application::errors::ValidationError;
 use user_application::messages::queries::ListUsersQuery;
 
 /*
@@ -506,8 +517,8 @@ optional status_filter (phone-OTP User has no email). The page values are not he
 extractor reads cursor and page_size (cursor pagination, _cross_target §9.2.1), so one place
 applies DEFAULT_PAGE_SIZE and MAX_PAGE_SIZE. Derives shared_serialization_presentation::Decode with
 #[serde(crate = "shared_serialization_presentation::__serde")] so
-shared_web_presentation::axum::extract::Query decodes it
-in the controller (through Result<Query<ListUsersRequest>, QueryRejection>) without importing serde.
+shared_web_presentation::axum::extract::Query decodes it without a direct serde import.
+The handler unwraps Result<Query<ListUsersRequest>, QueryRejection> with ? before delegation.
 Converts into ListUsersQuery through into_query(self, owner_id, cursor, page_size), binding the
 authenticated principal's owner_id (L-138) alongside the Pagination values. Living in
 requests/list_users_request.rs keeps the query contract next to the other user requests, out of
@@ -545,9 +556,9 @@ checked by the application
 
 Null Handling: status_filter is an Option: an absent parameter is None.
 
-Testing Support: Unit tests build ListUsersRequest directly and assert into_query(owner_id, cursor,
-page_size) produces ListUsersQuery with matching fields; controller tests send fixture query
-strings through Result<Query<ListUsersRequest>, QueryRejection>.
+Testing Support: Unit tests build ListUsersRequest directly and check that into_query(owner_id,
+cursor, page_size) returns Ok with matching fields. Handler tests send fixture query strings
+through Result<Query<ListUsersRequest>, QueryRejection>.
 
 Example Request:
 GET /api/v1/users?status_filter=active&cursor=c2&page_size=20
@@ -575,23 +586,20 @@ pub struct ListUsersRequest {
 }
 
 /*
-Purpose: Implementation block for ListUsersRequest providing into_query(self, owner_id, cursor,
-page_size) -> ListUsersQuery, the single place where the GET PATH_USERS query filters combine with
-the authenticated principal's owner_id (L-138) and the Pagination extractor values into the
-application query.
+Purpose: ListUsersRequest::into_query(self, owner_id, cursor, page_size) returns
+Result<ListUsersQuery, Vec<ValidationError>>. It combines the GET PATH_USERS filter with the
+authenticated principal's owner_id (L-138) and the Pagination extractor values.
 
 Implementation Type: Inherent impl: into_query(self, owner_id, cursor, page_size) conversion
 
-Conversion Method: into_query(self, owner_id, cursor, page_size) calls
-ListUsersQuery::new(owner_id, cursor, page_size, self.status_filter) directly; it is infallible
-because Pagination has already bounded page_size and status_filter is an optional string validated
-by the application layer.
+Conversion Method: Returns Ok(ListUsersQuery::new(owner_id, cursor, page_size, self.status_filter)).
 
-Validation Logic: None at the request boundary; cursor authenticity and status value checks run in
-the application layer.
+Validation Logic: Pagination has already bounded page_size. UserApplicationService::list_users
+checks the cursor and filter through ListUsersQuery::after_id and ListUsersQuery::status.
 
-Error Handling: Infallible; malformed query syntax is rejected earlier by QueryRejection ->
-ApiError::Validation (400).
+Error Handling: The controller propagates the standard request conversion Result with ?.
+This request has no additional field checks. The handler maps QueryRejection to a 400 before
+calling the controller.
 
 Helper Methods: None
 
@@ -599,8 +607,8 @@ Type Conversions: None
 
 Associated Types: None
 
-Testing Support: Unit tests assert into_query preserves owner_id, cursor, page_size and
-status_filter.
+Testing Support: Unit tests assert that the query in Ok preserves owner_id, cursor, page_size
+and status_filter.
 
 Thread Safety: Thread-safe - pure value conversion consuming self
 
@@ -609,7 +617,7 @@ Generics: None
 Trait Bounds: None
 
 Usage Example: Controller usage:
-let query = request.into_query(user.user_id(), pagination.cursor, pagination.page_size);
+let query = request.into_query(user.user_id(), pagination.cursor, pagination.page_size)?;
 let page = self.service.list_users(query).await?;
 
 Created_on: 29th-Sep-2026
@@ -631,9 +639,10 @@ impl ListUsersRequest {
     `cursor` - the opaque cursor from Pagination (None for the first page)
     `page_size` - the bounded page size from Pagination
 
-    Returns: ListUsersQuery::new(owner_id, cursor, page_size, self.status_filter).
+    Returns: Ok(ListUsersQuery::new(owner_id, cursor, page_size, self.status_filter)).
 
-    Errors: None - infallible
+    Errors: No fields require validation during this conversion. The application validates the
+    cursor and status filter when it handles the query.
 
     Side Effects: None - builds values only
 
@@ -654,8 +663,13 @@ impl ListUsersRequest {
         owner_id: UserId,
         cursor: Option<String>,
         page_size: u32,
-    ) -> ListUsersQuery {
-        ListUsersQuery::new(owner_id, cursor, page_size, self.status_filter)
+    ) -> Result<ListUsersQuery, Vec<ValidationError>> {
+        Ok(ListUsersQuery::new(
+            owner_id,
+            cursor,
+            page_size,
+            self.status_filter,
+        ))
     }
 }
 

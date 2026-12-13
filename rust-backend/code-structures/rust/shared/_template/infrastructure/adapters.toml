@@ -1456,7 +1456,7 @@ idempotency_store_adapter_example = """
 // lease was lost to a retry can neither record nor give back the record.
 use shared_common_domain::errors::RepositoryError;
 use shared_common_domain::interfaces::technical_contracts::{
-    ClaimWrite, IdempotencyClaim, IdempotencyStore, MutationClaim,
+    ClaimWrite, IdempotencyClaim, IdempotencyStore, MutationClaim, ReplayPolicy,
 };
 use shared_kernel_domain::{BoxFuture, DeviceId};
 use shared_observability_infrastructure::tracing;
@@ -1468,7 +1468,8 @@ use crate::constants::{
 
 /// Claim a fresh window or recover the same fingerprint after a crash. A retry rotates
 /// the fence, preserving the original window and any resource committed before completion.
-/// A different fingerprint must wait for the window to expire, even after a lease lapses.
+/// A different fingerprint or a committed credential must wait for the window to expire.
+/// Only replayable routes ($6) can reclaim a committed result during the window.
 const CLAIM_KEY: &str = "
     INSERT INTO idempotency_keys AS record
         (device_id, idempotency_key, body_hash, created_at, lease_expires_at)
@@ -1487,14 +1488,18 @@ const CLAIM_KEY: &str = "
             THEN EXCLUDED.created_at ELSE record.created_at END,
         lease_expires_at = EXCLUDED.lease_expires_at
     WHERE (record.status_code IS NULL AND record.lease_expires_at <= statement_timestamp()
-           AND record.body_hash = EXCLUDED.body_hash)
+           AND record.body_hash = EXCLUDED.body_hash
+           AND ($6 OR record.committed_resource_id IS NULL))
        OR (record.created_at <= statement_timestamp() - make_interval(hours => $5)
            AND (record.status_code IS NOT NULL OR record.lease_expires_at <= statement_timestamp()))
     RETURNING record.claim_id, record.committed_resource_id";
 
-/// What an unclaimable key holds: its body hash and, once answered, the answer
+/// An expired committed credential is consumed. A live attempt can still finish.
 const READ_KEY: &str = "
-    SELECT body_hash, status_code, response_body FROM idempotency_keys
+    SELECT body_hash, status_code, response_body,
+           committed_resource_id IS NOT NULL AND lease_expires_at <= statement_timestamp()
+               AS expired_commit
+    FROM idempotency_keys
     WHERE device_id = $1 AND idempotency_key = $2";
 
 /// Never cache a failed recovery over a committed mutation.
@@ -1504,7 +1509,8 @@ const COMPLETE_KEY: &str = "
       AND lease_expires_at > clock_timestamp()
       AND (committed_resource_id IS NULL OR $4 BETWEEN 200 AND 299)";
 
-/// An expired fence cannot be revived.
+/// This can wait for the business transaction's row lock. Settlement keeps polling
+/// that transaction while renewal is pending. An expired fence cannot be revived.
 const RENEW_KEY: &str = "
     UPDATE idempotency_keys
     SET lease_expires_at = clock_timestamp() + make_interval(secs => $4::integer)
@@ -1542,6 +1548,7 @@ impl IdempotencyStore for PostgresIdempotencyStore {
         device: DeviceId,
         key: &'a str,
         body_hash: [u8; 32],
+        policy: ReplayPolicy,
     ) -> BoxFuture<'a, Result<IdempotencyClaim, RepositoryError>> {
         Box::pin(async move {
             let device = shared_id_infrastructure::to_uuid(*device.as_bytes());
@@ -1555,6 +1562,7 @@ impl IdempotencyStore for PostgresIdempotencyStore {
                     .bind(body_hash.as_slice())
                     .bind(IDEMPOTENCY_LEASE_SECONDS)
                     .bind(IDEMPOTENCY_WINDOW_HOURS)
+                    .bind(policy == ReplayPolicy::Replay)
                     .fetch_optional(&self.pool)
                     .await
                     .map_err(unavailable("claim"))?;
@@ -1580,14 +1588,17 @@ impl IdempotencyStore for PostgresIdempotencyStore {
                     row.try_get("status_code").map_err(unavailable("claim"))?;
                 let body: Option<Vec<u8>> =
                     row.try_get("response_body").map_err(unavailable("claim"))?;
+                let expired_commit: bool =
+                    row.try_get("expired_commit").map_err(unavailable("claim"))?;
                 if stored_hash != body_hash {
                     // Another body or route under this key is a conflict, answered or not
                     return Ok(IdempotencyClaim::Conflict);
                 }
                 return Ok(match status.and_then(|status| u16::try_from(status).ok()) {
                     Some(status) => IdempotencyClaim::Answered { status, body },
-                    // Unanswered with an unexpired lease: the first request is still running, so
-                    // the retry gets a retryable answer instead of a conflict
+                    None if policy == ReplayPolicy::NoCopy && expired_commit => {
+                        IdempotencyClaim::Conflict
+                    }
                     None => IdempotencyClaim::InFlight,
                 });
             }

@@ -106,20 +106,20 @@ use_comment_structure = true
 [examples]
 output_example = """
 // crates/user/application/src/messages/commands/create_user_command.rs
+use shared_common_application::ports::MutationClaim;
 use shared_kernel_domain::UserId;
 
 /*
-Purpose: Carries the intent to register a new phone-OTP user: the owner principal id (L-138), the
-keyed SHA-256 phone hash and the display name, as presentation decoded them from the request. It
-targets the User aggregate, which does not exist yet, and is processed by the create-user handler
-(UserHandlers::handle_create_user), which validates it with CreateUserValidator, returns an existing
-account if the phone_hash is already stored, and otherwise creates and saves the aggregate.
+Purpose: Carries the intent to register a phone-OTP user. The route supplies the authenticated
+owner and mutation claim separately from the phone hash and display name in the request body.
+UserHandlers::handle_create_user recovers an already committed registration by id or registers
+the user under the current claim.
 
 Command Data: owner_id (the authenticated principal's UserId for L-138 scoping), phone_hash (keyed
 SHA-256 hex digest of the verified E.164 phone; never a raw phone number or password) and name
 (the display name).
 
-Validation Rules: Checked by CreateUserValidator before any domain call: phone_hash is exactly 64
+Validation Rules: For a fresh claim, CreateUserValidator checks phone_hash is exactly 64
 hex digits (a 32-byte SHA-256 digest, decoded into PhoneHash by the handler) and name is non-empty
 and at most 100 bytes. The first failure is returned as a ValidationError and
 the command is not processed further.
@@ -132,20 +132,19 @@ Serialization Support: No serialization: the command derives neither Encode nor 
 leaves the process; presentation builds it from its own request type. Debug, Clone and PartialEq
 serve tests and diagnostics.
 
-Handler Reference: UserHandlers::handle_create_user validates the command, checks
-find_by_phone_hash, mints the id with IdFactory, reads the Clock, calls User::new, saves the user
-scoped by owner_id and returns a UserDto. UserApplicationService::create_user forwards the command
-to its CreateUserHandler.
+Handler Reference: UserApplicationService::create_user forwards the command to
+UserHandlers::handle_create_user. On a fresh claim the handler validates the input and calls
+save_user_with_claim to record the owner's new or existing user id atomically.
 
 Usage Context:
-- The presentation layer's create-user route, which builds it from the decoded request body and
-  AuthenticatedUser
+- The presentation layer's create-user route, which builds it from the decoded body,
+  AuthenticatedUser and the middleware's MutationClaim
 - UserApplicationService::create_user and the create-user handler, which receive it
 
-Command Metadata: None - only operation data (no command id, correlation id or timestamp)
+Command Metadata: The claim identifies this attempt and any previously committed result.
 
-Fields Overview: Ownership (owner_id), phone-OTP identity hash (phone_hash) and display name
-(name); each field has its own /// doc.
+Fields Overview: Trusted claim, ownership (owner_id), phone-OTP identity hash (phone_hash)
+and display name (name).
 
 Generics: None
 Lifetimes: None
@@ -161,6 +160,9 @@ Related_tickets: N/A
 */
 #[derive(Debug, Clone, PartialEq)]
 pub struct CreateUserCommand {
+    /// Trusted request context supplied by idempotency middleware
+    pub claim: MutationClaim,
+
     /// Authenticated principal owning the row (L-138)
     pub owner_id: UserId,
 
@@ -172,7 +174,7 @@ pub struct CreateUserCommand {
 }
 
 /*
-Purpose: Inherent impl of CreateUserCommand holding its constructor, new, which takes the owner
+Purpose: Inherent impl of CreateUserCommand holding its constructor, new, which takes the claim, owner
 id, phone hash and display name and returns the command. A command is data: it runs no use case,
 calls no domain or infrastructure code, opens no transaction and cannot fail; validation and
 processing happen in CreateUserValidator and in the create-user handler.
@@ -185,7 +187,7 @@ Error Handling: Nothing here can fail; invalid input is reported later, as a Val
 CreateUserValidator.
 
 Methods Overview:
-`new()`: moves owner_id, phone_hash and name into the struct without checking them
+`new()`: moves claim, owner_id, phone_hash and name into the struct without checking them
 
 Generics: None
 Lifetimes: None
@@ -201,12 +203,13 @@ Related_tickets: N/A
 */
 impl CreateUserCommand {
     /*
-    Purpose: Builds a CreateUserCommand from the owner principal id, phone hash and display name
-    received by presentation. It moves the three values into the command without checking them,
+    Purpose: Builds a CreateUserCommand from the claim, principal id, phone hash and display name
+    received by presentation. It moves the four values into the command without checking them,
     because validation belongs to CreateUserValidator in the handler, and returns the command ready
     to be passed to the service or the handler.
 
     Parameters:
+    - `claim: MutationClaim`: trusted claim from the idempotency middleware
     - `owner_id: UserId`: the authenticated principal owning the row (L-138)
     - `phone_hash: String`: keyed SHA-256 hex digest of the verified E.164 phone number
     - `name: String`: the display name, as received
@@ -214,7 +217,7 @@ impl CreateUserCommand {
     Input Validation: N/A - no input validation required: CreateUserValidator checks the command in
     the handler
 
-    Return Value: The CreateUserCommand holding the three values; construction cannot fail.
+    Return Value: The CreateUserCommand holding the four values; construction cannot fail.
 
     Side Effects: None
 
@@ -245,8 +248,9 @@ impl CreateUserCommand {
     Domain_expert: Product Owner
     Related_tickets: N/A
     */
-    pub fn new(owner_id: UserId, phone_hash: String, name: String) -> Self {
+    pub fn new(claim: MutationClaim, owner_id: UserId, phone_hash: String, name: String) -> Self {
         Self {
+            claim,
             owner_id,
             phone_hash,
             name,

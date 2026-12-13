@@ -155,7 +155,7 @@ use shared_web_presentation::axum::{
 
 use crate::constants::{
     FIELD_BODY, FIELD_PART, FIELD_QUERY, MSG_MALFORMED_BODY, MSG_MALFORMED_PART,
-    MSG_MALFORMED_QUERY,
+    MSG_MALFORMED_QUERY, MSG_UNREADABLE_BODY,
 };
 
 /*
@@ -197,10 +197,9 @@ ERR_READING_NOTE_NOT_FOUND, plan -> ERR_LOAN_PLAN_NOT_FOUND, step -> ERR_LOAN_PL
 Repository(Conflict) is a state conflict and becomes Conflict { code: ERR_INVALID_LOAN_TRANSITION }
 (409, the same code a refused transition answers). ERR_IDEMPOTENCY_CONFLICT is never produced
 here: only idempotency_middleware.rs answers it, on a conflict of the idempotency-key table, so
-the mapper can tell the two apart. User creation is an upsert keyed by phone_hash: the adapter's
-`save` reports a phone_hash that is already stored as Repository(Conflict), and
-handle_create_user answers it by re-fetching the caller's own live row (UserNotFound when the
-phone hash belongs to another owner), so that conflict never reaches this mapper or a client.
+the mapper can tell the two apart. User creation is an upsert keyed by phone_hash.
+save_user_with_claim resolves the caller's live row inside the transaction, including after
+a zero-row insert. Another owner's hash yields UserNotFound in handle_create_user.
 Repository(Unavailable) becomes ServiceUnavailable { code: ERR_BACKEND_UNAVAILABLE }; every
 Llm(LlmFailure) becomes ServiceUnavailable { code: ERR_DECISION_UNAVAILABLE }.
 (2) From<Vec<ValidationError>>: every field a request's into_command rejected.
@@ -588,9 +587,8 @@ alone answers ERR_IDEMPOTENCY_CONFLICT for the idempotency-key table, so the map
 conflict); Repository(Unavailable) becomes ServiceUnavailable { code: ERR_BACKEND_UNAVAILABLE }
 (503); every Llm(LlmFailure) becomes ServiceUnavailable { code: ERR_DECISION_UNAVAILABLE } (503 on
 every route; a rejected model output is never a 400). User creation is an upsert keyed by
-phone_hash: the adapter's zero-row insert Conflict is absorbed by handle_create_user (it re-fetches
-the caller's own live row, or answers UserNotFound when another owner holds the hash) and never
-reaches this mapping.
+phone_hash. A zero-row insert resolves to the stored owner-scoped account or UserNotFound.
+It never reaches this mapping as Conflict.
 
 Status Code Selection: Chosen by the variant this mapping returns, which status_code() then reads:
 an input or business rule violation is 400, a refused edge or a concurrent change 409, an absent
@@ -978,18 +976,19 @@ impl From<MultipartRejection> for ApiError {
 }
 
 /*
-Purpose: Convert multipart failures into ApiError. The handler knows which field it was
-reading and which limit failed. Opening the form or advancing Multipart::next_field uses the
-whole form budget. A field that exceeds its own byte count uses the field budget.
+Purpose: Convert buffered request and multipart failures into ApiError. The handler knows
+which field it was reading and which limit failed. Opening the form or advancing
+Multipart::next_field uses the whole form budget. A field has its own byte budget.
 
-Implementation Type: Inherent constructor taking a part name, HTTP status and byte limit
+Implementation Type: Inherent constructors for request body and part failures
 
 Response Construction: It builds no response: IntoResponse renders the variant it returns.
 
-Error Mapping: A status of 413 becomes PayloadTooLarge with max_bytes. Any other status becomes
-Validation(vec![ValidationError::new(part, MSG_MALFORMED_PART)]).
+Error Mapping: A LengthLimitError from to_bytes or a multipart status of 413 becomes
+PayloadTooLarge with max_bytes. Other failures produce a validation error naming the body
+or the affected part.
 
-Status Code Selection: 413 for a part over its budget, 400 for every other read failure.
+Status Code Selection: 413 for a body or part over its budget, 400 for other read failures.
 
 Error Response DTO: PAYLOAD_TOO_LARGE with empty details, or VALIDATION_FAILED with the one
 details entry "<part>: <message>".
@@ -1001,7 +1000,8 @@ Display Implementation: N/A - no Display implementation in this impl
 
 Error Trait Implementation: N/A - no Error trait implementation in this impl
 
-Helper Methods: `from_multipart_part(part, status, max_bytes)`
+Helper Methods: `from_body_read(error, max_bytes)` checks the cause of a failed body read.
+`from_multipart_part(part, status, max_bytes)` checks the multipart status.
 
 Testing Support: Assert 400 VALIDATION_FAILED naming the truncated field. For a 413, assert the
 reported byte limit for covers, the full decide form, and each decide field. Exercise a request
@@ -1025,6 +1025,21 @@ Domain_expert: API Architect
 Related_tickets: N/A
 */
 impl ApiError {
+    /// Only a length-limit error in the source chain proves that the body was too large.
+    pub(crate) fn from_body_read(
+        error: shared_web_presentation::axum::Error,
+        max_bytes: usize,
+    ) -> Self {
+        let mut cause = std::error::Error::source(&error);
+        while let Some(source) = cause {
+            if source.is::<shared_web_presentation::LengthLimitError>() {
+                return Self::PayloadTooLarge(u64::try_from(max_bytes).unwrap_or(u64::MAX));
+            }
+            cause = source.source();
+        }
+        Self::Validation(vec![ValidationError::new(FIELD_BODY, MSG_UNREADABLE_BODY)])
+    }
+
     /// Report the exceeded route or field limit, or name the malformed part.
     pub fn from_multipart_part(part: &'static str, status: StatusCode, max_bytes: usize) -> Self {
         if status == StatusCode::PAYLOAD_TOO_LARGE {

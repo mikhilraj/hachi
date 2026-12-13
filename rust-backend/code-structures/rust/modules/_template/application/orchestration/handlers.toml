@@ -160,31 +160,27 @@ use crate::transformation::validators::{CreateUserValidator, UpdateUserValidator
 /*
 Purpose: Handles the user module's commands and queries: CreateUserCommand, UpdateUserCommand and
 GetUserQuery, one method each. UserApplicationService delegates its create, update and get use
-cases here. It validates the create command with CreateUserValidator, looks up the caller's own
-account by phone_hash (phone-OTP upsert semantics, scoped to owner_id, L-138), mints the new user's
-id through the shared_kernel_domain IdFactory and reads the current time from the Clock, then
-passes both into the User aggregate, which stays free of I/O. It calls the UserRepository port
-directly, and returns every result as a UserDto built by UserMapper.
+cases here. A committed creation is recovered by owner and user id. For a fresh registration,
+the handler validates the command, mints a candidate id through IdFactory, reads the Clock and
+builds a User. UserRepository records the actual owner-scoped result against the claim.
+UserMapper converts that result to a UserDto.
 
 Handler Type: Both kinds in one struct: a command handler for CreateUserCommand and
 UpdateUserCommand (each ends in one owner-scoped repository save) and a query handler for
 GetUserQuery (a read only). Grouping them keeps one set of dependencies for the User aggregate.
 
 Service Dependencies:
-- `repository: R` (UserRepository): find_by_phone_hash_for_owner for the phone-OTP lookup,
-  find_by_id to load and save to persist, each scoped to owner (never the owner-free
-  find_by_phone_hash, which only unauthenticated login uses)
+- `repository: R` (UserRepository): save_user_with_claim for registration, find_by_id for
+  recovery and ordinary reads, save for updates. All calls are owner-scoped (L-138).
 - `ids: I` (IdFactory): mints the id bytes of a new user
 - `clock: C` (Clock): the creation and update times passed into the aggregate
 - `mapper: UserMapper`: turns the User aggregate into the UserDto returned
-- `validator: CreateUserValidator`: checks the create command's fields before any domain call
+- `validator: CreateUserValidator`: checks a fresh registration before constructing the user
 
-Handler Workflow: Create: validate the command, return the caller's existing user if this owner
-already has the phone_hash, otherwise mint the id, read the clock, build the User with User::new,
-save it scoped to owner_id and map it; when save reports RepositoryError::Conflict because a live
-user already holds the phone_hash, re-fetch it with find_by_phone_hash_for_owner and return it, so
-a concurrent registration by the same owner converges without Conflict or a phantom id, while a
-live user of another owner answers UserNotFound and none of its data. Update: load the owner's
+Handler Workflow: Create: recover a committed result by id without another mutation. Otherwise
+save_user_with_claim resolves the caller's live user by phone hash and records that user's id
+in the insert transaction. Concurrent registrations of the same owner converge on one stored
+user. A live user of another owner answers UserNotFound. Update: load the owner's
 user (UserNotFound when absent), apply the new name with the clock's time, save and map. Get: load
 the owner's user (UserNotFound when absent) and map it. Every step returns early through ? on the
 first error.
@@ -199,13 +195,12 @@ to an HTTP status.
 
 Thread Safety: No mutable state: methods take &self, and the mapper and validator are stateless.
 The handler is Send and Sync when R, I and C are, so one instance can be shared across request
-tasks. Concurrent registrations of one owner for the same phone_hash converge: save reports the
-losing insert as Conflict and handle_create_user returns the stored winner.
+tasks. Concurrent registrations of one owner for the same phone_hash return the stored winner.
 
 Testing Support: The repository, id factory and clock are type parameters: tests pass an in-memory
 repository, a sequential IdFactory and a fixed Clock, then check the created user's id and
-timestamps, the idempotent phone_hash path, another owner's phone_hash answering UserNotFound, the
-UserNotFound path and the validation failures, without a database.
+timestamps, the idempotent phone_hash path, another owner's phone_hash answering UserNotFound,
+and recovery by recorded id without another save, id allocation or clock read.
 
 Usage Context:
 - UserApplicationService, which delegates create_user, update_user and get_user here, one method
@@ -249,10 +244,9 @@ Purpose: Inherent impl of UserHandlers: the constructor, which creates the state
 validator itself, and one async method per message: handle_create_user, handle_update_user and
 handle_get_user. It implements no handler trait; callers call the methods directly.
 
-Handler Workflow: Each method runs its message to completion in one call: check (validation or
-existence), change the aggregate through its own methods with the clock's time, persist with the
-repository's one write method save, then map the aggregate to a UserDto. The first failing step ends
-the method with its error.
+Handler Workflow: Recover committed results by owner and id. Validate fresh commands, apply
+changes through the aggregate, persist with the owner-scoped repository and map the stored user
+to a UserDto. The first failing step ends the method with its error.
 
 Created_on: 29th-Sep-2026
 */
@@ -286,20 +280,18 @@ where
     }
 
     /*
-    Purpose: Handles CreateUserCommand: validates the command, decodes phone_hash into the 32-byte
-    PhoneHash before the first lookup (a raw phone number never reaches the users table), returns
-    the caller's existing account for it, otherwise mints the new id, reads the clock, creates the
-    User aggregate and saves it scoped to owner_id (L-138). Every phone_hash read is scoped to
-    owner_id, so another owner's account is never returned.
+    Purpose: Handles CreateUserCommand. Recover an existing marker by owner and user id. For a
+    fresh claim, validate and decode the phone hash, build a candidate and return the account
+    whose id the registration transaction actually recorded.
 
     Parameters:
-    - `command: CreateUserCommand`: the owner id, keyed phone hash and display name
+    - `command: CreateUserCommand`: the claim, owner id, keyed phone hash and display name
 
     Return Value: Ok(UserDto) of the caller's existing or newly saved user.
     Err(ApplicationError::Validation) for a rejected field (a phone_hash that is not 64 hex
     digits included), Err(ApplicationError::User) when PhoneHash::from_hex refuses the text,
     Err(ApplicationError::UserNotFound) when another owner's live user holds the phone_hash,
-    Err(ApplicationError::Repository) when a read or the save fails.
+    Err(ApplicationError::Repository) for a lost fence, unreadable result or storage failure.
 
     Created_on: 29th-Sep-2026
     */
@@ -307,6 +299,17 @@ where
         &self,
         command: CreateUserCommand,
     ) -> Result<UserDto, ApplicationError> {
+        // A previous transaction committed. Never register again, even if the original row
+        // can no longer be read or its phone hash now belongs to a different account.
+        if let Some(id) = command.claim.committed_resource_id {
+            let stored = self
+                .repository
+                .find_by_id(command.owner_id, UserId::from_bytes(id))
+                .await?
+                .ok_or(RepositoryError::Unavailable)?;
+            return Ok(self.mapper.to_dto(&stored));
+        }
+
         // ValidationError -> ApplicationError::Validation
         self.validator.validate(&command)?;
 
@@ -314,37 +317,16 @@ where
         // number never reaches the users table (UserError -> ApplicationError::User)
         let phone_hash = PhoneHash::from_hex(&command.phone_hash)?;
 
-        // Phone-OTP identity within the caller's own users (L-138): this owner's existing account
-        // is returned; a phone_hash another owner's user holds reads as None here
-        let existing = self
-            .repository
-            .find_by_phone_hash_for_owner(command.owner_id, &phone_hash)
-            .await?;
-        if let Some(existing) = existing {
-            return Ok(self.mapper.to_dto(&existing));
-        }
-
-        // Mint the id and read the clock here; the value objects carry the aggregate invariants
+        // A concurrent registration may win. Only the stored result can supply the answer.
         let id = UserId::from_bytes(self.ids.new_id());
         let name = PersonName::new(command.name);
         let user = User::new(id, phone_hash, name, self.clock.now());
-
-        // RepositoryError -> ApplicationError::Repository (owner-scoped write, L-138). Conflict
-        // means a live user already holds the phone_hash: the caller's own concurrent registration
-        // is re-fetched and returned (no phantom id), while another owner's user is the route's
-        // ordinary not-found answer and none of its data
-        match self.repository.save(command.owner_id, &user).await {
-            Ok(()) => Ok(self.mapper.to_dto(&user)),
-            Err(RepositoryError::Conflict) => {
-                let existing = self
-                    .repository
-                    .find_by_phone_hash_for_owner(command.owner_id, &phone_hash)
-                    .await?
-                    .ok_or(ApplicationError::UserNotFound)?;
-                Ok(self.mapper.to_dto(&existing))
-            }
-            Err(err) => Err(err.into()),
-        }
+        let stored = self
+            .repository
+            .save_user_with_claim(command.claim.claim_id, command.owner_id, &user)
+            .await?
+            .ok_or(ApplicationError::UserNotFound)?;
+        Ok(self.mapper.to_dto(&stored))
     }
 
     /*
@@ -417,7 +399,8 @@ use lending_domain::events::LoanCreated;
 use lending_domain::interfaces::repositories::{LoanUnitOfWork, OutboxEvent};
 use lending_domain::interfaces::technical_contracts::EventSerializerPort;
 use lending_domain::models::aggregates::Loan;
-use lending_domain::models::types::identifiers::{EventId, LoanId};
+use lending_domain::models::types::identifiers::LoanId;
+use shared_events_domain::models::types::identifiers::EventId;
 use shared_kernel_domain::{Clock, IdFactory};
 
 use crate::errors::ApplicationError;

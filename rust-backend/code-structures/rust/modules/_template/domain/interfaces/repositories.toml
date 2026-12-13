@@ -158,15 +158,13 @@ locking behind this trait.
 
 Persistence Rules:
 - One repository per aggregate root: a User is loaded and stored whole, never field by field
-- save(owner, &User) is the one write method (upsert by phone_hash for new accounts, or owner-scoped
-  optimistic update for existing accounts); there is no create/update pair
+- save(owner, &User) is the aggregate write. Authenticated registration uses save_user_with_claim
+  to commit the winning user id and any insert together
 - A save is refused with RepositoryError::Conflict when an existing user changed since the
   aggregate was loaded (optimistic version check), so a concurrent update is never overwritten
-- Phone hashes are unique across live users; registration upserts on phone_hash: a save of a
-  new user whose phone_hash a live user already holds is refused with RepositoryError::Conflict,
-  and handle_create_user re-fetches that user scoped to the caller, so a concurrent sign-in of the
-  same owner converges and no client sees Conflict. A deleted user frees its phone hash, so the
-  same phone can register again
+- Phone hashes are unique across live users. Registration returns the caller's persisted user,
+  including when another request won the insert, and no user when another owner holds the hash.
+  A deleted user frees its phone hash, so the same phone can register again
 - A deleted user is no longer returned by find_by_id, either phone-hash lookup or list, nor
   counted
 
@@ -192,9 +190,9 @@ Implementation Responsibilities:
   text) and never putting technical strings in the variant
 
 Usage Context:
-- Application command handlers load, change and save users scoped to the principal, and look a
-  phone hash up only within that owner (find_by_phone_hash_for_owner); unauthenticated login looks
-  accounts up with find_by_phone_hash before issuing an OTP
+- Application command handlers load, change and save users scoped to the principal. Registration
+  uses save_user_with_claim. Unauthenticated login looks up accounts with find_by_phone_hash
+  before issuing an OTP
 - Query handlers read single users and keyset pages of users scoped to owner
 - Handlers take the repository as a generic parameter (R: UserRepository) for compile-time
   monomorphization: RPITIT traits are not object-safe, so dyn UserRepository is not used
@@ -202,8 +200,8 @@ Usage Context:
 Methods:
 - find_by_id: Retrieves one owner's user by unique identifier (L-138)
 - find_by_phone_hash: Retrieves a user by keyed phone hash for unauthenticated login only
-- find_by_phone_hash_for_owner: Retrieves one owner's user by keyed phone hash (L-138), for the
-  authenticated create-user path
+- find_by_phone_hash_for_owner: Retrieves one owner's user by keyed phone hash (L-138)
+- save_user_with_claim: Registers an owned user and records its id under the active claim atomically
 - save(owner, &User): Persists a new user or updates an existing owner's user
 - delete: Soft-deletes one owner's user by unique identifier (L-138)
 - list: Retrieves one keyset cursor page of one owner's users ordered by id (never OFFSET),
@@ -367,9 +365,8 @@ pub trait UserRepository: Send + Sync {
     ) -> impl std::future::Future<Output = Result<Option<User>, RepositoryError>> + Send;
 
     /*
-    Description: Retrieve one owner's live user by the keyed hash of their phone number. It is the
-    phone-hash lookup of every authenticated path, the create-user handler included: the query
-    filters by the principal's UserId, so a phone hash that another owner's user holds reads as
+    Description: Retrieve one owner's live user by the keyed hash of their phone number.
+    The query filters by the principal's UserId, so a phone hash that another owner's user holds reads as
     Ok(None), exactly like a phone hash nobody holds (L-138). Only unauthenticated login, which has
     no principal yet, uses the owner-free find_by_phone_hash.
 
@@ -439,9 +436,30 @@ pub trait UserRepository: Send + Sync {
     ) -> impl std::future::Future<Output = Result<Option<User>, RepositoryError>> + Send;
 
     /*
+    Description: Unit of work for authenticated registration. Commit the new user's insert and
+    its result marker together. If a live user already holds the phone hash, record and return
+    that user only when it belongs to this principal.
+
+    Parameters:
+    - claim_id: The fresh attempt's unique fence, supplied by idempotency middleware
+    - owner: The authenticated principal's UserId
+    - user: A new candidate at version zero whose id may lose a concurrent registration
+
+    Returns: Ok(Some(user)) with the persisted owner-scoped result, or Ok(None) if another owner
+    holds the hash. An expired, lost or already committed claim yields RepositoryError::Unavailable.
+    No insert or marker survives a failed registration.
+    */
+    fn save_user_with_claim(
+        &self,
+        claim_id: i64,
+        owner: UserId,
+        user: &User,
+    ) -> impl std::future::Future<Output = Result<Option<User>, RepositoryError>> + Send;
+
+    /*
     Description: Persist the user aggregate via save(owner, &User), upserting a new phone-OTP user
     by phone_hash or updating an existing owner-scoped user under an optimistic version check. This
-    is the one write method of the repository.
+    plain save is never used for authenticated registration.
 
     Algorithm: Map, then write under owner scoping and optimistic version check in one transaction
     1. Map the User aggregate to its persistence model with owner
@@ -764,12 +782,13 @@ loan_and_session_repository_examples = """
 // PostgresLoanRepository are written against
 // (design-rules/_cross_cutting/patterns/repository-pattern.toml domain_layer_trait).
 // crates/lending/domain/src/interfaces/repositories/loan_repository.rs
+use shared_events_domain::models::types::identifiers::EventId;
 use shared_kernel_domain::UserId;
 
 use crate::errors::RepositoryError;
 use crate::models::aggregates::Loan;
 use crate::models::types::enums::LoanStatus;
-use crate::models::types::identifiers::{EventId, LoanId};
+use crate::models::types::identifiers::LoanId;
 
 pub trait LoanRepository: Send + Sync {
     /// Save a new loan or update an existing one owned by `owner` (L-138)
