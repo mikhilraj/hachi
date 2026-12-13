@@ -909,12 +909,17 @@ fn load_product_scope(
                 .to_string();
             // Trimmed like every `[targets] active` entry, so `" graphics "` names the
             // active `graphics` instead of a target that matches nothing.
-            let target = tbl
-                .get("target")
-                .and_then(|v| v.as_str())
-                .unwrap_or_default()
-                .trim()
-                .to_string();
+            let target = match tbl.get("target") {
+                None => String::new(),
+                Some(toml::Value::String(target)) => target.trim().to_string(),
+                Some(_) => {
+                    warnings.push(
+                        budget,
+                        format!("ignoring module '{name}' with non-string target in {product_rel} [[modules]]"),
+                    )?;
+                    continue;
+                }
+            };
             let phase = match tbl.get("phase") {
                 Some(toml::Value::Integer(n)) => n.to_string(),
                 Some(toml::Value::String(s)) => s.clone(),
@@ -3411,6 +3416,29 @@ mod tests {
             ctx.warnings
         );
         fs::remove_dir_all(&base).expect("cleanup");
+    }
+
+    #[test]
+    fn malformed_module_targets_are_skipped_while_omitted_targets_are_kept() {
+        let base = scratch("non-string-module-target");
+        let repo = legacy_query_app(
+            &base,
+            REGISTRY,
+            "[targets]\nactive = [\"rust-backend\"]\n\n\
+             [[modules]]\nname = \"malformed\"\ntarget = [\"graphics\"]\n\n\
+             [[modules]]\nname = \"legacy\"\n",
+            &[],
+        );
+        let ctx = project_context(&repo, true).expect("context");
+        assert_eq!(ctx.modules.len(), 1);
+        assert_eq!(ctx.modules[0].name, "legacy");
+        assert_eq!(
+            ctx.warnings,
+            [
+                "ignoring module 'malformed' with non-string target in product/product.toml [[modules]]"
+            ]
+        );
+        fs::remove_dir_all(base).expect("cleanup");
     }
 
     #[test]

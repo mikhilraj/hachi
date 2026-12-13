@@ -13,6 +13,7 @@ use crate::error::{HachiError, Result};
 use crate::gates::{GateOutput, run_check_config, run_repo_script};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use unicode_normalization::UnicodeNormalization;
 
 use crate::pin::{
     CONFIG_DIR_NAME, DEFAULT_STACK_REPO, ENV_LOCAL_PATH, HachiPin, MANIFEST_FILE_NAME, Publication,
@@ -519,7 +520,7 @@ fn parse_init_marker(bytes: &[u8], path: &Path) -> Result<InitMarker> {
                 || !backup.starts_with(".hachi-retired-")
                 || !crate::pin::is_init_artifact(backup)
                 || crate::dir::component_problem(name).is_some()
-                || case_fold(name) == case_fold(backup)
+                || template_name_key(name) == template_name_key(backup)
                 || file.replaces.is_some()
             {
                 return Err(malformed());
@@ -542,7 +543,8 @@ fn parse_init_marker(bytes: &[u8], path: &Path) -> Result<InitMarker> {
             };
             let (name, parent) = file.rel.split_last().expect("validated path");
             if previous.rel.split_last() != Some((backup, parent))
-                || previous.restore_as.as_deref().map(case_fold) != Some(case_fold(name))
+                || previous.restore_as.as_deref().map(template_name_key)
+                    != Some(template_name_key(name))
             {
                 return Err(malformed());
             }
@@ -630,19 +632,28 @@ fn write_init_marker(
     Ok(())
 }
 
+/// Canonical caseless matching identifies possible aliases. Only a directory
+/// lookup can establish that two spellings actually name the same entry.
+fn template_name_key(name: &str) -> String {
+    if name.is_ascii() {
+        return name.to_ascii_lowercase();
+    }
+    case_fold(&name.nfd().collect::<String>()).nfd().collect()
+}
+
 /// Resolve the spelling of a file already opened or statted by `name`. An exact entry
 /// always wins, even when a second, separately named hard link has the same identity.
 /// Only accept a different spelling when the directory and both lookups agree.
 fn stored_file_name(dir: &Dir, name: &str, identity: EntryIdentity) -> Result<String> {
     let mut exact = false;
     let mut alternatives = Vec::new();
-    let folded = case_fold(name);
+    let folded = template_name_key(name);
     dir.for_each_entry(&mut |raw| {
         if raw == name {
             exact = true;
         } else if !exact
             && let Ok(other) = raw.into_string()
-            && case_fold(&other) == folded
+            && template_name_key(&other) == folded
         {
             alternatives.push(other);
         }
@@ -656,13 +667,25 @@ fn stored_file_name(dir: &Dir, name: &str, identity: EntryIdentity) -> Result<St
     if exact {
         return Ok(name.to_string());
     }
-    if identity != EntryIdentity::new(0, 0)
-        && let [other] = alternatives.as_slice()
-        && dir.file_identity(other)? == Some(identity)
-    {
-        return Ok(other.clone());
+    if identity == EntryIdentity::new(0, 0) {
+        return Err(template_changed(&dir.path().join(name)));
     }
-    Err(template_changed(&dir.path().join(name)))
+    let mut matched = None;
+    for other in alternatives {
+        if dir.kind(&other)? != Some(EntryKind::File)
+            || dir.file_identity(&other)? != Some(identity)
+        {
+            continue;
+        }
+        if matched.is_some() {
+            return Err(HachiError::InvalidManifest(format!(
+                "ambiguous template spelling for {}",
+                dir.path().join(name).display()
+            )));
+        }
+        matched = Some(other);
+    }
+    matched.ok_or_else(|| template_changed(&dir.path().join(name)))
 }
 
 /// A marker path identifies a directory entry, not all links to the same inode.
@@ -671,6 +694,13 @@ fn template_entry(root: &Dir, rel: &[String]) -> Result<Option<(EntryIdentity, S
     let Some(parent) = open_rel_dir(root, parent_rel)? else {
         return Ok(None);
     };
+    let Some(stored) = existing_template_name(&parent, name)? else {
+        return Ok(None);
+    };
+    Ok(Some((parent.identity()?, stored)))
+}
+
+fn existing_template_name(parent: &Dir, name: &str) -> Result<Option<String>> {
     if parent.kind(name)?.is_none() {
         return Ok(None);
     }
@@ -680,10 +710,7 @@ fn template_entry(root: &Dir, rel: &[String]) -> Result<Option<(EntryIdentity, S
             parent.path().join(name).display()
         ))
     })?;
-    Ok(Some((
-        parent.identity()?,
-        stored_file_name(&parent, name, identity)?,
-    )))
+    stored_file_name(parent, name, identity).map(Some)
 }
 
 /// Group all possible publications by the live entry before moving any file. Two
@@ -1754,6 +1781,7 @@ impl InitJournal {
             // directory entry, including under a different spelling.
             let records = &marker.data.owned;
             let mut restored = HashMap::new();
+            let mut vacant = HashMap::new();
             let mut sources = HashSet::new();
             let mut pending = Vec::new();
             for (index, backup) in records.iter().enumerate().rev() {
@@ -1777,11 +1805,32 @@ impl InitJournal {
                     )));
                 }
                 self.dirs.entry(dirs.to_vec()).or_insert(dir_id);
-                let stored = match parent.file_identity(name)? {
-                    Some(id) => stored_file_name(&parent, name, id)?,
-                    None => name.clone(),
-                };
-                let entry = (dir_id, stored);
+                let stored = existing_template_name(&parent, name)?;
+                // Rollback captures the publication by its incoming spelling.
+                // A matching key alone cannot authorize moving a separate entry.
+                if let Some(published) = publication.and_then(|file| file.rel.last())
+                    && published != name
+                    && existing_template_name(&parent, published)? != stored
+                {
+                    return Err(HachiError::InvalidManifest(format!(
+                        "refusing recovery: '{published}' and '{name}' refer to different entries in {}",
+                        parent.path().display()
+                    )));
+                }
+                if stored.is_none() {
+                    // Without a live entry we cannot disambiguate spellings
+                    // without writing. Include volumes that compare uppercase.
+                    let key = (dir_id, template_name_key(name).to_uppercase());
+                    if let Some(other) = vacant.insert(key, name)
+                        && other != name
+                    {
+                        return Err(HachiError::InvalidManifest(format!(
+                            "refusing recovery: ambiguous restore destinations '{other}' and '{name}' in {}",
+                            parent.path().display()
+                        )));
+                    }
+                }
+                let entry = (dir_id, stored.unwrap_or_else(|| name.clone()));
                 let at = restored.get(&entry).copied().unwrap_or(name);
                 if original.check_restore(&parent, at, publication)? != Some(original.identity) {
                     restored.insert(entry, capture);
@@ -3575,6 +3624,55 @@ mod tests {
     }
 
     #[test]
+    fn recovery_refuses_ambiguous_vacant_destinations_before_any_restore() {
+        for (first, second) in [("a.toml", "A.toml"), ("café.toml", "cafe\u{301}.toml")] {
+            for released in [false, true] {
+                let base = journal_scratch("ambiguous-destinations");
+                let mut failed = begin_copy(&base, "v1", true);
+                let layer = Dir::open(&base.join(CONFIG_DIR_NAME).join("config")).expect("layer");
+                // Two independent originals now claim a vacant name. Reverse
+                // replay would undo the unrelated replacement between them.
+                for name in [first, "unrelated.toml", second] {
+                    fs::write(layer.path().join(name), name).expect("original");
+                    copy_config(&mut failed, &[template(name, b"replacement")], true)
+                        .expect("replace");
+                    if name == "unrelated.toml" {
+                        continue;
+                    }
+                    let file = failed.files.pop().expect("replacement");
+                    failed
+                        .capture_file(&layer, &file.rel, file.identity, &file.sha256)
+                        .expect("capture");
+                    if released {
+                        failed
+                            .marker
+                            .as_mut()
+                            .expect("marker")
+                            .release_destination(&file.rel, file.identity)
+                            .expect("release");
+                    }
+                }
+                interrupt(failed);
+                let entries = || {
+                    layer
+                        .entry_names()
+                        .expect("entries")
+                        .into_iter()
+                        .map(|name| {
+                            let id = identity_of(&layer, name.to_str().expect("file name"));
+                            (name, id)
+                        })
+                        .collect::<BTreeMap<_, _>>()
+                };
+                let before = entries();
+                assert_recovery_refused(&base);
+                assert_eq!(entries(), before);
+                fs::remove_dir_all(base).expect("cleanup");
+            }
+        }
+    }
+
+    #[test]
     fn recovery_refuses_two_restores_from_one_backup() {
         let base = journal_scratch("duplicate-backup");
         let (mut first, layer) = replace_pair(&base);
@@ -3937,6 +4035,41 @@ mod tests {
         remove_retired_owned_files(&mut retry).expect("retry");
         finish_recovery(retry);
         assert!(!path.exists());
+        fs::remove_dir_all(base).expect("cleanup");
+    }
+
+    #[test]
+    fn forced_copy_and_recovery_respect_canonically_equivalent_names() {
+        let base = journal_scratch("unicode-spelling");
+        let mut first = begin_copy(&base, "v1", true);
+        let layer = Dir::open(&base.join(CONFIG_DIR_NAME).join("config")).expect("layer");
+        let stored = "cafe\u{301}.toml";
+        let incoming = "café.toml";
+        fs::write(layer.path().join(stored), b"original").expect("consumer file");
+        let original = identity_of(&layer, stored);
+        let same_entry = layer.path().join(incoming).exists();
+        fs::hard_link(layer.path().join(stored), layer.path().join("other.toml")).expect("link");
+        copy_config(&mut first, &[template(incoming, b"new")], true).expect("force copy");
+        assert_eq!(
+            fs::read(layer.path().join(incoming)).expect("template"),
+            b"new"
+        );
+        assert_eq!(read_marker(&base).has_backups(), same_entry);
+        interrupt(first);
+
+        let mut retry = begin_copy(&base, "v2", true);
+        remove_retired_owned_files(&mut retry).expect("retire replacement");
+        finish_recovery(retry);
+        assert_eq!(identity_of(&layer, stored), original);
+        assert_eq!(identity_of(&layer, "other.toml"), original);
+        assert_eq!(layer.path().join(incoming).exists(), same_entry);
+        assert!(
+            layer
+                .entry_names()
+                .expect("names")
+                .iter()
+                .any(|n| n == stored)
+        );
         fs::remove_dir_all(base).expect("cleanup");
     }
 
