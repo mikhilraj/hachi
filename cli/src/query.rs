@@ -557,27 +557,56 @@ fn open_query(repo_path: &Path, offline: bool) -> Result<QueryContext> {
 
 /// Load active registry target IDs from `_cross_target/folder-structures/repo.toml [targets]`,
 /// charging each to `budget` before it is kept.
+///
+/// A registry that cannot be read or parsed falls back to `_cross_target` alone, but says so in
+/// `warnings`: without that, a malformed registry would make every product target look
+/// unregistered.
 fn load_registry_targets(
     stack: &QueryRoot,
     budget: &mut ResponseBudget,
+    warnings: &mut Warnings,
 ) -> Result<BTreeSet<String>> {
     let mut registered = BTreeSet::new();
     budget.insert(&mut registered, ARBITER.to_string())?;
-    let Ok(text) = stack.read(&format!("{ARBITER}/folder-structures/repo.toml")) else {
+    let rel = format!("{ARBITER}/folder-structures/repo.toml");
+    let text = match stack.read_optional(&rel) {
+        Ok(Some(text)) => text,
+        Ok(None) => return Ok(registered),
+        Err(err) => {
+            warnings.push(
+                budget,
+                format!("failed to read {rel}: {err}; treating only '{ARBITER}' as registered"),
+            )?;
+            return Ok(registered);
+        }
+    };
+    let parsed: toml::Value = match toml::from_str(&text) {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            warnings.push(
+                budget,
+                format!(
+                    "failed to parse {rel}{}: TOML syntax error; treating only '{ARBITER}' as registered",
+                    toml_error_position(&text, &err)
+                ),
+            )?;
+            return Ok(registered);
+        }
+    };
+    let Some(tbl) = parsed.get("targets").and_then(|v| v.as_table()) else {
+        warnings.push(
+            budget,
+            format!("{rel} has no [targets] table; treating only '{ARBITER}' as registered"),
+        )?;
         return Ok(registered);
     };
-    let Ok(parsed) = toml::from_str::<toml::Value>(&text) else {
-        return Ok(registered);
-    };
-    if let Some(tbl) = parsed.get("targets").and_then(|v| v.as_table()) {
-        for (id, row) in tbl {
-            let status = row
-                .get("status")
-                .and_then(|v| v.as_str())
-                .unwrap_or("active");
-            if status == "active" {
-                budget.insert(&mut registered, id.clone())?;
-            }
+    for (id, row) in tbl {
+        let status = row
+            .get("status")
+            .and_then(|v| v.as_str())
+            .unwrap_or("active");
+        if status == "active" {
+            budget.insert(&mut registered, id.clone())?;
         }
     }
     Ok(registered)
@@ -626,7 +655,7 @@ fn load_product_scope(
     budget: &mut ResponseBudget,
 ) -> Result<ProductScope> {
     let mut warnings = Warnings::new();
-    let registered = load_registry_targets(&ctx.stack, budget)?;
+    let registered = load_registry_targets(&ctx.stack, budget, &mut warnings)?;
     let mut active_set: Vec<String> = vec![ARBITER.to_string()];
     let mut seen: BTreeSet<String> = BTreeSet::new();
     budget.insert(&mut seen, ARBITER.to_string())?;
@@ -764,6 +793,19 @@ fn load_product_scope(
                 features: charged_strings(tbl, "features", budget)?,
                 roles: charged_strings(tbl, "roles", budget)?,
             };
+            // The result is scoped to the active targets; a module still naming an inactive one
+            // is left out and said so, rather than reported as part of this project. A row with
+            // no target names none (older product files), so it is kept.
+            if !module.target.is_empty() && !seen.contains(&module.target) {
+                warnings.push(
+                    budget,
+                    format!(
+                        "ignoring module '{}' for inactive target '{}' in {product_rel} [[modules]]",
+                        module.name, module.target
+                    ),
+                )?;
+                continue;
+            }
             modules.push(module);
         }
     }
@@ -1354,6 +1396,15 @@ impl RuleCandidate {
     fn reads_as(&self, parsed: &toml::Value) -> bool {
         effective_rule_id_from_toml(parsed, &self.stem).0 == self.meta_id
     }
+
+    /// The ID a listing and a lookup use: the file's `[metadata] rule_id`, or its stem.
+    fn effective_id(&self) -> &str {
+        if self.meta_id.is_empty() {
+            &self.stem
+        } else {
+            &self.meta_id
+        }
+    }
 }
 
 /// How many times `hachi_get_rule` selects again when the chosen rule file changed between the
@@ -1492,8 +1543,12 @@ pub fn get_rule(
 /// Gather the rule files of `target` (stack rules and Check-15 product overrides) and select the
 /// one `query_id` names, charging every candidate's strings to `budget` as it is gathered.
 ///
-/// Strict 3-pass precedence: an exact `[metadata] rule_id`, then an exact relative path, then an
-/// unambiguous file stem (an ambiguous stem fails, naming at most `MAX_LISTED_CANDIDATES`).
+/// Strict precedence, every pass over the candidates that apply to an active target and only then
+/// the next: an exact `[metadata] rule_id`, an exact relative path (or the path a listing shows),
+/// a stripped spelling relative to the `design-rules/` directory, and finally an unambiguous file
+/// stem (an ambiguous stem fails, naming at most `MAX_LISTED_CANDIDATES` active candidates). An
+/// inactive `_cross_target` rule never shadows an active one; it is consulted only after no active
+/// candidate matched, to report that the rule exists but binds no active target.
 fn select_rule(
     ctx: &QueryContext,
     target: &str,
@@ -1585,19 +1640,20 @@ fn select_rule(
     if let Some(idx) = candidates
         .iter()
         .position(|c| c.active_applicable && c.meta_id == query_id)
-        .or_else(|| candidates.iter().position(|c| c.meta_id == query_id))
     {
         return Ok(candidates.swap_remove(idx));
     }
-    let path_matches = |c: &RuleCandidate| {
-        c.rel_under_rules == query_id
-            || c.rel_under_target == query_id
-            || c.display_path == query_id
-    };
+    // An exact path spelling, from either root, before the spelling stripped of `design-rules/`:
+    // a query such as `design-rules/arb.toml` must select the file at that path, never a nested
+    // file whose path below its `design-rules/` directory merely reads the same.
+    if let Some(idx) = candidates.iter().position(|c| {
+        c.active_applicable && (c.rel_under_target == query_id || c.display_path == query_id)
+    }) {
+        return Ok(candidates.swap_remove(idx));
+    }
     if let Some(idx) = candidates
         .iter()
-        .position(|c| c.active_applicable && path_matches(c))
-        .or_else(|| candidates.iter().position(path_matches))
+        .position(|c| c.active_applicable && c.rel_under_rules == query_id)
     {
         return Ok(candidates.swap_remove(idx));
     }
@@ -1607,23 +1663,10 @@ fn select_rule(
         .filter(|(_, c)| c.active_applicable && c.stem == query_id)
         .map(|(i, _)| i)
         .collect();
-    let stem_indices: Vec<usize> = if !active_stems.is_empty() {
-        active_stems
-    } else {
-        candidates
-            .iter()
-            .enumerate()
-            .filter(|(_, c)| c.stem == query_id)
-            .map(|(i, _)| i)
-            .collect()
-    };
-    match stem_indices.len() {
-        0 => Err(HachiError::NotFound(format!(
-            "rule '{query_id}' not found under active target '{target}'; call hachi_list_rules to see available rule_ids"
-        ))),
-        1 => Ok(candidates.swap_remove(stem_indices[0])),
-        count => {
-            let mut options: Vec<String> = stem_indices
+    match active_stems.len() {
+        1 => return Ok(candidates.swap_remove(active_stems[0])),
+        count if count > 1 => {
+            let mut options: Vec<String> = active_stems
                 .iter()
                 .take(MAX_LISTED_CANDIDATES)
                 .map(|&i| {
@@ -1639,12 +1682,36 @@ fn select_rule(
             if count > MAX_LISTED_CANDIDATES {
                 options.push(format!("and {} more", count - MAX_LISTED_CANDIDATES));
             }
-            Err(HachiError::InvalidArgument(format!(
+            return Err(HachiError::InvalidArgument(format!(
                 "ambiguous rule stem '{query_id}' under target '{target}'; pass an exact rule_id or path: {}",
                 options.join(", ")
-            )))
+            )));
         }
+        _ => {}
     }
+
+    // No active candidate matched by rule_id, path or stem. A matching inactive `_cross_target`
+    // rule is reported as such, never served and never allowed to hide an active one.
+    let inactive = candidates.iter().find(|c| {
+        !c.active_applicable
+            && (c.meta_id == query_id
+                || c.display_path == query_id
+                || c.rel_under_target == query_id
+                || c.rel_under_rules == query_id
+                || c.stem == query_id)
+    });
+    if let Some(candidate) = inactive {
+        return Err(HachiError::InactiveTarget {
+            target: format!(
+                "{ARBITER}:{} (binds no active target)",
+                candidate.effective_id()
+            ),
+            active: active_set.iter().copied().collect::<Vec<_>>().join(", "),
+        });
+    }
+    Err(HachiError::NotFound(format!(
+        "rule '{query_id}' not found under active target '{target}'; call hachi_list_rules to see available rule_ids"
+    )))
 }
 
 fn find_cross_target_bindings(
@@ -2663,5 +2730,227 @@ mod tests {
         );
         assert_eq!(normalize_relative_input(" a/b").expect("valid"), " a/b");
         assert!(normalize_relative_input("../x").is_err());
+    }
+
+    /// A legacy-subtree repository at `base/repo` whose vendored stack holds `repo.toml`,
+    /// `product/product.toml` and the given rule files (root-relative to the stack).
+    fn legacy_query_app(
+        base: &Path,
+        registry: &str,
+        product: &str,
+        rules: &[(&str, &str)],
+    ) -> PathBuf {
+        let repo = base.join("repo");
+        let config = repo.join(".code-generation-config");
+        write(
+            &config.join("stack/_cross_target/folder-structures/repo.toml"),
+            registry,
+        );
+        write(&config.join("stack/STACK.md"), "Stack version 0.10.0.\n");
+        write(&config.join("product/product.toml"), product);
+        for (rel, text) in rules {
+            write(&config.join("stack").join(rel), text);
+        }
+        repo
+    }
+
+    /// A product file activating `_cross_target` and `rust-backend`; `graphics` stays registered
+    /// but inactive.
+    const ACTIVE_PRODUCT: &str = "[targets]\nactive = [\"_cross_target\", \"rust-backend\"]\n";
+
+    const REGISTRY: &str = "name = \"repo\"\n[targets._cross_target]\nstatus = \"active\"\n[targets.rust-backend]\nstatus = \"active\"\n[targets.graphics]\nstatus = \"active\"\n";
+
+    #[test]
+    fn an_active_rule_is_never_shadowed_by_an_inactive_one_in_any_selection_pass() {
+        assert!(
+            std::env::var_os(crate::pin::ENV_LOCAL_PATH).is_none(),
+            "unset HACHI_LOCAL_PATH to run the tests"
+        );
+        let base = scratch("active-before-inactive");
+        let repo = legacy_query_app(
+            &base,
+            REGISTRY,
+            ACTIVE_PRODUCT,
+            &[
+                // Inactive by its binds; its metadata ID is also the stem of the active rule.
+                (
+                    "_cross_target/design-rules/security/inactive.toml",
+                    "[metadata]\nrule_id = \"scope\"\ncategory = \"security\"\nbinds = [\"graphics\"]\n[rule]\nname = \"Inactive scope\"\n",
+                ),
+                // Active: no metadata rule_id, so its effective ID is its stem `scope`.
+                (
+                    "_cross_target/design-rules/security/scope.toml",
+                    "[metadata]\ncategory = \"security\"\n[rule]\nname = \"Active scope\"\n",
+                ),
+                // Two ambiguous active stems and one inactive stem of the same name.
+                (
+                    "_cross_target/design-rules/a/dup.toml",
+                    "[metadata]\nrule_id = \"dup-a\"\n[rule]\nname = \"Dup A\"\n",
+                ),
+                (
+                    "_cross_target/design-rules/b/dup.toml",
+                    "[metadata]\nrule_id = \"dup-b\"\n[rule]\nname = \"Dup B\"\n",
+                ),
+                (
+                    "_cross_target/design-rules/c/dup.toml",
+                    "[metadata]\nrule_id = \"dup-c\"\nbinds = [\"graphics\"]\n[rule]\nname = \"Dup C\"\n",
+                ),
+                // Only reachable when inactive: reported as an inactive target, never served.
+                (
+                    "_cross_target/design-rules/security/ghost.toml",
+                    "[metadata]\nrule_id = \"ghost\"\nbinds = [\"graphics\"]\n",
+                ),
+            ],
+        );
+
+        // The listing shows the active stem rule and hides the inactive metadata match.
+        let listed = list_rules(&repo, Some(ARBITER), None, true).expect("list");
+        let paths: Vec<&str> = listed.rules.iter().map(|rule| rule.path.as_str()).collect();
+        assert!(
+            paths.contains(&"_cross_target/design-rules/security/scope.toml"),
+            "{paths:?}"
+        );
+        assert!(
+            !paths.contains(&"_cross_target/design-rules/security/inactive.toml"),
+            "{paths:?}"
+        );
+
+        // A lookup by the active rule's stem must find it, though an inactive rule owns its ID.
+        let scope = get_rule(&repo, ARBITER, "scope", true).expect("the active rule");
+        assert_eq!(scope.rule_id, "scope");
+        assert_eq!(scope.path, "_cross_target/design-rules/security/scope.toml");
+
+        // An ambiguous stem names the active candidates only, never the inactive one.
+        let err = get_rule(&repo, ARBITER, "dup", true).expect_err("ambiguous");
+        let message = err.to_string();
+        assert!(message.contains("ambiguous rule stem 'dup'"), "{message}");
+        assert!(
+            message.contains("_cross_target/design-rules/a/dup.toml"),
+            "{message}"
+        );
+        assert!(
+            message.contains("_cross_target/design-rules/b/dup.toml"),
+            "{message}"
+        );
+        assert!(
+            !message.contains("_cross_target/design-rules/c/dup.toml"),
+            "an inactive rule was offered as an active candidate: {message}"
+        );
+
+        // With no active match, an inactive one is diagnosed as such.
+        let err = get_rule(&repo, ARBITER, "ghost", true).expect_err("inactive");
+        assert!(matches!(err, HachiError::InactiveTarget { .. }), "{err}");
+        assert!(err.to_string().contains("binds no active target"), "{err}");
+        fs::remove_dir_all(&base).expect("cleanup");
+    }
+
+    #[test]
+    fn an_exact_rule_path_outranks_a_stripped_spelling() {
+        assert!(
+            std::env::var_os(crate::pin::ENV_LOCAL_PATH).is_none(),
+            "unset HACHI_LOCAL_PATH to run the tests"
+        );
+        let base = scratch("exact-path-precedence");
+        let repo = legacy_query_app(
+            &base,
+            REGISTRY,
+            "[targets]\nactive = [\"_cross_target\"]\n",
+            &[
+                // Below its own `design-rules/`, this nested stack rule's path reads
+                // `design-rules/arb.toml` -- the query -- but not as an exact relative path.
+                (
+                    "_cross_target/design-rules/design-rules/arb.toml",
+                    "[metadata]\nrule_id = \"nested-arb\"\n[rule]\nname = \"Nested arb\"\n",
+                ),
+            ],
+        );
+        write(
+            &repo.join(
+                ".code-generation-config/product/overrides/_cross_target/design-rules/arb.toml",
+            ),
+            "[metadata]\nrule_id = \"top-level-arb\"\n[rule]\nname = \"Top-level arb\"\n",
+        );
+
+        let chosen = get_rule(&repo, ARBITER, "design-rules/arb.toml", true).expect("rule");
+        assert_eq!(chosen.source, "product-override");
+        assert_eq!(chosen.rule_id, "top-level-arb");
+        assert_eq!(
+            chosen.path,
+            "product/overrides/_cross_target/design-rules/arb.toml"
+        );
+        fs::remove_dir_all(&base).expect("cleanup");
+    }
+
+    #[test]
+    fn project_context_leaves_out_modules_of_inactive_targets_and_says_so() {
+        assert!(
+            std::env::var_os(crate::pin::ENV_LOCAL_PATH).is_none(),
+            "unset HACHI_LOCAL_PATH to run the tests"
+        );
+        let base = scratch("inactive-modules");
+        let repo = legacy_query_app(
+            &base,
+            REGISTRY,
+            "[targets]\nactive = [\"_cross_target\", \"rust-backend\"]\n\n\
+             [[modules]]\nname = \"kept\"\ntarget = \"rust-backend\"\n\n\
+             [[modules]]\nname = \"dropped\"\ntarget = \"graphics\"\n\n\
+             [[modules]]\nname = \"no-target\"\n",
+            &[],
+        );
+        let ctx = project_context(&repo, true).expect("project context");
+        let names: Vec<&str> = ctx
+            .modules
+            .iter()
+            .map(|module| module.name.as_str())
+            .collect();
+        assert_eq!(names, ["kept", "no-target"]);
+        assert!(
+            ctx.warnings.iter().any(|warning| warning
+                .contains("ignoring module 'dropped' for inactive target 'graphics'")),
+            "{:?}",
+            ctx.warnings
+        );
+        fs::remove_dir_all(&base).expect("cleanup");
+    }
+
+    #[test]
+    fn a_malformed_target_registry_is_reported_not_only_cross_target() {
+        assert!(
+            std::env::var_os(crate::pin::ENV_LOCAL_PATH).is_none(),
+            "unset HACHI_LOCAL_PATH to run the tests"
+        );
+        let base = scratch("malformed-registry");
+        // The `]` closing the table header is missing: valid TOML? No.
+        let repo = legacy_query_app(
+            &base,
+            "[targets.rust-backend\nstatus = \"active\"\n",
+            ACTIVE_PRODUCT,
+            &[],
+        );
+        let ctx = open_query(&repo, true).expect("resolve");
+        let scope = load_product_scope(&ctx, false, &mut ResponseBudget::new()).expect("scope");
+        assert_eq!(scope.active_targets, ["_cross_target"]);
+        assert!(
+            scope
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("failed to parse")
+                    && warning.contains("_cross_target/folder-structures/repo.toml")
+                    && warning.contains("TOML syntax error")
+                    && warning.contains("treating only '_cross_target' as registered")),
+            "{:?}",
+            scope.warnings
+        );
+        // The product target is still reported unregistered, now next to the reason its registry
+        // could not be read.
+        assert!(
+            scope
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("ignoring unregistered target 'rust-backend'")),
+            "{:?}",
+            scope.warnings
+        );
+        fs::remove_dir_all(&base).expect("cleanup");
     }
 }

@@ -1,5 +1,5 @@
 use std::fs::{self, File};
-use std::io::{self, Read};
+use std::io::{self, BufReader, Read};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -11,9 +11,10 @@ use crate::error::{HachiError, Result};
 use crate::gates::{GateOutput, run_check_config, run_repo_script};
 use crate::pin::{
     CONFIG_DIR_NAME, DEFAULT_STACK_REPO, ENV_LOCAL_PATH, HachiPin, MANIFEST_FILE_NAME,
-    absolutize_path, atomic_copy_in, create_manifest_in, create_new_in, discover_repo_root,
-    local_path_override, normalize_sha256, read_manifest_at, read_text_capped, redact_repo_url,
-    stack_version_in_dir, validate_repo_url, validate_version_ref, write_manifest_in,
+    absolutize_path, atomic_copy_in, atomic_write_in, create_manifest_in, create_new_in,
+    discover_repo_root, local_path_override, normalize_sha256, read_manifest_at,
+    read_manifest_document_at, read_text_capped, redact_repo_url, stack_version_in_dir,
+    validate_repo_url, validate_version_ref, write_manifest_in, write_manifest_preserving_in,
 };
 
 /// Safety cap when reading a stack's `STACK.md` for upgrade notes.
@@ -139,35 +140,80 @@ pub fn cmd_init(
         )));
     }
 
+    // Stage every source template in memory first: an unreadable or changing template fails here,
+    // before any destination template or pin is replaced.
+    let mut staged_layers = Vec::new();
+    for (layer, src) in &template_sources {
+        staged_layers.push((*layer, stage_template_tree(src)?));
+    }
+
     // Check every destination of both layers before the first write, then copy, and publish
     // `hachi.toml` last: a failed `init` leaves no pin behind, so a plain retry (without
-    // `--force`, which would also overwrite existing templates) works.
+    // `--force`, which would also overwrite existing templates) works. Whatever the copy wrote is
+    // removed or put back when any later step fails, so a failed `init` never leaves a mix of two
+    // versions' templates behind either.
+    for (layer, entries) in &staged_layers {
+        let config = destination_dir(&repo, CONFIG_DIR_NAME, TemplatePass::Preflight)?;
+        let dst = match &config {
+            Some(config) => destination_dir(config, layer, TemplatePass::Preflight)?,
+            None => None,
+        };
+        preflight_template_dir(entries, dst.as_ref(), force)?;
+    }
     let mut copied_files = 0usize;
     let mut skipped_files = 0usize;
-    for pass in [TemplatePass::Preflight, TemplatePass::Copy] {
-        let config = destination_dir(&repo, CONFIG_DIR_NAME, pass)?;
-        for (layer, src) in &template_sources {
-            let dst = match &config {
-                Some(config) => destination_dir(config, layer, pass)?,
-                None => None,
-            };
-            copy_template_dir(
-                src,
-                dst.as_ref(),
+    let mut journal = InitJournal::new();
+    let copied = (|| -> Result<()> {
+        let config =
+            destination_dir(&repo, CONFIG_DIR_NAME, TemplatePass::Copy)?.ok_or_else(|| {
+                HachiError::NotFound(format!(
+                    "{} disappeared while `hachi init` wrote into it",
+                    repo_root.join(CONFIG_DIR_NAME).display()
+                ))
+            })?;
+        for (layer, entries) in &staged_layers {
+            let dst = destination_dir(&config, layer, TemplatePass::Copy)?.ok_or_else(|| {
+                HachiError::NotFound(format!(
+                    "{} disappeared while `hachi init` wrote into it",
+                    config.path().join(layer).display()
+                ))
+            })?;
+            copy_staged_template_dir(
+                entries,
+                &dst,
                 force,
-                pass,
+                &mut journal,
                 &mut copied_files,
                 &mut skipped_files,
             )?;
         }
+        // Publish through a fresh look at `.code-generation-config/`, and only while it is still
+        // the directory the templates were written into: an external replacement while `init` ran
+        // must not receive this pin while the repository's current directory keeps another.
+        let current = repo.open_dir(CONFIG_DIR_NAME)?.ok_or_else(|| {
+            HachiError::NotFound(format!(
+                "{} disappeared while `hachi init` wrote into it",
+                repo_root.join(CONFIG_DIR_NAME).display()
+            ))
+        })?;
+        if !config.is_same_dir(&current)? {
+            return Err(HachiError::InvalidManifest(format!(
+                "{} was replaced while `hachi init` ran; nothing was published: rerun `hachi init`",
+                repo_root.join(CONFIG_DIR_NAME).display()
+            )));
+        }
+        publish_init_manifest(&current, &pin, force)
+    })();
+    if let Err(err) = copied {
+        let incomplete = journal.roll_back();
+        if incomplete.is_empty() {
+            return Err(err);
+        }
+        return Err(HachiError::StackTree(format!(
+            "{err}; rolling the failed `hachi init` back was incomplete: {}",
+            incomplete.join("; ")
+        )));
     }
-    let config = repo.open_dir(CONFIG_DIR_NAME)?.ok_or_else(|| {
-        HachiError::NotFound(format!(
-            "{} disappeared while `hachi init` wrote into it",
-            repo_root.join(CONFIG_DIR_NAME).display()
-        ))
-    })?;
-    publish_init_manifest(&config, &pin, force)?;
 
     println!("Initialized {}", manifest_shown.display());
     println!("  repo:    {}", redact_repo_url(&pin.repo));
@@ -436,21 +482,55 @@ pub fn cmd_upgrade(
             None
         },
     };
-    {
+    let config = {
         // The pin is replaced under the destination lock `hachi init` takes (see
         // `lock_init_destination`), and only while it is still the pin read before the fetch:
         // otherwise this upgrade would undo the pin (and the templates) another `hachi init` or
         // `hachi upgrade` published meanwhile.
         let _lock = lock_init_destination(&repo, &repo_root)?;
-        if read_manifest_at(&config, MANIFEST_FILE_NAME)?.as_ref() != Some(&old_pin) {
+        // The configuration directory opened before the fetch may have been moved away and a new
+        // one put in its place while this upgrade waited for the lock. Open it again from the held
+        // repository and check that it is still the directory the pin was read from; writing the
+        // pin through the old handle would report success while the repository's current
+        // `.code-generation-config/` kept its own pin.
+        let current = repo.open_dir(CONFIG_DIR_NAME)?.ok_or_else(|| {
+            HachiError::InvalidManifest(format!(
+                "{} disappeared while `hachi upgrade` fetched '{}'; nothing was written: rerun `hachi upgrade` against the pin now in place",
+                manifest_shown.display(),
+                new_pin.version
+            ))
+        })?;
+        if !config.is_same_dir(&current)? {
             return Err(HachiError::InvalidManifest(format!(
-                "{} changed while `hachi upgrade` fetched '{}' (another `hachi init` or `hachi upgrade` wrote it); nothing was written: rerun `hachi upgrade` against the pin now in place",
+                "{} was replaced while `hachi upgrade` fetched '{}' (the configuration directory is no longer the one the pin was read from); nothing was written: rerun `hachi upgrade` against the pin now in place",
                 manifest_shown.display(),
                 new_pin.version
             )));
         }
-        write_manifest_in(&config, MANIFEST_FILE_NAME, &new_pin)?;
-    }
+        let changed = || {
+            HachiError::InvalidManifest(format!(
+                "{} changed while `hachi upgrade` fetched '{}' (another `hachi init` or `hachi upgrade` wrote it); nothing was written: rerun `hachi upgrade` against the pin now in place",
+                manifest_shown.display(),
+                new_pin.version
+            ))
+        };
+        let Some(current_manifest) = read_manifest_document_at(&current, MANIFEST_FILE_NAME)?
+        else {
+            return Err(changed());
+        };
+        if current_manifest.pin != old_pin {
+            return Err(changed());
+        }
+        // Only the pin's own keys are rewritten: every other key and table the manifest holds
+        // (`[hachi].owner`, `[automation]`, ...) is kept as it was read under the lock.
+        write_manifest_preserving_in(
+            &current,
+            MANIFEST_FILE_NAME,
+            &new_pin,
+            &current_manifest.document,
+        )?;
+        current
+    };
 
     let new_version =
         stack_md_version(cached.lease.stack_dir()).or_else(|| parse_release_tag(&new_pin.version));
@@ -573,31 +653,33 @@ fn emit_gate_output(out: &GateOutput) {
     }
 }
 
-/// One pass of `copy_template_dir` over a template tree.
+/// One pass over a template tree.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TemplatePass {
-    /// Validate every source and destination entry without writing anything.
+    /// Validate every destination entry without writing anything.
     Preflight,
     /// Validate again and write.
     Copy,
 }
 
-/// Copy the template tree `src` into the destination directory `dst` (`None` while it does not
-/// exist yet, during the preflight), preserving existing files unless `force`.
+/// One entry of a template tree staged in memory before `hachi init` writes anything.
+enum StagedTemplate {
+    Dir {
+        name: String,
+        entries: Vec<StagedTemplate>,
+    },
+    File {
+        name: String,
+        bytes: Vec<u8>,
+    },
+}
+
+/// Stage the template tree `src` in memory, reading every file in full through a descriptor
+/// verified to be a regular file (see [`Dir::open_file`]), never by path.
 ///
-/// Refuses symlinks on either side, a non-directory where a directory must go, and a
-/// non-regular entry where a file must go. Every source file is read from a descriptor verified
-/// to be a regular file (see [`Dir::open_file`]), never by path, and every destination entry is
-/// checked, created and replaced relative to its held directory (see [`atomic_copy_in`]).
-/// `TemplatePass::Preflight` performs exactly these checks and writes nothing.
-fn copy_template_dir(
-    src: &Dir,
-    dst: Option<&Dir>,
-    force: bool,
-    pass: TemplatePass,
-    copied: &mut usize,
-    skipped: &mut usize,
-) -> Result<()> {
+/// An unreadable template, or one that changes while it is read, fails the staging: `hachi init`
+/// then writes nothing, so it cannot leave a repository holding a mix of two versions' templates.
+fn stage_template_tree(src: &Dir) -> Result<Vec<StagedTemplate>> {
     let mut names = Vec::new();
     for raw in src.entry_names()? {
         let name = raw.into_string().map_err(|raw| {
@@ -612,14 +694,9 @@ fn copy_template_dir(
     }
     names.sort();
 
+    let mut entries = Vec::new();
     for name in names {
         let src_path = src.path().join(&name);
-        let changed = || {
-            HachiError::StackTree(format!(
-                "template {} changed while it was being copied",
-                src_path.display()
-            ))
-        };
         match src.kind(&name)? {
             Some(EntryKind::Symlink) => {
                 return Err(HachiError::PathEscape(format!(
@@ -628,61 +705,262 @@ fn copy_template_dir(
                 )));
             }
             Some(EntryKind::Dir) => {
-                let sub = src.open_dir(&name)?.ok_or_else(changed)?;
-                let dst_sub = match dst {
-                    Some(dst) => destination_dir(dst, &name, pass)?,
-                    None => None,
-                };
-                copy_template_dir(&sub, dst_sub.as_ref(), force, pass, copied, skipped)?;
+                let sub = src
+                    .open_dir(&name)?
+                    .ok_or_else(|| template_changed(&src_path))?;
+                entries.push(StagedTemplate::Dir {
+                    name,
+                    entries: stage_template_tree(&sub)?,
+                });
             }
             Some(EntryKind::File) => {
-                let Some(dst) = dst else {
-                    // Preflight of a destination that does not exist yet: nothing to collide with.
-                    continue;
-                };
-                let dst_path = dst.path().join(&name);
-                match dst.kind(&name)? {
-                    Some(EntryKind::Symlink) => {
-                        return Err(HachiError::PathEscape(format!(
-                            "refusing to overwrite symlink {}",
-                            dst_path.display()
-                        )));
-                    }
-                    Some(EntryKind::Dir | EntryKind::Other) => {
-                        return Err(HachiError::AlreadyExists(format!(
-                            "{} exists and is not a regular file; move it aside and rerun `hachi init`",
-                            dst_path.display()
-                        )));
-                    }
-                    Some(EntryKind::File) if !force => {
-                        if pass == TemplatePass::Copy {
-                            *skipped += 1;
-                        }
-                        continue;
-                    }
-                    Some(EntryKind::File) | None => {}
-                }
-                if pass == TemplatePass::Copy {
-                    let (file, len) = src.open_file(&name)?.ok_or_else(changed)?;
-                    // Streamed through a fixed-size buffer, never held in memory whole, and
-                    // exactly as long as the template was when it was opened.
-                    let mut source = ExactLength::new(file, len);
-                    let written = publish_template(dst, &name, &mut source, force);
-                    if source.changed {
-                        return Err(changed());
-                    }
-                    if written? {
-                        *copied += 1;
-                    } else {
-                        *skipped += 1;
-                    }
-                }
+                let (file, len) = src
+                    .open_file(&name)?
+                    .ok_or_else(|| template_changed(&src_path))?;
+                let bytes = read_exact_to_end(file, len, &src_path)?;
+                entries.push(StagedTemplate::File { name, bytes });
             }
             // A FIFO, socket or device is no template.
             Some(EntryKind::Other) | None => {}
         }
     }
+    Ok(entries)
+}
+
+fn template_changed(path: &Path) -> HachiError {
+    HachiError::StackTree(format!(
+        "template {} changed while it was being copied",
+        path.display()
+    ))
+}
+
+/// The bytes of the opened file `file`, exactly as many as it held when it was opened.
+fn read_exact_to_end(file: File, len: u64, path: &Path) -> Result<Vec<u8>> {
+    let mut source = ExactLength::new(file, len);
+    let mut bytes = Vec::new();
+    let read = source.read_to_end(&mut bytes);
+    if source.changed {
+        return Err(template_changed(path));
+    }
+    read.map_err(|err| HachiError::io(path, err))?;
+    Ok(bytes)
+}
+
+/// Check that the template file `name` may be written into the held directory `dst`; `false`
+/// means a regular file there is preserved (no `force`).
+fn check_template_destination(dst: &Dir, name: &str, force: bool) -> Result<bool> {
+    let dst_path = dst.path().join(name);
+    match dst.kind(name)? {
+        Some(EntryKind::Symlink) => Err(HachiError::PathEscape(format!(
+            "refusing to overwrite symlink {}",
+            dst_path.display()
+        ))),
+        Some(EntryKind::Dir | EntryKind::Other) => Err(HachiError::AlreadyExists(format!(
+            "{} exists and is not a regular file; move it aside and rerun `hachi init`",
+            dst_path.display()
+        ))),
+        Some(EntryKind::File) if !force => Ok(false),
+        Some(EntryKind::File) | None => Ok(true),
+    }
+}
+
+/// Check every destination of the staged entries below `dst` (`None` while the destination does
+/// not exist yet) without writing anything.
+fn preflight_template_dir(
+    entries: &[StagedTemplate],
+    dst: Option<&Dir>,
+    force: bool,
+) -> Result<()> {
+    for entry in entries {
+        match entry {
+            StagedTemplate::Dir { name, entries } => {
+                let dst_sub = match dst {
+                    Some(dst) => destination_dir(dst, name, TemplatePass::Preflight)?,
+                    None => None,
+                };
+                preflight_template_dir(entries, dst_sub.as_ref(), force)?;
+            }
+            StagedTemplate::File { name, .. } => {
+                let Some(dst) = dst else {
+                    // The destination does not exist yet: nothing to collide with.
+                    continue;
+                };
+                check_template_destination(dst, name, force)?;
+            }
+        }
+    }
     Ok(())
+}
+
+/// Write the staged template entries below the held destination directory `dst`, preserving
+/// existing files unless `force`, and record every write in `journal` so a later failure can undo
+/// it.
+fn copy_staged_template_dir<'a>(
+    entries: &'a [StagedTemplate],
+    dst: &Dir,
+    force: bool,
+    journal: &mut InitJournal<'a>,
+    copied: &mut usize,
+    skipped: &mut usize,
+) -> Result<()> {
+    for entry in entries {
+        match entry {
+            StagedTemplate::Dir { name, entries } => {
+                let dst_sub = destination_dir(dst, name, TemplatePass::Copy)?.ok_or_else(|| {
+                    HachiError::NotFound(format!(
+                        "destination directory {} disappeared while `hachi init` wrote into it",
+                        dst.path().join(name).display()
+                    ))
+                })?;
+                copy_staged_template_dir(entries, &dst_sub, force, journal, copied, skipped)?;
+            }
+            StagedTemplate::File { name, bytes } => {
+                if !check_template_destination(dst, name, force)? {
+                    *skipped += 1;
+                    continue;
+                }
+                // What a forced replacement is about to erase, kept so a later failure can put it
+                // back.
+                let original = if force && dst.kind(name)? == Some(EntryKind::File) {
+                    let dst_path = dst.path().join(name);
+                    let (file, len) = dst.open_file(name)?.ok_or_else(|| {
+                        HachiError::NotFound(format!(
+                            "{} disappeared while `hachi init` read it",
+                            dst_path.display()
+                        ))
+                    })?;
+                    Some(read_exact_to_end(file, len, &dst_path)?)
+                } else {
+                    None
+                };
+                let written = publish_template(dst, name, &mut bytes.as_slice(), force)?;
+                if written {
+                    journal.record(dst, name, bytes.as_slice(), original)?;
+                    *copied += 1;
+                } else {
+                    *skipped += 1;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The files one `hachi init` copy wrote, so a failure can remove or restore them.
+#[derive(Default)]
+struct InitJournal<'a> {
+    dirs: Vec<JournalDir<'a>>,
+}
+
+struct JournalDir<'a> {
+    dir: Dir,
+    files: Vec<JournalFile<'a>>,
+}
+
+struct JournalFile<'a> {
+    name: String,
+    /// Exactly the bytes this run wrote there.
+    written: &'a [u8],
+    /// What the file held before this run replaced it (`None` when this run created it).
+    original: Option<Vec<u8>>,
+}
+
+impl<'a> InitJournal<'a> {
+    fn new() -> Self {
+        Self { dirs: Vec::new() }
+    }
+
+    /// Record the file `name` that this run has just written into `dir`.
+    fn record(
+        &mut self,
+        dir: &Dir,
+        name: &str,
+        written: &'a [u8],
+        original: Option<Vec<u8>>,
+    ) -> Result<()> {
+        for entry in &mut self.dirs {
+            if entry.dir.is_same_dir(dir)? {
+                entry.files.push(JournalFile {
+                    name: name.to_string(),
+                    written,
+                    original,
+                });
+                return Ok(());
+            }
+        }
+        self.dirs.push(JournalDir {
+            dir: dir.try_clone()?,
+            files: vec![JournalFile {
+                name: name.to_string(),
+                written,
+                original,
+            }],
+        });
+        Ok(())
+    }
+
+    /// Remove every file this run created and put back every file it replaced, newest write
+    /// first, but only while the entry still holds exactly what this run wrote (a file someone
+    /// else changed meanwhile is left as it is). Returns a description of each file that was not
+    /// undone.
+    fn roll_back(self) -> Vec<String> {
+        let mut problems = Vec::new();
+        for dir in self.dirs.into_iter().rev() {
+            for file in dir.files.into_iter().rev() {
+                let path = dir.dir.path().join(&file.name);
+                match file_still_holds(&dir.dir, &file.name, file.written) {
+                    Ok(true) => {
+                        let undone = match &file.original {
+                            None => dir.dir.remove_file(&file.name),
+                            Some(original) => atomic_write_in(&dir.dir, &file.name, original),
+                        };
+                        if let Err(err) = undone {
+                            problems.push(format!("{}: {err}", path.display()));
+                        }
+                    }
+                    Ok(false) => match dir.dir.kind(&file.name) {
+                        // Gone already: nothing left to remove or restore.
+                        Ok(None) => {}
+                        Ok(Some(_)) => problems.push(format!(
+                            "{} was changed by another writer after `hachi init` wrote it; left as it is",
+                            path.display()
+                        )),
+                        Err(err) => problems.push(format!("{}: {err}", path.display())),
+                    },
+                    Err(err) => problems.push(format!("{}: {err}", path.display())),
+                }
+            }
+        }
+        problems
+    }
+}
+
+/// Whether the regular file `name` of `dir` still holds exactly `bytes`.
+fn file_still_holds(dir: &Dir, name: &str, bytes: &[u8]) -> Result<bool> {
+    let path = dir.path().join(name);
+    let Some((file, len)) = dir.open_file(name)? else {
+        return Ok(false);
+    };
+    if len != bytes.len() as u64 {
+        return Ok(false);
+    }
+    let mut reader = BufReader::new(file);
+    let mut buf = [0u8; 64 * 1024];
+    let mut offset = 0usize;
+    loop {
+        let n = match reader.read(&mut buf) {
+            Ok(n) => n,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(HachiError::io(&path, err)),
+        };
+        if n == 0 {
+            return Ok(offset == bytes.len());
+        }
+        if offset + n > bytes.len() || buf[..n] != bytes[offset..offset + n] {
+            return Ok(false);
+        }
+        offset += n;
+    }
 }
 
 /// The bytes of an opened file, exactly as many as it held when it was opened.
@@ -935,6 +1213,54 @@ fn parse_heading_version(raw: &str) -> Option<HeadingVersion> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rolling_back_a_failed_init_removes_creates_and_restores_replaced_files() {
+        let base = std::env::temp_dir().join(format!(
+            "hachi-init-journal-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        fs::create_dir_all(&base).expect("scratch dir");
+        let dst = Dir::open(&base).expect("open");
+        let mut journal = InitJournal::new();
+
+        // A file this run created.
+        fs::write(base.join("created.toml"), b"new").expect("write created");
+        journal
+            .record(&dst, "created.toml", b"new", None)
+            .expect("record created");
+        // A file this run replaced, with its previous bytes kept.
+        fs::write(base.join("replaced.toml"), b"old").expect("write old");
+        fs::write(base.join("replaced.toml"), b"new").expect("replace");
+        journal
+            .record(&dst, "replaced.toml", b"new", Some(b"old".to_vec()))
+            .expect("record replaced");
+        // A file another writer changed after this run wrote it: left as it is.
+        fs::write(base.join("changed.toml"), b"new").expect("write changed");
+        journal
+            .record(&dst, "changed.toml", b"new", None)
+            .expect("record changed");
+        fs::write(base.join("changed.toml"), b"theirs").expect("another writer");
+        // A file that is gone already needs no undo.
+        fs::write(base.join("gone.toml"), b"new").expect("write gone");
+        journal
+            .record(&dst, "gone.toml", b"new", None)
+            .expect("record gone");
+        fs::remove_file(base.join("gone.toml")).expect("remove gone");
+
+        let problems = journal.roll_back();
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(problems[0].contains("changed.toml"), "{problems:?}");
+        assert!(!base.join("created.toml").exists());
+        assert_eq!(fs::read(base.join("replaced.toml")).expect("read"), b"old");
+        assert_eq!(
+            fs::read(base.join("changed.toml")).expect("read"),
+            b"theirs"
+        );
+        assert!(!base.join("gone.toml").exists());
+        fs::remove_dir_all(&base).expect("cleanup");
+    }
 
     #[test]
     fn without_force_init_never_replaces_a_file_that_appeared_after_its_checks() {

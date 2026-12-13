@@ -275,6 +275,14 @@ impl Dir {
         }
     }
 
+    /// Whether `other` names the same directory as this handle: the same entry on the same file
+    /// system (device and inode on Unix, volume and file index on Windows), however its path was
+    /// renamed or replaced since either handle was opened. A platform that keeps no directory
+    /// handle can only compare the canonical paths the two were opened at.
+    pub(crate) fn is_same_dir(&self, other: &Dir) -> Result<bool> {
+        imp::is_same_dir(self, other)
+    }
+
     /// An exclusive advisory lock on the directory itself, held until the returned file is
     /// dropped (or the process ends).
     #[cfg(unix)]
@@ -1076,6 +1084,21 @@ mod imp {
             .map_err(|e| HachiError::io(dir.path.join(name), e))
     }
 
+    pub(super) fn is_same_dir(first: &Dir, second: &Dir) -> Result<bool> {
+        let stat_of = |dir: &Dir| -> Result<libc::stat> {
+            // SAFETY: `stat` is plain data that `fstat` fills in; `dir.fd` is open.
+            let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+            // SAFETY: `dir.fd` is an open directory descriptor and `stat` is a valid out-pointer.
+            if unsafe { libc::fstat(dir.fd.as_raw_fd(), &mut stat) } != 0 {
+                return Err(HachiError::io(&dir.path, io::Error::last_os_error()));
+            }
+            Ok(stat)
+        };
+        let first_stat = stat_of(first)?;
+        let second_stat = stat_of(second)?;
+        Ok((first_stat.st_dev, first_stat.st_ino) == (second_stat.st_dev, second_stat.st_ino))
+    }
+
     pub(super) fn lock_exclusive(dir: &Dir) -> Result<File> {
         let io_err = |e| HachiError::io(&dir.path, e);
         // A new open of the directory, so the lock belongs to this file alone.
@@ -1640,11 +1663,16 @@ mod imp {
         }
     }
 
-    /// The attributes, length and number of names (hard links) of an open file or directory.
+    /// The attributes, length, number of names (hard links) and identity of an open file or
+    /// directory.
     struct Info {
         attributes: u32,
         len: u64,
         links: u32,
+        /// `dwVolumeSerialNumber` and the `nFileIndexHigh`/`nFileIndexLow` pair: together they
+        /// name one entry on one volume.
+        volume_serial: u32,
+        file_index: u64,
     }
 
     fn info(file: &File) -> io::Result<Info> {
@@ -1658,7 +1686,17 @@ mod imp {
             attributes: raw[0],
             len: (u64::from(raw[8]) << 32) | u64::from(raw[9]),
             links: raw[10],
+            volume_serial: raw[7],
+            file_index: (u64::from(raw[11]) << 32) | u64::from(raw[12]),
         })
+    }
+
+    pub(super) fn is_same_dir(first: &Dir, second: &Dir) -> Result<bool> {
+        let io_err = |dir: &Dir, err| HachiError::io(&dir.path, err);
+        let first_info = info(&first.handle).map_err(|e| io_err(first, e))?;
+        let second_info = info(&second.handle).map_err(|e| io_err(second, e))?;
+        Ok(first_info.volume_serial == second_info.volume_serial
+            && first_info.file_index == second_info.file_index)
     }
 
     fn classify(attributes: u32) -> EntryKind {
@@ -2611,6 +2649,12 @@ mod imp {
         Ok(Dir {
             path: dir.path.clone(),
         })
+    }
+
+    /// This platform keeps no directory handle: the canonical paths the two were opened at are
+    /// all there is to compare.
+    pub(super) fn is_same_dir(first: &Dir, second: &Dir) -> Result<bool> {
+        Ok(first.path == second.path)
     }
 
     pub(super) fn kind(dir: &Dir, name: &str) -> Result<Option<EntryKind>> {

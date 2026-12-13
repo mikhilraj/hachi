@@ -9024,3 +9024,308 @@ fn init_copies_a_large_template_byte_for_byte() {
         large
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn forced_init_with_an_unreadable_template_does_not_touch_the_existing_config() {
+    use std::os::unix::fs::PermissionsExt;
+
+    // SAFETY: reads the effective user ID only.
+    if unsafe { libc::geteuid() } == 0 {
+        return; // root reads a file whatever its mode
+    }
+    let tmp = TempDir::new("forced-init-unreadable");
+    let local_stack = tmp.path().join("local-stack");
+    write_file(
+        &local_stack.join("_cross_target/folder-structures/repo.toml"),
+        "name = \"repo\"\n",
+    );
+    let project = local_stack.join("templates/config/project.toml");
+    let product = local_stack.join("templates/product/product.toml");
+    let secret = local_stack.join("templates/product/zz-secret.toml");
+    write_file(&project, "[project]\nname = \"v1\"\n");
+    write_file(&product, "[targets]\nactive = [\"_cross_target\"]\n# v1\n");
+
+    let app = tmp.path().join("app");
+    let init = |force: bool| {
+        let mut cmd = hachi_cmd(&app);
+        cmd.args(["init", "--version", "v0.10.0"]);
+        if force {
+            cmd.arg("--force");
+        }
+        cmd.env("HACHI_LOCAL_PATH", &local_stack)
+            .output()
+            .expect("init")
+    };
+    let first = init(false);
+    assert!(
+        first.status.success(),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    let cfg = app.join(".code-generation-config");
+    let manifest = cfg.join("hachi.toml");
+    let pin_before = fs::read_to_string(&manifest).expect("read pin");
+    assert!(
+        fs::read_to_string(cfg.join("config/project.toml"))
+            .expect("read project")
+            .contains("v1")
+    );
+
+    // The stack moves on to v2, but its last product template cannot be read.
+    write_file(&project, "[project]\nname = \"v2\"\n");
+    write_file(&product, "[targets]\nactive = [\"_cross_target\"]\n# v2\n");
+    write_file(&secret, "secret = true\n");
+    fs::set_permissions(&secret, fs::Permissions::from_mode(0o000)).expect("chmod unreadable");
+    assert!(
+        fs::read(&secret).is_err(),
+        "the template is still readable; the test cannot prove anything"
+    );
+
+    let forced = init(true);
+    assert!(
+        !forced.status.success(),
+        "init --force succeeded over an unreadable template"
+    );
+    let stderr = String::from_utf8_lossy(&forced.stderr);
+    assert!(stderr.contains("zz-secret.toml"), "{stderr}");
+    // Nothing was replaced: the existing templates and pin are exactly as they were.
+    assert_eq!(
+        fs::read_to_string(cfg.join("config/project.toml")).expect("read project"),
+        "[project]\nname = \"v1\"\n"
+    );
+    assert_eq!(
+        fs::read_to_string(cfg.join("product/product.toml")).expect("read product"),
+        "[targets]\nactive = [\"_cross_target\"]\n# v1\n"
+    );
+    assert_eq!(
+        fs::read_to_string(&manifest).expect("read pin"),
+        pin_before,
+        "a failed init --force rewrote the pin"
+    );
+    assert!(!cfg.join("product/zz-secret.toml").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_failed_plain_init_leaves_no_v1_templates_for_a_v2_retry_to_mix_with() {
+    use std::os::unix::fs::PermissionsExt;
+
+    // SAFETY: reads the effective user ID only.
+    if unsafe { libc::geteuid() } == 0 {
+        return; // root reads a file whatever its mode
+    }
+    let tmp = TempDir::new("failed-init-v1-v2");
+    let local_stack = tmp.path().join("local-stack");
+    write_file(
+        &local_stack.join("_cross_target/folder-structures/repo.toml"),
+        "name = \"repo\"\n",
+    );
+    let project = local_stack.join("templates/config/project.toml");
+    let product = local_stack.join("templates/product/product.toml");
+    let secret = local_stack.join("templates/product/zz-secret.toml");
+    write_file(&project, "[project]\nname = \"v1\"\n");
+    write_file(&product, "[targets]\nactive = [\"_cross_target\"]\n# v1\n");
+    write_file(&secret, "secret = true\n");
+    fs::set_permissions(&secret, fs::Permissions::from_mode(0o000)).expect("chmod unreadable");
+
+    let app = tmp.path().join("app");
+    let failed = hachi_cmd(&app)
+        .args(["init", "--version", "v1.0.0"])
+        .env("HACHI_LOCAL_PATH", &local_stack)
+        .output()
+        .expect("init v1");
+    assert!(
+        !failed.status.success(),
+        "init copied over an unreadable template"
+    );
+    assert!(
+        String::from_utf8_lossy(&failed.stderr).contains("zz-secret.toml"),
+        "{}",
+        String::from_utf8_lossy(&failed.stderr)
+    );
+    let cfg = app.join(".code-generation-config");
+    assert!(
+        !cfg.join("hachi.toml").exists(),
+        "a failed init must not leave a pin behind"
+    );
+    // The failed v1 init left nothing a v2 retry could mix with.
+    assert!(!cfg.join("config/project.toml").exists());
+    assert!(!cfg.join("product/product.toml").exists());
+
+    // Fix the stack and retry plainly: every copied file and the pin are v2.
+    fs::set_permissions(&secret, fs::Permissions::from_mode(0o644)).expect("chmod readable");
+    fs::remove_file(&secret).expect("remove the unreadable template");
+    write_file(&project, "[project]\nname = \"v2\"\n");
+    write_file(&product, "[targets]\nactive = [\"_cross_target\"]\n# v2\n");
+    let retried = hachi_cmd(&app)
+        .args(["init", "--version", "v2.0.0"])
+        .env("HACHI_LOCAL_PATH", &local_stack)
+        .output()
+        .expect("init v2");
+    assert!(
+        retried.status.success(),
+        "{}",
+        String::from_utf8_lossy(&retried.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(cfg.join("config/project.toml")).expect("read project"),
+        "[project]\nname = \"v2\"\n"
+    );
+    assert_eq!(
+        fs::read_to_string(cfg.join("product/product.toml")).expect("read product"),
+        "[targets]\nactive = [\"_cross_target\"]\n# v2\n"
+    );
+    assert_eq!(
+        read_manifest(&cfg.join("hachi.toml"))
+            .expect("read pin")
+            .version,
+        "v2.0.0"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn upgrade_refuses_a_configuration_directory_replaced_while_it_fetched() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDir::new("upgrade-config-replaced");
+    let (repo_url, _, _) = create_fixture_stack_repo(tmp.path(), "origin-stack", "upgrade-replace");
+    let cache_dir = tmp.path().join("cache");
+    let app = tmp.path().join("app");
+    write_pin(&app, &repo_url, "v0.8.0");
+
+    // A git shim holds the fetch until the test has replaced the configuration directory, so the
+    // upgrade has certainly opened and read the original one before the replacement happens.
+    let real_git = Command::new("sh")
+        .args(["-c", "command -v git"])
+        .output()
+        .expect("look up git");
+    let real_git = String::from_utf8_lossy(&real_git.stdout).trim().to_string();
+    let gate = tmp.path().join("gate");
+    fs::create_dir_all(&gate).expect("gate directory");
+    let shim = tmp.path().join("bin/git");
+    write_file(
+        &shim,
+        &format!(
+            "#!/bin/sh\nif [ -n \"$HACHI_TEST_GIT_GATE\" ] && [ ! -e \"$HACHI_TEST_GIT_GATE/signalled\" ]; then\n  : > \"$HACHI_TEST_GIT_GATE/signalled\"\n  while [ ! -e \"$HACHI_TEST_GIT_GATE/release\" ]; do sleep 0.05; done\nfi\nexec '{real_git}' \"$@\"\n"
+        ),
+    );
+    fs::set_permissions(&shim, fs::Permissions::from_mode(0o755)).expect("chmod shim");
+    let path = format!(
+        "{}:{}",
+        shim.parent().expect("shim directory").display(),
+        std::env::var("PATH").expect("PATH")
+    );
+
+    let mut upgrade = hachi_cmd(&app)
+        .args(["upgrade", "v0.9.0", "--no-check"])
+        .env("HACHI_CACHE_DIR", &cache_dir)
+        .env("HACHI_TEST_GIT_GATE", &gate)
+        .env("PATH", &path)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn upgrade");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while !gate.join("signalled").exists() {
+        assert!(
+            upgrade.try_wait().expect("poll upgrade").is_none(),
+            "the upgrade ended before it tried to fetch"
+        );
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the upgrade never reached its fetch"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+
+    // Replace `.code-generation-config/` while the fetch is held, giving the replacement its own
+    // pin and extra data.
+    let cfg = app.join(".code-generation-config");
+    let moved = app.join(".code-generation-config-moved");
+    fs::rename(&cfg, &moved).expect("move the configuration directory away");
+    write_file(
+        &cfg.join("hachi.toml"),
+        &format!("[hachi]\nrepo = \"{repo_url}\"\nversion = \"v0.9.0\"\nowner = \"replacement\"\n"),
+    );
+    fs::write(gate.join("release"), b"go").expect("release the fetch");
+
+    let finished = upgrade.wait_with_output().expect("upgrade");
+    let stderr = String::from_utf8_lossy(&finished.stderr);
+    assert!(
+        !finished.status.success(),
+        "the upgrade reported success against a replaced configuration directory: {stderr}"
+    );
+    assert!(
+        stderr.contains("was replaced while `hachi upgrade` fetched"),
+        "{stderr}"
+    );
+    // The repository's current directory keeps its replacement pin and data untouched.
+    let current = fs::read_to_string(cfg.join("hachi.toml")).expect("read replacement pin");
+    assert!(current.contains("owner = \"replacement\""), "{current}");
+    assert!(
+        !current.contains("sha256"),
+        "the upgrade wrote there: {current}"
+    );
+    // The moved directory the upgrade had opened still holds its old pin: nothing was written
+    // into it either.
+    let moved_pin = read_manifest(&moved.join("hachi.toml")).expect("read moved pin");
+    assert_eq!(moved_pin.version, "v0.8.0");
+    assert_eq!(moved_pin.sha256, None);
+}
+
+#[test]
+fn upgrade_keeps_unrelated_manifest_keys_and_tables() {
+    let tmp = TempDir::new("upgrade-preserve-manifest");
+    let (repo_url, _, _) =
+        create_fixture_stack_repo(tmp.path(), "origin-stack", "upgrade-preserve");
+    let cache_dir = tmp.path().join("cache");
+    let app = tmp.path().join("app");
+    let manifest = app.join(".code-generation-config/hachi.toml");
+    write_file(
+        &manifest,
+        &format!(
+            "title = \"platform settings\"\n\n\
+             [hachi]\n\
+             repo = \"{repo_url}\"\n\
+             version = \"v0.8.0\"\n\
+             owner = \"platform-team\"\n\n\
+             [automation]\n\
+             enabled = true\n\
+             schedule = [\"nightly\", \"release\"]\n\n\
+             [automation.notify]\n\
+             channel = \"#releases\"\n"
+        ),
+    );
+
+    let out = hachi_cmd(&app)
+        .args(["upgrade", "v0.9.0", "--no-check"])
+        .env("HACHI_CACHE_DIR", &cache_dir)
+        .output()
+        .expect("upgrade");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let text = fs::read_to_string(&manifest).expect("read rewritten manifest");
+    for kept in [
+        "title = \"platform settings\"",
+        "owner = \"platform-team\"",
+        "[automation]",
+        "enabled = true",
+        "schedule = [",
+        "\"nightly\"",
+        "\"release\"",
+        "[automation.notify]",
+        "channel = \"#releases\"",
+    ] {
+        assert!(text.contains(kept), "lost {kept:?} in:\n{text}");
+    }
+    let pin = read_manifest(&manifest).expect("read pin");
+    assert_eq!(pin.version, "v0.9.0");
+    // The old pin had no digest, so the upgrade leaves one out.
+    assert_eq!(pin.sha256, None);
+}

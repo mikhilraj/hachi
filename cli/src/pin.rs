@@ -698,6 +698,21 @@ fn open_parent(path: &Path) -> Result<(Dir, &str)> {
 /// A symlink, directory, FIFO or other non-regular entry is an error rather than "absent", so a
 /// malformed pin never falls back silently to a legacy vendored stack.
 pub(crate) fn read_manifest_at(dir: &Dir, name: &str) -> Result<Option<HachiPin>> {
+    Ok(read_manifest_document_at(dir, name)?.map(|manifest| manifest.pin))
+}
+
+/// A pin manifest as read: its validated pin and the whole TOML document it came from.
+///
+/// A rewrite through [`write_manifest_preserving_in`] sets only the pin's own keys, so every
+/// other key and table a repository keeps in `hachi.toml` (`[hachi].owner`, `[automation]`, a
+/// top-level scalar) survives an upgrade.
+pub(crate) struct ManifestDocument {
+    pub(crate) pin: HachiPin,
+    pub(crate) document: toml::Table,
+}
+
+/// [`read_manifest_at`] with the parsed TOML document the pin was taken from.
+pub(crate) fn read_manifest_document_at(dir: &Dir, name: &str) -> Result<Option<ManifestDocument>> {
     let path = dir.path().join(name);
     let not_regular = || {
         HachiError::InvalidManifest(format!(
@@ -720,12 +735,14 @@ pub(crate) fn read_manifest_at(dir: &Dir, name: &str) -> Result<Option<HachiPin>
     let text = read_text_capped(file, len, &path, MAX_MANIFEST_BYTES)?;
     let parsed: HachiManifest =
         toml::from_str(&text).map_err(|err| manifest_parse_error(&path, &text, &err))?;
+    let document: toml::Table =
+        toml::from_str(&text).map_err(|err| manifest_parse_error(&path, &text, &err))?;
     let mut pin = parsed.hachi;
     pin.repo = validate_repo_url(&pin.repo)?;
     pin.version = validate_version_ref(&pin.version)?;
     // A present `sha256`, even a blank one, must be a valid digest.
     pin.sha256 = pin.sha256.as_deref().map(normalize_sha256).transpose()?;
-    Ok(Some(pin))
+    Ok(Some(ManifestDocument { pin, document }))
 }
 
 /// The manifest shape every parse diagnostic restates.
@@ -821,6 +838,18 @@ pub(crate) fn create_manifest_in(dir: &Dir, name: &str, pin: &HachiPin) -> Resul
     create_new_in(dir, name, &mut text.as_bytes())
 }
 
+/// Render and atomically write the pin manifest `name` of the opened directory `dir` with `pin`'s
+/// keys set and every other key and table of `document` kept (see [`ManifestDocument`]).
+pub(crate) fn write_manifest_preserving_in(
+    dir: &Dir,
+    name: &str,
+    pin: &HachiPin,
+    document: &toml::Table,
+) -> Result<()> {
+    let text = render_manifest_preserving(pin, document)?;
+    write_manifest_text(dir, name, &text)
+}
+
 fn write_manifest_text(dir: &Dir, name: &str, text: &str) -> Result<()> {
     let path = dir.path().join(name);
     match dir.kind(name)? {
@@ -836,17 +865,17 @@ fn write_manifest_text(dir: &Dir, name: &str, text: &str) -> Result<()> {
     }
 }
 
+/// The header every written `hachi.toml` carries above its first key.
+const MANIFEST_HEADER: &str = "# Stack pin manifest for this repository (S-67).\n\
+# Override locally with HACHI_LOCAL_PATH=/path/to/hachi without editing this file.\n\n";
+
 /// The validated `pin` as `hachi.toml` text.
 fn render_manifest(pin: &HachiPin) -> Result<String> {
     let repo = validate_repo_url(&pin.repo)?;
     let version = validate_version_ref(&pin.version)?;
     let sha_opt = pin.sha256.as_deref().map(normalize_sha256).transpose()?;
 
-    let mut out = String::new();
-    out.push_str("# Stack pin manifest for this repository (S-67).\n");
-    out.push_str(
-        "# Override locally with HACHI_LOCAL_PATH=/path/to/hachi without editing this file.\n\n",
-    );
+    let mut out = String::from(MANIFEST_HEADER);
     out.push_str("[hachi]\n");
     out.push_str(&format!("repo = {}\n", toml_quote(&repo)));
     out.push_str(&format!("version = {}\n", toml_quote(&version)));
@@ -854,6 +883,42 @@ fn render_manifest(pin: &HachiPin) -> Result<String> {
         out.push_str(&format!("sha256 = {}\n", toml_quote(&sha)));
     }
     Ok(out)
+}
+
+/// The validated `pin` as `hachi.toml` text, with every key and table `document` holds besides
+/// the pin's own `[hachi]` keys (`repo`, `version`, `sha256`) kept.
+///
+/// The document is re-serialized, so its comments and key order are not carried over; its data
+/// is. `sha256` is removed from `[hachi]` when `pin` has none, so a digest never survives an
+/// upgrade that unset it.
+fn render_manifest_preserving(pin: &HachiPin, document: &toml::Table) -> Result<String> {
+    let repo = validate_repo_url(&pin.repo)?;
+    let version = validate_version_ref(&pin.version)?;
+    let sha_opt = pin.sha256.as_deref().map(normalize_sha256).transpose()?;
+
+    let mut document = document.clone();
+    let Some(hachi) = document
+        .get_mut("hachi")
+        .and_then(|value| value.as_table_mut())
+    else {
+        return Err(HachiError::InvalidManifest(
+            "[hachi] is not a TOML table".to_string(),
+        ));
+    };
+    hachi.insert("repo".to_string(), toml::Value::String(repo));
+    hachi.insert("version".to_string(), toml::Value::String(version));
+    match sha_opt {
+        Some(sha) => {
+            hachi.insert("sha256".to_string(), toml::Value::String(sha));
+        }
+        None => {
+            hachi.remove("sha256");
+        }
+    }
+    let body = toml::to_string(&document).map_err(|_| {
+        HachiError::InvalidManifest("the manifest could not be rendered as TOML".to_string())
+    })?;
+    Ok(format!("{MANIFEST_HEADER}{body}"))
 }
 
 /// Atomically write `bytes` to the entry `name` of the opened directory `dir`, never through a
@@ -1602,6 +1667,69 @@ mod tests {
             sha256: Some(String::new()),
         };
         assert!(write_manifest(&manifest, &pin).is_err());
+        fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    #[test]
+    fn a_rewrite_keeps_every_manifest_key_and_table_the_pin_does_not_own() {
+        let dir = scratch("preserve-extra-data");
+        let manifest = dir.join("hachi.toml");
+        fs::write(
+            &manifest,
+            r##"title = "platform settings"
+
+[hachi]
+repo = "https://example.invalid/stack.git"
+version = "v0.9.0"
+owner = "platform-team"
+
+[automation]
+enabled = true
+schedule = ["nightly", "release"]
+
+[automation.notify]
+channel = "#releases"
+"##,
+        )
+        .expect("write manifest");
+        let held = Dir::open(&dir).expect("open");
+        let loaded = read_manifest_document_at(&held, "hachi.toml")
+            .expect("read document")
+            .expect("a manifest");
+        assert_eq!(loaded.pin.version, "v0.9.0");
+        let pin = HachiPin {
+            repo: loaded.pin.repo.clone(),
+            version: "v0.10.0".to_string(),
+            sha256: Some("ab".repeat(32)),
+        };
+        write_manifest_preserving_in(&held, "hachi.toml", &pin, &loaded.document).expect("rewrite");
+
+        let text = fs::read_to_string(&manifest).expect("read");
+        for kept in [
+            "title = \"platform settings\"",
+            "owner = \"platform-team\"",
+            "[automation]",
+            "enabled = true",
+            "\"nightly\"",
+            "\"release\"",
+            "[automation.notify]",
+            "channel = \"#releases\"",
+            "version = \"v0.10.0\"",
+        ] {
+            assert!(text.contains(kept), "missing {kept:?} in:\n{text}");
+        }
+        let again = read_manifest_document_at(&held, "hachi.toml")
+            .expect("read rewritten manifest")
+            .expect("a manifest");
+        assert_eq!(again.pin, pin);
+        assert_eq!(
+            again
+                .document
+                .get("automation")
+                .and_then(|value| value.get("enabled"))
+                .and_then(toml::Value::as_bool),
+            Some(true)
+        );
         fs::remove_dir_all(&dir).expect("cleanup");
     }
 
