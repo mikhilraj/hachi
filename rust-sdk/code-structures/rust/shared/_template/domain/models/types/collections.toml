@@ -7,7 +7,7 @@ layer = "domain"
 description = """\
     Bounded collections fed by the device: UiNodeTree (max nodes and depth), OutlineLines (max \
     entries and bytes), RouteSteps, AudioFrames and PixelBuffer (stride >= width x \
-    bytes_per_pixel, height x stride checked against length)"""
+    bytes_per_pixel, bounded row padding, checked height x stride within the byte budget)"""
 rust_type = "struct"
 
 # ============================================================
@@ -460,21 +460,24 @@ impl RouteSteps {
 // crates/shared/screen/domain/src/models/types/collections/pixel_buffer.rs
 use std::fmt;
 
+use crate::constants::{
+    DEVICE_MAX_SCREENSHOT_BYTES, DEVICE_MAX_SCREENSHOT_LONG_EDGE_PX,
+    DEVICE_MAX_SCREENSHOT_ROW_PADDING_BYTES,
+};
 use crate::errors::ScannerError;
 use crate::models::types::enums::PixelFormat;
 
 /*
 Purpose: PixelBuffer is the screen module's bounded screenshot buffer: width, height, stride, the
-capture format and the raw bytes. Construction checks stride against width x bytes_per_pixel and
-the byte length against stride x height, so the host's declared geometry can never make Rust read
-past the buffer. Manual fmt::Debug prints <redacted> for the raw pixel bytes so screenshots never
-leak into logs.
+capture format and the raw bytes. A row holds width x bytes_per_pixel plus at most 255 bytes of
+padding. The checked height x stride must match the supplied length and fit the device byte cap.
+Manual fmt::Debug redacts the raw pixel bytes.
 
 Fields:
 - width, height: the declared geometry in pixels
 - stride: the declared row stride in bytes
 - format: the capture format, which fixes bytes_per_pixel
-- pixels: exactly stride x height bytes
+- pixels: exactly height x stride bytes
 
 Business Implications:
 - A malformed screenshot is refused before any encoder reads it
@@ -485,7 +488,8 @@ Usage Context:
 - The scanner service, which encodes the gridded JPEG
 
 Methods Overview:
-`new()`: validates the stride and the byte length
+`validate_geometry()`: checks the dimensions, row padding and byte count without reading pixels
+`new()`: validates the geometry before taking ownership of the buffer
 `width()`, `height()`, `stride()`, `format()`, `pixels()`: read-only access
 
 Generics: None
@@ -514,7 +518,7 @@ pub struct PixelBuffer {
     /// The capture format
     format: PixelFormat,
 
-    /// Exactly stride x height bytes
+    /// Exactly height x stride bytes
     pixels: Vec<u8>,
 }
 
@@ -531,7 +535,53 @@ impl fmt::Debug for PixelBuffer {
 }
 
 impl PixelBuffer {
-    /// Validates the stride and the byte length before a buffer exists.
+    /// Checks untrusted metadata before a host view is copied or a buffer is accepted.
+    pub fn validate_geometry(
+        width: u32,
+        height: u32,
+        stride: u32,
+        format: PixelFormat,
+        len: usize,
+    ) -> Result<(), ScannerError> {
+        if width == 0 || height == 0 {
+            return Err(ScannerError::EmptyDimension {
+                field: if width == 0 { "width" } else { "height" },
+            });
+        }
+        let long_edge = width.max(height);
+        if long_edge > DEVICE_MAX_SCREENSHOT_LONG_EDGE_PX {
+            return Err(ScannerError::ImageTooLarge {
+                long_edge,
+                max: DEVICE_MAX_SCREENSHOT_LONG_EDGE_PX,
+            });
+        }
+
+        let minimum_stride = width
+            .checked_mul(format.bytes_per_pixel())
+            .ok_or(ScannerError::BufferSizeOverflow)?;
+        if stride < minimum_stride
+            || stride - minimum_stride > DEVICE_MAX_SCREENSHOT_ROW_PADDING_BYTES
+        {
+            return Err(ScannerError::BadStride { stride, width });
+        }
+
+        let expected = (height as usize)
+            .checked_mul(stride as usize)
+            .ok_or(ScannerError::BufferSizeOverflow)?;
+        let actual = expected.max(len);
+        if actual > DEVICE_MAX_SCREENSHOT_BYTES {
+            return Err(ScannerError::BufferTooLarge {
+                actual,
+                max: DEVICE_MAX_SCREENSHOT_BYTES,
+            });
+        }
+        if len != expected {
+            return Err(ScannerError::WrongBufferLength { actual: len, expected });
+        }
+        Ok(())
+    }
+
+    /// Constructs a bounded buffer even for callers outside the screenshot mapper.
     pub fn new(
         width: u32,
         height: u32,
@@ -539,20 +589,7 @@ impl PixelBuffer {
         format: PixelFormat,
         pixels: Vec<u8>,
     ) -> Result<Self, ScannerError> {
-        let minimum_stride = width.checked_mul(format.bytes_per_pixel())
-            .ok_or(ScannerError::BufferSizeOverflow)?;
-        if stride < minimum_stride {
-            return Err(ScannerError::BadStride { stride, width });
-        }
-        let expected = (stride as usize)
-            .checked_mul(height as usize)
-            .ok_or(ScannerError::BufferSizeOverflow)?;
-        if pixels.len() != expected {
-            return Err(ScannerError::WrongBufferLength {
-                actual: pixels.len(),
-                expected,
-            });
-        }
+        Self::validate_geometry(width, height, stride, format, pixels.len())?;
         Ok(Self {
             width,
             height,
@@ -597,7 +634,7 @@ mod tests {
         // 4 px wide, 2 px high, RGBA with 4 bytes of row padding: stride 20, length 2 x 20.
         let fits = PixelBuffer::new(4, 2, 20, PixelFormat::Rgba8888, vec![0; 40]);
         assert!(fits.is_ok());
-        // width x stride (80 bytes) is the wrong measure for a non-square image.
+        // Four rows (80 bytes) cannot describe this two-row image.
         let wide = PixelBuffer::new(4, 2, 20, PixelFormat::Rgba8888, vec![0; 80]);
         assert!(matches!(
             wide,
@@ -606,6 +643,35 @@ mod tests {
         // A stride below width x bytes_per_pixel is refused before the length is read.
         let short = PixelBuffer::new(4, 2, 12, PixelFormat::Rgba8888, vec![0; 24]);
         assert!(matches!(short, Err(ScannerError::BadStride { stride: 12, width: 4 })));
+    }
+
+    #[test]
+    fn raw_capture_caps_apply_even_without_a_mapper() {
+        let rgba = PixelFormat::Rgba8888;
+        for (width, height) in [(0, 1), (1, 0), (769, 1), (1, 769)] {
+            assert!(PixelBuffer::new(width, height, 4, rgba, vec![]).is_err());
+        }
+        // 255 padding bytes are permitted independently of the total byte limit.
+        assert!(PixelBuffer::new(1, 1, 259, rgba, vec![0; 259]).is_ok());
+        assert!(matches!(
+            PixelBuffer::new(1, 1, 260, rgba, vec![0; 260]),
+            Err(ScannerError::BadStride { .. })
+        ));
+        let huge = 4 * 1024 * 1024;
+        assert!(matches!(
+            PixelBuffer::validate_geometry(1, 1, huge, rgba, huge as usize),
+            Err(ScannerError::BadStride { .. })
+        ));
+        // One extra byte per row exceeds the total cap even though the padding fits.
+        assert!(PixelBuffer::validate_geometry(768, 768, 3072, rgba, 768 * 3072).is_ok());
+        assert!(matches!(
+            PixelBuffer::validate_geometry(768, 768, 3073, rgba, 768 * 3073),
+            Err(ScannerError::BufferTooLarge { actual: 2_360_064, max: 2_359_296 })
+        ));
+        assert!(matches!(
+            PixelBuffer::validate_geometry(1, 1, 4, rgba, usize::MAX),
+            Err(ScannerError::BufferTooLarge { .. })
+        ));
     }
 }
 """

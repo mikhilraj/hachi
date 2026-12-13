@@ -7,7 +7,7 @@ layer = "domain"
 description = """\
     Immutable value objects and the pure computations the SDK keeps in the domain: OutlineBuilder \
     (ScreenSnapshot -> ShelfListing), FieldClassifier, Redactor, StepBudget, RouteScope, \
-    Decision, StepContext, PlaceholderMap, GridSpec, CheckoutHandoff and the rest"""
+    Decision, StepContext, PlaceholderMap, GridSpec, CheckoutHandoff, UploadRoute and QueuedUpload"""
 rust_type = "struct"
 
 # ============================================================
@@ -76,8 +76,9 @@ name = "new"
 visibility = "pub"
 signature = "pub fn new({params}) -> Result<Self, {Aggregate}Error>"
 description = """\
-    Creates the value object from validated values; a computation type (OutlineBuilder, Redactor) \
-    has an infallible new or no state at all"""
+    Validate raw inputs before construction. QueuedUpload::new can be infallible because it \
+    requires a checked UploadRoute. A computation type (OutlineBuilder, Redactor) has an \
+    infallible new or no state at all"""
 
 [[methods.common]]
 name = "value"
@@ -2645,36 +2646,132 @@ impl StepLimitsBuilder {
 }
 """
 
+[examples.upload_route]
+exports = """
+// crates/shared/common/domain/src/models/value_objects/mod.rs
+pub mod upload_route;
+pub use upload_route::{UploadRoute, UploadRouteTemplates};
+"""
+example = """
+// crates/shared/common/domain/src/models/value_objects/upload_route.rs
+use shared_kernel_domain::PlanStepId;
+
+use crate::models::types::enums::UploadKind;
+
+/// The application supplies this static table from the contract. Neither the producer nor a
+/// persisted row supplies a template.
+pub struct UploadRouteTemplates {
+    /// Fixed report path
+    pub step_report: &'static str,
+    /// Template containing the one step id segment
+    pub device_step_result: &'static str,
+    /// Fixed audio upload path
+    pub audio: &'static str,
+    /// Fixed telemetry path
+    pub telemetry: &'static str,
+    /// Fixed consent decision path
+    pub consent_decision: &'static str,
+}
+
+/// A kind and its checked concrete path travel together from enqueue to delivery.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UploadRoute {
+    /// The kind that selects the sole allowed route
+    kind: UploadKind,
+    /// The entire path, including any bound step id
+    path: String,
+}
+
+impl UploadRouteTemplates {
+    /// Constructs a report route without taking any path from the caller.
+    pub fn step_report(&'static self) -> UploadRoute {
+        UploadRoute { kind: UploadKind::StepReport, path: self.step_report.to_owned() }
+    }
+
+    /// Only a typed step id can fill the variable segment of a new result.
+    pub fn device_step_result(&'static self, step: PlanStepId) -> UploadRoute {
+        UploadRoute {
+            kind: UploadKind::DeviceStepResult,
+            path: self.device_step_result.replace("{step_id}", &step.to_hyphenated()),
+        }
+    }
+
+    /// Checks an incoming or restored path in full. Never normalize a malformed stored value.
+    pub fn checked(&'static self, kind: UploadKind, path: String) -> Option<UploadRoute> {
+        let expected = match kind {
+            UploadKind::StepReport => self.step_report,
+            UploadKind::DeviceStepResult => {
+                let (prefix, suffix) = self.device_step_result.split_once("{step_id}")?;
+                let segment = path.strip_prefix(prefix)?.strip_suffix(suffix)?;
+                let step = PlanStepId::from_hyphenated(segment)?;
+                let route = self.device_step_result(step);
+                return (route.path == path).then_some(route);
+            }
+            UploadKind::Audio => self.audio,
+            UploadKind::Telemetry => self.telemetry,
+            UploadKind::ConsentDecision => self.consent_decision,
+        };
+        (path == expected).then_some(UploadRoute { kind, path })
+    }
+}
+
+impl UploadRoute {
+    /// The kind that selected the route.
+    pub fn kind(&self) -> UploadKind { self.kind }
+
+    /// The entire concrete path, including any canonical step id.
+    pub fn path(&self) -> &str { &self.path }
+}
+"""
+
 [examples.queued_upload]
 example = """
 // crates/shared/common/domain/src/models/value_objects/queued_upload.rs
 use crate::models::types::enums::UploadKind;
 use crate::models::types::primitives::IdempotencyKey;
 
-/// One durable upload. The handler fills in the concrete path at enqueue, including the step id
-/// for a device-step result. The stored path is untrusted. Before sending, the gateway selects
-/// the route template from `kind` and checks the entire path against it.
-/// `body` is the encoded JSON body (an audio chunk's metadata part) and
-/// `attachment` is an audio chunk's Ogg part, None for every JSON route.
+use super::UploadRoute;
+
+/// An immutable delivery snapshot. The row reference belongs to OfflineQueue. Snapshots compare
+/// by all their fields, so a later attempt on the same row is a different value.
+/// The gateway independently checks the path against the current contract before sending.
 #[derive(Clone, PartialEq, Eq)]
 pub struct QueuedUpload {
-    id: [u8; 16],
-    kind: UploadKind,
-    path: String,
+    /// Reference to the queue row that produced this snapshot
+    row_id: [u8; 16],
+    /// Kind and concrete path validated together
+    route: UploadRoute,
+    /// Encoded JSON body, or metadata for audio
     body: Vec<u8>,
+    /// The Ogg part for audio
     attachment: Option<Vec<u8>>,
+    /// The key minted by the issuing handler
     idempotency_key: IdempotencyKey,
+    /// Attempts already stored for this row
     attempts: u32,
 }
 
 impl QueuedUpload {
-    pub fn new(id: [u8; 16], kind: UploadKind, path: String, body: Vec<u8>,
-        attachment: Option<Vec<u8>>, idempotency_key: IdempotencyKey, attempts: u32) -> Self {
-        Self { id, kind, path, body, attachment, idempotency_key, attempts }
+    /// The checked route is required both at enqueue and when restoring a persisted row.
+    pub fn new(
+        row_id: [u8; 16],
+        route: UploadRoute,
+        body: Vec<u8>,
+        attachment: Option<Vec<u8>>,
+        idempotency_key: IdempotencyKey,
+        attempts: u32,
+    ) -> Self {
+        Self { row_id, route, body, attachment, idempotency_key, attempts }
     }
-    pub fn id(&self) -> [u8; 16] { self.id }
-    pub fn kind(&self) -> UploadKind { self.kind }
-    pub fn path(&self) -> &str { &self.path }
+
+    /// Takes a new snapshot after rescheduling, retaining the original route, bytes and key.
+    pub fn with_attempts(self, attempts: u32) -> Self {
+        Self { attempts, ..self }
+    }
+
+    pub fn id(&self) -> [u8; 16] { self.row_id }
+    pub fn kind(&self) -> UploadKind { self.route.kind() }
+    pub fn path(&self) -> &str { self.route.path() }
     pub fn body(&self) -> &[u8] { &self.body }
     pub fn attachment(&self) -> Option<&[u8]> { self.attachment.as_deref() }
     pub fn idempotency_key(&self) -> &IdempotencyKey { &self.idempotency_key }
@@ -2683,7 +2780,7 @@ impl QueuedUpload {
 
 impl std::fmt::Debug for QueuedUpload {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("QueuedUpload").field("id", &self.id).field("kind", &self.kind)
+        f.debug_struct("QueuedUpload").field("row_id", &self.row_id).field("kind", &self.kind())
             .field("body", &"<redacted>").field("attempts", &self.attempts).finish()
     }
 }

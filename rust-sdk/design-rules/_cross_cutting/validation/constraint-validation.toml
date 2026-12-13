@@ -23,8 +23,9 @@ must_read = [
 name = "Constraint Validation"
 description = """
 Every collection, string, audio frame and pixel buffer that arrives from the device is capped at
-construction. The caps are the DEVICE_MAX_* constants; each is asserted, by a unit test and a
-compile-time comparison, to be <= its imported [api] counterpart. The same checks run again in
+construction. When a DEVICE_MAX_* cap has an [api] counterpart, a unit test and a compile-time
+comparison assert it is <= that imported bound. Raw screenshots have device-only limits.
+The same checks run again in
 into_dto, because a record crosses the FFI at a different moment from the domain value and the
 two must not disagree. An oversized input is a typed error, never a truncation and never a
 panic. There is no unbounded collection fed by the screen.
@@ -35,7 +36,7 @@ constraints_in_types = "The type system enforces what it can; the constructor en
 validate_at_construction = "Caps are checked when the value is created, not when it is used"
 immutable_value_objects = """A capped collection is immutable after construction, or
 re-checked on mutation"""
-explicit_constraints = "The cap is a named DEVICE_MAX_* constant with its [api] bound beside it"
+explicit_constraints = "Name each DEVICE_MAX_* cap and record its [api] bound where one exists"
 check_at_both_edges = """Checked at construction and again in into_dto; a record is not
 trusted more than a domain value"""
 
@@ -54,7 +55,9 @@ table = """
 | DEVICE_MAX_STEPS_PER_RUN      | 12    | tighter than MAX_STEPS_PER_TASK (60), never above |
 | DEVICE_FRAME_SAMPLES          | 320   | 20 ms at 16 kHz mono             |
 | DEVICE_MAX_FRAME_BYTES        | 640   | one i16 mono frame               |
-| MAX_SCREENSHOT_LONG_EDGE_PX   | 768   | host-downscaled long edge        |
+| MAX_SCREENSHOT_LONG_EDGE_PX   | 768   | long edge, or less if requested  |
+| MAX_SCREENSHOT_ROW_PADDING_BYTES | 255 | per row above the format minimum |
+| MAX_SCREENSHOT_BYTES | 2_359_296 | full RGBA8888 square, including any row padding |
 """
 
 definitions = """
@@ -80,13 +83,33 @@ pub const AUDIO_FRAME_MS: u32 = 20;
 pub const DEVICE_FRAME_SAMPLES: usize = 320;
 pub const DEVICE_MAX_FRAME_BYTES: usize = DEVICE_FRAME_SAMPLES * 2;
 
-// crates/shared/screen/application/src/constants/screenshot_constants.rs
-/// The host downscales to this long edge before the pixels cross; 768 px.
-pub const MAX_SCREENSHOT_LONG_EDGE_PX: u32 = 768;
+// crates/shared/screen/domain/src/constants/screen_constants.rs
+/// Global long-edge limit for raw host screenshots, in pixels.
+pub const DEVICE_MAX_SCREENSHOT_LONG_EDGE_PX: u32 = 768;
+
+/// Rows may include up to 255 extra bytes to accommodate 256-byte alignment.
+pub const DEVICE_MAX_SCREENSHOT_ROW_PADDING_BYTES: u32 = 255;
+
+/// The entire capture, including padding, must fit one tightly packed RGBA8888 square.
+pub const DEVICE_MAX_SCREENSHOT_BYTES: usize = {
+    let edge = DEVICE_MAX_SCREENSHOT_LONG_EDGE_PX as usize;
+    edge * edge * 4
+};
+
+// crates/shared/screen/application/src/constants/screen_constants.rs
+/// The host and the domain use the same long-edge cap.
+pub const MAX_SCREENSHOT_LONG_EDGE_PX: u32 =
+    shared_screen_domain::constants::DEVICE_MAX_SCREENSHOT_LONG_EDGE_PX;
+
+/// Raw capture limits for presentation, including the padding of every row.
+pub use shared_screen_domain::constants::{
+    DEVICE_MAX_SCREENSHOT_BYTES as MAX_SCREENSHOT_BYTES,
+    DEVICE_MAX_SCREENSHOT_ROW_PADDING_BYTES as MAX_SCREENSHOT_ROW_PADDING_BYTES,
+};
 """
 
 cap_relationship = """
-EVERY device cap is <= its [api] counterpart, and a test asserts it:
+Every device cap with an [api] counterpart is <= that limit, and a test asserts it.
 
 // crates/shared/screen/domain/src/constants/device_screen_constants.rs (unit test)
 #[test]
@@ -186,24 +209,90 @@ impl AudioFrame {
 """
 
 pixel_buffer = """
-// crates/scanner/application/src/transformation/mappers/screenshot_mapper.rs
+// crates/shared/screen/application/src/transformation/mappers/screenshot_mapper.rs
 impl ScreenshotMapper {
-    /// Checks the long edge before a PixelBuffer exists.
-    pub fn to_domain(dto: ScreenshotDto) -> Result<PixelBuffer, ScannerError> {
-        let long_edge = dto.width.max(dto.height);
-        if long_edge > MAX_SCREENSHOT_LONG_EDGE_PX {
-            return Err(ScannerError::ImageTooLarge {
-                long_edge,
-                max: MAX_SCREENSHOT_LONG_EDGE_PX,
-            });
-        }
+    /// Checks a record or C view before moving or copying its payload.
+    pub fn validate_geometry(
+        width: u32,
+        height: u32,
+        stride: u32,
+        format: PixelFormat,
+        len: usize,
+        max_long_edge: u32,
+    ) -> Result<(), ScannerError> {
+        Self::check_long_edge(width, height, max_long_edge)?;
+        PixelBuffer::validate_geometry(width, height, stride, format, len)
+    }
+
+    /// Enforces the request even when the DTO did not come from a record.
+    pub fn to_domain(
+        dto: ScreenshotDto,
+        max_long_edge: u32,
+    ) -> Result<PixelBuffer, ScannerError> {
+        Self::check_long_edge(dto.width, dto.height, max_long_edge)?;
         PixelBuffer::new(dto.width, dto.height, dto.stride, dto.format, dto.pixels)
+    }
+
+    /// A caller can ask for a smaller screenshot but cannot raise the device limit.
+    fn check_long_edge(width: u32, height: u32, max_long_edge: u32) -> Result<(), ScannerError> {
+        let long_edge = width.max(height);
+        let max = max_long_edge.min(MAX_SCREENSHOT_LONG_EDGE_PX);
+        if long_edge > max {
+            return Err(ScannerError::ImageTooLarge { long_edge, max });
+        }
+        Ok(())
     }
 }
 
-// crates/scanner/domain/src/models/types/collections/pixel_buffer.rs
+// crates/shared/screen/domain/src/models/types/collections/pixel_buffer.rs
 impl PixelBuffer {
-    /// Checks the stride and that the byte length matches the declared geometry.
+    /// Checks untrusted metadata before a host view is copied or a buffer is accepted.
+    pub fn validate_geometry(
+        width: u32,
+        height: u32,
+        stride: u32,
+        format: PixelFormat,
+        len: usize,
+    ) -> Result<(), ScannerError> {
+        if width == 0 || height == 0 {
+            return Err(ScannerError::EmptyDimension {
+                field: if width == 0 { "width" } else { "height" },
+            });
+        }
+        let long_edge = width.max(height);
+        if long_edge > DEVICE_MAX_SCREENSHOT_LONG_EDGE_PX {
+            return Err(ScannerError::ImageTooLarge {
+                long_edge,
+                max: DEVICE_MAX_SCREENSHOT_LONG_EDGE_PX,
+            });
+        }
+
+        let minimum_stride = width
+            .checked_mul(format.bytes_per_pixel())
+            .ok_or(ScannerError::BufferSizeOverflow)?;
+        if stride < minimum_stride
+            || stride - minimum_stride > DEVICE_MAX_SCREENSHOT_ROW_PADDING_BYTES
+        {
+            return Err(ScannerError::BadStride { stride, width });
+        }
+
+        let expected = (height as usize)
+            .checked_mul(stride as usize)
+            .ok_or(ScannerError::BufferSizeOverflow)?;
+        let actual = expected.max(len);
+        if actual > DEVICE_MAX_SCREENSHOT_BYTES {
+            return Err(ScannerError::BufferTooLarge {
+                actual,
+                max: DEVICE_MAX_SCREENSHOT_BYTES,
+            });
+        }
+        if len != expected {
+            return Err(ScannerError::WrongBufferLength { actual: len, expected });
+        }
+        Ok(())
+    }
+
+    /// Constructs a bounded buffer even for callers outside the screenshot mapper.
     pub fn new(
         width: u32,
         height: u32,
@@ -211,28 +300,24 @@ impl PixelBuffer {
         format: PixelFormat,
         pixels: Vec<u8>,
     ) -> Result<Self, ScannerError> {
-        let minimum_stride = width.checked_mul(format.bytes_per_pixel())
-            .ok_or(ScannerError::BufferSizeOverflow)?;
-        if stride < minimum_stride {
-            return Err(ScannerError::BadStride { stride, width });
-        }
-        let expected = (stride as usize)
-            .checked_mul(height as usize)
-            .ok_or(ScannerError::BufferSizeOverflow)?;
-        if pixels.len() != expected {
-            return Err(ScannerError::WrongBufferLength {
-                actual: pixels.len(),
-                expected,
-            });
-        }
-        Ok(Self { width, height, stride, format, pixels })
+        Self::validate_geometry(width, height, stride, format, pixels.len())?;
+        Ok(Self {
+            width,
+            height,
+            stride,
+            format,
+            pixels,
+        })
     }
 }
 
-✅ The mapper owns the 768 px check, because the cap is shared with the callback that instructs
-   the host; the domain owns the geometry/length check.
-✅ checked_mul prevents an overflow from turning a huge declared size into a small allocation,
-   both for the stride floor (width x bytes_per_pixel) and for the length (height x stride).
+✅ Pass the same nonzero max_long_edge to the host, ScreenshotRecord::into_dto and
+   ScreenshotMapper::to_domain. The lower of the request and 768 px bounds both edges.
+✅ Before copying a C view, check its format and call ScreenshotMapper::validate_geometry on
+   its metadata and length. The record uses that same check before moving its owned bytes.
+✅ Checked width x bytes_per_pixel sets the minimum stride. At most 255 extra bytes per row
+   allow 256-byte alignment. Checked height x stride includes all padding and must match the
+   byte length exactly. Both counts must fit MAX_SCREENSHOT_BYTES, even for a 1 x 1 capture.
 """
 
 # ============================================================
@@ -240,9 +325,10 @@ impl PixelBuffer {
 # ============================================================
 [checked_again_in_into_dto]
 rule = """
-An inbound record is not trusted more than a domain value. Every record's into_dto re-runs the
-cap checks before it constructs the domain type, and returns Vec<ValidationError> so the FFI
-boundary can report one Validation { code, field }:
+An inbound record's into_dto checks the caps before building its DTO. ScreenshotRecord takes
+max_long_edge from the callback and maps a ScannerError to CirculationError::Validation with
+the failing field. A record that collects several violations returns Vec<ValidationError> so
+the FFI boundary can report one Validation { code, field }.
 
 // crates/circulation/presentation/src/records/screen_tree_record.rs
 impl ScreenTreeRecord {
@@ -290,8 +376,11 @@ TooManyEntries { actual, max }
 TooManyBytes { actual, max }
 TextTooLong { max }
 WrongFrameLength { actual, expected }
+EmptyDimension { field }
 ImageTooLarge { long_edge, max }
 BadStride { stride, width }
+BufferSizeOverflow
+BufferTooLarge { actual, max }
 WrongBufferLength { actual, expected }
 
 ❌ assert!(nodes.len() <= MAX)              // a panic across the FFI
@@ -313,7 +402,8 @@ unbounded_collection = """
 trusting_the_host = """
 ❌ The host says the image is 768 px, so the sdk skips the check.
 
-✅ ScreenshotMapper checks the long edge; PixelBuffer::new checks the stride and byte length.
+✅ ScreenshotMapper checks both edge limits. PixelBuffer::new enforces the device cap,
+   format-specific minimum stride, row padding, total byte budget and exact length.
 """
 
 panic_on_oversize = """
@@ -343,8 +433,10 @@ check = """
 ✅ Do the tree caps (1_500 nodes, depth 40) and null/child-index checks run before a walk?
 ✅ Are the outline caps (120 entries, 6 KiB, text chars) applied, with the byte total saturating?
 ✅ Is one audio frame exactly 20 ms (320 samples, 640 bytes)?
-✅ Is the pixel buffer checked for the 768 px long edge, the stride and width*height*4?
-✅ Is each DEVICE_MAX_* asserted <= its imported [api] MAX_* counterpart?
+✅ Are both screenshot edges positive and within the request and the global 768 px limit?
+✅ Is stride at least checked width x bytes_per_pixel, with at most 255 bytes of padding?
+✅ Does checked height x stride equal the supplied length and fit MAX_SCREENSHOT_BYTES?
+✅ Is each DEVICE_MAX_* asserted <= its imported [api] MAX_* counterpart where one exists?
 ✅ Are the same checks repeated in into_dto before a domain type is built?
 ✅ Are failures typed variants with actual and max, never a panic, assert or truncation?
 ✅ Is there no unbounded collection fed by the screen, the microphone or the host?

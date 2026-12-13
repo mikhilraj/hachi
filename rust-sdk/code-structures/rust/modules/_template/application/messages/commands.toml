@@ -693,20 +693,19 @@ impl TopUpCommand {
 
 // crates/replication/application/src/messages/commands/enqueue_upload_command.rs
 use shared_common_domain::models::types::primitives::IdempotencyKey;
+use shared_common_domain::models::value_objects::{QueuedUpload, UploadRoute};
 
 use replication_domain::models::types::enums::{UploadKind, UploadPriority};
 
 /*
-Purpose: EnqueueUploadCommand adds one durable upload to the offline queue: its kind, its
-priority, the idempotency key its handler minted once for the logical operation, the request path
-it resolved from the kind's route and the encoded request. The queue stores the row and the flush
-sends it across retries unchanged, through ReportGateway::deliver.
+Purpose: EnqueueUploadCommand adds one durable upload to the offline queue. The issuing handler
+supplies a checked route from UploadRouteMapper and the key it minted once. The queue stores
+both unchanged for ReportGateway::deliver.
 
 Fields:
-- kind: the upload kind, which names its one route
+- route: the upload kind and its checked concrete path
 - priority: the eviction class
 - idempotency_key: the one key for the logical operation
-- path: the kind's route with its segments filled in (a device-step result's step id)
 - body: the encoded JSON body, or an audio chunk's metadata part
 - attachment: an audio chunk's Ogg part, None for every JSON route
 
@@ -720,7 +719,8 @@ Usage Context:
 - The offline queue aggregate
 
 Methods Overview:
-`new()`: groups the six values
+`new()`: groups the checked route, priority, key and payload
+`into_upload()`: binds the queue row reference and starts at zero attempts
 
 Generics: None
 Lifetimes: None
@@ -736,8 +736,8 @@ Related_tickets: N/A
 */
 #[derive(Clone, PartialEq, Eq)]
 pub struct EnqueueUploadCommand {
-    /// The upload kind
-    kind: UploadKind,
+    /// The kind and its concrete path, checked together
+    route: UploadRoute,
 
     /// The eviction class
     priority: UploadPriority,
@@ -745,23 +745,19 @@ pub struct EnqueueUploadCommand {
     /// The one key for the logical operation
     idempotency_key: IdempotencyKey,
 
-    /// The kind's route with its segments filled in
-    path: String,
-
     /// The encoded JSON body, or an audio chunk's metadata part
     body: Vec<u8>,
 
-    /// An audio chunk's Ogg part; None for every JSON route
+    /// An audio chunk's Ogg part, None for every JSON route
     attachment: Option<Vec<u8>>,
 }
 
 impl std::fmt::Debug for EnqueueUploadCommand {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("EnqueueUploadCommand")
-            .field("kind", &self.kind)
+            .field("kind", &self.kind())
             .field("priority", &self.priority)
             .field("idempotency_key", &"<redacted>")
-            .field("path", &self.path)
             .field("body", &"<redacted>")
             .field("attachment", &self.attachment.as_ref().map(|_| "<redacted>"))
             .finish()
@@ -769,28 +765,30 @@ impl std::fmt::Debug for EnqueueUploadCommand {
 }
 
 impl EnqueueUploadCommand {
-    /// Groups the six values.
+    /// Takes one checked route so callers cannot supply a different path for the kind.
     pub fn new(
-        kind: UploadKind,
+        route: UploadRoute,
         priority: UploadPriority,
         idempotency_key: IdempotencyKey,
-        path: String,
         body: Vec<u8>,
         attachment: Option<Vec<u8>>,
     ) -> Self {
-        Self {
-            kind,
-            priority,
-            idempotency_key,
-            path,
-            body,
-            attachment,
-        }
+        Self { route, priority, idempotency_key, body, attachment }
     }
 
     /// Returns the upload kind.
     pub fn kind(&self) -> UploadKind {
-        self.kind
+        self.route.kind()
+    }
+
+    /// Returns the eviction class for the new queue row.
+    pub fn priority(&self) -> UploadPriority {
+        self.priority
+    }
+
+    /// Preserves the checked route, body and original key in the first delivery snapshot.
+    pub fn into_upload(self, row_id: [u8; 16]) -> QueuedUpload {
+        QueuedUpload::new(row_id, self.route, self.body, self.attachment, self.idempotency_key, 0)
     }
 }
 

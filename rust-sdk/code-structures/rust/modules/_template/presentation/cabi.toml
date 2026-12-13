@@ -267,44 +267,33 @@ constants_re_export = """\
 # ============================================================
 [callback_adapter]
 rule = """\
-    Every C callback adapter enters the CallbackGuard first: admission counts the host call in \
-    flight and hands it the installed table, copied in the same critical section. The adapter \
-    returns without calling the host when enter_callback() is None (no table is installed, or \
-    _shutdown or _free has closed admission); otherwise it sets IN_CALLBACK for the host call, \
-    clears it on every path, including an unwind, and keeps the guard alive until the host \
-    function has returned and, for a request/response member, until its reply has been copied \
-    into Rust-owned storage, so _free and _set_callbacks wait for it. No adapter calls a member \
-    without the guard and the marker, and none reads the table any other way."""
+    Only a CallbackGuard supplies the installed table. Admission copies the table and counts \
+    the call in flight under the registration mutex, then releases that mutex before calling \
+    the host. Each adapter sets IN_CALLBACK for the host call and restores it even on unwind. \
+    _free and _set_callbacks drain admitted calls through the last reply copy."""
 ordering = [
-    "let member = members.read_screen.lock();  // request/response members only, before admission",
-    "let Some(guard) = ports.enter_callback() else { return };",
-    "let table = guard.table();  // the copy taken at admission",
-    "let _in_callback = CallbackScope::enter();",
-    "unsafe { member(table.user_data, payload) };",
-    "drop clears IN_CALLBACK; a request/response adapter copies the host's reply view into a Vec",
-    "the member lock is released, then the CallbackGuard ends the call and wakes whoever drains",
+    "For a request, pass the waiter's absolute deadline to enter_request with its ReplyMember",
+    "Reserve the member, admit the call and copy the table together, then release the mutex",
+    "Read the function pointer and user_data from guard.table()",
+    "Enter CallbackScope and check the request deadline immediately before invoking the host",
+    "Restore IN_CALLBACK and copy a successful reply into Rust-owned storage",
+    "Drop the guard to release the member lock, end the call and wake waiters",
 ]
 admission = """\
-    Open admits at once. While _set_callbacks drains, an arriving adapter waits for the outcome \
-    and is then admitted to whichever table is installed, so a replacement drops no event and \
-    starts no call of the previous table. Once _shutdown or _free has closed admission the \
-    adapter is refused for good: a report-only member is skipped and a request/response member \
-    answers UNSUPPORTED."""
+    Report-only adapters use enter_callback() and wait through replacement without a deadline. \
+    A request waits for both an open table and its member lock under one deadline. Each wake \
+    rechecks expiry before admission, including when a new table is already installed. Missing \
+    tables or members and permanent closure skip reports and return Unsupported for requests."""
 request_response = """\
-    read_screen, take_screenshot and perform are serialised per member (c-abi-contract.toml \
-    [callbacks.members]: the host keeps a reply view valid only until the library's next call \
-    into the same member). The adapter takes that member's lock before admission, so a queued \
-    call is not in flight and never delays a drain, and holds it with the CallbackGuard and \
-    IN_CALLBACK through the host call and the copy of the reply view into a Rust-owned Vec; only \
-    then is the member released and the call ended. The copy runs on the thread that called the \
-    host, so a reply that arrives after CALLBACK_TIMEOUT_MS is still copied before the member and \
-    the guard are released, and the waiting side discards it."""
+    read_screen, take_screenshot and perform each have an exclusive reservation in the handle's \
+    registration (c-abi-contract.toml [callbacks.members]). A waiting request is never in flight. \
+    The guard holds only the per-member lock across the host call and reply copy, since the next \
+    call to that member may invalidate the view. An expired request skips host entry and returns \
+    TimedOut. The final check is best effort and cannot cancel a call already running."""
 in_flight = """\
-    A host call is in flight from its admission until the host function returns and, for a \
-    request/response member, its reply is copied. An expired CALLBACK_TIMEOUT_MS ends only the \
-    wait for one request/response reply: the guard lives on the thread that runs the host \
-    function, so a late call is still in flight: an external _free waits for it until it returns \
-    and its reply is copied, and _set_callbacks until its own drain grace expires."""
+    The calling thread copies even a late reply before dropping its guard. The waiter discards \
+    results observed at or after its deadline. An external _free waits through the copy without \
+    a timeout. _set_callbacks keeps its own drain grace."""
 all_adapters = """\
     on_event, on_log, read_screen, take_screenshot and perform all use this shape; the three \
     request/response members add the member lock and the copy of call_read_screen. A callback \
@@ -313,28 +302,22 @@ all_adapters = """\
 example = """
 // src/wiring/cabi_wiring.rs
 //
-// The one shape of every C callback adapter. It enters the in-flight guard first, which admits
-// the call and hands it the installed table, sets IN_CALLBACK for the host call only, and
-// clears it on every path. _free from another thread waits for the guard; _free from the
-// delivering thread defers the release to the last guard. A request/response adapter also
-// serialises its member and copies the reply before it ends the call.
+// The same blocking dispatcher and marker serve both bindings. Report-only calls run
+// directly on their designated threads.
+use std::sync::Arc;
+use std::time::Instant;
 
-struct CallbackScope {
-    was_active: bool,
-}
+use circulation_domain::errors::ActionExecutorError;
+use circulation_presentation::errors::KioskControllerError;
+use shared_async_infrastructure::tokio;
+use shared_cabi_presentation::cabi::{
+    AdmissionError, CabiPorts, ReplyMember, {c_prefix}_agent_event_t, {c_prefix}_bytes_t,
+    {c_prefix}_status_t, {C_PREFIX}_STATUS_OK,
+};
+use shared_common_application::constants::CALLBACK_TIMEOUT_MS;
+use shared_common_domain::models::types::primitives::DurationMillis;
 
-impl CallbackScope {
-    fn enter() -> Self {
-        let was_active = IN_CALLBACK.with(|active| active.replace(true));
-        Self { was_active }
-    }
-}
-
-impl Drop for CallbackScope {
-    fn drop(&mut self) {
-        IN_CALLBACK.with(|active| active.set(self.was_active));
-    }
-}
+use super::circulation_wiring::{CallbackScope, run_with_deadline};
 
 fn call_on_event(ports: &CabiPorts, event: &{c_prefix}_agent_event_t) {
     // Invariant: the guard comes first; admission counts this call in flight and copies the table
@@ -356,68 +339,57 @@ fn call_on_event(ports: &CabiPorts, event: &{c_prefix}_agent_event_t) {
     unsafe { callback(table.user_data, event) };
 }
 
-/// The serialisation of the three request/response members. The host keeps a reply view valid
-/// only until the library's next call into the same member, so one thread at a time calls a
-/// member, from before its admission until its reply is Rust-owned.
-#[derive(Default)]
-struct ReplyMembers {
-    /// Held from before admission until one read_screen reply is copied
-    read_screen: Mutex<()>,
-
-    /// Held from before admission until one take_screenshot reply is copied
-    take_screenshot: Mutex<()>,
-
-    /// Held from before admission until one perform outcome is read
-    perform: Mutex<()>,
-}
-
-/// The largest read_screen reply copied from the host: the JSON of a tree capped at
-/// DEVICE_MAX_TREE_NODES nodes fits well inside it. A longer reply is refused before a byte of
-/// it is read. take_screenshot copies at most the RGBA bytes of a MAX_SCREENSHOT_LONG_EDGE_PX
-/// square, and perform's outcome view has its own small cap.
+/// The JSON of a tree capped at DEVICE_MAX_TREE_NODES nodes fits inside this limit.
 const MAX_SCREEN_REPLY_BYTES: usize = 1_048_576;
 
-/// Calls read_screen and copies the host's reply into Rust-owned storage. It runs on the thread
-/// that calls the host; the device port waits for it under CALLBACK_TIMEOUT_MS, and a reply that
-/// arrives later is still copied here before the member and the guard are released, then
-/// discarded by the waiting side. take_screenshot and perform follow the same shape.
+/// Dispatch the C request with the same deadline as the reply waiter. The wiring supplies
+/// the host status mapping from [callbacks].status_mapping. TimedOut has no C status.
+fn read_screen_reply(
+    runtime: &tokio::runtime::Handle,
+    ports: Arc<CabiPorts>,
+    map_status: fn({c_prefix}_status_t) -> KioskControllerError,
+) -> Result<Vec<u8>, ActionExecutorError> {
+    run_with_deadline(runtime, DurationMillis::new(CALLBACK_TIMEOUT_MS), move |deadline| {
+        call_read_screen(&ports, deadline, map_status)
+    })
+}
+
+/// The blocking thread owns the guard through the copy, even if the waiter has gone away.
+/// perform and take_screenshot use their own ReplyMember and the same final expiry check.
+/// Before copying a screenshot, validate its format and use ScreenshotMapper::validate_geometry
+/// with the view length and requested max_long_edge, then cap to_owned_vec at MAX_SCREENSHOT_BYTES.
 fn call_read_screen(
     ports: &CabiPorts,
-    members: &ReplyMembers,
-) -> Result<Vec<u8>, {c_prefix}_status_t> {
-    // Invariant: the member first, before admission: a queued call is not in flight, so it never
-    // delays a drain, and it cannot start until the previous reply has been copied.
-    let member = members
-        .read_screen
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let Some(guard) = ports.enter_callback() else {
-        return Err({C_PREFIX}_STATUS_UNSUPPORTED); // no table, or admission closed for good
-    };
+    deadline: Instant,
+    map_status: fn({c_prefix}_status_t) -> KioskControllerError,
+) -> Result<Vec<u8>, KioskControllerError> {
+    let guard = ports
+        .enter_request(ReplyMember::ReadScreen, deadline)
+        .map_err(|error| match error {
+            AdmissionError::TimedOut => KioskControllerError::TimedOut,
+            AdmissionError::Unsupported => KioskControllerError::Unsupported,
+        })?;
     let table = guard.table();
-    let Some(callback) = table.read_screen else {
-        return Err({C_PREFIX}_STATUS_UNSUPPORTED); // a NULL request/response member
-    };
+    let callback = table.read_screen.ok_or(KioskControllerError::Unsupported)?;
     let mut tree = {c_prefix}_bytes_t {
         ptr: std::ptr::null(),
         len: 0,
     };
     let status = {
         let _in_callback = CallbackScope::enter();
+        // Admission may have consumed the remaining budget. Never start a known-late call.
+        if Instant::now() >= deadline {
+            return Err(KioskControllerError::TimedOut);
+        }
         // SAFETY: as in call_on_event; tree is library storage the host fills for this call.
         unsafe { callback(table.user_data, &mut tree) }
     };
-    let reply = if status == {C_PREFIX}_STATUS_OK {
-        // SAFETY: on OK the host keeps the view valid until the next call into this member,
-        // and the member lock holds that call off until this copy is complete.
-        unsafe { tree.to_owned_vec(MAX_SCREEN_REPLY_BYTES) }
-    } else {
-        Err(status)
-    };
-    // Invariant: the reply is Rust-owned now; the member may be called again, then the call ends.
-    drop(member);
-    drop(guard);
-    reply
+    if status != {C_PREFIX}_STATUS_OK {
+        return Err(map_status(status));
+    }
+    // SAFETY: on OK the host keeps the view valid until the next call to this member.
+    // The guard prevents that call until the copy is complete, including for late replies.
+    unsafe { tree.to_owned_vec(MAX_SCREEN_REPLY_BYTES) }.map_err(map_status)
 }
 """
 
@@ -1379,20 +1351,81 @@ enum Admission {
     /// Adapters may start host calls
     Open,
 
-    /// A _set_callbacks call drains the admitted calls; an arriving adapter waits for its outcome
+    /// A replacement drains admitted calls. Requests still respect their reply deadlines.
     Draining,
 
     /// _shutdown succeeded or _free began closing the handle; no host call starts again
     Closed,
 }
 
-/// What one lock guards: the installed table, admission and the in-flight count.
+/// A request/response member whose reply view expires at its next invocation.
+#[derive(Clone, Copy)]
+pub enum ReplyMember {
+    /// The tree view
+    ReadScreen,
+
+    /// The pixel view
+    TakeScreenshot,
+
+    /// The action outcome
+    Perform,
+}
+
+/// Rust-only admission failures, independent of the host status vocabulary.
+#[derive(Debug)]
+pub enum AdmissionError {
+    /// The request deadline elapsed before admission
+    TimedOut,
+
+    /// No table is installed or admission is closed
+    Unsupported,
+}
+
+/// The guard owns one of these locks from admission until its reply is Rust-owned.
+#[derive(Default)]
+struct ReplyMembers {
+    /// A screen tree is in use
+    read_screen: bool,
+
+    /// A pixel view is in use
+    take_screenshot: bool,
+
+    /// An action outcome is in use
+    perform: bool,
+}
+
+impl ReplyMembers {
+    /// Borrow the lock state only while holding the registration mutex.
+    fn busy(&mut self, member: ReplyMember) -> &mut bool {
+        match member {
+            ReplyMember::ReadScreen => &mut self.read_screen,
+            ReplyMember::TakeScreenshot => &mut self.take_screenshot,
+            ReplyMember::Perform => &mut self.perform,
+        }
+    }
+
+    /// A busy member keeps its existing reservation. Reports need no reservation.
+    fn try_reserve(&mut self, member: Option<ReplyMember>) -> bool {
+        let Some(member) = member else { return true };
+        let busy = self.busy(member);
+        if *busy {
+            return false;
+        }
+        *busy = true;
+        true
+    }
+}
+
+/// The table, admission, member reservations and in-flight count change together.
 struct Registration {
     /// The installed copy of the host's table; None when cleared or never set
     table: Option<{c_prefix}_core_callbacks_t>,
 
     /// Whether an adapter may start a host call
     admission: Admission,
+
+    /// One lock per ReplyMember, held by its guard through the reply copy
+    members: ReplyMembers,
 
     /// The host calls admitted and not yet returned
     in_flight: usize,
@@ -1427,7 +1460,7 @@ Ownership: _new creates one Arc<CallbackState> and threads a clone through CabiP
 CoreState. The host never sees it. A guard's clone keeps it alive after the CoreState is gone.
 
 Thread Safety: The registration changes only under its Mutex, and the Condvar is signalled when
-admission changes and when the last admitted call returns. No critical section calls the host
+admission changes, a member is released or the last call returns. No critical section calls the host
 or drops the state, so a callback can never deadlock the lock: a parked state is taken out
 under the lock and dropped after it is given back, exactly once.
 
@@ -1444,7 +1477,7 @@ pub struct CallbackState {
     /// The table, admission and in-flight count; they change only under this lock
     registration: Mutex<Registration>,
 
-    /// Signalled when admission changes and when the last admitted call returns
+    /// Signalled on admission changes, member release and quiescence
     changed: Condvar,
 }
 
@@ -1454,6 +1487,7 @@ impl Default for CallbackState {
             registration: Mutex::new(Registration {
                 table: None,
                 admission: Admission::Open,
+                members: ReplyMembers::default(),
                 in_flight: 0,
                 deferred_release: None,
             }),
@@ -1469,46 +1503,65 @@ fn remaining_grace(deadline: Option<Instant>, grace: Duration) -> Duration {
 }
 
 impl CallbackState {
-    /// Admits one host call: counts it in flight and copies the installed table in the same
-    /// critical section. It returns None when no table is installed or admission is closed
-    /// for good, so nothing is delivered. A call that arrives while _set_callbacks drains
-    /// waits for that outcome, so a replacement never drops an event.
-    fn admit(&self) -> Option<{c_prefix}_core_callbacks_t> {
+    /// Atomically reserves a request member, copies the current table and admits the call.
+    /// Waiting for either a member or a replacement never counts towards the drain.
+    /// Reports have no member reservation and wait through a replacement without a deadline.
+    fn admit(
+        &self,
+        request: Option<(ReplyMember, Instant)>,
+    ) -> Result<{c_prefix}_core_callbacks_t, AdmissionError> {
         let mut registration = self
             .registration
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         loop {
-            match registration.admission {
-                Admission::Open => {
-                    let table = registration.table?;
-                    registration.in_flight = registration.in_flight.saturating_add(1);
-                    return Some(table);
-                }
-                Admission::Draining => {
-                    registration = self
-                        .changed
-                        .wait(registration)
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                }
-                Admission::Closed => return None,
+            if request.is_some_and(|(_, deadline)| Instant::now() >= deadline) {
+                return Err(AdmissionError::TimedOut);
             }
+            match registration.admission {
+                Admission::Closed => return Err(AdmissionError::Unsupported),
+                Admission::Open => {
+                    let table = registration.table.ok_or(AdmissionError::Unsupported)?;
+                    if registration.members.try_reserve(request.map(|(member, _)| member)) {
+                        registration.in_flight = registration.in_flight.saturating_add(1);
+                        return Ok(table);
+                    }
+                }
+                Admission::Draining => {}
+            }
+            registration = if let Some((_, deadline)) = request {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                self.changed
+                    .wait_timeout(registration, remaining)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .0
+            } else {
+                self.changed
+                    .wait(registration)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+            };
         }
     }
 
     /// Ends one admitted host call. The last one wakes whoever drains, and it hands back the
     /// state a _free on the delivering thread parked here; the guard drops it after this lock
     /// is given back.
-    fn finish(&self) -> Option<Arc<CoreState>> {
+    fn finish(&self, member: Option<ReplyMember>) -> Option<Arc<CoreState>> {
         let mut registration = self
             .registration
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         registration.in_flight = registration.in_flight.saturating_sub(1);
+        if let Some(member) = member {
+            *registration.members.busy(member) = false;
+        }
+        // A request for this member may proceed even while a different member is busy.
+        if member.is_some() || registration.in_flight == 0 {
+            self.changed.notify_all();
+        }
         if registration.in_flight > 0 {
             return None;
         }
-        self.changed.notify_all();
         registration.deferred_release.take()
     }
 
@@ -1815,16 +1868,23 @@ pub struct CallbackGuard {
     /// The shared registration; it outlives the CoreState allocation
     state: Arc<CallbackState>,
 
+    /// The member lock released on drop, absent for report-only calls
+    member: Option<ReplyMember>,
+
     /// The table that was installed when this call was admitted
     table: {c_prefix}_core_callbacks_t,
 }
 
 impl CallbackGuard {
-    /// Admits the current host call, or returns None when nothing may be delivered.
-    pub fn enter(state: &Arc<CallbackState>) -> Option<Self> {
-        let table = state.admit()?;
-        Some(Self {
+    /// The guard owns the admission and any member reservation until it drops.
+    fn enter(
+        state: &Arc<CallbackState>,
+        request: Option<(ReplyMember, Instant)>,
+    ) -> Result<Self, AdmissionError> {
+        let table = state.admit(request)?;
+        Ok(Self {
             state: Arc::clone(state),
+            member: request.map(|(member, _)| member),
             table,
         })
     }
@@ -1837,9 +1897,9 @@ impl CallbackGuard {
 
 impl Drop for CallbackGuard {
     fn drop(&mut self) {
-        // Invariant: the host function has returned; finish() gives the lock back before a parked
+        // Invariant: host access has ended. finish() gives the lock back before a parked
         // state is dropped, so a teardown that reports through a callback cannot deadlock.
-        if let Some(state) = self.state.finish() {
+        if let Some(state) = self.state.finish(self.member) {
             forget(&state);
         }
     }
@@ -1936,9 +1996,18 @@ impl CabiPorts {
         Self { callback_state }
     }
 
-    /// Enters the in-flight guard around one host call; None means nothing may be delivered.
+    /// A report has no deadline. None means no table or permanent closure.
     pub fn enter_callback(&self) -> Option<CallbackGuard> {
-        CallbackGuard::enter(&self.callback_state)
+        CallbackGuard::enter(&self.callback_state, None).ok()
+    }
+
+    /// Waits for this member and an open registration within the caller's reply deadline.
+    pub fn enter_request(
+        &self,
+        member: ReplyMember,
+        deadline: Instant,
+    ) -> Result<CallbackGuard, AdmissionError> {
+        CallbackGuard::enter(&self.callback_state, Some((member, deadline)))
     }
 }
 
@@ -2711,6 +2780,24 @@ mod tests {
         }
         let live = LIVE_HANDLES.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         assert!(live.iter().all(|slot| !is_handle_of(&slot.state, core)));
+    }
+
+    #[test]
+    fn a_queued_request_expires_without_adding_to_the_drain() {
+        let state = Arc::new(CallbackState::default());
+        // SAFETY: the table holds only nullable function pointers and the user_data pointer.
+        let table = unsafe { std::mem::zeroed::<{c_prefix}_core_callbacks_t>() };
+        let grace = Duration::from_secs(1);
+        assert!(matches!(state.replace(Some(table), Instant::now(), grace), Replacement::Published));
+        let ports = CabiPorts::new(Arc::clone(&state));
+        let first = ports.enter_request(ReplyMember::Perform, Instant::now() + grace);
+        assert!(first.is_ok());
+        let deadline = Instant::now() + Duration::from_millis(5);
+        let second = ports.enter_request(ReplyMember::Perform, deadline);
+        assert!(matches!(second, Err(AdmissionError::TimedOut)));
+        assert!(ports.enter_request(ReplyMember::ReadScreen, Instant::now() + grace).is_ok());
+        drop(first);
+        assert!(matches!(state.replace(None, Instant::now(), grace), Replacement::Published));
     }
 
     #[test]

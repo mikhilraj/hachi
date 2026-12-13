@@ -310,13 +310,13 @@ shapes = """\
     stays valid until the library's next call into the same member and is copied at once (a NULL \
     member answers UNSUPPORTED)"""
 reply_copy = """\
-    The library never calls a request/response member (read_screen, take_screenshot, perform) \
-    again before it has copied the previous reply: its adapter takes that member's lock before \
-    admission and holds it, with the CallbackGuard, from the host call through the copy of the out \
-    view into Rust-owned storage, and only then releases the member and ends the call. The copy \
-    runs on the thread that called the host, so a reply that arrives after CALLBACK_TIMEOUT_MS is \
-    copied, then discarded, before the member or the guard is released (c-abi-contract.toml \
-    [callbacks.members]; presentation/cabi.toml [callback_adapter].request_response)"""
+    Each request/response member (read_screen, take_screenshot, perform) has a per-member lock. \
+    Admission reserves it and copies the table under the registration mutex, then releases \
+    the mutex before invoking the host. The CallbackGuard retains the member lock across the \
+    host call and reply copy because the next call to that member can invalidate the view. \
+    Even a late reply is copied on the calling thread before the guard releases the member. \
+    Validate screenshot geometry against max_long_edge and MAX_SCREENSHOT_BYTES before copying \
+    (c-abi-contract.toml [callbacks.members], presentation/cabi.toml [callback_adapter])."""
 typedefs = """\
     Exactly five: {c_prefix}_core_on_event_cb, {c_prefix}_core_on_log_cb, \
     {c_prefix}_core_read_screen_cb, {c_prefix}_core_take_screenshot_cb, \
@@ -346,10 +346,11 @@ status_mapping = """\
     Unsupported (the core falls back to tree-only observation), UNAVAILABLE -> Interrupted, \
     INTERNAL and every other status -> Unexpected { detail }, each reason/detail the status name"""
 timeout = """\
-    TimedOut is never a host status: the library sets it when a request/response callback has not \
-    returned within CALLBACK_TIMEOUT_MS (5 000 ms), stops waiting for that reply and discards the \
-    late result. The deadline does not end the host call: the call may still be executing, it \
-    stays in flight, and its callback and user_data remain live until it returns"""
+    Rust sets TimedOut. One absolute deadline covers dispatch, waiting for a busy member or a \
+    callback-table replacement, and waiting for the reply. Recheck after each wake and immediately \
+    before invoking the host. Skip a known-expired request and discard any result the waiter \
+    observes at or after the deadline. An executing call stays in flight with user_data live \
+    through its reply copy, even if the waiter's CALLBACK_TIMEOUT_MS (5 000 ms) has elapsed."""
 no_rust_owned_out = """\
     No callback has a Rust-owned {c_prefix}_buf_t out parameter and nothing crosses back for the \
     host to free"""
@@ -382,14 +383,11 @@ drain = """\
     while queued leaves the earlier replacement's state alone. An external _free has no bound: it \
     returns only at quiescence. The delivering-thread deferral of _free is not a wait at all."""
 adapter = """\
-    Every C callback adapter enters the CallbackGuard first and returns without calling the host \
-    when enter_callback() is None (no table is installed, or _shutdown or _free has closed \
-    admission). Otherwise it reads its member and user_data from guard.table(), sets IN_CALLBACK \
-    around the host call and clears it after; the guard stays alive until the host function has \
-    returned and, for a request/response member, until the reply is copied \
-    ([callbacks].reply_copy). An adapter that arrives while _set_callbacks drains waits for the \
-    outcome and is then admitted to whichever table is installed, so a replacement drops no event. \
-    The one snippet is presentation/cabi.toml [callback_adapter]."""
+    Report-only adapters use enter_callback() and wait through replacement without losing an \
+    event. Requests use enter_request(member, deadline) and may time out while queued. A queued \
+    call is never in flight. A missing table or permanent closure skips reports and returns \
+    Unsupported for requests. The guard supplies the installed member and user_data for the \
+    whole call ([callbacks].reply_copy, presentation/cabi.toml [callback_adapter])."""
 
 # ============================================================
 # STATUS, ERROR DETAIL, BUFFERS
@@ -641,6 +639,8 @@ Rust-owned callback out?
    and {C_PREFIX}_CALL inside the declarator of all five callback typedefs?
 ✅ Does {c_prefix}_log_record_t forward only the allow-listed fields that have one of its 13 slots,
    never dropped_segments or a product key such as member_id?
+✅ Does request admission bound both waits by the original reply deadline, then check it again
+   just before the host call, without holding the registration mutex?
 ✅ Does each request/response adapter hold its member's lock and the CallbackGuard until the
    reply is copied into Rust-owned storage, a late reply included?
 ✅ Does every verb acquire the handle's state from the live-handle slot, never through the raw

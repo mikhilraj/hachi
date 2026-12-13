@@ -7,7 +7,7 @@ layer = "application"
 description = """\
     Mappers converting between domain models and application DTOs: AccessibilityTreeMapper, \
     FingerprintMapper, ScreenshotMapper, StepReportMapper, DecisionRequestMapper, LoanViewMapper, \
-    TelemetryBatchMapper"""
+    UploadRouteMapper and TelemetryBatchMapper"""
 rust_type = "struct"
 
 # ============================================================
@@ -555,16 +555,16 @@ use shared_screen_domain::errors::ScannerError;
 use shared_screen_domain::models::types::collections::PixelBuffer;
 
 use crate::constants::MAX_SCREENSHOT_LONG_EDGE_PX;
-use crate::dtos::ScreenshotDto;
+use crate::dtos::screenshot_dto::{PixelFormat, ScreenshotDto};
 
 /*
-Purpose: ScreenshotMapper converts a validated ScreenshotDto (built from ScreenshotRecord at the
-presentation edge) into the bounded domain PixelBuffer, checking MAX_SCREENSHOT_LONG_EDGE_PX and
-delegating stride and byte-length verification to PixelBuffer::new.
+Purpose: ScreenshotMapper converts a host ScreenshotDto into a bounded PixelBuffer. The callback
+supplies the same requested edge when checking a host view, converting a ScreenshotRecord and
+mapping the resulting DTO. Direct DTO callers receive the same checks.
 
 Mapping Rules:
-- Long edge is checked against MAX_SCREENSHOT_LONG_EDGE_PX before constructing PixelBuffer
-- Stride and byte length are checked by PixelBuffer::new
+- Neither edge may exceed the request or MAX_SCREENSHOT_LONG_EDGE_PX
+- PixelBuffer checks the format-specific minimum stride, padding and total byte budget
 
 Business Implications:
 - An oversized or malformed host screenshot fails cleanly as ScannerError, never a panic
@@ -574,6 +574,7 @@ Usage Context:
 - KioskControllerAdapter::take_screenshot in sdk/src/wiring/circulation_wiring.rs
 
 Methods Overview:
+`validate_geometry()`: checks a host view or record without reading any pixels
 `to_domain()`: checks the long edge and builds a bounded PixelBuffer
 
 Generics: None
@@ -592,16 +593,141 @@ Related_tickets: N/A
 pub struct ScreenshotMapper;
 
 impl ScreenshotMapper {
-    /// Checks the long edge and constructs a bounded PixelBuffer.
-    pub fn to_domain(dto: ScreenshotDto) -> Result<PixelBuffer, ScannerError> {
-        let long_edge = dto.width.max(dto.height);
-        if long_edge > MAX_SCREENSHOT_LONG_EDGE_PX {
-            return Err(ScannerError::ImageTooLarge {
-                long_edge,
-                max: MAX_SCREENSHOT_LONG_EDGE_PX,
-            });
-        }
+    /// Checks a record or C view before moving or copying its payload.
+    pub fn validate_geometry(
+        width: u32,
+        height: u32,
+        stride: u32,
+        format: PixelFormat,
+        len: usize,
+        max_long_edge: u32,
+    ) -> Result<(), ScannerError> {
+        Self::check_long_edge(width, height, max_long_edge)?;
+        PixelBuffer::validate_geometry(width, height, stride, format, len)
+    }
+
+    /// Enforces the request even when the DTO did not come from a record.
+    pub fn to_domain(
+        dto: ScreenshotDto,
+        max_long_edge: u32,
+    ) -> Result<PixelBuffer, ScannerError> {
+        Self::check_long_edge(dto.width, dto.height, max_long_edge)?;
         PixelBuffer::new(dto.width, dto.height, dto.stride, dto.format, dto.pixels)
+    }
+
+    /// A caller can ask for a smaller screenshot but cannot raise the device limit.
+    fn check_long_edge(width: u32, height: u32, max_long_edge: u32) -> Result<(), ScannerError> {
+        let long_edge = width.max(height);
+        let max = max_long_edge.min(MAX_SCREENSHOT_LONG_EDGE_PX);
+        if long_edge > max {
+            return Err(ScannerError::ImageTooLarge { long_edge, max });
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn screenshot_checks_both_the_request_and_the_global_edge() {
+        let dto = ScreenshotDto {
+            width: 2,
+            height: 3,
+            stride: 6,
+            format: PixelFormat::Rgb565,
+            pixels: vec![42; 18],
+        };
+        assert!(ScreenshotMapper::to_domain(dto.clone(), 3).is_ok());
+        for max in [0, 2] {
+            assert!(matches!(
+                ScreenshotMapper::to_domain(dto.clone(), max),
+                Err(ScannerError::ImageTooLarge { long_edge: 3, max: cap }) if cap == max
+            ));
+        }
+        let oversized = ScreenshotDto {
+            height: 769,
+            pixels: vec![42; 769 * 6],
+            ..dto
+        };
+        assert!(matches!(
+            ScreenshotMapper::to_domain(oversized, u32::MAX),
+            Err(ScannerError::ImageTooLarge { long_edge: 769, max: 768 })
+        ));
+    }
+}
+"""
+
+[examples.upload_route]
+example = """
+// crates/shared/common/application/src/transformation/mappers/upload_route_mapper.rs
+use shared_api_application::constants::{
+    PATH_COVERS, PATH_DEVICE_STEP_RESULT, PATH_PREFERENCES, PATH_STEPS_REPORT, PATH_TELEMETRY,
+};
+use shared_common_domain::models::types::enums::UploadKind;
+use shared_common_domain::models::value_objects::{UploadRoute, UploadRouteTemplates};
+use shared_kernel_domain::PlanStepId;
+
+use crate::errors::ValidationError;
+
+/// The only production route table. Read the contract here so domain stays independent of
+/// application and neither command data nor stored data can choose the templates.
+const ROUTES: UploadRouteTemplates = UploadRouteTemplates {
+    step_report: PATH_STEPS_REPORT,
+    device_step_result: PATH_DEVICE_STEP_RESULT,
+    audio: PATH_COVERS,
+    telemetry: PATH_TELEMETRY,
+    consent_decision: PATH_PREFERENCES,
+};
+
+/// Constructs new upload routes and checks persisted pairs against the current contract.
+#[derive(Debug, Clone, Default)]
+pub struct UploadRouteMapper;
+
+impl UploadRouteMapper {
+    /// A new step report always uses the fixed report path.
+    pub fn step_report() -> UploadRoute {
+        ROUTES.step_report()
+    }
+
+    /// A new step result binds the kernel step id at enqueue.
+    pub fn device_step_result(step: PlanStepId) -> UploadRoute {
+        ROUTES.device_step_result(step)
+    }
+
+    /// Check every externally supplied pair, including a restored row, before constructing
+    /// the command or delivery snapshot. A mismatch must never enter the pending set.
+    pub fn to_domain(kind: UploadKind, path: String) -> Result<UploadRoute, ValidationError> {
+        ROUTES.checked(kind, path)
+            .ok_or_else(|| ValidationError::new("path", "does not match the upload kind"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_exact_route_for_each_kind_can_be_restored() {
+        for (kind, path) in [
+            (UploadKind::StepReport, PATH_STEPS_REPORT),
+            (UploadKind::Audio, PATH_COVERS),
+            (UploadKind::Telemetry, PATH_TELEMETRY),
+            (UploadKind::ConsentDecision, PATH_PREFERENCES),
+        ] {
+            let restored = UploadRouteMapper::to_domain(kind, path.to_owned());
+            assert!(restored.is_ok_and(|route| route.kind() == kind && route.path() == path));
+            assert!(UploadRouteMapper::to_domain(kind, format!("{path}/")).is_err());
+        }
+        let step = PlanStepId::from_bytes([0xab; 16]);
+        let route = UploadRouteMapper::device_step_result(step);
+        let kind = UploadKind::DeviceStepResult;
+        assert_eq!(UploadRouteMapper::to_domain(kind, route.path().to_owned()), Ok(route));
+        for segment in ["", "{step_id}", "one/two", &step.to_hyphenated().to_uppercase()] {
+            let path = PATH_DEVICE_STEP_RESULT.replace("{step_id}", segment);
+            assert!(UploadRouteMapper::to_domain(kind, path).is_err());
+        }
     }
 }
 """

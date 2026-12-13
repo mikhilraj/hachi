@@ -1001,15 +1001,16 @@ impl ScreenSnapshotError {
 use shared_api_domain::{ErrorCode, ERR_VALIDATION_FAILED};
 
 /*
-Purpose: ScannerError is the scanner module's one error: a screenshot over the long-edge cap, a
-stride below the format's pixel width, a geometry multiplication that overflows, or a byte length
-that does not match the declared geometry. ScreenshotMapper owns the long-edge check because the
-cap is shared with the callback that instructs the host; PixelBuffer owns the geometry check.
+Purpose: ScannerError describes a host screenshot that cannot become a PixelBuffer. The mapper
+enforces the requested long edge. The buffer enforces the device cap, row layout and total byte
+budget even when built directly.
 
 Variants:
-- ImageTooLarge { long_edge, max }: the long edge crossed MAX_SCREENSHOT_LONG_EDGE_PX
-- BadStride { stride, width }: the stride is below width x bytes_per_pixel
-- BufferSizeOverflow: stride x height overflowed usize
+- EmptyDimension { field }: the width or height is zero
+- ImageTooLarge { long_edge, max }: the long edge crossed the requested or global limit
+- BadStride { stride, width }: the row is too short or exceeds the permitted padding
+- BufferSizeOverflow: checked row or buffer arithmetic overflowed
+- BufferTooLarge { actual, max }: the padded image exceeds the raw byte budget
 - WrongBufferLength { actual, expected }: the byte length does not match the geometry
 
 Business Implications:
@@ -1021,6 +1022,7 @@ Usage Context:
 - The scanner service's caller, which reports the error as a step error
 
 Methods Overview:
+`field()`: identifies the invalid part of the capture without exposing pixels
 `error_code()`: ERR_VALIDATION_FAILED for every variant
 
 Generics: None
@@ -1037,7 +1039,14 @@ Related_tickets: N/A
 */
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ScannerError {
-    /// The long edge crossed MAX_SCREENSHOT_LONG_EDGE_PX
+    /// One edge has no pixels
+    #[error("the screenshot's {field} is zero")]
+    EmptyDimension {
+        /// The empty dimension
+        field: &'static str,
+    },
+
+    /// The long edge crossed the requested or global cap
     #[error("the screenshot's long edge is {long_edge} px, above the cap of {max}")]
     ImageTooLarge {
         /// The observed long edge in pixels
@@ -1046,8 +1055,8 @@ pub enum ScannerError {
         max: u32,
     },
 
-    /// The stride is below width x bytes_per_pixel
-    #[error("the stride {stride} is below the width {width} times the pixel width")]
+    /// The row cannot hold all pixels or includes excessive padding
+    #[error("the stride {stride} is invalid for a row of {width} pixels")]
     BadStride {
         /// The declared stride
         stride: u32,
@@ -1055,21 +1064,42 @@ pub enum ScannerError {
         width: u32,
     },
 
-    /// Stride x height overflowed usize
+    /// The row or image byte count overflowed
     #[error("the declared buffer size overflows")]
     BufferSizeOverflow,
+
+    /// The declared or supplied byte count exceeds the raw capture budget
+    #[error("the screenshot requires {actual} bytes, above the cap of {max}")]
+    BufferTooLarge {
+        /// The larger of the declared and supplied byte counts
+        actual: usize,
+        /// The raw byte cap, including padding
+        max: usize,
+    },
 
     /// The byte length does not match the declared geometry
     #[error("the buffer has {actual} bytes, expected {expected}")]
     WrongBufferLength {
         /// The observed byte length
         actual: usize,
-        /// The declared stride x height
+        /// The declared height x stride
         expected: usize,
     },
 }
 
 impl ScannerError {
+    /// Identifies the invalid part of the capture without exposing the payload.
+    pub fn field(&self) -> &'static str {
+        match self {
+            Self::EmptyDimension { field } => field,
+            Self::BadStride { .. } => "stride",
+            Self::ImageTooLarge { .. }
+            | Self::BufferSizeOverflow
+            | Self::BufferTooLarge { .. }
+            | Self::WrongBufferLength { .. } => "pixels",
+        }
+    }
+
     /// Returns the registry code of this variant.
     pub fn error_code(&self) -> ErrorCode {
         ERR_VALIDATION_FAILED

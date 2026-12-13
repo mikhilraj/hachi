@@ -423,6 +423,7 @@ impl std::fmt::Debug for ActionRecord {
 
 use shared_api_application::ERR_VALIDATION_FAILED;
 use shared_screen_application::dtos::screenshot_dto::{PixelFormat, ScreenshotDto};
+use shared_screen_application::transformation::mappers::ScreenshotMapper;
 
 use crate::errors::CirculationError;
 use crate::records::pixel_format_record::PixelFormatRecord;
@@ -432,15 +433,14 @@ Purpose: ScreenshotRecord is the raw pixels the host returns from
 KioskController::take_screenshot: width, height, stride, the pixel format and the bytes. The host
 downscales to the requested long edge and hands over RGBA or RGB565; the SDK copies the buffer at
 once on return and never keeps the host's view. No JPEG crosses: the SDK encodes the gridded JPEG
-through shared-image-infrastructure. The record is plain data, and its length is checked against
-stride × height
-before use.
+through shared-image-infrastructure. The mapper checks the request, dimensions, row layout and
+byte budget before the record moves its owned bytes into the DTO.
 
 Fields:
 - width, height: the image size in pixels
 - stride: bytes per row
 - format: Rgba8888 or Rgb565
-- pixels: the raw bytes, exactly stride × height
+- pixels: the raw bytes, exactly height × stride
 
 Business Implications:
 - The host never encodes an image on the calling thread
@@ -451,14 +451,15 @@ Compatibility: a new field carries #[uniffi(default = ...)] and still bumps sdk_
 because the generated converters read and write an exact field sequence
 (versioning-compatibility.toml [additive_only] uniffi).
 
-Validation: into_dto rejects zero dimensions or stride and a mismatched pixel buffer.
+Validation: into_dto rejects zero or oversized dimensions, short rows, more than 255 bytes of
+padding per row and any byte count inconsistent with the geometry or above MAX_SCREENSHOT_BYTES.
 
 Usage Context:
 - KioskController::take_screenshot
 - GridApplicationService, which encodes the grid
 
 Methods Overview:
-`into_dto()`: projects a ScreenshotRecord into ScreenshotDto
+`into_dto(max_long_edge)`: validates the host reply against the request and builds ScreenshotDto
 fmt writes only the type name and a redaction marker.
 
 Generics: None
@@ -487,36 +488,29 @@ pub struct ScreenshotRecord {
     /// Rgba8888 or Rgb565
     pub format: PixelFormatRecord,
 
-    /// The raw bytes, exactly stride * height
+    /// The raw bytes, exactly height * stride
     pub pixels: Vec<u8>,
 }
 
 impl ScreenshotRecord {
     /// Validates the capture geometry and moves the pixels into the application DTO.
-    pub fn into_dto(self) -> Result<ScreenshotDto, CirculationError> {
-        for (field, value) in [
-            ("width", self.width),
-            ("height", self.height),
-            ("stride", self.stride),
-        ] {
-            if value == 0 {
-                return Err(CirculationError::Validation {
-                    code: ERR_VALIDATION_FAILED.as_str().to_owned(),
-                    field: field.to_owned(),
-                });
-            }
-        }
-        let expected = u64::from(self.stride).checked_mul(u64::from(self.height));
-        if expected.is_none() || u64::try_from(self.pixels.len()).ok() != expected {
-            return Err(CirculationError::Validation {
-                code: ERR_VALIDATION_FAILED.as_str().to_owned(),
-                field: "pixels".to_owned(),
-            });
-        }
+    pub fn into_dto(self, max_long_edge: u32) -> Result<ScreenshotDto, CirculationError> {
         let format = match self.format {
             PixelFormatRecord::Rgba8888 => PixelFormat::Rgba8888,
             PixelFormatRecord::Rgb565 => PixelFormat::Rgb565,
         };
+        ScreenshotMapper::validate_geometry(
+            self.width,
+            self.height,
+            self.stride,
+            format,
+            self.pixels.len(),
+            max_long_edge,
+        )
+        .map_err(|error| CirculationError::Validation {
+            code: ERR_VALIDATION_FAILED.as_str().to_owned(),
+            field: error.field().to_owned(),
+        })?;
         Ok(ScreenshotDto {
             width: self.width,
             height: self.height,
@@ -552,7 +546,7 @@ mod tests {
                 pixels: pixels.clone(),
             };
             let expected_geometry = (record.width, record.height, record.stride);
-            let dto = record.into_dto()?;
+            let dto = record.into_dto(1)?;
             assert_eq!((dto.width, dto.height, dto.stride), expected_geometry);
             assert_eq!(dto.format, dto_format);
             assert_eq!(dto.pixels, pixels);
@@ -561,14 +555,18 @@ mod tests {
     }
 
     #[test]
-    fn screenshot_rejects_zero_geometry_and_inconsistent_lengths() {
-        for (width, height, stride, len, field) in [
-            (0, 1, 4, 4, "width"),
-            (1, 0, 4, 4, "height"),
-            (1, 1, 0, 4, "stride"),
-            (1, 2, 4, 4, "pixels"),
-            // Multiplying in u32 would wrap the expected length to one byte.
-            (1, u32::MAX, u32::MAX, 1, "pixels"),
+    fn screenshot_rejects_bad_geometry_and_excessive_payloads() {
+        for (width, height, stride, len, max, field) in [
+            (0, 1, 4, 4, 1, "width"),
+            (1, 0, 4, 4, 1, "height"),
+            (1, 1, 0, 4, 1, "stride"),
+            (2, 1, 4, 4, 2, "stride"),
+            (1, 1, 260, 260, 1, "stride"),
+            (1, 2, 4, 4, 2, "pixels"),
+            (2, 1, 8, 8, 1, "pixels"),
+            (1, 769, 4, 769 * 4, u32::MAX, "pixels"),
+            (768, 768, 3073, 768 * 3073, 768, "pixels"),
+            (1, u32::MAX, u32::MAX, 1, u32::MAX, "pixels"),
         ] {
             let record = ScreenshotRecord {
                 width,
@@ -578,7 +576,7 @@ mod tests {
                 pixels: vec![0; len],
             };
             assert!(matches!(
-                record.into_dto(),
+                record.into_dto(max),
                 Err(CirculationError::Validation { code, field: rejected })
                     if code == ERR_VALIDATION_FAILED.as_str() && rejected == field
             ));

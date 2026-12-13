@@ -578,9 +578,8 @@ use std::sync::{Arc, Mutex};
 use replication_application::orchestration::services::FlushQueueApplicationService;
 use replication_domain::{errors::RepositoryError, interfaces::repositories::UploadQueueRepository};
 use replication_domain::models::value_objects::BackoffPolicy;
-use shared_common_domain::{
-    IdempotencyKey, models::types::enums::UploadKind, models::value_objects::QueuedUpload,
-};
+use shared_common_application::transformation::mappers::UploadRouteMapper;
+use shared_common_domain::{IdempotencyKey, models::value_objects::QueuedUpload};
 use shared_kernel_domain::{IdFactory, Timestamp};
 use shared_screen_domain::models::types::collections::UiNodeTree;
 
@@ -648,13 +647,9 @@ impl TestCore {
 
     /// Seeds one eligible report, just as the enqueue path stores its key before delivery.
     pub fn seed_report(&self, body: Vec<u8>) -> (SeededQueue, IdempotencyKey) {
-        // Test code may spell the path it seeds: the fake gateway never sends the row, so this
-        // only has to be the kind's stored route, never a re-exported production constant.
-        const SEEDED_STEP_REPORT_PATH: &str = "/api/v1/steps/report";
         let key = IdempotencyKey::from_bytes(self.ids.new_id());
-        let path = SEEDED_STEP_REPORT_PATH.to_owned();
-        let row =
-            QueuedUpload::new(self.ids.new_id(), UploadKind::StepReport, path, body, None, key, 0);
+        let route = UploadRouteMapper::step_report();
+        let row = QueuedUpload::new(self.ids.new_id(), route, body, None, key, 0);
         (SeededQueue::holding(row), key)
     }
 
@@ -735,12 +730,7 @@ impl UploadQueueRepository for SeededQueue {
     async fn reschedule(&self, id: [u8; 16], attempts: u32, next_due_at: Timestamp)
         -> Result<(), RepositoryError> {
         self.update(id, |row| {
-            row.upload = row.upload.take().map(|upload| {
-                QueuedUpload::new(
-                    upload.id(), upload.kind(), upload.path().to_owned(), upload.body().to_vec(),
-                    upload.attachment().map(<[u8]>::to_vec), *upload.idempotency_key(), attempts,
-                )
-            });
+            row.upload = row.upload.take().map(|upload| upload.with_attempts(attempts));
             row.due_at = Some(next_due_at);
         })
     }
@@ -760,7 +750,7 @@ mod tests {
 
     fn row(id: u8) -> QueuedUpload {
         let key = IdempotencyKey::from_bytes([9; 16]);
-        QueuedUpload::new([id; 16], UploadKind::StepReport, String::new(), Vec::new(), None, key, 0)
+        QueuedUpload::new([id; 16], UploadRouteMapper::step_report(), Vec::new(), None, key, 0)
     }
 
     fn ready<F: std::future::Future>(future: F) -> F::Output {

@@ -182,8 +182,8 @@ timeout = """\
     The adapter uses CALLBACK_TIMEOUT_MS via shared_common_application::constants to set one \
     absolute deadline. The waiter computes the remaining time inside block_in_place and rejects \
     any result observed at or after the deadline as TimedOut. The blocking task checks the same \
-    deadline immediately before the host call. This best-effort check cannot cancel a call in \
-    progress."""
+    deadline immediately before the host call. C request/response adapters also use it to bound \
+    member and table admission. This best-effort check cannot cancel a call in progress."""
 
 # ============================================================
 # EXAMPLES
@@ -293,18 +293,19 @@ use shared_async_infrastructure::tokio;
 use shared_common_application::constants::CALLBACK_TIMEOUT_MS;
 use shared_common_domain::models::types::primitives::DurationMillis;
 use shared_common_presentation::IN_CALLBACK;
+use shared_screen_application::constants::MAX_SCREENSHOT_LONG_EDGE_PX;
 use shared_screen_application::transformation::mappers::{AccessibilityTreeMapper, ScreenshotMapper};
 use shared_screen_domain::models::aggregates::ScreenSnapshot;
 use shared_screen_domain::models::types::collections::{PixelBuffer, UiNodeTree};
 
 /// RAII scope guard that marks the current thread as inside a host callback and clears the
 /// marker on drop (including during unwind), so any re-entrant exported call is refused.
-struct CallbackScope {
+pub(super) struct CallbackScope {
     was_active: bool,
 }
 
 impl CallbackScope {
-    fn enter() -> Self {
+    pub(super) fn enter() -> Self {
         let was_active = IN_CALLBACK.with(|active| active.replace(true));
         Self { was_active }
     }
@@ -411,39 +412,53 @@ impl KioskControllerAdapter {
         F: FnOnce(Arc<dyn KioskController>) -> Result<T, KioskControllerError> + Send + 'static,
     {
         let controller = Arc::clone(&self.controller);
-        let deadline = Instant::now()
-            .checked_add(self.timeout.as_duration())
-            .ok_or(ActionExecutorError::Unexpected)?;
-        let (tx, rx) = mpsc::sync_channel(1);
-        let claimed = Arc::new(AtomicBool::new(false));
-        let task_claim = Arc::clone(&claimed);
-        let _handle = self.runtime.spawn_blocking(move || {
-            if task_claim.swap(true, Ordering::AcqRel) {
-                return;
-            }
+        run_with_deadline(&self.runtime, self.timeout, move |deadline| {
             let _in_callback = CallbackScope::enter();
-            // The waiter may still be listening when the task observes expiry.
             if Instant::now() >= deadline {
-                let _ = tx.send(Err(KioskControllerError::TimedOut));
-                return;
+                return Err(KioskControllerError::TimedOut);
             }
-            let _ = tx.send(call(controller));
-        });
-        let received = tokio::task::block_in_place(|| {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            rx.recv_timeout(remaining)
-        });
-        match received {
-            Ok(_) if Instant::now() >= deadline => Err(ActionExecutorError::TimedOut),
-            Ok(Ok(value)) => Ok(value),
-            Ok(Err(error)) => Err(map_controller_error(error)),
-            Err(RecvTimeoutError::Timeout) => {
-                // Prevent an unclaimed task from calling the host and discard any late result.
-                claimed.store(true, Ordering::Release);
-                Err(ActionExecutorError::TimedOut)
-            }
-            Err(RecvTimeoutError::Disconnected) => Err(ActionExecutorError::Unexpected),
+            call(controller)
+        })
+    }
+}
+
+/// Both bindings use this waiter. Only Rust wiring sees the absolute deadline, so neither
+/// the foreign trait nor the C callback signature needs a timeout parameter.
+pub(super) fn run_with_deadline<T, F>(
+    runtime: &tokio::runtime::Handle,
+    timeout: DurationMillis,
+    call: F,
+) -> Result<T, ActionExecutorError>
+where
+    T: Send + 'static,
+    F: FnOnce(Instant) -> Result<T, KioskControllerError> + Send + 'static,
+{
+    let deadline = Instant::now()
+        .checked_add(timeout.as_duration())
+        .ok_or(ActionExecutorError::Unexpected)?;
+    let (tx, rx) = mpsc::sync_channel(1);
+    let claimed = Arc::new(AtomicBool::new(false));
+    let task_claim = Arc::clone(&claimed);
+    let _handle = runtime.spawn_blocking(move || {
+        if task_claim.swap(true, Ordering::AcqRel) {
+            return;
         }
+        let _ = tx.send(call(deadline));
+    });
+    let received = tokio::task::block_in_place(|| {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        rx.recv_timeout(remaining)
+    });
+    match received {
+        Ok(_) if Instant::now() >= deadline => Err(ActionExecutorError::TimedOut),
+        Ok(Ok(value)) => Ok(value),
+        Ok(Err(error)) => Err(map_controller_error(error)),
+        Err(RecvTimeoutError::Timeout) => {
+            // Prevent an unclaimed task from calling the host and discard any late result.
+            claimed.store(true, Ordering::Release);
+            Err(ActionExecutorError::TimedOut)
+        }
+        Err(RecvTimeoutError::Disconnected) => Err(ActionExecutorError::Unexpected),
     }
 }
 
@@ -478,11 +493,15 @@ impl ScreenSource for KioskControllerAdapter {
         (self.build_snapshot)(tree)
     }
 
-    /// Pulls raw pixels through the host; a buffer whose length is wrong is Interrupted.
+    /// Enforces the same requested bound on the host call and on the returned pixels.
     fn take_screenshot(&self, max_long_edge: u32) -> Result<PixelBuffer, ActionExecutorError> {
+        let max_long_edge = max_long_edge.min(MAX_SCREENSHOT_LONG_EDGE_PX);
+        if max_long_edge == 0 {
+            return Err(ActionExecutorError::Interrupted);
+        }
         let record = self.run_foreign(move |controller| controller.take_screenshot(max_long_edge))?;
-        let dto = record.into_dto().map_err(|_| ActionExecutorError::Interrupted)?;
-        ScreenshotMapper::to_domain(dto).map_err(|_| ActionExecutorError::Interrupted)
+        let dto = record.into_dto(max_long_edge).map_err(|_| ActionExecutorError::Interrupted)?;
+        ScreenshotMapper::to_domain(dto, max_long_edge).map_err(|_| ActionExecutorError::Interrupted)
     }
 }
 

@@ -1,7 +1,7 @@
 # ============================================================
 # CROSS-CUTTING RULE: Offline queue
 # ============================================================
-# Applies to: the sync module, every handler that issues a POST, and the composition root.
+# Applies to: the replication module, every handler that issues a POST, and the composition root.
 # The device is offline often; work that may wait is durable and replayable, work that must not
 # wait is online-only. At-least-once delivery is safe only because every item keeps the one
 # IdempotencyKey its handler minted for the logical operation.
@@ -16,7 +16,7 @@ version = "1.0.0"
 [rule]
 name = "A durable, idempotency-keyed upload queue with explicit online-only exceptions"
 description = """
-`OfflineQueue` is an aggregate of `QueuedUpload` rows in the encrypted SQLite store: one row per
+`OfflineQueue` owns the durable rows in the encrypted SQLite store. It keeps one row per
 logical POST, named by its `UploadId`, carrying the `IdempotencyKey` its handler minted once,
 its `UploadKind`, its `UploadPriority`, its attempt count, its next-attempt time, its request
 path and either an inline body or an app-private body file. Delivery is at-least-once; the backend
@@ -37,10 +37,11 @@ The `upload_queue` table in the encrypted store, through `SqliteUploadQueueRepos
 body that must be a file lives under `{data_dir}/queue/`.
 """
 aggregate = """
-`OfflineQueue` holds `QueuedUpload { upload_id, kind, priority, idempotency_key, body_hash,
-path, body, attachment, attempts, next_attempt_at, created_at }`: `path` is the kind's route with
-its segments filled in when the handler enqueued the row, `body` the JSON body (an audio chunk's
-metadata part) and `attachment` an audio chunk's Ogg part, empty for every JSON route.
+`OfflineQueue` owns each row's identity (`UploadId`), priority, body hash, schedule and state.
+`QueuedUpload` is the immutable delivery value read from a row. Its row reference supplies the
+correlation bytes for delivery and tells the repository which row to update. All fields count
+for equality, including the attempt count. The value carries a checked `UploadRoute`, the original
+key, the JSON body (metadata for audio) and the optional Ogg attachment.
 """
 delivery = """
 At-least-once: a row is marked in flight before the call and deleted only after a success
@@ -117,6 +118,15 @@ audio = """\
 telemetry = "`UploadKind::Telemetry` -> `PATH_TELEMETRY`, a JSON body"
 consent_decision = """
 `UploadKind::ConsentDecision` -> `PATH_PREFERENCES`, a `ConsentDecisionRequest` JSON body.
+"""
+construction = """
+Create an `UploadRoute` before building `EnqueueUploadCommand` or `QueuedUpload`. Only
+`UploadRouteMapper` supplies production templates, taken from `shared_api_application::constants`.
+Its step constructors select the fixed report path or fill the result path from a `PlanStepId`.
+For any supplied kind and concrete path, including a restored row, call
+`UploadRouteMapper::to_domain` and reject a mismatch with a validation error before enqueue or
+delivery. Never take a template from input or storage. Keep malformed restored rows out of the
+pending set and mark them failed. Preserve the checked concrete path and key across retries.
 """
 rule = """
 In `ReportGateway::deliver`, an exhaustive match on `UploadKind` selects the canonical template
@@ -459,22 +469,24 @@ attempts.
 [examples]
 bad_retry = """
 // ❌ A retry helper mints a new key for the same logical operation: the backend sees two POSTs.
-fn retry_report(&self, report: StepReportDto) -> Result<(), GatewayError> {
-    let key = self.id_factory.new_idempotency_key()?; // a second operation, not a retry
-    // ❌ Direct send: no queued row, no stored key, no session read before the request.
-    self.client.post(PATH_STEPS_REPORT, "/", &self.correlation_id, &key, report.into()).await
+async fn retry_report(&self, body: &[u8]) -> Result<(), GatewayError> {
+    let key = IdempotencyKey::from_bytes(self.id_factory.new_id());
+    // ❌ The direct send bypasses the stored key and the session read before delivery.
+    self.client.post(
+        PATH_STEPS_REPORT, PATH_STEPS_REPORT, &self.correlation_id, &key, RequestBody::Json(body),
+    ).await?;
+    Ok(())
 }
 """
 
 good_retry = """
 // ✅ One key, minted by the handler that owns the operation, kept by the row across retries.
-let key = self.id_factory.new_idempotency_key()?;
+let key = IdempotencyKey::from_bytes(self.id_factory.new_id());
 self.enqueue.enqueue(EnqueueUploadCommand::new(
-    UploadKind::StepReport,
+    UploadRouteMapper::step_report(),
     UploadPriority::Critical,
     key,
-    PATH_STEPS_REPORT.to_owned(),
-    body.into(),
+    body,
     None,
 ))?;
 // The flush reads the session, then the row, and ReportGateway::deliver sends `key` unchanged
@@ -495,7 +507,8 @@ Before making a POST retryable:
 3. Choose the kind and the priority; a critical item is one whose loss changes what the user
    sees or what the backend records.
 4. Choose the body form: inline under the threshold, a file above it.
-5. Add the kind's route to `[routing]` and its arm to the route match of `ReportGateway::deliver`.
+5. Add the kind's route to `[routing]`, the construction check and the independent match in
+   `ReportGateway::deliver`.
 """
 
 when_reviewing = """
@@ -523,8 +536,10 @@ must_read = [
 
 [local_notes]
 where = """
-`sync` owns `OfflineQueue`, `QueuedUpload`, `UploadKind`, `UploadPriority`, `BackoffPolicy`,
-`SqliteUploadQueueRepository`, `UploadFlushActor` and `TelemetryBatchActor`;
-`shared-gateway-domain` owns the ports and the value objects; `shared-common-domain` owns
-`IdempotencyKey`; `shared-api-application` owns `HEADER_IDEMPOTENCY_KEY` and the `PATH_*`.
+`replication` owns `OfflineQueue`, `UploadId`, `UploadPriority`, `BackoffPolicy`,
+`SqliteUploadQueueRepository`, `UploadFlushActor` and `TelemetryBatchActor`. Its domain re-exports
+`UploadKind` from `shared-common-domain`, which owns that enum, the `QueuedUpload` and `UploadRoute`
+value objects and `IdempotencyKey`. `shared-common-application` owns `UploadRouteMapper`.
+`shared-gateway-domain` owns `ReportGateway` and `SessionGeneration`.
+`shared-api-application` owns `HEADER_IDEMPOTENCY_KEY` and the `PATH_*` constants.
 """

@@ -869,7 +869,10 @@ mod tests {
     use std::sync::Mutex;
 
     use shared_common_application::dtos::CoreConfigDto;
+    use shared_common_application::errors::ValidationError;
+    use shared_common_application::transformation::mappers::UploadRouteMapper;
     use shared_common_domain::models::types::enums::Environment;
+    use shared_common_domain::models::value_objects::UploadRouteTemplates;
     use shared_gateway_domain::errors::RepositoryError;
     use shared_gateway_domain::models::value_objects::DeviceToken;
 
@@ -986,10 +989,12 @@ mod tests {
     }
 
     /// One queued row of `kind` on its stored path, with its body and optional attachment.
-    fn queued(kind: UploadKind, path: &str, body: &[u8], audio: Option<&[u8]>) -> QueuedUpload {
+    fn queued(kind: UploadKind, path: &str, body: &[u8], audio: Option<&[u8]>)
+        -> Result<QueuedUpload, ValidationError> {
+        let route = UploadRouteMapper::to_domain(kind, path.to_owned())?;
         let key = IdempotencyKey::from_bytes([4; 16]);
         let audio = audio.map(<[u8]>::to_vec);
-        QueuedUpload::new([5; 16], kind, path.to_owned(), body.to_vec(), audio, key, 0)
+        Ok(QueuedUpload::new([5; 16], route, body.to_vec(), audio, key, 0))
     }
 
     /// A current-thread runtime for one test's calls.
@@ -1032,7 +1037,7 @@ mod tests {
         let recorder = Recorder::start(ACCEPTED)?;
         let adapter = adapter_at(&recorder)?;
         let runtime = runtime()?;
-        let row = queued(UploadKind::StepReport, PATH_STEPS_REPORT, b"{\\"step\\":1}", None);
+        let row = queued(UploadKind::StepReport, PATH_STEPS_REPORT, b"{\\"step\\":1}", None)?;
 
         // The flush read account A's session, then its row; account B signed in before the send.
         let session = adapter.session();
@@ -1059,15 +1064,33 @@ mod tests {
         let recorder = Recorder::start(ACCEPTED)?;
         let adapter = adapter_at(&recorder)?;
         let runtime = runtime()?;
-        let bad_step = PATH_DEVICE_STEP_RESULT.replace("{step_id}", "one/two");
-        for row in [
-            queued(UploadKind::StepReport, PATH_TELEMETRY, b"{}", None),
-            queued(UploadKind::DeviceStepResult, PATH_DEVICE_STEP_RESULT, b"{}", None),
-            queued(UploadKind::DeviceStepResult, &bad_step, b"{}", None),
-            queued(UploadKind::Audio, PATH_STEPS_REPORT, b"{}", Some(b"OggS")),
-            queued(UploadKind::Telemetry, PATH_PREFERENCES, b"{}", None),
-            queued(UploadKind::ConsentDecision, PATH_COVERS, b"{}", None),
+        // A restored row must first pass the current mapper. Simulate snapshots produced
+        // under an older contract to exercise the independent check inside deliver as well.
+        const OLD: UploadRouteTemplates = UploadRouteTemplates {
+            step_report: PATH_TELEMETRY,
+            device_step_result: "/retired/{step_id}/result",
+            audio: PATH_STEPS_REPORT,
+            telemetry: PATH_PREFERENCES,
+            consent_decision: PATH_COVERS,
+        };
+        let step = OLD.device_step_result(PlanStepId::from_bytes([0xab; 16]));
+        for template in [OLD.device_step_result, PATH_DEVICE_STEP_RESULT] {
+            let bad = template.replace("{step_id}", "one/two");
+            assert!(OLD.checked(UploadKind::DeviceStepResult, bad.clone()).is_none());
+            assert!(UploadRouteMapper::to_domain(UploadKind::DeviceStepResult, bad).is_err());
+        }
+        for (kind, path) in [
+            (UploadKind::StepReport, OLD.step_report),
+            (UploadKind::DeviceStepResult, step.path()),
+            (UploadKind::Audio, OLD.audio),
+            (UploadKind::Telemetry, OLD.telemetry),
+            (UploadKind::ConsentDecision, OLD.consent_decision),
         ] {
+            assert!(UploadRouteMapper::to_domain(kind, path.to_owned()).is_err());
+            let route = OLD.checked(kind, path.to_owned()).ok_or("invalid old fixture")?;
+            let audio = (kind == UploadKind::Audio).then(|| b"OggS".to_vec());
+            let key = IdempotencyKey::from_bytes([4; 16]);
+            let row = QueuedUpload::new([5; 16], route, b"{}".to_vec(), audio, key, 0);
             assert_eq!(
                 runtime.block_on(adapter.deliver(&row, adapter.session())),
                 Err(GatewayError::Rejected {
@@ -1087,7 +1110,7 @@ mod tests {
         let adapter = adapter_at(&recorder)?;
         let step = PlanStepId::from_bytes([0xab; 16]).to_hyphenated();
         let path = PATH_DEVICE_STEP_RESULT.replace("{step_id}", &step);
-        let row = queued(UploadKind::DeviceStepResult, &path, b"{}", None);
+        let row = queued(UploadKind::DeviceStepResult, &path, b"{}", None)?;
         runtime()?.block_on(adapter.deliver(&row, adapter.session()))?;
         let sent = recorder.requests();
         let request = sent.first().ok_or("the step result was never sent")?;
@@ -1099,7 +1122,7 @@ mod tests {
     fn an_empty_object_on_200_is_not_an_acknowledgement() -> Result<(), Box<dyn std::error::Error>> {
         let recorder = Recorder::start("{}")?;
         let adapter = adapter_at(&recorder)?;
-        let row = queued(UploadKind::StepReport, PATH_STEPS_REPORT, b"{}", None);
+        let row = queued(UploadKind::StepReport, PATH_STEPS_REPORT, b"{}", None)?;
         let result = runtime()?.block_on(adapter.deliver(&row, adapter.session()));
         assert_eq!(result, Err(GatewayError::MalformedResponse { retry_after_s: None }));
         Ok(())
@@ -1136,7 +1159,7 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let recorder = Recorder::start(RECORDED)?;
         let adapter = adapter_at(&recorder)?;
-        let row = queued(UploadKind::Audio, PATH_COVERS, b"{\\"chunk\\":0}", Some(b"OggS"));
+        let row = queued(UploadKind::Audio, PATH_COVERS, b"{\\"chunk\\":0}", Some(b"OggS"))?;
         runtime()?.block_on(adapter.deliver(&row, adapter.session()))?;
         let sent = recorder.requests();
         let request = sent.first().ok_or("the row was never sent")?;
@@ -1158,7 +1181,7 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let recorder = Recorder::start(RECORDED)?;
         let adapter = adapter_at(&recorder)?;
-        let row = queued(UploadKind::Audio, PATH_COVERS, b"{}", None);
+        let row = queued(UploadKind::Audio, PATH_COVERS, b"{}", None)?;
         let refused = runtime()?.block_on(adapter.deliver(&row, adapter.session()));
         assert!(matches!(refused, Err(GatewayError::Rejected { .. })));
         assert!(recorder.requests().is_empty());
