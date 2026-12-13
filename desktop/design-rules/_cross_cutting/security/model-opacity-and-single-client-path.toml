@@ -100,12 +100,13 @@ const MAX_RETAINED_DELIVERIES = { notice: 256, route: 32 };
 const liveIds = new Set;
 const receivedIds = new Set; // only live ids a handler in this document received
 let knownThrough = 0; // highest id covered by a snapshot, never proof of receipt
-let nextSeq = 0; // the arrival sequence stamped on every event kept while no handler exists
+let nextSeq = 0; // the arrival sequence for everything kept across subscriptions
 let handshake; // the page's one cached hello; a transient failure clears it for the next call
 let pageSubscription; // the page's one listener and ready report, shared by every onEvent
 const handlers = []; // the subscribed handlers each event fans out to, in subscription order
 const buffered = []; // transient { seq, data } kept while no handler was subscribed, by seq
 const retained = new Map(); // undelivered deliveries by id -> { seq, data }, bounded per class
+let latestUpdate; // one { seq, data } for the document, independent of both quotas
 let incompatible = false; // a CORE_INCOMPATIBLE hello: only the shell-local commands stay open
 
 // the commands the shell answers locally, without the core: settings, tray labels and status
@@ -217,9 +218,8 @@ function retainDelivery(delivery, entry) {
   retained.set(delivery.id, entry);
 }
 
-// hands one event to every subscribed handler. With no handler, a delivery is kept in the
-// bounded retained map until delivery or retirement while a transient event
-// enters the bounded buffer; both keep their arrival seq for the drain on subscription.
+// Keep the latest update even when a handler sees it live. During a remount, deliveries
+// wait in the retained map and transient events wait in their own bounded buffer.
 // True when a handler received the event, so only then may its retained delivery be
 // acknowledged; an actually received id is true again, an unseen lower id never is.
 function dispatch(data) {
@@ -228,7 +228,10 @@ function dispatch(data) {
     if (!applySnapshot(data.notice ?? data["notification-activated"])) return false;
     if (receivedIds.has(delivery.id)) return true;
   }
-  if (handlers.length === 0) {
+  const hasHandlers = handlers.length > 0;
+  if (data["update-required"] !== undefined) {
+    latestUpdate = { seq: ++nextSeq, data };
+  } else if (!hasHandlers) {
     const entry = { seq: ++nextSeq, data };
     if (delivery) {
       retainDelivery(delivery, entry);
@@ -236,8 +239,8 @@ function dispatch(data) {
       buffered.push(entry);
       if (buffered.length > MAX_BUFFERED_EVENTS) buffered.shift();
     }
-    return false;
   }
+  if (!hasHandlers) return false;
   if (delivery) receivedIds.add(delivery.id);
   for (const handler of handlers.slice()) deliver(handler, data);
   return true;
@@ -278,12 +281,10 @@ export const TauriTransport = {
     });
     await pageSubscription;
     handlers.push(handler);
-    // everything kept while no handler existed drains in arrival seq order across both
-    // collections, so a notice, a route and the progress between them keep their order;
-    // only now acknowledge the newest stamp and drop the delivery from the retained map
-    const pending = [...retained.values(), ...buffered.splice(0)].sort(
-      (a, b) => a.seq - b.seq,
-    );
+    // Replay the latest update to this handler in arrival order with any queued events.
+    const pending = [...retained.values(), ...buffered.splice(0)];
+    if (latestUpdate) pending.push(latestUpdate);
+    pending.sort((a, b) => a.seq - b.seq);
     for (const { data } of pending) {
       const delivery = deliveryOf(data);
       if (delivery) {

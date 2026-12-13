@@ -125,7 +125,7 @@ description = "Creates the bounded queue and spawns the one pump task on Tauri's
 name = "submit"
 visibility = "pub"
 signature = "pub fn submit(&self, record: AgentEventRecord) -> Result<(), EventPumpError>"
-description = "Routes OPERATION_COMPLETED, terminal failure (AgentEventKind::Failed) and UPDATE_REQUIRED records onto the priority queue (never dropped) and bounds UI notices/progress at EVENT_QUEUE_CAPACITY, counted from admission until each leaves through the EventSink; never blocks the callback thread"
+description = "Routes OPERATION_COMPLETED, terminal failure and UPDATE_REQUIRED onto the priority queue. Bounds UI notices and progress at EVENT_QUEUE_CAPACITY from admission until delivery. On rejection, releases the queue lock and reports the kind and copied correlation id through try_log without blocking the callback thread."
 
 [[methods.common]]
 name = "submit_log"
@@ -1158,8 +1158,8 @@ impl EventPump {
     EventPumpError::Dropped when every place is taken, records held behind a buffered completion
     included.
 
-    Error Handling: The pump logs malformed records after dequeue. A stopped pump returns
-    EventPumpError::Stopped.
+    Error Handling: A closed pump returns EventPumpError::Stopped. Each refusal offers one
+    warning directly to the non-blocking log sink, even when the pump's log queue is full.
 
     Created_on: 5th-Nov-2026
     Created_by: Rusty
@@ -1173,25 +1173,46 @@ impl EventPump {
     pub fn submit(&self, record: AgentEventRecord) -> Result<(), EventPumpError> {
         let (lock, cvar) = &*self.queues;
         let mut queues = lock.lock().unwrap_or_else(|e| e.into_inner());
-        if queues.closed {
-            return Err(EventPumpError::Stopped);
-        }
-        if matches!(
+        let error = if queues.closed {
+            EventPumpError::Stopped
+        } else if matches!(
             record.kind,
             AgentEventKind::Completed | AgentEventKind::Failed | AgentEventKind::UpdateRequired
         ) {
             queues.priority.push_back(record);
             cvar.notify_one();
             return Ok(());
-        }
-        // The place is counted until the record leaves through the EventSink, so the progress and
-        // notices held behind a buffered completion count against the same bound.
-        if !self.pending.admit_ui(self.capacity) {
-            return Err(EventPumpError::Dropped);
-        }
-        queues.ui.push_back(record);
-        cvar.notify_one();
-        Ok(())
+        } else if self.pending.admit_ui(self.capacity) {
+            // A record held behind a buffered completion keeps its place until delivery.
+            queues.ui.push_back(record);
+            cvar.notify_one();
+            return Ok(());
+        } else {
+            EventPumpError::Dropped
+        };
+        drop(queues);
+
+        // Never format the record or submit the diagnostic back to the rejected queue.
+        let kind = match record.kind {
+            AgentEventKind::Progress => "progress",
+            AgentEventKind::Completed => "completed",
+            AgentEventKind::Failed => "failed",
+            AgentEventKind::UpdateRequired => "update_required",
+            AgentEventKind::Notice(_) => "notice",
+            AgentEventKind::Other => "other",
+        };
+        let status = match error {
+            EventPumpError::Dropped => "queue_full",
+            EventPumpError::Stopped => "pump_stopped",
+        };
+        self.log.try_log(ShellLogLine {
+            level: LogLevel::Warn,
+            action_kind: Some(kind.to_owned()),
+            correlation_id: Some(record.correlation_id.into_string()),
+            status: Some(status.to_owned()),
+            ..ShellLogLine::empty()
+        });
+        Err(error)
     }
 
     /// Queues one copied on_log line; the pump task hands it to LogSink, so the core's thread never
@@ -1379,6 +1400,7 @@ check = """
 - Is a duplicate completion logged instead of emitted or resolved twice?
 - Does on_log only enqueue, with the pump task doing the file I/O?
 - Does a full queue drop a Notice or Log, never a completion, a failure or UPDATE_REQUIRED?
+- Does each rejected event offer one try_log warning with only its kind, copied id and rejection reason after releasing the queue lock?
 - Does a dropped verb future remove its waiter through Registration, and does close() resolve every outstanding waiter with SHUT_DOWN?
 - Does a verb dispatched after close_admission() answer SHUT_DOWN with no C ABI call, and does close_admission() wait for the admitted dispatches to register?
 - Does close() return the DrainOutcome, with LogSink flushed after the last accepted line?

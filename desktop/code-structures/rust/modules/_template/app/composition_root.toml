@@ -60,7 +60,7 @@ private_after_public = false
 visibility = "pub"
 file = "src-tauri/src/app/composition_root.rs"
 name_pattern = "ProcessGuards | TauriEventSink | UiChannel"
-companion = "run(), start_core(), launch_message(), forward_second_launch(), setup(), on_run_event(), shutdown(), flush_log(), report_drain_deadline_expired(), spawn_notice_worker(), spawn_single_instance_listener(), spawn_activation_listener(), listen(), poll_of(), Poll, ipc_event_from_core(), notice_kind(), notification_body(), show_notice(), notice_route(), NOTIFICATION_TITLE, HOLD_AVAILABLE_BODY, DUE_SOON_BODY, UI_RETAIN_CAPACITY, NOTICE_RETAIN_CAPACITY, TRANSIENT_RETAIN_CAPACITY, EMIT_RETRY_DELAY, EMIT_RETRY_MAX_DELAY, NOTICE_DRAIN_TIMEOUT, Lane, Outgoing, TauriEventSink, UiChannel, PendingUi, NativeNotices, NativeDrain, ShellLogSink, StartedCore, Listeners and ProcessGuards (AppState and ShellError live in crates/shell/application/src/state.rs)"
+companion = "run(), start_core(), launch_message(), forward_second_launch(), setup(), on_run_event(), shutdown(), flush_log(), log_lifecycle(), report_drain_deadline_expired(), spawn_notice_worker(), spawn_single_instance_listener(), spawn_activation_listener(), listen(), poll_of(), Poll, ipc_event_from_core(), notice_kind(), notification_body(), show_notice(), notice_route(), NOTIFICATION_TITLE, HOLD_AVAILABLE_BODY, DUE_SOON_BODY, UI_RETAIN_CAPACITY, NOTICE_RETAIN_CAPACITY, TRANSIENT_RETAIN_CAPACITY, EMIT_RETRY_DELAY, EMIT_RETRY_MAX_DELAY, NOTICE_DRAIN_TIMEOUT, Lane, Outgoing, TauriEventSink, UiChannel, PendingUi, NativeNotices, NativeDrain, ShellLogSink, StartedCore, Listeners and ProcessGuards (AppState and ShellError live in crates/shell/application/src/state.rs)"
 mutability = "immutable after construction"
 mod_file = "src-tauri/src/app/mod.rs"
 mod_rule = "mod.rs declares composition_root, window and tray and re-exports run; no other module joins app/ without a row in folder-structures/app/composition_root.toml"
@@ -177,6 +177,12 @@ name = "flush_log"
 visibility = "private"
 signature = "fn flush_log(log: &dyn ShellLog)"
 description = "Flushes the one log after a drained shutdown, and behind the pump's last line through ShellLogSink::flush; on LogFlushError it records one best-effort diagnostic line (the writer thread has reported that flush by then) and flushes once more, so the pump's failed final flush is recorded even when the composition root's flush later succeeds or never runs; the process exits either way"
+
+[[methods.common]]
+name = "log_lifecycle"
+visibility = "private"
+signature = "fn log_lifecycle(log: &dyn ShellLog, action_kind: &str, status: &str)"
+description = "Offers the startup marker, checked core ABI version and ordered shutdown steps through try_log without payloads or blocking I/O"
 
 [[methods.common]]
 name = "report_drain_deadline_expired"
@@ -831,6 +837,7 @@ impl UiChannel {
 
     /// Serialize the handoff with worker exit. Only an already finished worker allows a
     /// separate flush task. Neither path waits on the writer while holding the native lock.
+    /// This transfers the final flush, even if the exit thread later drops the last log Arc.
     fn defer_flush(&self, log: Arc<dyn ShellLog>) {
         let mut native = self.native.lock().unwrap_or_else(|e| e.into_inner());
         if native.running {
@@ -1476,6 +1483,16 @@ fn flush_log(log: &dyn ShellLog) {
     }
 }
 
+/// Record fixed lifecycle steps or the numeric ABI version without waiting for the writer.
+fn log_lifecycle(log: &dyn ShellLog, action_kind: &str, status: &str) {
+    log.try_log(ShellLogLine {
+        level: LogLevel::Info,
+        action_kind: Some(action_kind.to_owned()),
+        status: Some(status.to_owned()),
+        ..ShellLogLine::empty()
+    });
+}
+
 /// Offer a warning without waiting on a blocked writer, a full channel or stderr.
 fn report_drain_deadline_expired(log: &dyn ShellLog, action_kind: &str) {
     log.try_log(ShellLogLine {
@@ -1546,6 +1563,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         platform::logging::LOG_MAX_FILES,
         platform::logging::LOG_MAX_BYTES,
     )?;
+    log_lifecycle(log.as_ref(), "startup", "starting");
 
     let key_store = platform::keyring::select()?;
     let key = platform::keyring::read_or_generate(key_store.as_ref())?;
@@ -1572,15 +1590,24 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         ),
         &log_sink,
     )?;
-    let first_event = match core.port.compatibility() {
-        Ok(()) => Event::Hello(shell_presentation::ipc::version::hello_payload(
-            APP_VERSION,
-            EXPECTED_ABI_VERSION,
-        )),
-        Err(_) => Event::UpdateRequired {
-            min_app_version: None,
-        },
+    // The ABI check already ran. On refusal the adapter puts its numeric result in min_shell.
+    let (first_event, abi_version) = match core.port.compatibility() {
+        Ok(()) => (
+            Event::Hello(shell_presentation::ipc::version::hello_payload(
+                APP_VERSION,
+                EXPECTED_ABI_VERSION,
+            )),
+            EXPECTED_ABI_VERSION.to_string(),
+        ),
+        Err(CoreError::Incompatible { min_shell }) => (
+            Event::UpdateRequired {
+                min_app_version: None,
+            },
+            min_shell,
+        ),
+        Err(error) => return Err(error.into()),
     };
+    log_lifecycle(log.as_ref(), "core_abi_version", &abi_version);
 
     let startup_mode = platform::startup::detect_mode();
     let notifier = platform::notifications::select(startup_mode)?;
@@ -1655,6 +1682,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             };
             let result = setup(app, first_event, tray_host, listeners);
             if result.is_err() {
+                crate::app::tray::release_menu();
                 ui.detach();
             }
             result
@@ -1814,7 +1842,8 @@ diagnostics use try_log, which drops and counts a line if the writer channel is 
 With both waits complete, shutdown flushes synchronously. After either expiry it hands the
 final flush to the notice worker or, if that worker already exited, to a blocking task. This
 orders flush_log after the last show_notice diagnostic without delaying tray removal or guard
-release. The exit handler then detaches the UiChannel.
+release. Only explicit shutdown owns this final flush. Releasing the last log reference never
+repeats it. The exit handler then detaches the UiChannel.
 
 Ownership: ProcessGuards holds one Arc<CoreHandle> and SingleInstanceGuard; CabiCore inside managed
 AppState also owns the handle. The last owner to release it calls _free, even after the loop exits.
@@ -1823,9 +1852,11 @@ Panic Safety: catch_unwind surrounds the body; a panic is logged and swallowed.
 */
 fn shutdown(app: &AppHandle, state: &AppState, guards: ProcessGuards, ui: &UiChannel) {
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let core_drained = state.shutdown_core() == DrainOutcome::Drained;
-        let notices = ui.finish_native(NOTICE_DRAIN_TIMEOUT, core_drained);
         let log = state.log();
+        log_lifecycle(log.as_ref(), "shutdown", "shutdown_core");
+        let core_drained = state.shutdown_core() == DrainOutcome::Drained;
+        log_lifecycle(log.as_ref(), "shutdown", "finish_native");
+        let notices = ui.finish_native(NOTICE_DRAIN_TIMEOUT, core_drained);
         if notices.evicted > 0 {
             log.try_log(ShellLogLine {
                 level: LogLevel::Warn,
@@ -1841,10 +1872,13 @@ fn shutdown(app: &AppHandle, state: &AppState, guards: ProcessGuards, ui: &UiCha
             report_drain_deadline_expired(log.as_ref(), "notify");
         }
         if core_drained && !notices.expired {
+            log_lifecycle(log.as_ref(), "shutdown", "flush_log");
             flush_log(log.as_ref());
         } else {
+            log_lifecycle(log.as_ref(), "shutdown", "defer_flush");
             ui.defer_flush(Arc::clone(log));
         }
+        crate::app::tray::release_menu();
         let _ = app.remove_tray_by_id(crate::app::tray::TRAY_ID);
         drop(guards);
     }));
@@ -1884,6 +1918,7 @@ check = """
 - Is a second core refused with CORE_ALREADY_CREATED before a window exists?
 - Does a second launch forward args_os losslessly and return the forward error, never Ok(()) on a failed forward?
 - Is the single-instance listener started only by setup(), after the main window is ready?
+- Does try_log record startup, the checked core ABI version and each shutdown step through the flush decision?
 - Does flush_log record each failed flush once, including the pump's own failure?
 - Are evictions counted even after the native queue empties, and are both drain expiries reported through try_log without delaying tray removal or guard release?
 - Does composition_root name no {c_prefix}_* symbol and no business rule?

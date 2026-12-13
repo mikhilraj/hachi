@@ -98,7 +98,7 @@ description = "Puts the window away: hides it to the tray icon, or minimizes it 
 name = "attach_menu"
 visibility = "pub"
 signature = "pub fn attach_menu(app: &AppHandle, menu: Menu) -> Result<(), PlatformError>"
-description = "Installs the four-item menu as the main window's application menu when the session has no tray icon; tray::build and set_labels call it"
+description = "Installs the four-item menu once during tray::build when the session has no tray icon"
 
 [[methods.common]]
 name = "show_and_focus"
@@ -122,7 +122,13 @@ description = "Looks up the one Tauri.toml-created tray icon by TRAY_ID, attache
 name = "set_labels"
 visibility = "pub"
 signature = "pub fn set_labels(app: &AppHandle, labels: &TrayLabels) -> Result<(), TrayError>"
-description = "Validates four non-empty labels of at most MAX_TRAY_LABEL_LEN chars, builds every menu item first and installs the new menu on the tray icon, or on the main window without a tray host, as the last fallible step (the constant tooltip is set once by build(), never here), and emits TrayLabelsApplied; returns TrayError (mapped via ShellError -> IpcError in commands/error.rs)"
+description = "Validates four non-empty labels of at most MAX_TRAY_LABEL_LEN chars and updates the installed items in place on the main thread. Emits TrayLabelsApplied only after all four updates succeed. On a failed write, tries to restore every item touched so far and returns TrayError::Unavailable."
+
+[[methods.common]]
+name = "release_menu"
+visibility = "pub(crate)"
+signature = "pub(crate) fn release_menu()"
+description = "Drops the retained menu handles on the main thread during shutdown or failed setup"
 
 [[methods.common]]
 name = "TauriTrayAdapter::new"
@@ -139,8 +145,8 @@ note = """
 window::build() and tray::build() take &AppHandle from composition_root::setup; no window or tray is
 built in a command or a test. setup removes the Tauri.toml tray icon first when
 platform::notifications::tray_host_present reports no tray host, and tray::build then installs the
-four items as the main window's application menu. The tray labels come from the UI through the set_tray_labels command
-and are stored in the TrayLabels value; the shell owns no i18n catalog.
+four items as the main window's application menu. In either case tray.rs keeps the installed handles
+and last successful TrayLabels on the main thread. AppState remains the only managed state.
 """
 
 # ============================================================
@@ -150,11 +156,14 @@ and are stored in the TrayLabels value; the shell owns no i18n catalog.
 # shared_platform_domain and tray ports from shell_domain (S-66).
 [imports]
 std = [
+    "std::cell::Cell",
     "std::sync::{Arc, Mutex}",
 ]
 external = [
+    "shared_logging_domain::{LogLevel, ShellLogLine}",
     "shared_platform_domain::PlatformError",
     "shared_tauri_presentation::{AppHandle, Emitter, Manager, Menu, MenuEvent, MenuItem, TrayIcon, WebviewWindow, WindowEvent, on_tray_primary_click}",
+    "shell_application::AppState",
     "shell_domain::port::{TrayError, TrayLabels, TrayPort}",
     "shell_presentation::ipc::events::{EVENT_NAME, Event}",
 ]
@@ -205,13 +214,16 @@ output_example = '''
 // only strings the shell takes from the UI; the defaults are English constants and the UI replaces
 // them on mount and on locale change.
 
+use std::cell::Cell;
 use std::sync::{Arc, Mutex};
 
+use shared_logging_domain::{LogLevel, ShellLogLine};
 use shared_platform_domain::PlatformError;
 use shared_tauri_presentation::{
     AppHandle, Emitter, Manager, Menu, MenuEvent, MenuItem, TrayIcon, WebviewWindow, WindowEvent,
     on_tray_primary_click,
 };
+use shell_application::AppState;
 use shell_domain::port::{TrayError, TrayLabels, TrayPort};
 use shell_presentation::ipc::events::{EVENT_NAME, Event};
 
@@ -242,8 +254,8 @@ impl TrayPort for TauriTrayAdapter {
         let main_app = app.clone();
         let owned_labels = labels.clone();
         app.run_on_main_thread(move || {
-            // The command has already returned: set_labels applies the menu and emits
-            // TrayLabelsApplied once, and a menu failure here only skips that event.
+            // The command acknowledges dispatch. set_labels reports native failures locally
+            // and emits TrayLabelsApplied only on success.
             let _ = set_labels(&main_app, &owned_labels);
         })
         .map_err(|_| TrayError::Unavailable)
@@ -257,7 +269,7 @@ on mount and on every locale change. The item ids never change; only the labels 
 
 Responsibilities:
 - Carry the Show, Hide, Settings and Quit labels as one value
-- Be validated once, at the command boundary
+- Pass validation before dispatch and before the first native write
 - Be applied by set_labels to the tray menu, or to the main window's application menu when the
   session has no tray host; the tooltip stays the constant {display_name}
 
@@ -270,14 +282,13 @@ Invariants:
 - The four item ids are constants; the UI never sends an id
 - The tray tooltip is {display_name}, set once by tray::build
 
-Thread Safety: TrayLabels is a plain value; it is cloned into the menu builder on the main thread.
+Thread Safety: The adapter clones TrayLabels for the main thread before scheduling the update.
 
 Error Handling: A label that fails validation returns TrayError::InvalidLabel { field } (mapped
 via ShellError::Tray in commands::error to VALIDATION_FAILED with DetailKey::Field); the previous
 labels stay applied.
 
-Performance Considerations: Four small strings; set_labels rebuilds the menu once per locale
-change, not per event.
+Performance Considerations: set_labels updates four strings in place on mount and locale change.
 
 Platform Support:
 - Windows 11 22H2+: the tray menu is keyboard reachable and the title is the window's name
@@ -386,8 +397,7 @@ pub fn hide(app: &AppHandle, window: &WebviewWindow) {
     };
 }
 
-/// Installs `menu` as the main window's application menu; tray::build and set_labels call it when
-/// the session has no tray icon, so the four tray actions stay reachable.
+/// Installs `menu` once during tray::build when the session has no tray icon.
 pub fn attach_menu(app: &AppHandle, menu: Menu) -> Result<(), PlatformError> {
     let window = app
         .get_webview_window(MAIN_WINDOW_LABEL)
@@ -407,37 +417,56 @@ fn on_close_requested(app: &AppHandle, window: &WebviewWindow, event: &WindowEve
     }
 }
 
-/// Builds the four-item tray menu from `labels` and installs it on the tray icon, or as the main
-/// window's application menu when the session has no tray icon. Installing the menu is the one and
-/// last fallible mutation: every item is built first, so a failure leaves the previous menu and
-/// labels in place.
-fn apply_menu(app: &AppHandle, labels: &TrayLabels) -> Result<(), TrayError> {
+/// The exact items passed to Menu::with_items, plus the last complete set of labels.
+struct InstalledMenu {
+    /// Show action.
+    show: MenuItem,
+    /// Hide action.
+    hide: MenuItem,
+    /// Settings action.
+    settings: MenuItem,
+    /// Quit action.
+    quit: MenuItem,
+    /// Rollback source, advanced only after all four writes succeed.
+    applied: TrayLabels,
+}
+
+thread_local! {
+    // Setup, relabeling and teardown all run on the one Tauri main thread.
+    static INSTALLED_MENU: Cell<Option<InstalledMenu>> = const { Cell::new(None) };
+}
+
+/// Release native handles on failed setup and before removing the tray at shutdown.
+pub(crate) fn release_menu() {
+    INSTALLED_MENU.set(None);
+}
+
+/// Install once. Tauri 2 cannot replace an installed tray menu on Linux.
+fn install_menu(app: &AppHandle, tray: Option<&TrayIcon>) -> Result<(), PlatformError> {
+    let labels = TrayLabels::new();
+    let item = |id: &'static str, text: &str| {
+        MenuItem::with_id(app, id, text, true, None::<&str>).map_err(|_| PlatformError::Internal)
+    };
+    let items = InstalledMenu {
+        show: item(TRAY_ITEM_SHOW, &labels.show)?,
+        hide: item(TRAY_ITEM_HIDE, &labels.hide)?,
+        settings: item(TRAY_ITEM_SETTINGS, &labels.settings)?,
+        quit: item(TRAY_ITEM_QUIT, &labels.quit)?,
+        applied: labels,
+    };
     let menu = Menu::with_items(
         app,
-        &[
-            &MenuItem::with_id(app, TRAY_ITEM_SHOW, &labels.show, true, None::<&str>)
-                .map_err(|_| TrayError::Unavailable)?,
-            &MenuItem::with_id(app, TRAY_ITEM_HIDE, &labels.hide, true, None::<&str>)
-                .map_err(|_| TrayError::Unavailable)?,
-            &MenuItem::with_id(
-                app,
-                TRAY_ITEM_SETTINGS,
-                &labels.settings,
-                true,
-                None::<&str>,
-            )
-            .map_err(|_| TrayError::Unavailable)?,
-            &MenuItem::with_id(app, TRAY_ITEM_QUIT, &labels.quit, true, None::<&str>)
-                .map_err(|_| TrayError::Unavailable)?,
-        ],
+        &[&items.show, &items.hide, &items.settings, &items.quit],
     )
-    .map_err(|_| TrayError::Unavailable)?;
-    match app.tray_by_id(TRAY_ID) {
-        Some(tray) => tray
+    .map_err(|_| PlatformError::Internal)?;
+    match tray {
+        Some(icon) => icon
             .set_menu(Some(menu))
-            .map_err(|_| TrayError::Unavailable),
-        None => attach_menu(app, menu).map_err(|_| TrayError::Unavailable),
+            .map_err(|_| PlatformError::Internal)?,
+        None => attach_menu(app, menu)?,
     }
+    INSTALLED_MENU.set(Some(items));
+    Ok(())
 }
 
 /*
@@ -462,18 +491,15 @@ window's menu bar in the fallback; the label is its screen-reader name. The menu
 system theme and high contrast.
 */
 pub fn build(app: &AppHandle) -> Result<Option<TrayIcon>, PlatformError> {
-    let labels = TrayLabels::new();
+    let tray = app.tray_by_id(TRAY_ID);
+    if let Some(icon) = &tray {
+        icon.set_tooltip(Some("{display_name}"))
+            .map_err(|_| PlatformError::Internal)?;
+        on_tray_primary_click(icon, focus_main_window);
+    }
+    install_menu(app, tray.as_ref())?;
     app.on_menu_event(on_menu_event);
-    let Some(tray) = app.tray_by_id(TRAY_ID) else {
-        apply_menu(app, &labels).map_err(|_| PlatformError::Internal)?;
-        return Ok(None);
-    };
-    // The tooltip is the constant app name: it is set once here, never on a label change.
-    tray.set_tooltip(Some("{display_name}"))
-        .map_err(|_| PlatformError::Internal)?;
-    apply_menu(app, &labels).map_err(|_| PlatformError::Internal)?;
-    on_tray_primary_click(&tray, focus_main_window);
-    Ok(Some(tray))
+    Ok(tray)
 }
 
 /// Validates all four tray labels synchronously and returns the offending field name on error.
@@ -493,34 +519,80 @@ fn validate_labels(labels: &TrayLabels) -> Result<(), TrayError> {
     Ok(())
 }
 
+/// A failed rollback may leave partial text until the next complete update.
+enum LabelFailure {
+    Unavailable,
+    RollbackFailed,
+}
+
+impl InstalledMenu {
+    /// Write every label so the next request repairs any incomplete rollback.
+    fn update(&mut self, labels: &TrayLabels) -> Result<(), LabelFailure> {
+        let writes = [
+            (&self.show, &labels.show, &self.applied.show),
+            (&self.hide, &labels.hide, &self.applied.hide),
+            (&self.settings, &labels.settings, &self.applied.settings),
+            (&self.quit, &labels.quit, &self.applied.quit),
+        ];
+        for (index, &(item, next, _)) in writes.iter().enumerate() {
+            if item.set_text(next).is_err() {
+                // Include the failing call in case it changed text before reporting failure.
+                let mut failure = LabelFailure::Unavailable;
+                for &(item, _, previous) in writes[..=index].iter().rev() {
+                    if item.set_text(previous).is_err() {
+                        failure = LabelFailure::RollbackFailed;
+                    }
+                }
+                return Err(failure);
+            }
+        }
+        self.applied.clone_from(labels);
+        Ok(())
+    }
+}
+
+/// Record only the failure kind. The command acknowledges dispatch before the result is known.
+fn report_label_failure(app: &AppHandle, failure: LabelFailure) -> TrayError {
+    let status = match failure {
+        LabelFailure::Unavailable => "unavailable",
+        LabelFailure::RollbackFailed => "rollback_failed",
+    };
+    if let Some(state) = app.try_state::<AppState>() {
+        state.log().try_log(ShellLogLine {
+            level: LogLevel::Warn,
+            action_kind: Some("tray_labels".to_owned()),
+            status: Some(status.to_owned()),
+            ..ShellLogLine::empty()
+        });
+    }
+    TrayError::Unavailable
+}
+
 /*
-Purpose: set_labels() is the only setter of the four tray labels. It validates each string, builds
-the four-item tray menu and installs it on the tray icon (or, without a tray host, as the main
-window's application menu) as its last fallible step, and emits Event::TrayLabelsApplied on
-EVENT_NAME. A rejected label or a failed build or install leaves the previous labels in place; the
-tooltip is the constant app name build() set and never changes.
+Purpose: set_labels() updates the installed tray or application-menu items in place. Both paths
+keep the same ids and actions. The tooltip stays at the app name set by build().
 
 Parameters:
-- `app: &AppHandle`: the Tauri application handle used to find the tray icon or the main window,
-  build MenuItems and emit TrayLabelsApplied
+- `app: &AppHandle`: the application that owns the menu and emits TrayLabelsApplied
 - `labels: &TrayLabels`: the four non-empty strings the UI sent
 
-Returns: Ok(()) when all four were applied; Err(TrayError) otherwise (shell-presentation maps
-TrayError -> IpcError).
+Returns: Ok(()) after all four writes succeed. A rejected label returns TrayError::InvalidLabel.
+A missing menu or a failed write returns TrayError::Unavailable.
 
-Side Effects: Rebuilds the tray menu once and emits one TrayLabelsApplied event.
+Side Effects: On a failed write, restore each item touched so far and suppress the event.
+If restoration also fails, the last complete labels remain the rollback source for the next call.
 
-Thread Safety: Must run on the main thread; TauriTrayAdapter::set_labels validates synchronously
-and dispatches this one call, the tray lookup included, onto the main thread via
-AppHandle::run_on_main_thread, so the menu is applied and TrayLabelsApplied emitted in one place.
-
-Error Handling: A validation failure maps to TrayError::InvalidLabel; a missing item or a menu
-rebuild failure maps to
-TrayError::Unavailable; the previous labels stay.
+Thread Safety: TauriTrayAdapter validates before dispatch. The main thread takes the handles
+during native calls, rejecting reentrant updates, and returns them before emitting the event.
 */
 pub fn set_labels(app: &AppHandle, labels: &TrayLabels) -> Result<(), TrayError> {
     validate_labels(labels)?;
-    apply_menu(app, labels)?;
+    let mut menu = INSTALLED_MENU
+        .take()
+        .ok_or_else(|| report_label_failure(app, LabelFailure::Unavailable))?;
+    let result = menu.update(labels);
+    INSTALLED_MENU.set(Some(menu));
+    result.map_err(|failure| report_label_failure(app, failure))?;
     let _ = app.emit(EVENT_NAME, Event::TrayLabelsApplied.envelope());
     Ok(())
 }
@@ -551,6 +623,8 @@ check = """
 - Without a tray host, does the main window's application menu carry the same four items, so Show and Quit stay reachable?
 - Is Quit the only exit path, and does it run the composition root's shutdown order?
 - Are the four labels set only through set_tray_labels, with English defaults?
+- On both menu hosts, do repeated locale changes update the original items without another install?
+- Does any failed write attempt rollback and suppress TrayLabelsApplied, even if rollback fails?
 - Does a second launch focus the existing window, never build one?
 - Does a primary click on the tray icon restore the main window through focus_main_window, leaving hover and the secondary-click menu alone?
 - Are the window title, tray tooltip and every item accessible and keyboard reachable?

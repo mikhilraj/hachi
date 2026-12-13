@@ -46,6 +46,7 @@ id = "TRAY_ID"
 items = ["show", "hide", "settings", "quit"]
 labels = "TrayLabels { show, hide, settings, quit } (pure domain struct in shell-domain, zero serde); English defaults, replaced by the UI through SetTrayLabelsRequest -> TrayLabels"
 command = "set_tray_labels validates four non-empty strings, delegates through AppState::set_tray_labels to TauriTrayAdapter (impl TrayPort), and maps TrayError via ShellError -> IpcError"
+relabel = "tray::build installs the menu once. Keep its four MenuItem handles on the main thread. Validate all labels before updating them through MenuItem::set_text and emit TrayLabelsApplied only when every write succeeds. A failed write attempts rollback to the last complete labels, including the item that reported failure. Release the handles on failed setup and shutdown."
 no_catalog = "no i18n catalog in the shell; the UI owns the translations"
 tooltip = "{display_name}, from the config"
 no_host = "when platform::notifications::tray_host_present reports no tray host, setup removes the Tauri.toml icon before tray::build, which then installs the four items as the main window's application menu (window::attach_menu) and returns None; set_tray_labels relabels that menu, and Show, Hide, Settings and Quit keep their ids and actions"
@@ -72,6 +73,7 @@ contrast = "the native menu follows the system theme and high contrast"
 [tests]
 unit = "an inline test asserts the four defaults, the CloseRequested hide and the one-window invariant"
 contract = "tests/main.rs drives the tray menu ids and asserts Quit runs the shutdown order"
+locale = "With a tray and with the window fallback, apply two locales and assert one installation, stable ids and actions, four new texts and one event per success. Reject an invalid last label before any mutation. Fail each write in turn and assert restoration and no event. Fail a rollback write too and assert the remaining restores run, a warning contains no labels and the next update repairs all four items."
 ui = "the fixture set carries the set_tray_labels request and the activation event"
 
 [quick_check]
@@ -96,18 +98,15 @@ evaluate_js = "❌ the shell evaluates a script to focus a route -> ✅ it emits
 code = '''
 // src-tauri/src/app/tray.rs (excerpt)
 pub fn build(app: &AppHandle) -> Result<Option<TrayIcon>, PlatformError> {
-    let labels = TrayLabels::new();
+    let tray = app.tray_by_id(TRAY_ID);
+    if let Some(icon) = &tray {
+        icon.set_tooltip(Some("{display_name}"))
+            .map_err(|_| PlatformError::Internal)?;
+        on_tray_primary_click(icon, focus_main_window);
+    }
+    install_menu(app, tray.as_ref())?;
     app.on_menu_event(on_menu_event);
-    let Some(tray) = app.tray_by_id(TRAY_ID) else {
-        apply_menu(app, &labels).map_err(|_| PlatformError::Internal)?;
-        return Ok(None);
-    };
-    // The tooltip is the constant app name: it is set once here, never on a label change.
-    tray.set_tooltip(Some("{display_name}"))
-        .map_err(|_| PlatformError::Internal)?;
-    apply_menu(app, &labels).map_err(|_| PlatformError::Internal)?;
-    on_tray_primary_click(&tray, focus_main_window);
-    Ok(Some(tray))
+    Ok(tray)
 }
 '''
 

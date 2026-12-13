@@ -70,7 +70,8 @@ ready = "the page's one subscription awaits listen, then emits LISTENER_READY_NA
 replay = "On every notice or route emit, including replay after reload, the shell snapshots pending_ids in FIFO order under the queue lock. The parser requires 1 to 288 strictly increasing positive safe integers including delivery.id. The first is lowestPendingId. Every smaller id and every gap through the last id is permanently retired by acknowledgement or quota eviction. Prune retired ids from receivedIds and retained without acknowledging them. Add only newly issued ids above prior snapshot coverage to the live set, so stale snapshots cannot restore retired ids. Even a pinned first id leaves at most 256 notices and 32 routes. Only delivery goes back in the acknowledgement."
 ack = "a notice or a notification-activated event carries delivery { id, document }: onEvent hands each id to a registered handler once per document, tracking only actually received ids in the live window, so an unseen lower live id is never treated as a replayed duplicate and an out-of-order replay delivers every unseen live id; it emits DELIVERY_ACK_NAME (EVENTS.deliveryAck, \"desktop-delivery-ack\") with that delivery object unchanged only after a registered handler actually received the delivery (a duplicate whose id a handler already received counts as received). For a retained id, keep its original arrival seq and replace the event only if its document stamp increases. A delivery no handler received stays in a retained map kept apart from the bounded transient buffer and bounded per class to the shell's quotas (MAX_RETAINED_DELIVERIES: 256 notices, 32 routes, the oldest of a full class dropped without an acknowledgement or a received mark), so a remount, a reload or a later progress event never evicts it within quota and a burst with no handler cannot grow it without bound, and the shell keeps the event until acknowledgement or quota eviction"
 transient = "a progress, completion or failure event carries no delivery: onEvent hands every copy to the handler, a replay included, so the handler tolerates a repeat; the shell keeps such an event once emitted only until the next document starts loading, and because a stale ready report from a replaced document also counts as a send, one emitted after it is lost when another document starts loading before the genuine report (within quota only an acknowledgement releases a notice or route). Such an event is the only kind the bounded MAX_BUFFERED_EVENTS buffer holds and may drop; an undelivered notice or route is never in it"
-subscription = "every onEvent shares one page-lifetime subscription: one native listener and one LISTENER_READY_NAME report per document however many handlers subscribe; the transport fans each event out to the subscribed handlers and keeps what arrives while none is subscribed for the next one (transient events bounded by MAX_BUFFERED_EVENTS, retained deliveries bounded per class by MAX_RETAINED_DELIVERIES, each kept entry stamped with a monotonic arrival seq), and on subscription it drains both collections together in ascending seq order while keeping their independent eviction policies, so mixed progress, notices and routes keep their exact arrival order across a remount, a component remount never unlistens and a click cannot fall into an unsubscribe gap, and a reload or a navigation, the one gap left, is bridged by the shell, which keeps notices and routes until the new document reports"
+update_required = "The transport keeps the latest update-required event and its arrival seq for the document, even if a handler received it live. Each new update replaces that entry. It takes no space in either bounded collection and needs no acknowledgement. Each new handler receives it once on registration."
+subscription = "All onEvent calls share one native listener and one LISTENER_READY_NAME report per document. The transport sends each event to all subscribed handlers. While none is subscribed it queues transient events up to MAX_BUFFERED_EVENTS and retains deliveries up to MAX_RETAINED_DELIVERIES per class. Every kept entry has a monotonic arrival seq. On registration the new handler receives the latest update requirement, retained deliveries and buffered transient events in ascending seq order. A component remount keeps the native listener installed, so a click during the gap still reaches the UI. Across reloads and navigation the shell keeps notices, routes and the latest update requirement for the new document."
 no_http = "no fetch, WebSocket or EventSource in the UI; the shell is the only path to the core"
 fixtures = "the same fixtures/ipc/*.json are read by the Rust contract test and by the UI's Vitest test"
 
@@ -88,7 +89,8 @@ check = """
 - Is an unknown event ignored by the UI, never typed by the shell?
 - Does every command await the page's one cached hello handshake, and does every onEvent share one page-lifetime subscription (one listen and one LISTENER_READY_NAME report per document, unlistened if the report fails), returning a function that removes only its handler?
 - Does onEvent compare v with DESKTOP_IPC_VERSION, hand the handler envelope.data, handle each delivery id once through a received set pruned by the shell’s pending_ids (at most 288, even across gaps) and acknowledge every kept notice and route only after a registered handler received it, with an undelivered delivery kept apart from the bounded transient buffer in a per-class bounded retained map?
-- Do retained deliveries and buffered transient events each carry a monotonic arrival seq and drain together in ascending seq order on subscription, keeping their independent eviction policies?
+- After the last handler unsubscribes, does update-required survive 256 progress events and reach the next handler in ascending arrival seq order with the buffered events and retained deliveries?
+- Does each new handler receive only the latest update requirement, even when another handler received it live?
 - Does a CORE_INCOMPATIBLE hello rejection allow concurrent initial shell-local calls and show the update-required view immediately while only the shell-local commands (get_settings, set_settings, set_tray_labels, core_status) stay invocable and the core-backed export_logs stays unavailable?
 - Is the error payload exactly code, correlation_id and details?
 - Do the Rust and UI contract tests read the same fixtures?
@@ -117,12 +119,13 @@ const MAX_RETAINED_DELIVERIES = { notice: 256, route: 32 };
 const liveIds = new Set;
 const receivedIds = new Set; // only live ids a handler in this document received
 let knownThrough = 0; // highest id covered by a snapshot, never proof of receipt
-let nextSeq = 0; // the arrival sequence stamped on every event kept while no handler exists
+let nextSeq = 0; // the arrival sequence for everything kept across subscriptions
 let handshake; // the page's one cached hello; a transient failure clears it for the next call
 let pageSubscription; // the page's one listener and ready report, shared by every onEvent
 const handlers = []; // the subscribed handlers each event fans out to, in subscription order
 const buffered = []; // transient { seq, data } kept while no handler was subscribed, by seq
 const retained = new Map(); // undelivered deliveries by id -> { seq, data }, bounded per class
+let latestUpdate; // one { seq, data } for the document, independent of both quotas
 let incompatible = false; // a CORE_INCOMPATIBLE hello: only the shell-local commands stay open
 
 // the commands the shell answers locally, without the core: settings, tray labels and status
@@ -234,9 +237,8 @@ function retainDelivery(delivery, entry) {
   retained.set(delivery.id, entry);
 }
 
-// hands one event to every subscribed handler. With no handler, a delivery is kept in the
-// bounded retained map until delivery or retirement while a transient event
-// enters the bounded buffer; both keep their arrival seq for the drain on subscription.
+// Keep the latest update even when a handler sees it live. During a remount, deliveries
+// wait in the retained map and transient events wait in their own bounded buffer.
 // True when a handler received the event, so only then may its retained delivery be
 // acknowledged; an actually received id is true again, an unseen lower id never is.
 function dispatch(data) {
@@ -245,7 +247,10 @@ function dispatch(data) {
     if (!applySnapshot(data.notice ?? data["notification-activated"])) return false;
     if (receivedIds.has(delivery.id)) return true;
   }
-  if (handlers.length === 0) {
+  const hasHandlers = handlers.length > 0;
+  if (data["update-required"] !== undefined) {
+    latestUpdate = { seq: ++nextSeq, data };
+  } else if (!hasHandlers) {
     const entry = { seq: ++nextSeq, data };
     if (delivery) {
       retainDelivery(delivery, entry);
@@ -253,8 +258,8 @@ function dispatch(data) {
       buffered.push(entry);
       if (buffered.length > MAX_BUFFERED_EVENTS) buffered.shift();
     }
-    return false;
   }
+  if (!hasHandlers) return false;
   if (delivery) receivedIds.add(delivery.id);
   for (const handler of handlers.slice()) deliver(handler, data);
   return true;
@@ -295,12 +300,10 @@ export const TauriTransport = {
     });
     await pageSubscription;
     handlers.push(handler);
-    // everything kept while no handler existed drains in arrival seq order across both
-    // collections, so a notice, a route and the progress between them keep their order;
-    // only now acknowledge the newest stamp and drop the delivery from the retained map
-    const pending = [...retained.values(), ...buffered.splice(0)].sort(
-      (a, b) => a.seq - b.seq,
-    );
+    // Replay the latest update to this handler in arrival order with any queued events.
+    const pending = [...retained.values(), ...buffered.splice(0)];
+    if (latestUpdate) pending.push(latestUpdate);
+    pending.sort((a, b) => a.seq - b.seq);
     for (const { data } of pending) {
       const delivery = deliveryOf(data);
       if (delivery) {

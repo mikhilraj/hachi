@@ -58,7 +58,7 @@ mod_rule = "mod.rs declares logging with the other platform modules and re-expor
 standard = []
 serde = []
 custom = []
-note = "RollingFileLog is not Clone and not Debug; it owns the one file handle and its Drop flushes the writer"
+note = "RollingFileLog derives neither Clone nor Debug. The writer thread owns the file. Releasing the last Arc never flushes or joins the writer."
 
 # ============================================================
 # FIELDS (for structs)
@@ -281,14 +281,14 @@ pub fn init_log(
 /*
 Purpose: RollingFileLog is the shell's one log value wrapping shared-logging-infrastructure's
 rollover writer. It implements ShellLog by delegating log(), try_log() and flush() to `inner`,
-retains the configured file metadata and rotation caps for inspection, and flushes on Drop;
-it is not Clone,
-so the process has one writer.
+retains the configured file metadata and rotation caps for inspection, and leaves the final
+flush to explicit shutdown. Ordinary field destruction releases the writer reference without
+waiting for the writer, even when the exit thread releases the last Arc.
 
 Responsibilities:
 - Delegate every allow-listed ShellLogLine to shared-logging-infrastructure's rolling writer
 - Record configured rotation caps (LOG_MAX_BYTES, LOG_MAX_FILES) alongside the log file path
-- Flush the underlying writer at shutdown and on Drop
+- Forward explicit flush requests from the pump and shutdown
 
 Invariants:
 - The field set is LogField's, not a free-form map
@@ -365,13 +365,6 @@ impl ShellLog for RollingFileLog {
     }
 }
 
-impl Drop for RollingFileLog {
-    fn drop(&mut self) {
-        // Drop has no caller to report to; shutdown already flushed and recorded any failure.
-        let _ = self.inner.flush();
-    }
-}
-
 /// The allow-listed fields a line may carry; a provider, model or prompt word is not one.
 pub fn allowed_fields() -> &'static [LogField] {
     &[
@@ -396,6 +389,7 @@ pub const FORBIDDEN_LOG_VALUES: &[&str] = &["token=", "phone_number", "user_text
 check = """
 - Is there exactly one local rolling log, opened by the first instance after path resolution and primary-instance acquisition and before every later fallible startup step, so a secondary process never opens it?
 - Are the rotation caps named constants, with one writer per process?
+- Does releasing the last Arc return without a flush or writer join, even after a deferred flush?
 - Does every line carry only LogField's allow-listed values?
 - Is a command payload, a token, user text or a provider word absent from the file?
 - Is the redacting formatter installed by shared-logging-infrastructure, not reimplemented here?
