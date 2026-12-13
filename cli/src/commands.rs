@@ -341,10 +341,27 @@ struct OwnedMarkerFile {
     /// directory entry spelling, which can differ from the incoming template.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     restore_as: Option<String>,
+    /// A holding name that can be retired without restoring an original.
+    /// Older markers used the same names for both kinds of file.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    retired: bool,
     /// The backup immediately preceding this publication, until rollback
     /// withdraws the destination claim.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     replaces: Option<String>,
+}
+
+impl OwnedMarkerFile {
+    fn retire_backup(&mut self) {
+        if self.restore_as.take().is_some() {
+            self.retired = true;
+        }
+    }
+}
+
+fn is_retired_name(name: &str) -> bool {
+    crate::pin::is_init_artifact(name)
+        && case_fold(&name.to_uppercase()).starts_with(".hachi-retired-")
 }
 
 #[derive(Serialize, Deserialize)]
@@ -352,9 +369,12 @@ struct OwnedMarkerFile {
 struct InitMarker {
     version: String,
     owned: Vec<OwnedMarkerFile>,
-    /// Only the atomic publication of this staged pin commits replacements.
+    /// Identifies publication if interrupted between the pin rename and cleanup.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pin: Option<EntryIdentity>,
+    /// Durable before the first backup unlink. A later pin save is immaterial.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    committed: bool,
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -425,6 +445,7 @@ fn parse_legacy_marker(text: &str) -> Option<InitMarker> {
             identity: EntryIdentity::new(volume, index),
             sha256,
             restore_as: None,
+            retired: false,
             replaces: None,
         });
     }
@@ -432,6 +453,7 @@ fn parse_legacy_marker(text: &str) -> Option<InitMarker> {
         version: version.to_string(),
         owned,
         pin: None,
+        committed: false,
     })
 }
 
@@ -474,6 +496,9 @@ fn parse_init_marker(bytes: &[u8], path: &Path) -> Result<InitMarker> {
         serde_json::from_slice(bytes).map_err(|_| malformed())?
     };
     validate_version_ref(&marker.version).map_err(|_| malformed())?;
+    if marker.committed && marker.pin.is_none() {
+        return Err(malformed());
+    }
     for file in &mut marker.owned {
         let rel = &file.rel;
         if rel.len() < 3
@@ -488,9 +513,10 @@ fn parse_init_marker(bytes: &[u8], path: &Path) -> Result<InitMarker> {
             return Err(malformed());
         }
         file.sha256.make_ascii_lowercase();
+        let backup = rel.last().expect("validated path");
         if let Some(name) = &file.restore_as {
-            let backup = rel.last().expect("validated path");
-            if !backup.starts_with(".hachi-retired-")
+            if file.retired
+                || !backup.starts_with(".hachi-retired-")
                 || !crate::pin::is_init_artifact(backup)
                 || crate::dir::component_problem(name).is_some()
                 || case_fold(name) == case_fold(backup)
@@ -498,6 +524,15 @@ fn parse_init_marker(bytes: &[u8], path: &Path) -> Result<InitMarker> {
             {
                 return Err(malformed());
             }
+        } else if file.retired != is_retired_name(backup) {
+            if file.retired {
+                return Err(malformed());
+            }
+            return Err(HachiError::InvalidManifest(format!(
+                "refusing recovery: invalid initialization marker {}. The backup {} has no restore destination and may be the only copy of an original file. Inspect the backup and marker before retrying",
+                path.display(),
+                rel.join("/")
+            )));
         }
     }
     for (index, file) in marker.owned.iter().enumerate() {
@@ -578,6 +613,7 @@ fn write_init_marker(
     let data = InitMarker {
         version: version.to_string(),
         pin: None,
+        committed: false,
         owned: previous
             .as_ref()
             .map(|marker| marker.owned.clone())
@@ -1603,6 +1639,41 @@ impl HeldFile {
         self.captured_rel.last().expect("capture path")
     }
 
+    /// Check the file that will occupy the destination at this step of rollback.
+    /// A missing backup is safe only if the original is already in place.
+    fn check_restore(
+        &self,
+        parent: &Dir,
+        at: &str,
+        publication: Option<&OwnedMarkerFile>,
+    ) -> Result<Option<EntryIdentity>> {
+        let conflict = || {
+            HachiError::InvalidManifest(format!(
+                "refusing recovery: cannot safely restore {} from {}. Inspect both files before retrying",
+                parent.path().join(&self.name).display(),
+                parent.path().join(self.capture()).display()
+            ))
+        };
+        let current = parent.file_identity(at)?;
+        if current.is_none() && parent.kind(at)?.is_some() {
+            return Err(conflict());
+        }
+        if (current != Some(self.identity) || parent.kind(self.capture())?.is_some())
+            && !file_matches(parent, self.capture(), self.identity, &self.sha256)?
+        {
+            return Err(conflict());
+        }
+        if let Some(identity) = current
+            && identity != self.identity
+        {
+            let file = publication.ok_or_else(conflict)?;
+            if identity != file.identity || !file_matches(parent, at, identity, &file.sha256)? {
+                return Err(conflict());
+            }
+        }
+        Ok(current)
+    }
+
     fn restore(&self, parent: &Dir) -> Result<()> {
         if parent.file_identity(self.capture())? != Some(self.identity) {
             return Err(HachiError::InvalidManifest(format!(
@@ -1674,14 +1745,18 @@ impl InitJournal {
     fn restore_originals(&mut self) -> Result<()> {
         let marker = self.marker.as_ref().expect("recovery marker");
         marker.verify()?;
-        let committed = marker.data.pin.is_some()
-            && marker.data.pin == marker.dir.file_identity(MANIFEST_FILE_NAME)?;
+        let committed = marker.data.committed
+            || (marker.data.pin.is_some()
+                && marker.data.pin == marker.dir.file_identity(MANIFEST_FILE_NAME)?);
         if !committed && marker.data.has_backups() {
-            // Releasing a destination removes only the record after its backup,
-            // so the indices of earlier records stay valid.
-            for index in (0..marker.data.owned.len()).rev() {
-                let records = &self.marker.as_ref().expect("recovery marker").data.owned;
-                let backup = &records[index];
+            // Validate the entire rollback before moving a file or rewriting the
+            // marker. A later replacement can cover an earlier one at the same
+            // directory entry, including under a different spelling.
+            let records = &marker.data.owned;
+            let mut restored = HashMap::new();
+            let mut sources = HashSet::new();
+            let mut pending = Vec::new();
+            for (index, backup) in records.iter().enumerate().rev() {
                 let Some(name) = &backup.restore_as else {
                     continue;
                 };
@@ -1691,19 +1766,41 @@ impl InitJournal {
                     identity: backup.identity,
                     sha256: backup.sha256.clone(),
                 };
-                let publication = records
-                    .get(index + 1)
-                    .filter(|f| f.replaces.is_some())
-                    .cloned();
+                let publication = records.get(index + 1).filter(|f| f.replaces.is_some());
+                let (capture, dirs) = backup.rel.split_last().expect("backup path");
+                let parent = reopen_recorded_dir(&self.root, &self.dirs, dirs)?;
+                let dir_id = parent.identity()?;
+                if !sources.insert((dir_id, capture)) {
+                    return Err(HachiError::InvalidManifest(format!(
+                        "refusing recovery: multiple restores claim the same backup {}",
+                        parent.path().join(capture).display()
+                    )));
+                }
+                self.dirs.entry(dirs.to_vec()).or_insert(dir_id);
+                let stored = match parent.file_identity(name)? {
+                    Some(id) => stored_file_name(&parent, name, id)?,
+                    None => name.clone(),
+                };
+                let entry = (dir_id, stored);
+                let at = restored.get(&entry).copied().unwrap_or(name);
+                if original.check_restore(&parent, at, publication)? != Some(original.identity) {
+                    restored.insert(entry, capture);
+                }
+                pending.push((index, original, publication.cloned()));
+            }
+            // Releasing a destination removes only the record after its backup,
+            // so the indices of earlier records stay valid.
+            for (index, original, publication) in pending {
                 self.restore_original(&original, publication.as_ref())?;
-                self.marker.as_mut().expect("recovery marker").data.owned[index].restore_as = None;
+                self.marker.as_mut().expect("recovery marker").data.owned[index].retire_backup();
             }
         }
         // Only redundant links and committed backups can now be retired.
         let data = &mut self.marker.as_mut().expect("recovery marker").data;
         data.pin = None;
+        data.committed = false;
         for file in &mut data.owned {
-            file.restore_as = None;
+            file.retire_backup();
             file.replaces = None;
         }
         Ok(())
@@ -1714,33 +1811,15 @@ impl InitJournal {
         original: &HeldFile,
         publication: Option<&OwnedMarkerFile>,
     ) -> Result<()> {
-        let (backup, dirs) = original.captured_rel.split_last().expect("backup path");
+        let (_, dirs) = original.captured_rel.split_last().expect("backup path");
         let parent = reopen_recorded_dir(&self.root, &self.dirs, dirs)?;
-        let current = parent.file_identity(&original.name)?;
-        let conflict = || {
-            HachiError::InvalidManifest(format!(
-                "refusing recovery: cannot safely restore {} from {}. Inspect both files before retrying",
-                parent.path().join(&original.name).display(),
-                parent.path().join(backup).display()
-            ))
-        };
-        if current != Some(original.identity)
-            && !file_matches(&parent, backup, original.identity, &original.sha256)?
-        {
-            return Err(conflict());
-        }
+        let current = original.check_restore(&parent, &original.name, publication)?;
         if let Some(identity) = current
             && identity != original.identity
         {
             // Rollback had not reached this replacement yet. Use the same
             // journaled capture and no-replace restore as a live rollback.
-            let file = publication.ok_or_else(conflict)?;
-            if identity != file.identity
-                || !file_matches(&parent, &original.name, identity, &file.sha256)?
-            {
-                return Err(conflict());
-            }
-            self.record_dir(dirs, &parent)?;
+            let file = publication.expect("verified replacement");
             let mut problems = Vec::new();
             roll_back_file(
                 self,
@@ -1787,6 +1866,7 @@ impl InitJournal {
             identity,
             sha256: sha256.clone(),
             restore_as: Some(stored.clone()),
+            retired: false,
             replaces: None,
         });
         marker.save()?;
@@ -1877,6 +1957,7 @@ impl InitJournal {
             identity,
             sha256: sha256.to_string(),
             restore_as: None,
+            retired: is_retired_name(rel.last().expect("owned file")),
             replaces: self.pending.as_ref().map(|held| held.capture().to_string()),
         });
         // Until the rename, these bytes are still at the staging path. Persist
@@ -1890,6 +1971,7 @@ impl InitJournal {
                 identity,
                 sha256: sha256.to_string(),
                 restore_as: None,
+                retired: false,
                 replaces: None,
             });
         }
@@ -1996,6 +2078,14 @@ impl InitJournal {
     /// Disarm first. Cleanup failures after pin publication leave the marker for recovery.
     fn commit(&mut self) -> Vec<String> {
         self.armed = false;
+        if let Some(marker) = &mut self.marker
+            && marker.data.pin.is_some()
+        {
+            marker.data.committed = true;
+            if let Err(err) = marker.save() {
+                return vec![err.to_string()];
+            }
+        }
         let mut problems = Vec::new();
         for removed in self
             .removed
@@ -2190,7 +2280,7 @@ fn roll_back_file(
                 .iter_mut()
                 .rfind(|f| f.rel == original.captured_rel)
         {
-            backup.restore_as = None;
+            backup.retire_backup();
         }
         if !matches!(file_matches(&parent, &capture, identity, sha256), Ok(true)) {
             problems.push(format!(
@@ -2979,6 +3069,31 @@ mod tests {
         assert!(!config.path().join(INIT_IN_PROGRESS_FILE_NAME).exists());
     }
 
+    fn replace_pair(base: &Path) -> (InitJournal, Dir) {
+        let mut journal = begin_copy(base, "v2.0.0", true);
+        let layer = Dir::open(&base.join(CONFIG_DIR_NAME).join("config")).expect("layer");
+        fs::write(layer.path().join("a.toml"), b"original a").expect("first original");
+        fs::write(layer.path().join("b.toml"), b"original b").expect("second original");
+        copy_config(
+            &mut journal,
+            &[template("a.toml", b"new a"), template("b.toml", b"new b")],
+            true,
+        )
+        .expect("replace both");
+        (journal, layer)
+    }
+
+    fn assert_recovery_refused(base: &Path) {
+        let config = Dir::open(&base.join(CONFIG_DIR_NAME)).expect("config");
+        let path = config.path().join(INIT_IN_PROGRESS_FILE_NAME);
+        let marker = fs::read(&path).expect("marker");
+        let mut retry = InitJournal::new(Dir::open(base).expect("repo"));
+        let err = write_init_marker(&config, "v3", true, &mut retry).expect_err("unsafe retry");
+        assert!(err.to_string().contains("refusing recovery"), "{err}");
+        assert!(retry.roll_back().is_empty());
+        assert_eq!(fs::read(path).expect("unchanged marker"), marker);
+    }
+
     #[test]
     fn the_journal_records_the_staging_identity_and_rejects_a_replaced_template() {
         let base = journal_scratch("staging-identity-journal");
@@ -3351,6 +3466,221 @@ mod tests {
             assert_eq!(names, ["Local.toml", "linked.toml", "new.toml"]);
             fs::remove_dir_all(base).expect("cleanup");
         }
+    }
+
+    #[test]
+    fn recovery_refuses_untagged_backups_on_both_sides_of_destination_release() {
+        for released in [false, true] {
+            let base = journal_scratch("untagged-backups");
+            let (mut failed, layer) = replace_pair(&base);
+            let file = failed.files.pop().expect("second replacement");
+            let captured = failed
+                .capture_file(&layer, &file.rel, file.identity, &file.sha256)
+                .expect("capture replacement");
+            if released {
+                failed
+                    .marker
+                    .as_mut()
+                    .expect("marker")
+                    .release_destination(&file.rel, file.identity)
+                    .expect("withdraw destination");
+            }
+            let first = failed.files[0]
+                .original
+                .as_ref()
+                .expect("first backup")
+                .capture()
+                .to_owned();
+            let second = file.original.as_ref().expect("second backup").capture();
+            interrupt(failed);
+
+            // Older records contained only the path, inode and digest, even
+            // when the holding name was the sole remaining consumer original.
+            let marker = read_marker(&base);
+            let records: Vec<_> = marker
+                .owned
+                .iter()
+                .map(|f| {
+                    serde_json::json!({
+                        "rel": f.rel, "identity": f.identity, "sha256": f.sha256
+                    })
+                })
+                .collect();
+            let prior = serde_json::json!({"version": marker.version, "owned": records});
+            fs::write(
+                base.join(CONFIG_DIR_NAME).join(INIT_IN_PROGRESS_FILE_NAME),
+                prior.to_string(),
+            )
+            .expect("write prior marker");
+
+            assert_recovery_refused(&base);
+            assert_eq!(
+                fs::read(layer.path().join(first)).expect("first backup"),
+                b"original a"
+            );
+            assert_eq!(
+                fs::read(layer.path().join(second)).expect("second backup"),
+                b"original b"
+            );
+            assert_eq!(
+                fs::read(layer.path().join("a.toml")).expect("untouched"),
+                b"new a"
+            );
+            assert!(!layer.path().join("b.toml").exists());
+            assert_eq!(identity_of(&layer, &captured), file.identity);
+            fs::remove_dir_all(base).expect("cleanup");
+        }
+    }
+
+    #[test]
+    fn recovery_checks_all_originals_before_undoing_any_replacement() {
+        for conflict in ["missing-backup", "changed-backup", "changed-destination"] {
+            let base = journal_scratch(conflict);
+            let (failed, layer) = replace_pair(&base);
+            let first = failed.files[0].original.as_ref().expect("first backup");
+            let second = failed.files[1].original.as_ref().expect("second backup");
+            let path = layer.path().join(if conflict == "changed-destination" {
+                "a.toml"
+            } else {
+                first.capture()
+            });
+            let saved = base.join("saved");
+            fs::rename(&path, &saved).expect("move aside");
+            if conflict != "missing-backup" {
+                fs::copy(&saved, &path).expect("same bytes under a new inode");
+            }
+            let a = identity_of(&layer, "a.toml");
+            let b = identity_of(&layer, "b.toml");
+            let backup = second.capture().to_owned();
+            let original = second.identity;
+            interrupt(failed);
+
+            assert_recovery_refused(&base);
+            assert_eq!(identity_of(&layer, "a.toml"), a);
+            assert_eq!(identity_of(&layer, "b.toml"), b);
+            assert_eq!(identity_of(&layer, &backup), original);
+            fs::rename(saved, path).expect("resolve conflict");
+            let retry = begin_copy(&base, "v3", true);
+            assert_eq!(
+                fs::read(layer.path().join("a.toml")).expect("restored"),
+                b"original a"
+            );
+            assert_eq!(
+                fs::read(layer.path().join("b.toml")).expect("restored"),
+                b"original b"
+            );
+            finish_recovery(retry);
+            fs::remove_dir_all(base).expect("cleanup");
+        }
+    }
+
+    #[test]
+    fn recovery_refuses_two_restores_from_one_backup() {
+        let base = journal_scratch("duplicate-backup");
+        let (mut first, layer) = replace_pair(&base);
+        let marker = first.marker.as_mut().expect("marker");
+        let mut duplicate = marker.data.owned[0].clone();
+        duplicate.restore_as = Some("other.toml".into());
+        marker.data.owned.push(duplicate);
+        marker.save().expect("write conflicting claims");
+        interrupt(first);
+
+        assert_recovery_refused(&base);
+        assert!(!layer.path().join("other.toml").exists());
+        assert_eq!(
+            fs::read(layer.path().join("a.toml")).expect("first"),
+            b"new a"
+        );
+        assert_eq!(
+            fs::read(layer.path().join("b.toml")).expect("second"),
+            b"new b"
+        );
+        fs::remove_dir_all(base).expect("cleanup");
+    }
+
+    #[test]
+    fn recovery_checks_repeated_replacements_in_reverse_order() {
+        let base = journal_scratch("repeated-entry");
+        let (mut first, layer) = replace_pair(&base);
+        let name = if layer.path().join("A.toml").exists() {
+            "A.toml"
+        } else {
+            "a.toml"
+        };
+        copy_config(&mut first, &[template(name, b"newer")], true).expect("replace again");
+        interrupt(first);
+
+        let retry = begin_copy(&base, "v3", true);
+        assert_eq!(
+            fs::read(layer.path().join("a.toml")).expect("first"),
+            b"original a"
+        );
+        assert_eq!(
+            fs::read(layer.path().join("b.toml")).expect("second"),
+            b"original b"
+        );
+        finish_recovery(retry);
+        fs::remove_dir_all(base).expect("cleanup");
+    }
+
+    #[test]
+    fn cleanup_keeps_every_backup_if_the_commit_cannot_be_recorded() {
+        let base = journal_scratch("blocked-cleanup");
+        let (mut first, layer) = replace_pair(&base);
+        let config = publish_recovery_pin(&mut first);
+        let marker = config.path().join(INIT_IN_PROGRESS_FILE_NAME);
+        fs::write(&marker, b"changed").expect("obstruct marker update");
+        assert!(!first.commit().is_empty());
+        assert_eq!(fs::read(marker).expect("changed marker"), b"changed");
+        for file in &first.files {
+            let original = file.original.as_ref().expect("original");
+            assert_eq!(identity_of(&layer, original.capture()), original.identity);
+            assert_eq!(identity_of(&layer, &original.name), file.identity);
+        }
+        fs::remove_dir_all(base).expect("cleanup");
+    }
+
+    #[test]
+    fn recovery_keeps_committed_replacements_after_partial_cleanup_and_pin_resave() {
+        let base = journal_scratch("resaved-pin");
+        let (mut first, layer) = replace_pair(&base);
+        let config = publish_recovery_pin(&mut first);
+        let pin = config.path().join(MANIFEST_FILE_NAME);
+        let published = identity_of(&config, MANIFEST_FILE_NAME);
+        let a = first.files[0].identity;
+        let b = first.files[1].identity;
+        let backup = |i: usize| {
+            layer
+                .path()
+                .join(first.files[i].original.as_ref().expect("backup").capture())
+        };
+        let (removed, remaining) = (backup(0), backup(1));
+        // Stop cleanup at the second unlink, then return its original inode.
+        let saved = base.join("saved");
+        fs::rename(&remaining, &saved).expect("move backup");
+        fs::copy(&saved, &remaining).expect("block second unlink");
+        assert!(!first.commit().is_empty());
+        assert!(!removed.exists());
+        assert!(read_marker(&base).committed);
+        fs::rename(saved, &remaining).expect("return backup");
+
+        let edited = config.path().join("edited");
+        fs::copy(&pin, &edited).expect("copy pin");
+        fs::rename(edited, &pin).expect("atomic save");
+        assert_ne!(identity_of(&config, MANIFEST_FILE_NAME), published);
+        let mut retry = begin_copy(&base, "v3", true);
+        assert_eq!(identity_of(&layer, "a.toml"), a);
+        assert_eq!(identity_of(&layer, "b.toml"), b);
+        copy_config(
+            &mut retry,
+            &[template("a.toml", b"next"), template("b.toml", b"next")],
+            true,
+        )
+        .expect("copy next templates");
+        remove_retired_owned_files(&mut retry).expect("finish cleanup");
+        finish_recovery(retry);
+        assert_eq!(layer.entry_names().expect("layer").len(), 2);
+        fs::remove_dir_all(base).expect("cleanup");
     }
 
     #[test]

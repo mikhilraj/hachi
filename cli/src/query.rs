@@ -1071,15 +1071,18 @@ fn inactive_target_remediation(target: &str, scope: &ProductScope) -> String {
 }
 
 /// An excluded rule with no parsed targets has malformed bindings. For cross-target
-/// rules with valid bindings, check the registry before suggesting a product change.
+/// rules with valid bindings, check reserved spellings and registry entries before
+/// suggesting a product change.
 fn inactive_rule_remediation(binds: &[String], scope: &ProductScope) -> String {
-    for bind in binds {
-        if scope.listed_targets.contains(bind) {
-            return format!(
-                "the rule binds '{bind}': {}",
-                inactive_target_remediation(bind, scope)
-            );
-        }
+    if let Some(bind) = binds.iter().find(|bind| aliases_arbiter(bind)).or_else(|| {
+        binds
+            .iter()
+            .find(|bind| scope.listed_targets.contains(*bind))
+    }) {
+        return format!(
+            "the rule binds '{bind}': {}",
+            inactive_target_remediation(bind, scope)
+        );
     }
     if binds.is_empty() {
         MALFORMED_BINDS.to_string()
@@ -3048,6 +3051,36 @@ mod tests {
                         if target == alias && remediation.contains(ARBITER)
                 ));
             }
+        }
+        fs::remove_dir_all(&base).expect("cleanup");
+    }
+
+    #[test]
+    fn unlisted_arbiter_bindings_require_the_exact_reserved_spelling() {
+        let base = scratch("arbiter-binding-spelling");
+        let repo = legacy_query_app(
+            &base,
+            REGISTRY,
+            "[targets]\nactive = [\"_cross_target\", \"unregistered\"]\n",
+            &[
+                (
+                    "_cross_target/design-rules/alias.toml",
+                    "[metadata]\nbinds = [\"_CROSS_TARGET\"]\n",
+                ),
+                (
+                    "_cross_target/design-rules/mixed.toml",
+                    "[metadata]\nbinds = [\"unregistered\", \"_croß_target\"]\n",
+                ),
+            ],
+        );
+        for id in ["alias", "mixed"] {
+            let err = get_rule(&repo, ARBITER, id, true).expect_err("inactive binding");
+            assert!(matches!(
+                err,
+                HachiError::InactiveTarget { remediation, .. }
+                    if remediation.contains("exact spelling '_cross_target'")
+                        && !remediation.contains("product.toml")
+            ));
         }
         fs::remove_dir_all(&base).expect("cleanup");
     }
