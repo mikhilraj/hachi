@@ -81,9 +81,9 @@ usage() {
 # The string value of a key, decoded as TOML reads it: a basic string takes its
 # escapes (\" \\ \b \t \n \f \r \e \xHH \uXXXX \UXXXXXXXX), a literal string none.
 # The key is read from the [project] table when that table sets it, else from an
-# [identity] table, else from a bare key before any table header. A key under any
-# other table never counts, wherever in the file it stands, and a value may use a
-# triple-quoted string on one line or over several.
+# [identity] table, else from a bare key before any table header. Keys under
+# other tables never count. Table headers, dotted keys and inline tables give
+# the same paths, and a value may use a triple-quoted string over several lines.
 toml_value() {
   TOML_KEY="$2" perl -0777 -ne '
     sub decode_basic {
@@ -102,8 +102,7 @@ toml_value() {
         my $basic = ($three eq "\"\"\"") ? 1 : 0;
         my $qchar = substr($three, 0, 1);
         my $start = $pos + 3;
-        if (substr($text, $start, 2) eq "\r\n") { $start += 2 }
-        elsif (substr($text, $start, 1) eq "\n") { $start++ }
+        $start++ if substr($text, $start, 1) eq "\n";
         my $i = $start;
         while ($i < $len) {
           my $c = substr($text, $i, 1);
@@ -116,7 +115,7 @@ toml_value() {
             if ($run > 3 && $run <= 5) { $content_end = $i + $run - 3; $after = $i + $run }
             my $raw = substr($text, $start, $content_end - $start);
             if ($basic) {
-              $raw =~ s/\\[ \t]*\r?\n[ \t\r\n]*//g;
+              $raw =~ s/\\[ \t]*\n[ \t\n]*//g;
               return (decode_basic($raw), $after, 1);
             }
             return ($raw, $after, 1);
@@ -142,7 +141,7 @@ toml_value() {
       return (undef, $pos, 0);
     }
     sub skip_value {
-      my ($text, $pos) = @_;
+      my ($text, $pos, $inline) = @_;
       my $len = length($text);
       my $depth = 0;
       my $i = $pos;
@@ -160,6 +159,7 @@ toml_value() {
           $i = $nl + 1;
           next;
         }
+        return $i if $inline && $depth == 0 && ($c eq "," || $c eq "}");
         if ($c eq "[" || $c eq "{") { $depth++ }
         elsif ($c eq "]" || $c eq "}") { $depth-- if $depth > 0 }
         elsif ($c eq "\n" && $depth == 0) { return $i }
@@ -191,12 +191,20 @@ toml_value() {
         if ($p < $len && substr($text, $p, 1) eq ".") { $p++; next }
         last;
       }
-      return (join("\x1f", @parts), $p);
+      # Keep every component, including the empty key in [project.""].
+      return (\@parts, $p);
+    }
+    sub identity_table {
+      return @_ == 1 && ($_[0] eq "project" || $_[0] eq "identity");
     }
     my $wanted = $ENV{TOML_KEY};
     my $text = $_;
+    # Normalize physical line endings before decoding any string escapes.
+    $text =~ s/\r\n/\n/g;
     my $len = length($text);
-    my $scope = "";
+    my @scope;
+    my $is_array = 0;
+    my $inline = 0;
     my %found;
     my $pos = 0;
     while ($pos < $len) {
@@ -207,16 +215,21 @@ toml_value() {
         $pos = ($nl < 0) ? $len : $nl + 1;
         next;
       }
+      if ($inline && ($ch eq "," || $ch eq "}")) {
+        if ($ch eq "}") { @scope = (); $inline = 0 }
+        $pos++;
+        next;
+      }
       if ($ch eq "[") {
-        my $is_array = (substr($text, $pos, 2) eq "[[") ? 1 : 0;
-        my ($joined, $after) = parse_key($text, $pos + ($is_array ? 2 : 1));
+        $is_array = (substr($text, $pos, 2) eq "[[") ? 1 : 0;
+        my ($parts, $after) = parse_key($text, $pos + ($is_array ? 2 : 1));
         my $taken = 0;
-        if (defined $joined) {
+        if (defined $parts) {
           my $p = $after;
           $p++ while $p < $len && substr($text, $p, 1) =~ /[ \t]/;
           my $close = $is_array ? "]]" : "]";
           if (substr($text, $p, length($close)) eq $close) {
-            $scope = join(".", split(/\x1f/, $joined));
+            @scope = @$parts;
             $pos = $p + length($close);
             $taken = 1;
           }
@@ -224,34 +237,35 @@ toml_value() {
         $pos++ unless $taken;
         next;
       }
-      my ($joined, $after_key) = parse_key($text, $pos);
-      if (!defined $joined) { $pos++; next }
+      my ($parts, $after_key) = parse_key($text, $pos);
+      if (!defined $parts) { $pos++; next }
       my $p = $after_key;
       $p++ while $p < $len && substr($text, $p, 1) =~ /[ \t]/;
       if ($p >= $len || substr($text, $p, 1) ne "=") { $pos = $after_key; next }
       $p++;
       $p++ while $p < $len && substr($text, $p, 1) =~ /[ \t]/;
-      my @segments = split(/\x1f/, $joined);
-      my $key_name = $segments[$#segments];
-      my $effective_scope = $scope;
-      if (@segments > 1) {
-        my $parent = join(".", @segments[0 .. $#segments - 1]);
-        $effective_scope = ($scope eq "") ? $parent : $scope . "." . $parent;
-      }
+      my @path = (@scope, @$parts);
       my $vch = ($p < $len) ? substr($text, $p, 1) : "";
+      # Only root identity tables need to be entered. Nested values are
+      # skipped whole, including any commas or braces in their strings.
+      if ($vch eq "{" && identity_table(@path)) {
+        @scope = @path;
+        $inline = 1;
+        $pos = $p + 1;
+        next;
+      }
       if ($vch eq "\"" || $vch eq "\x27") {
         my ($value, $after, $ok) = parse_string($text, $p);
         if ($ok) {
-          if ($key_name eq $wanted && !exists $found{$effective_scope}) {
-            $found{$effective_scope} = $value;
+          my $key_name = pop @path;
+          if (!$is_array && $key_name eq $wanted && (!@path || identity_table(@path))) {
+            $found{$path[0] // ""} //= $value;
           }
           $pos = $after;
-        } else {
-          $pos = skip_value($text, $p);
+          next;
         }
-      } else {
-        $pos = skip_value($text, $p);
       }
+      $pos = skip_value($text, $p, $inline);
     }
     for my $candidate ("project", "identity", "") {
       if (exists $found{$candidate}) { print $found{$candidate}; last }

@@ -451,7 +451,7 @@ check_python() {
             # mawk 1.3.4 of Debian 12 and Ubuntu 22.04 reads one as literal text. A
             # parenthesized literal keeps the same prefix rule, so (f"""...""") still fails.
             if (seen == 0 && !inimport && !inall &&
-                (raw ~ /^\(*[ \t]*[rRuU]?\"\"\"/ || raw ~ /^\(*[ \t]*[rRuU]?\047\047\047/)) {
+                raw ~ /^[( \t]*[rRuU]?("""|\047\047\047)/) {
                 pos_dq = index(raw, "\"\"\"")
                 pos_sq = index(raw, "\047\047\047")
                 if (pos_dq > 0 && (pos_sq == 0 || pos_dq < pos_sq)) { delim = "\"\"\"" } else { delim = "\047\047\047" }

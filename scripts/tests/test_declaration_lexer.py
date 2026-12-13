@@ -995,7 +995,7 @@ class BoundaryLexerTests(unittest.TestCase):
     def test_gradle_grouped_branch_and_infix_receivers(self):
         for group, diagnostic in (("gradle", ":sdk:testing is a test-only sdk project"), ("gradle-local", None)):
             cases = (f"dependencies {{ testImplementation({expr}) }}" for expr in lexer_cases(group))
-            self.assert_boundary_cases("android/app/build.gradle.kts", cases, diagnostic)
+            self.assert_boundary_cases("android/sdk/agent/domain/build.gradle.kts", cases, diagnostic)
 
     def test_imports_and_aliases_after_statement_boundaries(self):
         division = '\nconst ratio = total\n  / 2; const sep = "/"; '
@@ -1030,7 +1030,7 @@ class BoundaryLexerTests(unittest.TestCase):
         ))
 
     def test_gradle_nonnull_and_grouped_configuration_calls(self):
-        project = '(project(":sdk:testing"))'
+        project = '(project(":sdk:testing-android"))'
         expressions = [receiver + project for receiver in (
             "implementation!!", '"implementation"!!', '\n  "implementation"!!\n    ',
             '("implementation"!!).invoke', '("implementation"!!)', '(("implementation")!!).invoke',
@@ -1043,7 +1043,7 @@ class BoundaryLexerTests(unittest.TestCase):
         ))
         self.assert_boundary_cases("android/app/build.gradle.kts",
                                    (f"dependencies {{ testImplementation({expr}) }}" for expr in expressions),
-                                   ":sdk:testing is a test-only sdk project")
+                                   ":sdk:testing-android is a test-only sdk project")
         self.assert_boundary_cases("android/app/build.gradle.kts", (
             f'dependencies {{ testImplementation({factory}("implementation"!!)!!{project}) }}'
             for factory in ("factory", "getFactory()", "factory!!")
@@ -1234,6 +1234,8 @@ class RepositoryScriptTests(unittest.TestCase):
         valid = {
             "pkg/nestok/__init__.py": '(("Package docs."))\nfrom .m import x\n',
             "pkg/nesttriple/__init__.py": '(("""Package docs."""))\nfrom .m import x\n',
+            "pkg/nestspaced/__init__.py": '( ( r"""Docs""" ) )\nfrom .m import x\n',
+            "pkg/nesttabs/__init__.py": "(\t(\tu'''Package\ndocs.'''\t)\n)\nfrom .m import x\n",
             "pkg/nestlines/__init__.py": '((\n    "Package docs."\n))\nfrom .m import x\n',
             "pkg/nestsplit/__init__.py": '(("Package docs."\n)\n)\nfrom .m import x\n',
         }
@@ -1247,6 +1249,7 @@ class RepositoryScriptTests(unittest.TestCase):
         unfinished = {
             "pkg/nestshort/__init__.py": '(("Package docs.")\n',
             "pkg/nesttripleshort/__init__.py": '(("""Package docs.""")\n',
+            "pkg/nestspacedshort/__init__.py": '( ( r"""Docs""" )\n',
         }
         for name, source in unfinished.items():
             path = self.root / name
@@ -1845,6 +1848,62 @@ class RepositoryScriptTests(unittest.TestCase):
                      "rename-check: 1 occurrence(s) outside the derived-identifier positions"])
                 notes.unlink()
 
+    def test_rename_scans_hosts_in_multiline_urls_with_crlf(self):
+        cfg = self.root / ".code-generation-config/config"
+        cfg.mkdir(parents=True)
+        (self.root / "notes.md").write_text("see api.example.com\n", encoding="utf-8")
+        for url in ('"""\nhttps://api.example.com\n"""',
+                    "'''\nhttps://api.example.com\n'''",
+                    '"""\nhttps://api.\\\n  example.com\n"""'):
+            with self.subTest(url=url):
+                (cfg / "project.toml").write_text(
+                    '[project]\nname = "orbit"\ndisplay_name = "Orbit"\n'
+                    'env_prefix = "ORBIT"\nc_prefix = "orbit"\n'
+                    f"base_url_production = {url}\n", encoding="utf-8", newline="\r\n")
+                self.assertEqual(self.check_script("rename.sh", 1, "--check"),
+                                 ["notes.md:1:see api.example.com",
+                                  "rename-check: 1 occurrence(s) outside the derived-identifier positions"])
+
+    def test_rename_keeps_empty_quoted_table_names_distinct(self):
+        cfg = self.root / ".code-generation-config/config"
+        cfg.mkdir(parents=True)
+        (self.root / "notes.md").write_text("Zebra\nMoonrise\n", encoding="utf-8")
+        for table in ("project", "identity"):
+            with self.subTest(table=table):
+                (cfg / "project.toml").write_text(
+                    f'[{table}.""]\ndisplay_name = "Zebra"\n'
+                    f'[{table}]\nname = "orbit"\ndisplay_name = "Moonrise"\n'
+                    'env_prefix = "ORBIT"\nc_prefix = "orbit"\n', encoding="utf-8")
+                self.assertEqual(self.check_script("rename.sh", 1, "--check"),
+                                 ["notes.md:2:Moonrise",
+                                  "rename-check: 1 occurrence(s) outside the derived-identifier positions"])
+
+    def test_rename_requires_identity_fields_directly_in_their_table(self):
+        cfg = self.root / ".code-generation-config/config"
+        cfg.mkdir(parents=True)
+        for header in ('[project.""]', '[""]', '[[project]]'):
+            with self.subTest(header=header):
+                (cfg / "project.toml").write_text(
+                    f'{header}\nname = "orbit"\ndisplay_name = "Orbit"\n'
+                    'env_prefix = "ORBIT"\nc_prefix = "orbit"\n', encoding="utf-8")
+                self.assertEqual(self.check_script("rename.sh", 2, "--check"), [])
+                self.assertIn("must set name, display_name, env_prefix and c_prefix", self.stderr)
+
+    def test_rename_reads_inline_identity_tables_and_skips_nested_values(self):
+        cfg = self.root / ".code-generation-config/config"
+        cfg.mkdir(parents=True)
+        (cfg / "project.toml").write_text(
+            'project = { meta = { name = "Zebra" }, tags = ["},#", { name = "Lily" }], '
+            'enabled = true, "name" = "orbit", display_name = "Moonrise", '
+            'base_url_production = "https://api.example.com" }\n'
+            'identity = { display_name = "Willow", env_prefix = "ORBIT" }\n'
+            'c_prefix = "orbit"\n', encoding="utf-8")
+        (self.root / "notes.md").write_text(
+            "Zebra Lily Willow\norbit\nMoonrise\napi.example.com\n", encoding="utf-8")
+        self.assertEqual(self.check_script("rename.sh", 1, "--check"),
+                         ["notes.md:2:orbit", "notes.md:3:Moonrise", "notes.md:4:api.example.com",
+                          "rename-check: 3 occurrence(s) outside the derived-identifier positions"])
+
     def test_rename_fails_when_a_tracked_file_cannot_be_read(self):
         if os.geteuid() == 0:
             self.skipTest("root reads a file with mode 000")
@@ -1895,6 +1954,54 @@ class ManifestCoverageTests(unittest.TestCase):
         shutil.copytree(stack / "examples/library", app)
         return stack, app
 
+    def test_phase_1_module_rejects_deferred_features_even_alongside_current_ones(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            stack, app = self.copied_library(tmp)
+            ctx = check_config.Context(app, app_root=app, stack_root=stack)
+            scope = ctx.toml[ctx.path(check_config.FEATURE_SCOPE_FILE)]
+            scope["features"].append({"id": "LF-04", "phase": 2})
+            scope["phases"]["phase_2"].append("LF-04")
+            module = {"name": "laterbox", "target": "rust-backend", "phase": 1, "layers": ["domain"]}
+            ctx.toml[ctx.path(check_config.MANIFEST_FILE)]["modules"].append(module)
+            for features in (["LF-04"], ["LF-01", "LF-04"]):
+                with self.subTest(features=features):
+                    module["features"] = features
+                    failures = check_config.check_manifest(ctx).failures
+                    self.assertEqual(len(failures), 1, failures)
+                    self.assertIn("laterbox", failures[0])
+                    self.assertIn("phase-1 module references phase-2 feature 'LF-04'", failures[0])
+
+            module.update(phase=2, features=["LF-04"])
+            self.assertEqual(check_config.check_manifest(ctx).failures, [])
+
+    def test_phase_1_feature_list_and_split_features(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            stack, app = self.copied_library(tmp)
+            ctx = check_config.Context(app, app_root=app, stack_root=stack)
+            scope = ctx.toml[ctx.path(check_config.FEATURE_SCOPE_FILE)]
+            feature = {"id": "LF-04"}
+            scope["features"].append(feature)
+            scope["phases"].pop("phase_2", None)
+            modules = ctx.toml[ctx.path(check_config.MANIFEST_FILE)]["modules"]
+            modules[0]["features"].append("LF-04")
+
+            # The required phase_1 list still applies without optional phase details.
+            failures = check_config.check_manifest(ctx).failures
+            self.assertEqual(len(failures), 1, failures)
+            self.assertIn("phase-2 feature 'LF-04'", failures[0])
+            scope["phases"]["phase_1"].append("LF-04")
+            self.assertEqual(check_config.check_manifest(ctx).failures, [])
+
+            scope["phases"]["phase_2"] = ["LF-04"]
+            failures = check_config.check_manifest(ctx).failures
+            self.assertTrue(any("phase-2 feature 'LF-04'" in line for line in failures), failures)
+            scope["phases"]["split"] = ["LF-04"]
+            self.assertEqual(check_config.check_manifest(ctx).failures, [])
+
+            feature["phase"] = 2
+            failures = check_config.check_manifest(ctx).failures
+            self.assertTrue(any("phase-2 feature 'LF-04'" in line for line in failures), failures)
+
     def test_phase_2_module_does_not_cover_a_phase_1_feature(self):
         with tempfile.TemporaryDirectory() as tmp:
             stack, app = self.copied_library(tmp)
@@ -1934,6 +2041,31 @@ class ManifestCoverageTests(unittest.TestCase):
 
 
 class TodoReportTests(unittest.TestCase):
+    def test_todo_reports_invalid_ipv6_url_and_still_checks_the_other_host(self):
+        source = Path(check_config.__file__).resolve().parent.parent
+        with tempfile.TemporaryDirectory() as tmp:
+            app = Path(tmp) / "app"
+            stack = Path(tmp) / "stack"
+            shutil.copytree(source / "examples/library", app)
+            for path in (check_config.ONBOARDING_FILE, check_config.REGISTRY_FILE):
+                (stack / path).parent.mkdir(parents=True)
+                shutil.copy(source / path, stack / path)
+            (app / "config/project.toml").write_text(
+                '[project]\nbase_url_production = "https://[2001:db8::1"\n'
+                'base_url_staging = "https://[::1]:8080"\n', encoding="utf-8")
+            (stack / "README.md").write_text("https://[::1]:8080\n", encoding="utf-8")
+            output = io.StringIO()
+            with mock.patch.object(check_config, "CHECKS", (check_config.check_literal_names,)), \
+                    redirect_stdout(output):
+                status = check_config.main(["--stack-root", str(stack), "--app-root", str(app), "--todo"])
+        lines = output.getvalue().splitlines()
+        self.assertEqual(status, 1)
+        error = "  literal-names: config/project.toml: [project] base_url_production is not a valid URL"
+        self.assertIn(error, lines)
+        self.assertTrue(lines[lines.index(error) - 1].startswith("step "), lines)
+        self.assertNotIn("2001:db8", output.getvalue())
+        self.assertTrue(any("base_url_staging host" in line for line in lines), lines)
+
     def test_todo_names_checks_as_the_report_does(self):
         stack = Path(check_config.__file__).resolve().parent.parent
         with tempfile.TemporaryDirectory() as tmp:

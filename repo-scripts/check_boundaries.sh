@@ -34,8 +34,8 @@
 # Gradle type-safe project accessors (projects.sdk.testing) are not read; a Gradle
 # configuration chosen by a value computed at run time is not followed, so a call through
 # one keeps the configuration of the enclosing call, as an invoked factory result does
-# (testImplementation((listOf("implementation")[0])(project(":sdk:testing"))) and
-# testImplementation(c(project(":sdk:testing"))) after val c = "implementation" both
+# (testImplementation((listOf("implementation")[0])(project(":sdk:testing-android"))) and
+# testImplementation(c(project(":sdk:testing-android"))) after val c = "implementation" both
 # pass); workers/**/*.py imports are not scanned; and bare web package specifiers,
 # package.json exports entries and tsconfig extends/references are not resolved, because
 # a lexical scan cannot follow node_modules or symlinks.
@@ -382,11 +382,24 @@ self_test_one_file() {
 
 self_test_gradle_rejection() {
   local dialect="$1" dependency="$2"
-  self_test_one_file "android/app/build.$dialect" "Gradle rejects ${dependency//$'\n'/ }" 1 "test-only sdk project" <<EOF
+  self_test_one_file "android/sdk/agent/domain/build.$dialect" "Gradle rejects ${dependency//$'\n'/ }" 1 "test-only sdk project" <<EOF
 dependencies {
   $dependency
 }
 EOF
+}
+
+# Exercise each settings fragment against the same consumer of the feature API.
+self_test_public_api() {
+  local diagnostic=":sdk:agent:api is not a public sdk project"
+  if [ "$2" -eq 0 ]; then diagnostic="check-boundaries: OK"; fi
+  self_test_new_case "settings-$ST_CASES"
+  self_test_add_file android/settings.gradle.kts
+  self_test_add_file android/app/build.gradle.kts <<'EOF'
+dependencies { implementation(project(":sdk:agent:api")) }
+EOF
+  self_test_seal
+  self_test_run "$1" "$2" "$diagnostic"
 }
 
 # Run the shared lexer cases, including the TS slash contexts used by Check 19.
@@ -437,7 +450,7 @@ EOF
       gradle|gradle-local)
         want=1; diagnostic=":sdk:testing is a test-only sdk project"
         if [ "$group" = gradle-local ]; then want=0; diagnostic="check-boundaries: OK"; fi
-        self_test_one_file android/app/build.gradle.kts "configuration receiver $line" "$want" "$diagnostic" <<EOF
+        self_test_one_file android/sdk/agent/domain/build.gradle.kts "configuration receiver $line" "$want" "$diagnostic" <<EOF
 dependencies { testImplementation($source) }
 EOF
         ;;
@@ -1191,15 +1204,41 @@ EOF
   self_test_run "graphics/ extern \"system\" outside android/presentation/src/exports & android-cdylib fails" 1 "graphics_exports"
 
   self_test_new_case graphics-extern-system-allowed-passes
-  self_test_add_file graphics/android-cdylib/src/lib.rs <<'EOF'
+  self_test_add_file graphics/android-cdylib/src/jni_onload.rs <<'EOF'
 #[unsafe(no_mangle)]
-pub extern "system" fn JNI_OnLoad() -> i32 { 0 }
+pub unsafe extern "system" fn JNI_OnLoad(vm: *mut c_void, reserved: *mut c_void) -> i32 { 0 }
 EOF
-  self_test_add_file graphics/crates/android/presentation/src/exports/jni_onload.rs <<'EOF'
-pub extern "system" fn native_frame() -> i32 { 0 }
+  self_test_add_file graphics/crates/android/presentation/src/exports/frame.rs <<'EOF'
+extern "system" fn native_frame() -> i32 { 0 }
 EOF
   self_test_seal
-  self_test_run "graphics/android-cdylib/src/lib.rs and exports/ extern \"system\" pass" 0 "check-boundaries: OK"
+  self_test_run "JNI_OnLoad and a private registered native are allowed" 0 "check-boundaries: OK"
+
+  self_test_one_file graphics/android-cdylib/src/jni_onload.rs "a second graphics export fails" 1 "graphics_exports" <<'EOF'
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn JNI_OnLoad(vm: *mut c_void, reserved: *mut c_void) -> i32 { 0 }
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn additional_export() {}
+EOF
+  self_test_one_file graphics/android-cdylib/src/lib.rs "a system import in the composition root fails" 1 "graphics_exports" <<'EOF'
+unsafe extern "system" { fn foreign(); }
+EOF
+  self_test_one_file graphics/crates/android/presentation/src/exports/frame.rs "a public registered native fails" 1 "graphics_exports" <<'EOF'
+pub
+unsafe extern "system" fn native_frame() {}
+EOF
+  self_test_one_file graphics/crates/android/presentation/src/exports/frame.rs "a renamed private export fails" 1 "graphics_exports" <<'EOF'
+#[cfg_attr(unix, unsafe(export_name = "extra"))]
+unsafe extern "system" fn native_frame() {}
+EOF
+  self_test_one_file graphics/crates/vulkan/infrastructure/src/vk/debug.rs "the feature gate permits only debug_callback" 1 "graphics_exports" <<'EOF'
+#[cfg(feature = "debug-validation")]
+unsafe extern "system" fn other_callback() {}
+EOF
+  self_test_one_file graphics/crates/vulkan/infrastructure/src/vk/debug.rs "a Unicode suffix changes the callback name" 1 "graphics_exports" <<'EOF'
+#[cfg(feature = "debug-validation")]
+unsafe extern "system" fn debug_callback外() {}
+EOF
 
   self_test_new_case desktop-extern-c-outside-core-fails
   self_test_add_file desktop/crates/shell/presentation/src/commands/bad.rs <<'EOF'
@@ -1429,24 +1468,19 @@ EOF
   self_test_seal
   self_test_run "app main implementation(:sdk:testing) fails" 1 "test-only sdk project"
 
-  self_test_new_case gradle-test-scope
-  self_test_add_file android/settings.gradle.kts <<'EOF'
-include(":sdk:kernel")
-include(":sdk:runtime")
-include(":sdk:testing")
-include(":sdk:testing-android")
-include(":core:testing")
-include(":app")
+  for st_variant in app core/common feature/search wear wear/core/common; do
+    self_test_one_file "android/$st_variant/build.gradle.kts" "$st_variant tests reject :sdk:testing" 1 \
+      "use :sdk:testing-android" <<'EOF'
+dependencies { testImplementation(project(":sdk:testing")) }
 EOF
-  self_test_add_file android/app/build.gradle.kts <<'EOF'
+    self_test_one_file "android/$st_variant/build.gradle.kts" "$st_variant tests accept :sdk:testing-android" 0 \
+      "check-boundaries: OK" <<'EOF'
 dependencies {
-    testImplementation(project(":sdk:testing"))
+    testImplementation(project(":sdk:testing-android"))
     androidTestImplementation(project(":sdk:testing-android"))
-    testImplementation(project(":core:testing"))
 }
 EOF
-  self_test_seal
-  self_test_run "test configurations may declare the testing projects" 0 "check-boundaries: OK"
+  done
 
   self_test_new_case gradle-core-testing-main
   self_test_add_file android/settings.gradle.kts <<'EOF'
@@ -1479,13 +1513,13 @@ EOF
   self_test_add_file android/settings.gradle.kts <<'EOF'
 include(":sdk:kernel")
 include(":sdk:runtime")
-include(":sdk:testing")
+include(":sdk:testing-android")
 include(":app")
 EOF
   self_test_add_file android/app/build.gradle.kts <<'EOF'
 dependencies {
     testImplementation(
-        project(":sdk:testing")
+        project(":sdk:testing-android")
     )
 }
 EOF
@@ -1496,13 +1530,13 @@ EOF
   self_test_add_file android/settings.gradle.kts <<'EOF'
 include(":sdk:kernel")
 include(":sdk:runtime")
-include(":sdk:testing")
+include(":sdk:testing-android")
 include(":app")
 EOF
   self_test_add_file android/app/build.gradle.kts <<'EOF'
 dependencies {
     add("testImplementation",
-        project(":sdk:testing"))
+        project(":sdk:testing-android"))
 }
 EOF
   self_test_seal
@@ -1514,14 +1548,14 @@ EOF
   self_test_add_file android/settings.gradle.kts <<'EOF'
 include(":sdk:kernel")
 include(":sdk:runtime")
-include(":sdk:testing")
+include(":sdk:testing-android")
 include(":app")
 EOF
   self_test_add_file android/app/build.gradle.kts <<'EOF'
 dependencies {
     add(
         "testImplementation",
-        project(":sdk:testing")
+        project(":sdk:testing-android")
     )
 }
 EOF
@@ -1636,6 +1670,38 @@ EOF
   self_test_seal
   self_test_run "the second project(...) on a line is checked too" 1 \
     "not a public sdk project"
+
+  self_test_one_file android/app/build.gradle.kts "backticked project calls are checked" 1 \
+    ":sdk:agent:domain is not a public sdk project" <<'EOF'
+dependencies { implementation(this.`project`(":sdk:agent:domain")) }
+EOF
+  self_test_one_file android/app/build.gradle.kts "a nested comment cannot hide the next declaration" 1 \
+    ":sdk:agent:domain is not a public sdk project" <<'EOF'
+dependencies {
+    /* outer /* inner */ // still in the block */ implementation(project(":sdk:agent:domain"))
+}
+EOF
+  self_test_one_file android/app/build.gradle.kts "a nested comment cannot introduce a dependency" 0 \
+    "check-boundaries: OK" <<'EOF'
+dependencies {
+    /* outer /* inner */
+       implementation(project(":sdk:agent:domain")) */
+    `testImplementation`(`project`(":sdk:testing-android"))
+}
+EOF
+  self_test_one_file android/app/build.gradle.kts "both branches of a project path are checked" 1 \
+    ":sdk:agent:domain is not a public sdk project" <<'EOF'
+dependencies { implementation(project(if (false) ":sdk:kernel" else ":sdk:agent:domain")) }
+EOF
+  self_test_one_file android/app/build.gradle.kts "a local path cannot hide the result of run" 1 \
+    ":sdk:agent:domain is not a public sdk project" <<'EOF'
+dependencies {
+    implementation(project(path = run {
+        val note = ":sdk:kernel"
+        ":sdk:agent:domain"
+    }))
+}
+EOF
 
   # MF-4: a configuration the scanner cannot derive is main scope and is still checked,
   # never dropped. "?" is the non-empty sentinel that keeps the field from collapsing.
@@ -2376,6 +2442,64 @@ EOF
   self_test_run "a one-line moduleLayers map and multi-line template include is public" 0 \
     "check-boundaries: OK"
 
+  self_test_public_api "a local string in an include argument is not a project" 1 <<'EOF'
+include(run { val note = ":sdk:agent:api"; ":sdk:kernel" })
+EOF
+  self_test_public_api "a local template in an include argument cannot expand a map" 1 <<'EOF'
+val moduleLayers = mapOf("agent" to listOf("api"))
+moduleLayers.forEach { (module, layers) ->
+    layers.forEach { layer -> include(run { val note = ":sdk:$module:$layer"; ":sdk:kernel" }) }
+}
+EOF
+  self_test_public_api "a delegated map cannot take its values from the next declaration" 1 <<'EOF'
+val moduleLayers: Map<String, List<String>> by lazy { emptyMap() }
+val unrelated = mapOf("agent" to listOf("api"))
+moduleLayers.forEach { (module, layers) ->
+    layers.forEach { layer -> include(":sdk:$module:$layer") }
+}
+EOF
+  self_test_public_api "a template iterating another map does not expand moduleLayers" 1 <<'EOF'
+val moduleLayers = mapOf("agent" to listOf("api"))
+val unrelated = mapOf("agent" to listOf("domain"))
+unrelated.forEach { (module, layers) ->
+    layers.forEach { layer -> include(":sdk:$module:$layer") }
+}
+EOF
+  self_test_public_api "an unrelated layer list cannot expand a map" 1 <<'EOF'
+val layers = listOf("domain")
+val moduleLayers = mapOf("agent" to listOf("api"))
+moduleLayers.forEach { (module, declared) ->
+    layers.forEach { layer -> include(":sdk:$module:$layer") }
+}
+EOF
+  self_test_public_api "a transformed initializer cannot grant removed projects" 1 <<'EOF'
+val moduleLayers = mapOf("agent" to listOf("api")).filterKeys { false }
+moduleLayers.forEach { (module, layers) ->
+    layers.forEach { layer -> include(":sdk:$module:$layer") }
+}
+EOF
+  self_test_public_api "a conditional layer is not a direct list entry" 1 <<'EOF'
+val moduleLayers = mapOf("agent" to listOf(if (false) "api" else "domain"))
+moduleLayers.forEach { (module, layers) ->
+    layers.forEach { layer -> include(":sdk:$module:$layer") }
+}
+EOF
+  self_test_public_api "a later map entry replaces an earlier public layer" 1 <<'EOF'
+val moduleLayers = mapOf("agent" to listOf("api"), "agent" to listOf("domain"))
+moduleLayers.forEach { (module, layers) ->
+    layers.forEach { layer -> include(":sdk:$module:$layer") }
+}
+EOF
+  self_test_public_api "typed collections, raw keys and braced template variables expand" 0 <<'EOF'
+val moduleLayers = mapOf<String, List<String>>(
+    "agent" to listOf("domain"),
+    """agent""" to listOf<String>("domain", "api"),
+)
+moduleLayers.forEach { (module, declared) ->
+    declared.forEach { layer -> include(":sdk:${module}:${layer}") }
+}
+EOF
+
   self_test_new_case gradle-settings-nested-block-comment
   self_test_add_file android/settings.gradle.kts <<'EOF'
 include(":sdk:kernel")
@@ -2498,12 +2622,12 @@ EOF
   self_test_add_file android/settings.gradle.kts <<'EOF'
 include(":sdk:kernel")
 include(":sdk:runtime")
-include(":sdk:testing")
+include(":sdk:testing-android")
 include(":app")
 EOF
   self_test_add_file android/app/build.gradle.kts <<'EOF'
 dependencies {
-    testImplementation(/* note */ project(":sdk:testing"))
+    testImplementation(/* note */ project(":sdk:testing-android"))
 }
 EOF
   self_test_seal
@@ -2738,6 +2862,17 @@ EOF
   self_test_seal
   self_test_run "S-68 only :sdk:runtime may import :sdk:shared:keystore:infrastructure" 1 \
     "only :sdk:runtime may depend on :sdk:shared:keystore:infrastructure"
+
+  self_test_one_file android/sdk/agent/domain/build.gradle.kts "domain tests cannot import the keystore" 1 \
+    "only :sdk:runtime may depend on :sdk:shared:keystore:infrastructure" <<'EOF'
+dependencies { testImplementation(project(":sdk:shared:keystore:infrastructure")) }
+EOF
+  for st_variant in gate:application util:api; do
+    self_test_one_file android/sdk/agent/api/build.gradle.kts "feature API rejects shared:$st_variant" 1 \
+      ":sdk:agent:api may not depend on :sdk:shared:$st_variant" <<EOF
+dependencies { implementation(project(":sdk:shared:$st_variant")) }
+EOF
+  done
 
   self_test_new_case gradle-s68-strict-4layer-passes
   self_test_add_file android/settings.gradle.kts <<'EOF'
@@ -3853,12 +3988,12 @@ EOF
   self_test_add_file android/app/build.gradle.kts <<'EOF'
 dependencies {
     testImplementation(testFixtures(
-        project(":sdk:testing")
+        project(":sdk:testing-android")
     ))
 }
 EOF
   self_test_seal
-  self_test_run "multi-line testImplementation(testFixtures(\\n project(\":sdk:testing\"))) passes" 0 ""
+  self_test_run "multi-line testImplementation(testFixtures(\\n project(\":sdk:testing-android\"))) passes" 0 ""
 
   self_test_new_case gradle-multiline-groovy-add-api-fails
   self_test_add_file android/sdk/runtime/build.gradle <<'EOF'
@@ -3910,8 +4045,8 @@ EOF
   self_test_new_case gradle-same-line-test-then-main-multiline-fails
   self_test_add_file android/app/build.gradle.kts <<'EOF'
 dependencies {
-    testImplementation(project(":sdk:testing")); implementation(
-        project(":sdk:testing")
+    testImplementation(project(":sdk:testing-android")); implementation(
+        project(":sdk:testing-android")
     )
 }
 EOF
@@ -4536,7 +4671,7 @@ EOF
   self_test_new_case android-this-project-followed-by-multiline-test-passes
   self_test_add_file android/app/build.gradle.kts <<'EOF'
 dependencies {
-  testImplementation(this.project(":sdk:testing"))
+  testImplementation(this.project(":sdk:testing-android"))
   testImplementation(
     project(":sdk:testing-android")
   )
@@ -4622,7 +4757,7 @@ EOF
   self_test_one_file android/app/build.gradle.kts "a literal add name accepts the comma on the next line" 0 "check-boundaries: OK" <<'EOF'
 dependencies {
   add("testImplementation"
-      , project(":sdk:testing"))
+      , project(":sdk:testing-android"))
 }
 EOF
 
@@ -4688,19 +4823,19 @@ EOF
 dependencies {
   testImplementation(project(
     ":sdk:kernel"
-  ).dependencies.project(":sdk:testing").project(":sdk:testing-android"))
+  ).dependencies.project(":core:testing").project(":sdk:testing-android"))
 }
 EOF
   self_test_one_file android/app/build.gradle "paren-less test dependency keeps its configuration on the next receiver" 0 "check-boundaries: OK" <<'EOF'
 dependencies {
   testImplementation project(':sdk:kernel')
-    .project(':sdk:testing')
+    .project(':sdk:testing-android')
 }
 EOF
   self_test_one_file android/app/build.gradle.kts "comma starts the next test dependency after a string argument" 0 "check-boundaries: OK" <<'EOF'
 dependencies {
   testImplementation("org.example:lib:1"
-    , project(":sdk:testing"))
+    , project(":sdk:testing-android"))
 }
 EOF
   self_test_one_file web/apps/portal/src/generic.ts "generic function return type followed by regex" 1 "import specifier" <<'EOF'
@@ -4931,63 +5066,63 @@ EOF
   self_test_one_file android/app/build.gradle.kts "a preceding dependency preserves direct test scope" 0 "check-boundaries: OK" <<'EOF'
 dependencies {
   implementation(project(":sdk:kernel"))
-  testImplementation(project(":sdk:testing"))
+  testImplementation(project(":sdk:testing-android"))
 }
 EOF
   self_test_one_file android/app/build.gradle.kts "string chains and invoked factory results keep test scope" 0 "check-boundaries: OK" <<'EOF'
 dependencies {
   testImplementation(
     "foo"
-      .let { project(":sdk:testing") }
+      .let { project(":sdk:testing-android") }
   )
-  testImplementation(factory("implementation").invoke(project(":sdk:testing")))
-  testImplementation(factory("implementation")(project(":sdk:testing")))
-  testImplementation(getFactory()("implementation")!!(project(":sdk:testing")))
-  testImplementation(factory!!("implementation"!!)(project(":sdk:testing")))
+  testImplementation(factory("implementation").invoke(project(":sdk:testing-android")))
+  testImplementation(factory("implementation")(project(":sdk:testing-android")))
+  testImplementation(getFactory()("implementation")!!(project(":sdk:testing-android")))
+  testImplementation(factory!!("implementation"!!)(project(":sdk:testing-android")))
 }
 EOF
   self_test_one_file android/app/build.gradle.kts "quoted Gradle argument and backtick modifier keep test scope" 0 "check-boundaries: OK" <<'EOF'
 dependencies {
-  testImplementation("implementation", `testFixtures`(project(":sdk:testing")))
+  testImplementation("implementation", `testFixtures`(project(":sdk:testing-android")))
 }
 EOF
   for receiver in '.parent' '.rootProject' '.parent.dependencies' '.also { }' \
     '.parent!!' '.parent?' '.apply { }' '.let { it }' \
     '.also { log(":sdk:kernel") }' $'\n      .dependencies\n      '; do
-    self_test_gradle_rejection gradle.kts "implementation(project(\":sdk:kernel\")$receiver.project(\":sdk:testing\"))"
+    self_test_gradle_rejection gradle.kts "implementation(project(\":sdk:kernel\")$receiver.project(\":sdk:testing-android\"))"
     self_test_one_file android/app/build.gradle.kts "test scope follows project receiver ${receiver//$'\n'/ }" 0 "check-boundaries: OK" <<EOF
 dependencies {
-  testImplementation(project(":sdk:kernel")$receiver.project(":sdk:testing"))
+  testImplementation(project(":sdk:kernel")$receiver.project(":sdk:testing-android"))
 }
 EOF
   done
   for receiver in 'parent!!' 'parent?' 'rootProject.childProjects["sdk"]!!'; do
-    self_test_gradle_rejection gradle.kts "implementation($receiver.project(\":sdk:testing\"))"
+    self_test_gradle_rejection gradle.kts "implementation($receiver.project(\":sdk:testing-android\"))"
   done
   self_test_one_file android/app/build.gradle.kts "nullable parent receivers preserve test scope" 0 "check-boundaries: OK" <<'EOF'
 dependencies {
-  testImplementation(parent!!.project(":sdk:testing"))
-  testImplementation(parent?.project(":sdk:testing"))
+  testImplementation(parent!!.project(":sdk:testing-android"))
+  testImplementation(parent?.project(":sdk:testing-android"))
 }
 EOF
   self_test_gradle_rejection gradle.kts 'implementation(
     project(":sdk:kernel").also {
       println("ok")
-    }.project(":sdk:testing")
+    }.project(":sdk:testing-android")
   )'
   self_test_one_file android/app/build.gradle.kts "test scope around a multiline scope function" 0 "check-boundaries: OK" <<'EOF'
 dependencies {
   testImplementation(
     project(":sdk:kernel").also {
       println("ok")
-    }.project(":sdk:testing")
+    }.project(":sdk:testing-android")
   )
 }
 EOF
   self_test_one_file android/app/build.gradle.kts "a separate receiver cannot inherit test scope" 1 "test-only sdk project" <<'EOF'
 dependencies {
   testImplementation(project(":sdk:kernel"))
-  implementation(parent.project(":sdk:testing"))
+  implementation(parent.project(":sdk:testing-android"))
 }
 EOF
   self_test_one_file web/apps/portal/tsconfig.json "multiline baseUrl with JSONC between tokens" 1 "tsconfig baseUrl" <<'EOF'
@@ -6452,7 +6587,7 @@ if [ "${#RS_EXTERN_FILES[@]}" -gt 0 ]; then
   while IFS= read -r msg; do
     [ -n "$msg" ] || continue
     violation "$msg"
-  done < <(awk '
+  done < <(LC_ALL=C awk '
     function record_c_fn(ln) {
       if (cur_file ~ /^sdk\//) {
         if (cur_file !~ /^sdk\/crates\/shared\/cabi\/presentation\//) {
@@ -6478,34 +6613,42 @@ if [ "${#RS_EXTERN_FILES[@]}" -gt 0 ]; then
       }
     }
 
-    function record_graphics_system(ln, callback) {
-      if (cur_file !~ /^graphics\// ||
-          cur_file ~ /^graphics\/crates\/android\/presentation\/src\/exports\// ||
-          cur_file ~ /^graphics\/android-cdylib\/src\//) return
-      if (debug_file) {
-        if (!callback) {
-          print cur_file ":" ln ": vk/debug.rs allows only private extern \"system\" functions gated by #[cfg(feature = \"debug-validation\")] ([forbidden_edges] graphics_exports)"
+    function record_graphics_system(ln, name) {
+      if (!graphics_file) return
+      sub(/^r#/, "", name)
+      if (system_fn && extern_abi == "\"system\"" && !attr_depth && name ~ /^[[:alpha:]_\200-\377][[:alnum:]_\200-\377]*$/) {
+        if (jni_file && name == "JNI_OnLoad" && item_public == 1 && item_unsafe && item_export && !seen_onload) {
+          seen_onload = 1
+          item_export = 0
+          return
         }
-      } else {
-        print cur_file ":" ln ": extern \"system\" outside graphics/crates/android/presentation/src/exports/, graphics/android-cdylib/src/, and the Vulkan validation callback site ([forbidden_edges] graphics_exports)"
+        if (native_file && !item_public && !item_export && name != "JNI_OnLoad") return
+        if (debug_file && debug_gate && item_unsafe && !item_public && !item_export && name == "debug_callback") return
       }
+      print cur_file ":" ln ": forbidden extern \"system\" item (only JNI_OnLoad, private registered natives and the gated debug_callback are allowed) ([forbidden_edges] graphics_exports)"
+    }
+
+    function finish_prefix() {
+      if (item_export)
+        print cur_file ":" item_export ": only JNI_OnLoad may have an export attribute ([forbidden_edges] graphics_exports)"
+      debug_gate = item_public = item_unsafe = item_export = 0
     }
 
     function finish_extern(token) {
       if (extern_abi ~ /^"system(-unwind)?"$/) {
-        # A bare function type has an opening parenthesis in place of a name.
-        record_graphics_system(extern_line, debug_fn && token != "(" && token != "")
+        record_graphics_system(extern_line, token)
       } else if (extern_abi == "" || extern_abi ~ /^"C(-unwind)?"$/) {
         if (token == "{") record_c_import(extern_line)
         else if (token == "fn" || (extern_abi != "" && cur_file ~ /^graphics\//)) record_c_fn(extern_line)
       }
       extern_line = 0
       extern_abi = ""
-      debug_fn = 0
+      system_fn = 0
     }
 
     function flush_rust_file(   i) {
       if (extern_line > 0) finish_extern("")
+      finish_prefix()
       if (cur_file ~ /^sdk\// && cur_file !~ /^sdk\/crates\/shared\/cabi\/presentation\// && has_export_attr) {
         for (i = 1; i <= n_c_lines; i++) {
           print cur_file ":" c_lines[i] ": extern \"C\" export outside shared-cabi-presentation ([forbidden_edges] extern_c_exports)"
@@ -6616,15 +6759,15 @@ if [ "${#RS_EXTERN_FILES[@]}" -gt 0 ]; then
     }
 
     # cfg_attr may attach an export attribute, including its Rust 2024 unsafe form.
-    function debug_export_attr(attr,   parts, count, i, token, depth, after_predicate, child) {
+    function graphics_export_attr(attr,   parts, count, i, token, depth, after_predicate, child) {
       if (attr ~ /^(no_mangle|export_name)( |$)/) return 1
-      if (attr ~ /^unsafe \( /) return debug_export_attr(substr(attr, length("unsafe ( ") + 1))
+      if (attr ~ /^unsafe \( /) return graphics_export_attr(substr(attr, length("unsafe ( ") + 1))
       if (attr !~ /^cfg_attr \( /) return 0
       count = split(attr, parts, " ")
       for (i = 3; i <= count; i++) {
         token = parts[i]
         if (depth == 0 && (token == "," || token == ")")) {
-          if (child != "" && debug_export_attr(child)) return 1
+          if (child != "" && graphics_export_attr(child)) return 1
           if (token == ")") break
           after_predicate = 1
           child = ""
@@ -6638,12 +6781,15 @@ if [ "${#RS_EXTERN_FILES[@]}" -gt 0 ]; then
     }
 
     # Consume attribute and restricted visibility tokens before reading item qualifiers.
-    function debug_prefix(token, ln) {
+    function graphics_prefix(token, ln) {
       if (attr_depth > 0) {
         if (token == "[") attr_depth++
         if (token == "]" && --attr_depth == 0) {
-          if (debug_export_attr(attr_text)) {
-            print cur_file ":" attr_line ": export attribute is forbidden in vk/debug.rs ([forbidden_edges] graphics_exports)"
+          if (graphics_export_attr(attr_text)) {
+            if (jni_file && !attr_inner && attr_text == "unsafe ( no_mangle )" && !item_export)
+              item_export = attr_line
+            else
+              print cur_file ":" attr_line ": only JNI_OnLoad may have an export attribute ([forbidden_edges] graphics_exports)"
           }
           if (!attr_inner && attr_text ~ /^cfg \( feature = "debug-validation"( ,)? \)$/) debug_gate = 1
           attr_line = 0
@@ -6669,38 +6815,42 @@ if [ "${#RS_EXTERN_FILES[@]}" -gt 0 ]; then
       if (visibility_start && token == "(") {
         visibility_start = 0
         visibility_scope = 1
+        item_public = 2
         return 1
       }
       visibility_start = (token == "pub")
-      if (visibility_start) debug_public = 1
+      if (visibility_start) item_public = 1
+      if (token == "unsafe") item_unsafe = 1
       return 0
     }
 
     function scan_rust_token(token, ln,   in_prefix) {
-      if (debug_file) in_prefix = debug_prefix(token, ln)
+      if (graphics_file) in_prefix = graphics_prefix(token, ln)
       if (extern_line > 0) {
         if (extern_abi == "" && token ~ /^"/) { extern_abi = token; return }
-        if (debug_candidate && extern_abi == "\"system\"" && token == "fn" && !debug_fn) {
-          debug_fn = 1
+        # Read through the name to distinguish a function from an import block or type.
+        if (graphics_file && extern_abi == "\"system\"" && token == "fn" && !system_fn) {
+          system_fn = 1
           return
         }
         finish_extern(token)
       }
       if (token == "extern") {
         extern_line = ln
-        debug_candidate = !in_prefix && debug_gate && !debug_public
-      }
-      if (!in_prefix && token !~ /^(pub|const|async|safe|unsafe)$/) debug_gate = debug_public = 0
+      } else if (!in_prefix && token !~ /^(pub|const|async|safe|unsafe)$/) finish_prefix()
     }
 
     FNR == 1 {
       if (cur_file != "") flush_rust_file()
       cur_file = FILENAME
+      graphics_file = (cur_file ~ /^graphics\//)
+      jni_file = (cur_file == "graphics/android-cdylib/src/jni_onload.rs")
+      native_file = (cur_file ~ /^graphics\/crates\/android\/presentation\/src\/exports\//)
       debug_file = (cur_file == "graphics/crates/vulkan/infrastructure/src/vk/debug.rs")
       inblock = instr = inraw = string_continues = 0
       has_export_attr = n_c_lines = extern_line = 0
       extern_abi = ""
-      debug_gate = debug_public = debug_fn = visibility_start = visibility_scope = attr_line = attr_depth = 0
+      seen_onload = system_fn = visibility_start = visibility_scope = attr_line = attr_depth = 0
       split("", c_lines)
     }
 
@@ -6712,8 +6862,9 @@ if [ "${#RS_EXTERN_FILES[@]}" -gt 0 ]; then
         }
       }
 
-      if (!debug_file && !extern_line && code !~ /extern/) next
-      while (match(code, /^[[:space:]]+|^(r#)?[[:alpha:]_][[:alnum:]_]*|^"[^"]*"|^./)) {
+      if (!graphics_file && !extern_line && code !~ /extern/) next
+      # Keep UTF-8 bytes with their identifier so a longer name cannot match an allowed prefix.
+      while (match(code, /^[[:space:]]+|^(r#)?[[:alpha:]_\200-\377][[:alnum:]_\200-\377]*|^"[^"]*"|^./)) {
         token = substr(code, 1, RLENGTH)
         code = substr(code, RLENGTH + 1)
         if (token !~ /^[[:space:]]/) scan_rust_token(token, FNR)
@@ -6750,15 +6901,13 @@ gradle_project_decls() {
     }
     # Drop every comment outside a quoted string, so a configuration followed by a note
     # ("implementation( // note") still reaches the pending rules (MF-4). A /* ... */ block
-    # is tracked across lines in in_block (V3-M1): each closed span is replaced by one space,
-    # several per line, the tail of a block that closes on this line is kept, and only text
-    # truly inside a comment is dropped. Blocks are read as non-nesting, which ends a nested
-    # Kotlin comment early and so can only expose text, never hide a declaration (fail closed).
+    # can span lines. Only Kotlin permits nested blocks. In both dialects a line
+    # comment marker inside a block is ordinary text, even on its closing line.
     # A triple-quoted string is tracked across lines in in_raw and emitted on each line as a
     # balanced single-line double-quoted string ("..."), so downstream single-quote scanners
     # stay synchronized across multi-line raw strings, embedded quotes, 4+-quote Kotlin closers,
     # and trailing backslashes while still preserving project(""":sdk:testing""") arguments.
-    function strip_comment(s,   i, n, c, nx, quote, out) {
+    function strip_comment(s,   i, n, c, nx, quote, out, size, name) {
       out = ""
       quote = ""
       n = length(s)
@@ -6766,10 +6915,12 @@ gradle_project_decls() {
       for (i = 1; i <= n; i++) {
         c = substr(s, i, 1)
         if (in_block) {
-          if (c == "*" && substr(s, i + 1, 1) == "/") {
-            in_block = 0
+          if (FILENAME ~ /\.kts$/ && substr(s, i, 2) == "/*") {
+            in_block++
             i++
-            out = out " "
+          } else if (substr(s, i, 2) == "*/") {
+            if (--in_block == 0) out = out " "
+            i++
           }
           continue
         }
@@ -6797,6 +6948,13 @@ gradle_project_decls() {
           }
           if (c == "\\" || c == "\"") out = out "\\" c
           else out = out c
+          continue
+        }
+        if (quote == "" && FILENAME ~ /\.kts$/ && c == "`" && (size = index(substr(s, i+1), "`"))) {
+          # An escaped name is one identifier, even when it contains comment delimiters.
+          name = substr(s, i+1, size-1)
+          out = out (name ~ /^[A-Za-z_][A-Za-z0-9_]*$/ ? name : "`" name "`")
+          i += size
           continue
         }
         if (quote == "" && (substr(s, i, 3) == "\"\"\"" || substr(s, i, 3) == "\047\047\047")) {
@@ -6874,11 +7032,11 @@ gradle_project_decls() {
       for (i = 1; i <= n; i++) {
         c = substr(s, i, 1)
         if (q != "") {
-          if (c == "\\") { i++; continue }
+          if (q != "`" && c == "\\") { i++; continue }
           if (c == q) q = ""
           continue
         }
-        if (c == "\"" || c == "\047") { q = c; continue }
+        if (c == "\"" || c == "\047" || c == "`") { q = c; continue }
         if (i < start_at) continue
         if (c == "p" && substr(s, i, 7) == "project") {
           rest = substr(s, i + 7)
@@ -6919,49 +7077,27 @@ gradle_project_decls() {
       }
       return 0
     }
-    # The quoted :project:path target of one project(...) call, or "" when no :... literal is found.
-    function project_arg(call,   inner, seg, q, i, n, c, start) {
-      inner = call
-      sub(/^[^(]*\(/, "", inner)
-      sub(/\)$/, "", inner)
-      # Named path argument: Kotlin path = ":..." or Groovy path: :...
-      if (match(inner, /(^|[^A-Za-z0-9_])path[[:space:]]*[:=][[:space:]]*":[^"]*"/)) {
-        seg = substr(inner, RSTART, RLENGTH)
-        match(seg, /":[^"]*"/)
-        return substr(seg, RSTART + 1, RLENGTH - 2)
-      }
-      if (match(inner, /(^|[^A-Za-z0-9_])path[[:space:]]*[:=][[:space:]]*\047:[^\047]*\047/)) {
-        seg = substr(inner, RSTART, RLENGTH)
-        match(seg, /\047:[^\047]*\047/)
-        return substr(seg, RSTART + 1, RLENGTH - 2)
-      }
-      # Map-entry form: Kotlin "path" to ":..." or Groovy "path": ":..."
-      if (match(inner, /("path"|\047path\047)([[:space:]]+to[[:space:]]+|[[:space:]]*:[[:space:]]*)(":[^"]*"|\047:[^\047]*\047)/)) {
-        seg = substr(inner, RSTART, RLENGTH)
-        if (match(seg, /":[^"]*"/)) return substr(seg, RSTART + 1, RLENGTH - 2)
-        if (match(seg, /\047:[^\047]*\047/)) return substr(seg, RSTART + 1, RLENGTH - 2)
-      }
-      # Fallback: first quoted literal starting with ":" (left-to-right across both quote styles).
-      n = length(inner)
+    # Positional, named and map arguments can all contain computed paths. Check
+    # every possible literal, including alternatives after the first valid path.
+    function emit_project_args(call, lineno, cfg,   i, n, c, q, start, value, found) {
+      n = length(call)
       for (i = 1; i <= n; i++) {
-        c = substr(inner, i, 1)
-        if (c == "\"" || c == "\047") {
+        c = substr(call, i, 1)
+        if (q != "") {
+          if (q != "`" && c == "\\") { i++; continue }
+          if (c != q) continue
+          value = substr(call, start, i - start)
+          if (q != "`" && substr(value, 1, 1) == ":") {
+            emit(lineno, cfg, value)
+            found = 1
+          }
+          q = ""
+        } else if (c == "\"" || c == "\047" || c == "`") {
           q = c
           start = i + 1
-          i++
-          while (i <= n) {
-            c = substr(inner, i, 1)
-            if (c == "\\") { i += 2; continue }
-            if (c == q) break
-            i++
-          }
-          if (i <= n) {
-            seg = substr(inner, start, i - start)
-            if (substr(seg, 1, 1) == ":") return seg
-          }
         }
       }
-      return ""
+      if (!found) emit(lineno, cfg, "")
     }
     # Count net unquoted parenthesis delta in a comment-stripped string.
     function paren_delta(s,   i, n, c, q, d) {
@@ -7969,8 +8105,7 @@ gradle_project_decls() {
         close_at = matching_close(open_text, 1)
         if (close_at == 0) return
         call = substr(open_text, 1, close_at)
-        proj = project_arg(call)
-        emit(open_line, project_cfg, proj)
+        emit_project_args(call, open_line, project_cfg)
         open = 0
         # The rest of the closing line (paired with blanked open_prefix) may close the outer
         # call and/or hold another project(...) or new multi-line configuration call.
@@ -8007,8 +8142,7 @@ gradle_project_decls() {
           return
         }
         call = substr(line, proj_open_paren, close_at - proj_open_paren + 1)
-        proj = project_arg(call)
-        emit(lineno, project_cfg, proj)
+        emit_project_args(call, lineno, project_cfg)
         prefix = prefix " "
         pos = close_at + 1
       }
@@ -8041,339 +8175,187 @@ GRADLE_SETTINGS="android/settings.gradle.kts"
 # Only a tracked settings file is configuration: an untracked copy in the working tree must
 # not add or remove a project.
 if is_tracked "$GRADLE_SETTINGS" && [ -f "$GRADLE_SETTINGS" ]; then
-  # N-7: one Kotlin-aware scan feeds both the literal include(...) projects and the
-  # moduleLayers map. The lexer keeps a stack of string frames ("...", """...""", '...')
-  # and ${ ... } interpolation frames with a brace depth, so a " inside ${...} never ends
-  # the enclosing string and literal text — including a literal nested in an interpolation —
-  # is never read as code. Comments (// and nested /* */) are blanked. Each line yields
-  # same-length views: `src` (comment-stripped, strings intact, for the map entries),
-  # `code` (string text blanked, for identifiers, calls and parentheses) and `top`
-  # (`code` with everything nested inside braces, parentheses or brackets also blanked,
-  # so only a top-level statement stays visible). A string after a run of n dollar
-  # signs ($$"..." or $$"""...""") interpolates only after n of them: a shorter run is
-  # literal text. A backticked identifier is one token: a plain name reads as that name
-  # and any other backticked text is blanked. An include keyword stays pending across
-  # blanks, comments and newlines until its (, and only the entries at the immediate
-  # level of a top-level moduleLayers mapOf(...) call expand.
-  # A live include(...) argument is printed as "L:<value>"; the moduleLayers-expanded
-  # :sdk:*:api projects are printed as "A:<project>" only when a live
-  # include(":sdk:$module:$layer") template call was seen. The scan is fail closed: text
-  # that is not real code never adds a project.
+  # Tokenize once so include, mapOf and listOf all use the same direct-argument
+  # rule. Strings stay atomic even across nested Kotlin interpolation frames.
   LC_ALL=C awk '
-    function spaces(k,   r) {
-        r = ""
-        while (k-- > 0) r = r " "
-        return r
-    }
-
-    function open_string(delim, dollars,   d0) {
-        d0 = sd
-        sd++
-        fk[sd] = "S"
-        fd[sd] = delim
-        fdol[sd] = dollars
-        fi[sd] = (delim == "\"" || delim == "\"\"\"") ? 1 : 0
-        farg[sd] = (in_inc && d0 == inc_frame)
-        ftext[sd] = ""
-        fmulti[sd] = 0
-    }
-
-    # The template shape of a string body: an interpolation run of the prefix count
-    # collapses to one dollar sign, and every literal dollar sign becomes a marker
-    # that no project path contains, so literal text never reads as a template.
-    function template_text(t, dollars, interpolates,   i, n, c, run, j, out, nextc, mark) {
-        n = length(t); out = ""; mark = sprintf("%c", 1)
-        i = 1
-        while (i <= n) {
-            c = substr(t, i, 1)
-            if (c != "$") { out = out c; i++; continue }
-            run = 0
-            while (substr(t, i + run, 1) == "$") run++
-            nextc = substr(t, i + run, 1)
-            if (interpolates && run >= dollars && (nextc == "{" || nextc ~ /[A-Za-z_]/)) {
-                for (j = dollars; j < run; j++) out = out mark
-                out = out "$"
-            } else {
-                for (j = 0; j < run; j++) out = out mark
-            }
-            i += run
+    function token(value) {
+        word[++count] = value
+        parent[count] = frame
+        if (value == "(" || value == "{" || value == "[") frame = count
+        else if (frame && (value == ")" || value == "}" || value == "]")) {
+            closing[frame] = count
+            frame = parent[frame]
         }
-        return out
     }
 
-    function is_top() {
-        return (top_brace == 0 && top_paren == 0 && top_bracket == 0)
+    # Only the exact interpolation prefix denotes a variable in a multi-dollar
+    # string. A shorter run is literal and a longer run adds a literal dollar.
+    function is_template(text, dollars,   prefix) {
+        while (dollars-- > 0) prefix = prefix "$"
+        gsub(/\{module\}/, "module", text)
+        gsub(/\{layer\}/, "layer", text)
+        return text == ":sdk:" prefix "module:" prefix "layer"
     }
 
-    function close_string(   d, t) {
-        d = sd
-        if (farg[d] && !fmulti[d]) {
-            t = ftext[d]
-            print "L:" t
-            if (template_text(t, fdol[d], fi[d]) == ":sdk:$module:$layer") saw = 1
-        }
-        sd--
-    }
-
-    function lex_line(s,   i, n, c, delim, nextc, out_s, out_c, out_t, d, run, bt, chunk, inner, shown) {
-        n = length(s)
-        out_s = ""; out_c = ""; out_t = ""
-        i = 1
-        while (i <= n) {
+    function lex_line(s,   i, c, pair, delim, size, name, dollars) {
+        for (i = 1; i <= length(s); i++) {
             c = substr(s, i, 1)
+            pair = substr(s, i, 2)
             if (in_block) {
-                if (c == "/" && substr(s, i + 1, 1) == "*") {
-                    in_block++
-                    out_s = out_s "  "; out_c = out_c "  "; out_t = out_t "  "
-                    i += 2
-                } else if (c == "*" && substr(s, i + 1, 1) == "/") {
-                    in_block--
-                    out_s = out_s "  "; out_c = out_c "  "; out_t = out_t "  "
-                    i += 2
-                } else {
-                    out_s = out_s " "; out_c = out_c " "; out_t = out_t " "
-                    i++
-                }
+                if (pair == "/*") { in_block++; i++ }
+                else if (pair == "*/") { in_block--; i++ }
                 continue
             }
-            if (sd > 0 && fk[sd] == "S") {
-                delim = fd[sd]
-                if (length(delim) > 1) {
-                    if (substr(s, i, 3) == delim) {
-                        if (delim == "\"\"\"") {
-                            while (substr(s, i, 4) == "\"\"\"\"") {
-                                out_s = out_s "\""; out_c = out_c " "; out_t = out_t " "
-                                ftext[sd] = ftext[sd] "\""
-                                i++
-                            }
-                        }
-                        out_s = out_s delim; out_c = out_c "   "; out_t = out_t "   "
-                        close_string()
-                        i += 3
-                        continue
+            if (sd && quote[sd] != "") {
+                delim = quote[sd]
+                if (length(delim) == 1 && c == "\\") { i++; continue }
+                if (substr(s, i, length(delim)) == delim) {
+                    if (delim == "\"\"\"") {
+                        while (substr(s, i, 4) == "\"\"\"\"") i++
                     }
-                } else if (c == delim) {
-                    out_s = out_s c; out_c = out_c " "; out_t = out_t " "
-                    close_string()
-                    i++
-                    continue
-                }
-                if (delim != "\"\"\"" && c == "\\") {
-                    nextc = substr(s, i + 1, 1)
-                    out_s = out_s c nextc
-                    out_c = out_c spaces(1 + length(nextc)); out_t = out_t spaces(1 + length(nextc))
-                    ftext[sd] = ftext[sd] c nextc
-                    i += 1 + length(nextc)
-                    continue
-                }
-                if (fi[sd] && c == "$") {
-                    run = 0
-                    while (substr(s, i + run, 1) == "$") run++
-                    if (run >= fdol[sd] && substr(s, i + run, 1) == "{") {
-                        chunk = substr(s, i, run + 1)
-                        out_s = out_s chunk
-                        out_c = out_c spaces(run + 1); out_t = out_t spaces(run + 1)
-                        ftext[sd] = ftext[sd] chunk
-                        sd++
-                        fk[sd] = "I"; fb[sd] = 1
-                        top_brace++
-                        i += run + 1
-                        continue
+                    if (sd == 1 && FNR == string_line && substr(delim, 1, 1) == "\"") {
+                        literal[count] = substr(s, string_start, i - string_start)
+                        template[count] = is_template(literal[count], threshold[sd])
+                    }
+                    i += length(delim) - 1
+                    sd--
+                } else if (c == "$" && substr(delim, 1, 1) == "\"") {
+                    dollars = 1
+                    while (substr(s, i + dollars, 1) == "$") dollars++
+                    i += dollars - 1
+                    if (dollars >= threshold[sd] && substr(s, i+1, 1) == "{") {
+                        quote[++sd] = ""
+                        braces[sd] = 1
+                        i++
                     }
                 }
-                out_s = out_s c; out_c = out_c " "; out_t = out_t " "
-                ftext[sd] = ftext[sd] c
-                i++
                 continue
             }
-            if (inc_pending && c != "(" && c !~ /[[:space:]]/ && \
-                !(c == "/" && (substr(s, i + 1, 1) == "/" || substr(s, i + 1, 1) == "*"))) {
-                inc_pending = 0
-            }
-            if (c == "/" && substr(s, i + 1, 1) == "/") {
-                out_s = out_s spaces(n - i + 1)
-                out_c = out_c spaces(n - i + 1); out_t = out_t spaces(n - i + 1)
-                break
-            }
-            if (c == "/" && substr(s, i + 1, 1) == "*") {
-                in_block = 1
-                out_s = out_s "  "; out_c = out_c "  "; out_t = out_t "  "
-                i += 2
-                continue
-            }
+            if (pair == "//") break
+            if (pair == "/*") { in_block = 1; i++; continue }
+            if (c ~ /[[:space:]]/) continue
             if (c == "`") {
-                bt = index(substr(s, i + 1), "`")
-                chunk = (bt > 0) ? substr(s, i, bt + 1) : substr(s, i)
-                inner = (bt > 0) ? substr(s, i + 1, bt - 1) : substr(s, i + 1)
-                # One token in every view, at the same length: a plain name reads as
-                # that name, and any other backticked text is blanked so the words,
-                # brackets and quotes inside it are never code.
-                if (bt > 0 && inner ~ /^[A-Za-z_][A-Za-z0-9_]*$/) shown = inner spaces(2)
-                else if (bt > 0) shown = "`" spaces(length(inner)) "`"
-                else shown = "`" spaces(length(chunk) - 1)
-                out_s = out_s shown; out_c = out_c shown
-                out_t = out_t (is_top() ? shown : spaces(length(chunk)))
-                for (d = sd; d > 0; d--) if (fk[d] == "S") break
-                if (d > 0) ftext[d] = ftext[d] chunk
-                if (bt > 0 && inner == "include" && !in_inc && !inc_pending) inc_pending = 1
-                i += length(chunk)
+                size = index(substr(s, i+1), "`")
+                if (!size) break
+                name = substr(s, i+1, size-1)
+                if (!sd) token(name ~ /^[A-Za-z_][A-Za-z0-9_]*$/ ? name : "`")
+                i += size
                 continue
+            }
+            dollars = 0
+            if (c == "$") {
+                while (substr(s, i + dollars, 1) == "$") dollars++
+                if (substr(s, i + dollars, 1) == "\"") { i += dollars; c = "\"" }
             }
             if (c == "\"" || c == "\047") {
-                delim = c
-                if (substr(s, i, 3) == "\"\"\"" || substr(s, i, 3) == "\047\047\047") delim = substr(s, i, 3)
-                run = 0
-                while (i - run > 1 && substr(s, i - run - 1, 1) == "$") run++
-                out_s = out_s delim
-                out_c = out_c spaces(length(delim)); out_t = out_t spaces(length(delim))
-                open_string(delim, (run > 0) ? run : 1)
-                i += length(delim)
-                continue
-            }
-            if (!in_inc && !inc_pending && substr(s, i, 7) == "include" && \
-                (i == 1 || substr(s, i - 1, 1) !~ /[A-Za-z0-9_]/) && \
-                substr(s, i + 7, 1) !~ /[A-Za-z0-9_]/) {
-                out_s = out_s "include"; out_c = out_c "include"
-                out_t = out_t (is_top() ? "include" : spaces(7))
-                for (d = sd; d > 0; d--) if (fk[d] == "S") break
-                if (d > 0) ftext[d] = ftext[d] "include"
-                inc_pending = 1
-                i += 7
-                continue
-            }
-            out_s = out_s c; out_c = out_c c
-            out_t = out_t (is_top() ? c : " ")
-            for (d = sd; d > 0; d--) if (fk[d] == "S") break
-            if (d > 0) ftext[d] = ftext[d] c
-            if (inc_pending && c == "(") {
-                in_inc = 1; inc_depth = 0; inc_frame = sd; inc_pending = 0
-            }
-            if (in_inc) {
-                if (c == "(") inc_depth++
-                else if (c == ")") {
-                    inc_depth--
-                    if (inc_depth == 0) in_inc = 0
+                delim = (substr(s, i, 3) == "\"\"\"" ? "\"\"\"" : c)
+                if (!sd) {
+                    token(c)
+                    string_line = FNR
+                    string_start = i + length(delim)
                 }
-            }
-            if (c == "{") top_brace++
-            else if (c == "}" && top_brace > 0) top_brace--
-            if (c == "(") top_paren++
-            else if (c == ")" && top_paren > 0) top_paren--
-            if (c == "[") top_bracket++
-            else if (c == "]" && top_bracket > 0) top_bracket--
-            if (sd > 0 && fk[sd] == "I") {
-                if (c == "{") fb[sd]++
-                else if (c == "}") {
-                    fb[sd]--
-                    if (fb[sd] == 0) sd--
-                }
-            }
-            i++
+                quote[++sd] = delim
+                threshold[sd] = dollars ? dollars : 1
+                i += length(delim) - 1
+            } else if (sd) {
+                if (c == "{") braces[sd]++
+                else if (c == "}" && --braces[sd] == 0) sd--
+            } else if (match(substr(s, i), /^[A-Za-z0-9_]+/)) {
+                token(substr(s, i, RLENGTH))
+                i += RLENGTH - 1
+            } else token(c)
         }
-        LEX_SRC = out_s
-        LEX_CODE = out_c
-        LEX_TOP = out_t
-        for (d = 1; d <= sd; d++)
-            if (fk[d] == "S") fmulti[d] = 1
     }
 
-    function matching_paren(s, open_at,   i, n, d, c) {
-        n = length(s); d = 0
-        for (i = open_at; i <= n; i++) {
-            c = substr(s, i, 1)
-            if (c == "(") d++
-            else if (c == ")") {
-                d--
-                if (d == 0) return i
-            }
+    # Skip a single balanced type argument list, never a delegate or declaration.
+    function after_types(i,   depth) {
+        if (word[i] != "<") return i
+        for (; i <= count; i++) {
+            if (word[i] == "<") depth++
+            else if (word[i] == ">") {
+                if (--depth == 0) return i+1
+            } else if (word[i] ~ /^(val|var|by)$/ || word[i] !~ /^([A-Za-z0-9_]+|[.,?*])$/) break
         }
         return 0
     }
 
-    # Only the strings at the immediate level of a listOf(...) call are its layers:
-    # the code view (strings blanked, same offsets) carries the nesting depths, so a
-    # string inside a nested call or block never counts as a layer of this entry.
-    function emit_layers(text, code, mod,   i, n, c, pd, bd, kd, rest, layer) {
-        n = length(text); pd = 0; bd = 0; kd = 0; i = 1
-        while (i <= n) {
-            if (substr(text, i, 1) == "\"") {
-                rest = substr(text, i)
-                if (match(rest, /^"[^"]+"/)) {
-                    layer = substr(rest, 2, RLENGTH - 2)
-                    if (pd == 0 && bd == 0 && kd == 0 && layer == "api")
-                        expanded[++n_expanded] = ":sdk:" mod ":api"
-                    i += RLENGTH
-                    continue
-                }
-            }
-            c = substr(code, i, 1)
-            if (c == "(") pd++
-            else if (c == ")" && pd > 0) pd--
-            else if (c == "{") bd++
-            else if (c == "}" && bd > 0) bd--
-            else if (c == "[") kd++
-            else if (c == "]" && kd > 0) kd--
+    function map_initializer(i) {
+        if (word[i] == ":") {
             i++
+            while (word[i+1] == ".") i += 2
+            if (word[i] !~ /^[A-Za-z_][A-Za-z0-9_]*$/) return 0
+            i = after_types(i+1)
+        }
+        if (word[i] != "=" || word[i+1] != "mapOf") return 0
+        i = after_types(i+2)
+        if (word[i] != "(" || !closing[i]) return 0
+        # A chained call or map addition/subtraction can change the effective entries.
+        return word[closing[i]+1] ~ /^[.?+-]$/ ? 0 : i
+    }
+
+    # Return the comma or closing parenthesis after one complete expression.
+    function arg_end(i, stop) {
+        while (i < stop && word[i] != ",") i = closing[i] ? closing[i]+1 : i+1
+        return i
+    }
+
+    function lists_api(open_at, stop,   i, end_at) {
+        if (word[open_at] != "(" || closing[open_at] != stop-1) return 0
+        for (i = open_at+1; i < stop-1; i = end_at+1) {
+            end_at = arg_end(i, stop-1)
+            if (end_at == i+1 && literal[i] == "api") return 1
+        }
+        return 0
+    }
+
+    function read_layers(open_at,   i, end_at, key) {
+        for (i = open_at+1; i < closing[open_at]; i = end_at+1) {
+            end_at = arg_end(i, closing[open_at])
+            key = literal[i]
+            if (key == "" || word[i+1] != "to") continue
+            # mapOf keeps the last value for a duplicate key, even when that
+            # value no longer contains a directly listed public layer.
+            public_api[key] = (word[i+2] == "listOf" && lists_api(after_types(i+3), end_at))
         }
     }
 
-    # Only the entries at the immediate level of the initializer mapOf(...) call are
-    # its entries. A map written inside a nested block, call or index in the same
-    # initializer sits below that level and never expands.
-    function extract_entries(text, code,   i, n, c, pd, bd, kd, rest, crest, key, mlen, open_at, close_at) {
-        n = length(text); pd = 0; bd = 0; kd = 0; i = 1
-        while (i <= n) {
-            if (pd == 0 && bd == 0 && kd == 0 && substr(text, i, 1) == "\"") {
-                rest = substr(text, i)
-                if (match(rest, /^"[^"]*"[[:space:]]*to[[:space:]]*listOf[[:space:]]*\(/)) {
-                    mlen = RLENGTH
-                    key = substr(rest, 1, mlen)
-                    sub(/^"/, "", key)
-                    sub(/".*$/, "", key)
-                    open_at = mlen
-                    crest = substr(code, i)
-                    close_at = matching_paren(crest, open_at)
-                    if (close_at == 0) break
-                    emit_layers(substr(rest, open_at + 1, close_at - open_at - 1), \
-                        substr(crest, open_at + 1, close_at - open_at - 1), key)
-                    i += close_at
-                    continue
-                }
-                if (match(rest, /^"[^"]*"/)) { i += RLENGTH; continue }
+    function for_each(brace, receiver) {
+        return word[brace] == "{" && word[brace-1] == "forEach" && word[brace-2] == "." && \
+               word[brace-3] == receiver && word[brace-4] != "."
+    }
+
+    # Follow the two loop bindings so an unrelated list cannot supply the layers.
+    function expands_modules(inner,   outer) {
+        outer = parent[inner]
+        return !parent[outer] && for_each(outer, "moduleLayers") && \
+               word[outer+1] == "(" && word[outer+2] == "module" && word[outer+3] == "," && \
+               for_each(inner, word[outer+4]) && word[inner+1] == "layer"
+    }
+
+    function read_include(open_at,   i, end_at, key) {
+        for (i = open_at+1; i < closing[open_at]; i = end_at+1) {
+            end_at = arg_end(i, closing[open_at])
+            if (end_at != i+1 || literal[i] == "") continue
+            if (!template[i]) {
+                print "L:" literal[i]
+                continue
             }
-            c = substr(code, i, 1)
-            if (c == "(") pd++
-            else if (c == ")" && pd > 0) pd--
-            else if (c == "{") bd++
-            else if (c == "}" && bd > 0) bd--
-            else if (c == "[") kd++
-            else if (c == "]" && kd > 0) kd--
-            i++
+            if (!expands_modules(parent[open_at])) continue
+            for (key in public_api)
+                if (public_api[key]) print "A::sdk:" key ":api"
         }
     }
 
-    BEGIN {
-        in_block = 0; sd = 0; in_inc = 0; inc_depth = 0; inc_frame = 0; inc_pending = 0
-        top_brace = 0; top_paren = 0; top_bracket = 0
-        saw = 0; n_expanded = 0; code_all = ""; src_all = ""; top_all = ""
-    }
-
-    {
-        lex_line($0)
-        code_all = code_all LEX_CODE "\n"
-        src_all = src_all LEX_SRC "\n"
-        top_all = top_all LEX_TOP "\n"
-    }
+    { lex_line($0) }
 
     END {
-        if (match(top_all, /(^|[^A-Za-z0-9_])(val|var)[[:space:]]+moduleLayers([[:space:]]*:[^=:]*)?[[:space:]]*=[[:space:]]*mapOf[[:space:]]*\(/)) {
-            open_at = RSTART + RLENGTH - 1
-            close_at = matching_paren(code_all, open_at)
-            if (close_at > 0) extract_entries(substr(src_all, open_at + 1, close_at - open_at - 1), \
-                substr(code_all, open_at + 1, close_at - open_at - 1))
+        for (at = 1; at <= count; at++) {
+            if (!parent[at] && word[at] ~ /^(val|var)$/ && word[at+1] == "moduleLayers") {
+                initializer = map_initializer(at+2)
+                if (initializer) read_layers(initializer)
+            }
+            if (word[at] == "include" && word[at+1] == "(") read_include(at+1)
         }
-        if (saw)
-            for (k = 1; k <= n_expanded; k++) print "A:" expanded[k]
     }
   ' "$GRADLE_SETTINGS" > "$TMP/gradle_scan"
 fi
@@ -8583,7 +8565,9 @@ while IFS=$'\t' read -r src_proj file; do
           case "$src_proj" in
             :baselineprofile|:sdk:testing|:sdk:testing-android) ;;
             *)
-              if [ "$is_test" -ne 1 ]; then
+              if [ "$proj" = ":sdk:testing" ] && { [ "$src_target" = "kotlin-app" ] || [ "$src_target" = "wear-app" ]; }; then
+                violation "$file:$lineno: $proj is a test-only sdk project reserved for SDK tests, use :sdk:testing-android in $src_proj tests"
+              elif [ "$is_test" -ne 1 ]; then
                 if [ "$proj" = ":sdk:testing-android" ] && [ "$cfg" = "api" ] &&
                    { [ "$file" = "android/core/testing/build.gradle.kts" ] ||
                      [ "$file" = "android/core/testing/build.gradle" ] ||
@@ -8649,6 +8633,18 @@ while IFS=$'\t' read -r src_proj file; do
           fi
           if [ "$proj" = ":sdk:shared:ffi:infrastructure" ] && [ "$src_proj" != ":sdk:shared:core:infrastructure" ]; then
             violation "$file:$lineno: only :sdk:shared:core:infrastructure may depend on :sdk:shared:ffi:infrastructure ($src_proj; S-68)"
+          fi
+          if [ "$proj" = ":sdk:shared:keystore:infrastructure" ] && [ "$src_proj" != ":sdk:runtime" ]; then
+            violation "$file:$lineno: only :sdk:runtime may depend on :sdk:shared:keystore:infrastructure ($src_proj)"
+          fi
+          # A feature API has a narrower set of peers than the general layer matrix.
+          if [[ "$src_proj" =~ ^:sdk:[^:]+:api$ ]]; then
+            case "$proj" in
+              "${src_proj%:api}:application"|:sdk:shared:common:api|:sdk:shared:core:application|:sdk:shared:observability:application) ;;
+              :sdk:*:api|:sdk:*:application)
+                violation "$file:$lineno: $src_proj may not depend on $proj"
+                ;;
+            esac
           fi
           if [ "$proj" = ":sdk:fixture" ]; then
             violation "$file:$lineno: $src_proj may never depend on :sdk:fixture (S-68)"
@@ -8727,8 +8723,6 @@ while IFS=$'\t' read -r src_proj file; do
               fi
               if [ "$proj" = ":sdk:runtime" ]; then
                 violation "$file:$lineno: $src_proj -> :sdk:runtime is forbidden (composition root cannot be imported by layers; S-68)"
-              elif [ "$proj" = ":sdk:shared:keystore:infrastructure" ]; then
-                violation "$file:$lineno: only :sdk:runtime may depend on :sdk:shared:keystore:infrastructure ($src_proj; S-68)"
               elif [ "$proj" = ":sdk:shared:core:infrastructure" ] && [ "$src_proj" != ":sdk:shared:core:infrastructure" ]; then
                 violation "$file:$lineno: only :sdk:runtime may depend on :sdk:shared:core:infrastructure ($src_proj; S-68)"
               elif [ "$proj" = ":sdk:shared:observability:domain" ] && [ "$src_sdk_layer" = "domain" ]; then

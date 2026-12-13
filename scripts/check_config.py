@@ -50,7 +50,8 @@ The checks are the ones `stack/_blueprints/GENERATION.md` section 7 defines:
                    reports "no product vocabulary: skipped"
   manifest         product/product.toml parses; every module row names a target in [targets]
                    active, a phase (1 or 2), at least one known feature id and layers that exist
-                   in that target's folder-structures; every phase-1 feature has a module;
+                   in that target's folder-structures. Phase-1 modules implement only phase-1
+                   features and together cover every phase-1 feature.
                    (name, target) is unique; [targets] active names only active registry rows
                    and always _cross_target; every target it names has a module row or an
                    exemption row with a reason; a registry target it does not name is skipped;
@@ -1780,7 +1781,11 @@ def identity_words(ctx, result):
         value = project.get(key)
         if usable(value):
             url = value.strip() if "://" in value else "https://" + value.strip()
-            host = urlparse(url).hostname
+            try:
+                host = urlparse(url).hostname
+            except ValueError:
+                result.failures.append("config/project.toml: [project] %s is not a valid URL" % key)
+                continue
             if host:
                 words.append((host, "config/project.toml %s host" % key))
     return words
@@ -3747,24 +3752,34 @@ def prose_product_paths(ctx, result):
 
 
 def manifest_feature_scope(ctx, result):
-    """(feature id set, phase-1 list) from the product feature lock; a missing piece is a failure."""
+    """Return the known ids, required phase-1 list and features deferred until phase 2."""
     data = ctx.toml.get(ctx.path(FEATURE_SCOPE_FILE))
     if not isinstance(data, dict):
         result.failures.append("%s: missing or does not parse" % FEATURE_SCOPE_FILE)
-        return set(), None
+        return set(), None, set()
     features = data.get("features")
     ids = set()
+    deferred = set()
     if isinstance(features, list):
         for row in features:
             if isinstance(row, dict) and isinstance(row.get("id"), str):
                 ids.add(row["id"])
+                if row.get("phase") == 2:
+                    deferred.add(row["id"])
     if not ids:
         result.failures.append("%s: no [[features]] id rows" % FEATURE_SCOPE_FILE)
     phases = data.get("phases")
     phase_1 = str_list(phases.get("phase_1")) if isinstance(phases, dict) else None
     if phase_1 is None:
         result.failures.append("%s: [phases] phase_1 is not a list of feature ids" % FEATURE_SCOPE_FILE)
-    return ids, phase_1
+    else:
+        # A split feature can have a part in each phase. Its current part still needs
+        # an entry in phase_1, even when the optional phase_2 list is absent.
+        deferred.update(ids.difference(phase_1))
+        phase_2 = str_list(phases.get("phase_2")) or []
+        split = str_list(phases.get("split")) or []
+        deferred.update(set(phase_2).difference(split))
+    return ids, phase_1, deferred
 
 
 def check_manifest(ctx):
@@ -3820,7 +3835,7 @@ def check_manifest(ctx):
         result.summary = plural(len(result.failures), "manifest problem")
         return result
 
-    feature_ids, phase_1 = manifest_feature_scope(ctx, result)
+    feature_ids, phase_1, deferred = manifest_feature_scope(ctx, result)
     layer_cache = {}
     seen = {}
     covered = set()
@@ -3866,6 +3881,11 @@ def check_manifest(ctx):
             elif feature_ids and value not in feature_ids:
                 result.failures.append(
                     "%s: feature id %r is not in %s" % (label, value, FEATURE_SCOPE_FILE)
+                )
+            elif phase == 1 and value in deferred:
+                result.failures.append(
+                    "%s: %s: phase-1 module references phase-2 feature %r in %s"
+                    % (MANIFEST_FILE, label, value, FEATURE_SCOPE_FILE)
                 )
             elif phase == 1:
                 # A phase-2 row is recorded only; it never covers a phase-1 feature.
