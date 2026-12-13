@@ -29,11 +29,11 @@ data_dir = "{PROJECT}_DATA_DIR is the absolute path to a writable, app-private d
 language_default = "language_tag is a required BCP-47 tag (CoreConfigRecord's LanguageTag), so an empty view is refused by core_new. When {PROJECT}_LANGUAGE_TAG is absent, main points the view at the static text \"<market.default_locale>\", which the generator expands to product/contracts/market.toml [market] default_locale, so the default environment creates the core. No locale tag is typed into this template (S-51)."
 create = "{c_prefix}_core_new(&config, &core)"
 callbacks = "a table with on_event and a read_screen stub and the host record as user_data; the other members NULL"
-host_record = "typedef struct host_state_t: a mutex, a condition variable and one completion slot (correlation id, status, result length, a has_completion flag). It is prepared before set_callbacks, touched only under its lock, and destroyed only after {c_prefix}_core_free has returned, because free waits for every admitted callback"
+host_record = "typedef struct host_state_t: a mutex, a condition variable and one completion slot (correlation id, status, result length, its arrival timestamp on the deadline's clock, a has_completion flag and a completion_clock_ok flag). It is prepared before set_callbacks, touched only under its lock, and destroyed only after {c_prefix}_core_free has returned, because free waits for every admitted callback"
 loan = "create_task with a synthetic print-book loan request JSON (kind print_book, title Book loan, a GBP amount and the placeholder member card number <CARD_1>), then id_to_string on the returned correlation id, whose failure is reported and exits 1; on_event records the one OPERATION_COMPLETED in the host record and main prints its status and result length"
-wait = "the one completion event arrives on an sdk thread, possibly before create_task has returned; on_event records it under the lock and signals. main waits on the condition variable until a completion is recorded or HOST_WAIT_SECONDS have passed on the monotonic clock (on Windows, the UTC clock of C11 <threads.h>), never in a busy loop and never on stdin."
+wait = "the one completion event arrives on an sdk thread, possibly before create_task has returned; on_event records it and its arrival timestamp under the lock, on the same clock as the deadline, and signals. main waits on the condition variable until a completion is recorded or HOST_WAIT_SECONDS have passed on the monotonic clock (on Windows, the UTC clock of C11 <threads.h>), never in a busy loop and never on stdin. A recorded completion is accepted only when its arrival is at or before the deadline, so a callback that wins the lock only after the timed wait has run out is rejected even though has_completion is set before main reacquires the lock."
 sync_failure = "Immediately read last_error_detail on the failing thread. Report the numeric status, its static status text and the registry code when available, then release both detail buffers."
-success = "exit 0 needs all three: a completion arrived before the deadline, its correlation id equals the one create_task returned, and its status is {C_PREFIX}_STATUS_OK; every call main checks, id_to_string and shutdown included, must also answer OK. A timeout, another operation's id, a failed operation, a failed id conversion and a failed shutdown each exit 1."
+success = "exit 0 needs all three: a completion whose recorded arrival is at or before the deadline, its correlation id equals the one create_task returned, and its status is {C_PREFIX}_STATUS_OK; every call main checks, id_to_string and shutdown included, must also answer OK. A timeout, a completion recorded after the deadline, another operation's id, a failed operation, a failed id conversion and a failed shutdown each exit 1."
 synchronisation = "<pthread.h> and <unistd.h> on a POSIX host and C11 <threads.h> on Windows, behind one #if defined(_WIN32). The deadline is monotonic wherever the platform allows it: a POSIX host other than Apple needs the Clock Selection option (_POSIX_CLOCK_SELECTION > 0 from <unistd.h>, else the build stops with #error), creates the condition variable with pthread_condattr_setclock(CLOCK_MONOTONIC) and waits with pthread_cond_timedwait for an absolute deadline from clock_gettime(CLOCK_MONOTONIC); Apple, which has no pthread_condattr_setclock, waits with pthread_cond_timedwait_relative_np for what is left of a CLOCK_MONOTONIC deadline; Windows waits with cnd_timedwait for a deadline from timespec_get(TIME_UTC), the one clock C11 <threads.h> accepts, so only there can a wall-clock step move it. c/CMakeLists.txt compiles the example with _POSIX_C_SOURCE=200809L on a Unix host other than Apple, so a strict C11 build with glibc declares the POSIX calls. The example creates no thread: the only second thread is the sdk's."
 cleanup_label = "cleanup: buf_free every buffer, check shutdown's status (a failure is reported and sets exit_code to 1, and the cleanup goes on), free the handle, then destroy the host record, return exit_code"
 
@@ -44,14 +44,14 @@ no_must_use = "every status is checked with an if or a comparison; the example n
 single_exit = "one exit_code variable, set on each failure, returned after cleanup"
 
 [fields]
-host_state = ["lock: the mutex guarding every field below it", "completed: the condition variable on_event signals", "completion_id: {c_prefix}_id_t, the id of the recorded completion", "result_len: size_t, the byte count of its result view", "completion_status: {c_prefix}_status_t, its status", "has_completion: int, 1 once a completion is recorded"]
+host_state = ["lock: the mutex guarding every field below it", "completed: the condition variable on_event signals", "completion_id: {c_prefix}_id_t, the id of the recorded completion", "completion_arrival: struct timespec, when on_event recorded it, on the deadline's clock", "result_len: size_t, the byte count of its result view", "completion_status: {c_prefix}_status_t, its status", "has_completion: int, 1 once a completion is recorded", "completion_clock_ok: int, 1 when the arrival timestamp was read successfully"]
 
 [functions]
 main = "Runs the demonstration and returns 0 or 1."
-on_event = "The report-only callback: copies the one OPERATION_COMPLETED event's correlation id, status and result length into the host record under its lock and signals main; it prints nothing and keeps no pointer into the event."
+on_event = "The report-only callback: copies the one OPERATION_COMPLETED event's correlation id, status and result length into the host record under its lock, stamps its arrival there on the deadline's clock and signals main; it prints nothing and keeps no pointer into the event."
 host_state_init = "Zeroes the completion slot and creates the mutex and the condition variable, on a POSIX host other than Apple with a CLOCK_MONOTONIC clock attribute; returns 0 or -1."
 host_state_destroy = "Destroys the two synchronisation objects; called only after {c_prefix}_core_free returned."
-wait_for_completion = "Waits under the lock until a completion is recorded or the monotonic deadline passes (UTC on Windows), then returns 0 only for the matching id with status OK."
+wait_for_completion = "Waits under the lock until a completion is recorded or the monotonic deadline passes (UTC on Windows), then returns 0 only for the matching id with status OK whose recorded arrival is at or before that deadline; a completion stamped after it is a timeout."
 read_screen = "The request/response stub: answers UNSUPPORTED, which the core reports as a missing capability."
 read_env = "A static helper that copies one {PROJECT}_* environment variable into caller-owned stack storage at once: getenv_s on MSVC (where /WX makes getenv C4996) and getenv plus an immediate copy elsewhere, so no later lookup can overwrite the value (C11 7.22.4.6)."
 hex_nibble = "A static helper that converts one hex digit to 0..15, or -1; it never reads past the string."
@@ -110,7 +110,8 @@ output_example = '''/**
  * 6. Print the correlation id through {c_prefix}_id_to_string (a non-OK status is printed and
  *    exits 1), then wait on this thread, up to HOST_WAIT_SECONDS, for the completion on_event
  *    records; it may already have arrived.
- * 7. Succeed only when the recorded correlation id equals the returned one and its status is OK.
+ * 7. Succeed only when the recorded correlation id equals the returned one, its status is OK and
+ *    its recorded arrival is at or before the deadline.
  * 8. Check shutdown's status (a non-OK status is printed and exits 1), free the handle and buffer
  *    on every path, and retire the host record only after free has returned; exit 0 on success.
  *
@@ -194,9 +195,11 @@ enum {
  * - lock: the mutex that guards every field below it
  * - completed: signalled when on_event records a completion
  * - completion_id: the correlation id of the recorded completion
+ * - completion_arrival: when on_event recorded it, on the same clock as the wait deadline
  * - result_len: the byte count of its result view; the bytes themselves are never kept
  * - completion_status: the status of the recorded completion
  * - has_completion: 1 once a completion is recorded, 0 before
+ * - completion_clock_ok: 1 when completion_arrival was read successfully, 0 before or on failure
  * @note Ownership: Main allocates and prepares the record before set_callbacks and retires it
  * only after {c_prefix}_core_free returns.
  * @note Invariants: Every field after lock is accessed only while lock is held. has_completion is
@@ -220,9 +223,11 @@ typedef struct host_state_t {
     pthread_cond_t completed;
 #endif
     {c_prefix}_id_t completion_id;
+    struct timespec completion_arrival;
     size_t result_len;
     {c_prefix}_status_t completion_status;
     int has_completion;
+    int completion_clock_ok;
 } host_state_t;
 
 /**
@@ -262,9 +267,12 @@ static int host_state_init(host_state_t *state) {
 #endif
 
     memset(&state->completion_id, 0, sizeof state->completion_id);
+    state->completion_arrival.tv_sec = 0;
+    state->completion_arrival.tv_nsec = 0;
     state->result_len = 0U;
     state->completion_status = {C_PREFIX}_STATUS_INTERNAL;
     state->has_completion = 0;
+    state->completion_clock_ok = 0;
 #if defined(_WIN32)
     if (mtx_init(&state->lock, mtx_plain) != thrd_success) {
         return -1;
@@ -344,9 +352,11 @@ static void host_state_destroy(host_state_t *state) {
  * @brief Records the one completion event in the host record and wakes main.
  *
  * Ignores every ordinary event. For an OPERATION_COMPLETED event it copies the correlation id,
- * the status and the result byte count into the host record under the lock and signals main. It
+ * the status and the result byte count into the host record under the lock, stamps the arrival
+ * there on the deadline's clock (CLOCK_MONOTONIC, or TIME_UTC on Windows) and signals main. It
  * records a completion that arrives before {c_prefix}_core_create_task has returned just the same,
- * so main never misses an early one; main decides later whether the id is the one it was given.
+ * so main never misses an early one; main decides later whether the id is the one it was given
+ * and whether the stamp is at or before its deadline.
  *
  * @param[in] user_data  The host record installed with the callbacks table.
  * @param[in] event      A library-owned event, valid until this call returns.
@@ -388,6 +398,14 @@ static void {C_PREFIX}_CALL on_event(void *user_data, const {c_prefix}_agent_eve
         state->completion_id = event->correlation_id;
         state->completion_status = event->status;
         state->result_len = event->result.len;
+        // Stamp the arrival under the lock, on the deadline's clock, before has_completion is set.
+#if defined(_WIN32)
+        state->completion_clock_ok =
+            timespec_get(&state->completion_arrival, TIME_UTC) == TIME_UTC;
+#else
+        state->completion_clock_ok =
+            clock_gettime(CLOCK_MONOTONIC, &state->completion_arrival) == 0;
+#endif
         state->has_completion = 1;
     }
 #if defined(_WIN32)
@@ -404,17 +422,22 @@ static void {C_PREFIX}_CALL on_event(void *user_data, const {c_prefix}_agent_eve
  *
  * Holds the lock, returns at once when on_event has already recorded a completion, and otherwise
  * sleeps on the condition variable until one arrives or the deadline passes. It then judges the
- * recorded event: success needs the correlation id that {c_prefix}_core_create_task returned and
- * the status OK. A timeout, another operation's id and a failed operation are all failures. The
- * deadline is on CLOCK_MONOTONIC on POSIX and Apple hosts; on Windows it is on TIME_UTC, the one
- * clock C11 <threads.h> accepts.
+ * recorded event: success needs an arrival stamp at or before the deadline, the correlation id
+ * that {c_prefix}_core_create_task returned and the status OK. The stamp is judged, not only
+ * has_completion, because a callback can win the lock after the timed wait has run out and set
+ * has_completion before this thread reacquires it; such a late completion is a timeout. A
+ * completion whose stamp could not be read is never in time. Another operation's id and a failed
+ * operation are failures too. The deadline is on CLOCK_MONOTONIC on POSIX and Apple hosts; on
+ * Windows it is on TIME_UTC, the one clock C11 <threads.h> accepts, and the stamp uses the same
+ * clock as the deadline on each host.
  *
  * @param[in] state     The host record on_event writes.
  * @param[in] expected  The correlation id {c_prefix}_core_create_task returned.
  * @param[in] seconds   The longest time to wait, in seconds.
  * @return 0 when the matching completion reported OK; -1 otherwise.
- * @retval 0   the completion with the expected id arrived in time and its status is OK
- * @retval -1  no completion arrived in time, its id differs, or its status is not OK
+ * @retval 0   the completion with the expected id was stamped at or before the deadline and its
+ *              status is OK
+ * @retval -1  no completion was stamped in time, its id differs, or its status is not OK
  *
  * @par Side Effects
  * Blocks the calling thread for at most the given time and prints the outcome to stdout or stderr.
@@ -439,9 +462,12 @@ static void {C_PREFIX}_CALL on_event(void *user_data, const {c_prefix}_agent_eve
 static int wait_for_completion(host_state_t *state, const {c_prefix}_id_t *expected,
                                unsigned seconds) {
     struct timespec deadline;
+    struct timespec arrival;
     {c_prefix}_status_t status = {C_PREFIX}_STATUS_INTERNAL;
     size_t result_len = 0U;
     int has_completion;
+    int arrival_clock_ok = 0;
+    int arrived_in_time = 0;
     int matches = 0;
 #if defined(_WIN32)
     // C11 cnd_timedwait takes its deadline on TIME_UTC, the one clock <threads.h> accepts.
@@ -490,12 +516,21 @@ static int wait_for_completion(host_state_t *state, const {c_prefix}_id_t *expec
 #endif
     }
 #endif
+    arrival.tv_sec = 0;
+    arrival.tv_nsec = 0;
     has_completion = state->has_completion;
     if (has_completion != 0) {
         matches = memcmp(&state->completion_id, expected, sizeof *expected) == 0;
         status = state->completion_status;
         result_len = state->result_len;
+        arrival = state->completion_arrival;
+        arrival_clock_ok = state->completion_clock_ok;
     }
+    // has_completion alone is not in time: a callback can set it after the timed wait ran out,
+    // before this thread reacquired the lock. Only a stamp at or before the deadline counts.
+    arrived_in_time = arrival_clock_ok != 0 &&
+                      (arrival.tv_sec < deadline.tv_sec ||
+                       (arrival.tv_sec == deadline.tv_sec && arrival.tv_nsec <= deadline.tv_nsec));
 #if defined(_WIN32)
     (void)mtx_unlock(&state->lock);
 #else
@@ -503,6 +538,10 @@ static int wait_for_completion(host_state_t *state, const {c_prefix}_id_t *expec
 #endif
     if (has_completion == 0) {
         (void)fprintf(stderr, "no completion event within %u seconds\n", seconds);
+        return -1;
+    }
+    if (arrived_in_time == 0) {
+        (void)fprintf(stderr, "a completion arrived after the deadline\n");
         return -1;
     }
     if (matches == 0) {
@@ -821,6 +860,7 @@ int main(void) {
     {c_prefix}_id_t correlation;
     {c_prefix}_buf_t correlation_text = {0};
     {c_prefix}_status_t status;
+    {c_prefix}_environment_t environment_value;
     host_state_t state;
     uint8_t key[HOST_KEY_BYTES];
     int have_data_dir;
@@ -837,18 +877,24 @@ int main(void) {
     memset(&callbacks, 0, sizeof callbacks);
     memset(&correlation, 0, sizeof correlation);
 
+    // The documented flow checks the ABI version before any configuration is read.
+    if ({c_prefix}_abi_version() != {C_PREFIX}_ABI_VERSION) {
+        (void)fprintf(stderr, "ABI version mismatch\n");
+        return 1;
+    }
+
     // Copy every value at once, so a later lookup cannot overwrite an earlier one.
     have_data_dir = read_env("{PROJECT}_DATA_DIR", data_dir, sizeof data_dir);
     have_key_hex = read_env("{PROJECT}_DATABASE_KEY_HEX", key_hex, sizeof key_hex);
     have_device_token = read_env("{PROJECT}_DEVICE_TOKEN", device_token, sizeof device_token);
     have_environment = read_env("{PROJECT}_ENVIRONMENT", environment, sizeof environment);
-    have_base_url = read_env("{PROJECT}_BASE_URL", base_url, sizeof base_url);
     have_language = read_env("{PROJECT}_LANGUAGE_TAG", language, sizeof language);
     have_host_version = read_env("{PROJECT}_HOST_APP_VERSION", host_version, sizeof host_version);
-
-    if ({c_prefix}_abi_version() != {C_PREFIX}_ABI_VERSION) {
-        (void)fprintf(stderr, "ABI version mismatch\n");
-        return 1;
+    environment_value = environment_from(have_environment != 0 ? environment : NULL);
+    // base_url is read only for LOCAL; for any other environment it is never read at all.
+    have_base_url = 0;
+    if (environment_value == {C_PREFIX}_ENVIRONMENT_LOCAL) {
+        have_base_url = read_env("{PROJECT}_BASE_URL", base_url, sizeof base_url);
     }
     if (have_data_dir == 0 || have_key_hex == 0) {
         (void)fprintf(stderr,
@@ -889,7 +935,7 @@ int main(void) {
         config.base_url.ptr = (const uint8_t *)base_url;
         config.base_url.len = strlen(base_url);
     }
-    config.environment = environment_from(have_environment != 0 ? environment : NULL);
+    config.environment = environment_value;
 
     if (host_state_init(&state) != 0) {
         (void)fprintf(stderr, "could not prepare the host record\n");
@@ -949,7 +995,7 @@ cleanup:
 
 [quick_check]
 check = """
-✅ Checks {c_prefix}_abi_version() before creating the core?
+✅ Checks {c_prefix}_abi_version() first, before reading any configuration, and reads {PROJECT}_BASE_URL only when the environment is LOCAL?
 ✅ Reads only {PROJECT}_* environment variables, never a literal path, host or credential?
 ✅ Copies each value into caller-owned stack storage with read_env before the next lookup: getenv_s on MSVC (no C4996 under /WX), getenv plus an immediate copy elsewhere?
 ✅ Uses only <{project}_core.h>, hosted libc, <time.h> and the platform mutex/condition-variable header (with <unistd.h> on POSIX for _POSIX_CLOCK_SELECTION); creates no thread?
@@ -958,7 +1004,7 @@ check = """
 ✅ On synchronous failure, reads this thread's error detail first, reports the numeric status, status text and available registry code, and releases both detail buffers?
 ✅ on_event records the completion in the host-owned record under its lock, with no volatile and no unsynchronised flag?
 ✅ main waits on its own thread with a deadline, never on stdin and never in a busy loop, and never blocks an sdk thread?
-✅ Exit 0 only for the completion whose correlation id matches and whose status is OK; an early completion is not missed?
+✅ Exit 0 only for the completion whose correlation id matches, whose status is OK and whose arrival, stamped under the lock on the deadline's clock, is at or before the deadline (a callback that wins the lock after the timed wait ran out is rejected); an early completion is not missed?
 ✅ The host record is destroyed only after {c_prefix}_core_free has returned?
 ✅ Uses the sample lending domain (fine payment, book loan, <CARD_1>, <PHONE_1>), never an order/customer example?
 ✅ The @file block carries @par Usage (how to run it), @note Privacy: and @since {sdk_version}, describes what is really printed, and every helper and the host record are documented?

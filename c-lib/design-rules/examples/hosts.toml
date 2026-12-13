@@ -36,9 +36,9 @@ synthetic_data = "Every string is synthetic and obviously fake: <PHONE_1>, <CARD
 env_vars = "Configuration comes from {PROJECT}_* variables: {PROJECT}_DATA_DIR (absolute path to a writable, app-private directory), {PROJECT}_DATABASE_KEY_HEX (64 synthetic hex characters for the 32-byte key), {PROJECT}_LANGUAGE_TAG, {PROJECT}_HOST_APP_VERSION and, for a LOCAL host, {PROJECT}_BASE_URL. The example never invents a second configuration source. An absent {PROJECT}_LANGUAGE_TAG falls back to the product's default locale, the text <market.default_locale> that the generator expands from product/contracts/market.toml [market] default_locale, because the core refuses an empty language tag."
 config_fill = "The example fills {c_prefix}_core_config_t field by field in the struct's largest-first order (data_dir, database_key, device_token, language_tag, host_app_version, base_url, environment), with views over the environment values, and leaves device_token as a zero-length view unless the host was given one. language_tag is never left empty, because the core refuses an empty tag: an absent {PROJECT}_LANGUAGE_TAG fills it from the product's default locale ([host_rules] env_vars). It never puts a credential in a string literal."
 callbacks = "An example installs only the members it uses: on_event for the completion event, on_log when it prints a log record, and a request/response member only when it demonstrates one. Every member it installs copies what it keeps before returning. The table's user_data is the host-owned record the callback writes; it stays valid until {c_prefix}_core_free has returned."
-completion_match = "The example runs one network-backed verb. on_event records the one {C_PREFIX}_AGENT_EVENT_KIND_OPERATION_COMPLETED event in the host record under its mutex: the correlation id, event->status and event->result.len, read only for that kind. The event may arrive before the verb has returned, so the callback records it whatever main knows yet, and main compares the recorded id with the returned one afterwards. Success needs the matching id and the status OK; the result bytes are never kept or printed."
+completion_match = "The example runs one network-backed verb. on_event records the one {C_PREFIX}_AGENT_EVENT_KIND_OPERATION_COMPLETED event in the host record under its mutex: the correlation id, event->status and event->result.len, read only for that kind, and the arrival timestamp taken under the same lock on the same clock as main's deadline. The event may arrive before the verb has returned, so the callback records it whatever main knows yet, and main compares the recorded id with the returned one afterwards. Success needs the matching id, the status OK and an arrival at or before the deadline; the result bytes are never kept or printed."
 result_buffer = "A bounded local read's record JSON comes from its {c_prefix}_buf_t out; the example prints or parses it, then calls {c_prefix}_buf_free. A callback's result view is copied before the callback returns."
-waiting = "A network-backed example waits on its own thread, on a condition variable, until the completion is recorded or a named deadline (HOST_WAIT_SECONDS) passes, measured on CLOCK_MONOTONIC on POSIX and Apple hosts so that a wall-clock change cannot extend it (on Windows on TIME_UTC, the one clock C11 <threads.h> accepts, and documented as such). A timeout exits 1. It never waits on stdin, never sleeps in a loop, never shares an unsynchronised flag and never blocks an sdk thread. Its file block says whether CI runs it or only builds it."
+waiting = "A network-backed example waits on its own thread, on a condition variable, until the completion is recorded or a named deadline (HOST_WAIT_SECONDS) passes, measured on CLOCK_MONOTONIC on POSIX and Apple hosts so that a wall-clock change cannot extend it (on Windows on TIME_UTC, the one clock C11 <threads.h> accepts, and documented as such). The recorded arrival is stamped on that same clock and the wait accepts a completion only when the stamp is at or before the deadline: has_completion alone does not prove timeliness, because a callback can acquire the mutex after the timed wait has run out and set it before the waiter reacquires the mutex. A completion stamped after the deadline, or with no successful stamp, is a timeout and exits 1. It never waits on stdin, never sleeps in a loop, never shares an unsynchronised flag and never blocks an sdk thread. Its file block says whether CI runs it or only builds it."
 synchronisation = "The host record holds a mutex and a condition variable from the platform header ([allowed.examples] host_synchronisation of external-dependencies.toml): <pthread.h> on POSIX, <threads.h> on Windows, with <time.h> for the clock of the deadline and, on POSIX, <unistd.h> for _POSIX_CLOCK_SELECTION. A POSIX host other than Apple creates the condition variable with pthread_condattr_setclock(CLOCK_MONOTONIC) and waits for an absolute clock_gettime(CLOCK_MONOTONIC) deadline; Apple waits with pthread_cond_timedwait_relative_np for what is left of that deadline; Windows waits for a timespec_get(TIME_UTC) deadline. The example creates no thread. The record is prepared before set_callbacks and destroyed only after {c_prefix}_core_free has returned, because free waits for every admitted callback."
 print_policy = "An example prints the completion status text and its result byte count, along with the correlation id. On synchronous failure, it prints the numeric status, status text and available registry code. It never prints the result bytes, a token, a key, a transcript, a notification text, a phone number, a member card number or a payment card number."
 cleanup = "One cleanup: label at most, which every failure after the first resource reaches by a forward goto cleanup (one jump per failure path, never a backward jump and never a second label), releasing in reverse creation order: buffers, the handle (shutdown then free), then the host record, then exit. A non-OK status anywhere is a failure: a failed id_to_string goes to cleanup with the exit code still 1, and a failed shutdown is reported, sets the exit code to 1 and still lets free and the record retirement run. No resource is released twice and no path leaks."
@@ -71,9 +71,11 @@ typedef struct host_state_t {
     pthread_mutex_t lock;
     pthread_cond_t completed;
     {c_prefix}_id_t completion_id;
+    struct timespec completion_arrival;
     size_t result_len;
     {c_prefix}_status_t completion_status;
     int has_completion;
+    int completion_clock_ok;
 } host_state_t;
 
 /* ✅ the callback records the completion, early or not, and wakes main */
@@ -88,6 +90,9 @@ static void {C_PREFIX}_CALL on_event(void *user_data, const {c_prefix}_agent_eve
         state->completion_id = event->correlation_id;      // copy; *event is the library's
         state->completion_status = event->status;
         state->result_len = event->result.len;
+        // Stamp the arrival under the lock, on the deadline's clock, before has_completion.
+        state->completion_clock_ok =
+            clock_gettime(CLOCK_MONOTONIC, &state->completion_arrival) == 0;
         state->has_completion = 1;
     }
     (void)pthread_cond_signal(&state->completed);
@@ -112,8 +117,12 @@ static int wait_for_completion(host_state_t *state, const {c_prefix}_id_t *expec
             break;                                 // the deadline passed
         }
     }
-    // Success needs all three: a completion, the returned correlation id, and status OK.
-    ok = state->has_completion != 0 &&
+    // Success needs a completion stamped at or before the deadline (has_completion alone can be
+    // set by a callback that won the lock after the timed wait ran out), the returned id, OK.
+    ok = state->has_completion != 0 && state->completion_clock_ok != 0 &&
+         (state->completion_arrival.tv_sec < deadline.tv_sec ||
+          (state->completion_arrival.tv_sec == deadline.tv_sec &&
+           state->completion_arrival.tv_nsec <= deadline.tv_nsec)) &&
          memcmp(&state->completion_id, expected, sizeof *expected) == 0 &&
          state->completion_status == {C_PREFIX}_STATUS_OK;
     (void)pthread_mutex_unlock(&state->lock);
@@ -168,7 +177,7 @@ check = """
 ✅ Configuration from {PROJECT}_* variables; no literal path, host or credential?
 ✅ Version checked first; every status checked, and a non-OK one (shutdown's included) exits 1; one cleanup path frees every handle?
 ✅ The one OPERATION_COMPLETED recorded by on_event in the host record, under its lock?
-✅ main waits on its own thread with a deadline; exit 0 only for the matching id with status OK; an early completion is not missed?
+✅ main waits on its own thread with a deadline; exit 0 only for the matching id with status OK whose arrival was stamped under the lock at or before the deadline (a late callback that wins the lock after the timed wait ran out is rejected); an early completion is not missed?
 ✅ The host record is prepared before set_callbacks and retired only after free has returned?
 ✅ A record result read from a _buf_t or a callback view and released/copied correctly?
 ✅ Nothing private printed; no persistence; no third-party library; exits 0/1?
