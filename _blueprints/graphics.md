@@ -1,4 +1,4 @@
-# Blueprint: graphics (optional heavy-graphics stack: `graphics-core` and one thin renderer per platform) — revision 2 (draft)
+# Blueprint: graphics (optional heavy-graphics stack: `graphics-domain` and `graphics-application`, and one thin renderer per platform) — revision 2 (draft)
 
 Stack blueprint. The generated config under `stack/graphics/` is the source of truth for the stack; this file keeps the design rationale. Product sections live in `product/_blueprints/` (split step 9).
 
@@ -6,7 +6,7 @@ Target folder (to be generated after the owner approves this draft): `.code-gene
 Model to follow: `.code-generation-config/stack/rust-sdk/` for the Rust workspace (crate layout, owner discipline, xtask enforcer, `ffi/` rules) and `stack/_blueprints/react-web.md` revision 2 (the sibling that already describes the web side, `packages/wasm-graphics` and the `webgpu-*` crates); `stack/_blueprints/kotlin-sdk.md` for how a native library is packaged and loaded on Android (`jniLibs`, `checkNativeLibraries`, 16 KB alignment, `cargo ndk`).
 Shared config: `.code-generation-config/config/{project,mode,developer,reviewer}.toml`.
 Arbiter: `stack/_blueprints/_cross_target.md`. Where this blueprint and `_cross_target` disagree, `_cross_target` wins; every change this blueprint needs from `_cross_target`, `kotlin-app`, `kotlin-sdk` or `react-web` is listed once, in §9.4, as a change request and is never applied silently.
-Decisions: `.code-generation-config/stack/_blueprints/DECISIONS.md` is the one decisions ledger. This blueprint writes no ledger row. It applies the decided **L-150** (heavy graphics: `graphics-core` plus one thin renderer per platform calling the GPU API directly, never wgpu), **L-154** (the `graphics` target: its workspace and crates, the Gradle project `:graphics`, one WGSL shader source translated by naga as a build tool, Metal directly on iOS, GPU compute in every renderer from the start, no text drawn) and **L-155** (the Android boundary: JNI registered from `JNI_OnLoad`, table-checked handles, panics caught, lazy loading), and the decided **S-35** (the size and frame-time budgets of §17, confirmed by the owner on 9th-Nov-2026 and filling the decided L-156). It cites **L-14** (the core `.so` budget this stack stays outside), **L-148** (module files only name their children), **L-149** (the web client architecture) and the decided **L-151** (react-web budgets, confirmed on 9th-Nov-2026). The owner kept the remaining defaults; S-39 to S-49 are confirmed on 9th-Nov-2026 (§19).
+Decisions: `.code-generation-config/stack/_blueprints/DECISIONS.md` is the one decisions ledger. This blueprint writes no ledger row. It applies the decided **L-150** (heavy graphics: one shared platform-neutral core — L-150's `graphics-core`, split by S-65 into `graphics-domain` and `graphics-application` — plus one thin renderer per platform calling the GPU API directly, never wgpu), **L-154** (the `graphics` target: its workspace and crates, the Gradle project `:graphics`, one WGSL shader source translated by naga as a build tool, Metal directly on iOS, GPU compute in every renderer from the start, no text drawn) and **L-155** (the Android boundary: JNI registered from `JNI_OnLoad`, table-checked handles, panics caught, lazy loading), and the decided **S-35** (the size and frame-time budgets of §17, confirmed by the owner on 9th-Nov-2026 and filling the decided L-156). It cites **L-14** (the core `.so` budget this stack stays outside), **L-148** (module files only name their children), **L-149** (the web client architecture) and the decided **L-151** (react-web budgets, confirmed on 9th-Nov-2026). The owner kept the remaining defaults; S-39 to S-49 are confirmed on 9th-Nov-2026 (§19).
 
 Revision state: revision 2 (27th-Oct-2026) applies the owner's answers of that day (L-154, L-155 decided; L-156 decided with its numbers confirmed in S-35 on 9th-Nov-2026; G1, G10, G11 answered; §21). Revision 1 was drafted the same day from L-150 and react-web revision 2. Nothing here is generated. `graphics/` is not in `repo.toml [tree]`, so a `graphics/` or `android/graphics/` folder fails `just check-boundaries` until onboarding step 3 (§9.2). Under L-150 the code is optional: the config folder may be generated once the owner approves this draft, but `graphics/` and `android/graphics/` are scaffolded only with the first feature that meets the adoption rule (§1, §10.6).
 
@@ -37,7 +37,7 @@ Tokens used throughout (never hard-code the name; `just rename-check` fails a li
 
 **When it is used (the adoption rule, L-150).** UI motion and ordinary charts stay platform-native: Compose animation, `Canvas` and AGSL `RuntimeShader` on Android (kotlin-app), CSS, the Web Animations API, SVG and Canvas 2D on the web (react-web §11.1–§11.3). A feature adopts this stack only when profiling on the reference device shows the platform default misses its frame budget (§17); the trace and the numbers go in the PR that adds the first dependency on `:graphics` or `@{project}/wasm-graphics`. The platform-default version of the feature exists by construction and stays as the fallback (§11.3, §13.4). Until the first adoption none of the code exists.
 
-**What crosses into it.** Plain numbers and the scene description: arrays of `f32`/`u32`, colours as tokens resolved by the host, durations in milliseconds, sizes in physical pixels. Never a `contracts/` type, a DTO, a `Money`, a user id, a string of user content or a correlation id: the host converts its domain values (an amount in minor units into an `f32` series, a duration count into a ring fraction) before calling. Text is never drawn by this target: `graphics-core` returns label anchors and the host draws text in its own UI layer (Compose `Text`, DOM), which keeps the app's script shaping, its locale set and accessibility on the platform (D9).
+**What crosses into it.** Plain numbers and the scene description: arrays of `f32`/`u32`, colours as tokens resolved by the host, durations in milliseconds, sizes in physical pixels. Never a `contracts/` type, a DTO, a `Money`, a user id, a string of user content or a correlation id: the host converts its domain values (an amount in minor units into an `f32` series, a duration count into a ring fraction) before calling. Text is never drawn by this target: `graphics-domain` returns label anchors and the host draws text in its own UI layer (Compose `Text`, DOM), which keeps the app's script shaping, its locale set and accessibility on the platform (D9).
 
 **What this target's code must never contain:**
 
@@ -180,7 +180,7 @@ The outputs are committed rather than built in `build.rs`, so `cargo build`, `ca
 
 ## 4. Category inventory
 
-### 4.1 `graphics-core` (`crates/core/src/`)
+### 4.1 `graphics-domain` (`crates/graphics/domain/src/`) and `graphics-application` (`crates/graphics/application/src/`)
 
 | Category | Holds | Example |
 |---|---|---|
@@ -189,17 +189,17 @@ The outputs are committed rather than built in `build.rs`, so `cargo build`, `ca
 | `timeline/` | `Timeline`, `Track<P>`, `Keyframe`, `Easing` (the motion-token curves, passed in by name and parameters), `MotionPreference` (`Full`, `Reduced`: a reduced timeline jumps to its end state) | a ring sweeping from 0 to its usage fraction over 400 ms |
 | `geometry/` | tessellation of paths and rounded rects into triangles, polyline stroking, bounds, hit testing | `stroke_polyline` |
 | `work/` | the GPU-free description of compute work (§10.3): `ComputeKind`, `ComputeJob`, `BufferDesc`, `BufferId`, `BufferUsage`, `WorkList`, `Readback`; workgroup-size constants per kind | a `bin_2d` job that bins 50,000 host-supplied records into the 7×24 heatmap |
-| `compute/` | `compute/reference/` (feature `cpu-reference`, never in a release artefact): one CPU function per `ComputeKind` with the kernel's exact semantics, used by tests and golden comparison; plus the small CPU preparation a job needs (packing inputs, choosing workgroup counts) | `reference::bin_2d` |
 | `frame/` | `Engine` (scene + timelines + layout state), `FrameTime`, `FrameOutput`, `DrawList`, `DirtyRegion`, idle detection | `Engine::step` |
 | `render/` | the renderer contract: `Renderer`, `RendererCaps`, `SurfaceSize`, `SurfaceRotation`, `PipelineKind` (`Render(RenderKind)`, `Compute(ComputeKind)`), `FrameStatus`, `Vertex`, `VertexSource`, `ResourceDelta` | `trait Renderer` |
-| `codec/` | the scene codec: `SCENE_CODEC_VERSION`, `decode_scene_update`, `encode_scene_update` (tests and fixtures) | |
-| `errors/` | `CoreError` (codec, limits) | `CoreError::CodecVersion` |
+| `errors/` | `CoreError` (limits, stale nodes, geometry, work) | `CoreError::LimitExceeded` |
 | `constants/` | caps: `MAX_NODES`, `MAX_VERTICES_PER_FRAME`, `MAX_FRAME_UPLOAD_BYTES`, `MAX_SCENE_UPDATE_BYTES`, `GRAPHICS_API_VERSION` | |
+
+`graphics-application` (`crates/graphics/application/src/`): `session/` (`SessionFacade` and `SessionPort`, wrapping the domain `Engine` for the presentation crates), `codec/` (the scene codec: `SCENE_CODEC_VERSION`, `decode_scene_update`, `encode_scene_update` for tests and fixtures), `compute/` (`compute/reference/`, feature `cpu-reference`, never in a release artefact: one CPU function per `ComputeKind` with the kernel's exact semantics, used by tests and golden comparison, plus the small CPU preparation a job needs — packing inputs, choosing workgroup counts), `dtos/` (the application-boundary DTOs and re-exported contract vocabulary), `errors/` (`GraphicsApplicationError`, wrapping `CoreError` and codec validation failures), `constants/` (application-boundary re-exports of `GRAPHICS_API_VERSION`, `SCENE_CODEC_VERSION` and the frame limits).
 
 ### 4.2 Renderer and binding categories
 
-`graphics-vulkan/src/`: `renderer/` (`VulkanRenderer`, the `Renderer` impl), `vk/` (the only folder with `unsafe`: `instance.rs`, `device.rs`, `surface.rs`, `swapchain.rs`, `sync.rs`, `memory.rs`, `pipeline.rs`, `compute.rs`, `commands.rs`, `debug.rs`), `shaders/` (`include_bytes!` table keyed by `PipelineKind`), `offscreen/` (headless target for golden tests), `errors/` (`VulkanError`), `constants/` (`MAX_FRAMES_IN_FLIGHT = 2`, `ACQUIRE_TIMEOUT_NS`).
-`graphics-android/src/`: `exports/` (`jni_onload.rs`, one file per registered native), `session/` (`SessionTable`, `Session`), `window/` (`ANativeWindow` acquisition), `status/` (`GraphicsStatus` codes), `panic/` (`contain` around every native).
+`vulkan-infrastructure` (`crates/vulkan/infrastructure/src/`): `renderer/` (`VulkanRenderer`, the `Renderer` impl), `vk/` (the only folder with `unsafe`: `instance.rs`, `device.rs`, `surface.rs`, `swapchain.rs`, `sync.rs`, `memory.rs`, `pipeline.rs`, `compute.rs`, `commands.rs`, `debug.rs`, `teardown.rs`), `shaders/` (`include_bytes!` table keyed by `PipelineKind`), `offscreen/` (headless target for golden tests), `errors/` (`VulkanError`), `constants/` (`MAX_FRAMES_IN_FLIGHT = 2`, `ACQUIRE_TIMEOUT_NS`).
+`android-presentation` (`crates/android/presentation/src/`): `exports/` (`jni_onload.rs`, one file per registered native), `session/` (`SessionTable`, `Session`), `window/` (`ANativeWindow` acquisition), `status/` (`GraphicsStatus` codes), `panic/` (`contain` around every native).
 `webgpu-infrastructure/src/`: `render/` (`WebGpuRenderer`), `compute/` (compute pipelines and passes), `errors/`; `webgpu-presentation/src/exports/`: `WebGpuSession`, `WebSceneBuilder`, `graphics_api_version`.
 
 ### 4.3 Kotlin categories (`:graphics`)
@@ -208,7 +208,7 @@ Public: `GraphicsRuntime`, `GraphicsSession`, `GraphicsAvailability`, `GraphicsS
 
 ### 4.4 File and declaration naming
 
-Rust: rust-sdk's `file-naming` rules, cited. Shaders: `shaders/render/{render_kind}.wgsl` with `vs_main` and `fs_main`, `shaders/compute/{compute_kind}.wgsl` with `cs_main`; generated outputs `{kind}.{vert|frag|comp}.spv` and `{kind}.wgsl`. Every `PipelineKind` variant has exactly one source file and one output per active backend; `cargo xtask check` fails a missing or extra file and a source whose bindings differ from the layout the kind declares in `graphics-core` (D10).
+Rust: rust-sdk's `file-naming` rules, cited. Shaders: `shaders/render/{render_kind}.wgsl` with `vs_main` and `fs_main`, `shaders/compute/{compute_kind}.wgsl` with `cs_main`; generated outputs `{kind}.{vert|frag|comp}.spv` and `{kind}.wgsl`. Every `PipelineKind` variant has exactly one source file and one output per active backend; `cargo xtask check` fails a missing or extra file and a source whose bindings differ from the layout the kind declares in `graphics-domain` (D10).
 
 ### 4.5 The module-file rule (L-148)
 
@@ -272,7 +272,7 @@ Every element template ends with one `[[sections]] type = "include" path = ".cod
 
 ```rust
 /*
-Purpose: The boundary between the platform-neutral frame model and one GPU API. graphics-core
+Purpose: The boundary between the platform-neutral frame model and one GPU API. graphics-domain
 produces a DrawList of plain vertices, indices and pipeline kinds for each frame; a renderer
 uploads it and draws it with its own API (Vulkan on Android, WebGPU on the web). The trait names
 no GPU type, so a host's borrowing heatmap renders from the same DrawList on both.
@@ -310,10 +310,10 @@ pub trait Renderer { /* … */ }
 ### 6.4 Section sets per element (added to the rust-sdk and kotlin-sdk sets)
 
 - Every `function`/`method` containing `unsafe`, and every `unsafe fn`: `Safety` (the invariants the caller upholds, the `// SAFETY:` lines it relies on), required.
-- `graphics-vulkan` `struct`/`impl` of a Vulkan owner: `Lifetime & Teardown` (what it owns, what must be destroyed first, which fence or idle wait guards it), `GPU Synchronisation` (semaphores, fences, barriers it records or waits on).
-- `graphics-android` `function` (each registered native): `JNI Signature` (as `RegisterNatives` declares it), `Calling Thread` (the render thread only, or any thread for `nativeApiVersion`), `Panic Safety`, `Status Codes`.
-- `graphics-core` `method` of `Engine` and `layout` functions: `Frame Budget` (the CPU cost per frame against §17, and the cap constant that bounds it), `Determinism` (same inputs and `FrameTime` give the same `DrawList` and `WorkList`).
-- `graphics-core` `ComputeKind` variants and `compute/reference/` functions: `Kernel Semantics` (inputs, outputs, element types, the exact rule the GPU kernel and the CPU reference both follow), `Tolerance` (exact for integer outputs, the stated relative error for float outputs), `Workgroup` (size and the dispatch-count formula).
+- `vulkan-infrastructure` `struct`/`impl` of a Vulkan owner: `Lifetime & Teardown` (what it owns, what must be destroyed first, which fence or idle wait guards it), `GPU Synchronisation` (semaphores, fences, barriers it records or waits on).
+- `android-presentation` `function` (each registered native): `JNI Signature` (as `RegisterNatives` declares it), `Calling Thread` (the render thread only, or any thread for `nativeApiVersion`), `Panic Safety`, `Status Codes`.
+- `graphics-domain` `method` of `Engine` and `layout` functions: `Frame Budget` (the CPU cost per frame against §17, and the cap constant that bounds it), `Determinism` (same inputs and `FrameTime` give the same `DrawList` and `WorkList`).
+- `graphics-domain` `ComputeKind` variants and `graphics-application` `compute/reference/` functions: `Kernel Semantics` (inputs, outputs, element types, the exact rule the GPU kernel and the CPU reference both follow), `Tolerance` (exact for integer outputs, the stated relative error for float outputs), `Workgroup` (size and the dispatch-count formula).
 - `webgpu-presentation` exports: `JS Signature`, `Worker Only` (the export runs in the dedicated worker), `Device Loss`.
 - Kotlin `GraphicsSession`/`DefaultGraphicsSession`: `Lifecycle` (which surface and lifecycle callbacks drive which native call), `Threading`.
 - `wgsl-module.toml`: `Pipeline` (the `PipelineKind`), `Entry Points`, `Bindings` (group, binding, type, read or read-write), `Inputs & Outputs` (locations and formats; for compute, the buffers read and written), `Portability` (features avoided because a back end cannot translate them: no float atomics, no subgroup operations, `f16` only behind a capability), `Reference` (for a compute kind, the CPU reference function), then the stakeholder lines.
@@ -325,7 +325,7 @@ pub trait Renderer { /* … */ }
 
 | Sub-folder | Files (estimate) | Contents |
 |---|---|---|
-| `folder-structures/` | 15 | `workspace.toml` (§2.1), `android_project.toml` (§2.2), one file per crate (`core`, `testing`, `render_vulkan`, `android`, `render_webgpu`, `xtask`, `render_metal` marked not yet created), `shaders.toml`, `shader_outputs.toml`, `generated.toml`, `dependency_owner.toml` |
+| `folder-structures/` | 15 | `workspace.toml` (§2.1), `android_project.toml` (§2.2), one file per crate (`core`, `application`, `testing`, `render_vulkan`, `android`, `render_webgpu`, `xtask`, `render_metal` marked not yet created), `shaders.toml`, `shader_outputs.toml`, `generated.toml`, `dependency_owner.toml` |
 | `design-rules/` | 33 | `_cross_cutting/` (`external-crates.toml`, `unsafe-policy.toml`, `no-inline-literals.toml`, `file-naming.toml` citing rust-sdk, `performance-budgets.toml`, `adoption-rule.toml`), `layer-dependencies.toml`, `core/` (`scene`, `timeline`, `layout`, `geometry`, `work-description`, `cpu-reference`, `frame`, `render-contract`, `codec`), `vulkan/` (`instance-device`, `swapchain`, `synchronisation`, `memory`, `pipelines`, `compute`, `validation`, `device-loss`), `android/` (`jni-boundary`, `session-table`, `surface-lifecycle`, `native-library`), `web/` (`webgpu-renderer`, `webgpu-compute`, `worker-exports`, `wasm-build`), `shaders/` (`wgsl-source`, `naga-translation`), `testing/` (`golden-images`, `compute-reference`, `benchmarks`) |
 | `code-structures/` | 24 | `rust/` templates per category of §4.1–§4.2 with full commented `output_example`s (the `Renderer` trait, `Engine::step`, a `ComputeKind` with its CPU reference, a `vk/` owner with `Drop`, a Vulkan compute dispatch with its barrier, a registered native, a `#[wasm_bindgen]` export), `kotlin/` (`GraphicsSurface`, `DefaultGraphicsSession`), `shaders/` (a render WGSL module, a compute WGSL module) |
 | `comment-structures/` | 57 | the rust-sdk Rust element files for the four layers of §3.1, the kotlin-sdk Kotlin element files for `:graphics`, `shaders/wgsl-module.toml` |
@@ -360,7 +360,7 @@ Generated files match the rust-sdk files of the same role in depth and tone: `st
 
 Registry row (`repo.toml [targets.graphics]`): `roots = ["graphics/", "android/graphics/", "android/build-logic/convention/src/main/kotlin/graphics/"]`, `languages = ["rust", "kotlin"]` (WGSL is an asset of this target's own comment and design rules, not a registry language, so no `_cross_target` `[coverage]` table owes a shader cell), `builds = ["graphics", "android"]`, `status = "later"` until the `graphics/` config folder exists, `mirror = false`. `[tree] root_entries` gains `"graphics/"`. `[workspaces.graphics]` is added beside the three workspaces (`root_package` none, `artefacts = ["lib{project}_graphics.so", "{project}_graphics_web_bg.wasm"]`, `contracts_path_dependencies = []`, lock file committed, `target = "graphics"`). `[dependency_flow.edges]`: `graphics → none`; `kotlin-app → graphics` (Gradle project `:graphics` from `android/feature/*` and `:app` only); `react-web → graphics` (the built `pkg/` only, as react-web §9.2 already proposes under the id `graphics-core`, renamed by change request W1).
 
-The id is `graphics`, not L-150's working name `graphics-core`: the target owns three crates beside the core and a Kotlin project, and `graphics-core` stays the name of the one crate (L-154 records the id).
+The id is `graphics`, not L-150's working name `graphics-core`: the target owns the 12-member workspace of §2.1 and a Kotlin project, and L-150's one shared crate is split by S-65 into `graphics-domain` and `graphics-application`, so no crate is named `graphics-core` (L-154 records the id).
 
 | Rule (`rule_id`) | Verdict for `graphics` | Reason |
 |---|---|---|
@@ -414,11 +414,11 @@ Against `react-web`:
 
 - **W1** Rename the target id `graphics-core` to `graphics` in §2.4, §9.2, §11.4 and X9; rename the recipe `build-wasm-graphics` to `build-graphics-web` (§16.1), and `cargo xtask build-wasm-webgpu` to `cargo xtask build-web`.
 - **W2** `packages/wasm-graphics` compares `graphics_api_version()` on worker start (the `wasm-graphics` seam, X5) and calls the `WebSceneBuilder` export instead of encoding bytes (§13.2).
-- **W3** Q16 is answered by L-154: one WGSL source translated by naga, not shaders per backend; react-web §11.4's "Shaders" bullet and D25 cite L-154, and its tests gain the compute golden of §15.2. §11.4's "heavy compute of `graphics-core`" now runs as GPU compute described by `graphics-core` (L-154).
+- **W3** Q16 is answered by L-154: one WGSL source translated by naga, not shaders per backend; react-web §11.4's "Shaders" bullet and D25 cite L-154, and its tests gain the compute golden of §15.2. §11.4's "heavy compute of `graphics-core`" now runs as GPU compute described by `graphics-domain` (L-154).
 
 ---
 
-## 10. The `graphics-core` public API
+## 10. The `graphics-domain` and `graphics-application` public API
 
 ### 10.1 Scene description
 
@@ -461,7 +461,7 @@ pub enum FrameStatus { Presented, Skipped, SurfaceLost, DeviceLost }
 `resize` passes the host's physical pixels and never a turn (`SurfaceRotation::Identity`); the backend recreates its target at that size with its own transform. `surface_size` is the surface the next frame is laid out for: the target's physical pixels as the user sees them and the clockwise turn its content is pre-rotated by (the swapchain's `preTransform` on Vulkan, §12.2; always `Identity` on WebGPU), `None` while no target can be drawn. A `resize`, or a `render` that recreated the target (a suboptimal or out-of-date swapchain, which is how a half turn arrives), changes it, so the binding passes it to `Engine::step` for every frame, its last `resize` size while it is `None`. `SurfaceSize::clip_transform()` turns every draw and `Rect::scissor` every clip by that rotation: a pre-rotated target receives its content already turned, and a layout never turns its own geometry.
 
 ```rust
-// render/ and work/ (plain data; L-154: compute work is described, never executed, by graphics-core)
+// render/ and work/ (plain data; L-154: compute work is described, never executed, by graphics-domain)
 pub enum PipelineKind { Render(RenderKind), Compute(ComputeKind) }
 pub enum RenderKind { SolidFill, Gradient, Points, Lines, Mesh, Composite }
 pub enum ComputeKind { Bin2d, MinMaxDecimate, PrefixSum, ForceStep, RingTessellate }
@@ -471,17 +471,17 @@ pub struct WorkList { pub buffers: Vec<BufferDesc>, pub uploads: Vec<(BufferId, 
 pub enum VertexSource { DrawList(Range<u32>), Buffer { id: BufferId, count: u32 } }  // a draw may consume a compute output
 ```
 
-`compute` runs a `WorkList` with no surface (headless jobs and tests); `poll_readback` never blocks, because WebGPU's `mapAsync` and Metal's completion handlers are asynchronous, and a readback is never on the frame path. Inside `render`, a backend runs the frame's `WorkList` jobs in order before the draws, with the barriers its API needs (§12.3); the core states only which job reads and writes which buffer. `RendererCaps` gains `max_storage_buffer_bytes`, `max_workgroup_invocations` and `max_workgroups_per_dimension`; a `ComputeJob` that exceeds them is split by `graphics-core` before it reaches a backend. Every `ComputeKind` declares its workgroup size (64, within every back end's minimum limit), its binding layout and its CPU reference function in `compute/reference/` (feature `cpu-reference`), which states the exact semantics: integer kernels are exact, float kernels fix their reduction order and use no float atomics, so a GPU result is comparable with the CPU reference (§15.2).
+`compute` runs a `WorkList` with no surface (headless jobs and tests); `poll_readback` never blocks, because WebGPU's `mapAsync` and Metal's completion handlers are asynchronous, and a readback is never on the frame path. Inside `render`, a backend runs the frame's `WorkList` jobs in order before the draws, with the barriers its API needs (§12.3); the core states only which job reads and writes which buffer. `RendererCaps` gains `max_storage_buffer_bytes`, `max_workgroup_invocations` and `max_workgroups_per_dimension`; a `ComputeJob` that exceeds them is split under `graphics-domain`'s work rules, as prepared by `graphics-application`, before it reaches a backend. Every `ComputeKind` declares its workgroup size (64, within every back end's minimum limit), its binding layout and its CPU reference function in `graphics-application`'s `compute/reference/` (feature `cpu-reference`), which states the exact semantics: integer kernels are exact, float kernels fix their reduction order and use no float atomics, so a GPU result is comparable with the CPU reference (§15.2).
 
-What the trait does not contain: any handle, format, queue, buffer object, bind group or shader type (a `BufferId` is an index the core assigns). `DrawList` is plain data: `Vec<Vertex>` (`#[repr(C)]`, `bytemuck::Pod`), `Vec<u32>` indices, and `DrawCommand { pipeline: PipelineKind, index_range, clip: Option<Rect>, uniforms: UniformBlock }`. Each backend maps a `PipelineKind` to its own pipeline and shader; a new visual effect or kernel is a new `RenderKind` or `ComputeKind` variant with its WGSL file, its CPU reference (for compute) and the regenerated outputs in the same PR (§4.4). Colour: premultiplied linear RGBA in, sRGB-encoded attachments out on both backends (Vulkan `*_SRGB` swapchain formats; WebGPU a `-srgb` view format), so blending matches across platforms.
+What the trait does not contain: any handle, format, queue, buffer object, bind group or shader type (a `BufferId` is an index the core assigns). `DrawList` is plain data: `Vec<Vertex>` (`#[repr(C)]`; its `bytemuck::Pod` upload adapters live in `shared-math-infrastructure`, never in `graphics-domain`), `Vec<u32>` indices, and `DrawCommand { pipeline: PipelineKind, index_range, clip: Option<Rect>, uniforms: UniformBlock }`. Each backend maps a `PipelineKind` to its own pipeline and shader; a new visual effect or kernel is a new `RenderKind` or `ComputeKind` variant with its WGSL file, its CPU reference (for compute) and the regenerated outputs in the same PR (§4.4). Colour: premultiplied linear RGBA in, sRGB-encoded attachments out on both backends (Vulkan `*_SRGB` swapchain formats; WebGPU a `-srgb` view format), so blending matches across platforms.
 
 ### 10.4 Scene codec (the Android update path)
 
-On Android one JNI call per scene update carries a direct `ByteBuffer`: a little-endian, length-prefixed, versioned encoding of `SceneUpdate` (header `SCENE_CODEC_VERSION: u16`, then tagged operations: add node, set paint, set transform, set points, remove, play timeline). `graphics-core::codec` is the decoder and the reference encoder; `SceneEncoder.kt` is the Kotlin encoder. Parity is mechanical: `cargo xtask export-kotlin` writes `GraphicsAbi.kt` (codec version, operation tags, status codes, API version) and a set of fixture files (`codec/*.bin`) encoded by the Rust encoder from the shared test scenes; the Kotlin JVM test encodes the same scenes and compares bytes. The decoder rejects an unknown version, an unknown tag, a length over `MAX_SCENE_UPDATE_BYTES` or a truncated operation with `CoreError::Codec`, never a panic (fuzzed, §15.1). The web needs no codec: the worker calls the `WebSceneBuilder` export directly (W2).
+On Android one JNI call per scene update carries a direct `ByteBuffer`: a little-endian, length-prefixed, versioned encoding of `SceneUpdate` (header `SCENE_CODEC_VERSION: u16`, then tagged operations: add node, set paint, set transform, set points, remove, play timeline). `graphics_application::codec` (in `graphics-application`) is the decoder and the reference encoder; `SceneEncoder.kt` is the Kotlin encoder. Parity is mechanical: `cargo xtask export-kotlin` writes `GraphicsAbi.kt` (codec version, operation tags, status codes, API version) and a set of fixture files (`codec/*.bin`) encoded by the Rust encoder from the shared test scenes; the Kotlin JVM test encodes the same scenes and compares bytes. The decoder rejects an unknown version, an unknown tag, a length over `MAX_SCENE_UPDATE_BYTES` or a truncated operation with a `GraphicsApplicationError`, never a panic (fuzzed, §15.1). The web needs no codec: the worker calls the `WebSceneBuilder` export directly (W2).
 
 ### 10.5 Errors
 
-`CoreError` (`Codec { at, kind }`, `LimitExceeded { cap }`, `StaleNode`) in core; `VulkanError` and `WebGpuError` in the renderers; the bindings map each to one `GraphicsStatus` code (`OK`, `SURFACE_LOST`, `DEVICE_LOST`, `UNSUPPORTED`, `INVALID_HANDLE`, `CODEC_MISMATCH`, `LIMIT_EXCEEDED`, `PANIC`), generated into `GraphicsAbi.kt` and returned as an `Int` across JNI, as a typed JS error on the web.
+`CoreError` (`LimitExceeded { cap }`, `StaleNode`) in `graphics-domain` and `GraphicsApplicationError` (wrapping `CoreError` and the codec failures) in `graphics-application`; `VulkanError` and `WebGpuError` in the renderers; the bindings map each to one `GraphicsStatus` code (`OK`, `SURFACE_LOST`, `DEVICE_LOST`, `UNSUPPORTED`, `INVALID_HANDLE`, `CODEC_MISMATCH`, `LIMIT_EXCEEDED`, `PANIC`), generated into `GraphicsAbi.kt` and returned as an `Int` across JNI, as a typed JS error on the web.
 
 ### 10.6 Adoption mechanics
 
@@ -594,9 +594,9 @@ Decided (L-154): iOS renders through Metal directly, never through MoltenVK. `cr
 
 ## 15. Testing
 
-### 15.1 `graphics-core` (host `cargo test`, no GPU)
+### 15.1 `graphics-domain` and `graphics-application` (host `cargo test`, no GPU)
 
-Unit tests per category with fixed synthetic inputs (the three layout scenes: a 7×24 heatmap of amounts in minor units converted to `f32`, five rings and a three-bar strip); `WorkList` tests (buffer read/write sets, job splitting against `RendererCaps` limits, workgroup counts); CPU reference tests per `ComputeKind` against hand-computed expectations; `DrawList` snapshot tests (a stable text dump per test scene under `crates/core/tests/snapshots/`, reviewed on change, the same scenes the renderers draw); determinism tests (`step` twice at the same `FrameTime` gives equal bytes); timeline tests (each easing at its keyframes, `Reduced` motion jumping to end); codec round-trip and fuzzing (`cargo fuzz` target `decode_scene_update`, run nightly); property tests for tessellation (triangle count bounds, no degenerate triangles) for `proptest` as a dev-dependency.
+Unit tests per category with fixed synthetic inputs (the three layout scenes: a 7×24 heatmap of amounts in minor units converted to `f32`, five rings and a three-bar strip); `WorkList` tests (buffer read/write sets, job splitting against `RendererCaps` limits, workgroup counts); CPU reference tests per `ComputeKind` against hand-computed expectations; `DrawList` snapshot tests (a stable text dump per test scene under `crates/graphics/domain/tests/snapshots/`, reviewed on change, the same scenes the renderers draw); determinism tests (`step` twice at the same `FrameTime` gives equal bytes); timeline tests (each easing at its keyframes, `Reduced` motion jumping to end); codec round-trip and fuzzing in `graphics-application` (`cargo fuzz` target `decode_scene_update`, run nightly); property tests for tessellation (triangle count bounds, no degenerate triangles) for `proptest` as a dev-dependency.
 
 ### 15.2 Golden images per backend (headless where possible)
 
@@ -657,7 +657,7 @@ L-154 and L-155 are decided; L-156 is decided and S-35 is confirmed by the owner
 | # | Decision | Reason |
 |---|---|---|
 | D1 | One target `graphics` (L-154) with a fourth Cargo workspace `graphics/` and the Gradle project `android/graphics/` | L-150: optional and separately loaded; not in `sdk/` (its lock file, audit, `xtask check` and L-14 budget stay untouched), not in `web/` (a cross-workspace path dependency is forbidden, `_cross_target` §2.2) |
-| D2 | `graphics-core` std + `glam` + `bytemuck`, `forbid(unsafe_code)`, no GPU type, no clock, deterministic `step`; compute work described as plain data (`WorkList`) (L-154) | L-150; determinism makes snapshot and cross-backend golden tests possible |
+| D2 | `graphics-domain` and `graphics-application`: std + `thiserror` + `shared-math-domain` only (`glam` and `bytemuck` stay gated in `shared-math-infrastructure`, S-65), `forbid(unsafe_code)`, no GPU type, no clock, deterministic `step`; compute work described as plain data (`WorkList`) (L-154) | L-150; determinism makes snapshot and cross-backend golden tests possible |
 | D3 | `Renderer` trait over a plain-data `WorkList` and `DrawList` and a closed `PipelineKind` set (`Render` and `Compute` families) | the GPU abstraction never leaks into core; each backend owns its pipelines and shaders |
 | D4 | Android boundary is JNI with `RegisterNatives` (L-155) | a `Surface` → `ANativeWindow` needs JNI; the per-frame call is hot; one exported symbol |
 | D5 | Generation-checked handle table instead of raw pointers across JNI | a stale or forged handle is an error, not memory unsafety |
@@ -695,7 +695,7 @@ Defaults the owner confirmed on 9th-Nov-2026 (S-39–S-49):
 |---|---|---|
 | G2 | Play Feature Delivery for the `.so` | not used; base bundle, lazy load |
 | G3 | ABIs | `arm64-v8a`, `x86_64`; `armeabi-v7a` falls back to Compose |
-| G4 | core's external crates | `glam`, `bytemuck`; `proptest` dev-only |
+| G4 | core external crates | none in `graphics-domain` or `graphics-application` beyond `thiserror` (and `shared-math-domain`): `glam` and `bytemuck` are gated in `shared-math-infrastructure` (S-65); `proptest` dev-only |
 | G5 | GPU memory allocator | in-crate ring and block allocator; no third-party crate |
 | G6 | driver deny-list | an empty hook at launch |
 | G7 | MSAA | 4× with a transient attachment |

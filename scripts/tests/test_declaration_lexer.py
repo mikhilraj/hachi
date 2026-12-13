@@ -1211,6 +1211,23 @@ class RepositoryScriptTests(unittest.TestCase):
                               [f"{name}:{line}: {text}"
                                for name, (_, text, line) in invalid.items()])
 
+    def test_module_files_python_unfinished_docstring_at_eof(self):
+        # A parenthesized docstring still open at EOF (a lone "(" line, or a closed
+        # string whose ")" never comes) and an unclosed triple-quote never pass.
+        unfinished = {
+            "pkg/openparen/__init__.py": ("(\n", "unclosed parenthesized docstring"),
+            "pkg/awaitparen/__init__.py": ('("""Package docs."""\n',
+                                            "unclosed parenthesized docstring"),
+            "pkg/opendoc/__init__.py": ('"""Package docs.\n', "unclosed docstring"),
+        }
+        for name, (source, _) in unfinished.items():
+            path = self.root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(source, encoding="utf-8")
+        self.assertCountEqual(self.check_script("check_module_files.sh", 1),
+                              [f"{name}:0: {text}"
+                               for name, (_, text) in unfinished.items()])
+
     def test_module_files_with_crlf(self):
         files = {
             "src/mod.rs": "pub mod a;\npub use a::Foo;",

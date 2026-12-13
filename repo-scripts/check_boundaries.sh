@@ -2008,6 +2008,141 @@ EOF
   self_test_run "an include(...) inside a nested \${...} string is never code" 1 \
     "not a public sdk project"
 
+  # A multi-dollar raw string ($$"""...""") interpolates only after two dollar signs, so a
+  # single ${...} inside it is literal text and its include(...) never runs.
+  self_test_new_case gradle-multi-dollar-string-include
+  self_test_add_file android/settings.gradle.kts <<'EOF'
+include(":sdk:kernel")
+include(":sdk:runtime")
+val note = $$"""${include(":sdk:agent:api")}"""
+include(":app")
+EOF
+  self_test_add_file android/sdk/agent/api/build.gradle.kts <<'EOF'
+// fixture module
+EOF
+  self_test_add_file android/app/build.gradle.kts <<'EOF'
+dependencies {
+    implementation(project(":sdk:agent:api"))
+}
+EOF
+  self_test_seal
+  self_test_run "an include(...) in a \$\$ raw string's single-\$ text is never code" 1 \
+    "not a public sdk project"
+
+  # A backticked identifier is atomic: its } never closes the interpolation around it, so
+  # the string text after the interpolation stays text.
+  self_test_new_case gradle-backticked-brace-interpolation
+  self_test_add_file android/settings.gradle.kts <<'EOF'
+include(":sdk:kernel")
+include(":sdk:runtime")
+val note = "${`a}b`}include(\":sdk:agent:api\")"
+include(":app")
+EOF
+  self_test_add_file android/sdk/agent/api/build.gradle.kts <<'EOF'
+// fixture module
+EOF
+  self_test_add_file android/app/build.gradle.kts <<'EOF'
+dependencies {
+    implementation(project(":sdk:agent:api"))
+}
+EOF
+  self_test_seal
+  self_test_run "a backticked } never exposes string text after an interpolation" 1 \
+    "not a public sdk project"
+
+  # The same atomicity at top level: a " inside backticks never opens a string, so the
+  # live include(...) after it stays live.
+  self_test_new_case gradle-backticked-quote-then-include
+  self_test_add_file android/settings.gradle.kts <<'EOF'
+include(":sdk:kernel")
+include(":sdk:runtime")
+val `a"b` = 1
+include(":sdk:agent:api")
+include(":app")
+EOF
+  self_test_add_file android/sdk/agent/api/build.gradle.kts <<'EOF'
+// fixture module
+EOF
+  self_test_add_file android/app/build.gradle.kts <<'EOF'
+dependencies {
+    implementation(project(":sdk:agent:api"))
+}
+EOF
+  self_test_seal
+  self_test_run "a backticked quote never hides a live include" 0 "check-boundaries: OK"
+
+  # Comments are blanked before matching, so a block comment between include and its (
+  # hides neither a literal include nor the live template include.
+  self_test_new_case gradle-include-block-comment-literal
+  self_test_add_file android/settings.gradle.kts <<'EOF'
+include(":sdk:kernel")
+include(":sdk:runtime")
+include /* public SDK */ (":sdk:agent:api")
+include(":app")
+EOF
+  self_test_add_file android/sdk/agent/api/build.gradle.kts <<'EOF'
+// fixture module
+EOF
+  self_test_add_file android/app/build.gradle.kts <<'EOF'
+dependencies {
+    implementation(project(":sdk:agent:api"))
+}
+EOF
+  self_test_seal
+  self_test_run "a block comment between include and ( keeps a literal include public" 0 \
+    "check-boundaries: OK"
+
+  self_test_new_case gradle-include-block-comment-template
+  self_test_add_file android/settings.gradle.kts <<'EOF'
+include(":sdk:kernel")
+include(":sdk:runtime")
+val moduleLayers: Map<String, List<String>> = mapOf(
+    "agent" to listOf("domain", "api"),
+)
+moduleLayers.forEach { (module, layers) ->
+    layers.forEach { layer -> include /* template */ (":sdk:$module:$layer") }
+}
+include(":app")
+EOF
+  self_test_add_file android/sdk/agent/api/build.gradle.kts <<'EOF'
+// fixture module
+EOF
+  self_test_add_file android/app/build.gradle.kts <<'EOF'
+dependencies {
+    implementation(project(":sdk:agent:api"))
+}
+EOF
+  self_test_seal
+  self_test_run "a block comment between include and ( keeps a template include public" 0 \
+    "check-boundaries: OK"
+
+  # Only the top-level moduleLayers map expands: a function-local map, even written
+  # first, never decides which :sdk:*:api projects are public.
+  self_test_new_case gradle-module-layers-function-local
+  self_test_add_file android/settings.gradle.kts <<'EOF'
+include(":sdk:kernel")
+include(":sdk:runtime")
+fun helper() {
+    val moduleLayers = mapOf("agent" to listOf("api"))
+}
+val moduleLayers = mapOf("agent" to listOf("domain"))
+moduleLayers.forEach { (module, layers) ->
+    layers.forEach { layer -> include(":sdk:$module:$layer") }
+}
+include(":app")
+EOF
+  self_test_add_file android/sdk/agent/api/build.gradle.kts <<'EOF'
+// fixture module
+EOF
+  self_test_add_file android/app/build.gradle.kts <<'EOF'
+dependencies {
+    implementation(project(":sdk:agent:api"))
+}
+EOF
+  self_test_seal
+  self_test_run "a function-local moduleLayers map never expands" 1 \
+    "not a public sdk project"
+
   # M2: a string mention of moduleLayers never selects the next mapOf(...); the real binding
   # is the only map that expands, so the public :sdk:agent:api stays public.
   self_test_new_case gradle-module-layers-string-mention
@@ -7736,13 +7871,17 @@ if is_tracked "$GRADLE_SETTINGS" && [ -f "$GRADLE_SETTINGS" ]; then
   # moduleLayers map. The lexer keeps a stack of string frames ("...", """...""", '...')
   # and ${ ... } interpolation frames with a brace depth, so a " inside ${...} never ends
   # the enclosing string and literal text — including a literal nested in an interpolation —
-  # is never read as code. Comments (// and nested /* */) are blanked. Each line yields two
-  # same-length views: `src` (comment-stripped, strings intact, for the map entries) and
-  # `code` (string text blanked, for identifiers, calls and parentheses). A live
-  # include(...) argument is printed as "L:<value>"; the moduleLayers-expanded :sdk:*:api
-  # projects are printed as "A:<project>" only when a live include(":sdk:$module:$layer")
-  # template call was seen. The scan is fail closed: text that is not real code never adds
-  # a project.
+  # is never read as code. Comments (// and nested /* */) are blanked. Each line yields
+  # same-length views: `src` (comment-stripped, strings intact, for the map entries),
+  # `code` (string text blanked, for identifiers, calls and parentheses) and `top`
+  # (`code` with everything inside a top-level { ... } block also blanked). A string after
+  # a run of n dollar signs ($$"..." or $$"""...""") interpolates only after n of them,
+  # backticked identifiers are atomic, an include keyword stays pending across blanks,
+  # comments and newlines until its (, and only a top-level moduleLayers map expands.
+  # A live include(...) argument is printed as "L:<value>"; the moduleLayers-expanded
+  # :sdk:*:api projects are printed as "A:<project>" only when a live
+  # include(":sdk:$module:$layer") template call was seen. The scan is fail closed: text
+  # that is not real code never adds a project.
   LC_ALL=C awk '
     function spaces(k,   r) {
         r = ""
@@ -7750,11 +7889,12 @@ if is_tracked "$GRADLE_SETTINGS" && [ -f "$GRADLE_SETTINGS" ]; then
         return r
     }
 
-    function open_string(delim,   d0) {
+    function open_string(delim, dollars,   d0) {
         d0 = sd
         sd++
         fk[sd] = "S"
         fd[sd] = delim
+        fdol[sd] = dollars
         fi[sd] = (delim == "\"" || delim == "\"\"\"") ? 1 : 0
         farg[sd] = (in_inc && d0 == inc_frame)
         ftext[sd] = ""
@@ -7771,23 +7911,23 @@ if is_tracked "$GRADLE_SETTINGS" && [ -f "$GRADLE_SETTINGS" ]; then
         sd--
     }
 
-    function lex_line(s,   i, n, c, delim, nextc, out_s, out_c, j, d) {
+    function lex_line(s,   i, n, c, delim, nextc, out_s, out_c, out_t, d, run, bt, chunk) {
         n = length(s)
-        out_s = ""; out_c = ""
+        out_s = ""; out_c = ""; out_t = ""
         i = 1
         while (i <= n) {
             c = substr(s, i, 1)
             if (in_block) {
                 if (c == "/" && substr(s, i + 1, 1) == "*") {
                     in_block++
-                    out_s = out_s "  "; out_c = out_c "  "
+                    out_s = out_s "  "; out_c = out_c "  "; out_t = out_t "  "
                     i += 2
                 } else if (c == "*" && substr(s, i + 1, 1) == "/") {
                     in_block--
-                    out_s = out_s "  "; out_c = out_c "  "
+                    out_s = out_s "  "; out_c = out_c "  "; out_t = out_t "  "
                     i += 2
                 } else {
-                    out_s = out_s " "; out_c = out_c " "
+                    out_s = out_s " "; out_c = out_c " "; out_t = out_t " "
                     i++
                 }
                 continue
@@ -7798,74 +7938,104 @@ if is_tracked "$GRADLE_SETTINGS" && [ -f "$GRADLE_SETTINGS" ]; then
                     if (substr(s, i, 3) == delim) {
                         if (delim == "\"\"\"") {
                             while (substr(s, i, 4) == "\"\"\"\"") {
-                                out_s = out_s "\""; out_c = out_c " "
+                                out_s = out_s "\""; out_c = out_c " "; out_t = out_t " "
                                 ftext[sd] = ftext[sd] "\""
                                 i++
                             }
                         }
-                        out_s = out_s delim; out_c = out_c "   "
+                        out_s = out_s delim; out_c = out_c "   "; out_t = out_t "   "
                         close_string()
                         i += 3
                         continue
                     }
                 } else if (c == delim) {
-                    out_s = out_s c; out_c = out_c " "
+                    out_s = out_s c; out_c = out_c " "; out_t = out_t " "
                     close_string()
                     i++
                     continue
                 }
                 if (delim != "\"\"\"" && c == "\\") {
                     nextc = substr(s, i + 1, 1)
-                    out_s = out_s c nextc; out_c = out_c spaces(1 + length(nextc))
+                    out_s = out_s c nextc
+                    out_c = out_c spaces(1 + length(nextc)); out_t = out_t spaces(1 + length(nextc))
                     ftext[sd] = ftext[sd] c nextc
                     i += 1 + length(nextc)
                     continue
                 }
-                if (fi[sd] && c == "$" && substr(s, i + 1, 1) == "{") {
-                    out_s = out_s "${"; out_c = out_c "  "
-                    ftext[sd] = ftext[sd] "${"
-                    sd++
-                    fk[sd] = "I"; fb[sd] = 1
-                    i += 2
-                    continue
+                if (fi[sd] && c == "$") {
+                    run = 0
+                    while (substr(s, i + run, 1) == "$") run++
+                    if (run >= fdol[sd] && substr(s, i + run, 1) == "{") {
+                        chunk = substr(s, i, run + 1)
+                        out_s = out_s chunk
+                        out_c = out_c spaces(run + 1); out_t = out_t spaces(run + 1)
+                        ftext[sd] = ftext[sd] chunk
+                        sd++
+                        fk[sd] = "I"; fb[sd] = 1
+                        top_brace++
+                        i += run + 1
+                        continue
+                    }
                 }
-                out_s = out_s c; out_c = out_c " "
+                out_s = out_s c; out_c = out_c " "; out_t = out_t " "
                 ftext[sd] = ftext[sd] c
                 i++
                 continue
             }
+            if (inc_pending && c != "(" && c !~ /[[:space:]]/ && \
+                !(c == "/" && (substr(s, i + 1, 1) == "/" || substr(s, i + 1, 1) == "*"))) {
+                inc_pending = 0
+            }
             if (c == "/" && substr(s, i + 1, 1) == "/") {
-                out_s = out_s spaces(n - i + 1); out_c = out_c spaces(n - i + 1)
+                out_s = out_s spaces(n - i + 1)
+                out_c = out_c spaces(n - i + 1); out_t = out_t spaces(n - i + 1)
                 break
             }
             if (c == "/" && substr(s, i + 1, 1) == "*") {
                 in_block = 1
-                out_s = out_s "  "; out_c = out_c "  "
+                out_s = out_s "  "; out_c = out_c "  "; out_t = out_t "  "
                 i += 2
+                continue
+            }
+            if (c == "`") {
+                bt = index(substr(s, i + 1), "`")
+                chunk = (bt > 0) ? substr(s, i, bt + 1) : substr(s, i)
+                out_s = out_s chunk; out_c = out_c chunk
+                out_t = out_t ((top_brace == 0) ? chunk : spaces(length(chunk)))
+                for (d = sd; d > 0; d--) if (fk[d] == "S") break
+                if (d > 0) ftext[d] = ftext[d] chunk
+                i += length(chunk)
                 continue
             }
             if (c == "\"" || c == "\047") {
                 delim = c
                 if (substr(s, i, 3) == "\"\"\"" || substr(s, i, 3) == "\047\047\047") delim = substr(s, i, 3)
-                out_s = out_s delim; out_c = out_c spaces(length(delim))
-                open_string(delim)
+                run = 0
+                while (i - run > 1 && substr(s, i - run - 1, 1) == "$") run++
+                out_s = out_s delim
+                out_c = out_c spaces(length(delim)); out_t = out_t spaces(length(delim))
+                open_string(delim, (run > 0) ? run : 1)
                 i += length(delim)
                 continue
             }
-            if (!in_inc && substr(s, i, 7) == "include" && (i == 1 || substr(s, i - 1, 1) !~ /[A-Za-z0-9_]/)) {
-                j = i + 7
-                while (j <= n && substr(s, j, 1) ~ /[[:space:]]/) j++
-                if (substr(s, j, 1) == "(") {
-                    out_s = out_s substr(s, i, j - i + 1)
-                    out_c = out_c substr(s, i, j - i + 1)
-                    in_inc = 1; inc_depth = 1; inc_frame = sd
-                    i = j + 1
-                    continue
-                }
+            if (!in_inc && !inc_pending && substr(s, i, 7) == "include" && \
+                (i == 1 || substr(s, i - 1, 1) !~ /[A-Za-z0-9_]/) && \
+                substr(s, i + 7, 1) !~ /[A-Za-z0-9_]/) {
+                out_s = out_s "include"; out_c = out_c "include"
+                out_t = out_t ((top_brace == 0) ? "include" : spaces(7))
+                for (d = sd; d > 0; d--) if (fk[d] == "S") break
+                if (d > 0) ftext[d] = ftext[d] "include"
+                inc_pending = 1
+                i += 7
+                continue
             }
             out_s = out_s c; out_c = out_c c
+            out_t = out_t ((top_brace == 0) ? c : " ")
             for (d = sd; d > 0; d--) if (fk[d] == "S") break
             if (d > 0) ftext[d] = ftext[d] c
+            if (inc_pending && c == "(") {
+                in_inc = 1; inc_depth = 0; inc_frame = sd; inc_pending = 0
+            }
             if (in_inc) {
                 if (c == "(") inc_depth++
                 else if (c == ")") {
@@ -7873,6 +8043,8 @@ if is_tracked "$GRADLE_SETTINGS" && [ -f "$GRADLE_SETTINGS" ]; then
                     if (inc_depth == 0) in_inc = 0
                 }
             }
+            if (c == "{") top_brace++
+            else if (c == "}" && top_brace > 0) top_brace--
             if (sd > 0 && fk[sd] == "I") {
                 if (c == "{") fb[sd]++
                 else if (c == "}") {
@@ -7884,6 +8056,7 @@ if is_tracked "$GRADLE_SETTINGS" && [ -f "$GRADLE_SETTINGS" ]; then
         }
         LEX_SRC = out_s
         LEX_CODE = out_c
+        LEX_TOP = out_t
         for (d = 1; d <= sd; d++)
             if (fk[d] == "S") fmulti[d] = 1
     }
@@ -7947,18 +8120,20 @@ if is_tracked "$GRADLE_SETTINGS" && [ -f "$GRADLE_SETTINGS" ]; then
     }
 
     BEGIN {
-        in_block = 0; sd = 0; in_inc = 0; inc_depth = 0; inc_frame = 0
-        saw = 0; n_expanded = 0; code_all = ""; src_all = ""
+        in_block = 0; sd = 0; in_inc = 0; inc_depth = 0; inc_frame = 0; inc_pending = 0
+        top_brace = 0
+        saw = 0; n_expanded = 0; code_all = ""; src_all = ""; top_all = ""
     }
 
     {
         lex_line($0)
         code_all = code_all LEX_CODE "\n"
         src_all = src_all LEX_SRC "\n"
+        top_all = top_all LEX_TOP "\n"
     }
 
     END {
-        if (match(code_all, /(^|[^A-Za-z0-9_])moduleLayers([[:space:]]*:[^=:]*)?[[:space:]]*=[[:space:]]*mapOf[[:space:]]*\(/)) {
+        if (match(top_all, /(^|[^A-Za-z0-9_])moduleLayers([[:space:]]*:[^=:]*)?[[:space:]]*=[[:space:]]*mapOf[[:space:]]*\(/)) {
             open_at = RSTART + RLENGTH - 1
             close_at = matching_paren(code_all, open_at)
             if (close_at > 0) extract_entries(substr(src_all, open_at + 1, close_at - open_at - 1))

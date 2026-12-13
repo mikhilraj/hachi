@@ -513,6 +513,14 @@ check_python() {
             }
             fail_line(l)
         }
+
+        END {
+            if (!reported && (paren_open || await_paren || doc_paren)) {
+                print file ":0: unclosed parenthesized docstring"
+            } else if (!reported && doc != "") {
+                print file ":0: unclosed docstring"
+            }
+        }
     ' "./$file")
     if [[ -n "$out" ]]; then
         while IFS= read -r line; do
