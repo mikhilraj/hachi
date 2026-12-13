@@ -21,8 +21,8 @@ it into a fetch proxy and shared/ never pulls background internals into any bund
 typescript_type = "message protocol module"
 file_pattern = """\
   {Name}Request.ts, {Name}Response.ts, ExtensionRequest.ts, RedactMessages.ts, \
-  isRedactResponse.ts, operations.ts, validators/validate{Name}.ts, sendRequest.ts, \
-  onCaptureMount.ts\
+  isOffscreenTarget.ts, isRedactResponse.ts, operations.ts, validators/validate{Name}.ts, \
+  sendRequest.ts, onCaptureMount.ts\
   """
 primary_export = "CaptureSendRequest"
 owner = "web/extensions/browser-extension/src/shared/protocol"
@@ -1480,6 +1480,7 @@ Related_tickets: N/A
 */
 
 import type { LoanId } from "@{project}/generated-types";
+import type { OFFSCREEN_TARGET } from "../constants/offscreenConstants";
 
 /**
  * Purpose:
@@ -1488,13 +1489,13 @@ import type { LoanId } from "@{project}/generated-types";
  * no token, URL or route.
  *
  * Variants:
- * - `{ kind: "redact", requestId, text, loanId? }`: one text to redact in the WASM host
- * - `{ kind: "detokenise", requestId, text, loanId }`: one backend value to detokenise for display
- * - `{ kind: "dropMap", requestId }`: drop the placeholder map on sign-out
+ * - `{ target: "offscreen", kind: "redact", requestId, text, loanId? }`: redact a selection
+ * - `{ target: "offscreen", kind: "detokenise", requestId, text, loanId }`: restore a value
+ * - `{ target: "offscreen", kind: "dropMap", requestId }`: drop the map on sign-out
  *
  * Unknown Handling:
- * The host answers an unknown kind or a malformed request with a `failed` reply carrying
- * `EXTENSION_MESSAGE_REFUSED`; it is never dropped silently and never treated as success.
+ * The host ignores messages without an own target of "offscreen". Once addressed it answers an
+ * unknown kind, malformed request or invalid sender with `failed` and `EXTENSION_MESSAGE_REFUSED`.
  *
  * Created_on: 5th-Nov-2026
  * Created_by: Rusty
@@ -1507,18 +1508,24 @@ import type { LoanId } from "@{project}/generated-types";
  */
 export type RedactRequest =
   | {
+      readonly target: typeof OFFSCREEN_TARGET;
       readonly kind: "redact";
       readonly requestId: string;
       readonly text: string;
       readonly loanId?: LoanId;
     }
   | {
+      readonly target: typeof OFFSCREEN_TARGET;
       readonly kind: "detokenise";
       readonly requestId: string;
       readonly text: string;
       readonly loanId: LoanId;
     }
-  | { readonly kind: "dropMap"; readonly requestId: string };
+  | {
+      readonly target: typeof OFFSCREEN_TARGET;
+      readonly kind: "dropMap";
+      readonly requestId: string;
+    };
 
 /**
  * Purpose:
@@ -1579,6 +1586,59 @@ export type RedactResponse =
  * Related_tickets: N/A
  */
 export type HostIdleNotice = { readonly kind: "hostIdle" };
+'''
+
+offscreen_target_example = '''
+// src/shared/protocol/isOffscreenTarget.ts
+import { OFFSCREEN_TARGET } from "../constants/offscreenConstants";
+
+/** Selects the receiver before either listener parses a request or claims the response channel. */
+export function isOffscreenTarget(
+  value: unknown,
+): value is Readonly<Record<string, unknown>> & { readonly target: typeof OFFSCREEN_TARGET } {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    Object.hasOwn(value, "target") &&
+    "target" in value &&
+    value.target === OFFSCREEN_TARGET
+  );
+}
+'''
+
+redact_request_validator_example = '''
+// src/shared/protocol/validators/validateRedactRequest.ts
+import { MAX_SELECTION_CHARS } from "../../constants/pageLimitConstants";
+import { validateLoansGet } from "./validateLoansGet";
+
+import type { OFFSCREEN_TARGET } from "../../constants/offscreenConstants";
+import type { RedactRequest } from "../RedactMessages";
+
+/** Parses only an addressed message. Rebuild each variant from its exact set of own fields. */
+export function validateRedactRequest(
+  message: Readonly<Record<string, unknown>> & { readonly target: typeof OFFSCREEN_TARGET },
+): RedactRequest | undefined {
+  if (Array.isArray(message)) return;
+  const { target } = message;
+  if (!Object.hasOwn(message, "kind") || !Object.hasOwn(message, "requestId")) return;
+  const kind = message["kind"];
+  const requestId = message["requestId"];
+  if (typeof requestId !== "string" || requestId.length === 0) return;
+  const size = Reflect.ownKeys(message).length;
+  if (kind === "dropMap") return size === 3 ? { target, kind, requestId } : undefined;
+  if (kind !== "redact" && kind !== "detokenise") return;
+  if (!Object.hasOwn(message, "text")) return;
+  const text = message["text"];
+  if (typeof text !== "string") return;
+  if (kind === "redact" && (text.length === 0 || text.length > MAX_SELECTION_CHARS)) return;
+  if (!Object.hasOwn(message, "loanId")) {
+    return kind === "redact" && size === 4 ? { target, kind, requestId, text } : undefined;
+  }
+  if (size !== 5) return;
+  const loan = validateLoansGet({ loanId: message["loanId"] });
+  if (loan.kind !== "valid") return;
+  return { target, kind, requestId, text, loanId: loan.value.loanId };
+}
 '''
 
 redact_guard_example = '''

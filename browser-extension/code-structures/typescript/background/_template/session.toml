@@ -71,6 +71,7 @@ import type {
  *
  * Parameters:
  * - `setExpired`: takes whether the teardown that just ran followed an expiry, not a sign-out
+ * - `clear`: takes the signed-out generation's signal, aborted by the next session change
  * - Every other write takes only the one value it stores under its own storageKeys member
  *
  * Returns:
@@ -85,9 +86,9 @@ import type {
  * setToken stores the bearer, setExpiresAtMs stores the local deadline and setExpired persists the
  * expiry reason across worker wakes. clear queues the two recurring alarm clears behind any
  * pending reconcile and immediately starts the session area, redactor map and expiry alarm
- * cleanups and the capture.teardown broadcast. It waits for all of them and reports failures
- * together in one AggregateError, so a redactor error never skips an alarm clear. A
- * broadcast that cannot reach a tab leaves sign-out complete. Explicit sign-out therefore clears
+ * cleanups. It waits for those cleanups and reports failures together in one AggregateError.
+ * The capture.teardown broadcast runs independently. Neither tab discovery nor delivery holds
+ * the session queue, even if a tab never replies. Explicit sign-out clears
  * the expiry marker too. Writes are confined to storage.session; after a sign-out the next
  * successful verify awaits ensureScheduledAlarms, which recreates the cleared capture-reconcile and
  * opted-in due-date alarms before verify returns.
@@ -155,7 +156,9 @@ export const sessionStore = {
     await sessionArea.set(storageKeys.SESSION_CAPTURE_PENDING, pending);
   },
 
-  async clear(): Promise<void> {
+  async clear(signedOut: AbortSignal): Promise<void> {
+    // A tab can keep either browser call pending indefinitely.
+    void notifyCaptureTeardown(signedOut).catch(() => undefined);
     const alarms = {Project}ExtensionApi.alarms;
     const recurring = serializeAlarmChanges(() =>
       Promise.allSettled(
@@ -166,7 +169,6 @@ export const sessionStore = {
       sessionArea.clear(),
       dropRedactorMap(),
       alarms?.clear(alarmNames.sessionExpiry),
-      notifyCaptureTeardown(),
     ]);
     const failures = [...immediate, ...(await recurring)].flatMap((outcome) =>
       outcome.status === "rejected" ? [outcome.reason] : [],
@@ -176,20 +178,20 @@ export const sessionStore = {
 } as const;
 
 /**
- * Tells every open tab's isolated world to remove the capture panel this session opened, so a
- * sign-out or expiry never leaves an injected host behind. It reads only tab ids and is
- * best-effort: a host without the tabs capability, a tab query failure or a tab whose content
- * listener is gone leaves the broadcast unsent for that tab and never blocks the sign-out.
+ * Asks each tab to remove its capture panel on sign-out or expiry. Only tab ids are read.
+ * Missing listeners and failed deliveries are independent of each other and of session cleanup.
  */
-async function notifyCaptureTeardown(): Promise<void> {
+async function notifyCaptureTeardown(signedOut: AbortSignal): Promise<void> {
   const tabs = {Project}ExtensionApi.tabs;
   if (tabs === undefined) return;
   const message: CaptureTeardownMessage = { kind: "capture.teardown" };
-  const open = await tabs.query({}).catch(() => []);
+  const open = await tabs.query({});
+  // A late query must not tear down panels opened by a subsequent sign-in.
+  if (signedOut.aborted) return;
   await Promise.allSettled(
-    open.flatMap(({ id: tabId }) =>
-      tabId === undefined ? [] : [Promise.resolve().then(() => tabs.sendMessage(tabId, message))],
-    ),
+    open.map(async ({ id }) => {
+      if (id !== undefined) await tabs.sendMessage(id, message);
+    }),
   );
 }
 
@@ -355,9 +357,9 @@ output_example = '''
 Declares the background's one store for the token, local expiry, expiry marker, reconcile cursor and
 pending-capture mark.
 The bearer lives in storage.session; setToken stores it and clear drops the redactor map as well.
-The store never returns the token to the router. Its clear runs the full sign-out teardown, the
-session area, the redactor map, all three named alarms and the capture.teardown broadcast to every
-open tab, and reports every failure together.
+The store never returns the token to the router. Its clear waits for the session area, the
+redactor map and all three named alarms, reporting their failures together. It starts a separate
+best-effort capture.teardown broadcast without waiting for tabs.
 
 ## Provides
 - `sessionStore`: the one token, deadline, expiry marker, cursor and pending-mark adapter
@@ -410,6 +412,7 @@ import type {
  *
  * Parameters:
  * - `setExpired`: takes whether the teardown that just ran followed an expiry, not a sign-out
+ * - `clear`: takes the signed-out generation's signal, aborted by the next session change
  * - Every other write takes only the one value it stores under its own storageKeys member
  *
  * Returns:
@@ -424,9 +427,9 @@ import type {
  * setToken stores the bearer, setExpiresAtMs stores the local deadline and setExpired persists the
  * expiry reason across worker wakes. clear queues the two recurring alarm clears behind any
  * pending reconcile and immediately starts the session area, redactor map and expiry alarm
- * cleanups and the capture.teardown broadcast. It waits for all of them and reports failures
- * together in one AggregateError, so a redactor error never skips an alarm clear. A
- * broadcast that cannot reach a tab leaves sign-out complete. Explicit sign-out therefore clears
+ * cleanups. It waits for those cleanups and reports failures together in one AggregateError.
+ * The capture.teardown broadcast runs independently. Neither tab discovery nor delivery holds
+ * the session queue, even if a tab never replies. Explicit sign-out clears
  * the expiry marker too. Writes are confined to storage.session; after a sign-out the next
  * successful verify awaits ensureScheduledAlarms, which recreates the cleared capture-reconcile and
  * opted-in due-date alarms before verify returns.
@@ -494,7 +497,9 @@ export const sessionStore = {
     await sessionArea.set(storageKeys.SESSION_CAPTURE_PENDING, pending);
   },
 
-  async clear(): Promise<void> {
+  async clear(signedOut: AbortSignal): Promise<void> {
+    // A tab can keep either browser call pending indefinitely.
+    void notifyCaptureTeardown(signedOut).catch(() => undefined);
     const alarms = {Project}ExtensionApi.alarms;
     const recurring = serializeAlarmChanges(() =>
       Promise.allSettled(
@@ -505,7 +510,6 @@ export const sessionStore = {
       sessionArea.clear(),
       dropRedactorMap(),
       alarms?.clear(alarmNames.sessionExpiry),
-      notifyCaptureTeardown(),
     ]);
     const failures = [...immediate, ...(await recurring)].flatMap((outcome) =>
       outcome.status === "rejected" ? [outcome.reason] : [],
@@ -515,20 +519,20 @@ export const sessionStore = {
 } as const;
 
 /**
- * Tells every open tab's isolated world to remove the capture panel this session opened, so a
- * sign-out or expiry never leaves an injected host behind. It reads only tab ids and is
- * best-effort: a host without the tabs capability, a tab query failure or a tab whose content
- * listener is gone leaves the broadcast unsent for that tab and never blocks the sign-out.
+ * Asks each tab to remove its capture panel on sign-out or expiry. Only tab ids are read.
+ * Missing listeners and failed deliveries are independent of each other and of session cleanup.
  */
-async function notifyCaptureTeardown(): Promise<void> {
+async function notifyCaptureTeardown(signedOut: AbortSignal): Promise<void> {
   const tabs = {Project}ExtensionApi.tabs;
   if (tabs === undefined) return;
   const message: CaptureTeardownMessage = { kind: "capture.teardown" };
-  const open = await tabs.query({}).catch(() => []);
+  const open = await tabs.query({});
+  // A late query must not tear down panels opened by a subsequent sign-in.
+  if (signedOut.aborted) return;
   await Promise.allSettled(
-    open.flatMap(({ id: tabId }) =>
-      tabId === undefined ? [] : [Promise.resolve().then(() => tabs.sendMessage(tabId, message))],
-    ),
+    open.map(async ({ id }) => {
+      if (id !== undefined) await tabs.sendMessage(id, message);
+    }),
   );
 }
 
@@ -812,6 +816,7 @@ check = '''
 ✅ Does setToken store the bearer in storage.session and return nothing beyond the write?
 ✅ Do recurring alarm clears follow every outstanding reconcile, even one that rejects?
 ✅ Does clear remove the session, the redactor map and the alarms, and broadcast the panel teardown?
+✅ Can sign-out and a queued sign-in finish while tab discovery or delivery remains pending?
 ✅ Is the token absent from local, sync, a cookie, a URL, a log and a response?
 ✅ Is the store rebuilt from storage on every wake?
 ✅ The TSDoc sections present in order, the stakeholder include last?

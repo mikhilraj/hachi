@@ -50,7 +50,14 @@ is not exposed and the router never returns the token.
 path = "src/background/session/sessionStore.ts"
 reads = "getToken, getExpiresAtMs, getExpired, getReconcileCursor, getCapturePending"
 writes = "setToken, setExpiresAtMs, setExpired, setReconcileCursor, setCapturePending, clear"
-clear = "clear() starts storage.session.clear(), the browser-agnostic dropRedactorMap() (Chromium offscreen + Firefox/Safari background RedactorClient teardown), the sessionExpiry clear and the best-effort capture.teardown broadcast to every open tab immediately. It queues the captureReconcile and dueDate clears behind outstanding reconciles with serializeAlarmChanges, lets every cleanup settle and then rejects with one AggregateError naming each cleanup failure, so a redactor error never skips an alarm clear or an injected panel teardown, while a tab the broadcast cannot reach never blocks sign-out"
+clear = """
+clear(signedOut) starts storage.session.clear(), the browser-agnostic dropRedactorMap() and the
+sessionExpiry clear immediately. It queues captureReconcile and dueDate clears behind outstanding
+reconciles with serializeAlarmChanges. It waits for these cleanups and reports every failure in
+one AggregateError. The token store supplies the generation signal committed by Session.clear.
+The best-effort capture.teardown broadcast starts independently. Never await tabs.query or
+tabs.sendMessage in the session queue. Discard a late tab list if that signal has been aborted.
+"""
 access_level = "setAccessLevel(TRUSTED_CONTEXTS) where the API exists; otherwise the adapter is not exposed"
 one_reader = "the token store is imported only by background/session/, background/router/ and background/api/"
 no_cache = '''
@@ -85,7 +92,12 @@ routeSessionStatus reads sessionStore.getToken() and, when signed out, awaits se
 to return { kind: "signedOut", reason: "expired" } only when the marker is true and
 { kind: "signedOut" } otherwise.
 '''
-sign_out = "session.signOut calls backgroundSession.signOut, which clears the live Session and awaits its token store's teardown (the session, the alarms, the in-flight requests and the capture.teardown broadcast that unmounts every injected panel); sessionArea.clear() removes SESSION_EXPIRED, so routeSessionStatus returns { kind: \"signedOut\" }, and the DeviceId stays unless the user forgets it"
+sign_out = """
+session.signOut calls backgroundSession.signOut, which clears the live Session, aborts in-flight
+requests and awaits the required store, map and alarm cleanup. Panel teardown proceeds separately.
+sessionArea.clear() removes SESSION_EXPIRED, so routeSessionStatus returns { kind: "signedOut" }.
+The DeviceId stays unless the user forgets it.
+"""
 
 [headers]
 authorization = "Authorization: Bearer from the stored token; the api-client adds it"
@@ -114,11 +126,13 @@ test = """
 A session test asserts the wrong-code path, the session lifetime, the 401 clear and the sign-out
 steps. With the real Session queue, delay the token save and the clear and assert that sign-in
 and sign-out wait for them. Assert that a failed clear is logged and rejects sign-out, that a
-sign-out broadcasts capture.teardown to every open tab, and that a tab without the listener never
-blocks it. Delay injection until after sign-out, session replacement or expiry and verify that
-the previous generation sends no capture.mount. Cover the persisted marker after a 401 and local
-deadline, a cold-wake expired status, explicit sign-out
-clearing the marker, fresh sign-in resetting it and a restored bearer without a deadline expiring.
+sign-out broadcasts capture.teardown to every open tab and that a missing listener is harmless.
+Hold tabs.query or tabs.sendMessage pending and require both sign-out and a queued sign-in to
+finish. A query released after sign-in must send nothing. Delay injection or redaction until
+after sign-out, direct session replacement or expiry. Verify that the previous generation sends
+neither capture.mount nor the capture itself. Cover the persisted marker after a 401 and local
+deadline, a cold-wake expired status, explicit sign-out clearing the marker, fresh sign-in
+resetting it and a restored bearer without a deadline expiring.
 Hold an ApiClient across the deadline, and let a 429 Retry-After wait cross it: both attempts past
 the deadline abort with nothing sent, and the marker is persisted after teardown.
 """
@@ -173,7 +187,9 @@ export const sessionStore = {
   async setCapturePending(pending: boolean): Promise<void> {
     await sessionArea.set(storageKeys.SESSION_CAPTURE_PENDING, pending);
   },
-  async clear(): Promise<void> {
+  async clear(signedOut: AbortSignal): Promise<void> {
+    // A tab can keep either browser call pending indefinitely.
+    void notifyCaptureTeardown(signedOut).catch(() => undefined);
     const alarms = {Project}ExtensionApi.alarms;
     const recurring = serializeAlarmChanges(() =>
       Promise.allSettled(
@@ -184,7 +200,6 @@ export const sessionStore = {
       sessionArea.clear(),
       dropRedactorMap(),
       alarms?.clear(alarmNames.sessionExpiry),
-      notifyCaptureTeardown(),
     ]);
     const failures = [...immediate, ...(await recurring)].flatMap((outcome) =>
       outcome.status === "rejected" ? [outcome.reason] : [],
@@ -194,15 +209,17 @@ export const sessionStore = {
 } as const;
 
 /** Best-effort capture.teardown broadcast to every open tab; it never blocks sign-out. */
-async function notifyCaptureTeardown(): Promise<void> {
+async function notifyCaptureTeardown(signedOut: AbortSignal): Promise<void> {
   const tabs = {Project}ExtensionApi.tabs;
   if (tabs === undefined) return;
   const message = { kind: "capture.teardown" } as const;
-  const open = await tabs.query({}).catch(() => []);
+  const open = await tabs.query({});
+  // A late query must not tear down panels opened by a subsequent sign-in.
+  if (signedOut.aborted) return;
   await Promise.allSettled(
-    open.flatMap(({ id: tabId }) =>
-      tabId === undefined ? [] : [Promise.resolve().then(() => tabs.sendMessage(tabId, message))],
-    ),
+    open.map(async ({ id }) => {
+      if (id !== undefined) await tabs.sendMessage(id, message);
+    }),
   );
 }
 '''

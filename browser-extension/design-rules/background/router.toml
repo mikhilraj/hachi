@@ -38,7 +38,7 @@ wear-app = "S-21: the Wear app is its own target"
 [rule]
 name = "The router checks the sender, the context and the allowlist before it dispatches"
 description = """
-messageRouter is the one entry for a runtime message. It checks
+messageRouter is the one entry for a surface request. It checks
 sender.id === {Project}ExtensionApi.runtime.id, derives the sender's context from the tab, frameId
 and URL (every tab sender must be the top frame), checks the operation's allowed contexts, validates
 the request with its one validator and dispatches to route{Name}.ts. The handler returns a scoped
@@ -54,10 +54,15 @@ order = "id, context, own-key operation lookup (Object.hasOwn, so an inherited n
 
 [dispatch]
 capture_start = "An expired deadline gate refuses capture.start before dispatch. The handler requires the signed-in generation and checks it again after tab discovery and the final deadline gate following injection."
+capture_send = """
+After the allowlist check, pin the signed-in generation for capture.send before the deadline read.
+Expiry refuses the operation before validation or dispatch. Pass the signal separately from the
+payload. A signed-out or superseded generation cannot redact or submit a capture.
+"""
 table = "shared/protocol/operations.ts (declarative request/response/validator/allowlist metadata) paired with background/router/dispatchRoute.ts (background-only exhaustive OperationName switch validating once and invoking each route{Name}.ts handler)"
 handlers = "route{Name}.ts: routeSessionStatus.ts, routeLoansList.ts, routeCaptureStart.ts, routeCaptureSend.ts, routePermissionsRequest.ts, routePermissionsRemove.ts, routePreferencesGet.ts, routePreferencesSet.ts"
 host_permissions = "routePermissionsRequest verifies completed prompts with permissions.contains; reconciliation stores per-host denials locally, removes verified grants from the denial list, and reads live browser access after revocation."
-shape = "each handler takes the validated request and the sender context and returns the response type"
+shape = "Each handler takes the validated request and sender context and returns the response type. Only capture.send also receives the pinned session signal."
 one_handler = "one handler per operation; a handler never dispatches to a second operation"
 scoped_result = "a handler returns only what the calling context may see; a content script never receives a token or a raw record"
 
@@ -127,13 +132,19 @@ export async function messageRouter(
     return refuse(parsed.requestId, notAllowed(operationName));
   }
 
+  // Pin the submitting session before a replacement can queue behind the deadline read.
+  const submitting = operationName === "capture.send";
+  const generation = submitting ? await backgroundSession.captureGeneration() : undefined;
   const expired = await backgroundSession.discardExpiredSession();
-  if (expired && operationName === "capture.start") {
+  if (
+    (expired && (operationName === "capture.start" || submitting)) ||
+    (submitting && (generation === undefined || generation.aborted))
+  ) {
     return refuse(parsed.requestId, notAllowed(operationName));
   }
   // A 401 queues its session teardown; the reply waits for it, so no surface reads a stale session.
-  const result = await dispatchRoute(operationName, parsed.payload, context).finally(() =>
-    backgroundSession.settled(),
+  const result = await dispatchRoute(operationName, parsed.payload, context, generation).finally(
+    () => backgroundSession.settled(),
   );
   if (!result.ok) return refuse(parsed.requestId, result.error);
   return { ok: true, requestId: parsed.requestId, data: result.data };

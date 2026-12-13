@@ -135,13 +135,19 @@ export async function messageRouter(
     return refuse(parsed.requestId, notAllowed(operationName));
   }
 
+  // Pin the submitting session before a replacement can queue behind the deadline read.
+  const submitting = operationName === "capture.send";
+  const generation = submitting ? await backgroundSession.captureGeneration() : undefined;
   const expired = await backgroundSession.discardExpiredSession();
-  if (expired && operationName === "capture.start") {
+  if (
+    (expired && (operationName === "capture.start" || submitting)) ||
+    (submitting && (generation === undefined || generation.aborted))
+  ) {
     return refuse(parsed.requestId, notAllowed(operationName));
   }
   // A 401 queues its session teardown; the reply waits for it, so no surface reads a stale session.
-  const result = await dispatchRoute(operationName, parsed.payload, context).finally(() =>
-    backgroundSession.settled(),
+  const result = await dispatchRoute(operationName, parsed.payload, context, generation).finally(
+    () => backgroundSession.settled(),
   );
   if (!result.ok) return refuse(parsed.requestId, result.error);
   return { ok: true, requestId: parsed.requestId, data: result.data };
@@ -215,6 +221,7 @@ export type SenderContext = "popup" | "options" | "content";
  * Properties:
  * - `request`: the validated request the operation's validator returned, never the raw envelope
  * - `context`: the sender's classified context, already checked against the allowlist
+ * - `generation`: only capture.send requires the submitting session's signal
  *
  * Invariants:
  * A handler never dispatches a second operation, never fetches a caller-supplied URL and never
@@ -232,6 +239,7 @@ export type SenderContext = "popup" | "options" | "content";
 export type RouteHandler<Request, Response> = (
   request: Request,
   context: SenderContext,
+  generation?: AbortSignal,
 ) => Promise<Response>;
 '''
 
@@ -385,7 +393,8 @@ exactly one handler. It never fetches a caller-supplied URL, method or header an
 token. Before it dispatches, the expiry gate signs out a session past its local deadline.
 
 ## Provides
-- `messageRouter`: the router entry the onMessage listener calls once for every runtime message
+- `messageRouter`: the entry for surface requests after the listener excludes offscreen traffic
+  and handles verified hostIdle notices
 - `RouterResponse`: the scoped result or the typed ExtensionError, echoing the caller's request id
 - `routeLoansList`: an example handler in its own file, one operation
 
@@ -505,13 +514,19 @@ export async function messageRouter(
     return refuse(parsed.requestId, notAllowed(operationName));
   }
 
+  // Pin the submitting session before a replacement can queue behind the deadline read.
+  const submitting = operationName === "capture.send";
+  const generation = submitting ? await backgroundSession.captureGeneration() : undefined;
   const expired = await backgroundSession.discardExpiredSession();
-  if (expired && operationName === "capture.start") {
+  if (
+    (expired && (operationName === "capture.start" || submitting)) ||
+    (submitting && (generation === undefined || generation.aborted))
+  ) {
     return refuse(parsed.requestId, notAllowed(operationName));
   }
   // A 401 queues its session teardown; the reply waits for it, so no surface reads a stale session.
-  const result = await dispatchRoute(operationName, parsed.payload, context).finally(() =>
-    backgroundSession.settled(),
+  const result = await dispatchRoute(operationName, parsed.payload, context, generation).finally(
+    () => backgroundSession.settled(),
   );
   if (!result.ok) return refuse(parsed.requestId, result.error);
   return { ok: true, requestId: parsed.requestId, data: result.data };
@@ -585,6 +600,7 @@ export type SenderContext = "popup" | "options" | "content";
  * Properties:
  * - `request`: the validated request the operation's validator returned, never the raw envelope
  * - `context`: the sender's classified context, already checked against the allowlist
+ * - `generation`: only capture.send requires the submitting session's signal
  *
  * Invariants:
  * A handler never dispatches a second operation, never fetches a caller-supplied URL and never
@@ -602,6 +618,7 @@ export type SenderContext = "popup" | "options" | "content";
 export type RouteHandler<Request, Response> = (
   request: Request,
   context: SenderContext,
+  generation?: AbortSignal,
 ) => Promise<Response>;
 '''
 
@@ -678,6 +695,7 @@ import type { SenderContext } from "./messageRouter";
  *   operations[operationName].validate
  * - `context`: the classified SenderContext that messageRouter already checked against
  *   allowedContexts
+ * - `generation`: the signed-in signal pinned for capture.send, never read from the payload
  *
  * Returns:
  * A discriminated dispatch outcome carrying the handler's scoped data or the validator's typed
@@ -711,6 +729,7 @@ export async function dispatchRoute(
   operationName: OperationName,
   payload: unknown,
   context: SenderContext,
+  generation: AbortSignal | undefined,
 ): Promise<
   | { readonly ok: true; readonly data: unknown }
   | { readonly ok: false; readonly error: ExtensionError }
@@ -764,7 +783,7 @@ export async function dispatchRoute(
     case "capture.send": {
       const validated = operations["capture.send"].validate(payload);
       if (validated.kind === "invalid") return { ok: false, error: validated.error };
-      return { ok: true, data: await routeCaptureSend(validated.value, context) };
+      return { ok: true, data: await routeCaptureSend(validated.value, context, generation) };
     }
     case "permissions.request": {
       // The native Options prompt has settled; this route verifies its result.

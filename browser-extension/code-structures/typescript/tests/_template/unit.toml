@@ -1926,7 +1926,7 @@ describe("ensureScheduledAlarms", () => {
     else createGate = paused;
     const reconcile = ensureScheduledAlarms();
     await paused.entered;
-    const signOut = sessionStore.clear();
+    const signOut = sessionStore.clear(new AbortController().signal);
     paused.open();
     await Promise.all([reconcile, signOut]);
 
@@ -2440,6 +2440,7 @@ const EXTENSION_ORIGIN = `chrome-extension://${EXTENSION_ID}/`;
 const logged: ExtensionError[] = [];
 const dispatched: string[] = [];
 const contexts: string[] = [];
+let generation: AbortSignal | undefined;
 let expired = false;
 
 /** The typed refusal the mocked validator returns for an invalid payload. */
@@ -2460,6 +2461,9 @@ vi.mock("../../shared/browser/{Project}ExtensionApi", () => ({
 
 vi.mock("../api/backgroundSession", () => ({
   backgroundSession: {
+    async captureGeneration(): Promise<AbortSignal | undefined> {
+      return generation;
+    },
     async discardExpiredSession(): Promise<boolean> {
       return expired;
     },
@@ -2496,6 +2500,7 @@ describe("messageRouter refusals", () => {
     logged.length = 0;
     dispatched.length = 0;
     contexts.length = 0;
+    generation = new AbortController().signal;
     expired = false;
   });
 
@@ -2575,16 +2580,21 @@ describe("messageRouter refusals", () => {
     expect(contexts).toEqual(context === "content" ? [context] : [context, context]);
   });
 
-  it("refuses capture.start before dispatch when the session expires", async () => {
-    expired = true;
+  it.each([
+    { type: "capture.start", sender: popup, state: "expired" },
+    { type: "capture.send", sender: page, state: "expired" },
+    { type: "capture.send", sender: page, state: "signed out" },
+  ])("refuses $type before dispatch when $state", async ({ type, sender, state }) => {
+    expired = state === "expired";
+    if (state === "signed out") generation = undefined;
     const response = await messageRouter(
-      { type: "capture.start", requestId: "test-expired", payload: {} },
-      popup,
+      { type, requestId: "test-expired", payload: {} },
+      sender,
     );
     expect(response).toMatchObject({
       ok: false,
       requestId: "test-expired",
-      error: { code: "EXTENSION_MESSAGE_REFUSED" },
+      error: { kind: "refused", code: "EXTENSION_MESSAGE_REFUSED" },
     });
     expect(logged).toHaveLength(1);
     expect(dispatched).toEqual([]);
@@ -3167,6 +3177,160 @@ it.each(["fresh", "held-after-dispatch", "held-before-dispatch"] as const)(
     }
   },
 );
+'''
+
+output_example_runtime_receivers = '''
+/*
+# Runtime Message Receivers
+
+Deliver one message to both installed listeners in either order. Count every response so a
+second reply cannot hide behind Chromium's first-response behaviour.
+
+## Provides
+- tests/protocol/runtimeReceivers.test.ts covers router traffic alongside an open redactor host
+
+## Architecture Layer: tests
+
+## Extension Context: shared
+
+## Bounded Context: messaging
+
+## Team: Browser Extension Team
+*/
+
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+
+import { registerRuntimeListeners } from "../../src/background/listeners/registerRuntimeListeners";
+import { messageRouter } from "../../src/background/router/messageRouter";
+import { registerRedactorListener } from "../../src/offscreen/registerRedactorListener";
+import {
+  BACKGROUND_SCRIPT_PATH,
+  OFFSCREEN_TARGET,
+} from "../../src/shared/constants/offscreenConstants";
+import { FIXTURE_IDEMPOTENCY_KEY, FIXTURE_LOAN_ID } from "../../src/shared/testing/fixtures";
+
+import type { RedactRequest, RedactResponse } from "../../src/shared/protocol/RedactMessages";
+import type { MessageSender } from "../../src/shared/protocol/types";
+
+type Listener = (
+  message: unknown,
+  sender: MessageSender,
+  sendResponse: (response: unknown) => void,
+) => boolean | void;
+
+vi.mock("../../src/background/router/messageRouter", () => ({
+  messageRouter: vi.fn(async (request: { requestId: string }) => ({
+    ok: true,
+    requestId: request.requestId,
+    data: { captureId: "capture", correlationId: "correlation" },
+  })),
+}));
+
+const id = "fixture-extension";
+const getURL = (path: string) => `chrome-extension://${id}/${path}`;
+const worker = { id, url: getURL(BACKGROUND_SCRIPT_PATH) };
+const page = { id, url: "https://library.test/", tab: { id: 7 }, frameId: 0 };
+const redact = { target: OFFSCREEN_TARGET, kind: "redact", requestId: "host", text: "sample" };
+const dispatch = vi.fn(async (request: RedactRequest): Promise<RedactResponse> => ({
+  kind: "ok",
+  requestId: request.requestId,
+  redactedText: "<PHONE_1>",
+  placeholderCount: 1,
+}));
+
+let router: Listener;
+let host: Listener;
+
+beforeAll(() => {
+  const listeners: Listener[] = [];
+  vi.stubGlobal("browser", {
+    runtime: {
+      id,
+      getURL,
+      onInstalled: { addListener: vi.fn() },
+      onStartup: { addListener: vi.fn() },
+      onMessage: { addListener: (listener: Listener) => listeners.push(listener) },
+    },
+  });
+  registerRuntimeListeners();
+  registerRedactorListener(dispatch);
+  const [first, second] = listeners;
+  if (!first || !second || listeners.length !== 2) throw new Error("Expected two listeners");
+  router = first;
+  host = second;
+});
+
+beforeEach(() => {
+  vi.clearAllMocks();
+});
+
+afterAll(() => {
+  vi.unstubAllGlobals();
+});
+
+it.each([
+  { message: { type: "session.status", requestId: "surface", payload: {} } },
+  { message: { kind: "hostIdle" } },
+  { message: { kind: "dropMap", requestId: "untagged" } },
+  { message: { ...redact, target: "other" } },
+  { message: Object.create(redact) },
+])("leaves messages with no own offscreen address unanswered", ({ message }) => {
+  const respond = vi.fn();
+  expect(host(message, worker, respond)).toBe(false);
+  expect(respond).not.toHaveBeenCalled();
+  expect(dispatch).not.toHaveBeenCalled();
+});
+
+describe.each(["host", "router"])("%s receives the message first", (first) => {
+  async function deliver(message: unknown, sender: MessageSender, owner?: Listener) {
+    const replies: unknown[] = [];
+    const order = first === "host" ? [host, router] : [router, host];
+    for (const listen of order) {
+      expect(listen(message, sender, (reply) => replies.push(reply))).toBe(listen === owner);
+    }
+    // Both test handlers resolve immediately. Collect their asynchronous responses too.
+    await Promise.resolve();
+    return replies;
+  }
+
+  it("leaves capture.send to the router while the host is open", async () => {
+    const request = {
+      type: "capture.send",
+      requestId: "surface",
+      payload: { text: "sample", loanId: FIXTURE_LOAN_ID, idempotencyKey: FIXTURE_IDEMPOTENCY_KEY },
+    };
+    expect(await deliver(request, page, router)).toEqual([
+      {
+        ok: true,
+        requestId: "surface",
+        data: { captureId: "capture", correlationId: "correlation" },
+      },
+    ]);
+    expect(messageRouter).toHaveBeenCalledOnce();
+    expect(dispatch).not.toHaveBeenCalled();
+  });
+
+  it("answers an addressed request only from the host", async () => {
+    expect(await deliver(redact, worker, host)).toEqual([
+      { kind: "ok", requestId: "host", redactedText: "<PHONE_1>", placeholderCount: 1 },
+    ]);
+    expect(dispatch).toHaveBeenCalledExactlyOnceWith(redact);
+    expect(messageRouter).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { message: { ...redact, kind: "unknown" }, sender: worker, requestId: "host" },
+    { message: { ...redact, text: false }, sender: worker, requestId: "host" },
+    { message: { ...redact, requestId: 1 }, sender: worker, requestId: "" },
+    { message: redact, sender: page, requestId: "host" },
+  ])("refuses an invalid addressed message", async ({ message, sender, requestId }) => {
+    expect(await deliver(message, sender)).toEqual([
+      { kind: "failed", requestId, code: "EXTENSION_MESSAGE_REFUSED" },
+    ]);
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(messageRouter).not.toHaveBeenCalled();
+  });
+});
 '''
 
 [quick_check]

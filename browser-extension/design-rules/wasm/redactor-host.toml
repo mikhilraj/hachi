@@ -55,7 +55,8 @@ worker_url = "no workerUrl is passed: RedactorClient imports its worker as a Vit
 wasm_asset = "the worker loads the wasm-bindgen module the same build emits as dist/{browser}/assets/shared_wasm_presentation_bg-<hash>.wasm; nothing is copied and no wasm/ folder exists"
 worker_factory = "not used: RedactorClientOptions takes no factory, and the hosts leave its optional workerUrl unset"
 one_instance = "one Worker and one wasm instance per host document"
-dispatch = "the Chromium host's runtime.onMessage listener dispatches each RedactRequest kind (redact, detokenise, dropMap) to its one RedactorClient and answers one RedactResponse echoing the request id; an unknown or malformed request is answered failed with EXTENSION_MESSAGE_REFUSED"
+receiver = "The Chromium host's synchronous runtime.onMessage listener first checks for an own target: 'offscreen'. For every other message it returns false immediately without calling sendResponse, dispatching or changing the idle deadline. The background listener yields to the host for that target."
+dispatch = "Only this extension's background service worker may send RedactRequest (redact, detokenise, dropMap). The host validates the sender and the addressed request before dispatch to its one RedactorClient. It answers one RedactResponse echoing the request id. An invalid sender or malformed or unknown addressed request receives failed with EXTENSION_MESSAGE_REFUSED and its own string id or the empty string."
 idle = "the host restarts a 30 s idle deadline when each request settles; on expiry it signs its RedactorClient out (dropping the map) and sends hostIdle so the background closes the document even after its worker was suspended"
 
 [version]
@@ -69,7 +70,7 @@ no_hard_code = "the extension receives the expectation as a parameter and never 
 secrets = "a secret class becomes <SECRET>"
 identifiers = "a loan identifier becomes a numbered placeholder"
 map = "only in the host document's memory; dropped on teardown, sign-out and browser restart"
-detokenise = "a backend value that references a placeholder is detokenised in the host that owns the map before it is shown: on Chromium the background sends RedactRequest detokenise { requestId, text, loanId } and the offscreen host dispatches it to its RedactorClient.detokenise and answers detokenised { requestId, text }; on Firefox and Safari backgroundRedactor.detokenise calls the same client method"
+detokenise = "a backend value that references a placeholder is detokenised in the host that owns the map before it is shown: on Chromium the background sends { target: 'offscreen', kind: 'detokenise', requestId, text, loanId } and the offscreen host dispatches it to its RedactorClient.detokenise and answers detokenised { requestId, text }; on Firefox and Safari backgroundRedactor.detokenise calls the same client method"
 no_unredacted = "no unredacted text leaves the browser (never reaching the wire, storage, a log or a store listing); background redacts every capture.send payload through the WASM host before sending"
 older_text = "older text keeps its placeholders after a teardown (accepted; the same rule as react-web section 10.6)"
 
@@ -83,6 +84,7 @@ budget = "the .wasm meets the 150 KB gzip budget  # [confirm] (S-24)"
 version = "the version check runs before the first redaction, not on the first failure."
 
 [enforcement]
+coexistence = "With both listeners installed, only the router answers a surface message, only the host answers an addressed request and a malformed addressed request is refused without dispatch. Verify both delivery orders."
 build = "just build-wasm-redactor builds and gates the .wasm; the extension consumes the package"
 test = "a worker test asserts extension-scheme same-origin worker URL validation (accepting chrome-extension:/moz-extension:/safari-web-extension: matching self.location.origin and rejecting cross-origin extension URLs), the version mismatch, the fail-closed path, the map loss and the detokenise path"
 boundaries = "a path import from the extension into sdk/ fails check_boundaries.sh"
@@ -106,6 +108,49 @@ check = """
 """
 
 [example]
+listener = '''
+// src/offscreen/registerRedactorListener.ts
+import { {Project}ExtensionApi } from "../shared/browser/{Project}ExtensionApi";
+import { BACKGROUND_SCRIPT_PATH } from "../shared/constants/offscreenConstants";
+import { isOffscreenTarget } from "../shared/protocol/isOffscreenTarget";
+import { validateRedactRequest } from "../shared/protocol/validators/validateRedactRequest";
+
+import type { RedactRequest, RedactResponse } from "../shared/protocol/RedactMessages";
+
+/** Register once from offscreen/index.ts. Only dispatch owns the host and its idle deadline. */
+export function registerRedactorListener(
+  dispatch: (request: RedactRequest) => Promise<RedactResponse>,
+): void {
+  const runtime = {Project}ExtensionApi.runtime;
+  runtime.onMessage.addListener((message, sender, sendResponse) => {
+    // The router may still be working on this message. Leave its response channel untouched.
+    if (!isOffscreenTarget(message)) return false;
+    const fromBackground =
+      sender.id === runtime.id &&
+      sender.tab === undefined &&
+      sender.url === runtime.getURL(BACKGROUND_SCRIPT_PATH);
+    const request = fromBackground ? validateRedactRequest(message) : undefined;
+    if (request === undefined) {
+      const id = Object.hasOwn(message, "requestId") ? message["requestId"] : undefined;
+      sendResponse({
+        kind: "failed",
+        requestId: typeof id === "string" ? id : "",
+        code: "EXTENSION_MESSAGE_REFUSED",
+      } satisfies RedactResponse);
+      return false;
+    }
+    void dispatch(request).then(sendResponse, () => {
+      sendResponse({
+        kind: "failed",
+        requestId: request.requestId,
+        code: "REDACTION_FAILED",
+      } satisfies RedactResponse);
+    });
+    return true;
+  });
+}
+'''
+
 code = '''
 // src/offscreen/openRedactorHost.ts
 import { RedactorClient } from "@{project}/wasm-redactor";

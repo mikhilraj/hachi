@@ -50,8 +50,8 @@ second capture.
 1 = "the member selects text, opens the popup on a loan and starts capture.start; the background injects the content bundle into the active tab and sends it capture.mount"
 2 = "the content script reads only the selection, checks its length and builds a PageSelection"
 3 = "the injected UI previews the selection and asks for confirmation. A validated replacement opens a new preview and requires its own confirmation"
-4 = "the background redacts the text through the wasm host; a failure refuses the send"
-5 = "the background sends capture.send with a correlation id and an Idempotency-Key"
+4 = "the background pins the signed-in generation, checks the deadline and redacts the text through the wasm host. A failure refuses the send"
+5 = "after redaction the background rechecks the deadline and the same generation, then sends with a correlation id and an Idempotency-Key"
 6 = "the popup shows the result; a lost response is reconciled by cursor on the next alarm or wake"
 
 [selection]
@@ -79,6 +79,13 @@ no_queue = "no durable offline mutation queue (section 11)"
 deliberate = "An automatic or page-load capture is blocking."
 selection_only = "A page-wide read is blocking; only the selected text or the element beside the panel is read."
 redact_first = "Unredacted text must never leave the browser (never reaching the wire, storage, logs or store listings); content sends the validated plain-text PageSelection to background via capture.send and background redacts it through the WASM host before sending — a wire send before redaction is blocking."
+session = """
+The router refuses capture.send when its deadline gate expires the session. The route requires
+the original signed-in generation before redaction and checks it again after the final deadline
+read, immediately before captureSender.send. The sender passes that signal to the background
+client's request even if acquiring the client took another await. A new sign-in never adopts a
+pending capture. The signal stays in the background and never enters the message or wire body.
+"""
 one_send = "Each confirmation sends the previewed selection once. A retry reuses that selection's Idempotency-Key. A replacement never inherits confirmation, pending state or a key."
 replacement = "Each panel owns its page-bridge listener. Closing a panel removes only its listener, once. A late result from a retired panel cannot close its replacement or change its state."
 no_raw_dom = "The raw DOM never crosses the router; the PageSelection is the value."
@@ -86,7 +93,7 @@ cap = "The length cap is enforced before the selection is copied."
 failure = "A redactor or transport failure refuses the send and shows a message id plus the reference id."
 
 [enforcement]
-test = "a capture test asserts the selection cap, the redaction-before-send order, the fail-closed path and the reconcile path. Replace a selection while a send is pending and verify fresh confirmation, distinct keys, stable retries and a working replacement listener after the old result arrives"
+test = "a capture test asserts the selection cap, the redaction-before-send order, the fail-closed path and the reconcile path. Replace a selection while a send is pending and verify fresh confirmation, distinct keys, stable retries and a working replacement listener after the old result arrives. Hold redaction across expiry, sign-out and direct session replacement. Each case must refuse without calling the sender"
 review = "an automatic capture, a page-wide read, an unredacted send, a second send for one capture or a raw DOM value is blocking"
 
 [cross_cutting]
@@ -102,6 +109,7 @@ check = """
 - Does capture start from a deliberate action and read only the selection?
 - Is the selection capped and projected to plain text?
 - Is the text redacted before it leaves the browser?
+- Does submission still belong to the original signed-in generation after redaction?
 - Does each replacement require confirmation and a fresh key that only its retries reuse?
 - Does the new panel still receive selections after a late close from its predecessor?
 - Does a lost response reconcile by cursor instead of re-capturing?
@@ -111,12 +119,33 @@ check = """
 code = '''
 // src/background/router/routeCaptureSend.ts: redactText picks the Chromium offscreen host or the
 // Firefox/Safari background RedactorClient; both run the wasm_api_version handshake first.
+import { toExtensionError } from "../../shared/errors/toExtensionError";
+import { backgroundSession } from "../api/backgroundSession";
+import { captureSender } from "../api/captureSender";
+import { redactText } from "../offscreen/redactText";
+
+import type { CaptureSendRequest } from "../../shared/protocol/CaptureSendRequest";
+import type { CaptureSendResponse } from "../../shared/protocol/types";
+import type { SenderContext } from "./messageRouter";
+
 export async function routeCaptureSend(
   payload: CaptureSendRequest["payload"],
   _context: SenderContext,
+  generation?: AbortSignal,
 ): Promise<CaptureSendResponse> {
+  if (generation === undefined || generation.aborted) {
+    throw toExtensionError({ code: "EXTENSION_MESSAGE_REFUSED" });
+  }
   const redacted = await redactText(payload.text, payload.loanId);
-  return captureSender.send({ ...payload, text: redacted });
+  // Skip a replacement's deadline. The deadline read itself can also end this generation.
+  if (
+    generation.aborted ||
+    (await backgroundSession.discardExpiredSession()) ||
+    generation.aborted
+  ) {
+    throw toExtensionError({ code: "EXTENSION_MESSAGE_REFUSED" });
+  }
+  return captureSender.send({ ...payload, text: redacted }, generation);
 }
 '''
 

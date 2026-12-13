@@ -1034,11 +1034,12 @@ function openLiveSession(): Promise<LiveSession> {
 
 /** Builds the Session over sessionStore and restores the bearer; apiClient builds the client. */
 async function restoreLiveSession(): Promise<LiveSession> {
-  const session = new Session({
+  const session: Session = new Session({
     tokenStore: {
       load: () => trackSessionStorage(sessionStore.getToken()),
       save: (token: string) => trackSessionStorage(sessionStore.setToken(token)),
-      clear: () => trackSessionStorage(sessionStore.clear()),
+      // Session.clear commits the signed-out generation before it runs this queued write.
+      clear: () => trackSessionStorage(sessionStore.clear(session.generationSignal)),
     },
   });
   await session.restore();
@@ -1137,6 +1138,8 @@ X-App-Version to carry the installed manifest's version.
 - The signed-out 401 and interrupted sign-in cases that never expire or extend the wrong bearer
 - The persisted expiry marker cases for deadline, cold-wake, sign-in and explicit sign-out behavior
 - A delayed injection sends no mount after sign-out, replacement or expiry
+- A delayed redaction cannot send for an expired, signed-out or replaced session
+- Pending tab discovery or delivery does not delay sign-out or the next sign-in
 - The per-attempt gate cases: a held client and a retry past the deadline abort before the network
 - The gate failure cases: a storage failure rejects only its own call; an AbortError stays aborted
 - The signal cases: each call links its caller by hand, without AbortSignal.any, leaving no listener
@@ -1175,7 +1178,7 @@ import { defaultLocale } from "@{project}/i18n/locale";
 import { SESSION_LIFETIME_MS } from "../../shared/constants/alarmConstants";
 import { toExtensionError } from "../../shared/errors/toExtensionError";
 import { deviceIdStore } from "../../shared/storage/deviceIdStore";
-import { FIXTURE_LOAN_ID } from "../../shared/testing/fixtures";
+import { FIXTURE_IDEMPOTENCY_KEY, FIXTURE_LOAN_ID } from "../../shared/testing/fixtures";
 import { sessionStore } from "../session/sessionStore";
 
 import type { ExtensionError } from "../../shared/errors/ExtensionError";
@@ -1208,6 +1211,9 @@ let deadlineReadGate: Gate | undefined;
 let deviceIdGate: Gate | undefined;
 let clearGate: Gate | undefined;
 let injectionGate: Gate | undefined;
+let redactionGate: Gate | undefined;
+let queryGate: Gate | undefined;
+let deliveryGate: Gate | undefined;
 let responseGate: Gate | undefined;
 let markerError: Error | undefined;
 let sessionAreaFailure: unknown;
@@ -1252,13 +1258,13 @@ vi.mock("../session/sessionStore", async () => {
         stored = { ...stored, expired };
         writes.push(stored);
       },
-      async clear(): Promise<void> {
+      async clear(signedOut: AbortSignal): Promise<void> {
         await clearGate?.pass();
         stored = {};
         writes.push(stored);
         events.push("cleared");
         // Run the real all-settled teardown, so a storage failure crosses its aggregate boundary.
-        await actual.sessionStore.clear();
+        await actual.sessionStore.clear(signedOut);
       },
     },
   };
@@ -1276,6 +1282,16 @@ vi.mock("../../shared/storage/sessionArea", () => ({
 vi.mock("../offscreen/dropRedactorMap", () => ({
   dropRedactorMap: async (): Promise<void> => undefined,
 }));
+
+vi.mock("../offscreen/redactText", () => ({
+  async redactText(): Promise<string> {
+    await redactionGate?.pass();
+    return "redacted";
+  },
+}));
+
+const sendCapture = vi.fn(async () => ({ captureId: "test-capture", correlationId: "test-id" }));
+vi.mock("./captureSender", () => ({ captureSender: { send: sendCapture } }));
 
 vi.mock("../../shared/storage/deviceIdStore", () => ({
   deviceIdStore: {
@@ -1299,9 +1315,13 @@ vi.mock("../../shared/browser/{Project}ExtensionApi", () => ({
       },
     },
     tabs: {
-      query: async () => [{ id: 7 }, {}],
+      async query() {
+        await queryGate?.pass();
+        return [{ id: 7 }, {}];
+      },
       sendMessage: async (id: number, message: unknown): Promise<void> => {
         tornDownTabs.push({ id, message });
+        await deliveryGate?.pass();
       },
     },
     // The installed manifest's version, which createApiClient sends as X-App-Version.
@@ -1404,6 +1424,10 @@ describe("backgroundSession and a 401", () => {
     deviceIdGate = undefined;
     clearGate = undefined;
     injectionGate = undefined;
+    redactionGate = undefined;
+    queryGate = undefined;
+    deliveryGate = undefined;
+    sendCapture.mockClear();
     responseGate = undefined;
     markerError = undefined;
     sessionAreaFailure = undefined;
@@ -2234,6 +2258,64 @@ describe("backgroundSession and a 401", () => {
 
       await expect(start).rejects.toMatchObject({ code: "EXTENSION_MESSAGE_REFUSED" });
       expect(tornDownTabs).toEqual([{ id: 7, message: { kind: "capture.teardown" } }]);
+    },
+  );
+
+  it.each(["expiry", "sign-out", "replacement", "no change"])(
+    "submits only for the original live session after redaction and %s",
+    async (transition) => {
+      const owner = await openOwner();
+      const { routeCaptureSend } = await import("../router/routeCaptureSend");
+      const generation = await owner.captureGeneration();
+      const payload = {
+        text: "selection",
+        loanId: FIXTURE_LOAN_ID,
+        idempotencyKey: FIXTURE_IDEMPOTENCY_KEY,
+      };
+      redactionGate = gate();
+      const submission = routeCaptureSend(payload, "content", generation);
+      await redactionGate.entered;
+      if (transition === "expiry") vi.setSystemTime(NOW_MS + SESSION_LIFETIME_MS);
+      if (transition === "sign-out") await owner.signOut();
+      if (transition === "replacement") await owner.startSession(NEW_TOKEN, NOW_MS);
+      redactionGate.open();
+
+      if (transition === "no change") {
+        await expect(submission).resolves.toMatchObject({ captureId: "test-capture" });
+        expect(sendCapture).toHaveBeenCalledTimes(1);
+        expect(sendCapture).toHaveBeenCalledWith({ ...payload, text: "redacted" }, generation);
+      } else {
+        await expect(submission).rejects.toMatchObject({
+          kind: "refused",
+          code: "EXTENSION_MESSAGE_REFUSED",
+        });
+        expect(sendCapture).not.toHaveBeenCalled();
+        if (transition === "expiry") expect(stored).toEqual({ expired: true });
+        if (transition === "replacement") expect(stored.token).toBe(NEW_TOKEN);
+      }
+    },
+  );
+
+  it.each(["query", "delivery"])(
+    "finishes sign-out and a queued sign-in while tab %s stays pending",
+    async (step) => {
+      const owner = await openOwner();
+      const pending = gate();
+      if (step === "query") queryGate = pending;
+      else deliveryGate = pending;
+      const signOut = owner.signOut();
+      const signIn = owner.startSession(NEW_TOKEN, NOW_MS);
+      await pending.entered;
+      await Promise.all([signOut, signIn]);
+      expect(stored.token).toBe(NEW_TOKEN);
+      expect(events).toEqual(["cleared"]);
+
+      pending.open();
+      // Let the late query resume. It must leave the new session's panels alone.
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      expect(tornDownTabs).toEqual(
+        step === "query" ? [] : [{ id: 7, message: { kind: "capture.teardown" } }],
+      );
     },
   );
 

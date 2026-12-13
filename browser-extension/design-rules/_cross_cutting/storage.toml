@@ -120,7 +120,9 @@ export const sessionStore = {
   async setExpired(expired: boolean): Promise<void> {
     await sessionArea.set(storageKeys.SESSION_EXPIRED, expired);
   },
-  async clear(): Promise<void> {
+  async clear(signedOut: AbortSignal): Promise<void> {
+    // A tab can keep either browser call pending indefinitely.
+    void notifyCaptureTeardown(signedOut).catch(() => undefined);
     const alarms = {Project}ExtensionApi.alarms;
     const recurring = serializeAlarmChanges(() =>
       Promise.allSettled(
@@ -131,7 +133,6 @@ export const sessionStore = {
       sessionArea.clear(),
       dropRedactorMap(),
       alarms?.clear(alarmNames.sessionExpiry),
-      notifyCaptureTeardown(),
     ]);
     const failures = [...immediate, ...(await recurring)].flatMap((outcome) =>
       outcome.status === "rejected" ? [outcome.reason] : [],
@@ -141,15 +142,17 @@ export const sessionStore = {
 } as const;
 
 /** Best-effort capture.teardown broadcast to every open tab; it never blocks sign-out. */
-async function notifyCaptureTeardown(): Promise<void> {
+async function notifyCaptureTeardown(signedOut: AbortSignal): Promise<void> {
   const tabs = {Project}ExtensionApi.tabs;
   if (tabs === undefined) return;
   const message = { kind: "capture.teardown" } as const;
-  const open = await tabs.query({}).catch(() => []);
+  const open = await tabs.query({});
+  // A late query must not tear down panels opened by a subsequent sign-in.
+  if (signedOut.aborted) return;
   await Promise.allSettled(
-    open.flatMap(({ id: tabId }) =>
-      tabId === undefined ? [] : [Promise.resolve().then(() => tabs.sendMessage(tabId, message))],
-    ),
+    open.map(async ({ id }) => {
+      if (id !== undefined) await tabs.sendMessage(id, message);
+    }),
   );
 }
 '''
