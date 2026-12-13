@@ -227,7 +227,7 @@ check_python() {
     local file=$1
     local out
     out=$(MODULE_FILE="$file" LC_ALL=C awk '
-        BEGIN { file = ENVIRON["MODULE_FILE"]; gsub(/\n/, "\\n", file); doc = ""; doc_paren = 0; inimport = 0; inall = 0; reported = 0; seen = 0 }
+        BEGIN { file = ENVIRON["MODULE_FILE"]; gsub(/\n/, "\\n", file); doc = ""; doc_paren = 0; paren_open = 0; await_paren = 0; qdoc_paren = 0; inimport = 0; inall = 0; reported = 0; seen = 0 }
 
         function trim(s) {
             gsub(/^[ \t]+|[ \t]+$/, "", s)
@@ -321,9 +321,12 @@ check_python() {
         # such literal. A plain, r- or u-prefixed string, with either quote style, and the
         # parenthesized single-string form are docstrings; an f-string runs code and a bytes
         # literal is no docstring, so one r/R/u/U prefix at most is accepted. The caller
-        # checks that only blanks and a comment follow.
+        # checks that only blanks and a comment follow. A parenthesized literal whose closing
+        # ")" is on a later line returns end-of-string with qdoc_paren set; the caller then
+        # accepts the later ")" line.
         function quoted_doc_end(s,    i, n, c, q, paren, closed) {
             n = length(s)
+            qdoc_paren = 0
             i = 1
             while (i <= n && substr(s, i, 1) ~ /[ \t]/) i++
             paren = 0
@@ -349,9 +352,12 @@ check_python() {
             if (!closed) return 0
             while (i <= n && substr(s, i, 1) ~ /[ \t]/) i++
             if (paren) {
-                if (i > n || substr(s, i, 1) != ")") return 0
-                i++
-                while (i <= n && substr(s, i, 1) ~ /[ \t]/) i++
+                if (i <= n && substr(s, i, 1) == ")") {
+                    i++
+                    while (i <= n && substr(s, i, 1) ~ /[ \t]/) i++
+                } else {
+                    qdoc_paren = 1
+                }
             }
             return i
         }
@@ -372,12 +378,38 @@ check_python() {
                 if (cpos == 0) { next }
                 doc = ""
                 tail = trim(strip_py_comment(substr(line, cpos + 3)))
-                if (doc_paren && substr(tail, 1, 1) == ")") { tail = trim(substr(tail, 2)) }
-                doc_paren = 0
+                if (doc_paren) {
+                    if (substr(tail, 1, 1) == ")") { tail = trim(substr(tail, 2)) }
+                    else if (tail == "") { await_paren = 1 }
+                    doc_paren = 0
+                }
                 if (tail != "") { fail_line(tail) }
                 next
             }
+            # The closing ")" of a parenthesized docstring may be on its own later line.
+            if (await_paren) {
+                l = trim(strip_py_comment(line))
+                if (l == "") { next }
+                await_paren = 0
+                if (l != ")") { fail_line(l) }
+                next
+            }
             raw = trim(line)
+            l = trim(strip_py_comment(line))
+            # A parenthesized docstring may open "(" on its own line:
+            #     (
+            #         """Package docs."""
+            #     )
+            if (seen == 0 && !inimport && !inall && l == "(") {
+                paren_open = 1
+                next
+            }
+            if (paren_open) {
+                # Blank and comment-only lines may sit between "(" and the string.
+                if (l == "") { next }
+                paren_open = 0
+                raw = "(" raw
+            }
             # A docstring is a str literal: no prefix, or one r or u (Python 3 has no ur). An
             # f-string runs code and a bytes literal is no docstring. No {n,m} interval: the
             # mawk 1.3.4 of Debian 12 and Ubuntu 22.04 reads one as literal text. A
@@ -397,7 +429,10 @@ check_python() {
                     doc_paren = paren_doc
                 } else {
                     tail = trim(strip_py_comment(substr(rest, cpos + 3)))
-                    if (paren_doc && substr(tail, 1, 1) == ")") { tail = trim(substr(tail, 2)) }
+                    if (paren_doc) {
+                        if (substr(tail, 1, 1) == ")") { tail = trim(substr(tail, 2)) }
+                        else if (tail == "") { await_paren = 1 }
+                    }
                     if (tail != "") { fail_line(tail) }
                 }
                 next
@@ -406,6 +441,7 @@ check_python() {
             if (seen == 0 && !inimport && !inall && (end = quoted_doc_end(raw)) > 0) {
                 tail = trim(strip_py_comment(substr(raw, end)))
                 if (tail != "") { fail_line(tail) }
+                else if (qdoc_paren) { await_paren = 1 }
                 seen = 1
                 next
             }

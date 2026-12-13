@@ -1983,6 +1983,62 @@ EOF
   self_test_run "an include(...) inside a string literal never expands moduleLayers" 1 \
     "not a public sdk project"
 
+  # M1: a "${...}" interpolation may hold a nested string whose text spells an include(...);
+  # that text is never code, so neither its literal path nor its template expands.
+  self_test_new_case gradle-module-layers-nested-interpolation
+  self_test_add_file android/settings.gradle.kts <<'EOF'
+include(":sdk:kernel")
+include(":sdk:runtime")
+val moduleLayers: Map<String, List<String>> = mapOf(
+    "agent" to listOf("domain", "api"),
+)
+val note = "${listOf("include(':sdk:agent:api')", "include(':sdk:$module:$layer')").first()}"
+include(":app")
+EOF
+  self_test_add_file android/sdk/agent/api/build.gradle.kts <<'EOF'
+// fixture module
+EOF
+  self_test_add_file android/app/build.gradle.kts <<'EOF'
+dependencies {
+    implementation(project(":sdk:runtime"))
+    implementation(project(":sdk:agent:api"))
+}
+EOF
+  self_test_seal
+  self_test_run "an include(...) inside a nested \${...} string is never code" 1 \
+    "not a public sdk project"
+
+  # M2: a string mention of moduleLayers never selects the next mapOf(...); the real binding
+  # is the only map that expands, so the public :sdk:agent:api stays public.
+  self_test_new_case gradle-module-layers-string-mention
+  self_test_add_file android/settings.gradle.kts <<'EOF'
+include(":sdk:kernel")
+include(":sdk:runtime")
+val note = "moduleLayers"
+val unrelated = mapOf(
+    "ghost" to listOf("api"),
+)
+val moduleLayers: Map<String, List<String>> = mapOf(
+    "agent" to listOf("domain", "api"),
+)
+moduleLayers.forEach { (module, layers) ->
+    layers.forEach { layer -> include(":sdk:$module:$layer") }
+}
+include(":app")
+EOF
+  self_test_add_file android/sdk/agent/api/build.gradle.kts <<'EOF'
+// fixture module
+EOF
+  self_test_add_file android/app/build.gradle.kts <<'EOF'
+dependencies {
+    implementation(project(":sdk:runtime"))
+    implementation(project(":sdk:agent:api"))
+}
+EOF
+  self_test_seal
+  self_test_run "a string mention of moduleLayers does not select an unrelated mapOf" 0 \
+    "check-boundaries: OK"
+
   # A one-line moduleLayers initializer expands exactly as a multi-line one does, including when
   # the live template include(...) that follows spans lines.
   self_test_new_case gradle-module-layers-one-line-map
@@ -7670,402 +7726,268 @@ gradle_project_decls() {
 
 GRADLE_SETTINGS="android/settings.gradle.kts"
 : > "$TMP/gradle_literals"
+: > "$TMP/gradle_scan"
 : > "$TMP/gradle_projects"
+: > "$TMP/gradle_api_expanded"
 # Only a tracked settings file is configuration: an untracked copy in the working tree must
 # not add or remove a project.
 if is_tracked "$GRADLE_SETTINGS" && [ -f "$GRADLE_SETTINGS" ]; then
-  while IFS= read -r inc; do
-    [ -n "$inc" ] || continue
-    case "$inc" in
-      :*) ;;
-      *) continue ;;
-    esac
-    # A template include (:sdk:$module:$layer) is expanded from moduleLayers below (N-7);
-    # it is never treated as a literal wildcard.
-    case "$inc" in
-      *'$'*|*'*'*) ;;
-      *) printf '%s\n' "$inc" >> "$TMP/gradle_literals" ;;
-    esac
-  done < <(LC_ALL=C awk '
-    function strip_comment(s,   i, n, c, nx, quote, out) {
-      out = ""
-      quote = ""
-      n = length(s)
-      if (in_raw != "") out = out "\""
-      for (i = 1; i <= n; i++) {
-        c = substr(s, i, 1)
-        if (in_block) {
-          if (c == "/" && substr(s, i + 1, 1) == "*") {
-            in_block++
-            i++
-          } else if (c == "*" && substr(s, i + 1, 1) == "/") {
-            in_block--
-            i++
-            if (!in_block) out = out " "
-          }
-          continue
-        }
-        if (in_raw != "") {
-          if ((in_raw == "\047\047\047" || (in_raw == "\"\"\"" && !(FILENAME ~ /\.kts$/))) && c == "\\") {
-            if (i < n) {
-              nx = substr(s, i + 1, 1)
-              if (nx == "\"" || nx == "\\") out = out "\\" nx
-              else out = out nx
-              i++
-            }
-            continue
-          }
-          if (substr(s, i, 3) == in_raw) {
-            if (in_raw == "\"\"\"" && (FILENAME ~ /\.kts$/)) {
-              while (substr(s, i, 4) == "\"\"\"\"") {
-                out = out "\\\""
-                i++
-              }
-            }
-            out = out "\""
-            i += 2
-            in_raw = ""
-            continue
-          }
-          if (c == "\\" || c == "\"") out = out "\\" c
-          else out = out c
-          continue
-        }
-        if (quote == "" && (substr(s, i, 3) == "\"\"\"" || substr(s, i, 3) == "\047\047\047")) {
-          in_raw = substr(s, i, 3)
-          out = out "\""
-          i += 2
-          continue
-        }
-        if (quote != "") {
-          if (c == "\\") {
-            out = out c substr(s, i + 1, 1)
-            i++
-            continue
-          }
-          if (c == quote) quote = ""
-        } else if (c == "\"" || c == "\047") {
-          quote = c
-        } else if (c == "/" && substr(s, i + 1, 1) == "/") {
-          break
-        } else if (c == "/" && substr(s, i + 1, 1) == "*") {
-          in_block = 1
-          i++
-          continue
-        }
-        out = out c
-      }
-      if (in_raw != "") out = out "\""
-      return out
-    }
-    # A quoted Kotlin literal (the stripped line keeps strings as "..." or '...' with their
-    # escapes) is skipped whole, so an include(...) spelled inside it never matches.
-    function skip_string(s, i,   n, q, c) {
-      q = substr(s, i, 1)
-      n = length(s)
-      i++
-      while (i <= n) {
-        c = substr(s, i, 1)
-        if (c == "\\") { i += 2; continue }
-        if (c == q) return i + 1
-        i++
-      }
-      return i
-    }
-    # Scan one stripped line for live include(...) calls outside comments and strings, and print
-    # each quoted argument. A literal in an ordinary string is never an include call.
-    function scan_includes(s,   i, n, c, j, q) {
-      i = 1
-      n = length(s)
-      while (i <= n) {
-        c = substr(s, i, 1)
-        if (!in_inc) {
-          if (c == "\"" || c == "\047") { i = skip_string(s, i); continue }
-          if (substr(s, i, 7) == "include" && (i == 1 || substr(s, i - 1, 1) !~ /[A-Za-z0-9_]/)) {
-            j = i + 7
-            while (j <= n && substr(s, j, 1) ~ /[[:space:]]/) j++
-            if (substr(s, j, 1) == "(") {
-              in_inc = 1
-              depth = 1
-              i = j + 1
-              continue
-            }
-          }
-          i++
-          continue
-        }
-        if (c == "\"" || c == "\047") {
-          q = c
-          j = i + 1
-          while (j <= n) {
-            c = substr(s, j, 1)
-            if (c == "\\") { j += 2; continue }
-            if (c == q) {
-              print substr(s, i + 1, j - i - 1)
-              j++
-              break
-            }
-            j++
-          }
-          i = j
-          continue
-        }
-        if (c == "(") depth++
-        else if (c == ")") {
-          depth--
-          if (depth == 0) in_inc = 0
-        }
-        i++
-      }
-    }
-    BEGIN { in_block = 0; in_raw = ""; in_inc = 0; depth = 0 }
-    {
-      scan_includes(strip_comment($0))
-    }
-  ' "$GRADLE_SETTINGS")
-fi
-sort -u -o "$TMP/gradle_literals" "$TMP/gradle_literals"
-
-# N-7: the moduleLayers map is the exact source of the :sdk:{module}:api projects the
-# settings file includes. A stray android/sdk/<unknown>/api build file does not become
-# public just because :sdk:*:* would match it. The scan reads the settings file with
-# Kotlin // and /* ... */ comments stripped (block comments nest, as in Kotlin) and with
-# string and char literals skipped whole, so an include(...) spelled inside an ordinary
-# literal never counts as a call. An include(...) call or a map entry may span lines, so a
-# commented-out entry never expands and a multi-line template include still does. The map
-# initializer may be one line or many. The buffered expansion is printed only when a live
-# include(":sdk:$module:$layer") template call was seen.
-: > "$TMP/gradle_api_expanded"
-if is_tracked "$GRADLE_SETTINGS" && [ -f "$GRADLE_SETTINGS" ]; then
+  # N-7: one Kotlin-aware scan feeds both the literal include(...) projects and the
+  # moduleLayers map. The lexer keeps a stack of string frames ("...", """...""", '...')
+  # and ${ ... } interpolation frames with a brace depth, so a " inside ${...} never ends
+  # the enclosing string and literal text — including a literal nested in an interpolation —
+  # is never read as code. Comments (// and nested /* */) are blanked. Each line yields two
+  # same-length views: `src` (comment-stripped, strings intact, for the map entries) and
+  # `code` (string text blanked, for identifiers, calls and parentheses). A live
+  # include(...) argument is printed as "L:<value>"; the moduleLayers-expanded :sdk:*:api
+  # projects are printed as "A:<project>" only when a live include(":sdk:$module:$layer")
+  # template call was seen. The scan is fail closed: text that is not real code never adds
+  # a project.
   LC_ALL=C awk '
-    function strip_comment(s,   i, n, c, nx, quote, out) {
-      out = ""
-      quote = ""
-      n = length(s)
-      if (in_raw != "") out = out "\""
-      for (i = 1; i <= n; i++) {
-        c = substr(s, i, 1)
-        if (in_block) {
-          if (c == "/" && substr(s, i + 1, 1) == "*") {
-            in_block++
-            i++
-          } else if (c == "*" && substr(s, i + 1, 1) == "/") {
-            in_block--
-            i++
-            if (!in_block) out = out " "
-          }
-          continue
+    function spaces(k,   r) {
+        r = ""
+        while (k-- > 0) r = r " "
+        return r
+    }
+
+    function open_string(delim,   d0) {
+        d0 = sd
+        sd++
+        fk[sd] = "S"
+        fd[sd] = delim
+        fi[sd] = (delim == "\"" || delim == "\"\"\"") ? 1 : 0
+        farg[sd] = (in_inc && d0 == inc_frame)
+        ftext[sd] = ""
+        fmulti[sd] = 0
+    }
+
+    function close_string(   d, t) {
+        d = sd
+        if (farg[d] && !fmulti[d]) {
+            t = ftext[d]
+            print "L:" t
+            if (t == ":sdk:$module:$layer") saw = 1
         }
-        if (in_raw != "") {
-          if ((in_raw == "\047\047\047" || (in_raw == "\"\"\"" && !(FILENAME ~ /\.kts$/))) && c == "\\") {
-            if (i < n) {
-              nx = substr(s, i + 1, 1)
-              if (nx == "\"" || nx == "\\") out = out "\\" nx
-              else out = out nx
-              i++
+        sd--
+    }
+
+    function lex_line(s,   i, n, c, delim, nextc, out_s, out_c, j, d) {
+        n = length(s)
+        out_s = ""; out_c = ""
+        i = 1
+        while (i <= n) {
+            c = substr(s, i, 1)
+            if (in_block) {
+                if (c == "/" && substr(s, i + 1, 1) == "*") {
+                    in_block++
+                    out_s = out_s "  "; out_c = out_c "  "
+                    i += 2
+                } else if (c == "*" && substr(s, i + 1, 1) == "/") {
+                    in_block--
+                    out_s = out_s "  "; out_c = out_c "  "
+                    i += 2
+                } else {
+                    out_s = out_s " "; out_c = out_c " "
+                    i++
+                }
+                continue
             }
-            continue
-          }
-          if (substr(s, i, 3) == in_raw) {
-            if (in_raw == "\"\"\"" && (FILENAME ~ /\.kts$/)) {
-              while (substr(s, i, 4) == "\"\"\"\"") {
-                out = out "\\\""
+            if (sd > 0 && fk[sd] == "S") {
+                delim = fd[sd]
+                if (length(delim) > 1) {
+                    if (substr(s, i, 3) == delim) {
+                        if (delim == "\"\"\"") {
+                            while (substr(s, i, 4) == "\"\"\"\"") {
+                                out_s = out_s "\""; out_c = out_c " "
+                                ftext[sd] = ftext[sd] "\""
+                                i++
+                            }
+                        }
+                        out_s = out_s delim; out_c = out_c "   "
+                        close_string()
+                        i += 3
+                        continue
+                    }
+                } else if (c == delim) {
+                    out_s = out_s c; out_c = out_c " "
+                    close_string()
+                    i++
+                    continue
+                }
+                if (delim != "\"\"\"" && c == "\\") {
+                    nextc = substr(s, i + 1, 1)
+                    out_s = out_s c nextc; out_c = out_c spaces(1 + length(nextc))
+                    ftext[sd] = ftext[sd] c nextc
+                    i += 1 + length(nextc)
+                    continue
+                }
+                if (fi[sd] && c == "$" && substr(s, i + 1, 1) == "{") {
+                    out_s = out_s "${"; out_c = out_c "  "
+                    ftext[sd] = ftext[sd] "${"
+                    sd++
+                    fk[sd] = "I"; fb[sd] = 1
+                    i += 2
+                    continue
+                }
+                out_s = out_s c; out_c = out_c " "
+                ftext[sd] = ftext[sd] c
                 i++
-              }
+                continue
             }
-            out = out "\""
-            i += 2
-            in_raw = ""
-            continue
-          }
-          if (c == "\\" || c == "\"") out = out "\\" c
-          else out = out c
-          continue
-        }
-        if (quote == "" && (substr(s, i, 3) == "\"\"\"" || substr(s, i, 3) == "\047\047\047")) {
-          in_raw = substr(s, i, 3)
-          out = out "\""
-          i += 2
-          continue
-        }
-        if (quote != "") {
-          if (c == "\\") {
-            out = out c substr(s, i + 1, 1)
+            if (c == "/" && substr(s, i + 1, 1) == "/") {
+                out_s = out_s spaces(n - i + 1); out_c = out_c spaces(n - i + 1)
+                break
+            }
+            if (c == "/" && substr(s, i + 1, 1) == "*") {
+                in_block = 1
+                out_s = out_s "  "; out_c = out_c "  "
+                i += 2
+                continue
+            }
+            if (c == "\"" || c == "\047") {
+                delim = c
+                if (substr(s, i, 3) == "\"\"\"" || substr(s, i, 3) == "\047\047\047") delim = substr(s, i, 3)
+                out_s = out_s delim; out_c = out_c spaces(length(delim))
+                open_string(delim)
+                i += length(delim)
+                continue
+            }
+            if (!in_inc && substr(s, i, 7) == "include" && (i == 1 || substr(s, i - 1, 1) !~ /[A-Za-z0-9_]/)) {
+                j = i + 7
+                while (j <= n && substr(s, j, 1) ~ /[[:space:]]/) j++
+                if (substr(s, j, 1) == "(") {
+                    out_s = out_s substr(s, i, j - i + 1)
+                    out_c = out_c substr(s, i, j - i + 1)
+                    in_inc = 1; inc_depth = 1; inc_frame = sd
+                    i = j + 1
+                    continue
+                }
+            }
+            out_s = out_s c; out_c = out_c c
+            for (d = sd; d > 0; d--) if (fk[d] == "S") break
+            if (d > 0) ftext[d] = ftext[d] c
+            if (in_inc) {
+                if (c == "(") inc_depth++
+                else if (c == ")") {
+                    inc_depth--
+                    if (inc_depth == 0) in_inc = 0
+                }
+            }
+            if (sd > 0 && fk[sd] == "I") {
+                if (c == "{") fb[sd]++
+                else if (c == "}") {
+                    fb[sd]--
+                    if (fb[sd] == 0) sd--
+                }
+            }
             i++
-            continue
-          }
-          if (c == quote) quote = ""
-        } else if (c == "\"" || c == "\047") {
-          quote = c
-        } else if (c == "/" && substr(s, i + 1, 1) == "/") {
-          break
-        } else if (c == "/" && substr(s, i + 1, 1) == "*") {
-          in_block = 1
-          i++
-          continue
         }
-        out = out c
-      }
-      if (in_raw != "") out = out "\""
-      return out
+        LEX_SRC = out_s
+        LEX_CODE = out_c
+        for (d = 1; d <= sd; d++)
+            if (fk[d] == "S") fmulti[d] = 1
     }
-    # A quoted Kotlin literal (the stripped line keeps strings as "..." or '...' with their
-    # escapes) is skipped whole, so an include(...) spelled inside it never matches.
-    function skip_string(s, i,   n, q, c) {
-      q = substr(s, i, 1)
-      n = length(s)
-      i++
-      while (i <= n) {
-        c = substr(s, i, 1)
-        if (c == "\\") { i += 2; continue }
-        if (c == q) return i + 1
-        i++
-      }
-      return i
-    }
-    # Scan one stripped line for live include(...) calls outside comments and strings. A string
-    # argument is compared only when it belongs to a real call, so an include(...) spelled inside
-    # an ordinary literal never sets saw and never drives the moduleLayers expansion.
-    function scan_includes(s,   i, n, c, j, q) {
-      i = 1
-      n = length(s)
-      while (i <= n) {
-        c = substr(s, i, 1)
-        if (!in_inc) {
-          if (c == "\"" || c == "\047") { i = skip_string(s, i); continue }
-          if (substr(s, i, 7) == "include" && (i == 1 || substr(s, i - 1, 1) !~ /[A-Za-z0-9_]/)) {
-            j = i + 7
-            while (j <= n && substr(s, j, 1) ~ /[[:space:]]/) j++
-            if (substr(s, j, 1) == "(") {
-              in_inc = 1
-              depth = 1
-              i = j + 1
-              continue
+
+    function matching_paren(s, open_at,   i, n, d, c) {
+        n = length(s); d = 0
+        for (i = open_at; i <= n; i++) {
+            c = substr(s, i, 1)
+            if (c == "(") d++
+            else if (c == ")") {
+                d--
+                if (d == 0) return i
             }
-          }
-          i++
-          continue
         }
-        if (c == "\"" || c == "\047") {
-          q = c
-          j = i + 1
-          while (j <= n) {
-            c = substr(s, j, 1)
-            if (c == "\\") { j += 2; continue }
-            if (c == q) {
-              if (substr(s, i + 1, j - i - 1) == ":sdk:$module:$layer") saw = 1
-              j++
-              break
-            }
-            j++
-          }
-          i = j
-          continue
-        }
-        if (c == "(") depth++
-        else if (c == ")") {
-          depth--
-          if (depth == 0) in_inc = 0
-        }
-        i++
-      }
+        return 0
     }
-    # The index of the ")" closing the "(" at open_at, or 0; parens inside strings never count.
+
     function find_close(s, open_at,   i, n, d, c, q) {
-      n = length(s)
-      d = 0
-      q = ""
-      for (i = open_at; i <= n; i++) {
-        c = substr(s, i, 1)
-        if (q != "") {
-          if (c == "\\") { i++; continue }
-          if (c == q) q = ""
-          continue
+        n = length(s)
+        d = 0
+        q = ""
+        for (i = open_at; i <= n; i++) {
+            c = substr(s, i, 1)
+            if (q != "") {
+                if (c == "\\") { i++; continue }
+                if (c == q) q = ""
+                continue
+            }
+            if (c == "\"" || c == "\047") q = c
+            else if (c == "(") d++
+            else if (c == ")") {
+                d--
+                if (d == 0) return i
+            }
         }
-        if (c == "\"" || c == "\047") q = c
-        else if (c == "(") d++
-        else if (c == ")") {
-          d--
-          if (d == 0) return i
-        }
-      }
-      return 0
+        return 0
     }
+
     function emit_layers(text, mod,   layer) {
-      while (match(text, /"[^"]+"/)) {
-        layer = substr(text, RSTART + 1, RLENGTH - 2)
-        if (layer == "api") expanded[++n_expanded] = ":sdk:" mod ":api"
-        text = substr(text, RSTART + RLENGTH)
-      }
+        while (match(text, /"[^"]+"/)) {
+            layer = substr(text, RSTART + 1, RLENGTH - 2)
+            if (layer == "api") expanded[++n_expanded] = ":sdk:" mod ":api"
+            text = substr(text, RSTART + RLENGTH)
+        }
     }
-    # Every complete "key" to listOf(...) entry of the map text expands its layers, whether the
-    # initializer was written on one line or spread across many.
+
     function extract_entries(text,   pos, rest, key, open_at, close_at) {
-      pos = 1
-      while (pos <= length(text)) {
-        rest = substr(text, pos)
-        if (!match(rest, /"[^"]*"[[:space:]]*to[[:space:]]*listOf[[:space:]]*\(/)) break
-        key = substr(rest, RSTART, RLENGTH)
-        sub(/^"/, "", key)
-        sub(/".*$/, "", key)
-        open_at = RSTART + RLENGTH - 1
-        close_at = find_close(rest, open_at)
-        if (close_at == 0) break
-        emit_layers(substr(rest, open_at + 1, close_at - open_at - 1), key)
-        pos += close_at
-      }
+        pos = 1
+        while (pos <= length(text)) {
+            rest = substr(text, pos)
+            if (!match(rest, /"[^"]*"[[:space:]]*to[[:space:]]*listOf[[:space:]]*\(/)) break
+            key = substr(rest, RSTART, RLENGTH)
+            sub(/^"/, "", key)
+            sub(/".*$/, "", key)
+            open_at = RSTART + RLENGTH - 1
+            close_at = find_close(rest, open_at)
+            if (close_at == 0) break
+            emit_layers(substr(rest, open_at + 1, close_at - open_at - 1), key)
+            pos += close_at
+        }
     }
+
     BEGIN {
-      in_block = 0; in_raw = ""; in_inc = 0; depth = 0; saw = 0; n_expanded = 0
-      want_map = 0; in_map = 0; map_text = ""; map_depth = 0; map_done = 0
+        in_block = 0; sd = 0; in_inc = 0; inc_depth = 0; inc_frame = 0
+        saw = 0; n_expanded = 0; code_all = ""; src_all = ""
     }
+
     {
-      stripped = strip_comment($0)
-      scan_includes(stripped)
-      if (map_done) next
-      line = stripped
-      if (!in_map) {
-        if (!want_map) {
-          if (!match(line, /(^|[^A-Za-z0-9_])moduleLayers([^A-Za-z0-9_]|$)/)) next
-          want_map = 1
-          line = substr(line, RSTART + RLENGTH)
-        }
-        if (!match(line, /mapOf[[:space:]]*\(/)) next
-        in_map = 1
-        map_depth = 1
-        line = substr(line, RSTART + RLENGTH)
-      }
-      i = 1
-      n = length(line)
-      q = ""
-      while (i <= n) {
-        c = substr(line, i, 1)
-        if (q != "") {
-          map_text = map_text c
-          if (c == "\\") { map_text = map_text substr(line, i + 1, 1); i += 2; continue }
-          if (c == q) q = ""
-          i++
-          continue
-        }
-        if (c == "\"" || c == "\047") { q = c; map_text = map_text c; i++; continue }
-        if (c == "(") map_depth++
-        else if (c == ")") {
-          map_depth--
-          if (map_depth == 0) { in_map = 0; map_done = 1; break }
-        }
-        map_text = map_text c
-        i++
-      }
-      if (!map_done) map_text = map_text " "
+        lex_line($0)
+        code_all = code_all LEX_CODE "\n"
+        src_all = src_all LEX_SRC "\n"
     }
+
     END {
-      if (map_text != "") extract_entries(map_text)
-      if (saw) {
-        for (k = 1; k <= n_expanded; k++) print expanded[k]
-      }
+        if (match(code_all, /(^|[^A-Za-z0-9_])moduleLayers([[:space:]]*:[^=:]*)?[[:space:]]*=[[:space:]]*mapOf[[:space:]]*\(/)) {
+            open_at = RSTART + RLENGTH - 1
+            close_at = matching_paren(code_all, open_at)
+            if (close_at > 0) extract_entries(substr(src_all, open_at + 1, close_at - open_at - 1))
+        }
+        if (saw)
+            for (k = 1; k <= n_expanded; k++) print "A:" expanded[k]
     }
-  ' "$GRADLE_SETTINGS" | sort -u > "$TMP/gradle_api_expanded"
+  ' "$GRADLE_SETTINGS" > "$TMP/gradle_scan"
 fi
+while IFS= read -r record; do
+  case "$record" in
+    L:*) inc=${record#L:} ;;
+    *) continue ;;
+  esac
+  [ -n "$inc" ] || continue
+  case "$inc" in
+    :*) ;;
+    *) continue ;;
+  esac
+  # A template include (:sdk:$module:$layer) is expanded from moduleLayers below (N-7);
+  # it is never treated as a literal wildcard.
+  case "$inc" in
+    *'$'*|*'*'*) ;;
+    *) printf '%s\n' "$inc" >> "$TMP/gradle_literals" ;;
+  esac
+done < "$TMP/gradle_scan"
+sort -u -o "$TMP/gradle_literals" "$TMP/gradle_literals"
+LC_ALL=C awk 'substr($0, 1, 2) == "A:" { print substr($0, 3) }' "$TMP/gradle_scan" \
+  | sort -u > "$TMP/gradle_api_expanded"
 
 # Every android/**/build.gradle* is scanned (N-3); the include(...) calls only decide the
 # literal and moduleLayers-expanded :sdk:*:api public set above.

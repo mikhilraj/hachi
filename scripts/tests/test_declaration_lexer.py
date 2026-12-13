@@ -1179,6 +1179,38 @@ class RepositoryScriptTests(unittest.TestCase):
         self.assertCountEqual(self.check_script("check_module_files.sh", 1),
                               [f"{name}:{line}: {text}" for name, (_, text, line) in invalid.items()])
 
+    def test_module_files_python_parenthesized_docstring_close_on_later_line(self):
+        # Python's AST accepts a parenthesized string as the module docstring when the
+        # closing ")" is on a later line, whether "(" shares the string's line or not.
+        valid = {
+            "pkg/parenline/__init__.py": '(\n    """Package docs."""\n)\nfrom .m import x\n',
+            "pkg/parenopen/__init__.py": '("""Package docs."""\n)\nfrom .m import x\n',
+            "pkg/parenplain/__init__.py": '(\n    "Package docs."\n)\nfrom .m import x\n',
+            "pkg/parencomment/__init__.py": '(  # open\n    """Docs."""\n)  # close\nfrom .m import x\n',
+        }
+        for name, source in valid.items():
+            path = self.root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(source, encoding="utf-8")
+        self.assertEqual(self.check_script("check_module_files.sh", 0),
+                         ["check_module_files: no violations"])
+        # The parentheses never turn code into a docstring: an f-string, a bytes literal, a
+        # call, trailing code after the ")" or an empty pair still fails.
+        invalid = {
+            "pkg/parenf/__init__.py": ('(\n    f"""Package {1}"""\n)\n', 'f"""Package {1}"""', 2),
+            "pkg/parenb/__init__.py": ('(\n    b"""Package."""\n)\n', 'b"""Package."""', 2),
+            "pkg/parencall/__init__.py": ("(\n    foo()\n)\n", "foo()", 2),
+            "pkg/parentail/__init__.py": ('(\n    """Package."""\n) + 1\n', ") + 1", 3),
+            "pkg/parenempty/__init__.py": ("(\n)\n", ")", 2),
+        }
+        for name, (source, _, _) in invalid.items():
+            path = self.root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(source, encoding="utf-8")
+        self.assertCountEqual(self.check_script("check_module_files.sh", 1),
+                              [f"{name}:{line}: {text}"
+                               for name, (_, text, line) in invalid.items()])
+
     def test_module_files_with_crlf(self):
         files = {
             "src/mod.rs": "pub mod a;\npub use a::Foo;",
