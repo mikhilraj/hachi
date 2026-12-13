@@ -79,7 +79,7 @@ external = [
     "shared_identity_application::errors::SessionError",
     "shared_serialization_presentation::{from_json, to_json}",
     "shared_web_presentation::axum::extract::ws::{CloseFrame, Message, WebSocket, close_code}",
-    "shared_web_presentation::axum::extract::{Extension, State, WebSocketUpgrade}",
+    "shared_web_presentation::axum::extract::{Extension, FromRequestParts, State, WebSocketUpgrade}",
     "shared_web_presentation::axum::http::HeaderMap",
     "shared_web_presentation::axum::response::{IntoResponse, Response}",
     "shared_web_presentation::axum::routing::get",
@@ -117,6 +117,7 @@ use_comment_structure = true
 # HANDLER PATTERNS
 # ============================================================
 [handler]
+upgrade = "Take Result<WebSocketUpgrade, WebSocketUpgradeRejection> and map a rejected handshake to ApiError::BadRequest (400 VALIDATION_FAILED) before reading the bearer token."
 timeout_constant = "WS_IDLE_TIMEOUT_MS"  # the wire crate's constant, never a second interval
 timeout_duration = "Duration::from_millis(WS_IDLE_TIMEOUT_MS)"
 use_bearer_auth = true
@@ -159,14 +160,15 @@ use shared_identity_application::errors::SessionError;
 use shared_serialization_presentation::{from_json, to_json};
 use shared_web_presentation::axum::Router;
 use shared_web_presentation::axum::extract::ws::{CloseFrame, Message, WebSocket, close_code};
-use shared_web_presentation::axum::extract::{Extension, State, WebSocketUpgrade};
+use shared_web_presentation::axum::extract::{Extension, FromRequestParts, State, WebSocketUpgrade};
 use shared_web_presentation::axum::http::HeaderMap;
 use shared_web_presentation::axum::response::{IntoResponse, Response};
 use shared_web_presentation::axum::routing::get;
 
 use crate::constants::{
-    MAX_FOLLOWED_TASKS, MSG_MALFORMED_FRAME, MSG_SESSION_ENDED, MSG_TASK_NOT_FOUND,
-    MSG_TASK_STREAM_UNAVAILABLE, MSG_TOO_MANY_FOLLOWED_TASKS, RUN_REQUESTED_PROTOCOL_VERSION,
+    MAX_FOLLOWED_TASKS, MSG_INVALID_WS_UPGRADE, MSG_MALFORMED_FRAME, MSG_SESSION_ENDED,
+    MSG_TASK_NOT_FOUND, MSG_TASK_STREAM_UNAVAILABLE, MSG_TOO_MANY_FOLLOWED_TASKS,
+    RUN_REQUESTED_PROTOCOL_VERSION,
 };
 use crate::endpoints::handlers::AppState;
 use crate::responses::errors::ApiError;
@@ -229,16 +231,24 @@ pub fn task_stream_routes() -> Router<AppState> {
     Router::new().route(WS_PATH_TASK_STREAM, get(task_stream_ws_handler))
 }
 
+/// The rejection produced by the upgrade extractor for this router.
+type WebSocketUpgradeRejection = <WebSocketUpgrade as FromRequestParts<AppState>>::Rejection;
+
 /// WebSocket handler with bearer auth from the Authorization header of the
 /// upgrade request (no cookie, no query parameter), verified through the
 /// SessionVerifier port BEFORE the upgrade. Every failure is an ApiError, so the
 /// client receives the same error envelope as the HTTP routes.
 pub async fn task_stream_ws_handler(
-    ws: WebSocketUpgrade,
+    ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
     headers: HeaderMap,
     State(state): State<AppState>,
     Extension(correlation_id): Extension<CorrelationId>,
 ) -> Result<Response, ApiError> {
+    let ws = ws.map_err(|_| ApiError::BadRequest {
+        code: ERR_VALIDATION_FAILED,
+        message: MSG_INVALID_WS_UPGRADE.to_string(),
+    })?;
+
     // Read the bearer token from the Authorization header.
     let token = shared_web_presentation::bearer_token(&headers)
         .map(|raw| BearerToken::new(raw.to_string()))

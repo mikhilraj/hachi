@@ -123,7 +123,9 @@ use lending_application::messages::commands::ReturnLoanCommand;
 use lending_application::orchestration::services::LoanApplicationService;
 use shared_api_presentation::responses::{ApiResponse, ResponseMetadata};
 use shared_common_application::ports::MutationClaim;
-use shared_web_presentation::axum::extract::rejection::{JsonRejection, QueryRejection};
+use shared_web_presentation::axum::extract::rejection::{
+    JsonRejection, PathRejection, QueryRejection,
+};
 use shared_web_presentation::axum::{Extension, Json, extract, http::StatusCode};
 
 use crate::constants::{FIELD_LOAN_ID, MSG_INVALID_ID};
@@ -169,13 +171,11 @@ awaits the one LoanApplicationService call; (4) it
 converts the application DTO to the wire wrapper and wraps it in ApiResponse::success or
 ApiResponse::success_with_metadata.
 
-Request Validation: Three layers: a body that does not decode never reaches the method (the
-handler takes Result<Json<_>, JsonRejection> and ? sends the rejection out through ApiError's
-From<JsonRejection>: 400 VALIDATION_FAILED, or 413 PAYLOAD_TOO_LARGE over the route's
-DefaultBodyLimit); into_command() checks every field of the body at the edge and returns all
-rejected fields as Vec<ValidationError> (ApiError::Validation, 400); parse_loan_id turns a
-malformed path id into one ValidationError. Business rules are checked by the application and
-domain layers, not here.
+Request Validation: The handler forwards the extraction results. The controller converts body
+and query rejections through ApiError with ? (400 VALIDATION_FAILED, or 413 PAYLOAD_TOO_LARGE
+over the route's DefaultBodyLimit). parse_loan_id maps path rejection and malformed id text to
+one ValidationError. into_command() collects all rejected body fields into Vec<ValidationError>.
+The application and domain layers check business rules.
 
 Authentication & Authorization: Every method takes AuthenticatedUser, whose Principal the bearer
 auth middleware verified before the handler ran. The principal's UserId is passed into every
@@ -216,9 +216,9 @@ method takes &self, so one instance serves any number of concurrent requests wit
 service itself must be Send + Sync.
 
 Testing Support: Tests build the controller with LoanController::new(Arc::new(service)) over a
-service wired to in-memory repositories, call the methods directly with AuthenticatedUser, Json,
-Path and Query values and assert the status and the envelope body; router tests send requests
-through create_router.
+service wired to in-memory repositories. They pass AuthenticatedUser and the Json, Path or Query
+extraction result to each method. Router tests verify the status and JSON envelope for invalid
+path encoding and malformed ids.
 
 Usage Context: Built once by the composition root and held in AppState; the handler functions of
 endpoints/handlers (create_loan_handler and the others) call one method each, and any HTTP client
@@ -282,8 +282,8 @@ IntoResponse; no method matches on errors itself.
 
 Helper Methods: parse_loan_id is the one private helper (shared_id_application::parse, then LoanId).
 
-Framework Integration: The methods take axum extractor types (Json, extract::Path,
-extract::Query) and return types that implement IntoResponse; the handler functions in
+Framework Integration: The methods take axum extraction results for Json, extract::Path and
+extract::Query and return types that implement IntoResponse. The handler functions in
 endpoints/handlers take State<AppState> and forward the other extractors to these methods, and
 loan_routes maps PATH_LOANS, PATH_LOAN and PATH_LOAN_RETURN to their handlers.
 
@@ -519,11 +519,10 @@ impl LoanController {
 
     Request Extraction:
     - `user`: AuthenticatedUser, the authenticated principal
-    - `extract::Path(id)`: extract::Path<String>, the {loan_id} segment as text
+    - `path`: Result<extract::Path<String>, PathRejection> for the {loan_id} segment
 
-    Request Validation: parse_loan_id(&id) reads the text through shared_id_application::parse; a
-    malformed id becomes ValidationError::new(FIELD_LOAN_ID, MSG_INVALID_ID) and ends the request
-    with 400.
+    Request Validation: parse_loan_id(path) maps a path rejection or an id that fails
+    shared_id_application::parse to ValidationError::new(FIELD_LOAN_ID, MSG_INVALID_ID) (400).
 
     Service Delegation: self.service.get_loan(user.user_id(), loan_id).await; the result is
     LoanDto or ApplicationError.
@@ -561,7 +560,7 @@ impl LoanController {
 
     Parameters:
     - `user`: AuthenticatedUser, the authenticated principal
-    - `id`: extract::Path<String>, the raw id text from the path
+    - `path`: Result<extract::Path<String>, PathRejection>, the path extraction result
 
     Returns: Result<Json<ApiResponse<LoanResponse>>, ApiError>: 200 with the loan, or the ApiError.
 
@@ -597,11 +596,9 @@ impl LoanController {
     pub async fn get_loan(
         &self,
         user: AuthenticatedUser,
-        extract::Path(id): extract::Path<String>,
+        path: Result<extract::Path<String>, PathRejection>,
     ) -> Result<Json<ApiResponse<LoanResponse>>, ApiError> {
-        // Text -> id bytes through shared_id_application; a malformed id is a ValidationError ->
-        // 400
-        let loan_id = parse_loan_id(&id)?;
+        let loan_id = parse_loan_id(path)?;
 
         // The repository filters by this UserId; another owner's loan is 404
         let result = self.service.get_loan(user.user_id(), loan_id).await?;
@@ -737,7 +734,7 @@ impl LoanController {
     Request Extraction:
     - `claim`: MutationClaim from the idempotency middleware, never from the client body
     - `user`: AuthenticatedUser, the authenticated principal
-    - `extract::Path(id)`: extract::Path<String>, the {loan_id} segment as text
+    - `path`: Result<extract::Path<String>, PathRejection> for the {loan_id} segment
 
     Request Validation: parse_loan_id rejects a malformed id with one ValidationError (400).
 
@@ -777,7 +774,7 @@ impl LoanController {
     Parameters:
     - `claim`: MutationClaim from the idempotency middleware, never from the client body
     - `user`: AuthenticatedUser, the authenticated principal
-    - `id`: extract::Path<String>, the raw id text from the path
+    - `path`: Result<extract::Path<String>, PathRejection>, the path extraction result
 
     Returns: Result<Json<ApiResponse<LoanResponse>>, ApiError>: 200 with the returned loan, or
     the ApiError.
@@ -815,9 +812,9 @@ impl LoanController {
         &self,
         user: AuthenticatedUser,
         Extension(claim): Extension<MutationClaim>,
-        extract::Path(id): extract::Path<String>,
+        path: Result<extract::Path<String>, PathRejection>,
     ) -> Result<Json<ApiResponse<LoanResponse>>, ApiError> {
-        let loan_id = parse_loan_id(&id)?;
+        let loan_id = parse_loan_id(path)?;
 
         let command = ReturnLoanCommand::new(claim, user.user_id(), loan_id);
 
@@ -827,10 +824,13 @@ impl LoanController {
     }
 }
 
-/// Parses a path id through shared_id_application; a malformed id is reported as the
-/// single ValidationError shape (ApiError::Validation, 400).
-fn parse_loan_id(raw: &str) -> Result<LoanId, ValidationError> {
-    shared_id_application::parse(raw)
+/// Reports both extraction and id parsing failures on the loan_id field.
+fn parse_loan_id(
+    path: Result<extract::Path<String>, PathRejection>,
+) -> Result<LoanId, ValidationError> {
+    let extract::Path(raw) =
+        path.map_err(|_| ValidationError::new(FIELD_LOAN_ID, MSG_INVALID_ID))?;
+    shared_id_application::parse(&raw)
         .map(LoanId::from_bytes)
         .map_err(|_| ValidationError::new(FIELD_LOAN_ID, MSG_INVALID_ID))
 }
@@ -852,14 +852,12 @@ use shared_api_presentation::responses::{ApiResponse, ResponseMetadata};
 use shared_common_application::ports::MutationClaim;
 use shared_id_application::IdFactory;
 use shared_time_application::Clock;
-use shared_web_presentation::axum::extract::{Path, Query};
+use shared_web_presentation::axum::extract::Query;
 use shared_web_presentation::axum::{Json, http::StatusCode};
-use user_application::errors::ValidationError;
 use user_application::messages::commands::DeleteUserCommand;
 use user_application::orchestration::services::UserApplicationService;
 use user_application::ports::UserRepository;
 
-use crate::constants::{FIELD_ID, MSG_INVALID_ID};
 use crate::extractors::{AuthenticatedUser, Pagination};
 use crate::requests::{CreateUserRequest, ListUsersRequest, UpdateUserRequest};
 use crate::responses::errors::ApiError;
@@ -919,9 +917,8 @@ where
     pub async fn get_user(
         &self,
         user: AuthenticatedUser,
-        Path(id): Path<String>,
+        user_id: UserId,
     ) -> Result<Json<ApiResponse<UserResponse>>, ApiError> {
-        let user_id = parse_user_id(&id)?;
         let found = self.service.get_user(user.user_id(), user_id).await?;
         Ok(Json(ApiResponse::success(UserResponse::from(found))))
     }
@@ -930,10 +927,9 @@ where
     pub async fn update_user(
         &self,
         user: AuthenticatedUser,
-        Path(id): Path<String>,
+        user_id: UserId,
         Json(payload): Json<UpdateUserRequest>,
     ) -> Result<Json<ApiResponse<UserResponse>>, ApiError> {
-        let user_id = parse_user_id(&id)?;
         let command = payload.into_command(user.user_id(), user_id)?;
         let updated = self.service.update_user(command).await?;
         Ok(Json(ApiResponse::success(UserResponse::from(updated))))
@@ -944,20 +940,11 @@ where
     pub async fn delete_user(
         &self,
         user: AuthenticatedUser,
-        Path(id): Path<String>,
+        user_id: UserId,
     ) -> Result<StatusCode, ApiError> {
-        let user_id = parse_user_id(&id)?;
         let command = DeleteUserCommand::new(user.user_id(), user_id, String::new());
         self.service.delete_user(command).await?;
         Ok(StatusCode::NO_CONTENT)
     }
-}
-
-/// Parses a path id through shared_id_application; a malformed id is the single ValidationError
-/// shape (ApiError::Validation, 400).
-fn parse_user_id(raw: &str) -> Result<UserId, ValidationError> {
-    shared_id_application::parse(raw)
-        .map(UserId::from_bytes)
-        .map_err(|_| ValidationError::new(FIELD_ID, MSG_INVALID_ID))
 }
 """

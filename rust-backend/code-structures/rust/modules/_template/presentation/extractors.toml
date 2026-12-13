@@ -106,9 +106,8 @@ use shared_api_presentation::dtos::PageQueryDto;
 use shared_identity_application::dtos::Principal;
 use shared_identity_application::dtos::Role;
 use shared_identity_application::dtos::SessionId;
-use shared_web_presentation::axum;
 use shared_web_presentation::axum::{
-    extract::{FromRequestParts, Query},
+    extract::{FromRequestParts, Path, Query, rejection::PathRejection},
     http::request::Parts,
 };
 use user_application::errors::ValidationError;
@@ -310,8 +309,7 @@ Purpose: Extractor for a user id in the URL path, declared next to Authenticated
 single path parameter, such as the {id} of /users/{id}, and parses it into a UserId through
 shared_id_application::parse, never uuid directly. A handler that takes PathUserId therefore
 receives a typed id, and a missing or malformed id is rejected before the handler runs with the
-single ValidationError shape (field "id"), which ApiError renders as 400 VALIDATION_FAILED - the
-same response the controller's parse_user_id gives.
+single ValidationError shape (field "id"), which ApiError renders as 400 VALIDATION_FAILED.
 
 Extractor Type: Path parameter extractor (FromRequestParts).
 
@@ -343,8 +341,7 @@ PathUserId: a valid id reaches the handler, a malformed id is answered 400 VALID
 Usage in Handlers: `async fn get_user(user: AuthenticatedUser, PathUserId(user_id): PathUserId) ->
 Result<Json<ApiResponse<UserResponse>>, ApiError>`.
 
-Related Extractors: AuthenticatedUser (the signed-in user, to compare with the path id); the
-controller's parse_user_id does the same parse when a handler takes Path<String>.
+Related Extractors: AuthenticatedUser supplies the principal separately from the target path id.
 
 Fields Overview: 0: UserId, the parsed path id.
 
@@ -373,11 +370,9 @@ Implementation Type: Trait impl: FromRequestParts - implements the axum extracto
 by shared_web_presentation; the trait declares from_request_parts as returning impl Future + Send
 (RPITIT), so the impl writes a native async fn, without async-trait.
 
-Extraction Method: (1) Path::<String>::from_request_parts(parts, state).await, mapping a rejection
-to ValidationError::new(FIELD_ID, MSG_REQUIRED); (2) shared_id_application::parse(&id_str), mapping
-a failure to ValidationError::new(FIELD_ID, MSG_INVALID_ID); (3)
-Ok(Self(UserId::from_bytes(bytes))). The field name and both messages are constants of the crate's
-constants/, never inline literals.
+Extraction Method: Path::<String>::from_request_parts reads the segment. Missing path parameters
+use MSG_REQUIRED. A decode failure or an id that shared_id_application::parse cannot parse uses
+MSG_INVALID_ID. Both messages refer to FIELD_ID. UserId::from_bytes wraps the parsed bytes.
 
 Validation Logic: Presence of the path parameter and a parseable id; whether the user exists is
 checked by the application layer, not here.
@@ -423,11 +418,12 @@ where
     type Rejection = ApiError;
 
     async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
-        // Extract path parameter using Axum's Path extractor
-        let axum::extract::Path(id_str): axum::extract::Path<String> =
-            axum::extract::Path::from_request_parts(parts, state)
-                .await
-                .map_err(|_| ValidationError::new(FIELD_ID, MSG_REQUIRED))?;
+        let Path(id_str) = Path::<String>::from_request_parts(parts, state)
+            .await
+            .map_err(|rejection| match rejection {
+                PathRejection::MissingPathParams(_) => ValidationError::new(FIELD_ID, MSG_REQUIRED),
+                _ => ValidationError::new(FIELD_ID, MSG_INVALID_ID),
+            })?;
 
         // Parse the id text into raw bytes
         let bytes = shared_id_application::parse(&id_str)

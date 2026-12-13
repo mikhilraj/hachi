@@ -38,9 +38,9 @@ wire_frames = "The frames are the wire crate's: ClientMessage and ServerMessage 
 
 [handler_rules]
 route_with_get = "Register a WS route via Router::route(<route constant>, get(handler)) from shared_web_presentation::axum; the client stream's path is the wire crate's WS_PATH_TASK_STREAM, the stack-owned row of _cross_target/design-rules/contracts/wire-contract.toml [paths.WS_PATH_TASK_STREAM] (a product declares no stream row), never a literal"
-upgrade_connection = "Accept a shared_web_presentation::axum::extract::ws::WebSocketUpgrade and call ws.on_upgrade(move |socket| ...) to upgrade; the handler returns shared_web_presentation::axum::response::Response"
-auth_before_upgrade = "Read the token with shared_web_presentation::bearer_token(&headers) and verify it with state.session_verifier.verify(&token).await BEFORE on_upgrade, then again on every heartbeat tick while the stream is open: a revoked, expired or unknown session closes the socket with close_code::POLICY and MSG_SESSION_ENDED, so a client that keeps pinging never keeps a stream its session lost (SessionError::Unavailable keeps it, as below); return StatusCode::UNAUTHORIZED.into_response() for a refused token (or ApiError::Unauthorized { code }: ERR_UNAUTHENTICATED for a missing or unknown token, ERR_TOKEN_EXPIRED for a revoked or expired one), and StatusCode::SERVICE_UNAVAILABLE (ApiError::ServiceUnavailable { code: ERR_BACKEND_UNAVAILABLE }) when SessionError::Unavailable says the session store cannot be reached: an outage is never a 401, because the client clears its token on a 401 (the bearer-auth middleware maps SessionError the same way)"
-parse_ids_before_upgrade = "Parse path ids with shared_id_application::parse into {Name}Id::from_bytes before upgrading; return ApiError::Validation(vec![ValidationError::new(field, MSG_INVALID_ID)]).into_response() (400 VALIDATION_FAILED envelope) on failure"
+upgrade_connection = "Accept Result<WebSocketUpgrade, WebSocketUpgradeRejection> through shared_web_presentation::axum. Map a rejected handshake to ApiError::BadRequest (400 VALIDATION_FAILED) without exposing rejection text. Return Result<Response, ApiError> and call ws.on_upgrade only after authentication and protocol negotiation succeed."
+auth_before_upgrade = "Read the token with shared_web_presentation::bearer_token(&headers) and verify it with state.session_verifier.verify(&token).await before on_upgrade. Return ApiError::Unauthorized (401) with ERR_UNAUTHENTICATED for a missing or unknown token and ERR_TOKEN_EXPIRED for a revoked or expired one. A session store outage returns ApiError::ServiceUnavailable with ERR_BACKEND_UNAVAILABLE (503), since a 401 clears the client's token. Verify again on every heartbeat. A revoked, expired or unknown session closes the socket with close_code::POLICY and MSG_SESSION_ENDED. SessionError::Unavailable keeps the connection open."
+parse_ids_before_upgrade = "For routes with path ids, use a typed extractor or Result<Path<String>, PathRejection> and parse with shared_id_application::parse into {Name}Id::from_bytes before upgrading. Map extraction and parsing failures to ApiError::Validation (400 VALIDATION_FAILED)."
 spawn_task = "Drive the message loop with shared_async_application::race over socket.recv() and an injected IntervalTicker inside the on_upgrade closure (zero direct tokio in presentation; S-65)"
 graceful_close = "Handle the Message::Close frame and cleanup resources"
 plan_updates = "The agent split's frames are the wire crate's and travel only on this stream: DeviceStepRequested, DeviceStepCancelled and RouteRevoked go to the socket of the device that owns the task's dispatch, and PlanUpdated goes to that socket. The user SSE route (L-153) carries the user event kinds loan_status_changed, approval_requested, approval_decided, message_received and plan_updated, owner-scoped (L-138); plan_updated carries the task id only and the client refetches the plan-progress route, so the SSE route never carries the websocket PlanUpdated progress body. It never carries a device-step frame (the web is a viewer and approver, never an executor). shared-realtime emits DeviceStepCancelled and RouteRevoked only on the circulation module's and route-library's instruction and declares no frame of its own (wire_frames)."
@@ -71,14 +71,15 @@ use shared_identity_application::errors::SessionError;
 use shared_serialization_presentation::{from_json, to_json};
 use shared_web_presentation::axum::Router;
 use shared_web_presentation::axum::extract::ws::{CloseFrame, Message, WebSocket, close_code};
-use shared_web_presentation::axum::extract::{Extension, State, WebSocketUpgrade};
+use shared_web_presentation::axum::extract::{Extension, FromRequestParts, State, WebSocketUpgrade};
 use shared_web_presentation::axum::http::HeaderMap;
 use shared_web_presentation::axum::response::{IntoResponse, Response};
 use shared_web_presentation::axum::routing::get;
 
 use crate::constants::{
-    MAX_FOLLOWED_TASKS, MSG_MALFORMED_FRAME, MSG_SESSION_ENDED, MSG_TASK_NOT_FOUND,
-    MSG_TASK_STREAM_UNAVAILABLE, MSG_TOO_MANY_FOLLOWED_TASKS, RUN_REQUESTED_PROTOCOL_VERSION,
+    MAX_FOLLOWED_TASKS, MSG_INVALID_WS_UPGRADE, MSG_MALFORMED_FRAME, MSG_SESSION_ENDED,
+    MSG_TASK_NOT_FOUND, MSG_TASK_STREAM_UNAVAILABLE, MSG_TOO_MANY_FOLLOWED_TASKS,
+    RUN_REQUESTED_PROTOCOL_VERSION,
 };
 use crate::endpoints::handlers::AppState;
 use crate::responses::errors::ApiError;
@@ -141,16 +142,24 @@ pub fn task_stream_routes() -> Router<AppState> {
     Router::new().route(WS_PATH_TASK_STREAM, get(task_stream_ws_handler))
 }
 
+/// The rejection produced by the upgrade extractor for this router.
+type WebSocketUpgradeRejection = <WebSocketUpgrade as FromRequestParts<AppState>>::Rejection;
+
 /// WebSocket handler with bearer auth from the Authorization header of the
 /// upgrade request (no cookie, no query parameter), verified through the
 /// SessionVerifier port BEFORE the upgrade. Every failure is an ApiError, so the
 /// client receives the same error envelope as the HTTP routes.
 pub async fn task_stream_ws_handler(
-    ws: WebSocketUpgrade,
+    ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
     headers: HeaderMap,
     State(state): State<AppState>,
     Extension(correlation_id): Extension<CorrelationId>,
 ) -> Result<Response, ApiError> {
+    let ws = ws.map_err(|_| ApiError::BadRequest {
+        code: ERR_VALIDATION_FAILED,
+        message: MSG_INVALID_WS_UPGRADE.to_string(),
+    })?;
+
     // Read the bearer token from the Authorization header.
     let token = shared_web_presentation::bearer_token(&headers)
         .map(|raw| BearerToken::new(raw.to_string()))
