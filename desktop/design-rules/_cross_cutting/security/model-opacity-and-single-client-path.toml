@@ -93,22 +93,29 @@ code = '''
 
 // the { id, document } a kept notice or route carries; undefined for every other event
 const deliveryOf = (data) => (data.notice ?? data["notification-activated"])?.delivery;
-let handled = 0; // the highest delivery id this document handled; a replay repeats lower ones
+// the retained quotas, matching the shell's UiChannel lanes: 256 notices, 32 routes
+const MAX_RETAINED_DELIVERIES = { notice: 256, route: 32 };
+// the delivery ids a handler in this document actually received and has not yet pruned
+const receivedIds = new Set;
+// every id at or below this mark was actually received: it advances only over a run of
+// received ids, never over an unseen id, so the set stays bounded by the in-flight gap
+let receivedThrough = 0;
+let nextSeq = 0; // the arrival sequence stamped on every event kept while no handler exists
 let handshake; // the page's one cached hello; a failed one is cleared so the next call retries
 let pageSubscription; // the page's one listener and ready report, shared by every onEvent
 const handlers = []; // the subscribed handlers each event fans out to, in subscription order
-const buffered = []; // transient events that arrived while no handler was subscribed, oldest first
-const retained = new Map(); // undelivered deliveries by id, kept apart from the bounded buffer
+const buffered = []; // transient { seq, data } kept while no handler was subscribed, by seq
+const retained = new Map(); // undelivered deliveries by id -> { seq, data }, bounded per class
 let incompatible = false; // a CORE_INCOMPATIBLE hello: only the shell-local commands stay open
 
-// the commands the shell answers locally, without the core: settings, tray labels, status and
-// log export stay reachable behind the update-required view, so diagnostics keep working
+// the commands the shell answers locally, without the core: settings, tray labels and status
+// stay reachable behind the update-required view. export_logs is not one of them: it reads
+// the core-owned redacted log ring, so it stays unavailable while the core is incompatible
 const isShellLocal = (command) =>
   command === COMMANDS.getSettings ||
   command === COMMANDS.setSettings ||
   command === COMMANDS.setTrayLabels ||
-  command === COMMANDS.coreStatus ||
-  command === COMMANDS.exportLogs;
+  command === COMMANDS.coreStatus;
 
 // the shell's typed CORE_INCOMPATIBLE rejection: the linked core failed the ABI check
 const isCoreIncompatible = (error) => error?.code === "CORE_INCOMPATIBLE";
@@ -138,7 +145,8 @@ function startHandshake() {
 }
 
 // every command waits for the handshake; around an ABI refusal only the shell-local commands
-// are invoked, so the update-required view keeps its diagnostics and settings
+// are invoked, so the update-required view keeps its settings and its core status; a
+// core-backed command like export_logs is rejected without an invoke in that mode
 async function invokeChecked(command, args) {
   if (incompatible && isShellLocal(command)) return invoke(command, args);
   if (!(await startHandshake())) throw UPDATE_REQUIRED;
@@ -154,23 +162,57 @@ function deliver(handler, data) {
   }
 }
 
+// true only when a handler in this document actually received this id: a lower unseen id
+// is not a duplicate just because a higher id arrived first
+function isReceived(id) {
+  return id <= receivedThrough || receivedIds.has(id);
+}
+
+// records one actually received id, then prunes the contiguous run it completes: the mark
+// advances only over ids in the set, so an unseen id is never marked received
+function markReceived(id) {
+  receivedIds.add(id);
+  while (receivedIds.has(receivedThrough + 1)) {
+    receivedIds.delete(receivedThrough + 1);
+    receivedThrough += 1;
+  }
+}
+
+// keeps one undelivered delivery, bounded per class to the shell's quotas: a full class
+// drops its oldest kept entry without acknowledging it or marking it received, so no
+// unseen delivery is ever released and an unbounded burst cannot grow the map
+function retainDelivery(delivery, entry) {
+  if (retained.has(delivery.id)) return;
+  const notice = !!entry.data.notice;
+  const limit = notice
+    ? MAX_RETAINED_DELIVERIES.notice
+    : MAX_RETAINED_DELIVERIES.route;
+  const sameClass = [...retained.entries()].filter(
+    ([, kept]) => !!kept.data.notice === notice,
+  );
+  while (sameClass.length >= limit) retained.delete(sameClass.shift()[0]);
+  retained.set(delivery.id, entry);
+}
+
 // hands one event to every subscribed handler. With no handler, a delivery is kept in the
-// retained map (never evicted by progress, released only by its acknowledgement) while a
-// transient event enters the bounded buffer. True when a handler received the event, so only
-// then may its retained delivery be acknowledged; a replayed id means a handler already did.
+// bounded retained map (released only by its acknowledgement) while a transient event
+// enters the bounded buffer; both keep their arrival seq for the drain on subscription.
+// True when a handler received the event, so only then may its retained delivery be
+// acknowledged; an actually received id is true again, an unseen lower id never is.
 function dispatch(data) {
   const delivery = deliveryOf(data);
-  if (delivery && delivery.id <= handled) return true;
+  if (delivery && isReceived(delivery.id)) return true;
   if (handlers.length === 0) {
+    const entry = { seq: ++nextSeq, data };
     if (delivery) {
-      retained.set(delivery.id, data);
+      retainDelivery(delivery, entry);
     } else {
-      buffered.push(data);
+      buffered.push(entry);
       if (buffered.length > MAX_BUFFERED_EVENTS) buffered.shift();
     }
     return false;
   }
-  if (delivery) handled = delivery.id;
+  if (delivery) markReceived(delivery.id);
   for (const handler of handlers.slice()) deliver(handler, data);
   return true;
 }
@@ -210,13 +252,22 @@ export const TauriTransport = {
     });
     await pageSubscription;
     handlers.push(handler);
-    // a delivery kept while no handler existed is handed over and acknowledged only now
-    for (const [id, data] of retained) {
-      if (!dispatch(data)) continue;
-      acknowledge(data);
-      retained.delete(id);
+    // everything kept while no handler existed drains in arrival seq order across both
+    // collections, so a notice, a route and the progress between them keep their order;
+    // a delivery is acknowledged and dropped from the retained map only now
+    const pending = [...retained.values(), ...buffered.splice(0)].sort(
+      (a, b) => a.seq - b.seq,
+    );
+    for (const { data } of pending) {
+      const delivery = deliveryOf(data);
+      if (delivery) {
+        if (!dispatch(data)) continue;
+        acknowledge(data);
+        retained.delete(delivery.id);
+      } else {
+        deliver(handler, data);
+      }
     }
-    for (const data of buffered.splice(0)) deliver(handler, data);
     // removes this handler only; the page keeps its one listener until it unloads
     return () => {
       const index = handlers.indexOf(handler);

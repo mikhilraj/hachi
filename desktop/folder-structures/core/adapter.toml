@@ -26,12 +26,12 @@ core_crate = "desktop/Cargo.toml [workspace.dependencies]: {project}-core = { pa
 main_file = "adapter.rs"
 json_file = "json.rs"
 structs = [
-    "CabiCore (handle: Arc<CoreHandle>, pending: PendingMap (built over the app's EventSink), sink: Mutex<Option<Arc<CallbackSink>>>, shutdown_outcome: OnceLock<DrainOutcome> (the one shutdown owner's outcome), mint_local_id: fn() -> Option<[u8; 16]>)",
+    "CabiCore (handle: Arc<CoreHandle>, pending: PendingMap (built over the app's EventSink), sink: Mutex<Option<Arc<CallbackSink>>>, shutdown_outcome: OnceLock<DrainOutcome> (the one shutdown owner's outcome), mint_local_id: fn() -> Option<[u8; 16]>, abi: CabiTable (injected through CabiCore::with_abi; CabiTable::production() in production))",
     "CabiConfig (key: KeyBytes, data_dir: PathBuf, language_tag: String, log_level: LogLevel, event_sink: Arc<dyn EventSink>, mint_local_id: fn() -> Option<[u8; 16]>, app_version: String (the packaged app version the composition root passes in; to_ffi hands it to the SDK as host_app_version))",
 ]
 functions = ["CabiCore::new(config) -> Result<Self, CoreError>", "CabiCore::handle(&self) -> &Arc<CoreHandle>", "CabiCore::install_callbacks(&mut self, sink: Arc<CallbackSink>) -> Result<(), CoreError>", "CabiCore::shutdown(&self) -> DrainOutcome", "impl CorePort for CabiCore"]
 extern_block = "one extern \"C\" block declares every {c_prefix}_* function used here: _core_new, _core_set_callbacks, _core_shutdown, _core_free, _abi_version, _last_error_detail, _buf_free and one _core_{verb} per CorePort method"
-verb_map = "one private fn per verb: build the request JSON, call the symbol on a spawn_blocking thread, map a failure status with the thread-local detail before any other ABI call, decode the out buffer and release it with _buf_free"
+verb_map = "one private fn per verb: build the request JSON, call the symbol through the injected CabiTable (abi: CabiTable, never a direct extern symbol outside CabiTable::production()) on a spawn_blocking thread, map a failure status with Self::map_status(status, &abi) (the thread-local detail read through that table before any other ABI call), decode the out buffer and release it with (abi.buf_free)"
 pending = "a network-backed verb returns OK with an out_correlation_id at once; the adapter stores id -> oneshot in pending and events.rs completes it on OPERATION_COMPLETED"
 
 [structure]
@@ -75,13 +75,14 @@ let request = {c_prefix}_str_t {
     ptr: request_json.as_ptr(),
     len: request_json.len(),
 };
+let abi = self.abi;
 // SAFETY: handle is live, request borrows request_json for the call and buf is a valid out slot.
-let status = unsafe { {c_prefix}_core_list_tasks(handle.as_ptr(), request, &mut buf) };'''
+let status = unsafe { (abi.core_list_tasks)(handle.as_ptr(), request, &mut buf) };'''
 decode = '''
 let result = if status != {C_PREFIX}_STATUS_OK {
     // The thread-local detail is read before _buf_free, the next ABI call on this thread, so the
     // cleanup can never clear the failure's registry code and field.
-    Self::map_status(status).and(Err(CoreError::internal("INTERNAL")))
+    Self::map_status(status, &abi).and(Err(CoreError::internal("INTERNAL")))
 } else if buf.ptr.is_null() {
     Err(CoreError::internal("INTERNAL"))
 } else {
@@ -91,6 +92,6 @@ let result = if status != {C_PREFIX}_STATUS_OK {
     json::decode_loan_list(bytes)
 };
 // SAFETY: buf came from the library and is released exactly once, zeroing first.
-unsafe { {c_prefix}_buf_free(&mut buf) };
+unsafe { (abi.buf_free)(&mut buf) };
 let outcome = result?;'''
 rule = "design-rules/core/port-and-adapter.toml"

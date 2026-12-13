@@ -172,25 +172,25 @@ description = "ExitRequested { code: None, .. } puts the window away through win
 name = "shutdown"
 visibility = "private"
 signature = "fn shutdown(app: &AppHandle, state: &AppState, guards: ProcessGuards, ui: &UiChannel)"
-description = "Calls state.shutdown_core() (later verbs and local reads are refused before the C ABI, the pump hands on every accepted record and line, the EventSink receives every mapped event, the pump flushes and outstanding waiters answer SHUT_DOWN; a failed _core_shutdown records through try_log, which never waits on the writer), then UiChannel::finish_native, which closes native admission at once after Drained (every notice the pump accepted is queued) and, after DeadlineExpired, at the end of its bounded wait, so a notice the pump still hands over within NOTICE_DRAIN_TIMEOUT is shown and none is accepted after the verdict; it waits at most NOTICE_DRAIN_TIMEOUT while the notice worker shows the queued notices (an expiry goes to stderr); when both drained it flushes state.log() through flush_log; when only the notice drain expired the worker may still be showing a notice, so that flush runs on the blocking pool rather than the exit path; and on the pump's DeadlineExpired, when the pump may still hold the writer's lock, it reports the expiry on stderr through report_drain_deadline_expired and leaves the flush behind the last line to the pump; then it removes the tray icon and drops ProcessGuards; the exit handler then detaches the UiChannel. The last CoreHandle owner calls _free"
+description = "Calls state.shutdown_core() (later verbs and local reads are refused before the C ABI, the pump hands on every accepted record and line, the EventSink receives every mapped event, the pump flushes and outstanding waiters answer SHUT_DOWN; a failed _core_shutdown records through try_log, which only try_sends to the background log writer with no I/O on this thread), then UiChannel::finish_native, which closes native admission at once after Drained (every notice the pump accepted is queued) and, after DeadlineExpired, at the end of its bounded wait, so a notice the pump still hands over within NOTICE_DRAIN_TIMEOUT is shown and none is accepted after the verdict; it waits at most NOTICE_DRAIN_TIMEOUT while the notice worker shows the queued notices (an expiry goes to stderr); when both drained it flushes state.log() through flush_log; when only the notice drain expired the worker may still be showing a notice, so that flush runs on the blocking pool rather than the exit path; and on the pump's DeadlineExpired, when the background log writer may still be stalled on disk behind the last line, it reports the expiry on stderr through report_drain_deadline_expired and leaves the flush behind the last line queued with the pump and writer; then it removes the tray icon and drops ProcessGuards; the exit handler then detaches the UiChannel. The last CoreHandle owner calls _free"
 
 [[methods.common]]
 name = "flush_log"
 visibility = "private"
 signature = "fn flush_log(log: &dyn ShellLog)"
-description = "Flushes the one log after a drained shutdown, and behind the pump's last line through ShellLogSink::flush; on LogFlushError it records one best-effort diagnostic line (the writer lock is free again by then) and flushes once more, so the pump's failed final flush is recorded even when the composition root's flush later succeeds or never runs; the process exits either way"
+description = "Flushes the one log after a drained shutdown, and behind the pump's last line through ShellLogSink::flush; on LogFlushError it records one best-effort diagnostic line (the writer thread has reported that flush by then) and flushes once more, so the pump's failed final flush is recorded even when the composition root's flush later succeeds or never runs; the process exits either way"
 
 [[methods.common]]
 name = "report_drain_deadline_expired"
 visibility = "private"
 signature = "fn report_drain_deadline_expired(action_kind: &str)"
-description = "Writes one allow-listed note (level, action_kind core_shutdown for the pump or notify for the notice worker, status drain_deadline_expired) to stderr, a path that never takes the log writer's lock, so a stalled writer can never hold shutdown or the process guards"
+description = "Writes one allow-listed note (level, action_kind core_shutdown for the pump or notify for the notice worker, status drain_deadline_expired) to stderr, a path that never waits on the background log writer, so a stalled writer can never hold shutdown or the process guards"
 
 [[methods.common]]
 name = "UiChannel"
 visibility = "private"
 signature = "struct UiChannel { app: Arc<Mutex<Option<AppHandle>>>, pending: Mutex<PendingUi>, retry_wake: Condvar, native: Mutex<NativeNotices>, native_ready: Condvar }"
-description = "The one path to the UI, tracking each notice's two deliveries apart: attach()/detach() fill and clear the AppHandle slot (detach also ends every emit and any emit retry and stops the notice worker); show_natively() queues a notice's notification-safe body for the worker (next_native() hands it on in order) and finish_native() waits at exit, bounded, while the worker shows the queue, closing that admission at once when the pump drained and at the end of the bound otherwise, always before its verdict; require_update() keeps the latest update requirement and emits it at once, ahead of the order and even before a report, retrying a failed emit while the document listens; deliver_notice(), deliver_route() and deliver() append to one FIFO order, a notice or a route stamped with the next Delivery id; listener_ready(), the current document's LISTENER_READY_NAME report, replays the update requirement and emits the order again; acknowledge() drops a notice or route when its Delivery names the current document; document_started(), called by the page-load hook, clears the report, drops the transient events emitted since it, ends the old document's retry and advances the document count. Transient events stay once emitted until the next page load, so every later report of the document replays them, but one a stale report sent leaves if another document starts loading before the genuine report; kept ones leave on acknowledgement; each lane has its own quota (NOTICE_RETAIN_CAPACITY notices, UI_RETAIN_CAPACITY (32) routes, TRANSIENT_RETAIN_CAPACITY other events), dropping its own oldest. flush() emits outside the lock, one thread at a time (the others queue behind it), so no lock is held across an IPC emit; a failed emit stops the order and is retried with backoff (EMIT_RETRY_DELAY doubling to EMIT_RETRY_MAX_DELAY) while the same document listens, one retry per document, and until it succeeds a new event waits behind it instead of emitting at once"
+description = "The one path to the UI, tracking each notice's two deliveries apart: attach()/detach() fill and clear the AppHandle slot (detach also ends every emit and any emit retry and stops the notice worker); show_natively() queues a notice's notification-safe body for the worker (next_native() hands it on in order) and finish_native() waits at exit, bounded, while the worker shows the queue, closing that admission at once when the pump drained and at the end of the bound otherwise, always before its verdict; require_update() keeps the latest update requirement with its arrival seq and starts a flush at once, even before a report, retrying a failed emit while the document listens; flush() selects the next event by that seq across the update requirement and the order together (PendingUi::next_unsent), so an earlier unsent order entry still leaves first and the update requirement never overtakes it; deliver_notice(), deliver_route() and deliver() append to one FIFO order, a notice or a route stamped with the next Delivery id; listener_ready(), the current document's LISTENER_READY_NAME report, replays the update requirement and emits the order again; acknowledge() drops a notice or route when its Delivery names the current document; document_started(), called by the page-load hook, clears the report, drops the transient events emitted since it, ends the old document's retry and advances the document count. Transient events stay once emitted until the next page load, so every later report of the document replays them, but one a stale report sent leaves if another document starts loading before the genuine report; kept ones leave on acknowledgement; each lane has its own quota (NOTICE_RETAIN_CAPACITY notices, UI_RETAIN_CAPACITY (32) routes, TRANSIENT_RETAIN_CAPACITY other events), dropping its own oldest. flush() emits outside the lock, one thread at a time (the others queue behind it), so no lock is held across an IPC emit; a failed emit stops the order and is retried with backoff (EMIT_RETRY_DELAY doubling to EMIT_RETRY_MAX_DELAY) while the same document listens, one retry per document, and until it succeeds a new event waits behind it instead of emitting at once"
 
 [[methods.common]]
 name = "TauriEventSink::emit"
@@ -427,8 +427,8 @@ fn show_notice(app: &AppHandle, kind: CoreNoticeKind, body: String) {
         route: notice_route(kind).to_owned(),
     };
     if state.notify(&notice).is_err() {
-        // try_log never waits on a stalled writer, so a diagnostic cannot hold the notice
-        // worker (and finish_native's bounded wait) on the writer lock.
+        // try_log only try_sends to the background writer, so a diagnostic cannot hold the
+        // notice worker (and finish_native's bounded wait) on a stalled writer.
         state.log().try_log(ShellLogLine {
             level: LogLevel::Warn,
             action_kind: Some("notify".to_owned()),
@@ -921,7 +921,9 @@ impl UiChannel {
     /// The current document's report that its EVENT_NAME listener is installed: replays the latest
     /// update requirement and emits the whole order again, oldest first, the transient events it
     /// was already sent included, at once even while a retry backs off; the UI handles each
-    /// delivery id once. A stale report from a replaced document consumes no notice or route, but
+    /// delivery id once through the set of ids a handler actually received, so a replay that
+    /// arrives out of order still delivers every unseen id and never releases an unseen one.
+    /// A stale report from a replaced document consumes no notice or route, but
     /// the transient events it sends count as sent, so they stay only until the next page load.
     fn listener_ready(self: &Arc<Self>) {
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
@@ -962,8 +964,10 @@ impl UiChannel {
     }
 
     /*
-    Purpose: flush() emits the update requirement and then the order to the listening document,
-    oldest first, skipping what it was already sent: every emitted event stays sent until the
+    Purpose: flush() emits to the listening document in arrival sequence order across the
+    update requirement and the order together (PendingUi::next_unsent picks the older seq, so
+    an earlier unsent order entry leaves before a later update requirement), skipping what it
+    was already sent: every emitted event stays sent until the
     next listener report, a transient one until the next document starts loading and a notice or
     a route until acknowledged. With `unreported` it also offers a new update requirement once to
     a document that has not reported yet, whose report replays it. One thread emits at a time,
@@ -1138,11 +1142,12 @@ Purpose: ShellLogSink is the app's LogSink over the one shared-logging-domain Sh
 PumpTask::run passes it allow-listed lines on Tauri's Tokio blocking pool and flushes it once after
 its last accepted line at shutdown, through flush_log, so a failed final flush is recorded at once
 even when the composition root's own flush later succeeds or never runs. CabiCore::shutdown records
-its failed-status diagnostic after detaching callbacks through try_log, which never waits on a
-stalled writer (stderr when the lock is held). The logging infrastructure crate owns the local
-rolling log.
+its failed-status diagnostic after detaching callbacks through try_log, which only try_sends
+to the background writer (dropping and counting on a full channel, with no I/O on the caller).
+The logging infrastructure crate owns the local rolling log.
 
-Thread Safety: Both sides are Send + Sync. Appends and rotation run off the callback thread.
+Thread Safety: Both sides are Send + Sync. Appends and rotation run only on the background
+writer thread, off the callback thread and off every calling thread.
 */
 struct ShellLogSink(Arc<dyn ShellLog>);
 
@@ -1152,9 +1157,9 @@ impl LogSink for ShellLogSink {
         self.0.log(line);
     }
 
-    /// Forwards one line without waiting on a stalled writer: ShellLog::try_log takes the writer
-    /// lock only when it is free and sends the line to stderr when it is held, so the adapter's
-    /// shutdown diagnostic never delays finish_native's deadline.
+    /// Forwards one line with no I/O on this thread: ShellLog::try_log only try_sends to
+    /// its background writer, so the adapter's shutdown diagnostic never delays
+    /// finish_native's deadline even when the writer, disk or stderr stalls.
     fn try_log(&self, line: ShellLogLine) {
         self.0.try_log(line);
     }
@@ -1302,8 +1307,10 @@ struct StartedCore {
 Purpose: start_core builds the one CabiCore, starts the event pump and installs the callbacks.
 When CabiCore::new refuses the linked library's ABI (CoreError::Incompatible) it logs the refusal
 and returns IncompatibleCore with no handle instead of failing, so the window still opens: hello
-answers CORE_INCOMPATIBLE, the UI shows the update-required view and shell-local commands
-(settings, tray labels, core_status, export_logs) keep working. Any other failure is a startup
+answers CORE_INCOMPATIBLE, the UI shows the update-required view and only the shell-local
+commands (settings, tray labels, core_status) keep working; export_logs delegates to the
+core-owned redacted log ring, so it stays unavailable in that mode and the view offers no
+log export. Any other failure is a startup
 error.
 
 Threading: CabiCore::new (_abi_version, _core_new) and install_callbacks (_set_callbacks) run here
@@ -1435,7 +1442,7 @@ fn forward_second_launch() -> Result<(), Box<dyn Error>> {
 }
 
 /// Flushes the one log at shutdown. A failed flush is recorded once as a best-effort line, after
-/// flush() has released the writer lock, and flushed once more; the process exits either way.
+/// the writer thread has reported that flush, and flushed once more; the process exits either way.
 fn flush_log(log: &dyn ShellLog) {
     if log.flush().is_err() {
         log.log(ShellLogLine {
@@ -1449,8 +1456,8 @@ fn flush_log(log: &dyn ShellLog) {
 }
 
 /// Reports a drain deadline expiry of `action_kind` (core_shutdown for the pump, notify for the
-/// notice worker) on stderr: the pump may still hold the log writer's lock inside a stalled write,
-/// so this note never touches ShellLog; it carries allow-listed fields only.
+/// notice worker) on stderr: the background log writer may still be stalled on disk behind
+/// the last line, so this note never touches ShellLog; it carries allow-listed fields only.
 fn report_drain_deadline_expired(action_kind: &str) {
     let _ = writeln!(
         std::io::stderr(),
@@ -1742,8 +1749,8 @@ delays the detach.
 Thread Safety: Runs on the main thread. shutdown() is idempotent. The lifecycle calls it reaches
 (_core_shutdown, then _core_free on the last handle drop) are the documented bounded exception to
 the data-path spawn_blocking rule, and its drains are bounded by PUMP_DRAIN_TIMEOUT and
-NOTICE_DRAIN_TIMEOUT; a failed shutdown diagnostic goes through try_log, which never waits on the
-shared writer.
+NOTICE_DRAIN_TIMEOUT; a failed shutdown diagnostic goes through try_log, which only try_sends
+to the background log writer with no I/O on this thread.
 */
 fn on_run_event(
     app: &AppHandle,
@@ -1789,10 +1796,11 @@ is still set, for at most NOTICE_DRAIN_TIMEOUT (an expiry is one stderr note). W
 finished it flushes state.log() through flush_log (a failed flush is recorded once); when only the
 notice drain expired, the worker may still be showing a notice, so that flush is handed to the
 blocking pool rather than the exit path. A DrainOutcome of DeadlineExpired from the pump means the
-pump may still be inside a stalled LogSink write that holds the writer's lock: the expiry is
-reported on stderr, a path that never takes that lock, and the flush behind the last line stays
-with the pump. A failed _core_shutdown never touches that lock: its diagnostic goes through
-LogSink::try_log, which falls back to stderr. Either way it then removes the tray icon and drops
+background log writer may still be stalled on disk behind the last line: the expiry is
+reported on stderr, a path that never waits on that writer, and the flush behind the last line stays
+queued with the pump and writer. A failed _core_shutdown does no I/O here at all: its diagnostic
+goes through LogSink::try_log, which only try_sends to that writer (dropped and counted when its
+bounded channel is full). Either way it then removes the tray icon and drops
 ProcessGuards at once. The pump's own final flush goes through flush_log as well, so a failed flush
 it hit is recorded even when this flush succeeds or never runs. The exit handler then detaches the
 UiChannel. A panic during shutdown is logged once with its code and no payload.
@@ -1814,8 +1822,8 @@ fn shutdown(app: &AppHandle, state: &AppState, guards: ProcessGuards, ui: &UiCha
         }
         match (drained, notices) {
             (DrainOutcome::Drained, DrainOutcome::Drained) => flush_log(state.log().as_ref()),
-            // The notice worker may hold the log writer's lock inside a stalled diagnostic
-            // write, so the flush waits behind it on the blocking pool, never on the exit.
+            // The flush waits for the background writer thread to report behind the notice
+            // worker's queued lines, so it runs on the blocking pool, never on the exit.
             (DrainOutcome::Drained, DrainOutcome::DeadlineExpired) => {
                 let log = Arc::clone(state.log());
                 let _ = async_runtime::spawn_blocking(move || flush_log(log.as_ref()));
@@ -1851,7 +1859,7 @@ check = """
 - Is single-instance ownership settled before init_log, so a second launch never opens shell.log?
 - Does an ABI refusal open the window on the update-required view through IncompatibleCore instead of exiting?
 - Does the activation listener start after the main window is ready and consume each route once, leaving it in UiChannel's order until the current document's LISTENER_READY_NAME report and acknowledgement?
-- Does a failed _core_shutdown record through try_log without waiting on the shared writer, so state.shutdown_core() always reaches finish_native's native deadline?
+- Does a failed _core_shutdown record through try_log (one try_send to the background log writer, no I/O on the shutdown thread), so state.shutdown_core() always reaches finish_native's native deadline?
 - Is the latest update requirement retained, emitted and replayed on every LISTENER_READY_NAME report, even one that arrived before setup?
 - Does TauriEventSink hand each CoreEvent::Notice's notification-safe body to the one notice worker, which shows it once through AppState::notify with the configured title and its kind's route, never the summary or the question, and keep its Event::Notice until the current document acknowledges it, an early notice included?
 - Do notices, routes and later progress leave in one FIFO order with independent quotas, emitted by one thread at a time with no lock held across the IPC emit, is a failed emit retried with backoff while the document listens, with every later arrival waiting behind it until the retry succeeds, and does only the current document's DELIVERY_ACK_NAME release a notice or a route?

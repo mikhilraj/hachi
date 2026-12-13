@@ -22,8 +22,15 @@ shutdown) in shell-domain; shell-application wraps Arc<dyn CorePort> behind priv
 commands call AppState methods rather than touching CorePort directly (S-66). CabiCore implements
 CorePort in shell-infrastructure: the one extern "C" block, the lifecycle
 _new/_set_callbacks/_shutdown/_free, one private verb function per method, the JSON codec and the
-pending map keyed by CoreCorrelationId. Every verb runs on
-shared_tauri_infrastructure::async_runtime::spawn_blocking and returns through a oneshot. The
+pending map keyed by CoreCorrelationId. Every data-path C ABI call (a verb, a bounded local
+read or a buffer free) runs on shared_tauri_infrastructure::async_runtime::spawn_blocking:
+of the fourteen awaited operations the four network-backed verbs (login, verify_otp,
+sign_out, decide_approval) return through a oneshot under COMMAND_TIMEOUT_MS, the four
+bounded local reads (list_loans, get_loan, list_fines, export_logs) block on their worker
+until the C call returns, with no oneshot or timer, and the six unbound operations
+(place_hold, pay_fine, list_holds, cancel_hold, get_profile, update_profile) answer through
+the admission check with no C call; only the bounded lifecycle calls run on their documented
+startup and shutdown threads. The
 adapter compares {c_prefix}_abi_version() with EXPECTED_ABI_VERSION before _core_new, checks
 status before adopting the handle through the pub(super) unsafe CoreHandle::new, and mints each
 local read's correlation id from the platform's id source at entry. A record argument crosses as
@@ -50,7 +57,7 @@ no_os = "the port names no OS type"
 no_wire = "a request and a response are shell types, not a shared_api_presentation DTO"
 
 [adapter]
-struct = "CabiCore { handle: Arc<CoreHandle>, pending: PendingMap, sink: Mutex<Option<Arc<CallbackSink>>>, shutdown_outcome: OnceLock<DrainOutcome>, mint_local_id: fn() -> Option<[u8; 16]> }, its PendingMap built over CabiConfig's event sink; pub fn handle(&self) -> &Arc<CoreHandle> shares the RAII handle with composition_root ProcessGuards"
+struct = "CabiCore { handle: Arc<CoreHandle>, pending: PendingMap, sink: Mutex<Option<Arc<CallbackSink>>>, shutdown_outcome: OnceLock<DrainOutcome>, mint_local_id: fn() -> Option<[u8; 16]>, abi: CabiTable }, its PendingMap built over CabiConfig's event sink and its abi table injected through CabiCore::with_abi (CabiTable::production() in production, a recording table in adapter/ABI unit tests); every ABI call goes through that table, never a direct extern symbol outside CabiTable::production(); pub fn handle(&self) -> &Arc<CoreHandle> shares the RAII handle with composition_root ProcessGuards"
 extern = "the one extern \"C\" block declares every used {c_prefix}_* function; no bindgen and no second block"
 lifecycle = "new -> set_callbacks -> first verb; clear_callbacks(NULL) -> shutdown -> drop the handle -> _free (Drop also detaches callbacks)"
 new = "compare {c_prefix}_abi_version() with EXPECTED_ABI_VERSION; a mismatch is CORE_INCOMPATIBLE and _core_new is not called; after a successful _core_new the handle is adopted once, inside an unsafe block with a SAFETY comment, and an OK status with a null handle is CoreError::Internal (propagated with ?, never remapped)"
@@ -75,7 +82,7 @@ no_serde = "json.rs names shared_json_infrastructure, never serde or serde_json 
 [handle]
 type = "CoreHandle { ptr: NonNull<{c_prefix}_core_t>, shutdown: AtomicBool, abi: HandleAbi, retained: Mutex<Vec<Arc<CallbackSink>>> }"
 traits = "Send + Sync; not Clone; as_ptr is pub(crate)"
-drop = "_core_shutdown then _core_free, once; CoreHandle::shutdown() returns Option<{c_prefix}_status_t> so CabiCore::shutdown records a non-OK status through LogSink::try_log, which takes the shared writer lock only when it is free and sends the line to stderr when it is held, so the shutdown order never waits on a stalled write; Drop calls let _ = self.shutdown() without logging and always runs _core_free, both on the documented bounded lifecycle exception"
+drop = "_core_shutdown then _core_free, once; CoreHandle::shutdown() returns Option<{c_prefix}_status_t> so CabiCore::shutdown records a non-OK status through LogSink::try_log, which only try_sends into a bounded channel for the background log writer thread (dropping and counting on a full channel, with no file, rotation, flush or stderr I/O on this thread), so the shutdown order never waits on a stalled writer; Drop calls let _ = self.shutdown() without logging and always runs _core_free, both on the documented bounded lifecycle exception"
 null = "a null pointer is CoreError::Internal at construction"
 
 [threading]
@@ -112,7 +119,7 @@ check = """
 [anti_patterns]
 second_block = "❌ a second extern block in events.rs -> ✅ the one block in adapter.rs"
 bindgen = "❌ a bindgen build step -> ✅ the hand-written block, checked by check-header"
-blocking_ui = "❌ a verb called on the UI thread -> ✅ spawn_blocking and a oneshot"
+blocking_ui = "❌ a verb called on the UI thread -> ✅ spawn_blocking (a oneshot for a network-backed verb only)"
 leak = "❌ a {c_prefix}_buf_t returned without _buf_free -> ✅ the adapter frees it on the same thread"
 second_handle = "❌ a second _core_new -> ✅ one CoreHandle per process"
 unwrap_status = "❌ status.assume_ok() -> ✅ every status maps to a CoreError arm"
@@ -133,14 +140,17 @@ fn list_loans(&self, input: LoanListInput) -> BoxFuture<'_, Result<LoanListOutco
             })
             .map_err(|_| CoreError::invalid_argument("request"))?;
             let handle = Arc::clone(&self.handle);
+            let abi = self.abi;
             // read_buffer runs the call on spawn_blocking, maps a failure status with the
             // thread-local detail first, NULL-checks out.ptr, decodes and releases the buffer
             // with _buf_free on the same thread.
             self.read_buffer(
                 move |out| {
-                    // SAFETY: handle is live, the view borrows request for the call and out is a
-                    // valid slot.
-                    unsafe { {c_prefix}_core_list_tasks(handle.as_ptr(), str_view(&request), out) }
+                    // SAFETY: handle is live, the view borrows request for the call and out
+                    // is a valid slot.
+                    unsafe {
+                        (abi.core_list_tasks)(handle.as_ptr(), str_view(&request), out)
+                    }
                 },
                 json::decode_loan_list,
             )
@@ -174,15 +184,16 @@ fn decide_approval(
         let request = shared_json_infrastructure::to_vec(&record)
             .map_err(|_| CoreError::invalid_argument("approval_id"))?;
         let handle = Arc::clone(&self.handle);
+        let abi = self.abi;
         let (id, outcome) = self
             .dispatch(CompletionKind::DecideApproval, move |out| {
                 let record = str_view(&request);
-                // SAFETY: handle is live; record borrows request, owned by this closure until the
-                // call returns; out is a valid slot.
+                // SAFETY: handle is live; record borrows `request`, which this closure owns
+                // until the call returns; out is a valid slot.
                 if approve {
-                    unsafe { {c_prefix}_core_approve_step(handle.as_ptr(), record, out) }
+                    unsafe { (abi.core_approve_step)(handle.as_ptr(), record, out) }
                 } else {
-                    unsafe { {c_prefix}_core_deny_step(handle.as_ptr(), record, out) }
+                    unsafe { (abi.core_deny_step)(handle.as_ptr(), record, out) }
                 }
             })
             .await?;
@@ -202,7 +213,7 @@ read_first = [
 ]
 do = [
   "add the CorePort method, the adapter verb and the header declaration together",
-  "run every C ABI call on spawn_blocking; return a network-backed verb through a oneshot under COMMAND_TIMEOUT_MS and a bounded local read from its worker, with no timer",
+  "run every data-path C ABI call on spawn_blocking (the four network-backed verbs through a oneshot under COMMAND_TIMEOUT_MS, the four bounded local reads from their worker with no oneshot or timer, the six unbound operations through the admission check with no C call); keep only the bounded lifecycle calls on their documented startup/shutdown threads",
   "free every buffer and remove every pending entry",
 ]
 never = [

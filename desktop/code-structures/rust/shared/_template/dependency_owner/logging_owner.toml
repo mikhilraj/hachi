@@ -60,8 +60,8 @@ rotation_errors = "a failed rotation, reopen or write is returned and leaves no 
 init = "init_log(path: PathBuf, level: LogLevel, max_files: usize, max_bytes: u64) -> Result<Arc<dyn ShellLog>, LoggingError>"
 error = "LoggingError { Open }"
 target = "SHELL_LOG_TARGET, the one tracing target the file layer writes"
-flush = "RollingShellLog::flush returns LogFlushError after releasing the writer lock; a write holds that lock for its whole duration"
-try_log = "RollingShellLog::try_log takes the writer lock only when it is free (try_lock) and writes and flushes the one allow-listed line under that attempt; a held lock sends the already-redacted line to stderr instead, so the shutdown order's diagnostic never waits on a stalled write"
+flush = "RollingShellLog::flush enqueues one Flush request behind the accepted records on the bounded log channel and waits for the background writer thread (the one owner of the rolling file) to report its flush, returning LogFlushError when that flush fails or the writer is gone"
+try_log = "RollingShellLog::try_log renders the one allow-listed line and pushes it with try_send into the bounded log channel for the background writer thread, dropping and counting it when the channel is full or gone; it does no file write, rotation, flush or stderr I/O on the calling thread, so a shutdown diagnostic never waits on a stalled writer"
 macros = "trace!, debug!, info!, warn!, error! re-exported for infrastructure/composition-root lines"
 not_exported = "the tracing subscriber, ShellFileLayer and the other layer types, the appender guard type, a remote writer, or duplicate copies of shared-logging-domain types"
 
@@ -83,7 +83,10 @@ workspace_pin = "desktop/Cargo.toml [workspace.dependencies] pins the three trac
 std = [
     "std::io::{self, Write}",
     "std::path::{Path, PathBuf}",
-    "std::sync::{Arc, Mutex}",
+    "std::sync::atomic::{AtomicU64, Ordering}",
+    "std::sync::mpsc::{sync_channel, Receiver, SyncSender}",
+    "std::sync::Arc",
+    "std::thread",
     "std::time::{SystemTime, UNIX_EPOCH}",
 ]
 external = [
@@ -124,7 +127,10 @@ mod format;
 
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
+use std::sync::Arc;
+use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use shared_logging_domain::{LogFlushError, LogLevel, ShellLog, ShellLogLine};
@@ -143,6 +149,34 @@ pub const SHELL_LOG_TARGET: &str = "shell";
 /// The active log file under the log directory; rotation renames it to `shell.1.log`.
 const LOG_FILE: &str = "shell.log";
 
+/// The most records and flush requests waiting for the background writer thread; a caller
+/// that finds the channel full drops and counts its record instead of waiting.
+const LOG_CHANNEL_CAPACITY: usize = 256;
+
+/// One unit of work for the background writer thread, the one owner of the rolling file.
+enum LogMessage {
+    /// One rendered, redacted line to write.
+    Record(Vec<u8>),
+
+    /// Flush behind every accepted record and report the result on the reply channel.
+    Flush(SyncSender<io::Result<()>>),
+}
+
+/// The background writer loop: it alone touches the rolling file, so no caller thread ever
+/// writes, rotates, flushes or writes to stderr while recording a line.
+fn run_log_writer(mut file: SizeRotatingFile, receiver: Receiver<LogMessage>) {
+    while let Ok(message) = receiver.recv() {
+        match message {
+            LogMessage::Record(line) => {
+                let _ = file.write_record(&line);
+            }
+            LogMessage::Flush(reply) => {
+                let _ = reply.send(file.flush_current());
+            }
+        }
+    }
+}
+
 /// The error init_log returns; platform/logging.rs maps it to PlatformError::Internal.
 #[derive(Debug, Error)]
 pub enum LoggingError {
@@ -151,11 +185,13 @@ pub enum LoggingError {
     Open,
 }
 
-/// Size-bounded rolling writer over `shell.log` honoring both `max_bytes` and `max_files`.
-/// Uses `tracing_appender::rolling::RollingFileAppender` with `Rotation::NEVER` and drops the
-/// active handle before renaming `shell.log -> shell.1.log` so Windows rotation never fails on an
-/// open handle. A failed rotation, reopen or write is returned and leaves no writer open; the next
-/// record reopens `shell.log`, and the byte count grows only by bytes actually written.
+/// Size-bounded rolling writer over `shell.log` honoring both `max_bytes` and `max_files`,
+/// owned only by the background writer thread, so its writes, rotations and flushes never run
+/// on a calling or shutdown thread. Uses `tracing_appender::rolling::RollingFileAppender`
+/// with `Rotation::NEVER` and drops the active handle before renaming
+/// `shell.log -> shell.1.log` so Windows rotation never fails on an open handle. A failed
+/// rotation, reopen or write is returned and leaves no writer open; the next record reopens
+/// `shell.log`, and the byte count grows only by bytes actually written.
 struct SizeRotatingFile {
     dir: PathBuf,
     max_files: usize,
@@ -337,8 +373,11 @@ struct ShellFileLayer {
     /// The most verbose level written.
     level: Level,
 
-    /// The one size-bounded rolling file.
-    file: Arc<Mutex<SizeRotatingFile>>,
+    /// The bounded channel to the background writer thread.
+    sender: SyncSender<LogMessage>,
+
+    /// How many records a full or closed channel dropped.
+    dropped: Arc<AtomicU64>,
 }
 
 impl<S: Subscriber> Layer<S> for ShellFileLayer {
@@ -350,15 +389,13 @@ impl<S: Subscriber> Layer<S> for ShellFileLayer {
         let mut fields = DeclaredFields::default();
         event.record(&mut fields);
         let line = fields.render(*event.metadata().level());
-        // The layer has no caller to return a failure to: a failed write leaves no writer open,
-        // the next record reopens shell.log, and a flush with no open writer fails. The lock is
-        // held for the whole write, so a stalled write blocks every later log() and flush();
-        // try_log() never waits on it.
-        let _ = self
-            .file
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .write_record(&line);
+        // The layer has no caller to return a failure to and never touches the file itself:
+        // it only enqueues the line for the background writer thread, dropping and counting
+        // it when the bounded channel is full, so a stalled write or rotation on that thread
+        // can never block a caller, try_log() included.
+        if self.sender.try_send(LogMessage::Record(line)).is_err() {
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+        }
     }
 }
 
@@ -375,10 +412,12 @@ fn tracing_level(level: LogLevel) -> Level {
 
 /*
 Purpose: init_log is the one initialiser. It opens the size-bounded rolling `shell.log` under the
-given directory and installs the one tracing subscriber with ShellFileLayer, the file layer that
-records only SHELL_LOG_TARGET events and writes only their declared, redacted fields. It returns the
-`Arc<dyn ShellLog>` the shell holds. The same `Arc` backs `CallbackSink`'s `LogSink` and `AppState`,
-so the process writes one file. A second init is refused by `.try_init()` and fails review.
+given directory, hands it to the one background writer thread behind a bounded channel and installs
+the one tracing subscriber with ShellFileLayer, the file layer that records only SHELL_LOG_TARGET
+events and enqueues only their declared, redacted fields. It returns the `Arc<dyn ShellLog>` the
+shell holds. The same `Arc` backs `CallbackSink`'s `LogSink` and `AppState`, so the process writes
+one file, and only the writer thread ever touches it. A second init is refused by `.try_init()`
+and fails review.
 
 Parameters:
 - `path: PathBuf`: the log directory Paths resolved
@@ -406,22 +445,32 @@ pub fn init_log(
     max_files: usize,
     max_bytes: u64,
 ) -> Result<Arc<dyn ShellLog>, LoggingError> {
-    let file = Arc::new(Mutex::new(SizeRotatingFile::open(path, max_files, max_bytes)?));
+    let file = SizeRotatingFile::open(path, max_files, max_bytes)?;
+    let (sender, receiver) = sync_channel::<LogMessage>(LOG_CHANNEL_CAPACITY);
+    let dropped = Arc::new(AtomicU64::new(0));
+    thread::Builder::new()
+        .name("shell-log-writer".to_owned())
+        .spawn(move || run_log_writer(file, receiver))
+        .map_err(|_| LoggingError::Open)?;
     let layer = ShellFileLayer {
         level: tracing_level(level),
-        file: Arc::clone(&file),
+        sender: sender.clone(),
+        dropped: Arc::clone(&dropped),
     };
     tracing_subscriber::registry()
         .with(layer)
         .try_init()
         .map_err(|_| LoggingError::Open)?;
-    Ok(Arc::new(RollingShellLog { file }))
+    Ok(Arc::new(RollingShellLog { sender, dropped }))
 }
 
 /// The ShellLog implementation: each line becomes one SHELL_LOG_TARGET event of the one subscriber.
 struct RollingShellLog {
-    /// The size-bounded rolling file the file layer writes; flush() drains it at shutdown.
-    file: Arc<Mutex<SizeRotatingFile>>,
+    /// The bounded channel to the background writer thread.
+    sender: SyncSender<LogMessage>,
+
+    /// How many records a full or closed channel dropped.
+    dropped: Arc<AtomicU64>,
 }
 
 impl ShellLog for RollingShellLog {
@@ -475,30 +524,34 @@ impl ShellLog for RollingShellLog {
         }
     }
 
-    /// Records one line without waiting for the writer: a held (or poisoned) lock sends the
-    /// rendered line to stderr, so a caller with a shutdown deadline never stalls on a stalled
-    /// write. The line and its flush share the one successful try_lock attempt.
+    /// Records one line without any I/O on this thread: it only renders the line and pushes
+    /// it with try_send to the background writer thread, dropping and counting it when the
+    /// bounded channel is full or gone. No file write, rotation, flush or stderr write runs
+    /// here, so a caller with a shutdown deadline returns at once even when the writer, the
+    /// disk or stderr stalls; state.shutdown_core() is therefore never held by diagnostics.
     fn try_log(&self, line: ShellLogLine) {
         let level = tracing_level(line.level);
         let rendered = DeclaredFields::from_line(line).render(level);
-        if let Ok(mut file) = self.file.try_lock() {
-            let _ = file
-                .write_record(&rendered)
-                .and_then(|_| file.flush_current());
-        } else {
-            let _ = io::stderr().write_all(&rendered);
+        if self
+            .sender
+            .try_send(LogMessage::Record(rendered))
+            .is_err()
+        {
+            self.dropped.fetch_add(1, Ordering::Relaxed);
         }
     }
 
-    /// Flushes the rolling file and returns a failure once the writer lock is released, so the
-    /// shutdown caller can record it.
+    /// Flushes behind every accepted record: the request joins the same bounded channel in
+    /// order and this call waits only for the writer thread to report that one flush.
     fn flush(&self) -> Result<(), LogFlushError> {
-        let flushed = self
-            .file
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .flush_current();
-        flushed.map_err(|_| LogFlushError)
+        let (reply, answer) = sync_channel(1);
+        self.sender
+            .send(LogMessage::Flush(reply))
+            .map_err(|_| LogFlushError)?;
+        match answer.recv() {
+            Ok(Ok(())) => Ok(()),
+            _ => Err(LogFlushError),
+        }
     }
 }
 

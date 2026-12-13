@@ -923,12 +923,14 @@ pub trait EventSink: Send + Sync {
 Purpose: LogSink is the outbound log port. The app implements it over platform::ShellLog. The
 trampolines enqueue allow-listed lines via EventPump::submit_log. PumpTask::run drains them through
 LogSink::log and calls flush once after its last accepted line at shutdown; CabiCore::shutdown
-records a non-OK shutdown status through LogSink::try_log, which never waits on the shared writer
-(the app's sink forwards to ShellLog::try_log and a held writer lock goes to stderr), so the
-shutdown order reaches its native deadline without waiting on a stalled write.
+records a non-OK shutdown status through LogSink::try_log, which only try_sends into a bounded
+channel for the background log writer (the app's sink forwards to ShellLog::try_log, dropping and
+counting on a full channel, with no file, rotation, flush or stderr I/O on the caller), so the
+shutdown order reaches its native deadline without waiting on a stalled writer.
 
 Thread Safety: LogSink is object-safe and Send + Sync. The pump calls it on Tauri's Tokio
-blocking pool, so rolling-log appends and rotation stay off the callback thread.
+blocking pool, and the rolling-log appends and rotation run only on the background writer
+thread, off the callback thread and off every calling thread.
 
 Created_on: 5th-Nov-2026
 Created_by: Rusty
@@ -943,9 +945,9 @@ pub trait LogSink: Send + Sync {
     /// Records one allow-listed line; it never records a payload, a token or user text.
     fn log(&self, line: ShellLogLine);
 
-    /// Records one allow-listed line without waiting on a writer that may be stalled; the app's
-    /// sink forwards to ShellLog::try_log. The default is the blocking log() for a sink that holds
-    /// no writer lock, such as a test double.
+    /// Records one allow-listed line with no I/O on the calling thread; the app's sink
+    /// forwards to ShellLog::try_log, which only try_sends to its background writer. The
+    /// default is log() for a sink that does no I/O itself, such as a test double.
     fn try_log(&self, line: ShellLogLine) {
         self.log(line);
     }
@@ -1110,7 +1112,7 @@ impl CoreError {
 check = """
 - Is CorePort one method per command, with no generic execute?
 - Does it name no tauri type, no OS type and no {c_prefix}_* symbol?
-- Are EventSink and LogSink object-safe, Send + Sync and non-blocking, with no OS notifier call inside EventSink::emit and a LogSink::try_log that never waits on a stalled writer?
+- Are EventSink and LogSink object-safe, Send + Sync and non-blocking, with no OS notifier call inside EventSink::emit and a LogSink::try_log that only try_sends to a background writer, with no I/O on the caller?
 - Does every method return CoreError and every future Send?
 - Is the trait implemented by CabiCore (or IncompatibleCore on an ABI mismatch) in production and FakeCore in tests?
 - Is the timeout owned by the adapter, not the trait?

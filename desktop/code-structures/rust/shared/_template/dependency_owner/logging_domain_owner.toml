@@ -51,7 +51,7 @@ field = "LogField { CorrelationId, ActionKind, Status, ErrorCode, DurationMs, Le
 level = "LogLevel { Error, Warn, Info, Debug, Trace }"
 line = "ShellLogLine { correlation_id, action_kind, status, error_code, duration_ms, level } + ShellLogLine::empty()"
 port = "pub trait ShellLog: Send + Sync { fn log(&self, line: ShellLogLine); fn try_log(&self, line: ShellLogLine); fn flush(&self) -> Result<(), LogFlushError>; }"
-flush_error = "LogFlushError: the one flush failure, returned to the shutdown caller so it records one diagnostic after the writer lock is released"
+flush_error = "LogFlushError: the one flush failure, returned to the shutdown caller so it records one diagnostic once the background writer thread reports its flush"
 
 [consumers]
 allowed = "shell-domain, shell-application, shell-infrastructure, shared-logging-application, shared-logging-infrastructure, src-tauri and tests"
@@ -181,19 +181,20 @@ impl std::fmt::Display for LogFlushError {
 
 impl std::error::Error for LogFlushError {}
 
-/// The one log port the shell holds; log is non-blocking, try_log never waits for a busy writer,
-/// and flush runs at shutdown.
+/// The one log port the shell holds; log is non-blocking, try_log only enqueues for a
+/// background writer, and flush runs at shutdown.
 pub trait ShellLog: Send + Sync {
     /// Records one allow-listed line; never a payload, a token or user text.
     fn log(&self, line: ShellLogLine);
 
-    /// Records one allow-listed line only if the writer is free right now; a held writer lock
-    /// sends the rendered line to stderr instead, so a shutdown diagnostic never waits on a
-    /// stalled write. The line is flushed under the same attempt.
+    /// Records one allow-listed line with no I/O on the calling thread: an implementation
+    /// only try_sends the rendered line into a bounded channel for its background writer,
+    /// dropping and counting it when the channel is full, and never writes a file, rotates,
+    /// flushes or writes to stderr here, so a shutdown diagnostic never waits on the writer.
     fn try_log(&self, line: ShellLogLine);
 
-    /// Flushes the writer at shutdown; the failure is returned once the writer is released, so
-    /// the shutdown caller records it once.
+    /// Flushes the writer at shutdown behind the accepted lines; the failure is returned
+    /// once the writer reports it, so the shutdown caller records it once.
     fn flush(&self) -> Result<(), LogFlushError>;
 }
 '''
@@ -203,7 +204,7 @@ check = """
 - Does shared-logging-domain carry zero tracing, serde and tauri dependencies?
 - Are LogField, LogLevel, ShellLogLine, LogFlushError and ShellLog defined here and nowhere else?
 - Does ShellLog::flush return Result<(), LogFlushError> so shutdown can record a failed flush once?
-- Does ShellLog::try_log record without waiting for a busy writer, falling back to stderr, so the shutdown order never stalls on a held lock?
+- Does ShellLog::try_log only try_send into a bounded channel for a background writer (dropping and counting on a full channel, with no file, rotation, flush or stderr I/O on the caller), so the shutdown order never stalls on the writer?
 - Does ShellLogLine expose only the six allow-listed fields with no payload field?
 - Does shared-logging-application re-export these types so shell-presentation never skips to *-domain?
 """

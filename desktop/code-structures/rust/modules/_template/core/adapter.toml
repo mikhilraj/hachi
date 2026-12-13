@@ -14,8 +14,15 @@ description = """
 The one C host in the repo. adapter.rs holds the one extern "C" block that declares the
 {c_prefix}_* functions, the CabiCore that implements CorePort over the opaque core handle, the
 lifecycle _new/_set_callbacks/_shutdown/_free, the JSON decode of every record and the pending map
-that matches a correlation id to its oneshot. Every verb runs on the Tauri runtime's
-spawn_blocking and returns through a oneshot; a record argument crosses as UTF-8 JSON in a
+that matches a correlation id to its oneshot. Every data-path C ABI call (a verb, a bounded
+local read or a buffer free) runs on the Tauri runtime's spawn_blocking: of the fourteen
+awaited operations the four network-backed verbs (login, verify_otp, sign_out,
+decide_approval) return through a oneshot under COMMAND_TIMEOUT_MS, the four bounded local
+reads (list_loans, get_loan, list_fines, export_logs) block on their worker until the C call
+returns, with no oneshot or timer, and the six unbound operations (place_hold, pay_fine,
+list_holds, cancel_hold, get_profile, update_profile) answer through the admission check
+with no C call; only the bounded lifecycle calls run on their documented startup and
+shutdown threads; a record argument crosses as UTF-8 JSON in a
 {c_prefix}_str_t. A declared operation no SDK verb backs answers CAPABILITY_UNSUPPORTED without a
 C call, and IncompatibleCore stands in when the ABI check refuses the library. It holds no second
 handle, no background thread of its own and no tauri type.
@@ -220,7 +227,7 @@ description = "Unbound until the SDK exports an operation that performs them: ea
 name = "shutdown"
 visibility = "pub"
 signature = "fn shutdown(&self) -> DrainOutcome"
-description = "Runs the shutdown order once, under one owner (OnceLock): closes admission first (a later verb or local read answers SHUT_DOWN without a C call) and waits for the admitted dispatches to register and the admitted reads to leave the C ABI, then detaches callbacks (the pump drains and flushes), closes the pending map with SHUT_DOWN for every outstanding waiter (their events leave on a blocking-pool worker, so a stalled EventSink never holds _core_shutdown), stops the core once and records a non-OK shutdown status through LogSink::try_log, which never waits on the shared writer (a held lock sends the line to stderr), so this call always reaches finish_native's native deadline; returns DeadlineExpired when either bounded wait expired, else Drained. An overlapping call waits for the owner and returns the same outcome, and a later call returns it again"
+description = "Runs the shutdown order once, under one owner (OnceLock): closes admission first (a later verb or local read answers SHUT_DOWN without a C call) and waits for the admitted dispatches to register and the admitted reads to leave the C ABI, then detaches callbacks (the pump drains and flushes), closes the pending map with SHUT_DOWN for every outstanding waiter (their events leave on a blocking-pool worker, so a stalled EventSink never holds _core_shutdown), stops the core once and records a non-OK shutdown status through LogSink::try_log, which only try_sends to the background log writer with no I/O on this thread (dropping and counting on a full channel), so this call always reaches finish_native's native deadline; returns DeadlineExpired when either bounded wait expired, else Drained. An overlapping call waits for the owner and returns the same outcome, and a later call returns it again"
 
 [[methods.common]]
 name = "IncompatibleCore"
@@ -1027,9 +1034,10 @@ impl CabiCore {
                 error_code: Some(code),
                 ..ShellLogLine::empty()
             };
-            // Never wait on the shared writer here: try_log takes the lock only when it is free,
-            // writes and flushes the line, and sends it to stderr when a stalled write holds the
-            // lock. state.shutdown_core() then reaches finish_native's native deadline at once.
+            // No I/O on this thread: try_log only try_sends to the background log writer,
+            // dropping and counting the line when its bounded channel is full, so a stalled
+            // writer, disk or stderr can never hold state.shutdown_core() here. It then
+            // reaches finish_native's native deadline at once.
             log.try_log(line);
         }
         if admitted == DrainOutcome::Drained {
@@ -1700,8 +1708,11 @@ impl CorePort for CabiCore {
 
     /*
     Purpose: export_logs is a bounded local read over the SDK's export_redacted_logs: the core owns
-    the redacted ring, so the shell copies the records and adds nothing. It mints the read's
-    correlation id at entry and releases the buffer on the same thread.
+    the redacted ring, so the shell copies the records and adds nothing. It is not shell-local:
+    AppState delegates it here, so while the core is incompatible IncompatibleCore refuses it
+    with CORE_INCOMPATIBLE, the transport rejects it without an invoke and the update-required
+    view offers no log export. It mints the read's correlation id at entry and releases the
+    buffer on the same thread.
 
     Error Handling: A NULL out, a malformed record or a failure status is a CoreError carrying the
     minted id, also logged once.
@@ -1743,10 +1754,11 @@ impl CorePort for CabiCore {
     hands on and flushes what it accepted), closes the pending map so every outstanding waiter
     answers SHUT_DOWN with its correlation id (their events leave on a blocking-pool worker, never
     on this thread), and stops the core through CoreHandle's AtomicBool-guarded shutdown. A first
-    non-OK shutdown status is recorded through LogSink::try_log, which takes the shared writer lock
-    only when it is free, writes and flushes the line, and sends it to stderr when a stalled write
-    holds the lock; shutdown therefore never waits on that writer and always reaches finish_native's
-    native deadline. One caller owns the order: an overlapping call waits
+    non-OK shutdown status is recorded through LogSink::try_log, which only try_sends into a
+    bounded channel for the background log writer thread, dropping and counting the line when
+    the channel is full and doing no I/O here; shutdown therefore never waits on that writer
+    and always reaches finish_native's native deadline. One caller owns the order: an
+    overlapping call waits
     for it and returns the same outcome, so only the owner resolves waiters with SHUT_DOWN and never
     before its pump drained, and a later call returns that outcome again, so a drain that expired is
     never reported Drained. `_core_shutdown` never runs a second time on Drop.
@@ -1777,7 +1789,8 @@ so hello fails and the UI opens the update-required view, and shutdown has nothi
 composition root builds it only for that refusal; any other startup failure still exits.
 
 Responsibilities:
-- Keep the window, the tray and the shell-local commands alive while the core is refused
+- Keep the window, the tray and the shell-local commands (settings, tray labels, core_status;
+  never the core-backed export_logs) alive while the core is refused
 - Answer every operational command with the refusal and never call the C ABI
 - Report the refusal through compatibility() for hello and core_status
 
