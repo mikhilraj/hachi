@@ -32,12 +32,13 @@ must_read = [
 
 [test_homes]
 unit = "Keep #[cfg(test)] mod tests beside the code for pure functions, error mappings, the pump, tray labels and adapter JSON decoding. Inline command tests import the doubles from desktop_test_support and use shell_application for AppState, inputs, outcomes and errors."
-contract = "desktop/tests/main.rs, package {project}-desktop-tests, one [[test]] name = \"contract\"; the only cross-crate program"
+app = "Keep private lifecycle tests inline in #[cfg(test)] modules beside the handlers in src-tauri/src/app/{window,tray,composition_root}.rs. Use desktop_test_support for port doubles and record native effects at the private decision points used by the handlers."
+contract = "desktop/tests/main.rs is the only cross-crate program, [[test]] name = \"contract\" in {project}-desktop-tests. Exercise only public APIs of its declared dependencies and the package library. Read fixtures and inspect source for architecture and handler-set checks. Never import src-tauri or run its private handlers."
 support = "The same package declares [lib] name = \"desktop_test_support\", path = \"support/mod.rs\". Publicly re-export Answer, Call, FakeCore, FakeTrayPort, FakeKeyStore, FakeNotifier, FakeStartup, FakeSingleInstance, TempDirs and the recording ShellLog there. The contract imports the library directly, without mod support. Keep fixture decoding that needs IPC types in the contract target."
 ui = "web/apps/desktop's Vitest test reads the same fixtures; it is react-web's test, not this workspace's"
 smoke = "the nightly tauri-driver smoke starts the packaged app, waits for the tray and quits through the menu"
-forbidden = "❌ a tests/ folder under src-tauri/ or a per-crate integration test; cross-crate behaviour needs the whole wiring"
-dev_dependencies = "Test-only crates belong in [dev-dependencies] of the package using them. For shell-presentation this includes desktop-test-support.workspace = true. The support library needs its domain ports in tests/Cargo.toml [dependencies] because Cargo builds it without cfg(test) for both consumers. Keep contract-only dependencies under [dev-dependencies] as shown in folder-structures/workspace.toml [examples]."
+forbidden = "❌ a tests/ folder under src-tauri/, a per-crate integration test or an app handler exported for the contract program"
+dev_dependencies = "Only src-tauri and shell-presentation declare desktop-test-support.workspace = true in [dev-dependencies]. The support library needs its domain ports in tests/Cargo.toml [dependencies] because Cargo builds it without cfg(test). Keep contract-only dependencies under [dev-dependencies] as shown in folder-structures/workspace.toml [examples]."
 
 [doubles]
 fake_core = "Implements CorePort from a script for command-layer tests: returns a recorded outcome or CoreError, records every call in order and emits a domain CoreEvent through the sink; it never stands in for PendingMap, EventPump or the oneshot, and it is not the adapter's test seam"
@@ -59,6 +60,7 @@ no_live = "no fixture is fetched at test time and no test writes a golden file; 
 owner = "a fixture is hand-authored (not a generated artefact), and cargo xtask check-ipc verifies parity between fixtures/ipc/ and the Rust IPC constants/shapes so neither drifts silently"
 
 [scenarios]
+sign_out = "For ordinary sign-out, check one Call::SignOut and no keyring calls on success or core error. FakeKeyStore returns a fixed key even after a recorded delete, so checking the next read alone cannot prove preservation. Test KeyStore::delete separately for explicit wipe or reset."
 command_success = "For each of the 14 operational commands, inject FakeCore as Arc<dyn CorePort>, script a success and check the bare response and one recorded call with the expected arguments, if any. Command tests never construct CabiCore."
 command_error = "For each of the 14 operational commands, script a CoreError and check the mapped IpcError code and allow-listed details. For all 19 commands, reject a mismatched request version before delegation and check IPC_VERSION_MISMATCH with expected and actual. Cover invalid fields where applicable."
 shell_local = "The five shell-local commands make no operational CorePort call. Use FakeStartup to check get_settings and readback after set_settings. With FakeTrayPort, check that set_tray_labels applies the labels, returns () on success and maps TrayError::Unavailable to PLATFORM_UNAVAILABLE. With FakeCore, check hello's Envelope<HelloPayload>.v and the availability and ABI version from core_status. In tests/main.rs, inject IncompatibleCore from shell-infrastructure and check that hello returns CORE_INCOMPATIBLE and core_status reports available=false."
@@ -68,7 +70,7 @@ timeout = "a late completion is discarded and the pending entry is removed"
 header = "cargo xtask check-header compares the extern block with c/include/{project}_core.h and EXPECTED_ABI_VERSION with {C_PREFIX}_ABI_VERSION"
 acl = "cargo xtask check-acl asserts the one capability's permission list and its window scope"
 ipc_drift = "cargo xtask check-ipc compares the constants and the fixture set"
-loading = "the app starts with the test doubles, shows the window, hides to the tray and quits in the shutdown order"
+loading = "Inline app tests check the four tray menu ids, hide-on-close and minimize without a tray. Queue a second launch with FakeSingleInstance and verify one focus of the existing window. Follow Quit through exit with FakeCore and RecordingLog and check the shutdown order in app/composition_root.toml [shutdown] through detach exactly once. Leave native window interaction to the packaged smoke test."
 accessibility = "the nightly smoke asserts a keyboard path to the tray menu and focus returning to the window; the Narrator walkthrough is manual"
 budgets = "a test asserts the size budgets once they are set [confirm] (S-25)"
 
@@ -89,7 +91,7 @@ review = "a new command or event without a fixture and a contract test is the fi
 [quick_check]
 check = """
 - Are the unit tests inline, and is there exactly one cross-crate program at desktop/tests/main.rs?
-- Do both the inline command tests and contract target compile offline with the same desktop_test_support library, absent from the normal shell-presentation dependency tree?
+- Do inline app tests, inline command tests and the contract target compile offline with the same desktop_test_support library, absent from both production dependency trees?
 - Does every double stay deterministic and offline?
 - Does every command and event have a fixture, with event fixtures (*.event.json) and hello.response.json carrying DESKTOP_IPC_VERSION?
 - Are FakeCore's recorded calls enough to assert the order and the one command-layer event?
@@ -110,11 +112,18 @@ product = "❌ a fixture named after a product feature -> ✅ the lending vocabu
 code = '''
 //! # Desktop contract tests (excerpt)
 
+use std::future::Future;
+use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
 
-use desktop_test_support::{Answer, Call, FakeCore};
+use desktop_test_support::{
+    Answer, Call, FakeCore, FakeKeyStore, FakeNotifier, FakeStartup, FakeTrayPort, RecordingLog,
+    TempDirs,
+};
+use shell_application::AppState;
 use shell_domain::port::{
-    CoreCorrelationId, CorePort, LoanListInput, LoanListOutcome, LoanSummaryOutcome,
+    CoreCorrelationId, CoreError, CorePort, LoanListInput, LoanListOutcome, LoanSummaryOutcome,
+    SignOutOutcome,
 };
 
 #[test]
@@ -137,6 +146,34 @@ fn list_loans_answers_from_the_script_and_records_one_call() {
     ));
     assert_eq!(core.calls(), vec![Call::ListLoans(20)]);
     assert!(core.pending_is_empty());
+}
+
+#[test]
+fn ordinary_sign_out_preserves_the_database_key() {
+    let dirs = TempDirs::new().expect("temporary paths");
+    let success = Answer::SignOut(SignOutOutcome {
+        correlation_id: CoreCorrelationId::from_ffi([0; 16]),
+    });
+    for answer in [success, Answer::Error(CoreError::unavailable())] {
+        let succeeds = matches!(answer, Answer::SignOut(_));
+        let core = FakeCore::scripted(vec![answer]);
+        let keys = FakeKeyStore::with_key(Default::default());
+        let state = AppState::new(
+            core.clone(),
+            FakeTrayPort::new(),
+            keys.clone(),
+            FakeNotifier::new(),
+            FakeStartup::new(),
+            dirs.paths(),
+            Arc::new(RecordingLog::default()),
+            env!("CARGO_PKG_VERSION").to_owned(),
+        );
+        let mut sign_out = std::pin::pin!(state.sign_out());
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(matches!(sign_out.as_mut().poll(&mut cx), Poll::Ready(r) if r.is_ok() == succeeds));
+        assert_eq!(core.calls(), vec![Call::SignOut]);
+        assert!(keys.calls().is_empty());
+    }
 }
 '''
 
