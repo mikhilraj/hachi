@@ -55,7 +55,7 @@ state = """
 private(set) var state: {Screen}UiState; only onEvent and its private helpers write it
 """
 effects = """
-var effects: AsyncStream<{Screen}UiEffect>; a continuation stored once, finished on deinit
+var effects: AsyncStream<{Screen}UiEffect> { effectChannel.subscribe() }; each read replaces the previous subscription, and at most one waiting effect survives
 """
 entry = """
 func onEvent(_ event: {Screen}UiEvent) async throws; one call per intent
@@ -79,17 +79,17 @@ environment = """
 items = ["ObservableObject, @Published, @EnvironmentObject, @StateObject, @ObservedObject", "a second observable state object on one screen", "a property wrapper that injects a surface", "a view model that reads a global"]
 
 [effects]
-type = "AsyncStream<{Screen}UiEffect> with .bufferingNewest(1)"
-delivery = "the Route collects with .task and handles each effect once; a replayed effect is a defect"
-ownership = "the view model owns the continuation; the stream is exposed read-only"
-finish = "the stream finishes when the view model deinits; a cancelled task emits no effect"
-test = "a test collects the effects into an array and asserts one effect per intent"
+type = "EffectChannel<{Screen}UiEffect>; every subscription is an AsyncStream with .bufferingNewest(1), and the channel keeps at most one waiting effect"
+delivery = "the Route collects with .task and handles each effect once across subscriptions; a replayed effect is a defect"
+ownership = "the view model owns the channel; each subscription finishes the previous stream and the stream is exposed read-only"
+finish = "the stream finishes on .disappeared or when the view model deinits; a cancelled task emits no effect"
+test = "a test collects the effects into an array and asserts one effect per intent, and that only the newest effect sent with no live subscriber reaches the next subscriber"
 
 [lifetime]
 creation = "the Route creates the model once with @State; a view body never creates it"
 cancellation = "a .task(id:) owns a load; leaving the screen cancels it and the model rethrows CancellationError"
 background = "the model stops observing on .background and resumes on .active; no work outlives the scene"
-deinit = "a model cancels its tasks and finishes its stream; a retain cycle is a finding"
+deinit = "a model cancels its tasks and calls effectChannel.finish(); a retain cycle is a finding"
 no_singleton = "a view model is never a singleton and never stored in AppDependencies"
 
 [view_rules]
@@ -109,7 +109,7 @@ state = "The Route creates the model with @State(initialValue:) from the depende
 bind = "A search TextField uses @Bindable; a read-only amount never does."
 
 [enforcement]
-compliance_scan = "Scan every view model, store and view. Check the @Observable @MainActor class shape, private(set) state, one effects stream, onEvent as the only mutating entry, @State owning the model in the Route, and @Bindable only for a two-way control. Flag ObservableObject, @Published, @EnvironmentObject, a second observable state and a property-wrapper injection. Report each file."
+compliance_scan = "Scan every view model, store and view. Check the @Observable @MainActor class shape, private(set) state, one EffectChannel with .bufferingNewest(1) and at most one waiting effect, onEvent as the only mutating entry, @State owning the model in the Route, and @Bindable only for a two-way control. Flag ObservableObject, @Published, @EnvironmentObject, a second observable state, an unbounded pending buffer and a property-wrapper injection. Report each file."
 
 [quick_check]
 check = """
@@ -137,17 +137,15 @@ code = '''
 @MainActor
 final class RenewalDetailViewModel {
     private(set) var state: RenewalDetailUiState = .loading
-    var effects: AsyncStream<RenewalDetailUiEffect> { effectStream }
+    private(set) var attempt: Int = 0
+    var effects: AsyncStream<RenewalDetailUiEffect> { effectChannel.subscribe() }
 
     private let circulation: ApprovalsSurface
     private let mapper: RenewalsUiMapper
     private let messages: RenewalsErrorMessages
     private let logger: Logger
-    private var currentId: ApprovalId?
 
-    @ObservationIgnored private let effectStream: AsyncStream<RenewalDetailUiEffect>
-    @ObservationIgnored private let effectContinuation:
-        AsyncStream<RenewalDetailUiEffect>.Continuation
+    @ObservationIgnored private let effectChannel = EffectChannel<RenewalDetailUiEffect>()
 
     init(
         circulation: ApprovalsSurface,
@@ -159,10 +157,14 @@ final class RenewalDetailViewModel {
         self.mapper = mapper
         self.messages = messages
         self.logger = logger
-        (effectStream, effectContinuation) = AsyncStream.makeStream(
-            of: RenewalDetailUiEffect.self,
-            bufferingPolicy: .bufferingNewest(1)
-        )
+    }
+
+    isolated deinit {
+        effectChannel.finish()
+    }
+
+    func retry() {
+        attempt += 1
     }
 
     func onEvent(_ event: RenewalDetailUiEvent) async throws {
@@ -174,10 +176,9 @@ final class RenewalDetailViewModel {
         case .denyClicked:
             try await decide(.denied)
         case .retryClicked:
-            guard let id = currentId else { return }
-            try await load(id: id)
+            retry()
         case .disappeared:
-            effectContinuation.finish()
+            effectChannel.finish()
         }
     }
 
@@ -194,7 +195,7 @@ final class RenewalDetailViewModel {
             case .unknown:
                 return
             }
-            effectContinuation.yield(.dismiss)
+            effectChannel.send(.dismiss)
         } catch let error as CancellationError {
             throw error
         } catch {
@@ -207,7 +208,6 @@ final class RenewalDetailViewModel {
     }
 
     func load(id: ApprovalId) async throws {
-        currentId = id
         /* one read, one state copy */
     }
 }
@@ -221,10 +221,16 @@ struct RenewalDetailRoute: View {
     var body: some View {
         RenewalDetailScreen(
             state: model.state,
-            onEvent: { event in Task { try? await model.onEvent(event) } },
+            onEvent: { event in
+                if case .retryClicked = event {
+                    model.retry()
+                } else {
+                    Task { try? await model.onEvent(event) }
+                }
+            },
             callbacks: callbacks
         )
-            .task(id: id) { try? await model.load(id: id) }
+            .task(id: model.attempt) { try? await model.load(id: id) }
             .task {
                 for await effect in model.effects {
                     switch effect {

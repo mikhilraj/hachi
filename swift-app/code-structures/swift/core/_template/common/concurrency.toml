@@ -183,6 +183,7 @@ test = "a fake clock or a short duration drives the test; no sleep in a test"
 policy = ".bufferingNewest(1) for state; .bufferingOldest(n) only with a reason"
 finish = "the stream finishes when the producer finishes or is cancelled; the single-value StateStreams.make yields its seed and finishes at once, because no producer keeps its continuation"
 continuation = "the continuation is owned by the producer; a consumer never yields"
+channel = "EffectChannel keeps one subscription and at most one waiting effect; subscribe() finishes the previous stream and returns an AsyncStream with .bufferingNewest(1)"
 test = "a test collects into an array and asserts the order and the count"
 
 [full_example]
@@ -195,7 +196,7 @@ code = '''
 // - `withTimeout`: the func declared in this file
 // - `withCancellationHandler`: the func declared in this file
 // - `StateStreams`: the enum declared in this file
-// - `EffectChannel`: one consumer at a time and nothing lost between consumers
+// - `EffectChannel`: one consumer at a time and the newest value kept between consumers
 // - `TaskBox`: the class declared in this file
 //
 // ## Related Files
@@ -266,14 +267,15 @@ public enum StateStreams {
     }
 }
 
-/// One consumer at a time and nothing lost between consumers: a view model's effects and the
+/// One consumer at a time and one bounded value between consumers: a view model's effects and the
 /// shell's notification route travel through it.
 ///
-/// Purpose: each `subscribe()` returns a fresh stream that replaces the previous one, so a Route
-/// or an observer that is cancelled and started again is never handed a finished stream. A value
-/// sent while no live stream is listening, or into a stream whose consumer has gone, waits and is
-/// delivered first to the next subscription. `finish()` ends the current stream and drops what
-/// is waiting.
+/// Purpose: each `subscribe()` returns a fresh `AsyncStream` with `.bufferingNewest(1)` that
+/// replaces the previous one, so a Route or an observer that is cancelled and started again is
+/// never handed a finished stream. A value sent while no live stream is listening, or into a
+/// stream whose consumer has gone, replaces the one waiting value and is delivered first to the
+/// next subscription; an older waiting value is dropped, the same rule every state stream in the
+/// app states. `finish()` ends the current stream and drops what is waiting.
 ///
 /// Created_on: 8th-Dec-2026
 /// Created_by: Rusty
@@ -286,7 +288,7 @@ public enum StateStreams {
 @MainActor
 public final class EffectChannel<Effect: Sendable> {
     private var subscription: (id: UUID, continuation: AsyncStream<Effect>.Continuation)?
-    private var pending: [Effect] = []
+    private var pending: Effect?
 
     /// Builds an empty channel.
     ///
@@ -312,15 +314,19 @@ public final class EffectChannel<Effect: Sendable> {
     /// Related_tickets: N/A
     public func subscribe() -> AsyncStream<Effect> {
         subscription?.continuation.finish()
-        let (stream, continuation) = AsyncStream.makeStream(of: Effect.self)
+        let (stream, continuation) = AsyncStream.makeStream(
+            of: Effect.self,
+            bufferingPolicy: .bufferingNewest(1)
+        )
         let id = UUID()
         subscription = (id, continuation)
         continuation.onTermination = { [weak self] _ in
             Task { @MainActor in self?.drop(id) }
         }
-        let waiting = pending
-        pending = []
-        for effect in waiting { send(effect) }
+        if let waiting = pending {
+            pending = nil
+            send(waiting)
+        }
         return stream
     }
 
@@ -339,7 +345,7 @@ public final class EffectChannel<Effect: Sendable> {
     /// Related_tickets: N/A
     public func send(_ effect: Effect) {
         if let subscription, case .enqueued = subscription.continuation.yield(effect) { return }
-        pending.append(effect)
+        pending = effect
     }
 
     /// Ends the current stream and drops every waiting value.
@@ -355,7 +361,7 @@ public final class EffectChannel<Effect: Sendable> {
     public func finish() {
         subscription?.continuation.finish()
         subscription = nil
-        pending = []
+        pending = nil
     }
 
     /// Forgets a subscription whose consumer has gone, unless a newer one replaced it.

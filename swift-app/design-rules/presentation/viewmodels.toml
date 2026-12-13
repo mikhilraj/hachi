@@ -55,7 +55,7 @@ must_read = [
 
 [viewmodels_rules]
 observation = """
-@Observable @MainActor final class; private(set) var state; var effects; func onEvent is the only mutating entry
+@Observable @MainActor final class; private(set) var state; var effects over an EffectChannel; func onEvent is the only mutating entry
 """
 injection = """
 surfaces and ports arrive as init parameters typed as protocols; the {Project}Sdk object is never imported
@@ -64,7 +64,7 @@ one_call_per_intent = """
 one user intent produces at most one SDK call; a state-changing call runs to completion and its outcome arrives as the next state or an effect
 """
 cancellation = """
-the .task that owns the work cancels the in-flight read; CancellationError is rethrown and changes no state
+the .task(id: attempt) that owns each attempt cancels the in-flight read; Retry increments attempt and never starts a Task of its own; CancellationError is rethrown and changes no state
 """
 error_handling = """
 every SdkError becomes a UiText through ErrorMessageMapper; retryable drives Retry; an auth error raises onSignInRequired
@@ -73,7 +73,7 @@ no_uikit_types = """
 no UIKit type, no URL and no view type in a view model; Foundation's value types only
 """
 effects = """
-one AsyncStream with a stated buffering policy; a transient message or an immediate action, never something the user must still see after process death
+one EffectChannel whose every subscription is an AsyncStream with .bufferingNewest(1) and at most one waiting effect; a transient message or an immediate action, never something the user must still see after process death
 """
 
 [invariant]
@@ -85,13 +85,14 @@ A file of this category that breaks the rule above is a defect the compliance sc
 lending_domain = "The category's examples use the neutral library-lending domain (S-1): a renewal, a loan, a fine and money in pence."
 
 [enforcement]
-compliance_scan = "Scan every view model. Check the @Observable @MainActor class, private(set) state, one effects stream with a buffering policy, init injection, one call per intent, cancellation, error mapping and the absence of a UIKit type. Flag a second state property, a surface obtained from the SDK object, a swallowed cancellation, a raw error string and a stored view. Report each model."
+compliance_scan = "Scan every view model. Check the @Observable @MainActor class, private(set) state, one effects stream with a buffering policy, init injection, one call per intent, cancellation, error mapping and the absence of a UIKit type. Flag a second state property, a surface obtained from the SDK object, a retry that starts an unstructured Task, a swallowed cancellation, a raw error string and a stored view. Report each model."
 
 [quick_check]
 check = """
 ✅ Is the model @Observable @MainActor with private(set) state?
 ✅ Are surfaces init parameters?
 ✅ Is there one call per intent?
+✅ Does a retry bump the .task(id:) attempt instead of starting a Task?
 ✅ Is CancellationError rethrown?
 ✅ Does every error map through ErrorMessageMapper?
 ✅ Is the effects stream the only one?
@@ -132,16 +133,15 @@ code = '''
 @Observable @MainActor
 final class RenewalDetailViewModel {
     private(set) var state: RenewalDetailUiState = .loading
-    var effects: AsyncStream<RenewalDetailUiEffect> { effectStream }
+    private(set) var attempt: Int = 0
+    var effects: AsyncStream<RenewalDetailUiEffect> { effectChannel.subscribe() }
 
     private let circulation: ApprovalsSurface
     private let mapper: RenewalsUiMapper
     private let messages: RenewalsErrorMessages
     private let logger: Logger
 
-    @ObservationIgnored private let effectStream: AsyncStream<RenewalDetailUiEffect>
-    @ObservationIgnored private let effectContinuation:
-        AsyncStream<RenewalDetailUiEffect>.Continuation
+    @ObservationIgnored private let effectChannel = EffectChannel<RenewalDetailUiEffect>()
 
     init(
         circulation: ApprovalsSurface,
@@ -153,10 +153,14 @@ final class RenewalDetailViewModel {
         self.mapper = mapper
         self.messages = messages
         self.logger = logger
-        (effectStream, effectContinuation) = AsyncStream.makeStream(
-            of: RenewalDetailUiEffect.self,
-            bufferingPolicy: .bufferingNewest(1)
-        )
+    }
+
+    isolated deinit {
+        effectChannel.finish()
+    }
+
+    func retry() {
+        attempt += 1
     }
 
     func onEvent(_ event: RenewalDetailUiEvent) async throws { /* one call per intent */ }

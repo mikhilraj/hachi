@@ -58,10 +58,16 @@ struct {Screen}Route: View {
     var body: some View {
         {Screen}Screen(
             state: model.state,
-            onEvent: { event in Task { try await model.onEvent(event) } },
+            onEvent: { event in
+                if case .retryClicked = event {
+                    model.retry()
+                } else {
+                    Task { try await model.onEvent(event) }
+                }
+            },
             callbacks: callbacks
         )
-            .task {
+            .task(id: model.attempt) {
                 do {
                     try await model.load()
                 } catch is CancellationError {
@@ -405,11 +411,23 @@ struct RenewalDetailRoute: View {
         SecureScreen {
             RenewalDetailScreen(
                 state: model.state,
-                onEvent: { event in Task { try await model.onEvent(event) } },
+                onEvent: { event in
+                    // Retry only bumps the attempt; the .task(id:) below owns the read. Every
+                    // other event, including a committed decision, runs in a Task that is not
+                    // tied to the view, so a decision completes (L-29).
+                    if case .retryClicked = event {
+                        model.retry()
+                    } else {
+                        Task { try await model.onEvent(event) }
+                    }
+                },
                 callbacks: callbacks
             )
         }
-            .task {
+            // The lifecycle-owned task runs the first read and every retry: the retry intent
+            // only bumps model.attempt, so leaving the screen cancels the read. A decision event
+            // starts a write that is not tied to this task, so it runs to completion (L-29).
+            .task(id: model.attempt) {
                 do {
                     try await model.load(id: id)
                 } catch is CancellationError {
@@ -570,6 +588,10 @@ struct RenewalDetailScreen: View {
 
 /// The renewals tab root: the pending approvals and the route to each one.
 ///
+/// Purpose: the Route creates `RenewalsListViewModel`, wraps the list in `SecureScreen` because
+/// a row shows the requested renewal amount, and keys the observation to `model.attempt`, so
+/// Retry starts a new read under the view's lifetime and leaving the tab cancels it.
+///
 /// Created_on: 8th-Dec-2026
 /// Created_by: Rusty
 /// Updated_on: N/A
@@ -590,21 +612,23 @@ struct RenewalsListRoute: View {
     }
 
     var body: some View {
-        RenewalsListScreen(state: model.state, onEvent: { model.onEvent($0) })
-            .safeAreaInset(edge: .bottom) {
-                // The hold-desk settings save both extension snapshots; a graph without the
-                // store, such as a UI-test fixture, offers no entry.
-                if offersHoldSettings {
-                    Button {
-                        callbacks.onOpenHoldSettings()
-                    } label: {
-                        Text(UiText.resource("renewals_hold_open", bundle: .module))
-                    }
-                    .buttonStyle(.bordered)
-                    .accessibilityIdentifier(RenewalsTags.holdSettingsOpen)
+        SecureScreen {
+            RenewalsListScreen(state: model.state, onEvent: { model.onEvent($0) })
+        }
+        .safeAreaInset(edge: .bottom) {
+            // The hold-desk settings save both extension snapshots; a graph without the
+            // store, such as a UI-test fixture, offers no entry.
+            if offersHoldSettings {
+                Button {
+                    callbacks.onOpenHoldSettings()
+                } label: {
+                    Text(UiText.resource("renewals_hold_open", bundle: .module))
                 }
+                .buttonStyle(.bordered)
+                .accessibilityIdentifier(RenewalsTags.holdSettingsOpen)
             }
-            .task(id: model.attempt) { await model.observe() }
+        }
+        .task(id: model.attempt) { await model.observe() }
     }
 }
 
@@ -851,15 +875,17 @@ struct RenewalContent: View {
 hold_desk_output_example = '''
 // Sources/{Project}FeatureRenewals/Screens/HoldSettingsScreen.swift
 // # HoldSettingsScreen.swift
-// Declares `HoldNumberDraft` and `HoldSettingsScreen` for {Project}FeatureRenewals: the member's
-// hold-desk numbers and reminder selection, the host's one place that saves both extension
-// snapshots.
+// Declares `HoldNumberDraft`, `HoldSettingsRoute` and `HoldSettingsScreen` for
+// {Project}FeatureRenewals: the member's hold-desk numbers and reminder selection, the host's one
+// place that saves both extension snapshots.
 //
 // ## Provides
 // - `HoldNumberDraft`: turns a typed international number into the E.164 digits CallKit takes
-// - `HoldSettingsScreen`: the directory numbers and the reminder selection the member saves
+// - `HoldSettingsRoute`: the stateful entry that owns `HoldSettingsViewModel`
+// - `HoldSettingsScreen`: the directory and reminder form, bound to the model's draft
 //
 // ## Related Files
+// - `../ViewModels/HoldSettingsViewModel.swift`: the draft, validation and saves
 // - `Sources/{Project}FeatureRenewalsExtension/HoldSettingsStore.swift`: the writer it calls
 // - `folder-structures/composition_root/app_extensions.toml`: the snapshot rules it follows
 // - `comment-structures/features/_template/presentation/screens/`: the comment schema of its
@@ -921,11 +947,58 @@ enum HoldNumberDraft {
 /// The member's hold-desk settings: the numbers the Call Directory extension blocks or names,
 /// and the apps, categories and web domains the hold reminder pauses.
 ///
-/// Purpose: the host's one call site for both extension snapshots. The member types each number
-/// and the name it shows, or picks the reminder's selection in the system picker, and a save
-/// hands the draft to `HoldSettingsStore`, which writes the snapshot and then reloads the
-/// directory, or starts the reminder's daily monitoring, or stops it when the reminder is off or
-/// nothing is chosen. The screen keeps its own draft and never renders a stored snapshot (S-10).
+/// Purpose: the Route creates `HoldSettingsViewModel`, which owns the typed draft, its
+/// validation, both save flags and the one status line. A save hands the built configuration to
+/// `HoldSettingsStore`, which writes the snapshot and then reloads the directory, or starts the
+/// reminder's daily monitoring, or stops it when the reminder is off or nothing is chosen. The
+/// Route never reads a stored snapshot (S-10).
+///
+/// Accessibility: every control has a visible label; the status line is read after a save.
+///
+/// Strings & Tokens: the `renewals_hold_*` keys of the feature catalog; no inline literal.
+///
+/// Created_on: 9th-Dec-2026
+/// Created_by: Rusty
+/// Updated_on: N/A
+/// Updated_by: N/A
+/// Reviewed_by: Tech Lead
+/// Review_date: N/A
+/// Domain_expert: Security Lead
+/// Related_tickets: N/A
+struct HoldSettingsRoute: View {
+    @State private var model: HoldSettingsViewModel
+
+    init(store: HoldSettingsStore) {
+        _model = State(initialValue: HoldSettingsViewModel(store: store))
+    }
+
+    var body: some View {
+        HoldSettingsScreen(
+            number: $model.number,
+            name: $model.name,
+            blocked: $model.blocked,
+            entries: model.entries,
+            identification: $model.identification,
+            reminderEnabled: $model.reminderEnabled,
+            reminderMinutes: $model.reminderMinutes,
+            selection: $model.selection,
+            isSaving: model.isSaving,
+            status: model.status,
+            onEvent: { event in
+                // A save is a committed write: the model's guard and its call run to completion
+                // even when the sheet closes (L-29).
+                Task { await model.onEvent(event) }
+            }
+        )
+    }
+}
+
+/// The hold-desk form, rendered from the model's draft; each control raises its action.
+///
+/// Purpose: the stateless half of the screen. Every editable value arrives as a two-way binding
+/// to the model, so a scene re-creation keeps the draft; the only state the view owns is whether
+/// the system picker is presented. The Screen performs no validation and no save: the buttons
+/// call `onEvent`, and the model decides and persists.
 ///
 /// Accessibility: every control has a visible label; the status line is read after a save.
 ///
@@ -940,19 +1013,20 @@ enum HoldNumberDraft {
 /// Domain_expert: Security Lead
 /// Related_tickets: N/A
 struct HoldSettingsScreen: View {
-    let store: HoldSettingsStore
+    @Binding var number: String
+    @Binding var name: String
+    @Binding var blocked: Bool
+    let entries: [HoldDirectoryEntry]
+    @Binding var identification: Bool
+    @Binding var reminderEnabled: Bool
+    @Binding var reminderMinutes: Int
+    @Binding var selection: FamilyControls.FamilyActivitySelection
+    let isSaving: Bool
+    let status: UiText?
+    let onEvent: (HoldSettingsUiEvent) -> Void
 
-    @State private var number = ""
-    @State private var name = ""
-    @State private var blocked = false
-    @State private var entries: [HoldDirectoryEntry] = []
-    @State private var identification = true
-    @State private var reminderEnabled = false
-    @State private var reminderMinutes = RenewalsPresentationConstants.holdReminderDefaultMinutes
-    @State private var selection = FamilyControls.FamilyActivitySelection()
+    /// Whether the system picker is presented; the view's own presentation fact.
     @State private var choosing = false
-    @State private var isSaving = false
-    @State private var status: UiText?
 
     var body: some View {
         Form {
@@ -964,7 +1038,7 @@ struct HoldSettingsScreen: View {
                         Text(verbatim: "+\(entry.number)")
                     }
                 }
-                .onDelete { entries.remove(atOffsets: $0) }
+                .onDelete { offsets in onEvent(.deleteEntries(at: Array(offsets))) }
                 TextField(text: $number) {
                     Text(UiText.resource("renewals_hold_number", bundle: .module))
                 }
@@ -975,14 +1049,16 @@ struct HoldSettingsScreen: View {
                 Toggle(isOn: $blocked) {
                     Text(UiText.resource("renewals_hold_block", bundle: .module))
                 }
-                Button(action: add) {
+                Button {
+                    onEvent(.addNumber)
+                } label: {
                     Text(UiText.resource("renewals_hold_add", bundle: .module))
                 }
                 Toggle(isOn: $identification) {
                     Text(UiText.resource("renewals_hold_identify", bundle: .module))
                 }
                 Button {
-                    Task { await saveDirectory() }
+                    onEvent(.saveDirectory)
                 } label: {
                     Text(UiText.resource("renewals_hold_save_numbers", bundle: .module))
                 }
@@ -1013,7 +1089,7 @@ struct HoldSettingsScreen: View {
                     Text(UiText.resource("renewals_hold_reminder_choose", bundle: .module))
                 }
                 Button {
-                    Task { await saveReminder() }
+                    onEvent(.saveReminder)
                 } label: {
                     Text(UiText.resource("renewals_hold_reminder_save", bundle: .module))
                 }
@@ -1033,37 +1109,8 @@ struct HoldSettingsScreen: View {
         .familyActivityPicker(isPresented: $choosing, selection: $selection)
     }
 
-    /// Adds the typed number to the draft, replacing an earlier entry for the same number.
-    private func add() {
-        guard let digits = HoldNumberDraft.digits(from: number) else {
-            status = .resource("renewals_hold_number_invalid", bundle: .module)
-            return
-        }
-        entries.removeAll { $0.number == digits }
-        entries.append(HoldDirectoryEntry(number: digits, label: name, blocked: blocked))
-        number = ""
-        name = ""
-        blocked = false
-        status = nil
-    }
-
-    /// Saves the draft numbers; one save runs at a time.
-    private func saveDirectory() async {
-        guard !isSaving else { return }
-        isSaving = true
-        defer { isSaving = false }
-        let configuration = HoldDirectoryConfiguration(
-            identificationEnabled: identification, entries: entries
-        )
-        do {
-            try await store.saveDirectory(configuration)
-            status = .resource("renewals_hold_saved", bundle: .module)
-        } catch {
-            status = .resource("renewals_hold_save_failed", bundle: .module)
-        }
-    }
-
-    /// Asks for Screen Time access, then shows the system picker of apps and websites.
+    /// Asks for Screen Time access, then presents the system picker of apps and websites. The
+    /// request is presentation mechanism; the model only hears that it was refused.
     private func choose() async {
         do {
             try await FamilyControls.AuthorizationCenter.shared.requestAuthorization(
@@ -1071,28 +1118,7 @@ struct HoldSettingsScreen: View {
             )
             choosing = true
         } catch {
-            status = .resource("renewals_hold_choose_denied", bundle: .module)
-        }
-    }
-
-    /// Saves the reminder with exactly the selection the member picked, which starts or stops
-    /// its daily monitoring; one save runs at a time.
-    private func saveReminder() async {
-        guard !isSaving else { return }
-        isSaving = true
-        defer { isSaving = false }
-        let configuration = HoldReminderConfiguration(
-            enabled: reminderEnabled,
-            reminderMinutes: reminderMinutes,
-            applications: selection.applicationTokens,
-            categories: selection.categoryTokens,
-            webDomains: selection.webDomainTokens
-        )
-        do {
-            try await store.saveReminder(configuration)
-            status = .resource("renewals_hold_saved", bundle: .module)
-        } catch {
-            status = .resource("renewals_hold_save_failed", bundle: .module)
+            onEvent(.authorizationDenied)
         }
     }
 }

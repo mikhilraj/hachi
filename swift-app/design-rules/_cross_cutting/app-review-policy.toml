@@ -190,6 +190,8 @@ code = '''
 <array><string>group.{bundle_id}</string></array>
 
 // Sources/{Project}FeaturePreferences/Screens/PreferencesScreen.swift: account deletion.
+// The destructive action starts the guarded model flow; the screen never calls the throwing
+// surface itself, so no erasure can start without a confirmation or outlive its guard.
 Button {
     showsDeleteConfirmation = true
 } label: {
@@ -200,9 +202,43 @@ Button {
     isPresented: $showsDeleteConfirmation
 ) {
     Button(role: .destructive) {
-        Task { await account.requestDataErasure() }
+        Task { await deletion.delete() }
     } label: {
         Text(UiText.resource("preferences_delete_account_confirm_action", bundle: .module))
+    }
+}
+
+// The same feature's deletion model: one erasure per confirmed request, and its failure state.
+@Observable @MainActor
+final class AccountDeletionModel {
+    enum Phase: Equatable { case idle, erasing, failed(UiText) }
+    private(set) var phase: Phase = .idle
+    private let erase: @Sendable () async throws -> Void
+    private let onDeleted: @MainActor () -> Void
+    private let messages: ErrorMessageMapper
+
+    init(
+        erase: @escaping @Sendable () async throws -> Void,
+        onDeleted: @escaping @MainActor () -> Void,
+        messages: ErrorMessageMapper = .live
+    ) {
+        self.erase = erase
+        self.onDeleted = onDeleted
+        self.messages = messages
+    }
+
+    func delete() async {
+        guard phase != .erasing else { return }
+        phase = .erasing
+        do {
+            try await erase()
+            phase = .idle
+            onDeleted()
+        } catch let error as SdkError {
+            phase = .failed(messages.text(for: error))
+        } catch {
+            phase = .failed(messages.text(for: ErrorCodes.internal))
+        }
     }
 }
 '''

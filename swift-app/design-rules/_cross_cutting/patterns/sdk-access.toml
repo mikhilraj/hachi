@@ -100,6 +100,7 @@ no_fake_surface = "the app declares no SDK surface fake: those are swift-sdk's (
 [never]
 entries = [
   "a surface held in a UiState or a view",
+  "a surface call started by a Route or a Screen; the view model calls it",
   "a surface constructed in a view model",
   "the {Project}Sdk object read outside the shell's four uses",
   "a retry loop around a surface call",
@@ -146,18 +147,16 @@ code = '''
 @MainActor
 final class RenewalDetailViewModel {
     private(set) var state: RenewalDetailUiState = .loading
-    var effects: AsyncStream<RenewalDetailUiEffect> { effectStream }
+    private(set) var attempt: Int = 0
+    var effects: AsyncStream<RenewalDetailUiEffect> { effectChannel.subscribe() }
 
     private let callbacks: RenewalsCallbacks
     private let circulation: ApprovalsSurface
     private let mapper: RenewalsUiMapper
     private let messages: RenewalsErrorMessages
     private let logger: Logger
-    private var currentId: ApprovalId?
 
-    @ObservationIgnored private let effectStream: AsyncStream<RenewalDetailUiEffect>
-    @ObservationIgnored private let effectContinuation:
-        AsyncStream<RenewalDetailUiEffect>.Continuation
+    @ObservationIgnored private let effectChannel = EffectChannel<RenewalDetailUiEffect>()
 
     init(
         circulation: ApprovalsSurface,
@@ -171,10 +170,14 @@ final class RenewalDetailViewModel {
         self.mapper = mapper
         self.messages = messages
         self.logger = logger
-        (effectStream, effectContinuation) = AsyncStream.makeStream(
-            of: RenewalDetailUiEffect.self,
-            bufferingPolicy: .bufferingNewest(1)
-        )
+    }
+
+    isolated deinit {
+        effectChannel.finish()
+    }
+
+    func retry() {
+        attempt += 1
     }
 
     func onEvent(_ event: RenewalDetailUiEvent) async throws {
@@ -185,13 +188,12 @@ final class RenewalDetailViewModel {
         case .denyClicked:
             try await decide(.denied)
         case .retryClicked:
-            guard let id = currentId else { return }
-            // a retry is a user intent, not a loop
-            try await load(id: id)
+            // a retry is a user intent, not a loop: the Route's .task(id: attempt) re-reads
+            retry()
         case .reviewAcknowledged:
             state = state.reviewed()
         case .disappeared:
-            effectContinuation.finish()
+            effectChannel.finish()
         }
     }
 
@@ -208,7 +210,7 @@ final class RenewalDetailViewModel {
                 return
             }
             _ = result
-            effectContinuation.yield(.dismiss)
+            effectChannel.send(.dismiss)
         } catch let error as CancellationError {
             // rethrown to caller; no state is written
             throw error
@@ -223,8 +225,7 @@ final class RenewalDetailViewModel {
     }
 
     func load(id: ApprovalId) async throws {
-        // One read of the surface's list; the Route's .task owns the lifetime and cancels it.
-        currentId = id
+        // One read of the surface's list; the Route's .task(id: attempt) owns it and cancels it.
         try Task.checkCancellation()
         do {
             let approvals = try await circulation.listApprovals()
@@ -255,11 +256,17 @@ struct RenewalDetailRoute: View {
     var body: some View {
         RenewalDetailScreen(
             state: model.state,
-            onEvent: { event in Task { try? await model.onEvent(event) } },
+            onEvent: { event in
+                if case .retryClicked = event {
+                    model.retry()
+                } else {
+                    Task { try? await model.onEvent(event) }
+                }
+            },
             callbacks: callbacks
         )
-            // cancelled when the Route leaves
-            .task(id: id) { try? await model.load(id: id) }
+            // cancelled when the Route leaves; Retry starts a new attempt
+            .task(id: model.attempt) { try? await model.load(id: id) }
     }
 }
 

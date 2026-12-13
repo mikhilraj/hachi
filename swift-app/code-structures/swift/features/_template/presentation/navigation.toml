@@ -203,7 +203,7 @@ public func renewalsDestination(_ destination: RenewalsDestination,
         RenewalHistoryRoute(loanId: loanId, dependencies: dependencies, callbacks: callbacks)
     case .holdSettings:
         if let store = dependencies.holdSettings {
-            HoldSettingsScreen(store: store)
+            HoldSettingsRoute(store: store)
         } else {
             EmptyState(message: .resource("renewals_hold_unavailable", bundle: .module))
         }
@@ -319,7 +319,7 @@ public func renewalsDestination(
         )
     case .holdSettings:
         if let store = dependencies.holdSettings {
-            HoldSettingsScreen(store: store)
+            HoldSettingsRoute(store: store)
         } else {
             EmptyState(message: .resource("renewals_hold_unavailable", bundle: .module))
         }
@@ -377,6 +377,7 @@ code = '''
 // - `LoanRenewalsState`: the pending renewals' load state beside the desk
 // - `LoansListContent`: what the loans root shows for the desk and the renewals
 // - `LoansListRoute`: the loans tab root: the desk's loans and the renewals awaiting a decision
+// - `LoansListScreen`: the loans root rendered from its state alone
 // - `LoanDetailScreen`: the screen a loan row or a loan notification opens
 // - `requiresSignIn`: whether a failed read means the session must sign in again
 // - `LoansTags`: the loans tab root's accessibility identifiers
@@ -567,8 +568,9 @@ enum LoansListContent: Equatable {
     /// A read is still loading and nothing can be shown yet.
     case loading
 
-    /// A read failed and nothing loaded: the failure is shown, never the empty state.
-    case failed(SdkError)
+    /// A read failed and nothing loaded: the failure's mapped message is shown, never the empty
+    /// state.
+    case failed(UiText)
 
     /// Both reads loaded empty.
     case empty
@@ -581,6 +583,7 @@ enum LoansListContent: Equatable {
     /// Parameters:
     /// - `desk`: the desk's last value, or nil before the first.
     /// - `renewals`: the pending renewals' state.
+    /// - `messages`: the app's error table, mapping a failed read to the member-facing text.
     ///
     /// Returns: the one content the list shows.
     ///
@@ -592,16 +595,21 @@ enum LoansListContent: Equatable {
     /// Review_date: N/A
     /// Domain_expert: Product Owner
     /// Related_tickets: N/A
-    static func resolve(desk: LoanDeskUpdate?, renewals: LoanRenewalsState) -> LoansListContent {
+    static func resolve(
+        desk: LoanDeskUpdate?,
+        renewals: LoanRenewalsState,
+        messages: ErrorMessageMapper
+    ) -> LoansListContent {
         switch (desk, renewals) {
         case (nil, _):
             .loading
         case (.failed(let error)?, _):
-            .failed(error)
+            .failed(messages.text(for: error.code))
         case (.rows(let loans)?, .rows(let rows)):
             loans.isEmpty && rows.isEmpty ? .empty : .rows(loans: loans, renewals: rows)
         case (.rows(let loans)?, .failed(let error)):
-            loans.isEmpty ? .failed(error) : .rows(loans: loans, renewals: [])
+            loans.isEmpty ? .failed(messages.text(for: error.code))
+                : .rows(loans: loans, renewals: [])
         case (.rows(let loans)?, .loading):
             loans.isEmpty ? .loading : .rows(loans: loans, renewals: [])
         }
@@ -610,12 +618,12 @@ enum LoansListContent: Equatable {
 
 /// The loans tab root: the desk's loans, then the renewals awaiting the member's decision.
 ///
-/// Purpose: every loan row is mapped once by `LoanUiMapper` and drawn by `LoanRow`, so the list
-/// formats nothing in `body`. A loan row hands its loan id to the shell through `onOpenLoan`,
-/// which opens the loan's detail; a pending renewal row hands its approval id through
-/// `onNavigateToRenewal`. A failed desk read, or a renewals read that failed before any rows
-/// loaded while the desk has no loans, shows the mapped failure, never the empty-state copy, and
-/// an expired session asks for sign-in through `onSignInRequired`.
+/// Purpose: the Route creates `LoansListViewModel`, wraps the screen in `SecureScreen` because
+/// the rows show outstanding and renewal amounts, and starts the model's observation in `.task`;
+/// leaving the tab cancels both reads. Every loan row is mapped once by `LoanUiMapper` and drawn
+/// by `LoanRow`, so the list formats nothing in `body`; a row only raises the shell callback. A
+/// failed read shows the model's mapped message, never the empty-state copy, and an expired
+/// session asks for sign-in through `onSignInRequired`.
 ///
 /// Created_on: 8th-Dec-2026
 /// Created_by: Rusty
@@ -626,16 +634,43 @@ enum LoansListContent: Equatable {
 /// Domain_expert: Product Owner
 /// Related_tickets: N/A
 struct LoansListRoute: View {
+    @State private var model: LoansListViewModel
+
+    init(dependencies: LoansDependencies, callbacks: LoansCallbacks) {
+        _model = State(initialValue: dependencies.makeListViewModel(callbacks: callbacks))
+    }
+
+    var body: some View {
+        SecureScreen {
+            LoansListScreen(state: model.state, onEvent: { model.onEvent($0) })
+        }
+        .task { await model.observe() }
+    }
+}
+
+/// Renders the loans root from its state; a row raises its typed id.
+///
+/// Purpose: the stateless half of the screen. The visible heading carries the title tag in every
+/// state, so a UI test finds this root whatever bar the shell shows; each state renders one
+/// branch and a row calls `onEvent` with the typed id the shell opens. It starts no work and
+/// formats nothing.
+///
+/// Created_on: 9th-Dec-2026
+/// Created_by: Rusty
+/// Updated_on: N/A
+/// Updated_by: N/A
+/// Reviewed_by: Tech Lead
+/// Review_date: N/A
+/// Domain_expert: Product Owner
+/// Related_tickets: N/A
+struct LoansListScreen: View {
     @SwiftUI.Environment(\.theme) private var theme
-    @State private var desk: LoanDeskUpdate?
-    @State private var renewals: LoanRenewalsState = .loading
-    let dependencies: LoansDependencies
-    let callbacks: LoansCallbacks
+
+    let state: LoansListContent
+    let onEvent: (LoansListUiEvent) -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: theme.spacing.sm) {
-            // The visible heading carries the title tag in every state, so a UI test finds this
-            // root whatever bar the shell shows.
             Text(UiText.resource("loans_list_title", bundle: .module))
                 .font(theme.typography.title)
                 .accessibilityAddTraits(.isHeader)
@@ -644,38 +679,26 @@ struct LoansListRoute: View {
             content
         }
         .navigationTitle(Text(UiText.resource("loans_list_title", bundle: .module)))
-        .task {
-            await dependencies.desk.observe(mapper: dependencies.mapper) { update in
-                if case .failed(let error) = update, requiresSignIn(error) {
-                    callbacks.onSignInRequired()
-                }
-                desk = update
-            }
-        }
-        .task { await observeRenewals() }
     }
 
     /// The desk's rows, or the state that replaces them.
     @ViewBuilder
     private var content: some View {
         Group {
-            switch LoansListContent.resolve(desk: desk, renewals: renewals) {
+            switch state {
             case .loading:
                 ProgressView()
-            case .failed(let error):
+            case .failed(let message):
                 // A read failed: the member is told why, never that there are no loans. Each
                 // stream recovers by itself, so the view offers no retry.
-                ErrorView(
-                    message: ErrorMessageMapper.live.text(for: error), retryable: false,
-                    onRetry: {}
-                )
+                ErrorView(message: message, retryable: false, onRetry: {})
             case .empty:
                 EmptyState(message: .resource("loans_list_empty", bundle: .module))
             case .rows(let loans, let renewalRows):
                 List {
                     ForEach(loans) { loan in
                         Button {
-                            callbacks.onOpenLoan(loan.id)
+                            onEvent(.rowSelected(loan.id))
                         } label: {
                             LoanRow(model: loan)
                         }
@@ -685,7 +708,7 @@ struct LoansListRoute: View {
                         Section {
                             ForEach(renewalRows) { renewal in
                                 Button {
-                                    callbacks.onNavigateToRenewal(renewal.id)
+                                    onEvent(.renewalSelected(renewal.id))
                                 } label: {
                                     AmountRow(
                                         amount: renewal.requested,
@@ -701,38 +724,6 @@ struct LoansListRoute: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-    }
-
-    /// Keeps the renewal rows in step with the pending approvals of the renew kind.
-    ///
-    /// Created_on: 8th-Dec-2026
-    /// Created_by: Rusty
-    /// Updated_on: N/A
-    /// Updated_by: N/A
-    /// Reviewed_by: Tech Lead
-    /// Review_date: N/A
-    /// Domain_expert: Product Owner
-    /// Related_tickets: N/A
-    private func observeRenewals() async {
-        for await approvals in dependencies.circulation.pendingApprovals() {
-            guard !Task.isCancelled else { return }
-            switch approvals {
-            case .loading:
-                break
-            case .loaded(let pending):
-                renewals = .rows(pending.filter { $0.kind == .renew }.map { approval in
-                    LoanRenewalRow(
-                        id: approval.approvalId,
-                        requested: dependencies.mapper.requested(approval.requestedAt)
-                    )
-                })
-            case .failed(let error):
-                // The rows already shown stay; a failure before any rows is kept, so the list
-                // reports it instead of the empty state.
-                if requiresSignIn(error) { callbacks.onSignInRequired() }
-                renewals = renewals.failing(with: error)
-            }
-        }
     }
 }
 
@@ -886,12 +877,45 @@ public struct FinesCallbacks: Sendable {
 public struct FinesDependencies: Sendable {
     public let circulation: ApprovalsSurface
     public let mapper: FineUiMapper
+    public let messages: ErrorMessageMapper
     public let logger: Logger
 
-    public init(circulation: ApprovalsSurface, mapper: FineUiMapper, logger: Logger) {
+    public init(
+        circulation: ApprovalsSurface,
+        mapper: FineUiMapper,
+        messages: ErrorMessageMapper,
+        logger: Logger
+    ) {
         self.circulation = circulation
         self.mapper = mapper
+        self.messages = messages
         self.logger = logger
+    }
+
+    /// Builds the fines list's view model over these dependencies.
+    ///
+    /// Parameters:
+    /// - `callbacks`: the shell's navigation closures.
+    ///
+    /// Returns: a new model; the Route owns its lifetime.
+    ///
+    /// Created_on: 9th-Dec-2026
+    /// Created_by: Rusty
+    /// Updated_on: N/A
+    /// Updated_by: N/A
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: Product Owner
+    /// Related_tickets: N/A
+    @MainActor
+    func makeListViewModel(callbacks: FinesCallbacks) -> FinesListViewModel {
+        FinesListViewModel(
+            circulation: circulation,
+            mapper: mapper,
+            messages: messages,
+            logger: logger,
+            callbacks: callbacks
+        )
     }
 }
 
@@ -939,6 +963,7 @@ public struct FinesRoute: View {
 // - `FineWaiverRow`: one fine-waiver row: the request time and the amount the desk would waive
 // - `FinesListContent`: what the fines list shows: progress, the rows or the failure
 // - `FinesListRoute`: the fines tab root: the fine waivers waiting for the member's decision
+// - `FinesListScreen`: the fines root rendered from its state alone
 // - `FinesTags`: the fines tab root's accessibility identifiers
 // - `FineDetailScreen`: one fine, reached from its notification: the reference the desk and the
 //   member share
@@ -1008,10 +1033,12 @@ enum FinesListContent: Equatable {
 
 /// The fines tab root: the fine waivers waiting for the member's decision.
 ///
-/// Purpose: observes the pending approvals and keeps the waive-fine ones, so the member sees
-/// every fine the desk offered to waive; a row opens the approval in the sign-off feature, which
-/// owns every decision. A failed read shows its mapped message, never the empty-state copy, and
-/// an expired session asks the shell for sign-in.
+/// Purpose: the Route creates `FinesListViewModel`, wraps the screen in `SecureScreen` because
+/// the rows show fine amounts, and starts the model's observation in `.task`; leaving the tab
+/// cancels the read. The model keeps the waive-fine approvals of every pending value, so the
+/// member sees every fine the desk offered to waive; a row opens the approval in the sign-off
+/// feature, which owns every decision. A failed read shows the model's mapped message, never the
+/// empty-state copy, and an expired session asks the shell for sign-in.
 ///
 /// Created_on: 8th-Dec-2026
 /// Created_by: Rusty
@@ -1022,15 +1049,42 @@ enum FinesListContent: Equatable {
 /// Domain_expert: Product Owner
 /// Related_tickets: N/A
 struct FinesListRoute: View {
+    @State private var model: FinesListViewModel
+
+    init(dependencies: FinesDependencies, callbacks: FinesCallbacks) {
+        _model = State(initialValue: dependencies.makeListViewModel(callbacks: callbacks))
+    }
+
+    var body: some View {
+        SecureScreen {
+            FinesListScreen(state: model.state, onEvent: { model.onEvent($0) })
+        }
+        .task { await model.observe() }
+    }
+}
+
+/// Renders the fines root from its state; a row raises its approval id.
+///
+/// Purpose: the stateless half of the screen. The visible heading carries the title tag in every
+/// state, so a UI test finds this root whatever bar the shell shows; a row calls `onEvent` with
+/// the approval id the sign-off feature opens. It starts no work and formats nothing.
+///
+/// Created_on: 9th-Dec-2026
+/// Created_by: Rusty
+/// Updated_on: N/A
+/// Updated_by: N/A
+/// Reviewed_by: Tech Lead
+/// Review_date: N/A
+/// Domain_expert: Product Owner
+/// Related_tickets: N/A
+struct FinesListScreen: View {
     @SwiftUI.Environment(\.theme) private var theme
-    @State private var content = FinesListContent.loading
-    let dependencies: FinesDependencies
-    let callbacks: FinesCallbacks
+
+    let state: FinesListContent
+    let onEvent: (FinesListUiEvent) -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: theme.spacing.sm) {
-            // The visible heading carries the title tag in every state, so a UI test finds this
-            // root whatever bar the shell shows.
             Text(UiText.resource("fines_list_title", bundle: .module))
                 .font(theme.typography.title)
                 .accessibilityAddTraits(.isHeader)
@@ -1039,14 +1093,13 @@ struct FinesListRoute: View {
             list
         }
         .navigationTitle(Text(UiText.resource("fines_list_title", bundle: .module)))
-        .task { await observe() }
     }
 
     /// The waiver rows, or the state that replaces them.
     @ViewBuilder
     private var list: some View {
         Group {
-            switch content {
+            switch state {
             case .loading:
                 ProgressView()
             case .failed(let message):
@@ -1056,7 +1109,7 @@ struct FinesListRoute: View {
             case .rows(let rows):
                 List(rows) { row in
                     Button {
-                        callbacks.onOpenApproval(row.id)
+                        onEvent(.rowSelected(row.id))
                     } label: {
                         AmountRow(amount: row.amount, label: row.requested)
                     }
@@ -1064,56 +1117,6 @@ struct FinesListRoute: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-    }
-
-    /// Keeps the waive-fine approvals of every pending-approval value.
-    private func observe() async {
-        for await approvals in dependencies.circulation.pendingApprovals() {
-            guard !Task.isCancelled else { return }
-            if case .failed(let error) = approvals,
-               [ErrorCodes.unauthenticated, ErrorCodes.tokenExpired].contains(error.code)
-            {
-                callbacks.onSignInRequired()
-            }
-            content = Self.content(for: approvals, mapper: dependencies.mapper)
-        }
-    }
-
-    /// The content one pending-approval value gives the list.
-    ///
-    /// Parameters:
-    /// - `approvals`: the surface's latest value.
-    /// - `mapper`: formats each waiver's amount and request time.
-    ///
-    /// Returns: progress while loading, the waive-fine rows once loaded, and the mapped failure
-    /// for a failed read, which never becomes an empty list.
-    ///
-    /// Created_on: 9th-Dec-2026
-    /// Created_by: Rusty
-    /// Updated_on: N/A
-    /// Updated_by: N/A
-    /// Reviewed_by: Tech Lead
-    /// Review_date: N/A
-    /// Domain_expert: Product Owner
-    /// Related_tickets: N/A
-    static func content(
-        for approvals: Loadable<[PendingApproval]>,
-        mapper: FineUiMapper
-    ) -> FinesListContent {
-        switch approvals {
-        case .loading:
-            .loading
-        case .loaded(let pending):
-            .rows(pending.filter { $0.kind == .waiveFine }.map { approval in
-                FineWaiverRow(
-                    id: approval.approvalId,
-                    amount: mapper.amount(approval.amount),
-                    requested: mapper.requested(approval.requestedAt)
-                )
-            })
-        case .failed(let error):
-            .failed(ErrorMessageMapper.live.text(for: error))
-        }
     }
 }
 
@@ -1709,7 +1712,8 @@ public enum OnboardingNavigation {
             CodeEntryRoute(
                 members: dependencies.members,
                 challenge: challenge,
-                onVerified: onboardingCallbacks.onFinished
+                onVerified: onboardingCallbacks.onFinished,
+                onChangeNumber: onboardingCallbacks.onChangeNumber
             )
         }
     }
@@ -1750,12 +1754,18 @@ public struct OnboardingCallbacks: Sendable {
     /// Called once after the SDK verified the code; the shell marks onboarding complete.
     public let onFinished: @MainActor @Sendable () -> Void
 
+    /// Returns from code entry to the phone-number step, so a wrong, expired or lost code can be
+    /// replaced with a fresh challenge.
+    public let onChangeNumber: @MainActor @Sendable () -> Void
+
     public init(
         onNavigate: @escaping @MainActor @Sendable (OnboardingDestination) -> Void,
-        onFinished: @escaping @MainActor @Sendable () -> Void
+        onFinished: @escaping @MainActor @Sendable () -> Void,
+        onChangeNumber: @escaping @MainActor @Sendable () -> Void = {}
     ) {
         self.onNavigate = onNavigate
         self.onFinished = onFinished
+        self.onChangeNumber = onChangeNumber
     }
 }
 
@@ -1982,8 +1992,9 @@ import {Project}Sdk
 ///
 /// Purpose: checks the code's length and digits, then verifies it with the members surface. A
 /// verified code finishes onboarding; a refused code, including the SDK's `UNAUTHENTICATED`
-/// refusal of a wrong code, stays on this step with the wrong-code message and never asks the
-/// shell for a new sign-in. The code is never logged, stored or put in an effect.
+/// refusal of a wrong code, stays on this step with the wrong-code message. The screen's
+/// change-number action is the one recovery path back to the phone step, while a verification in
+/// flight disables it. The code is never logged, stored or put in an effect.
 ///
 /// Created_on: 8th-Dec-2026
 /// Created_by: Rusty
@@ -2084,14 +2095,17 @@ final class CodeEntryViewModel {
 struct CodeEntryRoute: View {
     @State private var model: CodeEntryViewModel
     private let onVerified: @MainActor @Sendable () -> Void
+    private let onChangeNumber: @MainActor @Sendable () -> Void
 
     init(
         members: Members,
         challenge: OtpChallenge,
-        onVerified: @escaping @MainActor @Sendable () -> Void
+        onVerified: @escaping @MainActor @Sendable () -> Void,
+        onChangeNumber: @escaping @MainActor @Sendable () -> Void
     ) {
         _model = State(initialValue: CodeEntryViewModel(members: members, challenge: challenge))
         self.onVerified = onVerified
+        self.onChangeNumber = onChangeNumber
     }
 
     var body: some View {
@@ -2113,6 +2127,15 @@ struct CodeEntryRoute: View {
                     }
                 }
             )
+            // A wrong, expired or lost code is never a dead end: this returns to the phone step,
+            // where a new challenge replaces the current one. It stays disabled while a
+            // verification runs, so the submission guard is not bypassed.
+            Button {
+                onChangeNumber()
+            } label: {
+                Text(UiText.resource("onboarding_code_change_number", bundle: .module))
+            }
+            .disabled(model.isSubmitting)
         }
         .navigationTitle(Text(UiText.resource("onboarding_code_title", bundle: .module)))
     }
