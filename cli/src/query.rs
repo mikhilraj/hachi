@@ -95,6 +95,8 @@ pub struct RuleListResponse {
     pub filter_category: Option<String>,
     pub total: usize,
     pub rules: Vec<RuleSummary>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 /// Cross-target precedence note attached to `hachi_get_rule`.
@@ -1043,8 +1045,7 @@ fn inactive_rule_remediation(binds: &[String], scope: &ProductScope) -> String {
         }
     }
     if binds.is_empty() {
-        "the rule's [metadata] binds names no target; add an active target to that binds list"
-            .to_string()
+        MALFORMED_BINDS.to_string()
     } else {
         format!(
             "enable one of the targets the rule binds ({}) in .code-generation-config/product/product.toml [targets] active, or fix the rule's [metadata] binds",
@@ -1068,47 +1069,70 @@ fn read_override(
         .map(|content| OverrideDocument { path: rel, content }))
 }
 
-/// The targets the rule `parsed` names in `[metadata] binds`, each trimmed as every other target
-/// identifier is (blank entries dropped); `None` when it has no `binds` array.
-///
-/// Every question about what a rule binds is answered from this one reading: whether the rule (or
-/// an override) applies, which active targets a listing shows it binding, whether a lookup
-/// serves it and which rules bind a target. A padded entry therefore never makes a rule count as
-/// applying (or as overriding another) while being left out of a listing or refused by a lookup.
-fn bound_targets(parsed: &toml::Value) -> Option<impl Iterator<Item = &str>> {
-    let binds = parsed.get("metadata")?.get("binds")?.as_array()?;
-    Some(
-        binds
-            .iter()
-            .filter_map(|bind| bind.as_str().map(str::trim))
-            .filter(|bind| !bind.is_empty()),
-    )
+const MALFORMED_BINDS: &str =
+    "malformed metadata.binds (expected a nonempty array of nonblank target names)";
+
+/// Only an absent `metadata.binds` leaves a cross-target rule unrestricted. Validate the
+/// entire array before using any entry, including for overrides and precedence notes.
+#[derive(Clone, Copy)]
+enum RuleBindings<'a> {
+    Unbound,
+    Targets(&'a [toml::Value]),
+    Malformed,
 }
 
-/// Whether a product override file applies to the active targets (non-`_cross_target` overrides
-/// always apply to their active target; `_cross_target` overrides apply only when binding at least
-/// one active target).
-fn rule_applies_to_active(target: &str, parsed: &toml::Value, active_set: &BTreeSet<&str>) -> bool {
-    if target != ARBITER {
-        return true;
+impl<'a> RuleBindings<'a> {
+    fn read(target: &str, parsed: &'a toml::Value) -> Self {
+        if target != ARBITER {
+            return Self::Unbound;
+        }
+        let Some(value) = parsed.get("metadata").and_then(|meta| meta.get("binds")) else {
+            return Self::Unbound;
+        };
+        match value.as_array() {
+            Some(items)
+                if !items.is_empty()
+                    && items
+                        .iter()
+                        .all(|v| v.as_str().is_some_and(|s| !s.trim().is_empty())) =>
+            {
+                Self::Targets(items)
+            }
+            _ => Self::Malformed,
+        }
     }
-    bound_targets(parsed).is_none_or(|mut binds| binds.any(|bind| active_set.contains(bind)))
-}
 
-fn active_binding_set(
-    target: &str,
-    parsed: &toml::Value,
-    active_set: &BTreeSet<&str>,
-) -> Option<BTreeSet<String>> {
-    if target != ARBITER {
-        return None;
+    fn targets(self) -> impl Iterator<Item = &'a str> {
+        let items = match self {
+            Self::Targets(items) => items,
+            Self::Unbound | Self::Malformed => &[],
+        };
+        items.iter().filter_map(toml::Value::as_str).map(str::trim)
     }
-    bound_targets(parsed).map(|binds| {
-        binds
+
+    fn applies(self, active_set: &BTreeSet<&str>) -> bool {
+        matches!(self, Self::Unbound) || self.targets().any(|bind| active_set.contains(bind))
+    }
+
+    fn active_targets(self, active_set: &BTreeSet<&str>) -> BTreeSet<&'a str> {
+        self.targets()
             .filter(|bind| active_set.contains(bind))
-            .map(ToString::to_string)
             .collect()
-    })
+    }
+
+    fn for_listing(
+        target: &str,
+        parsed: &'a toml::Value,
+        path: &str,
+        budget: &mut ResponseBudget,
+        warnings: &mut Warnings,
+    ) -> Result<Self> {
+        let bindings = Self::read(target, parsed);
+        if matches!(bindings, Self::Malformed) {
+            warnings.push(budget, format!("ignoring {path} with {MALFORMED_BINDS}"))?;
+        }
+        Ok(bindings)
+    }
 }
 
 /// Read a product override only when it applies to the currently active targets.
@@ -1123,7 +1147,7 @@ fn read_applicable_override(
     };
     if target == ARBITER
         && let Ok(parsed) = toml::from_str::<toml::Value>(&doc.content)
-        && !rule_applies_to_active(target, &parsed, active_set)
+        && !RuleBindings::read(target, &parsed).applies(active_set)
     {
         return Ok(None);
     }
@@ -1171,7 +1195,7 @@ fn has_applicable_override(
         read_text_capped(file, len, &app.path().join(&rel), MAX_QUERY_FILE_BYTES)
             .ok()
             .and_then(|text| toml::from_str::<toml::Value>(&text).ok())
-            .is_none_or(|parsed| rule_applies_to_active(target, &parsed, active_set)),
+            .is_none_or(|parsed| RuleBindings::read(target, &parsed).applies(active_set)),
     )
 }
 
@@ -1204,10 +1228,11 @@ fn same_path_override_shadowed(
     ov: &toml::Value,
     active_set: &BTreeSet<&str>,
 ) -> bool {
-    rule_applies_to_active(target, stack, active_set)
-        && rule_applies_to_active(target, ov, active_set)
-        && active_binding_set(target, stack, active_set)
-            == active_binding_set(target, ov, active_set)
+    let stack = RuleBindings::read(target, stack);
+    let ov = RuleBindings::read(target, ov);
+    stack.applies(active_set)
+        && ov.applies(active_set)
+        && stack.active_targets(active_set) == ov.active_targets(active_set)
 }
 
 fn effective_rule_id_from_toml(parsed: &toml::Value, stem: &str) -> (String, String) {
@@ -1306,6 +1331,7 @@ pub fn list_rules(
         .filter(|c| !c.is_empty());
     let active_set: BTreeSet<&str> = active_targets.iter().map(String::as_str).collect();
     let mut rules = Vec::new();
+    let mut warnings = Warnings::new();
     let app = ctx.app.as_ref();
 
     for t in &targets_to_scan {
@@ -1336,11 +1362,12 @@ pub fn list_rules(
             let overridden = has_applicable_override(app, t, &rel_under_target, &active_set)?;
             if let Some(summary) = build_rule_summary(
                 &parsed,
+                RuleBindings::for_listing(t, &parsed, &rel, &mut budget, &mut warnings)?,
                 &stem,
                 t,
                 "stack",
                 &rel_under_target,
-                &format!("{t}/{rel_under_target}"),
+                &rel,
                 &active_set,
                 cat_filter.as_deref(),
                 overridden,
@@ -1389,6 +1416,7 @@ pub fn list_rules(
 
             if let Some(summary) = build_rule_summary(
                 &parsed,
+                RuleBindings::for_listing(t, &parsed, &rel, &mut budget, &mut warnings)?,
                 &stem,
                 t,
                 "product-override",
@@ -1412,6 +1440,7 @@ pub fn list_rules(
         filter_category: category.map(|c| c.trim().to_string()),
         total,
         rules,
+        warnings: warnings.list,
     })
 }
 
@@ -1437,6 +1466,7 @@ fn charge_rule_summary(budget: &mut ResponseBudget, summary: &RuleSummary) -> Re
 #[allow(clippy::too_many_arguments)]
 fn build_rule_summary(
     parsed: &toml::Value,
+    bindings: RuleBindings<'_>,
     stem: &str,
     target: &str,
     source: &str,
@@ -1476,22 +1506,18 @@ fn build_rule_summary(
         .unwrap_or_default()
         .to_string();
 
-    let binds_active_targets = if target == ARBITER {
-        if let Some(binds) = bound_targets(parsed) {
-            let active_binds: Vec<String> = binds
-                .filter(|bind| active_set.contains(bind))
-                .map(ToString::to_string)
-                .collect();
-            // Skip `_cross_target` rules that bind zero targets active in this project.
-            if active_binds.is_empty() {
-                return None;
-            }
-            Some(active_binds)
-        } else {
-            None
-        }
-    } else {
+    let binds_active_targets = if matches!(bindings, RuleBindings::Unbound) {
         None
+    } else {
+        let active_binds: Vec<String> = bindings
+            .targets()
+            .filter(|bind| active_set.contains(bind))
+            .map(ToString::to_string)
+            .collect();
+        if active_binds.is_empty() {
+            return None;
+        }
+        Some(active_binds)
     };
 
     if let Some(filter) = cat_filter {
@@ -1625,10 +1651,9 @@ pub fn get_rule(
 
     // Enforce active-binding scoping for `_cross_target` rules too, by the same reading of
     // `[metadata] binds` the listing uses.
-    if !rule_applies_to_active(target, &parsed, &active_set) {
-        let binds: Vec<String> = bound_targets(&parsed)
-            .map(|binds| binds.map(ToString::to_string).collect())
-            .unwrap_or_default();
+    let bindings = RuleBindings::read(target, &parsed);
+    if !bindings.applies(&active_set) {
+        let binds: Vec<String> = bindings.targets().map(ToString::to_string).collect();
         return Err(HachiError::InactiveTarget {
             target: format!("{ARBITER}:{query_id} (binds no active target)"),
             active: active_targets.join(", "),
@@ -1738,9 +1763,8 @@ fn select_rule(
         budget.charge(rel_under_target.len().saturating_add(effective_id.len()))?;
         stack_rule_ids_by_rel.insert(rel_under_target.clone(), effective_id);
 
-        let binds: Vec<String> = bound_targets(&parsed)
-            .map(|binds| binds.map(ToString::to_string).collect())
-            .unwrap_or_default();
+        let bindings = RuleBindings::read(target, &parsed);
+        let binds: Vec<String> = bindings.targets().map(ToString::to_string).collect();
         budget.charge_all(binds.iter().map(String::as_str))?;
         let candidate = RuleCandidate {
             source: "stack",
@@ -1751,7 +1775,7 @@ fn select_rule(
             stem,
             meta_id,
             binds,
-            active_applicable: rule_applies_to_active(target, &parsed, active_set),
+            active_applicable: bindings.applies(active_set),
         };
         budget.charge_all(candidate.texts())?;
         candidates.push(candidate);
@@ -1788,9 +1812,8 @@ fn select_rule(
             }
         }
 
-        let binds: Vec<String> = bound_targets(&parsed)
-            .map(|binds| binds.map(ToString::to_string).collect())
-            .unwrap_or_default();
+        let bindings = RuleBindings::read(target, &parsed);
+        let binds: Vec<String> = bindings.targets().map(ToString::to_string).collect();
         budget.charge_all(binds.iter().map(String::as_str))?;
         let candidate = RuleCandidate {
             source: "product-override",
@@ -1801,7 +1824,7 @@ fn select_rule(
             stem,
             meta_id,
             binds,
-            active_applicable: rule_applies_to_active(target, &parsed, active_set),
+            active_applicable: bindings.applies(active_set),
         };
         budget.charge_all(candidate.texts())?;
         candidates.push(candidate);
@@ -1969,7 +1992,10 @@ fn parse_arbiter_binding_note(
     let Some(meta) = parsed.get("metadata").and_then(|v| v.as_table()) else {
         return Ok(None);
     };
-    if !bound_targets(&parsed).is_some_and(|mut binds| binds.any(|bind| bind == target)) {
+    if !RuleBindings::read(ARBITER, &parsed)
+        .targets()
+        .any(|bind| bind == target)
+    {
         return Ok(None);
     }
     let stem = file_stem_string(rel);
@@ -2944,6 +2970,88 @@ mod tests {
     const ACTIVE_PRODUCT: &str = "[targets]\nactive = [\"_cross_target\", \"rust-backend\"]\n";
 
     const REGISTRY: &str = "name = \"repo\"\n[targets._cross_target]\nstatus = \"active\"\n[targets.rust-backend]\nstatus = \"active\"\n[targets.graphics]\nstatus = \"active\"\n";
+
+    #[test]
+    fn malformed_binds_are_reported_and_excluded_while_absent_binds_stay_global() {
+        let base = scratch("malformed-binds");
+        let repo = legacy_query_app(
+            &base,
+            REGISTRY,
+            ACTIVE_PRODUCT,
+            &[
+                (
+                    "_cross_target/design-rules/global.toml",
+                    "[metadata]\nrule_id = \"global\"\n",
+                ),
+                (
+                    "_cross_target/design-rules/scalar.toml",
+                    "[metadata]\nbinds = \"ui\"\n",
+                ),
+                (
+                    "_cross_target/design-rules/mixed.toml",
+                    "[metadata]\nbinds = [\"rust-backend\", 3]\n",
+                ),
+                (
+                    "rust-backend/design-rules/local.toml",
+                    "[metadata]\nrule_id = \"local\"\n",
+                ),
+            ],
+        );
+        let listed = list_rules(&repo, Some(ARBITER), None, true).expect("list");
+        assert_eq!(listed.total, 1);
+        assert_eq!(listed.rules[0].rule_id, "global");
+        assert_eq!(listed.rules[0].binds_active_targets, None);
+        get_rule(&repo, ARBITER, "global", true).expect("unbound rule");
+        assert_eq!(listed.warnings.len(), 2);
+        for stem in ["scalar", "mixed"] {
+            let path = format!("_cross_target/design-rules/{stem}.toml");
+            assert!(
+                listed
+                    .warnings
+                    .iter()
+                    .any(|w| w.contains(&path) && w.contains("malformed metadata.binds")),
+                "{:?}",
+                listed.warnings
+            );
+            let err = get_rule(&repo, ARBITER, stem, true).expect_err("invalid bindings");
+            assert!(
+                err.to_string().contains("malformed metadata.binds"),
+                "{err}"
+            );
+        }
+        let local = get_rule(&repo, "rust-backend", "local", true).expect("local rule");
+        assert!(local.binding_cross_target_rules.is_empty());
+        fs::remove_dir_all(&base).expect("cleanup");
+    }
+
+    #[test]
+    fn malformed_binds_never_make_an_override_apply() {
+        let base = scratch("malformed-override");
+        let repo = legacy_query_app(
+            &base,
+            REGISTRY,
+            ACTIVE_PRODUCT,
+            &[(
+                "_cross_target/design-rules/shared.toml",
+                "[metadata]\nrule_id = \"shared\"\nbinds = [\" rust-backend \"]\n",
+            )],
+        );
+        let path = "product/overrides/_cross_target/design-rules/shared.toml";
+        write(
+            &repo.join(".code-generation-config").join(path),
+            "[metadata]\nrule_id = \"shared\"\nbinds = \"ui\"\n",
+        );
+        let listed = list_rules(&repo, None, None, true).expect("list");
+        assert_eq!(listed.total, 1);
+        assert_eq!(listed.rules[0].source, "stack");
+        assert!(!listed.rules[0].has_product_override);
+        assert_eq!(listed.warnings.len(), 1);
+        assert!(listed.warnings[0].contains(path));
+        let rule = get_rule(&repo, ARBITER, "shared", true).expect("stack rule");
+        assert_eq!(rule.source, "stack");
+        assert!(rule.product_override.is_none());
+        fs::remove_dir_all(&base).expect("cleanup");
+    }
 
     #[test]
     fn an_active_rule_is_never_shadowed_by_an_inactive_one_in_any_selection_pass() {

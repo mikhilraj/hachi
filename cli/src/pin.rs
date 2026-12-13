@@ -32,7 +32,35 @@ static TMP_NONCE: AtomicU64 = AtomicU64::new(0);
 /// Parsed `.code-generation-config/hachi.toml`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct HachiManifest {
+    #[serde(deserialize_with = "deserialize_pin_table")]
     pub hachi: HachiPin,
+}
+
+/// Serde also accepts a struct as a sequence of its fields. Check the TOML shape before
+/// deserializing the pin so that every accepted manifest has a table we can rewrite.
+fn deserialize_pin_table<'de, D>(deserializer: D) -> std::result::Result<HachiPin, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct PinTable;
+
+    impl<'input> serde::de::Visitor<'input> for PinTable {
+        type Value = HachiPin;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a [hachi] table")
+        }
+
+        fn visit_map<A>(self, map: A) -> std::result::Result<HachiPin, A::Error>
+        where
+            A: serde::de::MapAccess<'input>,
+        {
+            // Forward the original field deserializers to retain their source positions.
+            HachiPin::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+        }
+    }
+
+    deserializer.deserialize_map(PinTable)
 }
 
 /// `[hachi]` table inside `.code-generation-config/hachi.toml`.
@@ -733,11 +761,23 @@ pub(crate) fn read_manifest_document_at(dir: &Dir, name: &str) -> Result<Option<
     }
     let (file, len) = dir.open_file(name)?.ok_or_else(not_regular)?;
     let text = read_text_capped(file, len, &path, MAX_MANIFEST_BYTES)?;
-    let parsed: HachiManifest =
-        toml::from_str(&text).map_err(|err| manifest_parse_error(&path, &text, &err))?;
-    let document: toml::Table =
-        toml::from_str(&text).map_err(|err| manifest_parse_error(&path, &text, &err))?;
-    let mut pin = parsed.hachi;
+    let document: toml::Table = toml::from_str(&text)
+        .map_err(|err| manifest_parse_error(&path, &text, Some(&err), "TOML syntax error"))?;
+    let mut pin: HachiPin = document
+        .get("hachi")
+        .filter(|value| value.is_table())
+        .and_then(|value| value.clone().try_into().ok())
+        .ok_or_else(|| {
+            // Values no longer carry source spans. Ask the typed parser for the
+            // location only on failure, without echoing any of the source text.
+            let err = toml::from_str::<HachiManifest>(&text).err();
+            manifest_parse_error(
+                &path,
+                &text,
+                err.as_ref(),
+                &manifest_shape_problem(&document),
+            )
+        })?;
     pin.repo = validate_repo_url(&pin.repo)?;
     pin.version = validate_version_ref(&pin.version)?;
     // A present `sha256`, even a blank one, must be a valid digest.
@@ -771,12 +811,15 @@ pub(crate) fn toml_error_position(text: &str, err: &toml::de::Error) -> String {
 
 /// A `hachi.toml` parse diagnostic naming the file, the position and the expected shape; the
 /// parser's own message is never used (see [`toml_error_position`]).
-fn manifest_parse_error(path: &Path, text: &str, err: &toml::de::Error) -> HachiError {
-    let position = toml_error_position(text, err);
-    let problem = match toml::from_str::<toml::Table>(text) {
-        Err(_) => "TOML syntax error".to_string(),
-        Ok(document) => manifest_shape_problem(&document),
-    };
+fn manifest_parse_error(
+    path: &Path,
+    text: &str,
+    err: Option<&toml::de::Error>,
+    problem: &str,
+) -> HachiError {
+    let position = err
+        .map(|err| toml_error_position(text, err))
+        .unwrap_or_default();
     HachiError::InvalidManifest(format!(
         "failed to parse {}{position}: {problem}; expected {MANIFEST_SHAPE}",
         path.display()
@@ -1738,6 +1781,35 @@ mod tests {
             let shown = redact_repo_url(url);
             assert!(!shown.contains("leak"), "{url} -> {shown}");
         }
+    }
+
+    #[test]
+    fn a_pin_must_be_a_table_even_when_the_array_has_all_its_fields() {
+        let dir = scratch("array-pin");
+        let manifest = dir.join(MANIFEST_FILE_NAME);
+        for digest in [String::new(), format!(", \"{}\"", "ab".repeat(32))] {
+            let text =
+                format!("hachi = [\"https://example.invalid/stack.git\", \"v0.10.0\"{digest}]\n");
+            assert!(toml::from_str::<HachiManifest>(&text).is_err());
+            fs::write(&manifest, &text).expect("write manifest");
+            let err = read_manifest(&manifest).expect_err("array instead of a table");
+            let message = err.to_string();
+            assert!(message.contains("`hachi` is a TOML array"), "{message}");
+            assert!(message.contains("at line 1, column "), "{message}");
+            assert!(!message.contains("example.invalid"), "{message}");
+        }
+        fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    #[test]
+    fn a_wrong_pin_field_type_points_to_its_value() {
+        let dir = scratch("pin-type");
+        let manifest = dir.join(MANIFEST_FILE_NAME);
+        let text = "[hachi]\nrepo = \"https://example.invalid/stack.git\"\nversion = 7\n";
+        fs::write(&manifest, text).expect("write manifest");
+        let err = read_manifest(&manifest).expect_err("integer version");
+        assert!(err.to_string().contains("at line 3, column 11"), "{err}");
+        fs::remove_dir_all(&dir).expect("cleanup");
     }
 
     #[test]

@@ -2005,6 +2005,38 @@ fn an_unreadable_cross_target_override_still_marks_its_stack_rule_overridden() {
 }
 
 #[test]
+fn mcp_warns_about_malformed_bindings_and_never_serves_the_rule() {
+    let tmp = TempDir::new("malformed-bindings");
+    let app = tmp.path().join("app");
+    write_legacy_app(&app, &[]);
+    let rules = app.join(".code-generation-config/stack/_cross_target/design-rules");
+    write_file(
+        &rules.join("global.toml"),
+        "[metadata]\nrule_id = \"global\"\n",
+    );
+    write_file(
+        &rules.join("limited.toml"),
+        "[metadata]\nrule_id = \"limited\"\nbinds = \"ui\"\n",
+    );
+    let mut session = McpSession::spawn(|_| {});
+    let list = tool_payload(&session.call("hachi_list_rules", json!({"repo_path": app})));
+    assert_eq!(list["total"], 1, "{list}");
+    assert_eq!(list["rules"][0]["rule_id"], "global");
+    let warning = list["warnings"][0].as_str().expect("binding warning");
+    assert!(
+        warning.contains("limited.toml") && warning.contains("metadata.binds"),
+        "{warning}"
+    );
+    let lookup = session.call(
+        "hachi_get_rule",
+        json!({"repo_path": app, "target": "_cross_target", "rule_id": "limited"}),
+    );
+    assert_eq!(lookup["result"]["isError"], true, "{lookup}");
+    assert!(tool_text(&lookup).contains("metadata.binds"), "{lookup}");
+    session.finish();
+}
+
+#[test]
 fn padded_binds_read_the_same_for_override_flags_listings_and_lookups() {
     let tmp = TempDir::new("padded-binds");
     let stack = tmp.path().join("stack");
@@ -9114,10 +9146,9 @@ fn a_local_path_that_is_not_utf8_is_used_as_given_never_skipped() {
             String::from_utf8_lossy(&out.stderr)
         );
         let canonical = fs::canonicalize(&local).expect("canonical override");
-        assert_eq!(
-            out.stdout.trim_ascii_end(),
-            canonical.as_os_str().as_bytes()
-        );
+        let mut expected = canonical.as_os_str().as_bytes().to_vec();
+        expected.push(b'\n');
+        assert_eq!(out.stdout, expected);
     }
 }
 
@@ -9537,6 +9568,57 @@ fn an_interrupted_init_is_never_mixed_into_a_later_plain_init() {
         "v2.0.0"
     );
     assert!(!cfg.join(".hachi-init-incomplete").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn forced_recovery_rejects_malformed_ownership_even_with_matching_file_metadata() {
+    use std::os::unix::fs::MetadataExt;
+
+    let tmp = TempDir::new("malformed-ownership");
+    let stack = tmp.path().join("stack");
+    write_file(&stack.join("_cross_target/folder-structures/repo.toml"), "");
+    write_file(&stack.join("templates/config/project.toml"), "new");
+    write_file(&stack.join("templates/product/product.toml"), "new");
+    let app = tmp.path().join("app");
+    let cfg = app.join(".code-generation-config");
+    let project = cfg.join("config/project.toml");
+    let consumer = cfg.join("config/local.toml");
+    let marker = cfg.join(".hachi-init-incomplete");
+    write_file(&project, "original");
+    write_file(&consumer, "abc");
+    let meta = fs::metadata(&consumer).expect("consumer metadata");
+    let rel = [".code-generation-config", "config", "local.toml"];
+    let identity = json!({"volume": meta.dev(), "index": meta.ino()});
+    let sha256 = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+    let record = json!({"rel": rel, "identity": identity, "sha256": sha256});
+    let mut extra = record.clone();
+    extra["identity"]["unknown"] = json!(true);
+    let mut positional = record.clone();
+    positional["identity"] = json!([meta.dev(), meta.ino()]);
+
+    for malformed in [
+        json!(["v1", [record]]),
+        json!({"version": "v1", "owned": [[rel, identity, sha256]]}),
+        json!({"version": "v1", "owned": [positional]}),
+        json!({"version": "v1", "owned": [extra]}),
+    ] {
+        let bytes = serde_json::to_vec(&malformed).expect("serialize");
+        fs::write(&marker, &bytes).expect("write marker");
+        let out = hachi_cmd(&app)
+            .args(["init", "--force", "--version", "v2"])
+            .env("HACHI_LOCAL_PATH", &stack)
+            .output()
+            .expect("forced recovery");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(2), "{malformed}: {stderr}");
+        assert!(stderr.contains("invalid initialization marker"), "{stderr}");
+        assert_eq!(fs::read(&marker).expect("marker"), bytes);
+        assert_eq!(fs::read(&consumer).expect("consumer file"), b"abc");
+        assert_eq!(fs::read(&project).expect("project"), b"original");
+        assert!(!cfg.join("product/product.toml").exists());
+        assert!(!cfg.join("hachi.toml").exists());
+    }
 }
 
 #[cfg(unix)]
