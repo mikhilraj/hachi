@@ -173,7 +173,8 @@ impl Engine {
     Thread Safety: Takes the engine mutably; the binding steps it from its one render thread.
 
     Frame Budget:
-    Stepping plus recording stays within 4 ms p95 on the reference device; MAX_NODES and
+    Stepping plus recording stays within the cpu_per_frame budget of
+    performance-budgets.toml [frame] on the reference device; MAX_NODES and
     MAX_VERTICES_PER_FRAME bound the scene it lays out.
 
     Determinism: Equal scene, timeline state, surface and host time give byte-equal frame output.
@@ -271,17 +272,30 @@ impl Engine {
         }
     }
 
-    /// Retires only the one-shot compute work the last FrameOutput delivered once the renderer
-    /// submitted it (render returned Submitted or Presented): its jobs, uploads and readbacks ran
-    /// on the GPU queue once and never run again. The delivered resource changes, the dirty region
-    /// and the presentation obligation stay pending, so a frame whose present failed is redrawn
-    /// from the retained scene without re-executing a one-shot compute job; a Presented frame's
-    /// retire_submitted then retires the rest.
+    /// Retires everything the last FrameOutput delivered that the renderer's submission already
+    /// carried out, once render returned Submitted (or Presented): its one-shot jobs, uploads
+    /// and readbacks ran on the GPU queue once and never run again, and its delivered buffer,
+    /// texture and pipeline changes were uploaded with that submission, so they retire here too
+    /// and no retry re-uploads initialisation bytes over a buffer a submitted job has since
+    /// written. The dirty region and the presentation obligation stay: nothing was presented, so
+    /// a frame whose present failed is redrawn from the retained scene and the held resources,
+    /// without re-executing a one-shot compute job or replaying a submitted change; a Presented
+    /// frame's retire_submitted then retires the rest. Work or resource writes that changed
+    /// what a draw reads (a job, an upload, a buffer or a texture change; a readback only copies
+    /// out) also mark the whole surface unpresented, so a compute-only submission still owes a
+    /// presentation and the next step is never idle over pixels no frame has shown.
     pub fn retire_submitted_work(&mut self) {
+        let [buffers, textures, pipelines] = std::mem::take(&mut self.delivered.changes);
+        drain_front(&mut self.changes.buffers, buffers);
+        drain_front(&mut self.changes.textures, textures);
+        drain_front(&mut self.changes.pipelines, pipelines);
         let [jobs, uploads, readbacks] = std::mem::take(&mut self.delivered.work);
         drain_front(&mut self.work.jobs, jobs);
         drain_front(&mut self.work.uploads, uploads);
         drain_front(&mut self.work.readbacks, readbacks);
+        if jobs > 0 || uploads > 0 || buffers > 0 || textures > 0 {
+            self.unpresented = DirtyRegion::full();
+        }
     }
 
     /// Applies a pure-domain update all or nothing: every operation runs in order on a staged copy
@@ -361,11 +375,13 @@ Properties:
 
 Invariants:
 The same scene, timelines and FrameTime give the same bytes; an earlier FrameTime is
-CoreError::FrameTime; an update applies all or nothing; a queued change or job stays queued, and a
-changed region, surface or surface generation stays dirty, until a presented frame delivered it;
-idle is true only when no timeline runs, nothing is unpresented and no change, job, upload or
-readback waits; the scene is mutated only through the engine, whose every mutator marks the
-surface pending; a Submitted frame retires its one-shot work once and never re-runs it.
+CoreError::FrameTime; an update applies all or nothing; a queued change or job stays queued until
+a submitted frame delivered it, and a changed region, surface or surface generation stays dirty
+until a presented frame covered it; idle is true only when no timeline runs, nothing is
+unpresented and no change, job, upload or readback waits; the scene is mutated only through the
+engine, whose every mutator marks the surface pending; a Submitted frame retires its one-shot
+work and its uploaded changes once, never re-runs or re-uploads them, and still owes its
+presentation, so the next step redraws instead of going idle.
 
 Thread Safety:
 Send (plain owned data), not shared across threads: the binding calls step from its one render
@@ -544,7 +560,8 @@ Does apply check every id and cap and commit all or nothing?
 Does an equal FrameTime give equal bytes?
 Is idle true only when nothing runs and nothing changed on the presented surface and generation?
 Does invalidate_surface force a full redraw of a target recreated at the same size?
-Does a Submitted frame retire its one-shot work without retiring its dirty region?
+Does a Submitted frame retire its one-shot work and its uploaded changes once, without retiring
+its dirty region, and leave the surface unpresented so the next step redraws?
 """
 
 [agent_instructions]

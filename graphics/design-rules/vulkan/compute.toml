@@ -26,8 +26,14 @@ each is followed by a buffer memory barrier from its compute write to the stage 
 A readback copies its buffer to host-visible memory and is published with the submission fence.
 A submit succeeds before vkQueuePresentKHR: if the present then loses the swapchain, the frame
 returns FrameStatus::Submitted, its one-shot compute is retired by the engine and the redraw never
-re-runs it, while its published readback copies stay deliverable. Renderer::compute runs the same
-recording with no surface, for headless jobs and tests.
+re-runs it, while its published readback copies stay deliverable. The same Submitted report
+covers a frame that presented and then recreated a suboptimal swapchain internally: the new
+target is unpresented (recreated at the same size included), so the engine redraws it instead of
+going idle. Once a submit has succeeded, no later step of the frame (a recreation included)
+returns an error: an error would leave the submitted work unretired and replay it, so a failed
+recreation drops the target for the next render to rebuild or report lost, and the frame still
+reports Submitted. An error from render therefore always means nothing was submitted.
+Renderer::compute runs the same recording with no surface, for headless jobs and tests.
 """
 
 [per_kind]
@@ -108,6 +114,9 @@ check = """
 - Is a readback copied in the same submission and polled without blocking?
 - Does a present failure after a successful submit return Submitted, keeping the readback batch
   and retiring the one-shot compute so a redraw never re-runs it?
+- Does a swapchain recreated internally after a suboptimal present (at the same size included)
+  report Submitted rather than Presented, and can no step after a successful submit (a failed
+  recreation included) return an error that would replay the submitted work?
 - Does compute() run headless with the same recording?
 """
 
@@ -120,14 +129,14 @@ let fence = self.in_flight[slot];
 self.allocator.complete_readbacks(fence);
 self.descriptors[slot].retire(&self.device)?;
 let prepared = self.recorder.prepare(
-    &mut self.allocator, &mut self.descriptors[slot], &buffers, frame.work, frame.draw_list,
+    &mut self.allocator, &mut self.descriptors[slot], &self.buffers, frame.work, frame.draw_list,
 )?;
 // Each job in WorkList order outside the render pass: its zero-fills, its dispatch and its derived
 // barrier (CommandRecorder::record_jobs); then the one render pass of the frame's draws.
 self.recorder.record_frame(
     command_buffer,
     &target,
-    &buffers,
+    &self.buffers,
     &self.descriptors[slot],
     &prepared,
     frame.draw_list,
@@ -138,12 +147,23 @@ self.submit(command_buffer, fence)?;
 self.allocator.publish(prepared, fence);
 let presented = self.present(index);
 match presented {
-    // A suboptimal swapchain presents, then recreates before the next acquire.
+    // A suboptimal swapchain presents, then recreates before the next acquire. The recreated
+    // target has presented nothing (at the same size, its images are still undefined), so the
+    // frame reports Submitted, never Presented: the binding retires the submitted work and
+    // changes once and redraws the new target, instead of retiring the frame as presented and
+    // going idle over images no frame has drawn. Nothing after the successful submit returns
+    // an error either: the queue already ran this frame's one-shot work, so an Err here would
+    // make the binding deliver and run it again. A failed recreation drops the target instead;
+    // the next render recreates it or reports SurfaceLost, after the submitted work retired.
     Ok(FrameStatus::Presented) => {
-        if suboptimal {
-            self.recreate()?;
+        if suboptimal && self.recreate().is_err() {
+            self.swapchain = None;
         }
-        Ok(FrameStatus::Presented)
+        if suboptimal {
+            Ok(FrameStatus::Submitted)
+        } else {
+            Ok(FrameStatus::Presented)
+        }
     }
     // The queue ran this frame's compute, uploads and readback copies once; the swapchain lost
     // the presented image, so report Submitted. The engine retires the one-shot work and redraws,
@@ -158,9 +178,9 @@ match presented {
 self.allocator.complete_readbacks(self.compute_fence);
 self.compute_sets.retire(&self.device)?;
 let prepared = self.recorder.prepare(
-    &mut self.allocator, &mut self.compute_sets, &buffers, work, &no_draws,
+    &mut self.allocator, &mut self.compute_sets, &self.buffers, work, &no_draws,
 )?;
-self.recorder.record_compute(command_buffer, &buffers, &self.compute_sets, &prepared)?;
+self.recorder.record_compute(command_buffer, &self.buffers, &self.compute_sets, &prepared)?;
 self.submit_headless(command_buffer, self.compute_fence)?;
 self.allocator.publish(prepared, self.compute_fence);
 '''

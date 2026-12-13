@@ -69,6 +69,10 @@ Contract:
   recreated the target may change: the binding lays each frame out on it, so the projection and
   the scissor turn by the rotation the target was created with
 - render never blocks longer than one acquire timeout; a lost surface or device is a FrameStatus
+- a render that recreates its presentation target internally (a suboptimal swapchain, at the
+  same size included) reports Submitted for that frame, so the binding retires the submitted
+  work and redraws the new target instead of reporting the frame idle; after a successful
+  submission render returns a status, never an error, so submitted work is never replayed
 - upload receives every resource change queued since the last submitted frame: a frame the
   renderer did not submit is delivered again with the same changes first
 
@@ -103,12 +107,18 @@ pub trait Renderer {
     /// them and the clockwise turn its content is pre-rotated by (Vulkan's swapchain preTransform,
     /// SurfaceRotation::Identity on WebGPU); None while no target can be drawn.
     fn surface_size(&self) -> Option<SurfaceSize>;
-    /// Checks the frame's work and draw lists and the held buffers before writing anything (a
+    /// Checks the frame's work and draw lists, its resource delta's actual bytes
+    /// (ResourceDelta::check) and the prospective held buffers before writing anything (a
     /// rejected frame must leave every retained buffer as it was), then uploads the buffers,
     /// textures and pipelines changed since the last submitted frame; after a frame it did not
     /// submit, the same changes come first again, then any queued since.
     fn upload(&mut self, frame: &FrameOutput<'_>) -> Result<(), Self::Error>;
-    /// Encodes the frame's compute jobs, then its draws, and reports the state the frame reached.
+    /// Encodes the frame's compute jobs, then its draws, submits once, and reports the state
+    /// the frame reached. After a successful submission the only outcomes are statuses: a
+    /// target recreated internally before returning (at the same size included) is Submitted,
+    /// never Presented, and a later failure (a failed recreation included) is absorbed into a
+    /// status with the target dropped for the next call, never an error that would leave the
+    /// submitted one-shot work unretired and replayed.
     fn render(&mut self, frame: &FrameOutput<'_>) -> Result<FrameStatus, Self::Error>;
     /// Runs compute jobs with no surface, for headless jobs and tests.
     fn compute(&mut self, work: &WorkList) -> Result<(), Self::Error>;
@@ -123,9 +133,14 @@ pub trait Renderer {
 pub enum FrameStatus {
     /// The frame's draws were encoded and submitted for presentation.
     Presented,
-    /// The frame's compute jobs, uploads and draws were encoded and submitted, but the
-    /// presentation target did not present them (a swapchain lost on present): its one-shot work
-    /// ran once and must never run again, while the frame's redraw and presentation stay owed.
+    /// The frame's compute jobs, uploads and draws were encoded and submitted, but no current
+    /// presentation target has presented them: either the target did not present the frame (a
+    /// swapchain lost on present) or it presented the frame and the renderer then recreated the
+    /// target internally (a suboptimal swapchain), at the same size included, leaving the new
+    /// target's images undefined. Its one-shot work and uploads ran once and must never run or
+    /// be uploaded again, while the frame's redraw and presentation stay owed. A renderer never
+    /// reports Presented for a frame after which it recreated its target, and never returns an
+    /// error after a successful submission: an error means nothing was submitted.
     Submitted,
     /// Nothing was drawn: an idle frame, an out-of-date swapchain or a zero-sized surface.
     Skipped,
@@ -280,6 +295,49 @@ impl ResourceDelta<'_> {
     /// Whether the frame changed no buffer, no texture and no pipeline.
     pub const fn is_empty(&self) -> bool {
         self.buffers.is_empty() && self.textures.is_empty() && self.pipelines.is_empty()
+    }
+
+    /// Checks this delta's actual bytes against the frame's work before any backend writes a
+    /// retained buffer: every buffer change writes whole words inside its declared size and,
+    /// when it carries bytes, inside a range the work declares as an upload of the same buffer,
+    /// so the payload a backend writes is covered by the declared ranges the upload-ring budget
+    /// summed (WorkList::check, DrawList::check); the changes' payload bytes together also stay
+    /// within MAX_FRAME_UPLOAD_BYTES in checked arithmetic, so payload the declarations
+    /// understate cannot pass the cap from the other side either; and every texture change
+    /// carries exactly its width by height of RGBA8 pixels (four bytes each).
+    pub fn check(&self, work: &WorkList) -> Result<(), CoreError> {
+        let error = |kind| CoreError::Work { at: "ResourceDelta::check", kind };
+        let mut payload: u64 = 0;
+        for change in self.buffers {
+            let bytes = u64::try_from(change.bytes.len()).map_err(|_| error(WorkError::Range))?;
+            let end = change.offset.checked_add(bytes).ok_or_else(|| error(WorkError::Range))?;
+            let whole = change.offset.is_multiple_of(WORD_BYTES)
+                && bytes.is_multiple_of(WORD_BYTES)
+                && change.desc.size.is_multiple_of(WORD_BYTES);
+            let declared = bytes == 0
+                || work.uploads.iter().any(|(id, range)| {
+                    *id == change.desc.id && range.start <= change.offset && end <= range.end
+                });
+            if !whole || end > change.desc.size || !declared {
+                return Err(error(WorkError::Range));
+            }
+            payload = payload
+                .checked_add(bytes)
+                .ok_or(CoreError::LimitExceeded { cap: "MAX_FRAME_UPLOAD_BYTES" })?;
+        }
+        if payload > MAX_FRAME_UPLOAD_BYTES {
+            return Err(CoreError::LimitExceeded { cap: "MAX_FRAME_UPLOAD_BYTES" });
+        }
+        for change in self.textures {
+            let pixels = u64::from(change.width)
+                .checked_mul(u64::from(change.height))
+                .and_then(|pixels| pixels.checked_mul(4));
+            let rgba = u64::try_from(change.rgba.len()).map_err(|_| error(WorkError::Range))?;
+            if pixels.is_none_or(|pixels| pixels != rgba) {
+                return Err(error(WorkError::Range));
+            }
+        }
+        Ok(())
     }
 }
 

@@ -53,9 +53,10 @@ cross_target = [
 [examples]
 output_example = '''
 // graphics/crates/vulkan/infrastructure/src/renderer/vulkan_renderer.rs
-// Field order matches Rust's top-to-bottom Drop order: child GPU objects (cache, allocator, sync,
-// swapchain) drop before device, and device drops before instance. Instance (in src/vk/instance.rs)
-// owns `ash::Entry` as its last field so VkInstance drops before the Vulkan loader while keeping
+// Field order matches Rust's top-to-bottom Drop order: child GPU objects (cache, allocator,
+// buffers, sync, swapchain) drop before device, and device drops before instance. Instance (in
+// src/vk/instance.rs) owns `ash::Entry` as its last field so VkInstance drops before the Vulkan
+// loader while keeping
 // all raw ash types strictly inside src/vk/.
 /*
 # VulkanRenderer
@@ -70,6 +71,8 @@ Properties:
 - swapchain: the presentation target, None while no surface is attached.
 - sync, allocator, cache and shaders: the frame fences and semaphores, the buffer allocator, the
   pipeline cache and the committed SPIR-V.
+- buffers: the frame's held GPU resources (FrameBuffers), written by the allocator's upload
+  sink and read by every recording.
 - frame_stats: the last frame's timings.
 
 Invariants:
@@ -101,6 +104,7 @@ pub struct VulkanRenderer {
     shaders: ShaderTable,
     cache: PipelineCache,
     allocator: Allocator,
+    buffers: FrameBuffers,
     sync: Sync,
     swapchain: Option<Swapchain>,
     device: Device,
@@ -131,10 +135,17 @@ impl Renderer for VulkanRenderer {
     }
     fn upload(&mut self, frame: &FrameOutput<'_>) -> Result<(), Self::Error> {
         // The whole frame is checked before any retained buffer is written, exactly as the
-        // render and headless compute entries do.
+        // render and headless compute entries do: the work, the draws, the delta's actual
+        // payload bytes, the complete prospective held state that delta produces, and the
+        // session budget over it and the readback staging. The allocator's upload sink runs
+        // only after every check passes, so a rejected frame mutates no held entry.
         frame.work.check(self.device.caps()).map_err(|_| VulkanError::Work)?;
         frame.draw_list.check(frame.work).map_err(|_| VulkanError::Work)?;
-        self.allocator.upload(&frame.resources)
+        frame.resources.check(frame.work).map_err(|_| VulkanError::Work)?;
+        self.allocator.check_prospective(
+            &self.buffers, &frame.resources, frame.work, frame.draw_list,
+        )?;
+        self.allocator.upload(&mut self.buffers, &frame.resources)
     }
     fn render(&mut self, frame: &FrameOutput<'_>) -> Result<FrameStatus, Self::Error> {
         self.render_frame(frame)

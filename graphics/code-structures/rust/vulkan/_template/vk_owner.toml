@@ -492,7 +492,11 @@ struct AllocationSlot {
 impl AllocationTable {
     /// Accounts `range` of a `class` block under a fresh id from a free slot whose generation can
     /// still rise; a slot that issued u32::MAX is retired, and a new slot is pushed instead (an
-    /// index past u32 is VulkanError::OutOfMemory).
+    /// index past u32 is VulkanError::OutOfMemory). The session budget is enforced here, at the
+    /// one accounting point every class shares (held buffers, textures and readback staging
+    /// alike): an allocation whose prospective live total would pass MAX_SESSION_BYTES is
+    /// VulkanError::OutOfMemory before any slot is taken, so live bytes the androidTest bound
+    /// reads can never pass the session's 64 MiB.
     pub fn account(
         &mut self,
         class: ResourceClass,
@@ -500,6 +504,9 @@ impl AllocationTable {
     ) -> Result<ResourceId, VulkanError> {
         let bytes = range.end.checked_sub(range.start).ok_or(VulkanError::OutOfMemory)?;
         let live_bytes = self.live_bytes.checked_add(bytes).ok_or(VulkanError::OutOfMemory)?;
+        if live_bytes > MAX_SESSION_BYTES {
+            return Err(VulkanError::OutOfMemory);
+        }
         let reusable = |slot: &AllocationSlot| slot.live.is_none() && slot.generation < u32::MAX;
         let index = self.slots.iter().position(reusable).unwrap_or(self.slots.len());
         let slot = u32::try_from(index).map_err(|_| VulkanError::OutOfMemory)?;
@@ -542,6 +549,44 @@ struct ReadbackBatch {
 }
 
 impl Allocator {
+    /// The bytes of every live allocation, held resources and readback staging together: the
+    /// session-budget checks read it before an allocation is accounted.
+    pub(crate) fn live_bytes(&self) -> u64 {
+        self.table.live_bytes()
+    }
+
+    /// Validates a frame before upload writes anything (Renderer::upload, ahead of the
+    /// allocator's upload sink): the complete prospective held state the frame's delta
+    /// produces must hold the work's declarations and the draws' references
+    /// (FrameBuffers::check_prospective), and the aggregate that state plus this frame's
+    /// readback staging would account for must stay within MAX_SESSION_BYTES. Live bytes
+    /// already include the currently held buffers, so the prospective total swaps that held
+    /// sum for the prospective one and adds the readback staging, all in checked arithmetic;
+    /// a rejection allocates nothing and mutates no held entry.
+    pub(crate) fn check_prospective(
+        &self,
+        buffers: &FrameBuffers,
+        delta: &ResourceDelta<'_>,
+        work: &WorkList,
+        draw: &DrawList,
+    ) -> Result<(), VulkanError> {
+        let prospective = buffers.check_prospective(delta, work, draw)?;
+        let mut total = self
+            .table
+            .live_bytes()
+            .checked_sub(buffers.held_bytes())
+            .and_then(|rest| rest.checked_add(prospective))
+            .ok_or(VulkanError::OutOfMemory)?;
+        for id in &work.readbacks {
+            let desc = work.buffer_desc(*id).ok_or(VulkanError::StaleResource)?;
+            total = total.checked_add(desc.size).ok_or(VulkanError::OutOfMemory)?;
+        }
+        if total > MAX_SESSION_BYTES {
+            return Err(VulkanError::OutOfMemory);
+        }
+        Ok(())
+    }
+
     /// Registers the copies after a successful submit. A present that fails afterwards never
     /// withdraws the batch: its copies ran once, the frame reports Submitted, and the engine
     /// retires the readback request so it copies nothing again.

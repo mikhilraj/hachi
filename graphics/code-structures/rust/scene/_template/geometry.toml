@@ -92,11 +92,14 @@ pub fn tessellate_path(path: &PathData) -> Result<Mesh, CoreError> {
     Mesh::indexed(vertices, indices).check(MAX_VERTICES_PER_FRAME)
 }
 
-/// The contour's points with non-finite input rejected and repeated, near-coincident or collinear
-/// corners dropped, the closing repeat with the first included; fewer than three corners left is a
-/// degenerate contour. A rounded rect whose corner centres coincide (a circle) ends its last arc a
-/// rounding step from where its first began; welding that pair here keeps the ear clipper a simple
-/// polygon.
+/// The contour's points with non-finite input rejected and exact repeats or collinear corners
+/// dropped; fewer than three corners left is a degenerate contour. Only the closing pair (the
+/// last point against the first, one shared endpoint) is welded within COINCIDENT_EPSILON: a
+/// rounded rect whose corner centres coincide (a circle) ends its last arc a rounding step from
+/// where its first began, and welding that pair keeps the ear clipper a simple polygon. Distinct
+/// consecutive corners are never welded, however close: a small ring sweep places its arc ends a
+/// fraction of COINCIDENT_EPSILON apart while bounding positive area, and merging them would
+/// collapse a valid thin contour into a degenerate one.
 fn simplify(contour: &[f32]) -> Result<Vec<[f32; 2]>, CoreError> {
     if !contour.len().is_multiple_of(2) {
         let kind = GeometryError::PointCount;
@@ -108,6 +111,12 @@ fn simplify(contour: &[f32]) -> Result<Vec<[f32; 2]>, CoreError> {
     }
     let mut points: Vec<[f32; 2]> =
         contour.chunks_exact(2).map(|pair| [pair[0], pair[1]]).collect();
+    // The closing point is the one shared endpoint a contour carries: weld it onto the first
+    // within COINCIDENT_EPSILON. Every other corner, however close to its neighbour, is a
+    // distinct corner of the outline and stays.
+    if points.len() > 1 && coincident(points[points.len() - 1], points[0]) {
+        points.pop();
+    }
     let mut changed = true;
     while changed && points.len() >= 3 {
         changed = false;
@@ -115,7 +124,7 @@ fn simplify(contour: &[f32]) -> Result<Vec<[f32; 2]>, CoreError> {
         for index in 0..count {
             let previous = points[(index + count - 1) % count];
             let next = points[(index + 1) % count];
-            let repeated = coincident(previous, points[index]);
+            let repeated = previous == points[index];
             if repeated || cross(previous, points[index], next) == 0.0 {
                 points.remove(index);
                 changed = true;
@@ -129,10 +138,14 @@ fn simplify(contour: &[f32]) -> Result<Vec<[f32; 2]>, CoreError> {
     Ok(points)
 }
 
-/// Whether two outline points are one vertex: no farther apart than COINCIDENT_EPSILON physical
-/// pixels on either axis, so a repeated corner or a closing point landed on the first adds no
-/// edge. Two points this close cover no pixel.
-fn coincident(a: [f32; 2], b: [f32; 2]) -> bool {
+/// Whether two points at one shared arc or corner endpoint are one vertex: no farther apart
+/// than COINCIDENT_EPSILON physical pixels on either axis, so a shared endpoint or a closing
+/// point landed on the first adds no edge. The tolerance welds only those shared endpoints
+/// (PathData::rounded_rect's arc joins and closing point, and simplify's closing pair); it
+/// never merges distinct corners of a contour, however close a thin sweep places them, because
+/// those corners bound real area. PathData's builders call it from the scene module, across
+/// files from geometry/tessellate.rs, so it is pub(crate).
+pub(crate) fn coincident(a: [f32; 2], b: [f32; 2]) -> bool {
     (a[0] - b[0]).abs() <= COINCIDENT_EPSILON && (a[1] - b[1]).abs() <= COINCIDENT_EPSILON
 }
 
@@ -427,9 +440,12 @@ pub fn stroke_polyline(points: &[f32], width: f32, join: Join) -> Result<Mesh, C
 // graphics/crates/graphics/domain/src/constants/geometry.rs
 /// The largest gap in physical pixels between an arc and its chords.
 pub const ARC_TOLERANCE: f32 = 0.25;
-/// The distance in physical pixels below which two outline points are one vertex: a shared corner
-/// endpoint (a circle's last arc ends within about 1e-5 px of where its first began at every radius
-/// the cap allows) or a path's closing repeat adds no edge. Two points this close cover no pixel.
+/// The distance in physical pixels below which two points at one shared arc or corner endpoint
+/// are one vertex: a shared corner endpoint (a circle's last arc ends within about 1e-5 px of
+/// where its first began at every radius the cap allows) or a contour's closing repeat adds no
+/// edge. Only those shared endpoints are welded at this tolerance; distinct corners of a
+/// contour are merged only when they are exactly equal, so a thin ring sweep whose arc ends
+/// sit closer than this still tessellates to its positive area.
 pub const COINCIDENT_EPSILON: f32 = 0.01;
 /// The fewest segments a full turn is flattened into.
 pub const MIN_ARC_STEPS: u32 = 8;

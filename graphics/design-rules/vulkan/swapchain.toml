@@ -59,7 +59,11 @@ clipped = "true; an off-screen region is discarded"
 out_of_date = """\
   VK_ERROR_OUT_OF_DATE_KHR on acquire: destroy the swapchain-dependent objects, recreate, and \
   return FrameStatus::Skipped without drawing"""
-suboptimal = "VK_SUBOPTIMAL_KHR: present the frame, then recreate before the next acquire"
+suboptimal = """\
+  VK_SUBOPTIMAL_KHR: present the frame, then recreate before the next acquire; the frame reports \
+  FrameStatus::Submitted, never Presented, because the recreated target (at the same size \
+  included) has presented nothing and its images are undefined, so the engine retires the \
+  submitted work once and redraws the new target instead of going idle"""
 old_swapchain = """\
   the new swapchain receives the old one in oldSwapchain, and the old one is destroyed after the \
   new creation succeeds"""
@@ -109,11 +113,19 @@ match unsafe {
 } {
     // A present after the submit that loses the swapchain reports Submitted (compute.toml), so
     // the engine retires the one-shot work and the published readback batch stays deliverable.
-    Ok((index, true)) => self.present(index).and_then(|status| {
+    // A suboptimal acquire (true) whose frame presents then recreates the swapchain: the new
+    // target is unpresented, so the frame reports Submitted and the engine redraws it. The
+    // recreation runs after a successful submit, so its failure is never an error here (that
+    // would replay the submitted work); the target is dropped for the next render instead.
+    Ok((index, true)) => self.present(index).map(|status| {
         if matches!(status, FrameStatus::Presented) {
-            self.recreate()?;
+            if self.recreate().is_err() {
+                self.swapchain = None;
+            }
+            FrameStatus::Submitted
+        } else {
+            status
         }
-        Ok(status)
     }),
     Ok((index, false)) => self.present(index),
     Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {

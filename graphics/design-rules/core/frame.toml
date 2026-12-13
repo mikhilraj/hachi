@@ -25,11 +25,13 @@ DirtyRegion and idle flag. The same scene, timelines and FrameTime produce the s
 DrawList byte for byte, which makes the snapshot tests and the cross-backend goldens possible. idle
 is true only when no timeline is running, nothing changed since the last presented frame (on the
 surface and surface generation it was presented on) and no change, compute job, upload or readback
-waits; the host then stops requesting frames. A queued change or job, and a changed region, surface
-or surface generation, stays pending until a frame the renderer submitted delivered it
-(retire_submitted), so the first frame's delta carries every change queued before it and a skipped
-frame is drawn again. A frame the renderer submitted but could not present (FrameStatus::Submitted)
-retires its one-shot compute work once (retire_submitted_work) and redraws without running it
+waits; the host then stops requesting frames. A queued change or job stays pending until a frame
+the renderer submitted delivered it, and a changed region, surface or surface generation stays
+dirty until a presented frame covered it (retire_submitted), so the first frame's delta carries
+every change queued before it and a skipped frame is drawn again. A frame the renderer submitted
+but could not present (FrameStatus::Submitted) retires its one-shot compute work and its uploaded
+resource changes once (retire_submitted_work), marks the surface unpresented when that work or
+those writes changed what a draw reads, and redraws without running or re-uploading any of it
 again. The step's FrameTime is the monotonic baseline only, never the dirty one.
 """
 
@@ -63,9 +65,12 @@ borrow = """\
   FrameOutput borrows the frame's lists; a renderer consumes it within the frame and never stores \
   a reference"""
 resource_delta = """\
-  Only the resources changed since the last submitted frame: the first frame is a full delta, and \
-  a frame the renderer did not submit is delivered again with the same changes first, then any \
-  queued since, so a backend writes only those appended since its last submit"""
+  Only the resources changed since the last submitted frame (a Submitted frame counts: its \
+  changes were uploaded with its submission and retire with it): the first frame is a full delta, \
+  and a frame the renderer did not submit at all (skipped, or an error before any submission) is \
+  delivered again with the same changes first, then any queued since, so a backend writes only \
+  those appended since its last submit and never re-uploads a submitted frame's changes over \
+  state a submitted job has written since"""
 dirty = """\
   Everything changed since the last presented frame, in physical pixels: a scene mutation through \
   the engine, a running timeline or a Reduced jump, and the whole surface when it differs from the \
@@ -82,11 +87,14 @@ retire = """\
   anything queued after the step (a scene update included) waits for the next frame, and a frame \
   the renderer skipped is delivered again, dirty region and all"""
 retire_work = """\
-  retire_submitted_work(): once render returned Submitted (or Presented), the session drops only \
-  that frame's one-shot jobs, uploads and readbacks, which ran on the GPU queue once and must \
-  never run again; its dirty region, resource changes and presentation obligation stay pending \
-  until a Presented frame's retire_submitted clears them, so a lost present redraws the retained \
-  draw list without re-executing a one-shot compute job"""
+  retire_submitted_work(): once render returned Submitted (or Presented), the session drops that \
+  frame's one-shot jobs, uploads and readbacks, which ran on the GPU queue once and must never \
+  run again, and the buffer, texture and pipeline changes its submission already uploaded, which \
+  must never be uploaded again over state a submitted job wrote; its dirty region and \
+  presentation obligation stay pending until a Presented frame's retire_submitted clears them, \
+  and submitted work or writes that changed what a draw reads mark the whole surface \
+  unpresented, so a lost present (a compute-only submission included) redraws the retained draw \
+  list from the held resources instead of going idle, without re-executing a one-shot job"""
 
 [frame_time]
 source = """\
@@ -125,8 +133,10 @@ check = """
   generation and no job, upload or readback waits, so a skipped frame, a new surface size or a
   surface recreated at the same size is drawn again?
 - Does the frame loop validate the work and draw lists before renderer.upload?
-- Does a Submitted frame retire its one-shot work once without retiring its dirty region, so a
-  failed present never re-executes one-shot compute?
+- Does a Submitted frame retire its one-shot work and its uploaded changes once without retiring
+  its dirty region, and mark the surface unpresented when that work changed what a draw reads, so
+  a failed present never re-executes one-shot compute, never re-uploads submitted bytes and never
+  goes idle over unshown pixels?
 - Does a backward FrameTime return an error?
 """
 
@@ -136,17 +146,21 @@ code = '''
 // even at the same size, so the next step redraws it.
 let output = engine.step(FrameTime::from_nanos(vsync_ns), surface)?;
 // Preflight the frame before any backend buffer write (work-description.toml [buffers] entry):
-// upload() and render() run the same checks again before they touch a retained buffer.
+// upload() and render() run the same checks again before they touch a retained buffer. An error
+// from upload or render means nothing was submitted, so nothing is retired and the next step
+// delivers the same work, delta and dirty region again.
 output.work.check(renderer.capabilities())?;
 output.draw_list.check(output.work)?;
+output.resources.check(output.work)?;
 renderer.upload(&output)?;
 let status = renderer.render(&output)?;
 let idle = output.idle;
 match status {
     // The delivered delta, one-shot work and dirty region ran and were presented once.
     FrameStatus::Presented => engine.retire_submitted(),
-    // The queue ran the one-shot compute but the target did not present it: retire it once, keep
-    // the dirty region and redraw without running it again.
+    // The queue ran the one-shot compute and carried the delta's uploads, but the target did not
+    // present it: retire the work and the uploaded changes once, keep the dirty region and the
+    // presentation obligation, and redraw without running or re-uploading any of it again.
     FrameStatus::Submitted => engine.retire_submitted_work(),
     FrameStatus::Skipped | FrameStatus::SurfaceLost | FrameStatus::DeviceLost => {}
 }
