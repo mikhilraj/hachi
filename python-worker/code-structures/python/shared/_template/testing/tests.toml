@@ -3696,6 +3696,194 @@ async def test_cancelled_stop_during_drain_marks_failed_and_clears_dropped_count
     assert speech.stopped == [str(session.media_session_id)]
     assert service._relay_tasks == {}
     assert service._relay_aborted == set()
+
+
+class _RetryStalledTransport(FakeMediaTransport):
+    """A media-transport double refusing its first detach and stalling its second."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.retry_started = asyncio.Event()
+        self.retry_gate = asyncio.Event()
+
+    async def detach(self, *, session_id: MediaSessionId) -> None:
+        """Refuses the first detach, stalls the second on its gate, allows a third.
+
+        Args:
+            session_id: The media session being detached.
+
+        Raises:
+            MediaLegFailedError: The first detach, and the second once released.
+        """
+        self.detach_calls += 1
+        self.detach_started.set()
+        if self.detach_calls == 1:
+            msg = "the media leg refused the detach"
+            raise MediaLegFailedError(msg)
+        if self.detach_calls == 2:
+            self.retry_started.set()
+            await self.retry_gate.wait()
+            msg = "the media leg refused the detach"
+            raise MediaLegFailedError(msg)
+        self.detached.append(session_id)
+
+
+async def test_a_cancelled_shutdown_retry_spends_its_budget_without_a_third_detach() -> None:
+    """L-127(4): a retry cancelled by an overlapping shutdown frees no third detach.
+
+    The first shutdown's detach is refused, so its task for the leg begins the one
+    retry and stalls in it. A second shutdown with an earlier deadline cancels that
+    retry; the first shutdown's waiting caller then starts no third detach, because
+    the retry was spent as soon as it began. The wait_for calls are the watchdogs.
+    """
+    transport = _RetryStalledTransport()
+    registry = SessionRegistry()
+    service = _service(
+        transport=transport,
+        speech=FakeSpeech(),
+        sink=RecordingTranscriptSink(),
+        registry=registry,
+        clock=FrozenClock(),
+    )
+    session = await _start(service)
+
+    first = asyncio.create_task(service.shutdown())
+    await asyncio.wait_for(transport.retry_started.wait(), 1)
+    deadline = asyncio.get_running_loop().time() + 0.05
+    second = asyncio.create_task(service.shutdown(deadline=deadline))
+    await asyncio.wait_for(asyncio.gather(first, second), 1)
+
+    assert transport.detach_calls == 2
+    assert session.media_session_id in service._media_attached
+    assert registry.get(session_id=session.media_session_id).state is MediaSessionState.FAILED
+
+
+async def test_drain_cutoff_preserves_an_already_failed_producer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """L-130(2), L-136: the drain bound never turns a failed producer into CLOSED.
+
+    The speech stream yields one segment and ends unexpectedly while the segment's
+    post stays blocked past the drain bound. At the cutoff the producer's settled
+    failure fails the session, so the stop answers FAILED with one failed event,
+    never CLOSED. The sink gate opens last, only to release the blocked post.
+    """
+    monkeypatch.setattr(media_session_service, "RELAY_DRAIN_SECONDS", 0.05)
+    transport = FakeMediaTransport()
+    speech = FakeSpeech(
+        segments=[TranscriptSegment(step_index=0, text="invented", is_final=True)],
+        end_stream=True,
+    )
+    sink = RecordingTranscriptSink()
+    sink.segment_gate = asyncio.Event()
+    registry = SessionRegistry()
+    service = _service(
+        transport=transport,
+        speech=speech,
+        sink=sink,
+        registry=registry,
+        clock=FrozenClock(),
+    )
+    session = await _start(service)
+    await asyncio.wait_for(sink.segment_started.wait(), 1)
+    # Let the producer settle its unexpected end while the post stays blocked.
+    for _ in range(3):
+        await asyncio.sleep(0)
+
+    try:
+        stopped = await asyncio.wait_for(
+            service.stop_session(session_id=session.media_session_id), 1
+        )
+    finally:
+        sink.segment_gate.set()
+
+    assert stopped.state is MediaSessionState.FAILED
+    assert registry.get(session_id=session.media_session_id).state is MediaSessionState.FAILED
+    assert transport.open_legs == set()
+    assert speech.stopped == [str(session.media_session_id)]
+    assert [event[2] for event in sink.lifecycle_events] == ["opened", "failed"]
+    assert not sink.closed_event.is_set()
+
+
+async def test_start_answers_failed_without_joining_the_winning_stops_detach() -> None:
+    """L-127(2): a start releases its late speech leg, never the winning stop's detach.
+
+    The stop wins while speech is still opening: it marks the session FAILED and
+    blocks on the media detach. Once speech settles, the start releases that late
+    speech leg itself and answers FAILED at once, while the stop's detach gate is
+    still held. The gate opens last, so a start that regressed into joining the
+    detach fails instead of hanging.
+    """
+    transport = FakeMediaTransport()
+    transport.detach_gate = asyncio.Event()
+    speech = FakeSpeech()
+    speech.start_gate = asyncio.Event()
+    registry = SessionRegistry()
+    service = _service(
+        transport=transport,
+        speech=speech,
+        sink=RecordingTranscriptSink(),
+        registry=registry,
+        clock=FrozenClock(),
+    )
+    start_task = asyncio.create_task(_start(service))
+    await asyncio.wait_for(speech.start_started.wait(), 1)
+    starting = registry.find_by_call(call_id=_CALL)
+    assert starting is not None
+    stop_task = asyncio.create_task(service.stop_session(session_id=starting.media_session_id))
+    await asyncio.wait_for(transport.detach_started.wait(), 1)
+
+    speech.start_gate.set()
+    try:
+        terminal = await asyncio.wait_for(start_task, 1)
+        detached = list(transport.detached)
+    finally:
+        transport.detach_gate.set()
+    stopped = await asyncio.wait_for(stop_task, 1)
+
+    assert terminal.state is MediaSessionState.FAILED
+    assert speech.stopped == [str(starting.media_session_id)]
+    assert detached == []
+    assert stopped.state is MediaSessionState.FAILED
+    assert transport.detached == [starting.media_session_id]
+
+
+async def test_shutdown_admits_no_new_session_once_it_has_begun() -> None:
+    """L-127(4): a fresh start during shutdown opens nothing and leaks nothing.
+
+    Shutdown has taken its snapshot and is held on the first session's detach. A
+    start for another call is refused instead of registering a session shutdown
+    never saw, so once shutdown returns no live session, open leg, held slot,
+    relay or producer of that call exists. The gate opens last.
+    """
+    transport = FakeMediaTransport()
+    transport.detach_gate = asyncio.Event()
+    registry = SessionRegistry()
+    service = _service(
+        transport=transport,
+        speech=FakeSpeech(),
+        sink=RecordingTranscriptSink(),
+        registry=registry,
+        clock=FrozenClock(),
+    )
+    session = await _start(service)
+    shutdown_task = asyncio.create_task(service.shutdown())
+    await asyncio.wait_for(transport.detach_started.wait(), 1)
+
+    try:
+        with pytest.raises(SessionLimitReachedError):
+            await _start_second(service)
+    finally:
+        transport.detach_gate.set()
+    await asyncio.wait_for(shutdown_task, 1)
+
+    assert registry.get(session_id=session.media_session_id).state is MediaSessionState.FAILED
+    assert registry.find_by_call(call_id=CallSessionId("call-0002")) is None
+    assert len(transport.attached) == 1
+    assert transport.open_legs == set()
+    assert service._held_count() == 0
+    assert service._relay_tasks == {}
+    assert service._relay_producers == {}
 '''
 
 route_test = '''"""Route-contract tests through the real app factory.
