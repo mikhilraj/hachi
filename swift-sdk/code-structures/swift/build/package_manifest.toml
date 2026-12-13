@@ -34,8 +34,11 @@ Edge cases:
 - The binary target `{Project}Core` is an `.xcframework` (`Artifacts/{Project}Core.xcframework`) written by the
   XCFramework build, never a checked-in artefact. The manifest names the relative path;
   the build script writes it before `swift build` runs, and a missing one fails the link.
-- A test target depends only on the library target it tests plus the testing product. A
-  test target that reaches a second module is a boundary failure, not a convenience.
+- A test target follows the one test-dependency policy: an ordinary unit test target depends on
+  the library target it tests and, only when it needs a fake, `{swift_module_prefix}Testing`; a
+  surface test target adds `{swift_module_prefix}TestingSurfaces` and the api targets it
+  exercises; a testing product's own test target depends on that product alone. A test target
+  that reaches a second module outside those rows is a boundary failure, not a convenience.
 - The manifest holds no version number, no checksum and no URL. A dependency line is the
   first symptom of a supply-chain change, and the review rejects it.
 - A generated namespace target is declared like any other. It is never edited by hand; a
@@ -157,10 +160,13 @@ and every field of it is a labelled argument of `Package.init`. There is no stor
 property, no mutable state and no instance to read. The order of the arguments is fixed
 by the initializer, not by a style rule; the order *inside* each list is ours.
 
-Reasoning: a value computed outside `Package(...)` becomes a second source of truth. A
-`let version = "1.0.0"` at file scope, or a product list built by a function, hides a
-target from `swift package dump-package`, and the boundary checker then compares a graph
-that differs from the one the compiler builds.
+Reasoning: `swift package dump-package` evaluates the whole manifest, so a file-scope `let`
+constant that groups repeated target names and a list comprehension that expands them do not
+hide a target from the boundary checker. What is banned is a value that can differ between two
+hosts or two runs — an environment read, a `#if` branch, a file read or a function call with
+side effects — and a second source of truth for a version or a platform floor. The worked
+example below groups the repeated api names in `let` constants and expands them; the dumped
+graph is still the one the compiler builds.
 
 Edge cases: the tools version is the only version allowed in the file. A platform floor
 written as a variable is legal Swift and still banned, because the checker reads the
@@ -177,8 +183,10 @@ manifest is not part of any module's interface.
 notes = '''
 A manifest declares targets and products and has no callable member. The three entries
 below name its only executable statements, so the reasoning and the edge cases of each
-sit next to the declaration it governs. No helper function, no closure and no computed
-value lives at file scope: a computed product list is invisible to the boundary checker.
+sit next to the declaration it governs. File-scope `let` constants may group repeated target
+names and `map` may expand them, because `swift package dump-package` evaluates the manifest;
+a helper function, a closure with side effects or a value read from the environment is not
+allowed, because it can make two hosts see a different graph.
 
 The Kotlin reference's six convention plugins have no Swift equivalent. SwiftPM has no
 plugin class and no build script per target; the per-kind configuration lives in the
@@ -389,7 +397,7 @@ count = "1: {Project}Core"
 declaration = ".binaryTarget(name:path:)"
 dependencies = "none"
 path = "`Artifacts/{Project}Core.xcframework`, written by `just build-sdk-ios`"
-consumers = "strictly `{Project}CoreFFI`, the 12 generated `{swift_module_prefix}FFI{Namespace}` targets, and `{swift_module_prefix}SharedFFIInfrastructure` (S-68)"
+consumers = "strictly `{Project}CoreFFI`, the 12 generated `{swift_module_prefix}FFI{Namespace}` targets, and `{swift_module_prefix}SharedFFIInfrastructure` (S-68); the last edge is the permitted FFI binary-owner edge in `layer-dependencies.toml`, never a module edge"
 rules = '''
 The manifest names the path and nothing else: no URL, no checksum, no version. The
 XCFramework build writes the artefact before `swift build` runs; a missing artefact fails
@@ -402,9 +410,12 @@ kind = "test"
 count = "30 (S-68)"
 declaration = ".testTarget(name:dependencies:)"
 dependencies = '''
-The one library target it tests, plus `{swift_module_prefix}Testing` where it needs a fake.
-A test target never depends on a second product module; a test that needs two modules is
-an integration test and lives beside the module that owns the crossing.
+The one library target it tests, plus `{swift_module_prefix}Testing` where it needs a fake. A
+surface test target adds `{swift_module_prefix}TestingSurfaces` and the api targets it exercises,
+because a surface fake is built over the api targets. A testing product's own test target depends
+on that product alone. A test target never depends on a second product module beyond those rows;
+a test that needs two modules is an integration test and lives beside the module that owns the
+crossing.
 '''
 path = "Tests/<target name>, derived and never written"
 consumers = "no product; `swift test` runs them, and the CI fan-out runs them per target"
@@ -465,6 +476,8 @@ output_example = '''
 // the manifest never embeds a second implementation of Money, Loan or a loan service.
 import PackageDescription
 
+// File-scope constants group repeated target names; SwiftPM evaluates this value, so
+// `swift package dump-package` still names every product and target to the boundary checker.
 let moduleApis = [
     "{swift_module_prefix}LendingApi", "{swift_module_prefix}MembersApi",
     "{swift_module_prefix}KioskApi", "{swift_module_prefix}EntryApi",
@@ -491,7 +504,8 @@ let package = Package(
     ] + moduleApis.map {
         .target(name: $0, dependencies: [.target(name: kernel), .target(name: commonApi)])
     },
-    // Expand the remaining layer targets and dependency edges from the target table.
+    // Expand the remaining layer targets and dependency edges from the target table. Each
+    // expansion is a list comprehension over the named constants above, never an environment read.
     swiftLanguageModes: [.v6]
 )
 '''

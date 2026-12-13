@@ -10,7 +10,7 @@ The public entry: a `public actor {swift_module_prefix}` in `Sources/{swift_modu
 
 The actor is the one type a host names. It owns no domain rule: it starts the tree, hands out the surfaces the tree built and stops the tree. A surface call never re-enters the actor, because each surface is `nonisolated` and holds its own dependencies; that keeps a loan read off the actor's executor and off the main thread.
 
-A second `initialize` while the SDK is running, starting, failed or shutting down is a programming error, not a mode: it throws `conflict(code: ErrorCodes.coreAlreadyCreated)` and leaves the first tree running. `shutdown()` is safe from any task and after a failed start, so a host recovers by calling `shutdown()` once and starting again: `initialize` after `shutdown()` starts a new generation with a fresh task tree, and nothing of the previous generation runs in it.
+A second `initialize` while the SDK is running, starting, failed or shutting down is a programming error, not a mode: it throws `conflict(code: ErrorCodes.coreAlreadyCreated)` and leaves the first tree running. `shutdown()` is safe from any task and after a failed start, so a host recovers by calling `shutdown()` once and starting again: `initialize` after `shutdown()` starts a new generation with a fresh task tree, and nothing of the previous generation runs in it. A `shutdown()` before any `initialize` changes nothing: the state stays `.idle` and the surfaces still answer `notInitialised`.
 
 `state` is a stream, not a stored enum, so a host that starts late still reads the current value first. The actor writes `.starting` before phase one, `.ready` after `SurfaceGates` opens, `.failed` with the mapped error and `.shutDown` once; no other type writes it.
 
@@ -135,7 +135,7 @@ The package's strict-concurrency setting is a build flag, not an annotation on t
 [lifecycle]
 initialize = "async throws; awaits Config, Observability, Scope, Components, Keychain, NativeLibrary and Core in order"
 state = "`SdkStateStream<SdkState>`; `.idle`, `.starting`, `.ready`, `.failed(SdkError)`, `.shutDown`"
-shutdown = "idempotent; cancels the tree, stops capture, removes observers, closes the core; returns only after every stop that runs when it is called has ended, its own, a concurrent call's or the rollback of a context `initialize` owns"
+shutdown = "idempotent; with a start to stop it cancels the tree, stops capture, removes observers and closes the core, and returns only after every stop that runs when it is called has ended; before `initialize` it changes nothing and the state stays `.idle`"
 second_call = "throws `conflict(code: ErrorCodes.coreAlreadyCreated)` while the SDK is running, starting, failed or shutting down"
 failed_start = "`.failed(SdkError)`; the host calls `shutdown()` before it retries, and a new instance may start"
 restart = "`initialize` after `shutdown()` starts a new generation with a fresh task tree"
@@ -208,9 +208,9 @@ signature = "public func shutdown() async"
 returns = "Void"
 throws = "never; `Bootstrap.stop` logs a refused close at error level with the core's registry code, and with the calling task's correlation id when it carries one"
 description = '''
-Publishes `.shutDown` first, before it awaits anything, so every surface answers `shutDown` from that moment; then it cancels an in-flight start and awaits the start task's own rollback, and stops the started tree in the reverse of start: close the core, zeroise the key, cancel `ScopePhase`'s task tree, detach the sinks. A second call while one runs closes nothing itself and returns once that call has finished, and a call after one finished changes nothing.
+With a start to stop, it publishes `.shutDown` first, before it awaits anything, so every surface answers `shutDown` from that moment; then it cancels an in-flight start and awaits the start task's own rollback, and stops the started tree in the reverse of start: stop the relay collector, close the core, zeroise the key, cancel `ScopePhase`'s task tree, detach the sinks. A second call while one runs closes nothing itself and returns once that call has finished, and a call after one finished changes nothing.
 
-`shutdown` is safe before `initialize`: it publishes `.shutDown`, so a surface called afterwards answers `shutDown` rather than `notInitialised`, and a later `initialize` starts a new generation. After a failed start it publishes `.shutDown` and releases the lifecycle for a retry. While a phase runs it cancels the start, waits until the start has stopped what it built, transitions to `.shutDown`, and returns (`CancellationError` propagates untouched to the cancelled `initialize` caller). It never throws: a close that fails is logged with the core's registry code and the surface is dropped anyway.
+`shutdown` is safe before `initialize`: with nothing to stop it returns without changing the lifecycle, so the state stays `.idle` and a surface called afterwards still answers `notInitialised`; a later `initialize` starts the first generation. After a failed start it publishes `.shutDown` and releases the lifecycle for a retry. While a phase runs it cancels the start, waits until the start has stopped what it built, transitions to `.shutDown`, and returns (`CancellationError` propagates untouched to the cancelled `initialize` caller). It never throws: a close that fails is logged with the core's registry code and the surface is dropped anyway.
 
 Once the start task has returned, `initialize` owns what it built and stops it once itself when
 its caller was cancelled or no graph was built; a `shutdown` that arrives during that stop has no
@@ -354,7 +354,8 @@ public actor {swift_module_prefix} {
 
     private nonisolated let snapshots = SdkStateSource(GateSnapshot(phase: .idle, graph: nil))
 
-    /// The active start-up context, held only between `initialize` and `shutdown`.
+    /// The retained part of the start-up context, held only between `initialize` and `shutdown`;
+    /// `CorePhase` has already cleared its transient `inputs`, so no device token is retained.
     private var activeContext: BootstrapContext?
 
     /// Excerpt: the state-stream backing publishes this value at each assignment below.
@@ -527,6 +528,13 @@ public actor {swift_module_prefix} {
             while isStopping { await waitForCleanup() }
             return
         }
+        switch lifecycle {
+        case .idle, .shutDown:
+            // Nothing has started, or the last generation is already torn down.
+            return
+        case .starting, .ready, .failed:
+            break
+        }
         isStopping = true
         lifecycle = .shutDown
         defer {
@@ -618,6 +626,19 @@ struct FacadeTests {
             #expect(code == ErrorCodes.coreAlreadyCreated)
         } catch {
             Issue.record("unexpected error: \(error)")
+        }
+    }
+
+    /// A shutdown before initialize changes nothing: the state stays `.idle` and a surface still
+    /// answers `notInitialised`.
+    @Test
+    func shutdownBeforeInitializeIsANoOp() async throws {
+        let sdk = {swift_module_prefix}()
+        await sdk.shutdown()
+        #expect(sdk.state.value == .idle)
+        let loanId = try LoanId(validating: "LN-1042")
+        await #expect(throws: SdkError.notInitialised) {
+            _ = try await sdk.loans.renew(loanId, days: 7)
         }
     }
 

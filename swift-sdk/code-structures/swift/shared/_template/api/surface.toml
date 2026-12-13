@@ -67,7 +67,7 @@ package struct Default{Surface}: {Surface} {
     }
 
     /// Runs one command and maps both outcomes; see `{Surface}.{member}`.
-    public func {member}(_ {argument}: {Type}) async throws -> {Model} {
+    package func {member}(_ {argument}: {Type}) async throws -> {Model} {
         let result = await handler.handle({Verb}{Surface}Command({argument}: {argument}))
         switch result {
         case .success(let dto): return {Surface}ApiMapper.toModel(dto)
@@ -76,7 +76,7 @@ package struct Default{Surface}: {Surface} {
     }
 
     /// The module events; see `{Surface}.events`.
-    public var events: SdkEventStream<{Event}> { relay.{event}Events() }
+    package var events: SdkEventStream<{Event}> { relay.{event}Events() }
 }
 '''
 notes = '''
@@ -157,8 +157,9 @@ is main-safe because the handler it calls is, and a host may call it from any ta
 A parameter is an api type (an id, a primitive, a params struct) and never a command, a DTO or a
 wire type. A completion callback is not offered; a host awaits. Overloads are avoided: a second
 spelling of the same operation belongs in a params struct, so the api baseline stays small. A
-read method returns the model, a command returns the written record or `Void` when the core
-returns nothing a host can use, and a stream is a property rather than a method.
+read method returns the model, a state-changing command returns the written record carrying the
+core's correlation id, a `Void` command exists only as a contract-approved exception named on the
+member, and a stream is a property rather than a method.
 
 The mapping is fixed. A success DTO goes through the module's `{Surface}Mapper`; a failure goes
 through `{Surface}ErrorMapper.toSdkError` and keeps its registry code, so a host can branch on
@@ -303,7 +304,8 @@ public protocol Loans: Sendable {
     /// - `days`: the requested extension in whole days; the core rejects a value below one.
     ///
     /// Returns:
-    /// The renewal with its new due date, its fee in pence and the receipt id.
+    /// The renewal with its new due date, its fee in pence, the receipt id and the core's
+    /// correlation id for the write.
     ///
     /// Throws:
     /// `SdkError.notFound` for an unknown loan, `SdkError.conflict` when the loan is overdue, a
@@ -346,33 +348,37 @@ package struct DefaultLoans: Loans {
     private let renewLoan: RenewLoanHandler
 
     /// The desk snapshot, loading until the first core read; Since: 1.0.0.
-    public let desk: SdkStateStream<Loadable<[LoanSummary]>>
+    package let desk: SdkStateStream<Loadable<[LoanSummary]>>
 
     /// The loan events the core streams; Since: 1.0.0.
-    public let events: SdkEventStream<LoanEvent>
+    package let events: SdkEventStream<LoanEvent>
 
-    /// The product graph supplies the lending projections and the command handler.
+    /// The signed-in desk and the fee the desk quotes for a renewal.
+    private let deskId: DeskId
+    private let renewalFee: Money
+
+    /// The product graph supplies the lending projections, the command handler and the desk's
+    /// configured identity and renewal fee.
     package init(
         renewLoan: RenewLoanHandler, desk: SdkStateStream<Loadable<[LoanSummary]>>,
-        events: SdkEventStream<LoanEvent>
+        events: SdkEventStream<LoanEvent>, deskId: DeskId, renewalFee: Money
     ) {
         self.renewLoan = renewLoan
         self.desk = desk
         self.events = events
+        self.deskId = deskId
+        self.renewalFee = renewalFee
     }
 
     /// Renews one loan; see `Loans.renew`.
     ///
     /// Since: 1.0.0
-    public func renew(_ loanId: LoanId, days: Int) async throws -> Renewal {
-        guard let gbp = CurrencyCode(alpha3: "GBP") else {
-            throw SdkError.invalidInput(code: ErrorCodes.validationFailed)
-        }
+    package func renew(_ loanId: LoanId, days: Int) async throws -> Renewal {
         let command = RenewLoanCommand(
             loanId: loanId,
             renewalDays: days,
-            fee: Money(minorUnits: 0, currency: gbp),
-            deskId: try DeskId(validating: "desk-3")
+            fee: renewalFee,
+            deskId: deskId
         )
         let result = await renewLoan.handle(command)
         switch result {
@@ -396,7 +402,10 @@ import {swift_module_prefix}CommonApi
 /// imports, S-68).
 package enum RenewalApiMapper {
     package static func toModel(_ dto: RenewalDto) -> Renewal {
-        Renewal(dueOn: dto.dueOn, receipt: dto.receipt, fee: dto.fee)
+        Renewal(
+            dueOn: dto.dueOn, receipt: dto.receipt, fee: dto.fee,
+            correlationId: dto.correlationId
+        )
     }
 }
 
@@ -493,11 +502,15 @@ import {swift_module_prefix}Testing
 
 @Suite("Loans surface")
 struct LoansSurfaceTests {
-    private func surface(_ core: FakeLendingCore) -> DefaultLoans {
+    private func surface(_ core: FakeLendingCore) throws -> DefaultLoans {
         DefaultLoans(
             renewLoan: RenewLoanHandler(core: core, gates: FakeConsentGate(.granted)),
             desk: SdkStateSource(.loading).stream,
-            events: SdkEventStream { AsyncStream { $0.finish() } }
+            events: SdkEventStream { AsyncStream { $0.finish() } },
+            deskId: try DeskId(validating: "desk-3"),
+            renewalFee: Money(
+                minorUnits: 0, currency: try #require(CurrencyCode(alpha3: "GBP"))
+            )
         )
     }
 
@@ -505,21 +518,24 @@ struct LoansSurfaceTests {
         let day = CalendarDay(2026, 10, 31)
         let number = ReceiptNumber(rawValue: "rcpt-9")
         let fee = Money(minorUnits: 2_500, currency: try #require(CurrencyCode(alpha3: "GBP")))
+        let correlation = try CorrelationId(validating: "00000000-0000-4000-8000-000000000042")
         let core = FakeLendingCore(
-            renewalReference: LoanReference("loan-42"), dueOn: day, receipt: number, fee: fee
+            renewalReference: LoanReference("loan-42"), dueOn: day, receipt: number, fee: fee,
+            correlationId: correlation
         )
         let loan = try LoanId(validating: "loan-42")
         let renewal = try await surface(core).renew(loan, days: 14)
         #expect(renewal.dueOn == day)
         #expect(renewal.fee == fee)
         #expect(renewal.receipt == number)
+        #expect(renewal.correlationId == correlation)
         #expect(await core.calls == ["renewLoan"])
     }
 
     @Test func renewWithAHoldReadyThrowsConflict() async throws {
         let core = FakeLendingCore(renewal: .failure(.conflict(code: ErrorCodes.itemNotAvailable)))
         let loan = try LoanId(validating: "loan-7")
-        let loans = surface(core)
+        let loans = try surface(core)
         await #expect(throws: SdkError.conflict(code: ErrorCodes.itemNotAvailable)) {
             _ = try await loans.renew(loan, days: 7)
         }
@@ -682,27 +698,28 @@ import {swift_module_prefix}Kernel
 ///
 /// Since: 1.0.0
 public protocol Members: Sendable {
-    /// The current language, or BCP-47 `und` before initialization. Async so an actor
-    /// fake can answer it without a `nonisolated` stored property.
+    /// The current language, or BCP-47 `und` before initialization; throws `SdkError` before the
+    /// SDK is ready. Async so an actor fake can answer it without a `nonisolated` stored property.
     ///
     /// Since: 1.0.0
-    func language() async -> LanguageTag
+    func language() async throws -> LanguageTag
 
     /// Starts sign-in and returns the challenge the host renders; throws `SdkError` on refusal.
     ///
     /// Since: 1.0.0
     func signIn(phone: PhoneNumber) async throws -> OtpChallenge
 
-    /// Verifies the code and opens the session; throws `SdkError` on refusal.
+    /// Verifies the code, opens the session and returns the core's correlation id for the write;
+    /// throws `SdkError` on refusal.
     ///
     /// Since: 1.0.0
-    func verifyOtp(challenge: OtpChallenge, code: OtpCode) async throws
+    func verifyOtp(challenge: OtpChallenge, code: OtpCode) async throws -> CorrelationId
 
-    /// Stores the agent language; the handshake validates the tag when known; throws `SdkError` on
-    /// refusal.
+    /// Stores the agent language; the handshake validates the tag when known. Returns the core's
+    /// correlation id for the write and throws `SdkError` on refusal.
     ///
     /// Since: 1.0.0
-    func setLanguage(tag: LanguageTag) async throws
+    func setLanguage(tag: LanguageTag) async throws -> CorrelationId
 }
 '''
 
@@ -783,14 +800,14 @@ package struct DefaultFines: Fines {
     /// The member's unpaid fine total, in minor units.
     ///
     /// Since: 1.0.0
-    public func outstanding(for member: MemberId) async throws -> Money {
+    package func outstanding(for member: MemberId) async throws -> Money {
         try await balance(member).mapError(LendingErrorMapper.toSdkError).get()
     }
 
     /// Settles one fine and returns the desk receipt.
     ///
     /// Since: 1.0.0
-    public func settle(fineID: FineId) async throws -> DeskReceipt {
+    package func settle(fineID: FineId) async throws -> DeskReceipt {
         let dto = try await settleFine(fineID).mapError(LendingErrorMapper.toSdkError).get()
         return DeskReceipt(
             receiptNumber: dto.receiptNumber, loanId: dto.loanId, amount: dto.amount,

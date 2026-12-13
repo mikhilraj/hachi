@@ -7,18 +7,20 @@ category = "settings_opener"
 layer = "composition_root"
 description = '''
 `SettingsOpener` is the one sanctioned UIKit adapter in the package: a `@MainActor final class`
-with one method, `openSettings()`, at most 30 lines over `UIApplication.openSettingsURLString`.
-The api layer hands the host a `URL` value and never a `UIApplication`, so every other file stays
-free of UIKit.
+with one method, `openSettings(_:)`, at most 30 lines over `UIApplication.openSettingsURLString`
+on iOS. The api layer hands the host a `URL` value and never a `UIApplication`, so every other
+file stays free of UIKit.
 
-The class is a boundary, not a service. It holds no state, caches no URL and returns no result:
-it reads the system string, builds a `URL`, asks the shared application to open it, and returns.
+The class is a boundary, not a service. It holds no state, caches no URL and returns the
+platform's answer: it asks the shared application to open the URL the caller built and reports
+whether the platform accepted it. On macOS 14+ the package has no sanctioned settings opener, so
+the method returns `false` and the caller reports `.failed` rather than claiming the page opened.
 The page belongs to the app, not to the member, the loan or the fine; no loan id, fine id, amount
 in pence or receipt passes through it.
 
 The facade creates one instance and no surface stores it; a surface receives a closure, so a test
-spies on the call without a `UIApplication`. The only failure is a `URL` that cannot be built,
-and the method treats it as a no-op.
+spies on the call without a `UIApplication`. A `URL` the platform refuses is reported as `false`,
+never as `.opened`.
 '''
 swift_type = "final class"
 file_pattern = "SettingsOpener.swift"
@@ -52,12 +54,12 @@ body = '''
 public final class SettingsOpener: Sendable {
     public init() {}
 
-    public func openSettings() {
+    public func openSettings(_ url: URL) async -> Bool {
         #if canImport(UIKit)
-        guard let url = URL(string: UIApplication.openSettingsURLString) else { return }
-        UIApplication.shared.open(url)
+        return await UIApplication.shared.open(url)
         #else
-        // On macOS 14+ (S-19), the host app opens System Settings from the settings URL.
+        // On macOS 14+ (S-19) the package has no sanctioned System Settings opener.
+        return false
         #endif
     }
 }
@@ -67,11 +69,12 @@ notes = '''
 `public init()` is written out because the synthesized initialiser is internal and the facade
 lives in another module. The order is conformance, initialiser, method.
 
-The `guard` is the only branch: the system string is a constant, but `URL(string:)` is failable,
-so the guard covers the one failure without a force unwrap. No alert, retry, completion or
-preflight `canOpenURL`; a nil URL returns silently. The 30-line ceiling counts the type body, not
-its documentation. Do not add a property or a second method: either would give the adapter a
-lifetime beyond the one call.
+The platform call is the only branch: on iOS the `async` form of `UIApplication.shared.open(_:)`
+answers `true` when the application accepted the URL, and the macOS branch answers `false`
+because the package has no sanctioned System Settings opener (S-19). No alert, retry or preflight
+`canOpenURL`; the caller maps a refusal to `.failed` and never reports `.opened` on a no-op. The
+30-line ceiling counts the type body, not its documentation. Do not add a property or a second
+method: either would give the adapter a lifetime beyond the one call.
 '''
 
 # ============================================================
@@ -113,11 +116,11 @@ conformance here would be public API with no caller.
 [rules]
 one_use = "the only `UIKit` use in the package besides the fixture, guarded with `#if canImport(UIKit)` so macOS 14 builds compile cleanly (S-19); a second `import UIKit` anywhere in `Sources/` fails review"
 size = "at most 30 lines for the type body, documentation excluded"
-value = "the settings URL is built by `AppSettingsURIBuilder`; this class only opens it, and a surface passes the built `URL` or nothing"
+value = "the settings URL is built by `AppSettingsURIBuilder`; this class only opens the `URL` it is given, and a surface passes the built `URL` or nothing"
 main = "`@MainActor`; no business flow calls it directly, and no surface stores it"
 ownership = "the facade creates one instance; a surface receives a closure over it, never the instance"
-failure = "a `URL` that cannot be built is a no-op; the method never throws and never alerts"
-return = "`Void`; a host observes `scenePhase` when it needs to refresh after the member returns"
+failure = "a platform refusal is reported as `false`; the method never throws and never alerts"
+return = "`Bool`, true only when the platform accepted the URL; the caller observes `scenePhase` to refresh, and maps `false` to `.failed`"
 scope = "the app's own settings page only; another app's settings cannot be opened"
 testing = "the call site takes an injected closure; a unit test spies on it and a UI test exercises the real adapter once"
 
@@ -145,30 +148,32 @@ the type property-free and let the call site hold any state.
 [methods]
 
 notes = '''
-One method. No `canOpenSettings()` (the string is always available, and a Boolean invites a
-platform branch), no `settingsURL()` (it would move the UIKit value back across the boundary),
-no completion and no `async` (the call returns before the member acts), and no `throws` (a nil
-URL is a no-op). A second call while Settings is open is harmless.
+One method. No `canOpenSettings()` (a Boolean that asks the same question the open call answers),
+no `settingsURL()` (it would move the UIKit value back across the boundary), and no `throws` (a
+refused URL is a `false` answer, not an error). It is `async` because the iOS open call answers
+through a completion the `async` form awaits, and it reports the platform's answer so a no-op
+cannot be mistaken for `.opened`. A second call while Settings is open is harmless.
 '''
 
 [[methods.common]]
 name = "openSettings"
-signature = "func openSettings()"
-returns = "Void"
-throws = "never; a missing URL returns without opening"
+signature = "func openSettings(_ url: URL) async -> Bool"
+returns = "Bool, true only when the platform accepted the URL"
+throws = "never; a refused URL is a `false` answer"
 description = '''
-Opens the app's own settings page. It reads `UIApplication.openSettingsURLString` at call time,
-builds a `URL`, and calls `UIApplication.shared.open(_:)` with no options and no completion. It
-returns immediately, before the member changes a switch, and has no result.
+Opens the settings URL the api layer built. On iOS it calls the `async` form of
+`UIApplication.shared.open(_:)`, which answers `true` when the application accepted the URL; on
+macOS 14+ the package has no sanctioned System Settings opener, so it answers `false` and the
+caller reports `.failed`. It never reports `.opened` for a call the platform did not accept.
 
 The caller is on the main actor; the facade created the instance; the app is active. The method
 checks none of these. It does not read a permission, toggle a setting, or deep-link to a pane.
 
 It carries no loan id, fine id, amount in pence or receipt. A member with a fine of 125000 pence
 due on 31st-Oct-2026 sees both values on the fine screen before the call; the settings page
-shows the app, not the fine. A nil URL returns silently: no crash, no alert, no retry. Settings
-already open, or a second tap, is harmless. Test the call site with an injected closure; the
-adapter's guard is defensive because the system string cannot be overridden.
+shows the app, not the fine. A refusal is one `false` answer: no crash, no alert, no retry.
+Settings already open, or a second tap, is harmless. Test the call site with an injected closure;
+the real adapter is exercised once by the UI test.
 '''
 
 # ============================================================
@@ -216,8 +221,9 @@ elements = ["file", "class", "method"]
 notes = '''
 `class.toml` and `method.toml` under the bare file header. The class block states the purpose,
 the one-use rule and a `Platform Constraint:` heading naming
-`UIApplication.openSettingsURLString`. The method block states the nil-URL no-op and the main
-actor; it has no `Parameter:`, `Returns:` or `Throws:` line because none applies.
+`UIApplication.openSettingsURLString`. The method block states the URL parameter, the `Bool`
+return that distinguishes an accepted URL from a platform refusal, and the main actor; it has no
+`Throws:` line because the method never throws.
 
 `Since:` is on the class and the method. Stakeholder lines come from
 `_stakeholder_metadata.toml`; the sample uses 31st-Oct-2026. The header does not repeat the
@@ -241,12 +247,13 @@ import UIKit
 /// Purpose:
 /// Keeps `UIKit` out of every other file and guards it with `#if canImport(UIKit)` so macOS 14
 /// builds compile cleanly (S-19). The api layer hands the host a `URL` value and a reason; on iOS
-/// this class turns the system settings string into that one call.
+/// this class opens exactly that URL and reports whether the platform accepted it.
 ///
 /// Platform Constraint:
 /// `UIApplication.openSettingsURLString` is the only sanctioned iOS settings entry. The app
 /// cannot deep-link to another app's settings, and the page it opens belongs to the app. On macOS
-/// 14+, the `#else` branch is an explicit no-op because the macOS host opens System Settings.
+/// 14+ the package has no sanctioned System Settings opener, so the `#else` branch answers
+/// `false` and the caller reports `.failed` rather than claiming the page opened.
 ///
 /// Since: 1.0.0
 @MainActor
@@ -256,19 +263,26 @@ public final class SettingsOpener: Sendable {
     /// Since: 1.0.0
     public init() {}
 
-    /// Opens the app's settings page on iOS; a missing URL or macOS host is a no-op.
+    /// Opens the settings URL on iOS and reports whether the platform accepted it.
+    ///
+    /// Parameters:
+    /// - `url`: the settings URL the api layer built.
+    ///
+    /// Returns:
+    /// `true` only when the application accepted the URL; on macOS 14+ the answer is `false`
+    /// because the package has no sanctioned System Settings opener.
     ///
     /// The call returns before the member changes anything. A fine screen that shows
     /// 125000 pence due on 31st-Oct-2026 shows both values before it calls this method;
     /// neither value travels through the settings URL.
     ///
     /// Since: 1.0.0
-    public func openSettings() {
+    public func openSettings(_ url: URL) async -> Bool {
         #if canImport(UIKit)
-        guard let url = URL(string: UIApplication.openSettingsURLString) else { return }
-        UIApplication.shared.open(url)
+        return await UIApplication.shared.open(url)
         #else
-        // On macOS 14+ (S-19), the host app opens System Settings from the settings URL.
+        // On macOS 14+ (S-19) the package has no sanctioned System Settings opener.
+        return false
         #endif
     }
 }
@@ -329,6 +343,8 @@ public enum NotificationSettingsOutcome: Sendable, Equatable {
     case opened
     /// No settings URL was available to open; Since: 1.0.0.
     case unavailable
+    /// The platform refused the settings URL; the page did not open; Since: 1.0.0.
+    case failed
 }
 
 /// Sends a member to the app's settings page, once.
@@ -338,24 +354,26 @@ public enum NotificationSettingsOutcome: Sendable, Equatable {
 ///
 /// Since: 1.0.0
 public struct NotificationSettingsAction: Sendable {
-    private let openSettings: @MainActor @Sendable () -> Void
+    private let openSettings: @MainActor @Sendable (URL) async -> Bool
 
-    /// Creates the action; `openSettings` defaults to `SettingsOpener.openSettings()`.
+    /// Creates the action; `openSettings` defaults to `SettingsOpener.openSettings(_:)`.
     ///
     /// Since: 1.0.0
-    public init(openSettings: @escaping @MainActor @Sendable ()
-        -> Void = { SettingsOpener().openSettings() }) {
+    public init(
+        openSettings: @escaping @MainActor @Sendable (URL) async -> Bool = { url in
+            await SettingsOpener().openSettings(url)
+        }
+    ) {
         self.openSettings = openSettings
     }
 
     /// Opens the settings page once when the route carries a URL; answers `.unavailable` when
-    /// it does not.
+    /// it does not and `.failed` when the platform refuses the URL.
     ///
     /// Since: 1.0.0
     public func perform(_ route: NotificationSettingsRoute) async -> NotificationSettingsOutcome {
-        guard route.settingsURL != nil else { return .unavailable }
-        await openSettings()
-        return .opened
+        guard let url = route.settingsURL else { return .unavailable }
+        return await openSettings(url) ? .opened : .failed
     }
 }
 
@@ -372,7 +390,12 @@ struct NotificationSettingsActionTests {
     /// A fine due on 31st-Oct-2026 opens the page exactly once.
     @Test func fineDueOn31stOct2026OpensSettingsOnce() async throws {
         var opens = 0
-        let action = NotificationSettingsAction(openSettings: { opens += 1 })
+        var openedURL: URL?
+        let action = NotificationSettingsAction(openSettings: { url in
+            opens += 1
+            openedURL = url
+            return true
+        })
         let route = NotificationSettingsRoute(
             memberId: try MemberId(validating: "member-77"),
             reason: .fineDue(fineId: try FineId(validating: "fine-9001"),
@@ -384,12 +407,34 @@ struct NotificationSettingsActionTests {
 
         #expect(await action.perform(route) == .opened)
         #expect(opens == 1)
+        #expect(openedURL == route.settingsURL)
+    }
+
+    /// A platform refusal is reported as `.failed` after the one attempt.
+    @Test func refusedSettingsURLIsReportedAsFailed() async throws {
+        var opens = 0
+        let action = NotificationSettingsAction(openSettings: { _ in
+            opens += 1
+            return false
+        })
+        let route = NotificationSettingsRoute(
+            memberId: try MemberId(validating: "member-77"),
+            reason: .loanDue(loanId: try LoanId(validating: "LN-1042"), dueOn: CalendarDay(2026,
+                10, 31)),
+            settingsURL: URL(string: "app-settings:")
+        )
+
+        #expect(await action.perform(route) == .failed)
+        #expect(opens == 1)
     }
 
     /// The error path: an empty settings string is reported and the opener is never called.
     @Test func missingSettingsURLIsReportedAndNeverOpens() async throws {
         var opens = 0
-        let action = NotificationSettingsAction(openSettings: { opens += 1 })
+        let action = NotificationSettingsAction(openSettings: { _ in
+            opens += 1
+            return true
+        })
         let route = NotificationSettingsRoute(
             memberId: try MemberId(validating: "member-77"),
             reason: .loanDue(loanId: try LoanId(validating: "LN-1042"), dueOn: CalendarDay(2026,

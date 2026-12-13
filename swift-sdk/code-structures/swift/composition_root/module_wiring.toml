@@ -254,6 +254,9 @@ struct LendingWiringInputs: Sendable {
     let settlementCommand: @Sendable (FineId) async -> Result<SettleFineCommand, ApplicationError>
     let loanDesk: SdkStateStream<Loadable<[LoanSummary]>>
     let loanEvents: SdkEventStream<{swift_module_prefix}LendingApi.LoanEvent>
+    /// The signed-in desk and the fee the desk quotes for a renewal, supplied by configuration.
+    let deskId: DeskId
+    let renewalFee: Money
 }
 
 // Sources/{swift_module_prefix}/Wiring/FinesWiring.swift
@@ -329,6 +332,7 @@ import {swift_module_prefix}LendingApplication
 /// - `inputs.core`: the loan ledger and the member record
 /// - `inputs.consent`: the gate that allows a renewal
 /// - `inputs.relay`: the shared relay used for cross-feature notifications
+/// - `inputs.deskId` and `inputs.renewalFee`: the desk's configured identity and quoted fee
 struct LoansWiring: Sendable {
     /// The module's public surface, built once.
     let surface: Loans
@@ -337,7 +341,8 @@ struct LoansWiring: Sendable {
     init(inputs: LendingWiringInputs) {
         let renew = RenewLoanHandler(core: inputs.core, gates: inputs.consent)
         self.surface = DefaultLoans(
-            renewLoan: renew, desk: inputs.loanDesk, events: inputs.loanEvents
+            renewLoan: renew, desk: inputs.loanDesk, events: inputs.loanEvents,
+            deskId: inputs.deskId, renewalFee: inputs.renewalFee
         )
     }
 }
@@ -426,7 +431,7 @@ struct SilentNotifications: LocalNotificationContract {
 
 func lendingInputs(
     amount: Money, payment: Result<{swift_module_prefix}LendingDomain.Receipt, PortError>
-) -> LendingWiringInputs {
+) throws -> LendingWiringInputs {
     LendingWiringInputs(
         core: FakeLendingCore(payment: payment), consent: FakeConsentGate(.granted),
         relay: CoreEventRelayService(channel: BroadcastChannel(buffer: 1)),
@@ -435,7 +440,9 @@ func lendingInputs(
             .success(SettleFineCommand(fineId: id, amount: amount, tender: .cash, receiptId: nil))
         },
         loanDesk: SdkStateSource<Loadable<[LoanSummary]>>(.loaded([])).stream,
-        loanEvents: SdkEventStream { AsyncStream { $0.finish() } }
+        loanEvents: SdkEventStream { AsyncStream { $0.finish() } },
+        deskId: try DeskId(validating: "desk-3"),
+        renewalFee: Money(minorUnits: 0, currency: amount.currency)
     )
 }
 
@@ -448,7 +455,7 @@ func lendingInputs(
         issuedAt: Timestamp(unixMillis: 0), correlationId: CorrelationId(validating: "call-77")
     )
     let payment = try #require(issued)
-    let inputs = lendingInputs(amount: amount, payment: .success(payment))
+    let inputs = try lendingInputs(amount: amount, payment: .success(payment))
     let wiring = FinesWiring(inputs: inputs, notifications: SilentNotifications())
     let fineId = try FineId(validating: "fine-31st-Oct-2026-01")
     let receipt = try await wiring.surface.settle(fineID: fineId)
@@ -459,7 +466,7 @@ func lendingInputs(
 /// Error path: settling an already settled fine throws `SdkError` and prints no receipt.
 @Test func settlingASettledFineThrows() async throws {
     let amount = Money(minorUnits: 2_500, currency: try #require(CurrencyCode(alpha3: "GBP")))
-    let inputs = lendingInputs(
+    let inputs = try lendingInputs(
         amount: amount, payment: .failure(.conflict(code: ErrorCodes.invalidLoanTransition))
     )
     let wiring = FinesWiring(inputs: inputs, notifications: SilentNotifications())
@@ -473,7 +480,7 @@ func lendingInputs(
 /// Error path: a non-positive amount fails validation before any receipt is built.
 @Test func invalidFineIsRejected() async throws {
     let amount = Money(minorUnits: 0, currency: try #require(CurrencyCode(alpha3: "GBP")))
-    let inputs = lendingInputs(amount: amount, payment: .failure(.unavailable))
+    let inputs = try lendingInputs(amount: amount, payment: .failure(.unavailable))
     let wiring = FinesWiring(inputs: inputs, notifications: SilentNotifications())
     let fineId = try FineId(validating: "fine-31st-Oct-2026-02")
 

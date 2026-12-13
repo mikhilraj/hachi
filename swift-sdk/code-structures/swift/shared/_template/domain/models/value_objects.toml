@@ -886,6 +886,7 @@ public actor BroadcastChannel<Element: Sendable> {
     private let capacity: Int
     private var readers: [UUID: Reader] = [:]
     private var pending: [Publication] = []
+    private var isClosed = false
 
     /// Creates a channel whose readers each hold at most `buffer` undelivered elements; a send
     /// waits while one of them is full.
@@ -905,7 +906,7 @@ public actor BroadcastChannel<Element: Sendable> {
     ///
     /// Since: 1.0.0
     public func send(_ element: Element) async {
-        guard !readers.isEmpty, !Task.isCancelled else { return }
+        guard !isClosed, !readers.isEmpty, !Task.isCancelled else { return }
         let id = UUID()
         await withTaskCancellationHandler {
             await withCheckedContinuation { delivered in
@@ -919,6 +920,24 @@ public actor BroadcastChannel<Element: Sendable> {
         }
     }
 
+    /// Closes the channel: waiting readers finish, pending sends return and late readers see a
+    /// finished stream. The composition root calls it once at shutdown; a second call changes
+    /// nothing.
+    ///
+    /// Since: 1.0.0
+    public func shutdown() {
+        guard !isClosed else { return }
+        isClosed = true
+        for reader in readers.values {
+            reader.waiting?.resume(returning: nil)
+        }
+        readers.removeAll()
+        for publication in pending {
+            publication.delivered.resume()
+        }
+        pending.removeAll()
+    }
+
     /// A fresh event stream; each reader subscribes on its first read and sees later sends.
     ///
     /// Since: 1.0.0
@@ -927,6 +946,9 @@ public actor BroadcastChannel<Element: Sendable> {
     }
 
     private func subscribe() -> AsyncStream<Element> {
+        guard !isClosed else {
+            return AsyncStream { continuation in continuation.finish() }
+        }
         let id = UUID()
         readers[id] = Reader()
         let subscription = Subscription { Task { await self.removeReader(id) } }
@@ -937,7 +959,7 @@ public actor BroadcastChannel<Element: Sendable> {
     }
 
     private func next(_ id: UUID) async -> Element? {
-        guard var reader = readers[id] else { return nil }
+        guard !isClosed, var reader = readers[id] else { return nil }
         if reader.buffer.isEmpty {
             return await withCheckedContinuation { readers[id]?.waiting = $0 }
         }
@@ -959,6 +981,7 @@ public actor BroadcastChannel<Element: Sendable> {
     }
 
     private func publishWhileReady() {
+        guard !isClosed else { return }
         while let publication = pending.first {
             for id in publication.recipients where readers[id]?.buffer.count == capacity {
                 return
@@ -976,6 +999,38 @@ public actor BroadcastChannel<Element: Sendable> {
             }
             publication.delivered.resume()
         }
+    }
+}
+
+// Tests/{swift_module_prefix}KernelTests/BroadcastChannelShutdownTests.swift
+import Testing
+
+import {swift_module_prefix}Kernel
+
+@Suite("BroadcastChannel shutdown")
+struct BroadcastChannelShutdownTests {
+    @Test("A closed channel finishes every reader and releases a send")
+    func closedChannelFinishesReaders() async {
+        let channel = BroadcastChannel<Int>(buffer: 1)
+        let events = await channel.stream()
+        var reader = events.makeAsyncIterator()
+        await channel.shutdown()
+        #expect(await reader.next() == nil)
+        await channel.send(1)
+        #expect(await reader.next() == nil)
+        let lateEvents = await channel.stream()
+        var late = lateEvents.makeAsyncIterator()
+        #expect(await late.next() == nil)
+    }
+
+    @Test("A second shutdown changes nothing")
+    func secondShutdownIsIdempotent() async {
+        let channel = BroadcastChannel<Int>(buffer: 1)
+        await channel.shutdown()
+        await channel.shutdown()
+        let events = await channel.stream()
+        var reader = events.makeAsyncIterator()
+        #expect(await reader.next() == nil)
     }
 }
 
@@ -1173,11 +1228,18 @@ package struct RenewalOutcome: Sendable, Hashable {
     package let receipt: ReceiptNumber
     package let fee: Money
 
-    package init(reference: LoanReference, dueOn: CalendarDay, receipt: ReceiptNumber, fee: Money) {
+    /// The core's correlation id for the renewal.
+    package let correlationId: CorrelationId
+
+    package init(
+        reference: LoanReference, dueOn: CalendarDay, receipt: ReceiptNumber, fee: Money,
+        correlationId: CorrelationId
+    ) {
         self.receipt = receipt
         self.fee = fee
         self.reference = reference
         self.dueOn = dueOn
+        self.correlationId = correlationId
     }
 }
 

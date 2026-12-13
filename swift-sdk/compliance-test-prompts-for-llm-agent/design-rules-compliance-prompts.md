@@ -3,7 +3,8 @@
 Use these prompts in **plan mode** to scan `ios/swift-sdk/` for violations of the swift-sdk design
 rules. The folder `.code-generation-config/stack/swift-sdk/` is authoritative; this file tells you where
 to look, what passes, and which mechanical check already covers a rule. One row per `rule_id` of
-`stack/swift-sdk/design-rules/` (79) plus one row keyed by the `comment-conventions` folder name (80).
+`stack/swift-sdk/design-rules/` (79) plus the one grouped row keyed by the `comment-conventions`
+folder name, which covers its five conventions (80 rows).
 
 ## Mechanical checks first
 
@@ -154,7 +155,8 @@ receipt and its transcript, and a voice note in Welsh (`cy`). Synthetic data onl
 ## The master prompt
 
 Scan `ios/swift-sdk/` against `.code-generation-config/stack/swift-sdk/design-rules/`, one rule file
-at a time, in this order: `_cross_cutting/comment-conventions/` (the five rows above), then
+at a time, in this order: `_cross_cutting/comment-conventions/` (the one grouped row above, which
+covers its five conventions), then
 `_cross_cutting/` alphabetically, then `domain/`, `application/`, `infrastructure/` and `api/`.
 For each row, open its rule file and follow `[cross_cutting] must_read`; a `_cross_target` rule is
 cited by root-anchored path and never restated. Report a finding with the file, the line, the rule

@@ -15,7 +15,8 @@ Each phase owns one piece of the root and returns the context it enriched. `Conf
 derives the config and creates the data directory, `ObservabilityPhase` installs the sinks,
 `ScopePhase` creates the task tree and the `SdkIsolation`, `ComponentsPhase` registers the
 gates and the router, `KeychainPhase` reads the database key, `NativeLibraryPhase` loads the
-bindings and checks their version, and `CorePhase` creates the core and zeroises the key.
+bindings and checks their version, and `CorePhase` creates the core, zeroises the key and releases
+the transient start-up inputs.
 
 A phase reads only the context fields its predecessors set and leaves every other field
 untouched. It does not call another phase, retry, or decide that start-up may continue after
@@ -106,7 +107,7 @@ Scope = "creates the task tree and `SdkIsolation`"
 Components = "registers the gates and the router"
 Keychain = "reads the database key"
 NativeLibrary = "loads the bindings and checks the version"
-Core = "creates the core and zeroises the key"
+Core = "creates the core, zeroises the key and clears the transient `inputs`"
 
 [properties]
 default_visibility = "internal"
@@ -115,15 +116,16 @@ mutable_state = []
 notes = '''
 No stored property, no cache and no constructor. The only values a phase touches are the
 `context` parameter and the local `next` copy it returns. The database key lives in the
-context for exactly the span between `KeychainPhase` and `CorePhase`; the phase never keeps it
-in a property, so there is nothing to clear when `run` returns. A constant that belongs to the
+context for exactly the span between `KeychainPhase` and `CorePhase`, and the token-bearing
+`inputs` value lives from `Bootstrap.run` to `CorePhase`; the phase never keeps either in a
+property, so there is nothing to clear when `run` returns. A constant that belongs to the
 phase itself (a service name, a table name) is a `static let` placed last in the type.
 '''
 
 [methods]
 notes = '''
 One `run`. Every phase conforms to `BootstrapPhase` and takes `context: BootstrapContext` (reading
-`context.config` or predecessor fields) and returns the enriched `BootstrapContext`. The declarations
+`context.inputs?.config` or predecessor fields) and returns the enriched `BootstrapContext`. The declarations
 are `ConfigPhase.run(_:)`, `ObservabilityPhase.run(_:)`, `ScopePhase.run(_:)` and
 `ScopePhase.stop(_:)`, `ComponentsPhase.run(_:)`, `KeychainPhase.run(_:)`,
 `NativeLibraryPhase.run(_:)` and `CorePhase.run(_:)`. A private helper is allowed only when the phase
@@ -219,8 +221,15 @@ import {swift_module_prefix}SharedCoreApplication
 /// the store, so it cannot block start-up on a database or a network call.
 struct ConfigPhase: BootstrapPhase {
     func run(_ context: BootstrapContext) async throws -> BootstrapContext {
-        if let field = SdkConfigValidator.blankField(in: context.config) {
-            throw BootstrapError.invalidConfig(field: field)
+        guard let config = context.inputs?.config else {
+            throw BootstrapError.invalidConfig(
+                code: ErrorCodes.validationFailed, field: "config"
+            )
+        }
+        if let field = SdkConfigValidator.blankField(in: config) {
+            throw BootstrapError.invalidConfig(
+                code: ErrorCodes.validationFailed, field: field
+            )
         }
         var next = context
         next.configuredChannels = NotificationChannelConfig(
@@ -232,12 +241,12 @@ struct ConfigPhase: BootstrapPhase {
             extraSurface: NotificationIdentifiers.surfaceKey,
             surfaceLoans: NotificationIdentifiers.surfaceLoans,
             holdsSurface: NotificationIdentifiers.surfaceHolds,
-            foregroundTitle: context.config.notifications.foregroundTitle,
-            foregroundText: context.config.notifications.foregroundText
+            foregroundTitle: config.notifications.foregroundTitle,
+            foregroundText: config.notifications.foregroundText
         )
         var directory: URL
         do {
-            if let override = context.dataDirectory {
+            if let override = context.inputs?.dataDirectory {
                 directory = override
             } else {
                 let support = try FileManager.default.url(
@@ -252,22 +261,23 @@ struct ConfigPhase: BootstrapPhase {
             values.isExcludedFromBackup = true
             try directory.setResourceValues(values)
         } catch {
-            throw BootstrapError.invalidConfig(field: "dataDirectory")
+            throw BootstrapError.invalidConfig(
+                code: ErrorCodes.validationFailed, field: "dataDirectory"
+            )
         }
-        next.dataDirectory = directory
         let coreEnvironment: CoreEnvironmentInput
-        switch context.config.environment {
+        switch config.environment {
         case .production: coreEnvironment = .production
         case .staging: coreEnvironment = .staging
         case .local(let baseURL): coreEnvironment = .local(baseURL)
         }
-        next.coreConfig = CoreConfigInput(
+        next.inputs?.coreConfig = CoreConfigInput(
             environment: coreEnvironment,
             dataDirectory: directory.path,
-            deviceToken: context.config.deviceToken,
-            hostAppVersion: context.config.hostAppVersion,
-            languageTag: context.config.languageTag,
-            deskId: context.config.deskId
+            deviceToken: config.deviceToken,
+            hostAppVersion: config.hostAppVersion,
+            languageTag: config.languageTag,
+            deskId: config.deskId
         )
         return next
     }
@@ -284,9 +294,9 @@ import {swift_module_prefix}SharedKeychainInfrastructure
 /// Asks the key reader for the key and puts it into the context `CorePhase` consumes. In the
 /// app it builds the SDK's own provider with the default `useDataProtectionKeychain: true`, so
 /// on macOS the item lives in the data-protection Keychain where the S-5 class holds; a test
-/// passes its own provider through `BootstrapContext.keyProvider`. It does not zeroise the key:
-/// `CorePhase` does that after `create` returns, on every exit path, so the window in which the
-/// key is readable is one phase long.
+/// passes its own provider through `BootstrapContext.inputs?.keyProvider`. It does not zeroise
+/// the key: `CorePhase` does that after `create` returns, on every exit path, so the window in
+/// which the key is readable is one phase long.
 struct KeychainPhase: BootstrapPhase {
     /// Runs the phase.
     ///
@@ -298,7 +308,7 @@ struct KeychainPhase: BootstrapPhase {
     /// Throws: `BootstrapError.storeLocked` when the stored key is not 32 bytes, which no retry
     /// can fix; `BootstrapError.keychainUnavailable` when the key is absent or unreadable.
     func run(_ context: BootstrapContext) async throws -> BootstrapContext {
-        guard let directory = context.dataDirectory else {
+        guard let directory = context.inputs?.dataDirectory else {
             throw BootstrapError.keychainUnavailable
         }
         let file = directory.appending(path: Self.databaseFilename)
@@ -310,7 +320,7 @@ struct KeychainPhase: BootstrapPhase {
         } catch {
             throw BootstrapError.keychainUnavailable
         }
-        let provider = context.keyProvider ?? KeychainKeyProvider(
+        let provider = context.inputs?.keyProvider ?? KeychainKeyProvider(
             service: KeychainConstants.service, account: KeychainConstants.account
         )
         switch provider.databaseKey(createIfMissing: !databaseExists) {
@@ -339,10 +349,12 @@ import {swift_module_prefix}SharedCoreInfrastructure
 /// Purpose:
 /// The last asynchronous phase. It hands the bootstrap config and the shared `SecureBytes` buffer
 /// to the factory, stores the created core in the context and zeroises the buffer in place even
-/// when `create` throws. A failed create is a failed start-up, not a degraded one.
+/// when `create` throws. After `create` it also clears the whole transient `inputs` value, so the
+/// public config, the core config and the device token they carry do not outlive the core. A
+/// failed create is a failed start-up, not a degraded one.
 struct CorePhase: BootstrapPhase {
     func run(_ context: BootstrapContext) async throws -> BootstrapContext {
-        guard let coreConfig = context.coreConfig, let key = context.databaseKey,
+        guard let coreConfig = context.inputs?.coreConfig, let key = context.databaseKey,
               let compose = context.compose, let device = context.device,
               let events = context.events, let logs = context.logs else {
             throw BootstrapError.coreStartFailed(code: ErrorCodes.internal)
@@ -362,14 +374,16 @@ struct CorePhase: BootstrapPhase {
         } catch let error as CoreError {
             await key.zeroise()
             switch error {
-            case .invalidConfig(_, let field):
-                throw BootstrapError.invalidConfig(field: field)
+            case .invalidConfig(let code, let field):
+                throw BootstrapError.invalidConfig(code: code, field: field)
+            case .unavailable(let code):
+                throw BootstrapError.unavailable(code: code)
             case .conflict(let code) where code == ErrorCodes.coreAlreadyCreated:
                 throw BootstrapError.alreadyInitialised
             case .incompatible:
                 throw BootstrapError.coreIncompatible
             case .validation(let code, _), .notFound(let code), .conflict(let code),
-                 .unauthenticated(let code), .codeRefused(let code), .unavailable(let code),
+                 .unauthenticated(let code), .codeRefused(let code),
                  .policyBlocked(let code, _), .budgetExhausted(let code),
                  .consentRequired(let code, _), .updateRequired(let code, _),
                  .protocolMismatch(let code, _), .rejected(let code), .shutDown(let code),
@@ -385,6 +399,8 @@ struct CorePhase: BootstrapPhase {
         await key.zeroise()
         next.core = core
         next.databaseKey = nil
+        // Release both configs and the device token they carry before the context is retained.
+        next.inputs = nil
         do {
             next.graph = try compose(core)
         } catch {
@@ -408,11 +424,11 @@ func configPhaseProjectsTheDesk() async throws {
         .appending(path: UUID().uuidString, directoryHint: .isDirectory)
     defer { try? FileManager.default.removeItem(at: tempDir) }
     var initial = try BootstrapContext.initial(config: deskConfig())
-    initial.dataDirectory = tempDir
+    initial.inputs?.dataDirectory = tempDir
     let context = try await ConfigPhase().run(initial)
-    #expect(context.coreConfig?.deskId == context.config.deskId)
-    #expect(context.dataDirectory == tempDir)
-    #expect(context.coreConfig?.dataDirectory == tempDir.path)
+    #expect(context.inputs?.coreConfig?.deskId == context.inputs?.config.deskId)
+    #expect(context.inputs?.dataDirectory == tempDir)
+    #expect(context.inputs?.coreConfig?.dataDirectory == tempDir.path)
 }
 
 @Test func keychainPhaseRequiresTheConfigDirectory() async throws {
