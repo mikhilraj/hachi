@@ -173,9 +173,8 @@ device.lost resolves, even while no frame is requested. `WebSceneBuilder::set_po
 Properties:
 - `session`: the shared graphics-application `Rc<RefCell<Option<Box<dyn SessionPort>>>>` facade
   wired by webgpu-cdylib
-- `FrameOutcome`: status code and idle flag returned by `SessionPort::step_and_render`
-- `IDLE_BIT`: bit 16 of an encoded frame status, the one Rust value export-kotlin writes into
-  GraphicsAbi.kt
+- `FrameOutcome`: result of `SessionPort::step_and_render` with separate Web and JNI encodings
+- `IDLE_BIT`: bit 16 of an encoded frame status, the only flag the Web export sends
 
 Invariants:
 One session per worker and one canvas per session; a call after free traps; a lost device is a
@@ -193,22 +192,47 @@ Review_date: N/A
 Domain_expert: Product Owner
 Related_tickets: N/A
 */
-/// Bit 16 of an encoded frame status, set on an idle frame (graphics-application constants/);
-/// cargo xtask export-kotlin writes this value into GraphicsAbi.kt as GraphicsAbi.IDLE_BIT.
+// graphics-application constants/api.rs. export-kotlin writes all four into GraphicsAbi.kt.
+/// The engine has nothing pending. Both Web and JNI can stop requesting frames.
 pub const IDLE_BIT: u32 = 1 << 16;
+/// JNI only. The current target presented this frame.
+pub const PRESENTED_BIT: u32 = 1 << 17;
+/// JNI only. Work ran once and the current target still needs a redraw.
+pub const SUBMITTED_BIT: u32 = 1 << 18;
+/// JNI only. Wait for a usable resize before requesting another frame.
+pub const PARKED_BIT: u32 = 1 << 19;
 
-/// Status and idle flag returned by graphics-application's session facade for one rendered frame.
+// graphics-application dtos/session_dtos.rs
+/// The application facade preserves the renderer's outcome through the binding boundary.
 pub struct FrameOutcome {
-    /// The GraphicsStatus code.
-    pub status: u32,
-    /// Whether the frame was idle.
-    pub idle: bool,
+    status: u32,
+    idle: bool,
+    jni_flags: u32,
 }
 
 impl FrameOutcome {
-    /// The status with IDLE_BIT set on an idle frame.
+    /// Sample parking after render. A deferred loss needs another call to report it.
+    pub const fn from_frame(status: FrameStatus, idle: bool, parked: bool) -> Self {
+        let parking = if parked { PARKED_BIT } else { 0 };
+        let (status, jni_flags) = match status {
+            FrameStatus::Presented => (STATUS_OK, PRESENTED_BIT),
+            FrameStatus::Submitted => (STATUS_OK, SUBMITTED_BIT | parking),
+            FrameStatus::Skipped => (STATUS_OK, parking),
+            FrameStatus::SurfaceLost => (STATUS_SURFACE_LOST, 0),
+            FrameStatus::DeviceLost => (STATUS_DEVICE_LOST, 0),
+        };
+        let idle = idle && status == STATUS_OK && jni_flags & (SUBMITTED_BIT | PARKED_BIT) == 0;
+        Self { status, idle, jni_flags }
+    }
+
+    /// Web returns only the status and the idle flag.
     pub const fn encoded_status(&self) -> u32 {
         if self.idle { self.status | IDLE_BIT } else { self.status }
+    }
+
+    /// Only JNI carries presentation progress and parking. Failures have no flags.
+    pub const fn jni_status(&self) -> u32 {
+        self.encoded_status() | self.jni_flags
     }
 }
 

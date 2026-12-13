@@ -37,9 +37,10 @@ slot = """\
   each slot owns a command pool, a primary command buffer, an image_available semaphore and an \
   in_flight fence"""
 wait = """\
-  at the start of a frame, wait on the slot's fence (ACQUIRE_TIMEOUT_NS) without resetting it; \
+  before staging uploads, wait on the slot's fence (ACQUIRE_TIMEOUT_NS) without resetting it; \
   then check and resolve the frame before anything is acquired (WorkList::check with the device's \
-  caps, DrawList::check, then the slot's descriptor sets retired and CommandRecorder::prepare: \
+  caps, DrawList::check, all required pipelines and layouts resolved during the prospective \
+  upload check, then the slot's descriptor sets retired and CommandRecorder::prepare: \
   every declared buffer against the one held for it, at its declared size with every declared \
   usage, the slot's descriptor sets, which resolve every bound BufferId, TextureId and layout, \
   then each running job's and each draw's pipeline and each draw's VertexSource::Buffer), so a \
@@ -73,6 +74,13 @@ images_in_flight = """\
 
 [submission]
 one_submit = "upload, compute and draw are submitted together, then one vkQueuePresentKHR"
+transfers = """
+Run frame_entry before the first upload transfer, including on upload-only frames. Order each
+replacement copy, zeroed tail and patch in change order. Make TRANSFER_WRITE visible to later
+transfer reads and writes, shader accesses and vertex or index reads before use. A skipped frame
+retains the staged commands and slot. Move all superseded handles to the submission fence before
+present and reclaim their ranges only after completion.
+"""
 order = """\
   the frame's WorkList jobs run in order, before the render pass; the compute work is outside the \
   render pass (Vulkan 1.1 has no dynamic rendering)"""
@@ -87,11 +95,10 @@ barriers = """\
   its derived barrier runs from TRANSFER write to the stage that next reads or rewrites them"""
 frame_entry = """\
   a work list's buffers are retained across frames, and the previous submission runs in the other \
-  slot, whose fence this frame never waited: before the frame's first zero-fill, dispatch, \
+  slot, whose fence this frame never waited. Before the first upload, zero-fill, dispatch, \
   readback copy or draw from a VertexSource::Buffer, one global memory barrier (frame_entry in \
-  vk/commands.rs) orders every earlier COMPUTE_SHADER, TRANSFER and VERTEX_INPUT access in \
-  submission order before the frame's COMPUTE_SHADER, TRANSFER and VERTEX_INPUT work and makes the \
-  earlier shader and transfer writes visible to it, so the next frame's zero-fill never races the \
+  vk/commands.rs) orders earlier shader, transfer and vertex-input accesses before the frame's \
+  transfers, compute and draws, making shader and transfer writes visible. A fill never races the \
   last frame's final writer and a frame with no job never draws a vertex buffer whose writer had \
   no reader in its own frame"""
 render_pass = """\
@@ -151,7 +158,8 @@ usage_rings_frame = """
 The renewals screen's usage-rings frame, in the order the renderer records it:
 1. wait `in_flight[slot]` (fence, ACQUIRE_TIMEOUT_NS) without resetting it;
 2. check and resolve the frame before anything is acquired: WorkList::check with the device's caps,
-   DrawList::check, then retire the slot's descriptor sets and run CommandRecorder::prepare, which
+   DrawList::check, then resolve pipelines and layouts before committing the upload plan.
+   Retire the slot's descriptor sets and run CommandRecorder::prepare, which
    checks every declared buffer's held size and usage and resolves every bound buffer, texture,
    pipeline and vertex buffer; a rejected frame returns its error here, nothing acquired and
    `in_flight[slot]` still signalled;
@@ -161,7 +169,8 @@ The renewals screen's usage-rings frame, in the order the renderer records it:
    on SUBOPTIMAL keep the index and recreate after present;
 4. wait `images_in_flight[index]` if it is not null, then reset and begin the slot's command
    buffer;
-5. record the frame-entry barrier, then the engine's `ring_tessellate` job outside the render pass
+5. record the frame-entry barrier, ordered uploads and the engine's `ring_tessellate` job
+   outside the render pass
    and its derived buffer barrier from COMPUTE_SHADER write to VERTEX_INPUT read for the ring's
    vertex buffer;
 6. begin the render pass (the colour attachment cleared on load, 4x MSAA resolved in the pass), bind
@@ -217,9 +226,12 @@ code = '''
 // draw's VertexSource::Buffer at VERTEX_INPUT.
 let draws_buffer =
     draw.commands.iter().any(|drawn| matches!(drawn.source, VertexSource::Buffer { .. }));
-if !work.jobs.is_empty() || !work.readbacks.is_empty() || draws_buffer {
-    record_barrier(&self.device, command, frame_entry(), &[]);   // one global memory barrier
+if !buffers.transfers.is_empty() || !work.jobs.is_empty()
+    || !work.readbacks.is_empty() || draws_buffer
+{
+    record_barrier(&self.device, command, frame_entry(), &[]);
 }
+self.record_transfers(command, &buffers.transfers);
 for (job_index, job) in work.jobs.iter().enumerate() {
     self.record_clears(command, buffers, work, job)?;   // over the declared bytes only
     if job.runs() {

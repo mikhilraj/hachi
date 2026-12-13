@@ -69,7 +69,7 @@ resource_delta = """\
   changes were uploaded with its submission and retire with it): the first frame is a full delta, \
   and a frame the renderer did not submit at all (skipped, or an error before any submission) is \
   delivered again with the same changes first, then any queued since, so a backend writes only \
-  those appended since its last submit and never re-uploads a submitted frame's changes over \
+  the buffer and texture suffixes it has yet to stage and never replays submitted changes over \
   state a submitted job has written since"""
 dirty = """\
   Everything changed since the last presented frame, in physical pixels: a scene mutation through \
@@ -92,6 +92,15 @@ retire_work = """\
   if all those queues were empty or only a readback ran. The next step redraws from the retained \
   scene and resources without replaying a job, copying a readback again or overwriting a buffer \
   a job wrote. Only retire_submitted after Presented clears the presentation obligation"""
+
+parked = """
+Scheduling and engine idleness are independent. Check the effective extent after resize and
+again after render. A parked target stops callbacks even with pending work. A parked Skipped
+retires nothing. A parked Submitted retires only the delivered work and keeps the full redraw
+owed. Ignore scheduling requests from scene changes, play and start until a usable resize.
+Invalidate the new target even at the same size and resume when started. A deferred loss
+takes priority over parking so the next frame can deliver it.
+"""
 
 [frame_time]
 source = """\
@@ -133,13 +142,15 @@ check = """
 - Does every Submitted result retire the delivered work and changes once and leave the whole
   surface unpresented until Presented? Does a readback-only frame followed by Submitted redraw
   at the same size and generation without copying the readback again?
+- Does parking suspend callbacks until a usable resize without losing the redraw or hiding loss?
 - Does a backward FrameTime return an error?
 """
 
 [example]
 code = '''
-// The binding called engine.invalidate_surface() whenever it recreated the presentation target,
-// even at the same size, so the next step redraws it.
+// Android session in the composition root. A usable resize invalidates the target even at
+// the same size. While a loss awaits delivery, use the last nonzero layout size.
+let surface = renderer.surface_size().unwrap_or(last_nonzero_size);
 let output = engine.step(FrameTime::from_nanos(vsync_ns), surface)?;
 // Preflight the frame before any backend buffer write (work-description.toml [buffers] entry):
 // Upload validates prospective resources before writing. Encoding validates the held state.
@@ -150,7 +161,8 @@ output.draw_list.check(output.work)?;
 output.resources.check(output.work, output.draw_list, renderer.capabilities())?;
 renderer.upload(&output)?;
 let status = renderer.render(&output)?;
-let idle = output.idle && status != FrameStatus::Submitted;
+// Sample after any internal recreation. A pending loss must get its reporting callback.
+let outcome = FrameOutcome::from_frame(status, output.idle, renderer.is_parked());
 match status {
     // The delivered delta, one-shot work and dirty region ran and were presented once.
     FrameStatus::Presented => engine.retire_submitted(),
@@ -160,9 +172,8 @@ match status {
     FrameStatus::Submitted => engine.retire_submitted_work(),
     FrameStatus::Skipped | FrameStatus::SurfaceLost | FrameStatus::DeviceLost => {}
 }
-if idle {
-    host.stop_requesting_frames();   // no continuous rendering (D8)
-}
+// The host decodes failures first. PARKED_BIT suspends scheduling independently of IDLE_BIT.
+Ok(outcome)
 '''
 
 [agent_instructions]

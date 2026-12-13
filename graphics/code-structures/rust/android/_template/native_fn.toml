@@ -69,15 +69,14 @@ pub(crate) fn contain(handle: Option<jlong>, body: impl FnOnce() -> jint) -> jin
 /*
 # native_frame
 Purpose:
-One frame: decodes nothing, steps the engine at the host frame time, renders, and returns the
-status with bit 16 set when the frame is idle. It is the hottest crossing in the app and is called
-from the session's one render thread.
+Steps the engine at the host frame time, renders and reports whether the current target presented
+the frame, still needs a redraw or must wait for resize.
 
 Parameters:
 - handle: the live session handle; a stale, forged or poisoned handle returns INVALID_HANDLE.
 - frame_time_nanos: the host's monotonic frame time in nanoseconds.
 
-Returns: The jint status, with bit 16 set beside OK when the frame produced no work.
+Returns: The jint status with JNI flags only on OK.
 
 Errors:
 - GraphicsStatus.INVALID_HANDLE: the handle named no live session.
@@ -95,12 +94,12 @@ The body runs inside the safe `panic::contain` helper: a panic poisons the sessi
 `SessionTable`, returns `GraphicsStatus::PANIC`, and the next call returns `INVALID_HANDLE`.
 
 Status Codes:
-- OK: the frame was stepped and rendered, or had no work to draw.
-- SURFACE_LOST: the window or its swapchain is gone; the session rebuilds the surface.
+- OK: PRESENTED_BIT confirms presentation. SUBMITTED_BIT means work ran but redraw is pending.
+  Neither means Skipped. IDLE_BIT stops until work arrives, PARKED_BIT until a usable resize.
+- SURFACE_LOST: the session can rebuild once before presentation or a new platform surface.
 - DEVICE_LOST: the Vulkan device is lost; the session recreates it once, then falls back.
 - INVALID_HANDLE: the handle names no live session.
 - PANIC: a contained panic poisoned the session.
-- Bit 16 (`IDLE_BIT`) is preserved from `FrameOutcome::encoded_status()` on an idle frame.
 
 Created_on: 28th-Oct-2026
 Created_by: Rusty
@@ -119,10 +118,43 @@ pub extern "system" fn native_frame(
     frame_time_nanos: jlong,
 ) -> jint {
     panic::contain(Some(handle), || match session::frame(handle, frame_time_nanos) {
-        Ok(outcome) => i32::try_from(outcome.encoded_status())
+        Ok(outcome) => i32::try_from(outcome.jni_status())
             .unwrap_or(GraphicsStatus::PANIC.code()),
         Err(status) => status.code(),
     })
+}
+
+// graphics/crates/android/presentation/src/exports/surface_changed.rs
+/// JNI Signature: nativeSurfaceChanged (JII)I. Calling Thread: the session's render thread.
+/// On OK, PARKED_BIT signals an unusable extent. A negative size returns LIMIT_EXCEEDED.
+/// Resize and handle errors pass through unchanged. A panic poisons the handle and returns PANIC.
+pub extern "system" fn native_surface_changed(
+    _env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+    width: jint,
+    height: jint,
+) -> jint {
+    panic::contain(Some(handle), || {
+        let (Ok(w), Ok(h)) = (u32::try_from(width), u32::try_from(height)) else {
+            return GraphicsStatus::LIMIT_EXCEEDED.code();
+        };
+        match session::resize(handle, w, h) {
+            Ok(true) => i32::try_from(STATUS_OK | PARKED_BIT)
+                .unwrap_or(GraphicsStatus::PANIC.code()),
+            Ok(false) => GraphicsStatus::OK.code(),
+            Err(status) => status.code(),
+        }
+    })
+}
+
+// graphics/crates/android/presentation/src/session/lifecycle.rs
+/// Resolve the handle once and sample parking under the same per-session lock as resize.
+pub(crate) fn resize(handle: jlong, width: u32, height: u32) -> Result<bool, GraphicsStatus> {
+    with_session_mut(table(), handle, |session| {
+        session.port.resize(width, height).map_err(GraphicsStatus::from)?;
+        Ok(session.port.is_parked())
+    })?
 }
 
 '''
@@ -132,6 +164,7 @@ check = """
 Is unsafe confined to src/exports/ and src/window/?
 Does every body run inside panic::contain and return a status?
 Is the JNI signature repeated in the comment?
+Does only JNI send progress and parking, including a parked resize with positive dimensions?
 """
 
 [agent_instructions]

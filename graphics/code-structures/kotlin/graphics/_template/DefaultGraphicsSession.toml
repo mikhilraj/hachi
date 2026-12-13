@@ -100,10 +100,11 @@ Related_tickets: N/A
  * A non-admitted session starts closed and never calls native code; an admitted one joins the live
  * set before its native start is scheduled, and the start runs only while no terminal failure has
  * committed since. `surfaceCreated` drives nativeSurfaceCreated, and a frame runs only on an
- * attached surface resized without error. One holder is attached at a time: attaching it again is a
- * no-op, another before detach() is an IllegalStateException, and each attach() registers a
- * callback that never acts on a later registration's surface. A lost surface is rebuilt and a lost
- * device recreated once in their own render-thread messages, each only on the platform surface live
+ * attached, usable surface. Parking suspends frames until a usable resize, even with pending work.
+ * One holder is attached at a time. Attaching it again is a no-op, another before detach() is an
+ * IllegalStateException, and each attach() registers a callback bound to that registration.
+ * Surface loss gets one rebuild until presentation or a new platform surface. Device loss gets
+ * one recreation. Both run in their own render-thread messages, only on the platform surface live
  * when it was queued; every first-loss DEVICE_LOST is reported after its recreation is queued.
  * UNSUPPORTED (a missing Vulkan loader), a PANIC or a loss after the recreation (classified as it
  * arrives) is terminal: its status is reserved, then the process and every admitted session turn
@@ -176,10 +177,12 @@ internal class DefaultGraphicsSession(
     // none. A release posted for an outgoing surface names its generation, so one that runs after
     // a newer surface was acquired (a detach racing the next attach) leaves that surface alone.
     private var attachedGeneration: Int = 0
-    // Attached and resized without error: the only state a frame may run in, cleared on any loss.
+    // Only a successful, usable resize sets readiness. Loss, release and parking clear it.
     private var renderReady: Boolean = false
     private var surfaceWidth: Int = 0
     private var surfaceHeight: Int = 0
+    private val frameFlags = GraphicsAbi.IDLE_BIT or GraphicsAbi.PRESENTED_BIT or
+        GraphicsAbi.SUBMITTED_BIT or GraphicsAbi.PARKED_BIT
     private val statsBuf = LongArray(4)
     @Volatile private var surface: SurfaceHolder? = null
     // The platform surface's generation: a fresh number on each surfaceCreated, and 0 from the
@@ -219,6 +222,9 @@ internal class DefaultGraphicsSession(
             post {
                 if (handle == 0L || generation != liveSurface) return@post
                 surfaceRebuilt = false
+                // A lost generation may already have detached without clearing its last size.
+                surfaceWidth = 0
+                surfaceHeight = 0
                 // An overtaken detach can leave its outgoing surface attached; release it first.
                 if (attachedGeneration != 0) releaseSurface(attachedGeneration)
                 if (handle == 0L) return@post
@@ -267,10 +273,15 @@ internal class DefaultGraphicsSession(
         frameArmed = false
         if (!canRender()) return@FrameCallback
         val result = NativeGraphics.nativeFrame(handle, frameTimeNanos)
-        // Handle non-OK statuses BEFORE checking GraphicsAbi.IDLE_BIT so failures are never masked
-        // by idle; a lost surface or device queues its recovery and is never retried from here.
-        if (!handleStatus(result)) return@FrameCallback
-        surfaceRebuilt = false
+        // Strip only this call's flags. Unknown bits still reach fromCode and fail closed.
+        if (!handleStatus(result and frameFlags.inv())) return@FrameCallback
+        if ((result and GraphicsAbi.PARKED_BIT) != 0) {
+            // A submitted frame can still owe a redraw. Only a usable resize can re-arm it.
+            renderReady = false
+            return@FrameCallback
+        }
+        val submitted = (result and GraphicsAbi.SUBMITTED_BIT) != 0
+        if (!submitted && (result and GraphicsAbi.PRESENTED_BIT) != 0) surfaceRebuilt = false
         // The stats call is a native like the others: a failure or a PANIC stops this frame before
         // the stats are published and before the loop is re-armed.
         if (!handleStatus(NativeGraphics.nativeFrameStats(handle, statsBuf))) return@FrameCallback
@@ -280,7 +291,7 @@ internal class DefaultGraphicsSession(
             computeNs = statsBuf[2].takeIf { it > 0L },
             dropped = statsBuf[3].toInt(),
         )
-        if ((result and GraphicsAbi.IDLE_BIT) != 0) {
+        if (!submitted && (result and GraphicsAbi.IDLE_BIT) != 0) {
             // Idle: stop the loop; applyScene, play, or surfaceChanged (for a recreated swapchain)
             // re-arms it.
             return@FrameCallback
@@ -475,7 +486,7 @@ internal class DefaultGraphicsSession(
     // A failed acquisition names the generation it tried. For an attached surface, take the
     // generation that made the native call, even if a new surfaceCreated has changed liveSurface.
     private fun handleStatus(rawCode: Int, generation: Int = attachedGeneration): Boolean {
-        when (val status = GraphicsStatus.fromCode(rawCode and GraphicsAbi.IDLE_BIT.inv())) {
+        when (val status = GraphicsStatus.fromCode(rawCode)) {
             GraphicsStatus.OK -> return true
             GraphicsStatus.SURFACE_LOST -> {
                 renderReady = false
@@ -510,7 +521,8 @@ internal class DefaultGraphicsSession(
         close()
     }
 
-    private fun canRender(): Boolean = started && handle != 0L && renderReady
+    private fun canRender(): Boolean = started && !closed.get() && handle != 0L &&
+        surfaceAttached && attachedGeneration == liveSurface && renderReady
 
     private fun armFrameCallback() {
         if (frameArmed || !canRender()) return
@@ -518,16 +530,20 @@ internal class DefaultGraphicsSession(
         Choreographer.getInstance().postFrameCallback(frameCallback)
     }
 
-    // Resizes the attached surface to the platform's size; the session is ready to render only
-    // once that succeeded on a non-empty surface, and only then is a frame armed.
+    // Even positive platform dimensions can yield a zero Vulkan extent. Remove any outstanding
+    // request and keep the surface attached but unscheduled until a usable resize succeeds.
     private fun resizeSurface() {
         renderReady = false
+        if (frameArmed) {
+            frameArmed = false
+            Choreographer.getInstance().removeFrameCallback(frameCallback)
+        }
         if (handle == 0L || !surfaceAttached || surfaceWidth <= 0 || surfaceHeight <= 0) return
         val resized = NativeGraphics.nativeSurfaceChanged(handle, surfaceWidth, surfaceHeight)
-        if (handleStatus(resized)) {
-            renderReady = true
-            armFrameCallback()
-        }
+        if (!handleStatus(resized and GraphicsAbi.PARKED_BIT.inv())) return
+        if ((resized and GraphicsAbi.PARKED_BIT) != 0) return
+        renderReady = true
+        armFrameCallback()
     }
 
     // Releases the outgoing surface `generation` and the render state it carried, and returns at
@@ -616,8 +632,8 @@ internal class DefaultGraphicsSession(
             renderReady = false
             if (!handleStatus(NativeGraphics.nativeSurfaceDestroyed(handle), generation)) return
         }
-        // One rebuild until a frame succeeds or the platform hands over a new surface: a surface
-        // that stays lost waits for surfaceCreated instead of looping here.
+        // Only confirmed presentation or a new platform generation grants another rebuild.
+        // Submitted can precede a deferred loss, and Skipped has no presentation to confirm.
         if (surfaceRebuilt) return
         surfaceRebuilt = true
         attachSurface(generation)
@@ -783,7 +799,7 @@ public interface GraphicsSession {
 public enum class GraphicsStatus(public val code: Int) {
     /** The call succeeded. */
     OK(GraphicsAbi.STATUS_OK),
-    /** The surface is lost; the session rebuilds it. */
+    /** The session tries one rebuild until presentation or a new platform surface. */
     SURFACE_LOST(GraphicsAbi.STATUS_SURFACE_LOST),
     /** The device is lost; the session recreates it once. */
     DEVICE_LOST(GraphicsAbi.STATUS_DEVICE_LOST),
@@ -856,7 +872,9 @@ public data class FrameStats(
 [quick_check]
 check = """
 Is there exactly one HandlerThread and every native on it?
-Is the Choreographer callback re-armed only after a non-idle frame, on an attached, resized surface?
+Does a parked frame or resize prevent all scheduling until a usable, nonzero resize?
+Can only PRESENTED_BIT on OK or a new platform surface reset the one-rebuild limit?
+Are non-OK statuses handled first, with only the current call's known flags removed?
 Does UNSUPPORTED, a PANIC or a second device loss (classified as it arrives) set Unsupported, with
 the reason the process lock selected, for the process and in one assignment of the admitted
 sessions' shared availability, before its status is reported and before any teardown starts?

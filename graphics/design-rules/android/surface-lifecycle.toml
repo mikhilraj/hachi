@@ -20,19 +20,20 @@ description = """
 DefaultGraphicsSession owns one HandlerThread per session, the render thread. Every native but
 nativeApiVersion is called on it; the Rust side holds no thread, no runtime and no lock beyond the
 handle table's. Frames are driven by Choreographer.postFrameCallback on that thread and stop when
-nativeFrame reports idle; applyScene or play re-arms the callback. surfaceDestroyed posts to the
-render thread and waits on a latch, because the window must be released before the callback returns.
-The Kotlin side mirrors the table's events one for one.
+nativeFrame reports idle or parked. Only a usable resize wakes a parked target. surfaceDestroyed
+posts to the render thread and waits on a latch so the window is released before the callback
+returns. The Kotlin side mirrors the table's events one for one.
 """
 
 [lifecycle]
 surface_created = """\
-  SurfaceHolder.Callback.surfaceCreated posts nativeSurfaceCreated: the window is acquired, the \
-  VkSurfaceKHR and the swapchain are created, and the session invalidates the engine's surface"""
+  SurfaceHolder.Callback.surfaceCreated starts a fresh generation with no inherited size. \
+  nativeSurfaceCreated acquires the window, creates VkSurfaceKHR and, when the extent is usable, \
+  the swapchain. The session invalidates the engine's surface"""
 surface_changed = """\
-  surfaceChanged posts nativeSurfaceChanged(width, height): the swapchain is recreated with \
-  oldSwapchain and the current transform, and the session invalidates the engine's surface, so a \
-  recreated target of the same size and rotation still redraws instead of turning idle"""
+  On positive dimensions surfaceChanged posts nativeSurfaceChanged(width, height). A usable \
+  extent recreates the swapchain with oldSwapchain and the current transform. The session \
+  invalidates the engine's surface to force a redraw even at the same size and rotation"""
 surface_destroyed = """\
   surfaceDestroyed posts nativeSurfaceDestroyed and waits on a latch: vkDeviceWaitIdle, swapchain \
   and surface destroyed, window released, then the callback returns; one the platform dispatched \
@@ -43,7 +44,7 @@ pause = """\
   lifecycle ON_STOP removes the Choreographer callback; no frames run, and the device and \
   pipelines are kept"""
 resume = """\
-  lifecycle ON_START re-arms one frame; an out-of-date swapchain is recreated on the next acquire"""
+  lifecycle ON_START re-arms one frame if ready. The next acquire handles an outdated swapchain"""
 memory_pressure = """\
   onTrimMemory posts nativeTrimMemory: the session's holder forwards onTrimMemory(level) to \
   GraphicsSession.trimMemory(level), which posts it to the render thread; staging buffers and the \
@@ -72,9 +73,18 @@ handler = """\
   the thread's Handler posts every native call; a caller on another thread posts and waits, never \
   calls natively"""
 loop = """\
-  Choreographer.postFrameCallback drives nativeFrame; the callback is re-armed only after a \
-  non-idle status"""
-idle = "on an idle status the callback is not re-armed; applyScene or play re-arms it (D8)"
+  Choreographer.postFrameCallback drives nativeFrame. Handle failures first. Re-arm only after \
+  a non-idle OK on a usable target. SUBMITTED_BIT without PARKED_BIT requests the redraw or \
+  surfaces a deferred loss on the next call"""
+idle = "After idle, applyScene or play re-arms the callback only while ready (D8)"
+parking = """
+A nonpositive platform dimension or PARKED_BIT on nativeSurfaceChanged or nativeFrame clears
+renderReady and cancels any queued frame. Keep the surface attached. A positive requested size
+can still yield a zero effective extent. Neither start, play nor applyScene may schedule a frame
+while parked. Keep accepting updates and retain the redraw, including after SUBMITTED_BIT.
+Only a successful nonzero resize without PARKED_BIT restores readiness and schedules one frame
+if started. Parking never counts as idle, a loss or a presentation.
+"""
 latch = """\
   surfaceDestroyed waits on a CountDownLatch, and every close() caller off the render thread (a \
   second, concurrent one included) waits on the one teardown latch, so the caller returns only \
@@ -86,7 +96,7 @@ latch = """\
   thread, re-entering the running teardown, also returns only after nativeDestroy"""
 readiness = """\
   a frame runs, and play() or a re-arm schedules one, only on an attached surface that \
-  nativeSurfaceChanged resized without error; any surface loss, release or device recreation \
+  nativeSurfaceChanged resized to a usable extent. Any surface loss, release or device recreation \
   clears that readiness until the surface is attached and resized again"""
 generation = """\
   each surfaceCreated starts a new surface generation and surfaceDestroyed, detach or close clears \
@@ -107,6 +117,12 @@ surface_recovery = """\
   state. Require the captured generation to be live and, before nativeSurfaceDestroyed or any \
   change to an attached surface, equal to attachedGeneration. A failed acquisition with no \
   attachment can still retry once. A replacement keeps its own recovery and render state"""
+rebuild_limit = """
+Rebuild at most once until OK with PRESENTED_BIT or a new platform surfaceCreated generation.
+Plain OK, idle, Skipped, SUBMITTED_BIT, parking, resize and device recreation never reset
+surfaceRebuilt. Another loss before presentation releases the failed attachment and waits for
+the next platform surface, even when the loss follows a successful submission.
+"""
 no_rust_thread = """\
   The Rust side spawns no thread and starts no runtime; it asserts the calling thread in a debug \
   build"""
@@ -131,6 +147,13 @@ jvm_test = """\
   surfaceDestroyed, a recovery overtaken by a newer acquisition and resize, a surfaceDestroyed \
   dispatched before close() cleared its registration while the render thread was busy, and a \
   close() a failure collector makes on the render thread during the teardown"""
+progress_test = """
+Drive loss, rebuild, Submitted, loss and assert one rebuild. Repeat with Skipped and idle.
+Confirmed presentation or a new platform generation permits one more rebuild. Test parking on
+resize with positive input, on Skipped and after submission. No callback survives or is scheduled
+by an update, play or resume until a usable same-size resize redraws without replaying work.
+Check flagged errors before scheduling and unknown bits as PANIC.
+"""
 check = """\
   cargo xtask check and Kotlin lint/tests reject a second HandlerThread per session, and a Rust \
   debug build asserts the calling render thread on every registered native"""
@@ -138,7 +161,8 @@ check = """\
 [quick_check]
 check = """
 - Is there exactly one HandlerThread per session, with every native on it?
-- Is the Choreographer callback re-armed only after a non-idle frame?
+- Does parking stop the loop even on applyScene, play or start until a usable resize?
+- Does a deferred loss after Submitted get reported without granting another rebuild?
 - Does surfaceDestroyed wait on a latch until the window is released, also when detach() or
   close() took its registration away first?
 - Does a pause remove the callback and keep the device?
@@ -183,6 +207,8 @@ private fun callbackFor(owner: SurfaceHolder, number: Int) = object : SurfaceHol
         post {
             if (handle == 0L || generation != liveSurface) return@post
             surfaceRebuilt = false
+            surfaceWidth = 0
+            surfaceHeight = 0
             // An overtaken detach can leave its outgoing surface attached; release it first.
             if (attachedGeneration != 0) releaseSurface(attachedGeneration)
             if (handle == 0L) return@post
@@ -203,7 +229,7 @@ private fun callbackFor(owner: SurfaceHolder, number: Int) = object : SurfaceHol
             if (generation == 0 || generation != liveSurface) return@post // a stale size
             surfaceWidth = width
             surfaceHeight = height
-            resizeSurface() // renderReady only once nativeSurfaceChanged succeeded; then re-armed
+            resizeSurface() // only an unparked, successful nonzero resize restores renderReady
         }
     }
 
@@ -254,10 +280,10 @@ read_first = [
 do = [
   "post every native call to the session's one render thread",
   "wait on a latch in surfaceDestroyed",
-  "re-arm the Choreographer callback only after a non-idle frame",
+  "re-arm after a frame only on a non-idle OK with a usable target",
 ]
 never = [
   "call a native from the main thread or a second thread",
-  "keep requesting frames while idle",
+  "keep requesting frames while idle or parked",
   "spawn a Rust thread or store a Kotlin callback in Rust",
 ]

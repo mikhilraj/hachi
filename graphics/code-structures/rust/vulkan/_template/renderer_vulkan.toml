@@ -70,7 +70,9 @@ Properties:
 - instance and device: the Vulkan instance, owning the loader, and the logical device.
 - swapchain: the presentation target, None while detached, parked or waiting for recovery.
 - wanted_size: the latest size supplied by the host, also used for internal recreation.
-- deferred_loss: a post-submit loss to report before the next acquisition.
+- deferred_loss: a pending surface loss or a terminal device loss.
+- recorder: the command recorder with the session's resolved pipelines and layouts.
+- buffers.delivered: buffer and texture changes staged since the last submission.
 - sync, allocator, cache and shaders: the frame fences and semaphores, the buffer allocator, the
   pipeline cache and the committed SPIR-V.
 - buffers: the frame's held GPU resources (FrameBuffers), written by the allocator's upload
@@ -104,6 +106,7 @@ Related_tickets: N/A
 pub struct VulkanRenderer {
     frame_stats: FrameStats,
     shaders: ShaderTable,
+    recorder: CommandRecorder,
     cache: PipelineCache,
     allocator: Allocator,
     buffers: FrameBuffers,
@@ -129,6 +132,18 @@ pub struct VulkanConfig {
 pub use crate::vk::surface::NativeWindowHandle;
 
 impl VulkanRenderer {
+    /// Only an absent target with no loss to deliver may suspend the frame callback.
+    pub fn is_parked(&self) -> bool {
+        self.swapchain.is_none() && self.deferred_loss.is_none()
+    }
+
+    fn check_device(&self) -> Result<(), VulkanError> {
+        if self.deferred_loss == Some(FrameStatus::DeviceLost) {
+            return Err(VulkanError::Device);
+        }
+        Ok(())
+    }
+
     /// Keep the old owner alive through creation. Swapchain::create returns Ok(None) for a
     /// parked surface. A failed create must never leave a retired oldSwapchain acquirable.
     fn recreate(&mut self) -> Result<(), VulkanError> {
@@ -162,8 +177,10 @@ impl VulkanRenderer {
 
 impl Renderer for VulkanRenderer {
     type Error = VulkanError;
+    // The device caches these limits at creation. No driver call is needed after loss.
     fn capabilities(&self) -> RendererCaps { self.device.caps() }
     fn resize(&mut self, size: SurfaceSize) -> Result<(), Self::Error> {
+        self.check_device()?;
         self.wanted_size = size;
         self.recreate()
     }
@@ -175,33 +192,55 @@ impl Renderer for VulkanRenderer {
         if self.deferred_loss.is_some() {
             return Ok(());
         }
-        // The whole frame is checked before any retained buffer is written, exactly as the
-        // render and headless compute entries do: the work, the draws, the delta's actual
-        // payload bytes, the complete prospective held state that delta produces, and the
-        // session budget over it and the readback staging. The allocator's upload sink runs
-        // only after every check passes, so a rejected frame mutates no held entry.
-        frame.work.check(self.device.caps()).map_err(|_| VulkanError::Work)?;
-        frame.draw_list.check(frame.work).map_err(|_| VulkanError::Work)?;
-        frame.resources.check(frame.work, frame.draw_list, self.device.caps())
-            .map_err(|_| VulkanError::Work)?;
-        let plan = self.allocator.check_prospective(
-            &self.buffers, &frame.resources, frame.work, frame.draw_list,
-        )?;
-        self.allocator.upload(&mut self.buffers, &frame.resources, plan)
+        let caps = self.capabilities();
+        let (work, draw, delta) = (frame.work, frame.draw_list, frame.resources);
+        work.check(caps).map_err(|_| VulkanError::Work)?;
+        draw.check(work).map_err(|_| VulkanError::Work)?;
+        delta.check(work, draw, caps).map_err(|_| VulkanError::Work)?;
+
+        // Validate the complete frame, then plan and stage only the two unseen suffixes.
+        let delivered = &self.buffers.delivered;
+        let pending = ResourceDelta {
+            buffers: delta.buffers.strip_prefix(delivered.buffers.as_slice())
+                .unwrap_or(delta.buffers),
+            textures: delta.textures.strip_prefix(delivered.textures.as_slice())
+                .unwrap_or(delta.textures),
+            pipelines: delta.pipelines,
+        };
+        let plan = self.allocator.check_prospective(&self.buffers, &pending, work, draw)?;
+        let ready = self.recorder.prospective_pipelines(&self.cache, &self.shaders, frame)?;
+        // Publish only a fully bound batch. A failed attempt leaves both prefixes intact.
+        self.allocator.upload(&mut self.buffers, plan)?;
+        self.recorder.pipelines = ready;
+        let delivered = &mut self.buffers.delivered;
+        delivered.buffers.truncate(delta.buffers.len() - pending.buffers.len());
+        delivered.buffers.extend_from_slice(pending.buffers);
+        delivered.textures.truncate(delta.textures.len() - pending.textures.len());
+        delivered.textures.extend_from_slice(pending.textures);
+        Ok(())
     }
     fn render(&mut self, frame: &FrameOutput<'_>) -> Result<FrameStatus, Self::Error> {
-        if let Some(loss) = self.deferred_loss.take() {
+        if let Some(loss) = self.deferred_loss {
+            if loss == FrameStatus::SurfaceLost {
+                self.deferred_loss = None;
+            }
             return Ok(loss);
         }
         if self.swapchain.is_none() {
             return Ok(FrameStatus::Skipped);
         }
-        self.render_frame(frame)
+        let status = self.render_frame(frame)?;
+        if status == FrameStatus::DeviceLost {
+            self.deferred_loss = Some(status);
+        }
+        Ok(status)
     }
     fn compute(&mut self, work: &WorkList) -> Result<(), Self::Error> {
+        self.check_device()?;
         self.dispatch_headless(work)
     }
     fn poll_readback(&mut self, id: BufferId) -> Result<Option<Vec<u8>>, Self::Error> {
+        self.check_device()?;
         self.allocator.poll(id)
     }
     fn frame_stats(&self) -> FrameStats { self.frame_stats }
@@ -320,6 +359,9 @@ check = """
 Is ash named only in this crate and only under src/vk/?
 Is the public API only VulkanRenderer, VulkanConfig and NativeWindowHandle?
 Is from_raw the one pub unsafe fn with a # Safety section?
+Do rejected plans leave both delivery prefixes and the published pipelines untouched?
+Does a deferred device loss block resize, dispatch and polling without hiding its status?
+Does parking preserve the redraw without suspending delivery of a pending loss?
 """
 
 [agent_instructions]

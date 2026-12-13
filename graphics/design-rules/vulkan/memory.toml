@@ -18,22 +18,24 @@ version = "1.0.0"
 name = """\
   One small in-crate allocator, a per-frame upload ring, and a pipeline cache keyed by the device"""
 description = """
-There is no third-party GPU allocator at launch. memory.rs owns one device-local
-block per resource class (including storage buffers and sampled images), one host-visible
-coherent ring buffer of MAX_FRAME_UPLOAD_BYTES per frame
-slot for uploads and uniforms, and host-visible cached memory for readbacks. pipeline.rs creates one
+The in-crate memory.rs allocator owns device-local blocks by resource class and memory type,
+one host-visible coherent ring of MAX_FRAME_UPLOAD_BYTES per frame slot for uploads and uniforms,
+and host-visible cached memory for readbacks. pipeline.rs creates one
 VkPipeline per PipelineKind from the committed SPIR-V, through a VkPipelineCache persisted in the
 app's cacheDir and discarded when its header's vendor id, device id or pipeline-cache UUID differs.
 """
 
 [allocator]
-blocks = """\
-  one device-local block per resource class, sized from the actual memory requirements of the \
-  work buffers, draw data and uploaded textures. A block grows only when a frame needs more"""
+blocks = """
+Reuse aligned gaps within each compatible class and memory type. Pack growth into a new block
+for that class and type, keeping every bound block fixed. Bind each planned handle at its exact
+offset. Allocate precisely the planned capacity, with no unpriced rounding or growth factor.
+Rings, render attachments and readbacks each use a dedicated block at offset zero.
+"""
 suballocation = """\
   a resource gets a range inside its class's block; the allocator's AllocationTable records it \
   under a ResourceId it issues from a free slot (slot plus generation, never zero), and the same \
-  id releases it when the resource changes; a stale id is VulkanError::StaleResource"""
+  id releases it after its last use. A stale id is VulkanError::StaleResource"""
 upload_ring = """\
   one host-visible coherent ring of MAX_FRAME_UPLOAD_BYTES per frame slot; upload and uniform \
   writes go through it and are ordered by the frame's fence. The ring carries both: every upload \
@@ -53,19 +55,36 @@ limits = """\
   a resource over RendererCaps.max_storage_buffer_bytes is split or rejected before the \
   allocation, never guessed"""
 accounting = """
-Before upload, query vkGetImageMemoryRequirements and vkGetBufferMemoryRequirements for the
-unbound handles. Subtract only the exact live allocation ranges replaced, once per id. Add the
-sizes required by new buffers, the last complete image per changed TextureId and all incoming
-readback staging to the remaining live total with checked arithmetic. Reject an overflow or a
-total above MAX_SESSION_BYTES before any bind, release, slot change or write. Outstanding copies
-and unchanged resources remain charged. At commit, wait for all uses of the replaced resources,
-release them before taking the new ranges and bind the planned handles with the required alignment
-and memory type. Keep each returned ResourceId with its buffer or texture. An androidTest asserts
-the GPU-memory bound of performance-budgets.toml.
+Start every plan with a snapshot of all live VkDeviceMemory blocks and occupied ranges.
+Query the unbound handles for size, alignment and memory type bits. Reserve aligned contiguous
+ranges in the snapshot, charging new block capacities including padding. Keep fragmentation,
+unused tails, old and intermediate versions, persistent vertex and index buffers, all rings,
+attachments and outstanding readbacks charged in full. Include every incoming staging block
+at its actual requirements.size. Use this same accounting for setup, resize, uploads and
+headless work. Reject overflow or a peak above MAX_SESSION_BYTES before allocating backing
+memory, binding, releasing, changing slots or writing. Releasing a range leaves the full block
+charged until vkFreeMemory. The memory gate measures that physical peak.
 """
-trim = """\
-  nativeTrimMemory frees the staging ring's unused tail and the pipeline cache's in-memory copy; \
-  it never frees a live resource"""
+replacement = """
+Both transfer usages are required on every held buffer. Process changes in queue order. On
+size or usage replacement copy min(old.size, new.size), zero the new tail and then apply the
+partial write at its offset. A zero size retires the old version without creating a buffer.
+Record the transfers in the frame submission before jobs and draws, with visibility between
+copies and before each consumer. Protect every source and intermediate version until the
+submission fence signals. Only then destroy the old handles and release their ranges.
+"""
+retry = """
+Validate the full delta. Match delivered buffer and texture prefixes independently by value.
+Plan and stage only their suffixes, keeping the last complete image per changed texture id.
+Keep the same slot across unsubmitted attempts. Stage payloads down from the ring end, leaving
+the beginning for uniform slots. Preserve previous staging, copies and prefixes on any failure.
+Publish a batch atomically after all binds and staging succeed. Clear delivery on queue submit
+before present, even without readbacks. A failed present still consumes those changes once.
+"""
+trim = """
+Free empty blocks and the pipeline cache's in-memory copy. Never reclaim a live handle, a
+pending transfer or part of an allocated block.
+"""
 
 [pipelines]
 one_per_kind = """\
@@ -78,8 +97,8 @@ cache = """\
   a VkPipelineCache loaded from cacheDir at nativeCreate and written back on nativeDestroy; a \
   header mismatch (vendor id, device id or pipeline-cache UUID) discards it and starts empty"""
 creation = """\
-  pipelines are created at session start, lazily on the first use of a kind, never in the frame \
-  loop"""
+  create first-use pipelines during upload preflight through the session cache and publish \
+  them together only after upload succeeds. Never create a pipeline in render()"""
 states = """\
   the graphics pipeline fixes the vertex layout, the SRGB attachment format, the 4x MSAA state and \
   the blend state; a second pipeline for one kind is a violation"""
@@ -103,37 +122,54 @@ check = """
 - Is the upload ring MAX_FRAME_UPLOAD_BYTES per frame slot and host-visible coherent?
 - Is there one pipeline per PipelineKind, created lazily and never in the frame loop?
 - Is the pipeline cache persisted in cacheDir and discarded on a header mismatch?
-- Does the budget include padded texture, buffer and staging requirements before any change?
+- Does preflight charge whole backing blocks, including holes, concurrent growth and staging?
+- Does each replacement copy its overlap before applying patches, with sources kept to the fence?
+- Are both delivered prefixes retained on skips and retired once on submit?
 """
 
 [example]
 code = '''
-// Allocator::upload consumes the validated plan. Wait before removing views, handles or
-// held entries. Return every replaced range before taking the first new one.
-self.wait_for_uses(&plan.retire)?;
-for id in plan.retire {
-    let class = self.destroy_held(buffers, id);
-    let range = self.table.release(id)?;
-    self.return_range(class, range);
+// vk/memory.rs, Allocator::upload. The private batch owns new blocks and handles until
+// commit. Dropping it on error unwinds new binds and discards only the suffix ring writes.
+if plan.buffers.is_empty() && plan.textures.is_empty() && plan.draw.is_empty() {
+    return Ok(());
 }
-for (desc, resource) in plan.buffers {
-    let req = resource.requirements;
-    let mut block = self.device_local(resource.class, req.size, req.memory_type_bits)?;
-    let range = block.suballocate(req.size, req.alignment)?;
-    let allocation = resource.account_at(&mut self.table, range.start)?;
-    let buffer = self.bind_buffer(resource, allocation)?;
-    buffers.by_id.push(HeldBuffer {
-        id: desc.id, buffer, allocation, size: desc.size, usage: desc.usage,
-    });
+let mut next = buffers.clone();
+let mut batch = self.begin_upload(&plan.table.blocks[self.table.blocks.len()..])?;
+for (capacity, (allocation, resource)) in plan.draw {
+    let slot = match resource.class {
+        ResourceClass::Vertex => &mut next.vertices,
+        ResourceClass::Index => &mut next.indices,
+        _ => return Err(VulkanError::StaleResource),
+    };
+    let buffer = batch.bind_buffer(resource, allocation, plan.table.binding(allocation)?)?;
+    if let Some(old) = slot.replace(DrawBuffer { buffer, allocation, capacity }) {
+        next.retired.push(old.allocation);
+    }
 }
-for (change, image) in plan.textures {
-    let req = image.requirements;
-    let mut block = self.device_local(ResourceClass::Texture, req.size, req.memory_type_bits)?;
-    let range = block.suballocate(req.size, req.alignment)?;
-    let allocation = image.account_at(&mut self.table, range.start)?;
-    let view = self.bind_and_upload_texture(image, allocation, change)?;
-    buffers.textures.push(HeldTexture { id: change.id, view, allocation });
+for (change, reservation) in plan.buffers {
+    let replacement = match reservation {
+        Some((allocation, resource)) => {
+            let binding = plan.table.binding(allocation)?;
+            let buffer = batch.bind_buffer(resource, allocation, binding)?;
+            let BufferDesc { id, size, usage } = change.desc;
+            Some(HeldBuffer { id, buffer, allocation, size, usage })
+        }
+        None => None,
+    };
+    let offset = batch.stage_bytes(&change.bytes)?;
+    next.stage_buffer(change, replacement, offset)?;
 }
+for (change, (allocation, image)) in plan.textures {
+    let binding = plan.table.binding(allocation)?;
+    let view = batch.bind_and_stage_texture(image, allocation, binding, change)?;
+    if let Some(index) = next.textures.iter().position(|held| held.id == change.id) {
+        next.retired.push(next.textures.swap_remove(index).allocation);
+    }
+    next.textures.push(HeldTexture { id: change.id, view, allocation });
+}
+self.commit(batch, plan.table);
+*buffers = next;
 
 // pipeline.rs: the cache is device-specific and discarded on any header change.
 let cache = PipelineCache::load_or_empty(

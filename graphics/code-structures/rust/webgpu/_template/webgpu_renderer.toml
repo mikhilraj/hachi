@@ -121,11 +121,11 @@ impl WebGpuRenderer {
             .await
             .map_err(|_| WebGpuError::Device)?;
         let lost = DeviceLoss::watch(&device, on_device_lost);
+        let caps = device_caps(&device);
         let canvas = match canvas {
-            Some(canvas) => Some(Canvas::configure(&gpu, &device, canvas)?),
+            Some(canvas) => Some(Canvas::configure(&gpu, &device, canvas, caps)?),
             None => None,
         };
-        let caps = device_caps(&device);
         Ok(Self {
             device,
             canvas,
@@ -161,13 +161,16 @@ impl WebGpuRenderer {
         Ok(())
     }
 
-    /// A resize destroys the old attachments before creating the new ones.
+    /// Check the edge limit and session budget before a resize releases the old attachments.
     fn check_target(
         &self,
         live: u64,
         surface: Option<SurfaceSize>,
     ) -> Result<u64, WebGpuError> {
-        let target = surface.map(Canvas::target_bytes).transpose()?.unwrap_or(0);
+        let target = surface
+            .map(|size| Canvas::target_bytes(size, self.caps))
+            .transpose()?
+            .unwrap_or(0);
         live.checked_add(self.readbacks.staged_bytes()?)
             .and_then(|bytes| bytes.checked_add(target))
             .filter(|&bytes| bytes <= MAX_SESSION_BYTES)
@@ -224,7 +227,7 @@ impl Renderer for WebGpuRenderer {
     fn resize(&mut self, size: SurfaceSize) -> Result<(), Self::Error> {
         self.check_target(self.buffers.held_bytes()?, Some(size))?;
         let canvas = self.canvas.as_mut().ok_or(WebGpuError::Canvas)?;
-        canvas.resize(&self.device, size)
+        canvas.apply_size(&self.device, size)
     }
 
     fn surface_size(&self) -> Option<SurfaceSize> {
@@ -367,10 +370,11 @@ impl Canvas {
         gpu: &web_sys::Gpu,
         device: &web_sys::GpuDevice,
         canvas: web_sys::OffscreenCanvas,
+        caps: RendererCaps,
     ) -> Result<Self, WebGpuError> {
         let rotation = SurfaceRotation::Identity;
         let size = SurfaceSize { width: canvas.width(), height: canvas.height(), rotation };
-        Self::target_bytes(size)?;
+        Self::target_bytes(size, caps)?;
         let raw_context = canvas
             .get_context("webgpu")
             .map_err(|_| WebGpuError::Canvas)?
@@ -393,12 +397,16 @@ impl Canvas {
         config.set_view_formats(&[srgb_view]);
         context.configure(&config).map_err(|_| WebGpuError::Canvas)?;
         let mut configured = Self { canvas, context, format, msaa: None };
-        configured.resize(device, size)?;
+        configured.apply_size(device, size)?;
         Ok(configured)
     }
 
-    /// The four-byte colour samples and the single resolved canvas image.
-    pub(crate) fn target_bytes(size: SurfaceSize) -> Result<u64, WebGpuError> {
+    /// Check each edge even when the other is zero, then budget the four-byte colour
+    /// samples and the single resolved canvas image.
+    pub(super) fn target_bytes(size: SurfaceSize, caps: RendererCaps) -> Result<u64, WebGpuError> {
+        if size.width.max(size.height) > caps.max_texture_size {
+            return Err(WebGpuError::Canvas);
+        }
         u64::from(size.width)
             .checked_mul(u64::from(size.height))
             .and_then(|pixels| pixels.checked_mul(4 * (u64::from(MSAA_SAMPLES) + 1)))
@@ -411,11 +419,11 @@ impl Canvas {
         self.format
     }
 
-    /// Resizes the canvas's drawing buffer to the host's physical pixels and recreates the MSAA
-    /// texture at that size; a zero-sized surface keeps no MSAA texture. The worker calls
+    /// Applies a size already checked by target_bytes. A zero-sized surface keeps no MSAA
+    /// texture. Otherwise recreate it at the new size. The worker calls
     /// Engine::invalidate_surface after a configure or resize that rebuilt the target, so a
     /// recreated canvas of identical dimensions is redrawn rather than skipped as idle.
-    pub fn resize(
+    pub(super) fn apply_size(
         &mut self,
         device: &web_sys::GpuDevice,
         size: SurfaceSize,
@@ -698,8 +706,8 @@ impl Pipelines {
                     if count == 0 {
                         continue;
                     }
-                    pass.set_vertex_buffer(0, buffers.vertices.as_ref());
-                    let indices = buffers.indices.as_ref().ok_or(WebGpuError::Buffer)?;
+                    let (vertices, indices) = buffers.draw_buffers()?;
+                    pass.set_vertex_buffer(0, Some(vertices));
                     pass.set_index_buffer(indices, GpuIndexFormat::Uint32);
                     pass.draw_indexed_with_instance_count_and_first_index(count, 1, range.start);
                 }
@@ -784,13 +792,26 @@ pub struct FrameBuffers {
     by_id: Vec<Allocated>,
     textures: Vec<(TextureId, web_sys::GpuTexture, web_sys::GpuTextureView)>,
     pub(crate) sampler: Option<web_sys::GpuSampler>,
-    pub(crate) vertices: Option<web_sys::GpuBuffer>,
-    pub(crate) indices: Option<web_sys::GpuBuffer>,
-    uniforms: Option<web_sys::GpuBuffer>,
+    vertices: Option<SizedBuffer>,
+    indices: Option<SizedBuffer>,
+    uniforms: Option<SizedBuffer>,
     staged: Vec<StagedCopy>,
     retired_textures: Vec<web_sys::GpuTexture>,
     uploaded: Vec<BufferChange>,
     uploaded_textures: Vec<TextureChange>,
+}
+
+/// A persistent frame buffer or a staged copy source. Retain the allocation's full byte
+/// count even when only a prefix of it will be copied after a shrink.
+struct SizedBuffer {
+    buffer: web_sys::GpuBuffer,
+    bytes: u64,
+}
+
+impl SizedBuffer {
+    fn new(buffer: web_sys::GpuBuffer, size: u32) -> Self {
+        Self { buffer, bytes: u64::from(size) }
+    }
 }
 
 /// One BufferId's GPU buffer with the size and the logical usage it was created with, both fixed
@@ -828,7 +849,7 @@ impl Allocated {
 /// submit, from that write's own staging buffer. Its source stays alive until the
 /// encoder recording it is submitted, so a replaced buffer outlives every copy that reads it.
 struct StagedCopy {
-    source: web_sys::GpuBuffer,
+    source: SizedBuffer,
     target: web_sys::GpuBuffer,
     offset: u32,
     size: u32,
@@ -911,7 +932,8 @@ impl FrameBuffers {
         if let Some(stale) = held {
             let old = self.by_id.swap_remove(stale);
             let (size, target) = (old.size.min(next.size), next.buffer.clone());
-            let kept = StagedCopy { source: old.buffer, target, offset: 0, size };
+            let source = SizedBuffer::new(old.buffer, old.size);
+            let kept = StagedCopy { source, target, offset: 0, size };
             self.staged.push(kept);
             next.staged = true;
         }
@@ -943,6 +965,7 @@ impl FrameBuffers {
             return Err(WebGpuError::Buffer);
         }
         let target = self.by_id[index].buffer.clone();
+        let source = SizedBuffer::new(source, size);
         self.staged.push(StagedCopy { source, target, offset, size });
         Ok(())
     }
@@ -957,7 +980,7 @@ impl FrameBuffers {
         for copy in self.staged.iter().filter(|copy| copy.size > 0) {
             encoder
                 .copy_buffer_to_buffer_with_u32_and_u32_and_u32(
-                    &copy.source,
+                    &copy.source.buffer,
                     0,
                     &copy.target,
                     copy.offset,
@@ -972,7 +995,7 @@ impl FrameBuffers {
     /// delivered changes. Subsequent buffer writes can use the queue again.
     pub(crate) fn retire_staged(&mut self) {
         for copy in self.staged.drain(..) {
-            copy.source.destroy();
+            copy.source.buffer.destroy();
         }
         for held in &mut self.by_id {
             held.staged = false;
@@ -1091,12 +1114,7 @@ impl FrameBuffers {
         self.check_prospective(work, draw, &[], &[])
     }
 
-    /// Each buffer is created with a u32 byte count, represented exactly by GPUBuffer.size.
-    /// A staged source can be much larger than its copy range after a shrink.
-    fn buffer_bytes(buffer: &web_sys::GpuBuffer) -> u64 {
-        buffer.size() as u64
-    }
-
+    /// Account for full allocation lengths, including retained capacity and copy sources.
     pub(crate) fn held_bytes(&self) -> Result<u64, WebGpuError> {
         let persistent = [&self.uniforms, &self.vertices, &self.indices];
         let sources = self.staged.iter().map(|copy| &copy.source);
@@ -1105,7 +1123,7 @@ impl FrameBuffers {
             total = total.checked_add(u64::from(held.size)).ok_or(WebGpuError::Buffer)?;
         }
         for buffer in sources.chain(persistent.into_iter().flatten()) {
-            total = total.checked_add(Self::buffer_bytes(buffer)).ok_or(WebGpuError::Buffer)?;
+            total = total.checked_add(buffer.bytes).ok_or(WebGpuError::Buffer)?;
         }
         let current = self.textures.iter().map(|(_, texture, _)| texture);
         for texture in current.chain(&self.retired_textures) {
@@ -1122,12 +1140,12 @@ impl FrameBuffers {
         work: &WorkList,
         draw: Option<&DrawList>,
     ) -> Result<u64, WebGpuError> {
-        let growth = |slot: &Option<web_sys::GpuBuffer>, count: usize, stride: usize| {
+        let growth = |slot: &Option<SizedBuffer>, count: usize, stride: usize| {
             let bytes = count
                 .checked_mul(stride)
                 .and_then(|n| u64::try_from(n).ok())
                 .ok_or(WebGpuError::Buffer)?;
-            let held = slot.as_ref().map_or(0, Self::buffer_bytes);
+            let held = slot.as_ref().map_or(0, |buffer| buffer.bytes);
             Ok::<_, WebGpuError>(bytes.max(WORD_BYTES).saturating_sub(held))
         };
         let draws = draw.map_or(0, |list| list.commands.len());
@@ -1231,6 +1249,15 @@ impl FrameBuffers {
         self.sized(id).map(|(buffer, _)| buffer)
     }
 
+    /// The vertex and index allocations for a nonempty indexed draw.
+    pub(crate) fn draw_buffers(
+        &self,
+    ) -> Result<(&web_sys::GpuBuffer, &web_sys::GpuBuffer), WebGpuError> {
+        let vertices = self.vertices.as_ref().ok_or(WebGpuError::Buffer)?;
+        let indices = self.indices.as_ref().ok_or(WebGpuError::Buffer)?;
+        Ok((&vertices.buffer, &indices.buffer))
+    }
+
     fn sized(&self, id: BufferId) -> Result<(&web_sys::GpuBuffer, u32), WebGpuError> {
         self.by_id
             .iter()
@@ -1247,7 +1274,7 @@ impl FrameBuffers {
             .checked_mul(UNIFORM_SLOT_BYTES)
             .and_then(|offset| u32::try_from(offset).ok())
             .ok_or(WebGpuError::Buffer)?;
-        let binding = GpuBufferBinding::new(uniforms);
+        let binding = GpuBufferBinding::new(&uniforms.buffer);
         binding.set_offset(offset);
         binding.set_size(UNIFORM_BLOCK_BYTES);
         Ok(binding)
@@ -1257,23 +1284,25 @@ impl FrameBuffers {
 /// Writes `bytes` into the buffer, first replacing it with a large enough one of `usage`.
 fn refill(
     device: &web_sys::GpuDevice,
-    slot: &mut Option<web_sys::GpuBuffer>,
+    slot: &mut Option<SizedBuffer>,
     usage: u32,
     bytes: &[u8],
 ) -> Result<(), WebGpuError> {
-    let needed = u32::try_from(bytes.len().next_multiple_of(4)).map_err(|_| WebGpuError::Buffer)?;
-    let fits = slot.as_ref().is_some_and(|buffer| buffer.size() >= f64::from(needed));
+    let needed = bytes.len().checked_next_multiple_of(4).ok_or(WebGpuError::Buffer)?;
+    let needed = u32::try_from(needed.max(4)).map_err(|_| WebGpuError::Buffer)?;
+    let fits = slot.as_ref().is_some_and(|buffer| buffer.bytes >= u64::from(needed));
     if !fits {
         if let Some(stale) = slot.take() {
-            stale.destroy();
+            stale.buffer.destroy();
         }
-        let descriptor = GpuBufferDescriptor::new(needed.max(4), usage);
-        *slot = Some(device.create_buffer(&descriptor).map_err(|_| WebGpuError::Buffer)?);
+        let descriptor = GpuBufferDescriptor::new(needed, usage);
+        let buffer = device.create_buffer(&descriptor).map_err(|_| WebGpuError::Buffer)?;
+        *slot = Some(SizedBuffer::new(buffer, needed));
     }
-    let buffer = slot.as_ref().ok_or(WebGpuError::Buffer)?;
+    let allocation = slot.as_ref().ok_or(WebGpuError::Buffer)?;
     device
         .queue()
-        .write_buffer_with_u32_and_u8_slice(buffer, 0, bytes)
+        .write_buffer_with_u32_and_u8_slice(&allocation.buffer, 0, bytes)
         .map_err(|_| WebGpuError::Buffer)
 }
 
@@ -1465,12 +1494,13 @@ pub enum WebGpuError {
 check = """
 Does the renderer run only in the worker, presenting on an OffscreenCanvas only when it has one?
 Is the view sRGB with premultiplied alpha?
+Do creation and resize check both canvas edges against max_texture_size before any mutation?
 Is there one encoder and one submit per frame, with compute passes before the encoded draws?
 Does every draw set its own scissor, vertex source and declared bindings?
 Does upload resolve the prospective buffers, textures and pipelines before writing anything?
 Does encoding check the held state, including logical READBACK usage, even for headless compute?
 Does the session peak include old and new resources, staged writes, persistent frame buffers,
-the target and outstanding and incoming readbacks?
+the target and outstanding and incoming readbacks, counting each source's full integer size?
 Is a buffer recreated when its size or usage differs from the declaration, keeping the old bytes
 the new size covers through copies the next frame's encoder records first, with no submit of its
 own and the old buffer kept until that submit?

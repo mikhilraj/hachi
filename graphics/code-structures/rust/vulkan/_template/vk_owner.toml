@@ -442,7 +442,7 @@ supporting_types_example = '''
 # Vulkan owner support types
 Purpose:
 The owners and small types the Vulkan files share: ResourceClass, ResourceId and AllocationTable for
-the in-crate allocator; SampleCount and Blend for the fixed pipeline state; GraphicsPipeline with
+the in-crate allocator; SampleCount and Blend for the fixed pipeline state; Pipeline with
 the builder that creates the one pipeline per kind (barriers use `vk::AccessFlags` directly); and
 DebugMessenger, the debug build's persistent VK_EXT_debug_utils messenger. They stay inside the
 renderer crate; an ash handle never appears in the public API.
@@ -453,7 +453,7 @@ Properties:
 - `AllocationTable`: the slot table that issues, accounts and releases every ResourceId
 - `SampleCount`: one or four samples per pixel
 - `Blend`: the premultiplied source and destination factors
-- `GraphicsPipeline`: one kind's created VkPipeline, and the builder that creates it from its parts
+- `Pipeline`: one kind's created VkPipeline, and the builder that creates it from its parts
 - `DebugMessenger`: the VkDebugUtilsMessengerEXT kept for the instance's lifetime
 
 Invariants:
@@ -466,13 +466,13 @@ Send (required by AndroidSessionPort: SessionPort + Send for SessionTable), not 
 is called exclusively from the binding's one render thread.
 
 Lifetime & Teardown:
-Every resource is accounted until release; GraphicsPipeline is created lazily and destroyed by its
+Every resource is accounted until release; Pipeline is created lazily and destroyed by its
 owner after the device idles; DebugMessenger lives for the instance's lifetime.
 
 GPU Synchronisation:
 - no barrier is recorded here; vk/commands.rs derives every barrier from the frame's work
-- AllocationTable's account and release change its slots and live bytes, but only as host
-  bookkeeping on the render thread, so no fence guards it; each frame's fence orders the memory
+- AllocationTable plans on a private copy on the render thread. The submission fence protects
+  every copy source and destination until the allocator may reclaim its range.
 
 Created_on: 28th-Oct-2026
 Created_by: Rusty
@@ -484,7 +484,7 @@ Domain_expert: Product Owner
 Related_tickets: N/A
 */
 // graphics/crates/vulkan/infrastructure/src/vk/memory.rs
-/// The resource class of one device-local allocator block.
+/// The resource class of one allocator block.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResourceClass {
     /// Compute inputs and outputs.
@@ -497,6 +497,10 @@ pub enum ResourceClass {
     Index,
     /// Device-local sampled images.
     Texture,
+    /// One host-visible coherent upload and uniform ring per frame slot.
+    UploadRing,
+    /// Swapchain-dependent render attachments.
+    Attachment,
     /// Host-visible readback copies.
     Readback,
 }
@@ -510,83 +514,149 @@ pub struct ResourceId {
     generation: u32,
 }
 
-/// The in-crate allocator's table: one unique ResourceId per allocation, its accounted bytes, and
-/// the slot freed again on release.
-#[derive(Debug, Default)]
+/// Only metadata is cloned for planning. Each physical block is charged exactly once,
+/// even when no range in it is live. Its first id remains its key across slot reuse.
+#[derive(Debug, Clone, Default)]
 pub struct AllocationTable {
     slots: Vec<AllocationSlot>,
+    blocks: Vec<Block>,
     live_bytes: u64,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
+struct Block {
+    key: ResourceId,
+    class: ResourceClass,
+    memory_type: u32,
+    capacity: u64,
+}
+
+#[derive(Debug, Clone)]
 struct AllocationSlot {
     generation: u32,
-    live: Option<(ResourceClass, Range<u64>)>,
+    live: Option<(ResourceId, Range<u64>)>,
 }
 
 impl AllocationTable {
-    /// Accounts `range` of a `class` block under a fresh id from a free slot whose generation can
-    /// still rise; a slot that issued u32::MAX is retired, and a new slot is pushed instead (an
-    /// index past u32 is VulkanError::OutOfMemory). The session budget is enforced here, at the
-    /// one accounting point every class shares (held buffers, textures and readback staging
-    /// alike): an allocation whose prospective live total would pass MAX_SESSION_BYTES is
-    /// VulkanError::OutOfMemory before any slot is taken, so live bytes the androidTest bound
-    /// reads can never pass the session's 64 MiB.
-    pub fn account(
-        &mut self,
+    /// Find one contiguous, aligned gap. Only blocks in the unallocated tail of the plan
+    /// may grow. A bound block never moves and fragmentation never counts as free capacity.
+    fn placement(
+        &self,
+        fixed: usize,
         class: ResourceClass,
-        range: Range<u64>,
-    ) -> Result<ResourceId, VulkanError> {
-        let bytes = range.end.checked_sub(range.start).ok_or(VulkanError::OutOfMemory)?;
-        let live_bytes = self.live_bytes.checked_add(bytes).ok_or(VulkanError::OutOfMemory)?;
-        if live_bytes > MAX_SESSION_BYTES {
+        memory_type: u32,
+        req: vk::MemoryRequirements,
+    ) -> Result<(usize, Range<u64>), VulkanError> {
+        if req.size == 0 || !req.alignment.is_power_of_two() || memory_type >= u32::BITS
+            || req.memory_type_bits & (1 << memory_type) == 0
+        {
             return Err(VulkanError::OutOfMemory);
         }
+        let dedicated = matches!(
+            class, ResourceClass::Readback | ResourceClass::UploadRing | ResourceClass::Attachment
+        );
+        if !dedicated {
+            for (index, block) in self.blocks.iter().enumerate() {
+                if block.class != class || block.memory_type != memory_type {
+                    continue;
+                }
+                let mut used: Vec<_> = self.slots.iter()
+                    .filter_map(|slot| slot.live.as_ref())
+                    .filter(|(key, _)| *key == block.key)
+                    .map(|(_, range)| range)
+                    .collect();
+                used.sort_unstable_by_key(|range| range.start);
+                let mut start = 0_u64;
+                let limit = if index < fixed { block.capacity } else { MAX_SESSION_BYTES };
+                let tail = limit..limit;
+                for range in used.into_iter().chain([&tail]) {
+                    start = start.checked_next_multiple_of(req.alignment)
+                        .ok_or(VulkanError::OutOfMemory)?;
+                    let end = start.checked_add(req.size).ok_or(VulkanError::OutOfMemory)?;
+                    if end <= range.start {
+                        return Ok((index, start..end));
+                    }
+                    start = range.end;
+                }
+            }
+        }
+        Ok((self.blocks.len(), 0..req.size))
+    }
+
+    /// Reserve in a private snapshot. Charge the full growth, including any alignment gap,
+    /// without crediting a replaced resource or an old block that will later be freed.
+    fn reserve(
+        &mut self,
+        fixed: usize,
+        class: ResourceClass,
+        memory_type: u32,
+        req: vk::MemoryRequirements,
+    ) -> Result<ResourceId, VulkanError> {
+        let (index, range) = self.placement(fixed, class, memory_type, req)?;
+        let capacity = self.blocks.get(index).map_or(0, |block| block.capacity);
+        let growth = range.end.saturating_sub(capacity);
+        let peak = self.live_bytes.checked_add(growth)
+            .filter(|&bytes| bytes <= MAX_SESSION_BYTES)
+            .ok_or(VulkanError::OutOfMemory)?;
         let reusable = |slot: &AllocationSlot| slot.live.is_none() && slot.generation < u32::MAX;
-        let index = self.slots.iter().position(reusable).unwrap_or(self.slots.len());
-        let slot = u32::try_from(index).map_err(|_| VulkanError::OutOfMemory)?;
-        if index == self.slots.len() {
+        let slot = self.slots.iter().position(reusable).unwrap_or(self.slots.len());
+        let number = u32::try_from(slot).map_err(|_| VulkanError::OutOfMemory)?;
+        if slot == self.slots.len() {
             self.slots.push(AllocationSlot { generation: 0, live: None });
         }
-        let entry = self.slots.get_mut(index).ok_or(VulkanError::OutOfMemory)?;
-        entry.generation = entry.generation.checked_add(1).ok_or(VulkanError::OutOfMemory)?;
-        entry.live = Some((class, range));
-        let id = ResourceId { slot, generation: entry.generation };
-        self.live_bytes = live_bytes;
+        let entry = &mut self.slots[slot];
+        entry.generation += 1;
+        let id = ResourceId { slot: number, generation: entry.generation };
+        if index == self.blocks.len() {
+            self.blocks.push(Block { key: id, class, memory_type, capacity: 0 });
+        }
+        let block = &mut self.blocks[index];
+        block.capacity = capacity.max(range.end);
+        entry.live = Some((block.key, range));
+        self.live_bytes = peak;
         Ok(id)
     }
 
-    /// Releases a live id and returns its range; an unknown or already released id is
-    /// VulkanError::StaleResource.
-    pub fn release(&mut self, id: ResourceId) -> Result<Range<u64>, VulkanError> {
-        let entry = usize::try_from(id.slot)
-            .ok()
-            .and_then(|index| self.slots.get_mut(index))
-            .filter(|entry| entry.generation == id.generation)
-            .ok_or(VulkanError::StaleResource)?;
-        let (_, range) = entry.live.take().ok_or(VulkanError::StaleResource)?;
-        self.live_bytes = self.live_bytes.saturating_sub(range.end - range.start);
-        Ok(range)
-    }
-
-    /// The exact charge for a replacement, without releasing or changing its slot.
-    fn bytes(&self, id: ResourceId) -> Result<u64, VulkanError> {
-        let (_, range) = usize::try_from(id.slot)
-            .ok()
+    /// Bind exactly where preflight placed this id, in the selected block and memory type.
+    fn binding(&self, id: ResourceId) -> Result<(ResourceId, u64), VulkanError> {
+        usize::try_from(id.slot).ok()
             .and_then(|index| self.slots.get(index))
             .filter(|entry| entry.generation == id.generation)
             .and_then(|entry| entry.live.as_ref())
-            .ok_or(VulkanError::StaleResource)?;
-        range.end.checked_sub(range.start).ok_or(VulkanError::OutOfMemory)
+            .map(|(key, range)| (*key, range.start))
+            .ok_or(VulkanError::StaleResource)
     }
 
-    /// The bytes of every live allocation; the androidTest GPU-memory bound reads it.
+    /// Release only after the handle's last fence and destruction. A hole permits reuse
+    /// but costs the same physical bytes until the entire backing block is freed.
+    fn release(&mut self, id: ResourceId) -> Result<ResourceId, VulkanError> {
+        let (key, _) = usize::try_from(id.slot).ok()
+            .and_then(|index| self.slots.get_mut(index))
+            .filter(|entry| entry.generation == id.generation)
+            .and_then(|entry| entry.live.take())
+            .ok_or(VulkanError::StaleResource)?;
+        Ok(key)
+    }
+
+    /// The owner frees the backing memory before returning the capacity to the budget.
+    fn free_empty(&mut self, key: ResourceId, free: impl FnOnce()) -> Result<(), VulkanError> {
+        if self.slots.iter().filter_map(|s| s.live.as_ref()).any(|(id, _)| *id == key) {
+            return Err(VulkanError::StaleResource);
+        }
+        let index = self.blocks.iter().position(|block| block.key == key)
+            .ok_or(VulkanError::StaleResource)?;
+        free();
+        self.live_bytes -= self.blocks.swap_remove(index).capacity;
+        Ok(())
+    }
+
+    /// The total VkDeviceMemory capacity, including holes, tails and pending retirement.
     pub fn live_bytes(&self) -> u64 {
         self.live_bytes
     }
 }
 
-/// Vulkan 1.1 reports the actual allocation size only after creating the unbound handle.
+/// Vulkan 1.1 reports the binding requirements after creating the unbound handle.
 /// The upload sink binds these same handles. Dropping a rejected plan frees them without
 /// allocating memory, taking a slot or changing a descriptor.
 pub(super) enum ResourceHandle {
@@ -651,7 +721,8 @@ impl PlannedResource {
 
     fn held(device: &Arc<ash::Device>, desc: BufferDesc) -> Result<Self, VulkanError> {
         use vk::BufferUsageFlags as Flags;
-        let mut flags = Flags::TRANSFER_DST;
+        // Every held buffer is a possible source of a later size or usage replacement.
+        let mut flags = Flags::TRANSFER_DST | Flags::TRANSFER_SRC;
         let mut class = ResourceClass::Storage;
         for (usage, flag, block) in [
             (BufferUsage::INDEX, Flags::INDEX_BUFFER, ResourceClass::Index),
@@ -664,20 +735,7 @@ impl PlannedResource {
                 class = block;
             }
         }
-        if desc.usage.contains(BufferUsage::READBACK) {
-            flags |= Flags::TRANSFER_SRC;
-        }
         Self::buffer(device, desc.size, flags, class)
-    }
-
-    /// The sink suballocates at the required alignment and stores this id beside the handle.
-    fn account_at(
-        &self,
-        table: &mut AllocationTable,
-        offset: u64,
-    ) -> Result<ResourceId, VulkanError> {
-        let end = offset.checked_add(self.requirements.size).ok_or(VulkanError::OutOfMemory)?;
-        table.account(self.class, offset..end)
     }
 }
 
@@ -687,14 +745,15 @@ impl Drop for PlannedResource {
     }
 }
 
-/// The sink waits for prior uses of replaced ids, releases them before accounting new ranges,
-/// then binds and keeps each planned owner until its last use completes. Only the final full
-/// image for a TextureId is written. All payloads have already passed the shared ring check.
-#[derive(Default)]
+/// Each change that replaces a buffer gets its own reservation, including intermediate
+/// replacements. The commit binds these exact handles at the planned offsets.
+type Reservation = (ResourceId, PlannedResource);
+
 pub(crate) struct UploadPlan<'a> {
-    retire: Vec<ResourceId>,
-    buffers: Vec<(BufferDesc, PlannedResource)>,
-    textures: Vec<(&'a TextureChange, PlannedResource)>,
+    table: AllocationTable,
+    draw: Vec<(u64, Reservation)>,
+    buffers: Vec<(&'a BufferChange, Option<Reservation>)>,
+    textures: Vec<(&'a TextureChange, Reservation)>,
 }
 
 // vk/memory.rs: the allocator's pending queue holds ReadbackBatch in submission order.
@@ -703,18 +762,28 @@ pub(crate) struct UploadPlan<'a> {
 struct ReadbackBatch {
     fence: Option<vk::Fence>,
     entries: Vec<StagedReadback>,
+    retired: Vec<ResourceId>,
 }
 
 impl Allocator {
-    /// The bytes of every live allocation, held resources and readback staging together: the
-    /// session-budget checks read it before an allocation is accounted.
+    /// Includes all rings, frame buffers, attachments and readbacks until actually freed.
     pub(crate) fn live_bytes(&self) -> u64 {
         self.table.live_bytes()
     }
 
-    /// Validate the entire delta before allocating GPU memory or changing any held entry.
-    /// Only replaced allocations leave the live total. The untouched resources, upload rings
-    /// and outstanding readbacks keep their full charges, including allocation padding.
+    fn reserve(
+        &self,
+        table: &mut AllocationTable,
+        resource: PlannedResource,
+    ) -> Result<Reservation, VulkanError> {
+        let req = resource.requirements;
+        let memory_type = self.memory_type(resource.class, req.memory_type_bits)?;
+        let id = table.reserve(self.table.blocks.len(), resource.class, memory_type, req)?;
+        Ok((id, resource))
+    }
+
+    /// Keep all old blocks and their occupied ranges fixed throughout the plan. Charge any
+    /// growth before even the first bind and use the same placements at commit.
     pub(crate) fn check_prospective<'a>(
         &self,
         buffers: &FrameBuffers,
@@ -722,47 +791,61 @@ impl Allocator {
         work: &WorkList,
         draw: &DrawList,
     ) -> Result<UploadPlan<'a>, VulkanError> {
-        let declarations = buffers.check_prospective(delta, work, draw)?;
-        let mut plan = UploadPlan::default();
-        for desc in declarations {
-            if let Some(old) = buffers.by_id.iter().find(|held| held.id == desc.id) {
-                if old.size == desc.size && old.usage.contains(desc.usage) {
-                    continue;
-                }
-                plan.retire.push(old.allocation);
-            }
-            if desc.size > 0 {
-                plan.buffers.push((desc, PlannedResource::held(&self.device, desc)?));
+        let replacements = buffers.check_prospective(delta, work, draw)?;
+        // A stale owner must fail before a new reservation can reuse its slot.
+        let held = buffers.by_id.iter().map(|entry| entry.allocation);
+        let textures = buffers.textures.iter().map(|entry| entry.allocation);
+        let draw_data = [&buffers.vertices, &buffers.indices].into_iter()
+            .flatten().map(|entry| entry.allocation);
+        for id in held.chain(textures).chain(draw_data).chain(buffers.retired.iter().copied()) {
+            self.table.binding(id)?;
+        }
+        let mut plan = UploadPlan {
+            table: self.table.clone(),
+            draw: Vec::new(),
+            buffers: Vec::new(),
+            textures: Vec::new(),
+        };
+        // A growing draw buffer and its previous version may both be in flight.
+        use vk::BufferUsageFlags as Flags;
+        let vertices = std::mem::size_of_val(draw.vertices.as_slice());
+        let indices = std::mem::size_of_val(draw.indices.as_slice());
+        for (held, bytes, class, usage) in [
+            (&buffers.vertices, vertices, ResourceClass::Vertex, Flags::VERTEX_BUFFER),
+            (&buffers.indices, indices, ResourceClass::Index, Flags::INDEX_BUFFER),
+        ] {
+            let size = u64::try_from(bytes).map_err(|_| VulkanError::OutOfMemory)?;
+            if size > held.as_ref().map_or(0, |b| b.capacity) {
+                let usage = usage | Flags::TRANSFER_DST;
+                let resource = PlannedResource::buffer(&self.device, size, usage, class)?;
+                plan.draw.push((size, self.reserve(&mut plan.table, resource)?));
             }
         }
+        for (change, replace) in delta.buffers.iter().zip(replacements) {
+            let next = if replace && change.desc.size > 0 {
+                let resource = PlannedResource::held(&self.device, change.desc)?;
+                Some(self.reserve(&mut plan.table, resource)?)
+            } else {
+                None
+            };
+            plan.buffers.push((change, next));
+        }
+        // Each texture payload is complete, so only its last new version needs a binding.
         for change in delta.textures.iter().rev() {
             if plan.textures.iter().any(|(entry, _)| entry.id == change.id) {
                 continue;
             }
-            if let Some(old) = buffers.textures.iter().find(|held| held.id == change.id) {
-                plan.retire.push(old.allocation);
-            }
-            plan.textures.push((change, PlannedResource::texture(&self.device, change)?));
+            let image = PlannedResource::texture(&self.device, change)?;
+            let reservation = self.reserve(&mut plan.table, image)?;
+            plan.textures.push((change, reservation));
         }
-
-        let mut total = self.live_bytes();
-        for (index, &id) in plan.retire.iter().enumerate() {
-            if plan.retire[..index].contains(&id) {
-                return Err(VulkanError::StaleResource);
-            }
-            total = total.checked_sub(self.table.bytes(id)?).ok_or(VulkanError::OutOfMemory)?;
-        }
-        let buffers = plan.buffers.iter().map(|(_, resource)| resource);
-        let textures = plan.textures.iter().map(|(_, resource)| resource);
-        for resource in buffers.chain(textures) {
-            total = total.checked_add(resource.requirements.size).ok_or(VulkanError::OutOfMemory)?;
-        }
-        self.plan_readbacks(work, total)?;
+        self.plan_readbacks(work, plan.table.live_bytes())?;
         Ok(plan)
     }
 
     /// Validate all staging together, both before upload and at preparation (including
-    /// headless compute). A zero-byte request needs no Vulkan buffer.
+    /// headless compute). Dedicated blocks use exactly requirements.size at offset zero.
+    /// A zero-byte request needs no Vulkan buffer.
     pub(super) fn plan_readbacks(
         &self,
         work: &WorkList,
@@ -792,20 +875,37 @@ impl Allocator {
     /// Registers the copies after a successful submit. A present that fails afterwards never
     /// withdraws the batch: its copies ran once, the frame reports Submitted, and the engine
     /// retires the readback request so it copies nothing again.
-    pub(crate) fn publish(&mut self, prepared: PreparedWork<'_>, fence: vk::Fence) {
-        if prepared.readbacks.is_empty() {
-            return;
+    pub(crate) fn publish(
+        &mut self,
+        buffers: &mut FrameBuffers,
+        prepared: PreparedWork<'_>,
+        fence: vk::Fence,
+    ) {
+        // Retire delivery even with no readbacks. Actual handles stay live through the fence.
+        buffers.delivered.buffers.clear();
+        buffers.delivered.textures.clear();
+        buffers.transfers.clear();
+        let retired = std::mem::take(&mut buffers.retired);
+        if !prepared.readbacks.is_empty() || !retired.is_empty() {
+            self.pending.push(ReadbackBatch {
+                fence: Some(fence), entries: prepared.readbacks, retired,
+            });
         }
-        self.pending.push(ReadbackBatch { fence: Some(fence), entries: prepared.readbacks });
     }
 
-    /// Called after a successful fence wait, before that frame or headless fence is reused: the
-    /// batch's copies are complete and stay pending until polled.
+    /// After a successful fence wait, before reuse, reclaim replaced resources. The
+    /// readback copies remain available until polled, even after the fence is reset.
     pub(crate) fn complete_readbacks(&mut self, fence: vk::Fence) {
+        let mut retired = Vec::new();
         for batch in &mut self.pending {
             if batch.fence == Some(fence) {
                 batch.fence = None;
+                retired.append(&mut batch.retired);
             }
+        }
+        self.pending.retain(|batch| !batch.entries.is_empty() || !batch.retired.is_empty());
+        for id in retired {
+            self.destroy_and_release(id);
         }
     }
 
@@ -824,7 +924,7 @@ impl Allocator {
             }
         }
         let entry = batch.entries.remove(entry_index);
-        if batch.entries.is_empty() {
+        if batch.entries.is_empty() && batch.retired.is_empty() {
             self.pending.remove(batch_index);
         }
         match entry.copy {
@@ -893,17 +993,17 @@ impl Blend {
     }
 }
 
-/// One created graphics pipeline of a render kind, kept for the session and destroyed through the
-/// teardown order.
-pub struct GraphicsPipeline {
+/// An owned compute or graphics pipeline. A failed preflight drops just the new owners.
+/// The session keeps the published ones until teardown.
+pub struct Pipeline {
     device: Arc<ash::Device>,
     handle: vk::Pipeline,
-    kind: RenderKind,
+    kind: PipelineKind,
 }
 
-impl GraphicsPipeline {
+impl Pipeline {
     /// A builder with one sample and the premultiplied blend until set.
-    pub fn builder() -> GraphicsPipelineBuilder {
+    pub fn graphics() -> GraphicsPipelineBuilder {
         GraphicsPipelineBuilder {
             kind: None,
             layout: None,
@@ -915,8 +1015,8 @@ impl GraphicsPipeline {
         }
     }
 
-    /// The render kind the pipeline draws.
-    pub const fn kind(&self) -> RenderKind {
+    /// The graphics or compute kind the pipeline implements.
+    pub const fn kind(&self) -> PipelineKind {
         self.kind
     }
 
@@ -926,7 +1026,7 @@ impl GraphicsPipeline {
     }
 }
 
-impl Drop for GraphicsPipeline {
+impl Drop for Pipeline {
     fn drop(&mut self) {
         teardown::pipeline(&self.device, self.handle);
     }
@@ -985,7 +1085,7 @@ impl GraphicsPipelineBuilder {
         self,
         device: &Arc<ash::Device>,
         cache: vk::PipelineCache,
-    ) -> Result<GraphicsPipeline, VulkanError> {
+    ) -> Result<Pipeline, VulkanError> {
         let kind = self.kind.ok_or(VulkanError::Pipeline)?;
         let layout = self.layout.ok_or(VulkanError::Pipeline)?;
         let render_pass = self.render_pass.ok_or(VulkanError::Pipeline)?;
@@ -1039,7 +1139,7 @@ impl GraphicsPipelineBuilder {
             .into_iter()
             .next()
             .ok_or(VulkanError::Pipeline)?;
-        Ok(GraphicsPipeline { device: Arc::clone(device), handle, kind })
+        Ok(Pipeline { device: Arc::clone(device), handle, kind: PipelineKind::Render(kind) })
     }
 }
 
@@ -1255,6 +1355,8 @@ check = """
 Is every Vulkan object an RAII owner destroyed in vk/teardown.rs after vkDeviceWaitIdle?
 Does every unsafe block have one SAFETY line?
 Is the destruction order written once?
+Does the plan charge full backing capacities and concurrent growth through the last use fence?
+Do only unbound blocks grow, with each planned binding committed at its checked offset?
 """
 
 [agent_instructions]
