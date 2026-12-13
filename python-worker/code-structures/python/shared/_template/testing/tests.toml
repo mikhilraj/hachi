@@ -12882,6 +12882,7 @@ from {worker_package}.constants.worker_contract import (
     CONTROL_PATH_TOOL_OCR,
     CONTROL_PATH_TOOL_RENDER,
 )
+from {worker_package}.infrastructure.browser.playwright_renderer import PlaywrightRenderer
 from {worker_package}.infrastructure.config.settings import Settings
 from {worker_package}.infrastructure.extraction.docling_extractor import DoclingExtractor
 from {worker_package}.infrastructure.ocr.tesseract_ocr import TesseractOcr
@@ -12900,6 +12901,11 @@ _RENDER_PAYLOAD: dict[str, object] = {
     "script_time_ms": 1000,
     "checked_address": "203.0.113.10",
 }
+_TOOL_REQUESTS = [
+    (CONTROL_PATH_TOOL_RENDER, _RENDER_PAYLOAD),
+    (CONTROL_PATH_TOOL_EXTRACT, {"content_type": "text/plain", "content_base64": "aGk="}),
+    (CONTROL_PATH_TOOL_OCR, {"content_type": "image/png", "content_base64": "aGk="}),
+]
 
 
 class _RecordingRenderer:
@@ -13197,13 +13203,21 @@ async def test_signed_ocr_answers_recognized_text(
     assert ocr.calls == [OcrInput(content_type="image/png", data=b"synthetic-png")]
 
 
-@pytest.mark.parametrize(
-    ("path", "content_type", "data"),
-    [
-        (CONTROL_PATH_TOOL_EXTRACT, "application/pdf", b"%PDF-1.7"),
-        (CONTROL_PATH_TOOL_OCR, "image/png", b"synthetic-png"),
-    ],
-)
+def _gated_tools(monkeypatch: pytest.MonkeyPatch) -> tuple[ToolService, GatedProcess]:
+    """Runs the real adapters against a child whose exit the test controls."""
+    helper = GatedProcess()
+
+    async def _spawn(*_argv: str, **_options: object) -> asyncio.subprocess.Process:
+        return cast(asyncio.subprocess.Process, helper)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", _spawn)
+    tools = ToolService(
+        renderer=PlaywrightRenderer(), extractor=DoclingExtractor(), ocr=TesseractOcr()
+    )
+    return tools, helper
+
+
+@pytest.mark.parametrize(("path", "payload"), _TOOL_REQUESTS)
 @pytest.mark.parametrize(
     ("failure", "status", "code"),
     [
@@ -13211,6 +13225,7 @@ async def test_signed_ocr_answers_recognized_text(
         ("stdin", 502, codes.WORKER_TOOL_UNAVAILABLE),
         ("both", 502, codes.WORKER_TOOL_UNAVAILABLE),
         ("timeout", 504, codes.WORKER_TOOL_TIMEOUT),
+        ("grouped_timeout", 504, codes.WORKER_TOOL_TIMEOUT),
     ],
 )
 async def test_signed_tool_reaps_helper_and_reports_pipe_failures(
@@ -13218,50 +13233,77 @@ async def test_signed_tool_reaps_helper_and_reports_pipe_failures(
     media_sessions: MediaSessionService,
     monkeypatch: pytest.MonkeyPatch,
     path: str,
-    content_type: str,
-    data: bytes,
+    payload: dict[str, object],
     failure: str,
     status: int,
     code: str,
 ) -> None:
     """Pipe errors and timeouts keep their typed answers after the helper is reaped."""
-    helper = GatedProcess()
+    tools, helper = _gated_tools(monkeypatch)
     helper.exit_gate.set()
 
     async def _failed_drain() -> None:
         if failure == "stdin":
             raise BrokenPipeError()
         msg = "the writer is closed"
+        if path == CONTROL_PATH_TOOL_RENDER:
+            # Render uses the pipes sequentially, so inject the group at the first failure.
+            raise ExceptionGroup(msg, [RuntimeError(), OSError()])
         raise RuntimeError(msg)
-
-    async def _spawn(*_argv: str, **_options: object) -> asyncio.subprocess.Process:
-        return cast(asyncio.subprocess.Process, helper)
 
     if failure in {"stdout", "both"}:
         helper.stdout.set_exception(OSError("the pipe failed"))
     if failure == "timeout":
         helper.stdout.set_exception(TimeoutError())
+    if failure == "grouped_timeout":
+        helper.stdout.set_exception(ExceptionGroup("pipe errors", [OSError(), TimeoutError()]))
     if failure in {"stdin", "both"}:
         monkeypatch.setattr(helper.stdin, "drain", _failed_drain)
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", _spawn)
-    tools = ToolService(
-        renderer=_RecordingRenderer(), extractor=DoclingExtractor(), ocr=TesseractOcr()
-    )
     async with asyncio.timeout(1):
         response = await _post(
             settings=settings,
             media_sessions=media_sessions,
             tools=tools,
             path=path,
-            payload={
-                "content_type": content_type,
-                "content_base64": base64.b64encode(data).decode("ascii"),
-            },
+            payload=payload,
         )
 
     assert response.status_code == status
     assert response.json()["error_code"] == code
     assert helper.kills == 1
+    assert helper.returncode is not None
+
+
+@pytest.mark.parametrize(("path", "payload"), _TOOL_REQUESTS)
+async def test_signed_tool_cancellation_waits_for_reaping_after_a_pipe_failure(
+    settings: Settings,
+    media_sessions: MediaSessionService,
+    monkeypatch: pytest.MonkeyPatch,
+    path: str,
+    payload: dict[str, object],
+) -> None:
+    """Cancellation during cleanup reaches the caller only after the failed child exits."""
+    tools, helper = _gated_tools(monkeypatch)
+    helper.stdout.set_exception(OSError("the pipe failed"))
+    call = asyncio.create_task(
+        _post(
+            settings=settings,
+            media_sessions=media_sessions,
+            tools=tools,
+            path=path,
+            payload=payload,
+        )
+    )
+    try:
+        await asyncio.wait_for(helper.waiting.wait(), 1)
+        call.cancel()
+        await asyncio.sleep(0)
+        assert not call.done()
+        assert helper.kills == 1
+    finally:
+        helper.exit_gate.set()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(call, 1)
     assert helper.returncode is not None
 
 
@@ -13566,14 +13608,7 @@ async def test_a_signed_body_received_in_chunks_reaches_the_route_whole(
     assert ocr.calls == [OcrInput(content_type="image/png", data=b"synthetic-png")]
 
 
-@pytest.mark.parametrize(
-    ("path", "payload"),
-    [
-        (CONTROL_PATH_TOOL_RENDER, _RENDER_PAYLOAD),
-        (CONTROL_PATH_TOOL_EXTRACT, {"content_type": "text/plain", "content_base64": "aGk="}),
-        (CONTROL_PATH_TOOL_OCR, {"content_type": "image/png", "content_base64": "aGk="}),
-    ],
-)
+@pytest.mark.parametrize(("path", "payload"), _TOOL_REQUESTS)
 async def test_unsigned_tool_call_answers_401_before_any_port(
     settings: Settings,
     media_sessions: MediaSessionService,
