@@ -30,7 +30,7 @@ package_root = "apps/{app}/src"
 
 [files]
 root_file = "__root.tsx"
-auth_layout_file = "_authenticated.tsx (pathless layout route whose beforeLoad redirects a signed-out session to sign-in before any child loader, then mounts SessionGate around <Outlet />)"
+auth_layout_file = "_authenticated.tsx at src/routes/ imports ../app/providers/useSession, ../app/session/SessionGate and SignInScreen from ../features/sign-in/index.ts. Its beforeLoad redirects a signed-out session before any child loader, then SessionGate wraps the outlet."
 index_file = "_authenticated/index.tsx"
 file_pattern = "_authenticated/{path}.{segment}.tsx for protected routes; {path}.{segment}.tsx at root for public auth routes (sign-in.tsx, auth.callback.tsx)"
 examples = ["_authenticated/loans.overdue.tsx", "_authenticated/loans.$loanId.tsx", "_authenticated/loans.$loanId.messages.tsx"]
@@ -47,13 +47,14 @@ visibility = "internal to the app"
 generated = "routeTree.gen.ts in app/router/, not here; the plugin derives it from these files"
 
 [route_conventions]
+sign_in = "The public sign-in.tsx imports SignInScreen from ../features/sign-in and passes onSignIn to start the OIDC redirect. The protected layout uses the same feature as its fallback. Neither route imports the other."
 route_constant = "export const Route = createFileRoute('/_authenticated/loans/$loanId')({ component: LoanDetailPage, loader, validateSearch, pendingComponent, errorComponent })"
 guard = "The protected layout route's beforeLoad reads context.session.state and throws redirect({ to: '/sign-in', search: { returnTo: '<current in-app path>' } }) when it is signedOut; TanStack Router runs that parent beforeLoad before every child loader and intent preload, so no protected ensureQueryData runs without a bearer, and AppProviders invalidates the router when the session query store's key changes so the loaders re-run against the new client."
 loader = "loader: ({ context, params }) => { const loanId = parseLoanId(params.loanId); if (loanId === undefined) { throw notFound(); } return context.queryClient.ensureQueryData(loanQueryOptions(context.apiClient, loanId)); }; the loader returns nothing the component reads directly."
 search = "validateSearch parses and narrows the typed search params; a filter is an enum or a bounded string, never a free-form object."
 page = "The page component reads the loader's cache through an entity hook (useLoan, useOverdueLoans) and composes at most one feature per action."
 pending = "pendingComponent renders the shared translated skeleton; a route with no loader inherits the router default."
-error = "errorComponent renders the shared ErrorState from @{project}/ui with the ApiError's code and reference id; it is not a second boundary."
+error = "The router's default RouteErrorView owns loader and inline error presentation. A takeover supplies a read-only reset that refreshes detail, never a second POST."
 not_found = "A route that can receive a foreign id renders the L-138 not-found state, never a forbidden state."
 
 [route_map]
@@ -64,7 +65,7 @@ rule = "The three apps' phase-1 route sets are the product's, in the product fil
 [package]
 name = "the app package"
 exports = "none"
-allowed_dependencies = "react, @tanstack/react-router, @{project}/ui, @{project}/i18n, @{project}/api-client, the app's features and entities through their index.ts"
+allowed_dependencies = "react, @tanstack/react-router, @{project}/ui, @{project}/i18n, @{project}/generated-types, type-only ApiClient and Session for the root context, the app's features and entities through index.ts"
 
 [barrel]
 rule = "none: routes/ has no index.ts; the router plugin discovers the files."
@@ -98,15 +99,15 @@ check = """
 [example]
 code = '''
 // apps/staff-console/src/routes/_authenticated/loans.$loanId.tsx
-import { createFileRoute, notFound } from "@tanstack/react-router";
+import { createFileRoute, notFound, useLinkProps, useRouter } from "@tanstack/react-router";
 import type { ErrorComponentProps } from "@tanstack/react-router";
-import { isApiError, newCorrelationId, newIdempotencyKey } from "@{project}/api-client";
 import type { LoanId } from "@{project}/generated-types";
-import { errorMessageId, FormattedMessage } from "@{project}/i18n";
-import { ErrorState, NotFoundState } from "@{project}/ui";
+import { FormattedMessage } from "@{project}/i18n";
+import { NotFoundState } from "@{project}/ui";
 
-import { loanQueryOptions, parseLoanId, useLoan } from "../../entities/loan";
+import { LoanStatusBadge, loanQueryOptions, parseLoanId, useLoan } from "../../entities/loan";
 import { TakeoverButton, useTakeOverLoan } from "../../features/loan-takeover";
+import { useDocumentTitle } from "../../shared/hooks/useDocumentTitle";
 
 export const Route = createFileRoute("/_authenticated/loans/$loanId")({
   component: LoanDetailPage,
@@ -117,7 +118,6 @@ export const Route = createFileRoute("/_authenticated/loans/$loanId")({
     }
     return context.queryClient.ensureQueryData(loanQueryOptions(context.apiClient, loanId));
   },
-  errorComponent: LoanRouteError,
   pendingComponent: LoanRoutePending,
 });
 
@@ -127,54 +127,69 @@ function LoanDetailPage() {
   if (parsedId === undefined) {
     return <NotFoundState />;
   }
-  return <LoanDetailContent loanId={parsedId} />;
+  return <LoanDetailContent key={parsedId} loanId={parsedId} />;
 }
 
 function LoanDetailContent({ loanId }: { readonly loanId: LoanId }) {
+  const messagesLink = useLinkProps({ to: "/loans/$loanId/messages", params: { loanId } });
   const loanQuery = useLoan(loanId);
   const takeOver = useTakeOverLoan();
+  const error = takeOver.error ?? loanQuery.error;
+  useDocumentTitle("loan.detail.title");
+
   if (loanQuery.data === undefined) {
+    if (error) {
+      throw error;
+    }
     return <LoanRoutePending />;
   }
+
   const loan = loanQuery.data;
   return (
-    <TakeoverButton
-      loan={loan}
-      pending={takeOver.isPending}
-      disabled={loan.status !== "overdue"}
-      onTakeOver={() =>
-        takeOver.mutate({
-          loanId: loan.id,
-          idempotencyKey: newIdempotencyKey(),
-          correlationId: newCorrelationId(),
-        })
-      }
-    />
+    <section>
+      <h1>
+        <FormattedMessage
+          id="loan.detail.title"
+          defaultMessage="Loan details"
+          description="Heading of the staff loan handoff page with no placeholders."
+        />
+      </h1>
+      <div role="status">
+        <LoanStatusBadge status={loan.status} />
+      </div>
+      <a {...messagesLink}>
+        <FormattedMessage
+          id="loan.detail.messages"
+          defaultMessage="Messages"
+          description="Link from loan details to the conversation for this loan."
+        />
+      </a>
+      <TakeoverButton
+        loan={loan}
+        pending={takeOver.isPending}
+        disabled={loan.status !== "overdue" || loanQuery.isFetching || error !== null}
+        onTakeOver={takeOver.start}
+      />
+      {error ? (
+        <InlineError
+          error={error}
+          reset={() => {
+            // Re-read the loan even if the POST succeeded and only reconciliation failed.
+            void loanQuery.refetch({ cancelRefetch: false }).then(() => takeOver.reset());
+          }}
+        />
+      ) : null}
+    </section>
   );
 }
 
-function LoanRouteError({ error, reset }: ErrorComponentProps) {
-  const apiError = isApiError(error) ? error : undefined;
-  if (apiError?.kind === "api" && apiError.status === 404) {
-    return <NotFoundState />;
+/** Uses the configured route error view for a failed read or action on this page. */
+function InlineError({ error, reset }: ErrorComponentProps) {
+  const ErrorView = useRouter().options.defaultErrorComponent;
+  if (!ErrorView) {
+    throw error;
   }
-  const canRetry =
-    apiError?.kind === "network" ||
-    (apiError?.kind === "api" && (apiError.status === 429 || apiError.status >= 500));
-  return (
-    <ErrorState
-      title={<FormattedMessage id="common.error.title" />}
-      message={
-        <FormattedMessage
-          id={errorMessageId(apiError?.kind === "api" ? apiError.code : undefined)}
-        />
-      }
-      {...(apiError?.kind === "api" ? { referenceId: apiError.correlationId } : {})}
-      {...(canRetry
-        ? { retryLabel: <FormattedMessage id="common.retry" />, onRetry: reset }
-        : {})}
-    />
-  );
+  return <ErrorView error={error} reset={reset} />;
 }
 
 function LoanRoutePending() {

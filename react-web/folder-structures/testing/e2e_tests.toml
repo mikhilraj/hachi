@@ -24,9 +24,9 @@ playwright_config = "apps/{app}/playwright.config.ts"
 [files]
 main_file = "{flow}.spec.ts"
 naming = "lower-kebab flow name: takeover.spec.ts, sign-in.spec.ts, voice-note.spec.ts"
-header_spec = "security-headers.spec.ts (one per app): asserts every header, the trusted-types value ('none' for the staff console, wasm-worker for the user web app), that inline script and a blob Worker are refused"
+header_spec = "security-headers.spec.ts checks every header on every route, the trusted-types value ('none' for the staff console, wasm-worker for the user web app) and browser refusal of inline script, eval and a blob worker"
 a11y_spec = "accessibility.spec.ts: axe on every route in every UI locale of product/contracts/market.toml [market] locales, no serious or critical violation"
-support_file = "apps/{app}/e2e/support/{fixtures.ts,msw.ts}: the typed API fixtures and the browser MSW worker; no product logic"
+support_file = "apps/{app}/e2e/support/ holds typed fixtures in fixtures.ts, preview setup in msw.ts and each app's sign-in and navigation helpers (staff.ts for the console)."
 
 [structure]
 creates_directory = true
@@ -40,7 +40,7 @@ base_url = "the preview server's URL from playwright.config.ts; a spec never har
 staff_console = [
   "sign-in.spec.ts: the OIDC redirect stub, the code exchange and the in-memory bearer (the provider is stubbed in the preview run)",
   "queue.spec.ts: the overdue queue, the oldest-first order and a filter held in the URL",
-  "takeover.spec.ts: open a loan, take it over, see the owner change and the disabled control",
+  "takeover.spec.ts: open a loan and take it over, then verify active status, a disabled idle button and no error alert",
   "staff-message.spec.ts: send a message, see it append and the composer clear; a failed send keeps the draft and shows the error",
   "stream-reconnect.spec.ts: the SSE stream drops, the queue refetches by cursor and no duplicate row appears",
 ]
@@ -52,10 +52,31 @@ user_web = [
 ]
 checks = "accessibility.spec.ts and security-headers.spec.ts run for every app and every route; a route added without them fails review"
 
+[staff_fixture]
+preview = """
+installStaffFixtures(page) prepares the preview identity provider stub and browser MSW handlers
+before opening sign-in. Complete the app's normal OIDC redirect, exchange and staff sign-in with
+synthetic responses. Seed one overdue loan matching LOAN_PATH and its messages. After takeover,
+the refetched loan has active status. The nightly fixture uses the seeded local backend.
+"""
+labels = """
+fixtures.ts exports staffLabels keyed by SupportedLocale. For each locale provide the expected
+signIn button, home heading, overdueLoans link, overdueRow button (loan kind and status), takeOver
+button (idle label), active status, messages link, composer label and stateMismatch callback message.
+"""
+navigation = """
+support/staff.ts shares APP_ROUTES, LOAN_PATH and openStaffRoute from the e2e code template.
+The route list covers the app's route contract with fixture ids for dynamic segments. Keep
+/sign-in and /auth/callback public. A direct callback without a transaction shows the translated
+state-mismatch alert. For each protected test, signInAsStaff waits for the authenticated home
+heading, then openStaffRoute follows in-app links and row actions. A reload or page.goto after
+sign-in loses the in-memory session. A stored browser state cannot restore it.
+"""
+
 [package]
 name = "the app under test"
 exports = "none"
-allowed_dependencies = "@playwright/test, @axe-core/playwright, the generated types for a typed fixture, the browser MSW worker"
+allowed_dependencies = "@playwright/test, @axe-core/playwright, generated fixture types, browser MSW, the app's security-headers.ts and supportedLocales, defaultLocale and SupportedLocale from @{project}/i18n"
 
 [barrel]
 rule = "none: an e2e spec is not part of a barrel."
@@ -65,8 +86,8 @@ no_source_import = "A spec imports no component, no hook and no api-client modul
 one_flow = "One spec per flow; a spec that tests three unrelated things is split."
 deterministic = "The fixture data is fixed and synthetic; the spec waits on a role or a response, never on a timeout."
 no_test_id_preference = "getByRole and getByLabel are the default; a test id is a last resort and must exist in the component's constants."
-header_assertion = "The header test asserts each value of security-headers.ts, not a copy of the string."
-a11y_gate = "axe runs on every route with the serious and critical impact levels as failures; a known exception is listed with its reason and an expiry ticket."
+header_assertion = "Check a direct 200 response for every route with redirects disabled, comparing each value with previewSecurityHeaders. Assert production CSP directives separately."
+a11y_gate = "Use the browser locale across redirects. Before axe, assert the requested pathname, html lang and visible content specific to that route in the expected language. Serious and critical violations fail. Record each exception with its reason and expiry ticket."
 
 [examples]
 path_examples = "apps/staff-console/e2e/takeover.spec.ts, accessibility.spec.ts and security-headers.spec.ts"
@@ -80,7 +101,9 @@ review = "a spec that waits on a timeout, a hard-coded host or a copied header i
 check = """
 - Does the spec drive the preview build through roles and labels?
 - Is the flow one user journey with synthetic data?
-- Does every route have an axe check and every header an assertion?
+- Do journeys and scans of protected routes start with a fresh sign-in?
+- Does axe verify the intended page, pathname and language before scanning?
+- Does each route serve every header, and does the browser refuse inline script, eval and a blob worker?
 - Is there no product-source import and no hard-coded host?
 - Does the spec wait on a response or a role, not a timeout?
 """
@@ -90,12 +113,23 @@ code = '''
 // apps/staff-console/e2e/takeover.spec.ts
 import { expect, test } from "@playwright/test";
 
-test("takes over an overdue loan and disables the control", async ({ page }) => {
-  await page.goto("/");
-  await page.getByRole("link", { name: /overdue loans/i }).click();
-  await page.getByRole("button", { name: /take over/i }).click();
-  await expect(page.getByText(/owned by you/i)).toBeVisible();
-  await expect(page.getByRole("button", { name: /take over/i })).toBeDisabled();
+import { defaultLocale } from "@{project}/i18n";
+
+import { staffLabels } from "./support/fixtures";
+import { LOAN_PATH, openStaffRoute } from "./support/staff";
+
+test.use({ locale: defaultLocale });
+
+test("a staff member takes over an overdue loan", async ({ page }) => {
+  await openStaffRoute(page, LOAN_PATH, defaultLocale);
+  const labels = staffLabels[defaultLocale];
+  const takeOver = page.getByRole("button", { name: labels.takeOver, exact: true });
+  await expect(takeOver).toBeEnabled();
+  await takeOver.click();
+  await expect(page.getByRole("main").getByRole("status")).toHaveText(labels.active);
+  await expect(takeOver).toBeVisible();
+  await expect(takeOver).toBeDisabled();
+  await expect(page.getByRole("alert")).toHaveCount(0);
 });
 '''
 
@@ -108,7 +142,8 @@ read_first = [
 do = [
   "write one spec per flow",
   "use roles and labels",
-  "assert every header and every route's axe result",
+  "sign in for protected routes and verify page content, path and language before axe",
+  "assert every header on every route",
 ]
 never = [
   "import product source",

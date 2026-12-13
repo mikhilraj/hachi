@@ -144,9 +144,9 @@ blank_line_between_groups = true
 sort_within_group = true
 type_imports = "separate (verbatimModuleSyntax)"
 
-first_party = "api-client's isApiError guard only in RootErrorBoundary (mounts above IntlProvider and Router); RouteErrorView imports ErrorComponentProps, isApiError, FormattedMessage and ErrorState"
+first_party = "RootErrorBoundary uses isApiError above the providers. RouteErrorView uses the router's error props, the query cache, the API guard, generated version types, i18n descriptors and UI states."
 
-relative = "RootErrorBoundary: ./logDevelopment, the app's one development logger; RouteErrorView: app/oidc's OidcCallbackError and its oidcCallbackMessages map, so the callback route renders each callback code's own message"
+relative = "RootErrorBoundary uses ./logDevelopment. RouteErrorView uses the OIDC callback descriptors and the shell's handshake key."
 
 [imports.forbidden]
 paths = [
@@ -234,7 +234,7 @@ fails, and the user always gets a reference id and a reload action instead of a 
 
 ## Architecture Layer: Composition Root (app)
 ## Bounded Context: app
-## Team: AI Developer
+## Team: {team}
 
 Created_on: 27th-Oct-2026
 Created_by: Rusty
@@ -611,7 +611,7 @@ console call.
 
 ## Architecture Layer: Composition Root (app)
 ## Bounded Context: app
-## Team: AI Developer
+## Team: {team}
 
 Created_on: 8th-Dec-2026
 Created_by: Rusty
@@ -776,7 +776,7 @@ a retry cannot fix.
 
 ## Architecture Layer: Composition Root (app)
 ## Bounded Context: app
-## Team: AI Developer
+## Team: {team}
 
 Created_on: 27th-Oct-2026
 Created_by: Rusty
@@ -789,25 +789,91 @@ Related_tickets: N/A
 */
 
 import type { ReactElement } from "react";
+import { skipToken, useQuery } from "@tanstack/react-query";
+import { useRouter } from "@tanstack/react-router";
 import type { ErrorComponentProps } from "@tanstack/react-router";
 import { isApiError } from "@{project}/api-client";
-import { errorMessageId, FormattedMessage } from "@{project}/i18n";
+import type { HandshakeResponse } from "@{project}/generated-types";
+import { defineMessages, errorMessageId, FormattedMessage } from "@{project}/i18n";
 import { ErrorState, NotFoundState } from "@{project}/ui";
 
+import { shellConstants } from "../../shared/constants/shellConstants";
 import { OidcCallbackError, oidcCallbackMessages } from "../oidc/OidcCallbackError";
+
+const recoveryMessages = defineMessages({
+  title: {
+    id: "common.error.title",
+    defaultMessage: "Something went wrong",
+    description: "Heading above a request failure or a sign-in callback error.",
+  },
+  generic: {
+    id: "common.error.generic",
+    defaultMessage: "We couldn’t complete your request.",
+    description: "Fallback when a request fails without a recognized error code.",
+  },
+  retry: {
+    id: "common.retry",
+    defaultMessage: "Try again",
+    description: "Action to retry a failed read after a temporary error.",
+  },
+  refresh: {
+    id: "common.refresh",
+    defaultMessage: "Refresh",
+    description: "Action to reload the current state after a refusal or conflict.",
+  },
+  update: {
+    id: "common.updateRequired.title",
+    defaultMessage: "Update required",
+    description: "Heading for an unsupported app or protocol version.",
+  },
+  minimumApp: {
+    id: "common.updateRequired.minimumApp",
+    defaultMessage: "Update to app version {version} or later.",
+    description: "The version is the minimum app release accepted by the server.",
+  },
+  minimumProtocol: {
+    id: "common.updateRequired.minimumProtocol",
+    defaultMessage: "Update to an app that supports protocol version {version} or later.",
+    description: "The version is the minimum protocol number accepted by the server.",
+  },
+});
+
+/** Observe the validated shell handshake without starting a request from the error view. */
+function UpdateRequiredMessage({ protocol }: { readonly protocol: boolean }): ReactElement {
+  const { data } = useQuery<Pick<HandshakeResponse, "min_app_version" | "min_protocol_version">>({
+    queryKey: shellConstants.handshakeKey,
+    queryFn: skipToken,
+    retry: false,
+  });
+  if (data === undefined) {
+    return (
+      <FormattedMessage
+        id={errorMessageId(protocol ? "PROTOCOL_UNSUPPORTED" : "APP_UPDATE_REQUIRED")}
+      />
+    );
+  }
+  return (
+    <FormattedMessage
+      {...(protocol ? recoveryMessages.minimumProtocol : recoveryMessages.minimumApp)}
+      values={{ version: protocol ? String(data.min_protocol_version) : data.min_app_version }}
+    />
+  );
+}
 
 /**
  * Purpose:
  * Renders the default route error view inside `IntlProvider`: maps an `OidcCallbackError` to its
  * code's message in `oidcCallbackMessages`, 404 API errors to `NotFoundState` and known API codes
  * through `errorMessageId`, displays `referenceId` only for API errors, shows the update-required
- * state for 426, offers a refresh action for 403 and 409, and offers retry only for retryable
+ * state with the handshake minimum for 426, offers a refresh action for 403 and 409,
+ * and offers retry only for retryable
  * failures (`network`, `429`, `5xx`); a 429's `retryAfterMs` keeps the retry disabled until the
  * server's minimum wait is over, so the user never retries a failure that cannot succeed.
  *
  * Props:
  * - `error`: the untrusted error caught by TanStack Router, mapped to a message and reference id,
- * - `reset`: the router reset callback invoked when the user chooses the manual retry action.
+ * - `reset`: clears the boundary or refreshes the inline read. Router invalidation runs the
+ *   active loaders again without replaying a mutation.
  *
  * State:
  * Stateless; it derives every display branch from `OidcCallbackError`, `isApiError(error)` and the
@@ -841,53 +907,70 @@ import { OidcCallbackError, oidcCallbackMessages } from "../oidc/OidcCallbackErr
  * Domain_expert: Tech Lead
  * Related_tickets: N/A
  */
-export function RouteErrorView({ error, reset }: ErrorComponentProps): ReactElement {
+export function RouteErrorView({ error, reset }: ErrorComponentProps): ReactElement | null {
+  const router = useRouter();
   if (error instanceof OidcCallbackError) {
     return (
       <ErrorState
-        title={<FormattedMessage id="common.error.title" />}
+        errorKey={error}
+        title={<FormattedMessage {...recoveryMessages.title} />}
         message={<FormattedMessage {...oidcCallbackMessages[error.code]} />}
       />
     );
   }
-  const apiError = isApiError(error) ? error : undefined;
-  if (apiError?.kind === "api" && apiError.status === 404) {
+
+  const failure = isApiError(error) ? error : undefined;
+  if (failure?.kind === "aborted") {
+    return null;
+  }
+  const api = failure?.kind === "api" ? failure : undefined;
+  const status = api?.status;
+  if (status === 404) {
     return <NotFoundState />;
   }
-  const code = apiError?.kind === "api" ? apiError.code : undefined;
-  const status = apiError?.kind === "api" ? apiError.status : 0;
-  const reference =
-    apiError?.kind === "api" ? { referenceId: apiError.correlationId } : {};
-  if (status === 426) {
+  if (api && status === 426) {
     return (
       <ErrorState
-        title={<FormattedMessage id="common.updateRequired.title" />}
-        message={<FormattedMessage id={errorMessageId(code)} />}
-        {...reference}
+        errorKey={api}
+        title={<FormattedMessage {...recoveryMessages.update} />}
+        message={<UpdateRequiredMessage protocol={api.code === "PROTOCOL_UNSUPPORTED"} />}
+        referenceId={api.correlationId}
       />
     );
   }
-  const canRetry =
-    apiError?.kind === "network" ||
-    (apiError?.kind === "api" && (apiError.status === 429 || apiError.status >= 500));
-  const stateAction = status === 403 || status === 409;
+
+  const refresh = status === 403 || status === 409;
+  const retry =
+    failure?.kind === "network" ||
+    status === 429 ||
+    (status !== undefined && status >= 500 && status < 600);
   return (
     <ErrorState
-      title={<FormattedMessage id="common.error.title" />}
-      message={<FormattedMessage id={errorMessageId(code)} />}
-      {...reference}
-      {...(canRetry || stateAction
+      errorKey={error}
+      title={<FormattedMessage {...recoveryMessages.title} />}
+      message={
+        api && api.code !== "UNKNOWN" ? (
+          <FormattedMessage id={errorMessageId(api.code)} />
+        ) : (
+          <FormattedMessage {...recoveryMessages.generic} />
+        )
+      }
+      {...(api ? { referenceId: api.correlationId } : {})}
+      {...(refresh || retry
         ? {
-            retryLabel: canRetry ? (
-              <FormattedMessage id="common.retry" />
-            ) : (
-              <FormattedMessage id="common.refresh" />
+            retryLabel: (
+              <FormattedMessage
+                {...(refresh ? recoveryMessages.refresh : recoveryMessages.retry)}
+              />
             ),
-            onRetry: reset,
-            ...(status === 429 && apiError?.kind === "api" && apiError.retryAfterMs !== undefined
-              ? { retryAfterMs: apiError.retryAfterMs }
-              : {}),
+            onRetry: () => {
+              reset();
+              void router.invalidate();
+            },
           }
+        : {})}
+      {...(status === 429 && api?.retryAfterMs !== undefined
+        ? { retryAfterMs: api.retryAfterMs }
         : {})}
     />
   );
@@ -908,7 +991,7 @@ data arrives, and no route has to write its own spinner or loading text for that
 
 ## Architecture Layer: Composition Root (app)
 ## Bounded Context: app
-## Team: AI Developer
+## Team: {team}
 
 Created_on: 6th-Dec-2026
 Created_by: Rusty

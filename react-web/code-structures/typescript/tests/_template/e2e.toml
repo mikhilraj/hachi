@@ -1,7 +1,7 @@
 # ============================================================
 # E2E Test Code Structure
 # ============================================================
-# A Playwright spec against the preview build: the flow, the headers and the accessibility scan.
+# Playwright examples for the staff flow, security headers and accessibility scans.
 # Source: stack/_blueprints/react-web.md section 4.1-4.2, section 6, section 7, section 8;
 # _cross_target design-rules and the comment structures of this folder.
 
@@ -9,7 +9,10 @@
 category = "e2e"
 layer = "tests"
 description = '''
-A Playwright spec against the preview build: the flow, the headers and the accessibility scan.
+Playwright examples against the preview build. Put the shared routes and sign-in helpers in
+e2e/support/staff.ts, exporting APP_ROUTES, LOAN_PATH and openStaffRoute. Put the test blocks in
+takeover.spec.ts, security-headers.spec.ts and accessibility.spec.ts. Each spec imports only its
+dependencies.
 '''
 typescript_type = "Playwright test module"
 file_pattern = "{flow}.spec.ts"
@@ -41,30 +44,99 @@ bracket_spacing = true
 # ============================================================
 [template]
 body = '''
+const LOAN_PATH = "/loans/00000000-0000-4000-8000-000000000001";
+const MESSAGES_PATH = `${LOAN_PATH}/messages` as const;
+const APP_ROUTES = [
+  "/sign-in",
+  "/auth/callback",
+  "/",
+  "/loans/overdue",
+  LOAN_PATH,
+  MESSAGES_PATH,
+] as const;
+
+type StaffRoute = (typeof APP_ROUTES)[number];
+
+async function signInAsStaff(page: Page, locale: SupportedLocale): Promise<void> {
+  const labels = staffLabels[locale];
+  await installStaffFixtures(page);
+  await page.goto(`/sign-in?lang=${locale}`);
+  await page.getByRole("button", { name: labels.signIn, exact: true }).click();
+  await expect(page).toHaveURL((url) => url.pathname === "/");
+  const home = page.getByRole("heading", { level: 1, name: labels.home, exact: true });
+  await expect(home).toBeVisible();
+}
+
+async function openStaffRoute(
+  page: Page,
+  route: StaffRoute,
+  locale: SupportedLocale,
+): Promise<void> {
+  const labels = staffLabels[locale];
+  const row = page.getByRole("button", { name: labels.overdueRow, exact: true });
+  const content = {
+    "/sign-in": page.getByRole("button", { name: labels.signIn, exact: true }),
+    "/auth/callback": page.getByRole("alert").filter({ hasText: labels.stateMismatch }),
+    "/": page.getByRole("link", { name: labels.overdueLoans, exact: true }),
+    "/loans/overdue": row,
+    [LOAN_PATH]: page.getByRole("button", { name: labels.takeOver, exact: true }),
+    [MESSAGES_PATH]: page.getByRole("textbox", { name: labels.composer, exact: true }),
+  };
+  if (route === "/sign-in" || route === "/auth/callback") {
+    await page.goto(`${route}?lang=${locale}`);
+  } else {
+    await signInAsStaff(page, locale);
+    if (route !== "/") {
+      await content["/"].click();
+    }
+    if (route === LOAN_PATH || route === MESSAGES_PATH) {
+      await row.click();
+    }
+    if (route === MESSAGES_PATH) {
+      await page.getByRole("link", { name: labels.messages, exact: true }).click();
+    }
+  }
+  await expect(content[route]).toBeVisible();
+  await expect(page).toHaveURL((url) => url.pathname === route);
+  await expect(page.locator("html")).toHaveAttribute("lang", locale);
+}
+
+test.use({ locale: defaultLocale });
+
 test("a staff member takes over an overdue loan", async ({ page }) => {
-  await page.goto("/loans/overdue");
-  await page.getByRole("button", { name: "Take over" }).first().click();
-  await expect(page.getByRole("status", { name: "Active" })).toBeVisible();
+  await openStaffRoute(page, LOAN_PATH, defaultLocale);
+  const labels = staffLabels[defaultLocale];
+  const takeOver = page.getByRole("button", { name: labels.takeOver, exact: true });
+  await expect(takeOver).toBeEnabled();
+  await takeOver.click();
+  await expect(page.getByRole("main").getByRole("status")).toHaveText(labels.active);
+  await expect(takeOver).toBeVisible();
+  await expect(takeOver).toBeDisabled();
+  await expect(page.getByRole("alert")).toHaveCount(0);
 });
+
+for (const route of APP_ROUTES) {
+  test(`serves every security header on ${route}`, async ({ request }) => {
+    const response = await request.get(route, { maxRedirects: 0 });
+    expect(response.status()).toBe(200);
+    for (const [name, value] of Object.entries(previewSecurityHeaders)) {
+      expect(response.headers()[name.toLowerCase()]).toBe(value);
+    }
+  });
+}
 
 const TRUSTED_TYPES_POLICY = "'none'"; // apps/web uses "wasm-worker"
 
-test("serves every security header and refuses an inline script", async ({ page, request }) => {
-  const response = await request.get("/");
-  for (const [name, value] of Object.entries(previewSecurityHeaders)) {
-    expect(response.headers()[name.toLowerCase()]).toBe(value);
-  }
-  expect(securityHeaders["Content-Security-Policy"]).toContain("upgrade-insecure-requests");
-  expect(securityHeaders["Content-Security-Policy"]).toContain(
-    "require-trusted-types-for 'script'",
+test("refuses inline script, eval and blob workers", async ({ page }) => {
+  const csp = securityHeaders["Content-Security-Policy"];
+  expect(csp).toContain("upgrade-insecure-requests");
+  expect(csp).toContain("require-trusted-types-for 'script'");
+  expect(csp.split("; ")).toContain(`trusted-types ${TRUSTED_TYPES_POLICY}`);
+  expect(csp.split("; ")).toContain("form-action 'none'");
+  expect(previewSecurityHeaders["Content-Security-Policy"]).toBe(
+    csp.replace("; upgrade-insecure-requests", ""),
   );
-  expect(securityHeaders["Content-Security-Policy"]).toContain(
-    `trusted-types ${TRUSTED_TYPES_POLICY}`,
-  );
-  expect(previewSecurityHeaders["Content-Security-Policy"]).not.toContain(
-    "form-action https:",
-  );
-  await page.goto("/");
+  await page.goto("/sign-in");
   const inlineScriptRefused = await page.evaluate(() => {
     const probe = { fired: false };
     (window as unknown as { inlineProbe?: { fired: boolean } }).inlineProbe = probe;
@@ -72,43 +144,50 @@ test("serves every security header and refuses an inline script", async ({ page,
       const script = document.createElement("script");
       script.textContent = "window.inlineProbe.fired = true;";
       document.head.append(script);
-    } catch {
-      return true;
+    } catch (error) {
+      return error instanceof TypeError;
     }
     return probe.fired === false;
   });
   expect(inlineScriptRefused).toBe(true);
-  const blobWorkerRefused = await page.evaluate(() => {
+  const evalRefused = await page.evaluate(() => {
     try {
-      const url = URL.createObjectURL(new Blob(["self.close()"], { type: "text/javascript" }));
-      new Worker(url);
+      window.eval("1 + 1");
       return false;
-    } catch {
-      return true;
+    } catch (error) {
+      return error instanceof EvalError || error instanceof TypeError;
+    }
+  });
+  expect(evalRefused).toBe(true);
+  const blobWorkerRefused = await page.evaluate(() => {
+    const url = URL.createObjectURL(new Blob(["self.close()"], { type: "text/javascript" }));
+    try {
+      new Worker(url).terminate();
+      return false;
+    } catch (error) {
+      return (
+        error instanceof TypeError ||
+        (error instanceof DOMException && error.name === "SecurityError")
+      );
+    } finally {
+      URL.revokeObjectURL(url);
     }
   });
   expect(blobWorkerRefused).toBe(true);
 });
 
-const APP_ROUTES = [
-  "/sign-in",
-  "/auth/callback",
-  "/",
-  "/loans/overdue",
-  "/loans/00000000-0000-4000-8000-000000000001",
-  "/loans/00000000-0000-4000-8000-000000000001/messages",
-] as const;
+for (const locale of supportedLocales) {
+  test.describe(`accessibility in ${locale}`, () => {
+    test.use({ locale });
 
-for (const route of APP_ROUTES) {
-  for (const locale of supportedLocales) {
-    test(`has no automatically detectable accessibility violations (${route}, ${locale})`, async ({
-      page,
-    }) => {
-      await page.goto(`${route}?lang=${locale}`);
-      const results = await new AxeBuilder({ page }).analyze();
-      expect(results.violations).toEqual([]);
-    });
-  }
+    for (const route of APP_ROUTES) {
+      test(`passes axe on ${route}`, async ({ page }) => {
+        await openStaffRoute(page, route, locale);
+        const results = await new AxeBuilder({ page }).analyze();
+        expect(results.violations).toEqual([]);
+      });
+    }
+  });
 }
 '''
 
@@ -133,7 +212,8 @@ sort_within_group = true
 type_imports = "separate (verbatimModuleSyntax)"
 
 playwright = "@playwright/test and the axe builder only"
-workspace = "@{project}/i18n for supportedLocales only, so a per-locale spec covers every product locale (never a typed locale list)"
+workspace = "@{project}/i18n for supportedLocales, defaultLocale and SupportedLocale"
+relative = "The app's security-headers record and local e2e support files. The preview fixtures and expected labels are defined in folder-structures/testing/e2e_tests.toml."
 
 [imports.forbidden]
 paths = [
@@ -169,7 +249,7 @@ design_rules = [
   ".code-generation-config/stack/react-web/design-rules/_cross_cutting/security-headers.toml",
   ".code-generation-config/stack/react-web/design-rules/_cross_cutting/accessibility.toml",
 ]
-folder_structures = ".code-generation-config/stack/react-web/folder-structures/web-workspace.toml"
+folder_structures = ".code-generation-config/stack/react-web/folder-structures/testing/e2e_tests.toml"
 cross_target = []
 
 # ============================================================
@@ -178,45 +258,117 @@ cross_target = []
 [examples]
 output_example = '''
 /*
-# Takeover End-to-End Spec
-Pins one staff or user flow in a real browser against `vite preview`: the flow steps, every
-security header of the app's one record, an inline-script refusal, a blob-worker refusal and the
-axe scan on every route in every locale. Test code carries title and purpose only. The spec runs
-the production build with mocked network routes, so it checks what users actually receive,
-including the content security policy and Trusted Types enforcement.
+# Staff Console End-to-End Specs
+The takeover journey and accessibility checks use a fresh synthetic staff sign-in for protected
+pages. Each scan verifies the requested page and language. The header tests check every route
+and exercise the preview browser's content security policy.
 */
 
 import AxeBuilder from "@axe-core/playwright";
 import { expect, test } from "@playwright/test";
 
-import { supportedLocales } from "@{project}/i18n";
+import { defaultLocale, supportedLocales } from "@{project}/i18n";
 
 import { previewSecurityHeaders, securityHeaders } from "../security-headers";
+import { staffLabels } from "./support/fixtures";
+import { installStaffFixtures } from "./support/msw";
+
+import type { Page } from "@playwright/test";
+import type { SupportedLocale } from "@{project}/i18n";
+
+const LOAN_PATH = "/loans/00000000-0000-4000-8000-000000000001";
+const MESSAGES_PATH = `${LOAN_PATH}/messages` as const;
+const APP_ROUTES = [
+  "/sign-in",
+  "/auth/callback",
+  "/",
+  "/loans/overdue",
+  LOAN_PATH,
+  MESSAGES_PATH,
+] as const;
+
+type StaffRoute = (typeof APP_ROUTES)[number];
+
+async function signInAsStaff(page: Page, locale: SupportedLocale): Promise<void> {
+  const labels = staffLabels[locale];
+  await installStaffFixtures(page);
+  await page.goto(`/sign-in?lang=${locale}`);
+  await page.getByRole("button", { name: labels.signIn, exact: true }).click();
+  await expect(page).toHaveURL((url) => url.pathname === "/");
+  const home = page.getByRole("heading", { level: 1, name: labels.home, exact: true });
+  await expect(home).toBeVisible();
+}
+
+async function openStaffRoute(
+  page: Page,
+  route: StaffRoute,
+  locale: SupportedLocale,
+): Promise<void> {
+  const labels = staffLabels[locale];
+  const row = page.getByRole("button", { name: labels.overdueRow, exact: true });
+  const content = {
+    "/sign-in": page.getByRole("button", { name: labels.signIn, exact: true }),
+    "/auth/callback": page.getByRole("alert").filter({ hasText: labels.stateMismatch }),
+    "/": page.getByRole("link", { name: labels.overdueLoans, exact: true }),
+    "/loans/overdue": row,
+    [LOAN_PATH]: page.getByRole("button", { name: labels.takeOver, exact: true }),
+    [MESSAGES_PATH]: page.getByRole("textbox", { name: labels.composer, exact: true }),
+  };
+  if (route === "/sign-in" || route === "/auth/callback") {
+    await page.goto(`${route}?lang=${locale}`);
+  } else {
+    await signInAsStaff(page, locale);
+    if (route !== "/") {
+      await content["/"].click();
+    }
+    if (route === LOAN_PATH || route === MESSAGES_PATH) {
+      await row.click();
+    }
+    if (route === MESSAGES_PATH) {
+      await page.getByRole("link", { name: labels.messages, exact: true }).click();
+    }
+  }
+  await expect(content[route]).toBeVisible();
+  await expect(page).toHaveURL((url) => url.pathname === route);
+  await expect(page.locator("html")).toHaveAttribute("lang", locale);
+}
+
+test.use({ locale: defaultLocale });
 
 test("a staff member takes over an overdue loan", async ({ page }) => {
-  await page.goto("/loans/overdue");
-  await page.getByRole("button", { name: "Take over" }).first().click();
-  await expect(page.getByRole("status", { name: "Active" })).toBeVisible();
+  await openStaffRoute(page, LOAN_PATH, defaultLocale);
+  const labels = staffLabels[defaultLocale];
+  const takeOver = page.getByRole("button", { name: labels.takeOver, exact: true });
+  await expect(takeOver).toBeEnabled();
+  await takeOver.click();
+  await expect(page.getByRole("main").getByRole("status")).toHaveText(labels.active);
+  await expect(takeOver).toBeVisible();
+  await expect(takeOver).toBeDisabled();
+  await expect(page.getByRole("alert")).toHaveCount(0);
 });
+
+for (const route of APP_ROUTES) {
+  test(`serves every security header on ${route}`, async ({ request }) => {
+    const response = await request.get(route, { maxRedirects: 0 });
+    expect(response.status()).toBe(200);
+    for (const [name, value] of Object.entries(previewSecurityHeaders)) {
+      expect(response.headers()[name.toLowerCase()]).toBe(value);
+    }
+  });
+}
 
 const TRUSTED_TYPES_POLICY = "'none'"; // apps/web uses "wasm-worker"
 
-test("serves every security header and refuses an inline script", async ({ page, request }) => {
-  const response = await request.get("/");
-  for (const [name, value] of Object.entries(previewSecurityHeaders)) {
-    expect(response.headers()[name.toLowerCase()]).toBe(value);
-  }
-  expect(securityHeaders["Content-Security-Policy"]).toContain("upgrade-insecure-requests");
-  expect(securityHeaders["Content-Security-Policy"]).toContain(
-    "require-trusted-types-for 'script'",
+test("refuses inline script, eval and blob workers", async ({ page }) => {
+  const csp = securityHeaders["Content-Security-Policy"];
+  expect(csp).toContain("upgrade-insecure-requests");
+  expect(csp).toContain("require-trusted-types-for 'script'");
+  expect(csp.split("; ")).toContain(`trusted-types ${TRUSTED_TYPES_POLICY}`);
+  expect(csp.split("; ")).toContain("form-action 'none'");
+  expect(previewSecurityHeaders["Content-Security-Policy"]).toBe(
+    csp.replace("; upgrade-insecure-requests", ""),
   );
-  expect(securityHeaders["Content-Security-Policy"]).toContain(
-    `trusted-types ${TRUSTED_TYPES_POLICY}`,
-  );
-  expect(previewSecurityHeaders["Content-Security-Policy"]).not.toContain(
-    "form-action https:",
-  );
-  await page.goto("/");
+  await page.goto("/sign-in");
   const inlineScriptRefused = await page.evaluate(() => {
     const probe = { fired: false };
     (window as unknown as { inlineProbe?: { fired: boolean } }).inlineProbe = probe;
@@ -224,43 +376,50 @@ test("serves every security header and refuses an inline script", async ({ page,
       const script = document.createElement("script");
       script.textContent = "window.inlineProbe.fired = true;";
       document.head.append(script);
-    } catch {
-      return true;
+    } catch (error) {
+      return error instanceof TypeError;
     }
     return probe.fired === false;
   });
   expect(inlineScriptRefused).toBe(true);
-  const blobWorkerRefused = await page.evaluate(() => {
+  const evalRefused = await page.evaluate(() => {
     try {
-      const url = URL.createObjectURL(new Blob(["self.close()"], { type: "text/javascript" }));
-      new Worker(url);
+      window.eval("1 + 1");
       return false;
-    } catch {
-      return true;
+    } catch (error) {
+      return error instanceof EvalError || error instanceof TypeError;
+    }
+  });
+  expect(evalRefused).toBe(true);
+  const blobWorkerRefused = await page.evaluate(() => {
+    const url = URL.createObjectURL(new Blob(["self.close()"], { type: "text/javascript" }));
+    try {
+      new Worker(url).terminate();
+      return false;
+    } catch (error) {
+      return (
+        error instanceof TypeError ||
+        (error instanceof DOMException && error.name === "SecurityError")
+      );
+    } finally {
+      URL.revokeObjectURL(url);
     }
   });
   expect(blobWorkerRefused).toBe(true);
 });
 
-const APP_ROUTES = [
-  "/sign-in",
-  "/auth/callback",
-  "/",
-  "/loans/overdue",
-  "/loans/00000000-0000-4000-8000-000000000001",
-  "/loans/00000000-0000-4000-8000-000000000001/messages",
-] as const;
+for (const locale of supportedLocales) {
+  test.describe(`accessibility in ${locale}`, () => {
+    test.use({ locale });
 
-for (const route of APP_ROUTES) {
-  for (const locale of supportedLocales) {
-    test(`has no automatically detectable accessibility violations (${route}, ${locale})`, async ({
-      page,
-    }) => {
-      await page.goto(`${route}?lang=${locale}`);
-      const results = await new AxeBuilder({ page }).analyze();
-      expect(results.violations).toEqual([]);
-    });
-  }
+    for (const route of APP_ROUTES) {
+      test(`passes axe on ${route}`, async ({ page }) => {
+        await openStaffRoute(page, route, locale);
+        const results = await new AxeBuilder({ page }).analyze();
+        expect(results.violations).toEqual([]);
+      });
+    }
+  });
 }
 '''
 
@@ -268,7 +427,8 @@ for (const route of APP_ROUTES) {
 check = '''
 ✅ Header: /* */ with title and purpose only (no stakeholder metadata block per formatting.toml)?
 ✅ Imports in the order playwright, workspace, relative, types?
-✅ Does the header test assert every previewSecurityHeaders entry plus the production CSP
-   directives, refuse an inline script and a blob worker, and run axe on every route in every
-   product locale?
+✅ Do both the takeover and the protected axe cases sign in and stay in the same document?
+✅ Does each scan verify the expected page content, pathname and html lang for its product locale?
+✅ Does every route serve previewSecurityHeaders without redirection, and do the browser checks
+   verify the production CSP directives and refusal of inline script, eval and a blob worker?
 '''

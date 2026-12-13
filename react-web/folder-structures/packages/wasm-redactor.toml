@@ -64,7 +64,7 @@ one_worker = "One worker per tab; the client creates it once and reuses it throu
 no_ts_redaction = "No regex, detector or PII class is implemented in TypeScript; the worker calls the Rust Redactor."
 fail_closed = "A worker, module, message or version failure rejects with WasmLoadError and blocks the send; a fallback that sends raw text is a blocking finding."
 no_map_in_page = "The placeholder map never enters the page's memory or a storage API."
-bounded = "One in-flight request per loan keeps placeholder ordinals deterministic; a second request queues."
+bounded = "Queue redact, detokenise and clear by loan id before starting a worker. Each request waits for its predecessor to resolve or reject. Sign-out aborts the generation and discards its queues."
 size_gated = "pkg/ is not committed; its gzipped size is checked at build against performance-budgets.toml."
 
 [examples]
@@ -79,6 +79,7 @@ review = "a TypeScript PII rule, a stored map or a raw-text fallback is a blocki
 check = """
 - Is the worker created lazily, once per tab, through the wasm-worker policy?
 - Is wasm_api_version() checked before any text is sent?
+- Does each loan's queue preserve request order and reject unsent requests on sign-out?
 - Does the map stay in the worker's memory?
 - Does a load failure block the send?
 - Is pkg/ git-ignored and size-gated?
@@ -93,29 +94,35 @@ export class RedactorClient {
   private worker: Worker | undefined;
   private ready: Promise<Worker> | undefined;
   private generation = new AbortController();
+  private loanQueues = new Map<string, Promise<void>>();
 
   public constructor(private readonly options: RedactorClientOptions) {}
 
   async redact(text: string, loanId?: string): Promise<RedactResult> {
-    const signal = this.generation.signal;
-    const worker = await this.ensureReady();
-    if (signal.aborted) {
-      throw new DOMException("The redactor client was signed out", "AbortError");
+    const response = await this.request({
+      kind: "redact",
+      id: crypto.randomUUID(),
+      text,
+      ...(loanId === undefined ? {} : { loanId }),
+    });
+    return this.resultOf(response);
+  }
+
+  async detokenise(text: string, loanId: string): Promise<string> {
+    const response = await this.request({
+      kind: "detokenise",
+      id: crypto.randomUUID(),
+      text,
+      loanId,
+    });
+    return this.resultOf(response).text;
+  }
+
+  async clear(loanId: string): Promise<void> {
+    const response = await this.request({ kind: "clear", id: crypto.randomUUID(), loanId });
+    if (response.kind !== "cleared") {
+      throw new WasmLoadError(response.kind === "error" ? response.code : "WORKER_ERROR");
     }
-    const response = await request<RedactorResponse>(
-      worker,
-      {
-        kind: "redact",
-        id: crypto.randomUUID(),
-        text,
-        ...(loanId === undefined ? {} : { loanId }),
-      },
-      signal,
-    );
-    if (response.kind === "result") {
-      return response.result;
-    }
-    throw new WasmLoadError(response.kind === "error" ? response.code : "WORKER_ERROR");
   }
 
   async signOut(): Promise<void> {
@@ -124,6 +131,7 @@ export class RedactorClient {
     this.generation = new AbortController();
     this.worker = undefined;
     this.ready = undefined;
+    this.loanQueues = new Map<string, Promise<void>>();
     ended.abort();
     if (worker === undefined) {
       return;
@@ -144,6 +152,45 @@ export class RedactorClient {
       }
       worker.terminate();
     }
+  }
+
+  private request(request: RedactorRequest): Promise<RedactorResponse> {
+    const signal = this.generation.signal;
+    const loanId = "loanId" in request ? request.loanId : undefined;
+    if (loanId === undefined) {
+      return this.run(request, signal);
+    }
+    const queues = this.loanQueues;
+    const previous = queues.get(loanId) ?? Promise.resolve();
+    const response = previous.then(() => this.run(request, signal));
+    const settled = response.then(
+      () => undefined,
+      () => undefined,
+    );
+    queues.set(loanId, settled);
+    void settled.then(() => {
+      if (queues.get(loanId) === settled) {
+        queues.delete(loanId);
+      }
+    });
+    return response;
+  }
+
+  private async run(message: RedactorRequest, signal: AbortSignal): Promise<RedactorResponse> {
+    signal.throwIfAborted();
+    if (message.kind === "clear" && this.worker === undefined) {
+      return { kind: "cleared", id: message.id };
+    }
+    const worker = await this.ensureReady();
+    signal.throwIfAborted();
+    return request<RedactorResponse>(worker, message, signal);
+  }
+
+  private resultOf(response: RedactorResponse): RedactResult {
+    if (response.kind === "result") {
+      return response.result;
+    }
+    throw new WasmLoadError(response.kind === "error" ? response.code : "WORKER_ERROR");
   }
 
   private ensureReady(): Promise<Worker> {

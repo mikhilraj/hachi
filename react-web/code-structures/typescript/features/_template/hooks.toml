@@ -53,9 +53,9 @@ type TakeOverLoanVariables = {
 export function useTakeOverLoan() {
   const apiClient = getApiClient();
   const queryClient = useQueryClient();
-  return useMutation({
+  const mutation = useMutation({
     mutationFn: (variables: TakeOverLoanVariables) =>
-      apiClient.request<LoanResponse>({
+      apiClient.request<unknown>({
         path: buildPath(PATH_LOAN_HANDOFF, { loan_id: variables.loanId }),
         method: "POST",
         body: variables.reason === undefined ? {} : { reason: variables.reason },
@@ -63,13 +63,39 @@ export function useTakeOverLoan() {
         idempotencyKey: variables.idempotencyKey,
       }),
     retry: false,
-    onSuccess: async (_response, variables) => {
-      await Promise.all([
-        queryClient.invalidateQueries({ queryKey: loanQueryKeys.detail(variables.loanId) }),
-        queryClient.invalidateQueries({ queryKey: loanQueryKeys.lists() }),
+    onSuccess: async (response, { loanId }) => {
+      const loan = parseLoanResponse(response);
+      if ("messageId" in loan || loan.id !== loanId) {
+        throw ApiError.parse();
+      }
+      const detail = loanQueryKeys.detail(loanId);
+      await queryClient.cancelQueries({ queryKey: detail, exact: true });
+      queryClient.setQueryData(detail, loan);
+      const results = await Promise.allSettled([
+        queryClient.invalidateQueries({ queryKey: detail, exact: true }, { throwOnError: true }),
+        queryClient.invalidateQueries({ queryKey: loanQueryKeys.lists() }, { throwOnError: true }),
       ]);
+      for (const result of results) {
+        if (result.status === "rejected") {
+          throw result.reason;
+        }
+      }
     },
   });
+
+  return {
+    start(loanId: LoanId, reason?: string) {
+      mutation.mutate({
+        loanId,
+        idempotencyKey: newIdempotencyKey(),
+        correlationId: newCorrelationId(),
+        ...(reason === undefined ? {} : { reason }),
+      });
+    },
+    isPending: mutation.isPending,
+    error: isApiError(mutation.error) && mutation.error.kind === "aborted" ? null : mutation.error,
+    reset: mutation.reset,
+  };
 }
 '''
 
@@ -93,12 +119,12 @@ blank_line_between_groups = true
 sort_within_group = true
 type_imports = "separate (verbatimModuleSyntax)"
 
-relative = "the entity's key factory only (no parser in a mutation hook; entity queries parse on refetch)"
+relative = "the entity's key factory and response parser through its public barrel"
 
 [imports.forbidden]
 paths = [
   "fetch (api-client owns it)",
-  "an entity parser (entity queries own edge parsing)",
+  "a private entity module or a second wire parser",
   "a component",
   "a token read or write",
   "another feature's hook",
@@ -157,10 +183,9 @@ cross_target = [
 output_example = '''
 /*
 # Use Take Over Loan
-Declares the mutation that takes over one overdue loan. The caller mints the idempotency key and
-correlation id when the user acts. The hook keeps both across retries and invalidates the queue and
-the loan detail on success. A double click or a retried request therefore reaches the server under
-one key, and the queue reflects the takeover as soon as it succeeds.
+Takes over one overdue loan. The hook's start handler mints one pair of identifiers for the
+operation. It validates the returned loan, replaces the detail in cache and waits for both detail
+and queue refreshes. A failed refresh leaves the confirmed result in place and surfaces the error.
 
 ## Provides
 - `useTakeOverLoan`: the takeover mutation hook the takeover section's container uses for one
@@ -168,7 +193,7 @@ one key, and the queue reflects the takeover as soon as it succeeds.
 
 ## Architecture Layer: Features
 ## Bounded Context: overdue-queue
-## Team: AI Developer
+## Team: {team}
 
 Created_on: 27th-Oct-2026
 Created_by: Rusty
@@ -181,11 +206,18 @@ Related_tickets: N/A
 */
 
 import { useMutation, useQueryClient } from "@tanstack/react-query";
-import { buildPath, getApiClient } from "@{project}/api-client";
-import type { CorrelationId, LoanId, LoanResponse } from "@{project}/generated-types";
+import {
+  ApiError,
+  buildPath,
+  getApiClient,
+  isApiError,
+  newCorrelationId,
+  newIdempotencyKey,
+} from "@{project}/api-client";
 import { PATH_LOAN_HANDOFF } from "@{project}/generated-types";
+import type { CorrelationId, LoanId } from "@{project}/generated-types";
 
-import { loanQueryKeys } from "../../../entities/loan";
+import { loanQueryKeys, parseLoanResponse } from "../../../entities/loan";
 
 /** The variables one takeover mutation carries: the loan, the minted key and the correlation id. */
 type TakeOverLoanVariables = {
@@ -197,23 +229,21 @@ type TakeOverLoanVariables = {
 
 /**
  * Purpose:
- * Wraps one `apiClient.request` call on the takeover path and invalidates the loan detail and
- * list queries after it settles, so the entity queries refetch and parse at the entity edge. The
- * one client comes from `getApiClient()`, never from an imported instance or a second construction.
+ * Posts a takeover through the one client from `getApiClient()`. The entity parser checks the
+ * response before it replaces the matching loan in the query cache. The confirmed loan stays
+ * visible while active detail and queue observers reconcile with the server.
  *
  * Mutation:
- * Posts `{ reason }` (or `{}`) to `buildPath(PATH_LOAN_HANDOFF, { loan_id: variables.loanId })`
- * with `idempotencyKey` and `correlationId` sent as request headers. On success, awaits both
- * `loanQueryKeys.detail(variables.loanId)` and `loanQueryKeys.lists()`, so the mutation stays
- * pending until the detail and queue queries have refetched.
+ * Posts `{ reason }` or `{}` to `PATH_LOAN_HANDOFF`. Cancels an older detail read before
+ * writing the result and awaits both detail and list invalidations, including on failure.
  *
  * Errors:
- * `ApiError` kinds `api`, `network`, `aborted` and `parse`; a 409 is shown as a bug reference,
- * never retried.
+ * A malformed or mismatched loan raises `ApiError.parse()`. A failed refetch reaches the
+ * container as an error. Recovery refreshes the loan without replaying the POST.
  *
  * Idempotency:
- * The caller mints `newIdempotencyKey()` and `newCorrelationId()` when the user acts before
- * calling `mutate`; the hook keeps both in the mutation variables for every retry of that call.
+ * The start handler mints `newIdempotencyKey()` and `newCorrelationId()` when the user acts.
+ * The client reuses both mutation variables on every retry.
  *
  * Execution Context:
  * The React render thread; the request runs in api-client's async boundary.
@@ -230,9 +260,9 @@ type TakeOverLoanVariables = {
 export function useTakeOverLoan() {
   const apiClient = getApiClient();
   const queryClient = useQueryClient();
-  return useMutation({
+  const mutation = useMutation({
     mutationFn: (variables: TakeOverLoanVariables) =>
-      apiClient.request<LoanResponse>({
+      apiClient.request<unknown>({
         path: buildPath(PATH_LOAN_HANDOFF, { loan_id: variables.loanId }),
         method: "POST",
         body: variables.reason === undefined ? {} : { reason: variables.reason },
@@ -240,13 +270,39 @@ export function useTakeOverLoan() {
         idempotencyKey: variables.idempotencyKey,
       }),
     retry: false,
-    onSuccess: async (_response, variables) => {
-      await Promise.all([
-        queryClient.invalidateQueries({ queryKey: loanQueryKeys.detail(variables.loanId) }),
-        queryClient.invalidateQueries({ queryKey: loanQueryKeys.lists() }),
+    onSuccess: async (response, { loanId }) => {
+      const loan = parseLoanResponse(response);
+      if ("messageId" in loan || loan.id !== loanId) {
+        throw ApiError.parse();
+      }
+      const detail = loanQueryKeys.detail(loanId);
+      await queryClient.cancelQueries({ queryKey: detail, exact: true });
+      queryClient.setQueryData(detail, loan);
+      const results = await Promise.allSettled([
+        queryClient.invalidateQueries({ queryKey: detail, exact: true }, { throwOnError: true }),
+        queryClient.invalidateQueries({ queryKey: loanQueryKeys.lists() }, { throwOnError: true }),
       ]);
+      for (const result of results) {
+        if (result.status === "rejected") {
+          throw result.reason;
+        }
+      }
     },
   });
+
+  return {
+    start(loanId: LoanId, reason?: string) {
+      mutation.mutate({
+        loanId,
+        idempotencyKey: newIdempotencyKey(),
+        correlationId: newCorrelationId(),
+        ...(reason === undefined ? {} : { reason }),
+      });
+    },
+    isPending: mutation.isPending,
+    error: isApiError(mutation.error) && mutation.error.kind === "aborted" ? null : mutation.error,
+    reset: mutation.reset,
+  };
 }
 '''
 

@@ -38,9 +38,9 @@ visibility = "internal to the feature; a route imports it through features/{feat
 
 [mutation_contract]
 variables = "The variables object holds every input plus the minted Idempotency-Key and the correlation id; the key is minted in the event handler that starts the operation, not in the mutation function, so a retry and a re-render reuse it."
-mutation_fn = "mutationFn: (variables) => apiClient.request<LoanResponse>({ path: buildPath(PATH_LOAN_HANDOFF, { loan_id: variables.loanId }), method: 'POST', body: { reason: variables.reason }, idempotencyKey: variables.idempotencyKey, correlationId: variables.correlationId }); the hook reads apiClient from getApiClient(), makes one call and has no try/catch that swallows the error."
-on_success = "Invalidate the exact entity keys the mutation changed (loanQueryKeys.detail(loanId), loanQueryKeys.lists()) and no unrelated key; a replacement value may be written with setQueryData instead of a refetch."
-on_error = "Map the ApiError to a message id through @{project}/i18n's errorMessageId and surface it through the feature's error state; a 401 UNAUTHENTICATED or TOKEN_EXPIRED has already run signOutNow, another 401 code is an ordinary error; a 426 renders the update-required state; a 429 honours Retry-After."
+mutation_fn = "mutationFn: (variables) => apiClient.request<unknown>({ path: buildPath(PATH_LOAN_HANDOFF, { loan_id: variables.loanId }), method: 'POST', body: { reason: variables.reason }, idempotencyKey: variables.idempotencyKey, correlationId: variables.correlationId }); the hook reads apiClient from getApiClient(), makes one call and has no try/catch that swallows the error."
+on_success = "Parse the takeover POST response with parseLoanResponse and check its id. Cancel older detail reads, write the validated loan with setQueryData, then await both invalidations with throwOnError: true. Report any failed refresh and retain the confirmed loan."
+on_error = "The container presents the same recovery as a route error. Only a session 401 answering a request that sent a bearer triggers sign-out. A manual refresh reads current state without replaying the POST."
 retry = "retry: false on the mutation; api-client retries an idempotency-keyed POST on 429, 503 and network loss with the same key."
 select = "No select that reshapes an entity; the render reads the entity's query hook."
 
@@ -60,7 +60,7 @@ user_web = [
 [package]
 name = "the feature's slice"
 exports = "through features/{feature}/index.ts only"
-allowed_dependencies = "react, @tanstack/react-query, @{project}/api-client, @{project}/i18n, @{project}/generated-types, the feature's validation and constants, the entity's query keys through its index.ts"
+allowed_dependencies = "react, @tanstack/react-query, @{project}/api-client, @{project}/i18n, @{project}/generated-types, the feature's validation and constants, the entity's query keys and response parser through its index.ts"
 
 [barrel]
 path = "apps/{app}/src/features/{feature}/index.ts"
@@ -98,17 +98,25 @@ check = """
 code = '''
 // apps/staff-console/src/features/loan-takeover/hooks/useTakeOverLoan.ts
 import { useMutation, useQueryClient } from "@tanstack/react-query";
-import { buildPath, getApiClient } from "@{project}/api-client";
+import {
+  ApiError,
+  buildPath,
+  getApiClient,
+  isApiError,
+  newCorrelationId,
+  newIdempotencyKey,
+} from "@{project}/api-client";
 import { PATH_LOAN_HANDOFF } from "@{project}/generated-types";
-import type { CorrelationId, LoanId, LoanResponse } from "@{project}/generated-types";
-import { loanQueryKeys } from "../../../entities/loan";
+import type { CorrelationId, LoanId } from "@{project}/generated-types";
+
+import { loanQueryKeys, parseLoanResponse } from "../../../entities/loan";
 
 export function useTakeOverLoan() {
   const apiClient = getApiClient();
   const queryClient = useQueryClient();
-  return useMutation({
+  const mutation = useMutation({
     mutationFn: (variables: TakeOverLoanVariables) =>
-      apiClient.request<LoanResponse>({
+      apiClient.request<unknown>({
         path: buildPath(PATH_LOAN_HANDOFF, { loan_id: variables.loanId }),
         method: "POST",
         body: variables.reason === undefined ? {} : { reason: variables.reason },
@@ -116,16 +124,42 @@ export function useTakeOverLoan() {
         idempotencyKey: variables.idempotencyKey,
       }),
     retry: false,
-    onSuccess: async (_result, variables) => {
-      await Promise.all([
-        queryClient.invalidateQueries({ queryKey: loanQueryKeys.detail(variables.loanId) }),
-        queryClient.invalidateQueries({ queryKey: loanQueryKeys.lists() }),
+    onSuccess: async (response, { loanId }) => {
+      const loan = parseLoanResponse(response);
+      if ("messageId" in loan || loan.id !== loanId) {
+        throw ApiError.parse();
+      }
+      const detail = loanQueryKeys.detail(loanId);
+      await queryClient.cancelQueries({ queryKey: detail, exact: true });
+      queryClient.setQueryData(detail, loan);
+      const results = await Promise.allSettled([
+        queryClient.invalidateQueries({ queryKey: detail, exact: true }, { throwOnError: true }),
+        queryClient.invalidateQueries({ queryKey: loanQueryKeys.lists() }, { throwOnError: true }),
       ]);
+      for (const result of results) {
+        if (result.status === "rejected") {
+          throw result.reason;
+        }
+      }
     },
   });
+
+  return {
+    start(loanId: LoanId, reason?: string) {
+      mutation.mutate({
+        loanId,
+        idempotencyKey: newIdempotencyKey(),
+        correlationId: newCorrelationId(),
+        ...(reason === undefined ? {} : { reason }),
+      });
+    },
+    isPending: mutation.isPending,
+    error: isApiError(mutation.error) && mutation.error.kind === "aborted" ? null : mutation.error,
+    reset: mutation.reset,
+  };
 }
 
-export interface TakeOverLoanVariables {
+interface TakeOverLoanVariables {
   readonly loanId: LoanId;
   readonly idempotencyKey: string;
   readonly correlationId: CorrelationId;

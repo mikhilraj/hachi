@@ -108,7 +108,7 @@ The layer, package and owner rules of this target forbid the entry.
 [documentation]
 comment_structure_ref = "comment-structures/routes/_template/route/"
 use_comment_structure = true
-# The exported components in the reference catalog use the composition_root component fallback.
+# Components in the reference catalog use the composition_root component fallback.
 elements = [
   "file",
   "route",
@@ -159,7 +159,7 @@ their public barrels.
 
 ## Architecture Layer: Routes
 ## Bounded Context: loan-takeover
-## Team: AI Developer
+## Team: {team}
 
 Created_on: 27th-Oct-2026
 Created_by: Rusty
@@ -171,13 +171,13 @@ Domain_expert: Product Owner
 Related_tickets: N/A
 */
 
-import { createFileRoute, notFound } from "@tanstack/react-router";
-import { isApiError, newCorrelationId, newIdempotencyKey } from "@{project}/api-client";
-import { errorMessageId, FormattedMessage } from "@{project}/i18n";
+import { createFileRoute, notFound, useLinkProps, useRouter } from "@tanstack/react-router";
+import type { ErrorComponentProps } from "@tanstack/react-router";
 import type { LoanId } from "@{project}/generated-types";
-import { ErrorState, NotFoundState } from "@{project}/ui";
+import { FormattedMessage } from "@{project}/i18n";
+import { NotFoundState } from "@{project}/ui";
 
-import { loanQueryOptions, parseLoanId, useLoan } from "../../entities/loan";
+import { LoanStatusBadge, loanQueryOptions, parseLoanId, useLoan } from "../../entities/loan";
 import { TakeoverButton, useTakeOverLoan } from "../../features/loan-takeover";
 import { useDocumentTitle } from "../../shared/hooks/useDocumentTitle";
 
@@ -198,8 +198,8 @@ import { useDocumentTitle } from "../../shared/hooks/useDocumentTitle";
  *
  * Pending & Error:
  * A token-only skeleton for the header and the message list; inherits the router's
- * `defaultErrorComponent` (configured in `app/router/router.ts`) on failure, or overrides with a
- * route-local `ErrorState` view.
+ * `defaultErrorComponent` (configured in `app/router/router.ts`) for loader failures. The same
+ * view renders a failed mutation inline with a read-only recovery action.
  *
  * Execution Context:
  * The loader runs on the main thread before the page renders; the request is api-client's.
@@ -238,18 +238,24 @@ function LoanHandoffPage() {
   if (parsedId === undefined) {
     return <NotFoundState />;
   }
-  return <LoanHandoffContent loanId={parsedId} />;
+  return <LoanHandoffContent key={parsedId} loanId={parsedId} />;
 }
 
 /** Renders the takeover control for one parsed loan once its detail query has data to show. */
 function LoanHandoffContent({ loanId }: { readonly loanId: LoanId }) {
+  const messagesLink = useLinkProps({ to: "/loans/$loanId/messages", params: { loanId } });
   const loanQuery = useLoan(loanId);
   const takeOver = useTakeOverLoan();
-  const takeOverError = takeOver.error;
+  const error = takeOver.error ?? loanQuery.error;
   useDocumentTitle("loan.detail.title");
+
   if (loanQuery.data === undefined) {
+    if (error) {
+      throw error;
+    }
     return <LoanHandoffSkeleton />;
   }
+
   const loan = loanQuery.data;
   return (
     <section>
@@ -257,40 +263,45 @@ function LoanHandoffContent({ loanId }: { readonly loanId: LoanId }) {
         <FormattedMessage
           id="loan.detail.title"
           defaultMessage="Loan details"
-          description="Heading of the staff loan handoff page; no placeholders."
+          description="Heading of the staff loan handoff page with no placeholders."
         />
       </h1>
+      <div role="status">
+        <LoanStatusBadge status={loan.status} />
+      </div>
+      <a {...messagesLink}>
+        <FormattedMessage
+          id="loan.detail.messages"
+          defaultMessage="Messages"
+          description="Link from loan details to the conversation for this loan."
+        />
+      </a>
       <TakeoverButton
         loan={loan}
         pending={takeOver.isPending}
-        disabled={loan.status !== "overdue"}
-        onTakeOver={() =>
-          takeOver.mutate({
-            loanId: loan.id,
-            idempotencyKey: newIdempotencyKey(),
-            correlationId: newCorrelationId(),
-          })
-        }
+        disabled={loan.status !== "overdue" || loanQuery.isFetching || error !== null}
+        onTakeOver={takeOver.start}
       />
-      {takeOverError === null ? null : (
-        <ErrorState
-          title={<FormattedMessage id="common.error.title" />}
-          message={
-            <FormattedMessage
-              id={errorMessageId(
-                isApiError(takeOverError) && takeOverError.kind === "api"
-                  ? takeOverError.code
-                  : undefined,
-              )}
-            />
-          }
-          {...(isApiError(takeOverError) && takeOverError.kind === "api"
-            ? { referenceId: takeOverError.correlationId }
-            : {})}
+      {error ? (
+        <InlineError
+          error={error}
+          reset={() => {
+            // Re-read the loan even if the POST succeeded and only reconciliation failed.
+            void loanQuery.refetch({ cancelRefetch: false }).then(() => takeOver.reset());
+          }}
         />
-      )}
+      ) : null}
     </section>
   );
+}
+
+/** Uses the configured route error view for a failed read or action on this page. */
+function InlineError({ error, reset }: ErrorComponentProps) {
+  const ErrorView = useRouter().options.defaultErrorComponent;
+  if (!ErrorView) {
+    throw error;
+  }
+  return <ErrorView error={error} reset={reset} />;
 }
 
 /** Renders the takeover page's pending skeleton, honouring the user's reduced-motion setting. */
@@ -322,24 +333,18 @@ function LoanHandoffSkeleton() {
 output_example_route_components = '''
 /*
 # Route Component Catalog
-Reference catalog of the page, pending and error components declared privately inside their own
-route files beside `Route`. In production each component lives privately in its owning route file
-(e.g. `sign-in.tsx`, `_authenticated/loans.$loanId.tsx`, `_authenticated/loans.overdue.tsx`),
-composing features and entities through their barrels while pending skeletons honour
-`motion-reduce:animate-none` and error views follow `error-handling.toml`. The catalog shows each
-shape once in one file, so the patterns can be compared side by side.
+The loan detail, handoff and queue pages and their pending views are private to their file
+routes. They inherit the router's `RouteErrorView`, including the same recovery actions used
+beside a failed takeover. The public sign-in route and the protected layout both import
+`SignInScreen` from the sign-in feature.
 
 ## Provides
-- `SignInScreen`, `LoanDetailPage`, `LoanHandoffPage`, `OverdueQueuePage`: the route page examples
-  that compose features and entities through barrels,
-- `LoanRouteError`, `QueueError`: the route error view examples that map a failure to a translated
-  message,
-- `LoanRoutePending`, `QueuePending`: the route pending skeleton examples that honour the user's
-  reduced-motion setting.
+- `LoanDetailPage`, `LoanHandoffPage` and `OverdueQueuePage` compose features and entities.
+- `LoanRoutePending` and `QueuePending` reserve space while a loader resolves.
 
 ## Architecture Layer: routes
 ## Bounded Context: app
-## Team: AI Developer
+## Team: {team}
 
 Created_on: 5th-Nov-2026
 Created_by: Rusty
@@ -351,67 +356,11 @@ Domain_expert: Product Owner
 Related_tickets: N/A
 */
 
-import { isApiError } from "@{project}/api-client";
-import { errorMessageId, FormattedMessage } from "@{project}/i18n";
-import { ErrorState, NotFoundState } from "@{project}/ui";
-
-import type { LoanId } from "@{project}/generated-types";
-import type { ErrorComponentProps } from "@tanstack/react-router";
 import type { ReactElement } from "react";
+import type { LoanId } from "@{project}/generated-types";
+import { FormattedMessage } from "@{project}/i18n";
 
 import { useDocumentTitle } from "../../shared/hooks/useDocumentTitle";
-
-/**
- * Purpose:
- * Renders the translated heading at the app's public sign-in entry point. The route validates
- * the optional relative `returnTo` search parameter and renders this page outside `SessionGate`.
- * The reference component provides the screen heading while the route owns navigation and the
- * authentication flow stays with the app's sign-in code.
- *
- * Props:
- * None - the route renders the screen without passing any inputs.
- *
- * State:
- * Holds no state of its own: the route owns the search parameters, the locale comes from
- * `I18nProvider`, and the sign-in form keeps its draft inside the feature component it renders.
- *
- * Rendering:
- * Renders a single section with a translated heading from the current locale. The public
- * route uses the router's default pending and error views for navigation failures and delays.
- *
- * Accessibility:
- * The translated `h1` identifies the page for heading navigation. The reference has no
- * interactive controls and introduces no additional stops in the tab order or focus handling.
- *
- * Motion:
- * None - the heading is static.
- *
- * Strings & Tokens:
- * - `auth.signIn.title` supplies the translated text for the screen's main heading.
- *
- * Created_on: 5th-Nov-2026
- * Created_by: Rusty
- * Updated_on: N/A
- * Updated_by: N/A
- * Reviewed_by: Tech Lead
- * Review_date: N/A
- * Domain_expert: Product Owner
- * Related_tickets: N/A
- */
-export function SignInScreen(): ReactElement {
-  useDocumentTitle("auth.signIn.title");
-  return (
-    <section>
-      <h1>
-        <FormattedMessage
-          id="auth.signIn.title"
-          defaultMessage="Sign in"
-          description="Heading of the staff console's public sign-in page; no placeholders."
-        />
-      </h1>
-    </section>
-  );
-}
 
 /**
  * Purpose:
@@ -429,7 +378,7 @@ export function SignInScreen(): ReactElement {
  *
  * Rendering:
  * Renders a single section marked with `data-loan-id` from the current props. The route owns
- * preloading and selects `LoanRoutePending` while loading or `LoanRouteError` on a loader failure.
+ * preloading and selects `LoanRoutePending` while loading or `RouteErrorView` on a loader failure.
  *
  * Accessibility:
  * The reference section is a placeholder for the loan-detail content. The composed content
@@ -451,7 +400,7 @@ export function SignInScreen(): ReactElement {
  * Domain_expert: Product Owner
  * Related_tickets: N/A
  */
-export function LoanDetailPage({
+function LoanDetailPage({
   loanId,
 }: {
   /** The validated, branded id of the loan whose detail page the route renders for staff. */
@@ -464,7 +413,7 @@ export function LoanDetailPage({
         <FormattedMessage
           id="loan.detail.title"
           defaultMessage="Loan details"
-          description="Heading of the staff loan detail page; no placeholders."
+          description="Heading of the staff loan handoff page with no placeholders."
         />
       </h1>
     </section>
@@ -507,7 +456,7 @@ export function LoanDetailPage({
  * Domain_expert: Product Owner
  * Related_tickets: N/A
  */
-export function LoanHandoffPage(): ReactElement {
+function LoanHandoffPage(): ReactElement {
   useDocumentTitle("loan.detail.title");
   return (
     <section>
@@ -515,7 +464,7 @@ export function LoanHandoffPage(): ReactElement {
         <FormattedMessage
           id="loan.detail.title"
           defaultMessage="Loan details"
-          description="Heading of the staff loan handoff page; no placeholders."
+          description="Heading of the staff loan handoff page with no placeholders."
         />
       </h1>
     </section>
@@ -538,7 +487,7 @@ export function LoanHandoffPage(): ReactElement {
  *
  * Rendering:
  * Renders one empty section as the mount point for the overdue list. The route renders
- * `QueuePending` during loading and `QueueError` if the route loader or page fails.
+ * `QueuePending` during loading and `RouteErrorView` if the route loader or page fails.
  *
  * Accessibility:
  * The empty section adds no controls or focus stops. The composed queue provides its headings,
@@ -559,7 +508,7 @@ export function LoanHandoffPage(): ReactElement {
  * Domain_expert: Product Owner
  * Related_tickets: N/A
  */
-export function OverdueQueuePage(): ReactElement {
+function OverdueQueuePage(): ReactElement {
   useDocumentTitle("queue.title");
   return (
     <section>
@@ -571,95 +520,6 @@ export function OverdueQueuePage(): ReactElement {
         />
       </h1>
     </section>
-  );
-}
-
-/**
- * Purpose:
- * Renders the recovery view when the loan route loader, page or takeover mutation throws. It
- * sends API 404s to `NotFoundState`, maps API error codes to translated messages, forwards an API
- * correlation id to `ErrorState` as the reference id, shows the update-required state for a 426,
- * offers a refresh action for a 403 or 409, and offers a retry for network failures, HTTP 429 and
- * server errors through the route's reset callback; a 429's Retry-After keeps the retry disabled
- * until it elapses.
- *
- * Props:
- * - `error`: the required failure supplied by the route error boundary, mapped to a message and
- *   reference,
- * - `reset`: the required router callback passed to the retry control when retry is available.
- *
- * State:
- * Holds no state of its own: the view branches on each supplied error and asks the router to reset
- * on retry, so a successful retry renders the loan page again without a stale error.
- *
- * Rendering:
- * The route error boundary selects this component. Each render chooses one shared error view
- * based on the supplied error, with a retry control only when applicable.
- *
- * Accessibility:
- * `ErrorState` and `NotFoundState` provide the accessible error content. For retryable failures the
- * shared retry control gets its accessible name from the translated `common.retry` label and keeps
- * its focus ring.
- *
- * Motion:
- * None - the route error view defines no transition of its own.
- *
- * Strings & Tokens:
- * - `common.error.title` and `common.updateRequired.title` for the error and update headings,
- * - The message id selected by `errorMessageId` for the error description,
- * - `common.retry` for the retry control's label and `common.refresh` for a 403 or 409 state
- *   action.
- *
- * Created_on: 5th-Nov-2026
- * Created_by: Rusty
- * Updated_on: N/A
- * Updated_by: N/A
- * Reviewed_by: Tech Lead
- * Review_date: N/A
- * Domain_expert: Product Owner
- * Related_tickets: N/A
- */
-export function LoanRouteError({ error, reset }: ErrorComponentProps): ReactElement {
-  const apiError = isApiError(error) ? error : undefined;
-  if (apiError?.kind === "api" && apiError.status === 404) {
-    return <NotFoundState />;
-  }
-  const code = apiError?.kind === "api" ? apiError.code : undefined;
-  const status = apiError?.kind === "api" ? apiError.status : 0;
-  const reference =
-    apiError?.kind === "api" ? { referenceId: apiError.correlationId } : {};
-  if (status === 426) {
-    return (
-      <ErrorState
-        title={<FormattedMessage id="common.updateRequired.title" />}
-        message={<FormattedMessage id={errorMessageId(code)} />}
-        {...reference}
-      />
-    );
-  }
-  const canRetry =
-    apiError?.kind === "network" ||
-    (apiError?.kind === "api" && (apiError.status === 429 || apiError.status >= 500));
-  const stateAction = status === 403 || status === 409;
-  return (
-    <ErrorState
-      title={<FormattedMessage id="common.error.title" />}
-      message={<FormattedMessage id={errorMessageId(code)} />}
-      {...reference}
-      {...(canRetry || stateAction
-        ? {
-            retryLabel: canRetry ? (
-              <FormattedMessage id="common.retry" />
-            ) : (
-              <FormattedMessage id="common.refresh" />
-            ),
-            onRetry: reset,
-            ...(status === 429 && apiError?.kind === "api" && apiError.retryAfterMs !== undefined
-              ? { retryAfterMs: apiError.retryAfterMs }
-              : {}),
-          }
-        : {})}
-    />
   );
 }
 
@@ -678,7 +538,7 @@ export function LoanRouteError({ error, reset }: ErrorComponentProps): ReactElem
  *
  * Rendering:
  * The router renders one decorative block while the loan query is pending. It replaces the
- * block with the route component or `LoanRouteError` when the loader settles.
+ * block with the route component or `RouteErrorView` when the loader settles.
  *
  * Accessibility:
  * The decorative block is marked `aria-hidden` and contains no focusable elements. The router
@@ -701,53 +561,13 @@ export function LoanRouteError({ error, reset }: ErrorComponentProps): ReactElem
  * Domain_expert: Product Owner
  * Related_tickets: N/A
  */
-export function LoanRoutePending(): ReactElement {
+function LoanRoutePending(): ReactElement {
   return (
     <div
       aria-hidden="true"
       className="h-24 animate-pulse rounded-md bg-surface motion-reduce:animate-none"
     />
   );
-}
-
-/**
- * Purpose:
- * Renders the protected overdue-queue route's recovery view after a loader or page error. It
- * delegates the presentation to `LoanRouteError` so that the queue uses the same translated
- * messages, not-found handling, reference ids and retry policy as the protected loan detail route.
- *
- * Props:
- * - `props`: the required router error and reset callback, forwarded unchanged to `LoanRouteError`.
- *
- * State:
- * Holds no state of its own: the queue route owns the error and the reset handler, and a retry
- * re-runs the queue loader through the router instead of a local flag.
- *
- * Rendering:
- * The queue route error boundary renders this wrapper, which forwards the supplied error and
- * reset callback to `LoanRouteError`, the component that renders the shared recovery view.
- *
- * Accessibility:
- * `LoanRouteError` delegates accessible error content to the shared views. It passes the
- * translated retry label through to the shared control when the failure is retryable.
- *
- * Motion:
- * None - this wrapper defines no animation or transition.
- *
- * Strings & Tokens:
- * None - `LoanRouteError` owns the translated strings for the recovery UI.
- *
- * Created_on: 5th-Nov-2026
- * Created_by: Rusty
- * Updated_on: N/A
- * Updated_by: N/A
- * Reviewed_by: Tech Lead
- * Review_date: N/A
- * Domain_expert: Product Owner
- * Related_tickets: N/A
- */
-export function QueueError(props: ErrorComponentProps): ReactElement {
-  return <LoanRouteError {...props} />;
 }
 
 /**
@@ -765,7 +585,7 @@ export function QueueError(props: ErrorComponentProps): ReactElement {
  *
  * Rendering:
  * Renders one decorative block while the overdue queue query is pending. The router replaces
- * the block with the matched page on success or `QueueError` on failure.
+ * the block with the matched page on success or `RouteErrorView` on failure.
  *
  * Accessibility:
  * The queue placeholder is decorative and has `aria-hidden` set on its only element. It adds
@@ -788,7 +608,7 @@ export function QueueError(props: ErrorComponentProps): ReactElement {
  * Domain_expert: Product Owner
  * Related_tickets: N/A
  */
-export function QueuePending(): ReactElement {
+function QueuePending(): ReactElement {
   return (
     <div
       aria-hidden="true"
@@ -796,6 +616,85 @@ export function QueuePending(): ReactElement {
     />
   );
 }
+'''
+
+output_example_sign_in_screen = '''
+// apps/staff-console/src/features/sign-in/components/SignInScreen.tsx
+import type { ReactElement } from "react";
+import { defineMessages, FormattedMessage } from "@{project}/i18n";
+import { Button } from "@{project}/ui";
+
+import { useDocumentTitle } from "../../../shared/hooks/useDocumentTitle";
+
+const signInLabels = defineMessages({
+  title: {
+    id: "auth.signIn.title",
+    defaultMessage: "Sign in",
+    description: "Heading of the staff console's public sign-in page.",
+  },
+  start: {
+    id: "auth.signIn.start",
+    defaultMessage: "Sign in with your organization",
+    description: "Action that starts the staff identity provider redirect.",
+  },
+});
+
+/**
+ * Purpose:
+ * Renders the translated heading at the app's public sign-in entry point. The route validates
+ * the optional relative `returnTo` search parameter and renders this page outside `SessionGate`.
+ * The route owns navigation and passes the app’s sign-in action to the feature.
+ *
+ * Props:
+ * - `onSignIn`: the public route supplies its OIDC start action. The gate shows the heading
+ *   alone while the guard redirects a signed-out session.
+ *
+ * State:
+ * Holds no state of its own: the route owns the search parameters, the locale comes from
+ * `I18nProvider`, and the sign-in form keeps its draft inside the feature component it renders.
+ *
+ * Rendering:
+ * Renders a single section with a translated heading from the current locale. The public
+ * route uses the router's default pending and error views for navigation failures and delays.
+ *
+ * Accessibility:
+ * The translated `h1` identifies the page. The public sign-in action uses a named button.
+ *
+ * Motion:
+ * None - the heading is static.
+ *
+ * Strings & Tokens:
+ * - `auth.signIn.title` supplies the translated text for the screen's main heading.
+ *
+ * Created_on: 5th-Nov-2026
+ * Created_by: Rusty
+ * Updated_on: N/A
+ * Updated_by: N/A
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Product Owner
+ * Related_tickets: N/A
+ */
+export function SignInScreen({ onSignIn }: { readonly onSignIn?: () => void }): ReactElement {
+  useDocumentTitle(signInLabels.title.id);
+  return (
+    <section>
+      <h1>
+        <FormattedMessage {...signInLabels.title} />
+      </h1>
+      {onSignIn && (
+        <Button onClick={onSignIn}>
+          <FormattedMessage {...signInLabels.start} />
+        </Button>
+      )}
+    </section>
+  );
+}
+'''
+
+output_example_sign_in_barrel = '''
+// apps/staff-console/src/features/sign-in/index.ts
+export { SignInScreen } from "./components/SignInScreen";
 '''
 
 output_example_authenticated_layout = '''
@@ -811,7 +710,7 @@ state change that lands after entry still swaps in the sign-in screen.
 
 ## Architecture Layer: routes
 ## Bounded Context: app
-## Team: AI Developer
+## Team: {team}
 
 Created_on: 13th-Dec-2026
 Created_by: Rusty
@@ -826,10 +725,9 @@ Related_tickets: N/A
 import { createFileRoute, Outlet, redirect } from "@tanstack/react-router";
 import type { ReactElement } from "react";
 
-import { SessionGate } from "../../app/session/SessionGate";
-import { useSession } from "../../app/providers/useSession";
-
-import { SignInScreen } from "./sign-in";
+import { useSession } from "../app/providers/useSession";
+import { SessionGate } from "../app/session/SessionGate";
+import { SignInScreen } from "../features/sign-in";
 
 export const Route = createFileRoute("/_authenticated")({
   beforeLoad: ({ context, location }) => {

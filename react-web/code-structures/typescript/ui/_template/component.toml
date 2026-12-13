@@ -101,6 +101,8 @@ allowed_secondary = [
 ]
 barrel = '''
 export { Button } from "./primitives/Button/Button";
+export { ErrorState } from "./primitives/ErrorState/ErrorState";
+export { NotFoundState } from "./primitives/NotFoundState/NotFoundState";
 export { {Project}ThemeProvider } from "./theme/{Project}ThemeProvider";
 export type { ColorScheme, {Project}ThemeProviderProps } from "./theme/{Project}ThemeProvider";
 '''
@@ -194,7 +196,7 @@ from the design tokens of this package.
 
 ## Architecture Layer: Design System (ui)
 ## Bounded Context: ui
-## Team: AI Developer
+## Team: {team}
 
 Created_on: 27th-Oct-2026
 Created_by: Rusty
@@ -401,7 +403,7 @@ colour tokens the design system already defines for neutral, success, warning an
 
 ## Architecture Layer: Design System (ui)
 ## Bounded Context: ui
-## Team: AI Developer
+## Team: {team}
 
 Created_on: 5th-Nov-2026
 Created_by: Rusty
@@ -544,7 +546,7 @@ therefore never imports Radix itself, and replacing the dialog library touches t
 
 ## Architecture Layer: Design System (ui)
 ## Bounded Context: ui
-## Team: AI Developer
+## Team: {team}
 
 Created_on: 5th-Nov-2026
 Created_by: Rusty
@@ -702,7 +704,7 @@ id the user can quote to support, and the one optional action retries the failed
 
 ## Architecture Layer: Design System (ui)
 ## Bounded Context: ui
-## Team: AI Developer
+## Team: {team}
 
 Created_on: 5th-Nov-2026
 Created_by: Rusty
@@ -716,13 +718,20 @@ Related_tickets: N/A
 
 import { useEffect, useState } from "react";
 import type { ReactElement, ReactNode } from "react";
-import { FormattedMessage } from "@{project}/i18n";
+import { defineMessages, FormattedMessage } from "@{project}/i18n";
 
 import { Button } from "../Button/Button";
 
+const errorLabels = defineMessages({
+  reference: {
+    id: "common.referenceId",
+    defaultMessage: "Reference ID: {referenceId}",
+    description: "Support reference below an error. The referenceId is the request identifier.",
+  },
+});
+
 /**
- * The longest delay one timer can carry, 2_147_483_647 ms - a longer Retry-After keeps the retry
- * button disabled for this long rather than overflowing into an immediate enable.
+ * Maximum delay for a single browser timer. Longer waits use successive slices.
  * Used by: ErrorState's retryAfterMs effect
  */
 const MAX_TIMER_DELAY_MS = 2_147_483_647;
@@ -741,6 +750,7 @@ const MAX_TIMER_DELAY_MS = 2_147_483_647;
  * - `retryLabel`: the optional translated label for the single retry button of the error view,
  * - `onRetry`: an optional retry callback, rendered only together with `retryLabel` as the one
  *   action,
+ * - `errorKey`: the identity of the failure, stable across renders of the same error,
  * - `retryAfterMs`: the minimum wait the server asked for before a manual retry may be pressed,
  *   set from a 429's `Retry-After`; the button is disabled until it elapses.
  *
@@ -769,6 +779,8 @@ export interface ErrorStateProps {
   readonly retryLabel?: ReactNode;
   /** An optional retry callback, rendered only together with `retryLabel` as the one action. */
   readonly onRetry?: () => void;
+  /** The failure object identifies the wait even when two delays have the same length. */
+  readonly errorKey: object;
   /** The server's minimum wait before a manual retry, from a 429's Retry-After. */
   readonly retryAfterMs?: number;
 }
@@ -787,13 +799,13 @@ export interface ErrorStateProps {
  * - `retryLabel`: the optional retry button text, translated by the caller and paired with
  *   `onRetry`,
  * - `onRetry`: an optional retry handler, shown as the one action only together with its label,
+ * - `errorKey`: the identity of the failure, stable across renders of the same error,
  * - `retryAfterMs`: the optional server wait that keeps the retry button disabled until it
  *   elapses.
  *
  * State:
- * The caller owns the error details and the retry action; the view keeps one local `retryReady`
- * flag and an effect's timer only while a `retryAfterMs` wait runs, so a 429's retry control
- * enables exactly when the server's minimum wait is over.
+ * A completed wait belongs to one failure and delay. Replacement disables the action during
+ * render, even before cleanup cancels the previous timer. Each wake-up checks the deadline.
  *
  * Rendering:
  * Single `<section role="alert">` with a conditional reference id and a conditional retry button;
@@ -810,7 +822,7 @@ export interface ErrorStateProps {
  *
  * Strings & Tokens:
  * All visible strings are passed as translated React nodes except the reference-id label, which is
- * packages/i18n's `common.referenceId` message; token classes only.
+ * the UI catalog’s `common.referenceId` message; token classes only.
  *
  * Created_on: 5th-Nov-2026
  * Created_by: Rusty
@@ -827,28 +839,40 @@ export function ErrorState({
   referenceId,
   retryLabel,
   onRetry,
+  errorKey,
   retryAfterMs,
 }: ErrorStateProps): ReactElement {
-  const [retryReady, setRetryReady] = useState(retryAfterMs === undefined);
+  const [elapsed, setElapsed] = useState<{ key: object; delay: number } | null>(null);
+  const retryReady =
+    retryAfterMs === undefined ||
+    retryAfterMs <= 0 ||
+    (elapsed?.key === errorKey && elapsed.delay === retryAfterMs);
+
   useEffect(() => {
-    if (retryAfterMs === undefined) {
-      setRetryReady(true);
+    if (retryAfterMs === undefined || retryAfterMs <= 0) {
       return;
     }
-    setRetryReady(false);
-    const timer = setTimeout(
-      () => setRetryReady(true),
-      Math.min(retryAfterMs, MAX_TIMER_DELAY_MS),
-    );
+    const targetMs = Date.now() + retryAfterMs;
+    let timer: ReturnType<typeof setTimeout>;
+    const wait = (): void => {
+      const remainingMs = targetMs - Date.now();
+      if (remainingMs <= 0) {
+        setElapsed({ key: errorKey, delay: retryAfterMs });
+        return;
+      }
+      timer = setTimeout(wait, Math.min(remainingMs, MAX_TIMER_DELAY_MS));
+    };
+    wait();
     return () => clearTimeout(timer);
-  }, [retryAfterMs]);
+  }, [errorKey, retryAfterMs]);
+
   return (
     <section role="alert">
       <h2>{title}</h2>
       <p>{message}</p>
       {referenceId === undefined ? null : (
         <p>
-          <FormattedMessage id="common.referenceId" /> {referenceId}
+          <FormattedMessage {...errorLabels.reference} values={{ referenceId }} />
         </p>
       )}
       {onRetry !== undefined && retryLabel !== undefined ? (
@@ -876,7 +900,7 @@ never confirms that a foreign identifier exists on the server.
 
 ## Architecture Layer: Design System (ui)
 ## Bounded Context: ui
-## Team: AI Developer
+## Team: {team}
 
 Created_on: 5th-Nov-2026
 Created_by: Rusty
@@ -889,7 +913,20 @@ Related_tickets: N/A
 */
 
 import type { ReactElement, ReactNode } from "react";
-import { FormattedMessage } from "@{project}/i18n";
+import { defineMessages, FormattedMessage } from "@{project}/i18n";
+
+const notFoundLabels = defineMessages({
+  title: {
+    id: "common.notFound.title",
+    defaultMessage: "Page not found",
+    description: "Neutral heading for missing pages and inaccessible records.",
+  },
+  message: {
+    id: "common.notFound.message",
+    defaultMessage: "Check the link or return to the previous page.",
+    description: "Advice below the heading when a page or record cannot be found.",
+  },
+});
 
 /**
  * Purpose:
@@ -975,8 +1012,8 @@ export function NotFoundState({
 }: NotFoundStateProps = {}): ReactElement {
   return (
     <section role="status">
-      <h1>{title ?? <FormattedMessage id="common.notFound.title" />}</h1>
-      <p>{message ?? <FormattedMessage id="common.notFound.message" />}</p>
+      <h1>{title ?? <FormattedMessage {...notFoundLabels.title} />}</h1>
+      <p>{message ?? <FormattedMessage {...notFoundLabels.message} />}</p>
       {action === undefined ? null : <div>{action}</div>}
     </section>
   );
@@ -1000,7 +1037,7 @@ component ever branches on the scheme: a theme switch changes token values only.
 
 ## Architecture Layer: Design System (ui)
 ## Bounded Context: ui
-## Team: AI Developer
+## Team: {team}
 
 Created_on: 9th-Dec-2026
 Created_by: Rusty

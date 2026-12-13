@@ -346,7 +346,7 @@ errors = "An operational invoke or listen rejection is validated by parseErrorPa
 incompatible = "Once a hello, an IPC_VERSION_MISMATCH or CORE_INCOMPATIBLE (answering hello or a command), a forwarded registry PROTOCOL_UNSUPPORTED or APP_UPDATE_REQUIRED, an event envelope with another version or the shell's own update-required event (Rust's Event::UpdateRequired, recorded as a 426 APP_UPDATE_REQUIRED whether it arrives live or replayed after EVENTS.listenerReady, and never dispatched) has shown that this app instance needs an update, the transport records that typed ApiError as the verdict before it notifies the UI and consults it before every later invoke, subscription and event delivery: invokeChecked awaits the handshake and then reads the verdict and calls invoke with no await between them, so a later invoke rejects with that same ApiError, its localCode and correlation_id kept, startDesktopHandshake resolves false at once, useUpdateRequired starts every mount from isUpdateRequired(), an onEvent call that awaited the page subscription checks the verdict again before it registers its handler or hands on a kept event, the kept events are dropped, no command is sent and no event reaches a handler."
 no_literal = "A command or event name is read from COMMANDS or EVENTS, never written as a string at an invoke, listen or emit site."
 no_transport = "This file imports no @tauri-apps/api and no FetchTransport; transport/tauri.ts owns the invoke and listen calls."
-handoff_fields = "ApprovalHandoff mirrors the Rust IPC type field for field: url, payment_uri, expected_origin, expected_package, task_id. Exactly one of url and payment_uri is non-null; the app's boundary parser rejects an answer that sets both or neither with ApiError.parse() and builds shared/checkout's discriminated CheckoutHandoffTarget from the one it keeps, and no payment rail is named that product contract data does not name."
+handoff_fields = "ApprovalHandoff mirrors the Rust IPC fields url, payment_uri, expected_origin, expected_package and task_id. The desktop composition root preserves a null handoff and passes every other handoff to shared/checkout's parseCheckoutHandoff before a decision reaches the UI. It yields a CheckoutHandoffTarget or throws ApiError.parse() for both targets, neither target or a URL without expected_origin."
 
 # ============================================================
 # REFERENCES
@@ -355,6 +355,7 @@ handoff_fields = "ApprovalHandoff mirrors the Rust IPC type field for field: url
 blueprint = "stack/_blueprints/react-web.md section 4, section 6, section 7"
 design_rules = [
   ".code-generation-config/stack/react-web/design-rules/_cross_cutting/layer-dependencies.toml",
+  ".code-generation-config/stack/react-web/design-rules/shared/checkout.toml",
   ".code-generation-config/stack/desktop/design-rules/_cross_cutting/ipc/command-and-event-contract.toml",
 ]
 folder_structures = ".code-generation-config/stack/react-web/folder-structures/web-workspace.toml"
@@ -402,7 +403,7 @@ is incompatible: the UI shows the update-required state and sends no operational
 
 ## Architecture Layer: IPC (apps/desktop)
 ## Bounded Context: desktop-ipc
-## Team: AI Developer
+## Team: {team}
 
 Created_on: 27th-Oct-2026
 Created_by: Rusty
@@ -668,8 +669,8 @@ export type MoneyAmount = {
 /**
  * Purpose:
  * Checkout or payment-app hand-off payload mirroring the Rust IPC `ApprovalHandoff` struct, which
- * the approval screen validates before it opens the one checkout URL or payment-app URI the shell
- * returned for a decided approval.
+ * the app validates before the approval screen receives the one checkout URL or payment-app URI
+ * the shell returned for a decided approval.
  *
  * Properties:
  * - `url`: the optional https checkout URL, opened only after its origin matches `expected_origin`,
@@ -682,10 +683,9 @@ export type MoneyAmount = {
  *   unchanged.
  *
  * Invariants:
- * Exactly one of `url` and `payment_uri` is non-null; `url` requires `expected_origin`, and the
- * UI navigates only after checking the origin. The consumer that builds shared/checkout's
- * discriminated `CheckoutHandoffTarget` rejects an answer that sets both or neither with
- * `ApiError.parse()`.
+ * Exactly one of `url` and `payment_uri` is non-null. A URL requires `expected_origin`.
+ * The composition root calls `parseCheckoutHandoff` to enforce both constraints and build a
+ * `CheckoutHandoffTarget`. The launcher checks the origin before navigation.
  *
  * Created_on: 27th-Oct-2026
  * Created_by: Rusty
@@ -1219,7 +1219,7 @@ so the shell replays it.
 
 ## Architecture Layer: Transport (apps/desktop)
 ## Bounded Context: desktop-ipc
-## Team: AI Developer
+## Team: {team}
 
 Created_on: 6th-Dec-2026
 Created_by: Rusty
@@ -1656,7 +1656,7 @@ function deliver(handler: (event: unknown) => void, event: unknown): void {
 
 /**
  * Desktop ApiTransport over Tauri: hello-gated invokes and one page-lifetime event subscription.
- * Used by: apps/desktop/src/main.tsx (createApiClient({ transport: TauriTransport }))
+ * Used by: apps/desktop/src/main.tsx, which parses hand-offs before returning approval decisions
  */
 export const TauriTransport: ApiTransport = {
   listLoans: (request) => invokeChecked(COMMANDS.listLoans, { request }),
@@ -1685,6 +1685,57 @@ export const TauriTransport: ApiTransport = {
 };
 '''
 
+# apps/desktop/src/main.tsx
+output_example_approval_handoff = '''
+/*
+# Desktop Client Setup
+Configures the desktop client before the first render. The shell can return a decision with no
+hand-off. When a decision carries a hand-off, the app validates it and passes a single target
+to the approval screen. Keeping this conversion here lets the IPC contract mirror the shell's
+wire fields and the transport handle commands without importing the checkout view.
+
+## Provides
+- The configured API client that forwards desktop operations through `TauriTransport`.
+
+## Architecture Layer: Composition Root (apps/desktop)
+## Bounded Context: desktop-ipc
+## Team: {team}
+
+Created_on: 13th-Dec-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Tech Lead
+Related_tickets: N/A
+*/
+
+import { ApiError, configureApiClient, createApiClient } from "@{project}/api-client";
+
+import { parseCheckoutHandoff } from "./shared/checkout/parseCheckoutHandoff";
+import { TauriTransport } from "./transport/tauri";
+
+/**
+ * The desktop client with approval hand-offs checked before delivery.
+ * Used by: configureApiClient during desktop startup
+ */
+const apiClient = createApiClient({
+  transport: {
+    ...TauriTransport,
+    decideApproval: async (request) => {
+      const reply = await TauriTransport.decideApproval(request);
+      if (typeof reply !== "object" || reply === null || !("handoff" in reply)) {
+        throw ApiError.parse();
+      }
+      const raw = reply.handoff;
+      return { ...reply, handoff: raw === null ? null : parseCheckoutHandoff(raw) };
+    },
+  },
+});
+configureApiClient(apiClient);
+'''
+
 output_example_update_required = '''
 /*
 # Update Required Hook
@@ -1702,7 +1753,7 @@ owns `invoke` and the contract owns the event name.
 
 ## Architecture Layer: Composition Root (apps/desktop)
 ## Bounded Context: desktop-ipc
-## Team: AI Developer
+## Team: {team}
 
 Created_on: 7th-Dec-2026
 Created_by: Rusty
@@ -1798,4 +1849,6 @@ check = '''
 ✅ Are there no @tauri-apps/api imports and no FetchTransport, fetch, WebSocket or EventSource?
 ✅ Is Envelope<T> exactly { v, data }?
 ✅ Does ApprovalHandoff carry the Rust hand-off's five fields, with exactly one target?
+✅ Does main.tsx keep a null handoff and parse every other one before returning the decision,
+   rejecting both targets, neither target and a URL without expected_origin with ApiError.parse()?
 '''
