@@ -92,14 +92,9 @@ pub fn tessellate_path(path: &PathData) -> Result<Mesh, CoreError> {
     Mesh::indexed(vertices, indices).check(MAX_VERTICES_PER_FRAME)
 }
 
-/// The contour's points with non-finite input rejected and exact repeats or collinear corners
-/// dropped; fewer than three corners left is a degenerate contour. Only the closing pair (the
-/// last point against the first, one shared endpoint) is welded within COINCIDENT_EPSILON: a
-/// rounded rect whose corner centres coincide (a circle) ends its last arc a rounding step from
-/// where its first began, and welding that pair keeps the ear clipper a simple polygon. Distinct
-/// consecutive corners are never welded, however close: a small ring sweep places its arc ends a
-/// fraction of COINCIDENT_EPSILON apart while bounding positive area, and merging them would
-/// collapse a valid thin contour into a degenerate one.
+/// Rejects non-finite points and drops exact repeats and collinear corners. A contour needs at
+/// least three corners. Its implicit last-to-first edge can be as short as any other edge, so
+/// rotating the list of points must never turn a distinct corner into a closing repeat.
 fn simplify(contour: &[f32]) -> Result<Vec<[f32; 2]>, CoreError> {
     if !contour.len().is_multiple_of(2) {
         let kind = GeometryError::PointCount;
@@ -111,10 +106,7 @@ fn simplify(contour: &[f32]) -> Result<Vec<[f32; 2]>, CoreError> {
     }
     let mut points: Vec<[f32; 2]> =
         contour.chunks_exact(2).map(|pair| [pair[0], pair[1]]).collect();
-    // The closing point is the one shared endpoint a contour carries: weld it onto the first
-    // within COINCIDENT_EPSILON. Every other corner, however close to its neighbour, is a
-    // distinct corner of the outline and stays.
-    if points.len() > 1 && coincident(points[points.len() - 1], points[0]) {
+    if points.len() > 1 && points.last() == points.first() {
         points.pop();
     }
     let mut changed = true;
@@ -138,13 +130,8 @@ fn simplify(contour: &[f32]) -> Result<Vec<[f32; 2]>, CoreError> {
     Ok(points)
 }
 
-/// Whether two points at one shared arc or corner endpoint are one vertex: no farther apart
-/// than COINCIDENT_EPSILON physical pixels on either axis, so a shared endpoint or a closing
-/// point landed on the first adds no edge. The tolerance welds only those shared endpoints
-/// (PathData::rounded_rect's arc joins and closing point, and simplify's closing pair); it
-/// never merges distinct corners of a contour, however close a thin sweep places them, because
-/// those corners bound real area. PathData's builders call it from the scene module, across
-/// files from geometry/tessellate.rs, so it is pub(crate).
+/// Whether two samples of a known shared arc endpoint agree within COINCIDENT_EPSILON on
+/// both axes. PathData::rounded_rect checks that the arc centres match before calling this.
 pub(crate) fn coincident(a: [f32; 2], b: [f32; 2]) -> bool {
     (a[0] - b[0]).abs() <= COINCIDENT_EPSILON && (a[1] - b[1]).abs() <= COINCIDENT_EPSILON
 }
@@ -157,15 +144,17 @@ fn signed_area(points: &[[f32; 2]]) -> f64 {
     (0..count).map(|index| cross(origin, points[index], points[(index + 1) % count])).sum()
 }
 
-/// The z component of (b - a) x (c - a) in f64, the one orientation predicate every test here
-/// shares: positive when a, b, c turn the outline's way.
-fn cross(a: [f32; 2], b: [f32; 2], c: [f32; 2]) -> f64 {
-    let ([ax, ay], [bx, by], [cx, cy]) = (a.map(f64::from), b.map(f64::from), c.map(f64::from));
+/// The z component of (b - a) x (c - a), positive for a turn in the outline's direction.
+/// Both f32 path vertices and f64 ray crossings use the same f64 orientation test.
+fn cross<T: Into<f64>>(a: [T; 2], b: [T; 2], c: [T; 2]) -> f64 {
+    let [ax, ay] = a.map(Into::into);
+    let [bx, by] = b.map(Into::into);
+    let [cx, cy] = c.map(Into::into);
     (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
 }
 
 /// Whether `point` lies inside or on triangle a, b, c of either orientation.
-fn in_triangle(point: [f32; 2], a: [f32; 2], b: [f32; 2], c: [f32; 2]) -> bool {
+fn in_triangle<T: Copy + Into<f64>>(point: [T; 2], a: [T; 2], b: [T; 2], c: [T; 2]) -> bool {
     let (ab, bc, ca) = (cross(a, b, point), cross(b, c, point), cross(c, a, point));
     (ab >= 0.0 && bc >= 0.0 && ca >= 0.0) || (ab <= 0.0 && bc <= 0.0 && ca <= 0.0)
 }
@@ -239,9 +228,9 @@ fn visible_vertex(polygon: &[[f32; 2]], point: [f32; 2]) -> Option<usize> {
         }
     }
     let (x, candidate) = hit?;
-    // The crossing is a triangle corner only: rounding it to f32 moves no vertex test past it.
-    #[allow(clippy::cast_possible_truncation)]
-    let crossing = [x as f32, point[1]];
+    // Rounding the crossing to a path coordinate can move a reflex vertex across the edge.
+    let crossing = [x, py];
+    let target = polygon[candidate].map(f64::from);
     let mut best = (candidate, f64::INFINITY, f64::INFINITY);
     for index in 0..count {
         let vertex = polygon[index];
@@ -250,10 +239,10 @@ fn visible_vertex(polygon: &[[f32; 2]], point: [f32; 2]) -> Option<usize> {
         if index == candidate || reflex >= 0.0 || vertex[0] < point[0] {
             continue;
         }
-        if !in_triangle(vertex, point, crossing, polygon[candidate]) {
+        let [vx, vy] = vertex.map(f64::from);
+        if !in_triangle([vx, vy], [px, py], crossing, target) {
             continue;
         }
-        let [vx, vy] = vertex.map(f64::from);
         let run = vx - px;
         let slope = if run > 0.0 { (vy - py).abs() / run } else { f64::INFINITY };
         let distance = run * run + (vy - py).powi(2);
@@ -440,12 +429,8 @@ pub fn stroke_polyline(points: &[f32], width: f32, join: Join) -> Result<Mesh, C
 // graphics/crates/graphics/domain/src/constants/geometry.rs
 /// The largest gap in physical pixels between an arc and its chords.
 pub const ARC_TOLERANCE: f32 = 0.25;
-/// The distance in physical pixels below which two points at one shared arc or corner endpoint
-/// are one vertex: a shared corner endpoint (a circle's last arc ends within about 1e-5 px of
-/// where its first began at every radius the cap allows) or a contour's closing repeat adds no
-/// edge. Only those shared endpoints are welded at this tolerance; distinct corners of a
-/// contour are merged only when they are exactly equal, so a thin ring sweep whose arc ends
-/// sit closer than this still tessellates to its positive area.
+/// Maximum difference per axis in physical pixels between samples of a shared arc endpoint
+/// in a rounded rect. A contour's implicit closing edge has no minimum length.
 pub const COINCIDENT_EPSILON: f32 = 0.01;
 /// The fewest segments a full turn is flattened into.
 pub const MIN_ARC_STEPS: u32 = 8;

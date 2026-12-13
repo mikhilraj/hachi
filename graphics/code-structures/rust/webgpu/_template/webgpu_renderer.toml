@@ -62,11 +62,14 @@ optional presentation canvas, the per-kind pipelines, the frame's buffers, the r
 buffers and the device's watched loss, and it names no DOM type.
 
 Properties:
-- device and canvas: the WebGPU device and the optional OffscreenCanvas context.
-- caps: the RendererCaps read from the device limits.
-- pipelines, buffers and readbacks: the per-kind pipelines, the frame's buffers and the staging
-  buffers of pending readbacks.
-- stats and lost: the last frame's timings and the device loss the watch recorded.
+- `device` (web_sys::GpuDevice) creates resources and supplies the submission queue.
+- `canvas` (Option<Canvas>) holds the presentation target when the worker presents.
+- `caps` (RendererCaps) records the device limits.
+- `pipelines` (Pipelines) caches render and compute pipelines by kind.
+- `buffers` (FrameBuffers) owns buffers, textures and pending copies.
+- `readbacks` (Readbacks) tracks outstanding staging buffers.
+- `stats` (FrameStats) holds the last frame's timings.
+- `lost` (DeviceLoss) records terminal device loss.
 
 Invariants:
 One encoder and one submit per frame; a buffer is reused only at its declared size with a covering
@@ -135,16 +138,19 @@ impl WebGpuRenderer {
         })
     }
 
-    /// The session budget every entry checks before allocating: the prospective held bytes
-    /// (FrameBuffers::check_prospective, or the held bytes at encode) plus every active
-    /// readback staging buffer, published and the ones this work list would stage, stay
-    /// within MAX_SESSION_BYTES in checked arithmetic, so held buffers that fit alone and
-    /// readbacks that fit alone are still rejected before allocation when together they
-    /// pass the session's 64 MiB.
-    fn check_session(&self, held_bytes: u64, work: &WorkList) -> Result<(), WebGpuError> {
-        let mut total = held_bytes
-            .checked_add(self.readbacks.staged_bytes())
-            .ok_or(WebGpuError::Buffer)?;
+    /// Check the peak before allocating. The buffer table includes every live source and
+    /// replacement. The frame buffers grow in place of their old allocations, while each
+    /// requested readback needs a separate allocation alongside the published ones.
+    fn check_session(
+        &self,
+        live: u64,
+        work: &WorkList,
+        draw: Option<&DrawList>,
+    ) -> Result<(), WebGpuError> {
+        let surface = self.canvas.as_ref().and_then(Canvas::surface);
+        let mut total = self.check_target(live, surface)?;
+        let growth = self.buffers.frame_growth(work, draw)?;
+        total = total.checked_add(growth).ok_or(WebGpuError::Buffer)?;
         for id in &work.readbacks {
             let desc = work.buffer_desc(*id).ok_or(WebGpuError::Work)?;
             total = total.checked_add(desc.size).ok_or(WebGpuError::Buffer)?;
@@ -153,6 +159,19 @@ impl WebGpuRenderer {
             return Err(WebGpuError::Buffer);
         }
         Ok(())
+    }
+
+    /// A resize destroys the old attachments before creating the new ones.
+    fn check_target(
+        &self,
+        live: u64,
+        surface: Option<SurfaceSize>,
+    ) -> Result<u64, WebGpuError> {
+        let target = surface.map(Canvas::target_bytes).transpose()?.unwrap_or(0);
+        live.checked_add(self.readbacks.staged_bytes()?)
+            .and_then(|bytes| bytes.checked_add(target))
+            .filter(|&bytes| bytes <= MAX_SESSION_BYTES)
+            .ok_or(WebGpuError::Buffer)
     }
 
     /// The one encoding entry of render and compute: checks the work against the device's caps
@@ -172,12 +191,12 @@ impl WebGpuRenderer {
         if let Some((list, _)) = draw {
             list.check(work).map_err(|_| WebGpuError::Work)?;
         }
-        self.buffers.check_declared(work)?;
-        // Headless compute reaches here without upload's prospective pass, so the session
-        // budget (held resources plus every active and would-be readback staging buffer) is
-        // rechecked against the held state before a staging buffer is created.
-        self.check_session(self.buffers.held_bytes()?, work)?;
-        self.buffers.write_frame(&self.device, work, draw.map(|(list, _)| list))?;
+        // Encoding sees only held resources, including on the headless path without upload.
+        let list = draw.map(|(list, _)| list);
+        let live = self.buffers.check_declared(work, list)?;
+        self.pipelines.check(work, list, &[])?;
+        self.check_session(live, work, list)?;
+        self.buffers.write_frame(&self.device, work, list)?;
         let encoder = self.device.create_command_encoder();
         // A replaced buffer's kept bytes, then the writes after it, before any pass reads it.
         self.buffers.record_staged(&encoder)?;
@@ -203,6 +222,7 @@ impl Renderer for WebGpuRenderer {
     fn capabilities(&self) -> RendererCaps { self.caps }
 
     fn resize(&mut self, size: SurfaceSize) -> Result<(), Self::Error> {
+        self.check_target(self.buffers.held_bytes()?, Some(size))?;
         let canvas = self.canvas.as_mut().ok_or(WebGpuError::Canvas)?;
         canvas.resize(&self.device, size)
     }
@@ -212,31 +232,33 @@ impl Renderer for WebGpuRenderer {
     }
 
     fn upload(&mut self, frame: &FrameOutput<'_>) -> Result<(), Self::Error> {
-        // The whole frame is validated before any retained buffer, texture, pipeline or held
-        // entry changes: the work, the draws, the delta's actual payload bytes, the complete
-        // prospective held state the delta produces (every declaration and reference judged
-        // against that state, never the stale one), and the session budget over it plus the
-        // active readback staging. Only then does anything mutate, so a rejected frame leaves
-        // the renderer exactly as it was, with no partial write.
         frame.work.check(self.caps).map_err(|_| WebGpuError::Work)?;
         frame.draw_list.check(frame.work).map_err(|_| WebGpuError::Work)?;
-        frame.resources.check(frame.work).map_err(|_| WebGpuError::Work)?;
-        let held = self.buffers.check_prospective(
+        let delta = frame.resources;
+        delta.check(frame.work, frame.draw_list, self.caps).map_err(|_| WebGpuError::Work)?;
+
+        // Validate and write exactly the same suffix. A changed prefix starts a new delta.
+        let draw = Some(frame.draw_list);
+        let [buffers, textures] = self.buffers.delivered(delta);
+        let live = self.buffers.check_prospective(
             frame.work,
-            Some(frame.draw_list),
-            frame.resources.buffers,
-            frame.resources.textures,
+            draw,
+            &delta.buffers[buffers..],
+            &delta.textures[textures..],
         )?;
-        self.check_session(held, frame.work)?;
-        let format = self.canvas.as_ref().map(Canvas::format);
-        for kind in frame.resources.pipelines {
-            self.pipelines.create(&self.device, *kind, format)?;
+        self.pipelines.check(frame.work, draw, delta.pipelines)?;
+        self.check_session(live, frame.work, draw)?;
+
+        // Publish new pipelines together only after all of them were created successfully.
+        if !delta.pipelines.is_empty() {
+            let format = self.canvas.as_ref().map(Canvas::format);
+            let mut ready = self.pipelines.clone();
+            for kind in delta.pipelines {
+                ready.create(&self.device, *kind, format)?;
+            }
+            self.pipelines = ready;
         }
-        self.buffers.upload(&self.device, frame.resources.buffers)?;
-        for change in frame.resources.textures {
-            self.buffers.write_texture(&self.device, change)?;
-        }
-        Ok(())
+        self.buffers.upload(&self.device, delta, [buffers, textures])
     }
 
     fn render(&mut self, frame: &FrameOutput<'_>) -> Result<FrameStatus, Self::Error> {
@@ -282,22 +304,19 @@ Properties:
 - `Pipelines`: one render or compute pipeline per PipelineKind, created from a delta
 - `FrameBuffers`: every BufferId's buffer with its size and logical usage, the texture table with
   each texture's view, the Composite sampler, the frame's draw and uniform data, the copies staged
-  for the next encoder and the buffer changes written since the last submit
+  for the next encoder and the buffer and texture changes written since the last submit
 - `Readbacks`: the published staging buffer of each outstanding readback, oldest first
 - `DeviceLoss`: the device.lost watch registered at device creation and its terminal state
 - `WebGpuError`: an adapter, device, canvas, pipeline, buffer, readback or device-loss failure
 
 Invariants:
-One encoder and one submit per frame; the compute passes come before the render pass; a frame is
-Presented only after its draws are encoded; a work or draw list that fails its check, or declares a
-buffer the held one does not match in size or logical usage, writes and records nothing; a missing
-pipeline or buffer is an error, never a silent skip; a buffer is reused only when its size equals
-the declaration and its logical usage covers it, and a replacement starts from the old bytes the
-new size covers, copied in the next frame's encoder before its passes, its old buffer kept until
-that submit; a delta delivered again after a skipped frame writes only the changes appended since
-the last submit; a job of no workgroups records only its zero-fills; a readback is published only
-after its encoder was submitted, returns None until its map resolves, never blocks, and a failed
-map is reported once, its staging buffer destroyed; a lost device stays lost.
+One encoder records compute before render and submits once. Validate the prospective table at
+upload and the held table at encoding. Resolve every pipeline, texture and buffer before writing.
+Reuse a buffer only at the declared size with a covering usage. A replacement keeps the old bytes
+that fit, in a copy recorded before the passes. The source stays alive until submission. A retry
+skips the delivered buffer and texture changes. A job of no workgroups records only its clears.
+Publish readbacks after submission, poll without blocking and destroy the staging buffer after
+a successful read or a failed map. A lost device stays lost.
 
 Thread Safety:
 Not Send: the renderer runs only in the dedicated worker's one thread.
@@ -349,6 +368,9 @@ impl Canvas {
         device: &web_sys::GpuDevice,
         canvas: web_sys::OffscreenCanvas,
     ) -> Result<Self, WebGpuError> {
+        let rotation = SurfaceRotation::Identity;
+        let size = SurfaceSize { width: canvas.width(), height: canvas.height(), rotation };
+        Self::target_bytes(size)?;
         let raw_context = canvas
             .get_context("webgpu")
             .map_err(|_| WebGpuError::Canvas)?
@@ -370,11 +392,18 @@ impl Canvas {
         config.set_usage(usage);
         config.set_view_formats(&[srgb_view]);
         context.configure(&config).map_err(|_| WebGpuError::Canvas)?;
-        let rotation = SurfaceRotation::Identity;
-        let size = SurfaceSize { width: canvas.width(), height: canvas.height(), rotation };
         let mut configured = Self { canvas, context, format, msaa: None };
         configured.resize(device, size)?;
         Ok(configured)
+    }
+
+    /// The four-byte colour samples and the single resolved canvas image.
+    pub(crate) fn target_bytes(size: SurfaceSize) -> Result<u64, WebGpuError> {
+        u64::from(size.width)
+            .checked_mul(u64::from(size.height))
+            .and_then(|pixels| pixels.checked_mul(4 * (u64::from(MSAA_SAMPLES) + 1)))
+            .filter(|&bytes| bytes <= MAX_SESSION_BYTES)
+            .ok_or(WebGpuError::Buffer)
     }
 
     /// The sRGB format the colour attachment and every render pipeline use.
@@ -391,11 +420,11 @@ impl Canvas {
         device: &web_sys::GpuDevice,
         size: SurfaceSize,
     ) -> Result<(), WebGpuError> {
-        self.canvas.set_width(size.width);
-        self.canvas.set_height(size.height);
         if let Some(previous) = self.msaa.take() {
             previous.destroy();
         }
+        self.canvas.set_width(size.width);
+        self.canvas.set_height(size.height);
         if size.width == 0 || size.height == 0 {
             return Ok(());
         }
@@ -460,13 +489,35 @@ type JsNullable<T> = js_sys::JsNullable<T>;
 /// with WebGPU's automatic layout, which holds only the bindings its entry points use: cargo xtask
 /// check proved those equal the kind's declared bindings (an unused declared binding fails it) and
 /// every uniform fits the UNIFORM_BLOCK_BYTES slot uniform_slot binds.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Pipelines {
     render: Vec<(RenderKind, web_sys::GpuRenderPipeline)>,
     compute: Vec<(ComputeKind, web_sys::GpuComputePipeline)>,
 }
 
 impl Pipelines {
+    /// Before upload the incoming kinds complete the cache. At encode the cache alone
+    /// must resolve every lookup, including the lookup before a zero-workgroup job's clears.
+    pub(crate) fn check(
+        &self,
+        work: &WorkList,
+        draw: Option<&DrawList>,
+        incoming: &[PipelineKind],
+    ) -> Result<(), WebGpuError> {
+        let jobs = work.jobs.iter().map(|job| PipelineKind::Compute(job.kind));
+        let draws = draw.into_iter().flat_map(|list| list.commands.iter().map(|c| c.pipeline));
+        for kind in jobs.chain(draws) {
+            let held = match kind {
+                PipelineKind::Compute(k) => self.compute.iter().any(|(entry, _)| *entry == k),
+                PipelineKind::Render(k) => self.render.iter().any(|(entry, _)| *entry == k),
+            };
+            if !held && !incoming.contains(&kind) {
+                return Err(WebGpuError::Pipeline);
+            }
+        }
+        Ok(())
+    }
+
     /// Creates the kind's pipeline once; a kind already created is left as it is. A render kind
     /// needs the canvas's `format`, so a headless renderer (no canvas) creates compute kinds only.
     pub fn create(
@@ -722,12 +773,12 @@ type JsValue = web_sys::wasm_bindgen::JsValue;
 /// The stride of one UniformBlock slot in the uniform ring (minUniformBufferOffsetAlignment); one
 /// UniformBlock (UNIFORM_BLOCK_BYTES) fills it, and WorkList::check and DrawList::check budget one
 /// slot per job and per draw before this buffer is written.
-const UNIFORM_SLOT_BYTES: usize = 256;
+const UNIFORM_SLOT_BYTES: usize = UNIFORM_BLOCK_BYTES as usize;
 
 /// The frame's GPU data: each BufferId's buffer with its size and logical usage, the texture table
 /// with each texture's view, the Composite sampler, the draw list's vertex and index buffers, the
 /// uniform ring holding each job's then each draw's UniformBlock, the copies the uploads staged for
-/// the next frame's encoder, and the buffer changes written since the last submit.
+/// the next frame's encoder, and the buffer and texture prefixes written since the last submit.
 #[derive(Default)]
 pub struct FrameBuffers {
     by_id: Vec<Allocated>,
@@ -737,7 +788,9 @@ pub struct FrameBuffers {
     pub(crate) indices: Option<web_sys::GpuBuffer>,
     uniforms: Option<web_sys::GpuBuffer>,
     staged: Vec<StagedCopy>,
+    retired_textures: Vec<web_sys::GpuTexture>,
     uploaded: Vec<BufferChange>,
+    uploaded_textures: Vec<TextureChange>,
 }
 
 /// One BufferId's GPU buffer with the size and the logical usage it was created with, both fixed
@@ -772,41 +825,46 @@ impl Allocated {
 
 /// One copy the next frame's encoder records before its passes, in staging order: the bytes a
 /// replacement keeps from the buffer it replaced, or a write into a buffer replaced since the last
-/// submit, from that write's own staging buffer (`write`). Its source stays alive until the
+/// submit, from that write's own staging buffer. Its source stays alive until the
 /// encoder recording it is submitted, so a replaced buffer outlives every copy that reads it.
 struct StagedCopy {
     source: web_sys::GpuBuffer,
     target: web_sys::GpuBuffer,
     offset: u32,
     size: u32,
-    write: bool,
 }
 
 impl FrameBuffers {
-    /// Writes a delta's buffer changes in order (write). Engine delivers every change queued since
-    /// the last submitted frame, so a frame the renderer did not submit is delivered again with the
-    /// same changes first: the changes written since the last submit are skipped and only those
-    /// appended since are written, so a replayed resize or write is never staged twice and never
-    /// keeps another buffer alive; retire_staged forgets them once a submit carried them. A delta
-    /// that does not start with them is written whole.
-    pub fn upload(
+    /// The delivered buffer and texture prefix lengths, in that order. A nonmatching slice
+    /// replaces its own prefix and leaves the other one intact.
+    pub(crate) fn delivered(&self, delta: ResourceDelta<'_>) -> [usize; 2] {
+        let mut counts = [0, 0];
+        if delta.buffers.starts_with(&self.uploaded) {
+            counts[0] = self.uploaded.len();
+        }
+        if delta.textures.starts_with(&self.uploaded_textures) {
+            counts[1] = self.uploaded_textures.len();
+        }
+        counts
+    }
+
+    /// Remember each successful write immediately. Even an error partway through a delta
+    /// leaves the delivered prefixes available to the next attempt until retire_staged.
+    pub(crate) fn upload(
         &mut self,
         device: &web_sys::GpuDevice,
-        changes: &[BufferChange],
+        delta: ResourceDelta<'_>,
+        [buffers, textures]: [usize; 2],
     ) -> Result<(), WebGpuError> {
-        // The caller validated the whole delta prospectively (check_prospective) before this
-        // write path runs, so a change write would reject never reaches a buffer here and no
-        // earlier change of the same delta is left half applied by a later one's rejection.
-        let fresh = match changes.strip_prefix(self.uploaded.as_slice()) {
-            Some(appended) => appended,
-            None => {
-                self.uploaded.clear();
-                changes
-            }
-        };
-        for change in fresh {
+        self.uploaded.truncate(buffers);
+        self.uploaded_textures.truncate(textures);
+        for change in &delta.buffers[buffers..] {
             self.write(device, change)?;
             self.uploaded.push(change.clone());
+        }
+        for change in &delta.textures[textures..] {
+            self.write_texture(device, change)?;
+            self.uploaded_textures.push(change.clone());
         }
         Ok(())
     }
@@ -853,7 +911,7 @@ impl FrameBuffers {
         if let Some(stale) = held {
             let old = self.by_id.swap_remove(stale);
             let (size, target) = (old.size.min(next.size), next.buffer.clone());
-            let kept = StagedCopy { source: old.buffer, target, offset: 0, size, write: false };
+            let kept = StagedCopy { source: old.buffer, target, offset: 0, size };
             self.staged.push(kept);
             next.staged = true;
         }
@@ -863,10 +921,8 @@ impl FrameBuffers {
 
     /// Stages a write into the replaced buffer at `index` as a copy from a staging buffer holding
     /// its bytes, after the replacement's copy: a queue write would land before that copy and be
-    /// overwritten by the old bytes. A later staged write over the same bytes or more supersedes an
-    /// earlier one and destroys its staging buffer (only a replacement reads a buffer, and the one
-    /// it reads is no longer current), so a delta delivered again after a skipped frame never piles
-    /// up staging buffers.
+    /// overwritten by the old bytes. Each staged write has one source until submit. A retry
+    /// skips the delivered prefix, so it cannot stage the same write twice.
     fn stage_write(
         &mut self,
         device: &web_sys::GpuDevice,
@@ -887,17 +943,7 @@ impl FrameBuffers {
             return Err(WebGpuError::Buffer);
         }
         let target = self.by_id[index].buffer.clone();
-        // write() proved offset + size fits the u32 buffer size.
-        let end = offset + size;
-        self.staged.retain(|copy| {
-            let covered = copy.offset >= offset && copy.offset + copy.size <= end;
-            let superseded = copy.write && copy.target == target && covered;
-            if superseded {
-                copy.source.destroy();
-            }
-            !superseded
-        });
-        self.staged.push(StagedCopy { source, target, offset, size, write: true });
+        self.staged.push(StagedCopy { source, target, offset, size });
         Ok(())
     }
 
@@ -922,9 +968,8 @@ impl FrameBuffers {
         Ok(())
     }
 
-    /// Runs once the encoder holding the staged copies was submitted: destroys each copy's source
-    /// (a replaced buffer or a write's staging buffer), lets later writes use the queue, and
-    /// forgets the changes written since the last submit, which this submit carried.
+    /// Only a successful submit retires copy sources, replaced textures and both sets of
+    /// delivered changes. Subsequent buffer writes can use the queue again.
     pub(crate) fn retire_staged(&mut self) {
         for copy in self.staged.drain(..) {
             copy.source.destroy();
@@ -932,7 +977,11 @@ impl FrameBuffers {
         for held in &mut self.by_id {
             held.staged = false;
         }
+        for texture in self.retired_textures.drain(..) {
+            texture.destroy();
+        }
         self.uploaded.clear();
+        self.uploaded_textures.clear();
     }
 
     /// A change's declared size and write offset as u32 words, checked before any buffer is
@@ -944,7 +993,7 @@ impl FrameBuffers {
         let size = u32::try_from(change.desc.size).map_err(|_| WebGpuError::Buffer)?;
         let offset = u32::try_from(change.offset).map_err(|_| WebGpuError::Buffer)?;
         let length = u64::try_from(change.bytes.len()).map_err(|_| WebGpuError::Buffer)?;
-        let end = u64::from(offset) + length;
+        let end = u64::from(offset).checked_add(length).ok_or(WebGpuError::Buffer)?;
         let whole_words = size.is_multiple_of(4)
             && offset.is_multiple_of(4)
             && change.bytes.len().is_multiple_of(4);
@@ -962,129 +1011,155 @@ impl FrameBuffers {
             .ok_or(WebGpuError::Buffer)
     }
 
-    /// Validates the complete prospective state a frame would leave behind, before any held
-    /// entry is mutated or any GPU write issued: every appended buffer change (the same fresh
-    /// suffix upload would write, a delta that does not start with the written prefix taken
-    /// whole) must pass checked_change; the held table those changes produce, each one reused
-    /// or replaced exactly as write would, must hold every buffer the work declares at its
-    /// declared size with a covering usage (check_declared's rule judged prospectively, so a
-    /// buffer the same delta creates, resizes or re-usages validates against its incoming
-    /// declaration and never against the stale held one, and a declaration the delta leaves
-    /// mismatched is rejected before anything moved); and every draw's Buffer source of one
-    /// vertex or more and every Composite texture must exist in that prospective state.
-    /// Returns the prospective held bytes (buffers at their declared sizes, textures at
-    /// their extents) for the caller's session-budget check. An error leaves every held
-    /// entry, staged copy and GPU buffer exactly as it was.
-    pub fn check_prospective(
+    /// Project only the suffix upload will write. The table answers which allocation a
+    /// binding will see. The peak starts with every live allocation and never subtracts a
+    /// replaced one, since copies and replaced textures retire only after submission.
+    pub(crate) fn check_prospective(
         &self,
         work: &WorkList,
         draw: Option<&DrawList>,
         changes: &[BufferChange],
         textures: &[TextureChange],
     ) -> Result<u64, WebGpuError> {
-        let fresh = changes.strip_prefix(self.uploaded.as_slice()).unwrap_or(changes);
-        let mut held: Vec<(BufferId, u64, BufferUsage)> =
-            self.by_id.iter().map(|held| (held.id, u64::from(held.size), held.usage)).collect();
-        for change in fresh {
+        let mut live = self.held_bytes()?;
+        let mut held: Vec<_> = self
+            .by_id
+            .iter()
+            .map(|entry| {
+                let desc = BufferDesc {
+                    id: entry.id,
+                    size: u64::from(entry.size),
+                    usage: entry.usage,
+                };
+                (desc, entry.staged)
+            })
+            .collect();
+        for change in changes {
             Self::checked_change(change)?;
-            let (id, size, usage) = (change.desc.id, change.desc.size, change.desc.usage);
-            match held.iter_mut().find(|(entry, _, _)| *entry == id) {
-                Some(entry) if entry.1 == size && entry.2.contains(usage) => {}
-                Some(entry) => *entry = (id, size, usage),
-                None => held.push((id, size, usage)),
+            let next = change.desc;
+            let entry = held.iter_mut().find(|(desc, _)| desc.id == next.id);
+            let staged = match entry {
+                Some((desc, staged))
+                    if desc.size == next.size && desc.usage.contains(next.usage) => *staged,
+                Some(entry) => {
+                    live = live.checked_add(next.size).ok_or(WebGpuError::Buffer)?;
+                    *entry = (next, true);
+                    true
+                }
+                None => {
+                    live = live.checked_add(next.size).ok_or(WebGpuError::Buffer)?;
+                    held.push((next, false));
+                    false
+                }
+            };
+            if staged {
+                let bytes = u64::try_from(change.bytes.len()).map_err(|_| WebGpuError::Buffer)?;
+                live = live.checked_add(bytes).ok_or(WebGpuError::Buffer)?;
             }
         }
         for desc in &work.buffers {
-            let entry =
-                held.iter().find(|(entry, _, _)| *entry == desc.id).ok_or(WebGpuError::Buffer)?;
-            if entry.1 != desc.size || !entry.2.contains(desc.usage) {
+            let (entry, _) = held
+                .iter()
+                .find(|(entry, _)| entry.id == desc.id)
+                .ok_or(WebGpuError::Buffer)?;
+            if entry.size != desc.size || !entry.usage.contains(desc.usage) {
                 return Err(WebGpuError::Work);
-            }
-        }
-        let replaced = |id: TextureId| textures.iter().any(|change| change.id == id);
-        let mut texture_ids: Vec<TextureId> = self.textures.iter().map(|(id, _, _)| *id).collect();
-        let mut total: u64 = 0;
-        for (id, texture, _) in &self.textures {
-            if !replaced(*id) {
-                let bytes = Self::texture_bytes(texture.width(), texture.height())?;
-                total = total.checked_add(bytes).ok_or(WebGpuError::Buffer)?;
             }
         }
         for change in textures {
             let bytes = Self::texture_bytes(change.width, change.height)?;
-            total = total.checked_add(bytes).ok_or(WebGpuError::Buffer)?;
-            if !texture_ids.contains(&change.id) {
-                texture_ids.push(change.id);
-            }
+            live = live.checked_add(bytes).ok_or(WebGpuError::Buffer)?;
         }
         if let Some(list) = draw {
-            for command in &list.commands {
-                // A draw of one vertex or more reads its buffer; one of none never looks it up.
-                if let VertexSource::Buffer { id, count: 1.. } = command.source
-                    && !held.iter().any(|(entry, _, _)| *entry == id)
-                {
-                    return Err(WebGpuError::Buffer);
-                }
-                if let Some(texture) = command.texture && !texture_ids.contains(&texture) {
-                    return Err(WebGpuError::Buffer);
+            // DrawList::check already ties every buffer source to a work declaration.
+            for id in list.commands.iter().filter_map(|command| command.texture) {
+                if !textures.iter().any(|change| change.id == id) {
+                    self.texture_view(id)?;
                 }
             }
         }
-        for (_, size, _) in &held {
-            total = total.checked_add(*size).ok_or(WebGpuError::Buffer)?;
-        }
-        Ok(total)
+        Ok(live)
     }
 
-    /// The bytes the held buffers and textures now occupy, at their declared sizes and
-    /// extents: the held share of the session budget, judged again at encode for work that
-    /// arrives without a delta.
-    pub fn held_bytes(&self) -> Result<u64, WebGpuError> {
-        let mut total: u64 = 0;
+    /// At encoding there are no prospective changes. Check the actual declarations and
+    /// Composite bindings against the held table and include all unretired allocations.
+    pub(crate) fn check_declared(
+        &self,
+        work: &WorkList,
+        draw: Option<&DrawList>,
+    ) -> Result<u64, WebGpuError> {
+        self.check_prospective(work, draw, &[], &[])
+    }
+
+    /// Each buffer is created with a u32 byte count, represented exactly by GPUBuffer.size.
+    /// A staged source can be much larger than its copy range after a shrink.
+    fn buffer_bytes(buffer: &web_sys::GpuBuffer) -> u64 {
+        buffer.size() as u64
+    }
+
+    pub(crate) fn held_bytes(&self) -> Result<u64, WebGpuError> {
+        let persistent = [&self.uniforms, &self.vertices, &self.indices];
+        let sources = self.staged.iter().map(|copy| &copy.source);
+        let mut total = 0_u64;
         for held in &self.by_id {
             total = total.checked_add(u64::from(held.size)).ok_or(WebGpuError::Buffer)?;
         }
-        for (_, texture, _) in &self.textures {
+        for buffer in sources.chain(persistent.into_iter().flatten()) {
+            total = total.checked_add(Self::buffer_bytes(buffer)).ok_or(WebGpuError::Buffer)?;
+        }
+        let current = self.textures.iter().map(|(_, texture, _)| texture);
+        for texture in current.chain(&self.retired_textures) {
             let bytes = Self::texture_bytes(texture.width(), texture.height())?;
             total = total.checked_add(bytes).ok_or(WebGpuError::Buffer)?;
         }
         Ok(total)
     }
 
-    /// Checks every buffer the work declares against the one held for its id before the frame
-    /// writes or records anything: a missing one is a Buffer error, and one whose size is not the
-    /// declared size or whose logical usage lacks a declared flag is rejected work. WorkList::check
-    /// judged the declarations while every binding, zero-fill, copy and readback reaches the held
-    /// buffer, so a 16-byte buffer declared as 4 would be read back whole, a retained UNIFORM
-    /// buffer declared STORAGE would be bound as storage, and a buffer uploaded as STORAGE alone
-    /// would be read back as READBACK (every buffer is a copy source, so only the logical usage
-    /// tells the two apart).
-    pub fn check_declared(&self, work: &WorkList) -> Result<(), WebGpuError> {
-        for desc in &work.buffers {
-            let held =
-                self.by_id.iter().find(|held| held.id == desc.id).ok_or(WebGpuError::Buffer)?;
-            if u64::from(held.size) != desc.size || !held.usage.contains(desc.usage) {
-                return Err(WebGpuError::Work);
-            }
+    /// refill retains a larger allocation, destroys a smaller one before allocating its
+    /// replacement, and reserves at least one word even for an empty slice.
+    pub(crate) fn frame_growth(
+        &self,
+        work: &WorkList,
+        draw: Option<&DrawList>,
+    ) -> Result<u64, WebGpuError> {
+        let growth = |slot: &Option<web_sys::GpuBuffer>, count: usize, stride: usize| {
+            let bytes = count
+                .checked_mul(stride)
+                .and_then(|n| u64::try_from(n).ok())
+                .ok_or(WebGpuError::Buffer)?;
+            let held = slot.as_ref().map_or(0, Self::buffer_bytes);
+            Ok::<_, WebGpuError>(bytes.max(WORD_BYTES).saturating_sub(held))
+        };
+        let draws = draw.map_or(0, |list| list.commands.len());
+        let slots = work.jobs.len().checked_add(draws).ok_or(WebGpuError::Buffer)?;
+        let mut extra = growth(&self.uniforms, slots, UNIFORM_SLOT_BYTES)?;
+        if let Some(list) = draw {
+            let vertices = growth(&self.vertices, list.vertices.len(), size_of::<Vertex>())?;
+            let indices = growth(&self.indices, list.indices.len(), size_of::<u32>())?;
+            extra = extra
+                .checked_add(vertices)
+                .and_then(|sum| sum.checked_add(indices))
+                .ok_or(WebGpuError::Buffer)?;
         }
-        Ok(())
+        Ok(extra)
     }
 
     /// Creates a delta's texture and its view, writes its RGBA8 pixels, and creates the one
     /// sampler a Composite draw samples with when none exists yet.
-    pub fn write_texture(
+    fn write_texture(
         &mut self,
         device: &web_sys::GpuDevice,
         change: &TextureChange,
     ) -> Result<(), WebGpuError> {
+        let stride = change.bytes_per_row().ok_or(WebGpuError::Buffer)?;
         let extent: [js_sys::Number; 2] = [change.width.into(), change.height.into()];
         let usage =
             web_sys::gpu_texture_usage::TEXTURE_BINDING | web_sys::gpu_texture_usage::COPY_DST;
         let descriptor = GpuTextureDescriptor::new(GpuTextureFormat::Rgba8unorm, &extent, usage);
         let texture = device.create_texture(&descriptor).map_err(|_| WebGpuError::Buffer)?;
         let layout = GpuTexelCopyBufferLayout::new();
-        layout.set_bytes_per_row(change.width.checked_mul(4).ok_or(WebGpuError::Buffer)?);
-        device
+        layout.set_bytes_per_row(stride);
+        let uploaded = device
             .queue()
             .write_texture_with_u8_slice_and_u32_sequence(
                 &GpuTexelCopyTextureInfo::new(&texture),
@@ -1092,10 +1167,13 @@ impl FrameBuffers {
                 &layout,
                 &extent,
             )
-            .map_err(|_| WebGpuError::Buffer)?;
-        let view = texture.create_view().map_err(|_| WebGpuError::Buffer)?;
+            .and_then(|()| texture.create_view());
+        let view = uploaded.map_err(|_| {
+            texture.destroy();
+            WebGpuError::Buffer
+        })?;
         if let Some(stale) = self.textures.iter().position(|(id, _, _)| *id == change.id) {
-            self.textures.swap_remove(stale).1.destroy();
+            self.retired_textures.push(self.textures.swap_remove(stale).1);
         }
         self.textures.push((change.id, texture, view));
         if self.sampler.is_none() {
@@ -1254,8 +1332,10 @@ impl Readbacks {
 
     /// The staging bytes of every published, still-active readback: the readback share of
     /// the session budget (check_session adds the ones a work list would stage next).
-    pub(crate) fn staged_bytes(&self) -> u64 {
-        self.pending.iter().fold(0_u64, |total, readback| total.saturating_add(readback.bytes))
+    pub(crate) fn staged_bytes(&self) -> Result<u64, WebGpuError> {
+        self.pending.iter().try_fold(0_u64, |total, readback| {
+            total.checked_add(readback.bytes).ok_or(WebGpuError::Buffer)
+        })
     }
 
     /// Publishes the readbacks of a submitted encoder and starts their maps. Each map's promise is
@@ -1374,9 +1454,8 @@ pub enum WebGpuError {
     /// A readback that was never requested or whose map failed.
     #[error("WebGPU readback failure")]
     Readback,
-    /// A work list or draw list that failed its check (WorkList::check against the device's caps,
-    /// DrawList::check), or declared a buffer the held one does not match in size or usage
-    /// (FrameBuffers::check_declared), before anything was written or recorded.
+    /// Invalid work, draw data or uploads, or a mismatch in size or logical usage against
+    /// the prospective buffer table at upload or the held table at encoding.
     #[error("WebGPU work or draw list rejected")]
     Work,
 }
@@ -1388,13 +1467,14 @@ Does the renderer run only in the worker, presenting on an OffscreenCanvas only 
 Is the view sRGB with premultiplied alpha?
 Is there one encoder and one submit per frame, with compute passes before the encoded draws?
 Does every draw set its own scissor, vertex source and declared bindings?
-Are the work, the draws and each declared buffer's held size and logical usage (READBACK
-included) checked before any write, on the compute path too?
+Does upload resolve the prospective buffers, textures and pipelines before writing anything?
+Does encoding check the held state, including logical READBACK usage, even for headless compute?
+Does the session peak include old and new resources, staged writes, persistent frame buffers,
+the target and outstanding and incoming readbacks?
 Is a buffer recreated when its size or usage differs from the declaration, keeping the old bytes
 the new size covers through copies the next frame's encoder records first, with no submit of its
 own and the old buffer kept until that submit?
-Does a delta delivered again after a skipped frame write only the changes appended since the last
-submit?
+Does a retry skip both delivered prefixes and write only appended buffers and textures?
 Does a job of no workgroups record its zero-fills and no bind group or dispatch?
 Are readbacks published only after the submit, and is a failed map removed and destroyed?
 Is device.lost watched from device creation and reported even while idle?

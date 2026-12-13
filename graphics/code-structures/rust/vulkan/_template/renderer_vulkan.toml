@@ -68,7 +68,9 @@ committed SPIR-V table, and it keeps every raw ash type inside src/vk/.
 
 Properties:
 - instance and device: the Vulkan instance, owning the loader, and the logical device.
-- swapchain: the presentation target, None while no surface is attached.
+- swapchain: the presentation target, None while detached, parked or waiting for recovery.
+- wanted_size: the latest size supplied by the host, also used for internal recreation.
+- deferred_loss: a post-submit loss to report before the next acquisition.
 - sync, allocator, cache and shaders: the frame fences and semaphores, the buffer allocator, the
   pipeline cache and the committed SPIR-V.
 - buffers: the frame's held GPU resources (FrameBuffers), written by the allocator's upload
@@ -107,6 +109,8 @@ pub struct VulkanRenderer {
     buffers: FrameBuffers,
     sync: Sync,
     swapchain: Option<Swapchain>,
+    wanted_size: SurfaceSize,
+    deferred_loss: Option<FrameStatus>,
     device: Device,
     instance: Instance,
 }
@@ -124,16 +128,53 @@ pub struct VulkanConfig {
 // zero unsafe code.
 pub use crate::vk::surface::NativeWindowHandle;
 
+impl VulkanRenderer {
+    /// Keep the old owner alive through creation. Swapchain::create returns Ok(None) for a
+    /// parked surface. A failed create must never leave a retired oldSwapchain acquirable.
+    fn recreate(&mut self) -> Result<(), VulkanError> {
+        let old = self.swapchain.take();
+        self.swapchain = self.device.create_swapchain(self.wanted_size, old.as_ref())?;
+        Ok(())
+    }
+
+    /// Called only after submission and readback publication. The boolean from queue_present
+    /// signals a suboptimal present independently of the one from acquire_next_image.
+    fn finish_submitted(
+        &mut self,
+        suboptimal: bool,
+        presented: Result<bool, VulkanError>,
+    ) -> FrameStatus {
+        let failure = match presented {
+            Ok(false) if !suboptimal => return FrameStatus::Presented,
+            Ok(_) | Err(VulkanError::Swapchain) => self.recreate().err(),
+            Err(error) => Some(error),
+        };
+        if let Some(error) = failure {
+            self.swapchain = None;
+            self.deferred_loss = Some(match error {
+                VulkanError::Device => FrameStatus::DeviceLost,
+                _ => FrameStatus::SurfaceLost,
+            });
+        }
+        FrameStatus::Submitted
+    }
+}
+
 impl Renderer for VulkanRenderer {
     type Error = VulkanError;
     fn capabilities(&self) -> RendererCaps { self.device.caps() }
     fn resize(&mut self, size: SurfaceSize) -> Result<(), Self::Error> {
-        self.recreate_swapchain(size)
+        self.wanted_size = size;
+        self.recreate()
     }
     fn surface_size(&self) -> Option<SurfaceSize> {
         self.swapchain.as_ref().map(Swapchain::surface)
     }
     fn upload(&mut self, frame: &FrameOutput<'_>) -> Result<(), Self::Error> {
+        // Let render report the pending loss before any more work touches the device.
+        if self.deferred_loss.is_some() {
+            return Ok(());
+        }
         // The whole frame is checked before any retained buffer is written, exactly as the
         // render and headless compute entries do: the work, the draws, the delta's actual
         // payload bytes, the complete prospective held state that delta produces, and the
@@ -141,13 +182,20 @@ impl Renderer for VulkanRenderer {
         // only after every check passes, so a rejected frame mutates no held entry.
         frame.work.check(self.device.caps()).map_err(|_| VulkanError::Work)?;
         frame.draw_list.check(frame.work).map_err(|_| VulkanError::Work)?;
-        frame.resources.check(frame.work).map_err(|_| VulkanError::Work)?;
-        self.allocator.check_prospective(
+        frame.resources.check(frame.work, frame.draw_list, self.device.caps())
+            .map_err(|_| VulkanError::Work)?;
+        let plan = self.allocator.check_prospective(
             &self.buffers, &frame.resources, frame.work, frame.draw_list,
         )?;
-        self.allocator.upload(&mut self.buffers, &frame.resources)
+        self.allocator.upload(&mut self.buffers, &frame.resources, plan)
     }
     fn render(&mut self, frame: &FrameOutput<'_>) -> Result<FrameStatus, Self::Error> {
+        if let Some(loss) = self.deferred_loss.take() {
+            return Ok(loss);
+        }
+        if self.swapchain.is_none() {
+            return Ok(FrameStatus::Skipped);
+        }
         self.render_frame(frame)
     }
     fn compute(&mut self, work: &WorkList) -> Result<(), Self::Error> {

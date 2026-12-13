@@ -19,8 +19,8 @@ name = """\
   One small in-crate allocator, a per-frame upload ring, and a pipeline cache keyed by the device"""
 description = """
 There is no third-party GPU allocator at launch. memory.rs owns one device-local
-block per resource class (storage buffers for compute inputs and outputs included, sized from the
-WorkList's BufferDescs), one host-visible coherent ring buffer of MAX_FRAME_UPLOAD_BYTES per frame
+block per resource class (including storage buffers and sampled images), one host-visible
+coherent ring buffer of MAX_FRAME_UPLOAD_BYTES per frame
 slot for uploads and uniforms, and host-visible cached memory for readbacks. pipeline.rs creates one
 VkPipeline per PipelineKind from the committed SPIR-V, through a VkPipelineCache persisted in the
 app's cacheDir and discarded when its header's vendor id, device id or pipeline-cache UUID differs.
@@ -28,8 +28,8 @@ app's cacheDir and discarded when its header's vendor id, device id or pipeline-
 
 [allocator]
 blocks = """\
-  one device-local block per resource class, sized from the WorkList's BufferDescs and the scene's \
-  draw data; a block grows only when a frame needs more"""
+  one device-local block per resource class, sized from the actual memory requirements of the \
+  work buffers, draw data and uploaded textures. A block grows only when a frame needs more"""
 suballocation = """\
   a resource gets a range inside its class's block; the allocator's AllocationTable records it \
   under a ResourceId it issues from a free slot (slot plus generation, never zero), and the same \
@@ -40,9 +40,10 @@ upload_ring = """\
   is a whole-word range, and WorkList::check (jobs) and DrawList::check (jobs and draws) sum each \
   upload rounded up to WORD_BYTES plus one UNIFORM_BLOCK_BYTES slot per uniform block within \
   MAX_FRAME_UPLOAD_BYTES in checked arithmetic before any allocation, so the allocator never \
-  overruns the ring for a frame that is within the upload cap alone; ResourceDelta::check ties \
-  every BufferChange's actual payload bytes to a declared upload range of the same buffer (and \
-  the payload total to the same cap), so the bytes the ring carries are the budgeted ones"""
+  overruns the ring. ResourceDelta::check(work, draw, caps) checks each buffer payload against \
+  a declared upload range, checks nonzero texture edges against max_texture_size and exact \
+  RGBA8 row and payload lengths, and sums every buffer and texture payload plus the job and draw \
+  uniform slots against that same limit, including repeated writes"""
 readback = """\
   host-visible cached memory, one allocation per outstanding readback, released when its result is \
   polled"""
@@ -51,9 +52,17 @@ no_third_party = """\
 limits = """\
   a resource over RendererCaps.max_storage_buffer_bytes is split or rejected before the \
   allocation, never guessed"""
-accounting = """\
-  the allocator accounts every live block and allocation, and an androidTest asserts the \
-  GPU-memory bound of performance-budgets.toml"""
+accounting = """
+Before upload, query vkGetImageMemoryRequirements and vkGetBufferMemoryRequirements for the
+unbound handles. Subtract only the exact live allocation ranges replaced, once per id. Add the
+sizes required by new buffers, the last complete image per changed TextureId and all incoming
+readback staging to the remaining live total with checked arithmetic. Reject an overflow or a
+total above MAX_SESSION_BYTES before any bind, release, slot change or write. Outstanding copies
+and unchanged resources remain charged. At commit, wait for all uses of the replaced resources,
+release them before taking the new ranges and bind the planned handles with the required alignment
+and memory type. Keep each returned ResourceId with its buffer or texture. An androidTest asserts
+the GPU-memory bound of performance-budgets.toml.
+"""
 trim = """\
   nativeTrimMemory frees the staging ring's unused tail and the pipeline cache's in-memory copy; \
   it never frees a live resource"""
@@ -94,18 +103,37 @@ check = """
 - Is the upload ring MAX_FRAME_UPLOAD_BYTES per frame slot and host-visible coherent?
 - Is there one pipeline per PipelineKind, created lazily and never in the frame loop?
 - Is the pipeline cache persisted in cacheDir and discarded on a header mismatch?
-- Is every live allocation accounted and the memory bound asserted?
+- Does the budget include padded texture, buffer and staging requirements before any change?
 """
 
 [example]
 code = '''
-let block = self.allocator.device_local(ResourceClass::Storage, size)?;
-let range = block.suballocate(size, align)?;
-// The table issues the id from a free slot; the same id releases the range later.
-let id = self.allocator.table.account(ResourceClass::Storage, range)?;
-self.resources.push((buffer_id, id));
-// ... when the resource changes:
-let freed = self.allocator.table.release(id)?;
+// Allocator::upload consumes the validated plan. Wait before removing views, handles or
+// held entries. Return every replaced range before taking the first new one.
+self.wait_for_uses(&plan.retire)?;
+for id in plan.retire {
+    let class = self.destroy_held(buffers, id);
+    let range = self.table.release(id)?;
+    self.return_range(class, range);
+}
+for (desc, resource) in plan.buffers {
+    let req = resource.requirements;
+    let mut block = self.device_local(resource.class, req.size, req.memory_type_bits)?;
+    let range = block.suballocate(req.size, req.alignment)?;
+    let allocation = resource.account_at(&mut self.table, range.start)?;
+    let buffer = self.bind_buffer(resource, allocation)?;
+    buffers.by_id.push(HeldBuffer {
+        id: desc.id, buffer, allocation, size: desc.size, usage: desc.usage,
+    });
+}
+for (change, image) in plan.textures {
+    let req = image.requirements;
+    let mut block = self.device_local(ResourceClass::Texture, req.size, req.memory_type_bits)?;
+    let range = block.suballocate(req.size, req.alignment)?;
+    let allocation = image.account_at(&mut self.table, range.start)?;
+    let view = self.bind_and_upload_texture(image, allocation, change)?;
+    buffers.textures.push(HeldTexture { id: change.id, view, allocation });
+}
 
 // pipeline.rs: the cache is device-specific and discarded on any header change.
 let cache = PipelineCache::load_or_empty(

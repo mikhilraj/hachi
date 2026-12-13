@@ -31,7 +31,7 @@ covers a frame that presented and then recreated a suboptimal swapchain internal
 target is unpresented (recreated at the same size included), so the engine redraws it instead of
 going idle. Once a submit has succeeded, no later step of the frame (a recreation included)
 returns an error: an error would leave the submitted work unretired and replay it, so a failed
-recreation drops the target for the next render to rebuild or report lost, and the frame still
+recreation drops the target and defers the loss to the next render. The current frame still
 reports Submitted. An error from render therefore always means nothing was submitted.
 Renderer::compute runs the same recording with no surface, for headless jobs and tests.
 """
@@ -145,35 +145,14 @@ self.recorder.record_frame(
 // explicitly if the submit fails (synchronisation.toml [frames] abandoned_frame).
 self.submit(command_buffer, fence)?;
 self.allocator.publish(prepared, fence);
+// present returns queue_present's suboptimal bit or a VulkanError. finish_submitted
+// (renderer_vulkan.toml) can only return Presented on an unchanged, successful target.
+// Every failure or recreation reports Submitted and leaves the batch published.
 let presented = self.present(index);
-match presented {
-    // A suboptimal swapchain presents, then recreates before the next acquire. The recreated
-    // target has presented nothing (at the same size, its images are still undefined), so the
-    // frame reports Submitted, never Presented: the binding retires the submitted work and
-    // changes once and redraws the new target, instead of retiring the frame as presented and
-    // going idle over images no frame has drawn. Nothing after the successful submit returns
-    // an error either: the queue already ran this frame's one-shot work, so an Err here would
-    // make the binding deliver and run it again. A failed recreation drops the target instead;
-    // the next render recreates it or reports SurfaceLost, after the submitted work retired.
-    Ok(FrameStatus::Presented) => {
-        if suboptimal && self.recreate().is_err() {
-            self.swapchain = None;
-        }
-        if suboptimal {
-            Ok(FrameStatus::Submitted)
-        } else {
-            Ok(FrameStatus::Presented)
-        }
-    }
-    // The queue ran this frame's compute, uploads and readback copies once; the swapchain lost
-    // the presented image, so report Submitted. The engine retires the one-shot work and redraws,
-    // and must never send that work again.
-    Ok(FrameStatus::SurfaceLost) => Ok(FrameStatus::Submitted),
-    // DeviceLost tears the renderer down; nothing can be polled afterwards.
-    Ok(status) => Ok(status),
-    Err(error) => Err(error),
-}
+Ok(self.finish_submitted(suboptimal, presented))
+'''
 
+headless = '''
 // Headless compute, after waiting its fence and checking the work against the device caps.
 self.allocator.complete_readbacks(self.compute_fence);
 self.compute_sets.retire(&self.device)?;
@@ -183,6 +162,7 @@ let prepared = self.recorder.prepare(
 self.recorder.record_compute(command_buffer, &self.buffers, &self.compute_sets, &prepared)?;
 self.submit_headless(command_buffer, self.compute_fence)?;
 self.allocator.publish(prepared, self.compute_fence);
+Ok(())
 '''
 
 [agent_instructions]

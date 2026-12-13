@@ -641,7 +641,7 @@ pub struct Size {
 /// outline; one with negative area is a hole of the outline around it.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct PathData {
-    /// The closed contours, each implicitly joined last point to first.
+    /// Each contour closes implicitly. Its last and first points can bound a short edge.
     pub contours: Vec<Vec<f32>>,
 }
 
@@ -649,7 +649,8 @@ impl PathData {
     /// The ring sector of a usage ring: the band between `inner` and `outer` radii around
     /// `centre`, swept clockwise (y down) from the top by `fraction`. A full sweep is an outline
     /// and an opposite hole, a partial one a single outline, a zero sweep no contour; the arc
-    /// steps follow the outer radius and ARC_TOLERANCE.
+    /// steps follow the outer radius and ARC_TOLERANCE. A partial sweep closes along the
+    /// radial edge from the inner arc's last point to the outer arc's first.
     pub fn ring(
         centre: [f32; 2],
         inner: f32,
@@ -681,11 +682,9 @@ impl PathData {
         Ok(Self { contours: vec![contour] })
     }
 
-    /// An axis-aligned rect of `size` at the origin with its corners rounded by `radius`. Adjacent
-    /// corner arcs whose centres coincide (a fully round corner on one axis, a circle when both
-    /// coincide) share their endpoint, and the closing point is dropped when it lands on the first
-    /// (coincident), so a fully round rect tessellates as one clean outline with no repeated or
-    /// near-coincident corner.
+    /// An axis-aligned rect of `size` at the origin with its corners rounded by `radius`. Only
+    /// adjacent arcs with identical centres share an endpoint, including the last and first
+    /// arcs. Distinct centres leave a straight edge even when it is shorter than the tolerance.
     pub fn rounded_rect(size: Size, radius: f32) -> Result<Self, CoreError> {
         let finite = [size.width, size.height, radius].iter().all(|value| value.is_finite());
         if !finite {
@@ -706,6 +705,7 @@ impl PathData {
         let (near_x, near_y) = (radius, radius);
         let (far_x, far_y) = (size.width - radius, size.height - radius);
         let mut contour: Vec<f32> = Vec::new();
+        let mut previous = None;
         for (corner, start) in [
             ([far_x, near_y], -quarter),
             ([far_x, far_y], 0.0),
@@ -713,19 +713,19 @@ impl PathData {
             ([near_x, near_y], std::f32::consts::PI),
         ] {
             let arc = arc_open(corner, radius, start, quarter, steps);
-            // A zero-length straight edge (two corner centres at one point) makes this arc begin
-            // where the previous one ended; sharing the endpoint keeps the outline simple.
             let last = contour
                 .len()
                 .checked_sub(2)
                 .map(|index| [contour[index], contour[index + 1]]);
             let first = [arc[0], arc[1]];
-            let shared = last.is_some_and(|last| coincident(last, first));
+            let shared = previous == Some(corner) && last.is_some_and(|p| coincident(p, first));
             let from = if shared { 2 } else { 0 };
             contour.extend(arc[from..].iter().copied());
+            previous = Some(corner);
         }
+        // The last and first centres both lie at near_y.
         let count = contour.len();
-        let closing = count >= 4
+        let closing = near_x == far_x && count >= 4
             && coincident([contour[count - 2], contour[count - 1]], [contour[0], contour[1]]);
         if closing {
             contour.truncate(count - 2);
@@ -772,7 +772,13 @@ fn step_share(full: u32, fraction: f32) -> u32 {
 fn arc_open(centre: [f32; 2], radius: f32, start: f32, sweep: f32, steps: u32) -> Vec<f32> {
     (0..=steps)
         .flat_map(|step| {
-            let angle = start + sweep * step as f32 / steps as f32;
+            // Multiplying then dividing by the step count can shift an arc's final angle
+            // enough to erase a short straight edge between two rounded corners.
+            let angle = if step == steps {
+                start + sweep
+            } else {
+                start + sweep * step as f32 / steps as f32
+            };
             [centre[0] + radius * angle.cos(), centre[1] + radius * angle.sin()]
         })
         .collect()

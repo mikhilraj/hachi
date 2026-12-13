@@ -360,7 +360,7 @@ pub(crate) struct FrameBuffers {
     pub(crate) vertices: vk::Buffer,
     pub(crate) indices: vk::Buffer,
     pub(crate) uniforms: vk::Buffer,
-    pub(crate) textures: Vec<(TextureId, vk::ImageView)>,
+    pub(crate) textures: Vec<HeldTexture>,
     pub(crate) sampler: vk::Sampler,
 }
 
@@ -370,8 +370,16 @@ pub(crate) struct FrameBuffers {
 pub(crate) struct HeldBuffer {
     pub(crate) id: BufferId,
     pub(crate) buffer: vk::Buffer,
+    pub(crate) allocation: ResourceId,
     pub(crate) size: u64,
     pub(crate) usage: BufferUsage,
+}
+
+/// The view used by descriptors and the allocator entry charged for this exact image.
+pub(crate) struct HeldTexture {
+    pub(crate) id: TextureId,
+    pub(crate) view: vk::ImageView,
+    pub(crate) allocation: ResourceId,
 }
 
 impl FrameBuffers {
@@ -392,12 +400,6 @@ impl FrameBuffers {
         Ok(())
     }
 
-    /// The declared bytes of every buffer now held; the allocator's prospective session
-    /// check swaps this sum for the prospective one inside its live-byte total.
-    pub(crate) fn held_bytes(&self) -> u64 {
-        self.by_id.iter().fold(0_u64, |total, held| total.saturating_add(held.size))
-    }
-
     /// Validates the complete prospective held state a frame's delta produces, before the
     /// allocator's upload sink writes anything (Renderer::upload runs it ahead of
     /// Allocator::upload, as the render contract requires of every backend): each buffer
@@ -406,16 +408,19 @@ impl FrameBuffers {
     /// declares must satisfy check_declared's rule against that prospective state rather
     /// than the stale held table, and every draw's Buffer source of one vertex or more and
     /// every Composite texture must exist there, textures the delta uploads included.
-    /// Returns the prospective held buffer bytes for Allocator::check_prospective's
-    /// MAX_SESSION_BYTES aggregate. An error mutates no held entry.
+    /// Returns the final declarations. Allocator::check_prospective prices each changed
+    /// buffer and texture by its actual Vulkan memory requirements before committing either.
     pub(crate) fn check_prospective(
         &self,
         delta: &ResourceDelta<'_>,
         work: &WorkList,
         draw: &DrawList,
-    ) -> Result<u64, VulkanError> {
-        let mut held: Vec<(BufferId, u64, BufferUsage)> =
-            self.by_id.iter().map(|held| (held.id, held.size, held.usage)).collect();
+    ) -> Result<Vec<BufferDesc>, VulkanError> {
+        let mut held: Vec<BufferDesc> = self.by_id.iter().map(|held| BufferDesc {
+            id: held.id,
+            size: held.size,
+            usage: held.usage,
+        }).collect();
         for change in delta.buffers {
             let bytes =
                 u64::try_from(change.bytes.len()).map_err(|_| VulkanError::StaleResource)?;
@@ -426,43 +431,33 @@ impl FrameBuffers {
             if !inside {
                 return Err(VulkanError::StaleResource);
             }
-            let (id, size, usage) = (change.desc.id, change.desc.size, change.desc.usage);
-            match held.iter_mut().find(|(entry, _, _)| *entry == id) {
-                Some(entry) => *entry = (id, size, usage),
-                None => held.push((id, size, usage)),
+            match held.iter_mut().find(|entry| entry.id == change.desc.id) {
+                Some(entry) => *entry = change.desc,
+                None => held.push(change.desc),
             }
         }
         for desc in work.buffers.iter().filter(|desc| desc.size > 0) {
-            let entry =
-                held.iter().find(|(entry, _, _)| *entry == desc.id).ok_or(
-                    VulkanError::StaleResource,
-                )?;
-            if entry.1 != desc.size || !entry.2.contains(desc.usage) {
+            let entry = held.iter().find(|entry| entry.id == desc.id)
+                .ok_or(VulkanError::StaleResource)?;
+            if entry.size != desc.size || !entry.usage.contains(desc.usage) {
                 return Err(VulkanError::StaleResource);
-            }
-        }
-        let mut texture_ids: Vec<TextureId> = self.textures.iter().map(|(id, _)| *id).collect();
-        for change in delta.textures {
-            if !texture_ids.contains(&change.id) {
-                texture_ids.push(change.id);
             }
         }
         for command in &draw.commands {
             // A draw of one vertex or more reads its buffer; one of none never looks it up.
             if let VertexSource::Buffer { id, count: 1.. } = command.source
-                && !held.iter().any(|(entry, _, _)| *entry == id)
+                && !held.iter().any(|entry| entry.id == id && entry.size > 0)
             {
                 return Err(VulkanError::StaleResource);
             }
-            if let Some(texture) = command.texture && !texture_ids.contains(&texture) {
+            if let Some(id) = command.texture
+                && !self.textures.iter().any(|held| held.id == id)
+                && !delta.textures.iter().any(|change| change.id == id)
+            {
                 return Err(VulkanError::StaleResource);
             }
         }
-        let mut total: u64 = 0;
-        for (_, size, _) in &held {
-            total = total.checked_add(*size).ok_or(VulkanError::OutOfMemory)?;
-        }
-        Ok(total)
+        Ok(held)
     }
 
     pub(crate) fn buffer(&self, id: BufferId) -> Result<vk::Buffer, VulkanError> {
@@ -483,8 +478,8 @@ impl FrameBuffers {
     pub(crate) fn texture(&self, id: TextureId) -> Result<vk::ImageView, VulkanError> {
         self.textures
             .iter()
-            .find(|(entry, _)| *entry == id)
-            .map(|(_, view)| *view)
+            .find(|held| held.id == id)
+            .map(|held| held.view)
             .ok_or(VulkanError::StaleResource)
     }
 }
@@ -574,25 +569,14 @@ impl CommandRecorder {
                 buffers.buffer(id)?;
             }
         }
-        // The staging allocations below count toward the session budget: the aggregate of
-        // every live byte plus all of this frame's staging is rejected as a whole, before
-        // the first staging buffer is accounted (AllocationTable::account enforces the same
-        // cap per allocation as the last line).
-        let mut session = allocator.live_bytes();
-        for &id in &work.readbacks {
-            let desc = work.buffer_desc(id).ok_or(VulkanError::StaleResource)?;
-            session = session.checked_add(desc.size).ok_or(VulkanError::OutOfMemory)?;
-        }
-        if session > MAX_SESSION_BYTES {
-            return Err(VulkanError::OutOfMemory);
-        }
-        let mut readbacks = Vec::with_capacity(work.readbacks.len());
-        for &id in &work.readbacks {
-            let desc = work.buffer_desc(id).ok_or(VulkanError::StaleResource)?;
-            let copy = if desc.size == 0 {
-                None
-            } else {
-                Some((buffers.buffer(id)?, allocator.readback(desc.size)?))
+        // The same budget check as upload, including on the headless path. Bind only after
+        // every requested staging buffer's actual memory requirements fit together.
+        let staged = allocator.plan_readbacks(work, allocator.live_bytes())?;
+        let mut readbacks = Vec::with_capacity(staged.len());
+        for (id, size, pending) in staged {
+            let copy = match pending {
+                None => None,
+                Some(resource) => Some((buffers.buffer(id)?, allocator.readback(size, resource)?)),
             };
             readbacks.push(StagedReadback { id, copy });
         }

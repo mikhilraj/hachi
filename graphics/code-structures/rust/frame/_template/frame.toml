@@ -194,10 +194,10 @@ impl Engine {
     /// queued before the first step reaches the first delta. Its dirty region is everything changed
     /// since the last presented frame: a scene mutation through the engine, a running timeline, a
     /// surface other than the one last presented, or the same surface at a raised surface
-    /// generation (invalidate_surface), reported again by every step until retire_submitted
-    /// retires a presented frame, so a skipped frame or a target recreated at the same size never
-    /// turns idle. A frame is idle only when no timeline runs, nothing is unpresented and no
-    /// change, job, upload or readback waits.
+    /// generation (invalidate_surface). After any Submitted result the whole surface needs a
+    /// redraw, even at the same size and generation. Every step reports the region again until
+    /// retire_submitted retires a presented frame. A frame is idle only when no timeline runs,
+    /// nothing is unpresented and no change, job, upload or readback waits.
     pub fn step(
         &mut self,
         now: FrameTime,
@@ -272,18 +272,12 @@ impl Engine {
         }
     }
 
-    /// Retires everything the last FrameOutput delivered that the renderer's submission already
-    /// carried out, once render returned Submitted (or Presented): its one-shot jobs, uploads
-    /// and readbacks ran on the GPU queue once and never run again, and its delivered buffer,
-    /// texture and pipeline changes were uploaded with that submission, so they retire here too
-    /// and no retry re-uploads initialisation bytes over a buffer a submitted job has since
-    /// written. The dirty region and the presentation obligation stay: nothing was presented, so
-    /// a frame whose present failed is redrawn from the retained scene and the held resources,
-    /// without re-executing a one-shot compute job or replaying a submitted change; a Presented
-    /// frame's retire_submitted then retires the rest. Work or resource writes that changed
-    /// what a draw reads (a job, an upload, a buffer or a texture change; a readback only copies
-    /// out) also mark the whole surface unpresented, so a compute-only submission still owes a
-    /// presentation and the next step is never idle over pixels no frame has shown.
+    /// On Submitted, retires the delivered jobs, uploads, readbacks and resource changes once.
+    /// The current target still needs a full redraw. A failed present or an internal target
+    /// recreation can leave it without an image even when the only work was a readback. The
+    /// next step draws from the retained scene and resources without replaying submitted work
+    /// or overwriting buffers a job has written. Only retire_submitted after Presented clears
+    /// the redraw.
     pub fn retire_submitted_work(&mut self) {
         let [buffers, textures, pipelines] = std::mem::take(&mut self.delivered.changes);
         drain_front(&mut self.changes.buffers, buffers);
@@ -293,9 +287,7 @@ impl Engine {
         drain_front(&mut self.work.jobs, jobs);
         drain_front(&mut self.work.uploads, uploads);
         drain_front(&mut self.work.readbacks, readbacks);
-        if jobs > 0 || uploads > 0 || buffers > 0 || textures > 0 {
-            self.unpresented = DirtyRegion::full();
-        }
+        self.unpresented = DirtyRegion::full();
     }
 
     /// Applies a pure-domain update all or nothing: every operation runs in order on a staged copy
@@ -348,6 +340,36 @@ fn step_is_deterministic() {
         .step(FrameTime::from_nanos(16_666_667), surface())
         .expect("monotonic frame time");
     assert_eq!(dump, format!("{:?}", second.draw_list));
+}
+
+#[test]
+fn submitted_readback_redraws_until_presented_without_copying_again() {
+    let mut engine = fixture_engine();
+    let id = BufferId::new(u32::try_from(engine.work.buffers.len()).expect("fixture buffer count"));
+    let desc = BufferDesc { id, size: 4, usage: BufferUsage::READBACK };
+    engine.work.buffers.push(desc);
+    engine.work.uploads.push((id, 0..4));
+    engine.changes.buffers.push(BufferChange { desc, offset: 0, bytes: vec![0; 4] });
+    engine.step(FrameTime::ZERO, surface()).expect("first frame");
+    engine.retire_submitted();
+
+    engine.work.readbacks.push(id);
+    let frame = engine.step(FrameTime::from_nanos(1), surface()).expect("readback");
+    assert_eq!(frame.work.readbacks, [id]);
+    assert!(frame.work.jobs.is_empty() && frame.work.uploads.is_empty());
+    assert!(frame.dirty.is_empty() && frame.resources.is_empty());
+    assert!(!frame.idle);
+    engine.retire_submitted_work();
+
+    // Skip the first redraw. The next step still owes the same image on the same target.
+    for time in [2, 3] {
+        let retry = engine.step(FrameTime::from_nanos(time), surface()).expect("redraw");
+        assert!(!retry.idle);
+        assert_eq!(retry.dirty, DirtyRegion::full());
+        assert!(retry.work.readbacks.is_empty() && retry.resources.is_empty());
+    }
+    engine.retire_submitted();
+    assert!(engine.step(FrameTime::from_nanos(4), surface()).expect("presented").idle);
 }
 '''
 
@@ -472,11 +494,10 @@ pub struct FrameOutput<'a> {
     pub draw_list: &'a DrawList,
     /// The resources changed since the last submitted frame, a skipped frame's again first.
     pub resources: ResourceDelta<'a>,
-    /// Everything changed since the last presented frame, reported again until a presented frame
-    /// covered it.
+    /// Everything the target still needs drawn, including the whole surface after Submitted.
     pub dirty: DirtyRegion,
-    /// True when no timeline runs, nothing changed since the last presented frame (on this
-    /// surface) and no change, job, upload or readback waits; the host stops requesting frames.
+    /// True when no timeline runs, nothing is unpresented on this target and no change, job,
+    /// upload or readback waits. The host stops requesting frames.
     pub idle: bool,
 }
 
@@ -501,13 +522,13 @@ pub struct Engine {
     pub changes: ResourceChanges,
     /// Every pipeline kind a delta has already announced.
     pub created: Vec<PipelineKind>,
-    /// The region the last step reported: everything changed since the last presented frame.
+    /// The region the last step reported for redraw.
     pub dirty: DirtyRegion,
     /// The region changed since the last step (a scene update, a Reduced jump), which the next
     /// step folds into `unpresented`.
     pub(crate) pending: DirtyRegion,
-    /// The region steps reported that no presented frame has covered yet; retire_submitted clears
-    /// it, so a skipped frame's region is reported again.
+    /// The region still owed to the current target. Submitted sets it to the whole surface,
+    /// a skipped frame keeps it and retire_submitted clears it after Presented.
     pub(crate) unpresented: DirtyRegion,
     /// The last step's time: the monotonic baseline a backward FrameTime is checked against,
     /// never what decides a dirty region.
@@ -560,8 +581,8 @@ Does apply check every id and cap and commit all or nothing?
 Does an equal FrameTime give equal bytes?
 Is idle true only when nothing runs and nothing changed on the presented surface and generation?
 Does invalidate_surface force a full redraw of a target recreated at the same size?
-Does a Submitted frame retire its one-shot work and its uploaded changes once, without retiring
-its dirty region, and leave the surface unpresented so the next step redraws?
+Does every Submitted frame retire its one-shot work and uploaded changes once and leave the whole
+surface unpresented until Presented, even for a readback alone?
 """
 
 [agent_instructions]

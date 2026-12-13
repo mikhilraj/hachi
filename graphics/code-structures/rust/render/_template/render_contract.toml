@@ -107,11 +107,9 @@ pub trait Renderer {
     /// them and the clockwise turn its content is pre-rotated by (Vulkan's swapchain preTransform,
     /// SurfaceRotation::Identity on WebGPU); None while no target can be drawn.
     fn surface_size(&self) -> Option<SurfaceSize>;
-    /// Checks the frame's work and draw lists, its resource delta's actual bytes
-    /// (ResourceDelta::check) and the prospective held buffers before writing anything (a
-    /// rejected frame must leave every retained buffer as it was), then uploads the buffers,
-    /// textures and pipelines changed since the last submitted frame; after a frame it did not
-    /// submit, the same changes come first again, then any queued since.
+    /// Checks the work, draws, actual payloads, prospective resources and pipelines and the
+    /// peak session budget before writing. After an unsubmitted frame the same changes arrive
+    /// first. Skip the buffer and texture prefixes already written and upload only new changes.
     fn upload(&mut self, frame: &FrameOutput<'_>) -> Result<(), Self::Error>;
     /// Encodes the frame's compute jobs, then its draws, submits once, and reports the state
     /// the frame reached. After a successful submission the only outcomes are statuses: a
@@ -297,17 +295,16 @@ impl ResourceDelta<'_> {
         self.buffers.is_empty() && self.textures.is_empty() && self.pipelines.is_empty()
     }
 
-    /// Checks this delta's actual bytes against the frame's work before any backend writes a
-    /// retained buffer: every buffer change writes whole words inside its declared size and,
-    /// when it carries bytes, inside a range the work declares as an upload of the same buffer,
-    /// so the payload a backend writes is covered by the declared ranges the upload-ring budget
-    /// summed (WorkList::check, DrawList::check); the changes' payload bytes together also stay
-    /// within MAX_FRAME_UPLOAD_BYTES in checked arithmetic, so payload the declarations
-    /// understate cannot pass the cap from the other side either; and every texture change
-    /// carries exactly its width by height of RGBA8 pixels (four bytes each).
-    pub fn check(&self, work: &WorkList) -> Result<(), CoreError> {
+    /// Preflight every write before a backend changes any resource. The same declared range
+    /// may cover several writes. Each consumes its own bytes alongside the job and draw slots.
+    pub fn check(
+        &self,
+        work: &WorkList,
+        draw: &DrawList,
+        caps: RendererCaps,
+    ) -> Result<(), CoreError> {
         let error = |kind| CoreError::Work { at: "ResourceDelta::check", kind };
-        let mut payload: u64 = 0;
+        let mut total = WorkList::uniform_bytes(draw.uniform_slots(work)?)?;
         for change in self.buffers {
             let bytes = u64::try_from(change.bytes.len()).map_err(|_| error(WorkError::Range))?;
             let end = change.offset.checked_add(bytes).ok_or_else(|| error(WorkError::Range))?;
@@ -321,21 +318,29 @@ impl ResourceDelta<'_> {
             if !whole || end > change.desc.size || !declared {
                 return Err(error(WorkError::Range));
             }
-            payload = payload
+            total = total
                 .checked_add(bytes)
                 .ok_or(CoreError::LimitExceeded { cap: "MAX_FRAME_UPLOAD_BYTES" })?;
         }
-        if payload > MAX_FRAME_UPLOAD_BYTES {
-            return Err(CoreError::LimitExceeded { cap: "MAX_FRAME_UPLOAD_BYTES" });
-        }
         for change in self.textures {
-            let pixels = u64::from(change.width)
-                .checked_mul(u64::from(change.height))
-                .and_then(|pixels| pixels.checked_mul(4));
-            let rgba = u64::try_from(change.rgba.len()).map_err(|_| error(WorkError::Range))?;
-            if pixels.is_none_or(|pixels| pixels != rgba) {
+            if change.width == 0 || change.height == 0 {
                 return Err(error(WorkError::Range));
             }
+            if change.width.max(change.height) > caps.max_texture_size {
+                return Err(CoreError::LimitExceeded { cap: "max_texture_size" });
+            }
+            let stride = change.bytes_per_row().ok_or_else(|| error(WorkError::Range))?;
+            let expected = u64::from(stride).checked_mul(u64::from(change.height));
+            let rgba = u64::try_from(change.rgba.len()).map_err(|_| error(WorkError::Range))?;
+            if expected != Some(rgba) {
+                return Err(error(WorkError::Range));
+            }
+            total = total
+                .checked_add(rgba)
+                .ok_or(CoreError::LimitExceeded { cap: "MAX_FRAME_UPLOAD_BYTES" })?;
+        }
+        if total > MAX_FRAME_UPLOAD_BYTES {
+            return Err(CoreError::LimitExceeded { cap: "MAX_FRAME_UPLOAD_BYTES" });
         }
         Ok(())
     }
@@ -363,6 +368,13 @@ pub struct TextureChange {
     pub height: u32,
     /// Row-major RGBA8 bytes, four per pixel.
     pub rgba: Vec<u8>,
+}
+
+impl TextureChange {
+    /// The tightly packed RGBA8 stride, representable by the backend's row layout.
+    pub fn bytes_per_row(&self) -> Option<u32> {
+        self.width.checked_mul(4)
+    }
 }
 
 /// The index of a texture in the frame's texture table; an index the core assigns, never a handle.
@@ -588,20 +600,24 @@ pub struct DrawList {
 }
 
 impl DrawList {
+    /// The slot count shared by the declared ranges and the actual resource writes.
+    pub(crate) fn uniform_slots(&self, work: &WorkList) -> Result<usize, CoreError> {
+        work.jobs
+            .len()
+            .checked_add(self.commands.len())
+            .ok_or(CoreError::LimitExceeded { cap: "MAX_FRAME_UPLOAD_BYTES" })
+    }
+
     /// Checks every command before a backend records it against the frame's work: a render kind;
     /// a DrawList source whose index range lies inside `indices` and whose every index in that
     /// range names one of `vertices`; a Buffer source naming a VERTEX buffer the work declares,
     /// with room for its `count` vertices; and a sampled texture on exactly the Composite draws.
-    /// It also checks the complete upload ring budget of the drawn frame: work's aligned uploads
+    /// It also checks the declared upload ring budget of the drawn frame: work's aligned uploads
     /// plus one UNIFORM_BLOCK_BYTES slot per compute job and per draw, within
     /// MAX_FRAME_UPLOAD_BYTES in checked arithmetic, before a backend allocates or records.
     pub fn check(&self, work: &WorkList) -> Result<(), CoreError> {
         let error = |kind| CoreError::Work { at: "DrawList::check", kind };
-        let slots = work
-            .jobs
-            .len()
-            .checked_add(self.commands.len())
-            .ok_or_else(|| error(WorkError::Range))?;
+        let slots = self.uniform_slots(work)?;
         if WorkList::upload_ring_bytes(&work.uploads, slots)? > MAX_FRAME_UPLOAD_BYTES {
             return Err(CoreError::LimitExceeded { cap: "MAX_FRAME_UPLOAD_BYTES" });
         }

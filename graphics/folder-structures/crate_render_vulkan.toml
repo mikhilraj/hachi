@@ -161,23 +161,15 @@ let acquire = unsafe {
     )
 };
 match acquire {
-    // A present after the submit that loses the swapchain reports Submitted at the frame entry
-    // (design-rules/vulkan/compute.toml), so the engine retires the one-shot work without
-    // withdrawing its published readback batch. A suboptimal acquire (true) whose frame
-    // presents then recreates the swapchain: the new target is unpresented, so the frame
-    // reports Submitted and is redrawn; after a successful submit a failed recreation is never
-    // an error (it would replay the work), so the target drops for the next render instead.
-    Ok((index, true)) => self.present(index).map(|status| {
-        if matches!(status, FrameStatus::Presented) {
-            if self.recreate().is_err() {
-                self.swapchain = None;
-            }
-            FrameStatus::Submitted
-        } else {
-            status
-        }
-    }),
-    Ok((index, false)) => self.present(index),
+    Ok((index, suboptimal)) => {
+        // An error here abandons the acquired image before a successful submission.
+        self.record_and_submit(index, &prepared, fence)?;
+        self.allocator.publish(prepared, fence);
+        // present preserves queue_present's suboptimal bit. finish_submitted returns Submitted
+        // on any failure or recreation, so the engine retires this work exactly once.
+        let presented = self.present(index);
+        Ok(self.finish_submitted(suboptimal, presented))
+    }
     Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
         self.recreate()?;
         Ok(FrameStatus::Skipped)

@@ -57,33 +57,30 @@ output_example = '''
 /*
 # Swapchain
 Purpose:
-The swapchain and its image views: the presentation targets the render pass writes. It owns the
-VkSwapchainKHR, the images' views and the per-image render-finished semaphores, and it recreates
-itself with oldSwapchain on a resize or an out-of-date acquire. It is pre-rotated: created at the
-display's natural-orientation extent with the surface's current transform as preTransform, it
-reports the surface every frame is laid out for, whose clip transform and scissors make that turn,
-so the compositor makes none.
+Owns the presentation target, image views and render-finished semaphores. The clip transform and
+scissors turn each frame onto the display's natural orientation so the compositor makes no turn.
 
 Properties:
-- handle: the VkSwapchainKHR the presentation engine reads.
-- images: the swapchain images the render pass writes.
-- views: one image view per image.
-- render_finished: one semaphore per image, signalled by the render and waited by present.
-- extent and rotation: the images' natural-orientation size and the turn preTransform declares.
+- device: Arc<ash::Device>, required for creating and destroying child objects.
+- loader: swapchain::Device, required for swapchain operations.
+- handle: vk::SwapchainKHR, the required presentation target.
+- images: Vec<vk::Image>, required swapchain images.
+- views: Vec<vk::ImageView>, one required view per image.
+- render_finished: Vec<vk::Semaphore>, one required semaphore per image.
+- format: vk::Format, the required sRGB attachment format.
+- extent: vk::Extent2D, the required nonzero image size in natural orientation.
+- rotation: SurfaceRotation, the required turn declared by preTransform.
 
 Invariants:
-The swapchain and its views are recreated together; an out-of-date acquire or a resize rebuilds
-them with oldSwapchain; no image is rendered before its render_finished semaphore is unsignalled;
-preTransform and the extent come from one capabilities query, so the surface it reports matches
-both.
+Recreate the swapchain and views together with oldSwapchain. Read preTransform and extent from one
+query. Never render to an image while its render_finished semaphore remains signalled.
 
 Thread Safety:
 The swapchain is used only on the renderer's one render thread.
 
 Lifetime & Teardown:
-Owns the swapchain, the image views and the per-image render-finished semaphores; Drop delegates to
-the one order in vk/teardown.rs, which destroys the views and the semaphores before the swapchain,
-and the swapchain before the surface, after vkDeviceWaitIdle.
+After vkDeviceWaitIdle, vk/teardown.rs destroys the views and semaphores before the swapchain,
+then the surface.
 
 GPU Synchronisation:
 - the per-image render_finished semaphores, waited by present
@@ -106,6 +103,8 @@ use ash::vk;
 
 use crate::vk::teardown;
 
+type Extent2D = vk::Extent2D;
+
 pub(crate) struct Swapchain {
     device: Arc<ash::Device>,
     loader: swapchain::Device,
@@ -126,20 +125,21 @@ impl Swapchain {
         surface: &Surface,
         wanted: SurfaceSize,
         old: Option<vk::SwapchainKHR>,
-    ) -> Result<Self, VulkanError> {
+    ) -> Result<Option<Self>, VulkanError> {
         if wanted.width == 0 || wanted.height == 0 {
-            return Err(VulkanError::Swapchain);
+            return Ok(None);
         }
         let support = surface.query(physical)?;
-        let format = support.choose_srgb()?;
         let caps = &support.capabilities;
+        let (pre_transform, rotation) = pre_rotation(caps.current_transform);
+        let Some(extent) = image_extent(caps, wanted, rotation) else {
+            return Ok(None);
+        };
+        let format = support.choose_srgb()?;
         let mut image_count = (caps.min_image_count + 1).max(3);
         if caps.max_image_count > 0 {
             image_count = image_count.min(caps.max_image_count);
         }
-        let (pre_transform, rotation) = pre_rotation(caps.current_transform);
-        let mut extent: vk::Extent2D = Default::default();
-        (extent.width, extent.height) = image_extent(caps, wanted, rotation);
         let info = vk::SwapchainCreateInfoKHR {
             surface: surface.handle(),
             min_image_count: image_count,
@@ -201,7 +201,7 @@ impl Swapchain {
                 }?,
             );
         }
-        Ok(swapchain)
+        Ok(Some(swapchain))
     }
 
     /// The surface frames on this swapchain are laid out for (Renderer::surface_size): the extent
@@ -221,18 +221,24 @@ fn laid_out(extent: vk::Extent2D, rotation: SurfaceRotation) -> SurfaceSize {
 
 /// The images' width and height in the display's natural orientation: the surface's current
 /// extent, or the wanted size clamped to the surface's limits where the swapchain sets it. Both
-/// are as the user sees the surface, so they are turned first.
+/// are as the user sees the surface, so they are turned first. A zero effective extent parks
+/// the target even when the host has supplied a nonzero size.
 fn image_extent(
     caps: &vk::SurfaceCapabilitiesKHR,
     wanted: SurfaceSize,
     rotation: SurfaceRotation,
-) -> (u32, u32) {
-    if caps.current_extent.width != u32::MAX {
-        return turned((caps.current_extent.width, caps.current_extent.height), rotation);
-    }
-    let (width, height) = turned((wanted.width, wanted.height), rotation);
-    let (min, max) = (caps.min_image_extent, caps.max_image_extent);
-    (width.clamp(min.width, max.width), height.clamp(min.height, max.height))
+) -> Option<Extent2D> {
+    let (width, height) = if caps.current_extent.width != u32::MAX {
+        turned((caps.current_extent.width, caps.current_extent.height), rotation)
+    } else {
+        let (width, height) = turned((wanted.width, wanted.height), rotation);
+        let (min, max) = (caps.min_image_extent, caps.max_image_extent);
+        if max.width == 0 || max.height == 0 {
+            return None;
+        }
+        (width.clamp(min.width, max.width), height.clamp(min.height, max.height))
+    };
+    (width != 0 && height != 0).then_some(Extent2D { width, height })
 }
 
 /// A width and height turned between the user's view and the display's natural orientation, either
@@ -308,10 +314,10 @@ mod tests {
             (SurfaceRotation::Rotate270, (1080, 2400)),
         ];
         for (rotation, image) in turns {
-            assert_eq!(image_extent(&caps, wanted, rotation), image, "{rotation:?}");
             // Swapchain::surface turns the images' extent back to the user's 2400 by 1080.
             let mut extent: vk::Extent2D = Default::default();
             (extent.width, extent.height) = image;
+            assert_eq!(image_extent(&caps, wanted, rotation), Some(extent), "{rotation:?}");
             let surface = SurfaceSize { width: 2400, height: 1080, rotation };
             assert_eq!(laid_out(extent, rotation), surface, "{rotation:?}");
         }
@@ -319,8 +325,25 @@ mod tests {
         (caps.current_extent.width, caps.current_extent.height) = (u32::MAX, u32::MAX);
         (caps.min_image_extent.width, caps.min_image_extent.height) = (1, 1);
         (caps.max_image_extent.width, caps.max_image_extent.height) = (2048, 4096);
-        assert_eq!(image_extent(&caps, wanted, SurfaceRotation::Rotate90), (1080, 2400));
-        assert_eq!(image_extent(&caps, wanted, SurfaceRotation::Identity), (2048, 1080));
+        let sideways = Extent2D { width: 1080, height: 2400 };
+        let clamped = Extent2D { width: 2048, height: 1080 };
+        assert_eq!(image_extent(&caps, wanted, SurfaceRotation::Rotate90), Some(sideways));
+        assert_eq!(image_extent(&caps, wanted, SurfaceRotation::Identity), Some(clamped));
+    }
+
+    #[test]
+    fn a_nonzero_request_parks_on_a_zero_surface_or_limit() {
+        let wanted = SurfaceSize { width: 2400, height: 1080, rotation: SurfaceRotation::Identity };
+        for (width, height) in [(0, 1080), (2400, 0), (0, 0)] {
+            let caps: vk::SurfaceCapabilitiesKHR = Default::default();
+            let caps = caps.current_extent(Extent2D { width, height });
+            assert_eq!(image_extent(&caps, wanted, SurfaceRotation::Rotate90), None);
+            let caps = caps
+                .max_image_extent(caps.current_extent)
+                .min_image_extent(Extent2D { width: 1, height: 1 })
+                .current_extent(Extent2D { width: u32::MAX, height: u32::MAX });
+            assert_eq!(image_extent(&caps, wanted, SurfaceRotation::Identity), None);
+        }
     }
 }
 
@@ -361,6 +384,16 @@ pub(crate) fn swapchain(
     }
     // SAFETY: every child object is destroyed and the device is idle.
     unsafe { loader.destroy_swapchain(handle, None) };
+}
+
+pub(super) fn resource(device: &ash::Device, handle: &super::memory::ResourceHandle) {
+    use super::memory::ResourceHandle;
+    match handle {
+        // SAFETY: the image is unbound or its last submission completed and its views are gone.
+        ResourceHandle::Image(image) => unsafe { device.destroy_image(*image, None) },
+        // SAFETY: the buffer is unbound or its last submission completed, and device is live.
+        ResourceHandle::Buffer(buffer) => unsafe { device.destroy_buffer(*buffer, None) },
+    }
 }
 
 pub(crate) fn pipeline(device: &ash::Device, handle: vk::Pipeline) {
@@ -415,7 +448,7 @@ DebugMessenger, the debug build's persistent VK_EXT_debug_utils messenger. They 
 renderer crate; an ash handle never appears in the public API.
 
 Properties:
-- `ResourceClass`: storage, uniform, vertex, index and readback blocks
+- `ResourceClass`: storage, uniform, vertex, index, texture and readback blocks
 - `ResourceId`: a live allocation's slot and generation in the allocator's table; never zero
 - `AllocationTable`: the slot table that issues, accounts and releases every ResourceId
 - `SampleCount`: one or four samples per pixel
@@ -462,6 +495,8 @@ pub enum ResourceClass {
     Vertex,
     /// Index data.
     Index,
+    /// Device-local sampled images.
+    Texture,
     /// Host-visible readback copies.
     Readback,
 }
@@ -534,10 +569,132 @@ impl AllocationTable {
         Ok(range)
     }
 
+    /// The exact charge for a replacement, without releasing or changing its slot.
+    fn bytes(&self, id: ResourceId) -> Result<u64, VulkanError> {
+        let (_, range) = usize::try_from(id.slot)
+            .ok()
+            .and_then(|index| self.slots.get(index))
+            .filter(|entry| entry.generation == id.generation)
+            .and_then(|entry| entry.live.as_ref())
+            .ok_or(VulkanError::StaleResource)?;
+        range.end.checked_sub(range.start).ok_or(VulkanError::OutOfMemory)
+    }
+
     /// The bytes of every live allocation; the androidTest GPU-memory bound reads it.
     pub fn live_bytes(&self) -> u64 {
         self.live_bytes
     }
+}
+
+/// Vulkan 1.1 reports the actual allocation size only after creating the unbound handle.
+/// The upload sink binds these same handles. Dropping a rejected plan frees them without
+/// allocating memory, taking a slot or changing a descriptor.
+pub(super) enum ResourceHandle {
+    Image(vk::Image),
+    Buffer(vk::Buffer),
+}
+
+pub(super) struct PlannedResource {
+    device: Arc<ash::Device>,
+    handle: ResourceHandle,
+    class: ResourceClass,
+    requirements: vk::MemoryRequirements,
+}
+
+type ImageType = vk::ImageType;
+type ImageTiling = vk::ImageTiling;
+type Extent3D = vk::Extent3D;
+
+impl PlannedResource {
+    fn texture(device: &Arc<ash::Device>, change: &TextureChange) -> Result<Self, VulkanError> {
+        let info: vk::ImageCreateInfo<'_> = Default::default();
+        let info = info
+            .image_type(ImageType::TYPE_2D)
+            .format(vk::Format::R8G8B8A8_UNORM)
+            .extent(Extent3D { width: change.width, height: change.height, depth: 1 })
+            .mip_levels(1)
+            .array_layers(1)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .tiling(ImageTiling::OPTIMAL)
+            .usage(vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::SAMPLED);
+        // SAFETY: ResourceDelta::check validated the extent and payload for this live device.
+        let image = unsafe { device.create_image(&info, None) }?;
+        // SAFETY: this unbound image belongs to the device and is live through the query.
+        let requirements = unsafe { device.get_image_memory_requirements(image) };
+        Ok(Self {
+            device: Arc::clone(device),
+            handle: ResourceHandle::Image(image),
+            class: ResourceClass::Texture,
+            requirements,
+        })
+    }
+
+    fn buffer(
+        device: &Arc<ash::Device>,
+        size: u64,
+        usage: vk::BufferUsageFlags,
+        class: ResourceClass,
+    ) -> Result<Self, VulkanError> {
+        let info: vk::BufferCreateInfo<'_> = Default::default();
+        let info = info.size(size).usage(usage);
+        // SAFETY: size is nonzero, usage includes TRANSFER_DST and the device is live.
+        let buffer = unsafe { device.create_buffer(&info, None) }?;
+        // SAFETY: this unbound buffer belongs to the device and is live through the query.
+        let requirements = unsafe { device.get_buffer_memory_requirements(buffer) };
+        Ok(Self {
+            device: Arc::clone(device),
+            handle: ResourceHandle::Buffer(buffer),
+            class,
+            requirements,
+        })
+    }
+
+    fn held(device: &Arc<ash::Device>, desc: BufferDesc) -> Result<Self, VulkanError> {
+        use vk::BufferUsageFlags as Flags;
+        let mut flags = Flags::TRANSFER_DST;
+        let mut class = ResourceClass::Storage;
+        for (usage, flag, block) in [
+            (BufferUsage::INDEX, Flags::INDEX_BUFFER, ResourceClass::Index),
+            (BufferUsage::VERTEX, Flags::VERTEX_BUFFER, ResourceClass::Vertex),
+            (BufferUsage::UNIFORM, Flags::UNIFORM_BUFFER, ResourceClass::Uniform),
+            (BufferUsage::STORAGE, Flags::STORAGE_BUFFER, ResourceClass::Storage),
+        ] {
+            if desc.usage.contains(usage) {
+                flags |= flag;
+                class = block;
+            }
+        }
+        if desc.usage.contains(BufferUsage::READBACK) {
+            flags |= Flags::TRANSFER_SRC;
+        }
+        Self::buffer(device, desc.size, flags, class)
+    }
+
+    /// The sink suballocates at the required alignment and stores this id beside the handle.
+    fn account_at(
+        &self,
+        table: &mut AllocationTable,
+        offset: u64,
+    ) -> Result<ResourceId, VulkanError> {
+        let end = offset.checked_add(self.requirements.size).ok_or(VulkanError::OutOfMemory)?;
+        table.account(self.class, offset..end)
+    }
+}
+
+impl Drop for PlannedResource {
+    fn drop(&mut self) {
+        teardown::resource(&self.device, &self.handle);
+    }
+}
+
+/// The sink waits for prior uses of replaced ids, releases them before accounting new ranges,
+/// then binds and keeps each planned owner until its last use completes. Only the final full
+/// image for a TextureId is written. All payloads have already passed the shared ring check.
+#[derive(Default)]
+pub(crate) struct UploadPlan<'a> {
+    retire: Vec<ResourceId>,
+    buffers: Vec<(BufferDesc, PlannedResource)>,
+    textures: Vec<(&'a TextureChange, PlannedResource)>,
 }
 
 // vk/memory.rs: the allocator's pending queue holds ReadbackBatch in submission order.
@@ -555,36 +712,81 @@ impl Allocator {
         self.table.live_bytes()
     }
 
-    /// Validates a frame before upload writes anything (Renderer::upload, ahead of the
-    /// allocator's upload sink): the complete prospective held state the frame's delta
-    /// produces must hold the work's declarations and the draws' references
-    /// (FrameBuffers::check_prospective), and the aggregate that state plus this frame's
-    /// readback staging would account for must stay within MAX_SESSION_BYTES. Live bytes
-    /// already include the currently held buffers, so the prospective total swaps that held
-    /// sum for the prospective one and adds the readback staging, all in checked arithmetic;
-    /// a rejection allocates nothing and mutates no held entry.
-    pub(crate) fn check_prospective(
+    /// Validate the entire delta before allocating GPU memory or changing any held entry.
+    /// Only replaced allocations leave the live total. The untouched resources, upload rings
+    /// and outstanding readbacks keep their full charges, including allocation padding.
+    pub(crate) fn check_prospective<'a>(
         &self,
         buffers: &FrameBuffers,
-        delta: &ResourceDelta<'_>,
+        delta: &ResourceDelta<'a>,
         work: &WorkList,
         draw: &DrawList,
-    ) -> Result<(), VulkanError> {
-        let prospective = buffers.check_prospective(delta, work, draw)?;
-        let mut total = self
-            .table
-            .live_bytes()
-            .checked_sub(buffers.held_bytes())
-            .and_then(|rest| rest.checked_add(prospective))
-            .ok_or(VulkanError::OutOfMemory)?;
-        for id in &work.readbacks {
-            let desc = work.buffer_desc(*id).ok_or(VulkanError::StaleResource)?;
-            total = total.checked_add(desc.size).ok_or(VulkanError::OutOfMemory)?;
+    ) -> Result<UploadPlan<'a>, VulkanError> {
+        let declarations = buffers.check_prospective(delta, work, draw)?;
+        let mut plan = UploadPlan::default();
+        for desc in declarations {
+            if let Some(old) = buffers.by_id.iter().find(|held| held.id == desc.id) {
+                if old.size == desc.size && old.usage.contains(desc.usage) {
+                    continue;
+                }
+                plan.retire.push(old.allocation);
+            }
+            if desc.size > 0 {
+                plan.buffers.push((desc, PlannedResource::held(&self.device, desc)?));
+            }
+        }
+        for change in delta.textures.iter().rev() {
+            if plan.textures.iter().any(|(entry, _)| entry.id == change.id) {
+                continue;
+            }
+            if let Some(old) = buffers.textures.iter().find(|held| held.id == change.id) {
+                plan.retire.push(old.allocation);
+            }
+            plan.textures.push((change, PlannedResource::texture(&self.device, change)?));
+        }
+
+        let mut total = self.live_bytes();
+        for (index, &id) in plan.retire.iter().enumerate() {
+            if plan.retire[..index].contains(&id) {
+                return Err(VulkanError::StaleResource);
+            }
+            total = total.checked_sub(self.table.bytes(id)?).ok_or(VulkanError::OutOfMemory)?;
+        }
+        let buffers = plan.buffers.iter().map(|(_, resource)| resource);
+        let textures = plan.textures.iter().map(|(_, resource)| resource);
+        for resource in buffers.chain(textures) {
+            total = total.checked_add(resource.requirements.size).ok_or(VulkanError::OutOfMemory)?;
+        }
+        self.plan_readbacks(work, total)?;
+        Ok(plan)
+    }
+
+    /// Validate all staging together, both before upload and at preparation (including
+    /// headless compute). A zero-byte request needs no Vulkan buffer.
+    pub(super) fn plan_readbacks(
+        &self,
+        work: &WorkList,
+        mut total: u64,
+    ) -> Result<Vec<(BufferId, u64, Option<PlannedResource>)>, VulkanError> {
+        let mut staged = Vec::with_capacity(work.readbacks.len());
+        for &id in &work.readbacks {
+            let size = work.buffer_desc(id).ok_or(VulkanError::StaleResource)?.size;
+            let pending = if size == 0 {
+                None
+            } else {
+                let buffer = PlannedResource::buffer(
+                    &self.device, size, vk::BufferUsageFlags::TRANSFER_DST, ResourceClass::Readback,
+                )?;
+                total = total.checked_add(buffer.requirements.size)
+                    .ok_or(VulkanError::OutOfMemory)?;
+                Some(buffer)
+            };
+            staged.push((id, size, pending));
         }
         if total > MAX_SESSION_BYTES {
             return Err(VulkanError::OutOfMemory);
         }
-        Ok(())
+        Ok(staged)
     }
 
     /// Registers the copies after a successful submit. A present that fails afterwards never

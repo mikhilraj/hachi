@@ -166,7 +166,8 @@ internal class DefaultGraphicsSession(
     private var handle: Long = 0L
     private var recreated = false
     private var deviceRecoveryQueued = false
-    private var surfaceRecoveryQueued = false
+    // Only losses of the same generation share a recovery message. Zero means none queued.
+    private var queuedSurfaceGeneration = 0
     private var surfaceRebuilt = false
     private var started: Boolean = false
     private var frameArmed: Boolean = false
@@ -222,7 +223,7 @@ internal class DefaultGraphicsSession(
                 if (attachedGeneration != 0) releaseSurface(attachedGeneration)
                 if (handle == 0L) return@post
                 val status = acquireSurface(holder, generation) ?: return@post
-                if (handleStatus(status)) {
+                if (handleStatus(status, generation)) {
                     surfaceAttached = true
                     attachedGeneration = generation
                 }
@@ -471,13 +472,15 @@ internal class DefaultGraphicsSession(
         }
     }
 
-    private fun handleStatus(rawCode: Int): Boolean {
+    // A failed acquisition names the generation it tried. For an attached surface, take the
+    // generation that made the native call, even if a new surfaceCreated has changed liveSurface.
+    private fun handleStatus(rawCode: Int, generation: Int = attachedGeneration): Boolean {
         when (val status = GraphicsStatus.fromCode(rawCode and GraphicsAbi.IDLE_BIT.inv())) {
             GraphicsStatus.OK -> return true
             GraphicsStatus.SURFACE_LOST -> {
                 renderReady = false
                 report(status)
-                queueSurfaceRecovery()
+                queueSurfaceRecovery(generation)
             }
             GraphicsStatus.DEVICE_LOST -> onDeviceLost(status)
             // A missing Vulkan loader (instance-device.toml [loader]): the stack cannot run.
@@ -593,21 +596,25 @@ internal class DefaultGraphicsSession(
 
     // A lost surface keeps the device: the stale surface is destroyed and the holder's still-valid
     // one is rebuilt on the render thread, resized and re-armed.
-    private fun queueSurfaceRecovery() {
-        if (surfaceRecoveryQueued) return
-        surfaceRecoveryQueued = true
-        val generation = liveSurface
+    private fun queueSurfaceRecovery(generation: Int) {
+        if (generation == 0 || generation != liveSurface || queuedSurfaceGeneration == generation) {
+            return
+        }
+        queuedSurfaceGeneration = generation
         post { recoverSurface(generation) }
     }
 
     private fun recoverSurface(generation: Int) {
-        surfaceRecoveryQueued = false
-        if (closed.get() || handle == 0L) return
+        if (queuedSurfaceGeneration != generation) return
+        queuedSurfaceGeneration = 0
+        if (closed.get() || handle == 0L || generation != liveSurface) return
         if (surfaceAttached) {
+            // A replacement acquired ahead of this message keeps its window and readiness.
+            if (generation != attachedGeneration) return
             surfaceAttached = false
             attachedGeneration = 0
             renderReady = false
-            if (!handleStatus(NativeGraphics.nativeSurfaceDestroyed(handle))) return
+            if (!handleStatus(NativeGraphics.nativeSurfaceDestroyed(handle), generation)) return
         }
         // One rebuild until a frame succeeds or the platform hands over a new surface: a surface
         // that stays lost waits for surfaceCreated instead of looping here.
@@ -622,7 +629,7 @@ internal class DefaultGraphicsSession(
     private fun attachSurface(generation: Int) {
         val holder = surface ?: return
         val status = acquireSurface(holder, generation) ?: return
-        if (!handleStatus(status)) return
+        if (!handleStatus(status, generation)) return
         surfaceAttached = true
         attachedGeneration = generation
         resizeSurface()
@@ -863,6 +870,7 @@ Is one holder attached at a time, with a callback per attach(), and is a callbac
 registration (a detached holder's, or the same holder's before a reattach) ignored?
 Is every native failure queued for the view model, each DEVICE_LOST after its one recreation was
 queued, and are lost surfaces and devices recovered off the frame callback on a still-live surface?
+Does a stale surface recovery leave a newer attachment, its readiness and its own recovery alone?
 Is an over-cap scene update CODEC_MISMATCH before any copy is allocated?
 """
 

@@ -60,8 +60,8 @@ out_of_date = """\
   VK_ERROR_OUT_OF_DATE_KHR on acquire: destroy the swapchain-dependent objects, recreate, and \
   return FrameStatus::Skipped without drawing"""
 suboptimal = """\
-  VK_SUBOPTIMAL_KHR: present the frame, then recreate before the next acquire; the frame reports \
-  FrameStatus::Submitted, never Presented, because the recreated target (at the same size \
+  VK_SUBOPTIMAL_KHR on acquire or present: present once, then recreate before the next acquire. \
+  The frame reports FrameStatus::Submitted because the recreated target (at the same size \
   included) has presented nothing and its images are undefined, so the engine retires the \
   submitted work once and redraws the new target instead of going idle"""
 old_swapchain = """\
@@ -75,9 +75,18 @@ resize = """\
 dependent = """\
   the image views, the depth/MSAA attachments, the framebuffers and the semaphores per image are \
   destroyed before the swapchain and recreated after it"""
-zero_size = """\
-  a zero width or height parks the session (no acquire, no recreate) until a non-zero size \
-  arrives"""
+zero_size = """
+Zero in either requested dimension or either effective image dimension parks the session.
+Check the rotated currentExtent or the clamped requested size before vkCreateSwapchainKHR.
+Swapchain::create returns Ok(None), surface_size returns None and render skips acquisition until
+a resize supplies a usable target. Parking during recreation after submit still reports Submitted.
+"""
+after_submit = """
+Publish the readback batch first. VulkanRenderer::finish_submitted reports Submitted on every
+present failure and every recreation, even a failed one. Recreate an out-of-date target. If the
+target cannot be recovered, drop it and report the deferred SurfaceLost or DeviceLost before
+another acquire. No error can escape after submission.
+"""
 
 [enforcement]
 xtask = """\
@@ -100,7 +109,7 @@ check = """
   rotation the swapchain reports?
 - Does OUT_OF_DATE recreate before drawing and SUBOPTIMAL recreate after presenting?
 - Are the old swapchain and its dependants destroyed in the right order?
-- Does a zero-sized surface park instead of acquiring?
+- Do zero requested or effective dimensions park before creation and acquisition?
 """
 
 [example]
@@ -111,23 +120,15 @@ match unsafe {
         swapchain, ACQUIRE_TIMEOUT_NS, image_available, vk::Fence::null()
     )
 } {
-    // A present after the submit that loses the swapchain reports Submitted (compute.toml), so
-    // the engine retires the one-shot work and the published readback batch stays deliverable.
-    // A suboptimal acquire (true) whose frame presents then recreates the swapchain: the new
-    // target is unpresented, so the frame reports Submitted and the engine redraws it. The
-    // recreation runs after a successful submit, so its failure is never an error here (that
-    // would replay the submitted work); the target is dropped for the next render instead.
-    Ok((index, true)) => self.present(index).map(|status| {
-        if matches!(status, FrameStatus::Presented) {
-            if self.recreate().is_err() {
-                self.swapchain = None;
-            }
-            FrameStatus::Submitted
-        } else {
-            status
-        }
-    }),
-    Ok((index, false)) => self.present(index),
+    Ok((index, suboptimal)) => {
+        // An error here abandons the acquired image before a successful submission.
+        self.record_and_submit(index, &prepared, fence)?;
+        self.allocator.publish(prepared, fence);
+        // present preserves queue_present's suboptimal bit. finish_submitted returns Submitted
+        // on any failure or recreation, so the engine retires this work exactly once.
+        let presented = self.present(index);
+        Ok(self.finish_submitted(suboptimal, presented))
+    }
     Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
         self.recreate()?;
         Ok(FrameStatus::Skipped)
