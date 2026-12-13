@@ -118,7 +118,10 @@ use shared_http_infrastructure::reqwest;
 use shared_observability_infrastructure::tracing;
 use user_domain::errors::RepositoryError;
 
-use crate::constants::LOG_REDIS_OPERATION_FAILED;
+use crate::constants::{
+    LOG_REDIS_OPERATION_FAILED, LOG_S3_DELETE_FAILED, LOG_S3_DOWNLOAD_FAILED,
+    LOG_S3_UPLOAD_FAILED,
+};
 
 /// Maps a redis error onto the technical-free port error, logging the detail.
 fn map_redis_error(operation: &'static str, error: redis::RedisError) -> RepositoryError {
@@ -603,7 +606,10 @@ Implements: N/A - a standalone client; a storage adapter wraps it behind its por
 Technical Details:
 Service: the deployment's object store, reached through its object-store API
 Protocol: HTTPS REST (the S3 API): PUT, GET and DELETE of one object
-Authentication: Signature Version 4 (SigV4) on each request, the scheme S3-compatible stores accept
+Authentication: the deployment's object-store gateway. The endpoint is the in-region gateway that
+terminates TLS and holds the store credentials and the request signing (SigV4 for an S3-compatible
+store), so this client holds no store key and signs nothing itself; an endpoint that answers 403
+maps to RepositoryError::Unavailable like any other refused request.
 Endpoint: {endpoint}/{bucket}/{key} (path style; the endpoint from {PROJECT}_BLOB_ENDPOINT)
 
 Request/Response Mapping: The object key goes into the URL path and the bytes into the request
@@ -620,7 +626,7 @@ with the object key and reported as RepositoryError::Unavailable; a 404 on downl
 `Ok(None)`, not an error.
 
 Fields: `endpoint`: the store's base URL, `bucket`: the bucket name, `region`: the region of the
-bucket (the SigV4 signing scope), `client`: the pooled HTTP client
+bucket (deployment metadata for the gateway), `client`: the pooled HTTP client
 
 Methods:
 `new`: Creates a client for one bucket at one endpoint and region
@@ -648,7 +654,7 @@ pub struct S3Client {
     /// Bucket name
     bucket: String,
 
-    /// Region of the bucket (the SigV4 signing scope)
+    /// Region of the bucket (deployment metadata for the store gateway)
     region: String,
 
     /// HTTP client
@@ -708,8 +714,8 @@ impl S3Client {
     Description: Creates an S3Client for one bucket at one endpoint and region and builds the
     pooled `reqwest::Client` (through the shared_http_infrastructure owner crate) that every request
     of this client and of its clones shares. No request is sent here; the endpoint, the bucket and
-    the region are only stored, the first two to be formatted into each object URL and the region to
-    scope each request's signature.
+    the region are only stored, the first two to be formatted into each object URL and the region
+    kept as deployment metadata for the store gateway.
 
     Algorithm: Straightforward implementation - stores the endpoint, the bucket and the region
     and wraps a new pooled HTTP client in an `Arc`
@@ -781,7 +787,7 @@ impl S3Client {
 
     External Operations:
     - PUT {endpoint}/{bucket}/{key}
-    - Headers: Content-Type from `content_type`, plus the Signature Version 4 authorization
+    - Headers: Content-Type from `content_type`; the gateway authenticates the request
 
     Data Mapping: `data` becomes the request body unchanged; the returned URL is formatted from
     the endpoint, the bucket and the key.
@@ -840,11 +846,32 @@ impl S3Client {
         data: &[u8],
         content_type: &str,
     ) -> Result<String, RepositoryError> {
-        // S3 upload logic (self.client); on a reqwest::Error:
-        //     tracing::error!("{}", LOG_S3_UPLOAD_FAILED);
-        //     return Err(RepositoryError::Unavailable);
-        let _ = (&self.client, data, content_type);
-        let url = format!("{}/{}/{}", self.endpoint, self.bucket, key);
+        let url = self.object_url(key);
+        let response = self
+            .client
+            .put(&url)
+            .header(reqwest::header::CONTENT_TYPE, content_type)
+            .body(data.to_vec())
+            .send()
+            .await
+            .map_err(|error| {
+                tracing::error!(
+                    operation = "s3_upload",
+                    error = %error,
+                    "{}",
+                    LOG_S3_UPLOAD_FAILED
+                );
+                RepositoryError::Unavailable
+            })?;
+        if !response.status().is_success() {
+            tracing::error!(
+                operation = "s3_upload",
+                status = response.status().as_u16(),
+                "{}",
+                LOG_S3_UPLOAD_FAILED
+            );
+            return Err(RepositoryError::Unavailable);
+        }
         Ok(url)
     }
 
@@ -909,9 +936,39 @@ impl S3Client {
     Related_tickets: N/A
     */
     pub async fn download(&self, key: &str) -> Result<Option<Vec<u8>>, RepositoryError> {
-        // S3 download logic
-        let _ = key;
-        Ok(None)
+        let url = self.object_url(key);
+        let response = self.client.get(&url).send().await.map_err(|error| {
+            tracing::error!(
+                operation = "s3_download",
+                error = %error,
+                "{}",
+                LOG_S3_DOWNLOAD_FAILED
+            );
+            RepositoryError::Unavailable
+        })?;
+        match response.status() {
+            reqwest::StatusCode::NOT_FOUND => Ok(None),
+            status if status.is_success() => {
+                response.bytes().await.map(|bytes| Some(bytes.to_vec())).map_err(|error| {
+                    tracing::error!(
+                        operation = "s3_download",
+                        error = %error,
+                        "{}",
+                        LOG_S3_DOWNLOAD_FAILED
+                    );
+                    RepositoryError::Unavailable
+                })
+            }
+            status => {
+                tracing::error!(
+                    operation = "s3_download",
+                    status = status.as_u16(),
+                    "{}",
+                    LOG_S3_DOWNLOAD_FAILED
+                );
+                Err(RepositoryError::Unavailable)
+            }
+        }
     }
 
     /*
@@ -973,9 +1030,31 @@ impl S3Client {
     Related_tickets: N/A
     */
     pub async fn delete(&self, key: &str) -> Result<(), RepositoryError> {
-        // S3 deletion logic
-        let _ = key;
+        let url = self.object_url(key);
+        let response = self.client.delete(&url).send().await.map_err(|error| {
+            tracing::error!(
+                operation = "s3_delete",
+                error = %error,
+                "{}",
+                LOG_S3_DELETE_FAILED
+            );
+            RepositoryError::Unavailable
+        })?;
+        if !response.status().is_success() {
+            tracing::error!(
+                operation = "s3_delete",
+                status = response.status().as_u16(),
+                "{}",
+                LOG_S3_DELETE_FAILED
+            );
+            return Err(RepositoryError::Unavailable);
+        }
         Ok(())
+    }
+
+    /// The path-style object URL this client reads and writes: {endpoint}/{bucket}/{key}.
+    fn object_url(&self, key: &str) -> String {
+        format!("{}/{}/{}", self.endpoint, self.bucket, key)
     }
 }
 """

@@ -90,10 +90,10 @@ std = []
 # plus the registry codes the module's From<ApplicationError> arms name (e.g.
 # ERR_LOAN_RECORD_NOT_FOUND)
 external = [
-    "shared_api_application::constants::{ERR_INTERNAL, ERR_PAYLOAD_TOO_LARGE, ERR_RATE_LIMITED, ERR_VALIDATION_FAILED, MAX_JSON_BODY_BYTES}",
+    "shared_api_application::constants::{ERR_INTERNAL, ERR_PAYLOAD_TOO_LARGE, ERR_RATE_LIMITED, ERR_VALIDATION_FAILED, MAX_AUDIO_CHUNK_BYTES, MAX_JSON_BODY_BYTES}",
     "shared_api_presentation::responses::ApiResponse",
     "shared_api_application::dtos::ErrorCode",
-    "shared_web_presentation::axum::{extract::rejection::{JsonRejection, QueryRejection}, http::{header::RETRY_AFTER, HeaderValue, StatusCode}, response::{IntoResponse, Response}, Json}",
+    "shared_web_presentation::axum::{extract::{multipart::MultipartRejection, rejection::{JsonRejection, QueryRejection}}, http::{header::RETRY_AFTER, HeaderValue, StatusCode}, response::{IntoResponse, Response}, Json}",
 ]
 
 [imports.rules]
@@ -135,7 +135,7 @@ use lending_application::errors::{NotFoundResource, RepositoryError};
 use shared_api_application::constants::{
     ERR_BACKEND_UNAVAILABLE, ERR_DECISION_UNAVAILABLE, ERR_INTERNAL, ERR_INVALID_LOAN_TRANSITION,
     ERR_LOAN_PLAN_NOT_FOUND, ERR_LOAN_PLAN_STEP_NOT_FOUND, ERR_LOAN_PLAN_STEP_SUPERSEDED,
-    ERR_LOAN_RECORD_NOT_FOUND, ERR_MEMBER_NOT_FOUND, ERR_PAYLOAD_TOO_LARGE, ERR_RATE_LIMITED,
+    ERR_LOAN_RECORD_NOT_FOUND, ERR_PAYLOAD_TOO_LARGE, ERR_RATE_LIMITED,
     ERR_READING_NOTE_NOT_FOUND, ERR_RECEIPT_NOT_FOUND, ERR_RENEWAL_REQUEST_NOT_FOUND,
     ERR_UNAUTHENTICATED, ERR_VALIDATION_FAILED, MAX_JSON_BODY_BYTES,
 };
@@ -144,12 +144,18 @@ use shared_api_application::errors::{PlanError, TransitionError};
 use shared_api_presentation::responses::ApiResponse;
 use shared_web_presentation::axum::{
     Json,
-    extract::rejection::{JsonRejection, QueryRejection},
+    extract::{
+        multipart::MultipartRejection,
+        rejection::{JsonRejection, QueryRejection},
+    },
     http::{HeaderValue, StatusCode, header::RETRY_AFTER},
     response::{IntoResponse, Response},
 };
 
-use crate::constants::{FIELD_BODY, FIELD_QUERY, MSG_MALFORMED_BODY, MSG_MALFORMED_QUERY};
+use crate::constants::{
+    FIELD_BODY, FIELD_PART, FIELD_QUERY, MSG_MALFORMED_BODY, MSG_MALFORMED_PART,
+    MSG_MALFORMED_QUERY,
+};
 
 /*
 Purpose: The one HTTP error type of the lending-presentation crate (responses/errors/api_error.rs;
@@ -183,9 +189,8 @@ Source Errors: (1) From<ApplicationError>: Validation(e) becomes Validation(vec!
 Transition(TransitionError::NotAllowed) becomes Conflict { code: ERR_INVALID_LOAN_TRANSITION } and
 any other Loan(LoanError) BadRequest { code: ERR_VALIDATION_FAILED, message }; LoanNotFound becomes
 NotFound { code: ERR_LOAN_RECORD_NOT_FOUND }; Repository(RepositoryError::NotFound { resource })
-becomes NotFound { code } with that resource's code (user -> ERR_MEMBER_NOT_FOUND, the user route's
-registered not-found code in the library example, loan -> ERR_LOAN_RECORD_NOT_FOUND, approval ->
-ERR_RENEWAL_REQUEST_NOT_FOUND, receipt -> ERR_RECEIPT_NOT_FOUND, reading note ->
+becomes NotFound { code } with that resource's code (loan -> ERR_LOAN_RECORD_NOT_FOUND, approval
+-> ERR_RENEWAL_REQUEST_NOT_FOUND, receipt -> ERR_RECEIPT_NOT_FOUND, reading note ->
 ERR_READING_NOTE_NOT_FOUND, plan -> ERR_LOAN_PLAN_NOT_FOUND, step -> ERR_LOAN_PLAN_STEP_NOT_FOUND);
 Repository(Conflict) is a state conflict and becomes Conflict { code: ERR_INVALID_LOAN_TRANSITION }
 (409, the same code a refused transition answers). ERR_IDEMPOTENCY_CONFLICT is never produced
@@ -669,8 +674,8 @@ impl From<ApplicationError> for ApiError {
             ApplicationError::Repository(RepositoryError::NotFound { resource }) => {
                 Self::NotFound {
                     code: match resource {
-                        // The user routes' registered not-found code (the library's members)
-                        NotFoundResource::User => ERR_MEMBER_NOT_FOUND,
+                        // The lending module's six resources; the user module has its own
+                        // NotFoundResource and its own mapper, so User is not a lending variant
                         NotFoundResource::Loan => ERR_LOAN_RECORD_NOT_FOUND,
                         NotFoundResource::Approval => ERR_RENEWAL_REQUEST_NOT_FOUND,
                         NotFoundResource::Receipt => ERR_RECEIPT_NOT_FOUND,
@@ -907,6 +912,120 @@ Related_tickets: N/A
 impl From<QueryRejection> for ApiError {
     fn from(_rejection: QueryRejection) -> Self {
         Self::Validation(vec![ValidationError::new(FIELD_QUERY, MSG_MALFORMED_QUERY)])
+    }
+}
+
+/*
+Purpose: Trait impl of From<MultipartRejection> for a multipart/form-data request axum could not
+open (a missing or malformed boundary). Handlers on a multipart route take the body as
+Result<Multipart, MultipartRejection> and apply ?, so the failure leaves as the ApiResponse error
+envelope, never as axum's own rejection body.
+
+Implementation Type: Trait impl: From<MultipartRejection> - a form the extractor could not open
+
+Response Construction: It builds no response: IntoResponse renders the Validation variant.
+
+Error Mapping: A rejection whose status() is 413 becomes PayloadTooLarge(MAX_AUDIO_CHUNK_BYTES);
+any other becomes Validation(vec![ValidationError::new(FIELD_PART, MSG_MALFORMED_PART)]).
+
+Status Code Selection: 413 for a form over the route's multipart budget, 400 otherwise.
+
+Error Response DTO: PAYLOAD_TOO_LARGE with empty details, or VALIDATION_FAILED with the one
+details entry "part: <message>".
+
+Logging Integration: None here: the rejection's own text can echo client input, so it is neither
+sent nor logged.
+
+Display Implementation: N/A - no Display implementation in this impl
+
+Error Trait Implementation: N/A - no Error trait implementation in this impl
+
+Helper Methods: None
+
+Testing Support: Send the covers route a body with no multipart boundary and assert 400
+VALIDATION_FAILED with the details entry on part.
+
+Generics: None
+
+Trait Bounds: None
+
+Usage Example: `let Result::<Multipart, MultipartRejection>::Ok(mut form) = body else { ... };` in
+the covers handler, where body is Result<Multipart, MultipartRejection>.
+
+Created_on: 13th-Dec-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: API Architect
+Related_tickets: N/A
+*/
+impl From<MultipartRejection> for ApiError {
+    fn from(rejection: MultipartRejection) -> Self {
+        Self::from_multipart_part(FIELD_PART, rejection.status())
+    }
+}
+
+/*
+Purpose: The one conversion of a multipart part failure into ApiError. A part axum could not read
+after the form opened - broken framing, a truncated body, a part over the route's budget or an
+abandoned stream - reaches it from Multipart::next_field and from Field::bytes/text as a
+MultipartError; rather than a blanket From (which cannot name the part), the handler calls this
+with the part it was reading and the error's status(), so the details entry names the part. The
+From<MultipartRejection> impl above calls it for a form that could not open.
+
+Implementation Type: Inherent constructor: a part name and the failed error's status()
+
+Response Construction: It builds no response: IntoResponse renders the variant it returns.
+
+Error Mapping: A status of 413 becomes PayloadTooLarge(MAX_AUDIO_CHUNK_BYTES); any other becomes
+Validation(vec![ValidationError::new(part, MSG_MALFORMED_PART)]).
+
+Status Code Selection: 413 for a part over its budget, 400 for every other read failure.
+
+Error Response DTO: PAYLOAD_TOO_LARGE with empty details, or VALIDATION_FAILED with the one
+details entry "<part>: <message>".
+
+Logging Integration: None here: the error's own text can echo client input, so it is neither sent
+nor logged.
+
+Display Implementation: N/A - no Display implementation in this impl
+
+Error Trait Implementation: N/A - no Error trait implementation in this impl
+
+Helper Methods: `from_multipart_part(part, status)`
+
+Testing Support: Send the covers route a truncated multipart body and assert 400 VALIDATION_FAILED
+with the details entry on the part; send one over MAX_AUDIO_CHUNK_BYTES and assert 413
+PAYLOAD_TOO_LARGE.
+
+Generics: None
+
+Trait Bounds: None
+
+Usage Example: `let audio = field.bytes().await.map_err(|error| {
+ApiError::from_multipart_part(FIELD_AUDIO, error.status()) })?;` in the covers handler.
+
+Created_on: 13th-Dec-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: API Architect
+Related_tickets: N/A
+*/
+impl ApiError {
+    /// Converts one multipart part failure: 413 over the route's multipart budget, else a
+    /// Validation error on the part the handler names.
+    pub fn from_multipart_part(part: &'static str, status: StatusCode) -> Self {
+        if status == StatusCode::PAYLOAD_TOO_LARGE {
+            return Self::PayloadTooLarge(
+                u64::try_from(MAX_AUDIO_CHUNK_BYTES).unwrap_or(u64::MAX),
+            );
+        }
+        Self::Validation(vec![ValidationError::new(part, MSG_MALFORMED_PART)])
     }
 }
 """

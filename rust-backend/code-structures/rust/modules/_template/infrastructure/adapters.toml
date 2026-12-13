@@ -129,7 +129,7 @@ use user_domain::interfaces::business_contracts::EmailService;
 use user_domain::models::aggregates::User;
 use user_domain::models::value_objects::EmailAddress;
 
-use crate::constants::LOG_SMTP_DELIVERY_FAILED;
+use crate::constants::{LOG_SMTP_DELIVERY_FAILED, MSG_SMTP_NOT_CONFIGURED};
 use crate::models::config::EmailConfig;
 
 /*
@@ -424,8 +424,10 @@ shared_email_infrastructure behind shared_email_domain), so
 that SmtpEmailAdapter depends on one small interface instead of the library itself. It is
 built from EmailConfig and sends one plain-text message at a time. It implements no domain
 contract: its failures are the technical SmtpError, which the adapter logs and translates into
-the business variant UserError::NotificationNotDelivered. In this example the library handle
-is elided.
+the business variant UserError::NotificationNotDelivered. The stack names no SMTP library yet, so
+the send below refuses with an explicit error instead of reporting a delivery that never
+happened; a deployment adds its owner crate (or is built over shared_http_infrastructure with a
+provider API) first and sends through it.
 
 Implements: No domain contract; SmtpEmailAdapter uses it directly
 
@@ -476,8 +478,9 @@ pub struct SmtpClient {
 Description: Inherent methods of SmtpClient: the constructor and the one send operation. The
 client hides the SMTP library of its owner crate behind these two methods, returns the
 technical SmtpError on failure and leaves the translation into business errors to
-SmtpEmailAdapter, so no business type appears in the client. In this example the library calls
-are elided.
+SmtpEmailAdapter, so no business type appears in the client. The stack names no SMTP library,
+so the send refuses with SmtpError(MSG_SMTP_NOT_CONFIGURED) instead of reporting a delivery;
+a deployment wires its owner crate behind these same two methods.
 
 External Operations:
 - SMTP send of one message (MAIL FROM, RCPT TO and DATA) through the owner crate's library
@@ -515,13 +518,15 @@ impl SmtpClient {
     /*
     Description: Creates the SMTP client from the email configuration: the host, the port and
     the credentials that the owner crate's SMTP library needs. SmtpEmailAdapter::new calls it
-    once. In this example the library handle is elided, so the client is an empty struct and
-    construction cannot fail.
+    once. The library handle is elided while the stack names no SMTP library, so the client is
+    an empty struct and construction cannot fail; a deployment that wires its owner crate
+    builds the handle here from `config`.
 
     Algorithm: Straightforward implementation - builds the library handle from `config`
-    (elided in this example)
+    (elided while no library is named)
 
-    External Operations: None at construction; `send_email` talks to the server
+    External Operations: None at construction; once a transport is wired, `send_email` talks to
+    the server
 
     Data Serialization: None - no serialization required
 
@@ -571,33 +576,34 @@ impl SmtpClient {
     Description: Sends one plain-text email to a recipient through the SMTP server. It is the
     only I/O of the email integration: SmtpEmailAdapter::deliver calls it for every contract
     method. A failure is returned as the technical SmtpError, carrying the library's message
-    for the log; the adapter, not the client, turns it into a business error.
+    for the log; the adapter, not the client, turns it into a business error. This skeleton has
+    no SMTP library to call (the stack names no email owner crate), so it refuses the send with
+    SmtpError: an email is never silently dropped and never reported delivered. A deployment
+    that emails adds its owner crate and sends through its handle here before it accepts traffic.
 
-    Algorithm: Straightforward implementation - hands the recipient, the subject and the body
-    to the SMTP library and awaits the send (elided in this example)
+    Algorithm: Straightforward implementation - refuse the send with MSG_SMTP_NOT_CONFIGURED
+    until the deployment's SMTP library is wired
 
-    External Operations:
-    - SMTP session with the configured relay: MAIL FROM, RCPT TO and DATA
+    External Operations: None in this skeleton; a wired client runs one SMTP session with the
+    configured relay (MAIL FROM, RCPT TO and DATA)
 
-    Data Serialization: The library builds a plain-text MIME message from the three arguments.
+    Data Serialization: A wired client builds a plain-text MIME message from the three arguments.
 
     Validation Steps:
-    1. The SMTP server accepts or rejects the recipient and the message
+    1. The SMTP server accepts or rejects the recipient and the message (once a transport exists)
 
-    Side Effects:
-    - One email is queued for delivery by the SMTP server
+    Side Effects: None in this skeleton - no message leaves the process
 
     Technical Errors:
-    - Connection or TLS failure - the server could not be reached
-    - Authentication failure - the server refused the credentials
-    - Rejected recipient or message - the server refused the mail
+    - No SMTP transport configured - this deployment names no email library yet
 
     Domain Errors: None - the technical SmtpError is returned; SmtpEmailAdapter maps it to
     UserError::NotificationNotDelivered
 
     Pre/Post Conditions:
     Pre: The client was built from a validated configuration
-    Post: The SMTP server accepted the message for delivery
+    Post: With a transport, the SMTP server accepted the message for delivery; in this skeleton,
+    no delivery is claimed
 
     Performance: One SMTP session per email; dominated by network latency.
 
@@ -613,8 +619,8 @@ impl SmtpClient {
     `_subject`: the subject line, borrowed
     `_body`: the plain-text body, borrowed
 
-    Returns: `Ok(())` once the server accepted the message; `Err(SmtpError)` with the
-    library's message otherwise
+    Returns: `Ok(())` once the server accepted the message; `Err(SmtpError)` otherwise, and
+    always `Err(SmtpError)` while no SMTP library is wired
 
     Generics: None
     Lifetimes: None
@@ -634,27 +640,38 @@ impl SmtpClient {
         _subject: &str,
         _body: &str,
     ) -> Result<(), SmtpError> {
-        // SMTP sending logic
-        Ok(())
+        // No SMTP library is named by the stack: refuse the send rather than report a delivery
+        // that never happened. A deployment wires its owner crate here first.
+        Err(SmtpError(MSG_SMTP_NOT_CONFIGURED.to_string()))
     }
 }
 
 // crates/lending/infrastructure/src/adapters/fine_payment_provider_adapter.rs
-use lending_domain::errors::RepositoryError;
+use lending_domain::errors::{NotFoundResource, RepositoryError};
 use lending_domain::interfaces::business_contracts::FinePaymentService;
 use shared_http_infrastructure::reqwest;
 use shared_kernel_domain::{Money, UserId};
 use shared_observability_infrastructure::tracing;
+use shared_serialization_infrastructure::{Decode, from_json_slice};
+
+use crate::constants::{LOG_FINE_PAYMENT_CHARGE_FAILED, LOG_FINE_PAYMENT_REFUND_FAILED};
+
+/// The provider's answer to a charge or a refund: the reference it assigned.
+#[derive(Decode)]
+#[serde(crate = "shared_serialization_infrastructure::__serde")]
+struct ProviderReference {
+    id: String,
+}
 
 /*
 Description: FinePaymentProviderAdapter implementation of the FinePaymentService business contract
 of the loan module. It charges and refunds fine payments through FinePaymentProviderAdapter's REST
-API with reqwest, reached only through the shared_http_infrastructure owner crate, and mints fine
-payment and refund ids through shared_id_infrastructure instead of the uuid crate. A declined card
-maps to RepositoryError::Conflict, an unknown payment reference to RepositoryError::NotFound, and a
-transport failure is logged through shared_observability_infrastructure and maps to
-RepositoryError::Unavailable (carrying no technical detail; infrastructure never returns aggregate
-LoanError). In this example the API calls are elided.
+API with reqwest, reached only through the shared_http_infrastructure owner crate, and returns the
+reference the provider answered with, never an id minted locally. A declined card maps to
+RepositoryError::Conflict, an unknown payment reference to RepositoryError::NotFound, and a
+transport failure or an unexpected status is logged through shared_observability_infrastructure
+and maps to RepositoryError::Unavailable (carrying no technical detail; infrastructure never
+returns aggregate LoanError).
 
 Implements: FinePaymentService trait from domain/interfaces/business_contracts/ (lending module)
 
@@ -668,7 +685,8 @@ Authentication: The secret key (`api_key`) as a Bearer token on every request
 Integration Approach:
 - One HTTPS request per charge or refund, awaited by the caller
 - The secret key is sent with each request and never logged
-- FinePayment and refund ids are formatted from shared_id_infrastructure random ids
+- The fine payment and refund references are the provider's own answer (`id` of the charge or
+  refund response), never an id minted by this adapter
 
 Performance Considerations:
 Connection pooling: One `reqwest::Client`, whose pool keeps connections to
@@ -677,14 +695,15 @@ Timeout: The HTTP client's default timeouts
 
 Error Handling:
 - A declined card mapped to RepositoryError::Conflict
-- An unknown payment reference mapped to RepositoryError::NotFound
+- An unknown payment reference mapped to RepositoryError::NotFound (the receipt resource)
 - A transport error or an unexpected status mapped to RepositoryError::Unavailable (detail
   logged)
 
-Fields: `api_key`: the FinePaymentProviderAdapter secret key, `client`: the pooled HTTP client
+Fields: `base_url`: the provider API's base URL, `api_key`: the FinePaymentProviderAdapter secret
+key, `client`: the pooled HTTP client
 
 Methods:
-`new`: Creates the adapter with its secret key and a pooled HTTP client
+`new`: Creates the adapter with its base URL, its secret key and a pooled HTTP client
 `collect_fine`: Charges a fine payment method (trait method)
 `refund_fine`: Refunds all or part of a fine payment (trait method)
 
@@ -702,17 +721,17 @@ Related_tickets: N/A
 */
 #[derive(Clone)]
 pub struct FinePaymentProviderAdapter {
+    base_url: String,
     api_key: String,
     client: reqwest::Client,
 }
 
 /*
-Description: Inherent constructor of FinePaymentProviderAdapter. It stores the
-FinePaymentProviderAdapter secret key and
-builds the pooled `reqwest::Client`, through shared_http_infrastructure, that every charge and
-refund will reuse; no request is sent, so construction cannot fail. The FinePaymentService
-operations themselves live in the trait implementation below, where the API calls are made and their
-errors are translated.
+Description: Inherent constructor of FinePaymentProviderAdapter. It stores the provider API's base
+URL and the FinePaymentProviderAdapter secret key and builds the pooled `reqwest::Client`, through
+shared_http_infrastructure, that every charge and refund will reuse; no request is sent, so
+construction cannot fail. The FinePaymentService operations themselves live in the trait
+implementation below, where the API calls are made and their errors are translated.
 
 External Operations: None at construction; the FinePaymentService methods send the requests
 
@@ -747,12 +766,13 @@ Related_tickets: N/A
 */
 impl FinePaymentProviderAdapter {
     /*
-    Description: Creates the FinePaymentProviderAdapter fine payment adapter with the secret key
-    that the composition root loaded from the configuration, and builds the pooled `reqwest::Client`
-    through the shared_http_infrastructure owner crate. No request is sent and the key is not
-    checked here: FinePaymentProviderAdapter rejects an invalid key on the first charge.
+    Description: Creates the FinePaymentProviderAdapter fine payment adapter with the base URL and
+    the secret key that the composition root loaded from the configuration, and builds the pooled
+    `reqwest::Client` through the shared_http_infrastructure owner crate. No request is sent and the
+    key is not checked here: FinePaymentProviderAdapter rejects an invalid key on the first charge.
 
-    Algorithm: Straightforward implementation - stores the key and creates the HTTP client
+    Algorithm: Straightforward implementation - stores the base URL and the key and creates the
+    HTTP client
 
     External Operations: None at construction; the FinePaymentService methods call
     FinePaymentProviderAdapter
@@ -768,7 +788,8 @@ impl FinePaymentProviderAdapter {
     Domain Errors: None - returns `Self`
 
     Pre/Post Conditions:
-    Pre: `api_key` is a FinePaymentProviderAdapter secret key of the intended account
+    Pre: `base_url` is the provider API's base URL and `api_key` is a FinePaymentProviderAdapter
+      secret key of the intended account
     Post: An adapter ready to charge and refund through that account
 
     Performance: O(1); one HTTP client allocation.
@@ -780,6 +801,7 @@ impl FinePaymentProviderAdapter {
     Technical Standards: N/A
 
     Parameters:
+    `base_url`: the provider API's base URL, moved in
     `api_key`: the FinePaymentProviderAdapter secret key, moved in; sent with each request, never
       logged
 
@@ -797,8 +819,9 @@ impl FinePaymentProviderAdapter {
     Domain_expert: Infrastructure Architect
     Related_tickets: N/A
     */
-    pub fn new(api_key: String) -> Self {
+    pub fn new(base_url: String, api_key: String) -> Self {
         Self {
+            base_url,
             api_key,
             client: reqwest::Client::new(),
         }
@@ -813,15 +836,16 @@ amount and returns the fine payment id; `refund_fine` refunds all or part (Optio
 payment and returns the refund id.
 
 Implementation Approach: Async fns in the trait impl (RPITIT), with no async-trait crate. Each
-method sends one FinePaymentProviderAdapter request with the pooled client and the secret key, and
-mints the returned id from shared_id_infrastructure random bytes; in this example the API calls are
-elided.
+method sends one form-encoded FinePaymentProviderAdapter request with the pooled client and the
+secret key, awaits the provider's answer and returns the `id` the provider assigned to the charge
+or refund. No reference is minted locally: a provider answer without an id is a decode failure and
+maps to RepositoryError::Unavailable.
 
-Error Handling: Returns Result<String, RepositoryError>: a declined card is
-RepositoryError::Conflict, an unknown payment reference is RepositoryError::NotFound, and a
-transport error is logged through shared_observability_infrastructure and returned as
-RepositoryError::Unavailable, with no technical detail in the variant (infrastructure never returns
-aggregate LoanError).
+Error Handling: Returns Result<String, RepositoryError>: a declined card (402 or 422) is
+RepositoryError::Conflict, an unknown payment reference (404) is RepositoryError::NotFound, and a
+transport error, an unexpected status or a body that does not decode is logged through
+shared_observability_infrastructure and returned as RepositoryError::Unavailable, with no technical
+detail in the variant (infrastructure never returns aggregate LoanError).
 
 Usage Context:
 - Loan fine payment collection charges the user's fine payment method after approval
@@ -841,24 +865,70 @@ impl FinePaymentService for FinePaymentProviderAdapter {
         amount: Money,
         fine_payment_method_id: &str,
     ) -> Result<String, RepositoryError> {
-        // FinePaymentProviderAdapter API call logic (self.client + self.api_key); on transport
-        // error:
-        //     tracing::error!("{}", LOG_FINE_PAYMENT_CHARGE_FAILED);
-        //     return Err(RepositoryError::Unavailable);
-        let _ = (
-            &self.client,
-            &self.api_key,
-            user_id,
-            amount.minor_units(),
-            amount.currency(),
-            fine_payment_method_id,
-        );
-        tracing::debug!("fine payment processed");
-        let fine_payment_id = format!(
-            "fine_payment_{}",
-            shared_id_domain::to_hyphenated(&shared_id_infrastructure::new_random_bytes())
-        );
-        Ok(fine_payment_id)
+        let minor_units = amount.minor_units().to_string();
+        let user_id = shared_id_domain::to_hyphenated(user_id.as_bytes());
+        let response = self
+            .client
+            .post(format!("{}/v1/charges", self.base_url))
+            .bearer_auth(&self.api_key)
+            .form(&[
+                ("user_id", user_id.as_str()),
+                ("amount_minor", minor_units.as_str()),
+                ("currency", amount.currency().as_str()),
+                ("payment_method", fine_payment_method_id),
+            ])
+            .send()
+            .await
+            .map_err(|error| {
+                tracing::error!(
+                    operation = "fine_payment_charge",
+                    error = %error,
+                    "{}",
+                    LOG_FINE_PAYMENT_CHARGE_FAILED
+                );
+                RepositoryError::Unavailable
+            })?;
+        match response.status() {
+            reqwest::StatusCode::OK | reqwest::StatusCode::CREATED => {
+                let body = response.bytes().await.map_err(|error| {
+                    tracing::error!(
+                        operation = "fine_payment_charge",
+                        error = %error,
+                        "{}",
+                        LOG_FINE_PAYMENT_CHARGE_FAILED
+                    );
+                    RepositoryError::Unavailable
+                })?;
+                let charge: ProviderReference =
+                    from_json_slice(body.as_ref()).map_err(|error| {
+                        tracing::error!(
+                            operation = "fine_payment_charge",
+                            error = %error,
+                            "{}",
+                            LOG_FINE_PAYMENT_CHARGE_FAILED
+                        );
+                        RepositoryError::Unavailable
+                    })?;
+                Ok(charge.id)
+            }
+            // The provider refused the card: no money was taken
+            reqwest::StatusCode::PAYMENT_REQUIRED | reqwest::StatusCode::UNPROCESSABLE_ENTITY => {
+                Err(RepositoryError::Conflict)
+            }
+            // The reference names no receipt at the provider
+            reqwest::StatusCode::NOT_FOUND => Err(RepositoryError::NotFound {
+                resource: NotFoundResource::Receipt,
+            }),
+            status => {
+                tracing::error!(
+                    operation = "fine_payment_charge",
+                    status = status.as_u16(),
+                    "{}",
+                    LOG_FINE_PAYMENT_CHARGE_FAILED
+                );
+                Err(RepositoryError::Unavailable)
+            }
+        }
     }
 
     async fn refund_fine(
@@ -866,16 +936,72 @@ impl FinePaymentService for FinePaymentProviderAdapter {
         fine_payment_id: &str,
         amount: Option<Money>,
     ) -> Result<String, RepositoryError> {
-        // FinePaymentProviderAdapter refund logic
-        let _ = (
-            fine_payment_id,
-            amount.map(|m| (m.minor_units(), m.currency())),
-        );
-        let refund_id = format!(
-            "refund_{}",
-            shared_id_domain::to_hyphenated(&shared_id_infrastructure::new_random_bytes())
-        );
-        Ok(refund_id)
+        let request = self
+            .client
+            .post(format!("{}/v1/refunds", self.base_url))
+            .bearer_auth(&self.api_key);
+        let request = match amount {
+            Some(amount) => {
+                let minor_units = amount.minor_units().to_string();
+                request.form(&[
+                    ("payment_id", fine_payment_id),
+                    ("amount_minor", minor_units.as_str()),
+                    ("currency", amount.currency().as_str()),
+                ])
+            }
+            // No amount: the provider refunds the whole fine payment
+            None => request.form(&[("payment_id", fine_payment_id)]),
+        };
+        let response = request.send().await.map_err(|error| {
+            tracing::error!(
+                operation = "fine_payment_refund",
+                error = %error,
+                "{}",
+                LOG_FINE_PAYMENT_REFUND_FAILED
+            );
+            RepositoryError::Unavailable
+        })?;
+        match response.status() {
+            reqwest::StatusCode::OK | reqwest::StatusCode::CREATED => {
+                let body = response.bytes().await.map_err(|error| {
+                    tracing::error!(
+                        operation = "fine_payment_refund",
+                        error = %error,
+                        "{}",
+                        LOG_FINE_PAYMENT_REFUND_FAILED
+                    );
+                    RepositoryError::Unavailable
+                })?;
+                let refund: ProviderReference =
+                    from_json_slice(body.as_ref()).map_err(|error| {
+                        tracing::error!(
+                            operation = "fine_payment_refund",
+                            error = %error,
+                            "{}",
+                            LOG_FINE_PAYMENT_REFUND_FAILED
+                        );
+                        RepositoryError::Unavailable
+                    })?;
+                Ok(refund.id)
+            }
+            // The provider refused the refund: no money moved
+            reqwest::StatusCode::PAYMENT_REQUIRED | reqwest::StatusCode::UNPROCESSABLE_ENTITY => {
+                Err(RepositoryError::Conflict)
+            }
+            // The reference names no receipt at the provider
+            reqwest::StatusCode::NOT_FOUND => Err(RepositoryError::NotFound {
+                resource: NotFoundResource::Receipt,
+            }),
+            status => {
+                tracing::error!(
+                    operation = "fine_payment_refund",
+                    status = status.as_u16(),
+                    "{}",
+                    LOG_FINE_PAYMENT_REFUND_FAILED
+                );
+                Err(RepositoryError::Unavailable)
+            }
+        }
     }
 }
 """
@@ -1294,9 +1420,13 @@ idempotency_store_adapter_example = """
 // The idempotency_keys rows (design-rules/infrastructure/models/persistence.toml
 // idempotency_keys_schema): one INSERT ... ON CONFLICT claims a key atomically on the database
 // clock and reclaims an unanswered record whose lease ran out, or an answered record older than
-// the window, in the same statement; only the claiming request completes or releases its record.
+// the window, in the same statement. Every later write is fenced on the claim's claim_id and
+// checks its affected-row count: while the request runs it renews the lease, and a claim whose
+// lease was lost to a retry can neither record nor give back the record.
 use shared_common_domain::errors::RepositoryError;
-use shared_common_domain::interfaces::technical_contracts::{IdempotencyClaim, IdempotencyStore};
+use shared_common_domain::interfaces::technical_contracts::{
+    ClaimWrite, IdempotencyClaim, IdempotencyStore,
+};
 use shared_kernel_domain::{BoxFuture, DeviceId};
 use shared_observability_infrastructure::tracing;
 use shared_persistence_infrastructure::sqlx::{self, PgPool, Row};
@@ -1330,12 +1460,21 @@ const READ_KEY: &str = "
     SELECT body_hash, status_code, response_body FROM idempotency_keys
     WHERE device_id = $1 AND idempotency_key = $2";
 
-/// The answer of the claiming request; a record already answered is never overwritten
+/// The answer of the claiming request; a record already answered is never overwritten, and a
+/// claim whose lease was reclaimed updates no row (the caller reports the lost claim)
 const COMPLETE_KEY: &str = "
     UPDATE idempotency_keys SET status_code = $4, response_body = $5
     WHERE device_id = $1 AND idempotency_key = $2 AND claim_id = $3 AND status_code IS NULL";
 
-/// A claimed key given back: only a record still waiting for its answer is removed
+/// Extends a running claim's lease on the database clock; a claim whose record was reclaimed or
+/// answered updates no row
+const RENEW_KEY: &str = "
+    UPDATE idempotency_keys
+    SET lease_expires_at = statement_timestamp() + make_interval(secs => $4)
+    WHERE device_id = $1 AND idempotency_key = $2 AND claim_id = $3 AND status_code IS NULL";
+
+/// A claimed key given back: only a record still waiting for its answer is removed, and only
+/// while this claim still owns it
 const RELEASE_KEY: &str = "
     DELETE FROM idempotency_keys
     WHERE device_id = $1 AND idempotency_key = $2 AND claim_id = $3 AND status_code IS NULL";
@@ -1368,7 +1507,7 @@ impl IdempotencyStore for PostgresIdempotencyStore {
     ) -> BoxFuture<'a, Result<IdempotencyClaim, RepositoryError>> {
         Box::pin(async move {
             let device = shared_id_infrastructure::to_uuid(*device.as_bytes());
-            // One extra attempt: a request that ended without an answer (a 5xx or a panic)
+            // One extra attempt: a request that ended without an answer (a 5xx, a 429 or a panic)
             // releases its claim between this claim's INSERT and its read, and the retry must
             // claim the freed key, never report Conflict
             for _attempt in 0..2 {
@@ -1416,6 +1555,25 @@ impl IdempotencyStore for PostgresIdempotencyStore {
         })
     }
 
+    fn renew<'a>(
+        &'a self,
+        device: DeviceId,
+        key: &'a str,
+        claim_id: i64,
+    ) -> BoxFuture<'a, Result<ClaimWrite, RepositoryError>> {
+        Box::pin(async move {
+            let renewed = sqlx::query(RENEW_KEY)
+                .bind(shared_id_infrastructure::to_uuid(*device.as_bytes()))
+                .bind(key)
+                .bind(claim_id)
+                .bind(IDEMPOTENCY_LEASE_SECONDS)
+                .execute(&self.pool)
+                .await
+                .map_err(unavailable("renew"))?;
+            Ok(claim_write(renewed.rows_affected()))
+        })
+    }
+
     fn complete<'a>(
         &'a self,
         device: DeviceId,
@@ -1423,9 +1581,9 @@ impl IdempotencyStore for PostgresIdempotencyStore {
         claim_id: i64,
         status: u16,
         body: Option<&'a [u8]>,
-    ) -> BoxFuture<'a, Result<(), RepositoryError>> {
+    ) -> BoxFuture<'a, Result<ClaimWrite, RepositoryError>> {
         Box::pin(async move {
-            sqlx::query(COMPLETE_KEY)
+            let recorded = sqlx::query(COMPLETE_KEY)
                 .bind(shared_id_infrastructure::to_uuid(*device.as_bytes()))
                 .bind(key)
                 .bind(claim_id)
@@ -1434,7 +1592,7 @@ impl IdempotencyStore for PostgresIdempotencyStore {
                 .execute(&self.pool)
                 .await
                 .map_err(unavailable("complete"))?;
-            Ok(())
+            Ok(claim_write(recorded.rows_affected()))
         })
     }
 
@@ -1443,17 +1601,26 @@ impl IdempotencyStore for PostgresIdempotencyStore {
         device: DeviceId,
         key: &'a str,
         claim_id: i64,
-    ) -> BoxFuture<'a, Result<(), RepositoryError>> {
+    ) -> BoxFuture<'a, Result<ClaimWrite, RepositoryError>> {
         Box::pin(async move {
-            sqlx::query(RELEASE_KEY)
+            let released = sqlx::query(RELEASE_KEY)
                 .bind(shared_id_infrastructure::to_uuid(*device.as_bytes()))
                 .bind(key)
                 .bind(claim_id)
                 .execute(&self.pool)
                 .await
                 .map_err(unavailable("release"))?;
-            Ok(())
+            Ok(claim_write(released.rows_affected()))
         })
+    }
+}
+
+/// The one claim this statement changed, or none: a write that matched no row lost its claim.
+fn claim_write(rows_affected: u64) -> ClaimWrite {
+    if rows_affected == 1 {
+        ClaimWrite::Written
+    } else {
+        ClaimWrite::Lost
     }
 }
 
@@ -1463,7 +1630,9 @@ impl IdempotencyStore for PostgresIdempotencyStore {
 pub const IDEMPOTENCY_WINDOW_HOURS: i32 = 24;
 
 /// The lease of an unanswered claim in seconds: a request that never records its answer (the
-/// process died, or the record failed) is reclaimable after this, never after the window
+/// process died, or the record failed) is reclaimable after this, never after the window. A
+/// running request renews it every IDEMPOTENCY_LEASE_RENEW_SECONDS (the presentation constant),
+/// so only a stalled or dead process loses its claim.
 pub const IDEMPOTENCY_LEASE_SECONDS: i32 = 30;
 
 /// Log: the idempotency store could not be read or written

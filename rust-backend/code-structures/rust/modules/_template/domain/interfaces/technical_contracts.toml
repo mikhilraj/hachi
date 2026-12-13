@@ -1051,21 +1051,36 @@ pub trait DynPlugin: Send + Sync {
 
 idempotency_store_port_example = """
 // crates/shared/common/domain/src/interfaces/technical_contracts/idempotency_store.rs
-// The idempotency records of every POST (design-rules/_cross_cutting/boundaries/wire-contract.toml
-// [errors] idempotency, D14): one per (device, Idempotency-Key) for the window of _cross_target
-// wire-contract.toml [idempotency], holding the request's body hash and, once its first request
-// answered, that answer. Object-safe (BoxFuture) because IdempotencyMiddleware holds it as
-// Arc<dyn IdempotencyStore>; shared_common_application::ports re-exports it for presentation.
+// The idempotency records of every authenticated client-tree POST
+// (design-rules/_cross_cutting/boundaries/wire-contract.toml [errors] idempotency, D14): one per
+// (device, Idempotency-Key) for the window of _cross_target wire-contract.toml [idempotency],
+// holding the request's body hash and, once its first request answered, that answer. The
+// unauthenticated pre-auth POSTs (login, verify, the Wear sign-in starts, the staff sign-in and
+// the hooks routes) are outside this port: they carry no Principal to key a record on and are
+// protected by their rate limits, single-use credentials and provider delivery ids. Object-safe
+// (BoxFuture) because IdempotencyMiddleware holds it as Arc<dyn IdempotencyStore>;
+// shared_common_application::ports re-exports it and ClaimWrite for presentation.
 use shared_kernel_domain::{BoxFuture, DeviceId};
 
 use crate::errors::RepositoryError;
+
+/// How a write to the record of a claimed key ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClaimWrite {
+    /// The record still belonged to this claim: the answer is recorded, its lease renewed, or
+    /// the claim given back.
+    Written,
+    /// The lease ran out and another request reclaimed the key (or the record was answered):
+    /// this claim no longer owns the record, so its answer is not recorded.
+    Lost,
+}
 
 /// What claiming a key finds.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IdempotencyClaim {
     /// The key is new, its record outlived the window, or an unanswered claim's lease ran out:
-    /// the request runs, then complete records its answer, or release gives the key back when it
-    /// did not answer
+    /// the request runs and renews its lease, then complete records its answer, or release gives
+    /// the key back when it did not answer
     Claimed { claim_id: i64 },
     /// The same key with the same body answered before: its status, and its body unless the route
     /// keeps no copy of a one-time credential (None)
@@ -1079,7 +1094,9 @@ pub enum IdempotencyClaim {
 
 pub trait IdempotencyStore: Send + Sync {
     /// Claims (device, key) for body_hash in one atomic statement, so of two concurrent requests
-    /// with one key only one runs; otherwise reports what the key holds.
+    /// with one key only one runs; otherwise reports what the key holds. The claim carries a
+    /// fresh claim_id that fences every later write: only its owner may renew, complete or
+    /// release the record.
     fn claim<'a>(
         &'a self,
         device: DeviceId,
@@ -1087,8 +1104,20 @@ pub trait IdempotencyStore: Send + Sync {
         body_hash: [u8; 32],
     ) -> BoxFuture<'a, Result<IdempotencyClaim, RepositoryError>>;
 
+    /// Extends the lease of a claim that is still running, so a request slower than one lease
+    /// keeps its record and a retry keeps seeing InFlight instead of starting the operation a
+    /// second time. Answers Lost once the claim no longer owns the record.
+    fn renew<'a>(
+        &'a self,
+        device: DeviceId,
+        key: &'a str,
+        claim_id: i64,
+    ) -> BoxFuture<'a, Result<ClaimWrite, RepositoryError>>;
+
     /// Records the answer of a claimed key: its status, and its body unless the route answers
-    /// with a one-time credential (None keeps no copy).
+    /// with a one-time credential (None keeps no copy). The store fences on claim_id and answers
+    /// Lost when this claim no longer owns the record (its lease ran out and a retry reclaimed
+    /// the key), so the caller never reports an answer that was not recorded.
     fn complete<'a>(
         &'a self,
         device: DeviceId,
@@ -1096,15 +1125,16 @@ pub trait IdempotencyStore: Send + Sync {
         claim_id: i64,
         status: u16,
         body: Option<&'a [u8]>,
-    ) -> BoxFuture<'a, Result<(), RepositoryError>>;
+    ) -> BoxFuture<'a, Result<ClaimWrite, RepositoryError>>;
 
-    /// Gives a claimed key back when its request did not answer (a 5xx, a panic or a cancelled
-    /// task), so a retry runs again.
+    /// Gives a claimed key back when its request did not answer (a 5xx, a 429, a panic or a
+    /// cancelled task), so a retry runs again. Answers Lost when the claim no longer owns the
+    /// record: there is nothing to give back.
     fn release<'a>(
         &'a self,
         device: DeviceId,
         key: &'a str,
         claim_id: i64,
-    ) -> BoxFuture<'a, Result<(), RepositoryError>>;
+    ) -> BoxFuture<'a, Result<ClaimWrite, RepositoryError>>;
 }
 """

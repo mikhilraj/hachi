@@ -283,58 +283,60 @@ compile-time monomorphization for even better performance.
 handler_example = """
 // crates/lending/application/src/orchestration/handlers/create_loan_handler.rs
 use lending_domain::events::LoanCreated;
-use lending_domain::interfaces::repositories::LoanRepository;
-use lending_domain::interfaces::technical_contracts::{EventPublisherPort, EventSerializerPort};
+use lending_domain::interfaces::repositories::{LoanUnitOfWork, OutboxEvent};
+use lending_domain::interfaces::technical_contracts::EventSerializerPort;
 use lending_domain::models::aggregates::Loan;
-use lending_domain::models::types::identifiers::LoanId;
+use lending_domain::models::types::identifiers::{EventId, LoanId};
 use shared_kernel_domain::{Clock, IdFactory};
 
 use crate::errors::ApplicationError;
 use crate::messages::commands::CreateLoanCommand;
 use crate::transformation::mappers::LoanItemMapper;
 
-// ✅ Use generics - compiler generates specialized code for each repository type
-pub struct CreateLoanHandler<R, E, S, I, C>
+// ✅ Use generics - compiler generates specialized code for each unit-of-work type
+pub struct CreateLoanHandler<R, S, I, C>
 where
-    R: LoanRepository,
-    E: EventPublisherPort,
+    R: LoanUnitOfWork,
     S: EventSerializerPort<LoanCreated>,
     I: IdFactory,
     C: Clock,
 {
-    repository: R,
-    event_publisher: E,
+    unit_of_work: R,
     events: S,
     ids: I,
     clock: C,
 }
 
-impl<R, E, S, I, C> CreateLoanHandler<R, E, S, I, C>
+impl<R, S, I, C> CreateLoanHandler<R, S, I, C>
 where
-    R: LoanRepository,
-    E: EventPublisherPort,
+    R: LoanUnitOfWork,
     S: EventSerializerPort<LoanCreated>,
     I: IdFactory,
     C: Clock,
 {
-    pub fn new(repository: R, event_publisher: E, events: S, ids: I, clock: C) -> Self {
-        Self { repository, event_publisher, events, ids, clock }
+    pub fn new(unit_of_work: R, events: S, ids: I, clock: C) -> Self {
+        Self { unit_of_work, events, ids, clock }
     }
 
     pub async fn handle(&self, cmd: CreateLoanCommand) -> Result<LoanId, ApplicationError> {
         // The primary item from book_id plus the extra items, ids from the IdFactory
         let items = LoanItemMapper::new().to_domain(&self.ids, cmd.book_id, &cmd.items)?;
         let id = LoanId::from_bytes(self.ids.new_id());
-        let loan = Loan::new(id, cmd.owner_id, items, cmd.note.clone(), self.clock.now())?;
+        let now = self.clock.now();
+        let loan = Loan::new(id, cmd.owner_id, items, cmd.note.clone(), now)?;
 
-        // These calls are inlined - no dynamic dispatch
-        self.repository.save(cmd.owner_id, &loan).await?;
         // RepositoryError (the module's one port error) -> ApplicationError::Repository via
-        // #[from]; the event is encoded by the infrastructure serializer and published under its
-        // type
-        let event = LoanCreated::from_loan(&loan);
+        // #[from]. The event is encoded by the infrastructure serializer and committed with the
+        // loan in the outbox; the relay, never this handler, publishes it under its type
+        let event = LoanCreated::from_loan(&loan, EventId::from_bytes(self.ids.new_id()), now);
         let payload = self.events.serialize(&event)?;
-        self.event_publisher.publish(event.event_type(), &payload).await?;
+        self.unit_of_work
+            .save_loan_with_events(
+                cmd.owner_id,
+                &loan,
+                &[OutboxEvent::new(event.event_type(), payload)],
+            )
+            .await?;
 
         Ok(loan.id())
     }

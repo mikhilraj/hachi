@@ -281,42 +281,47 @@ When to use Arc<dyn Trait>:
 - Code size is more important than performance
 
 // ✅ PREFERRED: Generics for compile-time optimization
-pub struct LoanHandler<R, E, S, I, C>
+pub struct LoanHandler<R, S, I, C>
 where
-    R: LoanRepository,
-    E: EventPublisherPort,
+    R: LoanUnitOfWork,
     S: EventSerializerPort<LoanCreated>,
     I: IdFactory,
     C: Clock,
 {
-    repository: R,
-    event_bus: E,
+    unit_of_work: R,
     events: S,
     ids: I,
     clock: C,
 }
 
-impl<R, E, S, I, C> LoanHandler<R, E, S, I, C>
+impl<R, S, I, C> LoanHandler<R, S, I, C>
 where
-    R: LoanRepository,
-    E: EventPublisherPort,
+    R: LoanUnitOfWork,
     S: EventSerializerPort<LoanCreated>,
     I: IdFactory,
     C: Clock,
 {
-    pub fn new(repository: R, event_bus: E, events: S, ids: I, clock: C) -> Self {
-        Self { repository, event_bus, events, ids, clock }
+    pub fn new(unit_of_work: R, events: S, ids: I, clock: C) -> Self {
+        Self { unit_of_work, events, ids, clock }
     }
 
     pub async fn handle(&self, cmd: CreateLoanCommand) -> Result<LoanId, ApplicationError> {
         // The primary item from book_id plus the extra items, ids from the IdFactory
         let items = LoanItemMapper::new().to_domain(&self.ids, cmd.book_id, &cmd.items)?;
         let id = LoanId::from_bytes(self.ids.new_id());
-        let loan = Loan::new(id, cmd.owner_id, items, cmd.note.clone(), self.clock.now())?;
-        self.repository.save(cmd.owner_id, &loan).await?;
-        let event = LoanCreated::from_loan(&loan);
+        let now = self.clock.now();
+        let loan = Loan::new(id, cmd.owner_id, items, cmd.note.clone(), now)?;
+        // The loan and the outbox record of its event commit in one transaction; the relay
+        // publishes the event, never this handler
+        let event = LoanCreated::from_loan(&loan, EventId::from_bytes(self.ids.new_id()), now);
         let payload = self.events.serialize(&event)?;
-        self.event_bus.publish(event.event_type(), &payload).await?;
+        self.unit_of_work
+            .save_loan_with_events(
+                cmd.owner_id,
+                &loan,
+                &[OutboxEvent::new(event.event_type(), payload)],
+            )
+            .await?;
         Ok(loan.id())
     }
 }

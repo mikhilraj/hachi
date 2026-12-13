@@ -38,14 +38,76 @@ shared store"""
 
 [example]
 code = """
-use lending_domain::errors::RepositoryError;
+use lending_domain::errors::{NotFoundResource, RepositoryError};
 use lending_domain::interfaces::business_contracts::FinePaymentService;
 use shared_http_infrastructure::reqwest;
 use shared_kernel_domain::{Money, UserId};
+use shared_observability_infrastructure::tracing;
+use shared_serialization_infrastructure::{Decode, from_json_slice};
+
+use crate::constants::{LOG_FINE_PAYMENT_CHARGE_FAILED, LOG_FINE_PAYMENT_REFUND_FAILED};
+
+/// The provider's answer to a charge or a refund: the reference it assigned.
+#[derive(Decode)]
+#[serde(crate = "shared_serialization_infrastructure::__serde")]
+struct ProviderReference {
+    id: String,
+}
 
 pub struct FinePaymentProviderAdapter {
+    base_url: String,
     // ✅ via the shared_http_infrastructure owner, no vendor SDK imported directly
     client: reqwest::Client,
+    api_key: String,
+}
+
+impl FinePaymentProviderAdapter {
+    /// One provider POST: the error is logged and mapped to the technical-free port error, and
+    /// the reference the provider answered with is returned. A 402/422 is a refusal, a 404 an
+    /// unknown reference, and anything else unavailable.
+    async fn post(
+        &self,
+        path: &str,
+        operation: &'static str,
+        log: &'static str,
+        form: &[(&str, &str)],
+    ) -> Result<String, RepositoryError> {
+        let response = self
+            .client
+            .post(format!("{}{}", self.base_url, path))
+            .bearer_auth(&self.api_key)
+            .form(&form)
+            .send()
+            .await
+            .map_err(|error| {
+                tracing::error!(operation, error = %error, "{}", log);
+                RepositoryError::Unavailable
+            })?;
+        match response.status() {
+            reqwest::StatusCode::OK | reqwest::StatusCode::CREATED => {
+                let body = response.bytes().await.map_err(|error| {
+                    tracing::error!(operation, error = %error, "{}", log);
+                    RepositoryError::Unavailable
+                })?;
+                let reference: ProviderReference =
+                    from_json_slice(body.as_ref()).map_err(|error| {
+                        tracing::error!(operation, error = %error, "{}", log);
+                        RepositoryError::Unavailable
+                    })?;
+                Ok(reference.id)
+            }
+            reqwest::StatusCode::PAYMENT_REQUIRED | reqwest::StatusCode::UNPROCESSABLE_ENTITY => {
+                Err(RepositoryError::Conflict)
+            }
+            reqwest::StatusCode::NOT_FOUND => Err(RepositoryError::NotFound {
+                resource: NotFoundResource::Receipt,
+            }),
+            status => {
+                tracing::error!(operation, status = status.as_u16(), "{}", log);
+                Err(RepositoryError::Unavailable)
+            }
+        }
+    }
 }
 
 impl FinePaymentService for FinePaymentProviderAdapter {
@@ -55,13 +117,55 @@ impl FinePaymentService for FinePaymentProviderAdapter {
         amount: Money,
         fine_payment_method_id: &str,
     ) -> Result<String, RepositoryError> {
-        // Translate domain → the payment provider, call API, map failures to RepositoryError
-        let _ = (&self.client, user_id, amount, fine_payment_method_id);
-        let payment_id = format!(
-            "fine_payment_{}",
-            shared_id_domain::to_hyphenated(&shared_id_infrastructure::new_random_bytes()),
-        );
-        Ok(payment_id)
+        // Translate domain → the payment provider, call its API, and return the provider's own
+        // reference; failures are mapped to RepositoryError, never a fabricated id
+        let minor_units = amount.minor_units().to_string();
+        let user_id = shared_id_domain::to_hyphenated(user_id.as_bytes());
+        self.post(
+            "/v1/charges",
+            "fine_payment_charge",
+            LOG_FINE_PAYMENT_CHARGE_FAILED,
+            &[
+                ("user_id", user_id.as_str()),
+                ("amount_minor", minor_units.as_str()),
+                ("currency", amount.currency().as_str()),
+                ("payment_method", fine_payment_method_id),
+            ],
+        )
+        .await
+    }
+
+    async fn refund_fine(
+        &self,
+        fine_payment_id: &str,
+        amount: Option<Money>,
+    ) -> Result<String, RepositoryError> {
+        match amount {
+            Some(amount) => {
+                let minor_units = amount.minor_units().to_string();
+                self.post(
+                    "/v1/refunds",
+                    "fine_payment_refund",
+                    LOG_FINE_PAYMENT_REFUND_FAILED,
+                    &[
+                        ("payment_id", fine_payment_id),
+                        ("amount_minor", minor_units.as_str()),
+                        ("currency", amount.currency().as_str()),
+                    ],
+                )
+                .await
+            }
+            // No amount: the provider refunds the whole fine payment
+            None => {
+                self.post(
+                    "/v1/refunds",
+                    "fine_payment_refund",
+                    LOG_FINE_PAYMENT_REFUND_FAILED,
+                    &[("payment_id", fine_payment_id)],
+                )
+                .await
+            }
+        }
     }
 }
 """
