@@ -92,9 +92,10 @@ own AbortController by hand, rejects at once when its caller aborts, even during
 and removes both listeners when it settles. The background opens no stream (D39), so
 GateAwareApiClient overrides openStream to reject with ApiError.aborted() at once, before it reads
 the request or its signal, so a caller signal never reaches api-client's AbortSignal.any stream
-path. The wrapper preserves an existing AbortError, logs device ID storage failures and leaves
-gate storage failures to the session owner. After the gate and signal checks pass, the wrapper
-calls fetch with no intervening awaits. A second fetch wrapper is a finding.
+path. The wrapper preserves an existing AbortError. The session owner's trackSessionStorage
+logs and marks failures of both the device ID read and the expiry gate so verifySession skips
+a second log. After the gate and signal checks pass, the wrapper calls fetch with no intervening
+awaits. A second fetch wrapper is a finding.
 '''
 paths = "the generated PATH_* constants; a path is never spelled by hand"
 protocol = "the generated X-Protocol-Version constant; a mismatch on the wire is a 426 PROTOCOL_UNSUPPORTED (or APP_UPDATE_REQUIRED) handshake outcome, rendered as the update-required state and not retried (versioning-compatibility.toml). SDK_API_MISMATCH is only the WASM/UniFFI load check, never a wire result"
@@ -153,7 +154,8 @@ absence of a stream. Session-owner tests cover a 401 racing sign-in, the reply w
 expiry and a failed marker write. They also cover an unsent held-client attempt or retry whose
 deadline passes in the transition queue, during the deadline or device ID read, or in retry
 backoff. A transient deadline-read failure on a GET with the real client aborts on the first
-attempt, with one deadline read and no fetch or retry. Cover acquisition at expiry, cold-wake
+attempt, with one deadline read and no fetch or retry. A failed deadline or device ID read during
+verify produces one log entry and no fetch. Cover acquisition at expiry, cold-wake
 status, a restored bearer without a deadline, sign-in and sign-out. Login and verify can get the
 client after a completed expiry or sign-out. A multipart request keeps the platform boundary.
 '''
@@ -188,13 +190,13 @@ check = """
 
 [example]
 code = '''
-// src/background/api/createApiClient.ts: backgroundSession passes the one live Session, the
-// onUnauthorized hook that queues a 401's teardown behind its other session transitions, and the
-// serialized expiry gate that checks every attempt after the device ID read and before dispatch.
+// src/background/api/createApiClient.ts: backgroundSession passes the live Session, the
+// serialized 401 hook and expiry gate, and its storage tracker for the device ID read.
 export function createApiClient(
   session: Session,
   onUnauthorized: () => void,
   beforeFetch: () => Promise<boolean>,
+  trackSessionStorage: TrackStorage,
 ): ApiClient {
   const settings: ClientSettings = {
     baseUrl: readBaseUrl(),
@@ -203,13 +205,16 @@ export function createApiClient(
     session,
     onUnauthorized,
   };
-  return new GateAwareApiClient(settings, beforeFetch);
+  return new GateAwareApiClient(settings, beforeFetch, trackSessionStorage);
 }
+
+type TrackStorage = <T>(operation: Promise<T>) => Promise<T>;
 
 // Runs one attempt of one call on that call's own signal: the device ID, the gate, then fetch.
 async function gatedFetch(
   scope: CallScope,
   beforeFetch: () => Promise<boolean>,
+  trackSessionStorage: TrackStorage,
   input: Request | string | URL,
   init: RequestInit | undefined,
 ): Promise<Response> {
@@ -219,10 +224,7 @@ async function gatedFetch(
   );
   let expired: boolean;
   try {
-    const deviceId = await deviceIdStore.getOrCreate().catch((error: unknown) => {
-      if (!isAbortError(error)) logExtensionError(toExtensionError(error));
-      throw error;
-    });
+    const deviceId = await trackSessionStorage(deviceIdStore.getOrCreate());
     headers.set(HEADER_DEVICE_ID, deviceId);
     // The session owner logs storage failures from the gate.
     expired = await beforeFetch();

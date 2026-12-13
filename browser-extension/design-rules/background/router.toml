@@ -40,7 +40,7 @@ name = "The router checks the sender, the context and the allowlist before it di
 description = """
 messageRouter is the one entry for a runtime message. It checks
 sender.id === {Project}ExtensionApi.runtime.id, derives the sender's context from the tab, frameId
-and URL (a content sender must be the top frame), checks the operation's allowed contexts, validates
+and URL (every tab sender must be the top frame), checks the operation's allowed contexts, validates
 the request with its one validator and dispatches to route{Name}.ts. The handler returns a scoped
 result or an ExtensionError. The router never fetches a caller-supplied URL, method or header and
 never returns the token.
@@ -48,11 +48,12 @@ never returns the token.
 
 [sender_checks]
 id = "sender.id === {Project}ExtensionApi.runtime.id; a page or another extension is rejected"
-context = "the sender's tab, frameId and URL classify it as popup, options or content; a content sender is accepted only when frameId is 0 (the top frame), and an unknown sender or a child frame is rejected"
+context = "Before classifying any URL, require frameId === 0 whenever sender.tab is present. Exact extension popup and options URLs also work without a tab. Content requires a non-extension tab URL. Reject all other senders."
 allowlist = "the operation's allowed contexts are checked after the context is known"
 order = "id, context, own-key operation lookup (Object.hasOwn, so an inherited name is unknown), allowlist, the persisted session deadline gate, validator, handler, then the reply waits for backgroundSession.settled() so a 401's queued teardown has finished; a failure at any step returns a typed error"
 
 [dispatch]
+capture_start = "An expired deadline gate refuses capture.start before dispatch. The handler requires the signed-in generation and checks it again after tab discovery and the final deadline gate following injection."
 table = "shared/protocol/operations.ts (declarative request/response/validator/allowlist metadata) paired with background/router/dispatchRoute.ts (background-only exhaustive OperationName switch validating once and invoking each route{Name}.ts handler)"
 handlers = "route{Name}.ts: routeSessionStatus.ts, routeLoansList.ts, routeCaptureStart.ts, routeCaptureSend.ts, routePermissionsRequest.ts, routePermissionsRemove.ts, routePreferencesGet.ts, routePreferencesSet.ts"
 host_permissions = "routePermissionsRequest verifies completed prompts with permissions.contains; reconciliation stores per-host denials locally, removes verified grants from the denial list, and reads live browser access after revocation."
@@ -90,7 +91,7 @@ must_read = [
 
 [quick_check]
 check = """
-- Does the router check sender.id, the top-frame context (frameId 0 for content) and the allowlist
+- Does the router check sender.id, the top-frame context (frameId 0 for every tab) and the allowlist
   before the validator?
 - Does it dispatch to exactly one handler per operation?
 - Is an unknown operation or a malformed payload rejected with a typed error and logged once?
@@ -126,7 +127,10 @@ export async function messageRouter(
     return refuse(parsed.requestId, notAllowed(operationName));
   }
 
-  await backgroundSession.discardExpiredSession();
+  const expired = await backgroundSession.discardExpiredSession();
+  if (expired && operationName === "capture.start") {
+    return refuse(parsed.requestId, notAllowed(operationName));
+  }
   // A 401 queues its session teardown; the reply waits for it, so no surface reads a stale session.
   const result = await dispatchRoute(operationName, parsed.payload, context).finally(() =>
     backgroundSession.settled(),

@@ -53,9 +53,10 @@ trigger = "the user's capture action in the popup: capture.start (allowed for th
 action_click = "the toolbar click opens the manifest's action.default_popup (the owner's rule, 9th-Nov-2026), so action.onClicked does not fire and is not the injection trigger; the popup's capture action is the one trigger"
 grant = "activeTab, granted by the user's action; no host permission is assumed"
 files = "the built content bundle: one self-contained classic IIFE (no import statement, no shared chunk, no export) whose entry registers the capture.mount and capture.teardown listener at load; no inline function body and no remote script"
+session = "The router refuses capture.start when the deadline gate expires the session. Before tab discovery the handler takes the signed-in Session generation signal. It checks for cancellation before injection and rechecks the deadline and signal immediately before capture.mount. Sign-out, expiry or a replacement sign-in aborts the old signal."
 mount = "after the injection the background sends capture.mount { loanId, locale } with tabs.sendMessage; the content listener accepts it only from this extension and never from a tab, runs the capture bootstrap and answers mounted or the page bridge's typed rejection"
-once = "a second injection on the same tab reuses the mount or replaces it; it never stacks two hosts"
-teardown = "the content script removes its host and its page-bridge listener when the flow ends, the tab navigates or the extension signs out; sign-out and expiry broadcast capture.teardown from the background to every open tab, and the content listener runs the owned mount's teardown"
+once = "A new injection or mount aborts the previous bootstrap and removes its host before replacement. Each bootstrap checks its own signal after loading the locale catalog."
+teardown = "the content script removes its host and its page-bridge listener when the flow ends, the tab navigates or the extension signs out; sign-out and expiry broadcast capture.teardown from the background to every open tab, and the listener cancels any pending mount, removes the owned panel and ignores further mounts until reinjection"
 declarative = "no content_scripts entry, no matches pattern and no all_frames sweep"
 
 [rules]
@@ -69,7 +70,7 @@ origin = "The content script checks the page origin against its allowlist before
 no_frames = "An all-frames injection is out of scope; the top frame is the surface, and the router accepts a content sender only when frameId is 0."
 
 [enforcement]
-test = "an injection test asserts that only the popup may send capture.start, one executeScript of the classic bundle into the active tab, the activeTab gate, the capture.mount message, the single mount, the page-bridge listener teardown and an injected panel removed by the sign-out capture.teardown broadcast; a bundle test parses the built content file as a classic script"
+test = "an injection test asserts that only the popup may send capture.start, one executeScript of the classic bundle into the active tab, the activeTab gate, the capture.mount message, sign-out during injection and catalog loading, the single mount, the page-bridge listener teardown and an injected panel removed by the sign-out capture.teardown broadcast; a bundle test parses the built content file as a classic script"
 manifest = "manifest:check fails a content_scripts entry or a host permission at install"
 review = "a declarative script, an injection without a user action, a second host, a missing page-bridge listener teardown or a panel left after sign-out is blocking"
 
@@ -103,10 +104,19 @@ export async function routeCaptureStart(
   if (scripting === undefined || tabs === undefined) {
     throw toExtensionError({ code: "PERMISSION_UNSUPPORTED" });
   }
+  const generation = await backgroundSession.captureGeneration();
+  if (generation === undefined || generation.aborted) {
+    throw toExtensionError({ code: "EXTENSION_MESSAGE_REFUSED" });
+  }
   const [tab] = await tabs.query({ active: true, lastFocusedWindow: true });
   const tabId = tab?.id;
-  if (tabId === undefined) throw toExtensionError({ code: "EXTENSION_MESSAGE_REFUSED" });
+  if (tabId === undefined || generation.aborted) {
+    throw toExtensionError({ code: "EXTENSION_MESSAGE_REFUSED" });
+  }
   await scripting.executeScript({ target: { tabId }, files: [CONTENT_SCRIPT_PATH] });
+  if ((await backgroundSession.discardExpiredSession()) || generation.aborted) {
+    throw toExtensionError({ code: "EXTENSION_MESSAGE_REFUSED" });
+  }
   const mount: CaptureMountMessage = { kind: "capture.mount", ...payload };
   // The real handler rebuilds this untrusted reply as one of the two outcomes before returning.
   return toCaptureStartResponse(await tabs.sendMessage<unknown>(tabId, mount));

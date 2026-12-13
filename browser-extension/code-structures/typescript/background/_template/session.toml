@@ -53,6 +53,7 @@ import { {Project}ExtensionApi } from "../../shared/browser/{Project}ExtensionAp
 import { alarmNames } from "../../shared/constants/alarmConstants";
 import { storageKeys } from "../../shared/constants/storageKeys";
 import { sessionArea } from "../../shared/storage/sessionArea";
+import { serializeAlarmChanges } from "../alarms/serializeAlarmChanges";
 import { dropRedactorMap } from "../offscreen/dropRedactorMap";
 
 import type {
@@ -82,10 +83,10 @@ import type {
  *
  * Side Effects:
  * setToken stores the bearer, setExpiresAtMs stores the local deadline and setExpired persists the
- * expiry reason across worker wakes. clear starts all five cleanups and the best-effort
- * capture.teardown broadcast at once (the session area, the redactor map via dropRedactorMap, the
- * three named alarms and every open tab), lets every one settle and then rejects with one
- * AggregateError naming each cleanup failure, so a redactor error never skips an alarm clear; a
+ * expiry reason across worker wakes. clear queues the two recurring alarm clears behind any
+ * pending reconcile and immediately starts the session area, redactor map and expiry alarm
+ * cleanups and the capture.teardown broadcast. It waits for all of them and reports failures
+ * together in one AggregateError, so a redactor error never skips an alarm clear. A
  * broadcast that cannot reach a tab leaves sign-out complete. Explicit sign-out therefore clears
  * the expiry marker too. Writes are confined to storage.session; after a sign-out the next
  * successful verify awaits ensureScheduledAlarms, which recreates the cleared capture-reconcile and
@@ -156,15 +157,18 @@ export const sessionStore = {
 
   async clear(): Promise<void> {
     const alarms = {Project}ExtensionApi.alarms;
-    const outcomes = await Promise.allSettled([
+    const recurring = serializeAlarmChanges(() =>
+      Promise.allSettled(
+        [alarmNames.captureReconcile, alarmNames.dueDate].map(async (name) => alarms?.clear(name)),
+      ),
+    );
+    const immediate = await Promise.allSettled([
       sessionArea.clear(),
       dropRedactorMap(),
-      alarms?.clear(alarmNames.captureReconcile),
-      alarms?.clear(alarmNames.dueDate),
       alarms?.clear(alarmNames.sessionExpiry),
       notifyCaptureTeardown(),
     ]);
-    const failures = outcomes.flatMap((outcome) =>
+    const failures = [...immediate, ...(await recurring)].flatMap((outcome) =>
       outcome.status === "rejected" ? [outcome.reason] : [],
     );
     if (failures.length > 0) throw new AggregateError(failures, "Session teardown incomplete");
@@ -183,10 +187,8 @@ async function notifyCaptureTeardown(): Promise<void> {
   const message: CaptureTeardownMessage = { kind: "capture.teardown" };
   const open = await tabs.query({}).catch(() => []);
   await Promise.allSettled(
-    open.flatMap((tab) =>
-      tab.id === undefined
-        ? []
-        : [Promise.resolve().then(() => tabs.sendMessage(tab.id, message))],
+    open.flatMap(({ id: tabId }) =>
+      tabId === undefined ? [] : [Promise.resolve().then(() => tabs.sendMessage(tabId, message))],
     ),
   );
 }
@@ -390,6 +392,7 @@ import { {Project}ExtensionApi } from "../../shared/browser/{Project}ExtensionAp
 import { alarmNames } from "../../shared/constants/alarmConstants";
 import { storageKeys } from "../../shared/constants/storageKeys";
 import { sessionArea } from "../../shared/storage/sessionArea";
+import { serializeAlarmChanges } from "../alarms/serializeAlarmChanges";
 import { dropRedactorMap } from "../offscreen/dropRedactorMap";
 
 import type {
@@ -419,10 +422,10 @@ import type {
  *
  * Side Effects:
  * setToken stores the bearer, setExpiresAtMs stores the local deadline and setExpired persists the
- * expiry reason across worker wakes. clear starts all five cleanups and the best-effort
- * capture.teardown broadcast at once (the session area, the redactor map via dropRedactorMap, the
- * three named alarms and every open tab), lets every one settle and then rejects with one
- * AggregateError naming each cleanup failure, so a redactor error never skips an alarm clear; a
+ * expiry reason across worker wakes. clear queues the two recurring alarm clears behind any
+ * pending reconcile and immediately starts the session area, redactor map and expiry alarm
+ * cleanups and the capture.teardown broadcast. It waits for all of them and reports failures
+ * together in one AggregateError, so a redactor error never skips an alarm clear. A
  * broadcast that cannot reach a tab leaves sign-out complete. Explicit sign-out therefore clears
  * the expiry marker too. Writes are confined to storage.session; after a sign-out the next
  * successful verify awaits ensureScheduledAlarms, which recreates the cleared capture-reconcile and
@@ -493,15 +496,18 @@ export const sessionStore = {
 
   async clear(): Promise<void> {
     const alarms = {Project}ExtensionApi.alarms;
-    const outcomes = await Promise.allSettled([
+    const recurring = serializeAlarmChanges(() =>
+      Promise.allSettled(
+        [alarmNames.captureReconcile, alarmNames.dueDate].map(async (name) => alarms?.clear(name)),
+      ),
+    );
+    const immediate = await Promise.allSettled([
       sessionArea.clear(),
       dropRedactorMap(),
-      alarms?.clear(alarmNames.captureReconcile),
-      alarms?.clear(alarmNames.dueDate),
       alarms?.clear(alarmNames.sessionExpiry),
       notifyCaptureTeardown(),
     ]);
-    const failures = outcomes.flatMap((outcome) =>
+    const failures = [...immediate, ...(await recurring)].flatMap((outcome) =>
       outcome.status === "rejected" ? [outcome.reason] : [],
     );
     if (failures.length > 0) throw new AggregateError(failures, "Session teardown incomplete");
@@ -520,10 +526,8 @@ async function notifyCaptureTeardown(): Promise<void> {
   const message: CaptureTeardownMessage = { kind: "capture.teardown" };
   const open = await tabs.query({}).catch(() => []);
   await Promise.allSettled(
-    open.flatMap((tab) =>
-      tab.id === undefined
-        ? []
-        : [Promise.resolve().then(() => tabs.sendMessage(tab.id, message))],
+    open.flatMap(({ id: tabId }) =>
+      tabId === undefined ? [] : [Promise.resolve().then(() => tabs.sendMessage(tabId, message))],
     ),
   );
 }
@@ -806,6 +810,7 @@ check = '''
 ✅ Header: /* */ with bare lines, ## Architecture Layer, ## Extension Context, ## Team?
 ✅ Is sessionStore the only token reader, imported only by background/session/, router/ and api/?
 ✅ Does setToken store the bearer in storage.session and return nothing beyond the write?
+✅ Do recurring alarm clears follow every outstanding reconcile, even one that rejects?
 ✅ Does clear remove the session, the redactor map and the alarms, and broadcast the panel teardown?
 ✅ Is the token absent from local, sync, a cookie, a URL, a log and a response?
 ✅ Is the store rebuilt from storage on every wake?

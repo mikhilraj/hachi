@@ -1295,8 +1295,8 @@ The content script's one runtime listener: it accepts capture.mount and capture.
 from its own extension's background, never from a tab, answers a mount with its outcome and runs
 the teardown callback for a sign-out or expiry broadcast. Each injection of the classic bundle
 supplies both callbacks before the background sends its one mount message. A repeated injection
-reuses the registered listener and only swaps its callbacks, so one tab never runs two capture
-mounts and a sign-out always reaches the current mount.
+reuses the registered listener and cancels the previous mount before replacing its callbacks.
+Teardown cancels pending catalog loads and retires the callbacks until the next injection.
 
 ## Provides
 - `onCaptureMount`: registers one capture listener and updates its mount and teardown callbacks on
@@ -1344,7 +1344,7 @@ const LISTENER_SLOT: unique symbol = Symbol.for("{project}.extension.captureMoun
  * tab, validates the message kind and answers a mount with the handler's outcome.
  *
  * Parameters:
- * - `handler`: reads the selection, mounts the panel and resolves the CaptureStartResponse
+ * - `handler`: reads the selection, checks its signal after loading messages and mounts the panel
  * - `onTeardown`: removes the injected panel and its page-bridge listener when the session ends
  *
  * Returns:
@@ -1356,8 +1356,8 @@ const LISTENER_SLOT: unique symbol = Symbol.for("{project}.extension.captureMoun
  * background with a rejected outcome rather than leaving it waiting.
  *
  * Side Effects:
- * Adds one runtime.onMessage listener in the isolated world and updates its callbacks on later
- * injections; it writes nothing on the page.
+ * Adds one runtime.onMessage listener in the isolated world. Reinjection, a replacement mount
+ * and session teardown abort the previous bootstrap and close its panel.
  *
  * Type Parameters:
  * None
@@ -1377,34 +1377,48 @@ const LISTENER_SLOT: unique symbol = Symbol.for("{project}.extension.captureMoun
  * Related_tickets: N/A
  */
 export function onCaptureMount(
-  handler: (mount: CaptureMountMessage) => Promise<CaptureStartResponse>,
+  handler: (mount: CaptureMountMessage, signal: AbortSignal) => Promise<CaptureStartResponse>,
   onTeardown: () => void,
 ): void {
+  const callbacks = { handler, onTeardown };
   const isolatedWorld = globalThis as typeof globalThis & {
-    [LISTENER_SLOT]?: { handler: typeof handler; onTeardown: typeof onTeardown };
+    [LISTENER_SLOT]?: (next: typeof callbacks) => void;
   };
-  const existing = isolatedWorld[LISTENER_SLOT];
-  if (existing !== undefined) {
-    existing.handler = handler;
-    existing.onTeardown = onTeardown;
+  const replace = isolatedWorld[LISTENER_SLOT];
+  if (replace !== undefined) {
+    replace(callbacks);
     return;
   }
 
-  const slot = { handler, onTeardown };
+  let current: typeof callbacks | undefined = callbacks;
+  let active: AbortController | undefined;
+  const retire = (): void => {
+    if (active === undefined) return;
+    active.abort();
+    active = undefined;
+    current?.onTeardown();
+  };
+
   const runtime = {Project}ExtensionApi.runtime;
   runtime.onMessage.addListener((message: unknown, sender: MessageSender, sendResponse) => {
     if (sender.id !== runtime.id || sender.tab !== undefined) return false;
     if (isCaptureTeardownMessage(message)) {
-      slot.onTeardown();
+      retire();
+      current = undefined;
       return false;
     }
-    if (!isCaptureMountMessage(message)) return false;
-    slot
-      .handler(message)
+    if (current === undefined || !isCaptureMountMessage(message)) return false;
+    retire();
+    active = new AbortController();
+    current
+      .handler(message, active.signal)
       .then(sendResponse, () => sendResponse({ kind: "rejected", reason: "shape" }));
     return true;
   });
-  isolatedWorld[LISTENER_SLOT] = slot;
+  isolatedWorld[LISTENER_SLOT] = (next) => {
+    retire();
+    current = next;
+  };
 }
 
 /** Checks the background's mount message: the kind, a loan id and a supported locale only. */

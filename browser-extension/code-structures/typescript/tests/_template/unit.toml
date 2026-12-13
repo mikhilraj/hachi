@@ -1014,9 +1014,25 @@ describe("onCaptureMount", () => {
       await dispatchMount();
       expect(replies).toEqual([{ kind: "mounted" }, { kind: "rejected", reason: "shape" }]);
 
-      // The sign-out broadcast runs the latest teardown and never the first handler's.
+      // Reinjection retired the mounted panel. Sign-out retires only its successor.
+      expect(tornDownBy).toEqual(["latest"]);
       expect(listener(teardown, { id }, sendResponse)).toBe(false);
-      expect(tornDownBy).toEqual(["failure-handler"]);
+      expect(listener(mount, { id }, sendResponse)).toBe(false);
+      expect(tornDownBy).toEqual(["latest", "failure-handler"]);
+
+      onCaptureMount(
+        async (_message, signal) => {
+          await Promise.resolve();
+          signal.throwIfAborted();
+          return { kind: "mounted" };
+        },
+        () => tornDownBy.push("pending"),
+      );
+      const pending = dispatchMount();
+      expect(listener(teardown, { id }, sendResponse)).toBe(false);
+      await pending;
+      expect(replies.at(-1)).toEqual({ kind: "rejected", reason: "shape" });
+      expect(tornDownBy.at(-1)).toBe("pending");
     } finally {
       if (priorSlot === undefined) Reflect.deleteProperty(globalThis, slot);
       else Object.defineProperty(globalThis, slot, priorSlot);
@@ -1040,6 +1056,7 @@ therefore cannot survive a sign-out in a tab they left in the background.
 ## Provides
 - The injected-panel unmount case for the sign-out teardown
 - The once-only closed callback case that stops the page-bridge listener
+- Replacement during a pending confirmation and retries with the new selection's key
 
 ## Architecture Layer: tests
 
@@ -1052,14 +1069,26 @@ therefore cannot survive a sign-out in a tab they left in the background.
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { untrustedSender } from "../../shared/protocol/responses";
+import { sendRequest } from "../../shared/protocol/sendRequest";
+import { FIXTURE_LOAN_ID } from "../../shared/testing/fixtures";
+import { pageBridge } from "../bridge/pageBridge";
+import { runContentScript } from "../runContentScript";
 import { mountCaptureButton, unmountCaptureButton } from "./mountCaptureButton";
 
 import type { Messages, SupportedLocale } from "@{project}/i18n";
+import type { MountInjectedRootOptions } from "../../injected/root/mountInjectedRoot";
 import type { PageSelection } from "../../shared/protocol/types";
 
+const panels: MountInjectedRootOptions[] = [];
 vi.mock("../../injected/root/mountInjectedRoot", () => ({
-  mountInjectedRoot: () => () => undefined,
+  mountInjectedRoot: (_root: ShadowRoot, options: MountInjectedRootOptions) => {
+    panels.push(options);
+    return () => undefined;
+  },
 }));
+vi.mock("../../shared/protocol/sendRequest", () => ({ sendRequest: vi.fn() }));
+vi.mock("../../shared/i18n/compiledCatalogs", () => ({ compiledCatalogs: { "en-GB": {} } }));
 vi.mock("../../shared/i18n/t", () => ({ t: () => "Capture panel" }));
 vi.mock("./captureStyles", () => ({ captureStyles: [], captureStylesCss: "" }));
 
@@ -1070,6 +1099,77 @@ const messages = {} as Messages;
 describe("capture teardown", () => {
   afterEach(() => {
     unmountCaptureButton();
+    panels.length = 0;
+    vi.mocked(sendRequest).mockReset();
+    vi.restoreAllMocks();
+    vi.unstubAllEnvs();
+  });
+
+  it("keeps the replacement listener and key independent of a late confirmation", async () => {
+    vi.spyOn(pageBridge, "readSelection").mockReturnValue({ kind: "selection", selection });
+    let release = (): void => undefined;
+    const pending = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const send = vi.mocked(sendRequest);
+    send.mockImplementationOnce(async ({ requestId }) => {
+      await pending;
+      return { ok: true, requestId, data: { captureId: "accepted", correlationId: "ref" } };
+    });
+    send.mockImplementation(async ({ requestId }) => ({
+      ok: false,
+      requestId,
+      error: untrustedSender(),
+    }));
+    const replace = (text: string) =>
+      window.dispatchEvent(
+        new MessageEvent("message", {
+          source: window,
+          origin: location.origin,
+          data: { kind: "capture.selection", text, pageUrlOrigin: location.origin },
+        }),
+      );
+
+    await runContentScript(
+      new Set([location.origin]),
+      { kind: "capture.mount", loanId: FIXTURE_LOAN_ID, locale },
+      new AbortController().signal,
+    );
+    const first = panels[0];
+    if (!first) throw new Error("Missing first panel");
+    const confirmed = first.onCapture(first.selection);
+    replace("replacement");
+    const second = panels[1];
+    if (!second) throw new Error("Missing replacement");
+    release();
+    expect(await confirmed).toBeNull();
+    first.onClose();
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(document.body.querySelector('[role="dialog"]')).not.toBeNull();
+
+    await second.onCapture(second.selection);
+    await second.onCapture(second.selection);
+    const [original, replacement, retry] = send.mock.calls.map(([request]) => request.payload);
+    expect(original?.text).toBe(selection.text);
+    expect(replacement?.text).toBe("replacement");
+    expect(replacement?.idempotencyKey).not.toBe(original?.idempotencyKey);
+    expect(retry).toEqual(replacement);
+    replace("another selection");
+    expect(panels[2]?.selection.text).toBe("another selection");
+  });
+
+  it.each([true, false])("logs only the rejected reason when DEV is %s", (dev) => {
+    vi.stubEnv("DEV", dev);
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const stop = pageBridge.listen(new Set([location.origin]), vi.fn());
+    try {
+      window.dispatchEvent(new MessageEvent("message", { data: { text: "private" } }));
+      expect(warn.mock.calls).toEqual(
+        dev ? [[{ level: "warn", event: "extension.page.rejected.source" }]] : [],
+      );
+    } finally {
+      stop();
+    }
   });
 
   it("unmounts the injected panel for the sign-out teardown", () => {
@@ -1685,6 +1785,7 @@ so the second reads the mark the first left behind.
 ## Provides
 - The pending-capture cadence cases for a lost, a mismatched and a matching capture-reconcile alarm
 - The serialized-reconcile case for two calls started in the same turn
+- Teardown while a recurring alarm read or create is outstanding
 
 ## Architecture Layer: tests
 
@@ -1698,6 +1799,7 @@ so the second reads the mark the first left behind.
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { alarmNames, alarmPeriodsMinutes } from "../../shared/constants/alarmConstants";
+import { sessionStore } from "../session/sessionStore";
 import { ensureScheduledAlarms } from "./ensureScheduledAlarms";
 
 type Gate = {
@@ -1709,7 +1811,12 @@ type Gate = {
 const scheduled = new Map<string, number>();
 const created: string[] = [];
 let capturePending = false;
+let optedIn = false;
+let readGate: Gate | undefined;
 let createGate: Gate | undefined;
+
+vi.mock("../../shared/storage/sessionArea", () => ({ sessionArea: { clear: vi.fn() } }));
+vi.mock("../offscreen/dropRedactorMap", () => ({ dropRedactorMap: vi.fn() }));
 
 vi.mock("../../shared/browser/{Project}ExtensionApi", () => ({
   {Project}ExtensionApi: {
@@ -1735,6 +1842,7 @@ vi.mock("../../shared/browser/{Project}ExtensionApi", () => ({
 vi.mock("../session/reconcileCursorStore", () => ({
   reconcileCursorStore: {
     async isCapturePending(): Promise<boolean> {
+      await readGate?.pass();
       return capturePending;
     },
   },
@@ -1743,7 +1851,7 @@ vi.mock("../session/reconcileCursorStore", () => ({
 vi.mock("../../shared/storage/preferenceStore", () => ({
   preferenceStore: {
     async notificationsEnabled(): Promise<boolean> {
-      return false;
+      return optedIn;
     },
   },
 }));
@@ -1751,7 +1859,7 @@ vi.mock("../../shared/storage/preferenceStore", () => ({
 const pending = alarmPeriodsMinutes.captureReconcilePending;
 const idle = alarmPeriodsMinutes.captureReconcileIdle;
 
-/** Pauses one alarm creation until the test releases it. */
+/** Pauses a storage read or alarm creation until the test releases it. */
 function gate(): Gate {
   let arrive = (): void => undefined;
   let release = (): void => undefined;
@@ -1778,6 +1886,8 @@ describe("ensureScheduledAlarms", () => {
     scheduled.clear();
     created.length = 0;
     capturePending = false;
+    optedIn = false;
+    readGate = undefined;
     createGate = undefined;
   });
 
@@ -1807,6 +1917,23 @@ describe("ensureScheduledAlarms", () => {
 
     expect(created).toEqual([]);
     expect(scheduled.get(alarmNames.captureReconcile)).toBe(pending);
+  });
+
+  it.each(["read", "create"])("clears both alarms after a suspended %s", async (step) => {
+    optedIn = true;
+    const paused = gate();
+    if (step === "read") readGate = paused;
+    else createGate = paused;
+    const reconcile = ensureScheduledAlarms();
+    await paused.entered;
+    const signOut = sessionStore.clear();
+    paused.open();
+    await Promise.all([reconcile, signOut]);
+
+    expect(scheduled.size).toBe(0);
+    await ensureScheduledAlarms();
+    expect(scheduled.get(alarmNames.captureReconcile)).toBe(idle);
+    expect(scheduled.get(alarmNames.dueDate)).toBe(alarmPeriodsMinutes.dueDateDaily);
   });
 
   it("runs reconciles one at a time, so the last stored mark sets the cadence", async () => {
@@ -2312,6 +2439,8 @@ const EXTENSION_ID = "test-extension-id";
 const EXTENSION_ORIGIN = `chrome-extension://${EXTENSION_ID}/`;
 const logged: ExtensionError[] = [];
 const dispatched: string[] = [];
+const contexts: string[] = [];
+let expired = false;
 
 /** The typed refusal the mocked validator returns for an invalid payload. */
 const invalidPayload: ExtensionError = {
@@ -2332,7 +2461,7 @@ vi.mock("../../shared/browser/{Project}ExtensionApi", () => ({
 vi.mock("../api/backgroundSession", () => ({
   backgroundSession: {
     async discardExpiredSession(): Promise<boolean> {
-      return false;
+      return expired;
     },
     async settled(): Promise<void> {
       return undefined;
@@ -2341,8 +2470,9 @@ vi.mock("../api/backgroundSession", () => ({
 }));
 
 vi.mock("./dispatchRoute", () => ({
-  async dispatchRoute(operation: string) {
+  async dispatchRoute(operation: string, _payload: unknown, context: string) {
     dispatched.push(operation);
+    contexts.push(context);
     return { ok: false, error: invalidPayload };
   },
 }));
@@ -2365,6 +2495,8 @@ describe("messageRouter refusals", () => {
   beforeEach(() => {
     logged.length = 0;
     dispatched.length = 0;
+    contexts.length = 0;
+    expired = false;
   });
 
   it.each([
@@ -2404,13 +2536,6 @@ describe("messageRouter refusals", () => {
       dispatches: [],
     },
     {
-      refusal: "a child-frame sender",
-      request: { type: "session.status", requestId: "test-child-frame", payload: {} },
-      sender: { ...page, frameId: 1 },
-      code: "EXTENSION_MESSAGE_REFUSED",
-      dispatches: [],
-    },
-    {
       refusal: "an invalid payload",
       request: { type: "session.status", requestId: "test-r5", payload: { extra: true } },
       sender: popup,
@@ -2426,14 +2551,43 @@ describe("messageRouter refusals", () => {
     expect(dispatched).toEqual(testCase.dispatches);
   });
 
-  it("accepts the top frame's content sender and dispatches its operation", async () => {
-    const response = await messageRouter(
-      { type: "session.status", requestId: "test-top-frame", payload: {} },
-      page,
-    );
+  it.each([
+    { context: "content", url: "https://library.test.invalid/shelf" },
+    { context: "popup", url: `${EXTENSION_ORIGIN}popup/index.html` },
+    { context: "options", url: `${EXTENSION_ORIGIN}options/index.html?tab=settings` },
+  ])("requires the top frame before classifying a tab as $context", async ({ context, url }) => {
+    const request = { type: "session.status", requestId: "test-frame", payload: {} };
+    const sender = { id: EXTENSION_ID, url };
+    const tab = { ...sender, tab: { id: 7 } };
+    for (const invalid of [tab, { ...tab, frameId: 1 }]) {
+      const response = await messageRouter(request, invalid);
+      expect(response).toMatchObject({
+        ok: false,
+        requestId: "",
+        error: { code: "EXTENSION_MESSAGE_REFUSED" },
+      });
+    }
+    expect(logged).toHaveLength(2);
+    expect(dispatched).toEqual([]);
 
-    expect(dispatched).toEqual(["session.status"]);
-    expect(response).toMatchObject({ ok: false, error: { code: "VALIDATION_FAILED" } });
+    await messageRouter(request, { ...tab, frameId: 0 });
+    await messageRouter(request, sender);
+    expect(contexts).toEqual(context === "content" ? [context] : [context, context]);
+  });
+
+  it("refuses capture.start before dispatch when the session expires", async () => {
+    expired = true;
+    const response = await messageRouter(
+      { type: "capture.start", requestId: "test-expired", payload: {} },
+      popup,
+    );
+    expect(response).toMatchObject({
+      ok: false,
+      requestId: "test-expired",
+      error: { code: "EXTENSION_MESSAGE_REFUSED" },
+    });
+    expect(logged).toHaveLength(1);
+    expect(dispatched).toEqual([]);
   });
 });
 '''
@@ -2646,10 +2800,14 @@ describe("store packaging", () => {
   });
 
   it.each([
-    ["an analytics host", "https://www.google-analytics.com/collect"],
-    ["a crash-reporting host", "https://o1.ingest.sentry.io/api/1/envelope"],
-  ])("rejects a bundle naming %s", async (_label, url) => {
-    await writeFile(path.join(root, "dist", "edge", "popup", "index.js"), `fetch("${url}");`);
+    ["an analytics host", 'fetch("https://www.google-analytics.com/collect");'],
+    ["a crash-reporting host", 'fetch("https://o1.ingest.sentry.io/api/1/envelope");'],
+    ["a single-quoted host", "fetch('https://sentry.io');"],
+    ["a double-quoted host", 'fetch("https://google-analytics.com");'],
+    ["a template-literal analytics host", 'fetch(`https://www.google-analytics.com`);'],
+    ["a template-literal crash host", 'fetch(`https://o1.ingest.sentry.io`);'],
+  ])("rejects a bundle naming %s", async (_label, source) => {
+    await writeFile(path.join(root, "dist", "edge", "popup", "index.js"), source);
     await expect(checkBudgets(root, true)).rejects.toThrow(
       "names the analytics or crash-reporting host",
     );
@@ -2659,6 +2817,8 @@ describe("store packaging", () => {
     "https://library.test.invalid/analytics",
     "https://notgoogle-analytics.com/collect",
     "https://metrics.sentry.example/collect",
+    'fetch(`https://sentry.io.example`);',
+    'fetch(`https://notgoogle-analytics.com`);',
     'const label = "analytics";',
   ])("accepts a bundle that names no analytics or crash-reporting host: %s", async (source) => {
     await writeFile(path.join(root, "dist", "edge", "popup", "index.js"), source);

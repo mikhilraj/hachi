@@ -63,6 +63,7 @@ body = '''
  * - `onUnauthorized`: backgroundSession's hook that queues the 401 teardown behind its transitions
  * - `beforeFetch`: backgroundSession's serialized expiry gate; it resolves true once it expired
  *   the session; the attempt aborts unsent on expiry or a gate storage failure
+ * - `trackSessionStorage`: logs a device ID read failure and marks it for callers such as verify
  *
  * Returns:
  * The one ApiClient; backgroundSession is its only caller, once per wake.
@@ -101,6 +102,7 @@ export function createApiClient(
   session: Session,
   onUnauthorized: () => void,
   beforeFetch: () => Promise<boolean>,
+  trackSessionStorage: TrackStorage,
 ): ApiClient {
   const settings: ClientSettings = {
     baseUrl: readBaseUrl(),
@@ -109,8 +111,11 @@ export function createApiClient(
     session,
     onUnauthorized,
   };
-  return new GateAwareApiClient(settings, beforeFetch);
+  return new GateAwareApiClient(settings, beforeFetch, trackSessionStorage);
 }
+
+/** The session owner's storage wrapper preserves the original rejection for the caller. */
+type TrackStorage = <T>(operation: Promise<T>) => Promise<T>;
 
 /** The api-client options every call shares; each call's client adds a fetch bound to its scope. */
 type ClientSettings = Omit<ApiClientOptions, "fetch">;
@@ -160,12 +165,16 @@ class GateAwareApiClient extends ApiClient {
   readonly #clientFor: (scope: CallScope) => ApiClient;
 
   /** Keeps the shared settings and gate; this client's own fetch is a refusing backstop. */
-  public constructor(settings: ClientSettings, beforeFetch: () => Promise<boolean>) {
+  public constructor(
+    settings: ClientSettings,
+    beforeFetch: () => Promise<boolean>,
+    trackSessionStorage: TrackStorage,
+  ) {
     super({ ...settings, fetch: refuseStream });
     this.#clientFor = (scope) =>
       new ApiClient({
         ...settings,
-        fetch: (input, init) => gatedFetch(scope, beforeFetch, input, init),
+        fetch: (input, init) => gatedFetch(scope, beforeFetch, trackSessionStorage, input, init),
       });
   }
 
@@ -224,6 +233,7 @@ class GateAwareApiClient extends ApiClient {
 async function gatedFetch(
   scope: CallScope,
   beforeFetch: () => Promise<boolean>,
+  trackSessionStorage: TrackStorage,
   input: Request | string | URL,
   init: RequestInit | undefined,
 ): Promise<Response> {
@@ -234,10 +244,7 @@ async function gatedFetch(
   );
   let expired: boolean;
   try {
-    const deviceId = await deviceIdStore.getOrCreate().catch((error: unknown) => {
-      if (!isAbortError(error)) logExtensionError(toExtensionError(error));
-      throw error;
-    });
+    const deviceId = await trackSessionStorage(deviceIdStore.getOrCreate());
     headers.set(HEADER_DEVICE_ID, deviceId);
     // The session owner logs storage failures from the gate.
     expired = await beforeFetch();
@@ -476,8 +483,6 @@ import { ApiClient, ApiError } from "@{project}/api-client";
 import { HEADER_DEVICE_ID } from "@{project}/generated-types";
 
 import { {Project}ExtensionApi } from "../../shared/browser/{Project}ExtensionApi";
-import { logExtensionError } from "../../shared/errors/logExtensionError";
-import { toExtensionError } from "../../shared/errors/toExtensionError";
 import { deviceIdStore } from "../../shared/storage/deviceIdStore";
 
 import type { ApiClientOptions, Session } from "@{project}/api-client";
@@ -496,6 +501,7 @@ import type { ApiClientOptions, Session } from "@{project}/api-client";
  * - `onUnauthorized`: backgroundSession's hook that queues the 401 teardown behind its transitions
  * - `beforeFetch`: backgroundSession's serialized expiry gate; it resolves true once it expired
  *   the session; the attempt aborts unsent on expiry or a gate storage failure
+ * - `trackSessionStorage`: logs a device ID read failure and marks it for callers such as verify
  *
  * Returns:
  * The one ApiClient; backgroundSession is its only caller, once per wake.
@@ -534,6 +540,7 @@ export function createApiClient(
   session: Session,
   onUnauthorized: () => void,
   beforeFetch: () => Promise<boolean>,
+  trackSessionStorage: TrackStorage,
 ): ApiClient {
   const settings: ClientSettings = {
     baseUrl: readBaseUrl(),
@@ -542,8 +549,11 @@ export function createApiClient(
     session,
     onUnauthorized,
   };
-  return new GateAwareApiClient(settings, beforeFetch);
+  return new GateAwareApiClient(settings, beforeFetch, trackSessionStorage);
 }
+
+/** The session owner's storage wrapper preserves the original rejection for the caller. */
+type TrackStorage = <T>(operation: Promise<T>) => Promise<T>;
 
 /** The api-client options every call shares; each call's client adds a fetch bound to its scope. */
 type ClientSettings = Omit<ApiClientOptions, "fetch">;
@@ -593,12 +603,16 @@ class GateAwareApiClient extends ApiClient {
   readonly #clientFor: (scope: CallScope) => ApiClient;
 
   /** Keeps the shared settings and gate; this client's own fetch is a refusing backstop. */
-  public constructor(settings: ClientSettings, beforeFetch: () => Promise<boolean>) {
+  public constructor(
+    settings: ClientSettings,
+    beforeFetch: () => Promise<boolean>,
+    trackSessionStorage: TrackStorage,
+  ) {
     super({ ...settings, fetch: refuseStream });
     this.#clientFor = (scope) =>
       new ApiClient({
         ...settings,
-        fetch: (input, init) => gatedFetch(scope, beforeFetch, input, init),
+        fetch: (input, init) => gatedFetch(scope, beforeFetch, trackSessionStorage, input, init),
       });
   }
 
@@ -657,6 +671,7 @@ class GateAwareApiClient extends ApiClient {
 async function gatedFetch(
   scope: CallScope,
   beforeFetch: () => Promise<boolean>,
+  trackSessionStorage: TrackStorage,
   input: Request | string | URL,
   init: RequestInit | undefined,
 ): Promise<Response> {
@@ -667,10 +682,7 @@ async function gatedFetch(
   );
   let expired: boolean;
   try {
-    const deviceId = await deviceIdStore.getOrCreate().catch((error: unknown) => {
-      if (!isAbortError(error)) logExtensionError(toExtensionError(error));
-      throw error;
-    });
+    const deviceId = await trackSessionStorage(deviceIdStore.getOrCreate());
     headers.set(HEADER_DEVICE_ID, deviceId);
     // The session owner logs storage failures from the gate.
     expired = await beforeFetch();
@@ -732,10 +744,10 @@ Sign-in, sign-out, expiry and a 401's teardown run one at a time, so overlapping
 interleave their storage or alarm writes.
 
 ## Provides
-- `backgroundSession`: apiClient, startSession, signOut, discardExpiredSession and settled over the
-  one live Session
+- `backgroundSession`: apiClient, startSession, signOut, discardExpiredSession, captureGeneration
+  and settled over the one live Session
 - `BackgroundSession`: the owner's type, which verifySession receives instead of importing the owner
-- `isReportedSessionFailure`: tells a caller the owner already logged a session-store failure
+- `isReportedSessionFailure`: tells a caller the owner logged a session or device ID storage failure
 
 ## Architecture Layer: background
 
@@ -788,7 +800,7 @@ let live: Promise<LiveSession> | null = null;
 /** The settled tail of this wake's session transitions; the next transition starts after it. */
 let transitions: Promise<void> = Promise.resolve();
 
-/** Session-store failures the owner already logged, so a caller never logs one a second time. */
+/** Session and device ID storage failures the owner already logged during this wake. */
 const reportedFailures = new WeakSet<object>();
 
 /**
@@ -843,6 +855,8 @@ type LiveSession = {
  *   the same bound without building the ApiClient; it reads the clock after storage unless a
  *   timestamp is supplied, resolves false when nothing needed teardown and rejects if teardown or
  *   marker persistence fails
+ * - `captureGeneration`: returns the signed-in generation's signal without exposing the bearer
+ *   or building a client. Session.clear and setToken abort it before any queued storage writes
  * - `settled`: resolves once every transition queued so far, a 401's teardown included, has
  *   settled; the router awaits it before it replies, so no surface reads a stale session
  *
@@ -874,6 +888,7 @@ export const backgroundSession = {
         expireUnauthorizedSession(liveSession.session);
       },
       () => discardExpired(),
+      trackSessionStorage,
     );
     return liveSession.apiClient;
   },
@@ -907,6 +922,13 @@ export const backgroundSession = {
     return discardExpired(nowMs);
   },
 
+  captureGeneration(): Promise<AbortSignal | undefined> {
+    return serialize(async () => {
+      const { session } = await openLiveSession();
+      return session.state.kind === "signedIn" ? session.generationSignal : undefined;
+    });
+  },
+
   settled(): Promise<void> {
     return transitions;
   },
@@ -918,8 +940,7 @@ export const backgroundSession = {
  * background/session file never constructs, imports or replaces the one owner it was given.
  *
  * Properties:
- * - The five members of backgroundSession (apiClient, startSession, signOut,
- *   discardExpiredSession and settled), with their exact signatures.
+ * - All members of backgroundSession, with their exact signatures.
  *
  * Invariants:
  * The type follows the one owner object; there is no second implementation and no test-only
@@ -938,15 +959,14 @@ export type BackgroundSession = typeof backgroundSession;
 
 /**
  * Purpose:
- * Tells a caller of the owner, such as the session-expiry alarm, whether a rejection is a
- * session-store failure the owner already logged, so the caller logs every other failure once
- * and never logs a storage failure a second time.
+ * Tells callers such as verifySession and the session-expiry alarm whether the owner already
+ * logged a failure from the session store or the client's device ID read.
  *
  * Parameters:
- * - `error`: the rejection the caller received from a backgroundSession member
+ * - `error`: the rejection the caller received from backgroundSession or its client
  *
  * Returns:
- * True when the owner logged this error as a session-store failure; false for any other value.
+ * True when the owner logged this storage failure, false for any other value.
  *
  * Errors:
  * None - it only looks the error up.
@@ -1053,7 +1073,7 @@ async function expireSession(session: Session): Promise<void> {
   await trackSessionStorage(sessionStore.setExpired(true));
 }
 
-/** Reports a session-store failure once and marks it reported before its caller handles it. */
+/** Logs and marks a session or device ID storage failure before its caller handles it. */
 async function trackSessionStorage<T>(operation: Promise<T>): Promise<T> {
   try {
     return await operation;
@@ -1116,6 +1136,7 @@ X-App-Version to carry the installed manifest's version.
 - The 401 ordering cases for the session owner's queue, its settled hook and its expiry gate
 - The signed-out 401 and interrupted sign-in cases that never expire or extend the wrong bearer
 - The persisted expiry marker cases for deadline, cold-wake, sign-in and explicit sign-out behavior
+- A delayed injection sends no mount after sign-out, replacement or expiry
 - The per-attempt gate cases: a held client and a retry past the deadline abort before the network
 - The gate failure cases: a storage failure rejects only its own call; an AbortError stays aborted
 - The signal cases: each call links its caller by hand, without AbortSignal.any, leaving no listener
@@ -1149,10 +1170,12 @@ import {
   PATH_LOANS,
   PATH_SESSION_VERIFY,
 } from "@{project}/generated-types";
+import { defaultLocale } from "@{project}/i18n/locale";
 
 import { SESSION_LIFETIME_MS } from "../../shared/constants/alarmConstants";
 import { toExtensionError } from "../../shared/errors/toExtensionError";
 import { deviceIdStore } from "../../shared/storage/deviceIdStore";
+import { FIXTURE_LOAN_ID } from "../../shared/testing/fixtures";
 import { sessionStore } from "../session/sessionStore";
 
 import type { ExtensionError } from "../../shared/errors/ExtensionError";
@@ -1184,6 +1207,7 @@ let deadlineGate: Gate | undefined;
 let deadlineReadGate: Gate | undefined;
 let deviceIdGate: Gate | undefined;
 let clearGate: Gate | undefined;
+let injectionGate: Gate | undefined;
 let responseGate: Gate | undefined;
 let markerError: Error | undefined;
 let sessionAreaFailure: unknown;
@@ -1268,8 +1292,14 @@ vi.mock("../../shared/browser/{Project}ExtensionApi", () => ({
       create: async (): Promise<void> => undefined,
       clear: async (): Promise<void> => undefined,
     },
+    scripting: {
+      async executeScript() {
+        await injectionGate?.pass();
+        return [];
+      },
+    },
     tabs: {
-      query: async (): Promise<readonly { readonly id: number }[]> => [{ id: 7 }],
+      query: async () => [{ id: 7 }, {}],
       sendMessage: async (id: number, message: unknown): Promise<void> => {
         tornDownTabs.push({ id, message });
       },
@@ -1373,6 +1403,7 @@ describe("backgroundSession and a 401", () => {
     deadlineReadGate = undefined;
     deviceIdGate = undefined;
     clearGate = undefined;
+    injectionGate = undefined;
     responseGate = undefined;
     markerError = undefined;
     sessionAreaFailure = undefined;
@@ -1715,23 +1746,26 @@ describe("backgroundSession and a 401", () => {
     }
   });
 
-  it("logs a failed deadline read once when verify meets it at the expiry gate", async () => {
+  it.each(["deadline", "device ID"])("logs a failed %s read once during verify", async (read) => {
     stored = {};
     vi.resetModules();
     const { verifySession } = await import("../session/verifySession");
     const { backgroundSession } = await import("./backgroundSession");
-    const deadlineRead = vi.spyOn(sessionStore, "getExpiresAtMs");
-    deadlineRead.mockRejectedValueOnce(storageUnavailable);
+    const storageRead =
+      read === "deadline"
+        ? vi.spyOn(sessionStore, "getExpiresAtMs")
+        : vi.spyOn(deviceIdStore, "getOrCreate");
+    storageRead.mockRejectedValueOnce(storageUnavailable);
 
     try {
       const verify = verifySession(backgroundSession, "+15550000000", "000000");
 
       await expect(verify).rejects.toMatchObject({ code: "STORAGE_UNAVAILABLE" });
-      expect(deadlineRead).toHaveBeenCalledTimes(1);
+      expect(storageRead).toHaveBeenCalledTimes(1);
       expect(logged).toEqual([storageUnavailable]);
       expect(sent).toEqual([]);
     } finally {
-      deadlineRead.mockRestore();
+      storageRead.mockRestore();
     }
   });
 
@@ -2182,6 +2216,26 @@ describe("backgroundSession and a 401", () => {
       expired: false,
     });
   });
+
+  it.each(["sign-out", "replacement", "expiry"])(
+    "never sends a mount when injection finishes after %s",
+    async (transition) => {
+      const owner = await openOwner();
+      const { routeCaptureStart } = await import("../router/routeCaptureStart");
+      injectionGate = gate();
+      const start = routeCaptureStart({ loanId: FIXTURE_LOAN_ID, locale: defaultLocale }, "popup");
+      await injectionGate.entered;
+      if (transition === "expiry") vi.setSystemTime(NOW_MS + SESSION_LIFETIME_MS);
+      else {
+        await owner.signOut();
+        if (transition === "replacement") await owner.startSession(NEW_TOKEN, NOW_MS);
+      }
+      injectionGate.open();
+
+      await expect(start).rejects.toMatchObject({ code: "EXTENSION_MESSAGE_REFUSED" });
+      expect(tornDownTabs).toEqual([{ id: 7, message: { kind: "capture.teardown" } }]);
+    },
+  );
 
   it("clears the expired marker on explicit sign-out", async () => {
     stored = {

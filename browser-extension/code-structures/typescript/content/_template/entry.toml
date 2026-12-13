@@ -49,23 +49,23 @@ body = '''
 /**
  * Purpose:
  * Runs the capture bootstrap for the background's one capture.mount message: read the selection,
- * reject a disallowed origin or an empty or over-cap reading, and mount the injected panel once
- * with one idempotency key that every retry of this capture reuses. After the mount it registers
- * the page bridge, consumes each validated page selection through readMessage and remounts with
- * that selection, and it stops the bridge whenever the owned host is torn down.
+ * reject a disallowed origin or an empty or over-cap reading, and mount the injected panel.
+ * Each validated replacement opens a fresh panel with its own confirmation, idempotency key and
+ * page-bridge listener. Only retries of the same capture reuse the key.
  *
  * Parameters:
  * - `allowlist`: the exact origins the product permits, checked before reading the selection
  * - `mount`: the validated capture.mount message with the loan id and the negotiated locale
+ * - `signal`: canceled by the runtime listener when this mount is replaced or torn down
  *
  * Returns:
  * `{ kind: "mounted" }` once the panel is open, or the page bridge's typed rejection, which the
  * background returns to the popup as the capture.start outcome.
  *
  * Errors:
- * None - a rejected reading is a normal outcome; a capture.send failure, including a receipt
- * that sendRequest refused as malformed, resolves the panel's callback with its ExtensionError
- * instead of throwing.
+ * A canceled mount throws the signal's reason after catalog loading so the runtime listener
+ * rejects it. A rejected reading is a normal outcome. A capture.send failure, including a
+ * malformed receipt, resolves the panel's callback with its ExtensionError.
  *
  * Side Effects:
  * Adds one host element with a closed Shadow root to the page and starts one React root inside it,
@@ -92,25 +92,35 @@ body = '''
 export async function runContentScript(
   allowlist: ReadonlySet<string>,
   mount: CaptureMountMessage,
+  signal: AbortSignal,
 ): Promise<CaptureStartResponse> {
   const reading = pageBridge.readSelection(document, window.location, allowlist);
   if (reading.kind === "rejected") return reading;
   const messages = await loadMessages(mount.locale);
-  const idempotencyKey = crypto.randomUUID();
-  let stopListening = (): void => undefined;
+  signal.throwIfAborted();
 
-  // Register only after the deliberate mount action; a page selection replaces the owned host and
-  // keeps the capture's one idempotency key, and any teardown stops the listener that fed it.
+  // Each panel owns the selection it previews, the key for its retries and its own listener.
   const open = (selection: PageSelection): void => {
-    stopListening();
+    const idempotencyKey = crypto.randomUUID();
+    let stopListening: (() => void) | undefined;
+    const active = (): boolean => !signal.aborted && stopListening !== undefined;
+
     mountCaptureButton({
       selection,
       locale: mount.locale,
       messages,
-      onCapture: (confirmed) => sendCapture(confirmed, mount.loanId, idempotencyKey),
-      onClosed: () => stopListening(),
+      onCapture: () =>
+        active()
+          ? sendCapture(selection, mount.loanId, idempotencyKey)
+          : Promise.resolve(untrustedSender()),
+      onClosed: () => {
+        stopListening?.();
+        stopListening = undefined;
+      },
     });
-    stopListening = pageBridge.listen(allowlist, open);
+    stopListening = pageBridge.listen(allowlist, (next) => {
+      if (active()) open(next);
+    });
   };
 
   open(reading.selection);
@@ -161,7 +171,8 @@ type_imports = "separate (verbatimModuleSyntax)"
 
 relative = """\
   the page bridge, the Shadow mount and its sign-out unmount, the content allowlist constant and \
-  the shared protocol helpers (onCaptureMount, sendRequest, newRequestId, messageTypes)\
+  the shared protocol helpers (onCaptureMount, sendRequest, untrustedSender, newRequestId, \
+  messageTypes)\
   """
 types = """\
   CaptureMountMessage, CaptureStartResponse, PageSelection and ExtensionError from \
@@ -300,10 +311,9 @@ import { onCaptureMount } from "../shared/protocol/onCaptureMount";
 import { unmountCaptureButton } from "./mount/mountCaptureButton";
 import { runContentScript } from "./runContentScript";
 
-// Injection supplies both callbacks; the mount message runs the capture and the background's
-// sign-out broadcast removes the panel and its page-bridge listener.
+// A new injection or a teardown cancels a pending mount and closes the previous panel.
 onCaptureMount(
-  (mount) => runContentScript(new Set(CAPTURE_ORIGINS), mount),
+  (mount, signal) => runContentScript(new Set(CAPTURE_ORIGINS), mount, signal),
   unmountCaptureButton,
 );
 '''
@@ -347,6 +357,7 @@ Related_tickets: N/A
 
 import { messageTypes } from "../shared/protocol";
 import { newRequestId } from "../shared/protocol/newRequestId";
+import { untrustedSender } from "../shared/protocol/responses";
 import { sendRequest } from "../shared/protocol/sendRequest";
 import { pageBridge } from "./bridge/pageBridge";
 import { mountCaptureButton } from "./mount/mountCaptureButton";
@@ -363,23 +374,23 @@ import type { Messages, SupportedLocale } from "@{project}/i18n";
 /**
  * Purpose:
  * Runs the capture bootstrap for the background's one capture.mount message: read the selection,
- * reject a disallowed origin or an empty or over-cap reading, and mount the injected panel once
- * with one idempotency key that every retry of this capture reuses. After the mount it registers
- * the page bridge, consumes each validated page selection through readMessage and remounts with
- * that selection, and it stops the bridge whenever the owned host is torn down.
+ * reject a disallowed origin or an empty or over-cap reading, and mount the injected panel.
+ * Each validated replacement opens a fresh panel with its own confirmation, idempotency key and
+ * page-bridge listener. Only retries of the same capture reuse the key.
  *
  * Parameters:
  * - `allowlist`: the exact origins the product permits, checked before reading the selection
  * - `mount`: the validated capture.mount message with the loan id and the negotiated locale
+ * - `signal`: canceled by the runtime listener when this mount is replaced or torn down
  *
  * Returns:
  * `{ kind: "mounted" }` once the panel is open, or the page bridge's typed rejection, which the
  * background returns to the popup as the capture.start outcome.
  *
  * Errors:
- * None - a rejected reading is a normal outcome; a capture.send failure, including a receipt
- * that sendRequest refused as malformed, resolves the panel's callback with its ExtensionError
- * instead of throwing.
+ * A canceled mount throws the signal's reason after catalog loading so the runtime listener
+ * rejects it. A rejected reading is a normal outcome. A capture.send failure, including a
+ * malformed receipt, resolves the panel's callback with its ExtensionError.
  *
  * Side Effects:
  * Adds one host element with a closed Shadow root to the page and starts one React root inside it,
@@ -406,25 +417,35 @@ import type { Messages, SupportedLocale } from "@{project}/i18n";
 export async function runContentScript(
   allowlist: ReadonlySet<string>,
   mount: CaptureMountMessage,
+  signal: AbortSignal,
 ): Promise<CaptureStartResponse> {
   const reading = pageBridge.readSelection(document, window.location, allowlist);
   if (reading.kind === "rejected") return reading;
   const messages = await loadMessages(mount.locale);
-  const idempotencyKey = crypto.randomUUID();
-  let stopListening = (): void => undefined;
+  signal.throwIfAborted();
 
-  // Register only after the deliberate mount action; a page selection replaces the owned host and
-  // keeps the capture's one idempotency key, and any teardown stops the listener that fed it.
+  // Each panel owns the selection it previews, the key for its retries and its own listener.
   const open = (selection: PageSelection): void => {
-    stopListening();
+    const idempotencyKey = crypto.randomUUID();
+    let stopListening: (() => void) | undefined;
+    const active = (): boolean => !signal.aborted && stopListening !== undefined;
+
     mountCaptureButton({
       selection,
       locale: mount.locale,
       messages,
-      onCapture: (confirmed) => sendCapture(confirmed, mount.loanId, idempotencyKey),
-      onClosed: () => stopListening(),
+      onCapture: () =>
+        active()
+          ? sendCapture(selection, mount.loanId, idempotencyKey)
+          : Promise.resolve(untrustedSender()),
+      onClosed: () => {
+        stopListening?.();
+        stopListening = undefined;
+      },
     });
-    stopListening = pageBridge.listen(allowlist, open);
+    stopListening = pageBridge.listen(allowlist, (next) => {
+      if (active()) open(next);
+    });
   };
 
   open(reading.selection);
@@ -459,6 +480,8 @@ check = '''
 ✅ Does it read only the selection or the element beside the injected UI?
 ✅ Does it hold no token, no api-client and no fetch?
 ✅ Does it mount one host and answer the capture.mount message with mounted or the typed rejection?
+✅ Does each replacement require confirmation, mint its own key and stop only its own listener?
+✅ Can a canceled catalog load finish without opening a panel?
 ✅ Does the entry register the sign-out teardown that unmounts the owned panel?
 ✅ Is index.ts export-free and built as one self-contained classic IIFE with no import statement?
 ✅ Is there no declarative content script and no page-wide read?

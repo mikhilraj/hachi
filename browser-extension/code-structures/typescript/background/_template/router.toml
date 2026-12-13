@@ -135,7 +135,10 @@ export async function messageRouter(
     return refuse(parsed.requestId, notAllowed(operationName));
   }
 
-  await backgroundSession.discardExpiredSession();
+  const expired = await backgroundSession.discardExpiredSession();
+  if (expired && operationName === "capture.start") {
+    return refuse(parsed.requestId, notAllowed(operationName));
+  }
   // A 401 queues its session teardown; the reply waits for it, so no surface reads a stale session.
   const result = await dispatchRoute(operationName, parsed.payload, context).finally(() =>
     backgroundSession.settled(),
@@ -151,10 +154,11 @@ function refuse(requestId: string, error: ExtensionError): RouterResponse {
 }
 
 /**
- * Classifies the sender by exact extension URL before the tab checks; a tab sender counts as
- * content only as the top frame (frameId 0), and every other sender fails closed with null.
+ * Requires the top frame for every tab before matching the extension pages or a content URL.
+ * Extension pages without a tab need no frame id.
  */
 function contextOf(sender: MessageSender): SenderContext | null {
+  if (sender.tab !== undefined && sender.frameId !== 0) return null;
   const url = sender.url;
   if (url === undefined) return null;
 
@@ -169,7 +173,7 @@ function contextOf(sender: MessageSender): SenderContext | null {
   }
 
   const extensionOrigin = {Project}ExtensionApi.runtime.getURL("");
-  if (sender.tab !== undefined && sender.frameId === 0 && !url.startsWith(extensionOrigin)) {
+  if (sender.tab !== undefined && !url.startsWith(extensionOrigin)) {
     return "content";
   }
 
@@ -501,7 +505,10 @@ export async function messageRouter(
     return refuse(parsed.requestId, notAllowed(operationName));
   }
 
-  await backgroundSession.discardExpiredSession();
+  const expired = await backgroundSession.discardExpiredSession();
+  if (expired && operationName === "capture.start") {
+    return refuse(parsed.requestId, notAllowed(operationName));
+  }
   // A 401 queues its session teardown; the reply waits for it, so no surface reads a stale session.
   const result = await dispatchRoute(operationName, parsed.payload, context).finally(() =>
     backgroundSession.settled(),
@@ -517,10 +524,11 @@ function refuse(requestId: string, error: ExtensionError): RouterResponse {
 }
 
 /**
- * Classifies the sender by exact extension URL before the tab checks; a tab sender counts as
- * content only as the top frame (frameId 0), and every other sender fails closed with null.
+ * Requires the top frame for every tab before matching the extension pages or a content URL.
+ * Extension pages without a tab need no frame id.
  */
 function contextOf(sender: MessageSender): SenderContext | null {
+  if (sender.tab !== undefined && sender.frameId !== 0) return null;
   const url = sender.url;
   if (url === undefined) return null;
 
@@ -535,7 +543,7 @@ function contextOf(sender: MessageSender): SenderContext | null {
   }
 
   const extensionOrigin = {Project}ExtensionApi.runtime.getURL("");
-  if (sender.tab !== undefined && sender.frameId === 0 && !url.startsWith(extensionOrigin)) {
+  if (sender.tab !== undefined && !url.startsWith(extensionOrigin)) {
     return "content";
   }
 
@@ -1032,6 +1040,7 @@ Related_tickets: N/A
 import { {Project}ExtensionApi } from "../../shared/browser/{Project}ExtensionApi";
 import { CONTENT_SCRIPT_PATH } from "../../shared/constants/appConstants";
 import { toExtensionError } from "../../shared/errors/toExtensionError";
+import { backgroundSession } from "../api/backgroundSession";
 
 import type {
   CaptureMountMessage,
@@ -1062,10 +1071,11 @@ const REJECTION_REASONS = ["source", "origin", "allowlist", "shape", "length"] a
  * Errors:
  * `PERMISSION_UNSUPPORTED` without the scripting or tabs API, `PERMISSION_DENIED` when the tab
  * grants no injection (no activeTab grant on that page), and `EXTENSION_MESSAGE_REFUSED` for no
- * active tab or a content reply outside the two outcomes.
+ * active tab, a signed-out, expired or replaced session or a reply outside the two outcomes.
  *
  * Side Effects:
- * Injects the content bundle once and sends one tabs message; it reads no page content itself.
+ * Pins the signed-in generation before tab discovery. After injection it runs the expiry gate
+ * again and checks that generation immediately before sending the mount message.
  *
  * Type Parameters:
  * None
@@ -1091,13 +1101,22 @@ export async function routeCaptureStart(
   if (scripting === undefined || tabs === undefined) {
     throw toExtensionError({ code: "PERMISSION_UNSUPPORTED" });
   }
+  const generation = await backgroundSession.captureGeneration();
+  if (generation === undefined || generation.aborted) {
+    throw toExtensionError({ code: "EXTENSION_MESSAGE_REFUSED" });
+  }
   const [tab] = await tabs.query({ active: true, lastFocusedWindow: true });
   const tabId = tab?.id;
-  if (tabId === undefined) throw toExtensionError({ code: "EXTENSION_MESSAGE_REFUSED" });
+  if (tabId === undefined || generation.aborted) {
+    throw toExtensionError({ code: "EXTENSION_MESSAGE_REFUSED" });
+  }
   try {
     await scripting.executeScript({ target: { tabId }, files: [CONTENT_SCRIPT_PATH] });
   } catch {
     throw toExtensionError({ code: "PERMISSION_DENIED" });
+  }
+  if ((await backgroundSession.discardExpiredSession()) || generation.aborted) {
+    throw toExtensionError({ code: "EXTENSION_MESSAGE_REFUSED" });
   }
   const mount: CaptureMountMessage = {
     kind: "capture.mount",
@@ -1670,10 +1689,11 @@ export async function routePreferencesSet(
 
 private_helper_example = '''
 /**
- * Classifies the sender by exact extension URL before the tab checks; a tab sender counts as
- * content only as the top frame (frameId 0), and every other sender fails closed with null.
+ * Requires the top frame for every tab before matching the extension pages or a content URL.
+ * Extension pages without a tab need no frame id.
  */
 function contextOf(sender: MessageSender): SenderContext | null {
+  if (sender.tab !== undefined && sender.frameId !== 0) return null;
   const url = sender.url;
   if (url === undefined) return null;
 
@@ -1688,7 +1708,7 @@ function contextOf(sender: MessageSender): SenderContext | null {
   }
 
   const extensionOrigin = {Project}ExtensionApi.runtime.getURL("");
-  if (sender.tab !== undefined && sender.frameId === 0 && !url.startsWith(extensionOrigin)) {
+  if (sender.tab !== undefined && !url.startsWith(extensionOrigin)) {
     return "content";
   }
 
