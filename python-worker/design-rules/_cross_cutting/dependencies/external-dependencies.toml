@@ -31,7 +31,9 @@ client), eval/exec, and any provider or model word.
 # ============================================================
 
 [allowed]
-control_api = "the ASGI control-API framework (FastAPI + Starlette) — owned by src/{worker_package}/api/routes/ and src/{worker_package}/api/dependencies.py (api/schemas/ imports only pydantic); imported in main.py for the app factory only"
+control_api = "the ASGI control-API framework (FastAPI, with its Starlette substrate) — owned by src/{worker_package}/api/routes/ and src/{worker_package}/api/dependencies.py (api/schemas/ imports only pydantic); imported in main.py for the app factory only"
+control_api_starlette = "the control-API framework's Starlette package (starlette) — owned by src/{worker_package}/api/dependencies.py, the only module that imports it directly, for starlette.requests.ClientDisconnect, which FastAPI does not re-export; declared in pyproject.toml beside the framework because its import name is used directly"
+test_http_transport = "the HTTP client's core (httpcore), test-only — imported by no module under src/; declared in [dependency-groups] dev because tests/infrastructure/http/test_http_client.py and tests/test_main.py import it directly (AnyIOBackend, AnyIOStream, AsyncNetworkStream, ReadError) to run the HTTP owner over in-memory streams"
 server = "the ASGI server (uvicorn) — imported by no module: the launch command `uvicorn --factory {worker_package}.main:build_app --no-access-log --timeout-graceful-shutdown 2` (build/tooling.toml) loads the factory src/{worker_package}/main.py provides, in a container behind an init process as PID 1 that reaps the processes a forced render cleanup kills (build/tooling.toml), and src/{worker_package}/observability/logging_setup.py names only its logger names, to route their records through the one JSON formatter"
 http_client = "the one HTTP client (httpx) — owned by src/{worker_package}/infrastructure/http/http_client.py; every outbound request (speech, telephony, backend webhooks) goes through that owner"
 async_streams = "the async stream primitives (anyio) — owned by src/{worker_package}/infrastructure/http/http_client.py, which translates its ClosedResourceError to PortUnavailableError whenever a stream closes under an in-flight attempt, during shutdown or not"
@@ -64,7 +66,7 @@ duplicate_of_stdlib = "A helper package for something the stdlib does (an HTTP r
 
 [versioning]
 pins = "pyproject.toml declares a compatible range per dependency (a floor and an upper bound), never a wildcard and never an unpinned name."
-lock = "One committed uv lock covers the worker, in one of the two places build/tooling.toml [pyproject] lock names: workers/{worker_package}/uv.lock beside pyproject.toml, or, where the worker is a member of a uv workspace, that workspace's shared root uv.lock (the deployment's lock). CI installs from it; a dependency added without regenerating the lock is a finding. The lock holds its roots, the project's own entry (uv's local editable or virtual package, which every uv lock carries), any workspace member's entry and each requirement its [manifest.dependency-groups] lists (a workspace root's own groups), and everything those roots reach. A package only a dependency needs is locked and pinned there, never declared in pyproject.toml and never listed in [allowed]; a package the worker imports itself is declared and listed in [allowed] even when a dependency needs it too, as idna is beside httpx."
+lock = "One committed uv lock covers the worker, in one of the two places build/tooling.toml [pyproject] lock names: workers/{worker_package}/uv.lock beside pyproject.toml, or, where the worker is a member of a uv workspace, that workspace's shared root uv.lock (the deployment's lock). CI installs from it; a dependency added without regenerating the lock is a finding. The lock holds its roots, the project's own entry (uv's local editable or virtual package, which every uv lock carries), any workspace member's entry and each requirement its [manifest.dependency-groups] lists (a workspace root's own groups), and everything those roots reach. A package only a dependency needs is locked and pinned there, never declared in pyproject.toml and never listed in [allowed]; a package the worker imports itself is declared and listed in [allowed] even when a dependency needs it too, as idna is beside httpx and starlette is beside fastapi; the tests' direct httpcore import makes it the one dev-group entry."
 additions = "A new dependency is a reviewed change to pyproject.toml plus its owner module plus this rule's [allowed] table. There is no ad-hoc import."
 
 # ============================================================
@@ -76,10 +78,11 @@ scan = """
 1. List the direct dependencies in workers/{worker_package}/pyproject.toml's dependency groups
    ([project] dependencies, [project.optional-dependencies] and [dependency-groups] dev). Every
    runtime name must be one of [allowed] and every dev name one of the gates of
-   build/tooling.toml, each with a bounded range (a floor and an upper bound). The allow-list
-   applies to these manifest entries whatever else depends on them, so an [allowed] name that a
-   dependency also needs (idna beside httpx) is a valid entry; any other name is a violation,
-   including a transitive helper declared directly.
+   build/tooling.toml or the test-only httpcore entry, each with a bounded range (a floor and an
+   upper bound). The allow-list applies to these manifest entries whatever else depends on them,
+   so an [allowed] name that a dependency also needs (idna beside httpx, starlette beside fastapi)
+   is a valid entry; any other name is a violation, including a transitive helper declared
+   directly unless it is the test-only httpcore the tests import themselves.
 2. Read the worker's lock where [versioning] lock puts it (workers/{worker_package}/uv.lock, or the
    shared root uv.lock of the uv workspace that holds the worker as a member) and traverse it from
    its roots: the project's own entry (uv's local `source = { editable = "." }` or
@@ -88,8 +91,10 @@ scan = """
    carries when the root has no [project]), following each entry's dependencies, optional
    dependencies and dev groups. Every locked package must be a root or
    reached from one: a locked package no root reaches is a violation, and so is any locked name
-   from a banned family. A package an approved dependency pulls in (httpx's httpcore, say) is not
-   in [allowed] and is not a finding.
+   from a banned family. A package an approved dependency pulls in and no worker module imports
+   directly (httpx's httpcore in production, say) is not declared and is not a finding; httpcore
+   is the one exception, declared in the dev group because the tests import it directly
+   ([allowed] test_http_transport).
 3. Grep workers/{worker_package}/src/ for each allowed dependency's import name. Every hit must be inside
    its owner module ([allowed] names it). An import elsewhere is a violation.
 4. Grep for the banned imports by name (the ORM, database, queue, JWT and legacy-HTTP families),
@@ -114,6 +119,10 @@ check = """
 ✅ api/schemas/ imports the validation library — it is the schema owner
 ✅ infrastructure/http/http_client.py imports the HTTP client — it is the one HTTP owner
 ✅ infrastructure/config/settings.py imports the settings library — it is the environment owner
+✅ api/dependencies.py imports starlette.requests.ClientDisconnect directly, starlette is declared
+  beside fastapi, and no other module imports starlette
+✅ httpcore is declared only in [dependency-groups] dev, because the HTTP owner's tests import it
+  directly; no module under src/ imports it
 ✅ infrastructure/telephony/ is the only package that may import the media-pipeline library; the
   worked adapter reaches the telephony provider over HTTP through the one HTTP owner and imports none,
   so the manifest declares none and the lock holds no model-provider SDK it would pull in

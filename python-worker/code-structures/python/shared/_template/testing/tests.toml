@@ -12,7 +12,7 @@
 [metadata]
 category = "tests"
 layer = "shared"
-description = "The test modules that exercise these failure paths: a retried start while STARTING, a stop while STOPPING and while STARTING, a speech failure after the media leg attached, a detach failure during stop, a provider outage whose stale legs a start at the session limit releases once the provider recovers, an opened webhook that still lets start succeed, the webhook 5xx/429/4xx retry rules, a backend base URL with a path, the 401/401/503 control answers through the real app factory, a speech stream that closes cleanly versus errors or ends unexpectedly while LIVE, a lifecycle body with call_id, the polling speech adapter, the telephony adapter's two posts through the one HTTP owner, the render adapter's CDP guard, loopback egress proxy and supervised helper process, the three tool routes, ToolService and the OCR adapter, and the contract tests. The signing vector, product log-field allow-list and inline-source backend_string_constants parser units are worker-only. Protocol-version and tool-path parity modules are emitted only when rust-backend is active. HTTP shutdown races use local socket pairs and loopback listeners, the render egress-proxy tests use loopback sockets, and the lifespan module's SIGTERM test runs the real uvicorn CLI as a child process on a 127.0.0.1 port. The render supervisor and OCR adapter use stand-in child processes of the test interpreter."
+description = "The test modules that exercise these failure paths: a retried start while STARTING, a stop while STOPPING and while STARTING, a speech failure after the media leg attached, a producer failure that a concurrent stop must not hide, a late attach that settles after the shutdown deadline and releases its own leg, a second shutdown that adds no detach after a spent retry budget, a detach failure during stop, a provider outage whose stale legs a start at the session limit releases once the provider recovers, an opened webhook that still lets start succeed, the webhook 5xx/429/4xx retry rules, a backend base URL with a path, the 401/401/503 control answers through the real app factory, a speech stream that closes cleanly versus errors or ends unexpectedly while LIVE, a lifecycle body with call_id, the polling speech adapter, the telephony adapter's two posts through the one HTTP owner, the render adapter's CDP guard, loopback egress proxy and supervised helper process, the three tool routes, ToolService and the OCR adapter, and the contract tests. The signing vector, product log-field allow-list and inline-source backend_string_constants parser units are worker-only. Protocol-version and tool-path parity modules are emitted only when rust-backend is active. HTTP shutdown races use local socket pairs and loopback listeners, the render egress-proxy tests use loopback sockets, and the lifespan module's SIGTERM test runs the real uvicorn CLI as a child process on a 127.0.0.1 port. The render supervisor and OCR adapter use stand-in child processes of the test interpreter."
 language = "python"
 python_kind = "module"
 
@@ -51,7 +51,7 @@ log_field_allowlist_test = "tests/contract/test_log_field_allowlist.py"
 # ============================================================
 [structure]
 mirrors_source_tree = true
-no_network = "every app is called over httpx.ASGITransport and every outbound answer is an httpx.MockTransport, except where HTTP shutdown and post-close refusal tests in tests/infrastructure/http/test_http_client.py use httpx's transport with an in-memory stream, an unnamed socket pair supplied at the connect step or a test-owned 127.0.0.1 listener. tests/test_main.py also patches httpcore.AnyIOBackend.connect_tcp to run real httpcore over an in-memory stream for the lifespan test, and its SIGTERM test starts the real uvicorn CLI as a child process listening on a 127.0.0.1 port and reached only over loopback, with a stand-in for the Docling helper; no test resolves a name or leaves the machine. The render adapter's per-render egress proxy is the layer's only socket listener: tests/infrastructure/browser/test_playwright_renderer.py reaches it on 127.0.0.1 through a fake browser and gives it a test-owned 127.0.0.1 listener as the checked upstream. The same module starts stand-in helper processes of the test interpreter for the render supervisor, and tests/infrastructure/ocr/test_tesseract_ocr.py starts stand-in CLI processes of it in the OCR adapter's place; none opens a socket"
+no_network = "every app is called over httpx.ASGITransport and every outbound answer is an httpx.MockTransport, except where HTTP shutdown and post-close refusal tests in tests/infrastructure/http/test_http_client.py use httpx's transport with an in-memory stream, an unnamed socket pair supplied at the connect step or a test-owned 127.0.0.1 listener. tests/test_main.py also patches httpcore.AnyIOBackend.connect_tcp to run real httpcore over an in-memory stream for the lifespan test (httpcore is the one test-only direct dependency, declared in the dev group), and its SIGTERM test starts the real uvicorn CLI as a child process listening on a 127.0.0.1 port and reached only over loopback, with a stand-in for the Docling helper; no test resolves a name or leaves the machine. The render adapter's per-render egress proxy is the layer's only socket listener: tests/infrastructure/browser/test_playwright_renderer.py reaches it on 127.0.0.1 through a fake browser and gives it a test-owned 127.0.0.1 listener as the checked upstream. The same module starts stand-in helper processes of the test interpreter for the render supervisor, and tests/infrastructure/ocr/test_tesseract_ocr.py starts stand-in CLI processes of it in the OCR adapter's place; none opens a socket"
 no_sleep = "asyncio.Event gates replace a sleep, so a race is deterministic"
 fakes = "the tests use the conftest fakes and never a mocking library"
 errors = "a failure path is asserted by type, state, recorded leg call and lifecycle event"
@@ -679,6 +679,46 @@ async def test_relay_failure_logs_one_session_failed_line(
     assert fields["status"] == "failed"
     assert fields["error_code"] == codes.WORKER_INTERNAL
     assert "invented speech failure" not in caplog.text
+
+
+async def test_a_stop_does_not_hide_a_producer_failure_that_already_happened() -> None:
+    """L-130(2): a stop draining the queue never turns a failed producer into CLOSED.
+
+    The speech stream yields one segment and then ends unexpectedly while the consumer still
+    posts that segment; a stop starts draining meanwhile. The producer's failure is inspected
+    even though stop_event is set, so the session ends FAILED with one failed event, never CLOSED.
+    """
+    transport = FakeMediaTransport()
+    speech = FakeSpeech(
+        segments=[TranscriptSegment(step_index=0, text="invented", is_final=True)],
+        end_stream=True,
+    )
+    sink = RecordingTranscriptSink()
+    sink.segment_gate = asyncio.Event()
+    registry = SessionRegistry()
+    service = _service(
+        transport=transport,
+        speech=speech,
+        sink=sink,
+        registry=registry,
+        clock=FrozenClock(),
+    )
+    session = await _start(service)
+    await asyncio.wait_for(sink.segment_started.wait(), 1)
+    # Let the producer settle its unexpected end while the consumer still holds the segment.
+    await asyncio.sleep(0)
+
+    stop_task = asyncio.create_task(service.stop_session(session_id=session.media_session_id))
+    await asyncio.sleep(0)
+    sink.segment_gate.set()
+    stopped = await asyncio.wait_for(stop_task, 1)
+
+    assert stopped.state is MediaSessionState.FAILED
+    assert registry.get(session_id=session.media_session_id).state is MediaSessionState.FAILED
+    assert transport.open_legs == set()
+    assert speech.stopped == [str(session.media_session_id)]
+    assert [event[2] for event in sink.lifecycle_events] == ["opened", "failed"]
+    assert not sink.closed_event.is_set()
 
 
 async def test_relay_fails_the_session_when_the_speech_adapter_raises_a_non_port_error() -> None:
@@ -3104,6 +3144,44 @@ async def test_overlapping_shutdowns_never_detach_a_leg_a_third_time() -> None:
     assert registry.get(session_id=session.media_session_id).state is MediaSessionState.FAILED
 
 
+async def test_a_second_shutdown_after_a_spent_retry_starts_no_third_detach() -> None:
+    """L-127(4): a spent retry budget survives while another leg still shuts down.
+
+    The media leg's two detach attempts fail while the speech stop is still gated, so the first
+    shutdown's task for it ends with a spent budget. A second shutdown starts while the first is
+    still running and must start no fresh media release: when the speech stop ends, both
+    shutdowns return with the media leg tracked after exactly two detaches. The wait_for calls are
+    the test's watchdogs.
+    """
+    transport = _TwiceRefusedTransport()
+    speech = FakeSpeech()
+    speech.stop_gate = asyncio.Event()
+    registry = SessionRegistry()
+    service = _service(
+        transport=transport,
+        speech=speech,
+        sink=RecordingTranscriptSink(),
+        registry=registry,
+        clock=FrozenClock(),
+    )
+    session = await _start(service)
+
+    first = asyncio.create_task(service.shutdown())
+    try:
+        await asyncio.wait_for(transport.second_refused.wait(), 1)
+        # Both media detaches have been refused; the speech stop is still held open.
+        second = asyncio.create_task(service.shutdown())
+        await asyncio.sleep(0)
+    finally:
+        speech.stop_gate.set()
+    await asyncio.wait_for(asyncio.gather(first, second), 1)
+
+    assert transport.detach_calls == 2
+    assert session.media_session_id in service._media_attached
+    assert registry.get(session_id=session.media_session_id).state is MediaSessionState.FAILED
+    assert service._shutdown_exhausted == set()
+
+
 async def test_concurrent_stops_with_drain_timeout_both_succeed(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -3542,6 +3620,45 @@ async def test_shutdown_waits_for_an_attach_in_flight_then_detaches_its_leg() ->
     assert len(transport.attached) == 1
     terminal = await asyncio.wait_for(start_task, 1)
     assert terminal.state is MediaSessionState.FAILED
+
+
+async def test_an_attach_settling_after_the_shutdown_deadline_releases_its_leg(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """L-127(4): a late attach releases the leg shutdown abandoned at its deadline.
+
+    Shutdown returns while the attach is still gated, so its own task for the media leg is
+    cancelled at the deadline and abandoned. The attach then settles; the start sees the FAILED
+    session, releases the still-tracked leg itself and frees its admission slot instead of
+    leaking the provider leg. The wait_for calls are the test's watchdogs.
+    """
+    monkeypatch.setattr(media_session_service, "SHUTDOWN_GRACE_SECONDS", 0.05)
+    transport = FakeMediaTransport()
+    transport.attach_gate = asyncio.Event()
+    registry = SessionRegistry()
+    service = _service(
+        transport=transport,
+        speech=FakeSpeech(),
+        sink=RecordingTranscriptSink(),
+        registry=registry,
+        clock=FrozenClock(),
+    )
+    start_task = asyncio.create_task(_start(service))
+    await asyncio.wait_for(transport.attach_started.wait(), 1)
+    await asyncio.wait_for(service.shutdown(), 1)
+
+    # Shutdown has returned while the attach (and so shutdown's release for its leg) still ran.
+    assert transport.attach_gate is not None
+    assert transport.detach_calls == 0
+
+    transport.attach_gate.set()
+    terminal = await asyncio.wait_for(start_task, 1)
+
+    assert terminal.state is MediaSessionState.FAILED
+    assert transport.open_legs == set()
+    assert service._media_attached == {}
+    assert service._shutdown_legs == {}
+    assert service._held_count() == 0
 
 
 async def test_cancelled_stop_during_drain_marks_failed_and_clears_dropped_count(
