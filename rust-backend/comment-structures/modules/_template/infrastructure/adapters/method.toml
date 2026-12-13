@@ -7,7 +7,7 @@ category = "adapters"
 element_type = "method"
 comment_format = "multi_line_block"  # /* */
 private_helper_format = "doc_comment"  # a method that is not plain pub (private, pub(crate), pub(super) or pub(in ...)), or a method of a trait impl (impl Trait for Type), may carry one /// line instead of this block; plain pub methods and methods declared in a trait keep it (comment-conventions/formatting.toml [private_helpers])
-description = "Methods in adapter implementations performing external service operations and integration loans"
+description = "Methods in adapter implementations that integrate with external services"
 
 # Section 1: Description
 line_prefix = ""  # No asterisk on each line - clean format
@@ -19,7 +19,7 @@ required = true
 type = "text"
 description = "Comprehensive explanation of what this method does and why it exists (technical purpose). Include: (1) what external service operation this method performs, (2) why this operation is needed (fulfills trait contract, provides utility, etc.), (3) key technical decisions about how the operation is implemented, and (4) any special considerations for this particular integration. Minimum 40 words to ensure adequate technical detail."
 validation = "min_length:40"
-example = "Publishes a single domain event to the appropriate in-process topic. Serializes event to JSON and sends asynchronously with delivery confirmation. Critical operation that fulfills the EventPublisher::publish trait contract. Uses at-least-once delivery semantics with broker acknowledgment to ensure event durability in production event-driven architectures."
+example = "EventPublisherPort::publish sends one committed event on behalf of the outbox relay. The adapter forwards the encoded payload unchanged and waits for the broker to acknowledge the original event_id. The relay can then distinguish acceptance, confirmed prior acceptance and an uncertain outcome that requires another attempt."
 
 # Section 2: Algorithm
 [[sections]]
@@ -31,12 +31,10 @@ description = "Step-by-step explanation of the algorithm if complex or non-obvio
 allow_simple = true
 simple_value = "Straightforward implementation"
 example = """
-1. Determine target topic based on event type
-2. Serialize event to JSON
-3. Create in-process FutureRecord with topic, key, payload
-4. Send to in-process asynchronously
-5. Await delivery confirmation with timeout
-6. Return success or error"""
+1. Set the broker message id to the stored event_id
+2. Send payload unchanged with event_type as the routing key
+3. Await the broker response within the configured timeout
+4. Translate the response into the port result"""
 
 # Section 3: External Operations
 [[sections]]
@@ -47,9 +45,8 @@ type = "list"
 item_prefix = "- "
 description = "Specific API calls, service operations, or external system interactions performed by this method. List each external operation with its purpose, including HTTP requests, message publishing, database calls to external systems, or any other cross-boundary operations."
 example = """
-- in-process produce operation to specific topic
-- Asynchronous send with future-based acknowledgment
-- Broker acknowledgment waited for delivery guarantee
+- Publish asynchronously through the broker client's dependency owner
+- Await acknowledgement for this event_id
 """
 
 # Section 4: Data Serialization
@@ -61,7 +58,7 @@ type = "text"
 description = "Explanation of how data is converted for external service consumption. Describe the serialization process, what format is used (JSON, XML, Protobuf, etc.), how domain types are transformed, and any metadata or headers included in the serialized representation. Use 'None - no serialization required' if method doesn't serialize data."
 allow_none = true
 none_meaning = "None - no serialization required"
-example = "DomainEvent → event DTO (infrastructure mapper) → JSON string using shared_serialization_infrastructure (no serde derives on the domain event). Event type used as message key for partitioning. Event payload stored as message value. Metadata included in in-process headers for routing and filtering."
+example = "The relay passes the stored JSON payload as UTF-8 text. The adapter sends it unchanged and supplies event_id and event_type separately as message metadata."
 
 # Section 5: Validation Steps
 [[sections]]
@@ -72,10 +69,9 @@ type = "list"
 item_prefix = ""
 description = "Step-by-step validation process performed by this method. Use numbered list for clarity. Include both pre-operation validation (data format, business rules) and post-operation validation (service response, result verification). Explain what is validated and when."
 example = """
-1. Verify event is serializable
-2. Determine target topic from event type
-3. Create valid in-process record
-4. Await broker acknowledgment
+1. Check that the broker connection is available
+2. Verify that the broker acknowledged this event_id
+3. Treat an ambiguous response or timeout as unconfirmed
 """
 
 # Section 6: Side Effects
@@ -89,10 +85,8 @@ description = "All side effects including external service state changes, messag
 allow_none = true
 none_meaning = "None - read-only operation"
 example = """
-- Event published to in-process topic
-- Subscribers notified vian in-process consumers
-- Event persisted to in-process log (durable storage)
-- Monitoring metrics updated (the event runtime)
+- The broker routes accepted events to subscribers of event_type
+- The adapter logs technical failures through shared_observability_infrastructure
 """
 
 # Section 7: Technical Errors
@@ -104,9 +98,9 @@ type = "list"
 item_prefix = "- "
 description = "External service-specific and infrastructure errors that can occur during this operation and their technical implications. List all possible error conditions from the external service, network layer, and serialization layer. Include service-specific error codes or exceptions."
 example = """
-- shared_serialization_infrastructure::JsonError - Serialization failed
-- EventPublishError::MessageProduction - Publish failed
-- Timeout - Broker acknowledgment not received
+- Connection failure prevents sending the event
+- Broker rejection indicates the publish failed
+- Timeout leaves acceptance uncertain
 """
 
 # Section 8: Domain Errors
@@ -118,10 +112,8 @@ type = "list"
 item_prefix = "- "
 description = "Domain-level errors returned after translating from technical errors. List each domain error variant that this method can return and explain when it occurs. These are the errors exposed to the application layer."
 example = """
-- RepositoryError::Unavailable - The event could not be serialized, the broker rejected or failed
-  the publish, or hold was not confirmed in time; the technical cause is logged via
-  shared_observability_infrastructure, never carried in the variant
-- RepositoryError::Conflict - The broker reported a duplicate message id for an idempotent publish
+- RepositoryError::Unavailable - The broker was unreachable, rejected the event or failed to confirm acceptance
+- RepositoryError::Conflict - The broker confirmed prior acceptance of this event_id
 """
 
 # Section 9: Pre/Post Conditions
@@ -134,8 +126,8 @@ description = "State requirements and guarantees. 'Pre' describes what must be t
 sub_fields = ["Pre", "Post"]
 always_include = ["Pre", "Post"]
 example = """
-Pre: Event must be serializable, in-process must be available
-Post: Event delivered to in-process topic with broker acknowledgment"""
+Pre: event_id identifies an immutable outbox event with a registered event_type and encoded payload
+Post: The relay marks the row published on acknowledgement, including confirmed prior acceptance. Otherwise the row stays pending."""
 
 # Section 10: Performance
 [[sections]]
@@ -144,7 +136,7 @@ name = "Performance"
 required = true
 type = "text"
 description = "Computational complexity, network latency, and service impact. Use Big-O notation where applicable for algorithmic complexity. Describe the performance characteristics in terms of input size, network round-trips, and external service load. Explain any performance optimization strategies applied."
-example = "O(1) - single message publish. Network latency depends on broker distance and acknowledgment settings. Asynchronous operation prevents blocking. Automatic batching by library reduces overhead for high-throughput scenarios."
+example = "O(n) in the payload size plus one broker round trip. The adapter reuses the client and awaits acknowledgement asynchronously."
 
 # Section 11: Thread Safety
 [[sections]]
@@ -153,7 +145,7 @@ name = "Thread Safety"
 required = true
 type = "text"
 description = "Concurrency requirements and thread-safety guarantees. Explain whether this method is thread-safe, what isolation guarantees are provided by the external service, and how concurrent access is handled. Describe any locks, synchronization mechanisms, or service-level concurrency controls."
-example = "Thread-safe - FutureProducer handles concurrency. Multiple concurrent calls safely handled by client library. No shared mutable state. External service provides message ordering guarantees per partition."
+example = "The shared client supports concurrent sends. Each call tracks its own acknowledgement. Concurrent calls have no ordering guarantee."
 
 # Section 12: Retry Handling
 [[sections]]
@@ -164,7 +156,7 @@ type = "text"
 description = "Retry attempts and backoff strategy for this specific operation. Describe how many retries are attempted, what backoff strategy is used (exponential, linear, constant), which errors are retryable, and timeout configuration. Use 'None - fails fast on errors' if no retry logic."
 allow_none = true
 none_meaning = "None - fails fast on errors"
-example = "Automatic retries by librdin-process (3 retries with backoff). Exponential backoff (100ms, 200ms, 400ms). Idempotent producer prevents duplicates. Application-level retries not needed for transient failures."
+example = "An unconfirmed publish leaves the outbox row pending. The relay retries on a later tick with the original event_id, event_type and payload. Consumers deduplicate by event_id."
 
 # Section 13: Technical Standards
 [[sections]]
@@ -172,9 +164,9 @@ order = 13
 name = "Technical Standards"
 required = true
 type = "text"
-description = "External service standards, API specifications, or technical protocols applied in this method. Include service API versions, communication protocols (HTTP/2, gRPC, AMQP, in-process protocol), serialization standards, or architectural patterns followed. Use 'N/A' if no specific standards apply."
+description = "External service standards, API specifications, or technical protocols applied in this method. Include service API versions, communication protocols (HTTP/2, gRPC, AMQP), serialization standards, or architectural patterns followed. Use 'N/A' if no specific standards apply."
 allow_na = true
-example = "in-process at-least-once delivery semantics, in-process protocol 3.0+, JSON serialization standard"
+example = "Transactional outbox with at-least-once delivery and stable message ids."
 
 # Section 14: Parameters
 [[sections]]
@@ -185,8 +177,10 @@ type = "list"
 item_format = "`{param_name}`: {technical_significance}"
 description = "All parameters including self, with their technical significance explained. Describe the type, purpose, and how each parameter is used in the external service operation. Explain ownership semantics (borrowed vs owned) and why."
 example = """
-`&self`: Publisher instance with in-process producer
-`event`: Domain event to publish"""
+`&self`: Borrowed publisher with the shared broker client
+`event_id`: Original EventId passed by value and reused as the message id
+`event_type`: Borrowed &str used as the routing key
+`payload`: Borrowed &str containing the encoded event"""
 
 # Section 15: Returns
 [[sections]]
@@ -196,9 +190,9 @@ required = true
 type = "text"
 description = "Return value and its technical and business meaning. Explain what success looks like (Ok variant) and what the returned data represents. For Result types, describe both success and error paths."
 example = """
-`Ok(())`: Event successfully published
-`Err(RepositoryError)`: Publishing failed (the module's one technical-free port error; usually
-  Unavailable)"""
+`Ok(())`: The broker acknowledged this event
+`Err(RepositoryError::Conflict)`: The broker confirmed prior acceptance of the same event_id
+`Err(RepositoryError::Unavailable)`: The publish failed or acceptance remains uncertain"""
 
 # Section 16: Generics
 [[sections]]

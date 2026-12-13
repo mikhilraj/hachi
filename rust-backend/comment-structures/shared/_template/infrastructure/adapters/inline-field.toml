@@ -18,7 +18,7 @@ required = true
 type = "text"
 description = "What this field provides to the adapter. Explain what external system capability it enables and its role in adapter integration."
 validation = "min_length:20"
-example = "in-process producer client for publishing domain events to external event streaming platform. Enables asynchronous event propagation to downstream microservices for eventual consistency in distributed system architecture."
+example = "This shared broker client sends committed outbox events and returns the acknowledgement the relay needs before it can mark each row published."
 
 # Section 2: Field Type
 [[sections]]
@@ -28,7 +28,7 @@ required = true
 type = "text"
 description = "Rust type of this field. Explain client types, Arc wrapping, connection pooling, and why this type is chosen for adapter infrastructure."
 common_values = [
-    "Arc<FutureProducer> - in-process producer (rdin-process re-exported by its dependency-owner crate) for async event publishing, Arc for thread-safe sharing across adapter instances",
+    "Arc<BrokerClient> - shared handle to the thread-safe client supplied by the broker dependency's owner",
     "shared_http_infrastructure::reqwest::Client - HTTP client (reqwest only through the shared_http_infrastructure owner facade) with connection pooling and keep-alive for REST API calls",
     "Arc<Channel> - RabbitMQ AMQP channel (lapin re-exported by its dependency-owner crate) for message queue operations, Arc for shared channel access",
     "SecretString - API key or token with secure memory handling preventing accidental logging",
@@ -36,7 +36,7 @@ common_values = [
     "C: CircuitBreaker - generic circuit breaker for fail-fast behavior when external system degraded",
     "Option<M> where M: MetricsRecorder - optional generic observability for adapter operation tracking"
 ]
-example = "Arc<FutureProducer> - thread-safe in-process producer client (rdin-process re-exported by its dependency-owner crate, never imported directly) enabling concurrent event publishing from multiple application services. Arc enables sharing expensive producer instance (maintains connection pool, background threads) across adapter invocations without cloning. FutureProducer supports async/await integration via the tokio runtime reached through shared_async_infrastructure. Producer configured with librdin-process settings: acks=all for durability, retries=3 for transient failure handling, batch.size=16384 for throughput optimization."
+example = "The producer field holds an Arc<BrokerClient>. Here BrokerClient stands for the concrete Send + Sync client supplied by the shared infrastructure crate that owns the broker dependency. Cloning the Arc lets adapter instances reuse its connections."
 
 # Section 3: Field Data Source
 [[sections]]
@@ -54,7 +54,7 @@ name = "Field Initialization"
 required = true
 type = "text"
 description = "How and when this field is initialized. Explain construction, connection pooling, circuit breaker initialization, and readiness verification."
-example = "Initialized at application startup in infrastructure initialization phase: EventAdapter::new() constructs producer via FutureProducer::from_config(&client_config) with publisher endpoint, security protocol (SASL_SSL in prod), serialization config. Producer wrapped in Arc before storing in adapter struct. Retry policy initialized with exponential backoff config: initial_interval=100ms, max_interval=30s, max_retries=3, multiplier=2.0. Circuit breaker initialized in closed state: failure_threshold=5, timeout=60s, success_threshold=2. Health check at startup: producer.client().fetch_metadata(timeout=5s) verifies broker connectivity before application accepts traffic. Initialization failure modes: if broker unreachable, startup fails fast (no partial initialization), if authentication fails, returns ConfigurationError with sanitized message."
+example = "Bootstrap validates the endpoint and token, obtains the client from its owning infrastructure crate and passes the shared handle and timeout to EventPublisherAdapter::new. A broker outage leaves committed events pending for the relay."
 
 # Section 5: Usage Context
 [[sections]]
@@ -63,7 +63,7 @@ name = "Usage Context"
 required = true
 type = "text"
 description = "Which adapter methods use this field and in what execution flow. Explain integration patterns, error handling, and retry logic."
-example = "Used in publish_event() method implementing EventPublisher trait for domain event publishing. Execution flow: (1) adapter serializes domain event to JSON/Avro bytes, (2) adapter constructs in-process FutureRecord with topic (loan-events), key (loan_id), value (serialized event), headers (trace_id, event_type), (3) circuit breaker checks state - if open, returns CircuitBreakerOpenError immediately (fail-fast), (4) adapter invokes self.producer.send().await with timeout, (5) retry policy handles transient errors (BrokerNotAvailable, LeaderNotAvailable) with exponential backoff, (6) adapter records metrics (publish_duration, success/failure count), (7) on success, adapter logs event_id + partition + offset for traceability. Permanent failures (SerializationError, TopicNotFound) not retried - returned immediately to caller. Used by application services after aggregate persistence for event-driven architecture."
+example = "For each committed outbox row the relay calls EventPublisherPort::publish(event_id, event_type, payload). The adapter uses the producer to send the stored payload unchanged, with event_id as the message id and event_type as the routing key. It waits for the broker's acknowledgement."
 
 # Section 6: Configuration Source
 [[sections]]
@@ -78,7 +78,7 @@ common_values = [
     "A credential arrives in its own {PROJECT}_* environment key and is wrapped in SecretString at construction, never read from a file",
     "Use a named constant for fixed values and an environment key for deployment settings"
 ]
-example = "Configuration comes from the environment only (constants-placement.toml [environment_keys]). ENV_PUBLISHER_ENDPOINT and ENV_PUBLISHER_TOKEN supply the required endpoint and credential. The optional ENV_PUBLISHER_RETRIES, ENV_PUBLISHER_TIMEOUT_MS, ENV_PUBLISHER_BATCH_SIZE and ENV_PUBLISHER_COMPRESSION settings have matching DEFAULT_{NAME} fallbacks. A test can pass a fake directly."
+example = "Bootstrap reads the broker endpoint and token through ENV_PUBLISHER_ENDPOINT and ENV_PUBLISHER_TOKEN. If {PROJECT}_PUBLISHER_TIMEOUT_MS is absent, the configuration uses DEFAULT_PUBLISHER_TIMEOUT_MS beside ENV_PUBLISHER_TIMEOUT_MS in constants/."
 
 # Section 7: External System Integration
 [[sections]]
@@ -87,7 +87,7 @@ name = "External System Integration"
 required = true
 type = "text"
 description = "How this field integrates with external systems. Explain protocols, authentication, service discovery, and SLA handling."
-example = "Integrates with Apache in-process cluster (3 brokers in prod) via librdin-process native client bindings. Protocol: in-process binary protocol over TCP with SASL_SSL (SCRAM-SHA-256) authentication in prod, plaintext in dev. Service discovery: publisher endpoint from configuration resolve to broker IPs, producer fetches cluster metadata (topic partitions, leader replicas) after connection, metadata refreshed every 5 minutes. Message delivery: producer sends to topic partition based on key hash (loan_id ensures ordering per loan), waits for acks from all in-sync replicas before confirming success (acks=all). SLA handling: in-process cluster SLA 99.9% availability, adapter handles downtime via circuit breaker (opens after 5 consecutive failures, returns cached errors for 60s), retry policy handles transient network issues. Adapter monitors broker health via periodic metadata fetches, logs broker failover events for incident investigation."
+example = "The client connects to the configured broker endpoint over TLS and authenticates with the publisher token. The adapter applies a timeout to each send. If acknowledgement is uncertain, the relay retains the row for another attempt."
 
 # Section 8: Thread Safety
 [[sections]]
@@ -97,11 +97,11 @@ required = true
 type = "text"
 description = "Thread safety guarantees for this field. Explain if it can be safely used concurrently from multiple adapter invocations."
 common_values = [
-    "Thread-safe via Arc - producer maintains internal connection pool and background threads, concurrent publish operations safe",
+    "Thread-safe client implementing Send + Sync, shared through Arc across concurrent calls",
     "Thread-safe - HTTP client uses connection pooling with synchronized access",
     "Thread-safe via Arc<RwLock<T>> - circuit breaker state synchronized for concurrent access"
 ]
-example = "Thread-safe via Arc - in-process producer maintains internal thread-safe state (connection pool, send queue, background I/O threads) enabling concurrent publish_event() calls from multiple application services. Producer implements Send + Sync, concurrent sends queued in producer's internal buffer (queue.buffering.max.messages=100000), background thread delivers batches to brokers. Arc enables sharing producer across adapter instances without cloning expensive resources. Circuit breaker uses Arc<RwLock<CircuitBreakerState>> for synchronized state transitions (closed -> open -> half-open) across concurrent threads - write lock for state changes, read lock for state checks. Retry policy stateless (no shared mutable state) - each invocation operates independently. Producer's internal locking ensures message ordering guarantees preserved when concurrent threads publish to same partition."
+example = "The client supports concurrent sends and the Arc shares ownership across adapter instances. Each call tracks its own event_id and acknowledgement. Only the events within a single publish_batch call have a guaranteed order."
 
 # Section 9: Testing Support
 [[sections]]
@@ -110,7 +110,7 @@ name = "Testing Support"
 required = true
 type = "text"
 description = "How this field is mocked or stubbed in adapter tests. Explain test doubles, verification strategies, and integration testing patterns."
-example = "Mocked via MockEventPublisher implementing same interface as FutureProducer using mockall crate: mock.expect_send().times(1).with(predicate::eq(expected_record)).returning(|_| Ok((partition, offset))). Unit tests verify adapter logic: (1) test_successful_publish() - mock returns Ok(), verifies adapter serializes event correctly, constructs proper FutureRecord with topic/key/value/headers, (2) test_transient_failure_retry() - mock returns Err(BrokerNotAvailable) then Ok(), verifies retry policy invokes send() twice with backoff, (3) test_circuit_breaker_opens() - mock returns errors, verifies circuit breaker opens after threshold failures, subsequent calls fail fast without invoking producer. Integration tests: embedded in-process publisher (testcontainers) for end-to-end publish/consume verification without mocking, validates serialization, partitioning, headers. Property tests: adapter never loses events (at-least-once delivery), adapter respects timeout (never hangs indefinitely). Mock verification: assert send() called with correct topic, verify circuit breaker state transitions, verify metrics recorded."
+example = "Simulate a lost acknowledgement after the broker accepts an event. Verify that the relay leaves the row pending, retries with the same message id, routing key and payload, then marks the row published when the broker confirms prior acceptance. Also test rejection and a normal acknowledgement."
 
 # Section 10: Error Handling
 [[sections]]
@@ -119,7 +119,7 @@ name = "Error Handling"
 required = true
 type = "text"
 description = "How adapter processes errors from this field. Explain error classification, retry decisions, circuit breaker integration, and error propagation."
-example = "Errors from in-process producer classified by retriability: (1) Transient errors (BrokerNotAvailable, LeaderNotAvailable, NetworkException) - handled by retry policy with exponential backoff (100ms -> 200ms -> 400ms, max 3 retries), if retries exhausted, circuit breaker increments failure counter and propagates AdapterError::PublishFailed(retries_exhausted), (2) Permanent errors (TopicNotFound, SerializationError, MessageTooLarge) - failed immediately without retry, returned as AdapterError::InvalidEvent with error context for caller correction, (3) Timeout errors - returned as AdapterError::OperationTimeout after configured timeout (5s), increments circuit breaker failure counter. Circuit breaker logic: 5 consecutive failures (any error type) transitions to open state, open state returns AdapterError::CircuitBreakerOpen for 60s without invoking producer (fail-fast), after timeout transitions to half-open, next success closes circuit. Error enrichment: adapter wraps producer errors with context (event_id, topic, partition, retry_attempt) for debugging. Critical errors logged with trace_id for distributed tracing correlation. Metrics recorded per error type for alerting (alert if publish_failure_rate > 1% over 5min)."
+example = "A connection failure, rejection or timeout returns RepositoryError::Unavailable. Only confirmed prior acceptance of the same event_id returns RepositoryError::Conflict. The relay treats that result and Ok(()) as acknowledgements. Infrastructure logs technical causes through shared_observability_infrastructure without exposing credentials or payloads."
 
 # Section 11: Performance Considerations
 [[sections]]
@@ -130,7 +130,7 @@ type = "text"
 allow_none = true
 none_meaning = "No specific performance concerns - standard adapter operation patterns"
 description = "Performance implications of using this field in adapter operations. Explain latency, batching, connection pooling, throughput optimization, and monitoring."
-example = "in-process producer optimized for high throughput and low latency: (1) Batching - producer accumulates messages up to batch.size=16384 bytes or linger.ms=5ms before sending batch to broker, reduces per-message latency from ~50ms (individual sends) to ~10ms (batched), throughput improves from 200 msg/s to 5000 msg/s, (2) Connection pooling - producer maintains persistent TCP connections to brokers (no connection overhead per send), compression enabled (gzip) reducing network transfer from ~1KB to ~300 bytes per event (70% reduction), (3) Async sending - adapter uses producer.send().await for non-blocking I/O, doesn't block application thread during broker acknowledgment wait, enables concurrent event publishing from multiple services. Latency breakdown: serialization ~1ms, producer queue ~0.5ms, network + broker write ~8ms, total p95 latency ~12ms. Optimization: adapter pre-serializes events in parallel before producer.send() reducing critical path latency. Monitoring: adapter records histogram of publish_duration_ms for p50/p95/p99 tracking, alerts on p99 > 50ms indicating broker performance degradation or network issues."
+example = "The adapter reuses the producer across relay ticks and avoids encoding the payload a second time. The relay reads bounded batches and counts published and failed rows. Broker response time affects relay throughput while requests complete independently."
 
 # Section 12: Lifecycle and Initialization
 [[sections]]
@@ -144,7 +144,7 @@ common_values = [
     "Lazy initialization on first adapter operation with connection pooling",
     "Per-request scope with connection acquisition from pool and release after operation"
 ]
-example = "Bootstrap calls from_env to load the publisher's {PROJECT}_{NAME} environment variables through ENV_{NAME} constants. It validates required settings and uses named defaults for optional timeouts and batch sizes. The adapter shares the producer across relay ticks. On shutdown it flushes pending sends and releases connections. The outbox retains any unconfirmed events for retry."
+example = "Bootstrap calls from_env to load the publisher's {PROJECT}_{NAME} environment variables through ENV_{NAME} constants. It validates required settings and uses named defaults for the optional timeout. The adapter shares the producer across relay ticks. On shutdown it flushes pending sends and releases connections. The outbox retains any unconfirmed events for retry."
 
 # Stakeholder Metadata Sections
 

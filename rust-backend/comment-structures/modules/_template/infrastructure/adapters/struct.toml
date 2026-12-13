@@ -16,9 +16,9 @@ order = 1
 name = "Description"
 required = true
 type = "text"
-description = "Comprehensive explanation of what this adapter implements, its purpose, and the external service it integrates with. Include: (1) what domain technical contract trait this implements, (2) the specific external service or system integrated (in-process publisher, FinePaymentProviderAdapter, SendGrid, etc.), (3) the purpose and scope of this integration, (4) key architectural decisions about integration strategy, and (5) overall approach to external service communication. Should explain both technical implementation details and connection to domain layer. Minimum 60 words to ensure comprehensive coverage."
+description = "Comprehensive explanation of what this adapter implements, its purpose, and the external service it integrates with. Include: (1) what domain technical contract trait this implements, (2) the specific external service or system integrated (message broker, FinePaymentProviderAdapter, SendGrid, etc.), (3) the purpose and scope of this integration, (4) key architectural decisions about integration strategy, and (5) overall approach to external service communication. Should explain both technical implementation details and connection to domain layer. Minimum 60 words to ensure comprehensive coverage."
 validation = "min_length:60"
-example = "in-process implementation of the EventPublisher technical contract. Provides reliable asynchronous event publishing events topics with at-least-once delivery guarantees, serialization to JSON, and automatic retry for transient failures. Uses rdin-process library for async operations with connection pooling and batching optimizations. Translates domain events to in-process messages with proper topic routing, handles broker communication errors, and ensures delivery confirmation for production event-driven architectures."
+example = "EventPublisherAdapter implements EventPublisherPort for the lending module. It shares a broker client across calls from the outbox relay and sends each committed payload unchanged. The original event_id identifies the message on every attempt, and event_type routes it to subscribers. The adapter waits for acknowledgement so the relay can mark accepted rows and retry unconfirmed events after a timeout or restart."
 
 # Section 2: Implements
 [[sections]]
@@ -27,7 +27,7 @@ name = "Implements"
 required = true
 type = "text"
 description = "The domain technical contract trait this struct implements, including the full path to the trait definition in the domain layer. Specify which domain/interfaces/technical_contracts trait is being implemented and any additional infrastructure traits."
-example = "EventPublisher trait from domain/interfaces/technical_contracts/"
+example = "lending_domain::interfaces::technical_contracts::EventPublisherPort"
 
 # Section 3: Technical Details
 [[sections]]
@@ -35,17 +35,16 @@ order = 3
 name = "Technical Details"
 required = true
 type = "structured"
-description = "Technical details about the external service, API integration, and communication approach. 'Message Broker' or 'External Service' specifies the book type and version. 'Client Library' describes the SDK or library used. 'Serialization' explains data format. 'Delivery Guarantee' or 'API Version' describes reliability or API details. 'Authentication' explains authentication method. 'Compression' or other optimizations."
+description = "Technical details about the external service, API integration, and communication approach. 'External Service' specifies the service type and version. 'Client Library' describes the SDK or library used. 'Serialization' explains data format. 'Delivery Guarantee' or 'API Version' describes reliability or API details. 'Authentication' explains authentication method. 'Compression' or other optimizations."
 sub_fields = ["External Service", "Client Library", "Serialization", "Authentication"]
 always_include = ["External Service", "Client Library", "Serialization"]
 optional_fields = ["Delivery Guarantee", "Partitioning", "Compression", "API Version", "SDK Version"]
 example = """
-Message Broker: Apache in-process 3.0+
-Client Library: rdin-process (librdin-process wrapper) via its dependency-owner crate
-Serialization: JSON (shared_serialization_infrastructure)
-Delivery Guarantee: At-least-once delivery semantics
-Partitioning: Round-robin partitioning by default
-Compression: Snappy compression for reduced network usage"""
+External Service: Message broker
+Client Library: Broker client supplied by its shared infrastructure crate
+Serialization: JSON text from the outbox, forwarded unchanged
+Authentication: Publisher token over TLS
+Delivery Guarantee: At least once, with consumer deduplication by event_id"""
 
 # Section 4: Integration Approach
 [[sections]]
@@ -56,12 +55,9 @@ type = "list"
 item_prefix = "- "
 description = "Explanation of how this adapter connects and communicates with the external service. Describe the communication pattern (async/sync, request/response, pub/sub), how connections are managed, how data is sent/received, and any service-specific integration patterns used."
 example = """
-- Asynchronous publishing using FutureProducer
-- Events serialized to JSON before publishing
-- Topic routing based on event type
-- Idempotent producer for duplicate prevention
-- Acks=all for strong durability guarantees
-- Automatic batching for throughput optimization
+- Reuse the configured client for asynchronous sends
+- Set the message id to event_id and the routing key to event_type
+- Wait for broker confirmation before reporting acceptance to the relay
 """
 
 # Section 5: Performance Considerations
@@ -75,12 +71,10 @@ sub_fields = ["Connection pooling", "Batching", "Timeout", "Throughput"]
 always_include = ["Connection pooling", "Timeout"]
 optional_fields = ["Batching", "Compression", "Async publishing", "Rate limiting", "Caching"]
 example = """
-Connection pooling: Single producer instance reused
-Batching: librdin-process batches messages automatically (default: 100ms linger)
-Compression: Snappy compression reduces bandwidth
-Async publishing: Non-blocking operations
-Timeout: 30 seconds default timeout for produce operations
-Throughput: Optimized for high-throughput scenarios (10k+ msgs/sec)"""
+Connection pooling: Reuse the shared client's connections across relay ticks
+Batching: The relay reads bounded batches and calls publish once per row
+Timeout: Apply the configured deadline to each acknowledgement
+Throughput: Track confirmed and failed publishes per tick"""
 
 # Section 6: Error Handling
 [[sections]]
@@ -91,11 +85,8 @@ type = "list"
 item_format = "{external_error} mapped to {domain_error}"
 description = "Explanation of how external service errors are translated to domain errors. Describe the error mapping strategy, which external service errors map to which domain errors, and how error context is preserved. Include details about network errors, timeout handling, and service-specific error scenarios."
 example = """
-- Network errors mapped to RepositoryError::Unavailable
-- Serialization errors mapped to RepositoryError::Unavailable
-- Timeout errors mapped to RepositoryError::Unavailable
-- Broker errors mapped to RepositoryError::Unavailable (duplicate message id →
-  RepositoryError::Conflict)
+- Connection failure, rejection or uncertain acceptance mapped to RepositoryError::Unavailable
+- Confirmed prior acceptance of the same event_id mapped to RepositoryError::Conflict
 - Technical detail logged via shared_observability_infrastructure, never carried in the variant
 """
 
@@ -108,8 +99,8 @@ type = "text"
 description = "High-level overview of the struct's fields describing their technical significance. Explain what infrastructure components are held (clients, producers, consumers, configurations) and why each is necessary for adapter operations. Note that each individual field must also have its own detailed inline /// comment above the field declaration."
 note = "Each field must also have inline /// comment"
 example = """
-`producer`: in-process FutureProducer for asynchronous message publishing
-`default_timeout_ms`: Default timeout in milliseconds for publish operations (30000ms)"""
+`producer`: Shared broker client for asynchronous publication
+`default_timeout_ms`: Configured time limit in milliseconds for acknowledgement"""
 
 # Section 8: Methods
 [[sections]]
@@ -120,9 +111,9 @@ type = "list"
 item_format = "`{method_name}`: {what_it_accomplishes}"
 description = "Complete list of public methods including trait-required methods and any additional adapter-specific methods. Describe what each method does from a technical perspective, focusing on external service operations and integration aspects."
 example = """
-`new`: Creates new adapter with in-process publisher configuration
-`publish`: Publishes single event to appropriate in-process topic (trait method)
-`publish_batch`: Publishes multiple events atomically (trait method)
+`new`: Stores the configured client and timeout
+`publish`: Sends one encoded event and awaits broker confirmation
+`publish_batch`: Sends events in order, atomically when the broker supports transactions
 """
 
 # Section 9: Generics

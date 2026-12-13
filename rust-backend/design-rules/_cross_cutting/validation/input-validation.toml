@@ -532,25 +532,26 @@ pub struct CreateLoanRequest(pub shared_api_presentation::requests::CreateLoanRe
 [integration_with_handlers]
 
 validate_before_domain = """
-Validate in handler before calling domain:
+Pre-persistence excerpt from CreateLoanHandler::handle in application/orchestration/handlers.toml.
+Recover an existing result before validating a new loan.
 
-pub async fn handle(&self, cmd: CreateLoanCommand) -> Result<LoanId, ApplicationError> {
-    // 1. Input validation (application layer) - ValidationError -> ApplicationError::Validation
-    CreateLoanValidator::validate(&cmd)?;
-
-    // 2. Domain logic (will do its own business rule validation) - LoanError ->
-    // ApplicationError::Loan
-    let items = LoanItemMapper::new().to_domain(&self.ids, cmd.book_id, &cmd.items)?;
-    let id = LoanId::from_bytes(self.ids.new_id());
-    let loan = Loan::new(id, cmd.owner_id, items, cmd.note.clone(), self.clock.now())?;
-
-    // 3. Persist - RepositoryError -> ApplicationError::Repository (L-138 owner-scoped)
-    self.loans.save(cmd.owner_id, &loan).await?;
-
-    Ok(loan.id())
+if let Some(id) = command.claim.committed_resource_id {
+    return Ok(LoanId::from_bytes(id));
 }
 
-✅ Input validated first
+// Validate input before mapping items or minting ids.
+CreateLoanValidator::validate(&command)?;
+let items = self
+    .item_mapper
+    .to_domain(&self.id_factory, command.book_id, &command.items)?;
+let loan_id = LoanId::from_bytes(self.id_factory.new_id());
+let now = self.clock.now();
+let loan = Loan::new(loan_id, command.owner_id, items, command.note, now)?;
+
+The full handler then encodes LoanCreated and calls LoanUnitOfWork::save_loan_with_events
+to commit the owner's loan, the claim result and the outbox record together.
+
+✅ New input validated before domain construction
 ✅ Domain validates business rules
 ✅ Clear separation of concerns
 """
@@ -609,7 +610,9 @@ mod tests {
             note: Some("x".repeat(MAX_NOTE_LENGTH + 1)), // ← Error 2
         });
 
-        let errors = request.into_command(owner_id, CLAIM).unwrap_err();
+        let Err(errors) = request.into_command(owner_id, CLAIM) else {
+            panic!("expected the invalid book id and long note to be rejected");
+        };
 
         let fields: Vec<&str> = errors.iter().map(|e| e.field.as_str()).collect();
         assert_eq!(fields, ["book_id", "note"]);

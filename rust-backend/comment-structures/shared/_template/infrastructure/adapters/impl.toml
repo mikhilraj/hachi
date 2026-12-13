@@ -18,7 +18,7 @@ required = true
 type = "text"
 description = "Comprehensive explanation of what this implementation provides and its technical approach. Include: (1) what this impl block provides (trait implementation, inherent methods, or both), (2) the overall technical strategy for external service integration, (3) key implementation decisions and patterns used, and (4) how this implementation fulfills the domain technical contract. Minimum 50 words to ensure comprehensive coverage."
 validation = "min_length:50"
-example = "Implementation of EventPublisher trait for in-process publisher. Provides asynchronous event publishing with JSON serialization, automatic retries, and strong delivery guarantees for production event-driven architectures. Uses rdin-process through its shared capability infrastructure crate (crates/shared/{capability}/infrastructure; never imported directly) for async operations with connection pooling and batching optimizations. Translates domain events to in-process messages, handles topic routing, and ensures reliable delivery with broker acknowledgment."
+example = "EventPublisherAdapter implements EventPublisherPort using the broker client supplied by its shared infrastructure crate. Each call sends the original outbox payload under event_type and uses event_id as the message id. The adapter waits for broker acceptance and distinguishes confirmed duplicates from uncertain outcomes so the relay can retry pending rows safely."
 
 # Section 2: External Operations
 [[sections]]
@@ -29,11 +29,9 @@ type = "list"
 item_prefix = "- "
 description = "Overview of external service calls and integration patterns used in this implementation. List the types of API operations, service calls, message passing, or external system interactions performed. Describe the communication pattern and overall approach to external service interaction."
 example = """
-- in-process produce operations for event publishing
-- Topic resolution based on event type
-- Asynchronous send with future-based acknowledgment
-- Automatic retry by librdin-process for transient failures
-- Message batching and compression by the event runtime
+- Send the encoded payload asynchronously with event_type as the routing key
+- Await broker acknowledgement for the stored event_id
+- Publish batches in input order, using a transaction when the broker supports one
 """
 
 # Section 3: Serialization Strategy
@@ -43,7 +41,7 @@ name = "Serialization Strategy"
 required = true
 type = "text"
 description = "Explanation of how domain models are serialized for external service consumption. Describe the serialization format (JSON, Protobuf, Avro, etc.), how domain types are converted, what metadata is included, and any schema versioning or compatibility considerations."
-example = "Domain events (which carry no serde derives) are mapped to event DTOs and serialized to JSON via shared_serialization_infrastructure. Event metadata included in in-process message headers. Event type stored as message key for partitioning. Timestamp added automatically by in-process publisher. Schema versioning via event type field for backward compatibility."
+example = "The relay passes the JSON text that the infrastructure serializer encoded before commit. The publisher forwards that text unchanged. It takes the routing key from event_type and the message id from event_id, without reading fields from the payload."
 
 # Section 4: Authentication
 [[sections]]
@@ -54,7 +52,7 @@ type = "text"
 description = "Explanation of how API credentials and authentication are managed and used. Describe the authentication method (API keys, OAuth, SASL, certificates), how credentials are loaded and stored, and any encryption or security measures for data in transit. Use 'None - no authentication required' if service doesn't require authentication."
 allow_none = true
 none_meaning = "None - no authentication required"
-example = "SASL/PLAIN authentication if enabled. SSL/TLS encryption for data in transit. Credentials loaded from environment variables. ACL-based topic authorization for access control."
+example = "The client authenticates over TLS with the configured publisher token. Bootstrap reads {PROJECT}_PUBLISHER_TOKEN through ENV_PUBLISHER_TOKEN and keeps the token out of logs and message payloads."
 
 # Section 5: Error Translation
 [[sections]]
@@ -65,13 +63,9 @@ type = "list"
 item_format = "{external_error} → {domain_error}"
 description = "Mapping of external service errors to domain errors. List each external service error type and what domain error it translates to, including context preservation and error message handling. Show clear mapping from technical to domain errors."
 example = """
-- EventPublishError::MessageProduction → RepositoryError::Unavailable (cause logged via
-  shared_observability_infrastructure)
-- shared_serialization_infrastructure::JsonError → RepositoryError::Unavailable (cause logged via
-  shared_observability_infrastructure)
-- EventPublishError::ClientCreation → RepositoryError::Unavailable
-- Timeout errors → RepositoryError::Unavailable
-- Duplicate message id on an idempotent publish → RepositoryError::Conflict
+- Connection failure, rejection, timeout or unconfirmed acceptance → RepositoryError::Unavailable
+- Confirmed prior acceptance of the same event_id → RepositoryError::Conflict
+- Confirmed prior acceptance of every event_id in a batch → RepositoryError::Conflict
 """
 
 # Section 6: Retry Logic
@@ -83,7 +77,7 @@ type = "text"
 description = "Explanation of retry strategy for transient failures. Describe retry attempts, backoff strategy, which errors are retryable, timeout configuration, and whether retries are handled by the library or application. Use 'None - no retry logic' if retries are not implemented."
 allow_none = true
 none_meaning = "None - no retry logic"
-example = "librdin-process handles retries automatically (default: 3 retries). Exponential backoff between retries (default: 100ms, 200ms, 400ms). Idempotent producer prevents duplicates during retries. Application-level retries not needed for transient failures handled by library."
+example = "The relay retries unconfirmed rows on a later tick with the same event_id, event_type and payload. A timeout may follow a successful send. If the broker confirms prior acceptance of that event_id, the relay marks the row published. Consumers deduplicate by event_id."
 
 # Section 7: Performance Optimizations
 [[sections]]
@@ -94,11 +88,9 @@ type = "list"
 item_prefix = "- "
 description = "List of specific performance optimizations applied in this implementation. Include connection pooling, request batching, caching strategies, compression, asynchronous operations, and any service-specific performance features utilized."
 example = """
-- Single producer instance shared across calls
-- Message batching reduces network round-trips
-- Snappy compression reduces message size
-- Asynchronous publishing prevents blocking
-- Connection pooling managed by the event runtime
+- Reuse the client across relay ticks
+- Forward the encoded payload without parsing it again
+- Return Ok(()) for an empty batch without contacting the broker
 """
 
 # Section 8: Methods Overview
@@ -110,9 +102,9 @@ type = "list"
 item_format = "`{method_name}`: {external_operation_summary}"
 description = "Summary of implemented methods focusing on their external service operations and integration approach. Describe what external operations each method performs and key technical aspects of the integration."
 example = """
-`new`: Initializes in-process producer with broker configuration
-`publish`: Serializes event to JSON and publishes to topic
-`publish_batch`: Publishes multiple events with transaction support
+`new`: Takes the configured broker client and acknowledgement timeout
+`publish`: Sends one encoded event and awaits confirmation
+`publish_batch`: Preserves input order and publishes atomically when the broker supports it
 """
 
 # Section 9: Generics

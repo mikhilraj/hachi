@@ -16,9 +16,9 @@ order = 1
 name = "Purpose"
 required = true
 type = "text"
-description = "Comprehensive explanation of this module's purpose within the infrastructure layer. Include: (1) what domain technical contract interfaces this module implements, (2) what external service or system is integrated (in-process publisher, FinePaymentProviderAdapter, SendGrid, etc.), (3) the scope and responsibilities of this module, (4) how it fits into the overall integration architecture, and (5) key architectural decisions. Minimum 60 words to ensure comprehensive coverage."
+description = "Comprehensive explanation of this module's purpose within the infrastructure layer. Include: (1) what domain technical contract interfaces this module implements, (2) what external service or system is integrated (message broker, FinePaymentProviderAdapter, SendGrid, etc.), (3) the scope and responsibilities of this module, (4) how it fits into the overall integration architecture, and (5) key architectural decisions. Minimum 60 words to ensure comprehensive coverage."
 validation = "min_length:60"
-example = "in-process adapter implementations for event publishing in the Loan bounded context. Implements EventPublisher technical contract from domain/interfaces/technical_contracts/ with concrete in-process integration mechanisms. Provides reliable asynchronous event publishing with at-least-once delivery guarantees, JSON serialization, and automatic retry for transient failures. Handles message routing, broker communication, error translation, and performance optimization. Central module for all event publishing operations integrating with Apache in-process message broker."
+example = "The lending module's EventPublisherAdapter implements EventPublisherPort for the outbox relay. The relay reads committed events in bounded batches and calls publish for each row. The adapter sends the stored payload unchanged through the broker client's dependency owner, uses event_type for routing and preserves event_id on every attempt. The relay marks only acknowledged rows as published. Delivery is at least once, so consumers deduplicate by event_id."
 
 # Section 2: External Service
 [[sections]]
@@ -26,16 +26,16 @@ order = 2
 name = "External Service"
 required = true
 type = "structured"
-description = "Details about the external service or system integrated by this module. 'Type' specifies the book type and version. 'Client Library' describes the SDK or library used. 'Protocol' describes communication protocol. 'Authentication' explains authentication method. 'Features' lists key service features utilized."
+description = "Details about the external service or system integrated by this module. 'Type' specifies the service type and version. 'Client Library' describes the SDK or library used. 'Protocol' describes communication protocol. 'Authentication' explains authentication method. 'Features' lists key service features utilized."
 sub_fields = ["Type", "Client Library", "Protocol", "Authentication"]
 always_include = ["Type", "Client Library", "Protocol"]
 optional_fields = ["Features", "API Version", "SDK Version", "Deployment", "Endpoints"]
 example = """
-Type: in-process event publisher (no broker)
-Client Library: rdin-process 0.29+ (librdin-process wrapper)
-Protocol: in-process protocol with binary encoding
-Authentication: SASL/PLAIN with SSL/TLS encryption
-Features: At-least-once delivery, partitioning, compression, idempotence"""
+Type: Message broker
+Client Library: Broker client supplied by its shared infrastructure crate
+Protocol: Asynchronous publish with broker acknowledgement over TLS
+Authentication: Publisher token from configuration
+Features: Routing by event_type and duplicate detection by event_id"""
 
 # Section 3: Implements
 [[sections]]
@@ -46,10 +46,7 @@ type = "list"
 item_prefix = "- "
 description = "List of domain technical contract traits implemented by structs in this module. Include the full path to each trait in the domain layer and which struct implements it."
 example = """
-- EventPublisher (domain/interfaces/technical_contracts/) - implemented by the in-process
-  EventPublisher
-- EventBatchPublisher (domain/interfaces/technical_contracts/) - implemented by the in-process
-  EventPublisher
+- EventPublisherAdapter implements lending_domain::interfaces::technical_contracts::EventPublisherPort
 """
 
 # Section 4: Integration Approach
@@ -59,7 +56,7 @@ name = "Integration Approach"
 required = true
 type = "text"
 description = "Overview of the integration strategy and communication pattern used across this module. Explain how adapters connect to external service, communication pattern (async/sync, pub/sub, request/response), connection management, and overall approach to service integration."
-example = "Asynchronous event publishing using the in-process publisher. Events serialized to JSON and published to topic-based routing. Connection pooling with single producer instance for efficiency. Idempotent producer prevents duplicates. At-least-once delivery with broker acknowledgment. Automatic batching and compression for high throughput. Topic routing based on event type for subscriber filtering."
+example = "The adapter reuses one broker client across relay ticks. Each asynchronous publish waits for confirmation of the original event_id. If the relay stops after acceptance but before marking a row, it resends the same event_id on restart. Confirmation of prior acceptance completes that row."
 
 # Section 5: Contents
 [[sections]]
@@ -70,10 +67,8 @@ type = "list"
 item_prefix = "- "
 description = "List of adapter implementations and supporting modules in this module. Describe what each provides and its purpose."
 example = """
-- event_publisher.rs - Main adapter for event publishing events
-- event_consumer_adapter.rs - Adapter for consuming events from in-process topics
-- event_admin_adapter.rs - Administrative operations (topic creation, configuration)
-- constants/ - in-process topics, configuration values, and service constants
+- event_publisher_adapter.rs - Publishes encoded events and translates broker responses
+- mod.rs - Exports EventPublisherAdapter for the relay
 """
 
 # Section 6: Performance Considerations
@@ -85,12 +80,10 @@ type = "list"
 item_prefix = "- "
 description = "Module-wide performance considerations and optimization strategies. Include connection management, batching, compression, caching, timeout configuration, and throughput optimization approaches used across adapter implementations."
 example = """
-- Connection pooling with single producer instance reduces overhead
-- Automatic message batching reduces network round-trips (100ms linger)
-- Snappy compression reduces bandwidth and storage
-- Asynchronous publishing prevents blocking application code
-- Configurable timeouts prevent indefinite waiting (default: 30s)
-- High-throughput optimization for 10k+ messages/second
+- Reuse the broker connection across publish calls
+- Bound the number of rows read on each relay tick
+- Apply the configured timeout while waiting for each acknowledgement
+- Keep broker latency out of the request path
 """
 
 # Section 7: Error Handling
@@ -100,7 +93,7 @@ name = "Error Handling"
 required = true
 type = "text"
 description = "Module-wide error handling strategy. Explain how external service errors are translated to domain errors, what error context is preserved, and how transient vs permanent errors are distinguished. Describe retry strategies and error propagation patterns."
-example = "All publish-specific errors (EventPublishError) are translated to the module's one technical-free port error before returning to the application layer: network, serialization and timeout failures become RepositoryError::Unavailable, a duplicate idempotent publish becomes RepositoryError::Conflict. The technical cause is logged via shared_observability_infrastructure, never wrapped into the error. Transient errors handled automatically by librdin-process retries. Permanent errors fail fast with detailed error information."
+example = "Only confirmed prior acceptance of the same event_id maps to RepositoryError::Conflict. The relay treats it and Ok(()) as acknowledgements. Rejection, connection failure or uncertain acceptance maps to RepositoryError::Unavailable and leaves the row pending for retry. The adapter logs the technical cause through shared_observability_infrastructure without exposing it through the port."
 
 # Section 8: Serialization Strategy
 [[sections]]
@@ -109,7 +102,7 @@ name = "Serialization Strategy"
 required = true
 type = "text"
 description = "Overview of serialization approach across this module. Describe what format is used (JSON, Protobuf, Avro, etc.), how domain models are converted to external format, schema versioning strategy, and any compatibility considerations."
-example = "Domain events mapped to event DTOs and serialized to JSON via shared_serialization_infrastructure (the domain events themselves carry no serde derives) for human-readable format and widespread compatibility. Event type field provides schema versioning. Event metadata stored in in-process message headers. Message key derived from event type for consistent partitioning. Backward compatibility maintained through optional fields and schema evolution best practices."
+example = "The infrastructure serializer encodes the event DTO as JSON through shared_serialization_infrastructure before the transaction commits. The relay reads the stored payload as UTF-8 text. The adapter sends it unchanged and sets the message id and routing key from event_id and event_type."
 
 # Section 9: Authentication & Security
 [[sections]]
@@ -129,7 +122,7 @@ name = "Thread Safety"
 required = true
 type = "text"
 description = "Thread safety guarantees provided by adapters in this module. Explain how concurrent access is handled, what synchronization mechanisms are used, and any thread-safety constraints."
-example = "All adapter implementations are thread-safe. in-process producer client handles concurrent access internally with thread-safe operations. No shared mutable state between method calls. Adapter instances can be safely shared across threads using Arc or cloning. External service provides message ordering guarantees per partition."
+example = "EventPublisherPort requires Send + Sync. The adapter shares a thread-safe client and keeps each acknowledgement local to its call. A single publish_batch preserves input order. Concurrent calls have no ordering guarantee."
 
 # Section 11: Dependencies
 [[sections]]
@@ -140,13 +133,9 @@ type = "list"
 item_prefix = "- "
 description = "External dependencies required by this module including client libraries, serialization libraries, async runtimes, and any service-specific dependencies."
 example = """
-- rdin-process - Async in-process client library (librdin-process wrapper), reached only through its
-  shared capability infrastructure crate (crates/shared/{capability}/infrastructure)
-- shared_async_infrastructure - Owner facade for the tokio async runtime
-- shared_serialization_infrastructure - Owner facade for serde/serde_json (event DTO payloads)
-- shared_time_infrastructure - Owner facade for chrono (formatting shared_kernel_domain Timestamps
-  in event metadata)
-- shared_observability_infrastructure - Owner facade for tracing (logging publish failures)
+- crates/shared/{capability}/infrastructure - Owns the broker client dependency
+- shared_async_infrastructure - Provides the runtime for asynchronous sends and timeouts
+- shared_observability_infrastructure - Logs technical causes of publish failures
 """
 
 # Section 12: Related Modules
