@@ -75,8 +75,79 @@ impl Engine {
             unpresented: DirtyRegion::EMPTY,
             last: None,
             presented: None,
+            surface_generation: 0,
             delivered: Delivered::default(),
         }
+    }
+
+    /// The live scene, read-only: every mutation goes through the engine's own methods (insert,
+    /// set_paint, set_transform, set_points, remove, add_mesh and apply), each of which marks the
+    /// frame dirty, so a caller cannot change the scene behind the engine's bookkeeping.
+    pub fn scene(&self) -> &Scene {
+        &self.scene
+    }
+
+    /// Records that the host recreated the presentation target: the engine raises its monotonic
+    /// surface generation and marks the whole surface pending, so the next step redraws it even
+    /// when its size and rotation are unchanged, and a frame delivered for the replaced target
+    /// cannot retire the new one.
+    pub fn invalidate_surface(&mut self) {
+        self.surface_generation = self.surface_generation.saturating_add(1);
+        self.pending = DirtyRegion::full();
+    }
+
+    /// Inserts a node into the live scene, through Scene::insert's checked path, and marks the
+    /// whole surface pending so the next step draws it; a failed insert changes nothing.
+    pub fn insert(
+        &mut self,
+        parent: Option<NodeId>,
+        kind: NodeKind,
+        paint: Paint,
+        transform: Transform2d,
+    ) -> Result<NodeId, CoreError> {
+        let id = self.scene.insert(parent, kind, paint, transform)?;
+        self.pending = DirtyRegion::full();
+        Ok(id)
+    }
+
+    /// Adds a checked mesh a Mesh node can name, through Scene::add_mesh, and marks the surface
+    /// pending for the node that may reference it.
+    pub fn add_mesh(&mut self, mesh: Mesh) -> Result<MeshId, CoreError> {
+        let id = self.scene.add_mesh(mesh)?;
+        self.pending = DirtyRegion::full();
+        Ok(id)
+    }
+
+    /// Replaces a live node's paint and marks the whole surface pending; a failed call changes
+    /// nothing.
+    pub fn set_paint(&mut self, id: NodeId, paint: Paint) -> Result<(), CoreError> {
+        self.scene.set_paint(id, paint)?;
+        self.pending = DirtyRegion::full();
+        Ok(())
+    }
+
+    /// Replaces a live node's transform and marks the whole surface pending; a failed call changes
+    /// nothing.
+    pub fn set_transform(&mut self, id: NodeId, transform: Transform2d) -> Result<(), CoreError> {
+        self.scene.set_transform(id, transform)?;
+        self.pending = DirtyRegion::full();
+        Ok(())
+    }
+
+    /// Replaces a live node's points and marks the whole surface pending; a failed call changes
+    /// nothing.
+    pub fn set_points(&mut self, id: NodeId, points: &[f32]) -> Result<(), CoreError> {
+        self.scene.set_points(id, points)?;
+        self.pending = DirtyRegion::full();
+        Ok(())
+    }
+
+    /// Removes a live node and its descendants and marks the whole surface pending; a failed call
+    /// changes nothing.
+    pub fn remove(&mut self, id: NodeId) -> Result<(), CoreError> {
+        self.scene.remove(id)?;
+        self.pending = DirtyRegion::full();
+        Ok(())
     }
 
     /*
@@ -120,10 +191,12 @@ impl Engine {
     /// the scene out and adds the pipelines first used this frame to the queued changes. The
     /// frame's delta is every change queued since the last submitted frame, so a buffer or texture
     /// queued before the first step reaches the first delta. Its dirty region is everything changed
-    /// since the last presented frame: a scene update, a running timeline or a surface other than
-    /// the one last presented, reported again by every step until retire_submitted retires a
-    /// presented frame, so a skipped frame never turns idle. A frame is idle only when no timeline
-    /// runs, nothing is unpresented and no change, job, upload or readback waits.
+    /// since the last presented frame: a scene mutation through the engine, a running timeline, a
+    /// surface other than the one last presented, or the same surface at a raised surface
+    /// generation (invalidate_surface), reported again by every step until retire_submitted
+    /// retires a presented frame, so a skipped frame or a target recreated at the same size never
+    /// turns idle. A frame is idle only when no timeline runs, nothing is unpresented and no
+    /// change, job, upload or readback waits.
     pub fn step(
         &mut self,
         now: FrameTime,
@@ -140,7 +213,7 @@ impl Engine {
             if running.finished(now) { self.timeline = None; }
             self.pending = DirtyRegion::full();
         }
-        if self.presented != Some(surface) {
+        if self.presented != Some((surface, self.surface_generation)) {
             self.pending = DirtyRegion::full();
         }
         self.scene.layout_into(surface, &mut self.draw_list);
@@ -162,7 +235,8 @@ impl Engine {
         let waiting = !quiet;
         let unchanged = self.dirty.is_empty() && self.changes.delta().is_empty() && !waiting;
         let idle = self.timeline.is_none() && unchanged;
-        self.delivered = Delivered::of(&self.changes, &self.work, surface);
+        self.delivered =
+            Delivered::of(&self.changes, &self.work, surface, self.surface_generation);
         self.last = Some(now);
         Ok(FrameOutput {
             work: &self.work,
@@ -173,14 +247,16 @@ impl Engine {
         })
     }
 
-    /// Retires what the last FrameOutput delivered once the renderer submitted it (render returned
-    /// Presented): its uploaded buffer, texture and pipeline changes, its one-shot jobs, uploads
-    /// and readbacks, and the dirty region it drew, whose surface the next step compares against.
-    /// Buffer declarations stay, and a change, job or scene update queued after that step waits
-    /// for the next frame; a frame the renderer did not submit is not retired, so the next step
-    /// delivers its delta, its work and its dirty region again.
+    /// Retires what the last FrameOutput delivered once the renderer submitted and presented it
+    /// (render returned Presented): its uploaded buffer, texture and pipeline changes, its one-shot
+    /// jobs, uploads and readbacks, and the dirty region it drew, whose surface and surface
+    /// generation the next step compares against. Buffer declarations stay, and a change, job or
+    /// scene update queued after that step waits for the next frame; a frame the renderer did not
+    /// submit is not retired, so the next step delivers its delta, its work and its dirty region
+    /// again.
     pub fn retire_submitted(&mut self) {
-        let Delivered { changes, work, surface } = std::mem::take(&mut self.delivered);
+        let Delivered { changes, work, surface, generation } =
+            std::mem::take(&mut self.delivered);
         let [buffers, textures, pipelines] = changes;
         drain_front(&mut self.changes.buffers, buffers);
         drain_front(&mut self.changes.textures, textures);
@@ -189,10 +265,23 @@ impl Engine {
         drain_front(&mut self.work.jobs, jobs);
         drain_front(&mut self.work.uploads, uploads);
         drain_front(&mut self.work.readbacks, readbacks);
-        if surface.is_some() {
-            self.presented = surface;
+        if let Some(surface) = surface {
+            self.presented = Some((surface, generation));
             self.unpresented = DirtyRegion::EMPTY;
         }
+    }
+
+    /// Retires only the one-shot compute work the last FrameOutput delivered once the renderer
+    /// submitted it (render returned Submitted or Presented): its jobs, uploads and readbacks ran
+    /// on the GPU queue once and never run again. The delivered resource changes, the dirty region
+    /// and the presentation obligation stay pending, so a frame whose present failed is redrawn
+    /// from the retained scene without re-executing a one-shot compute job; a Presented frame's
+    /// retire_submitted then retires the rest.
+    pub fn retire_submitted_work(&mut self) {
+        let [jobs, uploads, readbacks] = std::mem::take(&mut self.delivered.work);
+        drain_front(&mut self.work.jobs, jobs);
+        drain_front(&mut self.work.uploads, uploads);
+        drain_front(&mut self.work.readbacks, readbacks);
     }
 
     /// Applies a pure-domain update all or nothing: every operation runs in order on a staged copy
@@ -262,17 +351,21 @@ Properties:
 - `FrameTime`: the host's monotonic nanosecond count, with a zero value and two constructors
 - `DirtyRegion`: the changed rectangle in physical pixels
 - `FrameOutput`: borrowed work, draw list, resource delta, dirty region and idle flag
-- `Engine`: the scene, the running and queued timelines, the motion preference, the queued
+- `Engine`: the private scene, the running and queued timelines, the motion preference, the queued
   resource changes and compute work, the pipelines already created, the last step's time, the
-  dirty region not yet presented and the surface last presented
-- `Delivered`: how much of each queue the last FrameOutput delivered and the surface it was laid
-  out for, for retire_submitted
+  dirty region not yet presented, the surface and surface generation last presented, and the
+  monotonic surface generation invalidate_surface raises
+- `Delivered`: how much of each queue the last FrameOutput delivered, the surface and surface
+  generation it was laid out for, and that generation, for retire_submitted and
+  retire_submitted_work
 
 Invariants:
 The same scene, timelines and FrameTime give the same bytes; an earlier FrameTime is
 CoreError::FrameTime; an update applies all or nothing; a queued change or job stays queued, and a
-changed region or surface stays dirty, until a presented frame delivered it; idle is true only
-when no timeline runs, nothing is unpresented and no change, job, upload or readback waits.
+changed region, surface or surface generation stays dirty, until a presented frame delivered it;
+idle is true only when no timeline runs, nothing is unpresented and no change, job, upload or
+readback waits; the scene is mutated only through the engine, whose every mutator marks the
+surface pending; a Submitted frame retires its one-shot work once and never re-runs it.
 
 Thread Safety:
 Send (plain owned data), not shared across threads: the binding calls step from its one render
@@ -373,8 +466,9 @@ pub struct FrameOutput<'a> {
 
 /// Owns the scene, its timelines, the motion preference and the last frame's state.
 pub struct Engine {
-    /// The live scene.
-    pub scene: Scene,
+    /// The live scene, mutated only through the engine's methods (scene() reads it), so every
+    /// change marks the frame dirty.
+    scene: Scene,
     /// The running timeline.
     pub timeline: Option<Running>,
     /// A timeline an update queued for the next step.
@@ -402,29 +496,40 @@ pub struct Engine {
     /// The last step's time: the monotonic baseline a backward FrameTime is checked against,
     /// never what decides a dirty region.
     pub last: Option<FrameTime>,
-    /// The surface of the last presented frame; a step on any other surface redraws it whole.
-    pub(crate) presented: Option<SurfaceSize>,
+    /// The surface and surface generation of the last presented frame; a step on any other
+    /// surface, or on the same one at another generation, redraws it whole.
+    pub(crate) presented: Option<(SurfaceSize, u64)>,
+    /// The monotonic generation of the presentation target, raised by invalidate_surface when the
+    /// host recreates it even at an unchanged size.
+    pub(crate) surface_generation: u64,
     /// How much of each queue the last FrameOutput delivered.
     pub(crate) delivered: Delivered,
 }
 
 /// How many leading buffer, texture and pipeline changes and jobs, uploads and readbacks the last
-/// FrameOutput delivered, and the surface it was laid out for (None once retired); retire_submitted
-/// drops exactly those.
+/// FrameOutput delivered, the surface and surface generation it was laid out for (None once
+/// retired) and that generation; retire_submitted and retire_submitted_work drop exactly those.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Delivered {
     pub(crate) changes: [usize; 3],
     pub(crate) work: [usize; 3],
     pub(crate) surface: Option<SurfaceSize>,
+    pub(crate) generation: u64,
 }
 
 impl Delivered {
-    /// The queue lengths a frame on `surface` delivers.
-    pub(crate) fn of(changes: &ResourceChanges, work: &WorkList, surface: SurfaceSize) -> Self {
+    /// The queue lengths a frame on `surface` at `generation` delivers.
+    pub(crate) fn of(
+        changes: &ResourceChanges,
+        work: &WorkList,
+        surface: SurfaceSize,
+        generation: u64,
+    ) -> Self {
         Self {
             changes: [changes.buffers.len(), changes.textures.len(), changes.pipelines.len()],
             work: [work.jobs.len(), work.uploads.len(), work.readbacks.len()],
             surface: Some(surface),
+            generation,
         }
     }
 }
@@ -433,9 +538,13 @@ impl Delivered {
 [quick_check]
 check = """
 Is step a pure function of the scene, timelines and FrameTime?
+Is the scene private, with scene() the only accessor and every mutation through an engine method
+that marks the surface pending?
 Does apply check every id and cap and commit all or nothing?
 Does an equal FrameTime give equal bytes?
-Is idle true only when nothing runs and nothing changed?
+Is idle true only when nothing runs and nothing changed on the presented surface and generation?
+Does invalidate_surface force a full redraw of a target recreated at the same size?
+Does a Submitted frame retire its one-shot work without retiring its dirty region?
 """
 
 [agent_instructions]

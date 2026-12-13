@@ -70,7 +70,8 @@ Properties:
 
 Invariants:
 A removed node's slot generation is raised, so its old NodeId is stale; a failed patch leaves the
-scene unchanged; the live nodes and their vertices stay within the caps.
+scene unchanged; the live nodes and their vertices stay within the caps, a live insert refusing a
+node that would exceed them.
 
 Thread Safety: Plain owned data, patched and laid out on the binding's one render thread.
 
@@ -129,9 +130,12 @@ impl Scene {
         &self.roots
     }
 
-    /// Inserts a node under a live parent (or as a root) and returns its id; MAX_NODES is checked
-    /// before anything is written, and a freed slot is reused under its new generation unless that
-    /// generation is u32::MAX (a retired slot, never reused: a new slot is pushed instead).
+    /// Inserts a node under a live parent (or as a root) and returns its id; everything the insert
+    /// needs is checked before anything is written: the paint is finite premultiplied linear RGBA,
+    /// the node's own geometry tessellates, strokes or pairs up, the scene stays within MAX_NODES
+    /// and its vertices with this node's stay within MAX_VERTICES_PER_FRAME, and the parent is
+    /// live. A freed slot is reused under its new generation unless that generation is u32::MAX (a
+    /// retired slot, never reused: a new slot is pushed instead).
     pub fn insert(
         &mut self,
         parent: Option<NodeId>,
@@ -139,15 +143,23 @@ impl Scene {
         paint: Paint,
         transform: Transform2d,
     ) -> Result<NodeId, CoreError> {
+        checked_paint(&paint, "Scene::insert")?;
         if self.live_nodes() >= self.caps.max_nodes {
             return Err(CoreError::LimitExceeded { cap: "MAX_NODES" });
+        }
+        let added = self.vertices_of(&kind)?;
+        let total = self.vertex_count()?.checked_add(added).ok_or(CoreError::Overflow)?;
+        if total > self.caps.max_vertices_per_frame {
+            return Err(CoreError::LimitExceeded { cap: "MAX_VERTICES_PER_FRAME" });
         }
         self.stage_insert(parent, kind, paint, transform)
     }
 
-    /// Inserts a node as one operation of an atomic update (Engine::apply): its parent is checked,
-    /// and MAX_NODES is left to check_caps on the finished staged scene, so an update that adds a
-    /// node and removes another is judged by its result, never by an intermediate state.
+    /// Inserts a node as one staged operation (SceneBuilder, Engine::apply): the paint and the
+    /// parent are checked, and MAX_NODES and the frame's post-tessellation vertex total are left to
+    /// check_caps on the finished staged scene, so a builder or an update that adds a node while it
+    /// removes or shrinks another is judged by the scene it finishes with, never by an
+    /// intermediate state.
     pub(crate) fn stage_insert(
         &mut self,
         parent: Option<NodeId>,
@@ -155,6 +167,7 @@ impl Scene {
         paint: Paint,
         transform: Transform2d,
     ) -> Result<NodeId, CoreError> {
+        checked_paint(&paint, "Scene::stage_insert")?;
         if let Some(parent_id) = parent {
             self.node(parent_id)?;
         }
@@ -176,8 +189,11 @@ impl Scene {
         Ok(id)
     }
 
-    /// Replaces a live node's paint.
+    /// Replaces a live node's paint once the colour is finite premultiplied linear RGBA (the Solid
+    /// variant is public, so Paint::solid's check is repeated here); a failed call leaves the node
+    /// as it was.
     pub fn set_paint(&mut self, id: NodeId, paint: Paint) -> Result<(), CoreError> {
+        checked_paint(&paint, "Scene::set_paint")?;
         self.node_mut(id)?.paint = paint;
         Ok(())
     }
@@ -341,8 +357,10 @@ impl Scene {
 }
 
 // graphics/crates/graphics/domain/src/scene/builder.rs
-/// Builds a Scene through the checked arena calls: MAX_NODES at each insertion, each replacement's
-/// own geometry as it is staged, and the whole scene's caps once at build.
+/// Builds a Scene through staged arena calls: each node's parent and paint and each replacement's
+/// own geometry are checked as they are staged, and MAX_NODES and the whole scene's vertex total
+/// (each node's geometry included) are checked once at build (check_caps), so the builder is judged
+/// by the scene it finishes with.
 pub struct SceneBuilder {
     scene: Scene,
 }
@@ -353,8 +371,9 @@ impl SceneBuilder {
         Self { scene: Scene::new(caps) }
     }
 
-    /// Adds a node under a live parent (or as a root), MAX_NODES checked before anything is
-    /// written; a failed call changes nothing.
+    /// Adds a node under a live parent (or as a root) as one staged operation: its parent and paint
+    /// are checked now, and MAX_NODES and the scene's vertex total once at build, so one add may
+    /// grow a scene another staged call shrinks. A failed call changes nothing.
     pub fn add(
         &mut self,
         parent: Option<NodeId>,
@@ -362,7 +381,7 @@ impl SceneBuilder {
         paint: Paint,
         transform: Transform2d,
     ) -> Result<NodeId, CoreError> {
-        self.scene.insert(parent, kind, paint, transform)
+        self.scene.stage_insert(parent, kind, paint, transform)
     }
 
     /// Adds a checked mesh a Mesh node can name (Scene::add_mesh).
@@ -451,9 +470,11 @@ pub enum Paint {
 }
 
 impl Paint {
-    /// One premultiplied linear RGBA colour the host resolved.
-    pub const fn solid(rgba: [f32; 4]) -> Self {
-        Self::Solid(rgba)
+    /// One premultiplied linear RGBA colour the host resolved, checked by checked_rgba: every
+    /// channel finite, alpha in 0..=1 and each of red, green and blue in 0..=alpha, or
+    /// CoreError::Geometry.
+    pub fn solid(rgba: [f32; 4]) -> Result<Self, CoreError> {
+        checked_rgba(rgba, "Paint::solid").map(Self::Solid)
     }
 
     /// A linear gradient over host-resolved stops, checked by Gradient::new.
@@ -469,6 +490,36 @@ impl Paint {
             Self::RadialGradient(gradient) => Some((GradientShape::Radial, gradient)),
             Self::None | Self::Solid(_) => None,
         }
+    }
+}
+
+/// The one check every colour entering the scene or a uniform block passes: finite premultiplied
+/// linear RGBA, alpha in 0..=1 and each of red, green and blue in 0..=alpha. Gradient::new checks
+/// every stop with it, Paint::solid every solid colour, Scene::insert, Scene::stage_insert and
+/// Scene::set_paint every paint entering the scene, and UniformBlock::solid_fill the uniform it
+/// writes; a non-finite channel is GeometryError::NonFinite and an out-of-range one
+/// GeometryError::Degenerate.
+pub(crate) fn checked_rgba(rgba: [f32; 4], at: &'static str) -> Result<[f32; 4], CoreError> {
+    if !rgba.iter().all(|value| value.is_finite()) {
+        return Err(CoreError::Geometry { at, kind: GeometryError::NonFinite });
+    }
+    let [red, green, blue, alpha] = rgba;
+    let premultiplied = (0.0..=1.0).contains(&alpha)
+        && [red, green, blue].iter().all(|c| (0.0..=alpha).contains(c));
+    if premultiplied {
+        Ok(rgba)
+    } else {
+        Err(CoreError::Geometry { at, kind: GeometryError::Degenerate })
+    }
+}
+
+/// Checks a paint before it enters the scene: a Solid colour is finite premultiplied linear RGBA
+/// (the Solid variant is public, so a caller can build one without Paint::solid), and a gradient's
+/// stops were checked by Gradient::new, whose fields are private.
+fn checked_paint(paint: &Paint, at: &'static str) -> Result<(), CoreError> {
+    match paint {
+        Paint::Solid(rgba) => checked_rgba(*rgba, at).map(|_| ()),
+        Paint::None | Paint::LinearGradient(_) | Paint::RadialGradient(_) => Ok(()),
     }
 }
 
@@ -629,7 +680,11 @@ impl PathData {
         Ok(Self { contours: vec![contour] })
     }
 
-    /// An axis-aligned rect of `size` at the origin with its corners rounded by `radius`.
+    /// An axis-aligned rect of `size` at the origin with its corners rounded by `radius`. Adjacent
+    /// corner arcs whose centres coincide (a fully round corner on one axis, a circle when both
+    /// coincide) share their endpoint, and the closing point is dropped when it lands on the first
+    /// (coincident), so a fully round rect tessellates as one clean outline with no repeated or
+    /// near-coincident corner.
     pub fn rounded_rect(size: Size, radius: f32) -> Result<Self, CoreError> {
         let finite = [size.width, size.height, radius].iter().all(|value| value.is_finite());
         if !finite {
@@ -649,14 +704,30 @@ impl PathData {
         let quarter = std::f32::consts::FRAC_PI_2;
         let (near_x, near_y) = (radius, radius);
         let (far_x, far_y) = (size.width - radius, size.height - radius);
-        let mut contour = Vec::new();
+        let mut contour: Vec<f32> = Vec::new();
         for (corner, start) in [
             ([far_x, near_y], -quarter),
             ([far_x, far_y], 0.0),
             ([near_x, far_y], quarter),
             ([near_x, near_y], std::f32::consts::PI),
         ] {
-            contour.extend(arc_open(corner, radius, start, quarter, steps));
+            let arc = arc_open(corner, radius, start, quarter, steps);
+            // A zero-length straight edge (two corner centres at one point) makes this arc begin
+            // where the previous one ended; sharing the endpoint keeps the outline simple.
+            let last = contour
+                .len()
+                .checked_sub(2)
+                .map(|index| [contour[index], contour[index + 1]]);
+            let first = [arc[0], arc[1]];
+            let shared = last.is_some_and(|last| coincident(last, first));
+            let from = if shared { 2 } else { 0 };
+            contour.extend(arc[from..].iter().copied());
+        }
+        let count = contour.len();
+        let closing = count >= 4
+            && coincident([contour[count - 2], contour[count - 1]], [contour[0], contour[1]]);
+        if closing {
+            contour.truncate(count - 2);
         }
         Ok(Self { contours: vec![contour] })
     }
@@ -772,15 +843,15 @@ impl Gradient {
         if !channels.chain(start.iter()).chain(end.iter()).all(|value| value.is_finite()) {
             return Err(CoreError::Geometry { at, kind: GeometryError::NonFinite });
         }
-        let premultiplied = |[red, green, blue, alpha]: [f32; 4]| {
-            let colour = [red, green, blue];
-            (0.0..=1.0).contains(&alpha) && colour.iter().all(|c| (0.0..=alpha).contains(c))
-        };
-        let in_range =
-            stops.iter().all(|(offset, rgba)| (0.0..=1.0).contains(offset) && premultiplied(*rgba));
+        let in_range = stops.iter().all(|(offset, _)| (0.0..=1.0).contains(offset));
         let rising = stops.windows(2).all(|pair| pair[0].0 <= pair[1].0);
         if !in_range || !rising || start == end {
             return Err(CoreError::Geometry { at, kind: GeometryError::Degenerate });
+        }
+        // The same check Paint::solid and UniformBlock::solid_fill apply: a stop's colour is
+        // finite (checked above) premultiplied linear RGBA.
+        for (_, rgba) in &stops {
+            checked_rgba(*rgba, at)?;
         }
         Ok(Self { stops, start, end })
     }
@@ -1002,10 +1073,12 @@ impl NodeId {
 
 [quick_check]
 check = """
-Does the builder check MAX_NODES before writing and return a NodeId?
+Does a live insert check the paint, geometry, MAX_NODES and the resulting vertex total before
+writing, and a builder or update check the finished scene in check_caps?
 Does the vertex cap count tessellated paths, stroked polylines and resolved meshes?
 Does a failed call, a mesh failing Mesh::check or an over-cap set_points leave the scene unchanged?
-Is Paint premultiplied linear RGBA with no colour name, red, green and blue never over alpha?
+Is every colour checked finite premultiplied linear RGBA by checked_rgba, never bypassed through the
+public Solid variant?
 """
 
 [agent_instructions]

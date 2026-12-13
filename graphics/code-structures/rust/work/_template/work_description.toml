@@ -139,8 +139,10 @@ Properties:
 - readbacks: the buffers copied back to the host.
 
 Invariants:
-A checked list names only declared buffers of whole words, stays within MAX_FRAME_UPLOAD_BYTES and
-the backend's dispatch limits, and binds each job's buffers as its kind declares.
+A checked list names only declared buffers of whole words, uploads whole-word ranges, keeps its
+aligned uploads plus one UNIFORM_BLOCK_BYTES slot per job and draw within MAX_FRAME_UPLOAD_BYTES (a
+whole-frame DrawList::check included) and the backend's dispatch limits, and binds each job's
+buffers as its kind declares.
 
 Thread Safety: Plain owned data, built and recorded on the binding's one render thread.
 
@@ -168,28 +170,30 @@ pub struct WorkList {
 impl WorkList {
     /// Checks the list before any backend sees it: every named buffer is declared and every
     /// declared one holds whole u32 words (both backends write, zero-fill and copy words, and
-    /// WebGPU rejects a partial one, so a readback's copy is always whole words); every upload lies
-    /// inside its buffer and their total stays within MAX_FRAME_UPLOAD_BYTES (summed with checked
-    /// arithmetic); every job fits the backend's dispatch limits, dispatches exactly the workgroups
-    /// its parameter block fixes (ComputeKind::dispatch), binds exactly its kind's buffer_counts()
-    /// reads and writes, each a STORAGE buffer (both backends bind every one at its whole declared
-    /// size, as a storage buffer), binds no buffer it writes at a second slot, fits each bound
-    /// buffer the bytes its parameter block reaches (ComputeKind::bound_bytes) and, when it runs
-    /// (ComputeJob::runs), its slot's minimum binding size (ComputeKind::min_binding_bytes), and
-    /// zero-fills each cleared output once; and every readback names a READBACK buffer. A job that
-    /// runs no invocation binds nothing, so its zero-byte input stays valid.
+    /// WebGPU rejects a partial one, so a readback's copy is always whole words); every upload's
+    /// offset and size are whole words (WORD_BYTES) and it lies inside its buffer; the upload ring
+    /// this list needs (upload_ring_bytes: each upload rounded up to WORD_BYTES plus one
+    /// UNIFORM_BLOCK_BYTES slot per job) stays within MAX_FRAME_UPLOAD_BYTES in checked
+    /// arithmetic, and DrawList::check adds the draws' slots and checks the complete frame before a
+    /// backend allocates or records; every job fits the backend's dispatch limits, dispatches
+    /// exactly the workgroups its parameter block fixes (ComputeKind::dispatch), binds exactly its
+    /// kind's buffer_counts() reads and writes, each a STORAGE buffer (both backends bind every one
+    /// at its whole declared size, as a storage buffer), binds no buffer it writes at a second
+    /// slot, fits each bound buffer the bytes its parameter block reaches (ComputeKind::bound_bytes)
+    /// and, when it runs (ComputeJob::runs), its slot's minimum binding size
+    /// (ComputeKind::min_binding_bytes), and zero-fills each cleared output once; and every
+    /// readback names a READBACK buffer. A job that runs no invocation binds nothing, so its
+    /// zero-byte input stays valid.
     pub fn check(&self, caps: RendererCaps) -> Result<(), CoreError> {
-        let mut uploaded: u64 = 0;
         for (id, range) in &self.uploads {
             let desc = self.buffer(*id)?;
-            if range.start > range.end || range.end > desc.size {
+            let size = range.end.checked_sub(range.start).ok_or(work_error(WorkError::Range))?;
+            let whole = range.start.is_multiple_of(WORD_BYTES) && size.is_multiple_of(WORD_BYTES);
+            if !whole || range.end > desc.size {
                 return Err(work_error(WorkError::Range));
             }
-            uploaded = uploaded
-                .checked_add(range.end - range.start)
-                .ok_or(CoreError::LimitExceeded { cap: "MAX_FRAME_UPLOAD_BYTES" })?;
         }
-        if uploaded > MAX_FRAME_UPLOAD_BYTES {
+        if Self::upload_ring_bytes(&self.uploads, self.jobs.len())? > MAX_FRAME_UPLOAD_BYTES {
             return Err(CoreError::LimitExceeded { cap: "MAX_FRAME_UPLOAD_BYTES" });
         }
         for desc in &self.buffers {
@@ -249,6 +253,37 @@ impl WorkList {
             }
         }
         Ok(())
+    }
+
+    /// The upload-ring bytes a frame needs: every upload's bytes rounded up to WORD_BYTES plus one
+    /// UNIFORM_BLOCK_BYTES slot per uniform block (one per job here, and DrawList::check adds one
+    /// per draw), summed with checked arithmetic. The Vulkan ring carries uploads and uniforms
+    /// together, so a list within the cap on upload bytes alone can still overrun it once its
+    /// uniform slots are counted; both backends call this before an allocation or a recording.
+    pub fn upload_ring_bytes(
+        uploads: &[(BufferId, Range<u64>)],
+        uniform_slots: usize,
+    ) -> Result<u64, CoreError> {
+        let mut total: u64 = 0;
+        for (_, range) in uploads {
+            let reversed =
+                CoreError::Work { at: "WorkList::upload_ring_bytes", kind: WorkError::Range };
+            let bytes = range.end.checked_sub(range.start).ok_or(reversed)?;
+            let aligned = bytes
+                .checked_add(WORD_BYTES - 1)
+                .map(|sum| sum / WORD_BYTES * WORD_BYTES)
+                .ok_or(CoreError::LimitExceeded { cap: "MAX_FRAME_UPLOAD_BYTES" })?;
+            total = total
+                .checked_add(aligned)
+                .ok_or(CoreError::LimitExceeded { cap: "MAX_FRAME_UPLOAD_BYTES" })?;
+        }
+        let slots = u64::try_from(uniform_slots)
+            .ok()
+            .and_then(|slots| slots.checked_mul(u64::from(UNIFORM_BLOCK_BYTES)))
+            .ok_or(CoreError::LimitExceeded { cap: "MAX_FRAME_UPLOAD_BYTES" })?;
+        total
+            .checked_add(slots)
+            .ok_or(CoreError::LimitExceeded { cap: "MAX_FRAME_UPLOAD_BYTES" })
     }
 
     /// The declaration of a buffer the list names, if it declares one.
@@ -426,9 +461,12 @@ impl UniformBlock {
 
     /// A SolidFill draw's parameters in the WGSL Uniforms layout of solid_fill.wgsl: the clip
     /// transform of the `surface` the draw is laid out on (SurfaceSize::clip_transform, its
-    /// pre-rotation included), then the one premultiplied linear `rgba` colour. A zero-sized
-    /// surface has no clip transform and is GeometryError::Degenerate.
+    /// pre-rotation included), then the one premultiplied linear `rgba` colour, checked finite by
+    /// the same checked_rgba helper Paint::solid and Gradient::new use (alpha in 0..=1, each of
+    /// red, green and blue in 0..=alpha). A zero-sized surface has no clip transform and is
+    /// GeometryError::Degenerate.
     pub fn solid_fill(rgba: [f32; 4], surface: SurfaceSize) -> Result<Self, CoreError> {
+        let rgba = checked_rgba(rgba, "UniformBlock::solid_fill")?;
         let mut block = Self::ZERO;
         block.set_mat3x3(SOLID_FILL_TRANSFORM_WORD, surface.clip_transform()?);
         for (channel, value) in rgba.iter().enumerate() {
@@ -532,7 +570,10 @@ Does a job declare reads, writes, clears, workgroups and params?
 Is the workgroup size 64 and equal in the WGSL?
 Does check reject an unknown buffer, a binding count other than the kind's, a non-STORAGE read or
 write, a running job's binding below its minimum binding size, a clear of a buffer the job does
-not write, an upload over the cap and a Bin2d dispatch other than ceil(count / 64) by 1 by 1?
+not write, an unaligned upload, an upload plus uniform slots over the ring cap and a Bin2d
+dispatch other than ceil(count / 64) by 1 by 1?
+Does DrawList::check add every draw's uniform slot to the same ring budget before a backend
+allocates or records?
 """
 
 [agent_instructions]

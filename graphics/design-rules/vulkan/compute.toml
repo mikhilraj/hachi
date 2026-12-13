@@ -24,7 +24,10 @@ binding layout, with the workgroup size graphics-domain declares. Inside render,
 WorkList jobs are recorded first, outside the render pass, in the order the WorkList lists them;
 each is followed by a buffer memory barrier from its compute write to the stage that reads it next.
 A readback copies its buffer to host-visible memory and is published with the submission fence.
-Renderer::compute runs the same recording with no surface, for headless jobs and tests.
+A submit succeeds before vkQueuePresentKHR: if the present then loses the swapchain, the frame
+returns FrameStatus::Submitted, its one-shot compute is retired by the engine and the redraw never
+re-runs it, while its published readback copies stay deliverable. Renderer::compute runs the same
+recording with no surface, for headless jobs and tests.
 """
 
 [per_kind]
@@ -70,11 +73,11 @@ readback = """
 Prepare one owned host-visible staging allocation per nonempty request before acquire. Both
 recorders copy each source's declared bytes in request order and make the transfer writes visible
 to the host. Publish the batch only after successful queue submission with its fence, before
-present. If the submitted frame returns anything other than Presented, including an error,
-withdraw that batch from delivery before the engine can send the frame again. The allocator
-releases withdrawn staging once the fence is latched. poll_readback skips withdrawn batches and
-checks the oldest matching entry without blocking. Latch completion before reusing or destroying
-the fence.
+present. A present that fails after that submit does not withdraw the batch: its copies ran, the
+frame reports Submitted, and the engine retires the readback request so a redraw copies nothing
+again; poll_readback delivers those bytes once. The allocator releases the staging once the fence
+is latched and the batch was polled; poll_readback checks the oldest matching entry without
+blocking. Latch completion before reusing or destroying the fence.
 """
 headless = """\
   compute() runs the jobs with no swapchain and no render pass; an offscreen test can call it \
@@ -92,9 +95,10 @@ goldens = """\
   reference: integer exact, float relative 1e-5 (§15.2)"""
 tests = "a barrier-derivation test covers each next-read stage, a readback and a split job (§15.1)"
 readback_retry = """\
-  a submitted frame returns SurfaceLost and is redelivered. Check that no poll delivers the \
-  withdrawn copies, their staging lives until the first submission fence is latched, and both the \
-  retry and a later request for the same buffer each deliver their own bytes once"""
+  a submitted frame loses its swapchain on present and returns Submitted. Check that the engine \
+  retires its one-shot compute and readback requests, the batch stays published, the redraw copies \
+  nothing again, poll_readback delivers the first batch's bytes exactly once, and a later request \
+  for the same buffer is its own batch delivered after it"""
 
 [quick_check]
 check = """
@@ -102,6 +106,8 @@ check = """
 - Do the frame's jobs run in order before the render pass?
 - Does every job have its derived barrier to the next read stage?
 - Is a readback copied in the same submission and polled without blocking?
+- Does a present failure after a successful submit return Submitted, keeping the readback batch
+  and retiring the one-shot compute so a redraw never re-runs it?
 - Does compute() run headless with the same recording?
 """
 
@@ -129,19 +135,24 @@ self.recorder.record_frame(
 // submit resets in_flight[slot] immediately before vkQueueSubmit, and abandons the frame
 // explicitly if the submit fails (synchronisation.toml [frames] abandoned_frame).
 self.submit(command_buffer, fence)?;
-let batch = self.allocator.publish(prepared, fence);
-let result = self.present(index).and_then(|status| {
-    if suboptimal && matches!(status, FrameStatus::Presented) {
-        self.recreate()?;
+self.allocator.publish(prepared, fence);
+let presented = self.present(index);
+match presented {
+    // A suboptimal swapchain presents, then recreates before the next acquire.
+    Ok(FrameStatus::Presented) => {
+        if suboptimal {
+            self.recreate()?;
+        }
+        Ok(FrameStatus::Presented)
     }
-    Ok(status)
-});
-if let Some(batch) = batch
-    && !matches!(&result, Ok(FrameStatus::Presented))
-{
-    self.allocator.withdraw_readbacks(&batch);
+    // The queue ran this frame's compute, uploads and readback copies once; the swapchain lost
+    // the presented image, so report Submitted. The engine retires the one-shot work and redraws,
+    // and must never send that work again.
+    Ok(FrameStatus::SurfaceLost) => Ok(FrameStatus::Submitted),
+    // DeviceLost tears the renderer down; nothing can be polled afterwards.
+    Ok(status) => Ok(status),
+    Err(error) => Err(error),
 }
-result
 
 // Headless compute, after waiting its fence and checking the work against the device caps.
 self.allocator.complete_readbacks(self.compute_fence);
@@ -151,7 +162,7 @@ let prepared = self.recorder.prepare(
 )?;
 self.recorder.record_compute(command_buffer, &buffers, &self.compute_sets, &prepared)?;
 self.submit_headless(command_buffer, self.compute_fence)?;
-let _ = self.allocator.publish(prepared, self.compute_fence);
+self.allocator.publish(prepared, self.compute_fence);
 '''
 
 [agent_instructions]

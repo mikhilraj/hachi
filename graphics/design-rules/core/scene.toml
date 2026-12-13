@@ -19,12 +19,16 @@ description = """
 The scene is built once and patched: SceneBuilder::new(limits) -> add(parent, NodeKind, Paint,
 Transform2d) -> NodeId, with set_paint, set_transform, set_points, remove and build -> Scene. NodeId
 is a generation-checked arena index, so a stale id is CoreError::StaleNode, never the wrong node.
-MAX_NODES is checked at each insertion (SceneBuilder::add, Scene::insert); MAX_VERTICES_PER_FRAME
-is a whole-scene total after tessellation and stroking, checked by build() for a builder, once on
-the finished staged scene for an atomic update (Engine::apply, which judges MAX_NODES there too)
-and per call by Scene::set_points. A breach returns CoreError::LimitExceeded and changes nothing. A
-scene holds no GPU type, no string and no colour token: Paint carries premultiplied linear RGBA f32
-values the host resolved.
+A live Scene::insert checks the paint, the node's own geometry, MAX_NODES and the whole scene's
+post-tessellation MAX_VERTICES_PER_FRAME before it commits, so the scene never exceeds a cap;
+SceneBuilder::add, SceneBuilder::set_points and Engine::apply stage their operations and judge
+MAX_NODES and MAX_VERTICES_PER_FRAME once on the finished scene (check_caps), so a builder or an
+update that grows one node while it removes or shrinks another is judged by its result, never by an
+intermediate state; Scene::set_points checks its replacement and the scene's total per call. A
+breach returns CoreError::LimitExceeded and changes nothing. A scene holds no GPU type, no string
+and no colour token: Paint carries premultiplied linear RGBA f32 values the host resolved, and
+Paint::solid, every paint entering the scene and UniformBlock::solid_fill check finite premultiplied
+RGBA (alpha in 0..=1, each channel in 0..=alpha).
 """
 
 # ============================================================
@@ -49,8 +53,11 @@ mesh = """\
 
 [paint]
 solid = """\
-  premultiplied linear RGBA f32, lowered with the surface's clip transform into the SolidFill \
-  kind's uniform block (UniformBlock::solid_fill)"""
+  premultiplied linear RGBA f32, checked finite with alpha in 0..=1 and each of red, green and blue \
+  in 0..=alpha by the one checked_rgba helper: Paint::solid on construction, Scene::insert, \
+  Scene::stage_insert and Scene::set_paint on every paint entering the scene (the Solid variant is \
+  public), and UniformBlock::solid_fill on the uniform it prepares; lowered with the surface's clip \
+  transform into the SolidFill kind's uniform block (UniformBlock::solid_fill)"""
 linear_gradient = """\
   two to MAX_GRADIENT_STOPS premultiplied stops (each of red, green and blue within 0..=alpha) \
   with positions along two distinct start and end points, lowered with GradientShape::Linear into \
@@ -78,16 +85,17 @@ determinism = """\
 signature = """\
   new(limits) -> add(parent: Option<NodeId>, kind, paint, transform) -> Result<NodeId, CoreError>; \
   set_paint, set_transform, set_points(&[f32]), remove(NodeId), build() -> Result<Scene, \
-  CoreError>"""
+  CoreError>; Paint::solid(rgba) -> Result<Paint, CoreError>"""
 stale = "Every accessor checks the id's generation and returns CoreError::StaleNode"
 limits = """\
-  add checks MAX_NODES before it writes; set_points checks the replacement's own geometry before \
-  it commits, and Scene::set_points also checks the scene's MAX_VERTICES_PER_FRAME with it; \
-  SceneBuilder::set_points and an Engine::apply update stage their operations and leave the \
-  whole-scene caps to build() and to the end of the update (check_caps), so a builder or an update \
-  is judged by the scene it finishes with, never by an intermediate state; an over-limit call, \
-  build or update changes nothing"""
-atomic = "A failed call (limit, stale id) leaves the scene exactly as it was"
+  Scene::insert checks the paint, the node's own geometry, MAX_NODES and the scene's \
+  MAX_VERTICES_PER_FRAME before it writes; Scene::set_points checks the replacement's own geometry \
+  and the scene's total before it commits; SceneBuilder::add and SceneBuilder::set_points stage \
+  their operations, and an Engine::apply update stages all of them, leaving MAX_NODES and the \
+  whole-scene vertex total to build() and to the end of the update (check_caps), so a builder or an \
+  update is judged by the scene it finishes with, never by an intermediate state; an over-limit \
+  call, build or update changes nothing"""
+atomic = "A failed call (limit, stale id, non-premultiplied colour) leaves the scene exactly as it was"
 
 [enforcement]
 tests = """\
@@ -101,10 +109,11 @@ review = """\
 [quick_check]
 check = """
 - Is every id a generation-checked index, with StaleNode on a stale one?
-- Is MAX_NODES checked at insertion, and MAX_VERTICES_PER_FRAME on the finished scene (build, the
-  end of an update) after tessellation and stroking?
+- Does a live Scene::insert check the paint, geometry, MAX_NODES and the resulting vertex total
+  before it commits, and a builder or update check the finished scene (build, check_caps)?
 - Is a failed builder call a no-op?
-- Is Paint premultiplied linear RGBA, with no colour name or token?
+- Is Paint finite premultiplied linear RGBA through checked_rgba, with no colour name or token, on
+  construction, on insertion, on set_paint and in UniformBlock::solid_fill?
 - Does a new NodeKind come with its shader, geometry and golden?
 """
 
@@ -114,7 +123,7 @@ let mut builder = SceneBuilder::new(Caps::default());
 let root = builder.add(None, NodeKind::Group, Paint::None, Transform2d::IDENTITY)?;
 for cell in &cells {
     let rect = NodeKind::Rect { size: cell.size, radius: 2.0 };
-    builder.add(Some(root), rect, Paint::solid(cell.colour), cell.transform)?;
+    builder.add(Some(root), rect, Paint::solid(cell.colour)?, cell.transform)?;
 }
 let scene = builder.build()?;   // CoreError::LimitExceeded if a cap is passed
 '''

@@ -187,13 +187,18 @@ impl Renderer for WebGpuRenderer {
         self.canvas.as_ref().and_then(Canvas::surface)
     }
 
-    fn upload(&mut self, delta: &ResourceDelta<'_>) -> Result<(), Self::Error> {
+    fn upload(&mut self, frame: &FrameOutput<'_>) -> Result<(), Self::Error> {
+        // The whole frame is checked before any retained buffer is written: a rejected work list,
+        // draw list or declaration must leave every buffer as it was.
+        frame.work.check(self.caps).map_err(|_| WebGpuError::Work)?;
+        frame.draw_list.check(frame.work).map_err(|_| WebGpuError::Work)?;
+        self.buffers.check_declared(frame.work)?;
         let format = self.canvas.as_ref().map(Canvas::format);
-        for kind in delta.pipelines {
+        for kind in frame.resources.pipelines {
             self.pipelines.create(&self.device, *kind, format)?;
         }
-        self.buffers.upload(&self.device, delta.buffers)?;
-        for change in delta.textures {
+        self.buffers.upload(&self.device, frame.resources.buffers)?;
+        for change in frame.resources.textures {
             self.buffers.write_texture(&self.device, change)?;
         }
         Ok(())
@@ -202,6 +207,8 @@ impl Renderer for WebGpuRenderer {
     fn render(&mut self, frame: &FrameOutput<'_>) -> Result<FrameStatus, Self::Error> {
         // A loss is terminal: every frame after it reports it, idle or not.
         if self.lost.happened() { return Ok(FrameStatus::DeviceLost); }
+        // An idle frame skips; a presentation target recreated at the same size is not idle,
+        // because the session calls Engine::invalidate_surface when it rebuilds the canvas.
         if frame.idle { return Ok(FrameStatus::Skipped); }
         let canvas = self.canvas.as_ref().ok_or(WebGpuError::Canvas)?;
         let Some(target) = canvas.target()? else { return Ok(FrameStatus::Skipped) };
@@ -335,7 +342,9 @@ impl Canvas {
     }
 
     /// Resizes the canvas's drawing buffer to the host's physical pixels and recreates the MSAA
-    /// texture at that size; a zero-sized surface keeps no MSAA texture.
+    /// texture at that size; a zero-sized surface keeps no MSAA texture. The worker calls
+    /// Engine::invalidate_surface after a configure or resize that rebuilt the target, so a
+    /// recreated canvas of identical dimensions is redrawn rather than skipped as idle.
     pub fn resize(
         &mut self,
         device: &web_sys::GpuDevice,
@@ -665,7 +674,8 @@ type Uint8Array = js_sys::Uint8Array;
 type JsValue = web_sys::wasm_bindgen::JsValue;
 
 /// The stride of one UniformBlock slot in the uniform ring (minUniformBufferOffsetAlignment); one
-/// UniformBlock (UNIFORM_BLOCK_BYTES) fills it.
+/// UniformBlock (UNIFORM_BLOCK_BYTES) fills it, and WorkList::check and DrawList::check budget one
+/// slot per job and per draw before this buffer is written.
 const UNIFORM_SLOT_BYTES: usize = 256;
 
 /// The frame's GPU data: each BufferId's buffer with its size and logical usage, the texture table

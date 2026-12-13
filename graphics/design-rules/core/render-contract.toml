@@ -39,11 +39,15 @@ surface_size = """\
   (Vulkan: the swapchain's preTransform, its surface's currentTransform; WebGPU: Identity); None \
   while no target can be drawn. A resize or a render that recreated the target (a suboptimal or \
   out-of-date swapchain, which is how a half turn arrives) changes it, so the binding passes it to \
-  Engine::step for every frame, its last resize size while it is None"""
+  Engine::step for every frame, its last resize size while it is None. A target recreated at the \
+  same size and rotation changes no value here, so the binding calls Engine::invalidate_surface \
+  when it rebuilds the target and Engine::step redraws the whole surface"""
 upload = """\
-  upload(delta: &ResourceDelta<'_>) -> Result<(), Error>: the resources changed since the last \
-  submitted frame; after a frame it did not submit, the same changes come first again, so a \
-  backend skips those it wrote since its last submit and writes only the ones appended"""
+  upload(frame: &FrameOutput<'_>) -> Result<(), Error>: first runs WorkList::check with the \
+  backend's caps, DrawList::check and the held-buffer check, so a rejected frame writes nothing, \
+  then writes the resources changed since the last submitted frame; after a frame it did not \
+  submit, the same changes come first again, so a backend skips those it wrote since its last \
+  submit and writes only the ones appended"""
 render = """\
   render(frame: &FrameOutput<'_>) -> Result<FrameStatus, Error>: the frame's compute jobs, then \
   its draws"""
@@ -56,6 +60,11 @@ frame_stats = """\
 
 [status]
 presented = "the frame reached the surface's presented state"
+submitted = """\
+  the frame's compute and draw submission reached the GPU queue, but the presentation target did \
+  not present it (a swapchain lost on vkQueuePresentKHR): its one-shot compute work ran once and \
+  must not run again, while the frame's redraw and presentation stay owed; the session calls \
+  Engine::retire_submitted_work and steps again"""
 skipped = """\
   the frame did not draw: an out-of-date swapchain, an idle frame or a lost surface before \
   submission"""
@@ -132,8 +141,11 @@ goldens = """\
 [quick_check]
 check = """
 - Does the trait name no GPU handle, format, queue, buffer object, bind group or shader type?
-- Are SurfaceLost and DeviceLost returned as FrameStatus, not errors?
-- Does render run the frame's compute jobs before its draws?
+- Are SurfaceLost and DeviceLost returned as FrameStatus, not errors, and a submitted frame whose
+  present failed as Submitted?
+- Does upload validate the frame before it writes a retained buffer, and does render run the
+  frame's compute jobs before its draws?
+- Does a binding that recreates its target at the same size call Engine::invalidate_surface?
 - Does poll_readback never block?
 - Is every frame laid out on surface_size, so the projection and the scissor turn by the target's
   own pre-rotation?
@@ -165,9 +177,10 @@ pub trait Renderer {
     /// them and the clockwise turn its content is pre-rotated by (Vulkan's swapchain preTransform,
     /// SurfaceRotation::Identity on WebGPU); None while no target can be drawn.
     fn surface_size(&self) -> Option<SurfaceSize>;
-    /// Uploads the buffers, textures and pipelines changed since the last submitted frame; after a
+    /// Checks the frame's work and draw lists and the held buffers before writing anything, then
+    /// uploads the buffers, textures and pipelines changed since the last submitted frame; after a
     /// frame it did not submit, the same changes come first again, then any queued since.
-    fn upload(&mut self, delta: &ResourceDelta<'_>) -> Result<(), Self::Error>;
+    fn upload(&mut self, frame: &FrameOutput<'_>) -> Result<(), Self::Error>;
     /// Encodes the frame's compute jobs, then its draws, and reports the state the frame reached.
     fn render(&mut self, frame: &FrameOutput<'_>) -> Result<FrameStatus, Self::Error>;
     /// Runs compute jobs with no surface, for headless jobs and tests.

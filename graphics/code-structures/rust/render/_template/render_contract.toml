@@ -103,9 +103,11 @@ pub trait Renderer {
     /// them and the clockwise turn its content is pre-rotated by (Vulkan's swapchain preTransform,
     /// SurfaceRotation::Identity on WebGPU); None while no target can be drawn.
     fn surface_size(&self) -> Option<SurfaceSize>;
-    /// Uploads the buffers, textures and pipelines changed since the last submitted frame; after a
-    /// frame it did not submit, the same changes come first again, then any queued since.
-    fn upload(&mut self, delta: &ResourceDelta<'_>) -> Result<(), Self::Error>;
+    /// Checks the frame's work and draw lists and the held buffers before writing anything (a
+    /// rejected frame must leave every retained buffer as it was), then uploads the buffers,
+    /// textures and pipelines changed since the last submitted frame; after a frame it did not
+    /// submit, the same changes come first again, then any queued since.
+    fn upload(&mut self, frame: &FrameOutput<'_>) -> Result<(), Self::Error>;
     /// Encodes the frame's compute jobs, then its draws, and reports the state the frame reached.
     fn render(&mut self, frame: &FrameOutput<'_>) -> Result<FrameStatus, Self::Error>;
     /// Runs compute jobs with no surface, for headless jobs and tests.
@@ -121,6 +123,10 @@ pub trait Renderer {
 pub enum FrameStatus {
     /// The frame's draws were encoded and submitted for presentation.
     Presented,
+    /// The frame's compute jobs, uploads and draws were encoded and submitted, but the
+    /// presentation target did not present them (a swapchain lost on present): its one-shot work
+    /// ran once and must never run again, while the frame's redraw and presentation stay owed.
+    Submitted,
     /// Nothing was drawn: an idle frame, an out-of-date swapchain or a zero-sized surface.
     Skipped,
     /// The surface is gone; the binding rebuilds it and keeps the device.
@@ -177,7 +183,8 @@ Domain_expert: Product Owner
 Related_tickets: N/A
 */
 /// The surface a frame is laid out for: its physical pixels as the user sees them and the clockwise
-/// turn its presentation target's content is pre-rotated by.
+/// turn its presentation target's content is pre-rotated by. A binding that recreates its target
+/// at these same values calls Engine::invalidate_surface, so an unchanged size still redraws.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SurfaceSize {
     /// The width in physical pixels, as the user sees the surface.
@@ -527,8 +534,19 @@ impl DrawList {
     /// a DrawList source whose index range lies inside `indices` and whose every index in that
     /// range names one of `vertices`; a Buffer source naming a VERTEX buffer the work declares,
     /// with room for its `count` vertices; and a sampled texture on exactly the Composite draws.
+    /// It also checks the complete upload ring budget of the drawn frame: work's aligned uploads
+    /// plus one UNIFORM_BLOCK_BYTES slot per compute job and per draw, within
+    /// MAX_FRAME_UPLOAD_BYTES in checked arithmetic, before a backend allocates or records.
     pub fn check(&self, work: &WorkList) -> Result<(), CoreError> {
         let error = |kind| CoreError::Work { at: "DrawList::check", kind };
+        let slots = work
+            .jobs
+            .len()
+            .checked_add(self.commands.len())
+            .ok_or_else(|| error(WorkError::Range))?;
+        if WorkList::upload_ring_bytes(&work.uploads, slots)? > MAX_FRAME_UPLOAD_BYTES {
+            return Err(CoreError::LimitExceeded { cap: "MAX_FRAME_UPLOAD_BYTES" });
+        }
         let vertex_count =
             u32::try_from(self.vertices.len()).map_err(|_| error(WorkError::Range))?;
         let stride =
