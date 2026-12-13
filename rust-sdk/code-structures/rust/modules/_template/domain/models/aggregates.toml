@@ -396,7 +396,7 @@ Fields:
 - run_id: the run's identity
 - binding: the task and its immutable plan_id, step_id and attempt
 - status: the device run lifecycle
-- budget: the remaining StepBudget
+- budget: the run’s bounded iteration counter, consumed only by record_step
 - placeholders: the task's placeholder map
 - current_step: the index of the step in flight, or None before the first
 - approval: the pending approval request while AwaitingApproval, cleared when the run leaves it
@@ -1114,15 +1114,14 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use shared_api_domain::{ElementId, FieldClass, ScreenFingerprint};
 
+use crate::errors::ScreenSnapshotError;
 use crate::models::types::collections::UiNodeTree;
 
 /*
-Purpose: ScreenSnapshot is the screen module's aggregate: one bounded UiNodeTree, the index of
-its root, the deterministic ScreenFingerprint and the field-class / payment-confirmation sets
-derived for the tree at one moment. It owns no behaviour beyond construction and read-only access;
-UiNodeTree and the outline builder already enforce the device caps, so a snapshot that exists is a
-valid tree. The mapper builds it from the current accessibility tree and every later stage reads
-it by reference, never a second copy of the screen.
+Purpose: ScreenSnapshot is the screen module's aggregate: one bounded UiNodeTree, the id of
+a top-level root, the deterministic ScreenFingerprint and the field-class / payment-confirmation
+sets derived for the tree at one moment. UiNodeTree enforces the size and depth caps. Construction
+requires a nonempty tree and a root belonging to it. Later stages read the snapshot by reference.
 
 Fields:
 - tree: the bounded accessibility tree
@@ -1136,12 +1135,12 @@ Business Implications:
 - A malformed or oversized tree cannot become a snapshot
 
 Usage Context:
-- AccessibilityTreeMapper builds it
+- The callback adapter builds it from the tree returned by AccessibilityTreeMapper
 - OutlineBuilder::build, FingerprintMapper and NoCaptureOnSecretScreenSpecification read it
 - The screen service returns it to the policy stage
 
 Methods Overview:
-`new()`: stores the tree, root, fingerprint and classifications; it cannot fail
+`new()`: rejects an empty tree or an id outside the top-level roots
 `tree()`, `root()`, `fingerprint()`: read-only access
 `field_class()`, `is_payment_confirmation()`: per-node classification lookups
 
@@ -1176,21 +1175,21 @@ pub struct ScreenSnapshot {
 }
 
 impl ScreenSnapshot {
-    /// Builds a snapshot from a bounded tree, its root index, fingerprint and classifications.
+    /// Requires a nonempty tree and the element id of one of its top-level roots.
     pub fn new(
         tree: UiNodeTree,
         root: ElementId,
         fingerprint: ScreenFingerprint,
         field_classes: BTreeMap<ElementId, FieldClass>,
         payment_confirmations: BTreeSet<ElementId>,
-    ) -> Self {
-        Self {
-            tree,
-            root,
-            fingerprint,
-            field_classes,
-            payment_confirmations,
+    ) -> Result<Self, ScreenSnapshotError> {
+        if tree.is_empty() {
+            return Err(ScreenSnapshotError::EmptyTree);
         }
+        if !tree.roots().iter().any(|node| node.id() == root) {
+            return Err(ScreenSnapshotError::InvalidRoot);
+        }
+        Ok(Self { tree, root, fingerprint, field_classes, payment_confirmations })
     }
 
     /// Returns the bounded accessibility tree.
@@ -1219,6 +1218,37 @@ impl ScreenSnapshot {
     /// Returns true when the node is marked as a final payment confirmation.
     pub fn is_payment_confirmation(&self, id: ElementId) -> bool {
         self.payment_confirmations.contains(&id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use shared_api_domain::{Bounds, ElementRole};
+    use shared_common_domain::UiNodeFlags;
+
+    use crate::models::entities::UiNode;
+
+    use super::*;
+
+    #[test]
+    fn a_snapshot_requires_a_top_level_root() -> Result<(), ScreenSnapshotError> {
+        let snapshot = |tree, id| ScreenSnapshot::new(
+            tree, ElementId::new(id), ScreenFingerprint::from_bytes([0; 32]),
+            BTreeMap::new(), BTreeSet::new(),
+        );
+        let mut tree = UiNodeTree::new();
+        assert_eq!(snapshot(tree.clone(), 0), Err(ScreenSnapshotError::EmptyTree));
+
+        let node = |id, children| UiNode::new(
+            ElementId::new(id), ElementRole::Button, None,
+            Bounds { left: 0, top: 0, right: 1, bottom: 1 }, UiNodeFlags::default(), children,
+        );
+        tree.add_root(node(7, vec![node(8, Vec::new())]))?;
+        tree.add_root(node(9, Vec::new()))?;
+        assert_eq!(snapshot(tree.clone(), 8), Err(ScreenSnapshotError::InvalidRoot));
+        assert_eq!(snapshot(tree.clone(), 42), Err(ScreenSnapshotError::InvalidRoot));
+        assert_eq!(snapshot(tree, 9)?.root(), ElementId::new(9));
+        Ok(())
     }
 }
 

@@ -1258,7 +1258,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use std::task::{Context, Poll, Waker};
 
-    use replication_domain::errors::RepositoryError;
+    use replication_domain::errors::{OfflineQueueError, RepositoryError};
     use shared_common_application::transformation::mappers::UploadRouteMapper;
     use shared_common_domain::models::types::identifiers::UploadId;
     use shared_common_domain::models::value_objects::{QueuedUpload, UploadRoute};
@@ -1470,7 +1470,7 @@ mod tests {
     }
 
     #[test]
-    fn a_retry_after_counts_from_the_answer_not_from_the_send() {
+    fn a_retry_after_counts_from_the_answer_not_from_the_send() -> Result<(), OfflineQueueError> {
         let clock = Ticking::new();
         let queue = Queue::holding(row(2));
         let throttled = Answering {
@@ -1478,7 +1478,7 @@ mod tests {
             clock: &clock,
             took_ms: 5_000,
         };
-        let backoff = BackoffPolicy::new(10, 20);
+        let backoff = BackoffPolicy::new(10, 20)?;
         let mut service = FlushQueueApplicationService::new(&queue, throttled, &clock, backoff);
         assert_eq!(ready(service.flush_once(0)).ok(), Some(Some(3)));
         // Sent at 1 s, answered at 6 s: 30 s of Retry-After outweigh the 20 ms backoff cap.
@@ -1487,10 +1487,11 @@ mod tests {
         // The actor's timer waits exactly the stored schedule, Retry-After included.
         let wait = std::time::Duration::from_secs(30);
         assert_eq!(ready(service.next_wake()).ok(), Some(Some(wait)));
+        Ok(())
     }
 
     #[test]
-    fn a_malformed_429_keeps_the_server_minimum() {
+    fn a_malformed_429_keeps_the_server_minimum() -> Result<(), OfflineQueueError> {
         let clock = Ticking::new();
         let queue = Queue::holding(row(0));
         let malformed = Answering {
@@ -1499,25 +1500,27 @@ mod tests {
             took_ms: 5_000,
         };
         let mut service =
-            FlushQueueApplicationService::new(&queue, malformed, &clock, BackoffPolicy::new(10, 20));
+            FlushQueueApplicationService::new(&queue, malformed, &clock, BackoffPolicy::new(10, 20)?);
         assert_eq!(ready(service.flush_once(0)).ok(), Some(Some(1)));
         let due = Timestamp::from_unix_millis(36_000);
         assert_eq!(queue.written(), Some(Written::Rescheduled(1, due)));
+        Ok(())
     }
 
     #[test]
-    fn an_empty_queue_arms_no_timer() {
+    fn an_empty_queue_arms_no_timer() -> Result<(), OfflineQueueError> {
         let clock = Ticking::new();
         let queue = Queue::default();
         let unused = Answering { error: GatewayError::Unavailable, clock: &clock, took_ms: 0 };
         let mut service =
-            FlushQueueApplicationService::new(&queue, unused, &clock, BackoffPolicy::new(10, 20));
+            FlushQueueApplicationService::new(&queue, unused, &clock, BackoffPolicy::new(10, 20)?);
         assert_eq!(ready(service.flush_once(0)).ok(), Some(None));
         assert_eq!(ready(service.next_wake()).ok(), Some(None));
+        Ok(())
     }
 
     #[test]
-    fn a_throttled_answer_without_retry_after_still_backs_off() {
+    fn a_throttled_answer_without_retry_after_still_backs_off() -> Result<(), OfflineQueueError> {
         let clock = Ticking::new();
         let queue = Queue::holding(row(2));
         let throttled = Answering {
@@ -1525,7 +1528,7 @@ mod tests {
             clock: &clock,
             took_ms: 0,
         };
-        let backoff = BackoffPolicy::new(10, 20);
+        let backoff = BackoffPolicy::new(10, 20)?;
         let mut service = FlushQueueApplicationService::new(&queue, throttled, &clock, backoff);
         assert_eq!(ready(service.flush_once(0)).ok(), Some(Some(3)));
         // The computed backoff alone: due within the 20 ms cap of the answer.
@@ -1535,10 +1538,11 @@ mod tests {
             _ => i64::MIN,
         };
         assert!((1_000..=1_020).contains(&due_ms), "{written:?}");
+        Ok(())
     }
 
     #[test]
-    fn a_malformed_acknowledgement_keeps_the_row_for_retry() {
+    fn a_malformed_acknowledgement_keeps_the_row_for_retry() -> Result<(), OfflineQueueError> {
         let clock = Ticking::new();
         let queue = Queue::holding(row_of(UploadRouteMapper::step_report(), 0));
         let malformed = Answering {
@@ -1547,14 +1551,15 @@ mod tests {
             took_ms: 0,
         };
         let mut service =
-            FlushQueueApplicationService::new(&queue, malformed, &clock, BackoffPolicy::new(10, 20));
+            FlushQueueApplicationService::new(&queue, malformed, &clock, BackoffPolicy::new(10, 20)?);
         assert_eq!(ready(service.flush_once(0)).ok(), Some(Some(1)));
         assert!(matches!(queue.written(), Some(Written::Rescheduled(1, _))));
         assert!(queue.row.lock().is_ok_and(|row| row.upload.is_some()));
+        Ok(())
     }
 
     #[test]
-    fn a_consent_refusal_removes_the_row() {
+    fn a_consent_refusal_removes_the_row() -> Result<(), OfflineQueueError> {
         let clock = Ticking::new();
         let queue = Queue::holding(row(0));
         let refused = Answering {
@@ -1563,39 +1568,42 @@ mod tests {
             took_ms: 0,
         };
         let mut service =
-            FlushQueueApplicationService::new(&queue, refused, &clock, BackoffPolicy::new(10, 20));
+            FlushQueueApplicationService::new(&queue, refused, &clock, BackoffPolicy::new(10, 20)?);
         assert!(ready(service.flush_once(0)).is_err());
         assert_eq!(queue.written(), Some(Written::Removed));
         assert!(queue.row.lock().is_ok_and(|row| row.upload.is_none()));
+        Ok(())
     }
 
     #[test]
-    fn any_other_rejection_marks_the_row_failed() {
+    fn any_other_rejection_marks_the_row_failed() -> Result<(), OfflineQueueError> {
         let clock = Ticking::new();
         let queue = Queue::holding(row(0));
         let invalid = shared_api_domain::ERR_VALIDATION_FAILED;
         let refused = Answering { error: rejected(invalid, None), clock: &clock, took_ms: 0 };
         let mut service =
-            FlushQueueApplicationService::new(&queue, refused, &clock, BackoffPolicy::new(10, 20));
+            FlushQueueApplicationService::new(&queue, refused, &clock, BackoffPolicy::new(10, 20)?);
         assert!(ready(service.flush_once(0)).is_err());
         assert_eq!(queue.written(), Some(Written::Failed));
+        Ok(())
     }
 
     #[test]
-    fn an_auth_answer_leaves_the_row_for_the_pause() {
+    fn an_auth_answer_leaves_the_row_for_the_pause() -> Result<(), OfflineQueueError> {
         let clock = Ticking::new();
         let queue = Queue::holding(row(1));
         let expired =
             Answering { error: GatewayError::Unauthenticated, clock: &clock, took_ms: 0 };
         let mut service =
-            FlushQueueApplicationService::new(&queue, expired, &clock, BackoffPolicy::new(10, 20));
+            FlushQueueApplicationService::new(&queue, expired, &clock, BackoffPolicy::new(10, 20)?);
         assert!(ready(service.flush_once(0)).is_err());
         let due = ready((&queue).earliest_due_at());
         assert_eq!(due, Ok(Some(Timestamp::from_unix_millis(0))));
+        Ok(())
     }
 
     #[test]
-    fn a_late_device_step_result_is_dropped_and_never_failed() {
+    fn a_late_device_step_result_is_dropped_and_never_failed() -> Result<(), OfflineQueueError> {
         let late = [
             shared_api_domain::ERR_LOAN_PLAN_STEP_SUPERSEDED,
             shared_api_domain::ERR_LOAN_PLAN_STEP_NOT_FOUND,
@@ -1604,7 +1612,7 @@ mod tests {
             let clock = Ticking::new();
             let queue = Queue::holding(row(0));
             let refused = Answering { error: rejected(code, None), clock: &clock, took_ms: 0 };
-            let backoff = BackoffPolicy::new(10, 20);
+            let backoff = BackoffPolicy::new(10, 20)?;
             let mut service = FlushQueueApplicationService::new(&queue, refused, &clock, backoff);
             assert_eq!(ready(service.flush_once(0)).ok(), Some(Some(0)), "{}", code.as_str());
             assert_eq!(queue.written(), Some(Written::Removed), "{}", code.as_str());
@@ -1615,18 +1623,19 @@ mod tests {
         let error = rejected(shared_api_domain::ERR_LOAN_PLAN_STEP_SUPERSEDED, None);
         let refused = Answering { error, clock: &clock, took_ms: 0 };
         let mut service =
-            FlushQueueApplicationService::new(&queue, refused, &clock, BackoffPolicy::new(10, 20));
+            FlushQueueApplicationService::new(&queue, refused, &clock, BackoffPolicy::new(10, 20)?);
         assert!(ready(service.flush_once(0)).is_err());
         assert_eq!(queue.written(), Some(Written::Failed));
+        Ok(())
     }
 
     #[test]
-    fn a_row_read_before_an_account_switch_never_leaves_under_the_next_account() {
+    fn a_row_read_before_an_account_switch_never_leaves_under_the_next_account() -> Result<(), OfflineQueueError> {
         let clock = Ticking::new();
         let account = Arc::new(AtomicU64::new(0));
         let queue = Queue::switching_account_on_read(row(0), Arc::clone(&account));
         let gateway = Switching { account, sent: AtomicUsize::new(0) };
-        let backoff = BackoffPolicy::new(10, 20);
+        let backoff = BackoffPolicy::new(10, 20)?;
         let mut service = FlushQueueApplicationService::new(&queue, &gateway, &clock, backoff);
         let flushed = ready(service.flush_once(0));
         assert!(matches!(flushed, Err(ApplicationError::Unauthenticated)));
@@ -1634,6 +1643,7 @@ mod tests {
         // The row keeps its schedule: the next account's wipe owns it, not this flush.
         let due = ready((&queue).earliest_due_at());
         assert_eq!(due, Ok(Some(Timestamp::from_unix_millis(0))));
+        Ok(())
     }
 }
 """
@@ -1789,7 +1799,7 @@ mod tests {
         ))?;
         let screen = ScreenSnapshot::new(
             tree, id, ScreenFingerprint::from_bytes([0; 32]), [(id, class)].into(), [].into(),
-        );
+        )?;
         let binding = shared_step_domain::models::value_objects::StepBinding::legacy(
             shared_kernel_domain::LoanId::from_bytes([1; 16]),
         );

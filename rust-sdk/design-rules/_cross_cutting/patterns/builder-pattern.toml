@@ -22,11 +22,10 @@ must_read = [
 name = "Builder Pattern"
 description = """
 Builders are hand-written and live beside the type they build. Use one when a type has four or
-more fields, when several fields are optional, or when construction has a rule to check. The
-builder's fields are private, every setter consumes self and returns Self, and build() returns
-Result<T, {Aggregate}Error> with all validation in build(). The derive_builder crate is not
-used: it cannot run domain validation, cannot express a required sequence and cannot hold a
-device rule.
+more fields, several optional fields or interdependent construction rules. A single bounded
+count such as StepBudget uses a checked constructor. Builder fields are private, every setter
+consumes self and returns Self, and build() validates all fields and returns Result<T, E>.
+Do not use derive_builder. It cannot enforce the domain's construction rules.
 """
 
 # ============================================================
@@ -35,22 +34,23 @@ device rule.
 [when_to_use]
 use_builder_when = """
 ✅ The type has 4+ fields.
-✅ Many fields are optional (a grid may have no labels; a budget may have no per-step cap).
-✅ Construction requires validation (caps, ranges, the [api] MAX_* bounds).
-✅ Construction has multiple steps (a budget is composed per run, then per step).
+✅ Many fields are optional (a grid may have no labels; StepLimits may have no run deadline).
+✅ Several inputs must be validated together (caps, ranges, the [api] MAX_* bounds).
+✅ Construction has multiple steps (StepLimits combines run and per-step limits).
 ✅ Default values make sense for some fields (BackoffPolicy's jitter and cap).
-✅ The type is a public domain value that users construct in tests.
+✅ Tests construct a public value with several optional settings.
 """
 
 do_not_use_when = """
-❌ Simple types with 1-3 required fields: use a constructor.
+❌ Simple types with 1-3 required fields: use a constructor. StepBudget::new(max) validates
+   the remaining iteration count against DEVICE_MAX_STEPS_PER_RUN. Zero means exhausted.
 ❌ All fields are required and have no defaults: a constructor is clearer.
 ❌ Construction is trivial with no validation: a struct literal inside the crate is enough.
 ❌ The type is an aggregate whose constructor already takes its invariants: call the constructor.
 """
 
 [implementation_patterns]
-step_budget = """
+step_limits = """
 // crates/circulation/domain/src/models/value_objects/step_limits.rs
 use shared_api_domain::constants::MAX_WAIT_MS;
 use shared_kernel_domain::Timestamp;
@@ -99,7 +99,7 @@ impl StepLimitsBuilder {
         self
     }
 
-    /// Validates every cap and returns the budget, or the aggregate's typed error.
+    /// Validates every cap and returns the composed limits or StepLimitsError.
     pub fn build(self) -> Result<StepLimits, StepLimitsError> {
         let total = self.total_steps.ok_or(StepLimitsError::BudgetMissingStepCap)?;
         let timeout_ms = self
@@ -215,6 +215,7 @@ backoff_policy = """
 // crates/replication/domain/src/models/value_objects/backoff_policy.rs
 use std::time::Duration;
 
+use crate::constants::{BACKOFF_BASE_MS, BACKOFF_CAP_MS};
 use crate::errors::OfflineQueueError;
 
 /// Exponential backoff for the upload flush: base, cap and jitter (full jitter by default). It is
@@ -226,15 +227,24 @@ pub struct BackoffPolicy {
     jitter_per_mille: u16,
 }
 
-impl BackoffPolicy {
-    /// Builds a policy from the two constants bootstrap validated; use the builder for any other
-    /// value, because it checks a non-zero base, base <= cap and the jitter bound.
-    pub fn new(base_ms: u32, cap_ms: u32) -> Self {
+impl Default for BackoffPolicy {
+    /// Uses the fixed domain limits and full jitter.
+    fn default() -> Self {
         Self {
-            base_ms,
-            cap_ms,
+            base_ms: BACKOFF_BASE_MS,
+            cap_ms: BACKOFF_CAP_MS,
             jitter_per_mille: 1_000,
         }
+    }
+}
+
+impl BackoffPolicy {
+    /// Checks both delays through the builder and uses full jitter.
+    pub fn new(base_ms: u32, cap_ms: u32) -> Result<Self, OfflineQueueError> {
+        BackoffPolicyBuilder::new()
+            .with_base_ms(base_ms)
+            .with_cap_ms(cap_ms)
+            .build()
     }
 
     /// One attempt's delay for one draw. The base doubles per attempt until cap_ms, with no other
@@ -269,7 +279,7 @@ impl Default for BackoffPolicyBuilder {
     fn default() -> Self {
         Self {
             base_ms: None,
-            cap_ms: Some(crate::constants::BACKOFF_CAP_MS),
+            cap_ms: Some(BACKOFF_CAP_MS),
             jitter_per_mille: Some(1_000),
         }
     }
@@ -297,10 +307,10 @@ impl BackoffPolicyBuilder {
         self
     }
 
-    /// Checks a non-zero base, base <= cap and jitter <= 1000.
+    /// Checks 0 < base <= cap <= BACKOFF_CAP_MS and jitter <= 1000.
     pub fn build(self) -> Result<BackoffPolicy, OfflineQueueError> {
         let base_ms = self.base_ms.ok_or(OfflineQueueError::BackoffMissingBase)?;
-        let cap_ms = self.cap_ms.unwrap_or(crate::constants::BACKOFF_CAP_MS);
+        let cap_ms = self.cap_ms.unwrap_or(BACKOFF_CAP_MS);
         let jitter = self.jitter_per_mille.unwrap_or(1_000);
 
         if base_ms == 0 {
@@ -308,6 +318,9 @@ impl BackoffPolicyBuilder {
         }
         if cap_ms < base_ms {
             return Err(OfflineQueueError::BackoffCapBelowBase { base_ms, cap_ms });
+        }
+        if cap_ms > BACKOFF_CAP_MS {
+            return Err(OfflineQueueError::BackoffCapTooHigh { cap_ms });
         }
         if jitter > 1_000 {
             return Err(OfflineQueueError::BackoffJitterOutOfRange { jitter });
@@ -356,7 +369,7 @@ it every check.
 validation_in_build = """
 ✅ All validation happens in build(), not in the setters, so errors are reported at one point
 and a caller may set fields in any sequence.
-✅ build() returns Result<T, {Aggregate}Error>; it never returns T for a fallible type.
+✅ build() returns Result<T, E>; it never returns T for a fallible type.
 ✅ Required fields are Option<T> in the builder and become T only after the check.
 """
 
@@ -398,7 +411,7 @@ derive_builder = """
 
 The derive cannot:
 - run the device cap checks in build();
-- enforce base <= cap for a backoff;
+- enforce 0 < base <= cap <= BACKOFF_CAP_MS for a backoff;
 - hold a domain rule in the domain crate.
 ✅ Hand-write the builder beside the type.
 """
@@ -424,7 +437,7 @@ check = """
 ✅ Are the builder fields private?
 ✅ Does every setter consume self and return Self?
 ✅ Are the required fields Option<T> in the builder and checked in build()?
-✅ Does build() return Result<T, {Aggregate}Error> with every rule checked?
+✅ Does build() return Result<T, E> with every rule checked?
 ✅ Is there no derive_builder and no derive macro for the builder?
 ✅ Is the builder used only where a constructor would be less clear?
 """
@@ -433,7 +446,7 @@ check = """
 correct = """
 ✅ crates/circulation/domain/src/models/value_objects/step_limits.rs
 
-let budget = StepLimitsBuilder::new()
+let limits = StepLimitsBuilder::new()
     .with_total_steps(crate::constants::DEFAULT_STEP_BUDGET)
     .with_per_step_timeout_ms(1_500)
     .with_run_deadline(task.deadline())
@@ -443,7 +456,7 @@ let budget = StepLimitsBuilder::new()
 
 let policy = BackoffPolicyBuilder::new()
     .with_base_ms(crate::constants::BACKOFF_BASE_MS)
-    .with_cap_ms(15 * 60 * 1_000)
+    .with_cap_ms(crate::constants::BACKOFF_CAP_MS)
     .with_jitter_per_mille(250)
     .build()?;                       // OfflineQueueError on cap < base
 
@@ -465,7 +478,7 @@ pub struct StepLimits {
 
 ❌ A builder whose build() cannot fail:
 
-let budget = StepLimitsBuilder::new().build();   // ❌ no Result, no cap check
+let limits = StepLimitsBuilder::new().build();   // ❌ no Result, no cap check
 
 ❌ A derive:
 
@@ -480,11 +493,9 @@ b.with_total_steps(12);                          // ❌ no chaining, partial sta
 
 [local_notes]
 sdk_use = """
-The source model's builder rule is kept and illustrated with three value objects: StepLimits
-(the run's composed limits), GridSpec (vision) and BackoffPolicy (sync). Each build() returns the
-owning
-aggregate's typed error, except GridSpec, a value object with its own GridSpecError because it
-is built and used entirely inside one crate. derive_builder is banned as in the source model;
-the sdk adds that a builder must never read the clock or mint an id: those arrive as
-parameters, exactly as the newtype rule requires.
+StepLimitsBuilder combines the run's step cap, required per-step timeout and optional deadline.
+StepBudget counts remaining iterations and needs only its checked constructor.
+The error type E is StepLimitsError for StepLimits, GridSpecError for GridSpec and
+OfflineQueueError for BackoffPolicy. Builders receive timestamps and ids as parameters.
+They never read the clock or mint an id.
 """
