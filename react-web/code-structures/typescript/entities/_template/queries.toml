@@ -12,7 +12,7 @@ description = '''
 One entity's query hook and key factory: the cache key, the stale time and the error mapping.
 '''
 typescript_type = "React hook"
-file_pattern = "use{Entity}.ts, {entity}QueryKeys.ts, {entity}QueryOptions.ts"
+file_pattern = "use{Entity}.ts, {entity}QueryKeys.ts, {entity}QueryOptions.ts, activeLoanListReads.ts"
 primary_export = "useOverdueLoans"
 owner = "web/apps/staff-console/src/entities/loan/queries"
 
@@ -62,6 +62,7 @@ allowed_secondary = [
   "OverdueFilters",
 ]
 barrel = '''
+export { activeLoanListReads } from "./queries/activeLoanListReads";
 export { useLoan } from "./queries/useLoan";
 export { useOverdueLoans } from "./queries/useOverdueLoans";
 export { overdueLoansQueryOptions } from "./queries/overdueLoansQueryOptions";
@@ -79,7 +80,7 @@ blank_line_between_groups = true
 sort_within_group = true
 type_imports = "separate (verbatimModuleSyntax)"
 
-first_party = "ApiError, buildPath, getApiClient and the ApiClient type from api-client, and the generated paths, LoanId type and DEFAULT_PAGE_SIZE from generated-types"
+first_party = "ApiError, buildPath, getApiClient, isApiError and the ApiClient type from api-client, and the generated paths, LoanId type and DEFAULT_PAGE_SIZE from generated-types"
 
 relative = "the entity's own key factory, query options, parser and filter type only"
 
@@ -182,7 +183,7 @@ import type { OverdueFilters } from "./loanQueryKeys";
  *
  * Query Key:
  * `loanQueryKeys.overdue(filters)`; the filter object is part of the key, and a takeover
- * invalidates the whole list prefix so every page refetches.
+ * invalidates the whole list prefix and refreshes every active page.
  *
  * Errors:
  * `ApiError` kinds from api-client, `parse` for a malformed page; a 404 on a foreign id renders the
@@ -317,6 +318,33 @@ export function overdueLoansQueryOptions(
 }
 '''
 
+output_example_list_reads = '''
+import type { QueryClient } from "@tanstack/react-query";
+
+import { loanQueryKeys } from "./loanQueryKeys";
+
+/**
+ * Capture the active pages' GET options while they still exist. Each read can rebuild its
+ * page after garbage collection. A cancelled fetch may resolve with reverted cached data.
+ */
+export function activeLoanListReads(client: QueryClient) {
+  const lists = { queryKey: loanQueryKeys.lists(), type: "active" } as const;
+  return client.getQueryCache().findAll(lists).map(({ queryKey, options }) => {
+    return async () => {
+      const before = client.getQueryState(queryKey)?.dataUpdateCount ?? 0;
+      await client.fetchQuery({ ...options, queryKey, staleTime: 0 });
+      const state = client.getQueryState(queryKey);
+      return (
+        state !== undefined &&
+        state.dataUpdateCount > before &&
+        state.status === "success" &&
+        !state.isInvalidated
+      );
+    };
+  });
+}
+'''
+
 output_example_loan_hook = '''
 import { useMutationState, useQuery, useQueryClient } from "@tanstack/react-query";
 import { getApiClient, isApiError } from "@{project}/api-client";
@@ -342,12 +370,12 @@ export function useLoan(loanId: LoanId) {
     queryClient.getQueryData(options.queryKey) === undefined;
   const query = useQuery({ ...options, enabled: !evicted });
   const error = evicted ? failure : query.error;
-  const isNotFound = isApiError(error) && error.kind === "api" && error.status === 404;
+  const isNotFound = evicted || query.data === null;
   // An explicit invalidation survives a cancelled GET. Age alone needs no manual refresh.
   const isInvalidated =
     query.isStale && queryClient.getQueryState(options.queryKey)?.isInvalidated === true;
   return {
-    data: isNotFound ? undefined : query.data,
+    data: isNotFound ? undefined : query.data ?? undefined,
     error,
     isNotFound,
     isConfirmed: query.isSuccess && !isInvalidated && !isNotFound,
@@ -383,7 +411,7 @@ Related_tickets: N/A
 */
 
 import { queryOptions } from "@tanstack/react-query";
-import { ApiError, buildPath } from "@{project}/api-client";
+import { ApiError, buildPath, isApiError } from "@{project}/api-client";
 import type { ApiClient } from "@{project}/api-client";
 import type { LoanId } from "@{project}/generated-types";
 import { PATH_LOAN } from "@{project}/generated-types";
@@ -401,17 +429,18 @@ const LOAN_STALE_MS = 30_000;
  * Purpose:
  * Builds the loan-detail query options: the one key, the parameterised path through buildPath and
  * the parser, so the route loader imports this function instead of calling api-client itself and
- * the cache holds only parsed loans.
+ * the cache holds a parsed loan or a definitive absence.
  *
  * Parameters:
  * - `apiClient`: the one configured client the hook or loader passes in,
  * - `loanId`: the branded loan id whose detail query this key or option set addresses.
  *
  * Returns:
- * Query options whose data is the parsed `OverdueLoan`.
+ * Query options whose data is a parsed `OverdueLoan` or null for a missing loan.
  *
  * Errors:
- * The query function rejects with `ApiError`; a 404 renders the not-found state.
+ * A 404 replaces cached data with null. A new observer rechecks that absence immediately.
+ * Other failures reject with `ApiError` and cannot restore the previous loan.
  *
  * Side Effects:
  * Performs one GET through api-client when the query runs.
@@ -435,17 +464,26 @@ export function loanQueryOptions(apiClient: ApiClient, loanId: LoanId) {
   return queryOptions({
     queryKey: loanQueryKeys.detail(loanId),
     queryFn: async ({ signal }) => {
-      const response = await apiClient.request<unknown>({
-        path: buildPath(PATH_LOAN, { loan_id: loanId }),
-        signal,
-      });
+      let response: unknown;
+      try {
+        response = await apiClient.request<unknown>({
+          path: buildPath(PATH_LOAN, { loan_id: loanId }),
+          signal,
+        });
+      } catch (error) {
+        // Replace any cached loan. A rejected refetch alone would retain the old row.
+        if (isApiError(error) && error.kind === "api" && error.status === 404) {
+          return null;
+        }
+        throw error;
+      }
       const parsed = parseLoanResponse(response);
       if ("messageId" in parsed || parsed.id !== loanId) {
         throw ApiError.parse();
       }
       return parsed;
     },
-    staleTime: LOAN_STALE_MS,
+    staleTime: ({ state }) => (state.data === null ? 0 : LOAN_STALE_MS),
     retry: false,
   });
 }
@@ -455,9 +493,8 @@ output_example_keys = '''
 /*
 # Loan Query Keys
 The one key factory for the loan resource: every query, invalidation and loader names a key here.
-The keys are hierarchical, so invalidating the list prefix after a takeover refreshes every page of
-every filter while the loan details stay cached, and no component or hook ever writes a key literal
-that could drift from the one the loaders and the mutations use.
+The list prefix marks every page stale after a takeover. Active pages refresh independently
+while loan details stay cached. Loaders, hooks and mutations use the same keys.
 
 ## Provides
 - `OverdueFilters`: the cursor and page-size filter type that keys one page of the queue,

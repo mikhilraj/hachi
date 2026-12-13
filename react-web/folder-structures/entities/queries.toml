@@ -46,7 +46,7 @@ unknown = "The parser maps unrecognised enum strings to 'unknown'. The hook reta
 no_mutation = "No useMutation, no api-client POST, no invalidation here; a mutation is a feature hook that invalidates this entity's keys."
 
 [entity_map]
-loan = "loanQueryKeys, OverdueFilters, loanQueryOptions, overdueLoansQueryOptions, useLoan and useOverdueLoans cover the staff queue and one loan. The queue uses loanQueryKeys.overdue(filters). A loan embeds an approval id, so the page composes the renewal entity."
+loan = "loanQueryKeys, OverdueFilters, loanQueryOptions, overdueLoansQueryOptions, activeLoanListReads, useLoan and useOverdueLoans cover the staff queue and one loan. The queue uses loanQueryKeys.overdue(filters). A loan embeds an approval id, so the page composes the renewal entity."
 message = "messageQueryKeys, messageQueryOptions, useMessages: a loan's conversation by cursor."
 renewal = "renewalQueryKeys, renewalQueryOptions, useRenewal: one renewal; the decision is a feature mutation."
 receipt = "receiptQueryKeys, receiptQueryOptions, useReceipts: the user web app's receipts."
@@ -61,20 +61,21 @@ allowed_dependencies = "react, @tanstack/react-query, @{project}/api-client, @{p
 [barrel]
 path = "apps/{app}/src/entities/{entity}/index.ts"
 rule = "barrel only (L-148); a query hook is exported by name, a component by name, the parser when a mutation must validate its POST response before a cache write."
-public = "the key factory, the options factory, the hooks and the entity's presentational components"
+public = "the key and options factories, active list reads, hooks and presentational components"
 
 [rules]
 one_resource = "An entity holds one backend resource; a query that joins two resources belongs to the route that composes them."
 read_only = "No mutation, no invalidation and no optimistic write in an entity; a feature mutates and invalidates the entity's keys."
 parser_at_edge = "Every response passes the entity's parser before it enters the cache; a raw generated DTO never reaches a component."
 retry_false = "A query sets retry: false; api-client owns the GET retry on network loss, and TanStack's retry would double it."
+missing_detail = "A loan detail GET 404 replaces any cached loan with null. Treat null as immediately stale and expose only the not-found view until a validated GET for that id succeeds. Check for absence before rendering later errors."
 stale_time = "staleTime is a named constant per entity; a list and a detail may differ, and the value is justified in the options comment."
 
 [examples]
 path_examples = "apps/staff-console/src/entities/loan/queries/loanQueryKeys.ts, loanQueryOptions.ts and useOverdueLoans.ts"
 
 [enforcement]
-test = "Assert that a malformed id, an unsafe integer or a missing or non-string required enum fails parsing. An unrecognised enum string becomes 'unknown' and the hook retains the row for neutral rendering. A detail refetch that returns 404 sets useLoan(id).isNotFound even when data is cached. Only the not-found state remains visible."
+test = "Assert that a malformed id, an unsafe integer or a missing or non-string required enum fails parsing. An unrecognised enum string becomes 'unknown' and the hook retains the row for neutral rendering. A detail refetch that returns 404 sets useLoan(id).isNotFound even when data is cached. After a malformed takeover, remount into a GET 404. The loader and a later 503 or mismatched response must keep the loan absent until a matching GET succeeds."
 eslint = "boundaries: an entity query imports no feature and no second entity; no-cross-entity is checked by the options factory's imports"
 typecheck = "the query key and the parser's return type keep the cache typed"
 
@@ -107,17 +108,26 @@ export function loanQueryOptions(apiClient: ApiClient, loanId: LoanId) {
   return queryOptions({
     queryKey: loanQueryKeys.detail(loanId),
     queryFn: async ({ signal }) => {
-      const response = await apiClient.request<unknown>({
-        path: buildPath(PATH_LOAN, { loan_id: loanId }),
-        signal,
-      });
+      let response: unknown;
+      try {
+        response = await apiClient.request<unknown>({
+          path: buildPath(PATH_LOAN, { loan_id: loanId }),
+          signal,
+        });
+      } catch (error) {
+        // Replace any cached loan. A rejected refetch alone would retain the old row.
+        if (isApiError(error) && error.kind === "api" && error.status === 404) {
+          return null;
+        }
+        throw error;
+      }
       const parsed = parseLoanResponse(response);
       if ("messageId" in parsed || parsed.id !== loanId) {
         throw ApiError.parse();
       }
       return parsed;
     },
-    staleTime: loanConstants.staleTime,
+    staleTime: ({ state }) => (state.data === null ? 0 : loanConstants.staleTime),
     retry: false,
   });
 }

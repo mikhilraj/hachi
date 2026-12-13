@@ -57,13 +57,60 @@ export function useTakeOverLoan(loanId: LoanId) {
   const detail = { queryKey: loanQueryKeys.detail(loanId), exact: true };
   const lists = { queryKey: loanQueryKeys.lists() };
   const cache = queryClient.getMutationCache();
-  type Refresh = { listError: Error | null };
+  type ListFailure = { error: Error; retryAt: number };
+  type Refresh = {
+    reads: ReturnType<typeof activeLoanListReads>;
+    failure: ListFailure | null;
+    running: boolean;
+    listeners: Set<() => void>;
+  };
+
+  // The mutation survives a remount. Manual GETs can update it after the POST has settled.
+  async function reconcile(refresh: Refresh) {
+    refresh.running = true;
+    const failed: ListFailure[] = [];
+    const results = await Promise.all(
+      refresh.reads.map(async (read) => {
+        try {
+          return onlineManager.isOnline() && (await read());
+        } catch (error) {
+          if (!isCancelledError(error) && !(isApiError(error) && error.kind === "aborted")) {
+            const delay = isApiError(error) ? error.retryAfterMs ?? 0 : 0;
+            failed.push({
+              error: error instanceof Error ? error : ApiError.network(),
+              retryAt: Date.now() + delay,
+            });
+          }
+          return false;
+        }
+      }),
+    );
+    refresh.reads = refresh.reads.filter((_, index) => !results[index]);
+    // Respect every page's wait. A cancellation alone keeps the previous failure.
+    refresh.failure = refresh.reads.length
+      ? failed.sort((a, b) => b.retryAt - a.retryAt)[0] ??
+        refresh.failure ??
+        { error: ApiError.network(), retryAt: 0 }
+      : null;
+    refresh.running = false;
+    refresh.listeners.forEach((notify) => notify());
+  }
+
   function findTakeover() {
     return cache.find<unknown, Error, TakeOverLoanVariables, Refresh>(filters);
   }
 
   type Takeover = NonNullable<ReturnType<typeof findTakeover>>;
   const [current] = useMutationState<Takeover["state"]>({ filters });
+
+  const refresh = current?.context;
+  const failure = useSyncExternalStore(
+    (notify) => {
+      refresh?.listeners.add(notify);
+      return () => refresh?.listeners.delete(notify);
+    },
+    () => refresh?.failure ?? null,
+  );
 
   function release(variables: TakeOverLoanVariables) {
     // A late GET may clear only the operation it reconciled.
@@ -77,7 +124,12 @@ export function useTakeOverLoan(loanId: LoanId) {
     mutationKey: filters.mutationKey,
     // A replacement observer does not extend the original mutation's lifetime.
     gcTime: Infinity,
-    onMutate: (): Refresh => ({ listError: null }),
+    onMutate: (): Refresh => ({
+      reads: [],
+      failure: null,
+      running: false,
+      listeners: new Set(),
+    }),
     mutationFn: (variables: TakeOverLoanVariables) =>
       apiClient.request<unknown>({
         path: buildPath(PATH_LOAN_HANDOFF, { loan_id: variables.loanId }),
@@ -101,25 +153,22 @@ export function useTakeOverLoan(loanId: LoanId) {
       if ("messageId" in loan || loan.id !== loanId) {
         throw ApiError.parse();
       }
+      refresh.reads = activeLoanListReads(queryClient);
       await queryClient.cancelQueries(detail);
       queryClient.setQueryData(detail.queryKey, loan);
-      const [loanRead, listRead] = await Promise.allSettled([
+      // Cancel pre-takeover reads and mark every page stale, including inactive pages.
+      await queryClient.cancelQueries(lists);
+      await queryClient.invalidateQueries({ ...lists, refetchType: "none" });
+      const [loanRead] = await Promise.allSettled([
         queryClient.invalidateQueries(detail, { throwOnError: true }),
-        queryClient.invalidateQueries(lists, { throwOnError: true }),
+        reconcile(refresh),
       ]);
-      // Only an individual loan failure may reach the eviction path in onError.
-      if (listRead.status === "rejected" && !isCancelledError(listRead.reason)) {
-        const error: Error = listRead.reason;
-        if (!isApiError(error) || error.kind !== "aborted") {
-          refresh.listError = error;
-        }
-      }
       if (loanRead.status === "rejected" && !isCancelledError(loanRead.reason)) {
         throw loanRead.reason;
       }
     },
     onSettled: (_data, error, variables, refresh) => {
-      if (!refresh?.listError && (!error || (isApiError(error) && error.kind === "aborted"))) {
+      if (!refresh?.failure && (!error || (isApiError(error) && error.kind === "aborted"))) {
         release(variables);
       }
     },
@@ -127,7 +176,7 @@ export function useTakeOverLoan(loanId: LoanId) {
 
   const error = current?.error ?? null;
   function reset() {
-    if (current?.variables && current.status !== "pending") {
+    if (current?.variables && current.status !== "pending" && !refresh?.failure) {
       release(current.variables);
     }
   }
@@ -148,12 +197,23 @@ export function useTakeOverLoan(loanId: LoanId) {
     isPending: current?.status === "pending",
     isNotFound: isApiError(error) && error.kind === "api" && error.status === 404,
     error: isApiError(error) && error.kind === "aborted" ? null : error,
-    listError: current?.context?.listError ?? null,
+    listError: failure?.error ?? null,
+    listRetryAt: failure?.retryAt,
     reset,
     async refreshList() {
-      // An inactive queue still needs a GET. A paused read cannot confirm recovery.
-      if (onlineManager.isOnline()) {
-        await queryClient.refetchQueries(lists, { cancelRefetch: false, throwOnError: true });
+      const entry = findTakeover();
+      if (
+        !refresh?.failure ||
+        refresh.running ||
+        entry?.state.context !== refresh ||
+        entry.state.status === "pending" ||
+        Date.now() < refresh.failure.retryAt ||
+        !onlineManager.isOnline()
+      ) {
+        return;
+      }
+      await reconcile(refresh);
+      if (!entry.state.error) {
         reset();
       }
     },
@@ -181,7 +241,7 @@ blank_line_between_groups = true
 sort_within_group = true
 type_imports = "separate (verbatimModuleSyntax)"
 
-relative = "the entity's key factory and response parser through its public barrel"
+relative = "active list reads, keys and the response parser from the entity barrel"
 
 [imports.forbidden]
 paths = [
@@ -269,6 +329,7 @@ Domain_expert: Product Owner
 Related_tickets: N/A
 */
 
+import { useSyncExternalStore } from "react";
 import {
   isCancelledError,
   onlineManager,
@@ -287,7 +348,7 @@ import {
 import { PATH_LOAN_HANDOFF } from "@{project}/generated-types";
 import type { CorrelationId, LoanId } from "@{project}/generated-types";
 
-import { loanQueryKeys, parseLoanResponse } from "../../../entities/loan";
+import { activeLoanListReads, loanQueryKeys, parseLoanResponse } from "../../../entities/loan";
 
 /** The variables one takeover mutation carries: the loan, the minted key and the correlation id. */
 type TakeOverLoanVariables = {
@@ -335,13 +396,60 @@ export function useTakeOverLoan(loanId: LoanId) {
   const detail = { queryKey: loanQueryKeys.detail(loanId), exact: true };
   const lists = { queryKey: loanQueryKeys.lists() };
   const cache = queryClient.getMutationCache();
-  type Refresh = { listError: Error | null };
+  type ListFailure = { error: Error; retryAt: number };
+  type Refresh = {
+    reads: ReturnType<typeof activeLoanListReads>;
+    failure: ListFailure | null;
+    running: boolean;
+    listeners: Set<() => void>;
+  };
+
+  // The mutation survives a remount. Manual GETs can update it after the POST has settled.
+  async function reconcile(refresh: Refresh) {
+    refresh.running = true;
+    const failed: ListFailure[] = [];
+    const results = await Promise.all(
+      refresh.reads.map(async (read) => {
+        try {
+          return onlineManager.isOnline() && (await read());
+        } catch (error) {
+          if (!isCancelledError(error) && !(isApiError(error) && error.kind === "aborted")) {
+            const delay = isApiError(error) ? error.retryAfterMs ?? 0 : 0;
+            failed.push({
+              error: error instanceof Error ? error : ApiError.network(),
+              retryAt: Date.now() + delay,
+            });
+          }
+          return false;
+        }
+      }),
+    );
+    refresh.reads = refresh.reads.filter((_, index) => !results[index]);
+    // Respect every page's wait. A cancellation alone keeps the previous failure.
+    refresh.failure = refresh.reads.length
+      ? failed.sort((a, b) => b.retryAt - a.retryAt)[0] ??
+        refresh.failure ??
+        { error: ApiError.network(), retryAt: 0 }
+      : null;
+    refresh.running = false;
+    refresh.listeners.forEach((notify) => notify());
+  }
+
   function findTakeover() {
     return cache.find<unknown, Error, TakeOverLoanVariables, Refresh>(filters);
   }
 
   type Takeover = NonNullable<ReturnType<typeof findTakeover>>;
   const [current] = useMutationState<Takeover["state"]>({ filters });
+
+  const refresh = current?.context;
+  const failure = useSyncExternalStore(
+    (notify) => {
+      refresh?.listeners.add(notify);
+      return () => refresh?.listeners.delete(notify);
+    },
+    () => refresh?.failure ?? null,
+  );
 
   function release(variables: TakeOverLoanVariables) {
     // A late GET may clear only the operation it reconciled.
@@ -355,7 +463,12 @@ export function useTakeOverLoan(loanId: LoanId) {
     mutationKey: filters.mutationKey,
     // A replacement observer does not extend the original mutation's lifetime.
     gcTime: Infinity,
-    onMutate: (): Refresh => ({ listError: null }),
+    onMutate: (): Refresh => ({
+      reads: [],
+      failure: null,
+      running: false,
+      listeners: new Set(),
+    }),
     mutationFn: (variables: TakeOverLoanVariables) =>
       apiClient.request<unknown>({
         path: buildPath(PATH_LOAN_HANDOFF, { loan_id: variables.loanId }),
@@ -379,25 +492,22 @@ export function useTakeOverLoan(loanId: LoanId) {
       if ("messageId" in loan || loan.id !== loanId) {
         throw ApiError.parse();
       }
+      refresh.reads = activeLoanListReads(queryClient);
       await queryClient.cancelQueries(detail);
       queryClient.setQueryData(detail.queryKey, loan);
-      const [loanRead, listRead] = await Promise.allSettled([
+      // Cancel pre-takeover reads and mark every page stale, including inactive pages.
+      await queryClient.cancelQueries(lists);
+      await queryClient.invalidateQueries({ ...lists, refetchType: "none" });
+      const [loanRead] = await Promise.allSettled([
         queryClient.invalidateQueries(detail, { throwOnError: true }),
-        queryClient.invalidateQueries(lists, { throwOnError: true }),
+        reconcile(refresh),
       ]);
-      // Only an individual loan failure may reach the eviction path in onError.
-      if (listRead.status === "rejected" && !isCancelledError(listRead.reason)) {
-        const error: Error = listRead.reason;
-        if (!isApiError(error) || error.kind !== "aborted") {
-          refresh.listError = error;
-        }
-      }
       if (loanRead.status === "rejected" && !isCancelledError(loanRead.reason)) {
         throw loanRead.reason;
       }
     },
     onSettled: (_data, error, variables, refresh) => {
-      if (!refresh?.listError && (!error || (isApiError(error) && error.kind === "aborted"))) {
+      if (!refresh?.failure && (!error || (isApiError(error) && error.kind === "aborted"))) {
         release(variables);
       }
     },
@@ -405,7 +515,7 @@ export function useTakeOverLoan(loanId: LoanId) {
 
   const error = current?.error ?? null;
   function reset() {
-    if (current?.variables && current.status !== "pending") {
+    if (current?.variables && current.status !== "pending" && !refresh?.failure) {
       release(current.variables);
     }
   }
@@ -426,12 +536,23 @@ export function useTakeOverLoan(loanId: LoanId) {
     isPending: current?.status === "pending",
     isNotFound: isApiError(error) && error.kind === "api" && error.status === 404,
     error: isApiError(error) && error.kind === "aborted" ? null : error,
-    listError: current?.context?.listError ?? null,
+    listError: failure?.error ?? null,
+    listRetryAt: failure?.retryAt,
     reset,
     async refreshList() {
-      // An inactive queue still needs a GET. A paused read cannot confirm recovery.
-      if (onlineManager.isOnline()) {
-        await queryClient.refetchQueries(lists, { cancelRefetch: false, throwOnError: true });
+      const entry = findTakeover();
+      if (
+        !refresh?.failure ||
+        refresh.running ||
+        entry?.state.context !== refresh ||
+        entry.state.status === "pending" ||
+        Date.now() < refresh.failure.retryAt ||
+        !onlineManager.isOnline()
+      ) {
+        return;
+      }
+      await reconcile(refresh);
+      if (!entry.state.error) {
         reset();
       }
     },

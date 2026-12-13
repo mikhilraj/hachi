@@ -58,12 +58,13 @@ paged = "A paged read uses requestPage<T> and returns { items: page.data.items.m
 pagination = "A list passes the opaque cursor and the generated page size; the next cursor comes from requestPage's nextCursor (the envelope's ResponseMetadata) and is never parsed or built."
 retry_false = "retry: false on every query; api-client owns the GET retry on network loss."
 client_injection = "The options factory takes the ApiClient as its first parameter; the hook reads it from getApiClient() and the route loader from context.apiClient. An import of an apiClient instance, a React context or a second client is a finding."
+missing_detail = "A loan detail GET 404 replaces any cached loan with null. Treat null as immediately stale and expose only the not-found view until a validated GET for that id succeeds. Check for absence before rendering later errors."
 stale_time = "staleTime is a named per-entity constant with a one-line reason; a list and a detail may differ."
 read_only = "No useMutation, no invalidateQueries, no setQueryData and no optimistic write in this folder."
 unknown_empty = "The hook keeps the parser's unknown value and the component renders a neutral state; the hook does not filter a row out."
 
 [enforcement]
-test = "Assert that a malformed id, an unsafe integer or a missing or non-string required enum fails parsing. An unrecognised enum string becomes 'unknown' and the hook retains the row for neutral rendering. A detail refetch that returns 404 sets useLoan(id).isNotFound even when data is cached. A late takeover 404 notifies all mounted detail observers through useMutationState, even after a remount. Only the not-found state remains visible."
+test = "Assert that a malformed id, an unsafe integer or a missing or non-string required enum fails parsing. An unrecognised enum string becomes 'unknown' and the hook retains the row for neutral rendering. A detail refetch that returns 404 sets useLoan(id).isNotFound even when data is cached. A late takeover 404 notifies all mounted detail observers through useMutationState, even after a remount. After a malformed takeover, remount into a GET 404. The loader and a later 503 or mismatched response must keep the loan absent until a matching GET succeeds."
 eslint = "boundaries: a query imports no feature and no second entity; a literal key is a local-rule finding."
 typecheck = "the key and parser return types keep the cache typed; a raw string where a LoanId belongs is a type error."
 review = "a mutation, a copied key factory or a second query for the same resource is blocking."
@@ -130,17 +131,26 @@ export function loanQueryOptions(apiClient: ApiClient, loanId: LoanId) {
   return queryOptions({
     queryKey: loanQueryKeys.detail(loanId),
     queryFn: async ({ signal }) => {
-      const response = await apiClient.request<unknown>({
-        path: buildPath(PATH_LOAN, { loan_id: loanId }),
-        signal,
-      });
+      let response: unknown;
+      try {
+        response = await apiClient.request<unknown>({
+          path: buildPath(PATH_LOAN, { loan_id: loanId }),
+          signal,
+        });
+      } catch (error) {
+        // Replace any cached loan. A rejected refetch alone would retain the old row.
+        if (isApiError(error) && error.kind === "api" && error.status === 404) {
+          return null;
+        }
+        throw error;
+      }
       const parsed = parseLoanResponse(response);
       if ("messageId" in parsed || parsed.id !== loanId) {
         throw ApiError.parse();
       }
       return parsed;
     },
-    staleTime: LOAN_STALE_MS,
+    staleTime: ({ state }) => (state.data === null ? 0 : LOAN_STALE_MS),
     retry: false,
   });
 }
