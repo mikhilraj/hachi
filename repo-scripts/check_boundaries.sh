@@ -1749,8 +1749,11 @@ EOF
 dependencies { implementation(project($path_arg)) }
 EOF
   done
-  self_test_one_file android/app/build.gradle.kts "static named and map project paths are accepted" 0 \
-    "check-boundaries: OK" <<'EOF'
+  self_test_new_case gradle-static-paths
+  self_test_add_file android/sdk/runtime/build.gradle.kts <<'EOF'
+dependencies { api(project(":sdk:kernel")) }
+EOF
+  self_test_add_file android/app/build.gradle.kts <<'EOF'
 dependencies {
     implementation(project(configuration = "default", path = ":sdk:kernel",))
     implementation(project((":sdk:kernel")))
@@ -1759,6 +1762,8 @@ dependencies {
     implementation(project(mapOf("path" to ":sdk:runtime", "configuration" to "default")))
 }
 EOF
+  self_test_seal
+  self_test_run "static named and map project paths are accepted" 0 "check-boundaries: OK"
 
   self_test_one_file android/app/build.gradle.kts "grouping cannot hide a computed path" 1 \
     "cannot derive the project(...) target" <<'EOF'
@@ -4837,7 +4842,7 @@ EOF
   self_test_new_case android-chained-receiver-and-multiarg-project-fail
   self_test_add_file android/app/build.gradle.kts <<'EOF'
 dependencies {
-  implementation(project.dependencies.project(":sdk:kernel"), project(":sdk:testing"))
+  implementation(project.dependencies.project(":sdk:runtime"), project(":sdk:testing"))
   implementation(rootProject.parent.project(":sdk:testing"))
 }
 EOF
@@ -4998,13 +5003,13 @@ EOF
   self_test_one_file android/app/build.gradle.kts "test configuration applies through a multiline project chain" 0 "check-boundaries: OK" <<'EOF'
 dependencies {
   testImplementation(project(
-    ":sdk:kernel"
+    ":sdk:runtime"
   ).dependencies.project(":core:testing").project(":sdk:testing-android"))
 }
 EOF
   self_test_one_file android/app/build.gradle "paren-less test dependency keeps its configuration on the next receiver" 0 "check-boundaries: OK" <<'EOF'
 dependencies {
-  testImplementation project(':sdk:kernel')
+  testImplementation project(':sdk:runtime')
     .project(':sdk:testing-android')
 }
 EOF
@@ -5241,7 +5246,7 @@ EOF
   done
   self_test_one_file android/app/build.gradle.kts "a preceding dependency preserves direct test scope" 0 "check-boundaries: OK" <<'EOF'
 dependencies {
-  implementation(project(":sdk:kernel"))
+  implementation(project(":sdk:runtime"))
   testImplementation(project(":sdk:testing-android"))
 }
 EOF
@@ -5268,7 +5273,7 @@ EOF
     self_test_gradle_rejection gradle.kts "implementation(project(\":sdk:kernel\")$receiver.project(\":sdk:testing-android\"))"
     self_test_one_file android/app/build.gradle.kts "test scope follows project receiver ${receiver//$'\n'/ }" 0 "check-boundaries: OK" <<EOF
 dependencies {
-  testImplementation(project(":sdk:kernel")$receiver.project(":sdk:testing-android"))
+  testImplementation(project(":sdk:runtime")$receiver.project(":sdk:testing-android"))
 }
 EOF
   done
@@ -5289,7 +5294,7 @@ EOF
   self_test_one_file android/app/build.gradle.kts "test scope around a multiline scope function" 0 "check-boundaries: OK" <<'EOF'
 dependencies {
   testImplementation(
-    project(":sdk:kernel").also {
+    project(":sdk:runtime").also {
       println("ok")
     }.project(":sdk:testing-android")
   )
@@ -5297,7 +5302,7 @@ dependencies {
 EOF
   self_test_one_file android/app/build.gradle.kts "a separate receiver cannot inherit test scope" 1 "test-only sdk project" <<'EOF'
 dependencies {
-  testImplementation(project(":sdk:kernel"))
+  testImplementation(project(":sdk:runtime"))
   implementation(parent.project(":sdk:testing-android"))
 }
 EOF
@@ -7084,7 +7089,7 @@ project_target() {
 }
 
 gradle_project_decls() {
-  awk '
+  awk -v exports_only="${2:-0}" '
     function trim(s) {
       sub(/^[[:space:]]+/, "", s)
       sub(/[[:space:]]+$/, "", s)
@@ -7229,6 +7234,13 @@ gradle_project_decls() {
         }
         if (c == "\"" || c == "\047" || c == "`") { q = c; continue }
         if (i < start_at) continue
+        # Constraints select versions without adding a dependency. Keep them
+        # in the normal edge scan, but never publish them as runtime exports.
+        if (exports_only && c == "{") {
+          lead = trim(substr(s, 1, i - 1))
+          if (lead == "") lead = trim(source[current_line - 1])
+          if (constraint_depth || lead ~ /(^|[^[:alnum:]_])constraints$/) constraint_depth++
+        } else if (c == "}" && constraint_depth) constraint_depth--
         if (c == "p" && substr(s, i, 7) == "project") {
           rest = substr(s, i + 7)
           if (!match(rest, /^[[:space:]]*\(/)) continue
@@ -8280,6 +8292,7 @@ gradle_project_decls() {
     # consumer: "?" is an underivable configuration (main scope, fail closed) and "-" is an
     # underivable project target (a violation) (MF-4).
     function emit(lineno, cfg, proj) {
+      if (constraint_depth) return
       if (cfg == "" || cfg == "add" || substr(cfg, 1, 8) == "add_lit:") cfg = "?"
       if (proj == "") proj = "-"
       print lineno "\t" cfg "\t" proj
@@ -8558,20 +8571,31 @@ if is_tracked "$GRADLE_SETTINGS" && [ -f "$GRADLE_SETTINGS" ]; then
     # Control flow preserves the settings receiver. File patterns in a
     # fileTree or copy spec belong to that receiver, even inside a nested if.
     function settings_include(at,   scope, head) {
-        if (word[at-1] == ".") return word[at-2] == "settings" && word[at-3] != "."
+        if (word[at-1] == ".") {
+            if (word[at-3] == ".") return 0
+            if (word[at-2] == "settings") return 1
+            if (word[at-2] != "this") return 0
+        }
         for (scope = parent[at]; scope; scope = parent[scope]) {
             if (word[scope] != "{") continue
             head = scope - 1
             if (word[head] == ")") head = parent[head] - 1
-            if (word[head] ~ /^(fileTree|zipTree|tarTree|copy|copySpec|from|patternSet)$/) return 0
+            if (word[head] ~ /^(fileTree|zipTree|tarTree|copy|copySpec|from|patternSet|matching)$/) return 0
         }
         return 1
     }
 
-    function read_include(open_at,   i, end_at, key) {
+    function read_include(open_at,   i, end_at, stop, args, key) {
         for (i = open_at+1; i < closing[open_at]; i = end_at+1) {
             end_at = arg_end(i, closing[open_at])
-            if (end_at != i+1 || literal[i] == "") continue
+            stop = end_at
+            while (word[i] == "(" && closing[i] == stop-1) { i++; stop-- }
+            if (word[i] == "listOf") {
+                args = after_types(i+1)
+                if (word[args] == "(" && closing[args] == stop-1) read_include(args)
+                continue
+            }
+            if (stop != i+1 || literal[i] == "") continue
             if (!template[i]) {
                 print "L:" literal[i]
                 continue
@@ -8731,7 +8755,7 @@ cat "$TMP/gradle_literals" "$TMP/gradle_api_expanded" > "$TMP/gradle_includes"
 RUNTIME_BUILD="android/sdk/runtime/build.gradle.kts"
 is_tracked "$RUNTIME_BUILD" || RUNTIME_BUILD="android/sdk/runtime/build.gradle"
 if is_tracked "$RUNTIME_BUILD" && [ -f "$RUNTIME_BUILD" ]; then
-  gradle_project_decls "$RUNTIME_BUILD" > "$TMP/runtime_decls"
+  gradle_project_decls "$RUNTIME_BUILD" 1 > "$TMP/runtime_decls"
   while IFS=$'\t' read -r lineno cfg proj; do
     [ -n "$lineno" ] || continue
     if ! is_api_cfg "$cfg" || is_test_cfg "$cfg"; then
@@ -8749,7 +8773,7 @@ if is_tracked "$RUNTIME_BUILD" && [ -f "$RUNTIME_BUILD" ]; then
     esac
   done < "$TMP/runtime_decls"
 fi
-printf '%s\n' ':sdk:kernel' ':sdk:runtime' ':sdk:shared:common:api' >> "$TMP/public_sdk"
+printf '%s\n' ':sdk:runtime' >> "$TMP/public_sdk"
 sort -u -o "$TMP/public_sdk" "$TMP/public_sdk"
 
 # S-68: every :sdk:* Gradle project must be one of the 5 fixed projects

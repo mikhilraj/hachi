@@ -5484,7 +5484,8 @@ class _DeclType:
 
     __slots__ = ("name", "kind", "lang", "target", "bases", "enclosing", "members", "fields",
                  "funcs", "cases", "statics", "inits", "required", "defaults", "body", "start",
-                 "end", "complete", "concrete", "file", "line", "excerpt", "exported", "receiver")
+                 "end", "complete", "concrete", "file", "line", "excerpt", "exported", "receiver",
+                 "abstract")
 
     def __init__(self, name, kind, lang, target):
         self.name = name
@@ -5511,6 +5512,7 @@ class _DeclType:
         self.excerpt = False
         self.exported = True
         self.receiver = None
+        self.abstract = False
 
 
 def _decl_quote_is_string(lang):
@@ -6631,6 +6633,16 @@ def _decl_brace_body(text, start):
     return text[opened + 1:], opened, len(text)
 
 
+def _decl_group_spans(text, opener, closer):
+    """Balanced ranges in closing order, innermost first for nested groups."""
+    stack = []
+    for pos, char in enumerate(text):
+        if char == opener:
+            stack.append(pos)
+        elif char == closer and stack:
+            yield stack.pop(), pos + 1
+
+
 def _decl_balanced(text, start):
     depth = 0
     for i in range(start, len(text)):
@@ -6660,16 +6672,20 @@ def _decl_split_top(text, separator=",", *, expressions=False):
         elif ch in ")]}":
             depth -= 1
             current.append(ch)
-        elif ch == "<":
+            if ch == "}" and ch in separator and depth == angle == 0:
+                # Adjacent method bodies need no intervening semicolon.
+                parts.append("".join(current))
+                current = []
+        elif ch == "<" and depth == 0:
             # A comparison in an argument must not swallow the next label.
             if not expressions or angle or _decl_type_application_end(text, i) is not None:
                 angle += 1
             current.append(ch)
-        elif ch == ">" and angle > 0 and current[-1] not in "-=":
+        elif ch == ">" and depth == 0 and angle > 0 and current[-1] not in "-=":
             # The > of an arrow is not the end of a generic argument list.
             angle -= 1
             current.append(ch)
-        elif ch == separator and depth == 0 and angle == 0:
+        elif ch in separator and depth == 0 and angle == 0:
             parts.append("".join(current))
             current = []
         else:
@@ -6682,7 +6698,14 @@ def _decl_split_top(text, separator=",", *, expressions=False):
 def _decl_type_application_end(text, pos):
     """A balanced type list in an expression cannot cross an assignment."""
     end = _decl_group_end(text, pos, 1)
-    if end is None or re.search(r"=(?!>)|,\s*\w+\s*:", text[pos + 1:end - 1]):
+    if end is None:
+        return None
+    args = text[pos + 1:end - 1]
+    # A new argument label ends a comparison, but labels inside a tuple
+    # belong to the type argument itself.
+    if re.search(r"=(?!>)", args) or any(
+        re.match(r"\s*\w+\s*:", part) for part in _decl_split_top(args)[1:]
+    ):
         return None
     return _DECL_SPACE.match(text, end).end()
 
@@ -6712,7 +6735,7 @@ def _decl_top_lines(body):
 
 def _decl_params(args, lang, properties=None):
     labels, required, types = [], set(), []
-    for part in _decl_split_top(args):
+    for part in _decl_split_top(args, expressions=True):
         part = re.sub(r"^\s*(?:@\w+(?:\([^)]*\))?\s+)+", "", part).strip()
         if not part:
             continue
@@ -6771,6 +6794,8 @@ def _decl_find_supertype_colon(before):
             pdepth += 1
         elif ch == ")" and pdepth > 0:
             pdepth -= 1
+        elif pdepth:
+            continue
         elif ch == "<":
             adepth += 1
         elif ch == ">" and adepth > 0 and (i == 0 or before[i - 1] != "-"):
@@ -6981,6 +7006,68 @@ def _decl_swift_extensions(cleaned):
             yield opened, ended, ext.group(1)
 
 
+def _decl_kotlin_members(body):
+    """Remove method type parameters before splitting at member boundaries."""
+    pieces = []
+    start = 0
+    for match in re.finditer(r"\bfun\s*<", body):
+        end = _decl_after_type_params(body, match.end() - 1)
+        if end is not None:
+            pieces.extend((body[start:match.start()], "fun "))
+            start = end
+    pieces.append(body[start:])
+    return _decl_split_top("".join(pieces), ";}\n", expressions=True)
+
+
+def _decl_typescript_members(declaration, body):
+    """Collect required interface signatures and public instance implementations."""
+    interface = declaration.kind == "interface"
+    field = re.compile(
+        r"\s*(?P<modifiers>(?:(?:public|private|protected|readonly|static|abstract|override|async|get)\s+)*)"
+        r"(?P<name>\w+)\s*(?P<optional>\??)!?\s*(?=[:(<=])"
+    )
+
+    def collect(part, *, parameter=False):
+        match = field.match(part)
+        if not match:
+            return
+        modifiers = set(match["modifiers"].split())
+        if parameter and not modifiers.intersection({"public", "private", "protected", "readonly", "override"}):
+            return
+        name = match["name"]
+        declaration.members.add(name)
+        pos = _decl_after_type_params(part, match.end())
+        if pos is None:
+            return
+        method = part.startswith("(", pos)
+        if method and name == "constructor" and not interface:
+            args, _ = _decl_balanced(part, pos)
+            for param in _decl_split_top(args, expressions=True):
+                collect(param, parameter=True)
+            return
+        if match["optional"] or modifiers.intersection({"private", "protected", "static", "abstract"}):
+            return
+        # A function-valued field (including a parameter property) can
+        # implement a method. Ordinary data properties cannot.
+        if method:
+            callable_member = "get" not in modifiers
+        else:
+            callable_member = bool(re.search(
+                r"(?:^:|=)\s*(?:async\s+)?(?:<[^>]+>\s*)?(?:\([^)]*\)|\w+)\s*(?::[^=]+)?=>",
+                part[pos:],
+            ))
+        member_kind = "method" if callable_member else "property"
+        if interface:
+            declaration.required.add((name, member_kind))
+        elif callable_member:
+            declaration.funcs.add(name)
+        else:
+            declaration.fields.add(name)
+
+    for part in _decl_split_top(body, ",;\n" if interface else ";}\n", expressions=True):
+        collect(part)
+
+
 def _decl_parse(code, lang):
     """Parse the type declarations and members of one code snippet."""
     cleaned = _decl_clean(code, lang)
@@ -7080,6 +7167,11 @@ def _decl_parse(code, lang):
             if not name or "Placeholder" in name:
                 continue
             declaration = _DeclType(name, kind, lang, "")
+            if lang == "kotlin" and kind == "class":
+                declaration.abstract = bool(re.search(
+                    r"\b(?:abstract|sealed)\s+(?:(?:public|private|internal|protected|inner)\s+)*$",
+                    cleaned[:match.start()],
+                ))
             if lang in _DECL_MODIFIERS and _decl_is_private(cleaned, match.start(), lang):
                 declaration.exported = False
             if kind == "fun":
@@ -7125,6 +7217,10 @@ def _decl_parse(code, lang):
                             pdepth += 1
                         elif ch == ")" and pdepth > 0:
                             pdepth -= 1
+                        elif pdepth:
+                            # A primary constructor default can contain comparisons.
+                            i += 1
+                            continue
                         elif ch == "<":
                             adepth += 1
                         elif ch == ">" and adepth > 0 and (i == 0 or cleaned[i - 1] != "-"):
@@ -7209,6 +7305,7 @@ def _decl_parse(code, lang):
                             declaration.bases |= _decl_base_names(bases, name)
             declaration.inits = []
             if lang == "swift":
+                init_labels, init_required = [], set()
                 if kind == "protocol":
                     for line in _decl_top_lines(body):
                         stripped = line.strip()
@@ -7225,7 +7322,8 @@ def _decl_parse(code, lang):
                             r"var\s+(\w+)\s*:", stripped,
                         )
                         if prop:
-                            declaration.required.add((prop.group(1), "property"))
+                            static = re.search(r"\b(?:static|class)\b", stripped[:prop.start(1)])
+                            declaration.required.add((prop.group(1), "static property" if static else "property"))
                         init = re.match(
                             r"(?:@\w+(?:\([^)]*\))?\s+)*"
                             r"(?:(?:required|nonisolated)\s+)*"
@@ -7238,11 +7336,22 @@ def _decl_parse(code, lang):
                     prop = re.match(
                         r"(?:@\w+(?:\([^)]*\))?\s+)*"
                         r"(?:(?:public|package|private|internal|fileprivate|open|final|static|class|override|mutating|nonisolated|consuming|borrowing|weak|unowned|lazy|dynamic)\s+|(?:private|internal|package)\(set\)\s+)*"
-                        r"(?:let|var)\s+(\w+)\s*(?::|=|$)", stripped
+                        r"(let|var)\s+(\w+)\s*(?=:|=|$)", stripped
                     )
                     if prop:
-                        declaration.members.add(prop.group(1))
-                        declaration.fields.add(prop.group(1))
+                        binding, field = prop.groups()
+                        if re.search(r"\b(?:static|class)\b", stripped[:prop.start(1)]):
+                            declaration.statics.add(field)
+                            continue
+                        declaration.members.add(field)
+                        declaration.fields.add(field)
+                        suffix = stripped[prop.end():]
+                        defaulted = "=" in suffix
+                        if not defaulted and "{" not in suffix:
+                            init_labels.append(field)
+                            init_required.add(field)
+                        elif defaulted and binding == "var":
+                            init_labels.append(field)
                     func = re.match(
                         r"(?:@\w+(?:\([^)]*\))?\s+)*"
                         r"(?:(?:public|package|private|internal|fileprivate|open|final|static|class|override|mutating|nonisolated|consuming|borrowing)\s+)*"
@@ -7270,9 +7379,7 @@ def _decl_parse(code, lang):
                     declaration.members.add("init")
                     declaration.funcs.add("init")
                 if kind == "struct" and not declaration.inits:
-                    declaration.inits.append(
-                        (sorted(declaration.fields), set(declaration.fields))
-                    )
+                    declaration.inits.append((init_labels, init_required))
                     declaration.members.add("init")
                     declaration.funcs.add("init")
             elif lang == "kotlin":
@@ -7282,7 +7389,7 @@ def _decl_parse(code, lang):
                     labels, required, _ = _decl_params(args, "kotlin", declaration.fields)
                     declaration.inits.append((labels, required))
                     declaration.members.update(declaration.fields)
-                for line in _decl_top_lines(body):
+                for line in _decl_kotlin_members(body):
                     stripped = line.strip()
                     prop = re.match(
                         r"(?:(?:public|private|internal|protected|override|open|final|abstract|lateinit|const)\s+)*"
@@ -7298,20 +7405,18 @@ def _decl_parse(code, lang):
                                 declaration.defaults.add(member)
                     func = re.match(
                         r"(?:(?:public|private|internal|protected|override|open|final|abstract|suspend|inline|operator|infix|tailrec)\s+)*"
-                        r"fun\b", stripped
+                        r"fun\s+(" + _DECL_KOTLIN_SEGMENT + r")", stripped
                     )
                     if func:
-                        pos = _decl_after_type_params(stripped, func.end())
-                        method = re.compile(_DECL_KOTLIN_SEGMENT).match(stripped, pos) if pos is not None else None
-                        if not method:
-                            continue
-                        method_name = method.group().strip("`")
+                        method_name = func.group(1).strip("`")
                         declaration.members.add(method_name)
-                        declaration.funcs.add(method_name)
-                        if kind == "interface":
+                        abstract = "abstract" in func.group().split()
+                        if not abstract:
+                            declaration.funcs.add(method_name)
+                        if kind == "interface" or abstract:
                             member = (method_name, "method")
                             declaration.required.add(member)
-                            paren = stripped.find("(", method.end())
+                            paren = stripped.find("(", func.end())
                             after = _decl_group_end(stripped, paren, 1) if paren >= 0 else None
                             if after and re.search(r"[{=]", stripped[after:]):
                                 declaration.defaults.add(member)
@@ -7376,24 +7481,7 @@ def _decl_parse(code, lang):
                                 required.add(field.group(1))
                         declaration.inits.append((labels, required))
             elif lang == "typescript":
-                for line in _decl_top_lines(body):
-                    stripped = line.strip()
-                    field = re.match(
-                        r"(?P<modifiers>(?:(?:public|private|protected|readonly|static|abstract|override|async)\s+)*)"
-                        r"(?P<name>\w+)(?P<optional>\??)\s*(?=[:(<])", stripped
-                    )
-                    if not field:
-                        continue
-                    member = field.group("name")
-                    declaration.members.add(member)
-                    pos = _decl_after_type_params(stripped, field.end())
-                    if pos is not None and stripped.startswith("(", pos):
-                        if kind == "interface" and not field.group("optional"):
-                            declaration.required.add((member, "method"))
-                        if not set(field.group("modifiers").split()) & {"private", "protected", "static", "abstract"}:
-                            declaration.funcs.add(member)
-                    else:
-                        declaration.fields.add(member)
+                _decl_typescript_members(declaration, body)
             elif lang == "python":
                 for line in _decl_top_lines(body):
                     stripped = line.strip()
@@ -7419,6 +7507,13 @@ def _decl_parse(code, lang):
             for opened, ended, ext_name in ext_spans:
                 if opened < pos < ended:
                     decl.enclosing.add(ext_name)
+    # A local or member extension is confined to its lexical block, even
+    # when the enclosing class has a placeholder name and no type entry.
+    if lang == "kotlin" and any(decl.receiver for decl in found):
+        spans = list(_decl_group_spans(cleaned, "{", "}"))
+        for decl, pos in zip(found, decl_positions):
+            if decl.receiver:
+                decl.start, decl.end = next(((a, b) for a, b in spans if a < pos < b), (None, None))
     return found
 
 
@@ -7929,17 +8024,23 @@ def _decl_staff_binding_sources(targets, languages, edges, declarations):
 
 def _decl_generic_scope_end(text, start, lang):
     """End a parameter binding at its body, or at the end of a bodyless signature."""
+    heritage = lang == "typescript" and re.match(r"\s*(?:extends|implements)\b", text[start:])
     i = start
     while i < len(text):
         ch = text[i]
         if ch == "{":
-            return _decl_brace_body(text, i)[2]
+            end = _decl_brace_body(text, i)[2]
+            if lang == "typescript" and text[start:i].rstrip().endswith(":"):
+                # An object return annotation can precede a body or arrow.
+                i = end
+                continue
+            return end
         if ch in "([<":
             after = _decl_group_end(text, i, 1)
             if after is not None:
                 i = after
                 continue
-        if ch in ";})]" or (lang == "typescript" and ch == ","):
+        if ch in ";})]" or (lang == "typescript" and ch == "," and not heritage):
             return i
         if ch == "\n":
             before = text[start:i].rstrip()
@@ -8540,12 +8641,14 @@ def _decl_scan(ctx):
                     stats["scanned"] += 1
                     stats["languages"][snippet.lang] = stats["languages"].get(snippet.lang, 0) + 1
                     snippets[target].append(snippet)
-    # Declarations only come from code-structure templates, never from a rule or a wrong example.
+    # Only templates contribute declarations visible outside their snippet.
     declarations = {
         target: {lang: {} for lang in DECLARATIONS_LANGS} for target in targets
     }
     rust_use_aliases = {target: {} for target in targets}
-    kotlin_extensions = {target: {} for target in targets}
+    kotlin_extensions = {target: set() for target in targets}
+    private_extensions = {}
+    local_extensions = {}
     # Kotlin functions are callables, not types: a `fun Name(` declaration resolves a call
     # `Name(..)` but never a type annotation `: Name`, and it carries no constructor labels.
     callables = {
@@ -8553,15 +8656,26 @@ def _decl_scan(ctx):
     }
     for target in targets:
         for snippet in snippets[target]:
-            if "/code-structures/" not in snippet.file:
+            template = "/code-structures/" in snippet.file
+            if not template and snippet.lang != "kotlin":
                 continue
             for declaration in _decl_parse(snippet.text, snippet.lang):
                 if declaration.receiver:
                     key = (declaration.receiver, declaration.name)
-                    extensions = kotlin_extensions[target]
-                    extensions[key] = extensions.get(key, False) or declaration.exported
+                    if declaration.start is not None or not template:
+                        span = (declaration.start, declaration.end)
+                        if declaration.start is None:
+                            span = (0, len(snippet.text))
+                        local_extensions.setdefault((snippet, key), []).append(span)
+                        continue
+                    if declaration.exported:
+                        kotlin_extensions[target].add(key)
+                    else:
+                        private_extensions.setdefault(snippet.file, set()).add(key)
                     if not declaration.name[0].isupper():
                         continue
+                if not template:
+                    continue
                 table = callables if declaration.kind == "fun" else declarations
                 bucket = table[target][snippet.lang]
                 if snippet.lang == "rust" and declaration.kind == "typealias":
@@ -8735,7 +8849,7 @@ def _decl_scan(ctx):
             for declaration in _decl_parse(snippet.text, snippet.lang):
                 if declaration.kind not in ("class", "struct", "actor", "object"):
                     continue
-                if not declaration.bases:
+                if not declaration.bases or declaration.abstract:
                     continue
                 conformer = declarations[target][snippet.lang].get(declaration.name)
                 if conformer is None:
@@ -8757,8 +8871,10 @@ def _decl_scan(ctx):
                         # A declaration of a requirement cannot also satisfy it.
                         implemented.update(parent.defaults - overridden.get(parent.name, set()))
                     else:
-                        implemented.update((name, "method") for name in parent.funcs)
+                        implemented.update({(name, "method") for name in parent.funcs}
+                                           - overridden.get(parent.name, set()))
                         implemented.update((name, "property") for name in parent.fields)
+                        implemented.update((name, "static property") for name in parent.statics)
                 for protocol in _decl_ancestors(declaration.bases, types):
                     if protocol.kind not in ("protocol", "interface"):
                         continue
@@ -8819,7 +8935,7 @@ def _decl_scan(ctx):
                         or not declaration.concrete or declaration.kind == "variant"):
                     stats["k3_ctor_skipped"] += 1
                     continue
-                if not declaration.inits or not any(labels for labels, _ in declaration.inits):
+                if not declaration.inits or (lang != "swift" and not any(labels for labels, _ in declaration.inits)):
                     stats["k3_ctor_skipped"] += 1
                     continue
                 args, _ = _decl_balanced(cleaned, open_paren)
@@ -8889,21 +9005,31 @@ def _decl_scan(ctx):
                 members = set(declaration.members) | set(declaration.cases)
                 is_view = "View" in declaration.bases
                 for parent in _decl_ancestors(declaration.bases, visible.get(lang, {})):
-                    members |= parent.members
+                    # Protocol requirements may be supplied by extensions,
+                    # but a static property cannot supply an instance member.
+                    if parent.kind == "protocol":
+                        members.update(parent.members - declaration.statics)
+                    else:
+                        members.update(parent.members)
                     members.update(name for name, _ in parent.defaults)
                     is_view |= "View" in parent.bases
-                if re.match(r"\s*\(", cleaned[access.end():]):
-                    # Extension calls do not implement interface requirements.
-                    if lang == "kotlin":
-                        key = (type_name, member)
-                        if key in kotlin_extensions[target] or any(
-                            kotlin_extensions.get(dep, {}).get(key) for dep in vis_targets
-                        ):
-                            members.add(member)
-                    elif is_view:
-                        # SwiftUI supplies this modifier through a View extension.
-                        members.add("environment")
-                if member in members or member in DECLARATIONS_UNIVERSAL_MEMBERS:
+                if lang == "kotlin":
+                    # A member extension needs its enclosing dispatch receiver.
+                    # A private top-level extension is visible only in its file.
+                    key = (type_name, member)
+                    pos = _decl_after_type_params(cleaned, access.end())
+                    if pos is not None and cleaned.startswith(("(", "{"), pos) and (
+                        any(key in kotlin_extensions[dep] for dep in vis_targets)
+                        or key in private_extensions.get(snippet.file, ())
+                        or any(a <= access.start() < b for a, b in local_extensions.get((snippet, key), ()))
+                    ):
+                        members.add(member)
+                elif is_view and re.match(r"\s*\(", cleaned[access.end():]):
+                    # SwiftUI supplies this modifier through a View extension.
+                    members.add("environment")
+                if member in members or (
+                    member in DECLARATIONS_UNIVERSAL_MEMBERS and member not in declaration.statics
+                ):
                     stats["k3_member_checked"] += 1
                     continue
                 stats["k3_member_checked"] += 1
@@ -8936,19 +9062,8 @@ def _decl_scan(ctx):
 
 def _decl_k3_receiver_scopes(cleaned, lang):
     """Collect scoped K3 receiver bindings as (start, end, decl_pos, name, type_name, priority)."""
-    brace_stack = []
-    brace_spans = []
-    paren_stack = []
-    paren_spans = []
-    for idx, ch in enumerate(cleaned):
-        if ch == "{":
-            brace_stack.append(idx)
-        elif ch == "}" and brace_stack:
-            brace_spans.append((brace_stack.pop(), idx + 1))
-        elif ch == "(":
-            paren_stack.append(idx)
-        elif ch == ")" and paren_stack:
-            paren_spans.append((paren_stack.pop(), idx + 1))
+    brace_spans = list(_decl_group_spans(cleaned, "{", "}"))
+    paren_spans = list(_decl_group_spans(cleaned, "(", ")"))
 
     def enclosing_brace(pos):
         best = (0, len(cleaned))

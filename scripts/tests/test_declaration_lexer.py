@@ -144,6 +144,17 @@ class DeclarationLexerTests(unittest.TestCase):
             with self.subTest(lang=lang, code=code):
                 self.assertEqual(check_config._decl_type_uses(code, lang), [("Absent", 1, "type")])
 
+    def test_typescript_generics_cover_heritage_and_object_return_types(self):
+        code = """interface Box<Item> extends First<Item>, Second<Item> { get(): Item }
+function wrap<Element>(value: Element): { item: Element } {
+    const item: Element = value
+    return { item }
+}
+let outside: Element
+let other: Item"""
+        self.assertEqual([(name, line) for name, line, _ in check_config._decl_type_uses(code, "typescript")
+                          if name in ("Element", "Item")], [("Element", 5), ("Item", 6)])
+
     def test_typescript_method_parameters_and_call_arguments(self):
         code = """interface Reader {
     map<Element extends MissingBound>(x: Element): Element
@@ -715,6 +726,47 @@ class Bad : Reader {}"""
         findings, _ = self.scan_targets("kotlin", "kotlin-sdk", ("kotlin-app",), (sdk,), app)
         self.assertEqual([(f["kind"], f["name"]) for f in findings], [("K2", "Bad")])
 
+    def test_kotlin_abstract_class_and_multiline_generic_defaults(self):
+        sdk = """interface Reader {
+    fun <Element> read(
+        item: Element
+    ) {}
+    fun <
+        Element,
+        Result : Any
+    >
+    save(item: Element): Result
+}
+abstract class Base : Reader { abstract override fun <Element> read(item: Element) }"""
+        app = """class Direct : Reader { override fun <Element, Result : Any> save(item: Element): Result = TODO() }
+class Missing : Base() { val other = 1 }
+class Good : Base() {
+    override fun <Element, Result : Any> save(item: Element): Result = TODO()
+    override fun <Element> read(item: Element) {}
+}"""
+        findings, _ = self.scan_targets("kotlin", "kotlin-sdk", ("kotlin-app",), (sdk,), app)
+        self.assertCountEqual([(f["kind"], f["name"], f["context"]) for f in findings],
+                              [("K2", name, "Missing conforms to Reader") for name in ("read", "save")])
+
+    def test_typescript_required_properties_and_callable_implementations(self):
+        sdk = "interface Reader { read(): number, reset(): void, size: number, extra?: string }"
+        app = """class Good implements Reader {
+    read = () => 1
+    constructor(public readonly size: number, readonly reset: () => void) {}
+}
+class Compact implements Reader { constructor(public size: number) {} read() { return 1 } reset() {} }
+class Missing implements Reader { read(): number { return 1 } }
+class Optional implements Reader {
+    size = 1
+    read?(): number
+    reset: () => void = () => {}
+}"""
+        findings, _ = self.scan_targets("typescript", "react-web", ("desktop",), (sdk,), app)
+        self.assertCountEqual([(f["kind"], f["name"], f["context"]) for f in findings],
+                              [("K2", "reset", "Missing conforms to Reader"),
+                               ("K2", "size", "Missing conforms to Reader"),
+                               ("K2", "read", "Optional conforms to Reader")])
+
     def test_typescript_implements_requires_non_optional_methods(self):
         sdk = """interface Reader { read(): string; reset?(): void }
 interface Child extends Reader {}
@@ -746,6 +798,32 @@ fun use(box: MyBox) { box.hidden() }"""
                               [("kotlin-app", "K3", "box.hidden (MyBox)"),
                                ("kotlin-app", "K3", "other.read (Other)")])
 
+    def test_kotlin_generic_lambda_and_scoped_extension_calls(self):
+        sdk = """class MyBox
+fun <Element> MyBox.read(x: Element) {}
+fun MyBox.observe(block: () -> Unit) {}
+private fun MyBox.hidden() {}
+class Host {
+    fun MyBox.local() {}
+    fun inside(box: MyBox) { box.local(); box.hidden() }
+}
+fun outside(box: MyBox) { box.local() }"""
+        other = "fun test(box: MyBox) { box.hidden() }"
+        app = """fun use(box: MyBox) {
+    box.read<Int>(1); box.observe { }; box.local()
+    box.read
+}"""
+        findings, _ = self.scan_targets("kotlin", "kotlin-sdk", ("kotlin-app",), (sdk, other), app)
+        self.assertCountEqual([(f["target"], f["kind"], f["name"]) for f in findings],
+                              [("kotlin-sdk", "K3", "local"), ("kotlin-sdk", "K3", "hidden"),
+                               ("kotlin-app", "K3", "local"), ("kotlin-app", "K3", "read")])
+
+    def test_kotlin_comparison_in_constructor_default_keeps_later_parameters(self):
+        sdk = "class MyBox(val flag: Boolean = 1 < 2, val value: Int)"
+        app = "fun use(box: MyBox) { MyBox(value = 1); box.value; MyBox(wrong = 1) }"
+        findings, _ = self.scan_targets("kotlin", "kotlin-sdk", ("kotlin-app",), (sdk,), app)
+        self.assertEqual([(f["kind"], f["name"]) for f in findings], [("K3", "wrong")])
+
     def test_comparisons_and_nested_type_arguments_preserve_constructor_labels(self):
         sdk = "class MyBox<Element>(val flag: Boolean, val value: Element)"
         app = """val a = MyBox(flag = a < b, wrong = 2)
@@ -763,6 +841,27 @@ struct MyBox: Count { let size = 2; var total = 3 }"""
         findings, stats = self.scan_targets("swift", "swift-sdk", ("swift-app",), (sdk,), app)
         self.assertEqual([(f["kind"], f["name"]) for f in findings], [("K3", "wrong")])
         self.assertEqual(stats["k3_member_checked"], 3)
+
+    def test_swift_static_and_defaulted_constants_are_not_initializer_parameters(self):
+        sdk = """protocol Count { var size: Int { get } }
+struct StaticBox: Count { static let size = 1 }
+struct FixedBox: Count { let size = 1; var other = 2 }"""
+        app = """func use(box: StaticBox) {
+    _ = box.size
+    _ = StaticBox(size: 2)
+    _ = FixedBox(size: 2)
+    _ = FixedBox(other: 2)
+}"""
+        findings, _ = self.scan_targets("swift", "swift-sdk", ("swift-app",), (sdk,), app)
+        self.assertCountEqual([(f["kind"], f["context"]) for f in findings],
+                              [("K2", "StaticBox conforms to Count"), ("K3", "box.size (StaticBox)"),
+                               ("K3", "StaticBox(size:)"), ("K3", "FixedBox(size:)")])
+
+    def test_swift_labeled_tuple_in_generic_constructor(self):
+        sdk = "struct Record<Value> { let value: Value }"
+        app = "let record = Record<(a: Int, b: Int)>(wrong: (1, 2))"
+        findings, _ = self.scan_targets("swift", "swift-sdk", ("swift-app",), (sdk,), app)
+        self.assertEqual([(f["kind"], f["name"]) for f in findings], [("K3", "wrong")])
 
     def test_typed_receivers_across_lines_and_underscore_labels(self):
         cases = (
@@ -1287,9 +1386,9 @@ class BoundaryLexerTests(unittest.TestCase):
             '"implementation"!!!!.invoke',
         )]
         expressions.extend((
-            f'if (true) ("implementation"){project} else project(":sdk:kernel")',
-            f'if (false) project(":sdk:kernel") else ("implementation"){project}',
-            f'if (true) (implementation).invoke{project} else project(":sdk:kernel")',
+            f'if (true) ("implementation"){project} else project(":sdk:runtime")',
+            f'if (false) project(":sdk:runtime") else ("implementation"){project}',
+            f'if (true) (implementation).invoke{project} else project(":sdk:runtime")',
         ))
         self.assert_boundary_cases("android/app/build.gradle.kts",
                                    (f"dependencies {{ testImplementation({expr}) }}" for expr in expressions),
@@ -1337,6 +1436,38 @@ class RepositoryScriptTests(unittest.TestCase):
         self.assertIn("not a public sdk project", "\n".join(self.check_script("check_boundaries.sh", 1)))
         self.write_files({settings: 'if (true) { include(":sdk:shared:ffi") }'})
         self.assertIn("lacks a valid DDD layer suffix", "\n".join(self.check_script("check_boundaries.sh", 1)))
+
+    def test_settings_include_arguments_and_matching_receiver(self):
+        settings = "android/settings.gradle.kts"
+        for call in ('include((":sdk:shared:ffi"))', 'this.include(":sdk:shared:ffi")',
+                     'include(listOf(":sdk:kernel", ":sdk:shared:ffi"))'):
+            with self.subTest(call=call):
+                self.write_files({settings: call})
+                self.assertIn("project :sdk:shared:ffi lacks a valid DDD layer suffix",
+                              "\n".join(self.check_script("check_boundaries.sh", 1)))
+        self.write_files({settings: 'fileTree("sources").matching { include(":sdk:shared:ffi") }'})
+        self.check_script("check_boundaries.sh", 0)
+
+    def test_runtime_constraints_and_implementation_do_not_export_projects(self):
+        projects = (":sdk:agent:api", ":sdk:kernel", ":sdk:shared:common:api")
+        self.write_files({
+            "android/settings.gradle.kts": 'include(listOf(":sdk:agent:api", ":sdk:device:api"))',
+            "android/sdk/runtime/build.gradle.kts": """dependencies {
+    constraints { api(project(":sdk:agent:api")) }
+    constraints {
+        api(project(":sdk:kernel")) { because("}") }
+    }
+    implementation(project(":sdk:kernel"))
+    implementation(project(":sdk:shared:common:api"))
+    api(project(":sdk:device:api"))
+}""",
+            "android/app/build.gradle.kts": "\n".join(
+                f'implementation(project("{p}"))' for p in (*projects, ":sdk:device:api")),
+        })
+        lines = self.check_script("check_boundaries.sh", 1)
+        self.assertEqual(sum(line.startswith("VIOLATION:") for line in lines), len(projects), lines)
+        for project in projects:
+            self.assertIn(project + " is not a public sdk project", "\n".join(lines))
 
     def test_feature_infrastructure_rejects_unlisted_shared_dependencies(self):
         for project in ("common:infrastructure", "core:application"):
@@ -1399,6 +1530,16 @@ class RepositoryScriptTests(unittest.TestCase):
         lines = self.check_script("check_module_files.sh", 1)
         self.assertCountEqual([line.split(":", 1)[0] for line in lines],
                               [f"{name}/__init__.py" for name in "abcd"])
+
+    def test_python_explicit_import_continuation_stops_at_blank_or_comment(self):
+        self.write_files({
+            "a/__init__.py": "import os \\\n# metadata\nprint(1)\n",
+            "b/__init__.py": "import os \\\n\nprint(1)\n",
+            "c/__init__.py": "import os, \\\n    sys\n",
+            "d/__init__.py": "from .mod import (\n# metadata\n    x,\n)\n",
+        })
+        self.assertCountEqual(self.check_script("check_module_files.sh", 1),
+                              [f"{name}/__init__.py:3: print(1)" for name in "ab"])
 
     def test_python_import_and_all_must_close_before_eof(self):
         self.write_files({

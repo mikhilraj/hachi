@@ -366,7 +366,11 @@ check_python() {
                 next
             }
             l = trim(strip_py_comment(line))
-            if (l == "") { next }
+            if (l == "") {
+                # A backslash joins only the immediately following physical line.
+                if (inimport == 1) inimport = 0
+                next
+            }
             if (inimport == 2) {
                 cpos = find_unquoted_char(l, ")")
                 if (cpos > 0) {

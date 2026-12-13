@@ -193,13 +193,17 @@ class GeneratorSizeTests(unittest.TestCase):
 class BlueprintTests(unittest.TestCase):
     def test_android_layout_matches_the_sdk_project_inventory(self):
         blueprints = scripts_dir.parent / "_blueprints"
-        for name in ("kotlin-app.md", "structures/README.md"):
+        layouts = {}
+        for name in ("kotlin-app.md", "_cross_target.md", "structures/README.md"):
             text = (blueprints / name).read_text(encoding="utf-8")
             sdk = next(line for line in text.splitlines() if "sdk/" in line and "kotlin-sdk" in line
                        and "Gradle projects" in line)
             self.assertIn("31 Gradle projects", sdk)
-        self.assertIn("shared/{ffi,keystore}/infrastructure/", sdk)
-        self.assertIn("shared/observability/{domain,application,infrastructure}/", sdk)
+            layouts[name] = sdk
+        self.assertEqual(layouts["structures/README.md"], layouts["_cross_target.md"])
+        self.assertIn("shared/{ffi,keystore}/infrastructure/", layouts["_cross_target.md"])
+        self.assertIn("shared/{core,observability}/{domain,application,infrastructure}/",
+                      layouts["_cross_target.md"])
 
 
 class MigratePathsTests(unittest.TestCase):
@@ -217,10 +221,10 @@ class MigratePathsTests(unittest.TestCase):
         for name in ("scripts/check_config.py", "scripts/clean_targets.txt"):
             with self.subTest(name=name):
                 other = f"{name}i {name}.bak {name}-old {name}/child stack/{name} {name}~ {name}+local"
-                line = f"`{name}` {name}:17 {other}\n"
+                line = f"`{name}` {name}:17 |{name}| {other}\n"
                 rewritten, count, _ = migrate_paths.rewrite_line(line, compiled)
-                self.assertEqual(rewritten, f"`stack/{name}` stack/{name}:17 {other}\n")
-                self.assertEqual(count, 2)
+                self.assertEqual(rewritten, f"`stack/{name}` stack/{name}:17 |stack/{name}| {other}\n")
+                self.assertEqual(count, 3)
 
     def test_links_and_paths_outside_the_root_are_never_read_or_written(self):
         with tempfile.TemporaryDirectory() as tmp:
