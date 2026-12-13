@@ -55,7 +55,7 @@ correlation = "The same operation carries one correlation id, minted with the ke
 path = "A parameterised route is filled with the api-client buildPath helper; a `.replace(\"{loan_id}\", ...)` in a hook is a finding."
 mutation_fn = "One call through the client getApiClient() returns: apiClient.request<T>({ path, method, body, correlationId, idempotencyKey, signal }); no try/catch that swallows, no hand-rolled timeout."
 invalidate_exact = "Validate the takeover POST response and its loan id, cancel any older detail read and immediately setQueryData for loanQueryKeys.detail(id). Await both detail and list invalidations with throwOnError: true and Promise.allSettled. A failed refetch blocks takeover until reconciliation. A definitive 404 replaces even confirmed detail with the not-found view."
-error = "The hook returns the error to the container. Inline and route errors use the same translated recovery view and reference id. A malformed or mismatched POST response raises ApiError.parse() and leaves the outcome uncertain. Keep takeover disabled and offer Refresh through the detail query. This action issues a GET only, including after a 409 IDEMPOTENCY_CONFLICT or failed reconciliation."
+error = "The hook returns the error to the container. Inline and route errors use the same translated recovery view and reference id. A malformed or mismatched POST response raises ApiError.parse() and leaves the outcome uncertain. Cancel older detail reads and invalidate the exact detail with refetchType: none. Remove the exact detail on a 404. Keep takeover disabled across remounts until a successful matching GET confirms eligibility. Offer Refresh through the detail query. This action issues a GET only, including after a 409 IDEMPOTENCY_CONFLICT or failed reconciliation."
 no_query = "No useQuery and no direct query-cache read in a mutation hook; if onSuccess writes the mutation's response via setQueryData, validate it through the entity's exported parser rather than caching a raw DTO, and keep route-param parsing at the route boundary."
 no_storage = "No localStorage, sessionStorage, cookie or IndexedDB write of a token or response cache; the Session owns the token. The one named sessionStorage exception belongs to the staff OIDC redirect module, not to a feature hook."
 client_injection = "The hook reads the one ApiClient with getApiClient(); an imported client instance, a second construction or an apiClient passed down through props is a finding."
@@ -63,7 +63,7 @@ retry_false = "retry: false; api-client retries 429, 503 and network loss for an
 optimistic = "An optimistic update restores its snapshot on error; an optimistic write to a key the mutation does not own is a finding."
 
 [enforcement]
-test = "Cover a confirmed POST followed by failed detail or list refresh, a single POST followed only by a recovery GET for malformed and mismatched responses, a 429 retried with the same key, a 409 never replayed and a session 401 on a request that sent a bearer."
+test = "Cover a confirmed POST followed by failed detail or list refresh, a remount with the same QueryClient after a malformed or mismatched POST response or POST 404 (one POST, no takeover during a pending, paused or failed GET, no cached detail after 404, only a successful matching GET restores eligibility), a 429 retried with the same key, a 409 never replayed and a session 401 on a request that sent a bearer."
 eslint = "react-hooks checks the dependency list; boundaries forbids an api-client import outside this package and a query hook inside features/*/hooks."
 review = "a hand-written retry, a new key per attempt, a broad invalidation or a swallowed error is blocking."
 
@@ -93,6 +93,19 @@ export function useTakeOverLoan() {
         idempotencyKey: variables.idempotencyKey,
       }),
     retry: false,
+    onError: async (error, { loanId }) => {
+      if (!isApiError(error)) {
+        return;
+      }
+      const detail = { queryKey: loanQueryKeys.detail(loanId), exact: true };
+      if (error.kind === "api" && error.status === 404) {
+        queryClient.removeQueries(detail);
+      } else if (error.kind === "parse") {
+        // A read started before the POST settled cannot confirm its outcome.
+        await queryClient.cancelQueries(detail);
+        await queryClient.invalidateQueries({ ...detail, refetchType: "none" });
+      }
+    },
     onSuccess: async (response, { loanId }) => {
       const loan = parseLoanResponse(response);
       if ("messageId" in loan || loan.id !== loanId) {
