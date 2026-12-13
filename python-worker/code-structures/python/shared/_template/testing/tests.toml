@@ -12,7 +12,7 @@
 [metadata]
 category = "tests"
 layer = "shared"
-description = "The test modules that exercise these failure paths: a retried start while STARTING, a stop while STOPPING and while STARTING, a speech failure after the media leg attached, a producer failure that a concurrent stop must not hide, a late attach that settles after the shutdown deadline and releases its own leg, a second shutdown that adds no detach after a spent retry budget, a detach failure during stop, a provider outage whose stale legs a start at the session limit releases once the provider recovers, an opened webhook that still lets start succeed, the webhook 5xx/429/4xx retry rules, a backend base URL with a path, the 401/401/503 control answers through the real app factory, a speech stream that closes cleanly versus errors or ends unexpectedly while LIVE, a lifecycle body with call_id, the polling speech adapter, the telephony adapter's two posts through the one HTTP owner, the render adapter's CDP guard, loopback egress proxy and supervised helper process, the three tool routes, ToolService and the OCR adapter, and the contract tests. The signing vector, product log-field allow-list and inline-source backend_string_constants parser units are worker-only. Protocol-version and tool-path parity modules are emitted only when rust-backend is active. HTTP shutdown races use local socket pairs and loopback listeners, the render egress-proxy tests use loopback sockets, and the lifespan module's SIGTERM test runs the real uvicorn CLI as a child process on a 127.0.0.1 port. The render supervisor and OCR adapter use stand-in child processes of the test interpreter."
+description = "The test modules that exercise these failure paths: a retried start while STARTING, a stop while STOPPING and while STARTING, a speech failure after the media leg attached, a producer failure that a concurrent stop must not hide, a late attach that settles after the shutdown deadline and releases its own leg, a second shutdown that adds no detach after a spent retry budget, a stop delayed by speech cleanup that reaches the media leg after shutdown returned and starts no further detach, an opening leg whose shutdown release was cancelled before it started and is released by its late caller, a detach failure during stop, a provider outage whose stale legs a start at the session limit releases once the provider recovers, an opened webhook that still lets start succeed, the webhook 5xx/429/4xx retry rules, a backend base URL with a path, the 401/401/503 control answers through the real app factory, a speech stream that closes cleanly versus errors or ends unexpectedly while LIVE, a lifecycle body with call_id, the polling speech adapter, the telephony adapter's two posts through the one HTTP owner, the render adapter's CDP guard, loopback egress proxy and supervised helper process, the three tool routes, ToolService and the OCR adapter, and the contract tests. The signing vector, product log-field allow-list and inline-source backend_string_constants parser units are worker-only. Protocol-version and tool-path parity modules are emitted only when rust-backend is active. HTTP shutdown races use local socket pairs and loopback listeners, the render egress-proxy tests use loopback sockets, and the lifespan module's SIGTERM test runs the real uvicorn CLI as a child process on a 127.0.0.1 port. The render supervisor and OCR adapter use stand-in child processes of the test interpreter."
 language = "python"
 python_kind = "module"
 
@@ -3182,6 +3182,124 @@ async def test_a_second_shutdown_after_a_spent_retry_starts_no_third_detach() ->
     assert service._shutdown_exhausted == set()
 
 
+class _StubbornStopSpeech(FakeSpeech):
+    """A speech double whose stop swallows each cancel until a test releases it."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.release_stop = asyncio.Event()
+        self.cancellations = 0
+
+    async def stop(self, session: MediaSession) -> None:
+        """Waits through each cancellation, then records the stop once released.
+
+        Args:
+            session: The session whose speech leg is released.
+        """
+        self.stop_started.set()
+        while not self.release_stop.is_set():
+            try:
+                await self.release_stop.wait()
+            except asyncio.CancelledError:
+                self.cancellations += 1
+        self.stopped.append(str(session.media_session_id))
+
+
+async def test_stop_delayed_by_speech_cleanup_starts_no_second_detach_after_shutdown(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """L-127(4): a delayed stop consumes shutdown's cancelled media detach.
+
+    The stop waits on the stubborn speech stop while shutdown starts the media detach,
+    cancels it at its deadline and returns. Only then is the speech cleanup released:
+    the stop reaches the media leg, starts no second detach and answers FAILED, with
+    the media leg still tracked for a later shutdown. The bounded waits are the test's
+    watchdogs, and the detach gate opens last so a second detach fails instead of
+    hanging.
+    """
+    monkeypatch.setattr(media_session_service, "SHUTDOWN_GRACE_SECONDS", 0.05)
+    transport = FakeMediaTransport()
+    transport.detach_gate = asyncio.Event()
+    speech = _StubbornStopSpeech()
+    registry = SessionRegistry()
+    service = _service(
+        transport=transport,
+        speech=speech,
+        sink=RecordingTranscriptSink(),
+        registry=registry,
+        clock=FrozenClock(),
+    )
+    session = await _start(service)
+    stop_task = asyncio.create_task(service.stop_session(session_id=session.media_session_id))
+    await asyncio.wait_for(speech.stop_started.wait(), 1)
+
+    await asyncio.wait_for(service.shutdown(), 1)
+    assert transport.detach_calls == 1
+    try:
+        speech.release_stop.set()
+        await asyncio.wait({stop_task}, timeout=1)
+        detach_calls = transport.detach_calls
+    finally:
+        transport.detach_gate.set()
+        stopped = (await asyncio.gather(stop_task, return_exceptions=True))[0]
+
+    assert detach_calls == 1
+    assert isinstance(stopped, MediaSession)
+    assert stopped.state is MediaSessionState.FAILED
+    assert registry.get(session_id=session.media_session_id).state is MediaSessionState.FAILED
+    assert session.media_session_id in service._media_attached
+    assert speech.stopped == [str(session.media_session_id)]
+    assert speech.cancellations > 0
+
+    await asyncio.wait_for(service.shutdown(), 1)
+    assert transport.detach_calls == 2
+    assert session.media_session_id not in service._media_attached
+
+
+async def test_stop_delayed_by_speech_cleanup_starts_no_third_detach_after_shutdown(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """L-127(4): a delayed stop consumes shutdown's two refused media detaches.
+
+    The stop waits on the stubborn speech stop while shutdown's media task is refused
+    twice and shutdown returns. Only then is the speech cleanup released: the stop
+    reaches the media leg, starts no third detach and answers FAILED. A genuinely
+    later shutdown may still retry the retained leg. The wait_for calls are the test's
+    watchdogs.
+    """
+    monkeypatch.setattr(media_session_service, "SHUTDOWN_GRACE_SECONDS", 0.05)
+    transport = _TwiceRefusedTransport()
+    speech = _StubbornStopSpeech()
+    registry = SessionRegistry()
+    service = _service(
+        transport=transport,
+        speech=speech,
+        sink=RecordingTranscriptSink(),
+        registry=registry,
+        clock=FrozenClock(),
+    )
+    session = await _start(service)
+    stop_task = asyncio.create_task(service.stop_session(session_id=session.media_session_id))
+    await asyncio.wait_for(speech.stop_started.wait(), 1)
+
+    await asyncio.wait_for(service.shutdown(), 1)
+    assert transport.detach_calls == 2
+
+    speech.release_stop.set()
+    stopped = await asyncio.wait_for(stop_task, 1)
+
+    assert transport.detach_calls == 2
+    assert stopped.state is MediaSessionState.FAILED
+    assert registry.get(session_id=session.media_session_id).state is MediaSessionState.FAILED
+    assert session.media_session_id in service._media_attached
+    assert speech.stopped == [str(session.media_session_id)]
+    assert speech.cancellations > 0
+
+    await asyncio.wait_for(service.shutdown(), 1)
+    assert transport.detach_calls == 3
+    assert session.media_session_id not in service._media_attached
+
+
 async def test_concurrent_stops_with_drain_timeout_both_succeed(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -3659,6 +3777,61 @@ async def test_an_attach_settling_after_the_shutdown_deadline_releases_its_leg(
     assert service._media_attached == {}
     assert service._shutdown_legs == {}
     assert service._held_count() == 0
+
+
+@pytest.mark.parametrize("gated_leg", ["media", "speech"])
+async def test_a_late_opening_leg_releases_itself_when_its_release_never_started(
+    gated_leg: str,
+) -> None:
+    """L-127(4): a release cancelled before it starts spends no shutdown budget.
+
+    Either the media attach or the speech start is gated while a shutdown with 50ms
+    remaining takes the tracked legs over. Six event-loop turns let that shutdown
+    reach its cancel path while the open call still runs; the gate then opens, so
+    the late opening caller releases its own leg. Every leg closes and no slot
+    stays held. The wait_for calls are the test's watchdogs.
+    """
+    transport = FakeMediaTransport()
+    speech = FakeSpeech()
+    if gated_leg == "media":
+        transport.attach_gate = asyncio.Event()
+    else:
+        speech.start_gate = asyncio.Event()
+    service = _service(
+        transport=transport,
+        speech=speech,
+        sink=RecordingTranscriptSink(),
+        registry=SessionRegistry(),
+        clock=FrozenClock(),
+    )
+    start_task = asyncio.create_task(_start(service))
+    if gated_leg == "media":
+        await asyncio.wait_for(transport.attach_started.wait(), 1)
+    else:
+        await asyncio.wait_for(speech.start_started.wait(), 1)
+
+    deadline = asyncio.get_running_loop().time() + 0.05
+    shutdown_task = asyncio.create_task(service.shutdown(deadline=deadline))
+    for _ in range(6):
+        await asyncio.sleep(0)
+    if gated_leg == "media":
+        assert transport.attach_gate is not None
+        transport.attach_gate.set()
+    else:
+        assert speech.start_gate is not None
+        speech.start_gate.set()
+
+    terminal = await asyncio.wait_for(start_task, 1)
+    await asyncio.wait_for(shutdown_task, 1)
+
+    assert terminal.state is MediaSessionState.FAILED
+    assert transport.open_legs == set()
+    assert service._media_attached == {}
+    assert service._speech_started == {}
+    assert service._held_count() == 0
+    assert transport.detach_calls == 1
+    expected_stopped = [str(terminal.media_session_id)] if gated_leg == "speech" else []
+    assert speech.stopped == expected_stopped
 
 
 async def test_cancelled_stop_during_drain_marks_failed_and_clears_dropped_count(
