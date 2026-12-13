@@ -24,7 +24,7 @@ invocation = "add_test(NAME check_exports COMMAND ${CMAKE_COMMAND} -DNM=${CMAKE_
 elf = "ELF: nm --dynamic --defined-only --extern-only"
 macho = "Mach-O (SYSTEM STREQUAL Darwin): nm -A -arch all -gU. Plain nm -gU reads only the host slice of a universal library, so an export present only in another slice (x86_64 beside arm64) would pass unseen; -arch all reads every slice, and -A puts the file and slice before each symbol instead of a header line per slice, so the last token is still the symbol"
 windows = "PE/COFF (SYSTEM STREQUAL Windows): dumpbin /nologo /exports \"$LIB\" (or llvm-readobj --coff-exports), parsing the ordinal/hint/RVA/name table; the .dll is the LIB argument and the import .lib is not an export table (S-18)"
-whole_name = "Every parser hands the complete exported-name field to the allowlist: the nm branches take the last token of the line, the dumpbin branch takes the whole fourth column (a decorated name such as ?leaked@@YAXXZ included) and reports an ordinal-only export as [NONAME], and the llvm-readobj branch takes everything after Name:. No parser pattern decides which names are worth checking; only the family and allowlist tests below it do, so an unexpected name is always reported."
+whole_name = "Every parser hands the complete exported-name field to the allowlist. The nm branches take the last token of the line and llvm-readobj takes everything after Name:. The dumpbin branch takes the name after the RVA, or after the hint when a forwarded export has a blank RVA. It keeps decorated names such as ?leaked@@YAXXZ, reports an ordinal-only export as [NONAME] and fails on an unrecognised table row."
 families = ["^{c_prefix}_", "uniffi_", "ffi_"]
 allowlist = ["{c_prefix}_cabi_core_factory: the sdk root package's Rust-ABI hook, not part of the C ABI and never in the header (rust-sdk decision 34; c-lib.md §2.3)"]
 forbidden = ["{c_prefix}_native_*: hand-written C symbols must stay hidden and never enter the dynamic table (D22)"]
@@ -139,6 +139,7 @@ if(SYSTEM STREQUAL "Windows")
     endif()
     string(REPLACE "\r\n" "\n" dump_out "${dump_out}")
     string(REPLACE "\n" ";" dump_lines "${dump_out}")
+    set(in_export_table FALSE)
     foreach(line IN LISTS dump_lines)
         string(STRIP "${line}" line)
         # The whole name field is kept, decorated or not: the allowlist below decides, never
@@ -152,12 +153,31 @@ if(SYSTEM STREQUAL "Windows")
                 list(APPEND extracted_symbols "${export_name}")
             endif()
         else()
-            # dumpbin /exports table row: "<ordinal> <hint> <RVA> <name>"; an ordinal-only
-            # export has no hint column: "<ordinal> <RVA> [NONAME]".
-            if(line MATCHES "^[0-9]+[ ]+[0-9A-Fa-f]+[ ]+[0-9A-Fa-f]+[ ]+([^ ]+)")
+            # Skip the dumpbin preamble (including the ordinal base) and section summary.
+            # A bare table can also start directly with an ordinal and a hexadecimal hint.
+            string(REGEX REPLACE "[ \t]+" " " line "${line}")
+            if(line STREQUAL "ordinal hint RVA name")
+                set(in_export_table TRUE)
+                continue()
+            elseif(line STREQUAL "Summary")
+                break()
+            elseif(line STREQUAL "")
+                continue()
+            elseif(NOT in_export_table AND NOT line MATCHES "^[0-9]+ [0-9A-Fa-f]+ ")
+                continue()
+            endif()
+            set(in_export_table TRUE)
+
+            # A forwarder has a blank RVA. Read its public name before trying the ordinary
+            # row, since a name like FACE also looks like a hexadecimal address.
+            if(line MATCHES "^[0-9]+ [0-9A-Fa-f]+ ([^ ]+) \\(forwarded to [^ ]+\\)$")
                 list(APPEND extracted_symbols "${CMAKE_MATCH_1}")
-            elseif(line MATCHES "^[0-9]+[ ]+[0-9A-Fa-f]+[ ]+(\\[NONAME\\])")
+            elseif(line MATCHES "^[0-9]+ [0-9A-Fa-f]+ [0-9A-Fa-f]+ ([^ ]+)( = .+| \\(.+\\))?$")
                 list(APPEND extracted_symbols "${CMAKE_MATCH_1}")
+            elseif(line MATCHES "^[0-9]+ ([0-9A-Fa-f]+ )?\\[NONAME\\]( .+)?$")
+                list(APPEND extracted_symbols "[NONAME]")
+            else()
+                message(FATAL_ERROR "unrecognised dumpbin export row: ${line}")
             endif()
         endif()
     endforeach()
@@ -234,6 +254,21 @@ endif()
 
 message(STATUS "check_exports: all exported symbols are allowed")'''
 
+dumpbin_mixed = '''
+    ordinal hint RVA      name
+
+          1    0 00001000 {c_prefix}_core_new
+          2    1          other_export (forwarded to other.Function)
+          3    2          ffi_helper (forwarded to other.Helper)
+          4    3 00002000 ?leaked@@YAXXZ
+          5      00003000 [NONAME]
+          6    4          FACE (forwarded to other.Function)
+
+  Summary
+        1000 .text
+'''
+dumpbin_unexpected = ["other_export", "?leaked@@YAXXZ", "[NONAME]", "FACE"]
+
 [quick_check]
 check = """
 ✅ Reads only NM (or DUMPBIN on Windows), LIB and SYSTEM; no other variable?
@@ -243,5 +278,6 @@ check = """
 ✅ Accepts the {c_prefix}_*, uniffi_* and ffi_* families and fails on any other symbol, with one line each?
 ✅ Both list tests count with list(LENGTH ...), never if(<list>), so one rejected export named OFF, NO, N or FALSE still fails?
 ✅ Both PE parsers keep the complete name field, so a decorated (?leaked@@YAXXZ) or nameless export reaches the allowlist and fails?
+✅ The dumpbin_mixed table reports exactly dumpbin_unexpected, and any unrecognised row between the table heading and Summary fails with the row text?
 ✅ The header is a hash comment with the stakeholder lines through the one include entry?
 """
