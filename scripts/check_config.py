@@ -3752,34 +3752,49 @@ def prose_product_paths(ctx, result):
 
 
 def manifest_feature_scope(ctx, result):
-    """Return the known ids, required phase-1 list and features deferred until phase 2."""
+    """Return the known ids, features needing phase-1 coverage and deferred features."""
     data = ctx.toml.get(ctx.path(FEATURE_SCOPE_FILE))
     if not isinstance(data, dict):
         result.failures.append("%s: missing or does not parse" % FEATURE_SCOPE_FILE)
         return set(), None, set()
     features = data.get("features")
     ids = set()
+    current = set()
     deferred = set()
     if isinstance(features, list):
         for row in features:
             if isinstance(row, dict) and isinstance(row.get("id"), str):
                 ids.add(row["id"])
-                if row.get("phase") == 2:
+                if row.get("phase") == 1:
+                    current.add(row["id"])
+                elif row.get("phase") == 2:
                     deferred.add(row["id"])
     if not ids:
         result.failures.append("%s: no [[features]] id rows" % FEATURE_SCOPE_FILE)
     phases = data.get("phases")
-    phase_1 = str_list(phases.get("phase_1")) if isinstance(phases, dict) else None
-    if phase_1 is None:
-        result.failures.append("%s: [phases] phase_1 is not a list of feature ids" % FEATURE_SCOPE_FILE)
-    else:
+    if not isinstance(phases, dict):
+        phases = {}
+
+    def phase_ids(key, default=None):
+        values = str_list(phases.get(key, default))
+        if values is None:
+            result.failures.append("%s: [phases] %s is not a list of feature ids" % (FEATURE_SCOPE_FILE, key))
+        return values
+
+    phase_1 = phase_ids("phase_1")
+    phase_2 = phase_ids("phase_2", [])
+    split = phase_ids("split", [])
+    if phase_1 is not None:
+        for feature in sorted(current.difference(phase_1)):
+            result.failures.append(
+                "%s: phase-1 feature %s is missing from [phases] phase_1" % (FEATURE_SCOPE_FILE, feature)
+            )
+        current.update(phase_1)
         # A split feature can have a part in each phase. Its current part still needs
         # an entry in phase_1, even when the optional phase_2 list is absent.
-        deferred.update(ids.difference(phase_1))
-        phase_2 = str_list(phases.get("phase_2")) or []
-        split = str_list(phases.get("split")) or []
-        deferred.update(set(phase_2).difference(split))
-    return ids, phase_1, deferred
+        deferred.update(ids.difference(current))
+    deferred.update(set(phase_2 or ()).difference(split or ()))
+    return ids, sorted(current), deferred
 
 
 def check_manifest(ctx):
@@ -6630,7 +6645,7 @@ def _decl_split_top(text, separator=","):
             if ch == quote:
                 quote = None
             continue
-        if ch in ('"', "'"):
+        if ch in ('"', "'", "`"):
             quote = ch
             current.append(ch)
         elif ch in "([{":
@@ -6642,7 +6657,7 @@ def _decl_split_top(text, separator=","):
         elif ch == "<":
             angle += 1
             current.append(ch)
-        elif ch == ">" and angle > 0:
+        elif ch == ">" and angle > 0 and current[-1] not in "-=":
             # The > of an arrow is not the end of a generic argument list.
             angle -= 1
             current.append(ch)
@@ -6664,13 +6679,13 @@ def _decl_top_lines(body):
     parens = 0
     for line in body.splitlines():
         if depth == 0 and parens == 0:
-            out.append(line)
+            out.extend(_decl_split_top(line, ";"))
         depth += line.count("{") - line.count("}")
         parens += line.count("(") - line.count(")")
     return out
 
 
-def _decl_params(args, lang):
+def _decl_params(args, lang, properties=None):
     labels, required, types = [], set(), []
     for part in _decl_split_top(args):
         part = re.sub(r"^\s*(?:@\w+(?:\([^)]*\))?\s+)+", "", part).strip()
@@ -6689,13 +6704,16 @@ def _decl_params(args, lang):
             continue
         match = re.match(
             r"(?:(?:private|public|internal|protected|override|val|var|const|mut|ref)\s+)*"
-            r"([A-Za-z_]\w*)\s*:\s*([^=]+?)(?:\s*=\s*(.*))?$", part, re.S
+            r"(" + _DECL_KOTLIN_SEGMENT + r")\s*:\s*([^=]+?)(?:\s*=\s*(.*))?$", part, re.S
         )
         if match:
-            labels.append(match.group(1))
+            label = match.group(1).strip("`")
+            labels.append(label)
+            if properties is not None and re.search(r"\b(?:val|var)\b", part[:match.start(1)]):
+                properties.add(label)
             types.append(match.group(2).strip())
             if match.group(3) is None:
-                required.add(match.group(1))
+                required.add(label)
     return labels, required, types
 
 
@@ -6756,7 +6774,7 @@ def _decl_group_end(text, pos, step):
     depth = 1
     for i in range(pos + step, len(text) if step == 1 else -1, step):
         ch = text[i]
-        if ch == ">" and text[i-1:i] == "-":
+        if ch == ">" and text[i-1:i] in ("-", "="):
             continue
         if ch == opener:
             depth += 1
@@ -7143,21 +7161,21 @@ def _decl_parse(code, lang):
                             r"func\s+(\w+)", stripped,
                         )
                         if func:
-                            declaration.required.add(func.group(1))
+                            declaration.required.add((func.group(1), "method"))
                         prop = re.match(
                             r"(?:@\w+(?:\([^)]*\))?\s+)*"
                             r"(?:(?:static|class|nonisolated)\s+)*"
                             r"var\s+(\w+)\s*:", stripped,
                         )
                         if prop:
-                            declaration.required.add(prop.group(1))
+                            declaration.required.add((prop.group(1), "property"))
                         init = re.match(
                             r"(?:@\w+(?:\([^)]*\))?\s+)*"
                             r"(?:(?:required|nonisolated)\s+)*"
                             r"init[?!]?(?:<[^>]*>)?\s*\(", stripped,
                         )
                         if init:
-                            declaration.required.add("init")
+                            declaration.required.add(("init", "method"))
                 for line in _decl_top_lines(body):
                     stripped = line.strip()
                     prop = re.match(
@@ -7193,11 +7211,13 @@ def _decl_parse(code, lang):
                     labels, required, _ = _decl_params(args, "swift")
                     declaration.inits.append((labels, required))
                     declaration.members.add("init")
+                    declaration.funcs.add("init")
                 if kind == "struct" and not declaration.inits:
                     declaration.inits.append(
                         (sorted(declaration.fields), set(declaration.fields))
                     )
                     declaration.members.add("init")
+                    declaration.funcs.add("init")
             elif lang == "kotlin":
                 if kind == "interface":
                     for line in _decl_top_lines(body):
@@ -7207,25 +7227,23 @@ def _decl_parse(code, lang):
                             r"fun\s+(\w+)\s*(\([^)]*\))?", stripped
                         )
                         if func:
-                            declaration.required.add(func.group(1))
+                            declaration.required.add((func.group(1), "method"))
                             if "{" in stripped or "=" in stripped[len(func.group(0)):]:
-                                declaration.defaults.add(func.group(1))
+                                declaration.defaults.add((func.group(1), "method"))
                         prop = re.match(
                             r"(?:(?:public|private|internal|protected|override|open|abstract)\s+)*"
                             r"(?:val|var)\s+(\w+)", stripped
                         )
                         if prop:
-                            declaration.required.add(prop.group(1))
+                            declaration.required.add((prop.group(1), "property"))
                             if "=" in stripped or "get(" in stripped:
-                                declaration.defaults.add(prop.group(1))
+                                declaration.defaults.add((prop.group(1), "property"))
                 open_paren = _decl_match_kotlin_primary_ctor(tail, 0)
                 if open_paren is not None:
                     args, _ = _decl_balanced(tail, open_paren)
-                    labels, required, _ = _decl_params(args, "kotlin")
+                    labels, required, _ = _decl_params(args, "kotlin", declaration.fields)
                     declaration.inits.append((labels, required))
-                    for label in labels:
-                        declaration.members.add(label)
-                        declaration.fields.add(label)
+                    declaration.members.update(declaration.fields)
                 for line in _decl_top_lines(body):
                     stripped = line.strip()
                     prop = re.match(
@@ -7264,12 +7282,12 @@ def _decl_parse(code, lang):
                             r"(?:(?:pub|async|unsafe|const)\s+)*fn\s+(\w+)", stripped
                         )
                         if func:
-                            declaration.required.add(func.group(1))
+                            declaration.required.add((func.group(1), "method"))
                             declaration.members.add(func.group(1))
                             declaration.funcs.add(func.group(1))
                         assoc = re.match(r"type\s+(\w+)", stripped)
                         if assoc:
-                            declaration.required.add(assoc.group(1))
+                            declaration.required.add((assoc.group(1), "type"))
                 else:
                     for line in _decl_top_lines(body):
                         stripped = line.strip()
@@ -7850,11 +7868,88 @@ def _decl_staff_binding_sources(targets, languages, edges, declarations):
     return sources
 
 
+def _decl_generic_types(cleaned, lang):
+    """Collect declared parameter names separately from uses in balanced type lists."""
+    params, uses = set(), []
+    if lang not in ("swift", "kotlin", "rust", "typescript"):
+        return params, uses
+    identifier = _DECL_KOTLIN_SEGMENT if lang == "kotlin" else r"[A-Za-z_]\w*"
+    token = re.compile(r"(?<![\w`])" + identifier)
+    # A declaration binds only the leading name of each top-level parameter.
+    # A nested list in a bound or a default type is entirely made of uses.
+    # A keyword in one language can be a callable name in another, e.g.
+    # init<First, Second>() is an ordinary call in Kotlin or TypeScript.
+    named, anonymous = {
+        "kotlin": ("class|interface|object|typealias", "fun"),
+        "swift": ("class|struct|enum|protocol|actor|func|typealias", "init"),
+        "rust": ("struct|enum|trait|union|fn|type", "impl"),
+        "typescript": ("class|interface|function|type", ""),
+    }[lang]
+    head = r"(?:" + named + r")\s+" + identifier
+    if anonymous:
+        head += "|" + anonymous
+    header = re.compile(r"\b(?:" + head + r")\s*<")
+    declarations = {match.end() - 1 for match in header.finditer(cleaned)}
+    parameter = re.compile(r"\s*(?:(?:in|out|reified|const|each)\s+)*(" + identifier + r")")
+    end = 0
+    for opening in re.finditer(r"<(?![<=])", cleaned):
+        pos = opening.start()
+        if pos < end:
+            continue
+        after = _decl_group_end(cleaned, pos, 1)
+        if after is None:
+            continue
+        prefix = cleaned[:pos].rstrip()
+        following = _DECL_SPACE.match(cleaned, after).end()
+        has_args = cleaned.startswith("(", following)
+        declaration = pos in declarations
+        if lang == "typescript" and has_args:
+            # Generic methods and arrow functions need no 'function' keyword.
+            params_end = _decl_group_end(cleaned, following, 1)
+            if params_end is not None:
+                tail = _DECL_SPACE.match(cleaned, params_end).end()
+                if cleaned.startswith("=>", tail) or (
+                    cleaned.startswith(":", tail) and prefix.endswith(("=", ":", "(", ","))
+                ) or (
+                    cleaned.startswith(("{", ":"), tail)
+                    and re.search(r"(?:^|[;{},\n])\s*(?:\w+\s+)*\w+$", prefix)
+                ):
+                    declaration = True
+        if not declaration:
+            if not re.search(r"(?:\b[A-Za-z_]\w*|`[^`\n]+`|::)$", prefix):
+                continue
+            # A spaced comparison such as 'a < value && b > limit' has no type list.
+            if cleaned[pos - 1].isspace() and re.search(r"\b[a-z_]\w*$", prefix) and not has_args:
+                continue
+        end = after
+        if declaration:
+            args = cleaned[pos + 1:end - 1]
+            if lang == "rust":
+                args = re.sub(r"'\w+", "", args)
+            for part in _decl_split_top(args):
+                bound = parameter.match(part)
+                if bound:
+                    params.add(bound.group(1).strip("`"))
+        for match in token.finditer(cleaned, pos + 1, end - 1):
+            name = match.group().strip("`")
+            if not name[:1].isupper():
+                continue
+            # As in a top-level type annotation, a qualified path names its root.
+            # A nested argument of that path is a new, independent type position.
+            if cleaned[:match.start()].rstrip().endswith((".", "::")):
+                continue
+            # `Iterator<Item = Element>` binds an associated type on the left.
+            if lang == "rust" and re.match(r"\s*=(?!=|>)", cleaned[match.end():]):
+                continue
+            uses.append((name, match.start()))
+    return params, uses
+
+
 def _decl_type_uses(code, lang):
     """(name, line offset, context) for every type-position token in one snippet."""
     cleaned = _decl_clean(code, lang)
     found = []
-    generic_params = set()
+    generic_params, generic_uses = _decl_generic_types(cleaned, lang)
     # A namespace import binds a module, not a type: `import * as Ns` in TypeScript and
     # `import Mod` / `import a.b as Mod` in Python make `Ns.call()` a module call, never a
     # static call on a type. The names are per snippet because one snippet may import another.
@@ -7871,11 +7966,7 @@ def _decl_type_uses(code, lang):
             module_bindings.add(match.group(2))
         for match in re.finditer(r"(?m)^\s*import\s+([A-Za-z_]\w*)", cleaned):
             module_bindings.add(match.group(1))
-    for generic in re.finditer(
-        r"\b(?:class|struct|enum|protocol|actor|interface|object|func|fun|typealias|type)\s+"
-        r"[A-Za-z_]\w*\s*<([^>]*)>", cleaned
-    ):
-        generic_params |= set(re.findall(r"\b([A-Z]\w*)\b", generic.group(1)))
+    used_positions = set()
 
     def add(name, position, context):
         if name in generic_params:
@@ -7886,6 +7977,7 @@ def _decl_type_uses(code, lang):
             return
         if name in DECLARATIONS_PRIMITIVES.get(lang, ()):
             return
+        used_positions.add(position)
         found.append((name, cleaned[:position].count("\n"), context))
 
     def skip_call(position):
@@ -7920,8 +8012,6 @@ def _decl_type_uses(code, lang):
             r"[\w.]+\.([A-Z]\w*)", cleaned
         ):
             add(match.group(1), match.start(1), "import")
-        for match in re.finditer(r"<\s*([A-Z]\w*)\s*(?:,|>)", cleaned):
-            add(match.group(1), match.start(1), "generic")
         # A static call on a type (`Fixture.sdkConfig(`, `Issue.record(`) is a use of the
         # receiver; a qualified path (`SwiftUI.Text(`) is not, because the name is preceded by `.`.
         for match in re.finditer(
@@ -7953,8 +8043,6 @@ def _decl_type_uses(code, lang):
             add(match.group(1).strip("`"), match.start(1), "typealias")
         for match in re.finditer(r"(?<![\w`])" + type_name + r"::\w+", cleaned):
             add(match.group(1).strip("`"), match.start(1), "metatype")
-        for match in re.finditer(r"<\s*" + type_name + r"\s*(?:,|>)", cleaned):
-            add(match.group(1).strip("`"), match.start(1), "generic")
         # A static call or an extension declaration on a type (`TopUpAmountValidator.validate(`,
         # `fun Fine.toUiModel(`) is a use of the receiver; a qualified path is not.
         for match in re.finditer(
@@ -8015,8 +8103,6 @@ def _decl_type_uses(code, lang):
                 add(match.group(1), match.start(1), "cast")
         for match in re.finditer(r"\btype\s+\w+\s*=\s*([A-Z]\w*)", cleaned):
             add(match.group(1), match.start(1), "type")
-        for match in re.finditer(r"<\s*([A-Z]\w*)\s*(?:,|>)", cleaned):
-            add(match.group(1), match.start(1), "generic")
     elif lang == "typescript":
         for match in re.finditer(r"(?<!:):(?!:)[ \t]*(?:readonly[ \t]+)?([A-Z]\w*)", cleaned):
             add(match.group(1), match.start(1), "type")
@@ -8028,9 +8114,7 @@ def _decl_type_uses(code, lang):
             add(match.group(1), match.start(1), "cast")
         for match in re.finditer(r"=\s*([A-Z]\w*)\s*(?:;|$)", cleaned):
             add(match.group(1), match.start(1), "alias")
-        for match in re.finditer(r"<\s*([A-Z]\w*)\s*(?:,|>|\s*=)", cleaned):
-            add(match.group(1), match.start(1), "generic")
-        for match in re.finditer(r"<([A-Z]\w*)[\s/>]", cleaned):
+        for match in re.finditer(r"(?<!\w)<([A-Z]\w*)[\s/>]", cleaned):
             add(match.group(1), match.start(1), "jsx")
         for match in re.finditer(r"</([A-Z]\w*)>", cleaned):
             add(match.group(1), match.start(1), "jsx")
@@ -8092,6 +8176,9 @@ def _decl_type_uses(code, lang):
             r"(?<![.\w])([A-Z]\w*)\s*\.\s*[a-z_]\w*\s*(?:<[^<>\n]*>)?\s*\(", cleaned
         ):
             add(match.group(1), match.start(1), "receiver")
+    for name, position in generic_uses:
+        if position not in used_positions:
+            add(name, position, "generic")
     return found
 
 
@@ -8259,27 +8346,38 @@ def ctx_languages(ctx, target):
     return languages.get(target, [])
 
 
-def _decl_structured_names(ctx, relative):
-    """Member names a TOML file declares outside its code block: [properties] keys and
+def _decl_structured_members(ctx, relative):
+    """Members a TOML file declares outside its code block: [properties] keys and
     [[methods.common]] name rows. A short template body plus a complete table is not a gap."""
     data = ctx.toml.get(ctx.path(relative))
     names = set()
     if not isinstance(data, dict):
         return names
-    stack = [data]
-    while stack:
-        value = stack.pop()
-        if isinstance(value, dict):
-            properties = value.get("properties")
-            if isinstance(properties, dict):
-                names |= {key for key in properties if not key.startswith(("_", "notes"))}
-            name = value.get("name")
+    properties = data.get("properties")
+    if isinstance(properties, dict):
+        names.update((key, "property") for key in properties if not key.startswith(("_", "notes")))
+    methods = _decl_dig(data, "methods.common")
+    if isinstance(methods, list):
+        for row in methods:
+            name = row.get("name") if isinstance(row, dict) else None
             if isinstance(name, str) and re.match(r"^[A-Za-z_]\w*$", name):
-                names.add(name)
-            stack.extend(value.values())
-        elif isinstance(value, list):
-            stack.extend(value)
+                names.add((name, "method"))
     return names
+
+
+def _decl_ancestors(bases, visible):
+    """Visit each visible base once, including shared ancestors in a diamond."""
+    seen = set()
+    work = sorted(bases, reverse=True)
+    while work:
+        name = work.pop()
+        if name in seen:
+            continue
+        seen.add(name)
+        parent = visible.get(name)
+        if parent is not None:
+            yield parent
+            work.extend(sorted(parent.bases, reverse=True))
 
 
 def _decl_scan(ctx):
@@ -8422,6 +8520,26 @@ def _decl_scan(ctx):
                 contract_sources.setdefault(name, rel)
     contract_names = set(contract_sources)
     data_sources = _decl_data_sources(ctx, targets, languages)
+    # The worked inventory also gives local types for individual Rust examples.
+    # Parse actual declarations, scope them to their owner and check the code's
+    # own references just like a template. Never read these from the app root.
+    inventory = DECLARATIONS_STACK_DATA_ROOT + "/product/contracts/contract-inventory.toml"
+    if ctx.path(inventory).is_file():
+        for sample in _decl_snippets(ctx.path(inventory), inventory, "", ["rust"]):
+            if sample.table != "examples.rust" or sample.wrong or sample.lang != "rust":
+                continue
+            target = sample.key
+            if "rust" not in languages.get(target, ()):
+                continue
+            sample.target = target
+            snippets[target].append(sample)
+            stats["snippets"] += 1
+            stats["scanned"] += 1
+            stats["languages"]["rust"] = stats["languages"].get("rust", 0) + 1
+            local = data_sources.setdefault(target, {}).setdefault("rust", {})
+            for decl in _decl_parse(sample.text, "rust"):
+                if decl.kind != "typealias":  # A use alias does not declare its imported type.
+                    local[decl.name] = ("data", "%s:%d (%s)" % (inventory, sample.line, target))
     binding_sources = _decl_uniffi_binding_sources(targets, languages, edges, declarations)
     wire_sources = _decl_staff_binding_sources(targets, languages, edges, declarations)
     # A use alias binds a Rust name. Generated host bindings come from the item itself,
@@ -8524,18 +8642,28 @@ def _decl_scan(ctx):
                     # A conformer declared only by a design-rule snippet has no template entry.
                     # Judge the snippet's own body against the protocol instead of skipping it.
                     conformer = declaration
-                for base in sorted(declaration.bases):
-                    protocol = visible.get(snippet.lang, {}).get(base)
-                    if protocol is None or protocol.kind not in ("protocol", "interface"):
+                types = visible.get(snippet.lang, {})
+                ancestors = list(_decl_ancestors(conformer.bases, types))
+                implemented = _decl_structured_members(ctx, snippet.file)
+                for parent in [conformer, *ancestors]:
+                    if parent.kind in ("protocol", "interface"):
+                        # A declaration of a requirement cannot also satisfy it.
+                        implemented.update(parent.defaults)
+                    else:
+                        implemented.update((name, "method") for name in parent.funcs)
+                        implemented.update((name, "property") for name in parent.fields)
+                for protocol in _decl_ancestors(declaration.bases, types):
+                    if protocol.kind not in ("protocol", "interface"):
                         continue
-                    pair = (declaration.name, protocol.name)
+                    pair = (snippet.lang, declaration.name, protocol.name)
                     if pair in checked_pairs:
                         continue
                     checked_pairs.add(pair)
                     if not protocol.complete or protocol.excerpt or not protocol.required:
                         stats["k2_skipped"] += 1
                         continue
-                    if not conformer.members:
+                    missing = sorted(protocol.required - implemented)
+                    if not conformer.members and missing:
                         # Only an excerpt may show a partial body. A complete declaration with no
                         # parsed member does not implement a required member: report it once,
                         # under the conformer's name, instead of passing silently.
@@ -8543,40 +8671,23 @@ def _decl_scan(ctx):
                             stats["k2_skipped"] += 1
                             continue
                         stats["k2_checked"] += 1
-                        missing = sorted(protocol.required - protocol.defaults)
-                        if missing:
-                            findings.append({
-                                "target": target, "kind": "K2", "file": snippet.file,
-                                "line": snippet.line, "name": declaration.name,
-                                "context": "%s conforms to %s"
-                                           % (declaration.name, protocol.name),
-                                "message": "K2 %s conforms to %s but declares none of its "
-                                           "required members"
-                                           % (declaration.name, protocol.name),
-                            })
+                        findings.append({
+                            "target": target, "kind": "K2", "file": snippet.file,
+                            "line": snippet.line, "name": declaration.name,
+                            "context": "%s conforms to %s"
+                                       % (declaration.name, protocol.name),
+                            "message": "K2 %s conforms to %s but declares none of its "
+                                       "required members"
+                                       % (declaration.name, protocol.name),
+                        })
                         continue
-                    implemented = set(conformer.members)
-                    work = list(conformer.bases)
-                    seen = set()
-                    while work:
-                        parent_name = work.pop()
-                        if parent_name in seen or parent_name == protocol.name:
-                            continue
-                        seen.add(parent_name)
-                        parent = visible.get(snippet.lang, {}).get(parent_name)
-                        if parent is None:
-                            continue
-                        implemented |= parent.members
-                        work.extend(parent.bases)
-                    implemented |= protocol.defaults
-                    implemented |= _decl_structured_names(ctx, snippet.file)
-                    missing = sorted(protocol.required - implemented)
                     stats["k2_checked"] += 1
-                    for member in missing:
+                    for member, kind in missing:
                         findings.append({
                             "target": target, "kind": "K2", "file": snippet.file,
                             "line": snippet.line, "name": member,
                             "context": "%s conforms to %s" % (declaration.name, protocol.name),
+                            "member_kind": kind,
                         })
     # K3: constructor labels and member access against the declaring template.
     for target in targets:
@@ -8588,14 +8699,15 @@ def _decl_scan(ctx):
             if lang not in ("swift", "kotlin"):
                 continue
             cleaned = _decl_clean(snippet.text, lang)
-            for call in re.finditer(r"(?<!\.)\b([A-Z]\w*)\s*(?:<[^<>\n]*>)?\s*\(", cleaned):
+            name_pattern = _DECL_KOTLIN_TYPE_NAME if lang == "kotlin" else r"[A-Z]\w*"
+            for call in re.finditer(r"(?<![.\w`])(" + name_pattern + r")\s*(?:<[^<>\n]*>)?\s*\(", cleaned):
                 position = call.start(1)
                 prefix = cleaned[max(0, position - 16):position]
                 if re.search(r"(?:\bfunc|\bfun|\bclass|\bstruct|\benum|\bprotocol|\binterface|\bobject|\btype)\s+$", prefix):
                     continue
                 if prefix.rstrip().endswith("@"):
                     continue
-                declaration = visible.get(lang, {}).get(call.group(1))
+                declaration = visible.get(lang, {}).get(call.group(1).strip("`"))
                 if (declaration is None or not declaration.complete
                         or not declaration.concrete or declaration.kind == "variant"):
                     stats["k3_ctor_skipped"] += 1
@@ -8610,11 +8722,11 @@ def _decl_scan(ctx):
                     if not part:
                         continue
                     if lang == "kotlin":
-                        label = re.match(r"([a-z]\w*)\s*=(?!=)", part)
+                        label = re.match(r"(" + _DECL_KOTLIN_SEGMENT + r")\s*=(?!=)", part)
                     else:
-                        label = re.match(r"([a-z]\w*)\s*:(?!:)", part)
+                        label = re.match(r"([A-Za-z_]\w*)\s*:(?!:)", part)
                     if label:
-                        words.append(label.group(1))
+                        words.append(label.group(1).strip("`"))
                 if not words:
                     stats["k3_ctor_checked"] += 1
                     continue
@@ -8638,7 +8750,7 @@ def _decl_scan(ctx):
                 target, targets, edges, rule_binds.get(snippet.file) if target == ARBITER else None
             )
             receiver_bindings = _decl_k3_receiver_scopes(cleaned, lang)
-            for access in re.finditer(r"(?<![.\w])([a-z_]\w*)\??\.([A-Za-z_]\w*)", cleaned):
+            for access in re.finditer(r"(?<![.\w])([a-z_]\w*)\s*\??\.\s*([A-Za-z_]\w*)", cleaned):
                 receiver, member = access.group(1), access.group(2)
                 if receiver in ("self", "this"):
                     continue
@@ -8668,26 +8780,21 @@ def _decl_scan(ctx):
                     stats["k3_member_skipped"] += 1
                     continue
                 members = set(declaration.members) | set(declaration.cases)
-                work = list(declaration.bases)
-                seen = set()
-                while work:
-                    parent_name = work.pop()
-                    if parent_name in seen:
-                        continue
-                    seen.add(parent_name)
-                    parent = visible.get(lang, {}).get(parent_name)
-                    if parent is None:
-                        continue
+                is_view = "View" in declaration.bases
+                for parent in _decl_ancestors(declaration.bases, visible.get(lang, {})):
                     members |= parent.members
-                    members |= parent.defaults
-                    work.extend(parent.bases)
+                    members.update(name for name, _ in parent.defaults)
+                    is_view |= "View" in parent.bases
+                # SwiftUI supplies this modifier through a View extension.
+                if lang == "swift" and is_view and re.match(r"\s*\(", cleaned[access.end():]):
+                    members.add("environment")
                 if member in members or member in DECLARATIONS_UNIVERSAL_MEMBERS:
                     stats["k3_member_checked"] += 1
                     continue
                 stats["k3_member_checked"] += 1
                 findings.append({
                     "target": target, "kind": "K3", "file": snippet.file,
-                    "line": snippet.line + cleaned[:access.start()].count("\n"),
+                    "line": snippet.line + cleaned[:access.start(2)].count("\n"),
                     "name": member, "context": "%s.%s (%s)" % (receiver, member, type_name),
                 })
     # Deduplicate one file:line:name:kind occurrence and count the kinds.
@@ -8986,8 +9093,8 @@ def _decl_finding_text(finding):
             finding["file"], finding["line"], finding["name"], finding["context"]
         )
     if finding["kind"] == "K2":
-        return "%s:%d: K2 %s does not implement `%s`" % (
-            finding["file"], finding["line"], finding["context"], finding["name"]
+        return "%s:%d: K2 %s does not implement %s `%s`" % (
+            finding["file"], finding["line"], finding["context"], finding["member_kind"], finding["name"]
         )
     return "%s:%d: K3 %s does not name `%s`" % (
         finding["file"], finding["line"], finding["context"], finding["name"]

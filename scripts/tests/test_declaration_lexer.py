@@ -103,6 +103,63 @@ def statement_regex_cases(regex_statement):
 
 
 class DeclarationLexerTests(unittest.TestCase):
+    def test_generic_arguments_include_later_and_nested_types(self):
+        cases = (
+            ("kotlin", "val value: Map<String, Pair<FirstType?,\n `SecondType`>>"),
+            ("swift", "let value: Dictionary<String, Result<FirstType,\n SecondType>>"),
+            ("rust", "let value: HashMap<String, Result<&'a FirstType,\n SecondType>>;"),
+            ("typescript", "let value: Record<string, Map<FirstType,\n SecondType>>;"),
+        )
+        for lang, code in cases:
+            with self.subTest(lang=lang):
+                self.assertEqual(check_config._decl_type_uses(code, lang),
+                                 [("FirstType", 0, "generic"), ("SecondType", 1, "generic")])
+
+    def test_generic_parameters_exempt_only_the_declared_names(self):
+        cases = (
+            ("kotlin", "class Holder<out Element : MissingBound<String, NestedType>, Other>"
+             "(val pair: Pair<Element, Other>)"),
+            ("swift", "struct Holder<Element: MissingBound<String, NestedType>, Other> {"
+             " let pair: Dictionary<Element, Other> }"),
+            ("rust", "struct Holder<'a, Element: MissingBound<String, NestedType>, Other> {"
+             " pair: HashMap<&'a Element, Other> }"),
+            ("typescript", "type Holder<Element extends MissingBound<string, NestedType>, Other>"
+             " = Map<Element, Other>"),
+        )
+        for lang, code in cases:
+            with self.subTest(lang=lang):
+                self.assertCountEqual([name for name, _, _ in check_config._decl_type_uses(code, lang)],
+                                      ["MissingBound", "NestedType"])
+
+    def test_typescript_method_parameters_and_call_arguments(self):
+        code = """interface Reader {
+    map<Element extends MissingBound>(x: Element): Element
+}
+const items = ready ? reader.map<string, MissingArgument>(value) : fallback;
+const valid = a < Left && Right > b;"""
+        self.assertCountEqual(check_config._decl_type_uses(code, "typescript"),
+                              [("MissingBound", 1, "heritage"), ("MissingArgument", 3, "generic")])
+
+    def test_generic_calls_are_not_declarations_in_another_language(self):
+        for lang in ("kotlin", "typescript"):
+            with self.subTest(lang=lang):
+                self.assertEqual(check_config._decl_type_uses("init<Good, MissingType>()", lang),
+                                 [("Good", 0, "generic"), ("MissingType", 0, "generic")])
+        code = "const id = <Element extends MissingBound>(x: Element): Element => x"
+        self.assertEqual(check_config._decl_type_uses(code, "typescript"), [("MissingBound", 0, "heritage")])
+
+    def test_qualified_and_associated_types_keep_nested_arguments_visible(self):
+        cases = (
+            ("kotlin", "val a: Pair<String, pkg.Thing<MissingType>>", ["MissingType"]),
+            ("swift", "let a: Result<Module.Thing<MissingType>, Error>", ["Module", "MissingType"]),
+            ("rust", "let a: Iterator<Item = pkg::Thing<MissingType>>;", ["Iterator", "MissingType"]),
+            ("typescript", "let a: Record<string, pkg.Thing<MissingType>>;", ["MissingType"]),
+        )
+        for lang, code, expected in cases:
+            with self.subTest(lang=lang):
+                names = [name for name, _, _ in check_config._decl_type_uses(code, lang)]
+                self.assertEqual(names, expected)
+
     def assert_masked(self, lang, hidden):
         prefix, suffix = "Before() + ", " + RealType()"
         source = prefix + hidden + suffix
@@ -542,7 +599,7 @@ class DeclarationLexerTests(unittest.TestCase):
 
 
 class DeclarationVisibilityTests(unittest.TestCase):
-    def scan_targets(self, lang, sdk, apps, sdk_examples, app_example, allow=""):
+    def scan_targets(self, lang, sdk, apps, sdk_examples, app_example, allow="", inventory=""):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
 
@@ -558,12 +615,116 @@ class DeclarationVisibilityTests(unittest.TestCase):
             write("_cross_target/design-rules/dependencies.toml", "[dependency_flow.edges]\n"
                   + "".join(f'{target} = ["{sdk}"]\n' for target in apps))
             write(check_config.DECLARATIONS_ALLOW_FILE, allow)
+            if inventory:
+                write(check_config.DECLARATIONS_STACK_DATA_ROOT + "/product/contracts/contract-inventory.toml",
+                      inventory)
             examples = {sdk: sdk_examples, **dict.fromkeys(apps, (app_example,))}
             for target, snippets in examples.items():
                 for index, code in enumerate(snippets):
                     write(f"{target}/code-structures/{lang}/example-{index}.toml",
                           f'example = """\n{code}\n"""\n')
             return check_config._decl_scan(check_config.Context(root, stack_root=root))
+
+    def test_worked_rust_declarations_are_checked_and_local_to_the_named_target(self):
+        inventory = '[examples.rust]\nrust-sdk = """\npub struct LocalRecord { value: MissingType }\n"""\n'
+        code = "fn receive(input: Result<String, LocalRecord>) {}"
+        findings, stats = self.scan_targets("rust", "rust-sdk", ("desktop",), (code,), code, inventory=inventory)
+        self.assertCountEqual([(f["target"], f["name"]) for f in findings],
+                              [("rust-sdk", "MissingType"), ("desktop", "LocalRecord")])
+        self.assertTrue(any(key[:4] == ("rust-sdk", "LocalRecord", "rust", "data")
+                            for key in stats["accepted"]))
+
+    def test_inherited_requirements_keep_properties_and_methods_distinct(self):
+        cases = (
+            ("kotlin", """interface Reader { val size: Int; fun read() }
+interface Middle : Reader
+interface Leaf : Middle
+open class Base { fun read() {} }""",
+             "class Good(override val size: Int) : Base(), Leaf",
+             "class Bad : Leaf { fun size() {}; val read: Int = 0 }"),
+            ("swift", """protocol Reader { var size: Int { get }; func read() }
+protocol Middle: Reader {}
+protocol Leaf: Middle {}
+class Base { func read() {} }""",
+             "class Good: Base, Leaf { let size: Int = 0 }",
+             "struct Bad: Leaf { func size() {}; let read: Int = 0 }"),
+        )
+        for lang, sdk, good, bad in cases:
+            with self.subTest(lang=lang):
+                findings, _ = self.scan_targets(lang, lang + "-sdk", (lang + "-app",), (sdk,), good + "\n" + bad)
+                self.assertCountEqual([(f["kind"], f["name"], f["context"]) for f in findings],
+                                      [("K2", name, "Bad conforms to Reader") for name in ("size", "read")])
+
+    def test_structured_properties_and_metadata_are_not_methods(self):
+        ctx = mock.Mock()
+        ctx.toml = {ctx.path.return_value: {
+            "metadata": {"name": "unrelated"},
+            "properties": {"size": {"name": "size"}},
+            "methods": {"common": [{"name": "read"}]},
+        }}
+        self.assertEqual(check_config._decl_structured_members(ctx, "reader.toml"),
+                         {("size", "property"), ("read", "method")})
+
+    def test_kotlin_inherited_defaults_satisfy_only_the_matching_requirement(self):
+        sdk = """interface Reader { fun read(); val size: Int }
+interface DefaultReader : Reader { override fun read() {} }
+interface Leaf : DefaultReader, Reader"""
+        app = """class Good(override val size: Int) : Leaf
+class Bad(size: Int) : Leaf { val other: Int = 0 }"""
+        findings, _ = self.scan_targets("kotlin", "kotlin-sdk", ("kotlin-app",), (sdk,), app)
+        self.assertEqual([(f["kind"], f["name"], f["context"]) for f in findings],
+                         [("K2", "size", "Bad conforms to Reader")])
+
+    def test_typed_receivers_across_lines_and_underscore_labels(self):
+        cases = (
+            ("kotlin", "class MyBox(val _value: Int)", """fun read(box: MyBox) {
+    val a = MyBox(_value = 1)
+    val b = MyBox(_bad = 2)
+    box
+        ._value
+    box
+        .wrong
+}"""),
+            ("swift", "struct MyBox { let _value: Int }", """func read(_ box: MyBox) {
+    let a = MyBox(_value: 1)
+    let b = MyBox(_bad: 2)
+    _ = box
+        ._value
+    _ = box
+        .wrong
+}"""),
+        )
+        for lang, sdk, app in cases:
+            with self.subTest(lang=lang):
+                findings, stats = self.scan_targets(lang, lang + "-sdk", (lang + "-app",), (sdk,), app)
+                self.assertEqual([(f["kind"], f["name"]) for f in findings], [("K3", "_bad"), ("K3", "wrong")])
+                self.assertEqual(findings[1]["line"] - findings[0]["line"], 4)
+                self.assertEqual(stats["k3_ctor_checked"], 1)
+                self.assertEqual(stats["k3_member_checked"], 2)
+
+    def test_kotlin_backticked_constructor_labels(self):
+        sdk = "class MyBox(val `when`: Int, val value: Int)"
+        app = """val a = MyBox(`when` = 1, `value` = 2)
+val b = `MyBox`(`when` = 1, `wrong` = 2)"""
+        findings, stats = self.scan_targets("kotlin", "kotlin-sdk", ("kotlin-app",), (sdk,), app)
+        self.assertEqual([(f["kind"], f["name"]) for f in findings], [("K3", "wrong")])
+        self.assertEqual(stats["k3_ctor_checked"], 1)
+
+    def test_swift_environment_modifier_is_limited_to_view_method_calls(self):
+        sdk = """struct MyBox { let value: Int }
+struct MyScreen: View { let value: Int }"""
+        app = """func read(_ box: MyBox, _ screen: MyScreen) {
+    _ = screen
+        .environment(key, value)
+    _ = box
+        .environment(key, value)
+    _ = screen.environment
+}"""
+        allow = '[language.swift.swiftui]\nreason = "SwiftUI views"\nnames = ["View"]\n'
+        findings, stats = self.scan_targets("swift", "swift-sdk", ("swift-app",), (sdk,), app, allow)
+        self.assertEqual([(f["kind"], f["context"]) for f in findings],
+                         [("K3", "box.environment (MyBox)"), ("K3", "screen.environment (MyScreen)")])
+        self.assertEqual(stats["k3_member_checked"], 3)
 
     def test_swift_private_state_is_local_and_does_not_shadow_swiftui(self):
         apps = ("swift-app", "macos-app", "watchos-app")
@@ -1067,6 +1228,74 @@ class RepositoryScriptTests(unittest.TestCase):
         self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
         self.stderr = result.stderr
         return result.stdout.splitlines()
+
+    def write_files(self, files):
+        for name, source in files.items():
+            path = self.root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(source, encoding="utf-8")
+
+    def test_boundaries_fail_on_an_unreadable_tracked_source(self):
+        if os.geteuid() == 0:
+            self.skipTest("root reads a file with mode 000")
+        for name in ("sdk/src/lib.rs", "android/app/build.gradle.kts", "web/apps/portal/src/index.ts"):
+            with self.subTest(name=name):
+                self.write_files({name: ""})
+                source = self.root / name
+                subprocess.run(["git", "add", "."], cwd=self.root, check=True)
+                source.chmod(0)
+                try:
+                    lines = self.check_script("check_boundaries.sh", 2, stage=False)
+                finally:
+                    source.chmod(0o644)
+                self.assertNotIn("check-boundaries: OK", lines)
+                self.assertIn(name, self.stderr)
+
+    def test_rename_scans_only_hosts_in_indented_multiline_urls(self):
+        self.write_files({
+            ".code-generation-config/config/project.toml": (
+                '[project]\nname = "orbit"\ndisplay_name = "Orbit"\n'
+                'env_prefix = "ORBIT"\nc_prefix = "orbit"\n'
+                'base_url_production = """\n    https://api.example.org\n    """\n'
+                "base_url_staging = '''\n    https://stage.example.org  \t'''\n"
+            ),
+            "notes.md": "    Indented text\nBASE_URL_PRODUCTION = https://api.example.org\n"
+                        "see api.example.org\nsee stage.example.org\n",
+        })
+        self.assertEqual(self.check_script("rename.sh", 1, "--check"), [
+            "notes.md:3:see api.example.org", "notes.md:4:see stage.example.org",
+            "rename-check: 2 occurrence(s) outside the derived-identifier positions",
+        ])
+
+    def test_python_adjacent_docstring_literals_and_compact_imports(self):
+        self.write_files({
+            "a/__init__.py": '("Package " r"docs.")\nfrom .mod import(x, y)\n',
+            "b/__init__.py": '((\n    "Package "  # comment\n    u"""docs\n'
+                             '    continued""" " here."\n))\nfrom .mod import(\n    x, y,\n)\n',
+        })
+        self.assertEqual(self.check_script("check_module_files.sh", 0),
+                         ["check_module_files: no violations"])
+
+    def test_python_docstring_continuations_cannot_contain_code(self):
+        self.write_files({
+            "a/__init__.py": '("Package "\n f"{call()}")\n',
+            "b/__init__.py": '("Package " b"docs.")\n',
+            "c/__init__.py": '("Package "\n call())\n',
+            "d/__init__.py": '("Package " "docs.") + call()\n',
+        })
+        lines = self.check_script("check_module_files.sh", 1)
+        self.assertCountEqual([line.split(":", 1)[0] for line in lines],
+                              [f"{name}/__init__.py" for name in "abcd"])
+
+    def test_python_import_and_all_must_close_before_eof(self):
+        self.write_files({
+            "a/__init__.py": "from .mod import (\n    x,  # )\n",
+            "b/__init__.py": '__all__ = [\n    "x]",  # ]\n',
+        })
+        self.assertCountEqual(self.check_script("check_module_files.sh", 1), [
+            "a/__init__.py:0: unclosed parenthesized import",
+            "b/__init__.py:0: unclosed __all__ list",
+        ])
 
     def test_module_files_read_verbatim_paths_and_skip_deleted_files(self):
         directory = self.root / "android/app/src"
@@ -2019,6 +2248,34 @@ class ManifestCoverageTests(unittest.TestCase):
                          result.failures)
         self.assertNotIn("product/product.toml: phase-1 feature LF-02 has no module",
                          result.failures)
+
+    def test_optional_phase_lists_must_contain_only_feature_ids(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            stack, app = self.copied_library(tmp)
+            ctx = check_config.Context(app, app_root=app, stack_root=stack)
+            phases = ctx.toml[ctx.path(check_config.FEATURE_SCOPE_FILE)]["phases"]
+            for key in ("phase_2", "split"):
+                for value in (["LF-01", 2], [False], "LF-01"):
+                    with self.subTest(key=key, value=value):
+                        phases[key] = value
+                        failures = check_config.check_manifest(ctx).failures
+                        self.assertTrue(any(f"[phases] {key} is not a list" in f for f in failures), failures)
+                del phases[key]
+            self.assertEqual(check_config.check_manifest(ctx).failures, [])
+
+    def test_explicit_phase_1_feature_needs_both_listing_and_coverage(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            stack, app = self.copied_library(tmp)
+            ctx = check_config.Context(app, app_root=app, stack_root=stack)
+            scope = ctx.toml[ctx.path(check_config.FEATURE_SCOPE_FILE)]
+            scope["features"].append({"id": "LF-04", "phase": 1})
+            unlisted = f"{check_config.FEATURE_SCOPE_FILE}: phase-1 feature LF-04 is missing from [phases] phase_1"
+            uncovered = "product/product.toml: phase-1 feature LF-04 has no module"
+            self.assertCountEqual(check_config.check_manifest(ctx).failures, [unlisted, uncovered])
+            ctx.toml[ctx.path(check_config.MANIFEST_FILE)]["modules"][0]["features"].append("LF-04")
+            self.assertEqual(check_config.check_manifest(ctx).failures, [unlisted])
+            scope["phases"]["phase_1"].append("LF-04")
+            self.assertEqual(check_config.check_manifest(ctx).failures, [])
 
     def test_todo_reports_a_non_string_role_instead_of_raising(self):
         with tempfile.TemporaryDirectory() as tmp:

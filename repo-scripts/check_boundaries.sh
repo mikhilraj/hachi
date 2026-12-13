@@ -1172,6 +1172,37 @@ EOF
   self_test_seal
   self_test_run "backend/xtask -> shared-api-infrastructure passes (S-66)" 0 "check-boundaries: OK"
 
+  # Force a read failure even when the suite runs with permission to read mode 000.
+  cat > "$TMP/read-error.bash" <<'EOF'
+awk() {
+  if [ "${!#}" = "$FAIL_READ_PATH" ]; then
+    printf 'cannot open %s\n' "$FAIL_READ_PATH" >&2
+    return 2
+  fi
+  command awk "$@"
+}
+EOF
+  local unreadable
+  for unreadable in sdk/src/lib.rs android/app/build.gradle.kts android/sdk/runtime/build.gradle.kts \
+      web/apps/app/src/index.ts web/apps/app/vite.config.ts web/apps/app/tsconfig.json; do
+    self_test_new_case "read-error-$ST_CASES"
+    self_test_add_file "$unreadable" </dev/null
+    self_test_seal
+    BASH_ENV="$TMP/read-error.bash" FAIL_READ_PATH="$unreadable" \
+      self_test_run "a scanner failure reading $unreadable stops the check" 2 "cannot open $unreadable"
+  done
+
+  self_test_new_case missing-tracked-source
+  self_test_add_file sdk/src/lib.rs </dev/null
+  self_test_seal
+  rm "$ST_CASE/sdk/src/lib.rs"
+  self_test_run "a missing tracked source fails even if skipped by the lexer" 1 "cannot read tracked file"
+
+  self_test_one_file graphics/crates/vulkan/infrastructure/src/bad.rs "a BOM cannot hide a system export" 1 \
+    "graphics_exports" < <(printf '\357\273\277extern "system" fn f() {}\n')
+  self_test_one_file sdk/crates/orders/infrastructure/src/lib.rs "a BOM cannot hide a C import" 1 \
+    "extern_c_imports" < <(printf '\357\273\277extern "C" { fn f(); }\n')
+
   self_test_new_case sdk-extern-export-name-c-unwind-fails
   self_test_add_file sdk/crates/orders/domain/src/lib.rs <<'EOF'
 #[unsafe(export_name = "bad_export")]
@@ -1689,12 +1720,12 @@ dependencies {
     `testImplementation`(`project`(":sdk:testing-android"))
 }
 EOF
-  self_test_one_file android/app/build.gradle.kts "both branches of a project path are checked" 1 \
-    ":sdk:agent:domain is not a public sdk project" <<'EOF'
+  self_test_one_file android/app/build.gradle.kts "a conditional project path is not a literal" 1 \
+    "cannot derive the project(...) target" <<'EOF'
 dependencies { implementation(project(if (false) ":sdk:kernel" else ":sdk:agent:domain")) }
 EOF
   self_test_one_file android/app/build.gradle.kts "a local path cannot hide the result of run" 1 \
-    ":sdk:agent:domain is not a public sdk project" <<'EOF'
+    "cannot derive the project(...) target" <<'EOF'
 dependencies {
     implementation(project(path = run {
         val note = ":sdk:kernel"
@@ -1702,6 +1733,35 @@ dependencies {
     }))
 }
 EOF
+
+  local path_arg
+  for path_arg in '":sdk" + ":agent:domain"' 'candidate ?: ":sdk:kernel"' \
+      'path = ":sdk:$module:api"' 'mapOf("path" to (fallback ?: ":sdk:kernel"))'; do
+    self_test_one_file android/app/build.gradle.kts "a computed project path fails closed ($path_arg)" 1 \
+      "cannot derive the project(...) target" <<EOF
+dependencies { implementation(project($path_arg)) }
+EOF
+  done
+  self_test_one_file android/app/build.gradle.kts "static named and map project paths are accepted" 0 \
+    "check-boundaries: OK" <<'EOF'
+dependencies {
+    implementation(project(configuration = "default", path = ":sdk:kernel",))
+    implementation(project(mapOf("path" to ":sdk:runtime", "configuration" to "default")))
+}
+EOF
+
+  self_test_new_case runtime-local-string
+  self_test_add_file android/sdk/runtime/build.gradle.kts <<'EOF'
+dependencies {
+    api(project(run { val unused = ":sdk:agent:api"; ":sdk:kernel" }))
+}
+EOF
+  self_test_add_file android/app/build.gradle.kts <<'EOF'
+dependencies { implementation(project(":sdk:agent:api")) }
+EOF
+  self_test_seal
+  self_test_run "an unused runtime string cannot make a project public" 1 \
+    ":sdk:agent:api is not a public sdk project"
 
   # MF-4: a configuration the scanner cannot derive is main scope and is still checked,
   # never dropped. "?" is the non-empty sentinel that keeps the field from collapsing.
@@ -2442,6 +2502,33 @@ EOF
   self_test_run "a one-line moduleLayers map and multi-line template include is public" 0 \
     "check-boundaries: OK"
 
+  self_test_one_file android/settings.gradle.kts "a relative include cannot hide a flat SDK project" 1 \
+    "project :sdk:shared:ffi lacks a valid DDD layer suffix" <<'EOF'
+include("sdk:shared:ffi")
+EOF
+  self_test_public_api "a relative project include registers the public API" 0 <<'EOF'
+include("sdk:agent:api")
+EOF
+  self_test_public_api "file tree patterns cannot grant public SDK access" 1 <<'EOF'
+fileTree("sources") { include(":sdk:agent:api") }
+fileTree("sources").include(":sdk:agent:api")
+EOF
+  self_test_public_api "a local list shadows the layers from the map" 1 <<'EOF'
+val moduleLayers = mapOf("agent" to listOf("api"))
+moduleLayers.forEach { (module, layers) ->
+    val layers = listOf("domain")
+    layers.forEach { layer -> include(":sdk:$module:$layer") }
+}
+EOF
+  self_test_public_api "a local layer shadows the inner loop variable" 1 <<'EOF'
+val moduleLayers = mapOf("agent" to listOf("api"))
+moduleLayers.forEach { (module, layers) ->
+    layers.forEach { layer ->
+        val layer = "domain"
+        include("sdk:$module:$layer")
+    }
+}
+EOF
   self_test_public_api "a local string in an include argument is not a project" 1 <<'EOF'
 include(run { val note = ":sdk:agent:api"; ":sdk:kernel" })
 EOF
@@ -2874,6 +2961,19 @@ dependencies { implementation(project(":sdk:shared:$st_variant")) }
 EOF
   done
 
+  local shared_edge shared_src shared_dep
+  for shared_edge in common/api:core:application common/infrastructure:core:domain \
+      core/application:observability:application observability/application:gate:domain \
+      ffi/infrastructure:gate:domain keystore/infrastructure:core:domain \
+      observability/infrastructure:core:application core/infrastructure:common:infrastructure; do
+    shared_src=${shared_edge%%:*}
+    shared_dep=${shared_edge#*:}
+    self_test_one_file "android/sdk/shared/$shared_src/build.gradle.kts" \
+      "shared $shared_src rejects $shared_dep" 1 "may not depend on :sdk:shared:$shared_dep" <<EOF
+dependencies { implementation(project(":sdk:shared:$shared_dep")) }
+EOF
+  done
+
   self_test_new_case gradle-s68-strict-4layer-passes
   self_test_add_file android/settings.gradle.kts <<'EOF'
 include(":sdk:kernel")
@@ -2891,6 +2991,21 @@ include(":sdk:lending:domain")
 include(":sdk:lending:application")
 include(":sdk:lending:infrastructure")
 include(":sdk:lending:api")
+EOF
+  self_test_add_file android/sdk/shared/observability/application/build.gradle.kts <<'EOF'
+dependencies { implementation(project(":sdk:shared:observability:domain")) }
+EOF
+  self_test_add_file android/sdk/shared/observability/infrastructure/build.gradle.kts <<'EOF'
+dependencies {
+    implementation(project(":sdk:shared:observability:domain"))
+    implementation(project(":sdk:shared:observability:application"))
+}
+EOF
+  self_test_add_file android/sdk/shared/common/api/build.gradle.kts <<'EOF'
+dependencies { api(project(":sdk:kernel")) }
+EOF
+  self_test_add_file android/sdk/shared/ffi/infrastructure/build.gradle.kts <<'EOF'
+dependencies { implementation(project(":sdk:kernel")) }
 EOF
   self_test_add_file android/sdk/shared/core/application/build.gradle.kts <<'EOF'
 dependencies {
@@ -5517,6 +5632,13 @@ if [ "$SELF_TEST" -eq 1 ]; then
   exit 0
 fi
 
+# Run producers synchronously before reading their rows. A process substitution
+# loses the producer status, so even a failed scan could look like an empty one.
+# With grep, only a no-match exit is a successful empty scan.
+matching_files() {
+  LC_ALL=C grep -E "$1" "$TMP/files" > "$TMP/matches" || [ "$?" -eq 1 ]
+}
+
 # ------------------------------------------------------------- root entries ----
 while IFS= read -r entry; do
   [ -n "$entry" ] || continue
@@ -5538,6 +5660,9 @@ while IFS= read -r file; do
   case "$file" in
     "$CFG"/*) continue ;;
   esac
+  if [ ! -r "$file" ]; then
+    violation "cannot read tracked file '$file'"
+  fi
   if [ -z "$(target_for_path "$file")" ]; then
     violation "tracked file '$file' is under no registry row root (repo.toml [targets])"
   fi
@@ -5564,6 +5689,7 @@ done < "$TMP/files"
 #    shared-api-infrastructure in backend/.
 CARGO_MANIFESTS=()
 : > "$TMP/cargo_manifests"
+matching_files '(^|/)Cargo\.toml$'
 while IFS= read -r manifest; do
   [ -n "$manifest" ] || continue
   case "$manifest" in
@@ -5575,7 +5701,7 @@ while IFS= read -r manifest; do
   [ -f "$manifest" ] || continue
   CARGO_MANIFESTS+=("$manifest")
   printf '%s\n' "$manifest" >> "$TMP/cargo_manifests"
-done < <(LC_ALL=C grep -E '(^|/)Cargo\.toml$' "$TMP/files" || true)
+done < "$TMP/matches"
 
 if [ "${#CARGO_MANIFESTS[@]}" -gt 0 ]; then
   # A row names its manifest by number in $TMP/cargo_manifests, because a tracked path
@@ -6217,10 +6343,7 @@ if [ "${#CARGO_MANIFESTS[@]}" -gt 0 ]; then
     }
   ' "${CARGO_MANIFESTS[@]/#/./}" > "$TMP/cargo_raw"
 
-  while IFS= read -r msg; do
-    [ -n "$msg" ] || continue
-    violation "$msg"
-  done < <(awk -F '\t' \
+  awk -F '\t' \
     -v root_abs="$ROOT_ABS" \
     -v roots_file="$TMP/roots" \
     -v edges_file="$TMP/edges" \
@@ -6563,7 +6686,11 @@ if [ "${#CARGO_MANIFESTS[@]}" -gt 0 ]; then
         }
       }
     }
-  ' /dev/null)
+  ' /dev/null > "$TMP/cargo_edges"
+  while IFS= read -r msg; do
+    [ -n "$msg" ] || continue
+    violation "$msg"
+  done < "$TMP/cargo_edges"
 fi
 
 # --------------------------------------------- extern "C" / "system" sites ----
@@ -6577,17 +6704,15 @@ fi
 # - desktop/: extern "C"/"C-unwind" blocks confined strictly to
 #   desktop/crates/shell/infrastructure/src/core/.
 RS_EXTERN_FILES=()
+matching_files '^(sdk|graphics|desktop)/.*\.rs$'
 while IFS= read -r rs_file; do
   [ -n "$rs_file" ] || continue
   [ -f "$rs_file" ] || continue
   RS_EXTERN_FILES+=("$rs_file")
-done < <(LC_ALL=C grep -E '^(sdk|graphics|desktop)/.*\.rs$' "$TMP/files" || true)
+done < "$TMP/matches"
 
 if [ "${#RS_EXTERN_FILES[@]}" -gt 0 ]; then
-  while IFS= read -r msg; do
-    [ -n "$msg" ] || continue
-    violation "$msg"
-  done < <(LC_ALL=C awk '
+  LC_ALL=C awk '
     function record_c_fn(ln) {
       if (cur_file ~ /^sdk\//) {
         if (cur_file !~ /^sdk\/crates\/shared\/cabi\/presentation\//) {
@@ -6842,6 +6967,7 @@ if [ "${#RS_EXTERN_FILES[@]}" -gt 0 ]; then
 
     FNR == 1 {
       if (cur_file != "") flush_rust_file()
+      sub(/^\357\273\277/, "", $0)
       cur_file = FILENAME
       graphics_file = (cur_file ~ /^graphics\//)
       jni_file = (cur_file == "graphics/android-cdylib/src/jni_onload.rs")
@@ -6874,7 +7000,11 @@ if [ "${#RS_EXTERN_FILES[@]}" -gt 0 ]; then
     END {
       if (cur_file != "") flush_rust_file()
     }
-  ' "${RS_EXTERN_FILES[@]}")
+  ' "${RS_EXTERN_FILES[@]}" > "$TMP/rust_edges"
+  while IFS= read -r msg; do
+    [ -n "$msg" ] || continue
+    violation "$msg"
+  done < "$TMP/rust_edges"
 fi
 
 # ------------------------------------------------------------- Gradle edges ----
@@ -7077,27 +7207,34 @@ gradle_project_decls() {
       }
       return 0
     }
-    # Positional, named and map arguments can all contain computed paths. Check
-    # every possible literal, including alternatives after the first valid path.
-    function emit_project_args(call, lineno, cfg,   i, n, c, q, start, value, found) {
-      n = length(call)
-      for (i = 1; i <= n; i++) {
-        c = substr(call, i, 1)
-        if (q != "") {
-          if (q != "`" && c == "\\") { i++; continue }
-          if (c != q) continue
-          value = substr(call, start, i - start)
-          if (q != "`" && substr(value, 1, 1) == ":") {
-            emit(lineno, cfg, value)
-            found = 1
-          }
-          q = ""
-        } else if (c == "\"" || c == "\047" || c == "`") {
-          q = c
-          start = i + 1
-        }
+    # A project path must be a complete literal. Accept positional arguments,
+    # named arguments and Gradle maps, including an optional configuration.
+    # Never turn part of a computed expression into a public SDK project.
+    function project_path(call,   args, key, value, path, configuration) {
+      args = trim(substr(call, 2, length(call)-2))
+      sub(/,[[:space:]]*$/, "", args)
+      if (match(args, /^mapOf[[:space:]]*\(/)) {
+        if (matching_close(args, RLENGTH) != length(args)) return ""
+        args = trim(substr(args, RLENGTH+1, length(args)-RLENGTH-1))
+      } else if (substr(args, 1, 1) == "[" && matching_close(args, 1) == length(args)) {
+        args = trim(substr(args, 2, length(args)-2))
       }
-      if (!found) emit(lineno, cfg, "")
+      while (args != "") {
+        key = (path == "" ? "path" : "configuration")
+        if (match(args, /^((path|configuration)[[:space:]]*[:=]|("(path|configuration)"|\047(path|configuration)\047)[[:space:]]*(to|:))/)) {
+          key = (substr(args, 1, RLENGTH) ~ /path/ ? "path" : "configuration")
+          args = trim(substr(args, RLENGTH+1))
+        }
+        if (!match(args, /^("[^"$\\]*"|\047[^\047$\\]*\047)/)) return ""
+        value = substr(args, 2, RLENGTH-2)
+        args = trim(substr(args, RLENGTH+1))
+        if (key == "path") {
+          if (path != "" || value !~ /^:[^[:cntrl:]]+$/) return ""
+          path = value
+        } else if (configuration++) return ""
+        if (args != "" && !sub(/^,[[:space:]]*/, "", args)) return ""
+      }
+      return path
     }
     # Count net unquoted parenthesis delta in a comment-stripped string.
     function paren_delta(s,   i, n, c, q, d) {
@@ -8105,7 +8242,7 @@ gradle_project_decls() {
         close_at = matching_close(open_text, 1)
         if (close_at == 0) return
         call = substr(open_text, 1, close_at)
-        emit_project_args(call, open_line, project_cfg)
+        emit(open_line, project_cfg, project_path(call))
         open = 0
         # The rest of the closing line (paired with blanked open_prefix) may close the outer
         # call and/or hold another project(...) or new multi-line configuration call.
@@ -8142,7 +8279,7 @@ gradle_project_decls() {
           return
         }
         call = substr(line, proj_open_paren, close_at - proj_open_paren + 1)
-        emit_project_args(call, lineno, project_cfg)
+        emit(lineno, project_cfg, project_path(call))
         prefix = prefix " "
         pos = close_at + 1
       }
@@ -8194,7 +8331,8 @@ if is_tracked "$GRADLE_SETTINGS" && [ -f "$GRADLE_SETTINGS" ]; then
         while (dollars-- > 0) prefix = prefix "$"
         gsub(/\{module\}/, "module", text)
         gsub(/\{layer\}/, "layer", text)
-        return text == ":sdk:" prefix "module:" prefix "layer"
+        sub(/^:/, "", text)
+        return text == "sdk:" prefix "module:" prefix "layer"
     }
 
     function lex_line(s,   i, c, pair, delim, size, name, dollars) {
@@ -8324,12 +8462,31 @@ if is_tracked "$GRADLE_SETTINGS" && [ -f "$GRADLE_SETTINGS" ]; then
                word[brace-3] == receiver && word[brace-4] != "."
     }
 
-    # Follow the two loop bindings so an unrelated list cannot supply the layers.
-    function expands_modules(inner,   outer) {
+    # A declaration in the loop body can hide a destructured parameter.
+    function shadows(scope, stop, name,   i, j) {
+        for (i = scope+1; i < stop; i++) {
+            if (parent[i] != scope || word[i] !~ /^(val|var)$/) continue
+            if (word[i+1] == name) return 1
+            if (word[i+1] == "(")
+                for (j = i+2; j < closing[i+1]; j++)
+                    if (word[j] == name) return 1
+        }
+        return 0
+    }
+
+    # Follow both loop bindings through to the include call. Only a direct
+    # iteration of the declared list can expand the public project set.
+    function expands_modules(at,   inner, outer, layers) {
+        inner = parent[at]
         outer = parent[inner]
+        layers = word[outer+4]
         return !parent[outer] && for_each(outer, "moduleLayers") && \
                word[outer+1] == "(" && word[outer+2] == "module" && word[outer+3] == "," && \
-               for_each(inner, word[outer+4]) && word[inner+1] == "layer"
+               word[outer+5] == ")" && word[outer+6] == "-" && word[outer+7] == ">" && \
+               for_each(inner, layers) && word[inner+1] == "layer" && \
+               word[inner+2] == "-" && word[inner+3] == ">" && \
+               !shadows(outer, inner, layers) && !shadows(outer, inner, "module") && \
+               !shadows(inner, at, "layer") && !shadows(inner, at, "module")
     }
 
     function read_include(open_at,   i, end_at, key) {
@@ -8340,7 +8497,7 @@ if is_tracked "$GRADLE_SETTINGS" && [ -f "$GRADLE_SETTINGS" ]; then
                 print "L:" literal[i]
                 continue
             }
-            if (!expands_modules(parent[open_at])) continue
+            if (!expands_modules(open_at)) continue
             for (key in public_api)
                 if (public_api[key]) print "A::sdk:" key ":api"
         }
@@ -8354,7 +8511,10 @@ if is_tracked "$GRADLE_SETTINGS" && [ -f "$GRADLE_SETTINGS" ]; then
                 initializer = map_initializer(at+2)
                 if (initializer) read_layers(initializer)
             }
-            if (word[at] == "include" && word[at+1] == "(") read_include(at+1)
+            # A file tree and other DSL receivers have their own include methods.
+            if (word[at] != "include" || word[at+1] != "(") continue
+            if (word[at-1] == "." && (word[at-2] != "settings" || word[at-3] == ".")) continue
+            if (!parent[at] || expands_modules(at)) read_include(at+1)
         }
     }
   ' "$GRADLE_SETTINGS" > "$TMP/gradle_scan"
@@ -8367,7 +8527,7 @@ while IFS= read -r record; do
   [ -n "$inc" ] || continue
   case "$inc" in
     :*) ;;
-    *) continue ;;
+    *) inc=":$inc" ;;
   esac
   # A template include (:sdk:$module:$layer) is expanded from moduleLayers below (N-7);
   # it is never treated as a literal wildcard.
@@ -8383,6 +8543,7 @@ LC_ALL=C awk 'substr($0, 1, 2) == "A:" { print substr($0, 3) }' "$TMP/gradle_sca
 # Every android/**/build.gradle* is scanned (N-3); the include(...) calls only decide the
 # literal and moduleLayers-expanded :sdk:*:api public set above.
 : > "$TMP/gradle_projects"
+matching_files '^android/.*/build\.gradle(\.kts)?$'
 while IFS= read -r build_file; do
   [ -n "$build_file" ] || continue
   case "$build_file" in
@@ -8392,7 +8553,7 @@ while IFS= read -r build_file; do
   proj=":$(printf '%s' "${build_dir#android/}" | sed 's#/#:#g')"
   [ "$proj" = ":" ] && continue
   printf '%s\t%s\n' "$proj" "$build_file" >> "$TMP/gradle_projects"
-done < <(LC_ALL=C grep -E '^android/.*/build\.gradle(\.kts)?$' "$TMP/files" || true)
+done < "$TMP/matches"
 sort -u -o "$TMP/gradle_projects" "$TMP/gradle_projects"
 
 is_reserved_sdk_mod() {
@@ -8428,6 +8589,30 @@ is_sdk_internal_proj() {
     ! is_reserved_sdk_mod "${BASH_REMATCH[1]}" && return 1
   fi
   return 0
+}
+
+# The shared projects have narrower dependencies than their layers alone
+# imply. Their test helpers are checked separately from these project edges.
+shared_sdk_edge_allowed() {
+  local src="$1" dep="$2"
+  [ "$dep" = ":sdk:kernel" ] && return 0
+  case "$src" in
+    :sdk:shared:*:domain|:sdk:shared:common:api|:sdk:shared:common:infrastructure|\
+    :sdk:shared:ffi:infrastructure|:sdk:shared:keystore:infrastructure)
+      return 1 ;;
+    :sdk:shared:core:application|:sdk:shared:observability:application)
+      [ "$dep" = "${src%:application}:domain" ] ;;
+    :sdk:shared:observability:infrastructure)
+      [ "$dep" = ":sdk:shared:observability:domain" ] || [ "$dep" = ":sdk:shared:observability:application" ] ;;
+    :sdk:shared:core:infrastructure)
+      case "$dep" in
+        :sdk:shared:core:domain|:sdk:shared:core:application|:sdk:shared:gate:domain|\
+        :sdk:shared:observability:domain|:sdk:shared:observability:application|\
+        :sdk:shared:observability:infrastructure|:sdk:shared:ffi:infrastructure) return 0 ;;
+        *) return 1 ;;
+      esac ;;
+    *) return 0 ;; # Other capabilities follow the general layer rules.
+  esac
 }
 
 is_api_cfg() {
@@ -8470,6 +8655,7 @@ is_test_cfg() {
 RUNTIME_BUILD="android/sdk/runtime/build.gradle.kts"
 is_tracked "$RUNTIME_BUILD" || RUNTIME_BUILD="android/sdk/runtime/build.gradle"
 if is_tracked "$RUNTIME_BUILD" && [ -f "$RUNTIME_BUILD" ]; then
+  gradle_project_decls "$RUNTIME_BUILD" > "$TMP/runtime_decls"
   while IFS=$'\t' read -r lineno cfg proj; do
     [ -n "$lineno" ] || continue
     if ! is_api_cfg "$cfg" || is_test_cfg "$cfg"; then
@@ -8482,15 +8668,16 @@ if is_tracked "$RUNTIME_BUILD" && [ -f "$RUNTIME_BUILD" ]; then
         fi
         ;;
     esac
-  done < <(gradle_project_decls "$RUNTIME_BUILD")
+  done < "$TMP/runtime_decls"
 fi
 printf '%s\n' ':sdk:kernel' ':sdk:runtime' ':sdk:shared:common:api' >> "$TMP/public_sdk"
+cat "$TMP/gradle_literals" "$TMP/gradle_api_expanded" > "$TMP/gradle_includes"
 while IFS= read -r proj; do
   [ -n "$proj" ] || continue
   if [[ "$proj" =~ ^:sdk:([^:]+):api$ ]] && ! is_reserved_sdk_mod "${BASH_REMATCH[1]}"; then
     printf '%s\n' "$proj" >> "$TMP/public_sdk"
   fi
-done < <(cat "$TMP/gradle_literals" "$TMP/gradle_api_expanded")
+done < "$TMP/gradle_includes"
 sort -u -o "$TMP/public_sdk" "$TMP/public_sdk"
 
 # S-68: every :sdk:* Gradle project must be one of the 5 fixed projects
@@ -8515,6 +8702,7 @@ while IFS=$'\t' read -r src_proj file; do
   [ -n "$file" ] || continue
   src_target="$(project_target "$src_proj")"
   [ -n "$src_target" ] || continue
+  gradle_project_decls "$file" > "$TMP/gradle_decls"
   while IFS=$'\t' read -r lineno cfg proj; do
     [ -n "$lineno" ] || continue
     # The scanner prints "?" for an underivable configuration and "-" for an underivable
@@ -8637,6 +8825,14 @@ while IFS=$'\t' read -r src_proj file; do
           if [ "$proj" = ":sdk:shared:keystore:infrastructure" ] && [ "$src_proj" != ":sdk:runtime" ]; then
             violation "$file:$lineno: only :sdk:runtime may depend on :sdk:shared:keystore:infrastructure ($src_proj)"
           fi
+          if [[ "$src_proj" == :sdk:shared:* ]] && ! shared_sdk_edge_allowed "$src_proj" "$proj"; then
+            if [[ "$src_proj" == *:domain ]]; then
+              violation "$file:$lineno: $src_proj may depend only on :sdk:kernel, not $proj"
+            else
+              violation "$file:$lineno: shared SDK project $src_proj may not depend on $proj"
+            fi
+            continue
+          fi
           # A feature API has a narrower set of peers than the general layer matrix.
           if [[ "$src_proj" =~ ^:sdk:[^:]+:api$ ]]; then
             case "$proj" in
@@ -8728,16 +8924,6 @@ while IFS=$'\t' read -r src_proj file; do
               elif [ "$proj" = ":sdk:shared:observability:domain" ] && [ "$src_sdk_layer" = "domain" ]; then
                 violation "$file:$lineno: domain layer may not log or depend on :sdk:shared:observability:domain ($src_proj; S-68)"
               fi
-              # Shared domain contracts (:sdk:shared:*:domain) may depend only on :sdk:kernel.
-              if [ "$src_sdk_layer" = "domain" ]; then
-                case "$src_sdk_mod" in
-                  shared:*)
-                    if [ "$proj" != ":sdk:kernel" ]; then
-                      violation "$file:$lineno: $src_proj may depend only on :sdk:kernel, not $proj (S-68)"
-                    fi
-                    ;;
-                esac
-              fi
               # Cross-module prohibition: feature -> different feature AND shared -> feature inversion.
               if [ -n "$dep_sdk_mod" ]; then
                 case "$src_sdk_mod" in
@@ -8788,7 +8974,7 @@ while IFS=$'\t' read -r src_proj file; do
         esac
         ;;
     esac
-  done < <(gradle_project_decls "$file")
+  done < "$TMP/gradle_decls"
 done < "$TMP/gradle_projects"
 
 # ------------------------------------------------------------- C includes ----
@@ -8823,15 +9009,16 @@ is_repo_root_include() {
 # own header through one of its -I folders (c/src/graphics/x.h for "graphics/x.h").
 own_target_header() {
   local spelled="$1" src="$2" match
+  INCLUDE_SUFFIX="/$spelled" LC_ALL=C awk '
+    BEGIN { suffix = ENVIRON["INCLUDE_SUFFIX"]; n = length(suffix) }
+    length($0) > n && substr($0, length($0) - n + 1) == suffix
+  ' "$TMP/files" > "$TMP/header_matches" || exit 2
   while IFS= read -r match; do
     # A tracked header deleted from disk is not on any -I path for clang either.
     if [ -f "./$match" ] && [ "$(target_for_path "$match")" = "$src" ]; then
       return 0
     fi
-  done < <(INCLUDE_SUFFIX="/$spelled" LC_ALL=C awk '
-    BEGIN { suffix = ENVIRON["INCLUDE_SUFFIX"]; n = length(suffix) }
-    length($0) > n && substr($0, length($0) - n + 1) == suffix
-  ' "$TMP/files")
+  done < "$TMP/header_matches"
   return 1
 }
 
@@ -8925,11 +9112,13 @@ c_includes() {
 # reference.
 : > "$TMP/c_local_includes"
 
+matching_files '\.(c|h|cc|hpp|cxx|cpp)$'
 while IFS= read -r file; do
   # A tracked file deleted from the working tree has no directives to read.
   [ -f "$file" ] || continue
   src_target="$(target_for_path "$file")"
   file_dir="$(dirname "$file")"
+  c_includes "$file" > "$TMP/c_includes"
   while IFS=$'\t' read -r lineno delim inc; do
     [ -n "$inc" ] || continue
     # A leading ./ (and any slash after it) names the path the bare spelling names: clang
@@ -8994,8 +9183,8 @@ while IFS= read -r file; do
       violation "$file:$lineno: include edge $src_target -> $dep_target is not in" \
         "[dependency_flow.edges]"
     fi
-  done < <(c_includes "$file")
-done < <(LC_ALL=C grep -E '\.(c|h|cc|hpp|cxx|cpp)$' "$TMP/files" || true)
+  done < "$TMP/c_includes"
+done < "$TMP/matches"
 
 # ------------------------------------------------------------------- web ------
 # [forbidden_edges] web_source_edges and web_to_web. The scan runs only when web/ exists.
@@ -9282,19 +9471,21 @@ web_json_values() {
 if [ -d web ]; then
   : > "$TMP/web_pkg_names"
   : > "$TMP/web_pkg_dirs"
+  matching_files '^web/.*package\.json$'
   while IFS= read -r file; do
     [ -n "$file" ] || continue
     name="$(web_json_values name "$file")"
     [ -n "$name" ] || continue
     printf '%s\n' "$name" >> "$TMP/web_pkg_names"
     printf '%s\t%s\n' "$name" "$(dirname "$file")" >> "$TMP/web_pkg_dirs"
-  done < <(LC_ALL=C grep -E '^web/.*package\.json$' "$TMP/files" || true)
+  done < "$TMP/matches"
   sort -u -o "$TMP/web_pkg_names" "$TMP/web_pkg_names"
   sort -u -o "$TMP/web_pkg_dirs" "$TMP/web_pkg_dirs"
 
   while IFS= read -r file; do
     [ -n "$file" ] || continue
     file_dir="$(dirname "$file")"
+    web_json_values deps "$file" > "$TMP/web_rows"
     while IFS=$'\t' read -r lineno name spec; do
       [ -n "$lineno" ] || continue
       printf -v spec '%b' "$spec"
@@ -9328,14 +9519,16 @@ if [ -d web ]; then
             "manifest dependency"
           ;;
       esac
-    done < <(web_json_values deps "$file")
-  done < <(LC_ALL=C grep -E '^web/.*package\.json$' "$TMP/files" || true)
+    done < "$TMP/web_rows"
+  done < "$TMP/matches"
 
   # tsconfig[.base].json paths, resolved from compilerOptions.baseUrl when present.
+  matching_files '^web/.*tsconfig[^/]*\.json$'
   while IFS= read -r file; do
     [ -n "$file" ] || continue
     file_dir="$(dirname "$file")"
     base_abs="$ROOT_ABS/$file_dir"
+    web_json_values baseUrl "$file" > "$TMP/web_rows"
     while IFS=$'\t' read -r bu_line bu; do
       [ -n "$bu_line" ] || continue
       [ -n "$bu" ] || continue
@@ -9351,7 +9544,8 @@ if [ -d web ]; then
         /*) base_abs="$(normalize_path "$bu")" ;;
         *) base_abs="$(normalize_path "$ROOT_ABS/$file_dir/$bu")" ;;
       esac
-    done < <(web_json_values baseUrl "$file")
+    done < "$TMP/web_rows"
+    web_json_values paths "$file" > "$TMP/web_rows"
     while IFS=$'\t' read -r lineno value; do
       [ -n "$lineno" ] || continue
       [ -n "$value" ] || continue
@@ -9362,8 +9556,8 @@ if [ -d web ]; then
         *) val_check="./$val_check" ;;
       esac
       web_check_relative "$file" "$lineno" "$val_check" "$base_abs" "tsconfig path"
-    done < <(web_json_values paths "$file")
-  done < <(LC_ALL=C grep -E '^web/.*tsconfig[^/]*\.json$' "$TMP/files" || true)
+    done < "$TMP/web_rows"
+  done < "$TMP/matches"
 
   # Imports and Vite aliases share one JS/TS lexer. Comments and whitespace do
   # not produce tokens, so property keys can be separated from their colons.
@@ -10525,21 +10719,25 @@ if [ -d web ]; then
 
   # Vite resolve.alias values: unified lexer tracking block comments, multi-line template
   # literals (with `${...}` expressions), regex literals, and balanced `alias:` objects.
+  matching_files '^web/.*vite\.config\.[A-Za-z]+$'
   while IFS= read -r file; do
     [ -n "$file" ] || continue
     file_dir="$(dirname "$file")"
+    web_js_paths vite "$file" > "$TMP/web_rows"
     while IFS=$'\t' read -r lineno value; do
       [ -n "${value:-}" ] || continue
       printf -v value '%b' "$value"
       web_check_relative "$file" "$lineno" "$value" "$ROOT_ABS/$file_dir" "Vite alias"
-    done < <(web_js_paths vite "$file")
-  done < <(LC_ALL=C grep -E '^web/.*vite\.config\.[A-Za-z]+$' "$TMP/files" || true)
+    done < "$TMP/web_rows"
+  done < "$TMP/matches"
 
   # Relative import/export-from/require specifiers; unified lexer tracking comments,
   # multi-line template `${...}` expressions, and regex literals `/.../`.
+  matching_files '^web/.*\.(ts|tsx|js|jsx|mjs|cjs|mts|cts|vue|svelte)$'
   while IFS= read -r file; do
     [ -n "$file" ] || continue
     file_dir="$(dirname "$file")"
+    web_js_paths imports "$file" > "$TMP/web_rows"
     while IFS=$'\t' read -r lineno spec; do
       [ -n "${spec:-}" ] || continue
       printf -v spec '%b' "$spec"
@@ -10548,8 +10746,8 @@ if [ -d web ]; then
         *) continue ;;
       esac
       web_check_relative "$file" "$lineno" "$spec" "$ROOT_ABS/$file_dir" "import specifier"
-    done < <(web_js_paths imports "$file")
-  done < <(LC_ALL=C grep -E '^web/.*\.(ts|tsx|js|jsx|mjs|cjs|mts|cts|vue|svelte)$' "$TMP/files" || true)
+    done < "$TMP/web_rows"
+  done < "$TMP/matches"
 fi
 
 # ------------------------------------------------------------- iOS package ----
@@ -10569,6 +10767,7 @@ if [ -f "ios/swift-sdk/Scripts/check_boundaries.py" ] && is_tracked "ios/swift-s
 fi
 
 utf8_bom="$(printf '\357\273\277')"
+matching_files '^ios/.*\.(swift|c|h|toml|py|sh)$'
 while IFS= read -r file; do
   [ -n "$file" ] || continue
   [ -f "$file" ] || continue
@@ -10576,6 +10775,7 @@ while IFS= read -r file; do
     *.swift|*.c|*.h) comment_marker="//" ;;
     *) comment_marker="#" ;;
   esac
+  LC_ALL=C grep -a -nE '\.\./backend|(^|[^A-Za-z0-9_])backend/|\.\./contracts|(^|[^A-Za-z0-9_])contracts/crates|\.\./sdk|(^|[^A-Za-z0-9_])sdk/crates' "./$file" > "$TMP/ios_refs" || [ "$?" -eq 1 ]
   while IFS=: read -r lineno line; do
     [ -n "$lineno" ] || continue
     # A UTF-8 byte order mark can open only the first line.
@@ -10592,8 +10792,8 @@ while IFS= read -r file; do
     fi
     violation "$file:$lineno: an ios file reaches another workspace" \
       "(the swift-sdk edge is artefact-only: [dependency_flow.edges])"
-  done < <(LC_ALL=C grep -a -nE '\.\./backend|(^|[^A-Za-z0-9_])backend/|\.\./contracts|(^|[^A-Za-z0-9_])contracts/crates|\.\./sdk|(^|[^A-Za-z0-9_])sdk/crates' "./$file" || true)
-done < <(LC_ALL=C grep -E '^ios/.*\.(swift|c|h|toml|py|sh)$' "$TMP/files" || true)
+  done < "$TMP/ios_refs"
+done < "$TMP/matches"
 
 # --------------------------------------------------------------- verdict ----
 if [ "$VIOLATIONS" -gt 0 ]; then

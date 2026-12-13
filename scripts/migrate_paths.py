@@ -79,6 +79,7 @@ SKIP_FILES = frozenset(("REASONIX.md",) + PRESERVED)
 SKIP_DIRS = frozenset((".git", ".reasonix", "__pycache__"))
 
 BOUNDARY = r"(?<![A-Za-z0-9_./-])"
+FILE_END = r"(?![\w/-]|\.[\w.-])"
 SENTINEL = "\x00MIGRATE_PRESERVE_%d\x00"
 
 
@@ -181,10 +182,10 @@ def patterns():
     rows.sort(key=lambda row: len(row[0]), reverse=True)
     compiled = []
     for old, new, bare in rows:
-        if bare:
-            expression = re.compile(BOUNDARY + re.escape(old))
-        else:
-            expression = re.compile(re.escape(old))
+        # Folder rows match prefixes. A file row ends before punctuation or
+        # whitespace, never partway through a longer name or another extension.
+        end = "" if old.endswith("/") else FILE_END
+        expression = re.compile((BOUNDARY if bare else "") + re.escape(old) + end)
         compiled.append((expression, old, new, bare))
     return compiled
 

@@ -208,6 +208,16 @@ class MigratePathsTests(unittest.TestCase):
             self.assertEqual(migrate_paths.main(["--root", str(self.root), *args]), 0)
         return printed.getvalue()
 
+    def test_bare_script_references_require_exact_names(self):
+        compiled = migrate_paths.patterns()
+        for name in ("scripts/check_config.py", "scripts/clean_targets.txt"):
+            with self.subTest(name=name):
+                other = f"{name}i {name}.bak {name}-old {name}/child stack/{name}"
+                line = f"`{name}` {name}:17 {other}\n"
+                rewritten, count, _ = migrate_paths.rewrite_line(line, compiled)
+                self.assertEqual(rewritten, f"`stack/{name}` stack/{name}:17 {other}\n")
+                self.assertEqual(count, 2)
+
     def test_links_and_paths_outside_the_root_are_never_read_or_written(self):
         with tempfile.TemporaryDirectory() as tmp:
             self.root = Path(tmp) / "repo"

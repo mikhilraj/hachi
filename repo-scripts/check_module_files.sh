@@ -7,9 +7,9 @@
 #          facade layer crates at `<workspace>/crates/shared/<capability>/<layer>/src/lib.rs`
 #          (strict 4-layer DDD, S-65) stay single-file facades and are exempt.
 # Python:  `__init__.py` holds imports, `__all__ = [...]` of string literals, a module docstring
-#          and comments. A docstring is a plain, r- or u-prefixed string (one line or a
-#          triple-quoted block, either quote style, optionally parenthesized): an f-string or a
-#          bytes literal is code, not a docstring.
+#          and comments. A docstring may contain adjacent plain, r- or u-prefixed strings,
+#          including triple-quoted blocks and optionally enclosed in parentheses.
+#          Bytes and f-strings are excluded.
 # Kotlin:  a `.kt` file declares at most one top-level non-private class/interface/object/enum,
 #          whatever letters its name starts with. A typealias and a private helper may share
 #          the file. A file whose first line is the UniFFI generator's banner (the test
@@ -227,23 +227,11 @@ check_python() {
     local file=$1
     local out
     out=$(MODULE_FILE="$file" LC_ALL=C awk '
-        BEGIN { file = ENVIRON["MODULE_FILE"]; gsub(/\n/, "\\n", file); doc = ""; doc_paren = 0; paren_open = 0; await_paren = 0; qdoc_paren = 0; inimport = 0; inall = 0; reported = 0; seen = 0 }
+        BEGIN { file = ENVIRON["MODULE_FILE"]; gsub(/\n/, "\\n", file); doc = ""; doc_paren = 0; doc_closing = 0; inimport = 0; inall = 0; reported = 0; seen = 0 }
 
         function trim(s) {
             gsub(/^[ \t]+|[ \t]+$/, "", s)
             return s
-        }
-
-        # Drop up to `need` leading ")" closers from a trimmed tail. The remaining text
-        # lands in cc_tail and the number of closers still owed in cc_left.
-        function consume_closes(txt, need,    stripped) {
-            stripped = 0
-            while (stripped < need && substr(txt, 1, 1) == ")") {
-                txt = trim(substr(txt, 2))
-                stripped++
-            }
-            cc_tail = txt
-            cc_left = need - stripped
         }
 
         function strip_py_comment(s,    i, n, c, three, q) {
@@ -319,60 +307,42 @@ check_python() {
             return 1
         }
 
-        function find_close_delim(s, delim,    i, n, c) {
+        # A docstring can join adjacent literals across lines inside parentheses.
+        # Openers must precede the first literal. After a closer, allow only more
+        # closers and comments, so calls and other expressions still fail.
+        function doc_line_ok(s,    i, n, c, three) {
             n = length(s)
             for (i = 1; i <= n; i++) {
                 c = substr(s, i, 1)
-                if (c == "\\") { i++; continue }
-                if (substr(s, i, 3) == delim) { return i }
-            }
-            return 0
-        }
-
-        # The position just past a one-line docstring literal, or 0 when the line is no
-        # such literal. A plain, r- or u-prefixed string, with either quote style, and the
-        # parenthesized single-string form are docstrings; an f-string runs code and a bytes
-        # literal is no docstring, so one r/R/u/U prefix at most is accepted. The caller
-        # checks that only blanks and a comment follow. A parenthesized literal whose closing
-        # ")" run is on a later line returns end-of-string with qdoc_paren holding the number
-        # of closers still owed; the caller then accepts the later ")" lines.
-        function quoted_doc_end(s,    i, n, c, q, paren, closed, pclosed) {
-            n = length(s)
-            qdoc_paren = 0
-            i = 1
-            while (i <= n && substr(s, i, 1) ~ /[ \t]/) i++
-            paren = 0
-            while (i <= n && substr(s, i, 1) == "(") {
-                paren++
-                i++
-                while (i <= n && substr(s, i, 1) ~ /[ \t]/) i++
-            }
-            if (i <= n && substr(s, i, 1) ~ /[rRuU]/) i++
-            if (i > n) return 0
-            c = substr(s, i, 1)
-            if (c != "\"" && c != "\047") return 0
-            if (substr(s, i, 3) == "\"\"\"" || substr(s, i, 3) == "\047\047\047") return 0
-            q = c
-            i++
-            closed = 0
-            while (i <= n) {
-                c = substr(s, i, 1)
-                if (c == "\\") { i += 2; continue }
-                if (c == q) { i++; closed = 1; break }
-                i++
-            }
-            if (!closed) return 0
-            while (i <= n && substr(s, i, 1) ~ /[ \t]/) i++
-            if (paren) {
-                pclosed = 0
-                while (pclosed < paren && i <= n && substr(s, i, 1) == ")") {
-                    pclosed++
-                    i++
-                    while (i <= n && substr(s, i, 1) ~ /[ \t]/) i++
+                if (doc != "") {
+                    if (c == "\\") { i++; continue }
+                    if (substr(s, i, length(doc)) == doc) {
+                        i += length(doc) - 1
+                        doc = ""
+                    }
+                    continue
                 }
-                if (pclosed < paren) { qdoc_paren = paren - pclosed }
+                if (c == "#") break
+                if (c == " " || c == "\t") continue
+                if (c == "(" && !seen) { doc_paren++; continue }
+                if (c == ")" && seen && doc_paren) {
+                    doc_paren--
+                    doc_closing = 1
+                    continue
+                }
+                if (doc_closing) return 0
+                if (c ~ /[rRuU]/) { i++; c = substr(s, i, 1) }
+                if (c != "\"" && c != "\047") return 0
+                three = substr(s, i, 3)
+                if (three == "\"\"\"" || three == "\047\047\047") {
+                    doc = three
+                    i += 2
+                } else {
+                    doc = c
+                }
+                seen = 1
             }
-            return i
+            return doc == "" || length(doc) == 3
         }
 
         function fail_line(txt) {
@@ -386,102 +356,8 @@ check_python() {
             sub(/\r$/, "")
             if (FNR == 1) { sub(/^\357\273\277/, "") }
             line = $0
-            if (doc != "") {
-                cpos = find_close_delim(line, doc)
-                if (cpos == 0) { next }
-                doc = ""
-                tail = trim(strip_py_comment(substr(line, cpos + 3)))
-                if (doc_paren) {
-                    consume_closes(tail, doc_paren)
-                    tail = cc_tail
-                    if (tail == "" && cc_left > 0) { await_paren = cc_left }
-                    doc_paren = 0
-                }
-                if (tail != "") { fail_line(tail) }
-                next
-            }
-            # The closing ")" run of a parenthesized docstring may be on its own later
-            # line, or split over several lines until every opener is closed.
-            if (await_paren) {
-                l = trim(strip_py_comment(line))
-                if (l == "") { next }
-                acount = 0
-                aonly = 1
-                for (ai = 1; ai <= length(l); ai++) {
-                    ac = substr(l, ai, 1)
-                    if (ac == ")") { acount++ }
-                    else if (ac != " " && ac != "\t") { aonly = 0 }
-                }
-                if (aonly && acount <= await_paren) {
-                    await_paren -= acount
-                } else {
-                    await_paren = 0
-                    fail_line(l)
-                }
-                next
-            }
-            raw = trim(line)
-            l = trim(strip_py_comment(line))
-            # A parenthesized docstring may open "(" on its own line:
-            #     (
-            #         """Package docs."""
-            #     )
-            # Nested openers count too, whether they share a line or not.
-            ocount = 0
-            oonly = (l != "")
-            for (oi = 1; oi <= length(l); oi++) {
-                oc = substr(l, oi, 1)
-                if (oc == "(") { ocount++ }
-                else if (oc != " " && oc != "\t") { oonly = 0 }
-            }
-            if (seen == 0 && !inimport && !inall && oonly && ocount > 0) {
-                paren_open += ocount
-                next
-            }
-            if (paren_open) {
-                # Blank and comment-only lines may sit between "(" and the string.
-                if (l == "") { next }
-                open_parens = ""
-                for (oi = 0; oi < paren_open; oi++) { open_parens = open_parens "(" }
-                paren_open = 0
-                raw = open_parens raw
-            }
-            # A docstring is a str literal: no prefix, or one r or u (Python 3 has no ur). An
-            # f-string runs code and a bytes literal is no docstring. No {n,m} interval: the
-            # mawk 1.3.4 of Debian 12 and Ubuntu 22.04 reads one as literal text. A
-            # parenthesized literal keeps the same prefix rule, so (f"""...""") still fails.
-            if (seen == 0 && !inimport && !inall &&
-                raw ~ /^[( \t]*[rRuU]?("""|\047\047\047)/) {
-                pos_dq = index(raw, "\"\"\"")
-                pos_sq = index(raw, "\047\047\047")
-                if (pos_dq > 0 && (pos_sq == 0 || pos_dq < pos_sq)) { delim = "\"\"\"" } else { delim = "\047\047\047" }
-                pos = index(raw, delim)
-                paren_doc = 0
-                for (pi = 1; pi < pos; pi++)
-                    if (substr(raw, pi, 1) == "(") { paren_doc++ }
-                rest = substr(raw, pos + 3)
-                cpos = find_close_delim(rest, delim)
-                seen = 1
-                if (cpos == 0) {
-                    doc = delim
-                    doc_paren = paren_doc
-                } else {
-                    tail = trim(strip_py_comment(substr(rest, cpos + 3)))
-                    if (paren_doc) {
-                        consume_closes(tail, paren_doc)
-                        tail = cc_tail
-                        if (tail == "" && cc_left > 0) { await_paren = cc_left }
-                    }
-                    if (tail != "") { fail_line(tail) }
-                }
-                next
-            }
-            # A one-line docstring: a bare quoted string, u-/r-prefixed, or parenthesized.
-            if (seen == 0 && !inimport && !inall && (end = quoted_doc_end(raw)) > 0) {
-                tail = trim(strip_py_comment(substr(raw, end)))
-                if (tail != "") { fail_line(tail) }
-                else if (qdoc_paren) { await_paren = qdoc_paren }
-                seen = 1
+            if (doc != "" || doc_paren || (!seen && line ~ /^[ \t]*(\(|[rRuU]?["\047])/)) {
+                if (!doc_line_ok(line)) { fail_line(trim(strip_py_comment(line))) }
                 next
             }
             l = trim(strip_py_comment(line))
@@ -520,7 +396,7 @@ check_python() {
                 fail_line(l)
                 next
             }
-            if (l ~ /^import[ \t]/ || l ~ /^from[ \t]+[^ \t]+[ \t]+import[ \t]/) {
+            if (l ~ /^import[ \t]/ || l ~ /^from[ \t]+[^ \t]+[ \t]+import[ \t(]/) {
                 if (find_unquoted_char(l, "(") > 0) {
                     cpos = find_unquoted_char(l, ")")
                     if (cpos == 0) {
@@ -554,10 +430,14 @@ check_python() {
         }
 
         END {
-            if (!reported && (paren_open || await_paren || doc_paren)) {
+            if (!reported && doc_paren) {
                 print file ":0: unclosed parenthesized docstring"
             } else if (!reported && doc != "") {
                 print file ":0: unclosed docstring"
+            } else if (!reported && inimport == 2) {
+                print file ":0: unclosed parenthesized import"
+            } else if (!reported && inall) {
+                print file ":0: unclosed __all__ list"
             }
         }
     ' "./$file")

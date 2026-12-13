@@ -344,6 +344,9 @@ url_host() {
   u="${u%%\?*}"
   u="${u%%\#*}"
   u="${u##*@}"
+  # A multiline TOML string can retain indentation before the closing quotes.
+  u="${u#"${u%%[![:space:]]*}"}"
+  u="${u%"${u##*[![:space:]]}"}"
   case "$u" in
     \[*\]*) u="${u#\[}"; u="${u%%\]*}" ;;
     *) u="${u%%:*}" ;;
@@ -387,7 +390,7 @@ add_value "$ENV_PREFIX"
 add_value "$C_PREFIX"
 add_value "$BASE_URL_PRODUCTION_HOST"
 add_value "$BASE_URL_STAGING_HOST"
-awk 'length($0) > 0 && !seen[tolower($0)]++' "$TMP/values.raw" > "$TMP/values"
+awk '/[^[:space:]]/ && !seen[tolower($0)]++' "$TMP/values.raw" > "$TMP/values"
 
 # Build the filtered tracked-file list once, NUL-separated so xargs keeps paths intact.
 # The list is read from a file, so a git failure (an unreadable index) stops the
