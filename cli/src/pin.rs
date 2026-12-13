@@ -850,7 +850,23 @@ pub(crate) fn write_manifest_preserving_in(
     write_manifest_text(dir, name, &text)
 }
 
+/// Refuse a rendered manifest this code could not read back: reading one is capped at
+/// [`MAX_MANIFEST_BYTES`], so writing a longer one would publish a pin every later command
+/// rejects. Checked on the rendered text, before anything is written, because a rewrite can
+/// be longer than the manifest it replaces (the header above its first key, a digest line, or
+/// the serializer's spelling of a kept table).
+fn ensure_manifest_fits(text: &str) -> Result<()> {
+    if text.len() as u64 > MAX_MANIFEST_BYTES {
+        return Err(HachiError::InvalidManifest(format!(
+            "the rendered manifest is {} bytes, over the {MAX_MANIFEST_BYTES} byte limit a manifest must be read back under; nothing was written: shorten the manifest's own keys and tables and retry",
+            text.len()
+        )));
+    }
+    Ok(())
+}
+
 fn write_manifest_text(dir: &Dir, name: &str, text: &str) -> Result<()> {
+    ensure_manifest_fits(text)?;
     let path = dir.path().join(name);
     match dir.kind(name)? {
         Some(EntryKind::Symlink) => Err(HachiError::PathEscape(format!(
@@ -882,6 +898,7 @@ fn render_manifest(pin: &HachiPin) -> Result<String> {
     if let Some(sha) = sha_opt {
         out.push_str(&format!("sha256 = {}\n", toml_quote(&sha)));
     }
+    ensure_manifest_fits(&out)?;
     Ok(out)
 }
 
@@ -918,7 +935,9 @@ fn render_manifest_preserving(pin: &HachiPin, document: &toml::Table) -> Result<
     let body = toml::to_string(&document).map_err(|_| {
         HachiError::InvalidManifest("the manifest could not be rendered as TOML".to_string())
     })?;
-    Ok(format!("{MANIFEST_HEADER}{body}"))
+    let rendered = format!("{MANIFEST_HEADER}{body}");
+    ensure_manifest_fits(&rendered)?;
+    Ok(rendered)
 }
 
 /// Atomically write `bytes` to the entry `name` of the opened directory `dir`, never through a
@@ -1730,6 +1749,42 @@ channel = "#releases"
                 .and_then(toml::Value::as_bool),
             Some(true)
         );
+        fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    #[test]
+    fn a_rewrite_that_would_outgrow_the_read_limit_writes_nothing() {
+        let dir = scratch("oversized-rewrite");
+        let manifest = dir.join("hachi.toml");
+        let limit = usize::try_from(MAX_MANIFEST_BYTES).expect("limit fits");
+        // A manifest just under the limit it is read under, with no header and no digest: the
+        // rewrite adds both, so the rendered text is over the limit and would be unreadable
+        // by every later command.
+        let prefix = "[hachi]\nrepo = \"https://example.invalid/stack.git\"\nversion = \"v0.9.0\"\n\n[extra]\nnote = \"";
+        let suffix = "\"\n";
+        let note_len = limit - prefix.len() - suffix.len() - 8;
+        let original = format!("{prefix}{}{suffix}", "a".repeat(note_len));
+        assert_eq!(original.len(), limit - 8);
+        fs::write(&manifest, &original).expect("write manifest");
+        let held = Dir::open(&dir).expect("open");
+        let loaded = read_manifest_document_at(&held, "hachi.toml")
+            .expect("read document")
+            .expect("a manifest");
+        let pin = HachiPin {
+            repo: loaded.pin.repo.clone(),
+            version: "v0.10.0".to_string(),
+            sha256: Some("ab".repeat(32)),
+        };
+        let err = write_manifest_preserving_in(&held, "hachi.toml", &pin, &loaded.document)
+            .expect_err("the rendered manifest is over the read limit");
+        assert!(err.to_string().contains("2097152"), "{err}");
+        assert!(err.to_string().contains("nothing was written"), "{err}");
+        // The existing manifest is byte for byte as it was, and still readable.
+        assert_eq!(fs::read_to_string(&manifest).expect("read"), original);
+        let again = read_manifest_document_at(&held, "hachi.toml")
+            .expect("read back")
+            .expect("a manifest");
+        assert_eq!(again.pin.version, "v0.9.0");
         fs::remove_dir_all(&dir).expect("cleanup");
     }
 

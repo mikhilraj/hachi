@@ -9329,3 +9329,141 @@ fn upgrade_keeps_unrelated_manifest_keys_and_tables() {
     // The old pin had no digest, so the upgrade leaves one out.
     assert_eq!(pin.sha256, None);
 }
+
+#[test]
+fn an_interrupted_init_is_never_mixed_into_a_later_plain_init() {
+    let tmp = TempDir::new("interrupted-init");
+    let local_stack = tmp.path().join("local-stack");
+    write_file(
+        &local_stack.join("_cross_target/folder-structures/repo.toml"),
+        "name = \"repo\"\n",
+    );
+    write_file(
+        &local_stack.join("templates/config/project.toml"),
+        "[project]\nname = \"v2\"\n",
+    );
+    write_file(
+        &local_stack.join("templates/product/product.toml"),
+        "[targets]\nactive = [\"_cross_target\"]\n# v2\n",
+    );
+    let app = tmp.path().join("app");
+    let cfg = app.join(".code-generation-config");
+    // What an init of v1, ended by a signal after its first template, leaves behind: a v1
+    // project template and the marker written before any template.
+    write_file(
+        &cfg.join("config/project.toml"),
+        "[project]\nname = \"v1\"\n",
+    );
+    write_file(
+        &cfg.join(".hachi-init-incomplete"),
+        "version = \"v1.0.0\"\n",
+    );
+
+    let plain = hachi_cmd(&app)
+        .args(["init", "--version", "v2.0.0"])
+        .env("HACHI_LOCAL_PATH", &local_stack)
+        .output()
+        .expect("plain init over an interrupted one");
+    assert!(
+        !plain.status.success(),
+        "a plain init preserved an interrupted init's v1 template under a v2 pin"
+    );
+    let stderr = String::from_utf8_lossy(&plain.stderr);
+    assert!(stderr.contains("did not finish"), "{stderr}");
+    assert!(stderr.contains("--force"), "{stderr}");
+    assert!(
+        !cfg.join("hachi.toml").exists(),
+        "the refused init published a pin"
+    );
+    assert_eq!(
+        fs::read_to_string(cfg.join("config/project.toml")).expect("read project"),
+        "[project]\nname = \"v1\"\n"
+    );
+    assert!(!cfg.join("product/product.toml").exists());
+
+    // The directed recovery rewrites every template, publishes the v2 pin, and clears the
+    // marker.
+    let forced = hachi_cmd(&app)
+        .args(["init", "--force", "--version", "v2.0.0"])
+        .env("HACHI_LOCAL_PATH", &local_stack)
+        .output()
+        .expect("forced recovery");
+    assert!(
+        forced.status.success(),
+        "{}",
+        String::from_utf8_lossy(&forced.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(cfg.join("config/project.toml")).expect("read project"),
+        "[project]\nname = \"v2\"\n"
+    );
+    assert_eq!(
+        fs::read_to_string(cfg.join("product/product.toml")).expect("read product"),
+        "[targets]\nactive = [\"_cross_target\"]\n# v2\n"
+    );
+    assert_eq!(
+        read_manifest(&cfg.join("hachi.toml"))
+            .expect("read pin")
+            .version,
+        "v2.0.0"
+    );
+    assert!(!cfg.join(".hachi-init-incomplete").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn init_copies_many_directories_under_a_small_descriptor_limit() {
+    use std::os::unix::process::CommandExt;
+
+    let tmp = TempDir::new("many-dirs-low-fd");
+    let local_stack = tmp.path().join("local-stack");
+    write_file(
+        &local_stack.join("_cross_target/folder-structures/repo.toml"),
+        "name = \"repo\"\n",
+    );
+    write_file(
+        &local_stack.join("templates/config/project.toml"),
+        "[project]\nname = \"demo\"\n",
+    );
+    write_file(
+        &local_stack.join("templates/product/product.toml"),
+        "[targets]\nactive = [\"_cross_target\"]\n",
+    );
+    for index in 0..80 {
+        write_file(
+            &local_stack.join(format!("templates/product/slot-{index:02}/file.txt")),
+            "template\n",
+        );
+    }
+    let app = tmp.path().join("app");
+    let mut command = hachi_cmd(&app);
+    command
+        .args(["init", "--version", "v0.10.0"])
+        .env("HACHI_LOCAL_PATH", &local_stack);
+    // SAFETY: the closure runs in the forked child before `exec` and only lowers its own
+    // soft descriptor limit.
+    unsafe {
+        command.pre_exec(|| {
+            let mut limit: libc::rlimit = std::mem::zeroed();
+            if libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            limit.rlim_cur = 64;
+            if libc::setrlimit(libc::RLIMIT_NOFILE, &limit) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let out = command.output().expect("init under a descriptor limit");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let cfg = app.join(".code-generation-config");
+    assert!(cfg.join("product/slot-00/file.txt").is_file());
+    assert!(cfg.join("product/slot-79/file.txt").is_file());
+    assert!(cfg.join("hachi.toml").is_file());
+    assert!(!cfg.join(".hachi-init-incomplete").exists());
+}

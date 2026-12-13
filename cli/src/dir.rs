@@ -42,6 +42,40 @@ pub(crate) enum EntryKind {
     Other,
 }
 
+/// The identity of one file system entry: on Unix its device and inode, on Windows its volume
+/// serial and file index. A platform that cannot report either reports `(0, 0)` for a file and
+/// a hash of the canonical path for a directory, matching [`Dir::is_same_dir`]'s fallback there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct EntryIdentity {
+    volume: u64,
+    index: u64,
+}
+
+impl EntryIdentity {
+    pub(crate) fn new(volume: u64, index: u64) -> Self {
+        Self { volume, index }
+    }
+}
+
+/// The identity of the opened file `file` (see [`EntryIdentity`]).
+pub(crate) fn file_identity(file: &File) -> std::io::Result<EntryIdentity> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = file.metadata()?;
+        Ok(EntryIdentity::new(meta.dev(), meta.ino()))
+    }
+    #[cfg(windows)]
+    {
+        imp::file_identity(file)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = file;
+        Ok(EntryIdentity::new(0, 0))
+    }
+}
+
 /// An opened directory.
 #[derive(Debug)]
 pub(crate) struct Dir {
@@ -281,6 +315,22 @@ impl Dir {
     /// handle can only compare the canonical paths the two were opened at.
     pub(crate) fn is_same_dir(&self, other: &Dir) -> Result<bool> {
         imp::is_same_dir(self, other)
+    }
+
+    /// This directory's identity (see [`EntryIdentity`]), read from its held handle where it
+    /// has one, so a caller can record it and later check a reopened directory against it
+    /// without holding this handle open meanwhile.
+    pub(crate) fn identity(&self) -> Result<EntryIdentity> {
+        imp::identity(self)
+    }
+
+    /// The identity of the regular file `name`, looked at without following a symlink and
+    /// without opening it for reading, so whether it may be read does not matter; `Ok(None)`
+    /// when nothing, or something other than a regular file, is there. A symlink is refused,
+    /// as by [`Dir::open_file`].
+    pub(crate) fn file_identity(&self, name: &str) -> Result<Option<EntryIdentity>> {
+        check_component(name, &self.path)?;
+        imp::file_identity_at(self, name)
     }
 
     /// An exclusive advisory lock on the directory itself, held until the returned file is
@@ -1099,6 +1149,57 @@ mod imp {
         Ok((first_stat.st_dev, first_stat.st_ino) == (second_stat.st_dev, second_stat.st_ino))
     }
 
+    pub(super) fn identity(dir: &Dir) -> Result<super::EntryIdentity> {
+        // SAFETY: `stat` is plain data that `fstat` fills in; `dir.fd` is open.
+        let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: `dir.fd` is an open directory descriptor and `stat` is a valid out-pointer.
+        if unsafe { libc::fstat(dir.fd.as_raw_fd(), &mut stat) } != 0 {
+            return Err(HachiError::io(&dir.path, io::Error::last_os_error()));
+        }
+        #[allow(clippy::unnecessary_cast)]
+        Ok(super::EntryIdentity::new(
+            stat.st_dev as u64,
+            stat.st_ino as u64,
+        ))
+    }
+
+    pub(super) fn file_identity_at(dir: &Dir, name: &str) -> Result<Option<super::EntryIdentity>> {
+        let path = dir.path.join(name);
+        let c_name = c_name(dir, name)?;
+        // SAFETY: `stat` is plain data that `fstatat` fills in.
+        let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: `dir.fd` is an open directory descriptor, `c_name` is NUL-terminated and
+        // `stat` is a valid out-pointer.
+        if unsafe {
+            libc::fstatat(
+                dir.fd.as_raw_fd(),
+                c_name.as_ptr(),
+                &mut stat,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        } != 0
+        {
+            let err = io::Error::last_os_error();
+            return match err.raw_os_error() {
+                Some(libc::ENOENT | libc::ENOTDIR) => Ok(None),
+                _ => Err(HachiError::io(&path, err)),
+            };
+        }
+        // `st_mode` is wider than `mode_t` on some targets (32-bit Android).
+        match stat.st_mode as libc::mode_t & libc::S_IFMT {
+            libc::S_IFREG =>
+            {
+                #[allow(clippy::unnecessary_cast)]
+                Ok(Some(super::EntryIdentity::new(
+                    stat.st_dev as u64,
+                    stat.st_ino as u64,
+                )))
+            }
+            libc::S_IFLNK => Err(symlink_refused(&path)),
+            _ => Ok(None),
+        }
+    }
+
     pub(super) fn lock_exclusive(dir: &Dir) -> Result<File> {
         let io_err = |e| HachiError::io(&dir.path, e);
         // A new open of the directory, so the lock belongs to this file alone.
@@ -1697,6 +1798,47 @@ mod imp {
         let second_info = info(&second.handle).map_err(|e| io_err(second, e))?;
         Ok(first_info.volume_serial == second_info.volume_serial
             && first_info.file_index == second_info.file_index)
+    }
+
+    pub(super) fn identity(dir: &Dir) -> Result<super::EntryIdentity> {
+        info(&dir.handle)
+            .map(|found| {
+                super::EntryIdentity::new(u64::from(found.volume_serial), found.file_index)
+            })
+            .map_err(|e| HachiError::io(&dir.path, e))
+    }
+
+    pub(super) fn file_identity(file: &File) -> io::Result<super::EntryIdentity> {
+        info(file).map(|found| {
+            super::EntryIdentity::new(u64::from(found.volume_serial), found.file_index)
+        })
+    }
+
+    pub(super) fn file_identity_at(dir: &Dir, name: &str) -> Result<Option<super::EntryIdentity>> {
+        let path = dir.path.join(name);
+        match nt_open(
+            &dir.handle,
+            name,
+            FILE_READ_ATTRIBUTES,
+            FILE_OPEN,
+            0,
+            0,
+            null(),
+        ) {
+            Ok(file) => {
+                let found = info(&file).map_err(|e| HachiError::io(&path, e))?;
+                match classify(found.attributes) {
+                    EntryKind::File => Ok(Some(super::EntryIdentity::new(
+                        u64::from(found.volume_serial),
+                        found.file_index,
+                    ))),
+                    EntryKind::Symlink => Err(symlink_refused(&path)),
+                    _ => Ok(None),
+                }
+            }
+            Err(err) if absent(&err) => Ok(None),
+            Err(err) => Err(HachiError::io(&path, err)),
+        }
     }
 
     fn classify(attributes: u32) -> EntryKind {
@@ -2655,6 +2797,22 @@ mod imp {
     /// all there is to compare.
     pub(super) fn is_same_dir(first: &Dir, second: &Dir) -> Result<bool> {
         Ok(first.path == second.path)
+    }
+
+    pub(super) fn identity(dir: &Dir) -> Result<super::EntryIdentity> {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        dir.path.hash(&mut hasher);
+        Ok(super::EntryIdentity::new(0, hasher.finish()))
+    }
+
+    pub(super) fn file_identity_at(dir: &Dir, name: &str) -> Result<Option<super::EntryIdentity>> {
+        let path = dir.path.join(name);
+        match kind_of_path(&path)? {
+            Some(EntryKind::File) => Ok(Some(super::EntryIdentity::new(0, 0))),
+            Some(EntryKind::Symlink) => Err(symlink_refused(&path)),
+            _ => Ok(None),
+        }
     }
 
     pub(super) fn kind(dir: &Dir, name: &str) -> Result<Option<EntryKind>> {

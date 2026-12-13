@@ -601,11 +601,47 @@ fn load_registry_targets(
         return Ok(registered);
     };
     for (id, row) in tbl {
-        let status = row
-            .get("status")
-            .and_then(|v| v.as_str())
-            .unwrap_or("active");
-        if status == "active" {
+        // A row is a table (`[targets.<id>]`) whose `status` is the string `"active"` or
+        // `"later"`. Anything else in its place -- a bare `graphics = false` under
+        // `[targets]`, a `status = false`, another type, or an unknown string -- names no
+        // registered target: defaulting it to active would silently serve a target the
+        // registry never declared active, so it is ignored and said so. A table with no
+        // `status` at all keeps the long-standing default and counts as active.
+        let Some(row) = row.as_table() else {
+            warnings.push(
+                budget,
+                format!(
+                    "ignoring malformed target '{id}' in {rel} [targets]: expected a table such as [targets.{id}], found a TOML {}; treating it as not registered",
+                    row.type_str()
+                ),
+            )?;
+            continue;
+        };
+        let active = match row.get("status") {
+            None => true,
+            Some(toml::Value::String(status)) if status == "active" => true,
+            Some(toml::Value::String(status)) if status == "later" => false,
+            Some(toml::Value::String(_)) => {
+                warnings.push(
+                    budget,
+                    format!(
+                        "ignoring target '{id}' in {rel} [targets.{id}]: unknown `status` string, expected \"active\" or \"later\"; treating it as not registered"
+                    ),
+                )?;
+                false
+            }
+            Some(status) => {
+                warnings.push(
+                    budget,
+                    format!(
+                        "ignoring target '{id}' in {rel} [targets.{id}]: `status` is a TOML {}, not the string \"active\" or \"later\"; treating it as not registered",
+                        status.type_str()
+                    ),
+                )?;
+                false
+            }
+        };
+        if active {
             budget.insert(&mut registered, id.clone())?;
         }
     }
@@ -773,10 +809,13 @@ fn load_product_scope(
                 .and_then(|v| v.as_str())
                 .unwrap_or_default()
                 .to_string();
+            // Trimmed like every `[targets] active` entry, so `" graphics "` names the
+            // active `graphics` instead of a target that matches nothing.
             let target = tbl
                 .get("target")
                 .and_then(|v| v.as_str())
                 .unwrap_or_default()
+                .trim()
                 .to_string();
             let phase = match tbl.get("phase") {
                 Some(toml::Value::Integer(n)) => n.to_string(),
@@ -1691,15 +1730,28 @@ fn select_rule(
     }
 
     // No active candidate matched by rule_id, path or stem. A matching inactive `_cross_target`
-    // rule is reported as such, never served and never allowed to hide an active one.
-    let inactive = candidates.iter().find(|c| {
-        !c.active_applicable
-            && (c.meta_id == query_id
-                || c.display_path == query_id
-                || c.rel_under_target == query_id
-                || c.rel_under_rules == query_id
-                || c.stem == query_id)
-    });
+    // rule is reported as such, never served and never allowed to hide an active one. The
+    // inactive passes follow the active ones exactly, so an exact inactive path reports its
+    // own rule instead of a nested rule whose stripped spelling merely reads the same.
+    let inactive = candidates
+        .iter()
+        .find(|c| !c.active_applicable && c.meta_id == query_id)
+        .or_else(|| {
+            candidates.iter().find(|c| {
+                !c.active_applicable
+                    && (c.rel_under_target == query_id || c.display_path == query_id)
+            })
+        })
+        .or_else(|| {
+            candidates
+                .iter()
+                .find(|c| !c.active_applicable && c.rel_under_rules == query_id)
+        })
+        .or_else(|| {
+            candidates
+                .iter()
+                .find(|c| !c.active_applicable && c.stem == query_id)
+        });
     if let Some(candidate) = inactive {
         return Err(HachiError::InactiveTarget {
             target: format!(
@@ -2910,6 +2962,120 @@ mod tests {
             "{:?}",
             ctx.warnings
         );
+        fs::remove_dir_all(&base).expect("cleanup");
+    }
+
+    #[test]
+    fn malformed_registry_rows_never_activate_a_target() {
+        assert!(
+            std::env::var_os(crate::pin::ENV_LOCAL_PATH).is_none(),
+            "unset HACHI_LOCAL_PATH to run the tests"
+        );
+        let product = "[targets]\nactive = [\"_cross_target\", \"rust-backend\", \"graphics\"]\n\n\
+             [[modules]]\nname = \"kept\"\ntarget = \"rust-backend\"\n\n\
+             [[modules]]\nname = \"dropped\"\ntarget = \"graphics\"\n";
+        for (label, registry, expected) in [
+            (
+                "registry-non-table-row",
+                "name = \"repo\"\n[targets]\ngraphics = false\n[targets._cross_target]\nstatus = \"active\"\n[targets.rust-backend]\nstatus = \"active\"\n",
+                "ignoring malformed target 'graphics'",
+            ),
+            (
+                "registry-non-string-status",
+                "name = \"repo\"\n[targets._cross_target]\nstatus = \"active\"\n[targets.rust-backend]\nstatus = \"active\"\n[targets.graphics]\nstatus = false\n",
+                "`status` is a TOML boolean",
+            ),
+            (
+                "registry-unknown-status",
+                "name = \"repo\"\n[targets._cross_target]\nstatus = \"active\"\n[targets.rust-backend]\nstatus = \"active\"\n[targets.graphics]\nstatus = \"enabled\"\n",
+                "unknown `status` string",
+            ),
+        ] {
+            let base = scratch(label);
+            let repo = legacy_query_app(&base, registry, product, &[]);
+            let ctx = open_query(&repo, true).expect("resolve");
+            let scope = load_product_scope(&ctx, true, &mut ResponseBudget::new()).expect("scope");
+            assert_eq!(
+                scope.active_targets,
+                ["_cross_target", "rust-backend"],
+                "{label}"
+            );
+            assert!(
+                scope
+                    .warnings
+                    .iter()
+                    .any(|warning| warning.contains(expected) && warning.contains("graphics")),
+                "{label}: {:?}",
+                scope.warnings
+            );
+            let names: Vec<&str> = scope
+                .modules
+                .iter()
+                .map(|module| module.name.as_str())
+                .collect();
+            assert_eq!(names, ["kept"], "{label}");
+            fs::remove_dir_all(&base).expect("cleanup");
+        }
+    }
+
+    #[test]
+    fn module_targets_are_trimmed_like_active_targets() {
+        assert!(
+            std::env::var_os(crate::pin::ENV_LOCAL_PATH).is_none(),
+            "unset HACHI_LOCAL_PATH to run the tests"
+        );
+        let base = scratch("padded-module-target");
+        let repo = legacy_query_app(
+            &base,
+            REGISTRY,
+            "[targets]\nactive = [\"_cross_target\", \"rust-backend\"]\n\n\
+             [[modules]]\nname = \"kept\"\ntarget = \" rust-backend \"\n\n\
+             [[modules]]\nname = \"dropped\"\ntarget = \" graphics \"\n",
+            &[],
+        );
+        let ctx = project_context(&repo, true).expect("project context");
+        let names: Vec<&str> = ctx
+            .modules
+            .iter()
+            .map(|module| module.name.as_str())
+            .collect();
+        assert_eq!(names, ["kept"]);
+        assert_eq!(ctx.modules[0].target, "rust-backend");
+        assert!(
+            ctx.warnings.iter().any(|warning| warning
+                .contains("ignoring module 'dropped' for inactive target 'graphics'")),
+            "{:?}",
+            ctx.warnings
+        );
+        fs::remove_dir_all(&base).expect("cleanup");
+    }
+
+    #[test]
+    fn an_exact_inactive_rule_path_reports_its_own_rule() {
+        assert!(
+            std::env::var_os(crate::pin::ENV_LOCAL_PATH).is_none(),
+            "unset HACHI_LOCAL_PATH to run the tests"
+        );
+        let base = scratch("inactive-exact-path-precedence");
+        let repo = legacy_query_app(
+            &base,
+            REGISTRY,
+            "[targets]\nactive = [\"_cross_target\"]\n",
+            &[(
+                "_cross_target/design-rules/design-rules/arb.toml",
+                "[metadata]\nrule_id = \"nested-arb\"\nbinds = [\"graphics\"]\n[rule]\nname = \"Nested arb\"\n",
+            )],
+        );
+        write(
+            &repo.join(
+                ".code-generation-config/product/overrides/_cross_target/design-rules/arb.toml",
+            ),
+            "[metadata]\nrule_id = \"top-level-arb\"\nbinds = [\"graphics\"]\n[rule]\nname = \"Top-level arb\"\n",
+        );
+        let err = get_rule(&repo, ARBITER, "design-rules/arb.toml", true).expect_err("inactive");
+        assert!(matches!(err, HachiError::InactiveTarget { .. }), "{err}");
+        assert!(err.to_string().contains("top-level-arb"), "{err}");
+        assert!(!err.to_string().contains("nested-arb"), "{err}");
         fs::remove_dir_all(&base).expect("cleanup");
     }
 
