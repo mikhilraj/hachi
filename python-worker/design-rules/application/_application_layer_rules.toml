@@ -160,6 +160,26 @@ def _retrieve(task: asyncio.Task[None]) -> None:
         task.exception()
 
 
+async def _wait_for_cleanup(cleanup: asyncio.Task[None]) -> None:
+    """Joins a failed session's cleanup before propagating caller cancellation.
+
+    Args:
+        cleanup: The task that releases speech and then media, even across repeated cancellations.
+
+    Raises:
+        asyncio.CancelledError: the caller was cancelled while waiting for cleanup.
+    """
+    held: asyncio.CancelledError | None = None
+    while not cleanup.done():
+        try:
+            await asyncio.shield(cleanup)
+        except asyncio.CancelledError as cancelled:
+            held = cancelled
+    cleanup.result()
+    if held is not None:
+        raise held
+
+
 async def _wait_until(moment: float, tasks: Sequence[asyncio.Task[None]]) -> None:
     """Waits for tasks to end on their own, but no later than the loop time moment.
 
@@ -507,11 +527,7 @@ class MediaSessionService:
             try:
                 await asyncio.gather(opened_task, return_exceptions=True)
             finally:
-                # Further cancellation must not cut the release between speech and media.
-                while not cleanup.done():
-                    with contextlib.suppress(asyncio.CancelledError):
-                        await asyncio.wait((cleanup,))
-                cleanup.result()
+                await _wait_for_cleanup(cleanup)
             raise
         # A retried start returned above, so this line fires only when this call opened a session.
         log_event(
@@ -1064,10 +1080,9 @@ class MediaSessionService:
     ) -> MediaSession:
         """Moves the session to failed, emits failed once and releases every tracked leg.
 
-        An external failure aborts the relay without joining it, so a post that resists
-        cancellation cannot hold back the FAILED transition. The relay's own failure path does not
-        cancel itself. The failed delivery starts at the transition itself, so a release that
-        stalls or is cancelled never holds it back (L-126(3), L-127(4)).
+        Every failure stops the producer and discards the queue before the FAILED transition.
+        The failed delivery starts at that transition without waiting for a post to unwind
+        or for either leg to release (L-126(3), L-127(4)).
 
         Args:
             session: The session to fail; its record is stored or retained.
@@ -1078,13 +1093,19 @@ class MediaSessionService:
             The FAILED view, or the terminal view the session already had.
         """
         session_id = session.media_session_id
-        if self._relay_tasks.get(session_id) is not asyncio.current_task():
-            self._abort_relay(session_id)
-            self._forget_relay_when_ended(session_id)
+        self._abort_relay(session_id)
+        self._forget_relay_when_ended(session_id)
         failed, delivery = self._mark_failed(session)
-        await self._release_failed(
-            failed, delivery, release_error=release_error, handled_from=handled_from
+        # A fresh task can distinguish a cancelled shutdown owner from caller cancellation.
+        # Keep the caller's boundary even if shutdown ends before this task starts.
+        if handled_from is None:
+            handled_from = self._release_boundary()
+        cleanup = asyncio.create_task(
+            self._release_failed(
+                failed, delivery, release_error=release_error, handled_from=handled_from
+            )
         )
+        await _wait_for_cleanup(cleanup)
         return failed
 
     def _mark_failed(self, session: MediaSession) -> tuple[MediaSession, asyncio.Task[None] | None]:
@@ -1823,7 +1844,7 @@ class MediaSessionService:
         return 0
 
     def _abort_relay(self, session_id: MediaSessionId) -> tuple[list[asyncio.Task[None]], int]:
-        """Stops new posts, counts drops and cancels both relay tasks without awaiting.
+        """Stops new posts, counts drops and cancels relay tasks other than the caller.
 
         A relay cancelled before its first step never runs its own cleanup, so its producer is
         cancelled here too. A task already being cancelled is not asked again, so a second request
@@ -1849,7 +1870,7 @@ class MediaSessionService:
             dropped = int(session_id in self._relay_in_flight)
             dropped += self._discard_relay_queue(self._relay_queues[session_id])
         for task in tasks:
-            if not task.cancelling():
+            if task is not asyncio.current_task() and not task.cancelling():
                 task.cancel()
         return tasks, dropped
 

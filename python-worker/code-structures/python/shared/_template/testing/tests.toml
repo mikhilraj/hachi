@@ -554,6 +554,55 @@ async def test_repeated_start_cancellation_during_opened_releases_both_legs(
     assert service._held_count() == 0
 
 
+@pytest.mark.parametrize("phase", ["speech-start", "rollback", "stop"])
+async def test_cancellation_during_failure_cleanup_still_detaches_media(phase: str) -> None:
+    """Cancellation while speech stops must leave media released before the caller exits."""
+    transport = FakeMediaTransport()
+    speech = FakeSpeech(fail_start=phase == "rollback")
+    if phase == "speech-start":
+        speech.start_gate = asyncio.Event()
+    speech.stop_gate = asyncio.Event()
+    sink = RecordingTranscriptSink()
+    registry = SessionRegistry()
+    service = _service(
+        transport=transport,
+        speech=speech,
+        sink=sink,
+        registry=registry,
+        clock=FrozenClock(),
+    )
+    if phase == "stop":
+        live = await _start(service)
+        caller = asyncio.create_task(service.stop_session(session_id=live.media_session_id))
+    else:
+        caller = asyncio.create_task(_start(service))
+
+    try:
+        if phase != "rollback":
+            pending = speech.start_started if phase == "speech-start" else speech.stop_started
+            await asyncio.wait_for(pending.wait(), 1)
+            caller.cancel()
+        await asyncio.wait_for(sink.failed_event.wait(), 1)
+        await asyncio.wait_for(speech.stop_started.wait(), 1)
+        assert transport.detach_calls == 0
+        assert not caller.done()
+        caller.cancel()
+    finally:
+        speech.stop_gate.set()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(caller, 1)
+
+    failed = registry.find_by_call(call_id=_CALL)
+    assert failed is not None
+    assert failed.state is MediaSessionState.FAILED
+    assert sink.lifecycle_attempts == (["opened", "failed"] if phase == "stop" else ["failed"])
+    assert speech.stopped == [str(failed.media_session_id)]
+    assert transport.detach_calls == 1
+    assert transport.detached == [failed.media_session_id]
+    assert transport.open_legs == set()
+    assert service._held_count() == 0
+
+
 async def test_start_answers_the_terminal_view_when_a_stop_wins_the_opened_wait(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -978,6 +1027,55 @@ class _FailingSink(RecordingTranscriptSink):
         self.segment_started.set()
         await self.release.wait()
         raise PortUnavailableError()
+
+
+async def test_failed_transcript_delivery_aborts_the_producer_before_leg_cleanup() -> None:
+    """A failed post drops the full queue even while the speech stop is held."""
+    segments = [
+        TranscriptSegment(step_index=index, text="invented", is_final=False)
+        for index in range(TRANSCRIPT_QUEUE_SIZE + 2)
+    ]
+    speech = FakeSpeech(segments=segments, filled_at=len(segments))
+    speech.stop_gate = asyncio.Event()
+    transport = FakeMediaTransport()
+    sink = _FailingSink()
+    registry = SessionRegistry()
+    service = _service(
+        transport=transport,
+        speech=speech,
+        sink=sink,
+        registry=registry,
+        clock=FrozenClock(),
+    )
+    session_id = (await _start(service)).media_session_id
+    relay = service._relay_tasks[session_id]
+    producer = service._relay_producers[session_id]
+    stop_event = service._relay_stop_events[session_id]
+    queue = service._relay_queues[session_id]
+    try:
+        await asyncio.wait_for(sink.segment_started.wait(), 1)
+        await asyncio.wait_for(speech.filled.wait(), 1)
+        assert queue.full()
+        assert not producer.done()
+        assert not stop_event.is_set()
+        sink.release.set()
+        await asyncio.wait_for(sink.failed_event.wait(), 1)
+        assert registry.get(session_id=session_id).state is MediaSessionState.FAILED
+        assert stop_event.is_set()
+        assert queue.empty()
+        assert producer.cancelled()
+        await asyncio.wait_for(speech.stop_started.wait(), 1)
+        assert not relay.done()
+        assert transport.detach_calls == 0
+    finally:
+        sink.release.set()
+        speech.stop_gate.set()
+        await asyncio.wait_for(relay, 1)
+
+    assert sink.lifecycle_attempts == ["opened", "failed"]
+    assert speech.stopped == [str(session_id)]
+    assert transport.detached == [session_id]
+    assert service._held_count() == 0
 
 
 async def test_stop_drain_timeout_does_not_cancel_the_failure_release(
@@ -2544,7 +2642,8 @@ async def test_a_relay_failure_sends_failed_while_its_speech_stop_is_still_held(
     session = await _start(service)
     await asyncio.wait_for(sink.failed_event.wait(), 1)
 
-    assert speech.stop_started.is_set()
+    # The failed delivery and the release run independently while the stop gate stays closed.
+    await asyncio.wait_for(speech.stop_started.wait(), 1)
     assert speech.stopped == []
     assert transport.detached == []
     speech.stop_gate.set()
@@ -3996,6 +4095,60 @@ async def test_a_late_opening_leg_releases_itself_when_its_release_never_started
     assert transport.detach_calls == 1
     expected_stopped = [str(terminal.media_session_id)] if gated_leg == "speech" else []
     assert speech.stopped == expected_stopped
+
+
+@pytest.mark.parametrize("gated_leg", ["media", "speech"])
+async def test_cancelled_start_releases_a_leg_whose_shutdown_release_never_started(
+    monkeypatch: pytest.MonkeyPatch, gated_leg: str
+) -> None:
+    """A cancelled start takes back the opening leg if shutdown abandons its release."""
+    transport = FakeMediaTransport()
+    speech = FakeSpeech()
+    if gated_leg == "media":
+        transport.attach_gate = asyncio.Event()
+        opening = transport.attach_started
+    else:
+        speech.start_gate = asyncio.Event()
+        opening = speech.start_started
+    registry = SessionRegistry()
+    sink = RecordingTranscriptSink()
+    service = _service(
+        transport=transport,
+        speech=speech,
+        sink=sink,
+        registry=registry,
+        clock=FrozenClock(),
+    )
+    start = asyncio.create_task(_start(service))
+    await asyncio.wait_for(opening.wait(), 1)
+    ((key, settled),) = service._leg_opens.items()
+    cancel_by = media_session_service._cancel_by
+
+    async def cancel_during_open(deadline: float, tasks: Sequence[asyncio.Task[None]]) -> None:
+        # Shutdown is already waiting for this open. Let it schedule the release, then
+        # cancel its owner before the release body gets its first event-loop turn.
+        start.cancel()
+        await settled.wait()
+        release = service._leg_releases[key]
+        assert key not in service._started_releases
+        await cancel_by(deadline, tasks)
+        assert release.cancelled()
+
+    monkeypatch.setattr(media_session_service, "_cancel_by", cancel_during_open)
+    await asyncio.wait_for(service.shutdown(deadline=asyncio.get_running_loop().time()), 1)
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(start, 1)
+
+    failed = registry.find_by_call(call_id=_CALL)
+    assert failed is not None
+    assert failed.state is MediaSessionState.FAILED
+    assert sink.lifecycle_attempts == ["failed"]
+    assert transport.detach_calls == 1
+    assert transport.detached == [failed.media_session_id]
+    assert transport.open_legs == set()
+    assert speech.stopped == ([str(failed.media_session_id)] if gated_leg == "speech" else [])
+    assert service._shutdown_legs == {}
+    assert service._held_count() == 0
 
 
 async def test_cancelled_stop_during_drain_marks_failed_and_clears_dropped_count(
