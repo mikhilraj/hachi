@@ -307,12 +307,13 @@ use crate::models::aggregates::CirculationRun;
 /*
 Purpose: CirculationRunRepository is the circulation module's one port for the agent run
 aggregate: it loads the run by id and saves its pending request with the exact action it
-covers, the decision's idempotency key, the acknowledged grant (request, step and action), the
+covers, the decision's idempotency key, the acknowledged grant (bound request, index and action), the
 PlaceholderMap and the device-step binding together. The encrypted store is the only home.
 
 Methods:
 - `find_by_id`: reads one run by id
-- `save`: saves the run and its placeholder map
+- `save`: inserts a new run and its placeholder map
+- `replace`: commits a change only against the version of the run the caller read
 
 Business Implications:
 - A run always reloads its placeholder map with it
@@ -324,7 +325,8 @@ Usage Context:
 
 Methods Overview:
 `find_by_id()`: reads one run or None
-`save()`: upserts the run
+`save()`: inserts a new run
+`replace()`: atomically compares and replaces an existing run
 
 Generics: None
 Lifetimes: The returned futures borrow self and their arguments.
@@ -339,7 +341,8 @@ Domain_expert: Product Owner
 Related_tickets: N/A
 */
 pub trait CirculationRunRepository: Send + Sync {
-    /// Reads the backend request for this run, task, step and kind from the approval cache.
+    /// Reads an unspent request for this run, task_id, plan_id, step_id, attempt, index
+    /// and kind from the approval cache. Missing plan fields match only a legacy run.
     fn pending_approval(
         &self,
         run: &CirculationRun,
@@ -356,11 +359,21 @@ pub trait CirculationRunRepository: Send + Sync {
         id: RunId,
     ) -> impl Future<Output = Result<Option<CirculationRun>, RepositoryError>> + Send;
 
-    /// Saves status, pending request and action, decision key, grant and budget in one
-    /// transaction.
+    /// Insert a new run with no grant. An existing id is a Conflict.
     fn save(
         &self,
         run: &CirculationRun,
+    ) -> impl Future<Output = Result<(), RepositoryError>> + Send;
+
+    /// In one transaction compare the entire stored run with expected, including the
+    /// binding, grant and action. On mismatch return Conflict without writing. A change
+    /// from a grant to AwaitingExternal spends its approval id exactly once and clears
+    /// the grant in the same commit. Reject a spent id on every later write or lookup.
+    /// Return Ok only after durable commit. No transaction spans a host call.
+    fn replace(
+        &self,
+        expected: &CirculationRun,
+        next: &CirculationRun,
     ) -> impl Future<Output = Result<(), RepositoryError>> + Send;
 }
 """

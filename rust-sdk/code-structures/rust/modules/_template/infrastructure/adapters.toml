@@ -523,7 +523,9 @@ use shared_api_application::constants::{MAX_GRID_IMAGE_BYTES, PATH_STEPS_DECIDE}
 use shared_api_domain::{Action, Confidence};
 use shared_api_infrastructure::errors::ConversionError;
 use shared_api_infrastructure::requests::DecideStepRequest;
-use shared_api_infrastructure::responses::{ApiResponse, DecisionResponse, ResponseStatus};
+use shared_api_infrastructure::responses::{
+    ApiResponse, ConsentStateResponse, DecisionResponse, RecordingResponse, ResponseStatus,
+};
 use shared_common_domain::models::types::enums::UploadKind;
 use shared_common_domain::models::types::primitives::IdempotencyKey;
 use shared_common_domain::models::value_objects::QueuedUpload;
@@ -601,6 +603,8 @@ Request Rules:
   UploadKind to its route and sends the stored path, body and optional audio attachment through
   the client's post_in_session with the session the flush read before the row, never through
   post, so no queued row leaves under another account's bearer
+- A 2xx delivery succeeds only after the adapter validates the route's success envelope.
+  A malformed response leaves the row pending for retry
 - pending_device_steps maps the envelope's entries and the client's strictly parsed
   X-Stream-Sequence into PendingDeviceSteps: a missing, repeated, signed, malformed or
   over-i64 header is None, logged with allow-listed keys only and never an error
@@ -786,7 +790,7 @@ where
             | UploadKind::Telemetry
             | UploadKind::ConsentDecision => RequestBody::Json(upload.body()),
         };
-        self.client
+        let bytes = self.client
             .post_in_session(
                 session,
                 upload.path(),
@@ -795,8 +799,33 @@ where
                 upload.idempotency_key(),
                 body,
             )
-            .await
-            .map(|_| ())
+            .await?;
+        decode_upload_response(upload.kind(), &bytes)
+    }
+}
+
+/// Rejects an empty or inconsistent acknowledgement before the queue marks a row sent.
+fn decode_upload_response(kind: UploadKind, bytes: &[u8]) -> Result<(), GatewayError> {
+    let valid = match kind {
+        UploadKind::StepReport | UploadKind::DeviceStepResult | UploadKind::Telemetry => {
+            upload_data::<()>(bytes)?.is_none()
+        }
+        UploadKind::Audio => upload_data::<RecordingResponse>(bytes)?.is_some(),
+        UploadKind::ConsentDecision => upload_data::<ConsentStateResponse>(bytes)?.is_some(),
+    };
+    if valid { Ok(()) } else { Err(GatewayError::MalformedResponse) }
+}
+
+/// Decodes the route's response type and checks the status and error together.
+fn upload_data<T>(bytes: &[u8]) -> Result<Option<T>, GatewayError>
+where
+    for<'de> ApiResponse<T>: shared_serialization_infrastructure::Decode<'de>,
+{
+    let envelope: ApiResponse<T> = shared_serialization_infrastructure::from_json_slice(bytes)
+        .map_err(|_| GatewayError::MalformedResponse)?;
+    match (envelope.status, envelope.error) {
+        (ResponseStatus::Success, None) => Ok(envelope.data),
+        _ => Err(GatewayError::MalformedResponse),
     }
 }
 
@@ -814,9 +843,13 @@ mod tests {
 
     use super::*;
 
-    /// An empty 200 envelope; the listener closes the connection after it.
-    const ACCEPTED: &str =
-        "HTTP/1.1 200 OK\\r\\nContent-Length: 2\\r\\nConnection: close\\r\\n\\r\\n{}";
+    /// Acknowledgement for a report, device-step result or telemetry batch.
+    const ACCEPTED: &str = r#"{"status":"success"}"#;
+
+    /// The recording returned for an audio upload.
+    const RECORDED: &str = r#"{"status":"success","data":{
+        "recording_id":"00000000-0000-4000-8000-000000000001","kind":"voice_note",
+        "started_at_ms":1000,"duration_ms":500,"transcript_ready":false}}"#;
 
     /// A token store that accepts every write; the tests drive the client's credential.
     struct Store;
@@ -836,7 +869,7 @@ mod tests {
     }
 
     /// A local HTTP/1.1 listener that keeps every request it reads, head and body, answers it
-    /// with ACCEPTED and closes the connection.
+    /// with the supplied 200 body and closes the connection.
     struct Recorder {
         /// The listener's base URL
         url: String,
@@ -846,7 +879,11 @@ mod tests {
     }
 
     impl Recorder {
-        fn start() -> std::io::Result<Self> {
+        fn start(body: &'static str) -> std::io::Result<Self> {
+            let response = format!(
+                "HTTP/1.1 200 OK\\r\\nContent-Length: {}\\r\\nConnection: close\\r\\n\\r\\n{body}",
+                body.len(),
+            );
             let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
             let url = format!("http://{}", listener.local_addr()?);
             let requests = Arc::new(Mutex::new(Vec::new()));
@@ -857,7 +894,7 @@ mod tests {
                         if let Ok(mut kept) = kept.lock() {
                             kept.push(request);
                         }
-                        let _ = stream.write_all(ACCEPTED.as_bytes());
+                        let _ = stream.write_all(response.as_bytes());
                     }
                 }
             });
@@ -955,7 +992,7 @@ mod tests {
     #[test]
     fn a_queued_row_leaves_only_under_the_session_read_before_it()
     -> Result<(), Box<dyn std::error::Error>> {
-        let recorder = Recorder::start()?;
+        let recorder = Recorder::start(ACCEPTED)?;
         let adapter = adapter_at(&recorder)?;
         let runtime = runtime()?;
         let row = queued(UploadKind::StepReport, "/api/v1/steps/report", b"{\\"step\\":1}", None);
@@ -968,7 +1005,7 @@ mod tests {
         assert!(recorder.requests().is_empty(), "account A's row left under account B's bearer");
 
         // Read under account B's own session, the row leaves on its stored path as JSON.
-        runtime.block_on(adapter.deliver(&row, adapter.session()))?;
+        assert_eq!(runtime.block_on(adapter.deliver(&row, adapter.session())), Ok(()));
         let sent = recorder.requests();
         let request = sent.first().ok_or("the row was never sent")?;
         let lowered = request.to_ascii_lowercase();
@@ -980,9 +1017,42 @@ mod tests {
     }
 
     #[test]
+    fn an_empty_object_on_200_is_not_an_acknowledgement() -> Result<(), Box<dyn std::error::Error>> {
+        let recorder = Recorder::start("{}")?;
+        let adapter = adapter_at(&recorder)?;
+        let row = queued(UploadKind::StepReport, "/api/v1/steps/report", b"{}", None);
+        let result = runtime()?.block_on(adapter.deliver(&row, adapter.session()));
+        assert_eq!(result, Err(GatewayError::MalformedResponse));
+        Ok(())
+    }
+
+    #[test]
+    fn uploads_require_their_own_success_envelope() {
+        for kind in [UploadKind::StepReport, UploadKind::DeviceStepResult, UploadKind::Telemetry] {
+            assert_eq!(decode_upload_response(kind, ACCEPTED.as_bytes()), Ok(()));
+            for body in [
+                b"".as_slice(),
+                br#"{"status":"error"}"#,
+                br#"{"status":"success","error":{"code":"INTERNAL","message":"failed","details":[]}}"#,
+                br#"{"status":"success","data":{}}"#,
+            ] {
+                assert_eq!(decode_upload_response(kind, body), Err(GatewayError::MalformedResponse));
+            }
+        }
+        let consent = br#"{"status":"success","data":{"consents":[]}}"#;
+        assert_eq!(decode_upload_response(UploadKind::ConsentDecision, consent), Ok(()));
+        for kind in [UploadKind::Audio, UploadKind::ConsentDecision] {
+            assert_eq!(
+                decode_upload_response(kind, ACCEPTED.as_bytes()),
+                Err(GatewayError::MalformedResponse),
+            );
+        }
+    }
+
+    #[test]
     fn an_audio_row_goes_out_as_its_metadata_and_audio_parts()
     -> Result<(), Box<dyn std::error::Error>> {
-        let recorder = Recorder::start()?;
+        let recorder = Recorder::start(RECORDED)?;
         let adapter = adapter_at(&recorder)?;
         let row = queued(UploadKind::Audio, "/api/v1/covers", b"{\\"chunk\\":0}", Some(b"OggS"));
         runtime()?.block_on(adapter.deliver(&row, adapter.session()))?;
@@ -1004,7 +1074,7 @@ mod tests {
     #[test]
     fn an_audio_row_without_its_audio_is_refused_unsent()
     -> Result<(), Box<dyn std::error::Error>> {
-        let recorder = Recorder::start()?;
+        let recorder = Recorder::start(RECORDED)?;
         let adapter = adapter_at(&recorder)?;
         let row = queued(UploadKind::Audio, "/api/v1/covers", b"{}", None);
         let refused = runtime()?.block_on(adapter.deliver(&row, adapter.session()));

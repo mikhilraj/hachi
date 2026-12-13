@@ -196,7 +196,8 @@ Workflow:
 2. Resolve the command’s decided action against this screen
 3. Before executing it, ask the policy port for the verdict
 4. Report PolicyBlocked for a block or pending approval; the circulation loop owns parking
-5. On Allow, execute the action and report its outcome
+5. On Allow, resolve any reply key. The loop commits grant consumption before execution.
+   A standalone command runs only without a grant.
 
 Dependencies:
 - `screen: S where S: ScreenSource`: the device read port
@@ -272,8 +273,8 @@ where
         Ok(self.screen.read_screen()?)
     }
 
-    /// Both entry points resolve and check the same action before performing it.
-    pub(crate) async fn attempt(
+    /// Finish all policy and target checks before the loop spends any approval.
+    pub(crate) async fn prepare(
         &self,
         action: Action,
         loan: LoanId,
@@ -294,10 +295,14 @@ where
                     };
                     candidate = candidate.with_notification(key);
                 }
-                let outcome = self.executor.perform(&candidate)?.to_step_outcome();
-                Ok(StepDisposition::Finished(outcome))
+                Ok(StepDisposition::Ready(candidate))
             }
         }
+    }
+
+    /// For approved actions the loop has already durably spent the exact grant.
+    pub(crate) fn perform(&self, candidate: &ResolvedAction) -> Result<StepOutcome, ApplicationError> {
+        Ok(self.executor.perform(candidate)?.to_step_outcome())
     }
 
     /*
@@ -315,7 +320,7 @@ where
     Error Handling: Device errors become ApplicationError::Device; a run that is no longer Running
     becomes ApplicationError::Run; a budget exhaustion becomes BudgetExhausted.
 
-    Side Effects: One screen read, possibly one action and one run save.
+    Side Effects: One screen read and possibly one action that needs no grant.
 
     Performance: Bounded by the tree caps, CALLBACK_TIMEOUT_MS and the decision timeout.
 
@@ -346,7 +351,7 @@ where
         command: ExecuteStepCommand,
     ) -> Result<StepReportDto, ApplicationError> {
         let context = StepContext::new(
-            command.run_id(), command.step_index(), self.read_screen()?, command.grant(),
+            command.run_id(), command.binding(), command.step_index(), self.read_screen()?, None,
         );
 
         match command.decision().action() {
@@ -358,8 +363,9 @@ where
                 self.clock.now(),
             )),
             Some(action) => {
-                let attempt = self.attempt(action.clone(), command.loan_id(), &context).await?;
-                let outcome = match attempt {
+                let prepared = self.prepare(action.clone(), command.loan_id(), &context).await?;
+                let outcome = match prepared {
+                    StepDisposition::Ready(candidate) => self.perform(&candidate)?,
                     StepDisposition::Finished(outcome) => outcome,
                     StepDisposition::AwaitApproval(_) => StepOutcome::PolicyBlocked,
                 };
@@ -376,8 +382,9 @@ where
     }
 }
 
-/// The loop can park a request before recording a step.
+/// A prepared action has passed policy and target resolution but has not run yet.
 pub(crate) enum StepDisposition {
+    Ready(ResolvedAction),
     Finished(StepOutcome),
     AwaitApproval(ApprovalKind),
 }
@@ -402,7 +409,8 @@ ApprovalRequest; the handler decides only the request the waiting run parked on 
 amount, summary and expiry), sends the decision through LoanGateway::decide_approval over
 PATH_APPROVALS with the run's one IdempotencyKey for that (run, approval, decision), waits for
 the backend's answer (with any checkout hand-off), completes the request into ApprovalDto and
-resumes the run with a grant bound to the parked step and action. It is online-only: offline it
+resumes the run only for an answer matching the task, plan, step, attempt, kind and decision.
+Offline it
 returns ApplicationError::Unavailable and the run stays AwaitingApproval, because an approval
 that might have reached the backend must never be replayed from a queue.
 
@@ -411,7 +419,7 @@ Workflow:
 2. Take the decision's IdempotencyKey from the run, minting it through IdFactory only on the
    first attempt, and save the run before the POST
 3. Send decide_approval with the approval id, the decision and the key
-4. Complete the parked ApprovalRequest with the decision and hand-off into ApprovalDto
+4. Check the response against the parked request and binding before projecting ApprovalDto
 5. Acknowledge the approval (a grant for the parked action at the parked step) or cancel the
    run, and save it
 
@@ -548,22 +556,35 @@ where
         }
         // Invariant: one key per (run, approval, decision), saved before the POST and reused on a
         // retry.
+        let waiting = run.clone();
         let key = run.decision_key(command.approval_id(), command.decision(), || {
             shared_common_domain::IdempotencyKey::from_bytes(self.ids.new_id())
         })?;
-        self.runs.save(&run).await?;
+        self.runs.replace(&waiting, &run).await?;
         let response = self
             .gateway
             .decide_approval(command.approval_id(), command.decision(), &key)
             .await?;
 
-        let dto = ApprovalDto::decided(&request, command.decision(), response.handoff());
+        let binding = run.binding();
+        if response.approval_id() != request.approval_id()
+            || response.decision() != command.decision()
+            || response.kind() != request.kind()
+            || response.loan_id() != binding.loan_id()
+            || response.plan_id() != binding.plan_id()
+            || response.step_id() != binding.step_id()
+            || response.attempt() != binding.attempt()
+        {
+            return Err(circulation_domain::errors::CirculationRunError::InvalidApproval.into());
+        }
+        let keyed = run.clone();
+        let dto = ApprovalDto::decided(&request, response.decision(), response.handoff());
         match command.decision() {
             ApprovalDecision::Approved =>
                 run.acknowledge_approval(command.approval_id(), self.clock.now())?,
             ApprovalDecision::Denied => run.transition(RunStatus::Cancelled, self.clock.now())?,
         }
-        self.runs.save(&run).await?;
+        self.runs.replace(&keyed, &run).await?;
         Ok(dto)
     }
 }
@@ -682,7 +703,13 @@ mod tests {
     }
 
     #[derive(Default)]
-    struct Runs(Mutex<Vec<CirculationRun>>);
+    struct RunStore {
+        rows: Vec<CirculationRun>,
+        spent: Vec<ApprovalId>,
+    }
+
+    #[derive(Default)]
+    struct Runs(Mutex<RunStore>);
 
     impl CirculationRunRepository for Runs {
         async fn pending_approval(
@@ -701,12 +728,39 @@ mod tests {
             Ok(None)
         }
 
-        async fn find_by_id(&self, _: RunId) -> Result<Option<CirculationRun>, RepositoryError> {
-            Ok(None)
+        async fn find_by_id(&self, id: RunId) -> Result<Option<CirculationRun>, RepositoryError> {
+            let store = self.0.lock().map_err(|_| RepositoryError::Unavailable)?;
+            Ok(store.rows.iter().find(|row| row.run_id() == id).cloned())
         }
 
         async fn save(&self, run: &CirculationRun) -> Result<(), RepositoryError> {
-            self.0.lock().map_err(|_| RepositoryError::Unavailable)?.push(run.clone());
+            let mut store = self.0.lock().map_err(|_| RepositoryError::Unavailable)?;
+            if run.grant().is_some() || store.rows.iter().any(|row| row.run_id() == run.run_id())
+                || run.approval().is_some_and(|request| store.spent.contains(&request.approval_id()))
+            {
+                return Err(RepositoryError::Conflict);
+            }
+            store.rows.push(run.clone());
+            Ok(())
+        }
+
+        async fn replace(
+            &self, expected: &CirculationRun, next: &CirculationRun,
+        ) -> Result<(), RepositoryError> {
+            let mut store = self.0.lock().map_err(|_| RepositoryError::Unavailable)?;
+            let RunStore { rows, spent } = &mut *store;
+            let row = rows.iter_mut().find(|row| row.run_id() == expected.run_id())
+                .ok_or(RepositoryError::NotFound)?;
+            let request = next.approval().or_else(|| next.grant().map(|grant| grant.request()));
+            if row != expected || next.run_id() != row.run_id() || next.binding() != row.binding()
+                || request.is_some_and(|request| spent.contains(&request.approval_id()))
+            {
+                return Err(RepositoryError::Conflict);
+            }
+            if let Some(grant) = row.grant().filter(|_| next.grant().is_none()) {
+                spent.push(grant.request().approval_id());
+            }
+            *row = next.clone();
             Ok(())
         }
     }
@@ -747,8 +801,47 @@ mod tests {
             Ok(command) => ready(handler.handle(command)),
             Err(errors) => Err(ApplicationError::Validation(errors)),
         };
-        let saved = handler.runs.0.lock().map_or(0, |runs| runs.len());
+        let saved = handler.runs.0.lock().map_or(0, |store| store.rows.len());
         (result, saved)
+    }
+
+    #[test]
+    fn an_uncertain_call_leaves_no_grant_for_a_stale_runner() -> Result<(), Box<dyn std::error::Error>> {
+        use shared_api_domain::{Action, ActionKind, ElementId, UntrustedText};
+        use shared_common_domain::RunStatus;
+        use shared_kernel_domain::LoanId;
+        use shared_step_domain::{PlaceholderMap, StepBudget};
+
+        let runs = Runs::default();
+        let now = Timestamp::from_unix_millis(0);
+        let mut run = CirculationRun::new(
+            RunId::from_bytes([1; 16]), LoanId::from_bytes([2; 16]),
+            StepBudget::new(2)?, PlaceholderMap::new(), now,
+        );
+        let id = ApprovalId::from_bytes([3; 16]);
+        let request = ApprovalRequest::new(
+            id, run.run_id(), run.binding(), ApprovalKind::MoneyMoving, None,
+            UntrustedText::new(String::from("review")), Timestamp::from_unix_millis(100),
+        );
+        let action = Action::new(
+            ActionKind::PayFine, Some(ElementId::new(7)), None, None, None, None, None, None,
+        )?;
+        run.park_on_approval(request, action.clone(), now)?;
+        ready(runs.save(&run))?;
+        let mut granted = run.clone();
+        granted.acknowledge_approval(id, now)?;
+        ready(runs.replace(&run, &granted))?;
+        let mut spent = granted.clone();
+        spent.consume_grant(granted.binding(), granted.next_step_index(), &action, now)?;
+        ready(runs.replace(&granted, &spent))?;
+        // The host timed out before an outcome could be recorded.
+        let loaded = ready(runs.find_by_id(run.run_id()))?.ok_or(RepositoryError::NotFound)?;
+        assert_eq!(loaded.status(), RunStatus::AwaitingExternal);
+        assert!(loaded.grant().is_none());
+        assert!(matches!(ready(runs.replace(&granted, &spent)), Err(RepositoryError::Conflict)));
+        assert!(matches!(ready(runs.replace(&run, &granted)), Err(RepositoryError::Conflict)));
+        assert!(matches!(ready(runs.replace(&loaded, &granted)), Err(RepositoryError::Conflict)));
+        Ok(())
     }
 
     #[test]

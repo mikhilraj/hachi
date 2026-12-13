@@ -102,7 +102,9 @@ session)`, under the `SessionGeneration` the flush read before the row ([flush] 
 The gateway adapter sends the row's stored path, body and optional audio attachment through the
 client's `post_in_session`, never `post`. No per-kind port sends a queued row: `PlanGateway` has
 no report method and `MembersGateway` no consent method, so no queued row can reach a send that
-is not session-bound.
+is not session-bound. Before the queue marks a row sent, the adapter validates the route's
+success envelope. A malformed 2xx body returns `GatewayError::MalformedResponse` and follows
+the retry schedule.
 """
 step_report = "`UploadKind::StepReport` -> `PATH_STEPS_REPORT`, a JSON body"
 device_step_result = """\
@@ -234,7 +236,9 @@ attempts. `FlushQueueApplicationService::flush_once` writes a retryable failure 
 and a next-due time that is the larger of `BackoffPolicy::delay_for(attempts, sample)` and the
 response's `Retry-After`, counted from the moment the answer arrived (the clock is read after the
 delivery returns), so neither the persisted schedule nor the delivery's own duration ever undercuts
-the backend's wait.
+the backend's wait. If `reschedule` fails, `flush_once_with_retry` returns the queue error
+and gives the actor the same minimum delay in memory. Only a successful write makes that
+schedule durable across restarts.
 """
 
 [pause]
@@ -268,12 +272,14 @@ failure-backoff deadline before it calls the use case. Only a pending row arms t
 its stored next-due time, so a failed delivery still waits its exponential, jittered backoff and
 its `Retry-After`. A flush cycle whose queue read or write failed (`mark_sent`, `reschedule`,
 `remove` or `mark_failed`, or a `next_due` or `earliest_due_at` read) leaves that schedule
-unmoved, so the actor counts its consecutive failed cycles, records the absolute instant and
-waits at least `BackoffPolicy::delay_for(consecutive_failures, sample)`, up to the cap, before
-the next attempt: a store that still reads but no longer writes never makes the device resend one
-row in a loop.
+unmoved, so the actor counts its consecutive failed cycles and waits for the latest of the
+stored due time, `BackoffPolicy::delay_for(consecutive_failures, sample)` and the retry delay
+a failed reschedule could not store. The local backoff cap never shortens `Retry-After`.
+The actor computes an absolute deadline once per schedule read. Each `sleep_until(deadline)`
+uses that same instant across messages. The loop checks cancellation first and the timer
+before the channel, so ignored messages cannot postpone a due flush.
 Clean progress (a row delivered, rescheduled, dropped or terminally rejected, or nothing due)
-resets the count. Tests run the real actor loop over a scripted queue: zero `flush_once` calls
+resets the count. Tests run the real actor loop over a scripted queue, checking for zero flushes
 while the queue stays empty or paused, one at once after an enqueue signal, and a growing wait
 after a failed `mark_sent`, `reschedule` or read.
 """

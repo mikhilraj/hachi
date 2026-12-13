@@ -228,9 +228,10 @@ admission = """\
     DeviceStepPermittedSpecification, the budget and the deadline. An unknown kind or an \
     unadmitted kind returns DeviceStepOutcome::Abandoned without an action"""
 at_most_once = """\
-    Record (step_id, attempt) in CirculationRunRepository before the first action. The same \
-    attempt delivered again re-posts the stored result and performs nothing; a new attempt is a \
-    new record"""
+    Use CirculationRun::with_binding with command.binding() at admission. Store task_id, \
+    plan_id, step_id and attempt before the first action. Redelivery of (step_id, attempt) \
+    re-posts a known result or reconciles an uncertain outcome without repeating the action. \
+    A new attempt gets a new record"""
 verification = """\
     RouteVerifier::verify runs before the route is stored; on RouteRejection the executor \
     continues on the decide path with RouteVerdict::Rejected. The stored ReceivedRoute is deleted \
@@ -275,6 +276,8 @@ use shared_step_domain::{
 };
 use circulation_domain::interfaces::technical_contracts::{ActionExecutor, ScreenSource};
 use circulation_domain::models::aggregates::CirculationRun;
+use circulation_domain::errors::CirculationRunError;
+use shared_step_domain::models::value_objects::{RouteScope, StepBinding};
 use shared_step_domain::interfaces::technical_contracts::RunObserver;
 
 use circulation_domain::interfaces::repositories::CirculationRunRepository;
@@ -323,8 +326,9 @@ decision stage. The step handler resolves the candidate and applies policy befor
 Park and save a matching approval request, or record the completed outcome and notify the
 observer. A missing target consumes one step without reaching the executor.
 
-Transaction Management: N/A - no transaction here: each repository call is its own unit of work,
-and the run's save happens after the step is recorded.
+Transaction Management: The repository commits consumption of the matching grant before the
+host call and saves the outcome separately. A failed comparison prevents the call. No transaction
+or lock spans execution.
 
 Error Handling: Every method returns Result<_, ApplicationError>. A device failure maps to Device,
 a policy block is a report not an error, a budget end is BudgetExhausted and a decision failure
@@ -480,7 +484,7 @@ where
 
     Parameters:
     - `run: &mut CirculationRun`: the run to advance
-    - `scope`: the task and plan step that own the route
+    - `binding`: the task, plan, step and attempt from the admitted instruction
     - `build_request`: builds the decision input for the observed screen
 
     Returns:
@@ -499,7 +503,9 @@ where
     Thread Safety: Takes &self and &mut CirculationRun; the run is not shared while the loop holds
     it.
 
-    Testing Support: Scripted doubles assert the order, the budget end and the approval park.
+    Testing Support: Race two copies of one approved run and assert one host call. Inject a
+    pre-call write failure and assert zero calls. On timeout, host error or failed outcome save,
+    reload and assert AwaitingExternal, no grant and no second call.
 
     Visibility: pub - the facade and the run handlers call it.
 
@@ -520,46 +526,51 @@ where
     pub async fn run<B>(
         &self,
         run: &mut CirculationRun,
-        scope: &shared_step_domain::models::value_objects::RouteScope,
+        binding: StepBinding,
         build_request: &B,
     ) -> Result<RunStatusDto, ApplicationError>
     where B: Fn(&StepContext, &CirculationRun)
         -> Result<shared_step_domain::models::value_objects::DecisionRequest, ApplicationError>
         + Sync,
     {
-        if scope.loan_id() != run.loan_id() {
+        if binding != run.binding() {
             return Err(ApplicationError::Validation(vec![crate::errors::ValidationError::new(
-                "loan_id", "route scope must belong to the active run",
+                "binding", "task, plan, step and attempt must match the active run",
             )]));
         }
+        let scope = binding.step_id().map(|id| RouteScope::new(binding.loan_id(), id));
         loop {
             if run.status() != RunStatus::Running {
                 return Ok(RunStatusDto::from_run(run));
             }
             if run.budget().exhausted() {
-                run.transition(RunStatus::Failed, self.steps.now())?;
-                self.runs.save(run).await?;
+                let mut failed = run.clone();
+                failed.transition(RunStatus::Failed, self.steps.now())?;
+                self.runs.replace(run, &failed).await?;
+                *run = failed;
                 return Err(ApplicationError::BudgetExhausted);
             }
 
             let snapshot = self.steps.read_screen()?;
             let step_index = run.next_step_index();
-            // Business rule: policy comes first; a grant acknowledged for this step names the one
-            // approved action.
-            let approved = run.grant().filter(|grant| grant.step() == step_index).cloned();
-            let context = StepContext::new(
-                run.run_id(), step_index, snapshot, approved.as_ref().map(|grant| grant.kind()),
-            );
+            let approved = run.grant();
+            let kind = match approved {
+                Some(grant) => Some(run.grant_for(binding, step_index, grant.action())
+                    .ok_or(CirculationRunError::InvalidApproval)?),
+                None => None,
+            };
+            let context = StepContext::new(run.run_id(), binding, step_index, snapshot, kind);
             let action = if let Some(grant) = approved {
-                // Business rule: the approved action is replayed exactly; no route or backend tier
-                // is asked.
+                // Only the exact parked action can use this policy input.
                 Some(grant.action().clone())
             } else {
-                let route = self
-                    .routes
-                    .next_step(scope, step_index.as_u32(), &context.screen().fingerprint())
-                    .await
-                    .map_err(|_| ApplicationError::Unavailable)?;
+                let route = match &scope {
+                    Some(scope) => self.routes
+                        .next_step(scope, step_index.as_u32(), &context.screen().fingerprint())
+                        .await
+                        .map_err(|_| ApplicationError::Unavailable)?,
+                    None => None,
+                };
                 if let Some(step) = route {
                     Some(step.action().clone())
                 } else {
@@ -568,42 +579,64 @@ where
                 }
             };
             let Some(action) = action else {
-                run.transition(RunStatus::Done, self.steps.now())?;
-                self.runs.save(run).await?;
+                let mut done = run.clone();
+                done.transition(RunStatus::Done, self.steps.now())?;
+                self.runs.replace(run, &done).await?;
+                *run = done;
                 return Ok(RunStatusDto::from_run(run));
             };
-            // Invariant: PolicyService judges the candidate before it is performed or parked.
-            match self.steps.attempt(action.clone(), run.loan_id(), &context).await? {
-                StepDisposition::Finished(outcome) => {
-                    run.record_step(step_index, outcome, self.steps.now())?;
-                    self.runs.save(run).await?;
-                    self.observer.on_step_finished(run.run_id(), step_index, outcome);
+
+            let prepared = self.steps.prepare(action.clone(), run.loan_id(), &context).await?;
+            let outcome = match prepared {
+                StepDisposition::Ready(candidate) => {
+                    if kind.is_some() {
+                        let mut spent = run.clone();
+                        spent.consume_grant(
+                            context.binding(), context.step_index(), candidate.action(), self.steps.now(),
+                        )?;
+                        // Only the winner of this durable comparison may call the host.
+                        self.runs.replace(run, &spent).await?;
+                        *run = spent;
+                    }
+                    // A timeout or error leaves the approved run in AwaitingExternal.
+                    // Reconcile the unknown outcome without performing the action again.
+                    self.steps.perform(&candidate)?
                 }
+                StepDisposition::Finished(outcome) => outcome,
                 StepDisposition::AwaitApproval(kind) => {
                     let request = self.runs.pending_approval(run, step_index, kind).await?;
                     if request.kind() != kind {
-                        return Err(circulation_domain::errors::CirculationRunError::InvalidApproval
-                            .into());
+                        return Err(CirculationRunError::InvalidApproval.into());
                     }
                     let mut parked = run.clone();
                     parked.park_on_approval(request, action, self.steps.now())?;
-                    self.runs.save(&parked).await?;
+                    self.runs.replace(run, &parked).await?;
                     *run = parked;
                     return Ok(RunStatusDto::from_run(run));
                 }
+            };
+
+            // Keep the committed state if recording fails after the host acted.
+            let mut finished = run.clone();
+            if finished.status() == RunStatus::AwaitingExternal {
+                finished.resume(self.steps.now())?;
             }
+            finished.record_step(step_index, outcome, self.steps.now())?;
+            self.runs.replace(run, &finished).await?;
+            *run = finished;
+            self.observer.on_step_finished(run.run_id(), step_index, outcome);
         }
     }
 
     /*
     Purpose: Continues a run parked in AwaitingApproval after DecideApprovalHandler sent the
     decision and transitioned the run back to Running. It re-enters the same loop, whose policy
-    stage replays exactly the approved action the grant names at its step; a fresh decision is
-    asked for only after that step is recorded and the grant consumed.
+    stage checks the exact approved action and binding. The store commits consumption before
+    execution. Only a recorded outcome permits the next decision.
 
     Parameters:
     - `run: &mut CirculationRun`: the resumed run
-    - `scope` and `build_request`: the same route scope and request builder as run()
+    - `binding` and `build_request`: the same step identity and request builder as run()
 
     Returns: As run().
 
@@ -624,14 +657,14 @@ where
     pub async fn resume<B>(
         &self,
         run: &mut CirculationRun,
-        scope: &shared_step_domain::models::value_objects::RouteScope,
+        binding: StepBinding,
         build_request: &B,
     ) -> Result<RunStatusDto, ApplicationError>
     where B: Fn(&StepContext, &CirculationRun)
         -> Result<shared_step_domain::models::value_objects::DecisionRequest, ApplicationError>
         + Sync,
     {
-        self.run(run, scope, build_request).await
+        self.run(run, binding, build_request).await
     }
 }
 
@@ -941,6 +974,8 @@ pub type ReplayRouteApplicationService<R> =
     super::received_route_application_service::ReceivedRouteApplicationService<R>;
 
 // crates/replication/application/src/orchestration/services/flush_queue_application_service.rs
+use std::time::Duration;
+
 use shared_api_domain::{
     ErrorCode, ALL_ERROR_CODES, ERR_CONSENT_REQUIRED, ERR_LOAN_PLAN_STEP_NOT_FOUND,
     ERR_LOAN_PLAN_STEP_SUPERSEDED,
@@ -960,7 +995,8 @@ queue's stored attempt count after the flush. A retryable failure (a transport f
 an undecodable answer or a 429, with or without Retry-After) is written to the row through
 UploadQueueRepository::reschedule before the flush reports: the new attempt count and the
 next-due time, the larger of the backoff delay and the Retry-After, counted from the moment the
-answer arrived. A terminal rejection leaves the due set before it is reported: a 403
+answer arrived. If the queue cannot store that schedule, the actor keeps the same minimum
+delay in memory. A terminal rejection leaves the due set before it is reported: a 403
 CONSENT_REQUIRED removes the row, and any other rejection marks it Failed. A late device-step
 result (409 LOAN_PLAN_STEP_SUPERSEDED or 404 LOAN_PLAN_STEP_NOT_FOUND) is removed and reported as
 done: it is never retried and never fails the run. A 401 or 426 leaves the row as it was for the
@@ -975,11 +1011,12 @@ logic.
 Methods:
 - `flush_once`: flushes one eligible row with the caller's jitter sample and returns the queue's
   stored attempt count
+- `flush_once_with_retry`: also tells the actor how long to wait if rescheduling failed
 - `next_wake`: the wait until the earliest pending row is due, or None when no row is pending
 
 Business Implications:
 - One flush sends one row per attempt, with the stored idempotency key
-- A failed attempt, its next-due time and its Retry-After survive a restart
+- A stored attempt, its next-due time and its Retry-After survive a restart
 - A refused row never stays due: it is removed or marked Failed before the flush reports
 - A late device-step result is dropped, never retried and never reported as a failure
 - A row never leaves under the bearer of an account that replaced the one it was read under
@@ -987,12 +1024,13 @@ Business Implications:
 - An empty queue arms no timer, and a backed-off row is retried when its stored time comes
 
 Usage Context:
-- UploadFlushActor, which calls flush_once per eligible wake and next_wake after every flush
-  attempt, so its one timer follows the stored schedule
+- UploadFlushActor, which calls flush_once_with_retry per eligible wake and next_wake after each
+  attempt so its one timer follows the stored schedule
 - The replication wiring, which builds the concrete service
 
 Methods Overview:
 `flush_once()`: drains one eligible row
+`flush_once_with_retry()`: reports an unstored retry delay to the actor as well
 `next_wake()`: the actor's next timer, read from the stored schedule
 
 Generics: None
@@ -1044,6 +1082,18 @@ where
     /// (removed or marked Failed); a pause error (401, 426) is returned with the row's schedule
     /// left as it was. `jitter_sample` is the caller's uniformly random draw for a retry's backoff.
     pub async fn flush_once(&self, jitter_sample: u64) -> Result<Option<u32>, ApplicationError> {
+        let mut retry_floor = Duration::ZERO;
+        self.flush_once_with_retry(jitter_sample, &mut retry_floor).await
+    }
+
+    /// Runs one flush for the actor. A failed reschedule leaves the row due, so the actor
+    /// needs the minimum retry delay together with the queue error.
+    pub async fn flush_once_with_retry(
+        &self,
+        jitter_sample: u64,
+        retry_floor: &mut Duration,
+    ) -> Result<Option<u32>, ApplicationError> {
+        *retry_floor = Duration::ZERO;
         // Invariant: the session is read before the row, so a boundary that wipes this account's
         // rows and installs another's credential in between refuses the send.
         let session = self.gateway.session();
@@ -1056,6 +1106,7 @@ where
         // never taken off the wait the backend asked for.
         let now = self.clock.now();
         let error = match delivered {
+            // The gateway has validated the success envelope for this upload kind.
             Ok(()) => {
                 self.queue.mark_sent(row.id(), now).await
                     .map_err(|_| ApplicationError::Unavailable)?;
@@ -1082,36 +1133,28 @@ where
         };
         // Invariant: the failed attempt is durable before it is reported.
         let attempts = row.attempts().saturating_add(1);
-        let next_due_at = self.next_due_at(now, attempts, retry_after_s, jitter_sample);
+        let backoff = self.backoff.delay_for(attempts, jitter_sample);
+        let retry_after = Duration::from_secs(u64::from(retry_after_s.unwrap_or(0)));
+        let delay = backoff.max(retry_after);
+        let wait_ms = i64::try_from(delay.as_millis()).unwrap_or(i64::MAX);
+        let next_due_at = Timestamp::from_unix_millis(now.as_unix_millis().saturating_add(wait_ms));
         self.queue.reschedule(row.id(), attempts, next_due_at).await
-            .map_err(|_| ApplicationError::Unavailable)?;
+            .map_err(|_| {
+                *retry_floor = delay;
+                ApplicationError::Unavailable
+            })?;
         Ok(Some(attempts))
     }
 
     /// The wait until the queue's earliest pending row is due: zero when one is due now, None when
     /// no row is pending (an empty queue, or only Failed rows), so the actor's timer stops.
-    pub async fn next_wake(&self) -> Result<Option<std::time::Duration>, ApplicationError> {
+    pub async fn next_wake(&self) -> Result<Option<Duration>, ApplicationError> {
         let earliest = self.queue.earliest_due_at().await
             .map_err(|_| ApplicationError::Unavailable)?;
         Ok(earliest.map(|due_at| {
             let wait_ms = due_at.as_unix_millis().saturating_sub(self.clock.now().as_unix_millis());
-            std::time::Duration::from_millis(u64::try_from(wait_ms).unwrap_or(0))
+            Duration::from_millis(u64::try_from(wait_ms).unwrap_or(0))
         }))
-    }
-
-    /// The row's next-due time: the larger of the drawn backoff delay and the Retry-After, from
-    /// now.
-    fn next_due_at(
-        &self,
-        now: Timestamp,
-        attempts: u32,
-        retry_after_s: Option<u32>,
-        jitter_sample: u64,
-    ) -> Timestamp {
-        let backoff = self.backoff.delay_for(attempts, jitter_sample);
-        let retry_after = std::time::Duration::from_secs(u64::from(retry_after_s.unwrap_or(0)));
-        let wait_ms = i64::try_from(backoff.max(retry_after).as_millis()).unwrap_or(i64::MAX);
-        Timestamp::from_unix_millis(now.as_unix_millis().saturating_add(wait_ms))
     }
 }
 
@@ -1409,6 +1452,19 @@ mod tests {
     }
 
     #[test]
+    fn a_malformed_acknowledgement_keeps_the_row_for_retry() {
+        let clock = Ticking::new();
+        let queue = Queue::holding(row_of(UploadKind::StepReport, 0));
+        let malformed =
+            Answering { error: GatewayError::MalformedResponse, clock: &clock, took_ms: 0 };
+        let service =
+            FlushQueueApplicationService::new(&queue, malformed, &clock, BackoffPolicy::new(10, 20));
+        assert_eq!(ready(service.flush_once(0)).ok(), Some(Some(1)));
+        assert!(matches!(queue.written(), Some(Written::Rescheduled(1, _))));
+        assert!(queue.row.lock().is_ok_and(|row| row.is_some()));
+    }
+
+    #[test]
     fn a_consent_refusal_removes_the_row() {
         let clock = Ticking::new();
         let queue = Queue::holding(row(0));
@@ -1643,7 +1699,10 @@ mod tests {
         let screen = ScreenSnapshot::new(
             tree, id, ScreenFingerprint::from_bytes([0; 32]), [(id, class)].into(), [].into(),
         );
-        Ok(StepContext::new(RunId::from_bytes([0; 16]), StepIndex::new(0), screen, None))
+        let binding = shared_step_domain::models::value_objects::StepBinding::legacy(
+            shared_kernel_domain::LoanId::from_bytes([1; 16]),
+        );
+        Ok(StepContext::new(RunId::from_bytes([0; 16]), binding, StepIndex::new(0), screen, None))
     }
 
     #[test]

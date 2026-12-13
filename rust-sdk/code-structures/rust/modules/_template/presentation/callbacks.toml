@@ -397,12 +397,11 @@ impl KioskControllerAdapter {
         }
     }
 
-    /// Runs one synchronous foreign callback on a blocking thread under one absolute
-    /// `Instant` deadline with the `IN_CALLBACK` reentrancy guard set; a late result is
-    /// discarded as `TimedOut`. The blocking task checks `Instant::now() < deadline` before it
-    /// claims the shared flag and calls the host, and this waiter claims the flag when the
-    /// deadline passes, so a task that starts after `TimedOut` returns without calling the host
-    /// and no late side effect begins.
+    /// Runs one synchronous foreign callback with the `IN_CALLBACK` guard set. The waiter
+    /// and the blocking task share one absolute `Instant` deadline. A task that wins the
+    /// claim checks the deadline immediately before the call and reports `TimedOut` if it
+    /// has expired. This check is best effort. The OS can suspend the thread between the
+    /// check and the call, and a timeout cannot cancel a host call in progress.
     fn run_foreign<T, F>(&self, call: F) -> Result<T, ActionExecutorError>
     where
         T: Send + 'static,
@@ -416,12 +415,15 @@ impl KioskControllerAdapter {
         let claimed = Arc::new(AtomicBool::new(false));
         let task_claim = Arc::clone(&claimed);
         let _handle = self.runtime.spawn_blocking(move || {
-            // Edge case: the absolute deadline or a waiter that timed out before this task ran
-            // stops it, so no host call and no late side effect.
-            if Instant::now() >= deadline || task_claim.swap(true, Ordering::AcqRel) {
+            if task_claim.swap(true, Ordering::AcqRel) {
                 return;
             }
             let _in_callback = CallbackScope::enter();
+            // The waiter may still be listening when the task observes expiry.
+            if Instant::now() >= deadline {
+                let _ = tx.send(Err(KioskControllerError::TimedOut));
+                return;
+            }
             let _ = tx.send(call(controller));
         });
         let wait = deadline.saturating_duration_since(Instant::now());
@@ -429,8 +431,7 @@ impl KioskControllerAdapter {
             Ok(Ok(value)) => Ok(value),
             Ok(Err(error)) => Err(map_controller_error(error)),
             Err(RecvTimeoutError::Timeout) => {
-                // Edge case: a task that has not started yet never will; one already running is
-                // discarded when it returns.
+                // Prevent an unclaimed task from calling the host and discard any late result.
                 claimed.store(true, Ordering::Release);
                 Err(ActionExecutorError::TimedOut)
             }

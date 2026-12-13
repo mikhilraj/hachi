@@ -393,22 +393,35 @@ pub async fn handle(
         return Err(ApplicationError::Validation(vec![crate::errors::ValidationError::new(
             "approval", "must be the request the run parked on")]));
     }
+    let waiting = run.clone();
     let key = run.decision_key(command.approval_id(), command.decision(), || {
         shared_common_domain::IdempotencyKey::from_bytes(self.ids.new_id())
     })?; // CirculationRunError
-    self.runs.save(&run).await?; // RepositoryError
+    self.runs.replace(&waiting, &run).await?; // RepositoryError
     let response = self
         .gateway
         .decide_approval(command.approval_id(), command.decision(), &key)
         .await?; // GatewayError
 
-    let dto = ApprovalDto::decided(&request, command.decision(), response.handoff());
+    let binding = run.binding();
+    if response.approval_id() != request.approval_id()
+        || response.decision() != command.decision()
+        || response.kind() != request.kind()
+        || response.loan_id() != binding.loan_id()
+        || response.plan_id() != binding.plan_id()
+        || response.step_id() != binding.step_id()
+        || response.attempt() != binding.attempt()
+    {
+        return Err(circulation_domain::errors::CirculationRunError::InvalidApproval.into());
+    }
+    let keyed = run.clone();
+    let dto = ApprovalDto::decided(&request, response.decision(), response.handoff());
     match command.decision() {
         ApprovalDecision::Approved =>
             run.acknowledge_approval(command.approval_id(), self.clock.now())?,
         ApprovalDecision::Denied => run.transition(RunStatus::Cancelled, self.clock.now())?,
     }
-    self.runs.save(&run).await?; // RepositoryError
+    self.runs.replace(&keyed, &run).await?; // RepositoryError
     Ok(dto)
 }
 

@@ -465,13 +465,22 @@ to = "GatewayError::Unavailable"
 from = "is_connect()"
 to = "GatewayError::Unavailable"
 [[infrastructure_error_mapping.reqwest.row]]
-from = "status 401"
-to = "GatewayError::Unauthenticated (token cleared)"
+from = "status 401 on an authenticated route"
+to = "GatewayError::Unauthenticated (clear only the request's still-active credential)"
+[[infrastructure_error_mapping.reqwest.row]]
+from = "status 401 on PATH_SESSION_VERIFY"
+to = "GatewayError::CodeRefused (no token cleared)"
+[[infrastructure_error_mapping.reqwest.row]]
+from = "status 401 on any other unauthenticated route"
+to = "GatewayError::Unauthenticated (no token cleared)"
 [[infrastructure_error_mapping.reqwest.row]]
 from = "status 426"
 to = "GatewayError::UpdateRequired | ProtocolMismatch"
 [[infrastructure_error_mapping.reqwest.row]]
-from = "any other status with an ErrorResponse body"
+from = "status 429 with a missing or unregistered code"
+to = "GatewayError::Rejected { code: RATE_LIMITED, retry_after_s }"
+[[infrastructure_error_mapping.reqwest.row]]
+from = "any other rejection with an ErrorResponse code registered for that status"
 to = "GatewayError::Rejected { code }"
 [[infrastructure_error_mapping.reqwest.row]]
 from = "status 5xx with no body"
@@ -564,21 +573,20 @@ failed request. No other crate has the wire type in scope, so no other crate can
 read a code, a message or a status.
 """
 sequence = """
-status first, body second: a 401 is decided without decoding a body, and a 426 reads the
-ErrorResponse code only to choose UpdateRequired or ProtocolMismatch; a proxy or a captive portal
-that answers HTML on either status is Unavailable or ProtocolMismatch, never a panic.
+A 401 depends on the route and the credential the request carried, regardless of the body.
+A 426 reads the ErrorResponse code to choose UpdateRequired or ProtocolMismatch. An unreadable
+426 body gives ProtocolMismatch.
 """
 unauthorized = """
-401 -> HttpsBackendClient reuses forget_token to clear both its in-memory Secret<String> and the
-persisted row through DeviceTokenRepository, then returns GatewayError::Unauthenticated. A failing
-store clear is logged with allow-listed fields only and still returns Unauthenticated; it never
-hides the 401 behind Unavailable. The client is the one owner of that clear; no adapter repeats
-it. There is no refresh token (D26), so
-on every authenticated route a 401 has exactly one meaning: the host re-runs login. TOKEN_EXPIRED is
-the registry code recorded in the log and in the error detail when the body names it; the variant is
-still Unauthenticated. Exception: PATH_SESSION_VERIFY sends no token, so there is nothing to clear;
-a 401 there is GatewayError::CodeRefused (registry code UNAUTHENTICATED), and the host asks for the
-code again or starts a new login, never re-runs login on its own (L-137).
+On an authenticated route, HttpsBackendClient handles a 401 with on_unauthorized(generation).
+Only while the request's credential generation is still active does it clear the in-memory
+Secret<String> and the persisted row through DeviceTokenRepository. The client alone owns this
+clear. It logs any store failure with allow-listed fields and still returns
+GatewayError::Unauthenticated. There is no refresh token (D26), so the host re-runs login.
+TOKEN_EXPIRED remains the registry code in the log and error detail when the body names it.
+The seven unauthenticated routes send no token and clear nothing. On PATH_SESSION_VERIFY, a 401
+returns GatewayError::CodeRefused (registry code UNAUTHENTICATED) and the host asks for the code
+again or starts a new login (L-137). The other six routes return GatewayError::Unauthenticated.
 """
 update_required = """
 426 -> decode ErrorResponse.code:
@@ -591,24 +599,22 @@ it in HandshakeResponse.min_app_version / min_protocol_version, wire-contract.to
 only, so it never carries the version. Never a constant compiled into the sdk.
 """
 other_codes = """
-Any other status with a decodable ErrorResponse whose code the registry gives that HTTP status ->
-GatewayError::Rejected { code: the ErrorCode the body carries, retry_after_s: None }, kept
-verbatim. An unregistered body code, a device-only code or a code registered for another HTTP
-status is GatewayError::MalformedResponse (BACKEND_UNAVAILABLE at the application edge), except
-that a 429 with no or an unregistered code is RATE_LIMITED, always resolved from that 429's own
-body, with retry_after_s from Retry-After; a non-503 5xx is Unavailable. The adapter does not
-re-map a code to a closer variant, and neither
-does From<GatewayError> for ApplicationError: that mapping happens once, at the FFI edge, in
-presentation's From<ApplicationError> for {Object}Error, where CONSENT_REQUIRED -> ConsentRequired
-only
-when the calling handler's consent gate supplied the purpose (otherwise it stays Rejected), a
-*_NOT_FOUND code -> NotFound and INVALID_LOAN_TRANSITION -> Conflict. Every other code stays
-Rejected.
+The gateway keeps a rejection code registered for the response status verbatim as
+GatewayError::Rejected { code, retry_after_s }. Only a 429 takes retry_after_s from Retry-After.
+It uses that response's own code, falling back to RATE_LIMITED for a missing or unregistered
+code. Other unregistered rejection codes give GatewayError::MalformedResponse
+(BACKEND_UNAVAILABLE at the application edge). Device-only codes and codes registered for a
+different status are malformed even on a 429. A non-503 5xx is Unavailable. The adapter and
+From<GatewayError> for ApplicationError preserve the rejection. Only presentation's
+From<ApplicationError> for {Object}Error maps it to a closer variant at the FFI edge, such as
+*_NOT_FOUND -> NotFound or INVALID_LOAN_TRANSITION -> Conflict. A code-only CONSENT_REQUIRED
+stays Rejected { code }. Only ApplicationError::ConsentRequired { purpose } from the local
+consent gate becomes ConsentRequired { code, purpose }. Both map to C status CONSENT_REQUIRED.
 """
 undecodable = """
-A non-JSON error body -> GatewayError::Unavailable (a captive portal answered). A JSON
-ErrorResponse whose code is not registered -> GatewayError::MalformedResponse. Neither path
-logs the body.
+For a 429, an unreadable body or an unregistered code gives RATE_LIMITED. For other rejections,
+a non-JSON body gives GatewayError::Unavailable and an unregistered ErrorResponse code gives
+GatewayError::MalformedResponse. Never log the body.
 """
 no_retry_here = """
 The adapter retries nothing itself: the gateway client retries every idempotency-keyed call on
@@ -629,19 +635,24 @@ result = "Unauthenticated"
 token = "already absent"
 code = "UNAUTHENTICATED"
 [[gateway_wire_errors.row]]
-wire = "401 TOKEN_EXPIRED"
+wire = "401 TOKEN_EXPIRED on an authenticated route"
 result = "Unauthenticated"
-token = "cleared"
+token = "cleared only if the request's credential generation is still active"
 code = "TOKEN_EXPIRED"
 [[gateway_wire_errors.row]]
-wire = "401 UNAUTHENTICATED"
+wire = "401 UNAUTHENTICATED on an authenticated route"
 result = "Unauthenticated"
-token = "cleared"
+token = "cleared only if the request's credential generation is still active"
 code = "UNAUTHENTICATED"
 [[gateway_wire_errors.row]]
 wire = "401 UNAUTHENTICATED on PATH_SESSION_VERIFY"
 result = "CodeRefused"
 token = "none: this route sends no token"
+code = "UNAUTHENTICATED"
+[[gateway_wire_errors.row]]
+wire = "401 on any other unauthenticated route"
+result = "Unauthenticated"
+token = "kept"
 code = "UNAUTHENTICATED"
 [[gateway_wire_errors.row]]
 wire = "426 APP_UPDATE_REQUIRED"
@@ -656,8 +667,8 @@ code = "PROTOCOL_UNSUPPORTED"
 [[gateway_wire_errors.row]]
 wire = "403 CONSENT_REQUIRED"
 result = """\
-    Rejected { code } when the backend supplied only a registry code; a local gate supplies the \
-    purpose for ConsentRequired"""
+    Rejected { code } through the FFI. Only the local consent gate supplies a purpose for \
+    ConsentRequired { code, purpose }."""
 token = "kept"
 code = "CONSENT_REQUIRED"
 [[gateway_wire_errors.row]]
@@ -678,8 +689,8 @@ result = """\
 token = "kept"
 code = "PAYLOAD_TOO_LARGE"
 [[gateway_wire_errors.row]]
-wire = "429 RATE_LIMITED"
-result = "Rejected { code }"
+wire = "429 RATE_LIMITED or 429 with a missing or unregistered code"
+result = "Rejected { code, retry_after_s }"
 token = "kept"
 code = "RATE_LIMITED"
 [[gateway_wire_errors.row]]
@@ -757,9 +768,9 @@ Unavailable to the host for an interactive call. The adapter adds no retry of it
 sleep.
 """
 auth = """
-Unauthenticated: the token is already cleared; the host re-runs login. The sdk does not retry a 401
-and never re-sends with a stale token. CodeRefused (a 401 on PATH_SESSION_VERIFY) has no token to
-clear: the host asks for the code again or starts a new login, not a silent re-run of login.
+The sdk never retries a 401. When an authenticated request loses its active credential the host
+re-runs login. Unauthenticated routes clear nothing. For CodeRefused on PATH_SESSION_VERIFY
+the host asks for the code again or starts a new login.
 """
 update = """
 UpdateRequired / ProtocolMismatch: no retry. The event UpdateRequiredEvent is
@@ -942,8 +953,8 @@ token_kept_on_401 = """
 ❌ A 401 mapped to Unavailable with the token left in the store: every later call
    401s again and the user sees "offline".
 
-✅ The client clears the token in the same call and the host re-runs login, except on
-   PATH_SESSION_VERIFY, where there is no token and CodeRefused asks for the code again.
+✅ Only an authenticated route clears the still-active credential it sent. Unauthenticated
+   routes clear nothing. PATH_SESSION_VERIFY returns CodeRefused so the host asks again.
 """
 
 invented_status = """
@@ -976,11 +987,15 @@ At each boundary:
 □ Infrastructure -> domain: one private mapper per owner, logging the redacted
   detail once, with the correlation id?
 □ Is the gateway adapter the only place an ErrorResponse is read?
-□ Does 401 clear the token before the error returns?
+□ Does a 401 on an authenticated route clear both token copies only if the request's credential
+  generation is still active? Do all seven unauthenticated routes clear nothing, with
+  PATH_SESSION_VERIFY returning CodeRefused and the other six returning Unauthenticated?
 □ Does 426 distinguish APP_UPDATE_REQUIRED from PROTOCOL_UNSUPPORTED, with the
   server's min_app_version?
-□ Is every other registered code, carried by the HTTP status the registry gives it, kept
-  verbatim as Rejected { code }, and an unregistered one MalformedResponse?
+□ Does the gateway keep each rejection code registered for its HTTP status verbatim in Rejected?
+  Does a 429 with a missing or unregistered code use RATE_LIMITED and that response's Retry-After?
+  Do other unregistered rejection codes give MalformedResponse? Are device-only codes and codes
+  registered for a different status malformed even on a 429?
 □ Does no lower layer name a higher layer's error type?
 □ Is every new variant present in all three tables (domain, presentation, C)?
 □ Is the detail redacted (no screen text, goal, notification text, number, token)?
@@ -994,8 +1009,8 @@ Before writing a conversion:
    table change in this file first.
 3. Is the source an owner error? It belongs in the adapter's private mapper, and
    the log line is written there, once.
-4. Is the source a wire error? Only shared-gateway-infrastructure may read it;
-   401 clears the token, 426 reads the code, everything else is Rejected.
+4. Is the source a wire error? Only shared-gateway-infrastructure may read it.
+   Follow [gateway_wire_errors] for the route-specific 401 and the 426 and 429 rules.
 5. Is the target the C seam? Choose the status from the registry's c_status
    column and put the code in the detail; never number a status here.
 6. Add the row to all three tables in the same change as the variant.
@@ -1026,13 +1041,12 @@ right = """
 
 // sdk/crates/shared/gateway/infrastructure/src/services/clients/https_backend_client.rs
 401 => {
-    if path == PATH_SESSION_VERIFY {
-        // No token on this route: ask for the code again, never re-run login.
-        return Err(GatewayError::CodeRefused);
-    }
-    // ✅ The clear forgets both copies only while this request's credential generation is the
-    //    active one; a failed store clear is logged and still answers Unauthenticated.
-    return Err(self.on_unauthorized(generation).await);
+    // Only this request's still-active credential can be cleared.
+    return Err(match bound {
+        Some(generation) => self.on_unauthorized(generation).await,
+        None if route_template == PATH_SESSION_VERIFY => GatewayError::CodeRefused,
+        None => GatewayError::Unauthenticated,
+    });
 }
 426 => {
     return Err(self.upgrade_error(&bytes));

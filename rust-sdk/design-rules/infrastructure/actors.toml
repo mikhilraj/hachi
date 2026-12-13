@@ -77,11 +77,11 @@ actor_set = """\
     path (connectivity, foreground, enqueue, timer, FlushNow) calls the one guarded helper, so a \
     401 pauses the queue whichever path saw it, and a paused queue never re-runs forget_token; \
     delivers every upload of every kind through ReportGateway::deliver under the session read \
-    before the row, and arms no timer while the queue is empty or paused; after a flush cycle \
-    whose queue read or write failed it counts consecutive_failures, records the absolute instant \
-    BackoffPolicy::delay_for(consecutive_failures, sample) sets and checks that instant on every \
-    trigger, so no path resends a row a failed write left due before the backoff elapses, clean \
-    progress resets the count and the instant, and a pause supersedes both), \
+    before the row, and arms no timer while the queue is empty or paused. It arms one absolute \
+    deadline and checks it before receiving messages. After a failed queue read or write, every \
+    trigger waits for the latest of the stored due time, the failure backoff and any retry delay \
+    the queue could not store, including Retry-After. Clean progress clears the failure count \
+    and returns the timer to the stored schedule. A pause disarms it), \
     InstructionStreamActor (sync: owns the WebSocket reader, maps each frame to its one event, \
     starts the heartbeat as soon as the connection opens, runs the bounded recovery order of \
     [instruction_stream] on every connect and reconnect with MAX_WALK_PAGES-bounded task-list \
@@ -90,10 +90,11 @@ actor_set = """\
     arrives even during recovery, refreshes the message list and sends the pull once the walk has \
     ended, keeps one pull in flight and one fallback cycle or continuation in flight per \
     connection after step 4, discards an obsolete pull whole, raises the fence by each applied \
-    X-Stream-Sequence and confirms an unfenced DeviceStepRequested through a pull, keeps the tasks \
-    cache monotonic by updated_at_ms, and runs the refused-follow fallback cycles while \
-    unfollowed_tasks is non-empty or needs_post_refusal_sweep or needs_legacy_discovery_polling is \
-    set), TelemetryBatchActor \
+    valid X-Stream-Sequence and confirms only unfenced DeviceStepRequested keys missing from the \
+    latest applied pull, keeps the tasks cache monotonic by updated_at_ms, and runs fallback \
+    cycles while unfollowed_tasks is non-empty or needs_post_refusal_sweep or \
+    needs_legacy_discovery_polling is set, otherwise continuing each unfinished list on its own), \
+    TelemetryBatchActor \
     (sync: the one telemetry owner, at most every TELEMETRY_BATCH_INTERVAL_MS, consent-gated on \
     the app's telemetry purpose, enqueues a non-critical upload)"""
 no_actor_for_everything = """\
@@ -115,8 +116,8 @@ check = """
 ✅ Is there no supervision tree and no actor for a one-shot operation?
 ✅ Does every flush path use the one helper that applies PauseReason::from_error, and does a
    paused queue never call the use case or forget_token again?
-✅ Does the flush arm only the stored next-due time (next_wake), so an empty or paused queue
-   arms no timer and never polls?
+✅ Does the actor use sleep_until on the same absolute deadline across ignored messages,
+   with no timer while empty or paused? Does a failed reschedule still respect Retry-After?
 ✅ After a failed queue read or write, does every trigger (connectivity, foreground, enqueue,
    FlushNow and the timer) check the failure-backoff deadline and send nothing early, never
    resending the stored 0 ms of a row the write left due, and does clean progress reset it?
@@ -129,9 +130,11 @@ check = """
    that Pong walk the list again, then refresh the messages from their cursor and pull the
    pending steps?
 ✅ Does it keep one pull in flight per connection, discard an obsolete pull response whole,
-   raise (never lower) the fence, drop each fenced step frame at or below it, and confirm an
-   unfenced DeviceStepRequested (no valid header, or a sequence that is None, 0 or negative)
-   through a pull while applying an unfenced cancellation at once?
+   raise (never lower) the fence and drop each fenced step frame at or below it?
+✅ Before the first valid fence, after an applied pull with no valid header or when the frame's
+   sequence is None, 0 or negative, does a DeviceStepCancelled apply at once? Does only an
+   unfenced DeviceStepRequested missing from the latest applied pull trigger confirmation
+   by a pull sent after arrival?
 ✅ When both numbers are valid, does an omitted step compare only its own sequence with the
    applied pull's, so a pull answering 4 preserves a running attempt numbered 5, with the
    known-before-pull test only where a valid sequence comparison is unavailable?
@@ -139,12 +142,23 @@ check = """
    next_cursor (never the fetching cursor), reject a superseded connection's cursor write, and
    reset a malformed cursor to the first page?
 ✅ Does an Error that answers no Subscribe set needs_post_refusal_sweep and advance
-   latest_refusal_generation, does a missing snapshot set needs_legacy_discovery_polling, and
-   does a task leave unfollowed_tasks only after a complete qualifying sweep, that cycle's
-   message refresh, an applied later pull that lists none of its steps, and (for follow
-   confirmation) a post-Pong status read?
-✅ Does no fallback cycle or continuation run before recovery step 4, and is there at most one
-   in flight, so task-list and message-list walks never overlap?
+   latest_refusal_generation? Does a missing task snapshot set needs_legacy_discovery_polling
+   independently, with neither flag cleared by a multi-page legacy sweep?
+✅ Are cycles and continuations serialized per connection and barred until recovery step 4
+   completes? With unfollowed_tasks non-empty or either flag set, does each eligible Pong
+   run a full cycle resuming both lists?
+✅ Even with the set empty and both flags clear, does each bounded stop arm its own
+   continuation? If both are pending, do tasks resume first and messages on the next
+   eligible Pong?
+✅ Does a product-defined task-detail 404 prove deletion without a sweep? Does a terminal
+   listing count on any completed sweep, even a multi-page legacy sweep? Can a completed
+   snapshot keyset sweep or a legacy page 1 with no next_cursor prove absence only for
+   unlisted tasks already in unfollowed_tasks before the page-1 request?
+✅ For all three, does removal require that cycle's message refresh to end and an applied
+   pull sent after the 404 or sweep completion to list no step and leave none held or running?
+✅ Independently, does a confirmed follow remove the task even with a live step once a merged
+   task-list page or product-defined detail read lists it and the covering cycle's pull has
+   been applied, both requests sent after the confirming Pong?
 ✅ Does the tasks cache compare updated_at_ms/at_ms, so a stale frame or an older list read
    never reopens a terminal task?
 """
@@ -160,12 +174,11 @@ event, sends no acknowledgement, drops Unknown with its type logged, and starts 
 heartbeat as soon as the socket is open and authenticated: the first Ping goes out then and
 one every WS_PING_INTERVAL_MS from then on, before recovery step 1 and throughout recovery. It
 holds every DeviceStepRequested and LoanStatusChanged frame that arrives before its connection's
-recovery
-merge, and every DeviceStepCancelled that takes the fenced path; a cancellation on the fallback
-path (no active fence yet, or an unusable sequence) is never held and stops or keeps its key on
-arrival (sequence_fallback). The pending pull (PATH_DEVICE_STEPS_PENDING) runs only at the points
-recovery_order and refused_follows name and as the one confirming pull an unfenced
-DeviceStepRequested triggers (sequence_fallback), with at most one pull in flight per connection
+recovery merge, and every DeviceStepCancelled that takes the fenced path. A cancellation on the
+fallback path (inactive fence or unusable sequence) stops or prevents its attempt on arrival.
+The pending pull (PATH_DEVICE_STEPS_PENDING) runs at the points recovery_order and refused_follows
+name. Only an unfenced DeviceStepRequested whose key the latest applied pull does not list
+triggers a confirming pull (sequence_fallback). At most one pull is in flight per connection
 (sequence_fence).
 """
 recovery_order = """
@@ -236,7 +249,8 @@ sweep_from_page_1, sweep_generation, the connection's continuation cursor and th
 snapshot, but neither connection arming flag, merges no page it read as absent and drops nothing
 from unfollowed_tasks on them, and walks again from the first page with a fresh sweep. A recovery
 walk is retried at once on its connection; a fallback or continuation walk starts again from the
-first page at the next eligible heartbeat.
+first page at the next eligible heartbeat, even if unfollowed_tasks is empty and both flags are
+clear.
 """
 message_refresh = """
 The message-list refresh of every recovery (step 3) and every fallback cycle walks the product's
@@ -253,9 +267,11 @@ precedes persistence. After a bounded stop the actor persists the next_cursor of
 whose messages were all handed on, never the cursor that fetched that page, so the follow-up
 starts at the first page this refresh did not read; after a natural end it persists the cursor
 that fetched its last page, so the next walk re-reads that page (deduplicated) and continues
-after it. The persisted cursor never moves backward: recovery step 4 hands its refreshed messages
-on and only then persists; a fallback cycle persists each page's continuation point after that
-page's messages are handed on; and the cursor writer rejects every write from a closed or
+after it. Only a bounded stop arms a continuation. Each continuation starts from the persisted
+next_cursor with a fresh bound and arms another at either bounded stop. A page with no
+next_cursor disarms the continuation. Recovery step 4 hands its refreshed messages on and only
+then persists. A fallback cycle or continuation persists each page's continuation point after
+delivery. The cursor writer never moves backward and rejects every write from a closed or
 superseded connection, so a walk of an old connection can never persist after a newer one. A
 failed page leaves the persisted cursor in place and the refresh resumes from it; a page the
 backend rejects because it cannot decode the cursor (a malformed, corrupted or
@@ -269,11 +285,11 @@ of ASCII digits naming an i64 from 0 to i64::MAX, clients.toml plan_routes); a v
 is a sequence of Some(n) with n at or above 1, and None, 0 or a negative number is unusable (a
 present but unusable one is logged with allow-listed field keys only). The actor keeps at most one
 pending pull in flight per connection, fenced or not: a trigger that comes while one is in flight
-(a fallback cycle, a frame awaiting confirmation, a retry) is coalesced into one follow-up pull,
+(a fallback cycle, a DeviceStepRequested awaiting confirmation, a retry) coalesces into one pull
 sent once the pull in flight has ended. Until the connection has applied its first valid
-X-Stream-Sequence the fence is inactive, so a step frame that arrives during recovery step 3,
-a numbered DeviceStepCancelled for a running attempt included, takes sequence_fallback and
-applies on arrival; it is never held for step 4. A pull response is obsolete when its valid
+X-Stream-Sequence the fence is inactive. Every step frame then takes sequence_fallback, so even
+a numbered DeviceStepCancelled during recovery step 3 stops its attempt on arrival. Requests
+stay held for the recovery merge. A pull response is obsolete when its valid
 X-Stream-Sequence is below the highest valid value the connection has applied, or when it carries
 that same highest value or an unusable one and its pull was sent before a pull whose response the
 connection has already applied; the actor discards an obsolete response whole, starting, dropping
@@ -309,21 +325,19 @@ sequence_fallback = """
 A rolling upgrade may pair this sdk with a backend from before the ordering point, or an HTTP
 responder and a WebSocket sender of different versions. While the fence is inactive (the
 connection has not applied its first valid X-Stream-Sequence yet, or the latest applied pull
-answered none) every step frame takes this path, numbered or not, and while it is active a step
-frame whose own sequence is unusable takes it too. On this path the actor applies a
+had no valid header) every step frame takes this path, numbered or not. While the fence is
+active a step frame whose own sequence is unusable takes it too. On this path the actor applies a
 DeviceStepCancelled immediately as it arrives, even during recovery step 3, as a fenced live
 frame above the fence: it never holds that cancellation for a pull, drops or stops the
 (step_id, attempt) it names and keeps that key from starting for the rest of the connection, and
 the initial pull's later fence neither restarts that key nor reclassifies a cancellation already
-applied. It drops a DeviceStepRequested whose (step_id, attempt) the latest applied pull lists,
-and starts any other DeviceStepRequested, held or live, only once an applied pending pull sent
-after that frame arrived lists its key: the frame triggers that pull (coalesced,
-sequence_fence), a key that pull omits was cancelled, finished or superseded before its read and
-is dropped, and one such pull confirms every frame that arrived before it was sent. Without an
-active fence, a step the actor holds or runs that an applied pull does not list is stopped only
-when the actor knew it before it sent that pull. A frame leaves this path only when the fence is
-active and its own sequence is valid; once every backend stamps sequence and answers the header,
-no frame takes it.
+applied. The actor drops a DeviceStepRequested whose (step_id, attempt) the latest applied pull
+lists. Only other unfenced DeviceStepRequested frames trigger a confirming pull. One applied
+pull covers all such requests received before it was sent (sequence_fence). A held or live
+request can start only if that pull lists its key. The actor drops an omitted request. Without
+an active fence, an applied pull stops an omitted running attempt only when the actor knew it
+before sending that pull. Even when every backend sends valid sequences and headers, every step
+frame arriving before the connection's first applied fence still takes this fallback path.
 """
 refused_follows = """
 The actor keeps unfollowed_tasks: every task whose Subscribe an Error answered (the backend echoes
@@ -332,74 +346,71 @@ step 2 (one the post-follow or a fallback refresh newly lists), and every task a
 pull returns an entry for that the connection has neither sent a Subscribe for nor followed
 through the backend-internal task-creation follow (a task beyond the recovery walk's
 MAX_WALK_PAGES page cap included), which the actor subscribes and adds to the set before the
-entry's step starts. Each such task stays until both of these have happened after the Pong of a
-later Ping, which the actor sends right after such a Subscribe, arrives with no Error for it: a
-post-Pong status read has listed the task and been merged (a task-list page sent after that Pong,
-or a product-defined task-detail read sent after it), and the covering cycle's pending-step pull,
-the first pull sent after that Pong, has been applied. The actor also keeps a connection-scoped
-needs_post_refusal_sweep flag, set by every Error that answers no Subscribe of the connection (a
-refused follow of a task its owner created while connected, answered under the connection's id),
-and a connection-scoped latest_refusal_generation, 0 when the connection opens, that each such
-Error advances by one; a fresh sweep records latest_refusal_generation as its sweep_generation
-when it sends its page-1 request (task_list_walk), so a sweep whose sweep_generation equals
-latest_refusal_generation sent its page 1 after every such Error had arrived. The actor also
-keeps a second, independent connection-scoped flag, needs_legacy_discovery_polling, set whenever
-a task-list response on the connection omits snapshot, which marks a backend whose opaque cursor
-gives no stable keyset position to rely on, whether or not any follow was refused and whether or
-not unfollowed_tasks holds any task; it clears only when a sweep establishes complete discovery:
-a completed sweep that returned snapshot and paged by the deletion-safe created_seq keyset cursor,
-or a legacy sweep whose page-1 response carried no next_cursor. A legacy sweep that spans more
-than one page, reads any page through a continuation cursor, or reaches its natural end after
-using such cursors never clears it, and a connection that closes or is superseded discards it
-with the rest of its state. While the set is non-empty, or either flag is set, every eligible
-Pong after recovery step 4 completes runs one fallback cycle on the healthy connection: a Pong
-that arrives before step 4 completes, one during step 3's reads included, starts no cycle, and a
-Pong that arrives while a fallback cycle or continuation is still in flight starts no second, so
-at most one such cycle is in flight and no two task-list walks and no two message-list walks ever
-overlap on one connection; the first eligible Pong after it ends runs the next. A cycle is step
-3's reads in step 3's order: a bounded task-list walk (task_list_walk), starting at the
-connection's continuation cursor when a bounded stop left one and otherwise at the first page,
-merged as step 4 merges the post-follow one (task_status_merge), which also brings each listed
-task's pending_approval_id; then, once that walk has ended, the message refresh
-(message_refresh), which brings a question a server-side step asks on an unfollowed task; then a
-pending pull merged under the same fence (sequence_fence, sequence_fallback), so a followed task's
-live frame never runs twice. PATH_TASK_PLAN stays the source of truth for an unfollowed task's
-plan progress, which no PlanUpdated frame brings. The post-follow refresh and every fallback or
-continuation walk that has ended subscribe each non-terminal task they list that the connection
-has not subscribed. A walk that fails on a page drops nothing from the set, and the next eligible
-heartbeat walks again from the first page with a fresh sweep, even while the set is empty when
-needs_legacy_discovery_polling is set. A task leaves the set by one of two independent paths. (a)
-Absence- or terminal-based pruning: a task that a complete sweep shows terminal or, when absence
-is proved for a task that was already present in unfollowed_tasks before that sweep sent its
-first-page request, never lists, leaves only once, in the cycle whose task walk completed that
-sweep, the message refresh has ended and a pending pull sent after that walk ended has been
-applied (not discarded as obsolete), lists no step of that task and leaves the actor holding and
-running none of its steps; while an applied pull still lists one, the task stays and the next
-cycle reads again. A sweep proves absence only when its backend returned snapshot and paged by the
-deletion-safe created_seq keyset cursor, or its page-1 response carried no next_cursor, and only
-for its fixed absence candidates; a task added to unfollowed_tasks after that page-1 request
-needs a later qualifying sweep whose own request is sent after its addition. A multi-page legacy
-sweep never prunes by absence, though it makes a task it showed terminal eligible for this drop
-on the same empty-pull terms. (b) Follow confirmation: a task its Pong proves followed leaves the
-set only once both of these have happened after that Pong: a task-list page sent after that Pong
-has listed the task and been merged, and the covering cycle's pull, the first pull sent after
-that Pong, has been applied. It leaves even when that pull still lists a live step of it, which
-runs from that pull's merge while the follow brings the task's later frames, and leaving never
-keeps an omitted attempt alive: an older running attempt that pull omits stops by attempt-level
-omission as the pull is applied. needs_post_refusal_sweep clears when, and only when, a task
-sweep with sweep_from_page_1 set and sweep_generation equal to latest_refusal_generation
-completes at a page that carries no next_cursor and can prove absence (a snapshot keyset sweep,
-in one walk or across its continuations, or a legacy page-1 response with no next_cursor); a
-lower-generation sweep never clears it, however it completes. An authoritative task-detail 404
-proves one named task deleted and never clears it. needs_legacy_discovery_polling is independent
-of that generation test and clears only on its own complete-discovery terms. A connection that
-closes or is superseded discards the set and both flags, and the replacement connection rebuilds
-the set at step 2 and sets the legacy flag again from its own task-list responses. On a healthy
-connection whose reads succeed, a refused follow, and equally a later dispatch for a live task a
-multi-page legacy offset sweep skipped, delays a dispatch, a cancellation or a server-side
-question by at most the next eligible heartbeat cycle plus that cycle's read latency, because
-every cycle sends its pull once its task walk has ended, and never strands one behind a completed
-but discovery-incomplete legacy sweep.
+entry's step starts. A Ping immediately follows a late Subscribe. Its Pong with no Error for
+that Subscribe proves the follow and starts the checks in (b) below.
+
+An Error that answers no Subscribe reports a refused backend-internal follow under the
+connection's id and names no task. Each such Error sets needs_post_refusal_sweep and increments
+latest_refusal_generation, which starts at zero on each connection. A fresh sweep records this
+value as sweep_generation when it sends its page-1 request.
+
+Any task-list response that omits snapshot sets needs_legacy_discovery_polling, independently
+of refusals or tasks in the set. Its cursor may be an offset, so a deletion on an earlier page
+can shift a live task past the cursor. Only a completed snapshot sweep using the deletion-safe
+created_seq keyset or a page-1 response with no next_cursor establishes complete discovery and
+clears the legacy flag. Clearing needs_post_refusal_sweep requires the same complete discovery
+with sweep_from_page_1 set and sweep_generation equal to latest_refusal_generation. An older
+sweep or a task-detail 404 never clears the refusal flag. A multi-page legacy sweep clears
+neither flag, so the next eligible Pong starts a fresh sweep even with an empty set.
+
+A Pong is eligible only after recovery step 4 completes and while no fallback cycle or
+continuation is in flight on this connection. Each bounded stop arms that list's continuation
+independently, even with unfollowed_tasks empty and both flags clear. In that case the first
+eligible Pong runs the pending continuation. When both are pending, the task walk runs first
+and the message refresh on the next eligible Pong, even if the task walk stops again. Each task
+continuation resumes at the kept next_cursor with its sweep and pinned snapshot, or a fresh
+local start bound on a legacy backend. Each message continuation uses message_refresh.
+
+While the set is non-empty or either flag is set, every eligible Pong runs a full fallback
+cycle in place of any separate continuations. It resumes both lists from their respective
+cursors in step 3's order. The bounded task-list walk starts a fresh sweep from page 1 when
+there is no task cursor. The actor merges it as in step 4 (task_status_merge), including each
+listed task's pending_approval_id. Once the walk ends, even at a bounded stop, the actor starts
+the message refresh and sends the pending pull under the same fence (sequence_fence,
+sequence_fallback). The pull can go while messages are still paging. PATH_TASK_PLAN remains the
+source of truth for an unfollowed task's plan progress, which no PlanUpdated frame brings.
+The post-follow walk and every fallback or continuation task walk merge the tasks they list and
+subscribe each non-terminal task the connection has not subscribed. A failed task page voids
+the sweep and drops nothing from the set. The task walk stays armed (task_list_walk).
+
+A task leaves unfollowed_tasks by either of two independent paths.
+(a) Deletion, terminal state or absence. An authoritative 404 from a product-defined task-detail
+route proves that task deleted without waiting for a sweep, even during a capped walk. Any
+completed sweep that listed the task as terminal qualifies, including a multi-page legacy sweep.
+Absence requires complete discovery by a snapshot keyset sweep or a page 1 with no next_cursor.
+The task must have been in unfollowed_tasks before that sweep sent its page-1 request and be
+missing from the sweep's seen_task_ids. Later additions need a later qualifying sweep.
+A multi-page legacy sweep never proves absence.
+In all three cases the cycle that obtained the 404 or completed the sweep must finish its
+message refresh, at a natural end or a bounded stop. Its pending pull, sent after the check or
+the walk that completed the sweep, must have been applied, list no step of that task and leave
+none held or running. Otherwise this path keeps the task for the next cycle.
+(b) Follow confirmation. Once the Pong proves the follow, two conditions suffice. A task-list
+page or product-defined task-detail read sent after that Pong has listed the task and been
+merged. The covering cycle's pending pull, the first cycle pull sent after that Pong, has been
+applied. The task leaves even if that pull lists a live step. On either path an applied pull
+stops each omitted attempt it covers, even if it lists another attempt of that step. Stopping
+an attempt alone never removes its task.
+
+A closed or superseded connection discards its set and both flags. Its replacement rebuilds
+the set at step 2 and sets the legacy flag again from its own task-list responses.
+
+On a healthy connection whose reads succeed, a refused follow or a task skipped by a legacy
+offset cursor delays a dispatch or cancellation by at most the next eligible heartbeat cycle
+plus its read latency. A server-side question arrives with the first message refresh that reaches
+it. The next eligible cycle delivers it if the unread messages through that question fit in
+that bounded refresh. Otherwise later eligible heartbeats continue from each saved next_cursor
+until the backlog drains (wire-contract.toml [messages] refresh).
 """
 task_status_merge = """
 The tasks cache keeps each task's status with the updated_at_ms it was last set from. Step 4
@@ -427,9 +438,10 @@ code = """
 // It never spawns an OS thread and never blocks a runtime worker.
 
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::Duration;
 
 use shared_async_infrastructure::tokio;
+use shared_async_infrastructure::tokio::time::Instant;
 use shared_async_infrastructure::tokio::sync::{mpsc, oneshot, Mutex};
 use shared_async_infrastructure::CancellationToken;
 use shared_observability_infrastructure::tracing;
@@ -647,11 +659,9 @@ Pause Rules:
 Failure Rules:
 - A cycle fails when the flush answers any error but a pause or a terminal rejection (a queue
   read or write failed, so its row may still be due), or when the stored schedule cannot be read
-- Each failed cycle counts one more consecutive failure and records the absolute deadline of
-  BackoffPolicy::delay_for(consecutive_failures, sample): every flush trigger, an enqueue,
-  foreground or connectivity signal and FlushNow included, checks that deadline before it calls
-  the use case, so a row a failed write left due is never resent at once, and the wait doubles up
-  to the policy's cap
+- Each failed cycle increases the consecutive failure count. The timer uses the latest of the
+  stored due time, the failure backoff and any retry delay the queue could not store. Every
+  trigger checks that same deadline. The local backoff cap never shortens Retry-After
 - Clean progress (a row delivered, rescheduled, dropped or terminally rejected, or nothing due)
   resets the count and clears the deadline, and the timer follows the stored schedule again
 - A failed cycle that leaves no row pending still arms nothing
@@ -698,12 +708,9 @@ where
     /// Why the queue is paused; None while it may flush
     paused: Option<PauseReason>,
 
-    /// The armed timer's wait; None while no row is pending or the queue is paused
-    wake: Option<std::time::Duration>,
-
-    /// The failure backoff's absolute deadline; no flush trigger sends a row before it, and a
-    /// pause or clean progress clears it
-    next_due_at: Option<Instant>,
+    /// One absolute deadline for the stored schedule and any failure backoff.
+    /// An empty or paused queue has no deadline.
+    wake: Option<Instant>,
 
     /// Flush cycles in a row whose queue access failed; clean progress resets it
     consecutive_failures: u32,
@@ -770,26 +777,25 @@ where
             backoff,
             paused: None,
             wake: None,
-            next_due_at: None,
             consecutive_failures: 0,
         }
     }
 
     /*
-    Purpose: Runs the select! loop: biased on cancellation, then a message, then the actor's one
-    timer. A FlushNow message calls the use case and answers it, unless the pause or the
-    unfinished failure backoff defers it with Ok; ConnectivityChanged (Online),
-    Foregrounded and Enqueued schedule a flush when not paused; SessionRestored and an accepting
+    Purpose: Checks cancellation first, then the armed deadline, then the channel. Even a busy
+    channel cannot postpone a due flush. FlushNow reports the pause error while paused and
+    answers Ok without sending during a failure backoff. Otherwise it runs one flush and
+    answers its result. While unpaused, the actor can also flush on ConnectivityChanged
+    (Online), Foregrounded and Enqueued. SessionRestored and an accepting
     HandshakeAccepted clear the pause and flush. Shutdown breaks the loop. Every flush races the
     cancellation token, and the loop drains the channel on exit, answering every pending FlushNow
     with ShutDown. The timer is the queue's own stored schedule: `arm_timer` arms the wait until
     the earliest pending row is due (Retry-After included), or nothing when no row is pending, so
     an empty queue or a pause arms no timer and the actor never polls. After a failed cycle the
-    wait is at least the failure backoff, which doubles per consecutive failure, and every flush
-    trigger checks the same absolute deadline before it calls the use case, so a row a failed
-    queue write left due is never resent in a loop, not even through an enqueue or a FlushNow. A
-    pause disarms the timer until its clearing message; a start reads only the stored next-due
-    time. The queue itself is owned by the use case, so its rows stay pending.
+    wait covers both the growing failure backoff and any retry delay the queue could not store.
+    Every trigger checks that absolute deadline before it calls the use case. A pause disarms
+    the timer until its clearing message. At startup the actor reads only the stored next-due
+    time. The use case owns the queue, so its rows stay pending.
 
     Parameters:
     - `rx: mpsc::Receiver<UploadFlushMsg>`: the actor's channel
@@ -825,11 +831,16 @@ where
     */
     async fn run(mut self, mut rx: mpsc::Receiver<UploadFlushMsg>, cancel: CancellationToken) {
         // Invariant: a start arms only the stored schedule; an empty queue waits for a signal.
-        self.arm_timer(false).await;
+        self.arm_timer(None).await;
         loop {
             tokio::select! {
                 biased;
                 _ = cancel.cancelled() => break,
+                _ = wait_for_wake(self.wake) => {
+                    if self.paused.is_none() && self.flush_due() {
+                        let _ = self.flush_once_and_update(&cancel).await;
+                    }
+                },
                 message = rx.recv() => {
                     match message {
                         Some(UploadFlushMsg::FlushNow { respond }) => {
@@ -889,11 +900,6 @@ where
                         }
                         Some(UploadFlushMsg::Shutdown) | None => break,
                     }
-                },
-                _ = wait_for_wake(self.wake) => {
-                    if self.paused.is_none() && self.flush_due() {
-                        let _ = self.flush_once_and_update(&cancel).await;
-                    }
                 }
             }
         }
@@ -917,8 +923,9 @@ where
         if let Some(reason) = self.paused.as_ref() {
             return Err(reason.error());
         }
+        let mut retry_floor = Duration::ZERO;
         let result = self
-            .flush_racing_cancel(cancel)
+            .flush_racing_cancel(cancel, &mut retry_floor)
             .await
             .unwrap_or(Err(ApplicationError::ShutDown));
         if let Some(reason) = result.as_ref().err().and_then(PauseReason::from_error) {
@@ -926,53 +933,46 @@ where
             // message is the only wake.
             self.paused = Some(reason);
             self.wake = None;
-            self.next_due_at = None;
+            self.consecutive_failures = 0;
         } else {
             // Business rule: progress (a row moved, nothing due, or a terminal rejection whose row
             // left the due set) resets the count; any other error may have left its row due.
-            let failed = match &result {
-                Ok(_) | Err(ApplicationError::Rejected { .. }) => false,
-                Err(_) => true,
+            let failure = match &result {
+                Ok(_) | Err(ApplicationError::Rejected { .. }) => None,
+                Err(_) => Some(retry_floor),
             };
-            self.arm_timer(failed).await;
+            self.arm_timer(failure).await;
         }
         result.map(|_| ())
     }
 
-    /// Arms the one timer from the queue's stored schedule. A failed cycle, or a schedule that
-    /// cannot be read, counts one more consecutive failure, records the absolute instant of that
-    /// failure's jittered backoff and waits at least it, so every trigger checks the same
-    /// deadline and a row a failed write left due is never resent at once; clean progress resets
-    /// the count and the deadline. With no pending row the timer stays disarmed.
-    async fn arm_timer(&mut self, failed: bool) {
-        match self.flush.next_wake().await {
-            Ok(wake) if !failed => {
+    /// Converts the earliest pending row's wait to an instant once per schedule read.
+    /// A failed cycle carries the minimum delay the queue could not store, or zero.
+    async fn arm_timer(&mut self, failure: Option<Duration>) {
+        let wait = match self.flush.next_wake().await {
+            Ok(wake) if failure.is_none() => {
                 self.consecutive_failures = 0;
-                self.next_due_at = None;
-                self.wake = wake;
+                wake
             }
             stored => {
                 self.consecutive_failures = self.consecutive_failures.saturating_add(1);
                 let backoff = self.backoff.delay_for(self.consecutive_failures, jitter_sample());
-                self.wake = match stored {
-                    // Business rule: a pending row waits its stored time, never less than this.
-                    Ok(wake) => wake.map(|due| due.max(backoff)),
-                    // Edge case: an unreadable schedule may still hold a row; the backoff alone.
-                    Err(_) => Some(backoff),
-                };
-                // Invariant: every flush trigger, not only the timer, checks this deadline.
-                self.next_due_at = self
-                    .wake
-                    .and_then(|wait| Instant::now().checked_add(wait));
+                let minimum = backoff.max(failure.unwrap_or_default());
+                match stored {
+                    Ok(wake) => wake.map(|due| due.max(minimum)),
+                    // An unreadable schedule may still hold a pending row.
+                    Err(_) => Some(minimum),
+                }
             }
-        }
+        };
+        self.wake = wait.and_then(|delay| Instant::now().checked_add(delay));
     }
 
-    /// Whether the failure backoff has elapsed; while it has not, no trigger sends a row and the
-    /// armed timer is the one wake that retries.
+    /// A newly enqueued row can preempt a clean schedule. After a failed cycle every
+    /// trigger must wait for the armed deadline.
     fn flush_due(&self) -> bool {
-        self.next_due_at
-            .is_none_or(|deadline| Instant::now() >= deadline)
+        self.consecutive_failures == 0
+            || self.wake.is_none_or(|deadline| Instant::now() >= deadline)
     }
 
     /// Races one flush against the shutdown token; None means the token won and the queue keeps
@@ -980,20 +980,21 @@ where
     async fn flush_racing_cancel(
         &self,
         cancel: &CancellationToken,
+        retry_floor: &mut Duration,
     ) -> Option<Result<Option<u32>, ApplicationError>> {
         tokio::select! {
             biased;
             _ = cancel.cancelled() => None,
-            result = self.flush.flush_once(jitter_sample()) => Some(result),
+            result = self.flush.flush_once_with_retry(jitter_sample(), retry_floor) => Some(result),
         }
     }
 }
 
 /// Awaits the actor's timer; with no due work it waits forever, so an empty or paused queue
 /// never calls the use case.
-async fn wait_for_wake(wake: Option<std::time::Duration>) {
+async fn wait_for_wake(wake: Option<Instant>) {
     match wake {
-        Some(wait) => tokio::time::sleep(wait).await,
+        Some(deadline) => tokio::time::sleep_until(deadline).await,
         None => std::future::pending::<()>().await,
     }
 }

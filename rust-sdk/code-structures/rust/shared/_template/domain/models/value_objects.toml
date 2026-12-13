@@ -786,7 +786,35 @@ impl RouteScope {
     }
 }
 
+// crates/shared/step/domain/src/models/value_objects/step_binding.rs
+use shared_api_domain::StepAttempt;
+use shared_kernel_domain::{LoanId, PlanId, PlanStepId};
+
+/// The task and the complete device-step identity admitted with the run.
+/// Only protocol 1 has no plan. Absence compares by equality and never acts as a wildcard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StepBinding {
+    loan_id: LoanId,
+    plan: Option<(PlanId, PlanStepId, StepAttempt)>,
+}
+
+impl StepBinding {
+    pub fn legacy(loan_id: LoanId) -> Self {
+        Self { loan_id, plan: None }
+    }
+
+    pub fn device(loan_id: LoanId, plan_id: PlanId, step_id: PlanStepId, attempt: StepAttempt) -> Self {
+        Self { loan_id, plan: Some((plan_id, step_id, attempt)) }
+    }
+
+    pub fn loan_id(self) -> LoanId { self.loan_id }
+    pub fn plan_id(self) -> Option<PlanId> { self.plan.map(|plan| plan.0) }
+    pub fn step_id(self) -> Option<PlanStepId> { self.plan.map(|plan| plan.1) }
+    pub fn attempt(self) -> Option<StepAttempt> { self.plan.map(|plan| plan.2) }
+}
+
 // crates/shared/step/domain/src/models/value_objects/step_context.rs
+use crate::models::value_objects::StepBinding;
 use shared_api_domain::{ApprovalKind, StepIndex};
 use shared_common_domain::models::types::identifiers::RunId;
 use shared_screen_domain::models::aggregates::ScreenSnapshot;
@@ -798,6 +826,7 @@ service reads the acknowledged approval for this step after consent has been che
 
 Fields:
 - run_id: the active device run id
+- binding: the admitted task, plan, step and attempt
 - step_index: the step's position in the run
 - screen: the bounded ScreenSnapshot observed for this iteration
 - grant: the kind of the backend-acknowledged approval, present only while the step replays the
@@ -832,13 +861,16 @@ pub struct StepContext {
     /// The active device run id
     run_id: RunId,
 
+    /// The task, plan, step and attempt against which policy evaluates this action.
+    binding: StepBinding,
+
     /// The step's position in the run
     step_index: StepIndex,
 
     /// The bounded ScreenSnapshot observed for this iteration
     screen: ScreenSnapshot,
 
-    /// The approved kind, set only for the exact approved action; consumed when the step records.
+    /// Policy input for this exact candidate. Only the stored grant can authorize execution.
     grant: Option<ApprovalKind>,
 }
 
@@ -846,17 +878,21 @@ impl StepContext {
     /// Builds the step context from values the loop already observed.
     pub fn new(
         run_id: RunId,
+        binding: StepBinding,
         step_index: StepIndex,
         screen: ScreenSnapshot,
         grant: Option<ApprovalKind>,
     ) -> Self {
         Self {
             run_id,
+            binding,
             step_index,
             screen,
             grant,
         }
     }
+
+    pub fn binding(&self) -> StepBinding { self.binding }
 
     /// Returns the approvals applicable to this step for the outline permission check.
     pub fn granted_approvals(&self) -> &[ApprovalKind] {
@@ -1968,9 +2004,11 @@ Purpose: PendingDeviceSteps is the pending-steps pull's whole answer: the open d
 the device's stream sequence the backend read in the same snapshot and returned in the
 X-Stream-Sequence response header. An applied sequence raises the connection's fence for the
 DeviceStepRequested and DeviceStepCancelled frames it also receives, so a fenced frame at or below
-it is already in this answer and is dropped; None means the header was missing or unusable (not
-exactly one line of ASCII digits naming an i64), and the actor applies this answer with its fence
-inactive, confirming step frames through the rolling-upgrade fallback.
+it is already in this answer and is dropped. None means the header was missing or unusable
+(not exactly one line of ASCII digits naming an i64). Applying it leaves the fence inactive,
+as it is before the first valid fence on every connection. Only an unfenced DeviceStepRequested
+whose key the latest applied pull does not list triggers a confirming pull. An unfenced
+DeviceStepCancelled applies immediately.
 
 Fields:
 - steps: the open device steps, each keyed by (step_id, attempt)

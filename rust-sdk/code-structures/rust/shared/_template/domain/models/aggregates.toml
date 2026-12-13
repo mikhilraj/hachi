@@ -345,10 +345,13 @@ impl ReceivedRoute {
 
 // crates/circulation/domain/src/models/aggregates/circulation_run.rs
 
-use shared_api_domain::{Action, ApprovalDecision, ApprovalKind, StepIndex, StepOutcome};
+use shared_api_domain::{
+    Action, ApprovalDecision, ApprovalKind, ApprovalRequiredSpecification, StepIndex, StepOutcome,
+};
 use shared_common_domain::{IdempotencyKey, RunId, RunStatus};
 use shared_kernel_domain::{ApprovalId, LoanId, Timestamp};
 use shared_step_domain::{PlaceholderMap, StepBudget};
+use shared_step_domain::models::value_objects::StepBinding;
 
 use crate::errors::CirculationRunError;
 use crate::models::entities::ApprovalRequest;
@@ -372,8 +375,8 @@ Invariants:
 - the remaining budget never increases and never goes below zero
 - a finished, failed or cancelled run accepts no further step
 - a step index advances by exactly one per recorded step
-- a grant covers only the step it was requested at and the exact action the user approved, and
-  the next recorded step consumes it
+- a grant covers one task, plan_id, step_id, attempt, local index, kind and exact action
+- the store commits its consumption before the host call and keeps uncertain results parked
 
 Business Implications:
 - A looping screen cannot run a task's battery down: the budget ends the run
@@ -387,7 +390,7 @@ Usage Context:
 
 Fields:
 - run_id: the run's identity
-- loan_id: the backend task the run executes
+- binding: the task and its immutable plan_id, step_id and attempt
 - status: the device run lifecycle
 - budget: the remaining StepBudget
 - placeholders: the task's placeholder map
@@ -416,8 +419,8 @@ pub struct CirculationRun {
     /// The run's own identity
     run_id: RunId,
 
-    /// The backend task this run executes
-    loan_id: LoanId,
+    /// The task and device-step identity fixed at admission
+    binding: StepBinding,
 
     /// The device run lifecycle
     status: RunStatus,
@@ -472,7 +475,8 @@ Methods Overview:
 AwaitingApproval
 `decision_key()`: returns the one idempotency key of each decision on the pending approval
 `acknowledge_approval()`: resumes with a grant bound to the approved step and action
-`grant_for()`: the sign-off for one action at one step, only when both are the approved ones
+`grant_for()`: checks the binding, index, kind and exact action
+`consume_grant()`: clears the sign-off and moves to AwaitingExternal before execution
 `status()`, `budget()`, `placeholders()`, `loan_id()`, `current_step()`, `approval()`, `grant()`:
 read-only access
 
@@ -524,9 +528,20 @@ impl CirculationRun {
         placeholders: PlaceholderMap,
         now: Timestamp,
     ) -> Self {
+        Self::with_binding(run_id, StepBinding::legacy(loan_id), budget, placeholders, now)
+    }
+
+    /// The device executor passes the full binding from the admitted command here.
+    pub fn with_binding(
+        run_id: RunId,
+        binding: StepBinding,
+        budget: StepBudget,
+        placeholders: PlaceholderMap,
+        now: Timestamp,
+    ) -> Self {
         Self {
             run_id,
-            loan_id,
+            binding,
             status: RunStatus::Running,
             budget,
             placeholders,
@@ -556,10 +571,10 @@ impl CirculationRun {
     Ok(StepOutcome) with a copy of the outcome for the caller's report, or
     Err(CirculationRunError::NotRunning { status }) or Err(CirculationRunError::BudgetExhausted).
 
-    Error Handling: Both refusals leave the run unchanged.
+    Error Handling: Any refusal, including InvalidApproval for an unspent grant, leaves the run unchanged.
 
-    Side Effects: Consumes one budget unit, advances the step index and consumes the grant: a
-    sign-off authorises one recorded step, whatever its outcome.
+    Side Effects: Consumes one budget unit and advances the step index. A policy block or
+    missing target discards an unused grant. Execution requires prior consumption.
 
     Pre/Post Conditions:
     Pre: the run is Running and has budget left
@@ -599,11 +614,18 @@ impl CirculationRun {
                 status: self.status,
             });
         }
+        // Only a preflight refusal can finish a step with an unused grant.
+        if self.grant.is_some()
+            && !matches!(outcome, StepOutcome::PolicyBlocked | StepOutcome::TargetMissing)
+        {
+            return Err(CirculationRunError::InvalidApproval);
+        }
         if !self.budget.consume() {
             return Err(CirculationRunError::BudgetExhausted);
         }
-
-        self.grant = None;
+        if matches!(outcome, StepOutcome::PolicyBlocked | StepOutcome::TargetMissing) {
+            self.grant = None;
+        }
         self.current_step = Some(step_index);
         self.updated_at = now;
         Ok(outcome)
@@ -731,7 +753,8 @@ impl CirculationRun {
                 status: self.status,
             });
         }
-        if approval.run_id() != self.run_id || approval.loan_id() != self.loan_id
+        if approval.run_id() != self.run_id || approval.binding() != self.binding
+            || ApprovalRequiredSpecification::new().required_kind(&action) != Some(approval.kind())
             || approval.expires_at() <= now
         {
             return Err(CirculationRunError::InvalidApproval);
@@ -774,8 +797,10 @@ impl CirculationRun {
 
     /// Returns the backend task this run executes.
     pub fn loan_id(&self) -> LoanId {
-        self.loan_id
+        self.binding.loan_id()
     }
+
+    pub fn binding(&self) -> StepBinding { self.binding }
 
     /// Returns the device run status.
     pub fn status(&self) -> RunStatus {
@@ -807,10 +832,40 @@ impl CirculationRun {
         self.grant.as_ref()
     }
 
-    /// Returns the sign-off for `action` at `step`: the grant's kind only when both are exactly
-    /// the approved ones. Another action or amount of the same kind, or another step, gets none.
-    pub fn grant_for(&self, step: StepIndex, action: &Action) -> Option<ApprovalKind> {
-        self.grant.as_ref().filter(|grant| grant.covers(step, action)).map(ApprovalGrant::kind)
+    /// Compare the candidate with the acknowledged request and the current step.
+    pub fn grant_for(
+        &self,
+        binding: StepBinding,
+        step: StepIndex,
+        action: &Action,
+    ) -> Option<ApprovalKind> {
+        let grant = self.grant.as_ref()?;
+        let kind = grant.request.kind();
+        (self.status == RunStatus::Running
+            && self.binding == binding
+            && grant.request.binding() == binding
+            && grant.request.run_id() == self.run_id
+            && grant.step == step && step == self.next_step_index()
+            && grant.action == *action
+            && ApprovalRequiredSpecification::new().required_kind(action) == Some(kind))
+            .then_some(kind)
+    }
+
+    /// Clear the grant and park until the outcome is known. The caller must commit this
+    /// transition against the exact stored grant before invoking the host.
+    pub fn consume_grant(
+        &mut self,
+        binding: StepBinding,
+        step: StepIndex,
+        action: &Action,
+        now: Timestamp,
+    ) -> Result<(), CirculationRunError> {
+        if self.grant_for(binding, step, action).is_none()
+            || self.grant.as_ref().is_none_or(|grant| grant.request.expires_at() <= now)
+        {
+            return Err(CirculationRunError::InvalidApproval);
+        }
+        self.transition(RunStatus::AwaitingExternal, now)
     }
 
     /// Applies the backend acknowledgement to the request this run actually parked on: the grant
@@ -820,8 +875,10 @@ impl CirculationRun {
         id: ApprovalId,
         now: Timestamp,
     ) -> Result<(), CirculationRunError> {
-        let request = self.approval.clone().filter(|request| request.approval_id() == id)
-            .ok_or(CirculationRunError::InvalidApproval)?;
+        let request = self.approval.as_ref().filter(|request| {
+            request.approval_id() == id && request.binding() == self.binding
+                && request.expires_at() > now
+        }).cloned().ok_or(CirculationRunError::InvalidApproval)?;
         let action = self.pending_action.clone().ok_or(CirculationRunError::InvalidApproval)?;
         let step = self.next_step_index();
         self.resume(now)?;
@@ -846,10 +903,11 @@ impl CirculationRun {
 /*
 Purpose: ApprovalGrant is the backend-acknowledged sign-off a CirculationRun holds after
 DecideApprovalHandler approved its pending request: the acknowledged ApprovalRequest (its id,
-kind and amount), the step index it was requested at and the exact Action the user approved -
+kind, amount and task, plan_id, step_id and attempt), the local step index and the exact Action -
 its kind, target and every parameter. It authorises that one action at that one step: a
 different target, text or amount of the same ApprovalKind, or the same action at a later step,
-needs its own approval. The run's next recorded step consumes it, whatever the outcome.
+needs its own approval. Consumption commits before perform. An uncertain host outcome leaves
+the run in AwaitingExternal without the grant, including after a restart.
 
 Fields:
 - request: the acknowledged approval request
@@ -870,7 +928,7 @@ Related_tickets: N/A
 */
 #[derive(Debug, Clone, PartialEq)]
 pub struct ApprovalGrant {
-    /// The acknowledged request: approval id, kind, amount, summary and expiry
+    /// The acknowledged request includes the task, plan_id, step_id, attempt and kind
     request: ApprovalRequest,
 
     /// The step index the approval was requested at
@@ -900,16 +958,12 @@ impl ApprovalGrant {
     pub fn action(&self) -> &Action {
         &self.action
     }
-
-    /// Answers whether this grant authorises `action` at `step`: both must be the approved ones.
-    pub fn covers(&self, step: StepIndex, action: &Action) -> bool {
-        self.step == step && self.action == *action
-    }
 }
 
 #[cfg(test)]
 mod tests {
-    use shared_api_domain::{ActionKind, ElementId, Redacted, UntrustedText};
+    use shared_api_domain::{ActionKind, ElementId, Redacted, StepAttempt, UntrustedText};
+    use shared_kernel_domain::{PlanId, PlanStepId};
 
     use super::*;
 
@@ -919,16 +973,23 @@ mod tests {
         Timestamp::from_unix_millis(ms)
     }
 
+    fn binding(task: u8, plan: u8, step: u8, attempt: u8) -> StepBinding {
+        StepBinding::device(
+            LoanId::from_bytes([task; 16]), PlanId::from_bytes([plan; 16]),
+            PlanStepId::from_bytes([step; 16]), StepAttempt::new(attempt),
+        )
+    }
+
     fn run() -> Result<CirculationRun, Box<dyn std::error::Error>> {
-        Ok(CirculationRun::new(
-            RunId::from_bytes([2; 16]), LoanId::from_bytes([3; 16]), StepBudget::new(12)?,
+        Ok(CirculationRun::with_binding(
+            RunId::from_bytes([2; 16]), binding(3, 4, 5, 1), StepBudget::new(12)?,
             PlaceholderMap::new(), at(0),
         ))
     }
 
     fn request(run: &CirculationRun, kind: ApprovalKind) -> ApprovalRequest {
         ApprovalRequest::new(
-            ApprovalId::from_bytes([9; 16]), run.run_id(), run.loan_id(), kind, None,
+            ApprovalId::from_bytes([9; 16]), run.run_id(), run.binding(), kind, None,
             UntrustedText::new(String::from("review")), at(500),
         )
     }
@@ -957,14 +1018,26 @@ mod tests {
         let approved = pay(7)?;
         approve(&mut run, ApprovalKind::MoneyMoving, &approved)?;
         let step = run.next_step_index();
-        assert_eq!(run.grant_for(step, &approved), Some(ApprovalKind::MoneyMoving));
+        assert_eq!(run.grant_for(run.binding(), step, &approved), Some(ApprovalKind::MoneyMoving));
         // Another target of the same kind inherits nothing, nor does the same action later.
-        assert_eq!(run.grant_for(step, &pay(8)?), None);
-        assert_eq!(run.grant_for(step.next(), &approved), None);
-        // The recorded step consumes the sign-off.
-        run.record_step(step, StepOutcome::Executed, at(120))?;
+        assert_eq!(run.grant_for(run.binding(), step, &pay(8)?), None);
+        assert_eq!(run.grant_for(run.binding(), step.next(), &approved), None);
+        for other in [
+            binding(9, 4, 5, 1), binding(3, 9, 5, 1), binding(3, 4, 9, 1),
+            binding(3, 4, 5, 2), StepBinding::legacy(run.loan_id()),
+        ] {
+            assert_eq!(run.grant_for(other, step, &approved), None);
+            assert!(run.consume_grant(other, step, &approved, at(111)).is_err());
+        }
+        assert!(run.record_step(step, StepOutcome::Executed, at(112)).is_err());
+        run.consume_grant(run.binding(), step, &approved, at(115))?;
         assert!(run.grant().is_none());
-        assert_eq!(run.grant_for(run.next_step_index(), &approved), None);
+        assert_eq!(run.status(), RunStatus::AwaitingExternal);
+        // With no recorded outcome, even the same attempt and action cannot spend it again.
+        assert!(run.consume_grant(run.binding(), step, &approved, at(116)).is_err());
+        run.resume(at(119))?;
+        run.record_step(step, StepOutcome::Executed, at(120))?;
+        assert_eq!(run.grant_for(run.binding(), run.next_step_index(), &approved), None);
         Ok(())
     }
 
@@ -974,8 +1047,8 @@ mod tests {
         let approved = notice("Your loan of 4.00 is due")?;
         approve(&mut run, ApprovalKind::OutboundMessage, &approved)?;
         let step = run.next_step_index();
-        assert_eq!(run.grant_for(step, &notice("Your loan of 9.00 is due")?), None);
-        assert_eq!(run.grant_for(step, &approved), Some(ApprovalKind::OutboundMessage));
+        assert_eq!(run.grant_for(run.binding(), step, &notice("Your loan of 9.00 is due")?), None);
+        assert_eq!(run.grant_for(run.binding(), step, &approved), Some(ApprovalKind::OutboundMessage));
         Ok(())
     }
 

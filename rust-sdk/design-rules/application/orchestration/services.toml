@@ -103,9 +103,11 @@ flush_report = """\
     (0 after a success or a dropped late device-step result), and None is an empty successful \
     flush. It reads the session before the row and delivers the row under it through \
     ReportGateway::deliver, and jitter_sample is the caller's random draw for a retry's stored \
-    next-due time. UploadFlushActor asks next_wake() after every flush attempt: the wait until the \
-    earliest pending row is due, Retry-After included, or None when no row is pending, so the \
-    actor arms no timer while the queue is empty or paused and never polls"""
+    next-due time. UploadFlushActor uses flush_once_with_retry(jitter_sample, &mut retry_floor) \
+    for that same flush. If reschedule fails, retry_floor carries the larger of the row backoff \
+    and Retry-After alongside the queue error. The actor combines that minimum and its own \
+    failure backoff with next_wake(), the wait until the earliest pending row is due. An empty \
+    or paused queue arms no timer"""
 service_set = """\
     ExecuteDeviceStepApplicationService (the device-step executor: admission, at-most-once, route \
     verification, replay/divergence, decide fallback, result), RunCirculationApplicationService \
@@ -126,11 +128,12 @@ device_step = """\
     ExecuteDeviceStepApplicationService::execute(ExecuteDeviceStepCommand) -> \
     Result<DeviceStepResultDto, ApplicationError>. In order: (1) check ConsentService and \
     DeviceStepPermittedSpecification; refuse an unknown kind as Abandoned; (2) check the budget \
-    and deadline; (3) record (step_id, attempt) in the run store; (4) verify the offered route \
+    and deadline; (3) record (step_id, attempt) with the complete command.binding() in the run \
+    store before acting; (4) verify the offered route \
     through RouteVerifier and store it for this step only; (5) open the app through ActionExecutor \
     when instruction.app is not foreground; (6) loop observe -> may_capture -> redact -> route \
-    tier -> decide fallback -> resolve -> evaluate -> perform -> complete_step; (7) stop at the \
-    success hint, Done, min(budget.max_actions, run budget), deadline, DeviceStepCancelled, \
+    tier -> decide fallback -> resolve -> evaluate -> consume any grant -> perform -> \
+    complete_step; (7) stop at the success hint, Done, min(budget.max_actions, run budget), deadline, DeviceStepCancelled, \
     RouteRevoked, a policy block or a denied approval; (8) for ExtractFromApp run \
     SlotExtractionService over the final outline and redact every value; (9) enqueue the result \
     as one critical UploadKind::DeviceStepResult row whose PATH_DEVICE_STEP_RESULT has its \
@@ -154,6 +157,15 @@ decision_order = """\
     parked; nothing acts on an action policy has not judged. Only the backend tier's \
     DecisionGateway::decide_step yields a Decision, and the client-visible DecisionSource names \
     Rule, Route, Cache or Backend"""
+single_use_approval = """
+Bind the parked request and its acknowledgement to the run's task_id, plan_id, step_id, attempt,
+local index, required kind and exact action. Supply that kind to policy only on a full match.
+Once policy allows the resolved candidate and any reply target is known, commit consume_grant
+through CirculationRunRepository::replace before ActionExecutor::perform. A conflict or failed
+commit prevents the call. No command carries a grant. An error, timeout, crash or failed outcome
+write leaves the grant spent and the run AwaitingExternal. Reconcile with authoritative state
+before advancing or ending the run. Never replay an uncertain action.
+"""
 step_objective = """\
     StepObjective is context for the decide path only: it is redacted before use and passed as \
     DecideStepRequest.objective (additive). It is never an action, never a prompt, never a command \
@@ -247,6 +259,8 @@ the first screen read?
 ✅ Does the run loop ask PolicyService -> RouteService -> DecisionService, in that order: a
    granted step replays only the approved action, and policy judges every candidate before it is
    performed or parked?
+✅ Is the bound grant spent durably before perform, with uncertain outcomes kept for
+   reconciliation and never replayed?
 ✅ Does it run the vision step before the backend tier when the grid is needed?
 ✅ Is the step budget enforced, with BudgetExhausted at the end?
 ✅ Does every exporting module declare a dyn-compatible {Resource}Facade returning
@@ -260,7 +274,8 @@ install (S-54, SF-A)?
 ✅ Does install_verified_session call install_token through the injected TokenInstaller domain
 port, never through HttpsBackendClient, so application imports no infrastructure crate?
 ✅ Does FlushQueueApplicationService read the session before the row, deliver through
-ReportGateway::deliver, and answer next_wake() so the actor arms only the stored due time?
+ReportGateway::deliver, and provide next_wake() and any unstored Retry-After minimum so
+the actor respects both the due time and the failure deadline?
 ✅ No uniffi, no wire type, no Arc<dyn> inside application beyond the facade impl?
 """
 

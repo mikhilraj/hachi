@@ -110,15 +110,16 @@ calling_thread_log = """\
     A LogSink call runs synchronously on whichever sdk thread emits the record; the host returns \
     at once and never logs back into the core"""
 timeout = """\
-    Each KioskController call is bounded by CALLBACK_TIMEOUT_MS (5 000 ms, defined once in \
+    The waiter bounds each KioskController call by CALLBACK_TIMEOUT_MS (5 000 ms, defined once in \
     shared-api-domain, re-exported by shared_api_application::constants and through \
     shared_common_application::constants for the root package {project}-core so sdk/Cargo.toml \
-    never names a contracts crate directly, never defined under sdk/); a late result is discarded \
-    as TimedOut. The caller turns the timeout into one absolute Instant deadline and passes it \
-    into the blocking task. The waiter and the task share one Arc<AtomicBool> claim, and the task \
-    checks Instant::now() < deadline before it claims and invokes the host: a task that starts at \
-    or after the deadline returns without calling the host, the waiter sets the claim when the \
-    deadline passes, and so no host side effect starts after the deadline"""
+    never names a contracts crate directly, never defined under sdk/). The waiter and the blocking \
+    task share one absolute Instant deadline and one Arc<AtomicBool> claim. On timeout the waiter \
+    sets the claim, returns TimedOut and discards any late result. A task that wins the claim \
+    checks the deadline immediately before calling the host. If it has expired, the task sends \
+    Err(KioskControllerError::TimedOut) and skips the call. This check is best effort. The OS \
+    can suspend the thread between the check and the call, and a timeout cannot cancel a host \
+    call in progress."""
 one_directional = """\
     A callback never calls an exported method on its own stack: the host posts to its own scope \
     and calls after returning"""
@@ -325,15 +326,18 @@ impl ActionExecutor for KioskControllerAdapter {
             .checked_add(self.timeout.as_duration())
             .ok_or(ActionExecutorError::Unexpected)?;
         let (tx, rx) = mpsc::sync_channel(1);
-        // Invariant: the absolute deadline and the claim are both checked before the host call;
-        // a task that starts at or after TimedOut never acts.
         let claimed = Arc::new(AtomicBool::new(false));
         let task_claim = Arc::clone(&claimed);
         let _handle = self.runtime.spawn_blocking(move || {
-            if Instant::now() >= deadline || task_claim.swap(true, Ordering::AcqRel) {
+            if task_claim.swap(true, Ordering::AcqRel) {
                 return;
             }
             let _in_callback = CallbackScope::enter();
+            // The waiter may still be listening when the task observes expiry.
+            if Instant::now() >= deadline {
+                let _ = tx.send(Err(KioskControllerError::TimedOut));
+                return;
+            }
             let _ = tx.send(controller.perform(record));
         });
         let wait = deadline.saturating_duration_since(Instant::now());

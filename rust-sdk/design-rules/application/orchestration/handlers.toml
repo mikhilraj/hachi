@@ -77,7 +77,9 @@ consent_gate = """\
 one_approval_path = """\
     DecideApprovalHandler is the only handler that decides an approval: it sends the decision with \
     its key through LoanGateway::decide_approval (PATH_APPROVALS), waits for the ApprovalResponse \
-    and resumes the run that waits on it; it never queues"""
+    and verifies the response id, decision, kind and complete task, plan, step and attempt \
+    binding against the waiting run before resuming it. Both writes compare against the state \
+    just read or committed. A stale answer can never restore a consumed grant. Never queue it"""
 reply_binding_order = """\
     DraftReplyHandler refuses an Otp item with Validation, creates the DraftNotice task through \
     LoanGateway::create_task and only then binds the item's NotificationKey to the returned task \
@@ -194,22 +196,35 @@ where
         }
         // Invariant: one key per (run, approval, decision), saved before the POST and reused on
         // a retry.
+        let waiting = run.clone();
         let key = run.decision_key(command.approval_id(), command.decision(), || {
             shared_common_domain::IdempotencyKey::from_bytes(self.ids.new_id())
         })?;
-        self.runs.save(&run).await?;
+        self.runs.replace(&waiting, &run).await?;
         let response = self
             .gateway
             .decide_approval(command.approval_id(), command.decision(), &key)
             .await?;
 
-        let dto = ApprovalDto::decided(&request, command.decision(), response.handoff());
+        let binding = run.binding();
+        if response.approval_id() != request.approval_id()
+            || response.decision() != command.decision()
+            || response.kind() != request.kind()
+            || response.loan_id() != binding.loan_id()
+            || response.plan_id() != binding.plan_id()
+            || response.step_id() != binding.step_id()
+            || response.attempt() != binding.attempt()
+        {
+            return Err(circulation_domain::errors::CirculationRunError::InvalidApproval.into());
+        }
+        let keyed = run.clone();
+        let dto = ApprovalDto::decided(&request, response.decision(), response.handoff());
         match command.decision() {
             ApprovalDecision::Approved =>
                 run.acknowledge_approval(command.approval_id(), self.clock.now())?,
             ApprovalDecision::Denied => run.transition(RunStatus::Cancelled, self.clock.now())?,
         }
-        self.runs.save(&run).await?;
+        self.runs.replace(&keyed, &run).await?;
         Ok(dto)
     }
 }
@@ -239,10 +254,12 @@ instruction = """\
     `DeviceStepInstructionHandler` (replication-application) turns a `DeviceStepRequested` frame \
     or a pulled `DeviceStepRequestDto` into one ExecuteDeviceStepCommand; \
     `PendingStepsOnReconnectHandler` turns one pull's PendingDeviceSteps into the commands the \
-    instruction stream's recovery merge applies (the actor pulls only once the follows are live \
-    and the post-follow walk has completed, on each refused-follow fallback cycle and to confirm \
-    an unfenced frame, one pull in flight at a time, and fences the frames by each applied \
-    pull's X-Stream-Sequence); \
+    instruction stream's recovery merge applies. The actor pulls after the post-follow walk \
+    ends, including at a bounded stop, and on each fallback cycle. Only an unfenced \
+    DeviceStepRequested whose key the latest applied pull does not list triggers a confirming \
+    pull. This fallback includes the period before the first valid fence even on sequenced \
+    backends. At most one pull is in flight per connection. Each applied pull's X-Stream-Sequence \
+    determines the fence. An unfenced DeviceStepCancelled applies immediately. \
     `RouteKeyCertificatesHandler` persists the route-key certificates from an accepted handshake \
     in the encrypted store (replacing the previous set in one transaction); the composition root \
     loads the stored set before any route is verified, so an offline restart can finish a held \
