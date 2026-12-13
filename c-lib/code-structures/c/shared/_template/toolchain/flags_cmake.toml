@@ -22,10 +22,10 @@ functions_lower_case = true
 [template]
 path = "c/toolchain/{c_prefix}_flags.cmake"
 included_by = "c/CMakeLists.txt, once, before any target is defined"
-reader = "{c_prefix}_read_flags(<out-var> <file>): file(STRINGS), strip, skip blank and # lines, no quoting and no variable expansion; it registers the file with set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS), so editing any list it reads (cflags.txt, cflags_werror.txt, cflags_sanitize.txt, cxxflags.txt or an MSVC list) makes the next cmake --build re-run configuration instead of compiling with the old flags"
+reader = "{c_prefix}_read_flags(<out-var> <file>) reads the UTF-8 text with file(READ), splits at LF and skips blank and # lines before adding flags to the CMake list. It registers the file with set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS) so the next cmake --build reconfigures after a flag file changes."
 appliers = ["{c_prefix}_apply_c_flags(target): cflags.txt + conditional cflags_werror.txt on GCC/Clang, or cflags_msvc.txt + conditional cflags_msvc_werror.txt + ldflags_msvc.txt (via target_link_options) on MSVC, through $<$<COMPILE_LANGUAGE:C>:...>", "{c_prefix}_apply_cxx_flags(target): cxxflags.txt (or cxxflags_msvc.txt on MSVC) only, through $<$<COMPILE_LANGUAGE:CXX>:...>", "{c_prefix}_apply_sanitizers(target): cflags_sanitize.txt (compile and link on GCC/Clang) or cflags_msvc_sanitize.txt (compile on MSVC), through $<$<COMPILE_LANGUAGE:C,CXX>:...> so the C and C++ sources of a target are instrumented alike (test_header_cpp.cpp included), when {C_PREFIX}_SANITIZE holds the preset; nothing when it is empty"]
 sanitize_values = "{C_PREFIX}_SANITIZE is a switch between the whole list and no list, not a list of sanitizers: c/CMakeLists.txt accepts exactly the preset \"address,undefined\" and the empty string and fails configuration for anything else, so this reader never sees a value it would have to ignore. On MSVC the preset applies the address-only list, because MSVC has no UBSan."
-file_format = "one flag per line; blank lines and lines starting with # are skipped; no quoting; no $ expansion; UTF-8; LF"
+file_format = "One flag per UTF-8 line, separated by LF. Skip blank lines and lines whose first non-space character is #. Keep the flags in order without quoting or variable expansion."
 never_applied_to = "the imported {project}_core target: c-lib only compiles its own tests and examples"
 parity = "the same [file_format] is implemented by sdk/crates/shared/native/infrastructure/build.rs at first admission; the cflags-parity check compares both readers"
 
@@ -49,7 +49,7 @@ apply_sanitizers = "Applies the whole sanitizer list to C and C++ sources at com
 [includes]
 system = []
 first_party = []
-rules = "The include reads the four GCC/Clang or five MSVC flag lists with file(STRINGS); it includes no other CMake file."
+rules = "The include reads the four GCC/Clang or five MSVC flag files with file(READ) and includes no other CMake file."
 
 [includes.ordering]
 groups = ["system", "first_party"]
@@ -121,18 +121,24 @@ function({c_prefix}_read_flags out_var file_path)
         message(FATAL_ERROR "flag list not found: ${file_path}")
     endif()
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${file_path}")
-    file(STRINGS "${file_path}" lines)
+    # Keep UTF-8 comments out of CMake lists. A bracket or final backslash in a list
+    # element can otherwise absorb the next flag.
+    file(READ "${file_path}" contents)
+    string(APPEND contents "\n")
     set(flags "")
-    foreach(line IN LISTS lines)
-        string(STRIP "${line}" line)
-        if(line STREQUAL "")
+    while(contents MATCHES "^([^\n]*)\n")
+        string(STRIP "${CMAKE_MATCH_1}" line)
+        string(LENGTH "${CMAKE_MATCH_0}" length)
+        string(SUBSTRING "${contents}" ${length} -1 contents)
+        if(line STREQUAL "" OR line MATCHES "^#")
             continue()
         endif()
-        if(line MATCHES "^#")
-            continue()
-        endif()
-        list(APPEND flags "${line}")
-    endforeach()
+        string(REPLACE ";" "\\;" flag "${line}")
+        list(APPEND flags "${flag}")
+    endwhile()
+    if(NOT contents STREQUAL "")
+        message(FATAL_ERROR "invalid text in flag list: ${file_path}")
+    endif()
     set(${out_var} "${flags}" PARENT_SCOPE)
 endfunction()
 
@@ -195,6 +201,7 @@ endfunction()'''
 [quick_check]
 check = """
 ✅ Reads the GCC/Clang and MSVC flag lists (including cflags_msvc_werror.txt, ldflags_msvc.txt via target_link_options and cflags_msvc_sanitize.txt) with [file_format], no flag spelled in this reader?
+✅ Does a cmake -P check with an unmatched bracket, a final backslash and non-ASCII text in separate comments return the exact same flags in the same order?
 ✅ cflags_werror.txt / cflags_msvc_werror.txt is applied only when {PROJECT}_C_WERROR is set and non-empty?
 ✅ Every list read is registered with set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS), so an edited cflags.txt reaches the next cmake --build without a manual configure?
 ✅ C flags use $<$<COMPILE_LANGUAGE:C>:...>, the C++ list uses COMPILE_LANGUAGE:CXX and the sanitizer list COMPILE_LANGUAGE:C,CXX, so test_header_cpp.cpp is instrumented too?

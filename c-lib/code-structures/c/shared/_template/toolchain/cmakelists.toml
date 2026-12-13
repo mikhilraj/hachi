@@ -22,7 +22,7 @@ cmake_style = "lower-case command names, one argument per line for the long comm
 
 [template]
 path = "c/CMakeLists.txt"
-minimum = "cmake_minimum_required(VERSION 3.21)  # pinned 7th-Dec-2026: the one CMake floor of c/ and of check_exports.cmake; the newest features used, `ctest --test-dir` (GENERATION.md §6, 3.20) and file(CHMOD) (3.19), are within it"
+minimum = "cmake_minimum_required(VERSION 3.21)  # pinned 7th-Dec-2026. Both standalone scripts, tests/abi/check_exports.cmake and the generated {c_prefix}_run_pinned.cmake, must match this minimum exactly."
 project = "project({project}_c LANGUAGES C CXX)"
 options = ["{C_PREFIX}_SANITIZE (cache string holding a preset, not a sanitizer list: \"address,undefined\", the default, applies the whole sanitizer flag list, address only on MSVC; \"\" applies none, only for a local build whose compiler ships no sanitizer runtime, and such a build is never a test result; any other value, \"undefined\" alone included, fails configuration, because the flag reader would ignore it)", "{C_PREFIX}_CORE_LIB_DIR (cache string, default \"lib\"; a relative value is resolved against c/, CMAKE_CURRENT_SOURCE_DIR, never against the directory cmake runs in, and an absolute value is used as given. It is not a cache PATH: CMake would turn a relative PATH given with -D into an absolute path against the working directory before that resolution runs, so -D{C_PREFIX}_CORE_LIB_DIR=lib from the product root would miss c/lib)", "{C_PREFIX}_FUZZ (when ON, builds {c_prefix}_native_fuzz and the harness executables; fails configuration unless the compiler is Clang; the actual fuzz code arrives at the first hot-path admission)"]
 imported_target = "{project}_core, SHARED IMPORTED, IMPORTED_LOCATION from {C_PREFIX}_CORE_LIB_DIR, IMPORTED_IMPLIB for the MSVC import .lib, INTERFACE_INCLUDE_DIRECTORIES c/include (S-18, CD-4)"
@@ -165,10 +165,28 @@ enable_testing()
 set({C_PREFIX}_PIN_READER [=[
 function({c_prefix}_read_version_pins versions_file)
     set(missing clang_format_major clang_tidy_major msvc_major windows_sdk)
-    # Skip blank and comment lines before CMake makes a list, so a bracket or backslash in a
-    # comment cannot join it to the next line. Keep all whitespace on a value line.
-    file(STRINGS "${versions_file}" version_lines ENCODING UTF-8 REGEX "^[ \t]*[^ \t#]")
-    foreach(line IN LISTS version_lines)
+    # A text read normalises CRLF to LF. Check the original byte count and reject the other
+    # ASCII controls except tab and LF. A NUL also prevents a complete line match below.
+    file(SIZE "${versions_file}" byte_count)
+    file(READ "${versions_file}" contents)
+    string(LENGTH "${contents}" text_length)
+    string(ASCII 1 2 3 4 5 6 7 8 11 12 13 14 15 16 17 18 19 20
+        21 22 23 24 25 26 27 28 29 30 31 127 controls)
+    if(NOT text_length EQUAL byte_count OR contents MATCHES "[${controls}]")
+        message(FATAL_ERROR "versions.txt: invalid control character or line ending")
+    endif()
+    # Match one physical line at a time. Keep all whitespace on a value line.
+    while(NOT contents STREQUAL "")
+        if(NOT contents MATCHES "^([^\n]*)\n")
+            message(FATAL_ERROR "versions.txt: expected a complete LF-terminated line")
+        endif()
+        # Copy as data even if the line spells a set() option such as PARENT_SCOPE.
+        string(CONCAT line "${CMAKE_MATCH_1}")
+        string(LENGTH "${CMAKE_MATCH_0}" length)
+        string(SUBSTRING "${contents}" ${length} -1 contents)
+        if(line MATCHES "^[ \t]*(#|$)")
+            continue()
+        endif()
         if(NOT line MATCHES "^([a-z_]+)=([0-9]+)$")
             message(FATAL_ERROR "versions.txt: invalid pin line \"${line}\"")
         endif()
@@ -179,7 +197,7 @@ function({c_prefix}_read_version_pins versions_file)
         list(REMOVE_ITEM missing "${key}")
         string(TOUPPER "${key}" upper_key)
         set({C_PREFIX}_${upper_key} "${CMAKE_MATCH_2}" PARENT_SCOPE)
-    endforeach()
+    endwhile()
     if(missing)
         message(FATAL_ERROR "versions.txt: missing pins: ${missing}")
     endif()
@@ -640,6 +658,7 @@ endforeach()
 set({C_PREFIX}_RUN_PINNED "${CMAKE_CURRENT_BINARY_DIR}/{c_prefix}_run_pinned.cmake")
 file(WRITE "${{C_PREFIX}_RUN_PINNED}" [=[
 # cmake -DTOOL=<p> -DTOOL_NAME=<n> -DPIN_KEY=<k> -DVERSIONS=<f> [-DFIRST_ARG=<a>] -P <s> -- <args>
+# Standalone script mode needs the same minimum as c/CMakeLists.txt.
 cmake_minimum_required(VERSION 3.21)
 ]=] "${{C_PREFIX}_PIN_READER}" [=[
 if(NOT TOOL OR NOT EXISTS "${TOOL}" OR IS_DIRECTORY "${TOOL}")
@@ -737,7 +756,7 @@ endif()'''
 
 [quick_check]
 check = """
-✅ cmake_minimum_required(VERSION 3.21) is the first command, with a dated comment?
+✅ Is cmake_minimum_required(VERSION 3.21) the first command, with a dated comment, and do check_exports.cmake and the generated {c_prefix}_run_pinned.cmake both match it?
 ✅ CMAKE_C_EXTENSIONS and CMAKE_CXX_EXTENSIONS are OFF, so CMake emits -std=c11 and -std=c++17 and never a GNU dialect?
 ✅ The imported {project}_core target comes from {C_PREFIX}_CORE_LIB_DIR, default c/lib/, with IMPORTED_IMPLIB on MSVC?
 ✅ Configuration fails with "run `just build-sdk-c`" when the library is absent, also after {C_PREFIX}_CORE_LIB_DIR was changed (exact-file checks on every configure, stale cache entries unset)? Does a relative {C_PREFIX}_CORE_LIB_DIR resolve against c/ from any working directory (a cache STRING, never PATH)?
@@ -756,6 +775,6 @@ check = """
 ✅ {c_prefix}_native links libm with -I c/src and registers c/tests/{feature}/test_{unit}.c; {c_prefix}_native_fuzz applies the C flags + cflags_fuzz.txt and fails unless Clang?
 ✅ The feature-qualified fuzz_{feature}_{function} harnesses link -fsanitize=fuzzer,address,undefined -fno-sanitize-recover=all and pass a fresh build-tree corpus first and seeds/{function} second, with the {C_PREFIX}_FUZZ_CI_SECONDS budget?
 ✅ The header is a hash comment with the stakeholder lines through the one include entry?
-✅ Do configure and the tool runner both reject unknown, duplicate, missing and malformed pins, including a second line with whitespace around the equals sign?
+✅ Do configure and the tool runner both reject unknown, duplicate, missing and malformed pins, including whitespace around the equals sign, an embedded CR, form feed or vertical tab, and incomplete lines?
 ✅ Is {C_PREFIX}_FUZZ_CI_SECONDS refused unless a positive whole number?
 """
