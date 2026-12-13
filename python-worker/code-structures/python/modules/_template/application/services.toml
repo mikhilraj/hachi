@@ -431,10 +431,9 @@ class MediaSessionService:
         # before any attempt (still waiting for the leg's open call) leaves the late leg to
         # the caller that opened it (L-127(4)). Clears with _shutdown_exhausted.
         self._shutdown_attempted: set[tuple[_Leg, MediaSessionId]] = set()
-        # Each leg a shutdown-owned release attempt actually started, with that overlapping
-        # shutdown generation: a caller already releasing that session's legs when the
-        # generation ran consumes the outcome even if it reaches this leg only after the
-        # generation returned, while a caller that starts later may retry it (L-127(4)).
+        # The last shutdown generation that attempted each still-tracked leg. A racing stop
+        # keeps that outcome even if its cancellation cleanup runs after shutdown returns.
+        # A later caller can retry the leg. A successful release removes its entry (L-127(4)).
         self._shutdown_handled: dict[tuple[_Leg, MediaSessionId], int] = {}
         # The current overlapping shutdown generation: it advances only when a shutdown starts
         # while none is active, so overlapping shutdown calls share one generation.
@@ -698,8 +697,10 @@ class MediaSessionService:
         held = self._registry.get(session_id=session_id)
         if held.state in TERMINAL_STATES:
             return held
+        # Keep the same boundary through the drain, release and any cancellation cleanup.
+        handled_from = self._release_boundary()
         if held.state is MediaSessionState.STARTING:
-            return await self._fail_session(held)
+            return await self._fail_session(held, handled_from=handled_from)
         if held.state is MediaSessionState.STOPPING:
             return held
         # L-127(1): the registry keeps this record past eviction until the stop answers, so a
@@ -708,25 +709,29 @@ class MediaSessionService:
             try:
                 dropped_segments = await self._drain_relay(session_id)
             except asyncio.CancelledError:
-                await self._fail_session(held)
+                await self._fail_session(held, handled_from=handled_from)
                 raise
             after_drain = self._registry.get(session_id=session_id)
             if after_drain.state is not MediaSessionState.LIVE:
                 # Another stop or a failure moved it on while this one drained; answer that view.
                 return after_drain
-            return await self._complete_stop(session=after_drain, dropped_segments=dropped_segments)
+            return await self._complete_stop(
+                session=after_drain, dropped_segments=dropped_segments, handled_from=handled_from
+            )
 
     async def _complete_stop(
         self,
         *,
         session: MediaSession,
         dropped_segments: int,
+        handled_from: int,
     ) -> MediaSession:
         """Moves a drained session through STOPPING to CLOSED, failing on cancellation.
 
         Args:
             session: The drained LIVE session this stop retains.
             dropped_segments: The segments the drain bound abandoned, for the closed log line.
+            handled_from: The first shutdown generation overlapping this stop.
 
         Returns:
             The CLOSED view, or the FAILED view when a release failed or shutdown failed it first.
@@ -736,9 +741,9 @@ class MediaSessionService:
             at_ms=self._clock.now_ms(),
         )
         try:
-            await self._release_legs(stopping)
+            await self._release_legs(stopping, handled_from=handled_from)
         except asyncio.CancelledError:
-            await self._fail_session(stopping)
+            await self._fail_session(stopping, handled_from=handled_from)
             raise
         except PortError as error:
             return await self._fail_session(stopping, release_error=error)
@@ -1151,6 +1156,7 @@ class MediaSessionService:
         session: MediaSession,
         *,
         release_error: PortError | None = None,
+        handled_from: int | None = None,
     ) -> MediaSession:
         """Moves the session to failed, emits failed once and releases every tracked leg.
 
@@ -1162,6 +1168,7 @@ class MediaSessionService:
         Args:
             session: The session to fail; its record is stored or retained.
             release_error: A release failure the caller already met; no release is retried then.
+            handled_from: The stop's shutdown boundary, or None for a new release.
 
         Returns:
             The FAILED view, or the terminal view the session already had.
@@ -1171,7 +1178,9 @@ class MediaSessionService:
             self._abort_relay(session_id)
             self._forget_relay_when_ended(session_id)
         failed, delivery = self._mark_failed(session)
-        await self._release_failed(failed, delivery, release_error=release_error)
+        await self._release_failed(
+            failed, delivery, release_error=release_error, handled_from=handled_from
+        )
         return failed
 
     def _mark_failed(self, session: MediaSession) -> tuple[MediaSession, asyncio.Task[None] | None]:
@@ -1206,6 +1215,7 @@ class MediaSessionService:
         delivery: asyncio.Task[None] | None,
         *,
         release_error: PortError | None = None,
+        handled_from: int | None = None,
     ) -> None:
         """Releases a failed session's legs, then waits for its failed delivery.
 
@@ -1216,17 +1226,28 @@ class MediaSessionService:
             failed: The failed view.
             delivery: The failed delivery its transition started, or None when it had none.
             release_error: A release failure the caller already met; no release is retried.
+            handled_from: The stop's shutdown boundary, or None for a new release.
         """
         if release_error is None:
             with contextlib.suppress(PortError):
-                await self._release_legs(failed)
+                await self._release_legs(failed, handled_from=handled_from)
         if delivery is None:
             return
         # [confirm] (L-134): a stop of a STARTING session answers failed within the same bound;
         # a slower failed delivery stays tracked for shutdown (L-127(4)).
         await self._wait_lifecycle(delivery)
 
-    async def _release_legs(self, session: MediaSession) -> None:
+    def _release_boundary(self) -> int:
+        """Identifies the first shutdown that can release legs for this caller.
+
+        Returns:
+            The active shutdown generation, or the next one if none is active.
+        """
+        return self._shutdown_generation + (0 if self._active_shutdowns else 1)
+
+    async def _release_legs(
+        self, session: MediaSession, *, handled_from: int | None = None
+    ) -> None:
         """Releases speech then media once each, attempting both even when one fails.
 
         Each tracked leg has one release in flight at a time and every caller awaits that task, so
@@ -1240,13 +1261,13 @@ class MediaSessionService:
 
         Args:
             session: The session whose tracked legs to release.
+            handled_from: The first shutdown generation to honour, or None to start here.
 
         Raises:
             PortError: the first leg release that failed, raised once both were attempted.
         """
-        # A generation active now, or the next one to begin while this caller waits on the
-        # other leg, handles this caller's remaining legs for it (L-127(4)).
-        handled_from = self._shutdown_generation + (0 if self._active_shutdowns else 1)
+        if handled_from is None:
+            handled_from = self._release_boundary()
         first_error: PortError | None = None
         for leg in _RELEASE_ORDER:
             first_error, stop = await self._release_one_leg(
@@ -1540,6 +1561,7 @@ class MediaSessionService:
             )
             raise
         self._tracked(leg).pop(session.media_session_id, None)
+        self._shutdown_handled.pop(key, None)
 
     def _release_tracked_legs(self, *, until: float) -> list[asyncio.Task[None]]:
         """Starts, or joins, every tracked leg's release, each with its own last retry.
