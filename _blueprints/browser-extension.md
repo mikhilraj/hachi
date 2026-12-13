@@ -153,7 +153,7 @@ The Chrome and Edge overlays set `key: "{chrome_key}"`, `minimum_chrome_version:
 | `@{project}/i18n` | locale negotiation, formatters, error-message ids in the extension pages | RE-3: export the `_locales` message-id map, the parity helper and the framework-free `errors` subpath. |
 | `@{project}/api-client` | the one HTTP transport and SSE reader, in the background only | a `TokenStore` port for `Session` (RE-2) |
 | `@{project}/generated-types` | wire DTOs, `PATH_*`, `ErrorCode`, limits; never `src/staff/**` | none |
-| `@{project}/wasm-redactor` | the redactor wrapper in the offscreen/background host | a host-injectable `wasmUrl`/`workerFactory` (RE-1) |
+| `@{project}/wasm-redactor` | the redactor wrapper in the offscreen/background host | RE-1: the one entry point `new RedactorClient({ expectedApiVersion })`; the extension passes only the committed `EXPECTED_WASM_API_VERSION` — no `wasmUrl`, `workerUrl` or `workerFactory` |
 
 The extension does not import `@{project}/audio`, `@{project}/charts` or `@{project}/wasm-graphics` in v1. It imports no `web/apps/*` and no `web/apps` deep path.
 

@@ -79,6 +79,11 @@ Dependency direction: `api → application`; `infrastructure → application` (i
 
 Allowed third-party: `anyio`, `fastapi`, `uvicorn`, `httpx`, `idna`, `pydantic`, `pydantic-settings`, and the
 speech provider's package or the telephony provider's package only if that provider has no HTTP API.
+Conditional, owner-only additions: the media-pipeline library, owned by `infrastructure/telephony/` and
+imported only there when a provider needs it (a release whose locked closure holds no banned family),
+and the three server-tool runtimes (render, extract and OCR), each owned by its one adapter module and
+imported or executed only there and only lazily — an OCR executable is a system package, not a Python
+dependency — so a deployment without one still boots.
 Everything else is reached through stdlib or these owners.
 
 Banned, compliance-scanned: any model-provider SDK or HTTP call to a model provider (a vendor word of

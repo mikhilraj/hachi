@@ -29,7 +29,7 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             # symlinked index can leave ROOT even when the directory does not.
             for index in ("index.html", "index.htm"):
                 candidate = translated / index
-                if candidate.exists():
+                if candidate.is_file():
                     translated = candidate
                     break
         try:

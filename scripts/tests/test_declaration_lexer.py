@@ -1151,6 +1151,9 @@ class RepositoryScriptTests(unittest.TestCase):
             "pkg/d/__init__.py": "u'Package.'\nfrom .m import x\n",
             "pkg/e/__init__.py": '("Package.")\nfrom .m import x\n',
             "pkg/g/__init__.py": 'r"Package."  # one line\nfrom .m import x\n',
+            # Parenthesized triple-quoted one-line docstrings, either quote style.
+            "pkg/h/__init__.py": '("""Package docs.""")\nfrom .m import x\n',
+            "pkg/i/__init__.py": "('''Package docs.''')\nfrom .m import x\n",
         }
         for name, source in valid.items():
             path = self.root / name
@@ -1163,6 +1166,8 @@ class RepositoryScriptTests(unittest.TestCase):
             "pkg/rb/__init__.py": ('rb"""x"""\n', 'rb"""x"""', 1),
             "pkg/fone/__init__.py": ('f"Package {1}"\n', 'f"Package {1}"', 1),
             "pkg/bone/__init__.py": ('b"Package."\n', 'b"Package."', 1),
+            "pkg/pftriple/__init__.py": ('(f"""Package {1}""")\n', '(f"""Package {1}""")', 1),
+            "pkg/pbtriple/__init__.py": ('(b"""Package.""")\n', '(b"""Package.""")', 1),
             "pkg/call/__init__.py": ("__all__ = [print('x')]\n", "__all__ = [print('x')]", 1),
             "pkg/name/__init__.py": ('__all__ = [\n    "x",\n    y,\n]\n', "y,", 3),
             "pkg/fstr/__init__.py": ('__all__ = [f"{x}"]\n', '__all__ = [f"{x}"]', 1),
@@ -1486,6 +1491,11 @@ class RepositoryScriptTests(unittest.TestCase):
             for number in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
                 signal.signal(number, signal.SIG_DFL)
 
+        def gate_entries(tmp):
+            # macOS /usr/bin/git creates an xcrun_db cache in TMPDIR; it is not a gate
+            # temp entry and must not count as one appearing or being left behind.
+            return [name for name in os.listdir(tmp) if name != "xcrun_db"]
+
         stack = Path(check_config.__file__).resolve().parent.parent
         env = {**os.environ, "HACHI_STACK_ROOT": str(stack)}
         with tempfile.TemporaryDirectory() as tmp:
@@ -1499,8 +1509,8 @@ class RepositoryScriptTests(unittest.TestCase):
                                            start_new_session=True, preexec_fn=default_signals)
                 deadline = time.monotonic() + 120
                 while (process.poll() is None and time.monotonic() < deadline and
-                       not (os.listdir(tmp) if late is None else
-                            any((Path(tmp) / folder / late).exists() for folder in os.listdir(tmp)))):
+                       not (gate_entries(tmp) if late is None else
+                            any((Path(tmp) / folder / late).exists() for folder in gate_entries(tmp)))):
                     time.sleep(0.01)
                 time.sleep(delay)
                 if number == signal.SIGINT:
@@ -1517,7 +1527,7 @@ class RepositoryScriptTests(unittest.TestCase):
                 self.assertTrue(process.returncode == -number or parse_race or let_go, outcome)
                 if not let_go:
                     self.assertEqual(out, "", outcome)
-                self.assertEqual(os.listdir(tmp), [])
+                self.assertEqual(gate_entries(tmp), [])
 
     def test_module_files_stop_at_once_on_a_signal(self):
         directory = self.root / "android/app/src"

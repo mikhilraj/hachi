@@ -16,12 +16,13 @@ scripts_dir = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(scripts_dir.parent))
 # A regular package named scripts in the caller can shadow this namespace package.
 if str(scripts_dir) in (find_spec("scripts").submodule_search_locations or ()):
-    from scripts import make_explorer, make_structures_html, migrate_paths
+    from scripts import make_explorer, make_structures_html, migrate_paths, serve_config
 else:
     sys.path.insert(0, str(scripts_dir))
     import make_explorer
     import make_structures_html
     import migrate_paths
+    import serve_config
 
 # Five fetch races, each on a fresh page: an older response, an older late body and an
 # older HTTP error after the newer response; an older network failure while the newer
@@ -129,6 +130,58 @@ class ExplorerTests(unittest.TestCase):
         self.assertIn("'treeitem'", script)
         self.assertIn("tabIndex = 0", script)
         self.assertIn('role="tree"', page)
+
+    def test_tree_supports_arrow_keys_and_owns_its_groups(self):
+        page = make_explorer.explorer_html(["docs/a.txt"], ["docs"])
+        script = page.split("<script>", 1)[1].split("</script>", 1)[0]
+        for key in ("ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"):
+            self.assertIn(key, script)
+        self.assertIn("tree.addEventListener('keydown', treeKeydown)", script)
+        # The folder item itself is the treeitem, so its child group nests inside it.
+        self.assertIn("li.setAttribute('role', 'treeitem')", script)
+        self.assertNotIn("span.setAttribute('role', 'treeitem')", script)
+        self.assertIn("li.appendChild(inner)", script)
+        self.assertIn("li.setAttribute('aria-expanded'", script)
+
+
+class ServeConfigTests(unittest.TestCase):
+    def test_directory_index_html_does_not_mask_out_of_root_index_htm(self):
+        # SimpleHTTPRequestHandler serves the first regular index file. A directory
+        # named index.html must not satisfy containment while an out-of-root
+        # symlinked index.htm is the file the superclass would serve.
+        import functools
+        import http.server
+        import threading
+        import urllib.error
+        import urllib.request
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            root = base / "root"
+            outside = base / "outside"
+            sub = root / "sub"
+            (sub / "index.html").mkdir(parents=True)
+            outside.mkdir()
+            secret = outside / "secret.htm"
+            secret.write_text("outside secret\n", encoding="utf-8")
+            (sub / "index.htm").symlink_to(secret)
+            old_root = serve_config.ROOT
+            serve_config.ROOT = root.resolve()
+            handler = functools.partial(serve_config.Handler, directory=str(root))
+            server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                port = server.server_address[1]
+                with self.assertRaises(urllib.error.HTTPError) as caught:
+                    urllib.request.urlopen(f"http://127.0.0.1:{port}/sub/", timeout=5)
+                self.assertIn(caught.exception.code, (403, 404))
+                body = caught.exception.read()
+                caught.exception.close()
+                self.assertNotIn(b"outside secret", body)
+            finally:
+                server.shutdown()
+                server.server_close()
+                serve_config.ROOT = old_root
 
 
 class GeneratorSizeTests(unittest.TestCase):

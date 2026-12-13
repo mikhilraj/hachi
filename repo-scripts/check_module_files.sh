@@ -7,9 +7,9 @@
 #          facade layer crates at `<workspace>/crates/shared/<capability>/<layer>/src/lib.rs`
 #          (strict 4-layer DDD, S-65) stay single-file facades and are exempt.
 # Python:  `__init__.py` holds imports, `__all__ = [...]` of string literals, a module docstring
-#          and comments. A docstring is a plain, r- or u-prefixed string (one line, either quote
-#          style, optionally parenthesized, or a triple-quoted block): an f-string or a bytes
-#          literal is code, not a docstring.
+#          and comments. A docstring is a plain, r- or u-prefixed string (one line or a
+#          triple-quoted block, either quote style, optionally parenthesized): an f-string or a
+#          bytes literal is code, not a docstring.
 # Kotlin:  a `.kt` file declares at most one top-level non-private class/interface/object/enum,
 #          whatever letters its name starts with. A typealias and a private helper may share
 #          the file. A file whose first line is the UniFFI generator's banner (the test
@@ -227,7 +227,7 @@ check_python() {
     local file=$1
     local out
     out=$(MODULE_FILE="$file" LC_ALL=C awk '
-        BEGIN { file = ENVIRON["MODULE_FILE"]; gsub(/\n/, "\\n", file); doc = ""; inimport = 0; inall = 0; reported = 0; seen = 0 }
+        BEGIN { file = ENVIRON["MODULE_FILE"]; gsub(/\n/, "\\n", file); doc = ""; doc_paren = 0; inimport = 0; inall = 0; reported = 0; seen = 0 }
 
         function trim(s) {
             gsub(/^[ \t]+|[ \t]+$/, "", s)
@@ -372,24 +372,32 @@ check_python() {
                 if (cpos == 0) { next }
                 doc = ""
                 tail = trim(strip_py_comment(substr(line, cpos + 3)))
+                if (doc_paren && substr(tail, 1, 1) == ")") { tail = trim(substr(tail, 2)) }
+                doc_paren = 0
                 if (tail != "") { fail_line(tail) }
                 next
             }
             raw = trim(line)
             # A docstring is a str literal: no prefix, or one r or u (Python 3 has no ur). An
             # f-string runs code and a bytes literal is no docstring. No {n,m} interval: the
-            # mawk 1.3.4 of Debian 12 and Ubuntu 22.04 reads one as literal text.
+            # mawk 1.3.4 of Debian 12 and Ubuntu 22.04 reads one as literal text. A
+            # parenthesized literal keeps the same prefix rule, so (f"""...""") still fails.
             if (seen == 0 && !inimport && !inall &&
-                (raw ~ /^[rRuU]?\"\"\"/ || raw ~ /^[rRuU]?\047\047\047/)) {
-                if (raw ~ /^[rRuU]?\"\"\"/) { delim = "\"\"\"" } else { delim = "\047\047\047" }
+                (raw ~ /^\(?[ \t]*[rRuU]?\"\"\"/ || raw ~ /^\(?[ \t]*[rRuU]?\047\047\047/)) {
+                paren_doc = (substr(raw, 1, 1) == "(") ? 1 : 0
+                pos_dq = index(raw, "\"\"\"")
+                pos_sq = index(raw, "\047\047\047")
+                if (pos_dq > 0 && (pos_sq == 0 || pos_dq < pos_sq)) { delim = "\"\"\"" } else { delim = "\047\047\047" }
                 pos = index(raw, delim)
                 rest = substr(raw, pos + 3)
                 cpos = find_close_delim(rest, delim)
                 seen = 1
                 if (cpos == 0) {
                     doc = delim
+                    doc_paren = paren_doc
                 } else {
                     tail = trim(strip_py_comment(substr(rest, cpos + 3)))
+                    if (paren_doc && substr(tail, 1, 1) == ")") { tail = trim(substr(tail, 2)) }
                     if (tail != "") { fail_line(tail) }
                 }
                 next

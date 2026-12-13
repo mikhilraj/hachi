@@ -1900,6 +1900,84 @@ EOF
   self_test_run "a moduleLayers include with blanks and a non-UTF-8 comment is public" 0 \
     "check-boundaries: OK"
 
+  # A commented-out moduleLayers entry never expands, and a multi-line template
+  # include(...) still expands the live entries.
+  self_test_new_case gradle-module-layers-commented-entry
+  self_test_add_file android/settings.gradle.kts <<'EOF'
+include(":sdk:kernel")
+include(":sdk:runtime")
+val moduleLayers: Map<String, List<String>> = mapOf(
+    "agent" to listOf("domain", "api"),
+    // "ghost" to listOf("api"),
+    /* "phantom" to listOf("api"), */
+)
+moduleLayers.forEach { (module, layers) ->
+    layers.forEach { layer -> include(":sdk:$module:$layer") }
+}
+include(":app")
+EOF
+  self_test_add_file android/sdk/ghost/api/build.gradle.kts <<'EOF'
+// fixture module
+EOF
+  self_test_add_file android/app/build.gradle.kts <<'EOF'
+dependencies {
+    implementation(project(":sdk:ghost:api"))
+}
+EOF
+  self_test_seal
+  self_test_run "a commented-out moduleLayers entry is not public" 1 \
+    "not a public sdk project"
+
+  self_test_new_case gradle-module-layers-multiline-include
+  self_test_add_file android/settings.gradle.kts <<'EOF'
+include(":sdk:kernel")
+include(":sdk:runtime")
+val moduleLayers: Map<String, List<String>> = mapOf(
+    "agent"
+        to listOf(
+            "domain", "api"
+        ),
+)
+moduleLayers.forEach { (module, layers) ->
+    layers.forEach { layer ->
+        include(
+            ":sdk:$module:$layer"
+        )
+    }
+}
+include(":app")
+EOF
+  self_test_add_file android/sdk/agent/api/build.gradle.kts <<'EOF'
+// fixture module
+EOF
+  self_test_add_file android/app/build.gradle.kts <<'EOF'
+dependencies {
+    implementation(project(":sdk:agent:api"))
+}
+EOF
+  self_test_seal
+  self_test_run "a multi-line moduleLayers entry and template include is public" 0 \
+    "check-boundaries: OK"
+
+  self_test_new_case gradle-settings-nested-block-comment
+  self_test_add_file android/settings.gradle.kts <<'EOF'
+include(":sdk:kernel")
+include(":sdk:runtime")
+/* outer /* inner */ include(":sdk:ghost:api") */
+include(":app")
+EOF
+  self_test_add_file android/sdk/ghost/api/build.gradle.kts <<'EOF'
+// fixture module
+EOF
+  self_test_add_file android/app/build.gradle.kts <<'EOF'
+dependencies {
+    implementation(project(":sdk:ghost:api"))
+}
+EOF
+  self_test_seal
+  self_test_run "an include inside a nested Kotlin block comment is not public" 1 \
+    "not a public sdk project"
+
   # N-8: [forbidden_edges] android_to_sdk_projects binds android/{app,feature,core}, so
   # :baselineprofile is not subject to the app public-:sdk:* rule.
   self_test_new_case gradle-baselineprofile-public-exempt
@@ -4797,6 +4875,60 @@ EOF
 #include "backend/codec.h"
 EOF
 
+  # A tracked package-local header deleted from disk (unstaged deletion, still in the index)
+  # is no local header for clang, so it must not mask the repo-root include.
+  self_test_new_case ios-package-local-deleted-header
+  self_test_add_file ios/swift-sdk/Sources/CoreFFI/include/backend/codec.h <<'EOF'
+/* package-local codec */
+EOF
+  self_test_add_file ios/swift-sdk/Sources/CoreFFI/include/api.h <<'EOF'
+#include "backend/codec.h"
+EOF
+  self_test_seal
+  rm "$ST_CASE/ios/swift-sdk/Sources/CoreFFI/include/backend/codec.h"
+  self_test_run "a deleted local header does not mask a cross-workspace include" 1 \
+    "include edge swift-sdk -> rust-backend"
+
+  self_test_new_case c-include-deleted-local-header
+  self_test_add_file c/tests/backend/crates/x.h <<<'/* local shadow */'
+  self_test_add_file c/tests/a.c <<'EOF'
+#include "backend/crates/x.h"
+EOF
+  self_test_seal
+  rm "$ST_CASE/c/tests/backend/crates/x.h"
+  self_test_run "a deleted c-lib local header does not mask a repo-root include" 1 \
+    "include edge c-lib -> rust-backend"
+
+  # A /* inside a multiline C++ raw string is literal text and opens no block comment.
+  self_test_one_file c/tests/a.cpp "a /* inside a multiline raw string does not hide an include" 1 \
+    "include edge c-lib -> rust-backend" <<'EOF'
+static const char *s = R"delim( /* still text
+more text )delim";
+#include <backend/crates/x.h>
+EOF
+  self_test_one_file c/tests/a.cpp "an include inside a multiline raw string is not read" 0 \
+    "check-boundaries: OK" <<'EOF'
+static const char *s = R"(text
+#include <backend/crates/x.h>
+)";
+int x;
+EOF
+
+  # Only a tracked iOS helper runs: an untracked copy must not change the verdict.
+  self_test_new_case ios-untracked-helper-ignored
+  self_test_add_file ios/swift-sdk/Sources/CoreShim/shim.c <<'EOF'
+#include <stdint.h>
+EOF
+  self_test_seal
+  self_test_add_file ios/swift-sdk/Scripts/check_boundaries.py <<'EOF'
+raise SystemExit(1)
+EOF
+  self_test_run "an untracked ios check_boundaries.py does not fail the gate" 0 \
+    "check-boundaries: OK"
+  git -C "$ST_CASE" add ios/swift-sdk/Scripts/check_boundaries.py
+  self_test_run "a tracked ios check_boundaries.py runs and can fail the gate" 1 \
+    "check_boundaries.py failed"
+
   self_test_lexer_cases
 
   # Inject a fatal expansion at the first fixture setup in a child shell. Bash
@@ -7501,10 +7633,13 @@ if is_tracked "$GRADLE_SETTINGS" && [ -f "$GRADLE_SETTINGS" ]; then
       for (i = 1; i <= n; i++) {
         c = substr(s, i, 1)
         if (in_block) {
-          if (c == "*" && substr(s, i + 1, 1) == "/") {
-            in_block = 0
+          if (c == "/" && substr(s, i + 1, 1) == "*") {
+            in_block++
             i++
-            out = out " "
+          } else if (c == "*" && substr(s, i + 1, 1) == "/") {
+            in_block--
+            i++
+            if (!in_block) out = out " "
           }
           continue
         }
@@ -7610,37 +7745,152 @@ sort -u -o "$TMP/gradle_literals" "$TMP/gradle_literals"
 
 # N-7: the moduleLayers map is the exact source of the :sdk:{module}:api projects the
 # settings file includes. A stray android/sdk/<unknown>/api build file does not become
-# public just because :sdk:*:* would match it.
+# public just because :sdk:*:* would match it. The scan reads the settings file with
+# Kotlin // and /* ... */ comments stripped (block comments nest, as in Kotlin), and an
+# include(...) call or a map entry may span lines, so a commented-out entry never expands
+# and a multi-line template include still does. The buffered expansion is printed only
+# when a live include(":sdk:$module:$layer") template call was seen.
 : > "$TMP/gradle_api_expanded"
-# The pattern is literal Gradle source, not a shell expansion; Gradle accepts blanks before
-# the quotation mark and before the closing parenthesis.
-# shellcheck disable=SC2016
-if is_tracked "$GRADLE_SETTINGS" && [ -f "$GRADLE_SETTINGS" ] &&
-   LC_ALL=C grep -aEq -- 'include[[:space:]]*\([[:space:]]*":sdk:\$module:\$layer"[[:space:]]*\)' "$GRADLE_SETTINGS"; then
+if is_tracked "$GRADLE_SETTINGS" && [ -f "$GRADLE_SETTINGS" ]; then
   LC_ALL=C awk '
+    function strip_comment(s,   i, n, c, nx, quote, out) {
+      out = ""
+      quote = ""
+      n = length(s)
+      if (in_raw != "") out = out "\""
+      for (i = 1; i <= n; i++) {
+        c = substr(s, i, 1)
+        if (in_block) {
+          if (c == "/" && substr(s, i + 1, 1) == "*") {
+            in_block++
+            i++
+          } else if (c == "*" && substr(s, i + 1, 1) == "/") {
+            in_block--
+            i++
+            if (!in_block) out = out " "
+          }
+          continue
+        }
+        if (in_raw != "") {
+          if ((in_raw == "\047\047\047" || (in_raw == "\"\"\"" && !(FILENAME ~ /\.kts$/))) && c == "\\") {
+            if (i < n) {
+              nx = substr(s, i + 1, 1)
+              if (nx == "\"" || nx == "\\") out = out "\\" nx
+              else out = out nx
+              i++
+            }
+            continue
+          }
+          if (substr(s, i, 3) == in_raw) {
+            if (in_raw == "\"\"\"" && (FILENAME ~ /\.kts$/)) {
+              while (substr(s, i, 4) == "\"\"\"\"") {
+                out = out "\\\""
+                i++
+              }
+            }
+            out = out "\""
+            i += 2
+            in_raw = ""
+            continue
+          }
+          if (c == "\\" || c == "\"") out = out "\\" c
+          else out = out c
+          continue
+        }
+        if (quote == "" && (substr(s, i, 3) == "\"\"\"" || substr(s, i, 3) == "\047\047\047")) {
+          in_raw = substr(s, i, 3)
+          out = out "\""
+          i += 2
+          continue
+        }
+        if (quote != "") {
+          if (c == "\\") {
+            out = out c substr(s, i + 1, 1)
+            i++
+            continue
+          }
+          if (c == quote) quote = ""
+        } else if (c == "\"" || c == "\047") {
+          quote = c
+        } else if (c == "/" && substr(s, i + 1, 1) == "/") {
+          break
+        } else if (c == "/" && substr(s, i + 1, 1) == "*") {
+          in_block = 1
+          i++
+          continue
+        }
+        out = out c
+      }
+      if (in_raw != "") out = out "\""
+      return out
+    }
     function emit_layers(text,   layer) {
       while (match(text, /"[^"]+"/)) {
         layer = substr(text, RSTART + 1, RLENGTH - 2)
-        if (layer == "api") print ":sdk:" module ":api"
+        if (layer == "api") expanded[++n_expanded] = ":sdk:" module ":api"
         text = substr(text, RSTART + RLENGTH)
       }
     }
-    BEGIN { in_map = 0; in_list = 0; module = "" }
+    BEGIN { in_block = 0; in_raw = ""; in_map = 0; want_map = 0; in_list = 0; module = ""; entry_buf = ""; in_inc = 0; depth = 0; saw = 0; n_expanded = 0 }
     {
-      line = $0
+      stripped = strip_comment($0)
+      scan = stripped
+      while (length(scan) > 0) {
+        if (!in_inc) {
+          if (match(scan, /(^|[^A-Za-z0-9_])include[[:space:]]*\(/)) {
+            in_inc = 1
+            depth = 1
+            scan = substr(scan, RSTART + RLENGTH)
+          } else {
+            break
+          }
+        }
+        q_char = ""
+        q_start = 0
+        closed_at = 0
+        for (i = 1; i <= length(scan); i++) {
+          c = substr(scan, i, 1)
+          if (q_char != "") {
+            if (c == "\\") { i++; continue }
+            if (c == q_char) {
+              if (substr(scan, q_start, i - q_start) == ":sdk:$module:$layer") saw = 1
+              q_char = ""
+            }
+          } else if (c == "\"" || c == "\047") {
+            q_char = c
+            q_start = i + 1
+          } else {
+            if (c == "(") depth++
+            else if (c == ")") {
+              depth--
+              if (depth == 0) { closed_at = i; break }
+            }
+          }
+        }
+        if (closed_at > 0) {
+          in_inc = 0
+          scan = substr(scan, closed_at + 1)
+        } else {
+          break
+        }
+      }
+      line = stripped
       if (!in_map) {
-        if (line ~ /moduleLayers/ && line ~ /mapOf[[:space:]]*\(/) in_map = 1
+        if (line ~ /moduleLayers/) want_map = 1
+        if (want_map && line ~ /mapOf[[:space:]]*\(/) { in_map = 1; want_map = 0 }
         next
       }
       if (!in_list) {
-        if (line ~ /^[[:space:]]*\)[[:space:]]*$/) { in_map = 0; next }
-        if (match(line, /"[^"]+"[[:space:]]*to[[:space:]]*listOf[[:space:]]*\(/)) {
-          q = line
+        if (entry_buf ~ /^[[:space:]]*$/ && line ~ /^[[:space:]]*\)[[:space:]]*$/) { in_map = 0; entry_buf = ""; next }
+        entry_buf = entry_buf " " line
+        if (match(entry_buf, /"[^"]+"[[:space:]]*to[[:space:]]*listOf[[:space:]]*\(/)) {
+          q = entry_buf
           sub(/^[^"]*"/, "", q)
           sub(/".*/, "", q)
           module = q
           in_list = 1
-          rest = substr(line, RSTART + RLENGTH)
+          rest = substr(entry_buf, RSTART + RLENGTH)
+          entry_buf = ""
           emit_layers(rest)
           if (rest ~ /\)/) in_list = 0
         }
@@ -7648,6 +7898,11 @@ if is_tracked "$GRADLE_SETTINGS" && [ -f "$GRADLE_SETTINGS" ] &&
       }
       emit_layers(line)
       if (line ~ /\)/) in_list = 0
+    }
+    END {
+      if (saw) {
+        for (k = 1; k <= n_expanded; k++) print expanded[k]
+      }
     }
   ' "$GRADLE_SETTINGS" | sort -u > "$TMP/gradle_api_expanded"
 fi
@@ -8084,7 +8339,10 @@ is_repo_root_include() {
 own_target_header() {
   local spelled="$1" src="$2" match
   while IFS= read -r match; do
-    [ "$(target_for_path "$match")" = "$src" ] && return 0
+    # A tracked header deleted from disk is not on any -I path for clang either.
+    if [ -f "./$match" ] && [ "$(target_for_path "$match")" = "$src" ]; then
+      return 0
+    fi
   done < <(INCLUDE_SUFFIX="/$spelled" LC_ALL=C awk '
     BEGIN { suffix = ENVIRON["INCLUDE_SUFFIX"]; n = length(suffix) }
     length($0) > n && substr($0, length($0) - n + 1) == suffix
@@ -8096,10 +8354,10 @@ own_target_header() {
 # NUL bytes are dropped first (clang ignores them, and awk and read would end the line there),
 # and a UTF-8 byte order mark may open the first line. A block comment spanning lines hides
 # the directives it contains: a line that opens inside /* ... */ is not a directive, and a
-# string literal or a // comment never opens one.
+# string literal, a C++ raw string literal or a // comment never opens one.
 c_includes() {
   LC_ALL=C tr -d '\000' < "./$1" | LC_ALL=C awk '
-    function track_comments(line,   i, n, c, q) {
+    function track_comments(line,   i, n, c, q, rpos, j, delim, ch, ok) {
       i = 1
       n = length(line)
       q = ""
@@ -8110,11 +8368,43 @@ c_includes() {
           else i++
           continue
         }
+        if (in_raw) {
+          if (substr(line, i, length(raw_close)) == raw_close) {
+            i += length(raw_close)
+            in_raw = 0
+            raw_close = ""
+          } else i++
+          continue
+        }
         if (q != "") {
           if (c == "\\") { i += 2; continue }
           if (c == q) q = ""
           i++
           continue
+        }
+        # A C++ raw string ([u8|u|U|L]R"delim( ... )delim") never opens a comment or a
+        # regular string: /*, // and " inside its body are literal text.
+        rpos = 0
+        if (c == "R" && substr(line, i + 1, 1) == "\"") rpos = i
+        else if (c == "u" && substr(line, i + 1, 3) == "8R\"") rpos = i + 2
+        else if ((c == "u" || c == "U" || c == "L") && substr(line, i + 1, 2) == "R\"") rpos = i + 1
+        if (rpos > 0 && (i == 1 || substr(line, i - 1, 1) !~ /[A-Za-z0-9_]/)) {
+          j = rpos + 2
+          delim = ""
+          ok = 1
+          while (j <= n) {
+            ch = substr(line, j, 1)
+            if (ch == "(") break
+            if (ch == " " || ch == "\t" || ch == ")" || ch == "\\" || ch == "\"") { ok = 0; break }
+            delim = delim ch
+            j++
+          }
+          if (ok && j <= n && substr(line, j, 1) == "(") {
+            in_raw = 1
+            raw_close = ")" delim "\""
+            i = j + 1
+            continue
+          }
         }
         if (c == "\"" || c == "\047") { q = c; i++; continue }
         if (c == "/" && substr(line, i + 1, 1) == "/") break
@@ -8122,13 +8412,14 @@ c_includes() {
         i++
       }
     }
-    BEGIN { in_block = 0 }
+    BEGIN { in_block = 0; in_raw = 0; raw_close = "" }
     {
       line = $0
       if (FNR == 1) sub(/^\357\273\277/, "", line)
       started_in_block = in_block
+      started_in_raw = in_raw
       track_comments(line)
-      if (started_in_block) next
+      if (started_in_block || started_in_raw) next
       if (!match(line, /^[[:space:]]*#[[:space:]]*include[[:space:]]*[<"]/)) next
       opener = substr(line, RLENGTH, 1)
       closer = (opener == "<") ? ">" : "\""
@@ -8177,9 +8468,10 @@ while IFS= read -r file; do
         case "$root_resolved" in
           "$ROOT_ABS"/*) root_rel="${root_resolved#"$ROOT_ABS"/}" ;;
         esac
-        if [ "$delim" = '"' ] && [ -n "$local_rel" ] && is_tracked "$local_rel"; then
+        if [ "$delim" = '"' ] && [ -n "$local_rel" ] && is_tracked "$local_rel" && [ -f "./$local_rel" ]; then
           # The compiler reads a quoted spelling beside the including file first. Only a
-          # tracked file counts, so an untracked shadow cannot hide a repo-root include.
+          # tracked file that still exists on disk counts, so an untracked shadow or an
+          # unstaged deletion cannot hide a repo-root include.
           resolved="$local_resolved"
           printf '%s:%s\n' "$file" "$lineno" >> "$TMP/c_local_includes"
         elif [ -n "$root_rel" ] && is_repo_root_include "$root_rel"; then
@@ -9780,7 +10072,7 @@ fi
 # is a comment only by its own language's marker: // in .swift, .c and .h (where a # line is a directive such as
 # #include), # in .toml, .py and .sh. The grep reads bytes (-a, C locale), so a NUL byte or a
 # byte that is not UTF-8 never turns a match into a silent binary-file skip.
-if [ -f "ios/swift-sdk/Scripts/check_boundaries.py" ]; then
+if [ -f "ios/swift-sdk/Scripts/check_boundaries.py" ] && is_tracked "ios/swift-sdk/Scripts/check_boundaries.py"; then
   if ! python3 ios/swift-sdk/Scripts/check_boundaries.py; then
     violation "ios/swift-sdk/Scripts/check_boundaries.py failed (swift-sdk package graph)"
   fi

@@ -94,6 +94,7 @@ rust-backend puts every DDD layer of every module in its own crate so that `Carg
 | module infrastructure | `{Project}Sdk{Module}Infrastructure` | library | none | no |
 | module api (public surface) | `{Project}Sdk{Module}Api` | library | `{Project}Sdk{Module}Api` | yes (re-exported by `{Project}Sdk`) |
 | core contracts | `{Project}SdkSharedCoreDomain` | library | none | no |
+| core application services | `{Project}SdkSharedCoreApplication` | library | none | no |
 | UniFFI adapters (anti-corruption layer) | `{Project}SdkSharedCoreInfrastructure` | library | none | no |
 | cross-module gate contracts | `{Project}SdkSharedGateDomain` | library | none | no |
 | Foundation-only adapters (`SystemClockAdapter`) | `{Project}SdkSharedCommonInfrastructure` | library | none | no |
@@ -106,7 +107,7 @@ rust-backend puts every DDD layer of every module in its own crate so that `Carg
 | logging facade | `{Project}SdkSharedObservability{Domain,Application,Infrastructure}` | library | none | no |
 | contract fakes | `{Project}SdkTesting` | library | `{Project}SdkTesting` | test-time |
 | surface fakes | `{Project}SdkTestingSurfaces` | library | `{Project}SdkTestingSurfaces` | test-time |
-| unit tests | `{Project}Sdk{Target}Tests` × 27 | test target | none | test-only |
+| unit tests | `{Project}Sdk{Target}Tests` × 30 | test target | none | test-only |
 | device-test host app | `Fixture` Xcode project | application (Xcode) | none | — |
 
 With the product's module set from the product companion §2.4 (one module without an infrastructure layer, as the companion records; the count formula below is the rule), the count is: 15 module-layer targets (16 possible layers minus that one), 10 shared DDD targets (5 core/gate/common layers and 5 capability owners: the FFI and Keychain infrastructure targets and the three Observability layers), 12 generated namespace targets, and 5 fixed targets (kernel, facade, common api, testing, testing-surfaces) = **42 library targets**; plus one Clang target and one binary target = **44 compilation targets**; plus 30 test targets = **74 SwiftPM targets**.
