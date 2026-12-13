@@ -55,7 +55,7 @@ loader = "loader: ({ context, params }) => { const loanId = parseLoanId(params.l
 search = "validateSearch parses and narrows the typed search params; a filter is an enum or a bounded string, never a free-form object."
 page = "The page component reads the loader's cache through an entity hook (useLoan, useOverdueLoans) and composes at most one feature per action."
 pending = "pendingComponent renders the shared translated skeleton; a route with no loader inherits the router default."
-error = "The router's default RouteErrorView owns loader and inline error presentation. The inline takeover view passes inline: true and a reset that refetches detail by GET even on a parse failure. A 404 from either hook replaces cached content and all loan actions. A remount keeps takeover disabled while the detail is invalidated or a GET is pending or paused."
+error = "Use RouteErrorView inline with GET-only recovery. Observe the same loan mutation across visits. Keep takeover disabled during the POST and reconciliation, including invalidated detail, pending or paused reads and refresh errors. Only an individual loan 404 replaces the detail. A list refresh error retains the loan and identifies the overdue queue."
 not_found = "A route that can receive a foreign id renders the L-138 not-found state, never a forbidden state."
 
 [route_map]
@@ -100,6 +100,7 @@ check = """
 [example]
 code = '''
 // apps/staff-console/src/routes/_authenticated/loans.$loanId.tsx
+import { useEffect, useState } from "react";
 import { createFileRoute, notFound, useLinkProps, useRouter } from "@tanstack/react-router";
 import type { ErrorComponentProps } from "@tanstack/react-router";
 import type { LoanId } from "@{project}/generated-types";
@@ -141,11 +142,16 @@ function LoanDetailContent({ loanId }: { readonly loanId: LoanId }) {
   const { tab = "conversation" } = Route.useSearch();
   const navigate = Route.useNavigate();
   const messagesLink = useLinkProps({ to: "/loans/$loanId/messages", params: { loanId } });
-  const takeOver = useTakeOverLoan();
-  // A POST 404 evicts this loan. Wait for a new visit before reading it again.
-  const loanQuery = useLoan(loanId, !takeOver.isNotFound);
-  const error = loanQuery.error ?? takeOver.error;
-  const isNotFound = loanQuery.isNotFound || takeOver.isNotFound;
+  const takeOver = useTakeOverLoan(loanId);
+  const loanQuery = useLoan(loanId);
+  const error = loanQuery.error ?? (loanQuery.isConfirmed ? null : takeOver.error);
+  const isNotFound = loanQuery.isNotFound || (!loanQuery.isConfirmed && takeOver.isNotFound);
+  // A validated read can finish here, on another observer or in the next visit's loader.
+  useEffect(() => {
+    if (takeOver.error && loanQuery.isConfirmed && !takeOver.listError) {
+      takeOver.reset();
+    }
+  }, [takeOver, loanQuery.isConfirmed]);
   useDocumentTitle(isNotFound ? "common.notFound.title" : "loan.detail.title");
 
   if (isNotFound) {
@@ -213,33 +219,53 @@ function LoanDetailContent({ loanId }: { readonly loanId: LoanId }) {
       <TakeoverButton
         loan={loan}
         pending={takeOver.isPending}
-        disabled={loan.status !== "overdue" || loanQuery.isReconciling || error !== null}
+        disabled={
+          loan.status !== "overdue" || loanQuery.isReconciling || !!error || !!takeOver.listError
+        }
         onTakeOver={takeOver.start}
       />
       {error ? (
         <InlineError
           error={error}
-          reset={() => {
-            // Only a GET can confirm the outcome of an invalid takeover response.
-            void loanQuery.refetch({ cancelRefetch: false }).then((result) => {
-              if (result.isSuccess && !result.isStale) {
-                takeOver.reset();
-              }
-            });
-          }}
+          reset={() => void loanQuery.refetch({ cancelRefetch: false })}
         />
+      ) : null}
+      {takeOver.listError ? (
+        <QueueRefreshError error={takeOver.listError} refresh={takeOver.refreshList} />
       ) : null}
     </section>
   );
 }
 
+/** A failed manual refresh supplies its own reference and retry delay. */
+function QueueRefreshError({
+  error,
+  refresh,
+}: {
+  readonly error: Error;
+  readonly refresh: () => Promise<void>;
+}) {
+  const [retryError, setRetryError] = useState<unknown>();
+  return (
+    <InlineError
+      listRefresh
+      error={retryError ?? error}
+      reset={() => void refresh().catch(setRetryError)}
+    />
+  );
+}
+
 /** Uses the configured route error view for a failed read or action on this page. */
-function InlineError({ error, reset }: ErrorComponentProps) {
+function InlineError({
+  error,
+  reset,
+  listRefresh = false,
+}: ErrorComponentProps & { readonly listRefresh?: boolean }) {
   const ErrorView = useRouter().options.defaultErrorComponent;
   if (!ErrorView) {
     throw error;
   }
-  const props = { error, reset, inline: true };
+  const props = { error, reset, inline: true, listRefresh };
   return <ErrorView {...props} />;
 }
 

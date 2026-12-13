@@ -171,6 +171,7 @@ Domain_expert: Product Owner
 Related_tickets: N/A
 */
 
+import { useEffect, useState } from "react";
 import { createFileRoute, notFound, useLinkProps, useRouter } from "@tanstack/react-router";
 import type { ErrorComponentProps } from "@tanstack/react-router";
 import type { LoanId } from "@{project}/generated-types";
@@ -248,11 +249,16 @@ function LoanHandoffContent({ loanId }: { readonly loanId: LoanId }) {
   const { tab = "conversation" } = Route.useSearch();
   const navigate = Route.useNavigate();
   const messagesLink = useLinkProps({ to: "/loans/$loanId/messages", params: { loanId } });
-  const takeOver = useTakeOverLoan();
-  // A POST 404 evicts this loan. Wait for a new visit before reading it again.
-  const loanQuery = useLoan(loanId, !takeOver.isNotFound);
-  const error = loanQuery.error ?? takeOver.error;
-  const isNotFound = loanQuery.isNotFound || takeOver.isNotFound;
+  const takeOver = useTakeOverLoan(loanId);
+  const loanQuery = useLoan(loanId);
+  const error = loanQuery.error ?? (loanQuery.isConfirmed ? null : takeOver.error);
+  const isNotFound = loanQuery.isNotFound || (!loanQuery.isConfirmed && takeOver.isNotFound);
+  // A validated read can finish here, on another observer or in the next visit's loader.
+  useEffect(() => {
+    if (takeOver.error && loanQuery.isConfirmed && !takeOver.listError) {
+      takeOver.reset();
+    }
+  }, [takeOver, loanQuery.isConfirmed]);
   useDocumentTitle(isNotFound ? "common.notFound.title" : "loan.detail.title");
 
   if (isNotFound) {
@@ -320,33 +326,53 @@ function LoanHandoffContent({ loanId }: { readonly loanId: LoanId }) {
       <TakeoverButton
         loan={loan}
         pending={takeOver.isPending}
-        disabled={loan.status !== "overdue" || loanQuery.isReconciling || error !== null}
+        disabled={
+          loan.status !== "overdue" || loanQuery.isReconciling || !!error || !!takeOver.listError
+        }
         onTakeOver={takeOver.start}
       />
       {error ? (
         <InlineError
           error={error}
-          reset={() => {
-            // Only a GET can confirm the outcome of an invalid takeover response.
-            void loanQuery.refetch({ cancelRefetch: false }).then((result) => {
-              if (result.isSuccess && !result.isStale) {
-                takeOver.reset();
-              }
-            });
-          }}
+          reset={() => void loanQuery.refetch({ cancelRefetch: false })}
         />
+      ) : null}
+      {takeOver.listError ? (
+        <QueueRefreshError error={takeOver.listError} refresh={takeOver.refreshList} />
       ) : null}
     </section>
   );
 }
 
+/** A failed manual refresh supplies its own reference and retry delay. */
+function QueueRefreshError({
+  error,
+  refresh,
+}: {
+  readonly error: Error;
+  readonly refresh: () => Promise<void>;
+}) {
+  const [retryError, setRetryError] = useState<unknown>();
+  return (
+    <InlineError
+      listRefresh
+      error={retryError ?? error}
+      reset={() => void refresh().catch(setRetryError)}
+    />
+  );
+}
+
 /** Uses the configured route error view for a failed read or action on this page. */
-function InlineError({ error, reset }: ErrorComponentProps) {
+function InlineError({
+  error,
+  reset,
+  listRefresh = false,
+}: ErrorComponentProps & { readonly listRefresh?: boolean }) {
   const ErrorView = useRouter().options.defaultErrorComponent;
   if (!ErrorView) {
     throw error;
   }
-  const props = { error, reset, inline: true };
+  const props = { error, reset, inline: true, listRefresh };
   return <ErrorView {...props} />;
 }
 
@@ -364,6 +390,7 @@ function LoanHandoffSkeleton() {
 output_example_messages = '''
 // apps/staff-console/src/routes/_authenticated/loans.$loanId_.messages.tsx
 import { createFileRoute, notFound } from "@tanstack/react-router";
+import { MAX_MESSAGE_CHARS } from "@{project}/generated-types";
 import type { LoanId } from "@{project}/generated-types";
 import { FormattedMessage } from "@{project}/i18n";
 import { NotFoundState } from "@{project}/ui";
@@ -393,7 +420,40 @@ function LoanMessagesPage() {
   return <LoanMessages key={loanId} loanId={loanId} />;
 }
 
-/** The feature validates the draft and resolves the send action only after the request settles. */
+/** Translate the validator's field errors. A delivery failure belongs to the page. */
+function renderDraftError(messageId: string | undefined) {
+  switch (messageId) {
+    case "loan.message.empty":
+      return (
+        <FormattedMessage
+          id="loan.message.empty"
+          defaultMessage="Enter a message."
+          description="Shown below the staff message field when the draft is blank."
+        />
+      );
+    case "loan.message.tooLong":
+      return (
+        <FormattedMessage
+          id="loan.message.tooLong"
+          defaultMessage="Use at most {limit, plural, one {# character} other {# characters}}."
+          description="Staff message error. The limit is the maximum number of characters."
+          values={{ limit: MAX_MESSAGE_CHARS }}
+        />
+      );
+    case "loan.message.invalidCharacters":
+      return (
+        <FormattedMessage
+          id="loan.message.invalidCharacters"
+          defaultMessage="Remove control characters from your message."
+          description="Shown when the staff message contains unsupported control characters."
+        />
+      );
+    default:
+      return null;
+  }
+}
+
+/** The feature validates each raw draft and sends only the validator's trimmed value. */
 function LoanMessages({ loanId }: { readonly loanId: LoanId }) {
   const loan = useLoan(loanId);
   const sendMessage = useSendStaffMessage(loanId);
@@ -402,6 +462,7 @@ function LoanMessages({ loanId }: { readonly loanId: LoanId }) {
   if (loan.error) {
     throw loan.error;
   }
+  const validationError = renderDraftError(sendMessage.messageId);
   return (
     <section>
       <h1>
@@ -415,8 +476,9 @@ function LoanMessages({ loanId }: { readonly loanId: LoanId }) {
         pending={sendMessage.isPending}
         disabled={loan.data === undefined}
         onSend={sendMessage.send}
+        validationError={validationError}
       />
-      {sendMessage.messageId && (
+      {!validationError && sendMessage.messageId && (
         <p role="alert">
           <FormattedMessage id={sendMessage.messageId} />
         </p>

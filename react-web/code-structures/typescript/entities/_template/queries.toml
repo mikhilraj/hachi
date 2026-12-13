@@ -318,25 +318,39 @@ export function overdueLoansQueryOptions(
 '''
 
 output_example_loan_hook = '''
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useMutationState, useQuery, useQueryClient } from "@tanstack/react-query";
 import { getApiClient, isApiError } from "@{project}/api-client";
 import type { LoanId } from "@{project}/generated-types";
 
+import { loanQueryKeys } from "./loanQueryKeys";
 import { loanQueryOptions } from "./loanQueryOptions";
 
 /** A failed refetch can leave data populated. Report a definitive 404 independently. */
-export function useLoan(loanId: LoanId, enabled = true) {
+export function useLoan(loanId: LoanId) {
   const queryClient = useQueryClient();
   const options = loanQueryOptions(getApiClient(), loanId);
-  const query = useQuery({ ...options, enabled });
-  const error = query.error;
+  // Removing a query alone does not notify its mounted observers. A later visit's
+  // loader can populate this key again only with a validated GET for this loan.
+  const [failure] = useMutationState({
+    filters: { mutationKey: loanQueryKeys.takeover(loanId), exact: true },
+    select: ({ state }) => state.error,
+  });
+  const evicted =
+    isApiError(failure) &&
+    failure.kind === "api" &&
+    failure.status === 404 &&
+    queryClient.getQueryData(options.queryKey) === undefined;
+  const query = useQuery({ ...options, enabled: !evicted });
+  const error = evicted ? failure : query.error;
+  const isNotFound = isApiError(error) && error.kind === "api" && error.status === 404;
   // An explicit invalidation survives a cancelled GET. Age alone needs no manual refresh.
   const isInvalidated =
     query.isStale && queryClient.getQueryState(options.queryKey)?.isInvalidated === true;
   return {
-    data: query.data,
+    data: isNotFound ? undefined : query.data,
     error,
-    isNotFound: isApiError(error) && error.kind === "api" && error.status === 404,
+    isNotFound,
+    isConfirmed: query.isSuccess && !isInvalidated && !isNotFound,
     isReconciling: query.fetchStatus !== "idle" || isInvalidated,
     refetch: query.refetch,
   };
@@ -505,6 +519,7 @@ export const loanQueryKeys = {
   overdue: (filters: OverdueFilters = {}) =>
     [...loanQueryKeys.lists(), "overdue", filters] as const,
   detail: (loanId: LoanId) => [...loanQueryKeys.all(), "detail", loanId] as const,
+  takeover: (loanId: LoanId) => [...loanQueryKeys.all(), "takeover", loanId] as const,
 };
 '''
 

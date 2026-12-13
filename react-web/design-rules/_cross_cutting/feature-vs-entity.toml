@@ -103,23 +103,35 @@ check = """
 [example]
 code = '''
 // feature: one mutation, in features/loan-takeover/hooks/useTakeOverLoan.ts
-export function useTakeOverLoan() {
-  return useMutation({ mutationFn: takeOverLoan, retry: false });
-}
+// useTakeOverLoan(loanId) starts and observes the mutation keyed by loanQueryKeys.takeover(loanId).
+// See features/hooks.toml for duplicate prevention and read-only error recovery.
 
 // entity: one read, in entities/loan/queries/useLoan.ts
-export function useLoan(loanId: LoanId, enabled = true) {
+export function useLoan(loanId: LoanId) {
   const queryClient = useQueryClient();
   const options = loanQueryOptions(getApiClient(), loanId);
-  const query = useQuery({ ...options, enabled });
-  const error = query.error;
+  // Removing a query alone does not notify its mounted observers. A later visit's
+  // loader can populate this key again only with a validated GET for this loan.
+  const [failure] = useMutationState({
+    filters: { mutationKey: loanQueryKeys.takeover(loanId), exact: true },
+    select: ({ state }) => state.error,
+  });
+  const evicted =
+    isApiError(failure) &&
+    failure.kind === "api" &&
+    failure.status === 404 &&
+    queryClient.getQueryData(options.queryKey) === undefined;
+  const query = useQuery({ ...options, enabled: !evicted });
+  const error = evicted ? failure : query.error;
+  const isNotFound = isApiError(error) && error.kind === "api" && error.status === 404;
   // An explicit invalidation survives a cancelled GET. Age alone needs no manual refresh.
   const isInvalidated =
     query.isStale && queryClient.getQueryState(options.queryKey)?.isInvalidated === true;
   return {
-    data: query.data,
+    data: isNotFound ? undefined : query.data,
     error,
-    isNotFound: isApiError(error) && error.kind === "api" && error.status === 404,
+    isNotFound,
+    isConfirmed: query.isSuccess && !isInvalidated && !isNotFound,
     isReconciling: query.fetchStatus !== "idle" || isInvalidated,
     refetch: query.refetch,
   };

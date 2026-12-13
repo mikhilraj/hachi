@@ -453,17 +453,14 @@ export function TakeOverSection({
 output_example_staff_message_composer = '''
 /*
 # Staff Message Composer
-The staff message composer: it renders the draft textarea with an explicit label, the send action
-and the pending and disabled states, and raises one callback with the trimmed draft. It reads no
-server state and sends no request itself. The parent container validates the draft against the
-generated message limit and runs the send mutation, so the composer stays a plain form a test can
-drive with user events.
+The staff message composer passes the raw draft to the parent's send callback, including empty
+and whitespace-only drafts. The feature hook validates the draft and sends only the accepted
+text. The composer displays a validation error beside its labelled textarea and keeps the draft
+until the send succeeds.
 
 ## Provides
-- `StaffMessageComposer`: the composer that validates a draft and sends it through the parent's
-  callback,
-- `StaffMessageComposerProps`: the pending and disabled states and the send callback of the
-  composer.
+- `StaffMessageComposer` renders the draft, its validation error and the send button.
+- `StaffMessageComposerProps` supplies the form state, validation feedback and send callback.
 
 ## Architecture Layer: features
 ## Bounded Context: loan-chat
@@ -479,25 +476,24 @@ Domain_expert: Product Owner
 Related_tickets: N/A
 */
 
-import { useState } from "react";
+import { useId, useState } from "react";
 import type { FormEvent, ReactElement } from "react";
 import { FormattedMessage } from "@{project}/i18n";
 import { Button } from "@{project}/ui";
 
 /**
  * Purpose:
- * Props accepted by `StaffMessageComposer`: the pending and disabled flags the parent derives from
- * its send mutation and the send callback that receives the trimmed draft when the staff member
- * submits the form.
+ * The parent supplies the availability flags, send callback and translated field error that
+ * `StaffMessageComposer` needs to render the form.
  *
  * Properties:
  * - `pending`: true while the parent's message mutation is in flight, which disables sending,
  * - `disabled`: true when composing is unavailable, so the field and the send control stay inert,
- * - `onSend`: the callback invoked with the trimmed message text when the user submits the form.
+ * - `onSend` receives the raw draft for validation on every submission.
+ * - `validationError` holds the translated field error for the last submitted draft.
  *
  * Invariants:
- * Holds no server state or mutation hook; the parent container validates the draft and dispatches
- * the mutation.
+ * The parent owns the mutation hook and displays any delivery failure separately.
  *
  * Created_on: 5th-Nov-2026
  * Created_by: Rusty
@@ -513,36 +509,37 @@ export interface StaffMessageComposerProps {
   readonly pending: boolean;
   /** True when composing is unavailable, so the field and the send control stay inert. */
   readonly disabled: boolean;
-  /** The callback invoked with the trimmed message text when the user submits the form. */
+  /** Validates the raw draft and resolves true only after a successful send. */
   readonly onSend: (draft: string) => Promise<boolean>;
+  /** The translated field error, if validation rejected the last submitted draft. */
+  readonly validationError?: ReactElement | null;
 }
 
 /**
  * Purpose:
  * Renders the staff reply form with a labelled textarea and a submit button, reporting `aria-busy`
- * while pending and disabling input while pending or disabled. On submit it passes the trimmed
- * draft to the parent and clears the field only after that promise resolves `true`, so the parent
- * owns validation, the send request and the error state and a failed send keeps the draft.
+ * while pending and disabling input while pending or disabled. The form passes every draft to
+ * the parent and clears the field only after the send promise resolves `true`.
  *
  * Props:
  * - `pending`: true while a send request is in flight, which disables a second submission,
  * - `disabled`: true when the composer is unavailable, so the field and the send control stay
  *   inert,
- * - `onSend`: called with `draft.trim()` when the user submits a draft that passed validation; it
- *   resolves `true` when the message was sent and `false` when it failed.
+ * - `onSend` passes the raw draft to the hook, which validates before sending.
+ * - `validationError` gives the translated reason the validator refused the draft.
  *
  * State:
- * Local transient `draft` string state only; server messages live in the entity queries, and the
- * draft is cleared only after a submit resolves `true`, so a failed send keeps the text and nothing
- * typed outlives the form or reaches browser storage.
+ * The draft and whether it changed since submission live only in this form. Edits dismiss the
+ * previous validation error. A failed send preserves the draft.
  *
  * Rendering:
  * A native `<form>` with a labelled `<textarea>` and a `<Button type="submit">`; typing re-renders
  * only this form, and the parent's message list is unaffected by every keystroke in the draft.
  *
  * Accessibility:
- * An explicit `<label htmlFor="staff-message">`, `aria-busy={pending}` on the `<form>` and keyboard
- * submit support, so the form is usable without a pointer and announces when a send is in progress.
+ * A unique id links the label to its textarea. While a field error is visible, `aria-invalid`
+ * marks the textarea and `aria-describedby` points to the alert. The form exposes `aria-busy`
+ * and supports keyboard submission.
  *
  * Motion:
  * None.
@@ -564,15 +561,20 @@ export function StaffMessageComposer({
   pending,
   disabled,
   onSend,
+  validationError = null,
 }: StaffMessageComposerProps): ReactElement {
+  const fieldId = useId();
+  const errorId = `${fieldId}-error`;
   const [draft, setDraft] = useState("");
+  const [editedSinceSubmit, setEditedSinceSubmit] = useState(false);
+  const showError = !editedSinceSubmit && validationError !== null;
   const handleSubmit = (event: FormEvent<HTMLFormElement>): void => {
     event.preventDefault();
-    const message = draft.trim();
-    if (message.length === 0) {
+    if (pending || disabled) {
       return;
     }
-    void onSend(message).then(
+    setEditedSinceSubmit(false);
+    void onSend(draft).then(
       (sent) => {
         if (sent) {
           setDraft("");
@@ -583,7 +585,7 @@ export function StaffMessageComposer({
   };
   return (
     <form aria-busy={pending} onSubmit={handleSubmit}>
-      <label htmlFor="staff-message">
+      <label htmlFor={fieldId}>
         <FormattedMessage
           id="loan.message.label"
           defaultMessage="Message"
@@ -591,11 +593,21 @@ export function StaffMessageComposer({
         />
       </label>
       <textarea
-        id="staff-message"
+        id={fieldId}
         value={draft}
         disabled={pending || disabled}
-        onChange={(event) => setDraft(event.target.value)}
+        aria-invalid={showError}
+        aria-describedby={showError ? errorId : undefined}
+        onChange={(event) => {
+          setDraft(event.target.value);
+          setEditedSinceSubmit(true);
+        }}
       />
+      {showError && (
+        <p id={errorId} role="alert">
+          {validationError}
+        </p>
+      )}
       <Button variant="primary" type="submit" disabled={pending || disabled}>
         <FormattedMessage
           id="loan.message.send"

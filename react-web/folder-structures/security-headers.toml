@@ -27,7 +27,7 @@ deploy_consumer = "the deploy step reads the record and writes the same headers 
 main_file = "security-headers.ts"
 naming = "exported const securityHeaders, exported const previewSecurityHeaders (derived from securityHeaders) and exported const cacheControl"
 test_file = "e2e/security-headers.spec.ts checks every header on every route and verifies refusal of inline scripts, eval and blob workers"
-config_file = "vite.config.ts sets preview.headers from previewSecurityHeaders and specifies preview.port. It contains no header literals."
+config_file = "vite.config.ts sets preview.headers from previewSecurityHeaders, specifies preview.port and registers the preview cache plugin. Keep the app's existing plugins and build options when merging [example].preview_config."
 
 [structure]
 creates_directory = false
@@ -36,7 +36,7 @@ file_per_entity = true
 export_shape = """
 Export securityHeaders and the derived previewSecurityHeaders as object literals ending in
 as const satisfies Readonly<Record<string, string>>. This keeps Content-Security-Policy a known
-key under noUncheckedIndexedAccess. Export cacheControl with immutable and html as const.
+key under noUncheckedIndexedAccess. Export cacheControl with hashedAsset and html as const.
 """
 
 [tokens]
@@ -69,7 +69,8 @@ future_graphics = "An app that adopts wasm-graphics adds 'wasm-unsafe-eval' if i
 
 [cache]
 assets = "Cache-Control: public, max-age=31536000, immutable for a content-hashed file (JS, CSS, font, image, wasm)"
-html = "Cache-Control: no-cache for index.html, so a deploy is seen on the next load"
+html = "Cache-Control: no-cache for index.html and every route that serves it, so a deploy is seen on the next load"
+preview = "In configurePreviewServer read the build manifest once. Only an output path with Vite's eight-character hash suffix gets cacheControl.hashedAsset. Ignore the query string and default to cacheControl.html for every other path, including SPA fallbacks. Keep Cache-Control out of preview.headers."
 wasm = "The pkg/ files are content-hashed by the build and served with the immutable policy; a non-hashed file is a finding"
 note = "A service worker is not used at launch (D21), so there is no second cache to invalidate."
 
@@ -77,8 +78,8 @@ note = "A service worker is not used at launch (D21), so there is no second cach
 path_examples = "apps/staff-console/security-headers.ts and apps/staff-console/e2e/security-headers.spec.ts"
 
 [enforcement]
-preview = "vite.config.ts reads previewSecurityHeaders into preview.headers (stripping only '; upgrade-insecure-requests' from securityHeaders for http://localhost); every other value is the production record"
-playwright = "security-headers.spec.ts requests each route without following redirects, checks every value against previewSecurityHeaders, asserts production upgrade-insecure-requests and the app's Trusted Types policy, and checks the browser refuses an inline script, eval and a blob worker"
+preview = "vite.config.ts reads previewSecurityHeaders into preview.headers and installs the cache middleware before Vite serves static files."
+playwright = "security-headers.spec.ts checks previewSecurityHeaders and cacheControl.html on each direct HTML response and cacheControl.hashedAsset on the built entry script. It asserts production upgrade-insecure-requests and the app's Trusted Types policy, and checks the browser refuses an inline script, eval and a blob worker."
 deploy = "the CI deploy step reads the same record; a header added only in the CDN console is drift"
 review = "a header literal in a test or a deploy script, a relaxed directive without a ledger row, or a missing CSP on a route is a blocking finding"
 
@@ -120,9 +121,47 @@ export const previewSecurityHeaders = {
 } as const satisfies Readonly<Record<string, string>>;
 
 export const cacheControl = {
-  immutable: "public, max-age=31536000, immutable",
+  hashedAsset: "public, max-age=31536000, immutable",
   html: "no-cache",
 } as const;
+'''
+preview_config = '''
+// apps/staff-console/vite.config.ts
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
+
+import { defineConfig } from "vite";
+
+import { cacheControl, previewSecurityHeaders } from "./security-headers";
+
+import type { Manifest, Plugin } from "vite";
+
+const previewCache: Plugin = {
+  name: "preview-cache",
+  configurePreviewServer({ config, middlewares }) {
+    const path = resolve(config.root, config.build.outDir, ".vite/manifest.json");
+    const manifest = JSON.parse(readFileSync(path, "utf8")) as Manifest;
+    const hashedPaths = new Set(
+      Object.values(manifest)
+        .flatMap(({ file, css, assets }) => [file, ...(css ?? []), ...(assets ?? [])])
+        .filter((file) => /-[\w-]{8}\.(?!html?$)\w+$/i.test(file))
+        .map((file) => config.base + encodeURI(file)),
+    );
+
+    middlewares.use((req, res, next) => {
+      const pathname = req.url?.split("?", 1)[0] ?? "";
+      const policy = hashedPaths.has(pathname) ? cacheControl.hashedAsset : cacheControl.html;
+      res.setHeader("Cache-Control", policy);
+      next();
+    });
+  },
+};
+
+export default defineConfig({
+  plugins: [previewCache],
+  build: { manifest: true },
+  preview: { headers: previewSecurityHeaders },
+});
 '''
 
 [agent_instructions]

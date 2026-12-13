@@ -39,15 +39,15 @@ visibility = "internal to the feature; a route imports it through features/{feat
 [mutation_contract]
 variables = "The variables object holds every input plus the minted Idempotency-Key and the correlation id; the key is minted in the event handler that starts the operation, not in the mutation function, so a retry and a re-render reuse it."
 mutation_fn = "mutationFn: (variables) => apiClient.request<unknown>({ path: buildPath(PATH_LOAN_HANDOFF, { loan_id: variables.loanId }), method: 'POST', body: { reason: variables.reason }, idempotencyKey: variables.idempotencyKey, correlationId: variables.correlationId }); the hook reads apiClient from getApiClient(), makes one call and has no try/catch that swallows the error."
-on_success = "Parse the takeover POST response with parseLoanResponse and check its id. Cancel older detail reads, write the validated loan with setQueryData, then await both invalidations with throwOnError: true. Report a failed refresh and retain the confirmed loan unless a 404 supersedes it."
-on_error = "The container presents the same recovery as a route error. Only a session 401 answering a request that sent a bearer triggers sign-out. On ApiError.parse(), cancel older reads and invalidate just the detail without refetching. On a 404 remove that detail. Refresh or a remount must obtain a valid loan by GET before takeover can resume."
+on_success = "Validate the loan and id, cancel older detail reads, setQueryData and await both invalidations with throwOnError: true. Keep list failures separate, even on a 404. Only a definitive individual loan POST or detail GET 404 evicts the detail."
+on_error = "Use the session mutation cache keyed by loan id to guard duplicate starts and deliver pending state and late failures to replacement observers. Use inline route recovery. Cancel older reads and invalidate just the detail without refetching after an invalid POST response. Refresh or remount must confirm the loan by GET. Only a session 401 on a request that sent a bearer triggers sign-out."
 retry = "retry: false on the mutation; api-client retries an idempotency-keyed POST on 429, 503 and network loss with the same key."
 select = "No select that reshapes an entity; the render reads the entity's query hook."
 
 [action_map]
 staff_console = [
-  "useTakeOverLoan: POST the staff takeover route and invalidate the loan and queue keys",
-  "useSendStaffMessage(loanId) returns isPending, an optional validation or failure messageId and send(draft). Validate with validateStaffMessage, POST a valid draft and append through the message query key. Resolve true on success or false to keep the draft.",
+  "useTakeOverLoan(loanId) shares the takeover state and invalidates the loan and queue keys",
+  "useSendStaffMessage(loanId) returns isPending, an optional validation or failure messageId and send(draft). Clear the previous messageId and pass every raw draft, including whitespace, to validateStaffMessage. Return false with its messageId on failure. POST only the trimmed value on success and append through the message query key. Resolve true after delivery or false to keep the draft.",
   "useSignInWithOidc: POST the ID token to the backend's staff sign-in route, then keep the returned bearer in the Session; the one-time PKCE values are handled by the OIDC redirect module",
 ]
 user_web = [
@@ -97,7 +97,13 @@ check = """
 [example]
 code = '''
 // apps/staff-console/src/features/loan-takeover/hooks/useTakeOverLoan.ts
-import { useMutation, useQueryClient } from "@tanstack/react-query";
+import {
+  isCancelledError,
+  onlineManager,
+  useMutation,
+  useMutationState,
+  useQueryClient,
+} from "@tanstack/react-query";
 import {
   ApiError,
   buildPath,
@@ -111,10 +117,34 @@ import type { CorrelationId, LoanId } from "@{project}/generated-types";
 
 import { loanQueryKeys, parseLoanResponse } from "../../../entities/loan";
 
-export function useTakeOverLoan() {
+export function useTakeOverLoan(loanId: LoanId) {
   const apiClient = getApiClient();
   const queryClient = useQueryClient();
+  const filters = { mutationKey: loanQueryKeys.takeover(loanId), exact: true };
+  const detail = { queryKey: loanQueryKeys.detail(loanId), exact: true };
+  const lists = { queryKey: loanQueryKeys.lists() };
+  const cache = queryClient.getMutationCache();
+  type Refresh = { listError: Error | null };
+  function findTakeover() {
+    return cache.find<unknown, Error, TakeOverLoanVariables, Refresh>(filters);
+  }
+
+  type Takeover = NonNullable<ReturnType<typeof findTakeover>>;
+  const [current] = useMutationState<Takeover["state"]>({ filters });
+
+  function release(variables: TakeOverLoanVariables) {
+    // A late GET may clear only the operation it reconciled.
+    const entry = findTakeover();
+    if (entry && entry.state.variables?.idempotencyKey === variables.idempotencyKey) {
+      cache.remove(entry);
+    }
+  }
+
   const mutation = useMutation({
+    mutationKey: filters.mutationKey,
+    // A replacement observer does not extend the original mutation's lifetime.
+    gcTime: Infinity,
+    onMutate: (): Refresh => ({ listError: null }),
     mutationFn: (variables: TakeOverLoanVariables) =>
       apiClient.request<unknown>({
         path: buildPath(PATH_LOAN_HANDOFF, { loan_id: variables.loanId }),
@@ -124,42 +154,57 @@ export function useTakeOverLoan() {
         idempotencyKey: variables.idempotencyKey,
       }),
     retry: false,
-    onError: async (error, { loanId }) => {
-      if (!isApiError(error)) {
-        return;
-      }
-      const detail = { queryKey: loanQueryKeys.detail(loanId), exact: true };
-      if (error.kind === "api" && error.status === 404) {
+    onError: async (error) => {
+      if (isApiError(error) && error.kind === "api" && error.status === 404) {
         queryClient.removeQueries(detail);
-      } else if (error.kind === "parse") {
+      } else if (!isApiError(error) || error.kind !== "aborted") {
         // A read started before the POST settled cannot confirm its outcome.
         await queryClient.cancelQueries(detail);
         await queryClient.invalidateQueries({ ...detail, refetchType: "none" });
       }
     },
-    onSuccess: async (response, { loanId }) => {
+    onSuccess: async (response, _variables, refresh) => {
       const loan = parseLoanResponse(response);
       if ("messageId" in loan || loan.id !== loanId) {
         throw ApiError.parse();
       }
-      const detail = loanQueryKeys.detail(loanId);
-      await queryClient.cancelQueries({ queryKey: detail, exact: true });
-      queryClient.setQueryData(detail, loan);
-      const results = await Promise.allSettled([
-        queryClient.invalidateQueries({ queryKey: detail, exact: true }, { throwOnError: true }),
-        queryClient.invalidateQueries({ queryKey: loanQueryKeys.lists() }, { throwOnError: true }),
+      await queryClient.cancelQueries(detail);
+      queryClient.setQueryData(detail.queryKey, loan);
+      const [loanRead, listRead] = await Promise.allSettled([
+        queryClient.invalidateQueries(detail, { throwOnError: true }),
+        queryClient.invalidateQueries(lists, { throwOnError: true }),
       ]);
-      for (const result of results) {
-        if (result.status === "rejected") {
-          throw result.reason;
+      // Only an individual loan failure may reach the eviction path in onError.
+      if (listRead.status === "rejected" && !isCancelledError(listRead.reason)) {
+        const error: Error = listRead.reason;
+        if (!isApiError(error) || error.kind !== "aborted") {
+          refresh.listError = error;
         }
+      }
+      if (loanRead.status === "rejected" && !isCancelledError(loanRead.reason)) {
+        throw loanRead.reason;
+      }
+    },
+    onSettled: (_data, error, variables, refresh) => {
+      if (!refresh?.listError && (!error || (isApiError(error) && error.kind === "aborted"))) {
+        release(variables);
       }
     },
   });
 
-  const error = mutation.error;
+  const error = current?.error ?? null;
+  function reset() {
+    if (current?.variables && current.status !== "pending") {
+      release(current.variables);
+    }
+  }
+
   return {
-    start(loanId: LoanId, reason?: string) {
+    start(id: LoanId, reason?: string) {
+      // Check synchronously before minting keys, including clicks before the next render.
+      if (id !== loanId || findTakeover()) {
+        return;
+      }
       mutation.mutate({
         loanId,
         idempotencyKey: newIdempotencyKey(),
@@ -167,10 +212,18 @@ export function useTakeOverLoan() {
         ...(reason === undefined ? {} : { reason }),
       });
     },
-    isPending: mutation.isPending,
+    isPending: current?.status === "pending",
     isNotFound: isApiError(error) && error.kind === "api" && error.status === 404,
     error: isApiError(error) && error.kind === "aborted" ? null : error,
-    reset: mutation.reset,
+    listError: current?.context?.listError ?? null,
+    reset,
+    async refreshList() {
+      // An inactive queue still needs a GET. A paused read cannot confirm recovery.
+      if (onlineManager.isOnline()) {
+        await queryClient.refetchQueries(lists, { cancelRefetch: false, throwOnError: true });
+        reset();
+      }
+    },
   };
 }
 
