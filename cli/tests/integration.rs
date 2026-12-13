@@ -709,6 +709,40 @@ fn closed_output_pipes_preserve_gate_and_error_exit_codes() {
     assert_eq!(error.code(), Some(2));
 }
 
+#[cfg(unix)]
+#[test]
+fn check_binds_reports_blocked_output() {
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixStream;
+
+    let tmp = TempDir::new("blocked-output");
+    let app = tmp.path().join("app");
+    write_legacy_app(&app, &[]);
+    write_file(
+        &app.join(".code-generation-config/stack/scripts/check_config.py"),
+        "import sys\nassert '--binds' in sys.argv\nsys.stdout.write('binding')\n",
+    );
+    run_git(&app, &["init", "--quiet"]);
+
+    // Keep the reader open but fill the socket so even the final flush would block.
+    let (_reader, mut writer) = UnixStream::pair().expect("socket pair");
+    writer.set_nonblocking(true).expect("nonblocking");
+    let err = loop {
+        if let Err(err) = writer.write_all(&[0; 4096]) {
+            break err;
+        }
+    };
+    assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
+    let output = hachi_cmd(&app)
+        .args(["check", "--binds", "rust-backend"])
+        .stdout(OwnedFd::from(writer))
+        .output()
+        .expect("check bindings");
+    assert_eq!(output.status.code(), Some(2));
+    let diagnostic = String::from_utf8_lossy(&output.stderr);
+    assert!(diagnostic.contains("stdout"), "{diagnostic}");
+}
+
 #[test]
 fn upgrade_notes_extractor_selects_semver_range_and_patch_to_minor() {
     let md = "\

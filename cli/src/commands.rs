@@ -3,7 +3,6 @@ use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::cache::{
     ensure_cached, pinned_commit_id, resolve_stack, resolved_from_cached, working_tree_sha256,
@@ -16,9 +15,9 @@ use sha2::{Digest, Sha256};
 
 use crate::pin::{
     CONFIG_DIR_NAME, DEFAULT_STACK_REPO, ENV_LOCAL_PATH, HachiPin, MANIFEST_FILE_NAME, Publication,
-    absolutize_path, atomic_write_in, create_manifest_in, discover_repo_root, local_path_override,
-    normalize_sha256, publish_in, read_manifest_at, read_manifest_document_at, read_text_capped,
-    redact_repo_url, stack_version_in_dir, temp_name, validate_repo_url, validate_version_ref,
+    absolutize_path, create_manifest_in, discover_repo_root, local_path_override, normalize_sha256,
+    publish_in, read_manifest_at, read_manifest_document_at, read_text_capped, redact_repo_url,
+    restore_file_in, stack_version_in_dir, temp_name, validate_repo_url, validate_version_ref,
     write_manifest_in, write_manifest_preserving_in,
 };
 
@@ -30,8 +29,6 @@ const MAX_STACK_MD_BYTES: u64 = 2 * 1024 * 1024;
 /// earlier `init` ended (for example on a termination signal, which runs no rollback) with
 /// templates that may be partial, so a later plain `init` must not preserve them silently.
 const INIT_IN_PROGRESS_FILE_NAME: &str = ".hachi-init-incomplete";
-
-static ROLLBACK_NONCE: AtomicU64 = AtomicU64::new(0);
 
 /// Default pinned tag written by `hachi init` when `--version` is not supplied.
 pub fn default_init_version() -> String {
@@ -587,7 +584,10 @@ fn remove_owned_file(
     if !candidates.iter().any(|(id, _)| *id == identity) {
         // A second interruption can leave records for both spellings. Let the
         // spelling recorded for the live file perform its own digest check.
-        if journal.previous_alias(&parent, &rel, identity)?.is_some() {
+        if journal
+            .previous_alias(&parent, &rel, identity, identity)?
+            .is_some()
+        {
             return Ok(());
         }
         return Err(refuse());
@@ -856,14 +856,21 @@ fn write_fetch_root(out: &mut dyn Write, path: &Path) -> Result<()> {
 }
 
 fn write_fetch_line(out: &mut dyn Write, bytes: &[u8]) -> Result<()> {
-    match out
-        .write_all(bytes)
-        .and_then(|()| out.write_all(b"\n"))
-        .and_then(|()| out.flush())
-    {
+    write_output(out, "stdout", |out| {
+        out.write_all(bytes)?;
+        out.write_all(b"\n")
+    })
+}
+
+fn write_output(
+    out: &mut dyn Write,
+    stream: &str,
+    write: impl FnOnce(&mut dyn Write) -> io::Result<()>,
+) -> Result<()> {
+    match write(out).and_then(|()| out.flush()) {
         Ok(()) => Ok(()),
         Err(err) if err.kind() == io::ErrorKind::BrokenPipe => Ok(()),
-        Err(err) => Err(HachiError::io("stdout", err)),
+        Err(err) => Err(HachiError::io(stream, err)),
     }
 }
 
@@ -878,8 +885,7 @@ pub fn cmd_check(
     let repo_root = discover_repo_root(repo_dir)?;
     let resolved = resolve_stack(&repo_root, offline)?;
     let out = run_check_config(&resolved, todo, all, binds, offline)?;
-    emit_gate_output(&out);
-    Ok(out.exit_code)
+    emit_gate_output(&out)
 }
 
 /// Run `repo-scripts/check_boundaries.sh` with `HACHI_STACK_ROOT`.
@@ -887,8 +893,7 @@ pub fn cmd_boundaries(repo_dir: &Path, offline: bool) -> Result<i32> {
     let repo_root = discover_repo_root(repo_dir)?;
     let resolved = resolve_stack(&repo_root, offline)?;
     let out = run_repo_script(&resolved, "boundaries", "check_boundaries.sh", &[])?;
-    emit_gate_output(&out);
-    Ok(out.exit_code)
+    emit_gate_output(&out)
 }
 
 /// Run `repo-scripts/check_module_files.sh` with `HACHI_STACK_ROOT`.
@@ -896,8 +901,7 @@ pub fn cmd_module_files(repo_dir: &Path, offline: bool) -> Result<i32> {
     let repo_root = discover_repo_root(repo_dir)?;
     let resolved = resolve_stack(&repo_root, offline)?;
     let out = run_repo_script(&resolved, "module-files", "check_module_files.sh", &[])?;
-    emit_gate_output(&out);
-    Ok(out.exit_code)
+    emit_gate_output(&out)
 }
 
 /// Run `repo-scripts/rename.sh` (with optional `--check`) and `HACHI_STACK_ROOT`.
@@ -907,8 +911,7 @@ pub fn cmd_rename(repo_dir: &Path, check: bool, offline: bool) -> Result<i32> {
     let args: &[&str] = if check { &["--check"] } else { &[] };
     let gate = if check { "rename-check" } else { "rename" };
     let out = run_repo_script(&resolved, gate, "rename.sh", args)?;
-    emit_gate_output(&out);
-    Ok(out.exit_code)
+    emit_gate_output(&out)
 }
 
 /// Upgrade `.code-generation-config/hachi.toml` to `target_version`, print upgrade notes, and run `--todo`.
@@ -1070,8 +1073,7 @@ pub fn cmd_upgrade(
     // The verified entry's lease is kept until the check has run over it.
     let resolved = resolved_from_cached(&repo_root, &new_pin, cached, Some(Arc::new(config)))?;
     let out = run_check_config(&resolved, true, false, None, offline)?;
-    emit_gate_output(&out);
-    Ok(out.exit_code)
+    emit_gate_output(&out)
 }
 
 /// The stack version `old_pin` resolved to, when it can be determined.
@@ -1114,18 +1116,18 @@ fn read_stack_md(stack: &Dir) -> Option<String> {
     .ok()
 }
 
-fn emit_gate_output(out: &GateOutput) {
-    // The gate's exit code survives a closed pipe on either stream.
-    if !out.stdout.is_empty() {
-        let _ = io::stdout().write_all(out.stdout.as_bytes());
-    }
-    let mut stderr = io::stderr();
-    if !out.stderr.is_empty() {
-        let _ = write!(stderr, "{}", out.stderr);
-    }
-    if out.stdout_truncated || out.stderr_truncated {
+fn emit_gate_output(out: &GateOutput) -> Result<i32> {
+    // Still deliver the gate's diagnostics if stdout fails.
+    let stdout = write_output(&mut io::stdout().lock(), "stdout", |stream| {
+        stream.write_all(out.stdout.as_bytes())
+    });
+    write_output(&mut io::stderr().lock(), "stderr", |stderr| {
+        stderr.write_all(out.stderr.as_bytes())?;
+        if !out.stdout_truncated && !out.stderr_truncated {
+            return Ok(());
+        }
         if !out.stderr.is_empty() && !out.stderr.ends_with('\n') {
-            let _ = writeln!(stderr);
+            writeln!(stderr)?;
         }
         let which = match (out.stdout_truncated, out.stderr_truncated) {
             (true, true) => "stdout and stderr",
@@ -1133,12 +1135,14 @@ fn emit_gate_output(out: &GateOutput) {
             (false, true) => "stderr",
             (false, false) => unreachable!(),
         };
-        let _ = writeln!(
+        writeln!(
             stderr,
             "hachi: warning: gate '{}' {which} output exceeded capture limit and was truncated",
             out.gate
-        );
-    }
+        )
+    })?;
+    stdout?;
+    Ok(out.exit_code)
 }
 
 /// One pass over a template tree.
@@ -1348,11 +1352,10 @@ fn copy_staged_template_dir(
                     let identity = crate::dir::file_identity(&file)
                         .map_err(|e| HachiError::io(&dst_path, e))?;
                     let bytes = read_exact_to_end(file, len, &dst_path)?;
-                    let alias = journal.previous_alias(dst, rel, identity)?;
                     Some(OriginalFile {
                         identity,
                         bytes,
-                        alias,
+                        alias: None,
                     })
                 } else {
                     None
@@ -1362,7 +1365,11 @@ fn copy_staged_template_dir(
                         journal.record_intent(rel, identity, sha256)
                     })?;
                 if let Some(identity) = published {
+                    let replaced = original.as_ref().map(|file| file.identity);
                     journal.record(rel, identity, sha256.clone(), original);
+                    if let Some(replaced) = replaced {
+                        journal.finish_replacement(dst, rel, replaced, identity, sha256)?;
+                    }
                 }
                 rel.pop();
                 if published.is_some() {
@@ -1424,7 +1431,7 @@ struct InitJournal {
 struct OriginalFile {
     identity: EntryIdentity,
     bytes: Vec<u8>,
-    /// The previous marker's spelling, verified while the original was still in place.
+    /// The previous marker's spelling, resolved against the replacement inode.
     alias: Option<Vec<String>>,
 }
 
@@ -1462,6 +1469,22 @@ struct JournalMarker {
     identity: EntryIdentity,
 }
 
+impl JournalMarker {
+    fn verify(&self) -> Result<()> {
+        if !file_matches(
+            &self.dir,
+            INIT_IN_PROGRESS_FILE_NAME,
+            self.identity,
+            &sha256_hex(&self.written),
+        )? {
+            return Err(HachiError::InvalidManifest(
+                "the initialization marker was changed during initialization".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 impl InitJournal {
     fn destinations(&self) -> impl Iterator<Item = (&Vec<String>, EntryIdentity)> {
         self.files
@@ -1470,11 +1493,15 @@ impl InitJournal {
             .chain(self.preserved.iter().map(|file| (&file.rel, file.identity)))
     }
 
+    /// Match ownership against the original inode, but check that the old spelling
+    /// resolves to the live entry. A separate hard link still names the old inode
+    /// after replacement, even when the original had several links.
     fn previous_alias(
         &self,
         dir: &Dir,
         rel: &[String],
-        identity: EntryIdentity,
+        original: EntryIdentity,
+        live: EntryIdentity,
     ) -> Result<Option<Vec<String>>> {
         if let Some(previous) = self
             .marker
@@ -1482,9 +1509,9 @@ impl InitJournal {
             .and_then(|marker| marker.previous.as_ref())
         {
             for entry in &previous.owned {
-                if entry.identity == identity
+                if entry.identity == original
                     && entry.rel != rel
-                    && aliases_file(&self.root, dir, &entry.rel, identity)?
+                    && aliases_file(&self.root, dir, &entry.rel, live)?
                 {
                     return Ok(Some(entry.rel.clone()));
                 }
@@ -1563,12 +1590,73 @@ impl InitJournal {
             .marker
             .as_mut()
             .expect("marker installed before copying");
+        marker.verify()?;
         marker.data.owned.push(OwnedMarkerFile {
             rel: rel.to_vec(),
             identity,
             sha256: sha256.to_string(),
         });
         (marker.written, marker.identity) = marker.data.persist(&marker.dir, true)?;
+        Ok(())
+    }
+
+    /// A forced retry must be able to retire the file even if this process stops
+    /// immediately after the rename. The marker itself is removed after we take it.
+    fn capture_file(
+        &mut self,
+        parent: &Dir,
+        rel: &[String],
+        identity: EntryIdentity,
+        sha256: &str,
+    ) -> Result<String> {
+        let (name, parent_rel) = rel.split_last().expect("journaled file path");
+        capture_entry(parent, name, |capture| {
+            if self.marker.is_some() {
+                let mut held = parent_rel.to_vec();
+                held.push(capture.to_string());
+                self.record_intent(&held, identity, sha256)?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Resolve the previous spelling while the published inode is fresh, before
+    /// another hard link can obscure the alias during rollback.
+    fn finish_replacement(
+        &mut self,
+        parent: &Dir,
+        rel: &[String],
+        replaced: EntryIdentity,
+        identity: EntryIdentity,
+        sha256: &str,
+    ) -> Result<()> {
+        let alias = self.previous_alias(parent, rel, replaced, identity)?;
+        self.files
+            .last_mut()
+            .and_then(|file| file.original.as_mut())
+            .expect("recorded replacement")
+            .alias = alias;
+
+        // A case-insensitive volume can retain the old directory entry's spelling.
+        // Reinsert the published inode at the vacant name.
+        let name = rel.last().expect("template name");
+        let mut exact = false;
+        parent.for_each_entry(&mut |entry| {
+            exact |= entry == name.as_str();
+            Ok(())
+        })?;
+        if exact {
+            return Ok(());
+        }
+        let capture = self.capture_file(parent, rel, identity, sha256)?;
+        let verified = file_matches(parent, &capture, identity, sha256);
+        restore_captured(parent, &capture, name)?;
+        if !verified? {
+            return Err(HachiError::InvalidManifest(format!(
+                "{} was replaced while correcting its spelling",
+                parent.path().join(name).display()
+            )));
+        }
         Ok(())
     }
 
@@ -1581,25 +1669,29 @@ impl InitJournal {
         rel: &[String],
         original: &OriginalFile,
     ) -> Result<()> {
-        let Some(previous) = self
+        let rel = original.alias.as_deref().unwrap_or(rel);
+        let name = rel.last().expect("original name");
+        let digest = sha256_hex(&original.bytes);
+        let index = self
             .marker
             .as_ref()
             .and_then(|marker| marker.previous.as_ref())
-        else {
-            return atomic_write_in(parent, capture, &original.bytes);
+            .and_then(|previous| {
+                previous.owned.iter().position(|entry| {
+                    entry.rel == rel
+                        && entry.identity == original.identity
+                        && entry.sha256 == digest
+                })
+            });
+        let Some(index) = index else {
+            restore_file_in(parent, capture, name, &original.bytes, Publication::Normal)?;
+            return Ok(());
         };
-        let digest = sha256_hex(&original.bytes);
-        let rel = original.alias.as_deref().unwrap_or(rel);
-        let Some(index) = previous.owned.iter().position(|entry| {
-            entry.rel == rel && entry.identity == original.identity && entry.sha256 == digest
-        }) else {
-            return atomic_write_in(parent, capture, &original.bytes);
-        };
-        let identity = publish_in(
+        let identity = restore_file_in(
             parent,
             capture,
-            &mut original.bytes.as_slice(),
-            true,
+            name,
+            &original.bytes,
             Publication::Journaled(&mut |id| self.record_intent(rel, id, &digest)),
         )?;
         if let Some(previous) = self
@@ -1618,19 +1710,10 @@ impl InitJournal {
         let Some(marker) = self.marker.take() else {
             return;
         };
-        if restore && let Some(previous) = marker.previous {
+        if restore && let Some(previous) = &marker.previous {
             // Keep the warning continuously visible, even if rollback itself is interrupted.
             let restored = (|| -> Result<()> {
-                if !file_matches(
-                    &marker.dir,
-                    INIT_IN_PROGRESS_FILE_NAME,
-                    marker.identity,
-                    &sha256_hex(&marker.written),
-                )? {
-                    return Err(HachiError::InvalidManifest(
-                        "the initialization marker was changed during rollback".into(),
-                    ));
-                }
+                marker.verify()?;
                 previous.persist(&marker.dir, true)?;
                 Ok(())
             })();
@@ -1788,7 +1871,7 @@ fn restore_removed_file(
 /// Undo one journaled file at `rel` below `root`, recording in `problems` why it was left.
 ///
 /// The entry at `rel` is first renamed, in one atomic step, to a name unique to this rollback.
-/// What is verified and then removed (or replaced by `original`) is that captured entry, never
+/// What is verified and then removed is that captured entry, never
 /// whatever a pathname happens to name after a separate content check: a file another writer
 /// put at `rel` meanwhile, even one holding the same bytes under a new identity, is put back
 /// where it was and left as it is.
@@ -1809,10 +1892,12 @@ fn roll_back_file(
             return;
         }
     };
-    let capture = match capture_entry(&parent, name) {
+    let capture = match journal.capture_file(&parent, rel, identity, sha256) {
         Ok(capture) => capture,
         Err(HachiError::Io { source, .. })
-            if original.is_none() && source.kind() == io::ErrorKind::NotFound =>
+            if original.is_none()
+                && source.kind() == io::ErrorKind::NotFound
+                && matches!(parent.kind(name), Ok(None)) =>
         {
             return;
         }
@@ -1837,37 +1922,23 @@ fn roll_back_file(
         }
         return;
     }
-    // The captured entry is exactly the file this run wrote.
-    match original {
-        None => {
-            if let Err(err) = parent.remove_file(&capture) {
-                problems.push(format!("{}: {err}", path.display()));
-            }
+    // Keep the capture unchanged until unlink, even when restoring an older file.
+    if let Some(original) = original {
+        if let Err(err) = journal.restore_original(&parent, &capture, rel, original) {
+            let _ = restore_captured(&parent, &capture, name);
+            problems.push(format!("{}: {err}", path.display()));
+            return;
         }
-        // The previous bytes are written over the captured file, which carries the replaced
-        // file's access control, and only then renamed back without replacing anything: a
-        // file another writer put at `name` meanwhile stays, with the previous contents kept
-        // at the capture path for recovery.
-        Some(original) => match journal.restore_original(&parent, &capture, rel, original) {
-            Ok(()) => {
-                let original_name = original
-                    .alias
-                    .as_ref()
-                    .and_then(|rel| rel.last())
-                    .unwrap_or(name);
-                if let Err(err) = restore_captured(&parent, &capture, original_name) {
-                    problems.push(format!(
-                        "{} was replaced by another writer while `hachi init` rolled back; its previous contents are kept at {}: {err}",
-                        path.display(),
-                        captured_path.display()
-                    ));
-                }
-            }
-            Err(err) => {
-                let _ = restore_captured(&parent, &capture, name);
-                problems.push(format!("{}: {err}", path.display()));
-            }
-        },
+        if !matches!(file_matches(&parent, &capture, identity, sha256), Ok(true)) {
+            problems.push(format!(
+                "{} changed during rollback",
+                captured_path.display()
+            ));
+            return;
+        }
+    }
+    if let Err(err) = parent.remove_file(&capture) {
+        problems.push(format!("{}: {err}", path.display()));
     }
 }
 
@@ -1878,13 +1949,14 @@ fn roll_back_file(
 /// (`Unsupported`), the capture fails and the entry is left exactly where it is: checking
 /// that the capture name is free and then renaming plainly could replace an entry another
 /// writer creates in between, which is the very outcome the capture exists to prevent.
-fn capture_entry(parent: &Dir, name: &str) -> Result<String> {
+fn capture_entry(
+    parent: &Dir,
+    name: &str,
+    mut before_rename: impl FnMut(&str) -> Result<()>,
+) -> Result<String> {
     for _ in 0..128 {
-        let capture = format!(
-            ".hachi-rollback-{}-{}",
-            std::process::id(),
-            ROLLBACK_NONCE.fetch_add(1, Ordering::Relaxed)
-        );
+        let capture = temp_name("rollback");
+        before_rename(&capture)?;
         match parent.rename_new(name, parent, &capture) {
             Ok(()) => return Ok(capture),
             Err(HachiError::Io { source, .. }) if source.kind() == io::ErrorKind::AlreadyExists => {
@@ -1929,7 +2001,7 @@ fn remove_created_dir(
             return;
         }
     };
-    let capture = match capture_entry(&parent, name) {
+    let capture = match capture_entry(&parent, name, |_| Ok(())) {
         Ok(capture) => capture,
         Err(err) => {
             problems.push(format!("{}: {err}", path.display()));
@@ -2843,6 +2915,73 @@ mod tests {
     }
 
     #[test]
+    fn interrupted_template_rollback_leaves_only_recorded_files_for_retry() {
+        let base = journal_scratch("interrupted-template-rollback");
+        let mut first = begin_copy(&base, "v1", false);
+        copy_config(&mut first, &[template("shared.toml", b"old")], false).expect("copy");
+        interrupt(first);
+
+        let mut failed = begin_copy(&base, "v2", true);
+        let layer = Dir::open(&base.join(CONFIG_DIR_NAME).join("config")).expect("layer");
+        copy_config(
+            &mut failed,
+            &[
+                template("new.toml", b"new"),
+                template("shared.toml", b"updated"),
+            ],
+            true,
+        )
+        .expect("copy");
+        // Stop before either unlink, including after restoring the previous template.
+        while let Some(file) = failed.files.pop() {
+            let capture = failed
+                .capture_file(&layer, &file.rel, file.identity, &file.sha256)
+                .expect("capture");
+            if let Some(original) = &file.original {
+                failed
+                    .restore_original(&layer, &capture, &file.rel, original)
+                    .expect("restore original");
+            }
+            let mut held = file.rel;
+            *held.last_mut().expect("template name") = capture.clone();
+            assert!(read_marker(&base).owned.iter().any(|entry| {
+                entry.rel == held && entry.identity == file.identity && entry.sha256 == file.sha256
+            }));
+            assert!(file_matches(&layer, &capture, file.identity, &file.sha256).expect("held"));
+        }
+        interrupt(failed);
+        assert_eq!(
+            fs::read(layer.path().join("shared.toml")).expect("restored"),
+            b"old"
+        );
+        assert_eq!(fs::read_dir(layer.path()).expect("layer").count(), 3);
+
+        let mut retry = begin_copy(&base, "v3", true);
+        remove_retired_owned_files(&mut retry).expect("retire all three files");
+        finish_recovery(retry);
+        assert_eq!(fs::read_dir(layer.path()).expect("layer").count(), 0);
+        fs::remove_dir_all(base).expect("cleanup");
+    }
+
+    #[test]
+    fn rollback_does_not_capture_a_template_if_its_marker_cannot_be_updated() {
+        let base = journal_scratch("blocked-rollback");
+        let mut journal = begin_copy(&base, "v1", false);
+        copy_config(&mut journal, &[template("project.toml", b"new")], false).expect("copy");
+        let cfg = base.join(CONFIG_DIR_NAME);
+        let marker = cfg.join(INIT_IN_PROGRESS_FILE_NAME);
+        fs::write(&marker, b"edited").expect("change marker");
+        assert!(!journal.roll_back().is_empty());
+        assert_eq!(fs::read(marker).expect("marker"), b"edited");
+        assert_eq!(
+            fs::read(cfg.join("config/project.toml")).expect("template"),
+            b"new"
+        );
+        assert_eq!(fs::read_dir(cfg.join("config")).expect("layer").count(), 1);
+        fs::remove_dir_all(base).expect("cleanup");
+    }
+
+    #[test]
     fn interrupted_retirement_cleanup_leaves_only_recorded_files_for_retry() {
         let base = journal_scratch("interrupted-cleanup");
         let layer = base.join(CONFIG_DIR_NAME).join("config");
@@ -2953,12 +3092,22 @@ mod tests {
 
     #[test]
     fn recovery_handles_case_only_template_renames_and_rollback() {
-        for outcome in ["commit", "rollback", "interrupt"] {
+        for outcome in ["commit", "rollback", "rollback-linked", "interrupt"] {
             let base = journal_scratch(outcome);
             let layer = base.join(CONFIG_DIR_NAME).join("config");
+            let stored_names = || {
+                fs::read_dir(&layer)
+                    .expect("layer")
+                    .map(|entry| entry.expect("template").file_name())
+                    .collect::<Vec<_>>()
+            };
             let mut first = begin_copy(&base, "v1", false);
             copy_config(&mut first, &[template("Project.toml", b"first")], false).expect("copy");
             interrupt(first);
+            let link = base.join("consumer.toml");
+            if outcome == "rollback-linked" {
+                fs::hard_link(layer.join("Project.toml"), &link).expect("extra link");
+            }
 
             let mut second = begin_copy(&base, "v2", true);
             copy_config(&mut second, &[template("project.toml", b"second")], true)
@@ -2973,11 +3122,19 @@ mod tests {
                         fs::read(layer.join("project.toml")).expect("new"),
                         b"second"
                     );
-                    assert_eq!(fs::read_dir(&layer).expect("layer").count(), 1);
+                    assert_eq!(stored_names(), ["project.toml"]);
                     fs::remove_dir_all(base).expect("cleanup");
                     continue;
                 }
+                let saved = base.join("saved.toml");
+                if outcome == "rollback-linked" {
+                    fs::hard_link(layer.join("project.toml"), &saved).expect("link to replacement");
+                }
                 assert!(second.roll_back().is_empty());
+                if outcome == "rollback-linked" {
+                    assert_eq!(fs::read(saved).expect("saved replacement"), b"second");
+                }
+                assert_eq!(stored_names(), ["Project.toml"]);
                 assert_eq!(fs::read(layer.join("Project.toml")).expect("old"), b"first");
                 let owned = read_marker(&base).owned;
                 assert_eq!(owned.len(), 1);
@@ -2990,7 +3147,10 @@ mod tests {
             let mut retry = begin_copy(&base, "v3", true);
             remove_retired_owned_files(&mut retry).expect("retire previous version");
             finish_recovery(retry);
-            assert_eq!(fs::read_dir(&layer).expect("layer").count(), 0);
+            assert!(stored_names().is_empty());
+            if outcome == "rollback-linked" {
+                assert_eq!(fs::read(link).expect("consumer link"), b"first");
+            }
             fs::remove_dir_all(base).expect("cleanup");
         }
     }

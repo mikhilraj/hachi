@@ -763,21 +763,12 @@ pub(crate) fn read_manifest_document_at(dir: &Dir, name: &str) -> Result<Option<
     let text = read_text_capped(file, len, &path, MAX_MANIFEST_BYTES)?;
     let document: toml::Table = toml::from_str(&text)
         .map_err(|err| manifest_parse_error(&path, &text, Some(&err), "TOML syntax error"))?;
-    let mut pin: HachiPin = document
-        .get("hachi")
-        .filter(|value| value.is_table())
-        .and_then(|value| value.clone().try_into().ok())
-        .ok_or_else(|| {
-            // Values no longer carry source spans. Ask the typed parser for the
-            // location only on failure, without echoing any of the source text.
-            let err = toml::from_str::<HachiManifest>(&text).err();
-            manifest_parse_error(
-                &path,
-                &text,
-                err.as_ref(),
-                &manifest_shape_problem(&document),
-            )
-        })?;
+    let mut pin = parse_pin_table(&document).map_err(|problem| {
+        // Values no longer carry source spans. Ask the typed parser for the
+        // location only on failure, without echoing any of the source text.
+        let err = toml::from_str::<HachiManifest>(&text).err();
+        manifest_parse_error(&path, &text, err.as_ref(), &problem)
+    })?;
     pin.repo = validate_repo_url(&pin.repo)?;
     pin.version = validate_version_ref(&pin.version)?;
     // A present `sha256`, even a blank one, must be a valid digest.
@@ -826,27 +817,34 @@ fn manifest_parse_error(
     ))
 }
 
-/// What is wrong with a syntactically valid manifest, described by key and TOML type only.
-fn manifest_shape_problem(document: &toml::Table) -> String {
+/// Check the TOML types before converting the table. The value deserializer can
+/// turn a TOML date or time into a string.
+fn parse_pin_table(document: &toml::Table) -> std::result::Result<HachiPin, String> {
     let Some(hachi) = document.get("hachi") else {
-        return "no [hachi] table".to_string();
+        return Err("no [hachi] table".to_string());
     };
     let Some(pin) = hachi.as_table() else {
-        return format!("`hachi` is a TOML {}, not a table", hachi.type_str());
+        return Err(format!(
+            "`hachi` is a TOML {}, not a table",
+            hachi.type_str()
+        ));
     };
     for (key, required) in [("repo", true), ("version", true), ("sha256", false)] {
         match pin.get(key) {
-            None if required => return format!("[hachi] has no `{key}`"),
-            Some(value) if !value.is_str() => {
-                return format!(
+            None if required => return Err(format!("[hachi] has no `{key}`")),
+            None | Some(toml::Value::String(_)) => {}
+            Some(value) => {
+                return Err(format!(
                     "[hachi] `{key}` is a TOML {}, not a string",
                     value.type_str()
-                );
+                ));
             }
-            _ => {}
         }
     }
-    "the [hachi] table does not match the expected shape".to_string()
+    hachi
+        .clone()
+        .try_into()
+        .map_err(|_| "the [hachi] table does not match the expected shape".to_string())
 }
 
 /// Render and atomically write the pin manifest at `path` in strict TOML 1.0, creating its
@@ -1090,23 +1088,56 @@ fn atomic_write_with(
             path.display()
         ))
     })?;
-    let stage_name = temp_name("stage");
-    let stage = dir.create_dir(&stage_name, true)?;
-    let replaced = stage_and_replace(
-        dir,
-        name,
-        &stage,
-        source,
-        original,
-        keep_access,
-        publication,
-    );
+    let (stage, stage_name, identity) =
+        stage_replacement(dir, &path, source, original, keep_access, publication)?;
+    let replaced = (|| {
+        // Checked again right before the rename, so a symlink put there meanwhile is refused.
+        if dir.kind(name)? == Some(EntryKind::Symlink) {
+            return Err(symlink_refused(&path));
+        }
+        stage.rename(STAGED_NAME, dir, name)
+    })();
     if replaced.is_err() {
         let _ = stage.remove_file(STAGED_NAME);
     }
-    // Empty after the rename, emptied above otherwise.
     let _ = dir.remove_dir(&stage_name);
-    replaced
+    replaced.map(|()| identity)
+}
+
+/// Restore a file at its vacated name with the captured template's access control.
+/// Never put consumer bytes at the holding name reserved for removal on recovery.
+pub(crate) fn restore_file_in(
+    dir: &Dir,
+    capture: &str,
+    name: &str,
+    bytes: &[u8],
+    publication: Publication<'_>,
+) -> Result<EntryIdentity> {
+    let path = dir.path().join(name);
+    let (original, _) = dir.open_file(capture)?.ok_or_else(|| {
+        HachiError::NotFound(format!(
+            "{} disappeared",
+            dir.path().join(capture).display()
+        ))
+    })?;
+    let (stage, stage_name, identity) = stage_replacement(
+        dir,
+        &path,
+        &mut &*bytes,
+        original,
+        &access::copy,
+        publication,
+    )?;
+    // Leave the private copy for manual recovery if another writer saved at this name.
+    stage.rename_new(STAGED_NAME, dir, name).map_err(|err| {
+        HachiError::StackTree(format!(
+            "could not restore {}; its previous contents are kept at {}: {err}",
+            path.display(),
+            stage.path().join(STAGED_NAME).display()
+        ))
+    })?;
+    let _ = dir.remove_dir(&stage_name);
+    Ok(identity)
 }
 
 fn symlink_refused(path: &Path) -> HachiError {
@@ -1116,43 +1147,40 @@ fn symlink_refused(path: &Path) -> HachiError {
     ))
 }
 
-/// Write what `source` holds into the private staging directory `stage`, give the staged file
-/// the access control of `original` and rename it over the entry `name` of `dir`, returning the
-/// staged file's identity as read from its descriptor before that rename publishes it.
-fn stage_and_replace(
+/// Prepare the replacement in a private directory. The caller publishes the staged
+/// inode by rename and removes the directory.
+fn stage_replacement(
     dir: &Dir,
-    name: &str,
-    stage: &Dir,
+    path: &Path,
     source: &mut dyn Read,
     original: File,
     keep_access: &dyn Fn(&File, &File) -> io::Result<()>,
     mut publication: Publication<'_>,
-) -> Result<EntryIdentity> {
-    let path = dir.path().join(name);
-    make_private(stage)?;
-    let identity = {
-        let original_file = original;
+) -> Result<(Dir, String, EntryIdentity)> {
+    let stage_name = temp_name("stage");
+    let stage = dir.create_dir(&stage_name, true)?;
+    let prepared = (|| {
+        make_private(&stage)?;
         let staged_path = stage.path().join(STAGED_NAME);
         let mut staged = stage.create_file(STAGED_NAME, true)?;
         io::copy(source, &mut staged)
             .and_then(|_| staged.flush())
             .map_err(|e| HachiError::io(&staged_path, e))?;
-        keep_access(&original_file, &staged).map_err(|err| {
+        keep_access(&original, &staged).map_err(|err| {
             HachiError::io(
-                &path,
+                path,
                 io::Error::new(err.kind(), format!("{err}; the file is left unchanged")),
             )
         })?;
         // Before publication, from the staging descriptor itself: the rename below keeps this
         // identity, so it names the file this call wrote and no later replacement of `name`.
-        publication.prepare(&staged, &staged_path)?
-    };
-    // Checked again right before the rename, so a symlink put there meanwhile is refused cleanly.
-    if dir.kind(name)? == Some(EntryKind::Symlink) {
-        return Err(symlink_refused(&path));
+        publication.prepare(&staged, &staged_path)
+    })();
+    if prepared.is_err() {
+        let _ = stage.remove_file(STAGED_NAME);
+        let _ = dir.remove_dir(&stage_name);
     }
-    stage.rename(STAGED_NAME, dir, name)?;
-    Ok(identity)
+    prepared.map(|identity| (stage, stage_name, identity))
 }
 
 /// Create the new entry `name` of `dir` with what `source` holds, never replacing, nor writing
@@ -1809,6 +1837,33 @@ mod tests {
         fs::write(&manifest, text).expect("write manifest");
         let err = read_manifest(&manifest).expect_err("integer version");
         assert!(err.to_string().contains("at line 3, column 11"), "{err}");
+        fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    #[test]
+    fn pin_fields_reject_toml_dates_and_times() {
+        let dir = scratch("pin-datetime");
+        let manifest = dir.join(MANIFEST_FILE_NAME);
+        let quoted = "[hachi]\nrepo = '12:34:56'\nversion = '2026-12-12'\ncreated = 2026-12-12\n";
+        fs::write(&manifest, quoted).expect("write manifest");
+        let pin = read_manifest(&manifest).expect("quoted strings and an unrelated date");
+        assert_eq!(pin.repo, "12:34:56");
+        assert_eq!(pin.version, "2026-12-12");
+
+        for (key, text) in [
+            ("version", quoted.replace("'2026-12-12'", "2026-12-12")),
+            ("repo", quoted.replace("'12:34:56'", "12:34:56")),
+            ("sha256", format!("{quoted}sha256 = 2026-12-12T12:34:56Z\n")),
+        ] {
+            fs::write(&manifest, text).expect("write manifest");
+            let err = read_manifest(&manifest).expect_err("unquoted date or time");
+            let message = err.to_string();
+            assert!(
+                message.contains(&format!("`{key}` is a TOML datetime")),
+                "{message}"
+            );
+            assert!(!message.contains("12:34:56"), "{message}");
+        }
         fs::remove_dir_all(&dir).expect("cleanup");
     }
 

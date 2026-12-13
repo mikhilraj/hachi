@@ -1031,10 +1031,8 @@ fn inactive_target_remediation(target: &str, scope: &ProductScope) -> String {
     }
 }
 
-/// What to change so a `_cross_target` rule binding `binds` applies to an active target. A
-/// bound target the product file already lists is inactive because of its registry entry
-/// (see [`inactive_target_remediation`]); otherwise the product activation list, or the
-/// rule's own binds, is where the fix belongs.
+/// An excluded rule with no parsed targets has malformed bindings. For cross-target
+/// rules with valid bindings, check the registry before suggesting a product change.
 fn inactive_rule_remediation(binds: &[String], scope: &ProductScope) -> String {
     for bind in binds {
         if scope.listed_targets.contains(bind) {
@@ -1072,8 +1070,8 @@ fn read_override(
 const MALFORMED_BINDS: &str =
     "malformed metadata.binds (expected a nonempty array of nonblank target names)";
 
-/// Only an absent `metadata.binds` leaves a cross-target rule unrestricted. Validate the
-/// entire array before using any entry, including for overrides and precedence notes.
+/// Validate `metadata.binds` on every rule and override. Only cross-target rules use
+/// a valid array to restrict which targets the rule applies to.
 #[derive(Clone, Copy)]
 enum RuleBindings<'a> {
     Unbound,
@@ -1083,22 +1081,23 @@ enum RuleBindings<'a> {
 
 impl<'a> RuleBindings<'a> {
     fn read(target: &str, parsed: &'a toml::Value) -> Self {
-        if target != ARBITER {
-            return Self::Unbound;
-        }
         let Some(value) = parsed.get("metadata").and_then(|meta| meta.get("binds")) else {
             return Self::Unbound;
         };
-        match value.as_array() {
-            Some(items)
-                if !items.is_empty()
-                    && items
-                        .iter()
-                        .all(|v| v.as_str().is_some_and(|s| !s.trim().is_empty())) =>
-            {
-                Self::Targets(items)
-            }
-            _ => Self::Malformed,
+        let Some(items) = value.as_array() else {
+            return Self::Malformed;
+        };
+        if items.is_empty()
+            || items
+                .iter()
+                .any(|v| v.as_str().is_none_or(|s| s.trim().is_empty()))
+        {
+            return Self::Malformed;
+        }
+        if target == ARBITER {
+            Self::Targets(items)
+        } else {
+            Self::Unbound
         }
     }
 
@@ -1145,8 +1144,7 @@ fn read_applicable_override(
     let Some(doc) = read_override(app, target, rel_under_target)? else {
         return Ok(None);
     };
-    if target == ARBITER
-        && let Ok(parsed) = toml::from_str::<toml::Value>(&doc.content)
+    if let Ok(parsed) = toml::from_str::<toml::Value>(&doc.content)
         && !RuleBindings::read(target, &parsed).applies(active_set)
     {
         return Ok(None);
@@ -1156,12 +1154,10 @@ fn read_applicable_override(
 
 /// Whether an applicable product override file exists for `rel_under_target`.
 ///
-/// Every regular file there counts, except a `_cross_target` override whose `[metadata] binds`
-/// names no active target. The file is found without being opened, so one that may not be read
-/// is found as well. A `_cross_target` override that cannot be read as text (its read permission
-/// is withheld, it is not UTF-8, it is over the per-file size cap, or its read fails) counts as
-/// applying, as an unparseable one does: what it binds is unknown, and one such file must not
-/// fail the whole listing. Any other failure to open it, such as an entry that kept being
+/// Every regular file there counts, except an override with malformed `[metadata] binds` or
+/// a `_cross_target` override binding no active target. If read permission is withheld, the
+/// file exceeds the size cap, or its contents cannot be read or parsed, its bindings are
+/// unknown and the file still counts. Any other failure to open it, such as an entry that kept being
 /// replaced while it was opened, fails the listing instead of being reported as an override.
 /// Reaching the file is checked as for every read: a symlink on its path, or the file itself
 /// being one, is still refused, and a directory on its path that cannot be opened or searched
@@ -1182,9 +1178,6 @@ fn has_applicable_override(
     if !parent.is_file(&name)? {
         return Ok(false);
     }
-    if target != ARBITER {
-        return Ok(true);
-    }
     let (file, len) = match parent.open_file(&name) {
         Ok(Some(found)) => found,
         // Replaced by something other than a regular file since it was found.
@@ -1199,7 +1192,7 @@ fn has_applicable_override(
     )
 }
 
-/// Whether a `_cross_target` override found as a regular file that then failed to open with
+/// Whether an override found as a regular file that then failed to open with
 /// `err` counts as applying: only one whose read permission is withheld does. Any other failure
 /// is no answer and is returned: an entry that kept being replaced while it was opened (its
 /// bounded retries ran out), a failed open, or a symlink swapped in since the file was found.
@@ -1553,8 +1546,7 @@ struct RuleCandidate {
     display_path: String,
     stem: String,
     meta_id: String,
-    /// The targets `[metadata] binds` names (empty when it names none), kept so an inactive
-    /// `_cross_target` rule can be reported with the fix that applies to it.
+    /// Valid cross-target bindings for diagnostics. Empty for a malformed or unbound rule.
     binds: Vec<String>,
     active_applicable: bool,
 }
@@ -1649,13 +1641,12 @@ pub fn get_rule(
         }
     };
 
-    // Enforce active-binding scoping for `_cross_target` rules too, by the same reading of
-    // `[metadata] binds` the listing uses.
+    // Recheck the chosen file's bindings using the same validation as the listing.
     let bindings = RuleBindings::read(target, &parsed);
     if !bindings.applies(&active_set) {
         let binds: Vec<String> = bindings.targets().map(ToString::to_string).collect();
         return Err(HachiError::InactiveTarget {
-            target: format!("{ARBITER}:{query_id} (binds no active target)"),
+            target: format!("{target}:{query_id} (binds no active target)"),
             active: active_targets.join(", "),
             remediation: inactive_rule_remediation(&binds, &scope),
         });
@@ -1731,8 +1722,8 @@ pub fn get_rule(
 /// the next: an exact `[metadata] rule_id`, an exact relative path (or the path a listing shows),
 /// a stripped spelling relative to the `design-rules/` directory, and finally an unambiguous file
 /// stem (an ambiguous stem fails, naming at most `MAX_LISTED_CANDIDATES` active candidates). An
-/// inactive `_cross_target` rule never shadows an active one; it is consulted only after no active
-/// candidate matched, to report that the rule exists but binds no active target.
+/// inactive or malformed rule never shadows an active one. It is consulted only after no active
+/// candidate matched, to report the problem with its bindings.
 fn select_rule(
     ctx: &QueryContext,
     target: &str,
@@ -1883,7 +1874,7 @@ fn select_rule(
         _ => {}
     }
 
-    // No active candidate matched by rule_id, path or stem. A matching inactive `_cross_target`
+    // No active candidate matched by rule_id, path or stem. A matching inactive or malformed
     // rule is reported as such, never served and never allowed to hide an active one. The
     // inactive passes follow the active ones exactly, so an exact inactive path reports its
     // own rule instead of a nested rule whose stripped spelling merely reads the same.
@@ -1909,7 +1900,7 @@ fn select_rule(
     if let Some(candidate) = inactive {
         return Err(HachiError::InactiveTarget {
             target: format!(
-                "{ARBITER}:{} (binds no active target)",
+                "{target}:{} (binds no active target)",
                 candidate.effective_id()
             ),
             active: active_set.iter().copied().collect::<Vec<_>>().join(", "),
@@ -3021,6 +3012,50 @@ mod tests {
         }
         let local = get_rule(&repo, "rust-backend", "local", true).expect("local rule");
         assert!(local.binding_cross_target_rules.is_empty());
+        fs::remove_dir_all(&base).expect("cleanup");
+    }
+
+    #[test]
+    fn malformed_local_binds_exclude_rules_and_same_path_overrides() {
+        let base = scratch("malformed-local-binds");
+        let invalid = "rust-backend/design-rules/invalid.toml";
+        let shared = "rust-backend/design-rules/shared.toml";
+        let repo = legacy_query_app(
+            &base,
+            REGISTRY,
+            ACTIVE_PRODUCT,
+            &[
+                (invalid, "[metadata]\nbinds = [\"rust-backend\", \" \"]\n"),
+                (shared, "[metadata]\nbinds = [\"graphics\"]\n"),
+            ],
+        );
+        let override_path = format!("product/overrides/{shared}");
+        write(
+            &repo.join(".code-generation-config").join(&override_path),
+            "[metadata]\nbinds = []\n",
+        );
+        let listed = list_rules(&repo, Some("rust-backend"), None, true).expect("list");
+        assert_eq!(listed.total, 1);
+        assert_eq!(listed.rules[0].path, shared);
+        assert_eq!(listed.rules[0].binds_active_targets, None);
+        assert!(!listed.rules[0].has_product_override);
+        assert_eq!(listed.warnings.len(), 2);
+        for path in [invalid, override_path.as_str()] {
+            assert!(
+                listed
+                    .warnings
+                    .iter()
+                    .any(|w| w.contains(path) && w.contains("malformed metadata.binds")),
+                "{:?}",
+                listed.warnings
+            );
+            let err = get_rule(&repo, "rust-backend", path, true).expect_err("invalid bindings");
+            let message = err.to_string();
+            assert!(message.contains("rust-backend:"), "{message}");
+            assert!(message.contains("malformed metadata.binds"), "{message}");
+        }
+        let rule = get_rule(&repo, "rust-backend", "shared", true).expect("stack rule");
+        assert!(rule.product_override.is_none());
         fs::remove_dir_all(&base).expect("cleanup");
     }
 

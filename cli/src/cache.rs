@@ -1,7 +1,7 @@
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::env;
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Seek};
@@ -130,19 +130,21 @@ pub fn is_offline(flag: bool) -> bool {
 /// where `HOME` is usually unset, then `%LOCALAPPDATA%\hachi` -> `%USERPROFILE%\.cache\hachi`.
 pub fn cache_root() -> Result<PathBuf> {
     absolutize_path(&default_cache_root(
-        |name| env::var(name).ok(),
+        |name| env::var_os(name),
         cfg!(windows),
     )?)
 }
 
 /// The cache root [`cache_root`] chooses from the environment variables `var` reads, with the
-/// Windows fallbacks when `windows`. Blank values count as unset.
-fn default_cache_root(var: impl Fn(&str) -> Option<String>, windows: bool) -> Result<PathBuf> {
+/// Windows fallbacks when `windows`. Trim UTF-8 values and preserve other paths verbatim.
+fn default_cache_root(var: impl Fn(&str) -> Option<OsString>, windows: bool) -> Result<PathBuf> {
     let set = |name: &str| {
-        var(name)
-            .map(|value| value.trim().to_string())
-            .filter(|value| !value.is_empty())
-            .map(PathBuf::from)
+        let raw = var(name)?;
+        let path = match raw.to_str() {
+            Some(text) => PathBuf::from(text.trim()),
+            None => PathBuf::from(raw),
+        };
+        (!path.as_os_str().is_empty()).then_some(path)
     };
     let found = set(ENV_CACHE_DIR)
         .or_else(|| set("XDG_CACHE_HOME").map(|xdg| xdg.join("hachi")))
@@ -2296,10 +2298,10 @@ mod tests {
 
     #[test]
     fn the_default_cache_root_falls_back_to_the_windows_profile_folders() {
-        fn env(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
-            let pairs: Vec<(String, String)> = pairs
+        fn env(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<OsString> {
+            let pairs: Vec<(String, OsString)> = pairs
                 .iter()
-                .map(|(key, value)| ((*key).to_string(), (*value).to_string()))
+                .map(|&(key, value)| (key.to_string(), OsString::from(value)))
                 .collect();
             move |name| {
                 pairs
@@ -2351,6 +2353,21 @@ mod tests {
         assert!(err.to_string().contains("HACHI_CACHE_DIR"), "{err}");
         let err = default_cache_root(env(&[("USERPROFILE", "")]), true).expect_err("blank");
         assert!(err.to_string().contains("USERPROFILE"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_cache_override_takes_precedence_over_fallbacks() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let override_dir = OsStr::from_bytes(b"/custom-\xff");
+        let var = |name: &str| match name {
+            ENV_CACHE_DIR => Some(override_dir.to_owned()),
+            "XDG_CACHE_HOME" => Some(OsString::from("/xdg")),
+            _ => None,
+        };
+        let root = default_cache_root(var, false).expect("a root");
+        assert_eq!(root.as_os_str(), override_dir);
     }
 
     #[test]
