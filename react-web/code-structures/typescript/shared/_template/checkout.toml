@@ -88,6 +88,7 @@ function parseCheckoutUrl(value: string, allowInsecureLoopback: boolean): URL {
 one_primary = true
 style = "named"
 allowed_secondary = [
+  "CheckoutHandoffTarget",
   "CheckoutHandoffProps",
 ]
 barrel = '''
@@ -103,7 +104,7 @@ blank_line_between_groups = true
 sort_within_group = true
 type_imports = "separate (verbatimModuleSyntax)"
 
-first_party = "the QrCode primitive from @{project}/ui only"
+first_party = "the QrCode primitive from @{project}/ui, and i18n's defineMessages, FormattedMessage and useIntl"
 
 relative = "the app-local useMediaQuery hook only"
 
@@ -386,8 +387,8 @@ click.
 
 ## Provides
 - `CheckoutHandoff`: the one hand-off view that opens a checkout URL or shows a payment-app QR code,
-- `CheckoutHandoffProps`: its parsed hand-off and the development loopback switch, all
-  display-ready.
+- `CheckoutHandoffTarget`: the discriminated union of the checkout-URL and payment-app targets,
+- `CheckoutHandoffProps`: the parsed target and the optional refusal callback, all display-ready.
 
 ## Architecture Layer: Shared
 ## Bounded Context: checkout
@@ -405,7 +406,7 @@ Related_tickets: N/A
 
 import { useState } from "react";
 import { QrCode } from "@{project}/ui";
-import { FormattedMessage, useIntl } from "@{project}/i18n";
+import { defineMessages, FormattedMessage, useIntl } from "@{project}/i18n";
 
 import { useMediaQuery } from "../hooks/useMediaQuery";
 import { CheckoutRefusedError } from "./CheckoutRefusedError";
@@ -445,25 +446,108 @@ function isAllowedPaymentUri(uri: string, expectedScheme: string | undefined): b
   return !FORBIDDEN_PAYMENT_SCHEMES.has(parsed.protocol) && parsed.protocol === normalized;
 }
 
+/** The view's extractable messages: the open actions, the payment rail and the QR label. */
+const checkoutMessages = defineMessages({
+  open: {
+    id: "checkout.open",
+    defaultMessage: "Open checkout",
+    description: "Button that opens the secure checkout URL in a new tab.",
+  },
+  paymentRailLabel: {
+    id: "checkout.paymentRailLabel",
+    defaultMessage: "Pay with your phone",
+    description: "Label above the payment-app URI and its QR code.",
+  },
+  scanToPay: {
+    id: "checkout.scanToPay",
+    defaultMessage: "Scan to pay",
+    description: "Accessible label of the QR code that carries the payment-app URI.",
+  },
+  openPaymentRail: {
+    id: "checkout.openPaymentRail",
+    defaultMessage: "Open payment app",
+    description: "Link on a phone that opens the payment-app URI in the installed app.",
+  },
+});
+
+/** The two refusal messages: a mismatched origin and an insecure URL. */
+const refusedMessages = defineMessages({
+  originMismatch: {
+    id: "checkout.refused.originMismatch",
+    defaultMessage: "This checkout link does not belong to the expected payment origin.",
+    description: "Refusal shown when the checkout URL's origin differs from the expected one.",
+  },
+  insecureUrl: {
+    id: "checkout.refused.insecureUrl",
+    defaultMessage: "This checkout link is not a secure https link.",
+    description: "Refusal shown when a production checkout URL is not https.",
+  },
+});
+
 /**
  * Purpose:
- * The hand-off the view can render: the backend's invariant says exactly one of a checkout URL
- * and a payment-app URI is present, and a URL always carries its expected origin.
+ * The hand-off the view can render, as a discriminated union: one variant carries an https
+ * checkout URL with its expected origin and development loopback switch, the other a payment-app
+ * URI with the product's configured hand-off scheme. A backend answer that supplies both or
+ * neither is rejected by the boundary parser before it can construct this value, so the view never
+ * has to choose between two targets or render an empty one.
  *
  * Properties:
- * - `url`: the https checkout URL, when the hand-off is a URL,
- * - `paymentUri`: the payment-app URI, when the hand-off is a payment-app intent,
- * - `paymentHandoffScheme`: the product's configured `payment_handoff_scheme` from `market.toml`,
- *   the only scheme a payment URI may use,
- * - `expectedOrigin`: the https origin that accompanies `url`, compared with the URL's own origin
- *   first,
+ * - `kind`: "url" for a checkout URL, "uri" for a payment-app intent,
+ * - `checkoutUrl`: the https checkout URL of the url variant,
+ * - `expectedOrigin`: the https origin the checkout URL must equal before it opens,
  * - `allowInsecureLoopback`: true only in a development build for a loopback checkout URL,
+ * - `paymentUri`: the payment-app URI of the uri variant,
+ * - `paymentHandoffScheme`: the product's configured `payment_handoff_scheme` from `market.toml`,
+ *   the only scheme the URI may use.
+ *
+ * Invariants:
+ * A value carries exactly one target; the url variant always carries its expected origin, and the
+ * uri variant renders only when its parsed scheme matches the configured one and is not
+ * `none://`, `javascript:`, `data:` or `vbscript:`.
+ *
+ * Created_on: 27th-Oct-2026
+ * Created_by: Rusty
+ * Updated_on: N/A
+ * Updated_by: N/A
+ * Reviewed_by: Tech Lead
+ * Review_date: N/A
+ * Domain_expert: Tech Lead
+ * Related_tickets: N/A
+ */
+export type CheckoutHandoffTarget =
+  | {
+      /** The discriminator of the checkout-URL hand-off. */
+      readonly kind: "url";
+      /** The https checkout URL opened after the exact-origin check. */
+      readonly checkoutUrl: string;
+      /** The https origin the checkout URL must equal before it opens. */
+      readonly expectedOrigin: string;
+      /** True only in a development build for a loopback checkout URL. */
+      readonly allowInsecureLoopback?: boolean;
+    }
+  | {
+      /** The discriminator of the payment-app hand-off. */
+      readonly kind: "uri";
+      /** The payment-app URI shown as text and, on a desktop pointer, as a QR code. */
+      readonly paymentUri: string;
+      /** The product's configured hand-off scheme, the only scheme the URI may use. */
+      readonly paymentHandoffScheme: string;
+    };
+
+/**
+ * Purpose:
+ * The props of the hand-off view: the parsed target, one variant or the other, and the optional
+ * refusal callback. No target field is optional, so a caller cannot supply both a URL and a
+ * payment URI or neither.
+ *
+ * Properties:
+ * - `target`: the parsed `CheckoutHandoffTarget` the view renders,
  * - `onRefused`: optional callback notified with the refusal code if `openCheckout` refuses.
  *
  * Invariants:
- * Exactly one of `url` and `paymentUri` is set; a URL without `expectedOrigin` is not rendered,
- * and `paymentUri` is rendered only when its parsed scheme matches `paymentHandoffScheme` and is
- * not `none://`, `javascript:`, `data:` or `vbscript:`.
+ * The target is a closed union; a value that carries both routes or no route is a type error and,
+ * at the untrusted-data boundary, an `ApiError.parse()` before the view is constructed.
  *
  * Created_on: 27th-Oct-2026
  * Created_by: Rusty
@@ -475,39 +559,25 @@ function isAllowedPaymentUri(uri: string, expectedScheme: string | undefined): b
  * Related_tickets: N/A
  */
 export type CheckoutHandoffProps = {
-  /** The https checkout URL, when the hand-off is a URL. */
-  readonly url?: string;
-  /** The payment-app URI, when the hand-off is a payment-app intent. */
-  readonly paymentUri?: string;
-  /** The product's configured payment hand-off scheme, the only scheme a payment URI may use. */
-  readonly paymentHandoffScheme?: string;
-  /** The https origin that accompanies `url`, compared with the URL's own origin first. */
-  readonly expectedOrigin?: string;
-  /** True only in a development build for a loopback checkout URL. */
-  readonly allowInsecureLoopback?: boolean;
+  /** The parsed hand-off target, exactly one of the URL and payment-app variants. */
+  readonly target: CheckoutHandoffTarget;
   /** Optional callback notified with the refusal code if `openCheckout` refuses. */
   readonly onRefused?: (code: CheckoutRefusedError["code"]) => void;
 };
 
 /**
  * Purpose:
- * Renders a checkout URL as a translated button, or a payment-app URI as its text plus a QR code
- * on a desktop pointer, so a phone can scan and pay; it opens a URL only through `openCheckout`,
- * catches `CheckoutRefusedError` to render an accessible refusal alert, and validates `paymentUri`
- * against `paymentHandoffScheme` before rendering a link or QR code.
+ * Renders the url variant as a translated button that opens the checkout URL through
+ * `openCheckout` after the origin check, or the uri variant as its text plus a QR code on a
+ * desktop pointer so a phone can scan and pay. A refused URL renders an accessible refusal alert,
+ * and the URI renders only when its scheme is the configured one.
  *
  * Props:
- * - `url`: the https checkout URL, when present, opened only after its origin check passes,
- * - `paymentUri`: the payment-app URI, when present, rendered only when its scheme is the
- *   configured one,
- * - `paymentHandoffScheme`: the configured product scheme from `market.toml` that a payment URI
- *   must use,
- * - `expectedOrigin`: the URL's expected origin, compared with the URL's own origin before
- *   navigation,
- * - `allowInsecureLoopback`: the development-only loopback switch, false in every production build
- *   of the app,
+ * - `target`: the parsed hand-off target; the url variant carries `checkoutUrl`,
+ *   `expectedOrigin` and the optional development loopback switch, and the uri variant carries
+ *   `paymentUri` and the configured `paymentHandoffScheme`,
  * - `onRefused`: the optional callback notified when `openCheckout` raises `CheckoutRefusedError`
- *   for the hand-off.
+ *   for the url variant.
  *
  * State:
  * Local transient `refusedCode` state cleared before each attempt plus the pointer media query; no
@@ -540,24 +610,21 @@ export type CheckoutHandoffProps = {
  * Domain_expert: Tech Lead
  * Related_tickets: N/A
  */
-export function CheckoutHandoff({
-  url,
-  paymentUri,
-  paymentHandoffScheme,
-  expectedOrigin,
-  allowInsecureLoopback = false,
-  onRefused,
-}: CheckoutHandoffProps) {
+export function CheckoutHandoff({ target, onRefused }: CheckoutHandoffProps) {
   const intl = useIntl();
   const isDesktop = useMediaQuery(DESKTOP_POINTER_QUERY);
   const [refusedCode, setRefusedCode] = useState<CheckoutRefusedError["code"] | undefined>(
     undefined,
   );
-  if (url !== undefined && expectedOrigin !== undefined) {
+  if (target.kind === "url") {
     const handleOpen = (): void => {
       try {
         setRefusedCode(undefined);
-        openCheckout(url, expectedOrigin, allowInsecureLoopback);
+        openCheckout(
+          target.checkoutUrl,
+          target.expectedOrigin,
+          target.allowInsecureLoopback ?? false,
+        );
       } catch (error: unknown) {
         if (error instanceof CheckoutRefusedError) {
           setRefusedCode(error.code);
@@ -570,36 +637,39 @@ export function CheckoutHandoff({
     return (
       <div className="ui-checkout-action">
         <button type="button" className="ui-checkout-open" onClick={handleOpen}>
-          <FormattedMessage id="checkout.open" />
+          <FormattedMessage {...checkoutMessages.open} />
         </button>
         {refusedCode === undefined ? null : (
           <p role="alert">
             <FormattedMessage
-              id={
-                refusedCode === "ORIGIN_MISMATCH"
-                  ? "checkout.refused.originMismatch"
-                  : "checkout.refused.insecureUrl"
-              }
+              {...(refusedCode === "ORIGIN_MISMATCH"
+                ? refusedMessages.originMismatch
+                : refusedMessages.insecureUrl)}
             />
           </p>
         )}
       </div>
     );
   }
-  if (paymentUri === undefined || !isAllowedPaymentUri(paymentUri, paymentHandoffScheme)) {
+  if (!isAllowedPaymentUri(target.paymentUri, target.paymentHandoffScheme)) {
     return null;
   }
   return (
     <div className="ui-checkout-payment-rail">
-      <p><FormattedMessage id="checkout.paymentRailLabel" /></p>
+      <p>
+        <FormattedMessage {...checkoutMessages.paymentRailLabel} />
+      </p>
       {isDesktop ? (
-        <QrCode value={paymentUri} label={intl.formatMessage({ id: "checkout.scanToPay" })} />
+        <QrCode
+          value={target.paymentUri}
+          label={intl.formatMessage(checkoutMessages.scanToPay)}
+        />
       ) : (
-        <a className="ui-checkout-open" href={paymentUri} rel="noreferrer">
-          <FormattedMessage id="checkout.openPaymentRail" />
+        <a className="ui-checkout-open" href={target.paymentUri} rel="noreferrer">
+          <FormattedMessage {...checkoutMessages.openPaymentRail} />
         </a>
       )}
-      <code className="ui-checkout-uri">{paymentUri}</code>
+      <code className="ui-checkout-uri">{target.paymentUri}</code>
     </div>
   );
 }

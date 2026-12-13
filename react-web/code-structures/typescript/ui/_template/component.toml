@@ -537,8 +537,10 @@ trapping and keyboard dismissal come from Radix and the token classes from this 
 therefore never imports Radix itself, and replacing the dialog library touches this file alone.
 
 ## Provides
-- `Dialog`: the dialog primitive over Radix that traps focus and restores it on close,
-- `DialogProps`: its controlled visibility, title and content props, owned by the calling component.
+- `Dialog`: the dialog primitive over Radix that traps focus and restores it on close, to the
+  opening control when the caller passes its ref,
+- `DialogProps`: its controlled visibility, title, content and focus-return props, owned by the
+  calling component.
 
 ## Architecture Layer: Design System (ui)
 ## Bounded Context: ui
@@ -555,7 +557,7 @@ Related_tickets: N/A
 */
 
 import * as DialogPrimitive from "@radix-ui/react-dialog";
-import type { ReactElement, ReactNode } from "react";
+import type { ReactElement, ReactNode, RefObject } from "react";
 
 /**
  * Purpose:
@@ -568,11 +570,14 @@ import type { ReactElement, ReactNode } from "react";
  * - `onOpenChange`: callback invoked when Radix requests an open-state change (e.g. Escape),
  * - `title`: the translated dialog heading node, also the dialog's accessible name for screen
  *   readers,
+ * - `returnFocusRef`: the opening control's ref, focused again when a controlled dialog closes,
+ * - `onCloseAutoFocus`: a Radix close-auto-focus hook for a caller that moves focus itself,
  * - `children`: the dialog body and actions, rendered inside the focus-trapped modal content.
  *
  * Invariants:
- * No Radix type appears in this interface; every dialog carries an accessible title, and the open
- * state always lives with the caller.
+ * No Radix type appears in this interface; every dialog carries an accessible title, the open
+ * state always lives with the caller, and a controlled dialog opened without a Radix Trigger
+ * passes the opening control's ref so keyboard dismissal returns focus to it.
  *
  * Created_on: 5th-Nov-2026
  * Created_by: Rusty
@@ -590,6 +595,10 @@ export interface DialogProps {
   readonly onOpenChange: (open: boolean) => void;
   /** The translated dialog heading node, also the dialog's accessible name for screen readers. */
   readonly title: ReactNode;
+  /** The opening control, focused again when a controlled dialog without a Radix Trigger closes. */
+  readonly returnFocusRef?: RefObject<HTMLElement | null>;
+  /** A Radix close-auto-focus hook for a caller that prevents the default and moves focus itself. */
+  readonly onCloseAutoFocus?: (event: Event) => void;
   /** The dialog body and actions, rendered inside the focus-trapped modal content. */
   readonly children: ReactNode;
 }
@@ -606,6 +615,10 @@ export interface DialogProps {
  *   click,
  * - `title`: the translated accessible heading, which also names the dialog for assistive
  *   technology,
+ * - `returnFocusRef`: the opening control, focused when the dialog closes so keyboard dismissal
+ *   never drops focus to the document body,
+ * - `onCloseAutoFocus`: an optional Radix close-auto-focus hook the caller uses to prevent the
+ *   default and move focus itself,
  * - `children`: the modal body content, rendered inside the focus-trapped dialog surface.
  *
  * State:
@@ -618,9 +631,11 @@ export interface DialogProps {
  * clip or hide it.
  *
  * Accessibility:
- * Focus trap, Escape dismissal, `aria-modal` and `aria-labelledby` are provided by Radix Dialog;
- * focus returns to the element that opened the dialog when it closes, and the title is announced as
- * the dialog's name.
+ * Focus trap, Escape dismissal, `aria-modal` and `aria-labelledby` are provided by Radix Dialog.
+ * A dialog opened from a Radix Trigger returns focus to it; a controlled dialog opened from an
+ * ordinary button passes that button's `returnFocusRef`, and `onCloseAutoFocus` focuses it unless
+ * the caller prevents the event, so keyboard dismissal always returns focus to the opening
+ * control. The title is announced as the dialog's name.
  *
  * Motion:
  * A token-driven overlay fade that is disabled under `prefers-reduced-motion`; the panel itself
@@ -639,12 +654,31 @@ export interface DialogProps {
  * Domain_expert: Design Lead
  * Related_tickets: N/A
  */
-export function Dialog({ open, onOpenChange, title, children }: DialogProps): ReactElement {
+export function Dialog({
+  open,
+  onOpenChange,
+  title,
+  returnFocusRef,
+  onCloseAutoFocus,
+  children,
+}: DialogProps): ReactElement {
+  const handleCloseAutoFocus = (event: Event): void => {
+    onCloseAutoFocus?.(event);
+    const target = returnFocusRef?.current;
+    if (event.defaultPrevented || target === null || target === undefined) {
+      return;
+    }
+    event.preventDefault();
+    target.focus();
+  };
   return (
     <DialogPrimitive.Root open={open} onOpenChange={onOpenChange}>
       <DialogPrimitive.Portal>
         <DialogPrimitive.Overlay className="fixed inset-0 z-overlay bg-overlay" />
-        <DialogPrimitive.Content className="fixed z-modal rounded-lg bg-surface p-6">
+        <DialogPrimitive.Content
+          className="fixed z-modal rounded-lg bg-surface p-6"
+          onCloseAutoFocus={handleCloseAutoFocus}
+        >
           <DialogPrimitive.Title className="text-lg font-medium">{title}</DialogPrimitive.Title>
           {children}
         </DialogPrimitive.Content>
@@ -680,9 +714,18 @@ Domain_expert: Design Lead
 Related_tickets: N/A
 */
 
+import { useEffect, useState } from "react";
 import type { ReactElement, ReactNode } from "react";
+import { FormattedMessage } from "@{project}/i18n";
 
 import { Button } from "../Button/Button";
+
+/**
+ * The longest delay one timer can carry, 2_147_483_647 ms - a longer Retry-After keeps the retry
+ * button disabled for this long rather than overflowing into an immediate enable.
+ * Used by: ErrorState's retryAfterMs effect
+ */
+const MAX_TIMER_DELAY_MS = 2_147_483_647;
 
 /**
  * Purpose:
@@ -697,11 +740,14 @@ import { Button } from "../Button/Button";
  *   find them,
  * - `retryLabel`: the optional translated label for the single retry button of the error view,
  * - `onRetry`: an optional retry callback, rendered only together with `retryLabel` as the one
- *   action.
+ *   action,
+ * - `retryAfterMs`: the minimum wait the server asked for before a manual retry may be pressed,
+ *   set from a 429's `Retry-After`; the button is disabled until it elapses.
  *
  * Invariants:
  * Never accepts a raw server error message or stack trace; retry button renders only when both
- * `retryLabel` and `onRetry` are provided.
+ * `retryLabel` and `onRetry` are provided, and stays disabled while a `retryAfterMs` wait is
+ * still running, so the view never invites an early request the server would refuse.
  *
  * Created_on: 5th-Nov-2026
  * Created_by: Rusty
@@ -723,6 +769,8 @@ export interface ErrorStateProps {
   readonly retryLabel?: ReactNode;
   /** An optional retry callback, rendered only together with `retryLabel` as the one action. */
   readonly onRetry?: () => void;
+  /** The server's minimum wait before a manual retry, from a 429's Retry-After. */
+  readonly retryAfterMs?: number;
 }
 
 /**
@@ -738,11 +786,14 @@ export interface ErrorStateProps {
  * - `referenceId`: the optional correlation id shown for an API error so support can trace it,
  * - `retryLabel`: the optional retry button text, translated by the caller and paired with
  *   `onRetry`,
- * - `onRetry`: an optional retry handler, shown as the one action only together with its label.
+ * - `onRetry`: an optional retry handler, shown as the one action only together with its label,
+ * - `retryAfterMs`: the optional server wait that keeps the retry button disabled until it
+ *   elapses.
  *
  * State:
- * The caller owns the error details and the retry action; the view itself holds no state and runs
- * no effect, so it re-renders only when the error changes.
+ * The caller owns the error details and the retry action; the view keeps one local `retryReady`
+ * flag and an effect's timer only while a `retryAfterMs` wait runs, so a 429's retry control
+ * enables exactly when the server's minimum wait is over.
  *
  * Rendering:
  * Single `<section role="alert">` with a conditional reference id and a conditional retry button;
@@ -758,7 +809,8 @@ export interface ErrorStateProps {
  * None.
  *
  * Strings & Tokens:
- * All visible strings are passed as translated React nodes; token classes only.
+ * All visible strings are passed as translated React nodes except the reference-id label, which is
+ * packages/i18n's `common.referenceId` message; token classes only.
  *
  * Created_on: 5th-Nov-2026
  * Created_by: Rusty
@@ -775,14 +827,34 @@ export function ErrorState({
   referenceId,
   retryLabel,
   onRetry,
+  retryAfterMs,
 }: ErrorStateProps): ReactElement {
+  const [retryReady, setRetryReady] = useState(retryAfterMs === undefined);
+  useEffect(() => {
+    if (retryAfterMs === undefined) {
+      setRetryReady(true);
+      return;
+    }
+    setRetryReady(false);
+    const timer = setTimeout(
+      () => setRetryReady(true),
+      Math.min(retryAfterMs, MAX_TIMER_DELAY_MS),
+    );
+    return () => clearTimeout(timer);
+  }, [retryAfterMs]);
   return (
     <section role="alert">
       <h2>{title}</h2>
       <p>{message}</p>
-      {referenceId === undefined ? null : <p>{referenceId}</p>}
+      {referenceId === undefined ? null : (
+        <p>
+          <FormattedMessage id="common.referenceId" /> {referenceId}
+        </p>
+      )}
       {onRetry !== undefined && retryLabel !== undefined ? (
-        <Button onClick={onRetry}>{retryLabel}</Button>
+        <Button onClick={onRetry} disabled={!retryReady}>
+          {retryLabel}
+        </Button>
       ) : null}
     </section>
   );

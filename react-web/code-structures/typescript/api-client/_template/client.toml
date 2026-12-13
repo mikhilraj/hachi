@@ -91,7 +91,10 @@ export type ApiResult<T> = Promise<T>;
 export type ApiTransport = {
   readonly listLoans: (request: Record<string, unknown>) => ApiResult<unknown>;
   readonly decideApproval: (request: Record<string, unknown>) => ApiResult<unknown>;
-  readonly onEvent: (handler: (event: unknown) => void) => Promise<() => void>;
+  readonly onEvent: (
+    handler: (event: unknown) => void,
+    options?: { readonly onError?: (error: ApiError) => void },
+  ) => Promise<() => void>;
   readonly setTrayLabels?: (request: Readonly<Record<string, string>>) => ApiResult<void>;
 };
 
@@ -178,8 +181,11 @@ export class ApiClient implements ApiTransport {
     return this.requireTransport().decideApproval(request);
   }
 
-  public onEvent(handler: (event: unknown) => void): Promise<() => void> {
-    return this.requireTransport().onEvent(handler);
+  public onEvent(
+    handler: (event: unknown) => void,
+    options?: { readonly onError?: (error: ApiError) => void },
+  ): Promise<() => void> {
+    return this.requireTransport().onEvent(handler, options);
   }
 
   public setTrayLabels(request: Readonly<Record<string, string>>): ApiResult<void> {
@@ -800,7 +806,9 @@ export type ApiResult<T> = Promise<T>;
  * - `listLoans`: sends one list operation through the transport and resolves its generated result
  *   unchanged,
  * - `decideApproval`: sends one approval decision operation and resolves its generated result,
- * - `onEvent`: subscribes one handler to the event channel and resolves the unsubscribe function,
+ * - `onEvent`: subscribes one handler to the event channel, reports a reader failure or an
+ *   unexpected end of the stream to the optional `onError` callback, and resolves the unsubscribe
+ *   function,
  * - `setTrayLabels`: the optional desktop-only command that updates the native tray menu's
  *   translated labels.
  *
@@ -825,7 +833,10 @@ export type ApiTransport = {
   /** Sends one approval decision operation and resolves its generated result. */
   readonly decideApproval: (request: Record<string, unknown>) => ApiResult<unknown>;
   /** Subscribes one handler to the event channel and resolves the unsubscribe function. */
-  readonly onEvent: (handler: (event: unknown) => void) => Promise<() => void>;
+  readonly onEvent: (
+    handler: (event: unknown) => void,
+    options?: { readonly onError?: (error: ApiError) => void },
+  ) => Promise<() => void>;
   /** The optional desktop-only command that updates the native tray menu's translated labels. */
   readonly setTrayLabels?: (request: Readonly<Record<string, string>>) => ApiResult<void>;
 };
@@ -1180,17 +1191,20 @@ export class ApiClient implements ApiTransport {
   /**
    * Purpose:
    * Asks the configured operation transport to subscribe the supplied handler to backend events.
-   * The client forwards the handler and returns the transport's cleanup callback so the caller can
-   * release the subscription when it is finished.
+   * The client forwards the handler and the optional error callback, and returns the transport's
+   * cleanup callback so the caller can release the subscription when it is finished.
    *
    * Parameters:
-   * - `handler` (`(event: unknown) => void`): the callback to invoke for each received event.
+   * - `handler` (`(event: unknown) => void`): the callback to invoke for each received event,
+   * - `options` (optional): `onError` receives a reader failure or an unexpected end of the
+   *   stream, so the subscriber owns the reconnect and unavailable presentation.
    *
    * Returns:
    * A promise of the transport's cleanup callback for this subscription.
    *
    * Errors:
-   * Throws `TypeError` without a configured transport and propagates errors from the transport.
+   * Throws `TypeError` without a configured transport and propagates errors from the transport;
+   * a failure after the subscription opened reaches `options.onError` instead of ending silently.
    *
    * Side Effects:
    * Registers the handler through the transport and may open an event stream.
@@ -1210,8 +1224,11 @@ export class ApiClient implements ApiTransport {
    * Domain_expert: Tech Lead
    * Related_tickets: N/A
    */
-  public onEvent(handler: (event: unknown) => void): Promise<() => void> {
-    return this.requireTransport().onEvent(handler);
+  public onEvent(
+    handler: (event: unknown) => void,
+    options?: { readonly onError?: (error: ApiError) => void },
+  ): Promise<() => void> {
+    return this.requireTransport().onEvent(handler, options);
   }
 
   /**
@@ -1878,6 +1895,7 @@ Related_tickets: N/A
 // packages/api-client/src/client/FetchTransport.ts
 import { PATH_APPROVALS, PATH_EVENTS, PATH_LOANS } from "@{project}/generated-types";
 
+import { ApiError } from "../errors/ApiError";
 import { newCorrelationId } from "../ids/newCorrelationId";
 import { buildPath } from "../paths/buildPath";
 import { readEventStream } from "../sse/readEventStream";
@@ -2044,14 +2062,18 @@ export class FetchTransport implements ApiTransport {
    *
    * Parameters:
    * - `handler` (`(event: unknown) => void`): the callback for each server-sent event read from the
-   *   stream.
+   *   stream,
+   * - `options` (optional): `onError` receives the `ApiError` of a reader failure, or
+   *   `ApiError.network()` for an unexpected end of the stream that was not aborted.
    *
    * Returns:
    * A promise of a cleanup callback that aborts the subscription.
    *
    * Errors:
    * Rejects if opening the stream fails, with `ApiError.aborted()` when the generation ended while
-   * it opened. An error during background reading or handler execution ends the reader.
+   * it opened. A failure after it opened, and an end of the body before the subscription was
+   * aborted, reaches `options.onError` or, without it, ends the reader; it never terminates
+   * silently.
    *
    * Side Effects:
    * Opens a fetch stream and invokes the handler as events arrive.
@@ -2071,7 +2093,10 @@ export class FetchTransport implements ApiTransport {
    * Domain_expert: Tech Lead
    * Related_tickets: N/A
    */
-  public async onEvent(handler: (event: unknown) => void): Promise<() => void> {
+  public async onEvent(
+    handler: (event: unknown) => void,
+    options?: { readonly onError?: (error: ApiError) => void },
+  ): Promise<() => void> {
     const controller = new AbortController();
     const signal = AbortSignal.any([controller.signal, this.client.generationSignal]);
     const response = await this.client.openStream({
@@ -2080,7 +2105,9 @@ export class FetchTransport implements ApiTransport {
       correlationId: newCorrelationId(),
       signal,
     });
-    if (response.body !== null) {
+    if (response.body === null) {
+      options?.onError?.(ApiError.network());
+    } else {
       const streamBody = response.body;
       void (async () => {
         try {
@@ -2090,8 +2117,14 @@ export class FetchTransport implements ApiTransport {
             }
             handler(event);
           }
-        } catch {
-          // Stream termination is surfaced to callers through AbortController / session handlers.
+          if (!signal.aborted) {
+            options?.onError?.(ApiError.network());
+          }
+        } catch (error: unknown) {
+          if (signal.aborted) {
+            return;
+          }
+          options?.onError?.(error instanceof ApiError ? error : ApiError.network());
         }
       })();
     }
@@ -2174,6 +2207,8 @@ check = '''
    or expiry aborts its fetch, body read and retry wait and drops a late answer uncalled?
 ✅ Does FetchTransport.onEvent capture generationSignal once and link it to its signal for the
    connect, the read and every delivery, so no buffered event follows a session change?
+✅ Does a reader failure or an unexpected end of the body reach the optional onError callback
+   instead of ending the subscription silently?
 ✅ Is the origin checked before the bearer is attached?
 ✅ Does onUnauthorized run once only for a 401 UNAUTHENTICATED or TOKEN_EXPIRED to a request that
    sent the bearer of a signed-in session, before the throw, and never for a refused sign-in call?

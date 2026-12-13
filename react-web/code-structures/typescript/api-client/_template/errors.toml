@@ -567,10 +567,22 @@ import { ApiError } from "./ApiError";
 const RETRY_AFTER_HEADER = "Retry-After";
 
 /**
- * The validation status, 400 - the only status whose envelope details are field text.
- * Used by: detailsOf, which keeps the details for this status only
+ * The validation code, VALIDATION_FAILED - the only answer whose envelope details are field text.
+ * Used by: detailsOf, which keeps the details for this code only
  */
-const VALIDATION_STATUS = 400;
+const VALIDATION_FAILED_CODE = "VALIDATION_FAILED";
+
+/**
+ * Pure ASCII digits - the only Retry-After form the client accepts, never a sign or a unit.
+ * Used by: retryAfterMs, which refuses any other spelling
+ */
+const RETRY_AFTER_DIGITS = /^\d+$/u;
+
+/**
+ * The largest whole-seconds wait whose millisecond product is a safe integer, 9_007_199_254_740.
+ * Used by: retryAfterMs, which refuses a larger Retry-After instead of overflowing
+ */
+const MAX_RETRY_AFTER_SECONDS = Math.floor(Number.MAX_SAFE_INTEGER / 1_000);
 
 /**
  * The code for one outside the registry, "UNKNOWN" - a newer code never shows raw.
@@ -614,9 +626,9 @@ function codeOf(body: unknown): ErrorCode | "UNKNOWN" {
   return UNKNOWN_CODE;
 }
 
-/** Returns the string details of a 400 answer and drops non-string entries and other statuses. */
-function detailsOf(response: Response, body: unknown): readonly string[] | undefined {
-  if (response.status !== VALIDATION_STATUS || !isErrorEnvelope(body)) {
+/** Returns the string details of a VALIDATION_FAILED answer and drops non-string entries. */
+function detailsOf(code: ErrorCode | "UNKNOWN", body: unknown): readonly string[] | undefined {
+  if (code !== VALIDATION_FAILED_CODE || !isErrorEnvelope(body)) {
     return undefined;
   }
   if (!Array.isArray(body.error.details)) {
@@ -628,14 +640,19 @@ function detailsOf(response: Response, body: unknown): readonly string[] | undef
   return details.length === 0 ? undefined : details;
 }
 
-/** Reads the Retry-After header as whole seconds and returns the wait in milliseconds, if valid. */
+/**
+ * Reads the Retry-After header as pure ASCII digits and returns the wait in milliseconds only when
+ * the product is a safe integer; a sign, a space, a decimal or a trailing unit is refused.
+ */
 function retryAfterMs(response: Response): number | undefined {
   const raw = response.headers.get(RETRY_AFTER_HEADER);
-  if (raw === null) {
+  if (raw === null || !RETRY_AFTER_DIGITS.test(raw)) {
     return undefined;
   }
-  const seconds = Number.parseInt(raw, 10);
-  return Number.isSafeInteger(seconds) && seconds >= 0 ? seconds * 1_000 : undefined;
+  const seconds = Number(raw);
+  return Number.isSafeInteger(seconds) && seconds >= 0 && seconds <= MAX_RETRY_AFTER_SECONDS
+    ? seconds * 1_000
+    : undefined;
 }
 
 /**
@@ -681,11 +698,12 @@ export function toApiError(
   body: unknown,
   fallbackCorrelationId?: string,
 ): ApiError {
-  const details = detailsOf(response, body);
+  const code = codeOf(body);
+  const details = detailsOf(code, body);
   const wait = retryAfterMs(response);
   return ApiError.api({
     status: response.status,
-    code: codeOf(body),
+    code,
     ...(details === undefined ? {} : { details }),
     ...(wait === undefined ? {} : { retryAfterMs: wait }),
     correlationId: response.headers.get(HEADER_CORRELATION_ID) ?? fallbackCorrelationId ?? "N/A",

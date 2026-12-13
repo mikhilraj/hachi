@@ -41,38 +41,50 @@ bracket_spacing = true
 # ============================================================
 [template]
 body = '''
-import init, {
-  clear,
-  detokenise,
-  redact,
-  wasm_api_version,
-} from "../../pkg/shared_wasm_presentation.js";
 import type { RedactorRequest } from "../protocol/RedactorRequest";
 import type { RedactResult, RedactorResponse } from "../protocol/RedactorResponse";
 import { WasmLoadError } from "../protocol/WasmLoadError";
+
+/** The wasm-bindgen module the worker imports dynamically after the init handshake. */
+type WasmModule = {
+  readonly default: () => Promise<unknown>;
+  readonly redact: (text: string, loanId?: string) => string;
+  readonly detokenise: (text: string, loanId: string) => string;
+  readonly clear: (loanId: string) => void;
+  readonly wasm_api_version: () => number;
+};
+
+let wasm: WasmModule | undefined;
 
 let expectedApiVersion: number | undefined;
 let ready: Promise<void> | undefined;
 const loanIds = new Set<string>();
 
-async function ensureReady(): Promise<void> {
+async function ensureReady(): Promise<WasmModule> {
   if (expectedApiVersion === undefined) {
     throw new WasmLoadError("SDK_API_MISMATCH");
   }
   ready ??= (async () => {
+    let module: WasmModule;
     try {
-      await init();
+      module = await import("../../pkg/shared_wasm_presentation.js");
+      await module.default();
     } catch {
       throw new WasmLoadError("WASM_LOAD_FAILED");
     }
-    if (wasm_api_version() !== expectedApiVersion) {
+    if (module.wasm_api_version() !== expectedApiVersion) {
       throw new WasmLoadError("SDK_API_MISMATCH");
     }
+    wasm = module;
   })().catch((error: unknown) => {
     ready = undefined;
     throw error;
   });
   await ready;
+  if (wasm === undefined) {
+    throw new WasmLoadError("WASM_LOAD_FAILED");
+  }
+  return wasm;
 }
 
 function errorCode(error: unknown): WasmLoadError["code"] {
@@ -88,40 +100,42 @@ async function handleMessage(request: RedactorRequest): Promise<void> {
     switch (request.kind) {
       case "init": {
         expectedApiVersion = request.expectedApiVersion;
-        await ensureReady();
+        const module = await ensureReady();
         self.postMessage({
           kind: "ready",
           id: request.id,
-          apiVersion: wasm_api_version(),
+          apiVersion: module.wasm_api_version(),
         } satisfies RedactorResponse);
         return;
       }
       case "redact": {
-        await ensureReady();
+        const module = await ensureReady();
         if (request.loanId !== undefined) {
           loanIds.add(request.loanId);
         }
-        const result: RedactResult = { text: redact(request.text, request.loanId) };
+        const result: RedactResult = { text: module.redact(request.text, request.loanId) };
         self.postMessage({ kind: "result", id: request.id, result } satisfies RedactorResponse);
         return;
       }
       case "detokenise": {
-        await ensureReady();
+        const module = await ensureReady();
         loanIds.add(request.loanId);
-        const result: RedactResult = { text: detokenise(request.text, request.loanId) };
+        const result: RedactResult = { text: module.detokenise(request.text, request.loanId) };
         self.postMessage({ kind: "result", id: request.id, result } satisfies RedactorResponse);
         return;
       }
       case "clear": {
-        await ensureReady();
-        clear(request.loanId);
+        const module = await ensureReady();
+        module.clear(request.loanId);
         loanIds.delete(request.loanId);
         self.postMessage({ kind: "cleared", id: request.id } satisfies RedactorResponse);
         return;
       }
       case "signOut": {
-        for (const loanId of loanIds) {
-          clear(loanId);
+        if (wasm !== undefined) {
+          for (const loanId of loanIds) {
+            wasm.clear(loanId);
+          }
         }
         loanIds.clear();
         self.postMessage({ kind: "signed-out", id: request.id } satisfies RedactorResponse);
@@ -164,7 +178,7 @@ blank_line_between_groups = true
 sort_within_group = true
 type_imports = "separate (verbatimModuleSyntax)"
 
-relative = "the wasm-bindgen glue and the typed protocol only"
+relative = "the typed protocol and, through one dynamic import after the init handshake, the wasm-bindgen glue; the worker module never statically imports the glue, so the wasm bytes load only after the page's expected version arrives"
 
 [imports.forbidden]
 paths = [
@@ -250,15 +264,20 @@ Domain_expert: Tech Lead
 Related_tickets: N/A
 */
 
-import init, {
-  clear,
-  detokenise,
-  redact,
-  wasm_api_version,
-} from "../../pkg/shared_wasm_presentation.js";
 import type { RedactorRequest } from "../protocol/RedactorRequest";
 import type { RedactResult, RedactorResponse } from "../protocol/RedactorResponse";
 import { WasmLoadError } from "../protocol/WasmLoadError";
+
+/** The wasm-bindgen module the worker imports dynamically after the init handshake. */
+type WasmModule = {
+  readonly default: () => Promise<unknown>;
+  readonly redact: (text: string, loanId?: string) => string;
+  readonly detokenise: (text: string, loanId: string) => string;
+  readonly clear: (loanId: string) => void;
+  readonly wasm_api_version: () => number;
+};
+
+let wasm: WasmModule | undefined;
 
 /**
  * The API version the client's init sent - the module's own version must equal it.
@@ -278,25 +297,32 @@ let ready: Promise<void> | undefined;
  */
 const loanIds = new Set<string>();
 
-/** Loads the wasm module once and checks its API version before the worker accepts any text. */
-async function ensureReady(): Promise<void> {
+/** Dynamically imports the wasm module once and checks its version before accepting any text. */
+async function ensureReady(): Promise<WasmModule> {
   if (expectedApiVersion === undefined) {
     throw new WasmLoadError("SDK_API_MISMATCH");
   }
   ready ??= (async () => {
+    let module: WasmModule;
     try {
-      await init();
+      module = await import("../../pkg/shared_wasm_presentation.js");
+      await module.default();
     } catch {
       throw new WasmLoadError("WASM_LOAD_FAILED");
     }
-    if (wasm_api_version() !== expectedApiVersion) {
+    if (module.wasm_api_version() !== expectedApiVersion) {
       throw new WasmLoadError("SDK_API_MISMATCH");
     }
+    wasm = module;
   })().catch((error: unknown) => {
     ready = undefined;
     throw error;
   });
   await ready;
+  if (wasm === undefined) {
+    throw new WasmLoadError("WASM_LOAD_FAILED");
+  }
+  return wasm;
 }
 
 /** Returns the closed code a failure carries, or `WORKER_ERROR` for an unexpected exception. */
@@ -350,40 +376,42 @@ async function handleMessage(request: RedactorRequest): Promise<void> {
     switch (request.kind) {
       case "init": {
         expectedApiVersion = request.expectedApiVersion;
-        await ensureReady();
+        const module = await ensureReady();
         self.postMessage({
           kind: "ready",
           id: request.id,
-          apiVersion: wasm_api_version(),
+          apiVersion: module.wasm_api_version(),
         } satisfies RedactorResponse);
         return;
       }
       case "redact": {
-        await ensureReady();
+        const module = await ensureReady();
         if (request.loanId !== undefined) {
           loanIds.add(request.loanId);
         }
-        const result: RedactResult = { text: redact(request.text, request.loanId) };
+        const result: RedactResult = { text: module.redact(request.text, request.loanId) };
         self.postMessage({ kind: "result", id: request.id, result } satisfies RedactorResponse);
         return;
       }
       case "detokenise": {
-        await ensureReady();
+        const module = await ensureReady();
         loanIds.add(request.loanId);
-        const result: RedactResult = { text: detokenise(request.text, request.loanId) };
+        const result: RedactResult = { text: module.detokenise(request.text, request.loanId) };
         self.postMessage({ kind: "result", id: request.id, result } satisfies RedactorResponse);
         return;
       }
       case "clear": {
-        await ensureReady();
-        clear(request.loanId);
+        const module = await ensureReady();
+        module.clear(request.loanId);
         loanIds.delete(request.loanId);
         self.postMessage({ kind: "cleared", id: request.id } satisfies RedactorResponse);
         return;
       }
       case "signOut": {
-        for (const loanId of loanIds) {
-          clear(loanId);
+        if (wasm !== undefined) {
+          for (const loanId of loanIds) {
+            wasm.clear(loanId);
+          }
         }
         loanIds.clear();
         self.postMessage({ kind: "signed-out", id: request.id } satisfies RedactorResponse);
@@ -790,6 +818,7 @@ check = '''
 ✅ One primary export, named; a barrel only re-exports by name?
 ✅ The TSDoc sections of the element templates present, stakeholder include last?
 ✅ Is the whole dispatch in one try/catch that posts {kind:"error", id, code}?
+✅ Does the worker import the wasm glue dynamically after the init handshake, never statically?
 ✅ Imports in the order React, TanStack, @{project}/*, relative, types?
 ✅ No inline colour, size, duration, breakpoint or user-visible string?
 ✅ Test file or story carries the file header only?

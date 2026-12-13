@@ -43,7 +43,7 @@ bracket_spacing = true
 # ============================================================
 [template]
 body = '''
-import { useCallback, useEffect, useRef } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 
 import {
   getApiClient,
@@ -53,6 +53,7 @@ import {
 } from "@{project}/api-client";
 
 import type { SseEvent } from "@{project}/api-client";
+import type { CorrelationId } from "@{project}/generated-types";
 
 const BASE_RECONNECT_MS = 500;
 const MAX_RECONNECT_MS = 30_000;
@@ -65,18 +66,23 @@ const MAX_TIMER_DELAY_MS = 2_147_483_647;
 
 export type LoanStreamOptions = {
   readonly path: string;
-  readonly correlationId: string;
+  readonly correlationId: CorrelationId;
   readonly onEvent: (event: SseEvent) => void;
   readonly refetch: (signal: AbortSignal) => Promise<void>;
 };
 
+/** The observable connection state: connecting, open, reconnecting or unavailable. */
+export type LoanStreamState = "connecting" | "open" | "reconnecting" | "unavailable";
+
 export type LoanStreamHandle = {
   readonly abort: () => void;
+  readonly state: LoanStreamState;
 };
 
 export function useLoanStream(options: LoanStreamOptions): LoanStreamHandle {
   const apiClient = getApiClient();
   const controllerRef = useRef<AbortController | null>(null);
+  const [state, setState] = useState<LoanStreamState>("connecting");
   const handlersRef = useRef(options);
   const { correlationId, path } = options;
 
@@ -122,6 +128,7 @@ export function useLoanStream(options: LoanStreamOptions): LoanStreamHandle {
           if (response.body === null) {
             throw new TypeError("The event stream has no body");
           }
+          setState("open");
           for await (const event of readEventStream(response.body, signal)) {
             if (disposed || signal.aborted) {
               return;
@@ -141,6 +148,7 @@ export function useLoanStream(options: LoanStreamOptions): LoanStreamHandle {
             return;
           }
           if (isTerminalStreamError(error)) {
+            setState("unavailable");
             return;
           }
           if (isApiError(error) && error.retryAfterMs !== undefined) {
@@ -152,8 +160,10 @@ export function useLoanStream(options: LoanStreamOptions): LoanStreamHandle {
         }
         failures += 1;
         if (failures >= MAX_RECONNECT_ATTEMPTS) {
+          setState("unavailable");
           return;
         }
+        setState("reconnecting");
         const delayMs = Math.max(reconnectMs(failures - 1), serverRetryMs, retryAfterMs);
         await wait(delayMs, signal);
         if (disposed || signal.aborted) {
@@ -170,7 +180,7 @@ export function useLoanStream(options: LoanStreamOptions): LoanStreamHandle {
     };
   }, [abort, apiClient, correlationId, path]);
 
-  return { abort };
+  return { abort, state };
 }
 
 function isTerminalStreamError(error: unknown): boolean {
@@ -222,10 +232,15 @@ style = "named"
 allowed_secondary = [
   "LoanStreamOptions",
   "LoanStreamHandle",
+  "LoanStreamState",
 ]
 barrel = '''
 export { useLoanStream } from "./hooks/useLoanStream";
-export type { LoanStreamOptions, LoanStreamHandle } from "./hooks/useLoanStream";
+export type {
+  LoanStreamHandle,
+  LoanStreamOptions,
+  LoanStreamState,
+} from "./hooks/useLoanStream";
 '''
 
 # ============================================================
@@ -237,7 +252,7 @@ blank_line_between_groups = true
 sort_within_group = true
 type_imports = "separate (verbatimModuleSyntax)"
 
-first_party = "the api-client SSE reader and its types only"
+first_party = "the api-client SSE reader and its types, and the generated CorrelationId type"
 
 relative = "none: the entity refetch is passed in"
 
@@ -334,7 +349,7 @@ Domain_expert: Product Owner
 Related_tickets: N/A
 */
 
-import { useCallback, useEffect, useRef } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 
 import {
   getApiClient,
@@ -344,6 +359,7 @@ import {
 } from "@{project}/api-client";
 
 import type { SseEvent } from "@{project}/api-client";
+import type { CorrelationId } from "@{project}/generated-types";
 
 /**
  * The first reconnect delay, 500 ms - doubled per failure before the full jitter draw.
@@ -421,8 +437,8 @@ const MAX_TIMER_DELAY_MS = 2_147_483_647;
 export type LoanStreamOptions = {
   /** The generated PATH_LOAN_EVENTS or PATH_MEMBER_EVENTS value the stream connects to. */
   readonly path: string;
-  /** One id per subscription, refreshed on a reconnect, never one per frame. */
-  readonly correlationId: string;
+  /** One branded id per subscription, refreshed on a reconnect, never one per frame. */
+  readonly correlationId: CorrelationId;
   /** The caller's typed event handler, called once for every delivered message event. */
   readonly onEvent: (event: SseEvent) => void;
   /** The cursor refetch run before each connect, given the attempt's signal. */
@@ -436,11 +452,14 @@ export type LoanStreamOptions = {
  * owner has let go of the view; a sign-out ends the subscription through the session generation.
  *
  * Properties:
- * - `abort`: idempotent cancellation of the current connection, its reader and its backoff wait.
+ * - `abort`: idempotent cancellation of the current connection, its reader and its backoff wait,
+ * - `state`: the observable connection state, "connecting" before the first connection, "open"
+ *   once a stream is being read, "reconnecting" while a backoff wait runs and "unavailable" when
+ *   the subscription ended without a usable connection.
  *
  * Invariants:
  * The handle never outlives the hook's effect; a second call is a no-op and never throws or
- * starts a new connection.
+ * starts a new connection; every state change comes from the effect that owns the stream.
  *
  * Created_on: 27th-Oct-2026
  * Created_by: Rusty
@@ -454,6 +473,8 @@ export type LoanStreamOptions = {
 export type LoanStreamHandle = {
   /** Idempotent cancellation of the current connection, its reader and its backoff wait. */
   readonly abort: () => void;
+  /** The observable connection state the view renders while the subscription lives. */
+  readonly state: LoanStreamState;
 };
 
 /**
@@ -467,13 +488,18 @@ export type LoanStreamHandle = {
  * - `options`: the path, correlation id, sink and refetch; the ApiClient is read from the holder.
  *
  * Returns:
- * The abort handle, stable for the life of the component.
+ * The abort handle, stable for the life of the component, and the observable connection state:
+ * "connecting" until the first stream opens, "open" while a body is being read, "reconnecting"
+ * while a backoff wait runs, and "unavailable" after a terminal 4xx or eight failed connections,
+ * so the view can present the reconnect and unavailable states reliably.
  *
  * Errors:
  * A fetch, reader, 429 or 5xx failure is not thrown to React; it schedules the next connect using
- * `Math.max(reconnectMs, serverRetryMs, retryAfterMs)`. A 401 UNAUTHENTICATED or TOKEN_EXPIRED has
- * already run onUnauthorized inside openStream, and this hook stops on any 4xx except 429 instead
- * of reconnecting, so a refused or expired session never loops.
+ * `Math.max(reconnectMs, serverRetryMs, retryAfterMs)` and sets "reconnecting". A 401
+ * UNAUTHENTICATED or TOKEN_EXPIRED has already run onUnauthorized inside openStream, and this hook
+ * stops on any 4xx except 429 instead of reconnecting, setting "unavailable", so a refused or
+ * expired session never loops; an unexpected EOF counts as a failed connection, never a silent
+ * end.
  *
  * Side Effects:
  * Registers pagehide, opens one fetch stream at a time and schedules backoff timers, chaining a
@@ -495,6 +521,7 @@ export type LoanStreamHandle = {
 export function useLoanStream(options: LoanStreamOptions): LoanStreamHandle {
   const apiClient = getApiClient();
   const controllerRef = useRef<AbortController | null>(null);
+  const [state, setState] = useState<LoanStreamState>("connecting");
   const handlersRef = useRef(options);
   const { correlationId, path } = options;
 
@@ -540,6 +567,7 @@ export function useLoanStream(options: LoanStreamOptions): LoanStreamHandle {
           if (response.body === null) {
             throw new TypeError("The event stream has no body");
           }
+          setState("open");
           for await (const event of readEventStream(response.body, signal)) {
             if (disposed || signal.aborted) {
               return;
@@ -559,6 +587,7 @@ export function useLoanStream(options: LoanStreamOptions): LoanStreamHandle {
             return;
           }
           if (isTerminalStreamError(error)) {
+            setState("unavailable");
             return;
           }
           if (isApiError(error) && error.retryAfterMs !== undefined) {
@@ -570,8 +599,10 @@ export function useLoanStream(options: LoanStreamOptions): LoanStreamHandle {
         }
         failures += 1;
         if (failures >= MAX_RECONNECT_ATTEMPTS) {
+          setState("unavailable");
           return;
         }
+        setState("reconnecting");
         const delayMs = Math.max(reconnectMs(failures - 1), serverRetryMs, retryAfterMs);
         await wait(delayMs, signal);
         if (disposed || signal.aborted) {
@@ -588,7 +619,7 @@ export function useLoanStream(options: LoanStreamOptions): LoanStreamHandle {
     };
   }, [abort, apiClient, correlationId, path]);
 
-  return { abort };
+  return { abort, state };
 }
 
 /** 4xx except 429 is terminal; openStream already ran onUnauthorized on a session 401. */
