@@ -42,10 +42,10 @@ display = "Display is the code and the correlation id; Debug redacts a value tha
 [mapping]
 "ShellError::Core(CoreError::Unavailable { .. })" = "CORE_UNAVAILABLE (forwards correlation_id when present)"
 "ShellError::Core(CoreError::Incompatible { .. })" = "CORE_INCOMPATIBLE"
-"ShellError::Core(CoreError::InvalidArgument { code, field, .. })" = "the ABI's registry code verbatim (for example INVALID_CONFIG) with field; VALIDATION_FAILED with field only when the ABI supplied no code"
+"ShellError::Core(CoreError::InvalidArgument { code, field, .. })" = "the ABI's registry code verbatim (for example INVALID_CONFIG) with field; VALIDATION_FAILED with field only when the ABI supplied no code; the field detail is emitted only when it has the strict safe field-name shape"
 "ShellError::Core(CoreError::Conflict { .. })" = "REENTRANT_CALL (forwards correlation_id when present)"
 "ShellError::Core(CoreError::Internal { code, .. })" = "the registry code kept verbatim (forwards correlation_id when present)"
-"ShellError::Tray(TrayError::InvalidLabel)" = "VALIDATION_FAILED with field only"
+"ShellError::Tray(TrayError::InvalidLabel)" = "VALIDATION_FAILED with field only when it has the strict safe field-name shape"
 "ShellError::Platform(_) | ShellError::Tray(TrayError::Unavailable)" = "PLATFORM_UNAVAILABLE (pure ShellError conversion in commands/error.rs; no OS details or additional log record, S-66)"
 "ValidationError" = "ValidationError::Field is VALIDATION_FAILED with field only; ValidationError::VersionMismatch, a request whose optional v declares another DESKTOP_IPC_VERSION, is IPC_VERSION_MISMATCH with expected (the shell's version) and actual (the declared one)"
 registry_code = "a code from {c_prefix}_last_error_detail is kept verbatim, never remapped"
@@ -59,7 +59,8 @@ rule = "these four are shell-local and do not enter the shared registry"
 
 [details]
 allowed = ["field", "expected", "actual", "retry_after_s", "correlation_id"]
-field = "the invalid field's name, never its value"
+field = "the invalid field's name, never its value; emitted only when it matches the strict safe field-name shape [a-z][a-z0-9_.]*, at most 64 characters, so a token-like value such as token=EXAMPLE is dropped while the code remains"
+safe_field = "detail(key, value) applies the shape check at the one setter: a DetailKey::Field Text value outside the shape is not inserted, so every From arm (CoreError::InvalidArgument, TrayError::InvalidLabel and ValidationError::Field) is protected by the same rule"
 expected = "a bound or an enum name"
 actual = "a count or an enum name"
 retry_after_s = "integer seconds from the core's outcome, serialized as a decimal JSON string in ErrorPayload.details (BTreeMap<String, String>)"
@@ -74,7 +75,7 @@ ui = "the UI maps code -> localized message; it never renders a raw code"
 
 [tests]
 unit = "one test per mapping arm asserts the code, the correlation id and the details keys"
-redaction = "a test asserts a token-like value in a CoreError detail is dropped and only the code remains"
+redaction = "a test asserts a token-like value in a CoreError detail is dropped and only the code remains: CoreError::InvalidArgument { field: \"token=EXAMPLE\", .. } maps to the code with no field detail, and a safe name such as \"limit\" is kept"
 fixture = "fixtures/ipc/errors/*.json covers every code, the four shell-local ones included"
 schema = "a test asserts the serialized keys are exactly the three above"
 
@@ -83,6 +84,8 @@ check = """
 - Is IpcError the only outward error type, built through the two From impls?
 - Is every code a registry string or one of the four shell-local codes?
 - Is every details key on the allow-list, and no value a token, payload or user text?
+- Is a field detail dropped unless it has the strict safe field-name shape (no `=`, whitespace or
+  control character)?
 - Is the correlation id present on a network-backed call?
 - Is the serialized form exactly code, correlation_id and details?
 - Does the UI map the code instead of rendering a message?
@@ -91,7 +94,7 @@ check = """
 [anti_patterns]
 message = "❌ IpcError { message: error.to_string() } -> ✅ code plus the allow-listed details"
 stack = "❌ a formatted Debug of a CoreError -> ✅ one local log line and the code"
-token = "❌ details[\"token\"] = value -> ✅ no secret in any detail; the code alone"
+token = "❌ details[\"field\"] = \"token=EXAMPLE\" -> ✅ detail() emits only the safe field-name shape; the code alone carries the failure"
 second_type = "❌ a CommandError enum beside IpcError -> ✅ the one IpcError"
 server_code = "❌ a code the shell invents that looks like a registry code -> ✅ a registry code or one of the four shell-local codes"
 ui_message = "❌ the shell sends a localized message -> ✅ the UI maps the code"
@@ -114,6 +117,7 @@ impl From<ShellError> for IpcError {
             ShellError::Core(CoreError::Incompatible { .. }) => {
                 IpcError::new(IpcErrorCode::CoreIncompatible)
             }
+            // detail() drops a field value outside the safe field-name shape.
             ShellError::Core(CoreError::InvalidArgument { code, field, .. }) => {
                 let code = code.unwrap_or_else(|| "VALIDATION_FAILED".to_owned());
                 IpcError::new(IpcErrorCode::Registry(code)).detail(DetailKey::Field, field)

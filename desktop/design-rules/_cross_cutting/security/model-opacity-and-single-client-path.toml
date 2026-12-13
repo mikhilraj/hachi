@@ -97,7 +97,21 @@ let handled = 0; // the highest delivery id this document handled; a replay repe
 let handshake; // the page's one cached hello; a failed one is cleared so the next call retries
 let pageSubscription; // the page's one listener and ready report, shared by every onEvent
 const handlers = []; // the subscribed handlers each event fans out to, in subscription order
-const buffered = []; // events that arrived while no handler was subscribed, oldest first
+const buffered = []; // transient events that arrived while no handler was subscribed, oldest first
+const retained = new Map(); // undelivered deliveries by id, kept apart from the bounded buffer
+let incompatible = false; // a CORE_INCOMPATIBLE hello: only the shell-local commands stay open
+
+// the commands the shell answers locally, without the core: settings, tray labels, status and
+// log export stay reachable behind the update-required view, so diagnostics keep working
+const isShellLocal = (command) =>
+  command === COMMANDS.getSettings ||
+  command === COMMANDS.setSettings ||
+  command === COMMANDS.setTrayLabels ||
+  command === COMMANDS.coreStatus ||
+  command === COMMANDS.exportLogs;
+
+// the shell's typed CORE_INCOMPATIBLE rejection: the linked core failed the ABI check
+const isCoreIncompatible = (error) => error?.code === "CORE_INCOMPATIBLE";
 
 // the cached hello handshake: true once the shell speaks this UI's DESKTOP_IPC_VERSION
 function startHandshake() {
@@ -108,15 +122,25 @@ function startHandshake() {
       return false;
     },
     (error) => {
-      handshake = undefined;
+      // an ABI refusal rejects hello itself: show the update-required view now, exactly like
+      // the successful-handshake mismatch branch, and keep the error typed for the caller
+      if (isCoreIncompatible(error)) {
+        incompatible = true;
+        showUpdateRequired();
+      } else {
+        // a transient failure is cleared so the next call retries the handshake
+        handshake = undefined;
+      }
       throw error;
     },
   );
   return handshake;
 }
 
-// every command waits for the handshake; an incompatible shell never receives the command
+// every command waits for the handshake; around an ABI refusal only the shell-local commands
+// are invoked, so the update-required view keeps its diagnostics and settings
 async function invokeChecked(command, args) {
+  if (incompatible && isShellLocal(command)) return invoke(command, args);
   if (!(await startHandshake())) throw UPDATE_REQUIRED;
   return invoke(command, args);
 }
@@ -130,14 +154,31 @@ function deliver(handler, data) {
   }
 }
 
-// hands one event to every subscribed handler, or keeps it (bounded) until one subscribes
+// hands one event to every subscribed handler. With no handler, a delivery is kept in the
+// retained map (never evicted by progress, released only by its acknowledgement) while a
+// transient event enters the bounded buffer. True when a handler received the event, so only
+// then may its retained delivery be acknowledged; a replayed id means a handler already did.
 function dispatch(data) {
+  const delivery = deliveryOf(data);
+  if (delivery && delivery.id <= handled) return true;
   if (handlers.length === 0) {
-    buffered.push(data);
-    if (buffered.length > MAX_BUFFERED_EVENTS) buffered.shift();
-    return;
+    if (delivery) {
+      retained.set(delivery.id, data);
+    } else {
+      buffered.push(data);
+      if (buffered.length > MAX_BUFFERED_EVENTS) buffered.shift();
+    }
+    return false;
   }
+  if (delivery) handled = delivery.id;
   for (const handler of handlers.slice()) deliver(handler, data);
+  return true;
+}
+
+// releases the shell's retained copy only after a handler actually received the delivery
+function acknowledge(data) {
+  const delivery = deliveryOf(data);
+  if (delivery) emit(EVENTS.deliveryAck, delivery).catch(() => {});
 }
 
 // installs the page's one listener, then reports it ready; a failed report removes it again
@@ -145,14 +186,9 @@ async function subscribePage() {
   const unlisten = await listen(EVENTS.any, (event) => {
     const envelope = parseEnvelope(event.payload);
     if (envelope.v !== DESKTOP_IPC_VERSION) return showUpdateRequired();
-    const delivery = deliveryOf(envelope.data);
-    // acknowledge every copy, a replayed duplicate included; a lost ack only means a replay
-    if (delivery) emit(EVENTS.deliveryAck, delivery).catch(() => {});
-    // an event without a delivery (progress, a completion, a failure) is handed on every time,
-    // a replay included; a kept notice or route is handed on once per id
-    if (delivery && delivery.id <= handled) return;
-    if (delivery) handled = delivery.id;
-    dispatch(envelope.data);
+    // never acknowledge before a registered handler received it; a kept event stays with the
+    // shell and is replayed, and a delivery no handler received waits in the retained map
+    if (dispatch(envelope.data)) acknowledge(envelope.data);
   });
   try {
     // the listener is installed: the shell may now deliver kept notices and routes
@@ -174,6 +210,12 @@ export const TauriTransport = {
     });
     await pageSubscription;
     handlers.push(handler);
+    // a delivery kept while no handler existed is handed over and acknowledged only now
+    for (const [id, data] of retained) {
+      if (!dispatch(data)) continue;
+      acknowledge(data);
+      retained.delete(id);
+    }
     for (const data of buffered.splice(0)) deliver(handler, data);
     // removes this handler only; the page keeps its one listener until it unloads
     return () => {

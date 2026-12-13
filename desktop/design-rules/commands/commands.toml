@@ -42,7 +42,7 @@ error = "IpcError only; no String, anyhow or Box<dyn Error>"
 async = "the function is async and awaits the typed AppState method future; it holds no lock across the await"
 
 [validation]
-where = "request.validate()? is the first statement after any cheap normalization; a version-only request is optional, so its command opens with if let Some(request) = request { request.validate()?; } and a mismatched v is IPC_VERSION_MISMATCH before AppState sees the call"
+where = "request.validate()? is the first statement inside the one log_command body after any cheap normalization; a version-only request is optional, so the wrapped body opens with if let Some(request) = request { request.validate()?; } and a mismatched v is IPC_VERSION_MISMATCH before AppState sees the call"
 what = "the optional declared version v first (check_version), then a non-empty id, a length bound, a range bound and an enum membership; never a policy"
 error = "one impl From<ValidationError> for IpcError in commands/error.rs maps both failures: a field that fails its shape check (ValidationError::Field) is IpcError::new(IpcErrorCode::Registry(\"VALIDATION_FAILED\".to_owned())).detail(DetailKey::Field, name), and a request whose optional v declares another version (ValidationError::VersionMismatch { declared }) is IpcError::new(IpcErrorCode::IpcVersionMismatch) with DetailKey::Expected (DESKTOP_IPC_VERSION) and DetailKey::Actual (the declared v) and no field, the same in all nineteen request validators"
 no_second = "the command never repeats a validation the core performs; it checks only what the UI can send"
@@ -58,7 +58,7 @@ no_os = "the command never reads a path, the keyring or a notification; OS effec
 from = "commands/ owns From<*Request> for *Input (plus From<SetTrayLabelsRequest> for TrayLabels) and per-outcome From impls (From<LoanListOutcome> for LoanListResponse, From<DecideApprovalOutcome> for DecideApprovalResponse, From<LoginOutcome> for LoginResponse, ...) so ipc/ stays pure; the command does not hand-build an envelope"
 correlation = "the response carries the correlation id the core returned"
 error = "ShellError maps through the one From<ShellError> for IpcError in commands/error.rs; the command does not match it"
-log = "a command logs the operation, the code and the duration; never the request or response body"
+log = "every command body wraps its work in the one log_command(...) wrapper in commands/mod.rs, so each invocation records exactly one line with the operation constant, the mapped IpcError code (a distinct registry code kept verbatim, never collapsed to INTERNAL), the elapsed milliseconds and the correlation id the error carries or the response exposes; it never records the request or the response body"
 
 [registration]
 module = "mod.rs declares the module and re-exports the command functions"
@@ -67,7 +67,7 @@ constant = "the command name constant in ipc/commands.rs is the snake_case funct
 fixture = "one request/response fixture pair and a contract test in the same change"
 
 [tests]
-unit = "each module has an inline #[cfg(test)] module over FakeCore: success, validation failure and a CoreError mapping"
+unit = "each module has an inline #[cfg(test)] module over FakeCore: success, validation failure and a CoreError mapping, and one line through the log_command wrapper with the operation constant and the mapped code (a distinct registry code preserved)"
 contract = "tests/main.rs asserts the generate_handler! list equals ipc::commands::ALL_COMMANDS as a set (one handler per command constant, nineteen) and the envelope version"
 sequence = "a test asserts the two-command sign-in flow (login then verify_otp) stops cleanly on a login failure before verify_otp is called"
 
@@ -77,6 +77,7 @@ check = """
 - Does it validate the shape before calling AppState?
 - Does it call exactly one typed AppState method (never CorePort directly and never multi-verb sign-in sequencing inside one command)?
 - Does it convert through From and map the error once?
+- Does its body log through the one log_command wrapper with the operation constant, the mapped code, the duration and the correlation id (never the request or response body)?
 - Is it in the handler list, the name constant set and the fixture set?
 - Does it name no {c_prefix}_* symbol, OS crate, SQL or business rule?
 """
@@ -88,6 +89,8 @@ os_call = "❌ a command reads the keyring -> ✅ it calls a typed method on App
 string_error = "❌ Result<Response, String> -> ✅ Result<Response, IpcError>"
 second_conversion = "❌ a command builds the envelope by hand -> ✅ one From impl per response"
 unregistered = "❌ a command that is not in generate_handler! -> ✅ the list and the command change together"
+error_code = "❌ every failure logged as INTERNAL -> ✅ the mapped IpcError code, a distinct registry code kept verbatim"
+no_log = "❌ a command body with no log line -> ✅ one log_command(...) wrapper with the operation, the code, the duration and the correlation id"
 
 [example]
 code = '''
@@ -97,9 +100,19 @@ pub async fn verify_otp(
     state: shared_tauri_presentation::tauri::State<'_, AppState>,
     request: VerifyOtpRequest,
 ) -> Result<SessionResponse, IpcError> {
-    request.validate()?;
-    let session = state.verify_otp(request.into()).await?;
-    Ok(SessionResponse::from(session))
+    // The one log wrapper records the operation, the mapped code, the duration and the
+    // correlation id; the body never logs the request or the response.
+    log_command(
+        &state,
+        VERIFY_OTP,
+        |response: &SessionResponse| Some(response.correlation_id.as_str()),
+        async {
+            request.validate()?;
+            let session = state.verify_otp(request.into()).await?;
+            Ok(SessionResponse::from(session))
+        },
+    )
+    .await
 }
 '''
 

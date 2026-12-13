@@ -15,7 +15,10 @@ One command module per core area: session, loans, holds, fines, account, setting
 Every public function is one #[shared_tauri_presentation::tauri::command] with a typed request, a typed response
 and IpcError as its only error. It validates the request's shape, calls one AppState method (or a
 sequenced pair for one user action), converts the outcome to the ipc type and registers itself in
-the handler list. It decides nothing: no policy, price, permission or status is computed here.
+the handler list. Every body wraps its work in commands/mod.rs's one log_command helper, so each
+invocation records the operation constant, the mapped IpcError code (a distinct registry code kept
+verbatim, never collapsed to INTERNAL), the duration and the correlation id the error carries or
+the response exposes. It decides nothing: no policy, price, permission or status is computed here.
 """
 rust_type = "function"
 
@@ -49,7 +52,7 @@ name_pattern = "{verb}_{object}"
 function_shape = "pub async fn {verb}_{object}(state: shared_tauri_presentation::tauri::State<'_, AppState>, request: {Verb}{Object}Request) -> Result<{Verb}{Object}Response, IpcError>"
 mutability = "not applicable"
 mod_file = "crates/shell/presentation/src/commands/mod.rs"
-mod_rule = "mod.rs declares each area module and re-exports its command functions for the handler list; no command is defined in mod.rs"
+mod_rule = "mod.rs declares each area module, re-exports its command functions for the handler list and defines log_command, the one log wrapper every command body uses; no command is defined in mod.rs"
 
 # ============================================================
 # DERIVES
@@ -207,14 +210,18 @@ tests/support/.
 # request and response types, and AppState from shell_application. It never imports a C ABI symbol,
 # an OS crate or a SQL type.
 [imports]
-std = []
+std = [
+    "std::future::Future",
+    "std::time::Instant",
+]
 external = [
+    "shared_logging_application::{LogLevel, ShellLogLine}",
     "shared_tauri_presentation::tauri::State",
     "shell_application::{AppState, CancelHoldInput, CancelHoldOutcome, CoreApprovalHandoff, CoreMoneyAmount, CoreStatus, DecideApprovalInput, DecideApprovalOutcome, ExportedLogRecord, FineListOutcome, FineSummaryOutcome, GetLoanInput, HoldListInput, HoldListOutcome, HoldSummaryOutcome, LoanListInput, LoanListOutcome, LoanSummaryOutcome, LogExportOutcome, LoginInput, LoginOutcome, PayFineInput, PayFineOutcome, PlaceHoldInput, PlaceHoldOutcome, ProfileOutcome, SessionOutcome, ShellSettings, SignOutOutcome, TrayLabels, UpdateProfileInput, VerifyOtpInput}",
 ]
 crate = [
     "crate::commands::error::IpcError",
-    "crate::ipc::commands::{ApprovalHandoff, CancelHoldRequest, CancelHoldResponse, CoreStatusRequest, DecideApprovalRequest, DecideApprovalResponse, Envelope, ExportLogsRequest, ExportLogsResponse, ExportedLog, ExportedLogField, FineListRequest, FineListResponse, FineSummary, GetLoanRequest, GetLoanResponse, GetProfileRequest, GetSettingsRequest, HelloRequest, HoldListRequest, HoldListResponse, HoldSummary, LoanListRequest, LoanListResponse, LoanSummary, LoginRequest, LoginResponse, MoneyAmount, PayFineRequest, PayFineResponse, PlaceHoldRequest, PlaceHoldResponse, ProfileResponse, SessionResponse, SetSettingsRequest, SetTrayLabelsRequest, SettingsResponse, SignOutRequest, SignOutResponse, UpdateProfileRequest, VerifyOtpRequest}",
+    "crate::ipc::commands::{ApprovalHandoff, CANCEL_HOLD, CancelHoldRequest, CancelHoldResponse, CORE_STATUS, CoreStatusRequest, DECIDE_APPROVAL, DecideApprovalRequest, DecideApprovalResponse, Envelope, EXPORT_LOGS, ExportLogsRequest, ExportLogsResponse, ExportedLog, ExportedLogField, FineListRequest, FineListResponse, FineSummary, GET_LOAN, GET_PROFILE, GET_SETTINGS, GetLoanRequest, GetLoanResponse, GetProfileRequest, GetSettingsRequest, HELLO, HelloRequest, HoldListRequest, HoldListResponse, HoldSummary, LIST_FINES, LIST_HOLDS, LIST_LOANS, LOGIN, LoanListRequest, LoanListResponse, LoanSummary, LoginRequest, LoginResponse, MoneyAmount, PAY_FINE, PLACE_HOLD, PayFineRequest, PayFineResponse, PlaceHoldRequest, PlaceHoldResponse, ProfileResponse, SET_SETTINGS, SET_TRAY_LABELS, SIGN_OUT, SignOutRequest, SignOutResponse, SessionResponse, SetSettingsRequest, SetTrayLabelsRequest, SettingsResponse, UPDATE_PROFILE, UpdateProfileRequest, VERIFY_OTP, VerifyOtpRequest}",
     "crate::ipc::events::CoreStatusPayload",
     "crate::ipc::version::{hello_payload, HelloPayload}",
 ]
@@ -260,12 +267,16 @@ must_read = [
 [examples]
 output_example = '''
 // crates/shell/presentation/src/commands/ (excerpt: loans.rs, session.rs, holds.rs, fines.rs,
-// account.rs, settings.rs, diagnostics.rs)
+// account.rs, settings.rs, diagnostics.rs and mod.rs's log_command helper)
 //
 // One module per core area inside shell-presentation. Every command imports strictly from
 // shell_application (AppState) and same-crate ipc/; ZERO imports from app/, shell_domain or
 // shell_infrastructure (S-66).
 
+use std::future::Future;
+use std::time::Instant;
+
+use shared_logging_application::{LogLevel, ShellLogLine};
 use shared_tauri_presentation::tauri::State;
 use shell_application::{
     AppState, CancelHoldInput, CancelHoldOutcome, CoreApprovalHandoff, CoreMoneyAmount, CoreStatus,
@@ -277,18 +288,76 @@ use shell_application::{
 };
 
 use crate::commands::error::IpcError;
+use crate::commands::log_command;
 use crate::ipc::commands::{
-    ApprovalHandoff, CancelHoldRequest, CancelHoldResponse, CoreStatusRequest,
-    DecideApprovalRequest, DecideApprovalResponse, Envelope, ExportLogsRequest, ExportLogsResponse,
-    ExportedLog, ExportedLogField, FineListRequest, FineListResponse, FineSummary, GetLoanRequest,
-    GetLoanResponse, GetProfileRequest, GetSettingsRequest, HelloRequest, HoldListRequest,
-    HoldListResponse, HoldSummary, LoanListRequest, LoanListResponse, LoanSummary, LoginRequest,
-    LoginResponse, MoneyAmount, PayFineRequest, PayFineResponse, PlaceHoldRequest,
-    PlaceHoldResponse, ProfileResponse, SessionResponse, SetSettingsRequest, SetTrayLabelsRequest,
-    SettingsResponse, SignOutRequest, SignOutResponse, UpdateProfileRequest, VerifyOtpRequest,
+    ApprovalHandoff, CANCEL_HOLD, CORE_STATUS, CancelHoldRequest, CancelHoldResponse,
+    CoreStatusRequest, DECIDE_APPROVAL, DecideApprovalRequest, DecideApprovalResponse, EXPORT_LOGS,
+    Envelope, ExportLogsRequest, ExportLogsResponse, ExportedLog, ExportedLogField,
+    GET_LOAN, GET_PROFILE, GET_SETTINGS, FineListRequest, FineListResponse, FineSummary,
+    GetLoanRequest, GetLoanResponse, GetProfileRequest, GetSettingsRequest, HELLO, HelloRequest,
+    HoldListRequest,
+    HoldListResponse, HoldSummary, LIST_FINES, LIST_HOLDS, LIST_LOANS, LOGIN, LoanListRequest,
+    LoanListResponse, LoanSummary, LoginRequest, LoginResponse, MoneyAmount, PAY_FINE, PLACE_HOLD,
+    PayFineRequest, PayFineResponse, PlaceHoldRequest, PlaceHoldResponse, ProfileResponse,
+    SET_SETTINGS, SET_TRAY_LABELS, SIGN_OUT, SessionResponse, SetSettingsRequest,
+    SetTrayLabelsRequest, SettingsResponse, SignOutRequest, SignOutResponse, UPDATE_PROFILE,
+    UpdateProfileRequest, VERIFY_OTP, VerifyOtpRequest,
 };
 use crate::ipc::events::CoreStatusPayload;
 use crate::ipc::version::{HelloPayload, hello_payload};
+
+// --- commands/mod.rs (excerpt): the one log wrapper every command body uses; no command here ---
+
+/*
+Purpose: log_command is the one command log wrapper. Every command body passes its work as one
+future and the operation constant, so each invocation records exactly one line with the operation,
+the mapped IpcError code (a distinct registry code kept verbatim, never collapsed to INTERNAL), the
+elapsed milliseconds and the correlation id the error carries or the response exposes. It never
+records the request or the response body; validation failures are inside the wrapped future, so
+they are logged too.
+
+Created_on: 13th-Dec-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+pub(crate) async fn log_command<T, F, C>(
+    state: &AppState,
+    operation: &'static str,
+    correlation_id: C,
+    body: F,
+) -> Result<T, IpcError>
+where
+    F: Future<Output = Result<T, IpcError>>,
+    C: FnOnce(&T) -> Option<&str>,
+{
+    let started = Instant::now();
+    let result = body.await;
+    let correlation_id = match &result {
+        Ok(value) => correlation_id(value).map(str::to_owned),
+        Err(error) => error
+            .correlation_id
+            .as_ref()
+            .map(|id| id.as_str().to_owned()),
+    };
+    let (error_code, level) = match &result {
+        Ok(_) => ("OK".to_owned(), LogLevel::Info),
+        Err(error) => (error.code.to_string(), LogLevel::Warn),
+    };
+    state.log().log(ShellLogLine {
+        correlation_id,
+        action_kind: Some(operation.to_owned()),
+        status: Some(if result.is_ok() { "ok" } else { "failed" }.to_owned()),
+        error_code: Some(error_code),
+        duration_ms: Some(started.elapsed().as_millis() as u64),
+        level,
+    });
+    result
+}
 
 // --- Request -> shell_application input / domain value conversions (keeps ipc/ pure; S-66) ---
 
@@ -693,9 +762,17 @@ pub async fn list_loans(
     state: State<'_, AppState>,
     request: LoanListRequest,
 ) -> Result<LoanListResponse, IpcError> {
-    request.validate()?;
-    let outcome = state.list_loans(request.into()).await?;
-    Ok(LoanListResponse::from(outcome))
+    log_command(
+        &state,
+        LIST_LOANS,
+        |response: &LoanListResponse| Some(response.correlation_id.as_str()),
+        async {
+            request.validate()?;
+            let outcome = state.list_loans(request.into()).await?;
+            Ok(LoanListResponse::from(outcome))
+        },
+    )
+    .await
 }
 
 /*
@@ -771,9 +848,17 @@ pub async fn decide_approval(
     state: State<'_, AppState>,
     request: DecideApprovalRequest,
 ) -> Result<DecideApprovalResponse, IpcError> {
-    request.validate()?;
-    let outcome = state.decide_approval(request.into()).await?;
-    Ok(DecideApprovalResponse::from(outcome))
+    log_command(
+        &state,
+        DECIDE_APPROVAL,
+        |_: &DecideApprovalResponse| None,
+        async {
+            request.validate()?;
+            let outcome = state.decide_approval(request.into()).await?;
+            Ok(DecideApprovalResponse::from(outcome))
+        },
+    )
+    .await
 }
 
 /*
@@ -849,9 +934,17 @@ pub async fn login(
     state: State<'_, AppState>,
     request: LoginRequest,
 ) -> Result<LoginResponse, IpcError> {
-    request.validate()?;
-    let outcome = state.login(request.into()).await?;
-    Ok(LoginResponse::from(outcome))
+    log_command(
+        &state,
+        LOGIN,
+        |response: &LoginResponse| Some(response.correlation_id.as_str()),
+        async {
+            request.validate()?;
+            let outcome = state.login(request.into()).await?;
+            Ok(LoginResponse::from(outcome))
+        },
+    )
+    .await
 }
 
 /*
@@ -927,9 +1020,17 @@ pub async fn verify_otp(
     state: State<'_, AppState>,
     request: VerifyOtpRequest,
 ) -> Result<SessionResponse, IpcError> {
-    request.validate()?;
-    let session = state.verify_otp(request.into()).await?;
-    Ok(SessionResponse::from(session))
+    log_command(
+        &state,
+        VERIFY_OTP,
+        |response: &SessionResponse| Some(response.correlation_id.as_str()),
+        async {
+            request.validate()?;
+            let session = state.verify_otp(request.into()).await?;
+            Ok(SessionResponse::from(session))
+        },
+    )
+    .await
 }
 
 /*
@@ -1005,9 +1106,17 @@ pub async fn get_loan(
     state: State<'_, AppState>,
     request: GetLoanRequest,
 ) -> Result<GetLoanResponse, IpcError> {
-    request.validate()?;
-    let outcome = state.get_loan(request.into()).await?;
-    Ok(GetLoanResponse::from(outcome))
+    log_command(
+        &state,
+        GET_LOAN,
+        |_: &GetLoanResponse| None,
+        async {
+            request.validate()?;
+            let outcome = state.get_loan(request.into()).await?;
+            Ok(GetLoanResponse::from(outcome))
+        },
+    )
+    .await
 }
 
 /*
@@ -1085,9 +1194,17 @@ pub async fn place_hold(
     state: State<'_, AppState>,
     request: PlaceHoldRequest,
 ) -> Result<PlaceHoldResponse, IpcError> {
-    request.validate()?;
-    let outcome = state.place_hold(request.into()).await?;
-    Ok(PlaceHoldResponse::from(outcome))
+    log_command(
+        &state,
+        PLACE_HOLD,
+        |response: &PlaceHoldResponse| Some(response.correlation_id.as_str()),
+        async {
+            request.validate()?;
+            let outcome = state.place_hold(request.into()).await?;
+            Ok(PlaceHoldResponse::from(outcome))
+        },
+    )
+    .await
 }
 
 /*
@@ -1168,9 +1285,17 @@ pub async fn pay_fine(
     state: State<'_, AppState>,
     request: PayFineRequest,
 ) -> Result<PayFineResponse, IpcError> {
-    request.validate()?;
-    let outcome = state.pay_fine(request.into()).await?;
-    Ok(PayFineResponse::from(outcome))
+    log_command(
+        &state,
+        PAY_FINE,
+        |response: &PayFineResponse| Some(response.correlation_id.as_str()),
+        async {
+            request.validate()?;
+            let outcome = state.pay_fine(request.into()).await?;
+            Ok(PayFineResponse::from(outcome))
+        },
+    )
+    .await
 }
 
 /*
@@ -1242,12 +1367,16 @@ pub async fn set_tray_labels(
     state: State<'_, AppState>,
     request: SetTrayLabelsRequest,
 ) -> Result<(), IpcError> {
-    request.validate()?;
-    let labels = TrayLabels::from(request);
-    // TauriTrayAdapter validates synchronously and marshals the tray menu rebuild onto Tauri's
-    // main thread via AppHandle::run_on_main_thread (never mutating the tray on a Tokio worker).
-    state.set_tray_labels(&labels)?;
-    Ok(())
+    log_command(&state, SET_TRAY_LABELS, |_: &()| None, async {
+        request.validate()?;
+        let labels = TrayLabels::from(request);
+        // TauriTrayAdapter validates synchronously and marshals the tray menu rebuild onto
+        // Tauri's main thread via AppHandle::run_on_main_thread (never mutating the tray on a
+        // Tokio worker).
+        state.set_tray_labels(&labels)?;
+        Ok(())
+    })
+    .await
 }
 
 /*
@@ -1322,14 +1451,17 @@ pub async fn hello(
     state: State<'_, AppState>,
     request: Option<HelloRequest>,
 ) -> Result<Envelope<HelloPayload>, IpcError> {
-    if let Some(request) = request {
-        request.validate()?;
-    }
-    let abi_version = state.expected_abi_version()?;
-    Ok(Envelope::new(hello_payload(
-        state.app_version(),
-        abi_version,
-    )))
+    log_command(&state, HELLO, |_: &Envelope<HelloPayload>| None, async {
+        if let Some(request) = request {
+            request.validate()?;
+        }
+        let abi_version = state.expected_abi_version()?;
+        Ok(Envelope::new(hello_payload(
+            state.app_version(),
+            abi_version,
+        )))
+    })
+    .await
 }
 
 /*
@@ -1407,11 +1539,19 @@ pub async fn sign_out(
     state: State<'_, AppState>,
     request: Option<SignOutRequest>,
 ) -> Result<SignOutResponse, IpcError> {
-    if let Some(request) = request {
-        request.validate()?;
-    }
-    let outcome = state.sign_out().await?;
-    Ok(SignOutResponse::from(outcome))
+    log_command(
+        &state,
+        SIGN_OUT,
+        |response: &SignOutResponse| Some(response.correlation_id.as_str()),
+        async {
+            if let Some(request) = request {
+                request.validate()?;
+            }
+            let outcome = state.sign_out().await?;
+            Ok(SignOutResponse::from(outcome))
+        },
+    )
+    .await
 }
 
 /*
@@ -1486,9 +1626,17 @@ pub async fn list_holds(
     state: State<'_, AppState>,
     request: HoldListRequest,
 ) -> Result<HoldListResponse, IpcError> {
-    request.validate()?;
-    let outcome = state.list_holds(request.into()).await?;
-    Ok(HoldListResponse::from(outcome))
+    log_command(
+        &state,
+        LIST_HOLDS,
+        |response: &HoldListResponse| Some(response.correlation_id.as_str()),
+        async {
+            request.validate()?;
+            let outcome = state.list_holds(request.into()).await?;
+            Ok(HoldListResponse::from(outcome))
+        },
+    )
+    .await
 }
 
 /*
@@ -1563,9 +1711,17 @@ pub async fn cancel_hold(
     state: State<'_, AppState>,
     request: CancelHoldRequest,
 ) -> Result<CancelHoldResponse, IpcError> {
-    request.validate()?;
-    let outcome = state.cancel_hold(request.into()).await?;
-    Ok(CancelHoldResponse::from(outcome))
+    log_command(
+        &state,
+        CANCEL_HOLD,
+        |response: &CancelHoldResponse| Some(response.correlation_id.as_str()),
+        async {
+            request.validate()?;
+            let outcome = state.cancel_hold(request.into()).await?;
+            Ok(CancelHoldResponse::from(outcome))
+        },
+    )
+    .await
 }
 
 /*
@@ -1643,11 +1799,19 @@ pub async fn list_fines(
     state: State<'_, AppState>,
     request: Option<FineListRequest>,
 ) -> Result<FineListResponse, IpcError> {
-    if let Some(request) = request {
-        request.validate()?;
-    }
-    let outcome = state.list_fines().await?;
-    Ok(FineListResponse::from(outcome))
+    log_command(
+        &state,
+        LIST_FINES,
+        |response: &FineListResponse| Some(response.correlation_id.as_str()),
+        async {
+            if let Some(request) = request {
+                request.validate()?;
+            }
+            let outcome = state.list_fines().await?;
+            Ok(FineListResponse::from(outcome))
+        },
+    )
+    .await
 }
 
 /*
@@ -1724,11 +1888,19 @@ pub async fn get_profile(
     state: State<'_, AppState>,
     request: Option<GetProfileRequest>,
 ) -> Result<ProfileResponse, IpcError> {
-    if let Some(request) = request {
-        request.validate()?;
-    }
-    let outcome = state.get_profile().await?;
-    Ok(ProfileResponse::from(outcome))
+    log_command(
+        &state,
+        GET_PROFILE,
+        |_: &ProfileResponse| None,
+        async {
+            if let Some(request) = request {
+                request.validate()?;
+            }
+            let outcome = state.get_profile().await?;
+            Ok(ProfileResponse::from(outcome))
+        },
+    )
+    .await
 }
 
 /*
@@ -1803,9 +1975,17 @@ pub async fn update_profile(
     state: State<'_, AppState>,
     request: UpdateProfileRequest,
 ) -> Result<ProfileResponse, IpcError> {
-    request.validate()?;
-    let outcome = state.update_profile(request.into()).await?;
-    Ok(ProfileResponse::from(outcome))
+    log_command(
+        &state,
+        UPDATE_PROFILE,
+        |_: &ProfileResponse| None,
+        async {
+            request.validate()?;
+            let outcome = state.update_profile(request.into()).await?;
+            Ok(ProfileResponse::from(outcome))
+        },
+    )
+    .await
 }
 
 /*
@@ -1879,11 +2059,19 @@ pub async fn get_settings(
     state: State<'_, AppState>,
     request: Option<GetSettingsRequest>,
 ) -> Result<SettingsResponse, IpcError> {
-    if let Some(request) = request {
-        request.validate()?;
-    }
-    let settings = state.settings()?;
-    Ok(SettingsResponse::from(settings))
+    log_command(
+        &state,
+        GET_SETTINGS,
+        |_: &SettingsResponse| None,
+        async {
+            if let Some(request) = request {
+                request.validate()?;
+            }
+            let settings = state.settings()?;
+            Ok(SettingsResponse::from(settings))
+        },
+    )
+    .await
 }
 
 /*
@@ -1954,9 +2142,17 @@ pub async fn set_settings(
     state: State<'_, AppState>,
     request: SetSettingsRequest,
 ) -> Result<SettingsResponse, IpcError> {
-    request.validate()?;
-    let settings = state.set_settings(ShellSettings::from(request))?;
-    Ok(SettingsResponse::from(settings))
+    log_command(
+        &state,
+        SET_SETTINGS,
+        |_: &SettingsResponse| None,
+        async {
+            request.validate()?;
+            let settings = state.set_settings(ShellSettings::from(request))?;
+            Ok(SettingsResponse::from(settings))
+        },
+    )
+    .await
 }
 
 /*
@@ -2031,10 +2227,13 @@ pub async fn core_status(
     state: State<'_, AppState>,
     request: Option<CoreStatusRequest>,
 ) -> Result<CoreStatusPayload, IpcError> {
-    if let Some(request) = request {
-        request.validate()?;
-    }
-    Ok(CoreStatusPayload::from(state.core_status()))
+    log_command(&state, CORE_STATUS, |_: &CoreStatusPayload| None, async {
+        if let Some(request) = request {
+            request.validate()?;
+        }
+        Ok(CoreStatusPayload::from(state.core_status()))
+    })
+    .await
 }
 
 /*
@@ -2112,11 +2311,19 @@ pub async fn export_logs(
     state: State<'_, AppState>,
     request: Option<ExportLogsRequest>,
 ) -> Result<ExportLogsResponse, IpcError> {
-    if let Some(request) = request {
-        request.validate()?;
-    }
-    let outcome = state.export_logs().await?;
-    Ok(ExportLogsResponse::from(outcome))
+    log_command(
+        &state,
+        EXPORT_LOGS,
+        |response: &ExportLogsResponse| Some(response.correlation_id.as_str()),
+        async {
+            if let Some(request) = request {
+                request.validate()?;
+            }
+            let outcome = state.export_logs().await?;
+            Ok(ExportLogsResponse::from(outcome))
+        },
+    )
+    .await
 }
 '''
 
@@ -2129,6 +2336,7 @@ check = """
 - Does it validate the request's shape before calling AppState?
 - Does it call one AppState method, or a sequence for one user action?
 - Does it convert through From and map the error once?
+- Does every body wrap its work in the one log_command(...) helper, recording the operation constant, the mapped IpcError code (a distinct registry code kept verbatim), the duration and the correlation id the error carries or the response exposes, and never the request or response body?
 - Is it in the handler list, the command constant set (ALL_COMMANDS) and the fixture set, with the three compared as sets?
 - Does a command whose operation no SDK verb backs still register and answer CAPABILITY_UNSUPPORTED?
 - Does it name no {c_prefix}_* symbol, OS crate, SQL or business rule?

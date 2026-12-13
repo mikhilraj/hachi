@@ -118,7 +118,7 @@ description = "The one raw-pointer accessor; pub(crate) so no caller outside cor
 name = "shutdown"
 visibility = "pub"
 signature = "pub fn shutdown(&self) -> Option<{c_prefix}_status_t>"
-description = "Calls _core_shutdown once, sets the flag and returns Some(status) on a first non-OK shutdown so CabiCore::shutdown can log it and flush the LogSink right behind it (None when OK or already shut down); idempotent and never panics"
+description = "Calls _core_shutdown once, sets the flag and returns Some(status) on a first non-OK shutdown so CabiCore::shutdown can record it through LogSink::try_log, which never waits on a held writer lock (None when OK or already shut down); idempotent and never panics"
 
 [[methods.common]]
 name = "drop"
@@ -216,8 +216,10 @@ use shell_domain::port::CoreError;
 
 use crate::core::callbacks::CallbackSink;
 
-/// The two FFI calls Drop makes; adapter.rs fills the production table and the unit test uses a
-/// recording one. Keeping the declarations in adapter.rs leaves this file with no extern block.
+/// The two FFI calls Drop makes; adapter.rs fills the production table from CabiTable and a unit
+/// test uses a recording one. HandleAbi covers shutdown and free only; the ABI-version check, init,
+/// a verb call and the JSON decode are driven through adapter.rs's full CabiTable. Keeping the
+/// declarations in adapter.rs leaves this file with no extern block.
 #[derive(Clone, Copy)]
 pub struct HandleAbi {
     /// Calls _core_shutdown once.
@@ -238,8 +240,8 @@ Responsibilities:
 - Adopt only the live handle _core_new wrote, through the unsafe constructor; reject null
 - Run _core_shutdown once, then _core_free once, in that order
 - Give the adapter a pub(crate) pointer without handing one to a command
-- Return a first non-OK shutdown status from shutdown() so CabiCore::shutdown can log it and
-  flush behind it, while keeping Drop log-free
+- Return a first non-OK shutdown status from shutdown() so CabiCore::shutdown can record it
+  through LogSink::try_log, while keeping Drop log-free
 - Keep a CallbackSink whose NULL clear failed alive until _core_free returns, then release it
 
 Collaborators:
@@ -256,9 +258,9 @@ verb calls across threads, shutdown() is guarded by an AtomicBool, and Arc guara
 runs exclusively after all shared verb borrows have completed.
 
 Error Handling: new() maps a null pointer to CoreError::Internal. shutdown() returns
-Some(status) on a first non-OK _core_shutdown so CabiCore::shutdown can log it via LogSink and
-flush the LogSink right behind it, while Drop discards the return value without logging and still
-calls _core_free.
+Some(status) on a first non-OK _core_shutdown so CabiCore::shutdown can record it through
+LogSink::try_log, which never waits on a held writer lock (stderr when it is held), while Drop
+discards the return value without logging and still calls _core_free.
 
 Performance Considerations: Two FFI calls at shutdown and none on the command path.
 
@@ -345,11 +347,16 @@ impl CoreHandle {
     Purpose: shutdown() calls _core_shutdown once and records it. It is idempotent: a second call
     does nothing, and Drop still runs _core_free exactly once.
 
+    Threading: This is the documented lifecycle exception to the data-path spawn_blocking rule: it
+    runs on the thread that finishes the shutdown order (RunEvent::Exit), never on the UI data
+    path. The C ABI contract forbids network or model work in every call and _core_shutdown returns
+    without draining admitted callbacks, so the call is a bounded stop, not a wait.
+
     Side Effects: Stops the core and drains its actors.
 
     Error Handling: Returns Some(status) on the first non-OK _core_shutdown so CabiCore::shutdown
-    can log it via LogSink before ShellLog flushes, and None on OK or subsequent calls; never
-    panics.
+    can record it via LogSink::try_log (which never waits on a stalled writer), and None on OK or
+    subsequent calls; never panics.
 
     Created_on: 5th-Nov-2026
     Created_by: Rusty
@@ -365,8 +372,8 @@ impl CoreHandle {
             return None;
         }
         // SAFETY: the pointer came from _core_new and is live until Drop. Returning a non-OK
-        // status lets CabiCore::shutdown log it via LogSink and flush behind it, while Drop
-        // discards the return value without logging and still runs _core_free.
+        // status lets CabiCore::shutdown record it through LogSink::try_log (never waiting on a
+        // held writer), while Drop discards the return value without logging and still frees.
         let status = unsafe { (self.abi.shutdown)(self.ptr.as_ptr()) };
         if status == {C_PREFIX}_STATUS_OK {
             None
@@ -380,7 +387,10 @@ impl CoreHandle {
 Purpose: Drop runs the fixed order _core_shutdown then _core_free, exactly once, and only then
 releases a retained CallbackSink: _core_free returns after every admitted callback has returned, so
 no callback can reach the released user_data. It never panics: a panic in Drop during an unwind
-aborts the process.
+aborts the process. This is the second documented lifecycle exception to the data-path
+spawn_blocking rule: _core_free waits without timeout only for callbacks already admitted, and
+every callback returns within CALLBACK_TIMEOUT_MS, so the wait is bounded and no network or model
+work runs inside it.
 
 Ownership: The Box the C ABI allocated is released by _core_free; the handle holds no second copy.
 
@@ -418,6 +428,6 @@ check = """
 - Is Drop's order _core_shutdown then _core_free, exactly once, with a retained CallbackSink released only after _core_free?
 - Is the handle not Clone and is as_ptr pub(crate)?
 - Are the two unsafe impls justified by the C ABI's threading rule?
-- Does shutdown skip a second call and return Option<{c_prefix}_status_t> so CabiCore::shutdown logs non-OK before flush while Drop stays log-free?
-- Does the file declare no ABI function and take its function table from adapter.rs?
+- Does shutdown skip a second call and return Option<{c_prefix}_status_t> so CabiCore::shutdown records a non-OK status through try_log while Drop stays log-free, both on the documented bounded lifecycle exception?
+- Does the file declare no ABI function and take its function table (shutdown and free only) from adapter.rs?
 """

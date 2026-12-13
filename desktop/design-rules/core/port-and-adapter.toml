@@ -75,20 +75,23 @@ no_serde = "json.rs names shared_json_infrastructure, never serde or serde_json 
 [handle]
 type = "CoreHandle { ptr: NonNull<{c_prefix}_core_t>, shutdown: AtomicBool, abi: HandleAbi, retained: Mutex<Vec<Arc<CallbackSink>>> }"
 traits = "Send + Sync; not Clone; as_ptr is pub(crate)"
-drop = "_core_shutdown then _core_free, once; CoreHandle::shutdown() returns Option<{c_prefix}_status_t> so CabiCore::shutdown logs a non-OK status via LogSink and flushes the LogSink right behind it (the pump's final flush came first; after an expired drain both are queued on the blocking pool), while Drop calls let _ = self.shutdown() without logging and always runs _core_free"
+drop = "_core_shutdown then _core_free, once; CoreHandle::shutdown() returns Option<{c_prefix}_status_t> so CabiCore::shutdown records a non-OK status through LogSink::try_log, which takes the shared writer lock only when it is free and sends the line to stderr when it is held, so the shutdown order never waits on a stalled write; Drop calls let _ = self.shutdown() without logging and always runs _core_free, both on the documented bounded lifecycle exception"
 null = "a null pointer is CoreError::Internal at construction"
 
 [threading]
-spawn_blocking = "every C ABI call, a verb or a bounded local read, runs on the Tauri runtime's blocking pool; none on the UI thread"
+spawn_blocking = "every data-path C ABI call (a verb, a bounded local read or a buffer free) runs on the Tauri runtime's blocking pool; no verb or read runs on the UI thread"
+lifecycle_exception = "the lifecycle calls are the one narrow exception, and they are bounded: _abi_version and _core_new run once on the startup thread before the window exists; _core_set_callbacks runs on the startup thread at install and on the shutdown thread for the NULL detach; _core_shutdown and _core_free run on the thread that finishes the shutdown order (RunEvent::Exit) and on the last CoreHandle drop. c-abi-contract.toml [blocking] forbids network or model work in every ABI call, _set_callbacks is bounded by SET_CALLBACKS_DRAIN_GRACE_MS and answers UNAVAILABLE past it, _core_shutdown returns without draining in-flight work, and _core_free waits without timeout only for callbacks already admitted, each bounded by CALLBACK_TIMEOUT_MS; the composition root's own drains are bounded by PUMP_DRAIN_TIMEOUT and NOTICE_DRAIN_TIMEOUT and an expiry is reported on stderr, so no lifecycle call can hold the UI thread or the shutdown order past its bound"
 one_runtime = "the Tauri runtime is the only one; no tokio Runtime is built"
 no_callback_call = "a callback never calls a verb; a re-entrant call is refused with CONFLICT"
 lock = "the pending map's lock is never held across an await"
 shutdown = "shutdown closes admission for verbs and local reads and waits (bounded) for the verbs already inside the C ABI to register and the reads inside it to return before it detaches the callbacks, then joins the callbacks before _free; one caller owns the run (OnceLock), an overlapping call waits for it and returns the same DrainOutcome, and a later call returns that outcome again, so no second caller answers a waiter with SHUT_DOWN while the pump still drains and a drain that expired is never reported Drained"
 
 [tests]
-unit = "a HandleAbi table drives a status, a JSON record, an unknown enum, a NULL out buffer and a mismatched version"
+commands = "command unit tests use tests/support/FakeCore as Arc<dyn CorePort>: no test constructs a CabiCore and no test loads a real core library"
+unit = "adapter/ABI unit tests inject a full CabiTable of function pointers (abi_version, _core_new, one verb per call shape, buf_free, last_error_detail, _core_shutdown, _core_free) through CabiCore::with_abi and drive a status, a JSON record, an unknown enum, a NULL out buffer and a mismatched version; a HandleAbi recording table covers only the shutdown and free Drop calls"
+completion = "completion-pump tests drive the real PendingMap and EventPump through a test callback harness that submits an OPERATION_COMPLETED record on the pump's own path, so the oneshot resolves and the UI event is emitted once; FakeCore::emit() is never used as the pump"
 header = "cargo xtask check-header compares the extern block, EXPECTED_ABI_VERSION and {C_PREFIX}_ABI_VERSION"
-contract = "tests/main.rs runs every CorePort method through the real CabiCore on the host triple"
+contract = "tests/main.rs runs every CorePort method through the real CabiCore on the host triple (the rlib is linked, never a second loaded core)"
 timeout = "a test asserts a late completion is discarded and the pending entry removed"
 records = "a test asserts approve_step and deny_step receive `{\"approval_id\":\"...\"}` as a {c_prefix}_str_t and that an unbound operation makes no C call"
 cancellation = "a test drops an accepted verb's future and asserts the pending map is empty, and shuts the core down with a live waiter and asserts SHUT_DOWN at once"
@@ -98,7 +101,8 @@ shutdown_input = "after shutdown, get_loan with a malformed id and with a valid 
 check = """
 - Is CorePort one method per command, with no generic execute?
 - Is there exactly one extern "C" block, in adapter.rs?
-- Does every C ABI call run on spawn_blocking, with a oneshot under COMMAND_TIMEOUT_MS for the four network-backed verbs only, while a bounded local read returns from its worker with no timer?
+- Does every data-path C ABI call run on spawn_blocking, with a oneshot under COMMAND_TIMEOUT_MS for the four network-backed verbs only, while a bounded local read returns from its worker with no timer, and do the lifecycle calls run only on the documented bounded startup/shutdown threads?
+- Do command tests inject FakeCore, adapter/ABI tests inject a full CabiTable, and completion-pump tests drive the real pump and oneshot rather than FakeCore::emit()?
 - Is the ABI version compared before _core_new, with CORE_INCOMPATIBLE on a mismatch?
 - Is every buffer released with _buf_free and every pending entry removed, a dropped future and shutdown included?
 - Does a record cross as JSON in a {c_prefix}_str_t, and does an unbound operation answer CAPABILITY_UNSUPPORTED without a C call?

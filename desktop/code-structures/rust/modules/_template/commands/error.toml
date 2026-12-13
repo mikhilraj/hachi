@@ -13,7 +13,9 @@ layer = "commands"
 description = """
 The shell's one outward error type. IpcError carries a registry code, an optional correlation id and
 an allow-listed details map; it never carries a server message, a stack trace, a token, a command
-payload or user text. Two From impls map ShellError (covering CoreError, PlatformError and
+payload or user text. A field detail is emitted only when its name has the strict safe shape
+([a-z][a-z0-9_.]*, at most 64 characters), so a token-like field such as "token=EXAMPLE" is dropped
+while the code remains. Two From impls map ShellError (covering CoreError, PlatformError and
 TrayError via shell-application) and the ipc ValidationError into it, and the four desktop-only
 codes are declared in one table. ipc/errors.rs serializes the same values as ErrorPayload, and the
 UI maps the code to its localized message.
@@ -106,7 +108,7 @@ description = "Attaches the one correlation id the core or the adapter minted"
 name = "detail"
 visibility = "pub"
 signature = "pub fn detail(self, key: DetailKey, value: impl Into<DetailValue>) -> Self"
-description = "Adds one allow-listed detail; an unlisted key cannot be constructed"
+description = "Adds one allow-listed detail; an unlisted key cannot be constructed, and a DetailKey::Field value is emitted only when it matches the strict safe field-name shape ([a-z][a-z0-9_.]*, at most 64 characters), so a value such as token=EXAMPLE is dropped while the code remains"
 
 [[methods.common]]
 name = "from"
@@ -288,7 +290,7 @@ Related_tickets: N/A
 */
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum DetailKey {
-    /// The invalid field's name, never its value.
+    /// The invalid field's name, never its value; only the strict safe field-name shape is emitted.
     Field,
 
     /// A bound or an enum name.
@@ -340,6 +342,37 @@ impl fmt::Display for DetailValue {
             Self::Number(number) => write!(formatter, "{number}"),
         }
     }
+}
+
+/// The longest field name a `DetailKey::Field` detail may carry.
+const FIELD_NAME_MAX_LEN: usize = 64;
+
+/*
+Purpose: is_safe_field_name() is the one check that keeps a value out of the outward field detail.
+A field name is emitted only when it matches [a-z][a-z0-9_.]* and is at most
+FIELD_NAME_MAX_LEN bytes; a value carrying `=`, whitespace, a control character or any other
+text (a token, a payload or user text such as "token=EXAMPLE") is refused, so the code alone
+leaves and the redaction test passes.
+
+Created_on: 13th-Dec-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Product Owner
+Related_tickets: N/A
+*/
+fn is_safe_field_name(field: &str) -> bool {
+    let mut bytes = field.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    field.len() <= FIELD_NAME_MAX_LEN
+        && first.is_ascii_lowercase()
+        && bytes.all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_' || byte == b'.'
+        })
 }
 
 /// The five allow-listed details; the only map an IpcError may carry.
@@ -411,9 +444,18 @@ impl IpcError {
         self
     }
 
-    /// Adds one allow-listed detail; an unlisted key cannot be constructed.
+    /// Adds one allow-listed detail. A `DetailKey::Field` value is inserted only when it is Text
+    /// with the safe field-name shape; any other text (a value, a token or user text such as
+    /// `token=EXAMPLE`) is dropped, so the code alone leaves.
     pub fn detail(mut self, key: DetailKey, value: impl Into<DetailValue>) -> Self {
-        self.details.insert(key, value.into());
+        let value = value.into();
+        if key == DetailKey::Field {
+            match &value {
+                DetailValue::Text(text) if is_safe_field_name(text) => {}
+                _ => return self,
+            }
+        }
+        self.details.insert(key, value);
         self
     }
 }
@@ -431,8 +473,8 @@ impl fmt::Display for IpcError {
 /*
 Purpose: From<ShellError> is the one mapping from the shell-application error (core, platform or
 tray) to IpcError inside shell-presentation (S-66). Every arm names its code and its one detail
-key; a code from {c_prefix}_last_error_detail is kept verbatim, and commands never import
-shell-domain or shared-platform-domain directly.
+key; a code from {c_prefix}_last_error_detail is kept verbatim, a field detail goes through the
+safe field-name check, and commands never import shell-domain or shared-platform-domain directly.
 
 Mapping:
 - ShellError::Core(CoreError::Unavailable { .. }) -> CORE_UNAVAILABLE (when
@@ -475,7 +517,8 @@ impl From<ShellError> for IpcError {
                 IpcError::new(IpcErrorCode::CoreIncompatible)
             }
             // The ABI's specific validation code is kept verbatim; VALIDATION_FAILED is the
-            // fallback only when the core supplied none (a shell-side shape check).
+            // fallback only when the core supplied none (a shell-side shape check). detail()
+            // drops a field value outside the safe field-name shape, so a token never leaves.
             ShellError::Core(CoreError::InvalidArgument { code, field, .. }) => {
                 let code = code.unwrap_or_else(|| "VALIDATION_FAILED".to_owned());
                 IpcError::new(IpcErrorCode::Registry(code)).detail(DetailKey::Field, field)
@@ -550,6 +593,8 @@ check = """
 - Is IpcError the only outward error type, built through the two From impls?
 - Is every code a registry string or one of the four desktop-only codes?
 - Is every details key on the allow-list, and no value a token, payload or user text?
+- Is a field detail emitted only when it has the strict safe field-name shape (no `=`, whitespace
+  or control character)?
 - Is the correlation id present on a network-backed call?
 - Is the serialized form exactly code, correlation_id and details?
 - Does the UI map the code instead of rendering a message?

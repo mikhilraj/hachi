@@ -49,7 +49,7 @@ private_after_public = false
 visibility = "pub"
 file = "crates/shell/infrastructure/src/core/adapter.rs"
 name_pattern = "CabiCore"
-companion = "CabiConfig, IncompatibleCore, the one extern \"C\" block, the dispatch and read_buffer verb bodies and the private wire records"
+companion = "CabiConfig, CabiTable, IncompatibleCore, the one extern \"C\" block, the dispatch and read_buffer verb bodies and the private wire records"
 mutability = "immutable"
 mod_file = "crates/shell/infrastructure/src/core/mod.rs"
 mod_rule = "mod.rs declares adapter, callbacks, events, handle and json (port lives in shell-domain); adapter.rs is the one extern block (S-66)"
@@ -94,6 +94,11 @@ description = "The one shutdown's DrainOutcome: the first caller runs the shutdo
 name = "mint_local_id"
 type = "fn() -> Option<[u8; 16]>"
 description = "The platform randomness owner's id source (platform::keyring::random_correlation_id, injected through CabiConfig): each bounded local read mints a fresh random id, so no id repeats across reads or restarts"
+
+[[fields.common]]
+name = "abi"
+type = "CabiTable"
+description = "The one function-pointer table over every {c_prefix}_* symbol the adapter calls: CabiTable::production() fills it from the extern block, and an adapter/ABI unit test fills it with recording functions, so the ABI-version check, init, a verb call, JSON decoding, a NULL out buffer, shutdown and free run with no real core library loaded; HandleAbi carries only shutdown and free into CoreHandle"
 
 # ============================================================
 # METHODS
@@ -215,7 +220,7 @@ description = "Unbound until the SDK exports an operation that performs them: ea
 name = "shutdown"
 visibility = "pub"
 signature = "fn shutdown(&self) -> DrainOutcome"
-description = "Runs the shutdown order once, under one owner (OnceLock): closes admission first (a later verb or local read answers SHUT_DOWN without a C call) and waits for the admitted dispatches to register and the admitted reads to leave the C ABI, then detaches callbacks (the pump drains and flushes), closes the pending map with SHUT_DOWN for every outstanding waiter (their events leave on a blocking-pool worker, so a stalled EventSink never holds _core_shutdown), stops the core once and logs a non-OK shutdown status followed by its own LogSink flush (both queued off the shutdown thread when the drain expired); returns DeadlineExpired when either bounded wait expired, else Drained. An overlapping call waits for the owner and returns the same outcome, and a later call returns it again"
+description = "Runs the shutdown order once, under one owner (OnceLock): closes admission first (a later verb or local read answers SHUT_DOWN without a C call) and waits for the admitted dispatches to register and the admitted reads to leave the C ABI, then detaches callbacks (the pump drains and flushes), closes the pending map with SHUT_DOWN for every outstanding waiter (their events leave on a blocking-pool worker, so a stalled EventSink never holds _core_shutdown), stops the core once and records a non-OK shutdown status through LogSink::try_log, which never waits on the shared writer (a held lock sends the line to stderr), so this call always reaches finish_native's native deadline; returns DeadlineExpired when either bounded wait expired, else Drained. An overlapping call waits for the owner and returns the same outcome, and a later call returns it again"
 
 [[methods.common]]
 name = "IncompatibleCore"
@@ -233,8 +238,12 @@ composition_root::run() builds CabiConfig from the keyring's 32-byte key, Paths,
 sink, platform::keyring::random_correlation_id (a plain fn pointer, so core names no platform type)
 and APP_VERSION, the binary's own CARGO_PKG_VERSION (shell-infrastructure never reads its own crate
 version for the SDK), then calls CabiCore::new. CabiCore owns the one CoreHandle and exposes Arc
-clones; commands never construct it. Tests drive a HandleAbi table or tests/support/FakeCore, never
-the real library.
+clones; commands never construct it. Tests never load a real core library: command tests inject
+tests/support/FakeCore as Arc<dyn CorePort>, adapter/ABI unit tests call CabiCore::with_abi with a
+full CabiTable of recording function pointers (ABI version, init, a verb call, a JSON or NULL out
+buffer, buf_free, last_error_detail, shutdown, free), a HandleAbi recording table covers only the
+shutdown and free Drop calls, and completion-pump tests drive the real PendingMap and EventPump
+through a test callback harness, never FakeCore::emit().
 """
 
 # ============================================================
@@ -615,6 +624,9 @@ pub struct CabiCore {
 
     /// The platform's id source; each bounded local read mints a fresh random correlation id.
     mint_local_id: fn() -> Option<[u8; 16]>,
+
+    /// The one function-pointer table over the extern block; a unit test injects its own.
+    abi: CabiTable,
 }
 
 /*
@@ -733,6 +745,137 @@ unsafe extern "C" {
     fn {c_prefix}_last_error_detail(out: *mut {c_prefix}_error_detail_t) -> {c_prefix}_status_t;
 }
 
+/*
+Purpose: CabiTable is the adapter's one function-pointer table: one field per {c_prefix}_* symbol
+the shell calls, with the header's exact signature. Production fills it from the extern block
+above through CabiTable::production(); an adapter/ABI unit test fills it with its own recording
+functions, so the ABI-version check, init, a verb call, the JSON decode of a returned or NULL out
+buffer, shutdown and free are all driven without loading a real core library. CoreHandle still
+takes only the two calls Drop owns, through HandleAbi.
+
+Created_on: 13th-Dec-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Platform Engineer
+Related_tickets: N/A
+*/
+#[derive(Clone, Copy)]
+struct CabiTable {
+    /// The ABI version the linked library was built with.
+    abi_version: unsafe extern "C" fn() -> u32,
+
+    /// Creates the one core and writes its handle to *out.
+    core_new: unsafe extern "C" fn(
+        config: *const {c_prefix}_core_config_t,
+        out: *mut *mut {c_prefix}_core_t,
+    ) -> {c_prefix}_status_t,
+
+    /// Installs the five callbacks and the host's user_data, or clears them with NULL.
+    core_set_callbacks: unsafe extern "C" fn(
+        core: *mut {c_prefix}_core_t,
+        callbacks: *const {c_prefix}_core_callbacks_t,
+    ) -> {c_prefix}_status_t,
+
+    /// Stops the core and drains its actors; idempotent.
+    core_shutdown: unsafe extern "C" fn(core: *mut {c_prefix}_core_t) -> {c_prefix}_status_t,
+
+    /// Releases the handle; NULL is a no-op.
+    core_free: unsafe extern "C" fn(core: *mut {c_prefix}_core_t),
+
+    /// Reads one page of loans into a Rust-owned buffer.
+    core_list_tasks: unsafe extern "C" fn(
+        core: *mut {c_prefix}_core_t,
+        request: {c_prefix}_str_t,
+        out: *mut {c_prefix}_buf_t,
+    ) -> {c_prefix}_status_t,
+
+    /// Reads one loan into a Rust-owned buffer.
+    core_get_task: unsafe extern "C" fn(
+        core: *mut {c_prefix}_core_t,
+        task_id: *const {c_prefix}_id_t,
+        out: *mut {c_prefix}_buf_t,
+    ) -> {c_prefix}_status_t,
+
+    /// Asks the core to approve one step and writes the operation's correlation id.
+    core_approve_step: unsafe extern "C" fn(
+        core: *mut {c_prefix}_core_t,
+        record: {c_prefix}_str_t,
+        out_correlation_id: *mut {c_prefix}_id_t,
+    ) -> {c_prefix}_status_t,
+
+    /// Asks the core to deny one step and writes the operation's correlation id.
+    core_deny_step: unsafe extern "C" fn(
+        core: *mut {c_prefix}_core_t,
+        record: {c_prefix}_str_t,
+        out_correlation_id: *mut {c_prefix}_id_t,
+    ) -> {c_prefix}_status_t,
+
+    /// Starts the sign-in flow and writes the operation's correlation id.
+    core_login: unsafe extern "C" fn(
+        core: *mut {c_prefix}_core_t,
+        phone_number: {c_prefix}_str_t,
+        out_correlation_id: *mut {c_prefix}_id_t,
+    ) -> {c_prefix}_status_t,
+
+    /// Checks the one-time code and writes the operation's correlation id.
+    core_verify_otp: unsafe extern "C" fn(
+        core: *mut {c_prefix}_core_t,
+        phone_number: {c_prefix}_str_t,
+        otp: {c_prefix}_str_t,
+        out_correlation_id: *mut {c_prefix}_id_t,
+    ) -> {c_prefix}_status_t,
+
+    /// Ends the session and writes the operation's correlation id.
+    core_sign_out: unsafe extern "C" fn(
+        core: *mut {c_prefix}_core_t,
+        out_correlation_id: *mut {c_prefix}_id_t,
+    ) -> {c_prefix}_status_t,
+
+    /// Reads the outstanding fine alerts into a Rust-owned buffer.
+    core_list_fine_alerts:
+        unsafe extern "C" fn(core: *mut {c_prefix}_core_t, out: *mut {c_prefix}_buf_t)
+            -> {c_prefix}_status_t,
+
+    /// Reads the core's redacted log ring into a Rust-owned buffer.
+    core_export_redacted_logs:
+        unsafe extern "C" fn(core: *mut {c_prefix}_core_t, out: *mut {c_prefix}_buf_t)
+            -> {c_prefix}_status_t,
+
+    /// Releases a Rust-owned buffer and zeroes it first.
+    buf_free: unsafe extern "C" fn(buffer: *mut {c_prefix}_buf_t),
+
+    /// Reads the thread-local registry code and field of the last failure.
+    last_error_detail:
+        unsafe extern "C" fn(out: *mut {c_prefix}_error_detail_t) -> {c_prefix}_status_t,
+}
+
+impl CabiTable {
+    /// The production table: every field names the extern symbol with the same signature.
+    fn production() -> Self {
+        Self {
+            abi_version: {c_prefix}_abi_version,
+            core_new: {c_prefix}_core_new,
+            core_set_callbacks: {c_prefix}_core_set_callbacks,
+            core_shutdown: {c_prefix}_core_shutdown,
+            core_free: {c_prefix}_core_free,
+            core_list_tasks: {c_prefix}_core_list_tasks,
+            core_get_task: {c_prefix}_core_get_task,
+            core_approve_step: {c_prefix}_core_approve_step,
+            core_deny_step: {c_prefix}_core_deny_step,
+            core_login: {c_prefix}_core_login,
+            core_verify_otp: {c_prefix}_core_verify_otp,
+            core_sign_out: {c_prefix}_core_sign_out,
+            core_list_fine_alerts: {c_prefix}_core_list_fine_alerts,
+            core_export_redacted_logs: {c_prefix}_core_export_redacted_logs,
+            buf_free: {c_prefix}_buf_free,
+            last_error_detail: {c_prefix}_last_error_detail,
+        }
+    }
+}
+
 impl CabiCore {
     /*
     Purpose: new() compares {c_prefix}_abi_version() with EXPECTED_ABI_VERSION before it calls
@@ -759,8 +902,15 @@ impl CabiCore {
     Related_tickets: N/A
     */
     pub fn new(config: CabiConfig) -> Result<Self, CoreError> {
-        // SAFETY: the function takes no arguments and returns a plain u32.
-        let version = unsafe { {c_prefix}_abi_version() };
+        Self::with_abi(config, CabiTable::production())
+    }
+
+    /// The one constructor body. Production passes CabiTable::production(); an adapter/ABI unit
+    /// test passes its own recording table, so the ABI check, init, a verb call, the decode of a
+    /// returned or NULL out buffer, shutdown and free run without the real library.
+    fn with_abi(config: CabiConfig, abi: CabiTable) -> Result<Self, CoreError> {
+        // SAFETY: abi_version takes no arguments and returns a plain u32.
+        let version = unsafe { (abi.abi_version)() };
         if version != EXPECTED_ABI_VERSION {
             return Err(CoreError::Incompatible {
                 min_shell: format!("{version}"),
@@ -772,12 +922,12 @@ impl CabiCore {
         let dto = config.to_ffi()?;
         let status = catch_unwind(AssertUnwindSafe(|| {
             // SAFETY: dto is a live config for this call and raw is a valid out slot.
-            unsafe { {c_prefix}_core_new(&dto, &mut raw) }
+            unsafe { (abi.core_new)(&dto, &mut raw) }
         }))
         .map_err(|_| CoreError::internal("INTERNAL_PANIC"))?;
         // Check status and read thread-local detail before touching raw; config (with KeyBytes)
         // drops here and zeroizes.
-        Self::map_status(status)?;
+        Self::map_status(status, &abi)?;
         drop(config);
         // SAFETY: the successful _core_new above wrote raw and hands its ownership to this one
         // CoreHandle; nothing else frees it, and the table holds this library's _core_shutdown and
@@ -786,8 +936,8 @@ impl CabiCore {
             CoreHandle::new(
                 raw,
                 HandleAbi {
-                    shutdown: {c_prefix}_core_shutdown,
-                    free: {c_prefix}_core_free,
+                    shutdown: abi.core_shutdown,
+                    free: abi.core_free,
                 },
             )
         }?;
@@ -797,6 +947,7 @@ impl CabiCore {
             sink: Mutex::new(None),
             shutdown_outcome: OnceLock::new(),
             mint_local_id,
+            abi,
         })
     }
 
@@ -814,17 +965,17 @@ impl CabiCore {
     /// Installs the one CallbackSink and the five trampolines; a second call replaces the table
     /// and drops the previous sink strictly after `_core_set_callbacks` drains it.
     pub fn install_callbacks(&mut self, sink: Arc<CallbackSink>) -> Result<(), CoreError> {
-        let table = sink.to_ffi();
+        let callbacks = sink.to_ffi();
         let mut guard = self.sink.lock().unwrap_or_else(|e| e.into_inner());
         let previous = guard.replace(Arc::clone(&sink));
         // SAFETY: both `sink` (held in `self.sink`) and `previous` (held on this stack) remain
         // alive across `_core_set_callbacks`, which atomically swaps the table and drains any
         // in-flight callback targeting `previous` before returning.
-        let status = unsafe { {c_prefix}_core_set_callbacks(self.handle.as_ptr(), &table) };
+        let status = unsafe { (self.abi.core_set_callbacks)(self.handle.as_ptr(), &callbacks) };
         if status != {C_PREFIX}_STATUS_OK {
             *guard = previous;
             drop(guard);
-            return Self::map_status(status);
+            return Self::map_status(status, &self.abi);
         }
         drop(guard);
         // Drop the previous sink strictly after `_core_set_callbacks` has drained old callbacks.
@@ -842,7 +993,7 @@ impl CabiCore {
         };
         // SAFETY: previous owns user_data while the core attempts to drain the installed table.
         let status =
-            unsafe { {c_prefix}_core_set_callbacks(self.handle.as_ptr(), std::ptr::null()) };
+            unsafe { (self.abi.core_set_callbacks)(self.handle.as_ptr(), std::ptr::null()) };
         drop(guard);
         let drained = previous.pump.close();
         if status == {C_PREFIX}_STATUS_OK {
@@ -868,7 +1019,7 @@ impl CabiCore {
         // The callbacks are detached, so no completion can arrive any more.
         self.pending.close();
         if let (Some(_), Some(log)) = (self.handle.shutdown(), log) {
-            let code = Self::read_detail_code().unwrap_or_else(|| "INTERNAL".to_owned());
+            let code = Self::read_detail_code(&self.abi).unwrap_or_else(|| "INTERNAL".to_owned());
             let line = ShellLogLine {
                 level: LogLevel::Warn,
                 action_kind: Some("core_shutdown".to_owned()),
@@ -876,17 +1027,10 @@ impl CabiCore {
                 error_code: Some(code),
                 ..ShellLogLine::empty()
             };
-            // The pump flushed behind its last line already, so the diagnostic carries its own
-            // flush; after an expired drain both wait on the blocking pool for the stalled writer.
-            if drained == DrainOutcome::Drained {
-                log.log(line);
-                log.flush();
-            } else {
-                let _ = async_runtime::spawn_blocking(move || {
-                    log.log(line);
-                    log.flush();
-                });
-            }
+            // Never wait on the shared writer here: try_log takes the lock only when it is free,
+            // writes and flushes the line, and sends it to stderr when a stalled write holds the
+            // lock. state.shutdown_core() then reaches finish_native's native deadline at once.
+            log.try_log(line);
         }
         if admitted == DrainOutcome::Drained {
             drained
@@ -938,11 +1082,11 @@ impl CabiCore {
     /// Maps a C status to one CoreError arm on this thread. `{c_prefix}_last_error_detail` is read
     /// once, before any other ABI call: its registry code is kept verbatim (an INVALID_ARGUMENT
     /// keeps both code and field) and the coarse status variant is only the fallback.
-    fn map_status(status: {c_prefix}_status_t) -> Result<(), CoreError> {
+    fn map_status(status: {c_prefix}_status_t, abi: &CabiTable) -> Result<(), CoreError> {
         if status == {C_PREFIX}_STATUS_OK {
             return Ok(());
         }
-        let (code, field) = Self::read_detail().unwrap_or_default();
+        let (code, field) = Self::read_detail(abi).unwrap_or_default();
         let code = Some(code).filter(|code| !code.is_empty());
         if status == {C_PREFIX}_STATUS_INVALID_ARGUMENT {
             return Err(CoreError::InvalidArgument {
@@ -962,7 +1106,7 @@ impl CabiCore {
     }
 
     /// Reads the thread-local detail on this thread and releases both buffers before returning.
-    fn read_detail() -> Option<(String, String)> {
+    fn read_detail(abi: &CabiTable) -> Option<(String, String)> {
         let mut detail = {c_prefix}_error_detail_t {
             code: {c_prefix}_buf_t {
                 ptr: std::ptr::null_mut(),
@@ -974,7 +1118,7 @@ impl CabiCore {
             },
         };
         // SAFETY: detail is a live out slot and the two buffers are released below.
-        let status = unsafe { {c_prefix}_last_error_detail(&mut detail) };
+        let status = unsafe { (abi.last_error_detail)(&mut detail) };
         if status != {C_PREFIX}_STATUS_OK {
             return None;
         }
@@ -982,8 +1126,8 @@ impl CabiCore {
         let field = Self::copy_detail(&detail.field);
         // SAFETY: both buffers came from the library and are released exactly once.
         unsafe {
-            {c_prefix}_buf_free(&mut detail.code);
-            {c_prefix}_buf_free(&mut detail.field);
+            (abi.buf_free)(&mut detail.code);
+            (abi.buf_free)(&mut detail.field);
         }
         Some((code, field))
     }
@@ -1000,8 +1144,8 @@ impl CabiCore {
 
     /// Reads the non-empty registry code of the last failure, or None when thread-local detail is
     /// empty.
-    fn read_detail_code() -> Option<String> {
-        Self::read_detail()
+    fn read_detail_code(abi: &CabiTable) -> Option<String> {
+        Self::read_detail(abi)
             .map(|(code, _)| code)
             .filter(|code| !code.is_empty())
     }
@@ -1071,6 +1215,7 @@ impl CabiCore {
         D: FnOnce(&[u8]) -> Result<T, CoreError> + Send + 'static,
     {
         let pending = self.pending.clone();
+        let abi = self.abi;
         async_runtime::spawn_blocking(move || {
             // Admission is taken on the worker, right before the call, and held across it.
             let _admitted = pending.begin_read()?;
@@ -1082,7 +1227,7 @@ impl CabiCore {
             let result = if status != {C_PREFIX}_STATUS_OK {
                 // The thread-local detail is read before _buf_free, the next ABI call on this
                 // thread, so the cleanup can never clear the failure's registry code and field.
-                Self::map_status(status).and(Err(CoreError::internal("INTERNAL")))
+                Self::map_status(status, &abi).and(Err(CoreError::internal("INTERNAL")))
             } else if out.ptr.is_null() {
                 Err(CoreError::internal("INTERNAL"))
             } else {
@@ -1092,7 +1237,7 @@ impl CabiCore {
                 decode(bytes)
             };
             // SAFETY: out came from the library and is released exactly once, zeroing first.
-            unsafe { {c_prefix}_buf_free(&mut out) };
+            unsafe { (abi.buf_free)(&mut out) };
             result
         })
         .map_err(|_| CoreError::unavailable())?
@@ -1134,13 +1279,14 @@ impl CabiCore {
         F: FnOnce(&mut {c_prefix}_id_t) -> {c_prefix}_status_t + Send + 'static,
     {
         let pending = self.pending.clone();
+        let abi = self.abi;
         let (sender, receiver) = oneshot::channel();
         let (id, registration) = async_runtime::spawn_blocking(move || {
             let guard = pending.begin_dispatch()?;
             let mut id = {c_prefix}_id_t { bytes: [0u8; 16] };
             let status = call(&mut id);
             let correlation_id =
-                Self::map_status(status).map(|()| CoreCorrelationId::from_ffi(id.bytes))?;
+                Self::map_status(status, &abi).map(|()| CoreCorrelationId::from_ffi(id.bytes))?;
             let registration = guard.register(correlation_id.clone(), expected, sender);
             Ok::<_, CoreError>((correlation_id, registration))
         })
@@ -1213,12 +1359,13 @@ impl CorePort for CabiCore {
                 })
                 .map_err(|_| CoreError::invalid_argument("request"))?;
                 let handle = Arc::clone(&self.handle);
+                let abi = self.abi;
                 self.read_buffer(
                     move |out| {
                         // SAFETY: handle is live, the view borrows request for the call and out
                         // is a valid slot.
                         unsafe {
-                            {c_prefix}_core_list_tasks(handle.as_ptr(), str_view(&request), out)
+                            (abi.core_list_tasks)(handle.as_ptr(), str_view(&request), out)
                         }
                     },
                     json::decode_loan_list,
@@ -1270,11 +1417,12 @@ impl CorePort for CabiCore {
                 self.pending.check_admission()?;
                 let task_id = Self::parse_ffi_id(&input.loan_id, "loan_id")?;
                 let handle = Arc::clone(&self.handle);
+                let abi = self.abi;
                 self.read_buffer(
                     move |out| {
                         // SAFETY: handle is live, task_id is a valid 16-byte id and out is a valid
                         // slot.
-                        unsafe { {c_prefix}_core_get_task(handle.as_ptr(), &task_id, out) }
+                        unsafe { (abi.core_get_task)(handle.as_ptr(), &task_id, out) }
                     },
                     json::decode_loan_summary,
                 )
@@ -1329,15 +1477,16 @@ impl CorePort for CabiCore {
             let request = shared_json_infrastructure::to_vec(&record)
                 .map_err(|_| CoreError::invalid_argument("approval_id"))?;
             let handle = Arc::clone(&self.handle);
+            let abi = self.abi;
             let (id, outcome) = self
                 .dispatch(CompletionKind::DecideApproval, move |out| {
                     let record = str_view(&request);
                     // SAFETY: handle is live; record borrows `request`, which this closure owns
                     // until the call returns; out is a valid slot.
                     if approve {
-                        unsafe { {c_prefix}_core_approve_step(handle.as_ptr(), record, out) }
+                        unsafe { (abi.core_approve_step)(handle.as_ptr(), record, out) }
                     } else {
-                        unsafe { {c_prefix}_core_deny_step(handle.as_ptr(), record, out) }
+                        unsafe { (abi.core_deny_step)(handle.as_ptr(), record, out) }
                     }
                 })
                 .await?;
@@ -1371,11 +1520,12 @@ impl CorePort for CabiCore {
         Box::pin(async move {
             let phone_number = input.phone_number;
             let handle = Arc::clone(&self.handle);
+            let abi = self.abi;
             let (id, outcome) = self
                 .dispatch(CompletionKind::Login, move |out| {
                     let phone = str_view(phone_number.as_bytes());
                     // SAFETY: handle is live, phone borrows phone_number and out is a valid slot.
-                    unsafe { {c_prefix}_core_login(handle.as_ptr(), phone, out) }
+                    unsafe { (abi.core_login)(handle.as_ptr(), phone, out) }
                 })
                 .await?;
             match outcome {
@@ -1412,13 +1562,14 @@ impl CorePort for CabiCore {
             let phone_number = input.phone_number;
             let otp_code = input.otp;
             let handle = Arc::clone(&self.handle);
+            let abi = self.abi;
             let (id, outcome) = self
                 .dispatch(CompletionKind::Session, move |out| {
                     let phone = str_view(phone_number.as_bytes());
                     let otp = str_view(otp_code.as_bytes());
                     // SAFETY: handle is live, phone and otp borrow owned strings and out is a
                     // valid slot.
-                    unsafe { {c_prefix}_core_verify_otp(handle.as_ptr(), phone, otp, out) }
+                    unsafe { (abi.core_verify_otp)(handle.as_ptr(), phone, otp, out) }
                 })
                 .await?;
             match outcome {
@@ -1448,10 +1599,11 @@ impl CorePort for CabiCore {
     fn sign_out(&self) -> BoxFuture<'_, Result<SignOutOutcome, CoreError>> {
         Box::pin(async move {
             let handle = Arc::clone(&self.handle);
+            let abi = self.abi;
             let (id, outcome) = self
                 .dispatch(CompletionKind::SignOut, move |out| {
                     // SAFETY: handle is live and out is a valid slot.
-                    unsafe { {c_prefix}_core_sign_out(handle.as_ptr(), out) }
+                    unsafe { (abi.core_sign_out)(handle.as_ptr(), out) }
                 })
                 .await?;
             match outcome {
@@ -1510,10 +1662,11 @@ impl CorePort for CabiCore {
         Box::pin(async move {
             let correlation_id = Self::mint_correlation_id(self.mint_local_id)?;
             let handle = Arc::clone(&self.handle);
+            let abi = self.abi;
             let read = self.read_buffer(
                 move |out| {
                     // SAFETY: handle is live and out is a valid slot.
-                    unsafe { {c_prefix}_core_list_fine_alerts(handle.as_ptr(), out) }
+                    unsafe { (abi.core_list_fine_alerts)(handle.as_ptr(), out) }
                 },
                 json::decode_fine_list,
             )
@@ -1566,10 +1719,11 @@ impl CorePort for CabiCore {
         Box::pin(async move {
             let correlation_id = Self::mint_correlation_id(self.mint_local_id)?;
             let handle = Arc::clone(&self.handle);
+            let abi = self.abi;
             let read = self.read_buffer(
                 move |out| {
                     // SAFETY: handle is live and out is a valid slot.
-                    unsafe { {c_prefix}_core_export_redacted_logs(handle.as_ptr(), out) }
+                    unsafe { (abi.core_export_redacted_logs)(handle.as_ptr(), out) }
                 },
                 json::decode_log_export,
             )
@@ -1589,10 +1743,10 @@ impl CorePort for CabiCore {
     hands on and flushes what it accepted), closes the pending map so every outstanding waiter
     answers SHUT_DOWN with its correlation id (their events leave on a blocking-pool worker, never
     on this thread), and stops the core through CoreHandle's AtomicBool-guarded shutdown. A first
-    non-OK shutdown status is logged through LogSink and flushed right behind it, because the pump's
-    final flush came first and the composition root flushes only after Drained; when the drain
-    expired the pump may still hold a stalled writer, so the line and its flush are queued on the
-    blocking pool instead of blocking shutdown. One caller owns the order: an overlapping call waits
+    non-OK shutdown status is recorded through LogSink::try_log, which takes the shared writer lock
+    only when it is free, writes and flushes the line, and sends it to stderr when a stalled write
+    holds the lock; shutdown therefore never waits on that writer and always reaches finish_native's
+    native deadline. One caller owns the order: an overlapping call waits
     for it and returns the same outcome, so only the owner resolves waiters with SHUT_DOWN and never
     before its pump drained, and a later call returns that outcome again, so a drain that expired is
     never reported Drained. `_core_shutdown` never runs a second time on Drop.
@@ -1746,8 +1900,10 @@ impl CorePort for IncompatibleCore {
 check = """
 - Is there exactly one extern "C" block, in adapter.rs, hand-written and drift-checked?
 - Is the ABI version compared before _core_new, with CORE_INCOMPATIBLE on a mismatch?
-- Does every C ABI call run on spawn_blocking, with a oneshot under COMMAND_TIMEOUT_MS for the four network-backed verbs only, while the four bounded local reads block on their worker with no timer and the six unbound operations answer through the admission check?
+- Does every data-path C ABI call (a verb or a bounded local read) run on spawn_blocking, with a oneshot under COMMAND_TIMEOUT_MS for the four network-backed verbs only, while the four bounded local reads block on their worker with no timer and the six unbound operations answer through the admission check?
+- Do the lifecycle calls run on the documented startup and shutdown threads under their contract bounds, never on the UI data path (no verb on the UI thread)?
 - Is every buffer released with _buf_free and every pending entry removed on completion, timeout or a dropped future (Registration), with SHUT_DOWN for the rest at shutdown?
+- Does a unit test inject a full CabiTable (version, init, a verb, a NULL out buffer, buf_free, last_error_detail, shutdown, free) instead of loading a real core library?
 - Does shutdown close admission before it detaches the callbacks, so a verb or a local read refused with SHUT_DOWN never reaches the C ABI, and does every local read hold its admission guard across the C call?
 - Does every entry point that checks its input (list_loans, get_loan, decide_approval) check admission first, so after shutdown a malformed id answers SHUT_DOWN, never InvalidArgument?
 - Does a verb's registration hand the events it releases to a blocking-pool worker, so a stalled EventSink never holds it before its COMMAND_TIMEOUT_MS wait?

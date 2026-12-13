@@ -57,7 +57,7 @@ logged = "a log line carries it whenever one exists; a startup line before any o
 never = "a correlation id is never reused for a second operation and never derived from a token or a user value"
 
 [layer_rules]
-commands = "log through ShellLog with LogField; never format the request or the response with {:?}"
+commands = "every command body wraps its work in the one log_command(...) wrapper (commands/mod.rs) and logs through ShellLog with LogField: the operation constant, the mapped IpcError code (a distinct registry code kept verbatim, never collapsed to INTERNAL), the elapsed milliseconds and the correlation id the error carries or the response exposes; never format the request or the response with {:?}"
 core = "the adapter logs the mapped code and the operation; the callback bridge copies the record's fields and nothing else"
 platform = "the adapter logs the OS error kind, never the OS message, a path outside the app folders or a key"
 app = "the composition root logs startup, the core version and the shutdown order; it logs no command"
@@ -79,6 +79,7 @@ review = "a new LogField is a shared-logging-domain change with a test (re-expor
 check = """
 - Is there exactly one local rolling log, through ShellLog?
 - Is every logged field in the LogField allow-list?
+- Does every command body log through the one log_command wrapper with the operation, the mapped code, the duration and the correlation id?
 - Is the correlation id present on every operation and event?
 - Is no payload, token, key, notification body or user text in the log?
 - Is there no telemetry, analytics, crash reporting or second ring?
@@ -86,7 +87,8 @@ check = """
 """
 
 [anti_patterns]
-payload = "❌ tracing::debug!(?request) -> ✅ the action_kind, the error_code and the duration_ms"
+payload = "❌ tracing::debug!(?request) -> ✅ the action_kind, the error_code, the duration_ms and the correlation_id"
+collapse = "❌ every failure logged as INTERNAL -> ✅ the mapped IpcError code, a distinct registry code kept verbatim"
 token = "❌ the device token in a field -> ✅ never log it"
 stdout = "❌ println! in a release build -> ✅ ShellLog"
 second = "❌ a second file or a remote sink -> ✅ the one rolling file"
@@ -95,21 +97,37 @@ correlation = "❌ an event without a correlation id -> ✅ every operation carr
 
 [example]
 code = '''
-// crates/shell/presentation/src/commands/loans.rs (excerpt)
-let started = Instant::now();
-let result = state.list_loans(request.into()).await;
-let error_code = match result.as_ref().err() {
-    Some(ShellError::Core(CoreError::Internal { code, .. })) => code.as_str(),
-    Some(_) => "INTERNAL",
-    None => "OK",
-};
-state.log().log(ShellLogLine {
-    action_kind: Some(crate::ipc::commands::LIST_LOANS.to_owned()),
-    duration_ms: Some(started.elapsed().as_millis() as u64),
-    error_code: Some(error_code.to_owned()),
-    level: LogLevel::Info,
-    ..ShellLogLine::empty()
-});
+// crates/shell/presentation/src/commands/mod.rs (excerpt): the one wrapper every command body uses
+async fn log_command<T, F, C>(
+    state: &AppState,
+    operation: &'static str,
+    correlation_id: C,
+    body: F,
+) -> Result<T, IpcError>
+where
+    F: Future<Output = Result<T, IpcError>>,
+    C: FnOnce(&T) -> Option<&str>,
+{
+    let started = Instant::now();
+    let result = body.await;
+    let correlation_id = match &result {
+        Ok(value) => correlation_id(value).map(str::to_owned),
+        Err(error) => error.correlation_id.as_ref().map(|id| id.as_str().to_owned()),
+    };
+    let (error_code, level) = match &result {
+        Ok(_) => ("OK".to_owned(), LogLevel::Info),
+        Err(error) => (error.code.to_string(), LogLevel::Warn),
+    };
+    state.log().log(ShellLogLine {
+        correlation_id,
+        action_kind: Some(operation.to_owned()),
+        status: Some(if result.is_ok() { "ok" } else { "failed" }.to_owned()),
+        error_code: Some(error_code),
+        duration_ms: Some(started.elapsed().as_millis() as u64),
+        level,
+    });
+    result
+}
 '''
 
 [agent_instructions]

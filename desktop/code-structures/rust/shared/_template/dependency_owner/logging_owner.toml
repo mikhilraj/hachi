@@ -60,7 +60,8 @@ rotation_errors = "a failed rotation, reopen or write is returned and leaves no 
 init = "init_log(path: PathBuf, level: LogLevel, max_files: usize, max_bytes: u64) -> Result<Arc<dyn ShellLog>, LoggingError>"
 error = "LoggingError { Open }"
 target = "SHELL_LOG_TARGET, the one tracing target the file layer writes"
-flush = "RollingShellLog::flush returns LogFlushError after releasing the writer lock; a write holds that lock for its whole duration, so a caller that must not wait on a stalled write (the shutdown order after a drain deadline expiry) reports without this crate"
+flush = "RollingShellLog::flush returns LogFlushError after releasing the writer lock; a write holds that lock for its whole duration"
+try_log = "RollingShellLog::try_log takes the writer lock only when it is free (try_lock) and writes and flushes the one allow-listed line under that attempt; a held lock sends the already-redacted line to stderr instead, so the shutdown order's diagnostic never waits on a stalled write"
 macros = "trace!, debug!, info!, warn!, error! re-exported for infrastructure/composition-root lines"
 not_exported = "the tracing subscriber, ShellFileLayer and the other layer types, the appender guard type, a remote writer, or duplicate copies of shared-logging-domain types"
 
@@ -293,6 +294,18 @@ impl DeclaredFields {
         line.push('\n');
         line.into_bytes()
     }
+
+    /// The same declared fields from one `ShellLogLine`, each string redacted first, so
+    /// try_log() writes exactly the line the tracing layer would.
+    fn from_line(line: ShellLogLine) -> Self {
+        Self {
+            correlation_id: line.correlation_id.map(|value| format::redact_field(&value)),
+            action_kind: line.action_kind.map(|value| format::redact_field(&value)),
+            status: line.status.map(|value| format::redact_field(&value)),
+            error_code: line.error_code.map(|value| format::redact_field(&value)),
+            duration_ms: line.duration_ms,
+        }
+    }
 }
 
 impl Visit for DeclaredFields {
@@ -339,7 +352,8 @@ impl<S: Subscriber> Layer<S> for ShellFileLayer {
         let line = fields.render(*event.metadata().level());
         // The layer has no caller to return a failure to: a failed write leaves no writer open,
         // the next record reopens shell.log, and a flush with no open writer fails. The lock is
-        // held for the whole write, so a stalled write blocks every later log() and flush().
+        // held for the whole write, so a stalled write blocks every later log() and flush();
+        // try_log() never waits on it.
         let _ = self
             .file
             .lock()
@@ -458,6 +472,21 @@ impl ShellLog for RollingShellLog {
                 error_code,
                 duration_ms
             ),
+        }
+    }
+
+    /// Records one line without waiting for the writer: a held (or poisoned) lock sends the
+    /// rendered line to stderr, so a caller with a shutdown deadline never stalls on a stalled
+    /// write. The line and its flush share the one successful try_lock attempt.
+    fn try_log(&self, line: ShellLogLine) {
+        let level = tracing_level(line.level);
+        let rendered = DeclaredFields::from_line(line).render(level);
+        if let Ok(mut file) = self.file.try_lock() {
+            let _ = file
+                .write_record(&rendered)
+                .and_then(|_| file.flush_current());
+        } else {
+            let _ = io::stderr().write_all(&rendered);
         }
     }
 
