@@ -124,7 +124,7 @@ phase itself (a service name, a table name) is a `static let` placed last in the
 
 [methods]
 notes = '''
-One `run`. Every phase conforms to `BootstrapPhase` and takes `context: BootstrapContext` (reading
+`CorePhase.composeGraph(_:)` completes assembly after the returned core is retained. Every phase conforms to `BootstrapPhase` and takes `context: BootstrapContext` (reading
 `context.inputs?.config` or predecessor fields) and returns the enriched `BootstrapContext`. The declarations
 are `ConfigPhase.run(_:)`, `ObservabilityPhase.run(_:)`, `ScopePhase.run(_:)` and
 `ScopePhase.stop(_:)`, `ComponentsPhase.run(_:)`, `KeychainPhase.run(_:)`,
@@ -221,6 +221,18 @@ import {swift_module_prefix}SharedCoreApplication
 /// the store, so it cannot block start-up on a database or a network call.
 struct ConfigPhase: BootstrapPhase {
     func run(_ context: BootstrapContext) async throws -> BootstrapContext {
+        try run(context) {
+            try FileManager.default.url(
+                for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil,
+                create: true
+            )
+        }
+    }
+
+    /// Tests can resolve Application Support inside a temporary container.
+    func run(
+        _ context: BootstrapContext, applicationSupport: () throws -> URL
+    ) throws -> BootstrapContext {
         guard let config = context.inputs?.config else {
             throw BootstrapError.invalidConfig(
                 code: ErrorCodes.validationFailed, field: "config"
@@ -249,10 +261,7 @@ struct ConfigPhase: BootstrapPhase {
             if let override = context.inputs?.dataDirectory {
                 directory = override
             } else {
-                let support = try FileManager.default.url(
-                    for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil,
-                    create: true
-                )
+                let support = try applicationSupport()
                 directory = support.appending(path: "{project}_sdk", directoryHint: .isDirectory)
             }
             try FileManager.default.createDirectory(at: directory,
@@ -271,6 +280,7 @@ struct ConfigPhase: BootstrapPhase {
         case .staging: coreEnvironment = .staging
         case .local(let baseURL): coreEnvironment = .local(baseURL)
         }
+        next.inputs?.dataDirectory = directory
         next.inputs?.coreConfig = CoreConfigInput(
             environment: coreEnvironment,
             dataDirectory: directory.path,
@@ -340,6 +350,7 @@ struct KeychainPhase: BootstrapPhase {
 
 // Sources/{swift_module_prefix}/Bootstrap/CorePhase.swift
 import {swift_module_prefix}Kernel
+import {swift_module_prefix}LendingApplication
 import {swift_module_prefix}SharedCoreApplication
 import {swift_module_prefix}SharedCoreDomain
 import {swift_module_prefix}SharedCoreInfrastructure
@@ -355,7 +366,7 @@ import {swift_module_prefix}SharedCoreInfrastructure
 struct CorePhase: BootstrapPhase {
     func run(_ context: BootstrapContext) async throws -> BootstrapContext {
         guard let coreConfig = context.inputs?.coreConfig, let key = context.databaseKey,
-              let compose = context.compose, let device = context.device,
+              let device = context.device,
               let events = context.events, let logs = context.logs else {
             throw BootstrapError.coreStartFailed(code: ErrorCodes.internal)
         }
@@ -401,13 +412,28 @@ struct CorePhase: BootstrapPhase {
         next.databaseKey = nil
         // Release both configs and the device token they carry before the context is retained.
         next.inputs = nil
-        do {
-            next.graph = try compose(core)
-        } catch {
-            _ = await core.shutdown()
-            throw error
-        }
         return next
+    }
+
+    /// Record partial ownership in the caller's context so one rollback covers every failure.
+    static func composeGraph(_ context: inout BootstrapContext) throws {
+        guard let makeInputs = context.makeLendingInputs, let compose = context.compose,
+              let core = context.core, let relay = context.relay else {
+            throw BootstrapError.coreStartFailed(code: ErrorCodes.internal)
+        }
+        let inputs = try makeInputs(core, relay)
+        let renewals = LoanRenewalService(
+            core: inputs.core,
+            channel: BroadcastChannel(buffer: LendingApplicationConstants.eventBuffer)
+        )
+        context.renewals = renewals
+        let graph = try compose(core, inputs, renewals)
+        guard graph.relay === relay, graph.renewals === renewals else {
+            throw BootstrapError.coreStartFailed(code: ErrorCodes.internal)
+        }
+        context.graph = graph
+        context.makeLendingInputs = nil
+        context.compose = nil
     }
 }
 
@@ -429,6 +455,19 @@ func configPhaseProjectsTheDesk() async throws {
     #expect(context.inputs?.coreConfig?.deskId == context.inputs?.config.deskId)
     #expect(context.inputs?.dataDirectory == tempDir)
     #expect(context.inputs?.coreConfig?.dataDirectory == tempDir.path)
+}
+
+@Test func defaultDirectoryReachesKeychainAndCoreInputs() throws {
+    let support = FileManager.default.temporaryDirectory
+        .appending(path: UUID().uuidString, directoryHint: .isDirectory)
+    defer { try? FileManager.default.removeItem(at: support) }
+    let initial = try BootstrapContext.initial(config: deskConfig())
+    #expect(initial.inputs?.dataDirectory == nil)
+    let context = try ConfigPhase().run(initial) { support }
+    let directory = try #require(context.inputs?.dataDirectory)
+    #expect(directory == support.appending(path: "{project}_sdk", directoryHint: .isDirectory))
+    #expect(try directory.checkResourceIsReachable())
+    #expect(context.inputs?.coreConfig?.dataDirectory == directory.path)
 }
 
 @Test func keychainPhaseRequiresTheConfigDirectory() async throws {

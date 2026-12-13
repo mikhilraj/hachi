@@ -59,6 +59,8 @@ struct Bootstrap: Sendable {
                 context = try await phase.run(context)
             }
             try Task.checkCancellation()
+            try CorePhase.composeGraph(&context)
+            try Task.checkCancellation()
             return context
         } catch {
             await stop(context)
@@ -68,15 +70,16 @@ struct Bootstrap: Sendable {
 
     /// Reverses the list. Safe after a failed run and safe twice; a refused close is logged.
     func stop(_ context: BootstrapContext) async {
+        context.isolation?.root.cancel()
         await context.relay?.stop()
+        await context.renewals?.stop()
+        await context.isolation?.root.value
         if case .failure(let error)? = await context.core?.shutdown() {
             SdkLog.error(
                 .coreCloseFailed, fields: [.errorCode: error.code.rawValue], correlation: nil
             )
         }
         await context.databaseKey?.zeroise()
-        context.isolation?.root.cancel()
-        await context.isolation?.root.value
         context.detachSinks?()
     }
 
@@ -106,11 +109,17 @@ struct BootstrapContext: Sendable {
     var databaseKey: SecureBytes?
     var consent: (any ConsentGateContract)?
     var relay: CoreEventRelayService?
+    var renewals: LoanRenewalService?
     var notifications: NotificationService?
     var overlay: OverlayService?
     var core: (any AgentCoreContract)?
     var graph: SdkGraph?
-    var compose: (@Sendable (any AgentCoreContract) throws -> SdkGraph)?
+    var makeLendingInputs: (@Sendable (
+        any AgentCoreContract, CoreEventRelayService
+    ) throws -> LendingWiringInputs)?
+    var compose: (@Sendable (
+        any AgentCoreContract, LendingWiringInputs, LoanRenewalService
+    ) throws -> SdkGraph)?
 
     /// The host values a phase reads only before the core exists; both configs carry the device
     /// token, so `CorePhase` releases the whole value after `create`.
@@ -160,8 +169,16 @@ struct ScopePhase: BootstrapPhase {
 
 struct ComponentsPhase: BootstrapPhase {
     func run(_ context: BootstrapContext) async throws -> BootstrapContext {
-        // Bind the product adapters and the graph assembler to the phase context.
+        var next = context
+        let relay = CoreEventRelayService(
+            channel: BroadcastChannel(buffer: LendingApplicationConstants.eventBuffer)
+        )
+        next.relay = relay
+        // Bind the callback ports to this relay. Build no collector during construction.
+        next.makeLendingInputs = { core, relay in ... }
+        next.compose = { core, inputs, renewals in ... }
         ...
+        return next
     }
 }
 
@@ -215,7 +232,7 @@ notes = '''
 [phases]
 ConfigPhase = "public config to `CoreConfigInput`; the desk, the locale, the data directory, excluded from backup; a desk id that `SdkConfigValidator` finds blank once whitespace is trimmed fails with `invalidConfig(code:field:)` carrying `VALIDATION_FAILED`, and a core `INVALID_CONFIG` keeps its own code"
 ObservabilityPhase = "install the sinks into `SdkLog`; the host owns crash reporting; never throws after the config phase, so a logging failure cannot stop the core"
-ScopePhase = "the task tree and the one `SdkIsolation`; every later service is a child and is cancelled with it"
+ScopePhase = "the task tree and the one `SdkIsolation`; services with independent handles are stopped explicitly"
 ComponentsPhase = "product graph assembly, the notification router and the three core-callback ports; builds no service that needs the core"
 KeychainPhase = "`databaseKey(createIfMissing:)` on the SDK's own provider, or the test's `keyProvider`; a stored key that is not 32 bytes becomes `storeLocked`, any other refusal `keychainUnavailable`, never a retry loop"
 NativeLibraryPhase = "`NativeCore.load()` checks the core API version before `create`. An API-version mismatch becomes `coreIncompatible`."
@@ -225,7 +242,7 @@ The first four phases are cheap and local; the last three await the Keychain, th
 
 Each phase validates only its own input and returns the context; it does not call a later phase. `ConfigPhase` is the only phase that may fail with a field name, because it is the only one reading host-supplied values.
 
-`CorePhase` is the only phase that builds `SdkGraph`. It passes the input from ConfigPhase, the key and the callback ports to the factory, clears the key and the whole transient `inputs` value, then assembles the graph after the factory returns. A stop before the graph exists is valid.
+`CorePhase` is the only phase that builds `SdkGraph`. It passes the input from ConfigPhase, the key and the callback ports to the factory, clears the key and the whole transient `inputs` value, then assembles the graph after the factory returns. The phase returns the owned core before `CorePhase.composeGraph(&context)` runs. CorePhase retains the renewal service before passing it and the lending inputs to the assembler. A failure therefore reaches the same `stop` with all acquired resources, even without a graph.
 '''
 
 # ============================================================
@@ -273,7 +290,7 @@ The facade owns the observable state separately: `Bootstrap` returns the context
 
 [methods]
 notes = '''
-`run` and `stop`; `BootstrapError.toSdkError()` is the one function. Each phase exposes `run(_:)`. Bootstrap.stop(_:) releases the resources held in the last completed context: it stops the relay's tracked collector first, then closes the core, zeroises the key, cancels the tree and detaches the sinks.
+`run` and `stop`; `BootstrapError.toSdkError()` is the one function. Each phase exposes `run(_:)`. Bootstrap.stop(_:) releases the resources held in the last completed context: it cancels the root, stops the relay and renewal service, awaits the root, closes the core, zeroises the key and detaches the sinks.
 
 `run` is `async throws` and is called once per process. `stop` is `async` and returns no error: a core that refuses to close is logged through `SdkLog.error` with its registry code and the teardown goes on, because the process is leaving. Both are safe to call from a background executor; the app calls them from its start-up task. `stop` awaits the relay before the core close, so no service task outlives the teardown.
 
@@ -287,7 +304,7 @@ returns = "BootstrapContext"
 description = '''
 Awaits the seven phases in order. `ConfigPhase` runs first because every later phase reads the public config and the configured channels; `ObservabilityPhase` runs before any phase that can log; `ScopePhase` creates the isolation every service uses; `ComponentsPhase` binds graph assembly and the three core-callback ports before the first surface asks for one; `KeychainPhase`, `NativeLibraryPhase` and `CorePhase` run last because they are slow and may fail on the device.
 
-The returned context holds the graph, the zeroised key and no start-up inputs: `CorePhase` clears the token-bearing configs before it returns. A thrown `BootstrapError` stops the loop at the failing phase; the context built so far is not returned, so a caller cannot use a half-started graph.
+The returned context holds the graph, no key and no start-up inputs: `CorePhase` clears the token-bearing configs before it returns. A thrown `BootstrapError` stops the loop at the failing phase; the context built so far is not returned, so a caller cannot use a half-started graph.
 
 Cancellation is honoured between phases: `Task.checkCancellation()` runs before each `phase.run`, and a cancelled start throws `CancellationError` untouched without mapping to `BootstrapError` or `SdkError`. The facade still allows `stop`.
 '''
@@ -297,7 +314,7 @@ name = "stop"
 signature = "func stop(_ context: BootstrapContext) async"
 returns = "Void"
 description = '''
-Reverses the list: stop the relay's tracked collector and close its channel, close the core, zeroise the key, cancel the isolation, detach the sinks. It is idempotent and never throws; a close error is logged at error level with the core's registry code (`LogEvent.coreCloseFailed`, `LogKey.errorCode`), before the sinks are detached, and the remaining steps still run. Stopping the relay first means the collector cannot deliver an event to a service after teardown begins.
+Cancel the root, stop and await the relay and renewal service, await the root, close the core, zeroise the key and detach the sinks. It is idempotent and never throws; a close error is logged at error level with the core's registry code (`LogEvent.coreCloseFailed`, `LogKey.errorCode`), before the sinks are detached, and the remaining steps still run. Stopping the relay first means the collector cannot deliver an event to a service after teardown begins.
 
 It is safe after a partial start because each step checks what exists. The facade publishes `.shutDown` before it calls `stop`, so no surface can reach a closed core while the rest of the teardown runs.
 '''
@@ -365,7 +382,7 @@ order = "Config, Observability, Scope, Components, Keychain, NativeLibrary, Core
 why = "the config decides the sinks; the sinks record the scope; the scope owns the key read and the core start"
 parallel = "none: a phase that could run in parallel still waits, so a failure leaves a known state"
 failure = "the first failure stops the list; the phases already run stay alive until `stop`"
-stop = "`stop` reverses the list: stop the relay collector and close its channel, close the core, zeroise the key, cancel the scope, detach the sinks"
+stop = "cancel the root, stop the relay and renewals, await the root, close the core, zeroise the key, detach the sinks"
 notes = '''
 `ConfigPhase` must precede `ObservabilityPhase` because the log level comes from the config. `ObservabilityPhase` must precede `ScopePhase` because a scope creation failure is logged. `ScopePhase` must precede `CorePhase` because the core start is awaited on that isolation.
 
@@ -384,9 +401,9 @@ fields = ["the transient start-up inputs (public config, core config, key provid
 rule = "a phase returns the context it received plus exactly what it built; it never reaches back into a previous phase"
 secret = "the database key field is `SecureBytes` and the two token-bearing configs live only in `inputs`; the context is never logged and never `CustomStringConvertible`"
 notes = '''
-The context is created once from `SdkConfig` and then threaded through the list. `ConfigPhase` adds `configuredChannels` and fills `inputs.coreConfig`; `ObservabilityPhase` installs logging and records `detachSinks`; `ScopePhase` adds `isolation`; `ComponentsPhase` installs the product’s `compose` closure and the three core-callback ports; `KeychainPhase` reads the key provider from `inputs` and adds `databaseKey`; `CorePhase` adds `graph` and clears both `inputs` and the zeroised `databaseKey`.
+The context is created once from `SdkConfig` and then threaded through the list. `ConfigPhase` adds `configuredChannels`, saves the resolved directory in `inputs.dataDirectory` and fills `inputs.coreConfig`; `ObservabilityPhase` installs logging and records `detachSinks`; `ScopePhase` adds `isolation`; `ComponentsPhase` retains the relay and installs the product’s `makeLendingInputs` and `compose` closures and the three core-callback ports; `KeychainPhase` reads the key provider from `inputs` and adds `databaseKey`; `CorePhase` adds `graph` and clears both `inputs` and the zeroised `databaseKey`.
 
-`inputs` is the one field a phase removes: `CorePhase` sets it to `nil` after `create`, so `SdkConfig` and `CoreConfigInput` — and the device token each carries — are released before the facade stores the context in `activeContext`. A phase before `CorePhase` reads it; `stop` does not. `stop` receives the final context and reads only the retained fields it owns, so a stop after a partial start sees optionals for what was never built.
+`inputs` holds transient configuration. `CorePhase` sets it to `nil` after `create`, so `SdkConfig` and `CoreConfigInput` — and the device token each carries — are released before the facade stores the context in `activeContext`. A phase before `CorePhase` reads it; `stop` does not. `stop` receives the final context and reads only the retained fields it owns, so a stop after a partial start sees optionals for what was never built.
 
 The context is not stored on `Bootstrap`; it is returned to the facade, which keeps it for the lifetime of the started SDK. That is what makes `stop` possible without a global.
 '''
@@ -423,7 +440,7 @@ A unit test starts from `BootstrapContext.initial(config:)` with a synthetic S-1
 
 The order test asserts the seven type names in order and fails on an inserted, removed or swapped phase. A mapping test asserts all seven cases and the exact `SdkError` payload, including that `unavailable` stays retryable and a core `invalidConfig` code is not relabeled.
 
-A fixture test with the real core covers `CorePhase`; it skips when the dynamic library is absent. A Keychain test never relies on the app's item: it passes a real provider over a `test.loans` item with `useDataProtectionKeychain: false`, because an unsigned test host has no Keychain entitlement, and it removes the item it wrote; no fake key stands in for the provider.
+A fixture test with the real core covers `CorePhase`; it skips when the dynamic library is absent. A dedicated, opt-in Keychain integration test never relies on the app's item: it passes a real provider over a `test.loans` item with `useDataProtectionKeychain: false`, because an unsigned test host has no Keychain entitlement, and it removes the item it wrote; no fake key stands in for the provider.
 '''
 
 # ============================================================
@@ -485,6 +502,7 @@ import Foundation
 import {swift_module_prefix}CommonApi
 import {swift_module_prefix}DeviceApplication
 import {swift_module_prefix}Kernel
+import {swift_module_prefix}LendingApplication
 import {swift_module_prefix}LendingInfrastructure
 import {swift_module_prefix}SharedCoreApplication
 import {swift_module_prefix}SharedCoreDomain
@@ -537,6 +555,8 @@ struct Bootstrap: Sendable {
                 context = try await phase.run(context)
             }
             try Task.checkCancellation()
+            try CorePhase.composeGraph(&context)
+            try Task.checkCancellation()
             return context
         } catch {
             await stop(context)
@@ -549,15 +569,16 @@ struct Bootstrap: Sendable {
     /// A core that refuses to close is logged at error level with its registry code, and with the
     /// correlation id of the calling task when it carries one; the remaining steps still run.
     func stop(_ context: BootstrapContext) async {
+        context.isolation?.root.cancel()
         await context.relay?.stop()
+        await context.renewals?.stop()
+        await context.isolation?.root.value
         if case .failure(let error)? = await context.core?.shutdown() {
             SdkLog.error(
                 .coreCloseFailed, fields: [.errorCode: error.code.rawValue], correlation: nil
             )
         }
         await context.databaseKey?.zeroise()
-        context.isolation?.root.cancel()
-        await context.isolation?.root.value
         context.detachSinks?()
     }
 
@@ -636,6 +657,7 @@ import Foundation
 import {swift_module_prefix}CommonApi
 import {swift_module_prefix}DeviceApplication
 import {swift_module_prefix}Kernel
+import {swift_module_prefix}LendingApplication
 import {swift_module_prefix}LendingInfrastructure
 import {swift_module_prefix}SharedCoreApplication
 import {swift_module_prefix}SharedCoreDomain
@@ -664,11 +686,17 @@ struct BootstrapContext: Sendable {
     var databaseKey: SecureBytes?
     var consent: (any ConsentGateContract)?
     var relay: CoreEventRelayService?
+    var renewals: LoanRenewalService?
     var notifications: NotificationService?
     var overlay: OverlayService?
     var core: (any AgentCoreContract)?
     var graph: SdkGraph?
-    var compose: (@Sendable (any AgentCoreContract) throws -> SdkGraph)?
+    var makeLendingInputs: (@Sendable (
+        any AgentCoreContract, CoreEventRelayService
+    ) throws -> LendingWiringInputs)?
+    var compose: (@Sendable (
+        any AgentCoreContract, LendingWiringInputs, LoanRenewalService
+    ) throws -> SdkGraph)?
 
     /// The host values a phase reads only before the core exists; both configs carry the device
     /// token, so `CorePhase` releases the whole value after `create`.
@@ -688,6 +716,8 @@ struct BootstrapContext: Sendable {
 import Foundation
 import Testing
 import {swift_module_prefix}Kernel
+import {swift_module_prefix}LendingApplication
+import {swift_module_prefix}SharedCoreApplication
 import {swift_module_prefix}SharedCoreDomain
 import {swift_module_prefix}SharedObservabilityApplication
 import {swift_module_prefix}SharedObservabilityInfrastructure
@@ -770,6 +800,27 @@ func whitespaceOnlyDeskIdIsRefused() async throws {
         _ = try await ConfigPhase().run(initial)
     }
     #expect(!FileManager.default.fileExists(atPath: tempDir.path))
+}
+
+@Test("A failed graph build leaves both services available for rollback", .timeLimit(.minutes(1)))
+func failedCompositionStopsBothServices() async throws {
+    let amount = Money(minorUnits: 0, currency: try #require(CurrencyCode(alpha3: "GBP")))
+    let inputs = try lendingInputs(amount: amount, payment: .failure(.unavailable))
+    var context = BootstrapContext.initial(config: try deskConfig())
+    context.core = ScriptedCore(close: .success(()))
+    context.relay = inputs.relay
+    context.makeLendingInputs = { _, _ in inputs }
+    let failure = BootstrapError.coreStartFailed(code: ErrorCodes.internal)
+    context.compose = { _, _, _ in throw failure }
+
+    #expect(throws: failure) { try CorePhase.composeGraph(&context) }
+    #expect(context.graph == nil)
+    let renewals = try #require(context.renewals)
+    var receipts = await renewals.stream().subscribe().makeAsyncIterator()
+    var events = await inputs.relay.stream().subscribe().makeAsyncIterator()
+    await Bootstrap().stop(context)
+    #expect(await receipts.next() == nil)
+    #expect(await events.next() == nil)
 }
 
 @Test("A core that refuses to close is logged once, with its registry code")

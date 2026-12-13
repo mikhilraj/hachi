@@ -67,11 +67,11 @@ A service is constructed once by the module's wiring and lives as long as the SD
 no dispatcher and no task tree of its own: work that must hop uses the caller's task or a port's
 `async` method. The only mutable state allowed is the buffered `BroadcastChannel` exposed as a
 read-only stream, for an operation that must not run twice an in-flight map of the callers
-waiting on each key, and the handle of every task the service starts, so a `stop()` can cancel
+waiting on each key, a stopping flag, and the handle of every task the service starts, so a `stop()` can cancel
 and await it. The task that runs the key's work clears its handle when it finishes. Every public
 method returns `Result` and names its `ApplicationError` case in the DocC; a method a caller may
-stop waiting on is also `throws`, and the only error it throws is the caller's own
-`CancellationError`. A service with a task handle exposes `stop()`; the wiring owns the call.
+stop waiting on is also `throws`, and the only error it throws is a
+`CancellationError` from the caller or service shutdown. A service with a task handle exposes `stop()`; the wiring owns the call.
 
 An `actor` is the default because most services own one of those two pieces of state. A service
 that owns neither is a `final class: Sendable` with its ports stored in `let`; the isolation is
@@ -103,7 +103,7 @@ notes = '''
 `private let` ports and buffers; no public stored property. A stream is returned by a method and
 is collector-scoped: closing the surface's subscription does not close the channel, and the
 channel drops nothing until its buffer is full. The in-flight map and the task-handle table are
-the two `private var`s, keyed by the domain id; the task that runs the key's work removes its
+keyed by domain id. A stopping flag closes admission before teardown suspends; the task that runs the key's work removes its
 entries when it finishes, and a cancelled caller removes only its own waiter.
 
 No `UIView`, no `UIViewController`, no window and no scene reference is stored; a service that
@@ -125,7 +125,8 @@ starts one tracked task: it makes the core call, publishes what the core committ
 every caller still waiting, then clears the entry. Each caller waits through a checked
 continuation it withdraws on cancellation, so a cancelled caller stops at once while the core
 call it started still completes and still publishes; a retry joins the running task. The service's
-`stop()` cancels and awaits every tracked task and then releases any caller still waiting. The
+`stop()` closes admission before suspension, cancels and joins the tracked tasks and closes
+the channel. Each task releases its own waiters exactly once. The
 mapping from a port error to `ApplicationError` happens once, at the boundary; the service never
 re-wraps an error it already mapped.
 '''
@@ -218,8 +219,8 @@ import {swift_module_prefix}LendingDomain
 ///
 /// Guarantees:
 /// - A second renewal of the same loan joins the first instead of calling the core twice.
-/// - A refusal is an `ApplicationError`; the only thrown error is the caller's cancellation.
-/// - A renewal the core committed is published once, even when every caller stopped waiting.
+/// - A refusal is an `ApplicationError`; cancellation can come from the caller or shutdown.
+/// - Until shutdown, a committed renewal is published once even if every caller stops waiting.
 /// - Money is integer pence; no `Double` crosses this boundary.
 ///
 /// Threading:
@@ -242,6 +243,9 @@ package actor LoanRenewalService {
     /// cancels and awaits every entry.
     private var commits: [LoanId: Task<Void, Never>] = [:]
 
+    /// A stopped service belongs to the old graph and never reopens admission.
+    private var isStopping = false
+
     /// Creates the service with the ports the wiring chose.
     package init(
         core: LendingCoreContract,
@@ -262,7 +266,7 @@ package actor LoanRenewalService {
     /// error the eligibility read or the renewal write returned.
     ///
     /// Throws:
-    /// `CancellationError` when the caller is cancelled; nothing else is thrown.
+    /// `CancellationError` when the caller is cancelled or service shutdown has begun.
     ///
     /// Cancellation:
     /// a cancelled caller stops waiting at once. The core call already sent runs to completion
@@ -278,7 +282,7 @@ package actor LoanRenewalService {
         let token = UUID()
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { waiter in
-                if Task.isCancelled {
+                if isStopping || Task.isCancelled {
                     waiter.resume(throwing: CancellationError())
                     return
                 }
@@ -302,9 +306,10 @@ package actor LoanRenewalService {
         inFlight[loanId] = [:]
         commits[loanId] = Task {
             let result = await commit(loanId, requestedOn: requestedOn)
-            if case .success(let receipt) = result { await publish(receipt) }
+            if !isStopping, case .success(let receipt) = result { await publish(receipt) }
             for waiter in (inFlight.removeValue(forKey: loanId) ?? [:]).values {
-                waiter.resume(returning: result)
+                if isStopping { waiter.resume(throwing: CancellationError()) }
+                else { waiter.resume(returning: result) }
             }
             commits[loanId] = nil
         }
@@ -313,13 +318,12 @@ package actor LoanRenewalService {
     /// Stops every in-flight renewal: cancels and awaits each tracked task, then releases any
     /// caller still waiting. Safe twice and safe before the first renewal.
     package func stop() async {
+        isStopping = true
         let running = Array(commits.values)
-        commits.removeAll()
         for task in running { task.cancel() }
+        await channel.shutdown()
+        // Each commit drains its own waiters. Concurrent stops can join the same handles.
         for task in running { await task.value }
-        let waiters = inFlight.values.flatMap { $0.values }
-        inFlight.removeAll()
-        for waiter in waiters { waiter.resume(throwing: CancellationError()) }
     }
 
     /// Reads eligibility through the core port, then writes the approved due date.
@@ -331,6 +335,7 @@ package actor LoanRenewalService {
         case .failure(let error):
             return .failure(.port(error))
         case .success(let dueOn):
+            guard !isStopping else { return .failure(.port(.unavailable)) }
             return await core.renewLoan(loanId, until: dueOn)
                 .map { RenewalReceipt(loanId: loanId, dueOn: dueOn, receipt: $0) }
                 .mapError(ApplicationError.from)
@@ -461,6 +466,30 @@ func cancelledCallerStopsWaitingAndTheCommittedRenewalIsPublished() async throws
     #expect(published?.loanId == loanId)
     #expect(published?.dueOn == dueOn)
     #expect(await core.renewalWrites == 1)
+}
+
+@Test(.timeLimit(.minutes(1)))
+func stopRefusesNewRenewalsWhileEligibilityIsSuspended() async throws {
+    let gate = RenewalGate()
+    let day = CalendarDay(2026, 10, 31)
+    let (starts, started) = AsyncStream.makeStream(of: Void.self)
+    let core = SlowEligibilityCore(dueOn: day, started: started, gate: gate)
+    let service = LoanRenewalService(core: core, channel: BroadcastChannel(bufferSize: 8))
+    let loan = try LoanId(validating: "LN-4417")
+    let caller = Task { try await service.renew(loan, requestedOn: day) }
+    var reads = starts.makeAsyncIterator()
+    _ = await reads.next()
+    var events = await service.stream().subscribe().makeAsyncIterator()
+    let stop = Task { await service.stop() }
+    // Closing the channel proves stop has suspended with admission closed.
+    #expect(await events.next() == nil)
+    await #expect(throws: CancellationError.self) {
+        _ = try await service.renew(loan, requestedOn: day)
+    }
+    await gate.open()
+    await stop.value
+    await #expect(throws: CancellationError.self) { _ = try await caller.value }
+    #expect(await core.renewalWrites == 0)
 }
 
 /// Holds an in-flight read open until the test releases it cleanly, without sleeping.

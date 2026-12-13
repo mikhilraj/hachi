@@ -43,6 +43,8 @@ struct SdkGraph: Sendable {
     let log: SdkLog.Type
     let consent: any ConsentGateContract
     let relay: CoreEventRelayService
+    /// The same renewal service registered for teardown before assembly can fail.
+    let renewals: LoanRenewalService
     let notifications: NotificationService
     let overlay: OverlayService
     let fines: FinesWiring
@@ -58,7 +60,7 @@ struct SdkGraph: Sendable {
 }
 '''
 notes = '''
-A `struct` with `let` fields, one per module wiring, plus the eight cross-module values (`core`, `clock`, `isolation`, `log`, `consent`, `relay`, `notifications`, `overlay`), the four surface existentials `SurfaceGates` reads (`holds`, `approvals`, `members`, `diagnostics`), the forwarding `receipts` accessor and the two start-up facts the facade reports once the state is `.ready` (`coreVersion` and `capabilities`), so the facade's read-only members read the one graph it publishes and keep no second copy. It is built by `CorePhase` and captured by the surface gates. No field is optional; a missing object is a start-up failure, not a runtime nil. Every field is already constructed, so the graph has no factory, no lazy accessor and no owned task; `var receipts: any Receipts { desk.receipts }` only forwards to the desk wiring's surface and builds nothing. A test builds it with fakes for all fields and can compare two graphs only by their individual fields, because a struct with closures or metatypes is not `Equatable`. Kotlin's `data class` and companion `build` have no direct Swift equivalent: the struct is built by `CorePhase` and has no companion object.
+A `struct` with `let` fields, one per module wiring, plus the nine shared values (`core`, `clock`, `isolation`, `log`, `consent`, `relay`, `renewals`, `notifications`, `overlay`), the four surface existentials `SurfaceGates` reads (`holds`, `approvals`, `members`, `diagnostics`), the forwarding `receipts` accessor and the two start-up facts the facade reports once the state is `.ready` (`coreVersion` and `capabilities`), so the facade's read-only members read the one graph it publishes and keep no second copy. It is built by `CorePhase` and captured by the surface gates. No field is optional; a missing object is a start-up failure, not a runtime nil. Every field is already constructed, so the graph has no factory, no lazy accessor and no owned task; `var receipts: any Receipts { desk.receipts }` only forwards to the desk wiring's surface and builds nothing. A test builds it with fakes for all fields and can compare two graphs only by their individual fields, because a struct with closures or metatypes is not `Equatable`. Kotlin's `data class` and companion `build` have no direct Swift equivalent: the struct is built by `CorePhase` and has no companion object.
 '''
 
 # ============================================================
@@ -77,7 +79,7 @@ Every field is `Sendable`, so the compiler checks `Sendable` for the whole struc
 
 [fields]
 core = "the `AgentCoreContract` the FFI factory built and the process holds until shutdown"
-services = "the cross-module values: `consent` (the one consent gate every consent-bound handler receives), `relay`, `notifications` and `overlay`, built in the composition root before the graph"
+services = "the cross-module values: `consent` (the one consent gate every consent-bound handler receives), `relay`, `renewals`, `notifications` and `overlay`, built in the composition root before the graph"
 surfaces = "`holds`, `approvals`, `members` and `diagnostics`: the surface existentials built outside a module wiring, which `SurfaceGates` reads; `receipts` forwards to `desk.receipts`"
 clock = "the `Clock` adapter every layer reads; a test injects a scripted clock"
 isolation = "the task tree, the callback executor and the main-actor hook `ScopePhase` created"
@@ -98,7 +100,7 @@ never = "the graph is never exposed to a host and never stored by a surface"
 read_after_ready = "a gate reads it only while the state is `.ready`; `.idle`, `.starting`, `.failed(_)` and `.shutDown` have no graph"
 one_field_per_module = "adding a module adds one wiring field and one wiring file, never a second graph"
 no_optionals = "every field is present at construction; a nil field is not a representable state"
-no_construction = "the graph constructs nothing, not even in an extension; the `compose` closure builds the services and the wirings, and `SdkSurfaces.init(inputs:notifications:)` builds the lending wirings, before `CorePhase` builds the value"
+no_construction = "the graph constructs nothing, not even in an extension; the `compose` closure reuses the retained relay and renewal service and builds the remaining services and wirings, and `SdkSurfaces.init(inputs:notifications:)` builds the lending wirings, before `CorePhase` builds the value"
 test_seam = "a test constructs the struct directly with fakes, so no phase or host is needed"
 
 # ============================================================
@@ -111,7 +113,7 @@ val_only = "true"
 constructor_properties = "true"
 mutable_state = "none"
 notes = '''
-Stored `let`s only, all set by the memberwise initializer: the core, clock, isolation and log; the `consent` gate and the `relay`, `notifications` and `overlay` services the composition root built before the graph; one `{Module}Wiring` per module (`fines`, `loans`, `desk`); the four surface existentials `SurfaceGates` reads (`holds`, `approvals`, `members`, `diagnostics`); and `coreVersion` and `capabilities`. No adapter is stored: an adapter lives inside the wiring that built it. The one computed member, `receipts`, forwards to `desk.receipts`. The memberwise initializer is internal, which is enough for `CorePhase` and for a test in the same module. There is no `public init`, no default value and no builder closure, so a caller cannot assemble a partial graph.
+Stored `let`s only, all set by the memberwise initializer: the core, clock, isolation and log; the `consent` gate and the `relay`, `renewals`, `notifications` and `overlay` services the composition root built before the graph; one `{Module}Wiring` per module (`fines`, `loans`, `desk`); the four surface existentials `SurfaceGates` reads (`holds`, `approvals`, `members`, `diagnostics`); and `coreVersion` and `capabilities`. No adapter is stored: an adapter lives inside the wiring that built it. The one computed member, `receipts`, forwards to `desk.receipts`. The memberwise initializer is internal, which is enough for `CorePhase` and for a test in the same module. There is no `public init`, no default value and no builder closure, so a caller cannot assemble a partial graph.
 '''
 
 # ============================================================
@@ -203,6 +205,7 @@ import {swift_module_prefix}DeviceApplication
 import {swift_module_prefix}Kernel
 import {swift_module_prefix}KioskApi
 import {swift_module_prefix}LendingApi
+import {swift_module_prefix}LendingApplication
 import {swift_module_prefix}MembersApi
 import {swift_module_prefix}SharedCoreApplication
 import {swift_module_prefix}SharedCoreDomain
@@ -214,7 +217,7 @@ import {swift_module_prefix}SharedObservabilityApplication
 /// Purpose:
 /// Gives `CorePhase` and every surface gate one value that holds what the SDK
 /// already built: the core, the clock, the isolation value, the log facade, the
-/// consent gate, the three services, one wiring per module and the surfaces
+/// consent gate, the four services, one wiring per module and the surfaces
 /// built outside a wiring. `CorePhase` builds it once, after the core exists and
 /// before the state becomes `.ready`; shutdown drops it. It constructs nothing.
 /// A test builds the same struct with fakes, so no phase or host is needed.
@@ -223,7 +226,7 @@ import {swift_module_prefix}SharedObservabilityApplication
 /// - `core`: the core handle the FFI factory returned
 /// - `clock`: the clock every layer reads
 /// - `isolation`: the task tree and the two executors
-/// - `log`, `consent`, `relay`, `notifications`, `overlay`: the shared facade, gate and services
+/// - `log`, `consent`, `relay`, `renewals`, `notifications`, `overlay`: the shared facade, gate and services
 /// - `fines`, `loans`, `desk`: one wiring per module; `receipts` forwards to `desk.receipts`
 /// - `holds`, `approvals`, `members`, `diagnostics`: surfaces built outside a module wiring
 /// - `coreVersion`, `capabilities`: what the facade reports once the state is `.ready`
@@ -251,6 +254,8 @@ struct SdkGraph: Sendable {
 
     /// The shared core-event relay used by surfaces and concern wiring.
     let relay: CoreEventRelayService
+    /// The same renewal service registered for teardown before assembly can fail.
+    let renewals: LoanRenewalService
 
     /// The notification service consuming mapped domain events.
     let notifications: NotificationService
@@ -289,8 +294,8 @@ struct SdkGraph: Sendable {
     let capabilities: Set<Capability>
 }
 
-// Construct `SdkGraph` only after the `compose` closure has built the consent port, the relay,
-// the notification and overlay services, and each module wiring. Its memberwise initializer
+// The compose closure uses inputs.relay and the renewal service retained by CorePhase.
+// Construct SdkGraph only after all services and module wirings are ready. Its memberwise initializer
 // requires every stored field above; a missing dependency is a bootstrap failure. Lending
 // handlers and the core own quotes, eligibility, fees and due dates. Wiring only constructs.
 

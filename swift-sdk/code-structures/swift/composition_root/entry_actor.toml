@@ -366,18 +366,18 @@ public actor {swift_module_prefix} {
         set {
             guard lifecycle != newValue else { return }
             let graph = newValue == .ready ? activeContext?.graph : nil
-            snapshots.send(GateSnapshot(phase: newValue, graph: graph))
+            snapshots.send(GateSnapshot(phase: newValue, graph: graph, previous: snapshots.value))
         }
     }
 
     /// The SDK package version `version` reports; named once, never spelled at a use site.
     private nonisolated let packageVersion = SdkVersion(major: 1, minor: 0, patch: 0)
 
-    /// The lifecycle; a new reader gets the current value first, then every change; Since: 1.0.0.
+    /// The lifecycle; a new reader gets the latest value, with one pending update; Since: 1.0.0.
     public nonisolated var state: SdkStateStream<SdkState> {
         SdkStateStream(value: { self.snapshots.value.phase }, changes: SdkEventStream {
             let updates = await self.snapshots.stream.changes().subscribe()
-            return AsyncStream { continuation in
+            return AsyncStream(bufferingPolicy: .bufferingNewest(1)) { continuation in
                 let task = Task {
                     for await snapshot in updates { continuation.yield(snapshot.phase) }
                     continuation.finish()
@@ -598,11 +598,15 @@ import {swift_module_prefix}SharedKeychainInfrastructure
 /// A real provider over one `test.loans` item in the login Keychain: an unsigned test host has
 /// no Keychain entitlement on macOS, so a test never touches the app's own item.
 func testKeys(_ account: String) -> KeychainKeyProvider {
-    KeychainKeyProvider(service: "test.loans", account: account, useDataProtectionKeychain: false)
+    KeychainKeyProvider(
+        service: "test.loans", account: account + UUID().uuidString,
+        useDataProtectionKeychain: false
+    )
 }
 
-@Suite("Facade lifecycle")
-struct FacadeTests {
+@Suite("Facade Keychain integration",
+       .enabled(if: ProcessInfo.processInfo.environment["SWIFT_SDK_KEYCHAIN_INTEGRATION"] == "1"))
+struct FacadeKeychainIntegrationTests {
     /// A second start on the same instance is a conflict, not a restart.
     @Test
     func secondInitializeThrowsConflict() async throws {
@@ -613,7 +617,6 @@ struct FacadeTests {
         defer { try? FileManager.default.removeItem(at: tempDir) }
         let sdk = {swift_module_prefix}(keyProvider: keys, dataDirectory: tempDir)
         try await sdk.initialize(config: deskConfig())
-        defer { Task { await sdk.shutdown() } }
 
         do {
             try await sdk.initialize(config: deskConfig())
@@ -621,25 +624,14 @@ struct FacadeTests {
         } catch let error as SdkError {
             guard case .conflict(let code) = error else {
                 Issue.record("wrong error: \(error)")
+                await sdk.shutdown()
                 return
             }
             #expect(code == ErrorCodes.coreAlreadyCreated)
         } catch {
             Issue.record("unexpected error: \(error)")
         }
-    }
-
-    /// A shutdown before initialize changes nothing: the state stays `.idle` and a surface still
-    /// answers `notInitialised`.
-    @Test
-    func shutdownBeforeInitializeIsANoOp() async throws {
-        let sdk = {swift_module_prefix}()
         await sdk.shutdown()
-        #expect(sdk.state.value == .idle)
-        let loanId = try LoanId(validating: "LN-1042")
-        await #expect(throws: SdkError.notInitialised) {
-            _ = try await sdk.loans.renew(loanId, days: 7)
-        }
     }
 
     /// The read-only members are neutral before `.ready` and again after `shutdown()`.
@@ -687,6 +679,22 @@ struct FacadeTests {
         #expect(sdk.state.value == .failed(refused))
         #expect(!refused.retryable)
         await sdk.shutdown()
+    }
+}
+
+@Suite("Facade lifecycle")
+struct FacadeTests {
+    /// A shutdown before initialize changes nothing: the state stays `.idle` and a surface still
+    /// answers `notInitialised`.
+    @Test
+    func shutdownBeforeInitializeIsANoOp() async throws {
+        let sdk = {swift_module_prefix}()
+        await sdk.shutdown()
+        #expect(sdk.state.value == .idle)
+        let loanId = try LoanId(validating: "LN-1042")
+        await #expect(throws: SdkError.notInitialised) {
+            _ = try await sdk.loans.renew(loanId, days: 7)
+        }
     }
 }
 

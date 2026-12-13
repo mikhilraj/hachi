@@ -141,7 +141,7 @@ description = "Reads one GateSnapshot. Returns its ready graph, propagates the r
 name = "gatedEventStream"
 signature = "func gatedEventStream<T: Sendable>(_ upstream: @escaping @Sendable (SdkGraph) -> SdkEventStream<T>) -> SdkEventStream<T>"
 returns = "SdkEventStream<T>"
-description = "Each reader waits for readiness, then forwards one upstream `next()` per demand through the lifecycle gate. It starts no forwarding task and holds no queue, so a slow reader applies the relay's own backpressure. Each demand races the upstream read against the lifecycle: `.failed` or `.shutDown` cancels the pending read and finishes the reader, and a cancelled reader cancels both child tasks."
+description = "Each reader waits for readiness, then forwards one upstream `next()` per demand through the lifecycle gate. It starts no forwarding task and holds no queue, so a slow reader applies the relay's own backpressure. One lifecycle subscription monitors the generation across demands. A terminal snapshot or a generation change cancels the pending read and ends the reader. Cancellation releases both handles."
 
 [[methods.common]]
 name = "gatedStream"
@@ -218,8 +218,8 @@ import {swift_module_prefix}MembersApi
 ///
 /// Purpose:
 /// A host may cache a surface before `initialize`; the gate answers `notInitialised` until
-/// the state is ready, delegates when it is, and answers `shutDown` after `shutdown`. It
-/// never throws from a property and never returns a nil surface.
+/// the state is ready and delegates while ready. A pre-init shutdown leaves it `.idle`;
+/// stopping a started generation makes it answer `shutDown`. Properties never throw.
 ///
 /// Note: The entry actor creates the holder before the host can cache a surface.
 ///
@@ -256,6 +256,26 @@ struct GateSnapshot: Sendable {
     let phase: SdkState
     let graph: SdkGraph?
 
+    /// A terminal transition ends this generation even if a slow reader skips that snapshot.
+    let generation: UUID
+
+    init(phase: SdkState, graph: SdkGraph?, previous: GateSnapshot? = nil) {
+        self.phase = phase
+        self.graph = graph
+        if let previous, !previous.isTerminal {
+            generation = previous.generation
+        } else {
+            generation = UUID()
+        }
+    }
+
+    var isTerminal: Bool {
+        switch phase {
+        case .failed, .shutDown: true
+        case .idle, .starting, .ready: false
+        }
+    }
+
     func readyGraph() throws -> SdkGraph {
         switch phase {
         case .ready:
@@ -268,42 +288,14 @@ struct GateSnapshot: Sendable {
     }
 }
 
-/// Holds one stream iterator behind a lock so one task-group child can read it.
-private final class EventCursor<Element: Sendable>: @unchecked Sendable {
-    private let lock = NSLock()
-    private var iterator: SdkEventStream<Element>.Iterator
-
-    init(_ stream: SdkEventStream<Element>) {
-        iterator = stream.makeAsyncIterator()
-    }
-
-    func next() async -> Element? {
-        var current = take()
-        let value = await current.next()
-        put(current)
-        return value
-    }
-
-    private func take() -> SdkEventStream<Element>.Iterator {
-        lock.withLock { iterator }
-    }
-
-    private func put(_ value: SdkEventStream<Element>.Iterator) {
-        lock.withLock { iterator = value }
-    }
-}
-
-/// One step of a demand-driven read; the lifecycle child reports the terminal state.
-private enum EventStep<Element: Sendable>: Sendable {
-    case event(Element?)
-    case terminal
-}
-
-/// Forwards one upstream event per `next()` and stops on the first terminal lifecycle state.
+/// One lifecycle subscription per reader. The monitor never pulls an upstream event.
 actor GatedEventIterator<Element: Sendable>: AsyncIteratorProtocol {
     private let state: GateState
     private let upstream: @Sendable (SdkGraph) -> SdkEventStream<Element>
-    private var events: EventCursor<Element>?
+    private let generation: UUID
+    private var events: AsyncStream<Element>?
+    private var monitor: Task<Void, Never>?
+    private var read: Task<Element?, Never>?
     private var finished = false
 
     init(
@@ -312,68 +304,64 @@ actor GatedEventIterator<Element: Sendable>: AsyncIteratorProtocol {
     ) {
         self.state = state
         self.upstream = upstream
+        generation = state.snapshots.value.generation
+    }
+
+    deinit {
+        monitor?.cancel()
+        read?.cancel()
+    }
+
+    private var active: Bool {
+        let current = state.snapshots.value
+        return !finished && !Task.isCancelled && !current.isTerminal
+            && current.generation == generation
     }
 
     func next() async -> Element? {
-        if finished { return nil }
+        guard active else { return finish() }
         if events == nil {
-            guard let graph = await waitForGraph() else {
-                finished = true
-                return nil
-            }
-            events = EventCursor(upstream(graph))
-        }
-        guard let events else { return nil }
-        let phases = EventCursor(state.snapshots.stream)
-        let step = await withTaskGroup(of: EventStep<Element>.self) { group in
-            group.addTask { .event(await events.next()) }
-            group.addTask { await Self.waitForTerminal(phases) }
-            var result: EventStep<Element> = .terminal
-            while let value = await group.next() {
-                result = value
-                group.cancelAll()
+            let phases = await state.snapshots.stream.changes().subscribe()
+            for await snapshot in phases {
+                guard active, snapshot.generation == generation, !snapshot.isTerminal else {
+                    return finish()
+                }
+                guard let graph = snapshot.graph else { continue }
+                events = await upstream(graph).subscribe()
+                monitor = Task { [weak self, generation] in
+                    for await change in phases {
+                        if change.isTerminal || change.generation != generation { break }
+                    }
+                    await self?.finish()
+                }
                 break
             }
-            group.cancelAll()
-            return result
         }
-        switch step {
-        case .event(let event):
-            if event == nil { finished = true }
-            return event
-        case .terminal:
-            finished = true
-            return nil
+        guard active, let events else { return finish() }
+        // A fresh local iterator pulls from the same subscription, one read per demand.
+        let pending = Task {
+            var iterator = events.makeAsyncIterator()
+            return await iterator.next()
         }
+        read = pending
+        let event = await withTaskCancellationHandler {
+            await pending.value
+        } onCancel: {
+            pending.cancel()
+        }
+        read = nil
+        guard active, let event else { return finish() }
+        return event
     }
 
-    private func waitForGraph() async -> SdkGraph? {
-        let phases = EventCursor(state.snapshots.stream)
-        while let snapshot = await phases.next() {
-            switch snapshot.phase {
-            case .ready:
-                return snapshot.graph
-            case .failed, .shutDown:
-                return nil
-            case .idle, .starting:
-                continue
-            }
-        }
+    @discardableResult
+    private func finish() -> Element? {
+        finished = true
+        monitor?.cancel()
+        monitor = nil
+        read?.cancel()
+        events = nil
         return nil
-    }
-
-    private static func waitForTerminal(
-        _ phases: EventCursor<GateSnapshot>
-    ) async -> EventStep<Element> {
-        while let snapshot = await phases.next() {
-            switch snapshot.phase {
-            case .failed, .shutDown:
-                return .terminal
-            case .idle, .starting, .ready:
-                continue
-            }
-        }
-        return .terminal
     }
 }
 
@@ -399,13 +387,14 @@ struct GateState: Sendable {
         SdkStateStream(
             value: { (try? self.readyGraph()).map { upstream($0).value } ?? idle },
             changes: SdkEventStream {
+                let generation = self.snapshots.value.generation
                 let phases = await self.snapshots.stream.changes().subscribe()
-                return AsyncStream { continuation in
+                return AsyncStream(bufferingPolicy: .bufferingNewest(1)) { continuation in
                     let task = Task {
                         var forward: Task<Void, Never>?
                         var sentIdle = false
                         phases: for await snapshot in phases {
-                            guard !Task.isCancelled else { break }
+                            guard !Task.isCancelled, snapshot.generation == generation else { break }
                             switch snapshot.phase {
                             case .idle, .starting:
                                 if !sentIdle {
@@ -419,7 +408,9 @@ struct GateState: Sendable {
                                 forward = Task {
                                     var last = initial
                                     for await update in upstream(graph).changes() {
-                                        guard !Task.isCancelled else { break }
+                                        let current = self.snapshots.value
+                                        guard !Task.isCancelled, !current.isTerminal,
+                                              current.generation == generation else { break }
                                         if last != update {
                                             continuation.yield(update)
                                             last = update
@@ -431,6 +422,7 @@ struct GateState: Sendable {
                             }
                         }
                         forward?.cancel()
+                        await forward?.value
                         continuation.finish()
                     }
                     continuation.onTermination = { _ in task.cancel() }
@@ -510,8 +502,8 @@ import {swift_module_prefix}Kernel
 ///
 /// Purpose: Keeps the lending surface usable before `initialize` and after `shutdown`
 /// without a proxy. While `.ready` every member delegates to the graph's real surface;
-/// before `.ready` a call throws `SdkError.notInitialised`, and after `shutdown` it throws
-/// `SdkError.shutDown`. The error is thrown once and never wrapped.
+/// a shutdown before initialization leaves it `.idle` and calls throw `SdkError.notInitialised`.
+/// Stopping a started generation makes calls throw `SdkError.shutDown`.
 ///
 /// Implements: `Loans`
 /// Since: 1.0.0
@@ -560,6 +552,7 @@ import Testing
 import {swift_module_prefix}DeviceApplication
 import {swift_module_prefix}DeviceDomain
 import {swift_module_prefix}Kernel
+import {swift_module_prefix}LendingApplication
 import {swift_module_prefix}SharedCoreApplication
 import {swift_module_prefix}SharedObservabilityApplication
 import {swift_module_prefix}Testing
@@ -617,7 +610,7 @@ struct SurfaceGateTests {
         let loans = LoansGate(state: GateState(snapshots: source))
         var reader = loans.desk.changes().makeAsyncIterator()
         #expect(await reader.next() == .loading)
-        source.send(GateSnapshot(phase: .ready, graph: graph))
+        source.send(GateSnapshot(phase: .ready, graph: graph, previous: source.value))
         #expect(await reader.next() == .loaded([]))
         source.send(GateSnapshot(phase: terminal, graph: nil))
         #expect(await reader.next() == nil)
@@ -628,17 +621,54 @@ struct SurfaceGateTests {
         let gbp = try #require(CurrencyCode(alpha3: "GBP"))
         let graph = try deskGraph(balance: Money(minorUnits: 0, currency: gbp))
         let source = SdkStateSource(GateSnapshot(phase: .ready, graph: graph))
-        let (upstream, feed) = AsyncStream<Int>.makeStream()
-        let (released, release) = AsyncStream<Void>.makeStream()
-        feed.onTermination = { _ in release.finish() }
-        feed.yield(7)
         let gate = GateState(snapshots: source)
-        let events: SdkEventStream<Int> = gate.gatedEventStream { _ in SdkEventStream { upstream } }
+        let events: SdkEventStream<Int> = gate.gatedEventStream { _ in
+            SdkEventStream {
+                AsyncStream { feed in
+                    feed.yield(7)
+                    feed.yield(8)
+                    feed.yield(9)
+                }
+            }
+        }
         var reader = events.makeAsyncIterator()
         #expect(await reader.next() == 7)
-        source.send(GateSnapshot(phase: terminal, graph: nil))
+        #expect(await reader.next() == 8)
+        source.send(GateSnapshot(phase: terminal, graph: nil, previous: source.value))
+        source.send(GateSnapshot(phase: .ready, graph: graph, previous: source.value))
         #expect(await reader.next() == nil)
-        for await _ in released {}
+        var fresh = events.makeAsyncIterator()
+        #expect(await fresh.next() == 7)
+    }
+
+    @Test(.timeLimit(.minutes(1)))
+    func shutdownCancelsASuspendedEventRead() async throws {
+        let gbp = try #require(CurrencyCode(alpha3: "GBP"))
+        let graph = try deskGraph(balance: Money(minorUnits: 0, currency: gbp))
+        let source = SdkStateSource(GateSnapshot(phase: .ready, graph: graph))
+        let (started, signal) = AsyncStream<Void>.makeStream()
+        let (upstream, feed) = AsyncStream<Int>.makeStream()
+        let events: SdkEventStream<Int> = GateState(snapshots: source).gatedEventStream { _ in
+            SdkEventStream {
+                AsyncStream(unfolding: {
+                    var cursor = upstream.makeAsyncIterator()
+                    signal.yield()
+                    return await cursor.next()
+                })
+            }
+        }
+        let pending = Task {
+            var reader = events.makeAsyncIterator()
+            return await reader.next()
+        }
+        var reads = started.makeAsyncIterator()
+        _ = await reads.next()
+        source.send(GateSnapshot(phase: .shutDown, graph: nil, previous: source.value))
+        #expect(await pending.value == nil)
+        guard case .terminated = feed.yield(1) else {
+            Issue.record("shutdown left the upstream read open")
+            return
+        }
     }
 
     private struct DeskClock: {swift_module_prefix}Kernel.Clock {
@@ -649,10 +679,15 @@ struct SurfaceGateTests {
     private func deskGraph(balance: Money) throws -> SdkGraph {
         let inputs = try lendingInputs(amount: balance, payment: .failure(.unavailable))
         let idle = SurfaceGates.makeInitial(SdkStateSource(GateSnapshot(phase: .idle, graph: nil)))
+        let renewals = LoanRenewalService(
+            core: inputs.core,
+            channel: BroadcastChannel(buffer: LendingApplicationConstants.eventBuffer)
+        )
         return SdkGraph(
             core: FakeAgentCore(), clock: DeskClock(instant: try Timestamp(unixMillis: 0)),
             isolation: SdkIsolation(root: Task {}), log: SdkLog.self, consent: inputs.consent,
-            relay: inputs.relay, notifications: NotificationService(), overlay: OverlayService(),
+            relay: inputs.relay, renewals: renewals,
+            notifications: NotificationService(), overlay: OverlayService(),
             fines: FinesWiring(inputs: inputs, notifications: SilentNotifications()),
             loans: LoansWiring(inputs: inputs), holds: idle.holds, desk: DeskWiring(inputs: inputs),
             approvals: idle.approvals, members: idle.members, diagnostics: idle.diagnostics,

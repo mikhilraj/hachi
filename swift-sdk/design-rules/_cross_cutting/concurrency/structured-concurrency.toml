@@ -15,7 +15,7 @@ category = "concurrency"
 
 severity = "error"
 
-applies_to = ["infrastructure", "api", "composition_root"]
+applies_to = ["application", "infrastructure", "api", "composition_root"]
 
 version = "1.0.0"
 
@@ -53,13 +53,14 @@ must_read = [
 name = "One task tree, created in ScopePhase and cancelled by shutdown"
 
 description = '''
-Every task the SDK runs is a child of the facade's task tree: `ScopePhase` creates one
-`TaskGroup`-free root per process, the services start their loops as children of it, and
-`shutdown()` cancels the root and awaits the children. `Task.detached` is banned; `Task { }` is
-used only to start a child of that tree. `async let` and a `withTaskGroup` inside one call are
-allowed because they are structured by construction. The one exception is the Core Audio render
-callback, which runs on its own thread and writes into a lock-free ring buffer without allocating
-or awaiting.
+ScopePhase creates the root in SdkIsolation. Structured children finish within their
+call. A service may instead retain a Task handle for work spanning calls if its stop()
+cancels and awaits that handle, including on partial startup. Cancelling the root does
+not cancel independent handles. The facade owns its startup handle. A stream reader
+owns its observation and pending read and cancels them on termination. A cancellation
+handler may hop to an actor solely to release a waiter or subscription. Never detach
+work. The Core Audio render callback runs on its own thread and writes into a lock-free
+ring buffer without allocating or awaiting.
 
 The root carries a diagnostic name and a failure path: a child that throws reports through
 `SdkLog` and ends itself, and no telemetry leaves the SDK (L-26). `shutdown()` is the one
@@ -68,35 +69,35 @@ cancellation point; a service never cancels a sibling. A domain type never owns 
 
 [task_tree]
 
-root = "one `Task` per process, created by `ScopePhase` and stored in `SdkIsolation`; every service takes it by injection"
+root = "one `Task` per process, created by `ScopePhase` and stored in `SdkIsolation`; tracked services have explicit teardown owners"
 
 children = "`CoreEventRelayService` (one tracked collector), `LoanRenewalService` (one tracked task per in-flight renewal), `CaptureService`, `NotificationService`, `ConnectivityRelayService` and the audio pump start as `withTaskGroup` children or as tracked `Task` handles; a service that starts work stores the handle and exposes `stop()`"
 
-shutdown = "`shutdown()` cancels the root, awaits every child, calls every service `stop()` (the relay's stop awaits its collector and closes the channel), stops capture, removes the notification observers and closes the core; it is idempotent"
+shutdown = "`shutdown()` cancels the root, calls every service `stop()` (the relay's stop awaits its collector and closes the channel), stops capture, removes the notification observers, awaits the root and closes the core; it is idempotent"
 
 name = "the root carries `{project}-sdk` as its diagnostic name, set once by `ScopePhase`"
 
 handler = "a child failure reaches `SdkLog`; a failed child does not cancel its siblings unless the failure is a core close"
 
-domain = "domain and application never create a `Task`; they take `SdkIsolation` or an `async` member by injection"
+domain = "domain types never create tasks. Application services may retain handles cancelled and awaited by stop()"
 
 failure = "a child that throws ends itself and reports through `SdkLog`; it never cancels its siblings unless the failure is a core close"
 
-never = "`Task.detached`, `Task { }` outside `ScopePhase`, an unstructured `Task` in a domain type, an untracked service task, and a task that outlives `shutdown()`"
+never = "`Task.detached`, domain tasks, untracked service work and background work that outlives shutdown"
 
 [rules]
 
-children_only = "`Task { }`, `async let` and `withTaskGroup` run inside the root or a caller's task; an `async let` is always awaited in the same scope"
+children_only = "async let and task groups are scoped to the call. A Task handle requires a lifecycle owner"
 
-no_detached = "no `Task.detached`, no ad-hoc `Task` outside `ScopePhase`, no `Task` held by a domain object"
+no_detached = "no `Task.detached`, no unowned task anywhere, no `Task` held by a domain object"
 
 no_thread = "no `Thread`, no `pthread_create`, no `OperationQueue` for business flow: the facade's tasks are the mechanism"
 
-no_task_in_value = "a value type, a record or a domain type never holds a `Task` or a `TaskGroup`"
+no_task_in_value = "only SdkIsolation holds the root handle. Domain values and records never hold a Task or TaskGroup"
 
-no_detached_work = "a fire-and-forget task must be a child of the root and named in the wiring, never a local `Task`; a service stores the handle it starts and cancels and awaits it in its own `stop()`"
+no_detached_work = "no fire-and-forget work. Each service stores its handles and cancels and awaits them in stop()"
 
-service_tasks = "`Bootstrap.stop` stops the relay before it closes the core, so the one collector that fans events to the other services cannot deliver after teardown begins; the relay's `stop()` closes its `BroadcastChannel`, which releases every waiting reader and pending publisher"
+service_tasks = "Bootstrap.stop cancels the root, stops the relay and renewal service, and awaits the root before core shutdown. Both services close their channels and await tracked work even on graph assembly failure"
 
 cancellation = "cooperative: `Task.isCancelled` or `try Task.checkCancellation()` in every loop, and a bounded wait around a platform call that can hang"
 
@@ -128,7 +129,7 @@ test = "test code may wait on an expectation; that is not production code"
 
 [decision_flow]
 
-tree = "is the task a child of the `ScopePhase` root? if not, it is a defect"
+tree = "identify the structured scope or retained handle, cancellation path and owner of each task"
 
 cancel = "who cancels it? only `shutdown()` cancels the root, and a caller's cancellation cancels only that call"
 
@@ -143,13 +144,13 @@ not_carried = "the Kotlin reference's Gradle module path and Hilt injection have
 [quick_check]
 
 check = '''
-✅ Is every task a child of the `ScopePhase` root?
-✅ Is `Task.detached` absent, and `Task { }` used only inside the tree?
+✅ Is every service task a structured child or tracked until stop() cancels and awaits it?
+✅ Is `Task.detached` absent, and each Task owned by its scope, service, facade or reader?
 ✅ Does `shutdown()` cancel and await every child, idempotently?
 ✅ Is the one Core Audio callback the only thread the SDK does not own?
 ✅ Does a cancelled call leave the run alive (L-29)?
 ✅ Is the root named, and does a child failure reach `SdkLog` without a telemetry export?
-✅ Is a domain or value type free of a `Task` or a `TaskGroup`?
+✅ Are domain values free of Task and TaskGroup?
 '''
 
 [examples.bad]

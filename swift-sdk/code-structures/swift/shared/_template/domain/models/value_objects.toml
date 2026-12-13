@@ -772,7 +772,7 @@ public struct SdkStateStream<Value: Sendable>: Sendable {
 ///
 /// An `Equatable` value is conflated: `send(_:)` drops a value equal to the current one, so
 /// `changes()` yields a value only when it differs from the last one. A non-`Equatable` value
-/// (the gate's lifecycle snapshot) is delivered on every send.
+/// (the gate's lifecycle snapshot) replaces the pending value on every send.
 // reason: NSLock serializes the value and subscriber registry, including initial delivery.
 package final class SdkStateSource<Value: Sendable>: @unchecked Sendable {
     private struct State: Sendable {
@@ -783,7 +783,7 @@ package final class SdkStateSource<Value: Sendable>: @unchecked Sendable {
     private var state: State
     private let isEqual: @Sendable (Value, Value) -> Bool
 
-    /// Starts at `value` and delivers every send; no equality is known for `Value`.
+    /// Starts at `value` and offers every send; no equality is known for `Value`.
     package init(_ value: Value) {
         state = State(value: value)
         isEqual = { _, _ in false }
@@ -807,7 +807,7 @@ package final class SdkStateSource<Value: Sendable>: @unchecked Sendable {
 
     package var stream: SdkStateStream<Value> {
         SdkStateStream(value: { self.value }, changes: SdkEventStream {
-            AsyncStream { continuation in
+            AsyncStream(bufferingPolicy: .bufferingNewest(1)) { continuation in
                 let id = UUID()
                 continuation.onTermination = { [weak self] _ in
                     guard let self else { return }
@@ -840,20 +840,22 @@ struct SdkStateSourceTests {
         #expect(await reader.next() == 1)
         source.send(1)
         source.send(2)
-        source.send(2)
-        source.send(1)
         #expect(await reader.next() == 2)
+        source.send(2)
+        source.send(3)
+        source.send(1)
         #expect(await reader.next() == 1)
         #expect(source.value == 1)
     }
 
-    @Test("A non-Equatable state is delivered on every send")
-    func nonEquatableStatesAreAllDelivered() async {
+    @Test("A non-Equatable state replaces the pending snapshot")
+    func nonEquatableStatesKeepTheLatest() async {
         let source = SdkStateSource(Tick(count: 0))
         var reader = source.stream.changes().makeAsyncIterator()
         #expect(await reader.next()?.count == 0)
-        source.send(Tick(count: 0))
-        #expect(await reader.next()?.count == 0)
+        source.send(Tick(count: 1))
+        source.send(Tick(count: 2))
+        #expect(await reader.next()?.count == 2)
     }
 }
 
@@ -886,6 +888,9 @@ public actor BroadcastChannel<Element: Sendable> {
     private let capacity: Int
     private var readers: [UUID: Reader] = [:]
     private var pending: [Publication] = []
+
+    /// Lets a channel test synchronize with a suspended publisher.
+    var pendingSendCount: Int { pending.count }
     private var isClosed = false
 
     /// Creates a channel whose readers each hold at most `buffer` undelivered elements; a send
@@ -1005,16 +1010,22 @@ public actor BroadcastChannel<Element: Sendable> {
 // Tests/{swift_module_prefix}KernelTests/BroadcastChannelShutdownTests.swift
 import Testing
 
-import {swift_module_prefix}Kernel
+@testable import {swift_module_prefix}Kernel
 
 @Suite("BroadcastChannel shutdown")
 struct BroadcastChannelShutdownTests {
-    @Test("A closed channel finishes every reader and releases a send")
+    @Test("A closed channel finishes every reader and releases a send", .timeLimit(.minutes(1)))
     func closedChannelFinishesReaders() async {
         let channel = BroadcastChannel<Int>(buffer: 1)
         let events = await channel.stream()
-        var reader = events.makeAsyncIterator()
+        let subscription = await events.subscribe()
+        var reader = subscription.makeAsyncIterator()
+        await channel.send(1)
+        let blocked = Task { await channel.send(2) }
+        while await channel.pendingSendCount == 0 { await Task.yield() }
         await channel.shutdown()
+        await blocked.value
+        #expect(await channel.pendingSendCount == 0)
         #expect(await reader.next() == nil)
         await channel.send(1)
         #expect(await reader.next() == nil)

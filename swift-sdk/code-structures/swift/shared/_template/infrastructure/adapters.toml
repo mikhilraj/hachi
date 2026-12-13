@@ -278,9 +278,12 @@ package struct ReminderNotification: Sendable {
     package let date: DateComponents
 }
 
+package typealias NotificationReply = AsyncStream<Result<Void, any Error>>.Continuation
+
 package protocol NotificationCenterClient: Sendable {
     func requestAuthorization(options: UNAuthorizationOptions) async throws -> Bool
-    func add(_ request: ReminderNotification) async throws
+    /// Register only. Never await delivery or the framework callback here.
+    func add(_ request: ReminderNotification, reply: NotificationReply) async
 }
 
 /// Builds the framework request in the task that submits it.
@@ -291,7 +294,7 @@ package struct SystemNotificationCenter: NotificationCenterClient {
         try await UNUserNotificationCenter.current().requestAuthorization(options: options)
     }
 
-    package func add(_ request: ReminderNotification) async throws {
+    package func add(_ request: ReminderNotification, reply: NotificationReply) {
         let content = UNMutableNotificationContent()
         content.title = NSString.localizedUserNotificationString(
             forKey: request.titleKey, arguments: nil
@@ -305,33 +308,35 @@ package struct SystemNotificationCenter: NotificationCenterClient {
         let notification = UNNotificationRequest(
             identifier: request.identifier, content: content, trigger: trigger
         )
-        try await UNUserNotificationCenter.current().add(notification)
+        guard !Task.isCancelled else { return }
+        UNUserNotificationCenter.current().add(notification) { error in
+            if let error { reply.yield(.failure(error)) }
+            else { reply.yield(.success(())) }
+            reply.finish()
+        }
     }
 }
 
 private struct TimeoutError: Error {}
 
-/// Stops waiting for `operation` after `timeout`, even when it ignores cancellation: it runs in
-/// its own task and reports through a one-element stream that the group races against the
-/// deadline, so neither child waits for it, and a cancelled caller stops at once.
+/// Submission registers a callback and returns immediately. Closing the one-slot reply
+/// discards late callbacks without retaining an SDK task, service or core. Timeout cannot
+/// withdraw a request already handed to the system.
 private func withTimeout(
-    _ timeout: Duration, operation: @escaping @Sendable () async throws -> Void
+    _ timeout: Duration, submit: @escaping @Sendable (NotificationReply) async -> Void
 ) async throws {
-    let (outcome, report) = AsyncStream.makeStream(
+    let (outcome, reply) = AsyncStream.makeStream(
         of: Result<Void, any Error>.self, bufferingPolicy: .bufferingOldest(1)
     )
-    let work = Task {
-        do {
-            try await operation()
-            report.yield(.success(()))
-        } catch {
-            report.yield(.failure(error))
-        }
-    }
-    defer { work.cancel() }
+    defer { reply.finish() }
     try await withThrowingTaskGroup(of: Void.self) { group in
         group.addTask {
-            for await result in outcome { return try result.get() }
+            try Task.checkCancellation()
+            await submit(reply)
+            for await result in outcome {
+                try Task.checkCancellation()
+                return try result.get()
+            }
             throw CancellationError()
         }
         group.addTask {
@@ -365,8 +370,8 @@ private func withTimeout(
 /// immutable `let`s, and the center is thread-safe.
 ///
 /// Threading:
-/// callable from any task; the framework request is constructed and submitted by the system client
-/// in its own task, which the adapter abandons at the timeout if the center has not answered.
+/// Callable from any task. The adapter cancels and joins both children on every exit. A late
+/// system callback can only write to the closed reply stream.
 ///
 /// Platform Constraint:
 /// Request authorization before scheduling. A declined request returns `.success(false)`. The
@@ -454,8 +459,8 @@ package final class UnUserNotificationAdapter: RenewalReminderContract, Sendable
         )
 
         do {
-            try await withTimeout(timeout) { [center] in
-                try await center.add(request)
+            try await withTimeout(timeout) { [center] reply in
+                await center.add(request, reply: reply)
             }
             return .success(ReminderReceipt(loanId: loanId, scheduledFor: dueOn))
         } catch is TimeoutError {
@@ -623,40 +628,32 @@ struct UnUserNotificationAdapterTests {
     }
 }
 
-/// Holds the fake framework callback open until the test releases it cleanly, without sleeping.
+/// Holds only the callback destination, just as the system does after submission.
 private actor NotificationGate {
-    private var isOpen = false
-    private var waiters: [CheckedContinuation<Void, Never>] = []
+    private var reply: NotificationReply?
 
-    func wait() async {
-        if isOpen { return }
-        await withCheckedContinuation { waiters.append($0) }
-    }
+    func register(_ reply: NotificationReply) { self.reply = reply }
 
     func open() {
-        isOpen = true
-        let pending = waiters
-        waiters.removeAll()
-        for waiter in pending { waiter.resume() }
+        if let reply {
+            guard case .terminated = reply.yield(.success(())) else {
+                Issue.record("a late notification reply was still accepted")
+                return
+            }
+        }
+        reply = nil
     }
 }
 
-/// A center whose `add` blocks on `gate` and ignores cancellation, as a framework callback can; it
-/// yields to `added` as each `add` begins.
 private struct LateNotificationCenter: NotificationCenterClient {
     let added: AsyncStream<Void>.Continuation
     let gate: NotificationGate
 
     func requestAuthorization(options: UNAuthorizationOptions) async throws -> Bool { true }
 
-    func add(_ request: ReminderNotification) async throws {
+    func add(_ request: ReminderNotification, reply: NotificationReply) async {
+        await gate.register(reply)
         added.yield()
-        await withCheckedContinuation { (answered: CheckedContinuation<Void, Never>) in
-            Task {
-                await gate.wait()
-                answered.resume()
-            }
-        }
     }
 }
 

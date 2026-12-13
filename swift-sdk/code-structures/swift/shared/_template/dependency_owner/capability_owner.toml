@@ -67,7 +67,7 @@ which is how a locked device is kept apart from a fresh install, and an item tha
 
 `useDataProtectionKeychain` defaults to `true` and the app never passes it. An unsigned `swift test`
 host has no Keychain entitlement on macOS, so the data-protection Keychain refuses its add with
-`errSecMissingEntitlement`; a test passes `false` through this `package` seam and uses a
+`errSecMissingEntitlement`; only the opt-in Keychain integration suite passes `false` for live access through this `package` seam and uses a
 `test.loans` item in the login Keychain. There is no fake key and no `#if DEBUG` branch: the test
 runs the same read, generation and add code. The two query builders are `package` so the facade
 tests read fixtures through a plain import.
@@ -349,6 +349,7 @@ package enum KeychainOpen {
 }
 
 // Tests/{swift_module_prefix}SharedKeychainInfrastructureTests/KeychainKeyProviderTests.swift
+import CryptoKit
 import Foundation
 import Security
 import Testing
@@ -358,24 +359,30 @@ import {swift_module_prefix}Kernel
 /// The live tests run in an unsigned `swift test` host, which has no Keychain entitlement on
 /// macOS, so they pass `useDataProtectionKeychain: false`, use `test.loans` items in the login
 /// Keychain and remove every item they write. The production query is asserted on its value.
-@Suite("KeychainKeyProvider")
-struct KeychainKeyProviderTests {
+@Suite("Keychain integration",
+       .enabled(if: ProcessInfo.processInfo.environment["SWIFT_SDK_KEYCHAIN_INTEGRATION"] == "1"))
+struct KeychainIntegrationTests {
     /// A second call reads the item the first call wrote: loan LN-1042 stays readable when the
     /// desk renews it, and the 4,500-pence fine on the same loan survives the restart.
     @Test func secondCallReadsTheSameKey() async throws {
         let provider = KeychainKeyProvider(
-            service: "test.loans", account: "desk", useDataProtectionKeychain: false
+            service: "test.loans", account: UUID().uuidString, useDataProtectionKeychain: false
         )
         defer { _ = SecItemDelete(provider.itemQuery() as CFDictionary) }
-        guard case .success(let first) = provider.databaseKey(),
-              case .success(let second) = provider.databaseKey() else {
-            Issue.record("expected key reads to succeed")
-            return
+        let first = try provider.databaseKey().get()
+        let second: SecureBytes
+        do {
+            second = try provider.databaseKey(createIfMissing: false).get()
+        } catch {
+            await first.zeroise()
+            throw error
         }
         let firstCount = await first.count
         let secondCount = await second.count
-        // The test verifies both reads return a full key and both actors can be wiped;
-        // it never copies key material into an unzeroised assertion temporary.
+        // Compare fingerprints in place. Only a Boolean reaches assertion diagnostics.
+        let digest = await first.withBytes { SHA256.hash(data: $0) }
+        let sameKey = await second.withBytes { SHA256.hash(data: $0) == digest }
+        #expect(sameKey)
         #expect(firstCount == 32)
         #expect(secondCount == 32)
         await first.zeroise()
@@ -389,7 +396,7 @@ struct KeychainKeyProviderTests {
     @Test(arguments: [false, true])
     func shortStoredItemIsCorrupt(createIfMissing: Bool) throws {
         let provider = KeychainKeyProvider(
-            service: "test.loans", account: "short-key-\(createIfMissing)",
+            service: "test.loans", account: UUID().uuidString,
             useDataProtectionKeychain: false
         )
         _ = SecItemDelete(provider.itemQuery() as CFDictionary)
@@ -411,6 +418,10 @@ struct KeychainKeyProviderTests {
         #expect((item as? Data)?.count == 16)
     }
 
+}
+
+@Suite("Keychain query and error mapping")
+struct KeychainKeyProviderTests {
     /// The default query keeps the S-5 class, non-synchronizable isolation and, on macOS, the
     /// data-protection Keychain; the test seam alone drops the data-protection flag.
     @Test func defaultQueryUsesTheDataProtectionKeychain() {
